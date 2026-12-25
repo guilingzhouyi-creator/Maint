@@ -28,6 +28,7 @@ members = [
     "crates/drivers/os-gpudrv-bin",
     "crates/ring2/os-console",
     "crates/ring2/os-console-bin",
+    "crates/ring2/os-desktop-bin",
     "crates/ring2/os-explorer-bin",
     "crates/ring2/os-user-procmgr",
     "crates/ring2/os-wire-proto",
@@ -138,6 +139,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.os-console-bin]
+opt-level = "z"
+
+[profile.release.package.os-desktop-bin]
 opt-level = "z"
 
 [profile.release.package.os-explorer-bin]

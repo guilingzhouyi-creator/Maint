@@ -117,17 +117,13 @@ pub fn handle_driver_grant_bind(
             frame.rax = u64::from(pml4 != 0 && hw_ok && desc.state != DriverSlotState::Quarantined);
         }
         DRV_GRANT_CMD_BIND if pml4 != 0 => {
-            let Ok(reg_epoch) = reg.bind_slot(slot_idx) else {
-                if let Some(s) = st.hot.get_mut(slot_idx) {
-                    s.state = ProcessSlotState::Quarantined;
+            let hw_res = reg.bind_slot(slot_idx).and_then(|reg_epoch| {
+                if is_blk {
+                    vtd_blk::bind_driver_grant()
+                } else {
+                    Ok(reg_epoch)
                 }
-                return;
-            };
-            let hw_res = if is_blk {
-                vtd_blk::bind_driver_grant()
-            } else {
-                Ok(reg_epoch)
-            };
+            });
             match hw_res {
                 Ok(epoch) => {
                     st.reset_slot_frame(slot_idx, ProcessSlotState::Runnable);
@@ -135,9 +131,7 @@ pub fn handle_driver_grant_bind(
                 }
                 Err(_) => {
                     let _ = reg.record_fault(slot_idx, 0);
-                    if let Some(s) = st.hot.get_mut(slot_idx) {
-                        s.state = ProcessSlotState::Quarantined;
-                    }
+                    st.hot[slot_idx].state = ProcessSlotState::Quarantined;
                 }
             }
         }

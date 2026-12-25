@@ -4,6 +4,12 @@
 //! scheduling, GPU/accelerator submission, dual-backend render presentation, scan-resistant block
 //! caching, storage purpose enforcement, page-table inspection, and dual-tier system logging.
 
+pub mod sys_ports;
+pub use sys_ports::{
+    CompositorPartitionPort, ExposedPartitionDamage, HistoryArchivePort, MemMonitorSourcePort,
+    RenderBufferGcPort, RenderBufferGcStats, SessionLifecyclePort, SystemConfigSourcePort,
+};
+
 use crate::device_abi::{BusKind, DeviceDesc};
 use crate::display_abi::DirtyRect;
 use crate::error::KernelErrorCode;

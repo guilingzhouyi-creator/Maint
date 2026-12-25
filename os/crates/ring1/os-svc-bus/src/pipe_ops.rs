@@ -38,6 +38,20 @@ fn cell_numeric(cell: &IdlCell) -> Option<u64> {
 }
 
 #[inline]
+fn matches_ord(ord: core::cmp::Ordering, cmp: PipeCmpOp) -> bool {
+    use core::cmp::Ordering::{Equal, Greater, Less};
+    match cmp {
+        PipeCmpOp::Eq => ord == Equal,
+        PipeCmpOp::Ne => ord != Equal,
+        PipeCmpOp::Lt => ord == Less,
+        PipeCmpOp::Le => ord != Greater,
+        PipeCmpOp::Gt => ord == Greater,
+        PipeCmpOp::Ge => ord != Less,
+        PipeCmpOp::Prefix | PipeCmpOp::Contains => false,
+    }
+}
+
+#[inline]
 pub(crate) fn cell_matches(
     cell: &IdlCell,
     cmp: PipeCmpOp,
@@ -45,15 +59,7 @@ pub(crate) fn cell_matches(
     val_u64: Option<u64>,
 ) -> bool {
     if let (Some(lhs), Some(rhs)) = (cell_numeric(cell), val_u64) {
-        return match cmp {
-            PipeCmpOp::Eq => lhs == rhs,
-            PipeCmpOp::Ne => lhs != rhs,
-            PipeCmpOp::Lt => lhs < rhs,
-            PipeCmpOp::Le => lhs <= rhs,
-            PipeCmpOp::Gt => lhs > rhs,
-            PipeCmpOp::Ge => lhs >= rhs,
-            PipeCmpOp::Prefix | PipeCmpOp::Contains => false,
-        };
+        return matches_ord(lhs.cmp(&rhs), cmp);
     }
     let Some(txt) = cell.as_text_bytes() else {
         return false;
@@ -65,10 +71,7 @@ pub(crate) fn cell_matches(
             txt.len() >= val_bytes.len() && txt[..val_bytes.len()].eq_ignore_ascii_case(val_bytes)
         }
         PipeCmpOp::Contains => contains_ascii_ci(txt, val_bytes),
-        PipeCmpOp::Lt => txt < val_bytes,
-        PipeCmpOp::Le => txt <= val_bytes,
-        PipeCmpOp::Gt => txt > val_bytes,
-        PipeCmpOp::Ge => txt >= val_bytes,
+        _ => matches_ord(txt.cmp(val_bytes), cmp),
     }
 }
 

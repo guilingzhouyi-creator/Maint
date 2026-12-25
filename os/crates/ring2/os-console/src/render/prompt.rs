@@ -18,10 +18,12 @@ use os_abi::locale_abi::{
 use os_abi::utf8::str_from_fixed;
 
 use crate::completion::draft_drawer::{ActiveDrawer, escape_display_text};
-use crate::completion::schema_complete::{CompletionKind, compute_schema_completion_into};
+use crate::completion::schema_complete::{
+    CompletionKind, compute_schema_completion_in_session_profile_into,
+};
 use crate::completion::syntax_predict::{
-    PredictionViewMode, StyledTokenSpan, compute_predictions, format_epoch_tag,
-    highlight_input_line, principal_label, tier_envelope_label,
+    PredictionViewMode, StyledTokenSpan, compute_predictions_in_session_profile, format_epoch_tag,
+    highlight_input_line_in_session_profile, principal_label, tier_envelope_label,
 };
 use crate::parse::command::{ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
 use crate::render::table::{ViewportColumnLayout, write_fitted};
@@ -34,6 +36,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     pub fn reset_fullscreen_header(&mut self) {
         self.grid.clear_all(PAL_BG);
         self.scrollback.clear();
+        self.cold_history.clear();
+        self.fold_index.clear();
+        self.abs_line_counter = 0;
         self.scroll_offset = 0;
         self.scrollbar_vis = crate::render::viewport_scroll::ScrollbarVisibility::Hidden;
         self.listview_drawn_rows = 0;
@@ -85,6 +90,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     pub(crate) fn fill_completion_scratch(&mut self, allow_empty_verb: bool) -> bool {
+        let (desktop_alive, is_windowed, dev_profile) = (
+            self.last_fast_status.desktop_alive(),
+            self.is_windowed,
+            self.dev_profile_active(),
+        );
         let Self {
             draft,
             catalog,
@@ -97,12 +107,15 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             completion_scratch.reset();
             return false;
         };
-        compute_schema_completion_into(
+        compute_schema_completion_in_session_profile_into(
             draft.as_str(),
             cat,
             *principal_max_tier,
             *held_rights,
             allow_empty_verb,
+            desktop_alive,
+            is_windowed,
+            dev_profile,
             completion_scratch,
         );
         true
@@ -136,12 +149,15 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             && self.completion_scratch.kind == CompletionKind::Verb
             && let Some(cat) = self.catalog.as_ref()
         {
-            compute_predictions(
+            compute_predictions_in_session_profile(
                 self.draft.as_str(),
                 cat,
                 &self.history,
                 self.principal_max_tier,
                 self.held_rights,
+                self.last_fast_status.desktop_alive(),
+                self.is_windowed,
+                self.dev_profile_active(),
             )
         } else {
             crate::completion::syntax_predict::PredictionResult::empty()
@@ -256,12 +272,20 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return end_col;
         }
         let mut spans = [StyledTokenSpan::default(); 24];
+        let (desktop_alive, is_windowed, dev_profile) = (
+            self.last_fast_status.desktop_alive(),
+            self.is_windowed,
+            self.dev_profile_active(),
+        );
         let span_n = self.catalog.as_ref().map_or(0, |cat| {
-            highlight_input_line(
+            highlight_input_line_in_session_profile(
                 raw_input,
                 cat,
                 self.principal_max_tier,
                 self.held_rights,
+                desktop_alive,
+                is_windowed,
+                dev_profile,
                 &mut spans,
             )
         });
@@ -364,75 +388,43 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             user_procmgr,
             grid,
             scrollback,
+            cold_history,
             active_session_id,
             ..
         } = self;
         user_procmgr.for_each_session_job_record(*active_session_id, |r, st| {
-            let vr = grid.newline_with(PAL_BG, |ev| scrollback.push_row(ev, PAL_BG));
+            let vr = grid.newline_with(PAL_BG, |ev| {
+                scrollback.push_row_with_archive(ev, PAL_BG, Some(cold_history))
+            });
             let (mut b1, mut b2, mut b3, mut b4) = ([0u8; 16], [0u8; 16], [0u8; 16], [0u8; 24]);
             let l1 = write_u64_dec(&mut b1, 0, u64::from(r.job_id));
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[0],
-                layout.widths[0],
-                str_from_fixed(&b1, l1),
-                os_abi::color_abi::PAL_TOK_NUMBER,
-                PAL_BG,
-            );
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[1],
-                layout.widths[1],
-                st,
-                os_abi::color_abi::PAL_TOK_STRING,
-                PAL_BG,
-            );
             let l2 = write_u64_dec(&mut b2, 0, u64::from(r.stage_count));
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[2],
-                layout.widths[2],
-                str_from_fixed(&b2, l2),
-                os_abi::color_abi::PAL_TOK_NUMBER,
-                PAL_BG,
-            );
             let l3 = write_u64_dec(&mut b3, 0, r.exit_code.unsigned_abs() as u64);
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[3],
-                layout.widths[3],
-                str_from_fixed(&b3, l3),
-                os_abi::color_abi::PAL_TOK_NUMBER,
-                PAL_BG,
-            );
             let rec_s = if r.receipt_id > 0 {
                 let l4 = write_u64_dec(&mut b4, 0, r.receipt_id);
                 str_from_fixed(&b4, l4)
             } else {
                 "-"
             };
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[4],
-                layout.widths[4],
-                rec_s,
-                os_abi::color_abi::PAL_TOK_TYPE,
-                PAL_BG,
-            );
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[5],
-                layout.widths[5],
-                r.label_str(),
-                os_abi::color_abi::PAL_TOK_STRING,
-                PAL_BG,
-            );
+            let cols = [
+                (str_from_fixed(&b1, l1), os_abi::color_abi::PAL_TOK_NUMBER),
+                (st, os_abi::color_abi::PAL_TOK_STRING),
+                (str_from_fixed(&b2, l2), os_abi::color_abi::PAL_TOK_NUMBER),
+                (str_from_fixed(&b3, l3), os_abi::color_abi::PAL_TOK_NUMBER),
+                (rec_s, os_abi::color_abi::PAL_TOK_TYPE),
+                (r.label_str(), os_abi::color_abi::PAL_TOK_STRING),
+            ];
+            for (ci, (txt, fg)) in cols.iter().enumerate() {
+                write_fitted(
+                    grid,
+                    vr,
+                    layout.starts[ci],
+                    layout.widths[ci],
+                    txt,
+                    *fg,
+                    PAL_BG,
+                );
+            }
         });
         self.advance_to_new_prompt();
     }

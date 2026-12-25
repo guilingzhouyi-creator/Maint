@@ -35,7 +35,17 @@ pub const KERN_BOOT_FLAG_HAS_INIT_CONSOLE: u64 = 1 << 6;
 pub const KERN_BOOT_FLAG_HAS_SYSD: u64 = 1 << 7;
 /// Indicates a measured isolated CPL3 block driver (`\EFI\OS\BLKDRV.ELF`) is attached at `KERN_BOOT_INFO_BLKDRV_OFF`.
 pub const KERN_BOOT_FLAG_HAS_BLKDRV: u64 = 1 << 8;
-pub const KERN_BOOT_FLAG_ALL: u64 = 0x01FF;
+/// Boot directly into resident Ring 2 Desktop Shell (`DESKTOP.ELF`, 0 pre-launched `CONSOLE.ELF`).
+pub const KERN_BOOT_FLAG_DESKTOP_SESSION: u64 = 1 << 9;
+/// Indicates a verified read-only `BootImageCatalog` is attached at `KERN_BOOT_INFO_IMAGE_CATALOG_OFF`.
+pub const KERN_BOOT_FLAG_HAS_IMAGE_CATALOG: u64 = 1 << 10;
+/// Indicates a CRC32C-sealed `BootAcpiSummary` is attached at `KERN_BOOT_INFO_ACPI_SUMMARY_OFF`.
+pub const KERN_BOOT_FLAG_HAS_ACPI_SUMMARY: u64 = 1 << 11;
+/// Indicates a measured isolated CPL3 input driver (`\EFI\OS\INPUTDRV.ELF`) is staged.
+pub const KERN_BOOT_FLAG_HAS_INPUTDRV: u64 = 1 << 12;
+/// Indicates boot entered Developer Mode (`DEV` in `BOOTMODE.CFG`; enables diag replay & dev opt-in).
+pub const KERN_BOOT_FLAG_DEV_MODE: u64 = 1 << 13;
+pub const KERN_BOOT_FLAG_ALL: u64 = 0x3FFF;
 
 pub const KERN_FW_ATTEST_FLAG_ALL: u32 = 0x7;
 pub const KERN_HW_CAP_IOMMU: u32 = 1 << 0;
@@ -81,6 +91,15 @@ pub const KERN_RING1_SYSD_STACK_TOP_VA: u64 =
 /// Ring 1 exclusive private governance/Layer-2 backing pages (strictly UNMAPPED in Ring 2 PML4 #2).
 pub const KERN_RING1_PRIVATE_VA: u64 = 0x0000_0080_003F_0000;
 pub const KERN_RING1_PRIVATE_PAGES: usize = 4;
+/// Ring 1 exclusive Layer 2 trusted overlay staging aperture (Page 0 = private `ConsoleDirtyBatch`,
+/// Pages 1..64 = 252 KiB pixel band; strictly UNMAPPED in every Ring 2 PML4).
+pub const KERN_RING1_TRUSTED_OVERLAY_VA: u64 = 0x0000_0080_0180_0000;
+pub const KERN_RING1_TRUSTED_OVERLAY_PAGES: usize = 64;
+pub const KERN_RING1_TRUSTED_OVERLAY_PIXELS_OFF: usize = ABI_PAGE_BYTES;
+pub const KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES: usize =
+    (KERN_RING1_TRUSTED_OVERLAY_PAGES - 1) * ABI_PAGE_BYTES;
+/// High-bit flag in `SurfaceCommitOp` `rect_count` selecting Ring 1 `TrustedOverlaySurface`.
+pub const SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY: u64 = 1 << 63;
 
 /// Lower-half user virtual layout for the measured Ring 2 CPL3 console (`\EFI\OS\CONSOLE.ELF`).
 pub const KERN_USER_CONSOLE_BASE_VA: u64 = 0x0000_0080_0040_0000;
@@ -130,6 +149,16 @@ pub const KERN_DRV_GPU_STACK_TOP_VA: u64 =
 /// Dedicated 4 KiB SHM portal mapped ONLY into Ring 0/1 and `GPUDRV.ELF` (unmapped in Ring 2).
 pub const KERN_DRV_GPU_SHM_VA: u64 = 0x0000_0080_00F0_0000;
 
+/// Lower-half user virtual layout for the resident Ring 2 Desktop Shell (`\EFI\OS\DESKTOP.ELF`).
+pub const KERN_USER_DESKTOP_BASE_VA: u64 = 0x0000_0080_0040_0000;
+pub const KERN_USER_DESKTOP_MAX_IMAGE_BYTES: usize = 256 * 1024;
+pub const KERN_USER_DESKTOP_STACK_GUARD_VA: u64 = 0x0000_0080_0060_0000;
+pub const KERN_USER_DESKTOP_STACK_PAGES: usize = 8;
+
+/// Ring 1 `SYSD.ELF` per-client portal mapping aperture (`base + slot_idx * stride`).
+pub const KERN_RING1_CLIENT_PORTAL_BASE_VA: u64 = 0x0000_0080_0200_0000;
+pub const KERN_RING1_CLIENT_PORTAL_STRIDE: u64 = 0x0020_0000;
+
 pub const KERN_USER_CONSOLE_SHM_VA: u64 = 0x0000_0080_0100_0000;
 /// Page 0 (`0x0000..0x1000`, Domain A: R0 RW | R1 RO | R2 RO).
 pub const KERN_CONSOLE_SHM_FAST_STATUS_OFF: usize = 128;
@@ -151,6 +180,10 @@ pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 4_224;
 pub const KERN_CONSOLE_SHM_UPCALL_SLOTS: usize = 16;
 /// Ring 1 -> Ring 0 compositor `SurfaceLeaseSyncSlot` (256 B @ Page 1 `6144..6400`, R2 UNMAPPED).
 pub const KERN_CONSOLE_SHM_SURFACE_LEASES_OFF: usize = 6_144;
+/// Ring 0 -> Ring 1 lock-free `KernelMemMonitorRing` (1,088 B @ Page 1 `6400..7488`, R2 UNMAPPED).
+pub const KERN_CONSOLE_SHM_MEM_MONITOR_OFF: usize = 6_400;
+/// Ring 0 -> Ring 1 lock-free `KernelDiagRing<16>` (576 B @ Page 1 `7552..8128`, R2 UNMAPPED, `+0 B` RAM).
+pub const KERN_CONSOLE_SHM_DIAG_RING_OFF: usize = 7_552;
 /// Page 2 (`0x2000..0x3000`, Domain C1: R0 RW | R1 RO | R2 RO) — KeyEvent + PointerEvent SPSC rings.
 pub const KERN_CONSOLE_SHM_INPUT_RING_OFF: u32 = 8_192;
 pub const KERN_CONSOLE_SHM_INPUT_SLOTS: u16 = 64;
@@ -163,11 +196,17 @@ pub const KERN_CONSOLE_SHM_POINTER_CONS_OFF: usize = 12_292;
 pub const KERN_CONSOLE_SHM_HEARTBEAT_OFF: usize = 12_352;
 pub const KERN_CONSOLE_SHM_DIRTY_BATCH_OFF: usize = 12_416;
 pub const KERN_CONSOLE_SHM_MAX_DIRTY_RECTS: usize = 48;
+/// Lock-free 64 B Ring 1 -> Ring 2 client control mailbox inside Domain C2 Page 3 (`13312..13376`).
+pub const KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF: usize = 13_312;
+/// Lock-free 64 B declarative animation intent & `Q16.16` progress slot inside Domain C2 (`13376..13440`, `+0 B` RAM).
+pub const KERN_CONSOLE_SHM_ANIM_STATE_OFF: usize = 13_376;
 /// Page 4 (`0x4000..0x5000`, Domain C3: R0 RW | R1 RO | R2 RW) — Ring 2 -> Ring 1 IDL request.
 pub const KERN_CONSOLE_SHM_IDL_REQ_OFF: u32 = 16_384;
 /// Pages 5..15 (`0x5000..0x10000`, Domain D: R0 RW | R1 RW | R2 RO) — Reply + WatchRing + Catalog + Locale.
 pub const KERN_CONSOLE_SHM_IDL_REP_OFF: u32 = 20_480;
 pub const KERN_CONSOLE_SHM_IPC_REPLY_OFF: usize = 20_480;
+/// Lock-free Ring 1 -> Ring 2 WNF-style `PublicNotificationRing<8>` (576 B in Page 5 free tail `20608..21184`, `R1:RW | R2:RO`, `+0 B` RAM).
+pub const KERN_CONSOLE_SHM_NOTIFY_RING_OFF: usize = 20_608;
 /// Lock-free Ring 1 -> Ring 2 broadcast `StorageWatchRing` (576 B in Page 5 free tail `23680..24256`, +0 B RAM).
 pub const KERN_CONSOLE_SHM_STORAGE_WATCH_OFF: usize = 23_680;
 pub const KERN_CONSOLE_SHM_STORAGE_WATCH_SLOTS: usize = 16;
@@ -184,12 +223,16 @@ pub const KERN_BOOT_INFO_ATTEST_OFF: u64 = 256;
 pub const KERN_BOOT_INFO_RING_TABLE_OFF: u64 = 512;
 pub const KERN_BOOT_INFO_ROOT_CNODE_OFF: u64 = 1024;
 pub const KERN_BOOT_INFO_ACPI_FALLBACK_OFF: u64 = 1536;
+/// Verified compact `BootAcpiSummary` (<= 256 B) handed off from `os-boot-uefi` to `os-kernel`.
+pub const KERN_BOOT_INFO_ACPI_SUMMARY_OFF: u64 = 1536;
 pub const KERN_BOOT_INFO_TOPO_OFF: u64 = 2048;
 pub const KERN_BOOT_INFO_CMD_RING_OFF: u64 = 2560;
 pub const KERN_BOOT_INFO_FB_OFF: u64 = 3072;
 pub const KERN_BOOT_INFO_INIT_OFF: u64 = 3328;
 pub const KERN_BOOT_INFO_SYSD_OFF: u64 = 3456;
 pub const KERN_BOOT_INFO_BLKDRV_OFF: u64 = 3584;
+/// Verified read-only `BootImageCatalog` (336 B @ `3712..4048` inside `boot_info_phys` 4 KiB page).
+pub const KERN_BOOT_INFO_IMAGE_CATALOG_OFF: u64 = 3712;
 
 /// QEMU `isa-debug-exit` I/O port (`iobase=0xf4,iosize=0x04`) and deterministic exit codes.
 /// Note: QEMU computes process exit code as `(value << 1) | 1` (`0x10` -> `33`).

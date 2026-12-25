@@ -170,37 +170,23 @@ impl ProcessSnapshotEntry {
             | ((self.reserved0 as u64) << 48);
         let w2 = (self.committed_pages as u64) | ((self.quota_pages as u64) << 32);
         let w3 = self.vtime_ticks;
-        let w4 = u64::from_le_bytes([
-            self.name[0],
-            self.name[1],
-            self.name[2],
-            self.name[3],
-            self.name[4],
-            self.name[5],
-            self.name[6],
-            self.name[7],
-        ]);
-        let w5 = u64::from_le_bytes([
-            self.name[8],
-            self.name[9],
-            self.name[10],
-            self.name[11],
-            self.name[12],
-            self.name[13],
-            self.name[14],
-            self.name[15],
-        ]);
-        let w6 = u64::from_le_bytes([
-            self.name[16],
-            self.name[17],
-            self.name[18],
-            self.name[19],
-            self.name[20],
-            self.name[21],
-            self.name[22],
-            self.name[23],
-        ]);
-        [w0, w1, w2, w3, w4, w5, w6, self.reserved1]
+        let mut nw = [0u64; 3];
+        let mut i = 0usize;
+        while i < 3 {
+            let b = i * 8;
+            nw[i] = u64::from_le_bytes([
+                self.name[b],
+                self.name[b + 1],
+                self.name[b + 2],
+                self.name[b + 3],
+                self.name[b + 4],
+                self.name[b + 5],
+                self.name[b + 6],
+                self.name[b + 7],
+            ]);
+            i += 1;
+        }
+        [w0, w1, w2, w3, nw[0], nw[1], nw[2], self.reserved1]
     }
 
     #[must_use]

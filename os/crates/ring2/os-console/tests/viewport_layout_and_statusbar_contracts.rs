@@ -104,6 +104,7 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         disks_online: 1,
         storage_epoch: 0,
         locale_ready: false,
+        session_flags: os_abi::fast_status::SESSION_FLAG_DEV_PROFILE_ACTIVE,
         ..KernelFastStatusSnapshot::default()
     };
 
@@ -154,9 +155,24 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
     // 1. Verify full-width ViewportColumnLayout uses 124 cols and zero truncated summaries.
     let layout = ViewportColumnLayout::compute(124, 2, &[12, 7, 8, 24], &[22, 7, 20, 64], 0b1100);
     assert!(layout.widths[3] >= 64);
-    let all_rows: Vec<String> = (0..c.grid.visible_rows())
-        .map(|r| row_text(&c, r))
-        .collect();
+    assert!(
+        c.scrollback.len() >= 15,
+        "58-op help + table should populate scrollback ring without dropping latest rows"
+    );
+    let mut all_rows: Vec<String> = Vec::new();
+    let vc = c.grid.visible_cols();
+    let mut sb_buf = vec![os_abi::display_abi::PackedCell::SPACE_DEFAULT; vc];
+    for idx in 0..c.scrollback.len() {
+        let _ = c.scrollback.decode_line(idx, &mut sb_buf);
+        let s: String = sb_buf
+            .iter()
+            .map(|cell| char::from_u32(u32::from(cell.glyph())).unwrap_or(' '))
+            .collect();
+        all_rows.push(s.trim_end().to_owned());
+    }
+    for r in 0..c.grid.visible_rows() {
+        all_rows.push(row_text(&c, r));
+    }
     let joined = all_rows.join("\n");
     assert!(
         joined.contains("VERB")
@@ -170,15 +186,15 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         "Repetitive STATE=exec column must be removed"
     );
     assert!(
-        joined.contains("Format target block device (T2 destructive; approval required)"),
-        "62 B summary must NOT truncate on 124-col viewport"
+        joined.contains("Format block device (T2 destructive approval)"),
+        "storage.disk.format summary must NOT truncate on 124-col viewport"
     );
     assert!(
         joined.contains("Inspect compositor direct-blit hits, layers, and occlusions"),
         "compositor summary must NOT truncate on 124-col viewport"
     );
     assert!(
-        joined.contains("Preview bounded cache reclaim plan with TTL and byte budget"),
+        joined.contains("Preview bounded cache reclaim plan (TTL/budget)"),
         "reclaim summary must NOT truncate on 124-col viewport"
     );
 

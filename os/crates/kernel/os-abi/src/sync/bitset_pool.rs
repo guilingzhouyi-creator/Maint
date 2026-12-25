@@ -2,6 +2,7 @@
 //! and generation-tagged handles (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 
 use crate::error::KernelErrorCode;
+pub use crate::sync::slot_mask::{SlotMask128, SlotMask128Iter};
 
 /// Compute the canonical valid bitmask for `0 <= n <= 64` slots (single source of truth).
 #[inline(always)]

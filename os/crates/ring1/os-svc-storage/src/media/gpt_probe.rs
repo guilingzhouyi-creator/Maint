@@ -34,7 +34,7 @@ const CRC32_IEEE_NIBBLE_LUT: [u32; 16] = {
 };
 
 /// Incremental IEEE 802.3 CRC32 (standard UEFI GPT polynomial `0xEDB8_8320`, `const fn`).
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
     crc = !crc;
@@ -65,13 +65,12 @@ fn decode_utf16le_name(raw: &[u8], out: &mut [u8; 32]) -> u8 {
         if unit == 0 {
             break;
         }
-        if (0x20..=0x7E).contains(&unit) {
-            out[pos] = unit as u8;
-            pos += 1;
+        out[pos] = if (0x20..=0x7E).contains(&unit) {
+            unit as u8
         } else {
-            out[pos] = b'?';
-            pos += 1;
-        }
+            b'?'
+        };
+        pos += 1;
     }
     pos as u8
 }
@@ -165,9 +164,8 @@ pub fn probe_partition_table<B: BlockTransportPort>(
         return Err(KernelErrorCode::InvalidLength);
     }
     let stored_hdr_crc = read_u32_le(&lba1, 16);
-    let mut hdr_copy = lba1;
-    hdr_copy[16..20].fill(0);
-    if crc32_ieee(&hdr_copy[..header_size]) != stored_hdr_crc {
+    lba1[16..20].fill(0);
+    if crc32_ieee(&lba1[..header_size]) != stored_hdr_crc {
         return Err(KernelErrorCode::InvalidCrc);
     }
     let my_lba = read_u64_le(&lba1, 24);

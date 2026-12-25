@@ -2,6 +2,9 @@
 
 pub mod drawer;
 pub mod help_drawer;
+pub mod history_archive;
+pub mod history_codec;
+pub mod history_fold;
 pub mod l0_renderer;
 pub mod prompt;
 pub mod screen_model;

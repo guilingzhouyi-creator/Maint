@@ -1,10 +1,5 @@
 //! Zero-float, zero-heap, O(1) native byte-size and duration unit formatting & parsing SSOT
-//! (`#![no_std]`, `#![forbid(unsafe_code)]`, MSRV-1.89 `const fn`, `<= 450` lines).
-//!
-//! - IEC 80000-13 formatting (`format_bytes_iec`) uses `u64::leading_zeros()` + bit-shifts + one
-//!   non-overflowing integer multiply: **0 hardware divisions**, **0 FPU/XMM registers**.
-//! - Underlying `IdlCell::Bytes(u64)` stays 100% exact raw bytes; Ring 2 presentation selects
-//!   `ByteFormatStyle` (`DualIec` default, or `|> raw` / `|> human [--si|--dual]`).
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`, `const fn`).
 
 use crate::ascii_fmt::{copy_ascii_at, u64_dec_digits as dec_digits, write_u64_dec};
 
@@ -30,6 +25,7 @@ pub enum ByteFormatStyle {
     Si = 2,
     Raw = 3,
     DualSi = 4,
+    Compact = 5,
 }
 
 impl ByteFormatStyle {
@@ -42,6 +38,7 @@ impl ByteFormatStyle {
             2 => Some(Self::Si),
             3 => Some(Self::Raw),
             4 => Some(Self::DualSi),
+            5 => Some(Self::Compact),
             _ => None,
         }
     }
@@ -76,16 +73,12 @@ const fn iec_components(bytes: u64) -> (u64, u64, usize) {
     let shift = (tier as u32) * 10;
     let mut whole = bytes >> shift;
     let rem = bytes & ((1u64 << shift) - 1);
-    // Max rem < 2^60 => rem * 10 + 2^59 < 10.5 * 2^60 < 2^64 (provably overflow-free).
     let mut tenth = (rem * 10 + (1u64 << (shift - 1))) >> shift;
     if tenth >= 10 {
-        tenth = 0;
-        whole += 1;
+        (tenth, whole) = (0, whole + 1);
     }
     if whole >= 1024 && tier < 6 {
-        whole = 1;
-        tenth = 0;
-        tier += 1;
+        (whole, tenth, tier) = (1, 0, tier + 1);
     }
     (whole, tenth, tier)
 }
@@ -192,6 +185,10 @@ pub const fn format_bytes_dual_parts(
             let e = format_bytes_raw(bytes, dst, pos);
             (e, e)
         }
+        ByteFormatStyle::Compact => {
+            let e = format_bytes_iec_compact(bytes, dst, pos);
+            (e, e)
+        }
         ByteFormatStyle::Iec | ByteFormatStyle::Si => {
             let e = if matches!(style, ByteFormatStyle::Iec) {
                 format_bytes_iec(bytes, dst, pos)
@@ -232,6 +229,17 @@ pub const fn format_bytes_styled(
 pub const fn bytes_styled_width(bytes: u64, style: ByteFormatStyle) -> usize {
     match style {
         ByteFormatStyle::Raw => dec_digits(bytes) + 1,
+        ByteFormatStyle::Compact => {
+            let (w, t, tier) = iec_components(bytes);
+            dec_digits(w)
+                + if tier == 0 {
+                    1
+                } else if t > 0 {
+                    5
+                } else {
+                    3
+                }
+        }
         ByteFormatStyle::Iec => {
             let (w, _, tier) = iec_components(bytes);
             dec_digits(w) + if tier == 0 { 2 } else { 6 }
@@ -413,15 +421,10 @@ pub const fn parse_byte_size(bytes: &[u8]) -> Option<u64> {
     let Some(base) = whole.checked_mul(mult) else {
         return None;
     };
-    let frac_bytes = if frac > 0 {
-        let Some(prod) = frac.checked_mul(mult) else {
-            return None;
-        };
-        prod / frac_scale
-    } else {
-        0
+    let Some(prod) = frac.checked_mul(mult) else {
+        return None;
     };
-    base.checked_add(frac_bytes)
+    base.checked_add(prod / frac_scale)
 }
 
 /// Parse bounded duration literals (`"30d"`, `"24h"`, `"15m"`, `"60s"`, case-insensitive).
@@ -438,8 +441,8 @@ pub const fn parse_duration_secs(bytes: &[u8]) -> Option<u64> {
         b'd' => 86_400,
         _ => return None,
     };
-    let Some(v) = parse_u64_slice(bytes, 0, len - 1) else {
-        return None;
-    };
-    v.checked_mul(mult)
+    match parse_u64_slice(bytes, 0, len - 1) {
+        Some(v) => v.checked_mul(mult),
+        None => None,
+    }
 }

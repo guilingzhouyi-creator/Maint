@@ -3,39 +3,61 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, `<= 450` lines).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::constants::{DOMAIN_GOV, DOMAIN_SCHED, OP_GOV_INSPECT, OP_PROCMGR_SCHED_STATS};
+use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
+use os_abi::idl::IdlResultTable;
 use os_abi::runtime_telemetry::{
     RT_CPU_FLAG_HYBRID, RT_CPU_FLAG_INVPCID, RT_CPU_FLAG_PCID, RT_CPU_FLAG_SMAP, RT_CPU_FLAG_SMEP,
 };
 use os_abi::utf8::str_from_fixed;
 use os_svc_bus::QueryContext;
 
-use crate::boot::services::{open_wire_reader, parse_str_field};
+use crate::boot::services::read_arg_str;
 use crate::providers::telemetry::{
     DOM_ASYNC, DOM_BRIDGE, DOM_DEVMGR, DOM_GOV, DOM_SCHED, DOM_TCB, DOM_TIMER,
-    LiveTelemetryQueryProvider, match_ascii_choice, push_kv_row, push_kv_text, push_kv_u64,
-    push_kv_u64_dom, reset_kv_table,
+    LiveTelemetryQueryProvider, match_ascii_choice, push_kv_bool, push_kv_hex32, push_kv_text,
+    push_kv_u64, push_kv_u64_packed, reset_kv_table,
 };
 
-const SCHED_CPU_COLS: [IdlColumnDesc; 5] = [
-    IdlColumnDesc::new("CPU", 4),
-    IdlColumnDesc::new("APIC", 6),
-    IdlColumnDesc::new("CLASS", 12),
-    IdlColumnDesc::new("ROLE", 8),
-    IdlColumnDesc::new("STATUS", 8),
-];
+const SCHED_CPU_COLS: &[u8] = b"CPU\x04APIC\x06CLASS\x0cROLE\x08STATUS\x08";
+const SCHED_SLOT_COLS: &[u8] = b"PID\x04NAME\x0dRING\x04STATE\x09SLICE/Q\x08VTIME\x08FAULTS\x06";
+const MEM_MON_COLS: &[u8] =
+    b"TICK\x08EVT\x06COMMIT\x0eDELTA\x08SURF_PG\x08GC_PG\x07PSI10\x07PSI60\x07";
 
-const SCHED_SLOT_COLS: [IdlColumnDesc; 7] = [
-    IdlColumnDesc::new("PID", 4),
-    IdlColumnDesc::new("NAME", 13),
-    IdlColumnDesc::new("RING", 4),
-    IdlColumnDesc::new("STATE", 9),
-    IdlColumnDesc::new("SLICE/Q", 8),
-    IdlColumnDesc::new("VTIME", 8),
-    IdlColumnDesc::new("FAULTS", 6),
-];
+#[inline(never)]
+fn fmt_signed_pages(delta: i16, buf: &mut [u8; 12]) -> &str {
+    let mut p = 0usize;
+    let abs = if delta < 0 {
+        buf[0] = b'-';
+        p = 1;
+        delta.unsigned_abs()
+    } else if delta > 0 {
+        buf[0] = b'+';
+        p = 1;
+        delta as u16
+    } else {
+        0u16
+    };
+    p = write_u64_dec(buf, p, u64::from(abs));
+    if p < buf.len() {
+        buf[p] = b'p';
+        p += 1;
+    }
+    str_from_fixed(buf, p)
+}
+
+#[inline(never)]
+fn fmt_psi_pct(val_2048: u16, buf: &mut [u8; 10]) -> &str {
+    let tenths = (u64::from(val_2048).saturating_mul(1_000) / 2_048).min(1_000);
+    let mut p = write_u64_dec(buf, 0, tenths / 10);
+    if p + 2 < buf.len() {
+        buf[p] = b'.';
+        buf[p + 1] = b'0' + ((tenths % 10) as u8);
+        buf[p + 2] = b'%';
+        p += 3;
+    }
+    str_from_fixed(buf, p)
+}
 
 impl LiveTelemetryQueryProvider<'_> {
     #[inline(never)]
@@ -44,51 +66,40 @@ impl LiveTelemetryQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
-        let mut view_idx = 0usize;
-        if let Some(mut rdr) = open_wire_reader(
-            DOMAIN_SCHED,
-            OP_PROCMGR_SCHED_STATS,
-            self.schema_fingerprint,
-            ctx.wire_args,
-        ) {
-            while let Some(f) = rdr.next_field()? {
-                if f.field_id == 1 {
-                    let s = parse_str_field(f.value).ok_or(KernelErrorCode::InvalidField)?;
-                    view_idx = match_ascii_choice(s, &["summary", "cpus", "slots"])
-                        .ok_or(KernelErrorCode::InvalidField)?;
-                }
-            }
-        }
+        let view_idx = if let Some(s) = read_arg_str(ctx.wire_args, 1)? {
+            match_ascii_choice(s, "summary|cpus|slots").ok_or(KernelErrorCode::InvalidField)?
+        } else {
+            0
+        };
         if view_idx == 1 {
-            out.reset_with_columns(
-                b"ONLINE SMP CPU TOPOLOGY (sched.stats --view cpus)",
-                &SCHED_CPU_COLS,
+            out.reset_with_packed_columns(
+                b"SMP CPU TOPOLOGY (sched.stats --view cpus)",
+                SCHED_CPU_COLS,
             );
             let online = self.rt.online_cpu_mask.max(1);
             for cpu in 0..8usize {
                 if ((online >> cpu) & 1) == 0 {
                     continue;
                 }
-                let class = match self.rt.core_type_for_cpu(cpu) {
-                    1 => "performance",
-                    2 => "efficiency",
-                    3 => "lp_eff",
-                    _ => "symmetric",
-                };
-                let _ = out.push_row(&[
-                    IdlCell::U64(cpu as u64),
-                    IdlCell::U64(u64::from(self.rt.apic_id_for_cpu(cpu))),
-                    IdlCell::from_str_trunc(class),
-                    IdlCell::from_str_trunc(if cpu == 0 { "bsp" } else { "ap" }),
-                    IdlCell::from_str_trunc("online"),
-                ]);
+                let class = crate::providers::telemetry::nth_pipe_key(
+                    "symmetric|performance|efficiency|lp_eff",
+                    usize::from(self.rt.core_type_for_cpu(cpu)),
+                )
+                .unwrap_or("symmetric");
+                if let Some(mut w) = out.begin_row() {
+                    w.u64(cpu as u64)
+                        .u64(u64::from(self.rt.apic_id_for_cpu(cpu)))
+                        .str(class)
+                        .str(if cpu == 0 { "bsp" } else { "ap" })
+                        .str("online");
+                }
             }
             return Ok(());
         }
         if view_idx == 2 {
-            out.reset_with_columns(
-                b"RING0 SCHEDULER SLOTS (sched.stats --view slots)",
-                &SCHED_SLOT_COLS,
+            out.reset_with_packed_columns(
+                b"SCHEDULER SLOTS (sched.stats --view slots)",
+                SCHED_SLOT_COLS,
             );
             for p in self.proc_view.active_entries() {
                 let slice = p.reserved0 & 0xFF;
@@ -97,66 +108,71 @@ impl LiveTelemetryQueryProvider<'_> {
                 let mut pos = write_u64_dec(&mut sq, 0, u64::from(slice));
                 pos = copy_ascii_at(&mut sq, pos, "/");
                 pos = write_u64_dec(&mut sq, pos, u64::from(quantum));
-                let _ = out.push_row(&[
-                    IdlCell::U64(u64::from(p.pid)),
-                    IdlCell::from_str_trunc(p.name_str()),
-                    IdlCell::from_str_trunc(p.ring_label()),
-                    IdlCell::from_str_trunc(p.state_enum().label()),
-                    IdlCell::from_str_trunc(str_from_fixed(&sq, pos)),
-                    IdlCell::U64(p.vtime_ticks),
-                    IdlCell::U64(u64::from(p.fault_count)),
-                ]);
+                if let Some(mut w) = out.begin_row() {
+                    w.u64(u64::from(p.pid))
+                        .str(p.name_str())
+                        .str(p.ring_label())
+                        .str(p.state_enum().label())
+                        .str(str_from_fixed(&sq, pos))
+                        .u64(p.vtime_ticks)
+                        .u64(u64::from(p.fault_count));
+                }
             }
             return Ok(());
         }
         let s = self.status;
-        reset_kv_table(out, "RING0 SCHEDULER & SMP TELEMETRY (sched.stats)");
-        push_kv_u64_dom(
+        reset_kv_table(out, "SCHEDULER TELEMETRY (sched.stats)");
+        push_kv_u64_packed(
             out,
             DOM_SCHED,
+            "online_cpus|p_core_count|e_core_count",
             &[
-                ("online_cpus", u64::from(s.online_cpus.max(1))),
-                ("p_core_count", u64::from(self.rt.p_core_mask.count_ones())),
-                ("e_core_count", u64::from(self.rt.e_core_mask.count_ones())),
+                u64::from(s.online_cpus.max(1)),
+                u64::from(self.rt.p_core_mask.count_ones()),
+                u64::from(self.rt.e_core_mask.count_ones()),
             ],
+            false,
         );
         push_kv_u64(out, "timer_irq_count", self.rt.timer_irq_count, DOM_TIMER);
-        push_kv_u64_dom(
+        push_kv_u64_packed(
             out,
             DOM_SCHED,
+            "preempt_switches|voluntary_yields|tlb_shootdowns|ap_sched_ticks|slots_running|slots_runnable|slots_blocked|slots_quarantined",
             &[
-                ("preempt_switches", self.rt.preempt_switches),
-                ("voluntary_yields", self.rt.voluntary_yields),
-                ("tlb_shootdowns", self.rt.tlb_shootdowns),
-                ("ap_sched_ticks", self.rt.ap_sched_ticks),
-                ("slots_running", u64::from(self.rt.slots_running)),
-                ("slots_runnable", u64::from(self.rt.slots_runnable)),
-                ("slots_blocked", u64::from(self.rt.slots_blocked)),
-                ("slots_quarantined", u64::from(self.rt.slots_quarantined)),
+                self.rt.preempt_switches,
+                self.rt.voluntary_yields,
+                self.rt.tlb_shootdowns,
+                self.rt.ap_sched_ticks,
+                u64::from(self.rt.slots_running),
+                u64::from(self.rt.slots_runnable),
+                u64::from(self.rt.slots_blocked),
+                u64::from(self.rt.slots_quarantined),
             ],
+            false,
         );
-        push_kv_row(
+        push_kv_hex32(
             out,
             "waitset_blocked_mask",
-            IdlCell::Hex32(self.rt.waitset_blocked_mask as u32),
+            self.rt.waitset_blocked_mask as u32,
             DOM_SCHED,
         );
-        push_kv_u64_dom(
+        push_kv_u64_packed(
             out,
             DOM_SCHED,
+            "band0_rt_runnable|band1_eevdf_runnable|direct_ipc_switches",
             &[
-                ("band0_rt_runnable", u64::from(s.runnable_rt)),
-                ("band1_eevdf_runnable", u64::from(s.runnable_fair)),
-                ("direct_ipc_switches", s.ipc_switches),
+                u64::from(s.runnable_rt),
+                u64::from(s.runnable_fair),
+                s.ipc_switches,
             ],
+            false,
         );
-        push_kv_u64_dom(
+        push_kv_u64_packed(
             out,
             DOM_ASYNC,
-            &[
-                ("async_tasks_pending", u64::from(s.async_pending)),
-                ("async_cqe_completed", s.async_completed),
-            ],
+            "async_tasks_pending|async_cqe_completed",
+            &[u64::from(s.async_pending), s.async_completed],
+            false,
         );
         Ok(())
     }
@@ -167,41 +183,31 @@ impl LiveTelemetryQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
-        let mut sec_mask = 0x0Fu8;
-        if let Some(mut rdr) = open_wire_reader(
-            DOMAIN_GOV,
-            OP_GOV_INSPECT,
-            self.schema_fingerprint,
-            ctx.wire_args,
-        ) {
-            while let Some(f) = rdr.next_field()? {
-                if f.field_id == 1 {
-                    let s = parse_str_field(f.value).ok_or(KernelErrorCode::InvalidField)?;
-                    sec_mask = match match_ascii_choice(
-                        s,
-                        &["all", "tiers", "budget", "audit", "isolation"],
-                    ) {
-                        Some(0) => 0x0F,
-                        Some(i) => 1u8 << (i - 1),
-                        None => return Err(KernelErrorCode::InvalidField),
-                    };
-                }
+        let sec_mask = if let Some(s) = read_arg_str(ctx.wire_args, 1)? {
+            match match_ascii_choice(s, "all|tiers|budget|audit|isolation") {
+                Some(0) => 0x0Fu8,
+                Some(i) => 1u8 << (i - 1),
+                None => return Err(KernelErrorCode::InvalidField),
             }
-        }
-        reset_kv_table(out, "GOVERNANCE & HARDWARE ISOLATION POLICY");
+        } else {
+            0x0Fu8
+        };
+        reset_kv_table(out, "GOVERNANCE POLICY");
         if (sec_mask & 0x01) != 0 {
-            push_kv_u64_dom(
+            push_kv_u64_packed(
                 out,
                 DOM_GOV,
+                "policy_epoch|session_max_tier",
                 &[
-                    ("policy_epoch", self.status.policy_epoch),
-                    ("session_max_tier", u64::from(ctx.peer.session_max_tier)),
+                    self.status.policy_epoch,
+                    u64::from(ctx.peer.session_max_tier),
                 ],
+                false,
             );
-            push_kv_row(
+            push_kv_hex32(
                 out,
                 "session_rights_mask",
-                IdlCell::Hex32(ctx.peer.session_rights_mask),
+                ctx.peer.session_rights_mask,
                 DOM_GOV,
             );
             push_kv_u64(out, "approvals_pending", self.approvals_pending, DOM_GOV);
@@ -217,13 +223,15 @@ impl LiveTelemetryQueryProvider<'_> {
                 u64::from(self.rt.security_violations),
                 DOM_TCB,
             );
-            push_kv_u64_dom(
+            push_kv_u64_packed(
                 out,
                 DOM_BRIDGE,
+                "upcalls_published|upcalls_dropped",
                 &[
-                    ("upcalls_published", u64::from(self.rt.upcalls_published)),
-                    ("upcalls_dropped", u64::from(self.rt.upcalls_dropped)),
+                    u64::from(self.rt.upcalls_published),
+                    u64::from(self.rt.upcalls_dropped),
                 ],
+                false,
             );
             push_kv_u64(out, "upcalls_drained", self.upcalls_drained, DOM_GOV);
         }
@@ -250,12 +258,7 @@ impl LiveTelemetryQueryProvider<'_> {
             } else {
                 str_from_fixed(&fbuf, fp)
             };
-            push_kv_row(
-                out,
-                "vtd_enforced",
-                IdlCell::Bool(self.rt.vtd_enforced != 0),
-                DOM_TCB,
-            );
+            push_kv_bool(out, "vtd_enforced", self.rt.vtd_enforced != 0, DOM_TCB);
             push_kv_u64(
                 out,
                 "iommu_units",
@@ -263,14 +266,68 @@ impl LiveTelemetryQueryProvider<'_> {
                 DOM_TCB,
             );
             push_kv_text(out, "cpu_hw_isolation", cpu_lbl, DOM_TCB);
-            push_kv_u64_dom(
+            push_kv_u64_packed(
                 out,
                 DOM_DEVMGR,
+                "drivers_bound|driver_restarts",
                 &[
-                    ("drivers_bound", u64::from(self.rt.drivers_bound)),
-                    ("driver_restarts", u64::from(self.rt.driver_restarts)),
+                    u64::from(self.rt.drivers_bound),
+                    u64::from(self.rt.driver_restarts),
                 ],
+                false,
             );
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn handle_mem_monitor(
+        &self,
+        ctx: &QueryContext<'_>,
+        out: &mut IdlResultTable,
+    ) -> Result<(), KernelErrorCode> {
+        let limit = crate::boot::services::read_arg_u64(ctx.wire_args, 1)?
+            .unwrap_or(12)
+            .clamp(1, 16) as usize;
+        out.reset_with_packed_columns(b"MEMORY MONITOR (mem.monitor)", MEM_MON_COLS);
+        let pgb = ABI_PAGE_BYTES as u64;
+        let ratio = ((self.status.mem_committed_pages << 11) / self.status.mem_total_pages.max(1))
+            .min(2_048) as u16;
+        let live_fallback = [os_abi::mem_monitor::KernelMemSample {
+            tick: self.status.ticks_executed,
+            committed_pages: self.status.mem_committed_pages.min(u64::from(u32::MAX)) as u32,
+            surface_buffer_pages: self.gc_stats.active_surface_pages.min(u32::from(u16::MAX))
+                as u16,
+            scrubbed_gc_pages: self
+                .gc_stats
+                .total_pages_reclaimed()
+                .min(u32::from(u16::MAX)) as u16,
+            ewma_short_2048: ratio,
+            ewma_long_2048: ratio,
+            ..os_abi::mem_monitor::KernelMemSample::ZERO
+        }];
+        let slice = if self.mem_samples.is_empty() {
+            &live_fallback[..]
+        } else {
+            let start = self.mem_samples.len().saturating_sub(limit);
+            &self.mem_samples[start..]
+        };
+        for s in slice {
+            let mut db = [0u8; 12];
+            let mut p10 = [0u8; 10];
+            let mut p60 = [0u8; 10];
+            let gc_pg = u64::from(s.scrubbed_gc_pages)
+                .max(u64::from(self.gc_stats.total_pages_reclaimed()));
+            if let Some(mut w) = out.begin_row() {
+                w.u64(s.tick)
+                    .str(os_abi::mem_monitor::KernelMemEventKind::from_u8(s.event_kind).as_str())
+                    .bytes(u64::from(s.committed_pages).saturating_mul(pgb))
+                    .str(fmt_signed_pages(s.delta_pages_signed, &mut db))
+                    .u64(u64::from(s.surface_buffer_pages))
+                    .u64(gc_pg)
+                    .str(fmt_psi_pct(s.ewma_short_2048, &mut p10))
+                    .str(fmt_psi_pct(s.ewma_long_2048, &mut p60));
+            }
         }
         Ok(())
     }

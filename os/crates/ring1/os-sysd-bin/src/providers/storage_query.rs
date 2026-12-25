@@ -1,14 +1,12 @@
 //! Ring 1 live storage & namespace query providers, CoW snapshot handler, and T2 disk format
 //! executor (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, 0 B `.data`, `<= 450` lines).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::constants::{
-    ABI_PAGE_BYTES, DOMAIN_NS, DOMAIN_STORAGE, OP_NS_STAT, OP_STORAGE_CACHE_PLAN,
-    OP_STORAGE_DISK_FORMAT, OP_STORAGE_DISK_LIST, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_POOL_INSPECT,
-    OP_STORAGE_SNAPSHOT,
+    ABI_PAGE_BYTES, DOMAIN_STORAGE, OP_NS_STAT, OP_STORAGE_CACHE_PLAN, OP_STORAGE_DISK_FORMAT,
+    OP_STORAGE_DISK_LIST, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_POOL_INSPECT, OP_STORAGE_SNAPSHOT,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCell, IdlColumnDesc, IdlFieldValue, IdlResultTable};
+use os_abi::idl::{IdlCell, IdlResultTable};
 use os_abi::operation_abi::{MountAccessMode, MountLifetime};
 use os_abi::storage_fs_abi::StorageWatchKind;
 use os_svc_bus::{
@@ -19,7 +17,7 @@ use os_svc_governance::{ConsumedApprovalPermit, Ring1ApprovalChannel};
 use os_svc_storage::{DiskStorageQueryService, MemoryVolumeTable, StorageGrowthAttributionEntry};
 use os_user_rt::Ring1PortalView;
 
-use crate::boot::services::open_wire_reader;
+use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_u64};
 pub use crate::storage::state::{PendingBlkOp, SysdStorageState};
 
 const DEFAULT_GROWTH_WINDOW_SECS: u64 = 86_400;
@@ -30,7 +28,6 @@ const DEFAULT_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub struct StorageQueryProvider<'a> {
     pub storage: &'a SysdStorageState,
     pub volumes: &'a MemoryVolumeTable<8, 16>,
-    pub schema_fingerprint: u64,
 }
 
 impl QueryProviderPort for StorageQueryProvider<'_> {
@@ -38,6 +35,7 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
         DOMAIN_STORAGE
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     fn query(
         &self,
         ctx: &QueryContext<'_>,
@@ -47,15 +45,10 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
             OP_STORAGE_DISK_LIST => {
                 let devs = self.storage.active_devices();
                 DiskStorageQueryService::query_disk_list_into(devs, out);
-                if devs.is_empty() {
-                    let _ = out.push_row(&[
-                        IdlCell::U64(0),
-                        IdlCell::from_str_trunc("none"),
-                        IdlCell::Bytes(0),
-                        IdlCell::Bytes(0),
-                        IdlCell::U64(0),
-                        IdlCell::from_str_trunc("NO-DISK"),
-                    ]);
+                if devs.is_empty()
+                    && let Some(mut w) = out.begin_row()
+                {
+                    w.u64(0).str("none").bytes(0).bytes(0).u64(0).str("NO-DISK");
                 }
                 Ok(true)
             }
@@ -71,21 +64,8 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 Ok(true)
             }
             OP_STORAGE_GROWTH_QUERY => {
-                let mut window_secs = DEFAULT_GROWTH_WINDOW_SECS;
-                if let Some(mut rdr) = open_wire_reader(
-                    DOMAIN_STORAGE,
-                    ctx.operation_id,
-                    self.schema_fingerprint,
-                    ctx.wire_args,
-                ) {
-                    while let Ok(Some(f)) = rdr.next_field() {
-                        if f.field_id == 1
-                            && let IdlFieldValue::DurationSecs(v) = f.value
-                        {
-                            window_secs = v;
-                        }
-                    }
-                }
+                let window_secs =
+                    read_arg_u64(ctx.wire_args, 1)?.unwrap_or(DEFAULT_GROWTH_WINDOW_SECS);
                 let snap_bytes =
                     u64::from(self.storage.snapshot_count).saturating_mul(ABI_PAGE_BYTES as u64);
                 let entries = [
@@ -110,79 +90,60 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 Ok(true)
             }
             OP_STORAGE_CACHE_PLAN => {
-                let (mut older_than, mut limit_bytes) =
-                    (DEFAULT_CACHE_TTL_SECS, DEFAULT_CACHE_BUDGET_BYTES);
-                if let Some(mut rdr) = open_wire_reader(
-                    DOMAIN_STORAGE,
-                    ctx.operation_id,
-                    self.schema_fingerprint,
-                    ctx.wire_args,
-                ) {
-                    while let Ok(Some(f)) = rdr.next_field() {
-                        match (f.field_id, f.value) {
-                            (1, IdlFieldValue::DurationSecs(v)) => older_than = v,
-                            (2, IdlFieldValue::ByteSize(v)) => limit_bytes = v,
-                            _ => {}
-                        }
-                    }
-                }
+                let older_than = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(DEFAULT_CACHE_TTL_SECS);
+                let limit_bytes =
+                    read_arg_u64(ctx.wire_args, 2)?.unwrap_or(DEFAULT_CACHE_BUDGET_BYTES);
                 let reclaimable = self.storage.r1_reclaimable_bytes.min(limit_bytes);
-                out.reset_with_columns(
-                    b"CACHE RECLAIM PREVIEW (storage.cache.plan)",
-                    &[
-                        IdlColumnDesc::new("METRIC", 22),
-                        IdlColumnDesc::new("VALUE", 22),
-                        IdlColumnDesc::new("POLICY", 16),
-                    ],
+                out.reset_with_packed_columns(
+                    b"CACHE PLAN (storage.cache.plan)",
+                    b"METRIC\x16VALUE\x16POLICY\x10",
                 );
-                let rows = [
-                    (
-                        "ttl_threshold",
-                        IdlCell::DurationSecs(older_than),
-                        "r1-only",
-                    ),
-                    ("reclaim_budget", IdlCell::Bytes(limit_bytes), "bounded"),
-                    ("reclaimable_est", IdlCell::Bytes(reclaimable), "preview-0w"),
-                    (
-                        "protected_snapshots",
-                        IdlCell::U64(u64::from(self.storage.snapshot_count)),
-                        "retained",
-                    ),
-                ];
-                for &(k, v, p) in &rows {
-                    let _ =
-                        out.push_row(&[IdlCell::from_str_trunc(k), v, IdlCell::from_str_trunc(p)]);
-                }
+                crate::providers::telemetry::push_kv_row(
+                    out,
+                    "ttl_threshold",
+                    IdlCell::DurationSecs(older_than),
+                    "r1-only",
+                );
+                crate::providers::telemetry::push_kv_bytes(
+                    out,
+                    "reclaim_budget",
+                    limit_bytes,
+                    "bounded",
+                );
+                crate::providers::telemetry::push_kv_bytes(
+                    out,
+                    "reclaimable_est",
+                    reclaimable,
+                    "preview-0w",
+                );
+                crate::providers::telemetry::push_kv_u64(
+                    out,
+                    "protected_snapshots",
+                    u64::from(self.storage.snapshot_count),
+                    "retained",
+                );
                 Ok(true)
             }
             OP_NS_STAT => {
-                let mut filter_vol: Option<u64> = None;
-                if let Some(mut rdr) = open_wire_reader(
-                    DOMAIN_NS,
-                    ctx.operation_id,
-                    self.schema_fingerprint,
-                    ctx.wire_args,
-                ) {
-                    while let Ok(Some(f)) = rdr.next_field() {
-                        if f.field_id == 1
-                            && let IdlFieldValue::U64(v) = f.value
-                        {
-                            filter_vol = Some(v);
-                        }
-                    }
-                }
-                out.reset_with_columns(
-                    b"SESSION NAMESPACE MOUNTS (ns.mounts.stat)",
-                    &[
-                        IdlColumnDesc::new("MOUNT", 6),
-                        IdlColumnDesc::new("VOL", 6),
-                        IdlColumnDesc::new("TARGET", 20),
-                        IdlColumnDesc::new("MODE", 6),
-                        IdlColumnDesc::new("LIFETIME", 10),
-                        IdlColumnDesc::new("NS_VER", 7),
-                    ],
+                let filter_vol = read_arg_u64(ctx.wire_args, 1)?;
+                out.reset_with_packed_columns(
+                    b"NAMESPACE MOUNTS (ns.mounts.stat)",
+                    b"MOUNT\x06VOL\x06TARGET\x14MODE\x06LIFETIME\x0aNS_VER\x07",
                 );
                 let ns_ver = u64::from(self.volumes.namespace_version());
+                fn push_ns(
+                    out: &mut IdlResultTable,
+                    mid: u64,
+                    vid: u64,
+                    tgt: &str,
+                    mode: &str,
+                    life: &str,
+                    ns_ver: u64,
+                ) {
+                    if let Some(mut w) = out.begin_row() {
+                        w.u64(mid).u64(vid).str(tgt).str(mode).str(life).u64(ns_ver);
+                    }
+                }
                 let mut count = 0usize;
                 self.volumes.for_each_mount(|m| {
                     if filter_vol.is_some_and(|fv| fv != m.volume_ref.resource_id) {
@@ -202,34 +163,23 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                     } else {
                         m.target_str()
                     };
-                    let _ = out.push_row(&[
-                        IdlCell::U64(m.mount_id),
-                        IdlCell::U64(m.volume_ref.resource_id),
-                        IdlCell::from_str_trunc(target),
-                        IdlCell::from_str_trunc(mode_s),
-                        IdlCell::from_str_trunc(life_s),
-                        IdlCell::U64(ns_ver),
-                    ]);
+                    push_ns(
+                        out,
+                        m.mount_id,
+                        m.volume_ref.resource_id,
+                        target,
+                        mode_s,
+                        life_s,
+                        ns_ver,
+                    );
                     count += 1;
                 });
                 if count == 0 {
-                    let _ = out.push_row(&[
-                        IdlCell::U64(0),
-                        IdlCell::U64(0),
-                        IdlCell::from_str_trunc("(no active mounts)"),
-                        IdlCell::from_str_trunc("-"),
-                        IdlCell::from_str_trunc("session"),
-                        IdlCell::U64(ns_ver),
-                    ]);
+                    push_ns(out, 0, 0, "(no active mounts)", "-", "session", ns_ver);
                 }
                 Ok(true)
             }
-            _ => crate::providers::storage_fs::handle_storage_fs_query(
-                self.storage,
-                ctx,
-                self.schema_fingerprint,
-                out,
-            ),
+            _ => crate::providers::storage_fs::handle_storage_fs_query(self.storage, ctx, out),
         }
     }
 }
@@ -244,6 +194,7 @@ impl ServiceHandlerPort for StorageSnapshotHandler<'_> {
         DOMAIN_STORAGE
     }
 
+    #[inline(never)]
     fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,
@@ -252,14 +203,14 @@ impl ServiceHandlerPort for StorageSnapshotHandler<'_> {
         if ctx.operation_id != OP_STORAGE_SNAPSHOT {
             return Ok(None);
         }
-        let mut buf = [0u8; 128];
         let next_snap = self.storage.snapshot_count.saturating_add(1);
         if ctx.is_preview() {
-            let mut p = copy_ascii_at(&mut buf, 0, "storage.object.snapshot PREVIEW: next=");
-            p = write_u64_dec(&mut buf, p, u64::from(next_snap));
-            p = copy_ascii_at(&mut buf, p, " epoch=");
-            p = write_u64_dec(&mut buf, p, self.storage.blk_store.gen_epoch());
-            return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])));
+            let mut w = MsgWriter::new();
+            w.s("storage.object.snapshot PREVIEW: next=")
+                .u(u64::from(next_snap))
+                .s(" epoch=")
+                .u(self.storage.blk_store.gen_epoch());
+            return Ok(Some(w.outcome(false)));
         }
         self.storage.snapshot_count = next_snap;
         self.storage
@@ -274,18 +225,15 @@ impl ServiceHandlerPort for StorageSnapshotHandler<'_> {
         if durable_blk {
             self.storage.pending_op = PendingBlkOp::PersistSnapshot(next_snap);
         }
-        let mut p = copy_ascii_at(&mut buf, 0, "storage.object.snapshot COMMITTED: id=");
-        p = write_u64_dec(&mut buf, p, u64::from(next_snap));
-        p = copy_ascii_at(
-            &mut buf,
-            p,
+        Ok(Some(fmt_msg_u64(
+            "storage.object.snapshot COMMITTED: id=",
+            u64::from(next_snap),
             if durable_blk {
                 " durable=blk0"
             } else {
                 " durable=mem"
             },
-        );
-        Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])))
+        )))
     }
 }
 
@@ -337,10 +285,10 @@ impl T2ActionExecutorPort for DiskFormatT2Executor<'_> {
         self.storage.sync_online_blk0(cap, 0, u64::from(new_gen));
         self.storage
             .record_watch(StorageWatchKind::PoolFormatted, 1, 1, 0);
-        let mut buf = [0u8; 128];
-        let mut p = copy_ascii_at(&mut buf, 0, "RING1 T2 DISK FORMATTED: blk0 gen=");
-        p = write_u64_dec(&mut buf, p, u64::from(new_gen));
-        p = copy_ascii_at(&mut buf, p, " S0=fresh");
-        Ok(ServiceDispatchOutcome::message_bytes(&buf[..p]))
+        Ok(fmt_msg_u64(
+            "RING1 T2 DISK FORMATTED: blk0 gen=",
+            u64::from(new_gen),
+            " S0=fresh",
+        ))
     }
 }

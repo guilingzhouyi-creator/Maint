@@ -8,6 +8,7 @@ use core::sync::atomic::AtomicU32;
 #[cfg(feature = "ring1-broker")]
 use os_abi::blkdrv_shm::{BLKDRV_SHM_DATA_OFF, BlkDrvPortal};
 use os_abi::catalog_view::CatalogProjectionView;
+use os_abi::client_mailbox::ClientControlMailbox;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 #[cfg(feature = "ring1-broker")]
 use os_abi::compositor_abi::SurfaceLeaseSyncSlot;
@@ -20,21 +21,24 @@ use os_abi::console_shm::{
     SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF, SHM_UPCALL_RING_SLOTS_OFF,
 };
 use os_abi::constants::{
-    CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
+    CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_ANIM_STATE_OFF, KERN_CONSOLE_SHM_CATALOG_OFF,
+    KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
     KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
     KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES,
-    KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_POINTER_CONS_OFF,
-    KERN_CONSOLE_SHM_POINTER_RING_OFF, KERN_CONSOLE_SHM_POINTER_SLOTS,
-    KERN_CONSOLE_SHM_PROC_TABLE_OFF, KERN_CONSOLE_SHM_RESCUE_DIAG_OFF,
-    KERN_CONSOLE_SHM_STORAGE_WATCH_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
+    KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_NOTIFY_RING_OFF,
+    KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
+    KERN_CONSOLE_SHM_POINTER_SLOTS, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
+    KERN_CONSOLE_SHM_RESCUE_DIAG_OFF, KERN_CONSOLE_SHM_STORAGE_WATCH_OFF,
+    KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::constants::{
-    KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES, KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF,
-    KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS, KERN_CONSOLE_SHM_HW_INVENTORY_OFF,
-    KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF,
-    KERN_CONSOLE_SHM_SURFACE_LEASES_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
-    KERN_CONSOLE_SHM_UPCALL_SLOTS,
+    KERN_CONSOLE_SHM_DIAG_RING_OFF, KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES,
+    KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF, KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
+    KERN_CONSOLE_SHM_HW_INVENTORY_OFF, KERN_CONSOLE_SHM_MEM_MONITOR_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+    KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF, KERN_CONSOLE_SHM_SURFACE_LEASES_OFF,
+    KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
+    KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES, KERN_RING1_TRUSTED_OVERLAY_PIXELS_OFF,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatus;
@@ -44,9 +48,15 @@ use os_abi::firmware_abi::KernelFirmwareSnapshot;
 use os_abi::hw_inventory_snapshot::HardwareInventorySnapshot;
 use os_abi::input_abi::KeyEvent;
 #[cfg(feature = "ring1-broker")]
+use os_abi::kernel_diag::KernelDiagRing;
+#[cfg(feature = "ring1-broker")]
+use os_abi::mem_monitor::KernelMemMonitorRing;
+#[cfg(feature = "ring1-broker")]
 use os_abi::operation_abi::AuthenticatedPeer;
 use os_abi::pointer_abi::PointerEvent;
 use os_abi::proc_snapshot::KernelProcessTableSnapshot;
+use os_abi::public_notify::PublicNotificationRing;
+use os_abi::render_partition::ClientAnimStateSlot;
 use os_abi::rescue_diag::RescueDiagnosticRing;
 #[cfg(feature = "ring1-broker")]
 use os_abi::runtime_telemetry::KernelRuntimeTelemetry;
@@ -73,6 +83,8 @@ pub struct Ring1PortalRegions<'a> {
     pub upcall_cons: &'a AtomicU32,
     pub upcall_slots: &'a [KernelUpcallEvent],
     pub surface_leases: &'a mut SurfaceLeaseSyncSlot,
+    pub mem_monitor: &'a KernelMemMonitorRing,
+    pub diag_ring: &'a KernelDiagRing,
     pub input_prod: &'a AtomicU32,
     pub input_cons: &'a AtomicU32,
     pub input_slots: &'a [KeyEvent],
@@ -81,13 +93,17 @@ pub struct Ring1PortalRegions<'a> {
     pub ptr_slots: &'a [PointerEvent],
     pub heartbeat: &'a StreamRenderHeartbeat,
     pub dirty_batch: &'a mut ConsoleDirtyBatch,
+    pub mailbox: &'a ClientControlMailbox,
+    pub anim_state: &'a ClientAnimStateSlot,
     pub ipc_req: &'a ConsoleIpcRequest,
     pub ipc_reply: &'a mut ConsoleIpcReply,
+    pub public_notify: &'a mut PublicNotificationRing,
     pub storage_watch: &'a mut StorageWatchRing,
     pub typed_table: &'a mut ConsoleTypedTableReply,
     pub catalog: &'a mut CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     pub locale_staging: &'a mut [u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     pub surface: &'a mut [u32],
+    pub trusted_overlay: Option<(&'a mut ConsoleDirtyBatch, &'a mut [u32])>,
     pub blkdrv_shm: Option<(&'a mut BlkDrvPortal, &'a mut [u8; 4096])>,
 }
 
@@ -104,8 +120,11 @@ pub struct Ring2PortalRegions<'a> {
     pub ptr_slots: &'a [PointerEvent],
     pub heartbeat: &'a StreamRenderHeartbeat,
     pub dirty_batch: &'a mut ConsoleDirtyBatch,
+    pub mailbox: &'a ClientControlMailbox,
+    pub anim_state: &'a ClientAnimStateSlot,
     pub ipc_req: &'a mut ConsoleIpcRequest,
     pub ipc_reply: &'a ConsoleIpcReply,
+    pub public_notify: &'a PublicNotificationRing,
     pub storage_watch: &'a StorageWatchRing,
     pub typed_table: &'a ConsoleTypedTableReply,
     pub catalog: &'a CatalogProjectionView<CONSOLE_CATALOG_CAP>,
@@ -128,14 +147,18 @@ pub(crate) enum ProjectedPortal<'a> {
     Ring2(Ring2PortalRegions<'a>),
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct PortalInner {
     pub(crate) base_va: usize,
     #[cfg(feature = "ring1-broker")]
     pub(crate) blkdrv_va: usize,
+    #[cfg(feature = "ring1-broker")]
+    pub(crate) trusted_overlay_va: usize,
     pub(crate) header: ConsoleShmPortalHeader,
 }
 
 impl PortalInner {
+    #[inline(never)]
     pub(crate) fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
         if portal_va == 0 || !portal_va.is_multiple_of(4096) {
             return Err(KernelErrorCode::InvalidField);
@@ -144,6 +167,8 @@ impl PortalInner {
             base_va: portal_va as usize,
             #[cfg(feature = "ring1-broker")]
             blkdrv_va: 0,
+            #[cfg(feature = "ring1-broker")]
+            trusted_overlay_va: 0,
             header: ConsoleShmPortalHeader::default(),
         };
         let ProjectedPortal::Header(header) = probe.project(PortalMode::ReadHeader) else {
@@ -154,17 +179,16 @@ impl PortalInner {
         Ok(probe)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn project(&mut self, mode: PortalMode) -> ProjectedPortal<'_> {
         let base = self.base_va;
-        let fast_ptr = (base + KERN_CONSOLE_SHM_FAST_STATUS_OFF) as *const KernelFastStatus;
         let ring_base = base + (self.header.input_ring_offset as usize);
         let ring_slots = usize::from(self.header.input_ring_slots);
         let ptr_ring_base = base + KERN_CONSOLE_SHM_POINTER_RING_OFF;
         let surf_ptr = (base + (self.header.surface_offset as usize)) as *mut u32;
         let surf_len = (self.header.surface_bytes as usize) / 4;
-        // SAFETY: `base` is a validated 4 KiB-aligned Ring 0 Domain A portal VA; value reads copy
-        // header/telemetry and `Ring1`/`Ring2` projections are disjoint and within PTE bounds.
+        // SAFETY: `base` is a validated 4 KiB-aligned Ring 0 Domain A portal VA; volatile copy reads header
+        // and `Ring1`/`Ring2` region references are disjoint and within PTE bounds.
         unsafe {
             match mode {
                 PortalMode::ReadHeader => ProjectedPortal::Header(core::ptr::read_volatile(
@@ -174,7 +198,8 @@ impl PortalInner {
                 PortalMode::Ring1 => {
                     let upcall_base = base + KERN_CONSOLE_SHM_UPCALL_RING_OFF;
                     ProjectedPortal::Ring1(Ring1PortalRegions {
-                        fast_status: &*fast_ptr,
+                        fast_status: &*((base + KERN_CONSOLE_SHM_FAST_STATUS_OFF)
+                            as *const KernelFastStatus),
                         runtime_telem: &*((base + KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF)
                             as *const KernelRuntimeTelemetry),
                         proc_table: &*((base + KERN_CONSOLE_SHM_PROC_TABLE_OFF)
@@ -200,6 +225,10 @@ impl PortalInner {
                         ),
                         surface_leases: &mut *((base + KERN_CONSOLE_SHM_SURFACE_LEASES_OFF)
                             as *mut SurfaceLeaseSyncSlot),
+                        mem_monitor: &*((base + KERN_CONSOLE_SHM_MEM_MONITOR_OFF)
+                            as *const KernelMemMonitorRing),
+                        diag_ring: &*((base + KERN_CONSOLE_SHM_DIAG_RING_OFF)
+                            as *const KernelDiagRing),
                         input_prod: &*((ring_base + SHM_INPUT_RING_PROD_HEAD_OFF)
                             as *const AtomicU32),
                         input_cons: &*((base + KERN_CONSOLE_SHM_INPUT_CONS_OFF)
@@ -220,10 +249,16 @@ impl PortalInner {
                             as *const StreamRenderHeartbeat),
                         dirty_batch: &mut *((base + KERN_CONSOLE_SHM_DIRTY_BATCH_OFF)
                             as *mut ConsoleDirtyBatch),
+                        mailbox: &*((base + KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF)
+                            as *const ClientControlMailbox),
+                        anim_state: &*((base + KERN_CONSOLE_SHM_ANIM_STATE_OFF)
+                            as *const ClientAnimStateSlot),
                         ipc_req: &*((base + (self.header.idl_req_offset as usize))
                             as *const ConsoleIpcRequest),
                         ipc_reply: &mut *((base + KERN_CONSOLE_SHM_IPC_REPLY_OFF)
                             as *mut ConsoleIpcReply),
+                        public_notify: &mut *((base + KERN_CONSOLE_SHM_NOTIFY_RING_OFF)
+                            as *mut PublicNotificationRing),
                         storage_watch: &mut *((base + KERN_CONSOLE_SHM_STORAGE_WATCH_OFF)
                             as *mut StorageWatchRing),
                         typed_table: &mut *((base + KERN_CONSOLE_SHM_TYPED_TABLE_OFF)
@@ -233,6 +268,19 @@ impl PortalInner {
                         locale_staging: &mut *((base + KERN_CONSOLE_SHM_LOCALE_OFF)
                             as *mut [u8; KERN_CONSOLE_SHM_LOCALE_BYTES]),
                         surface: core::slice::from_raw_parts_mut(surf_ptr, surf_len),
+                        trusted_overlay: if self.trusted_overlay_va != 0 {
+                            Some((
+                                &mut *(self.trusted_overlay_va as *mut ConsoleDirtyBatch),
+                                core::slice::from_raw_parts_mut(
+                                    (self.trusted_overlay_va
+                                        + KERN_RING1_TRUSTED_OVERLAY_PIXELS_OFF)
+                                        as *mut u32,
+                                    KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES / 4,
+                                ),
+                            ))
+                        } else {
+                            None
+                        },
                         blkdrv_shm: if self.blkdrv_va != 0 {
                             Some((
                                 &mut *(self.blkdrv_va as *mut BlkDrvPortal),
@@ -244,7 +292,8 @@ impl PortalInner {
                     })
                 }
                 PortalMode::Ring2 => ProjectedPortal::Ring2(Ring2PortalRegions {
-                    fast_status: &*fast_ptr,
+                    fast_status: &*((base + KERN_CONSOLE_SHM_FAST_STATUS_OFF)
+                        as *const KernelFastStatus),
                     proc_table: &*((base + KERN_CONSOLE_SHM_PROC_TABLE_OFF)
                         as *const KernelProcessTableSnapshot),
                     rescue_diag: &*((base + KERN_CONSOLE_SHM_RESCUE_DIAG_OFF)
@@ -266,10 +315,16 @@ impl PortalInner {
                         as *const StreamRenderHeartbeat),
                     dirty_batch: &mut *((base + KERN_CONSOLE_SHM_DIRTY_BATCH_OFF)
                         as *mut ConsoleDirtyBatch),
+                    mailbox: &*((base + KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF)
+                        as *const ClientControlMailbox),
+                    anim_state: &*((base + KERN_CONSOLE_SHM_ANIM_STATE_OFF)
+                        as *const ClientAnimStateSlot),
                     ipc_req: &mut *((base + (self.header.idl_req_offset as usize))
                         as *mut ConsoleIpcRequest),
                     ipc_reply: &*((base + KERN_CONSOLE_SHM_IPC_REPLY_OFF)
                         as *const ConsoleIpcReply),
+                    public_notify: &*((base + KERN_CONSOLE_SHM_NOTIFY_RING_OFF)
+                        as *const PublicNotificationRing),
                     storage_watch: &*((base + KERN_CONSOLE_SHM_STORAGE_WATCH_OFF)
                         as *const StorageWatchRing),
                     typed_table: &*((base + KERN_CONSOLE_SHM_TYPED_TABLE_OFF)

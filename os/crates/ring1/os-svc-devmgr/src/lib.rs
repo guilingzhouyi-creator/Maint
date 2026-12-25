@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+pub mod cluster_registry;
 pub mod composite;
 pub mod loop_engine;
 pub mod matcher;
@@ -21,6 +22,7 @@ pub mod orchestrator_types;
 pub mod prober;
 pub mod tree_query;
 
+pub use cluster_registry::{DriverClusterEntry, DriverClusterRegistry, seed_default_cluster_rules};
 pub use composite::{
     CompositeBindTable, CompositeDeviceSpec, CompositeParentReq, MAX_COMPOSITE_PARENTS,
     ResolvedComposite, has_conflicting_match_rule,

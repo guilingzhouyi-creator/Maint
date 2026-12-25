@@ -12,6 +12,7 @@ pub use crate::init_proc_abi::{
     INIT_USER_FLAG_ALL, INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK, InitUserProcessDesc,
 };
 pub use crate::surface_lease::{
+    SURFACE_LEASE_FLAG_ACTIVE, SURFACE_LEASE_FLAG_FOCUSED, SURFACE_LEASE_FLAG_WINDOW_LOCAL,
     SURFACE_LEASE_MAX_OCCLUDERS, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease, SurfaceLeaseSyncSlot,
     SurfaceLeaseTable, clip_rect_against_lease,
 };
@@ -43,7 +44,13 @@ pub const CONSOLE_PORTAL_FLAG_SELFCHECK: u32 = 1 << 1;
 pub const CONSOLE_PORTAL_FLAG_HAS_GOP: u32 = 1 << 2;
 /// Domain E holds a compact L2-cache-hot streaming band buffer (`>= 64 px` tall) rather than a full framebuffer.
 pub const CONSOLE_PORTAL_FLAG_BAND_STAGING: u32 = 1 << 3;
-pub const CONSOLE_PORTAL_FLAG_ALL: u32 = 0x000F;
+/// Client renders inside a windowed Layer 1 viewport rather than full-screen.
+pub const CONSOLE_PORTAL_FLAG_WINDOWED: u32 = 1 << 4;
+/// Portal belongs to the resident Ring 2 Desktop Shell (`DESKTOP.ELF`, `UserSession`).
+pub const CONSOLE_PORTAL_FLAG_DESKTOP_SHELL: u32 = 1 << 5;
+/// Boot entered Developer Mode (read-only Domain A hardware flag; `0` locks Production Mode).
+pub const CONSOLE_PORTAL_FLAG_DEV_MODE: u32 = 1 << 6;
+pub const CONSOLE_PORTAL_FLAG_ALL: u32 = 0x007F;
 
 /// Flags for `SurfaceLayerDesc::flags`.
 pub const SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE: u16 = 1 << 0;
@@ -80,6 +87,7 @@ const _: () = {
 };
 
 impl SurfaceLayerDesc {
+    #[cfg_attr(target_os = "none", inline(never))]
     const fn compute_crc(&self) -> u32 {
         let mut h = Crc32cHasher::new();
         let w = [
@@ -199,6 +207,7 @@ const _: () = {
 };
 
 impl ConsoleShmPortalHeader {
+    #[cfg_attr(target_os = "none", inline(never))]
     const fn compute_crc(&self) -> u32 {
         let mut h = Crc32cHasher::new();
         let w = [
@@ -274,6 +283,7 @@ impl ConsoleShmPortalHeader {
     }
 
     #[cold]
+    #[inline(never)]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_CONSOLE_PORTAL_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
@@ -293,11 +303,11 @@ impl ConsoleShmPortalHeader {
         ) {
             return Err(KernelErrorCode::Unsupported);
         }
+        let align_bad =
+            ((self.portal_user_va | self.portal_phys_base) & (ABI_PAGE_BYTES_U64 - 1)) != 0;
         if self.portal_user_va == 0
             || self.portal_phys_base == 0
-            || !self.portal_user_va.is_multiple_of(ABI_PAGE_BYTES_U64)
-            || !self.portal_phys_base.is_multiple_of(ABI_PAGE_BYTES_U64)
-            || self.input_ring_slots == 0
+            || align_bad
             || !self.input_ring_slots.is_power_of_two()
             || self.idl_buf_bytes < 512
             || self.total_shm_bytes < 65_536
@@ -305,22 +315,14 @@ impl ConsoleShmPortalHeader {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        let Some(idl_req_end) = self.idl_req_offset.checked_add(self.idl_buf_bytes) else {
-            return Err(KernelErrorCode::InvalidLength);
-        };
-        let Some(idl_rep_end) = self.idl_rep_offset.checked_add(self.idl_buf_bytes) else {
-            return Err(KernelErrorCode::InvalidLength);
-        };
-        let Some(surf_end) = self.surface_offset.checked_add(self.surface_bytes) else {
-            return Err(KernelErrorCode::InvalidLength);
-        };
+        let idl_req_end = u64::from(self.idl_req_offset) + u64::from(self.idl_buf_bytes);
+        let idl_rep_end = u64::from(self.idl_rep_offset) + u64::from(self.idl_buf_bytes);
+        let surf_end = u64::from(self.surface_offset) + u64::from(self.surface_bytes);
         if self.input_ring_offset < 128
-            || idl_req_end > self.total_shm_bytes
-            || idl_rep_end > self.total_shm_bytes
-            || surf_end > self.total_shm_bytes
             || self.input_ring_offset >= self.idl_req_offset
-            || idl_req_end > self.idl_rep_offset
-            || idl_rep_end > self.surface_offset
+            || idl_req_end > u64::from(self.idl_rep_offset)
+            || idl_rep_end > u64::from(self.surface_offset)
+            || surf_end > u64::from(self.total_shm_bytes)
         {
             return Err(KernelErrorCode::InvalidLength);
         }

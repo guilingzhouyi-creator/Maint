@@ -26,13 +26,23 @@ pub use completion::draft_drawer::{
     ActiveDrawer, DraftState, PasteOutcome, escape_display_text, is_bidi_override,
 };
 pub use completion::schema_complete::{
-    CompletionKind, CompletionPlan, compute_schema_completion, compute_schema_completion_into,
+    CompletionKind, CompletionPlan, compute_schema_completion,
+    compute_schema_completion_in_session_into, compute_schema_completion_in_session_profile_into,
+    compute_schema_completion_into,
 };
 pub use completion::syntax_predict::{
     PredictionResult, PredictionViewMode, StyledTokenSpan, compute_predictions,
-    format_compact_ns_path, highlight_input_line, is_sensitive_history_line,
+    compute_predictions_in_session, compute_predictions_in_session_profile, format_compact_ns_path,
+    highlight_input_line, highlight_input_line_in_session, highlight_input_line_in_session_profile,
+    is_sensitive_history_line,
 };
+pub use os_gfx_raster::draw_window_chrome_band;
 pub use parse::pipeline::{ParsedPlan9Line, parse_plan9_pipeline};
+pub use render::history_archive::{
+    COLD_ARCHIVE_MAX_BLOCKS, COLD_ARCHIVE_POOL_BYTES, COLD_BLOCK_MAX_LINES, ColdHistoryArchive,
+};
+pub use render::history_codec::{compress_lz77_block, decompress_lz77_block};
+pub use render::history_fold::{CommandFoldEntry, CommandFoldIndex};
 pub use render::l0_renderer::{
     coalesce_dirty_rects, coalesce_dirty_rects_exact, next_dirty_band_span,
     rasterize_l0_packed_band, rasterize_l0_scrollbar_op,

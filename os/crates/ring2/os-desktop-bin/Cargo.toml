@@ -1,0 +1,19 @@
+[package]
+name = "os-desktop-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lean Win11-style zero-telemetry Ring 2 resident Desktop Shell ELF64 (EFI/OS/DESKTOP.ELF)"
+
+[lints]
+workspace = true
+
+[features]
+default = ["dev-mode"]
+dev-mode = ["os-user-rt/dev-mode"]
+
+[dependencies]
+os-abi = { workspace = true, features = ["compact-crc"] }
+os-gfx-raster = { workspace = true }
+os-user-rt = { workspace = true }

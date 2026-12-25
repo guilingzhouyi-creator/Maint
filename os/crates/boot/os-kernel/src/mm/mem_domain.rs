@@ -17,7 +17,7 @@ struct KernelMemoryDomainGlue {
     hhdm_offset: u64,
     peak_pages: u32,
     scrubbed_pages: u32,
-    pool: PagePoolController<8, 16>,
+    pool: PagePoolController<16, 16>,
 }
 
 static MEM_DOMAIN_LOCK: AtomicBool = AtomicBool::new(false);
@@ -48,33 +48,51 @@ pub fn init_kernel_memory_domains(hhdm: u64, base: u64, end: u64, _total_usable_
         return;
     }
     let ptr = &raw mut MEM_DOMAIN;
-    // SAFETY: Invoked once on single-BSP boot prior to AP launch or CPL3 entry.
+    // SAFETY: Single-BSP Ring 0 boot initialization; all static tables live in `.bss`.
     unsafe {
         let state = &mut *ptr;
         if state.pool.total_pages() == 0 {
             state.hhdm_offset = hhdm;
             let _ = state.pool.init_range(base, end);
+            let _ = state
+                .pool
+                .set_domain_quota(os_abi::constants::DOMAIN_CONSOLE, 768);
+            let _ = state
+                .pool
+                .set_domain_quota(os_abi::constants::DOMAIN_GOV, 768);
         }
     }
 }
 
-/// Allocate one zeroed 4 KiB physical frame charged against `domain_id`'s Ring 0 quota in O(1).
+/// Allocate `count` physically contiguous zeroed 4 KiB frames charged against `domain_id`.
 #[inline(never)]
-pub fn alloc_zeroed_frame_for(domain_id: u16) -> Result<FrameId, KernelErrorCode> {
+pub fn alloc_contiguous_zeroed_frames_for(
+    domain_id: u16,
+    count: usize,
+) -> Result<FrameId, KernelErrorCode> {
     let state = acquire_mem_domain();
-    let result = match state.pool.alloc_frame_for(domain_id) {
-        Ok((frame, _needs_scrub)) => {
-            let used = u32::from(state.pool.used_pages());
-            if used > state.peak_pages {
-                state.peak_pages = used;
-            }
-            let _ = zero_frame(state.hhdm_offset, frame);
-            Ok(frame)
+    let hhdm = state.hhdm_offset;
+    let res = state.pool.alloc_contiguous_for(domain_id, count);
+    if let Ok(base) = res {
+        let used = u32::from(state.pool.used_pages());
+        if used > state.peak_pages {
+            state.peak_pages = used;
         }
-        Err(err) => Err(err),
-    };
+        for i in 0..count {
+            let _ = zero_frame(
+                hhdm,
+                FrameId(base.0 + (i as u64) * os_abi::constants::ABI_PAGE_BYTES_U64),
+            );
+        }
+    }
     MEM_DOMAIN_LOCK.store(false, Ordering::Release);
-    result
+    res
+}
+
+/// Allocate one zeroed 4 KiB physical frame charged against `domain_id`'s Ring 0 quota in O(1).
+#[inline]
+pub fn alloc_zeroed_frame_for(domain_id: u16) -> Result<FrameId, KernelErrorCode> {
+    alloc_contiguous_zeroed_frames_for(domain_id, 1)
 }
 
 /// Zero-scrub a 4 KiB physical frame through HHDM, credit `domain_id`, and return it for reuse.
@@ -100,11 +118,19 @@ pub fn live_used_pages() -> u64 {
     unsafe { u64::from((*ptr).pool.used_pages()) }
 }
 
-/// Store live page-pool telemetry directly into `KernelRuntimeTelemetry` words `11..15`.
-#[inline]
+/// Store live page-pool telemetry into `KernelRuntimeTelemetry` words `11..15`, and when
+/// `mem_event_kind != u8::MAX` publish one lock-free sample into Domain B `KernelMemMonitorRing`.
+#[inline(never)]
 pub fn store_pool_telemetry(
     rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry,
     iommu_units: u8,
+    portal_hhdm_va: u64,
+    base_committed: u64,
+    total_pages: u64,
+    surf_pages: u16,
+    demand_mapped: u16,
+    tick: u64,
+    mem_event_kind: u8,
 ) {
     let ptr = &raw const MEM_DOMAIN;
     // SAFETY: Single-core BSP read of `.bss` pool accounting updated under `MEM_DOMAIN_LOCK`.
@@ -128,6 +154,23 @@ pub fn store_pool_telemetry(
                 | (u64::from(ps.pressure as u8) << 48)
                 | (u64::from(iommu_units) << 56),
         );
+        if mem_event_kind != u8::MAX && portal_hhdm_va != 0 {
+            let ring = &*(portal_hhdm_va
+                .wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_MEM_MONITOR_OFF as u64)
+                as *const os_abi::mem_monitor::KernelMemMonitorRing);
+            let committed = (base_committed as u32).wrapping_add(u32::from(ps.used_pages));
+            let peak_total = (base_committed as u32).wrapping_add(peak);
+            ring.record_raw_sample(
+                tick,
+                u64::from(committed)
+                    | (u64::from(ps.used_pages) << 32)
+                    | (u64::from(surf_pages) << 48),
+                u64::from(demand_mapped)
+                    | (u64::from(st.scrubbed_pages as u16) << 16)
+                    | (u64::from(peak_total) << 32),
+                (total_pages & 0xFFFF_FFFF) | (u64::from(mem_event_kind) << 32),
+            );
+        }
     }
 }
 

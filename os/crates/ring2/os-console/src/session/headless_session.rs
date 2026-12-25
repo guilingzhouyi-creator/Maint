@@ -29,6 +29,7 @@ pub enum ConsoleLoopEvent {
     Edited,
     Completed(usize),
     CancelDispatched,
+    ExitRequested,
     ParseRejected(ConsoleParseError),
     IdlDispatched(ParsedIdlInvocation),
 }

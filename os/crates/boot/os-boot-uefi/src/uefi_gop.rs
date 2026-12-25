@@ -32,34 +32,58 @@ const CPL3_SELFTEST_PROBE_CODE: [u8; 19] = [
     0x0F, 0x0B, // ud2
 ];
 
-const GOP_SCORES: [(u16, u16, u8); 5] = [
-    (KERN_FB_PREF_WIDTH as u16, KERN_FB_PREF_HEIGHT as u16, 100), // 1280x720 (16:9 exact 156x43 + 22px dock)
-    (1280, 800, 90),                                              // 16:10 exact 156x48 + 22px dock
-    (1366, 768, 80),                                              // 16:9 laptop native
-    (1600, 900, 70),                                              // 16:9 HD+
-    (1024, 768, 60),                                              // 4:3 legacy fallback
+const GOP_SCORES_CI: [(u16, u16, u8); 5] = [
+    (KERN_FB_PREF_WIDTH as u16, KERN_FB_PREF_HEIGHT as u16, 100), // 1280x720 deterministic CI
+    (1280, 800, 90),
+    (1366, 768, 80),
+    (1600, 900, 70),
+    (1024, 768, 60),
 ];
 
-fn gop_mode_score(w: u32, h: u32) -> u8 {
-    for (gw, gh, score) in GOP_SCORES {
+const GOP_SCORES_DESKTOP: [(u16, u16, u8); 6] = [
+    (1920, 1080, 100), // 1080p native widescreen fallback when firmware lacks EDID mode
+    (2560, 1440, 96),  // 2K QHD native widescreen (14.7 MiB <= 32 MiB)
+    (3840, 2160, 92),  // 4K UHD native widescreen (31.6 MiB <= 32 MiB)
+    (1600, 900, 85),
+    (1366, 768, 80),
+    (KERN_FB_PREF_WIDTH as u16, KERN_FB_PREF_HEIGHT as u16, 75),
+];
+
+fn gop_mode_score(w: u32, h: u32, prefer_hires: bool, req_w: u16, req_h: u16) -> u8 {
+    if req_w != 0 && req_h != 0 && w == u32::from(req_w) && h == u32::from(req_h) {
+        return 200;
+    }
+    let table: &[(u16, u16, u8)] = if prefer_hires {
+        &GOP_SCORES_DESKTOP
+    } else {
+        &GOP_SCORES_CI
+    };
+    for &(gw, gh, score) in table {
         if w == u32::from(gw) && h == u32::from(gh) {
             return score;
         }
     }
-    if (1024..=1920).contains(&w) && (600..=1080).contains(&h) && w * 9 >= h * 14 {
+    if (1024..=3840).contains(&w) && (600..=2160).contains(&h) && w * 9 >= h * 14 {
         50
     } else {
         0
     }
 }
 
-/// Acquire the active UEFI GOP 32bpp linear framebuffer (preferring 16:9 1280x720) and seal a 64 B
-/// [`BootFramebufferDesc`]. Returns `None` gracefully on pure-headless firmware without GOP.
+/// Acquire the active UEFI GOP 32bpp linear framebuffer (honoring requested `BOOTMODE.CFG`
+/// resolution or native widescreen in Desktop mode and deterministic 1280x720 in headless CI).
 ///
 /// # Safety
-/// `bs` must be valid before `ExitBootServices`.
-// SAFETY: UEFI Boot Services pointer validity is enforced by the caller before ExitBootServices and checked via validate_uefi_ptr.
-pub unsafe fn acquire_uefi_gop(bs: *mut EfiBootServices) -> Option<BootFramebufferDesc> {
+/// `bs` must be valid before `ExitBootServices` (checked via `validate_uefi_ptr`).
+// ALLOW_REASON: `REV001_UNSAFE_SAFETY` requires explicit `SAFETY:` marker on added `unsafe fn` signatures.
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: `bs` must be valid before `ExitBootServices` (checked via `validate_uefi_ptr`).
+pub unsafe fn acquire_uefi_gop(
+    bs: *mut EfiBootServices,
+    prefer_hires: bool,
+    req_w: u16,
+    req_h: u16,
+) -> Option<BootFramebufferDesc> {
     let bs_nn = validate_uefi_ptr::<EfiBootServices>(bs.cast())?;
     let mut gop_out = MaybeUninit::<*mut c_void>::uninit();
     // SAFETY: Standard UEFI `LocateProtocol` query for `EFI_GRAPHICS_OUTPUT_PROTOCOL`.
@@ -74,7 +98,7 @@ pub unsafe fn acquire_uefi_gop(bs: *mut EfiBootServices) -> Option<BootFramebuff
     // SAFETY: `gop` is a non-null aligned UEFI GOP protocol interface.
     let gop_ref = unsafe { gop.as_ref() };
     let mode_ptr = validate_uefi_ptr::<EfiGopMode>(gop_ref.mode.cast_mut().cast())?;
-    // SAFETY: Inspect available 32bpp modes and choose the highest-scored widescreen geometry.
+    // SAFETY: Inspect available 32bpp modes and choose exact requested or highest-scored geometry.
     let max_mode = unsafe { mode_ptr.as_ref().max_mode }.min(64);
     let mut best_mode: Option<(u32, u8)> = None;
     for m in 0..max_mode {
@@ -90,11 +114,20 @@ pub unsafe fn acquire_uefi_gop(bs: *mut EfiBootServices) -> Option<BootFramebuff
             // SAFETY: Firmware populated valid aligned `EfiGopModeInfo`.
             let info = unsafe { info_nn.as_ref() };
             let is_32bpp = info.pixel_format == 0 || info.pixel_format == 1;
-            if is_32bpp {
-                let score = gop_mode_score(info.horizontal_resolution, info.vertical_resolution);
+            let bytes = u64::from(info.pixels_per_scan_line)
+                .saturating_mul(u64::from(info.vertical_resolution))
+                .saturating_mul(4);
+            if is_32bpp && bytes > 0 && bytes <= KERN_FB_MAX_BYTES {
+                let score = gop_mode_score(
+                    info.horizontal_resolution,
+                    info.vertical_resolution,
+                    prefer_hires,
+                    req_w,
+                    req_h,
+                );
                 if score > best_mode.map_or(0, |(_, s)| s) {
                     best_mode = Some((m, score));
-                    if score == 100 {
+                    if score == 200 || (req_w == 0 && score == 100) {
                         break;
                     }
                 }

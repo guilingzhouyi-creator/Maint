@@ -137,8 +137,12 @@ impl RenderLivenessWatchdog {
 
         let loop_age = now_tick.saturating_sub(loop_tick);
         let commit_age = now_tick.saturating_sub(commit_tick.max(self.last_progress_tick));
-        let stalled_loop =
-            !hb.is_idle_sleeping() && loop_tick > 0 && loop_age >= self.cfg.l1_stall_ticks;
+        let stalled_loop = !hb.is_idle_sleeping()
+            && loop_tick > 0
+            && loop_age >= self.cfg.l1_stall_ticks
+            && (pending > 0
+                || hb.requested_rerender_epoch() > cur_epoch
+                || loop_age >= self.cfg.l2_stall_ticks);
         let stalled_stream = pending > 0 && commit_age >= self.cfg.l1_stall_ticks;
 
         if !stalled_loop && !stalled_stream {
@@ -215,6 +219,14 @@ impl RenderLivenessWatchdog {
             stall_ticks,
             pending_stream_depth: pending,
         }
+    }
+
+    /// Reset watchdog state cleanly when Ring 1 spawns, reaps, or switches the focused client.
+    pub fn reset_for_client(&mut self, now_tick: u64) {
+        self.state = RenderWatchdogState::Healthy;
+        self.consecutive_l2 = 0;
+        self.last_observed_frame_seq = 0;
+        self.last_progress_tick = now_tick;
     }
 
     /// Reset escalation counters after Ring 1 successfully restarts `CONSOLE.ELF`.

@@ -22,30 +22,24 @@ pub use boot::services;
 pub use dispatch::dispatcher::DEFAULT_BOOT_WORKSPACES;
 pub use providers::{storage_query as storage_handlers, telemetry as query_providers};
 
-use core::sync::atomic::Ordering;
-
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK, CompositorLayerKind,
-    SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLayerDesc,
-    SurfaceLease,
+    CONSOLE_PORTAL_FLAG_DESKTOP_SHELL, CONSOLE_PORTAL_FLAG_DEV_MODE, CONSOLE_PORTAL_FLAG_SELFCHECK,
+    CompositorLayerKind, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease,
 };
 use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK,
-    SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
-    SYSD_WAKE_WATCHDOG_TICK,
+    KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK, SYSD_WAKE_IDL_REQUEST,
+    SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
 };
 use os_abi::constants::{
-    DOMAIN_CONSOLE, DOMAIN_GOV, IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_PREVIEW,
-    KERN_USER_CONSOLE_SHM_VA, UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX,
+    DOMAIN_CONSOLE, KERN_RING1_TRUSTED_OVERLAY_VA, KERN_USER_CONSOLE_SHM_VA, UI_FB_MIN_HEIGHT_PX,
+    UI_FB_MIN_WIDTH_PX,
 };
 use os_abi::display_abi::DirtyRect;
-use os_abi::stream_abi::{
-    RenderWatchdogAction, STREAM_FLAG_RERENDER_EPOCH, StreamBackpressureMode,
-};
+use os_abi::stream_abi::StreamBackpressureMode;
 use os_svc_bus::{
     IdlSchemaRegistry, OperationReceiptLedger, OutputStreamRing, QueryProviderRegistry,
-    ServiceHandlerRegistry, T2ActionExecutorRegistry, project_registry_to_view_checked,
+    ServiceHandlerRegistry, T2ActionExecutorRegistry,
 };
 use os_svc_compositor::{ApprovalCardOverlay, CompositorEngine, TrustedColorPipeline};
 use os_svc_devmgr::DevMgrLoop;
@@ -55,8 +49,8 @@ use os_svc_governance::{
 use os_svc_procmgr::ProcMgrLoop;
 use os_svc_storage::MemoryVolumeTable;
 use os_user_rt::{
-    Ring1PortalView, StaticBssSlot, sys_exit_console, sys_service_bind_channel,
-    sys_surface_commit_batch, sys_wait_notify, user_monotonic_ticks,
+    Ring1PortalView, StaticBssSlot, sys_exit_console, sys_service_bind_channel, sys_wait_notify,
+    user_monotonic_ticks,
 };
 
 pub use services::{BootVolumeSpec, SysdBootManifest};
@@ -64,17 +58,27 @@ use storage_handlers::SysdStorageState;
 
 /// Aggregated zero-heap Ring 1 daemon runtime state (`0` unsafe, `0` alloc).
 pub struct SysdRuntimeState {
-    pub registry: IdlSchemaRegistry<48>,
-    pub query_routes: QueryProviderRegistry<32>,
-    pub handler_routes: ServiceHandlerRegistry<32>,
-    pub t2_routes: T2ActionExecutorRegistry<16>,
+    pub registry: IdlSchemaRegistry<80>,
+    pub query_routes: QueryProviderRegistry<48>,
+    pub handler_routes: ServiceHandlerRegistry<48>,
+    pub t2_routes: T2ActionExecutorRegistry<48>,
     pub proc_loop: ProcMgrLoop,
     pub dev_loop: DevMgrLoop,
     pub gov_loop: GovAuditLoop,
     pub compositor: CompositorEngine<8>,
+    pub partitions: os_svc_compositor::CompositorPartitionTable<8>,
+    pub animator: os_svc_compositor::AnimationScheduler<16>,
+    pub frame_pacer: os_svc_compositor::FramePacer,
     pub color_pipeline: TrustedColorPipeline,
     pub overlay: ApprovalCardOverlay,
     pub approvals: Ring1ApprovalChannel<8>,
+    pub async_approvals: os_svc_governance::PendingAsyncApprovalQueue<8>,
+    pub sys_log: os_abi::process::sys_log::DualTierSystemLog<64, 32>,
+    pub persisted_diags: [os_abi::process::sys_log::AnomalyLogRecord; 16],
+    pub persisted_diag_count: u8,
+    pub notify_snapshot: [os_abi::public_notify::SystemNotificationRecord; 8],
+    pub notify_snapshot_count: u8,
+    pub pending_notify_dismiss_id: Option<u32>,
     pub watchdog: RenderLivenessWatchdog,
     pub volumes: MemoryVolumeTable<8, 16>,
     pub storage: SysdStorageState,
@@ -92,6 +96,14 @@ pub struct SysdRuntimeState {
         [os_abi::device_abi::DeviceDesc; os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
     pub hw_device_count: u8,
     pub hw_topology_epoch: u32,
+    pub drv_registry: os_svc_devmgr::DriverClusterRegistry<24>,
+    pub platform_config: os_abi::sys_config::OsSystemConfigBlob,
+    pub settings: os_abi::system_settings::SystemSettingsBlob,
+    pub settings_dirty_persist: bool,
+    pub mem_samples:
+        [os_abi::mem_monitor::KernelMemSample; os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
+    pub mem_sample_count: u8,
+    pub mem_summary: os_abi::mem_monitor::KernelMemMonitorSummary,
     pub fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc;
         os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
     pub fw_node_count: u8,
@@ -100,6 +112,13 @@ pub struct SysdRuntimeState {
     pub rescue_diag_count: u8,
     pub source_freshness: boot::state_init::SourceFreshnessTracker,
     pub pending_modal: ui::pending_modal::PendingT2Modal,
+    pub session: os_svc_procmgr::SystemSessionController,
+    pub pending_session_action: providers::session_provider::PendingSessionAction,
+    pub last_exited_pid: u16,
+    pub last_hotkey_id: u32,
+    pub mapped_secondary_slots_mask: u16,
+    pub watchdog_banner_visible: bool,
+    pub boot_dev_mode: bool,
 }
 
 impl Default for SysdRuntimeState {
@@ -141,9 +160,21 @@ impl SysdRuntimeState {
             dev_loop: DevMgrLoop::new(),
             gov_loop: GovAuditLoop::new(),
             compositor: CompositorEngine::new(),
+            partitions: os_svc_compositor::DynamicCompositorAssembler::from_config(
+                &os_abi::sys_config::OsSystemConfigBlob::BUILTIN_PROD_SEALED,
+            ),
+            animator: os_svc_compositor::AnimationScheduler::ZERO,
+            frame_pacer: os_svc_compositor::FramePacer::new(16_667),
             color_pipeline: TrustedColorPipeline::from_preset(ConsoleThemePreset::SlateDark),
             overlay: ApprovalCardOverlay::new(),
             approvals: Ring1ApprovalChannel::new(),
+            async_approvals: os_svc_governance::PendingAsyncApprovalQueue::ZERO,
+            sys_log: os_abi::process::sys_log::DualTierSystemLog::new_zero(),
+            persisted_diags: [os_abi::process::sys_log::AnomalyLogRecord::EMPTY; 16],
+            persisted_diag_count: 0,
+            notify_snapshot: [os_abi::public_notify::SystemNotificationRecord::EMPTY; 8],
+            notify_snapshot_count: 0,
+            pending_notify_dismiss_id: None,
             watchdog: RenderLivenessWatchdog::new(RenderWatchdogConfig::DEFAULT_INTERACTIVE),
             volumes: MemoryVolumeTable::new(),
             storage: SysdStorageState::ZERO,
@@ -161,6 +192,14 @@ impl SysdRuntimeState {
                 os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
             hw_device_count: 0,
             hw_topology_epoch: 0,
+            drv_registry: os_svc_devmgr::DriverClusterRegistry::ZERO,
+            platform_config: os_abi::sys_config::OsSystemConfigBlob::BUILTIN_PROD_SEALED,
+            settings: os_abi::system_settings::SystemSettingsBlob::DEFAULT_SEALED,
+            settings_dirty_persist: false,
+            mem_samples: [os_abi::mem_monitor::KernelMemSample::ZERO;
+                os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
+            mem_sample_count: 0,
+            mem_summary: os_abi::mem_monitor::KernelMemMonitorSummary::ZERO,
             fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc::empty();
                 os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
             fw_node_count: 0,
@@ -169,6 +208,13 @@ impl SysdRuntimeState {
             rescue_diag_count: 0,
             source_freshness: boot::state_init::SourceFreshnessTracker::ZERO,
             pending_modal: ui::pending_modal::PendingT2Modal::ZERO,
+            session: os_svc_procmgr::SystemSessionController::ZERO,
+            pending_session_action: providers::session_provider::PendingSessionAction::None,
+            last_exited_pid: 0,
+            last_hotkey_id: 0,
+            mapped_secondary_slots_mask: 0,
+            watchdog_banner_visible: false,
+            boot_dev_mode: true,
         }
     }
 }
@@ -185,6 +231,7 @@ pub fn run_sysd(portal_va: u64) -> ! {
     let Ok(mut portal) = Ring1PortalView::from_user_va(va) else {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     };
+    let _ = portal.attach_trusted_overlay(KERN_RING1_TRUSTED_OVERLAY_VA);
     let hdr = *portal.header();
     let _ = SYSD_STATE.with_exclusive(|state| {
         state.init_zeroed_runtime();
@@ -193,12 +240,13 @@ pub fn run_sysd(portal_va: u64) -> ! {
     sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
 }
 
+#[cold]
 #[inline(never)]
-fn run_sysd_loop(
+fn init_sysd_boot(
     portal: &mut Ring1PortalView,
     state: &mut SysdRuntimeState,
     hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
-) -> ! {
+) -> (bool, bool) {
     if state.init_default().is_err() {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     }
@@ -206,61 +254,50 @@ fn run_sysd_loop(
         ConsoleThemePreset::from_u16(hdr.theme_preset_id).unwrap_or(ConsoleThemePreset::SlateDark);
     state.color_pipeline.set_preset(preset);
     state.active_theme_id = preset as u16;
-
-    let l0 = SurfaceLayerDesc {
-        magic: 0,
-        abi_version: 0,
-        z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
-        visible: 1,
-        surface_id: 1,
-        owner_domain_id: u32::from(DOMAIN_CONSOLE),
-        clip_rect: DirtyRect {
-            x: 0,
-            y: 0,
-            width: hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16,
-            height: hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16,
-        },
-        shm_va_or_phys: hdr.portal_user_va,
-        width: hdr.fb_width.max(UI_FB_MIN_WIDTH_PX),
-        height: hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX),
-        stride_pixels: hdr.fb_stride_pixels.max(UI_FB_MIN_WIDTH_PX),
-        pixel_format: hdr.pixel_format,
-        flags: SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-        generation: 1,
-        reserved0: 0,
-        crc32c: 0,
-    }
-    .seal();
-    let _ = state.compositor.scene_mut().upsert_layer(l0);
+    let l0_rect = DirtyRect {
+        x: 0,
+        y: 0,
+        width: hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16,
+        height: hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16,
+    };
+    let l0 = SysdRuntimeState::make_client_layer(
+        hdr,
+        1,
+        CompositorLayerKind::Layer0ClientFullscreen,
+        l0_rect,
+        true,
+    );
+    let _ = state
+        .compositor
+        .scene_mut()
+        .upsert_layer_for_pid(l0, RING2_CONSOLE_CLIENT_PID, false);
+    let _ = state.partitions.upsert_partition(
+        os_svc_compositor::PartitionKind::DesktopBackdrop,
+        RING2_CONSOLE_CLIENT_PID,
+        1,
+        l0_rect,
+        (hdr.surface_bytes >> 12) as u16,
+    );
+    let selfcheck_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
+    let desktop_boot = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_DESKTOP_SHELL) != 0;
+    state.boot_dev_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_DEV_MODE) != 0;
+    state
+        .session
+        .init_boot(desktop_boot, selfcheck_mode, 1, RING2_CONSOLE_CLIENT_PID);
     state.publish_compositor_leases(portal, false);
-
+    state.sync_desktop_and_mirror(portal, hdr, 0, None);
     let boot_domains_mask = portal
         .read_fast_status()
         .map_or(0, |status| status.attached_domains_mask);
-    // Project capability-scoped read-only catalog checked against real online domains & routes.
-    portal.with_regions(|r| {
-        let _ = project_registry_to_view_checked(
-            &state.registry,
-            hdr.session_max_tier,
-            hdr.session_rights_mask,
-            boot_domains_mask,
-            |dom, op| {
-                state.query_routes.resolve(dom, op).is_some()
-                    || state.handler_routes.resolve(dom, op).is_some()
-                    || state.t2_routes.has_route(dom, op)
-            },
-            r.catalog,
-        );
-    });
+    state.project_catalog_to_portal(portal, hdr, boot_domains_mask);
     let _ = sys_service_bind_channel(
         2,
         hdr.session_id.max(1),
         hdr.session_rights_mask,
-        hdr.session_max_tier,
+        u16::from(hdr.session_max_tier),
     );
-
-    let selfcheck_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
     if selfcheck_mode {
+        #[cfg(feature = "dev-mode")]
         storage::blk_transport::run_boot_block_persistence_probe(portal);
     } else if let Some(rep) = storage::blk_transport::probe_and_seed_online_volumes(
         portal,
@@ -271,7 +308,33 @@ fn run_sysd_loop(
         state
             .storage
             .sync_online_blk0(cap, rep.live_physical_bytes, rep.gen_epoch);
+        if let Some(loaded) =
+            storage::blk_transport::load_system_settings(portal, &mut state.storage)
+        {
+            state.apply_settings_blob(loaded);
+            state.sync_desktop_and_mirror(
+                portal,
+                hdr,
+                os_abi::client_mailbox::MAILBOX_EVENT_CONFIG_SYNC,
+                None,
+            );
+        }
+        state.persisted_diag_count = storage::diag_persist::load_persisted_diag_vault(
+            portal,
+            &mut state.storage,
+            &mut state.persisted_diags,
+        ) as u8;
     }
+    (selfcheck_mode, desktop_boot)
+}
+
+#[inline(never)]
+fn run_sysd_loop(
+    portal: &mut Ring1PortalView,
+    state: &mut SysdRuntimeState,
+    hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+) -> ! {
+    let (selfcheck_mode, _desktop_boot) = init_sysd_boot(portal, state, hdr);
     let mut selfcheck_watchdog_injected = false;
 
     loop {
@@ -281,68 +344,41 @@ fn run_sysd_loop(
         while let Some(ev) = portal.poll_upcall_event() {
             let _ = state.route_kernel_upcall(&ev);
         }
-
-        if modal_was_active {
-            let _ = state.step_pending_t2_modal(portal, now_tick);
-            continue;
+        if state.last_hotkey_id != 0 {
+            let hk = core::mem::take(&mut state.last_hotkey_id);
+            state.handle_global_hotkey(portal, hdr, hk);
         }
 
         if wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED {
-            state.on_ring2_instance_terminated(portal);
-            if selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
+            let exited_pid = core::mem::take(&mut state.last_exited_pid);
+            if !modal_was_active && selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
+                state.on_ring2_instance_terminated(portal);
                 state.teardown_explicit_session_logout(hdr.session_id.max(1), now_tick);
                 sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
             }
+            if exited_pid != 0 {
+                state.reap_exited_client(portal, hdr, exited_pid);
+                continue;
+            }
+            if !modal_was_active {
+                state.on_ring2_instance_terminated(portal);
+                continue;
+            }
+        }
+
+        if modal_was_active {
+            let _ = state.step_pending_t2_modal(portal, hdr, now_tick);
             continue;
         }
 
         if wake == SYSD_WAKE_WATCHDOG_TICK {
-            state.proc_loop.record_watchdog_tick();
-            state.dev_loop.record_watchdog_tick();
-            state.gov_loop.record_watchdog_tick();
-            let (live_theme_id, render_ep) = portal.with_regions(|r| {
-                let ep = r.heartbeat.render_epoch.load(Ordering::Acquire);
-                if ep >= 2 {
-                    r.surface_leases.mark_watchdog_rerender_acked();
-                }
-                (r.heartbeat.active_theme(hdr.theme_preset_id), ep)
-            });
-            let _ = render_ep;
-            if let Some(p) = ConsoleThemePreset::from_u16(live_theme_id) {
-                state.color_pipeline.set_preset(p);
-                state.active_theme_id = p as u16;
-            }
-            if selfcheck_mode && selfcheck_watchdog_injected {
-                portal.with_regions(|r| {
-                    let next = r.heartbeat.requested_rerender_epoch().saturating_add(1);
-                    r.heartbeat.request_rerender_epoch(next);
-                });
-            }
-            let directive =
-                portal.with_regions(|r| state.watchdog.poll_heartbeat(r.heartbeat, now_tick));
-            if directive.action != RenderWatchdogAction::None {
-                let _ = state.stream_ring.force_rerender_resync(
-                    directive.action != RenderWatchdogAction::ThrottleAndResync,
-                    DOMAIN_GOV,
-                    now_tick,
-                );
-                if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) != 0 {
-                    let banner = portal.with_regions(|r| {
-                        state.color_pipeline.rasterize_watchdog_banner(
-                            r.surface,
-                            hdr.fb_stride_pixels as usize,
-                            hdr.fb_width as u16,
-                            hdr.pixel_format,
-                            directive.state,
-                        )
-                    });
-                    if !banner.is_empty() {
-                        state.frame_seq = state.frame_seq.saturating_add(1);
-                        let n = portal.stage_dirty_rects(&[banner], state.frame_seq);
-                        let _ = sys_surface_commit_batch(n, state.frame_seq);
-                    }
-                }
-            }
+            state.handle_watchdog_tick_wake(
+                portal,
+                hdr,
+                now_tick,
+                selfcheck_mode,
+                selfcheck_watchdog_injected,
+            );
             continue;
         }
 
@@ -350,97 +386,22 @@ fn run_sysd_loop(
             let status = portal
                 .read_fast_status()
                 .unwrap_or(os_abi::fast_status::KernelFastStatusSnapshot::EMPTY);
-            let (req, peer, live_theme_id, l0_frames) = portal.with_regions(|r| {
-                if r.heartbeat.render_epoch.load(Ordering::Acquire) >= 2 {
-                    r.surface_leases.mark_watchdog_rerender_acked();
-                }
-                (
-                    *r.ipc_req,
-                    *r.peer,
-                    r.heartbeat.active_theme(hdr.theme_preset_id),
-                    r.heartbeat.last_committed_frame_seq.load(Ordering::Acquire),
-                )
-            });
-            if let Some(p) = ConsoleThemePreset::from_u16(live_theme_id) {
-                state.color_pipeline.set_preset(p);
-                state.active_theme_id = p as u16;
-            }
+            let active_slot = state.focused_watchdog_slot().unwrap_or(1);
+            let peer = portal.with_regions(|r| *r.peer);
+            let (l0_frames, _) =
+                state.sync_focused_client_heartbeat(portal, hdr, active_slot, None);
             let delta = l0_frames.saturating_sub(state.observed_l0_frames);
             state.observed_l0_frames = l0_frames;
             state.compositor.record_l0_direct_blit_delta(delta);
-
-            let is_preview =
-                (req.request_flags & (CONSOLE_IPC_FLAG_PREVIEW | IDL_MSG_FLAG_PREVIEW)) != 0;
-            let wire_len = usize::from(req.wire_len).min(req.wire_args.len());
-            let is_t2 = state
-                .registry
-                .lookup_by_id(req.domain_id, req.operation_id)
-                .is_some_and(|c| (c.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0);
-            let rw_needs_modal = !is_preview
-                && services::mount_args_need_rw_approval(
-                    req.domain_id,
-                    req.operation_id,
-                    req.schema_fingerprint,
-                    &req.wire_args[..wire_len],
-                );
-            let ir_valid =
-                dispatch::reply_fmt::validate_operation_ir(&state.registry, &req, peer, true)
-                    .is_ok();
-            if !is_preview && (is_t2 || rw_needs_modal) && ir_valid {
-                if !state.begin_t2_approval_modal(
-                    portal,
-                    peer,
-                    req.domain_id,
-                    req.operation_id,
-                    req.req_seq,
-                    req.schema_fingerprint,
-                    &req.wire_args[..wire_len],
-                    status.policy_epoch.max(1),
-                ) {
-                    let render_ep = state.stream_ring.render_epoch();
-                    portal.with_regions(|r| {
-                        dispatch::reply_fmt::seal_error_table_reply(
-                            r.ipc_reply,
-                            r.typed_table,
-                            req.req_seq,
-                            req.domain_id,
-                            os_abi::operation_abi::DataFreshness::Live,
-                            render_ep,
-                            os_abi::error::KernelErrorCode::Busy,
-                            "failed to stage Layer 2 T2 approval modal",
-                        );
-                    });
-                }
-            } else {
-                let inject_rerender = selfcheck_mode && !selfcheck_watchdog_injected;
-                if inject_rerender {
-                    selfcheck_watchdog_injected = true;
-                    let next_ep = state
-                        .stream_ring
-                        .force_rerender_resync(false, DOMAIN_GOV, now_tick);
-                    portal.with_regions(|r| {
-                        r.heartbeat.request_rerender_epoch(next_ep);
-                    });
-                }
-                portal.with_regions(|r| {
-                    state.refresh_domain_a_snapshots(&r);
-                    let _ = state.dispatch_request(
-                        &req,
-                        peer,
-                        status,
-                        now_tick,
-                        crate::DEFAULT_BOOT_WORKSPACES,
-                        r.typed_table,
-                        r.ipc_reply,
-                    );
-                    if inject_rerender {
-                        r.typed_table.flags |= u32::from(STREAM_FLAG_RERENDER_EPOCH);
-                        r.typed_table.seal_in_place();
-                    }
-                });
-                state.storage.drain_pending_blk_op(portal);
-                state.storage.flush_pending_watch(portal);
-            }
+            state.handle_client_idl_wake(
+                portal,
+                hdr,
+                peer,
+                status,
+                now_tick,
+                selfcheck_mode,
+                &mut selfcheck_watchdog_injected,
+            );
         }
     }
 }

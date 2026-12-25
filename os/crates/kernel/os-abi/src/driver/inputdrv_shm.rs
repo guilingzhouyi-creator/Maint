@@ -28,6 +28,8 @@ pub const INPUTDRV_TRANSPORT_XHCI_HID_MOUSE: u16 = 3;
 pub const INPUTDRV_RAW_RING_SLOTS: usize = 64;
 pub const INPUTDRV_KEY_RING_SLOTS: usize = 32;
 pub const INPUTDRV_PTR_RING_SLOTS: usize = 32;
+/// Maximum simultaneous PCIe Modern VirtIO-Input devices granted into `INPUTDRV.ELF` (kbd + mouse).
+pub const INPUTDRV_MAX_DEVICES: usize = 2;
 
 /// Canonical byte offsets for zero-unsafe `CheckedMmioWindow` access in `os-inputdrv-bin`.
 pub const INPUTPORTAL_OFF_MAGIC: usize = 0;
@@ -36,6 +38,7 @@ pub const INPUTPORTAL_OFF_STATE: usize = 6;
 pub const INPUTPORTAL_OFF_GRANT_EPOCH: usize = 8;
 pub const INPUTPORTAL_OFF_TRANSPORT_KIND: usize = 12;
 pub const INPUTPORTAL_OFF_DRIVER_READY: usize = 14;
+pub const INPUTPORTAL_OFF_DEVICE_COUNT: usize = 15;
 pub const INPUTPORTAL_OFF_RAW_PROD_HEAD: usize = 16;
 pub const INPUTPORTAL_OFF_RAW_CONS_TAIL: usize = 20;
 pub const INPUTPORTAL_OFF_KEY_PROD_HEAD: usize = 24;
@@ -48,6 +51,36 @@ pub const INPUTPORTAL_OFF_FOCUS_GEN: usize = 56;
 pub const INPUTPORTAL_OFF_RAW_RING: usize = 64;
 pub const INPUTPORTAL_OFF_KEY_RING: usize = 576;
 pub const INPUTPORTAL_OFF_PTR_RING: usize = 1600;
+pub const INPUTPORTAL_OFF_DEV_GRANTS: usize = 2624;
+
+/// 48-byte PCIe Modern VirtIO-Input BAR/DMA grant descriptor written by Ring 0 into `InputDrvPortal`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputDeviceGrant {
+    pub bar_user_va: u64,
+    pub dma_user_va: u64,
+    pub dma_iova_base: u64,
+    pub bar_len_bytes: u32,
+    pub common_off: u32,
+    pub notify_off: u32,
+    pub notify_mult: u32,
+    pub device_off: u32,
+    pub device_uid: u32,
+}
+
+impl InputDeviceGrant {
+    pub const EMPTY: Self = Self {
+        bar_user_va: 0,
+        dma_user_va: 0,
+        dma_iova_base: 0,
+        bar_len_bytes: 0,
+        common_off: 0,
+        notify_off: 0,
+        notify_mult: 0,
+        device_off: 0,
+        device_uid: 0,
+    };
+}
 
 /// Single-page (4 KiB) portal for isolated Tier 1 `INPUTDRV.ELF` (VirtIO-Input / xHCI HID).
 #[repr(C, align(64))]
@@ -59,7 +92,7 @@ pub struct InputDrvPortal {
     pub grant_epoch: u32,
     pub transport_kind: u16,
     pub driver_ready: u8,
-    pub reserved0: u8,
+    pub device_count: u8,
     pub raw_prod_head: u32,
     pub raw_cons_tail: u32,
     pub key_prod_head: u32,
@@ -72,14 +105,17 @@ pub struct InputDrvPortal {
     pub raw_packets: [[u8; 8]; INPUTDRV_RAW_RING_SLOTS],
     pub key_events: [KeyEvent; INPUTDRV_KEY_RING_SLOTS],
     pub ptr_events: [PointerEvent; INPUTDRV_PTR_RING_SLOTS],
+    pub device_grants: [InputDeviceGrant; INPUTDRV_MAX_DEVICES],
 }
 
 const _: () = {
     assert!(core::mem::size_of::<KeyEvent>() == 32);
     assert!(core::mem::size_of::<PointerEvent>() == 32);
+    assert!(core::mem::size_of::<InputDeviceGrant>() == 48);
     assert!(core::mem::offset_of!(InputDrvPortal, raw_packets) == INPUTPORTAL_OFF_RAW_RING);
     assert!(core::mem::offset_of!(InputDrvPortal, key_events) == INPUTPORTAL_OFF_KEY_RING);
     assert!(core::mem::offset_of!(InputDrvPortal, ptr_events) == INPUTPORTAL_OFF_PTR_RING);
+    assert!(core::mem::offset_of!(InputDrvPortal, device_grants) == INPUTPORTAL_OFF_DEV_GRANTS);
     assert!(core::mem::size_of::<InputDrvPortal>() <= INPUTDRV_SHM_BYTES);
 };
 
@@ -93,7 +129,7 @@ impl InputDrvPortal {
             grant_epoch,
             transport_kind,
             driver_ready: 0,
-            reserved0: 0,
+            device_count: 0,
             raw_prod_head: 0,
             raw_cons_tail: 0,
             key_prod_head: 0,
@@ -106,6 +142,7 @@ impl InputDrvPortal {
             raw_packets: [[0u8; 8]; INPUTDRV_RAW_RING_SLOTS],
             key_events: [KeyEvent::empty(); INPUTDRV_KEY_RING_SLOTS],
             ptr_events: [PointerEvent::empty(); INPUTDRV_PTR_RING_SLOTS],
+            device_grants: [InputDeviceGrant::EMPTY; INPUTDRV_MAX_DEVICES],
         }
     }
 }

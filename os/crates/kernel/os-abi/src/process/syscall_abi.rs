@@ -33,6 +33,13 @@ pub const KERN_SYS_IDL_CHANNEL_CALL: u64 = 23;
 pub const KERN_SYS_USER_WAIT_NOTIFY: u64 = 24;
 pub const KERN_SYS_MAX_OP: u64 = 24;
 
+/// Ring 1-only sub-operations for `ClosedSyscallOp::ProcLifecycleOp` (17).
+pub const PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE: u64 = 1;
+pub const PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT: u64 = 2;
+pub const PROC_LIFECYCLE_SUBOP_REAP_SLOT: u64 = 3;
+pub const PROC_LIFECYCLE_SUBOP_SET_FOCUS: u64 = 4;
+pub const PROC_LIFECYCLE_SUBOP_QUERY_EXIT: u64 = 5;
+
 /// Interaction channel classification for Ring 0 <-> Ring 1/2 primitives.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

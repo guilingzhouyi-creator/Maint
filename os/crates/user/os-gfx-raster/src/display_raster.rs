@@ -10,7 +10,7 @@ use os_abi::display_abi::{RasterGridParams, ScrollbarMetrics};
 use os_abi::display_geom::{DirtyRect, encode_pixel};
 
 use crate::display_packed_raster::BandPaletteCache;
-use crate::glyph_font::glyph_8x16_ref;
+use crate::glyph_font::{ascii_glyph_8x16_ref, glyph_8x16_ref};
 
 /// Write one 8-pixel monochrome glyph row into `dst` (fast blank-row skip + branchless
 /// sign-mask arithmetic for inked scanlines; auto-vectorizes cleanly on x86_64).
@@ -64,15 +64,18 @@ fn rasterize_glyph_clipped(
     drawn
 }
 
-/// Canonical clipped 8x16 ASCII text rasterizer into WB-RAM pixels (shared by approval card
-/// overlays and Ring 1 watchdog banners; compact `.text`, zero unsafe, zero heap).
+/// Band-clipped 8x16 ASCII text rasterizer into WB-RAM pixels (shared by approval card bands
+/// and Ring 1 watchdog banners; compact `.text`, zero unsafe, zero heap).
 // ALLOW_REASON: bare-metal raster helper passes pixel slice + coordinates without wrapper allocation.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_ascii_clipped(
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn draw_ascii_clipped_band(
     pixels: &mut [u32],
     fb_stride: usize,
     mut px: usize,
     py: usize,
+    band_y0: usize,
+    band_y1: usize,
     max_x: usize,
     text: &str,
     fg: u32,
@@ -83,15 +86,47 @@ pub fn draw_ascii_clipped(
         if px + gw > max_x {
             break;
         }
-        let bits = glyph_8x16_ref(u16::from(b));
+        let bits = ascii_glyph_8x16_ref(b);
         for (r, &mask) in bits.iter().enumerate() {
-            let off = (py + r) * fb_stride + px;
+            let abs_y = py + r;
+            if abs_y < band_y0 || abs_y >= band_y1 {
+                continue;
+            }
+            let off = (abs_y - band_y0) * fb_stride + px;
             if let Some(dst) = pixels.get_mut(off..off + gw) {
                 write_glyph_row_8px_outlined(dst, mask, bg, fg);
             }
         }
         px += gw;
     }
+}
+
+/// Canonical clipped 8x16 ASCII text rasterizer into WB-RAM pixels (shared by approval card
+/// overlays and Ring 1 watchdog banners; compact `.text`, zero unsafe, zero heap).
+// ALLOW_REASON: bare-metal raster helper passes pixel slice + coordinates without wrapper allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ascii_clipped(
+    pixels: &mut [u32],
+    fb_stride: usize,
+    px: usize,
+    py: usize,
+    max_x: usize,
+    text: &str,
+    fg: u32,
+    bg: u32,
+) {
+    draw_ascii_clipped_band(
+        pixels,
+        fb_stride,
+        px,
+        py,
+        0,
+        usize::MAX,
+        max_x,
+        text,
+        fg,
+        bg,
+    );
 }
 
 /// Lossless exact dirty-rectangle coalescer for ephemeral band-staged surfaces:

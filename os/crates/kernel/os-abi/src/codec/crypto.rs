@@ -124,6 +124,7 @@ impl Sha256 {
 
 /// Single 64-byte FIPS 180-4 SHA-256 block compression function (`#![no_std]`, zero `unsafe`).
 /// Uses a compact 16-word rolling schedule (zero heap, ~350 B `.text` for UEFI/Ring 0 footprint).
+#[cfg_attr(target_os = "none", inline(never))]
 pub const fn sha256_compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 16];
     let mut j = 0usize;
@@ -206,6 +207,7 @@ const fn state_to_bytes(state: [u32; 8]) -> [u8; 32] {
 }
 
 /// One-shot SHA-256 over `data` (usable in `const` evaluation and runtime).
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -215,28 +217,35 @@ pub const fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Single-block SHA-256 fastpath for `<= 55 B` inputs (0 `Sha256` framing/padding struct on stack;
 /// automatically falls back to `sha256` for `> 55 B`).
-#[inline]
+#[cfg_attr(not(target_os = "none"), inline)]
 #[must_use]
 pub const fn sha256_one_block(data: &[u8]) -> [u8; 32] {
-    if data.len() > 55 {
-        return sha256(data);
+    #[cfg(target_os = "none")]
+    {
+        sha256(data)
     }
-    let mut block = [0u8; 64];
-    let mut i = 0usize;
-    while i < data.len() {
-        block[i] = data[i];
-        i += 1;
+    #[cfg(not(target_os = "none"))]
+    {
+        if data.len() > 55 {
+            return sha256(data);
+        }
+        let mut block = [0u8; 64];
+        let mut i = 0usize;
+        while i < data.len() {
+            block[i] = data[i];
+            i += 1;
+        }
+        block[data.len()] = 0x80;
+        let bl = ((data.len() as u64) * 8).to_be_bytes();
+        let mut k = 0usize;
+        while k < 8 {
+            block[56 + k] = bl[k];
+            k += 1;
+        }
+        let mut state = H0;
+        sha256_compress_block(&mut state, &block);
+        state_to_bytes(state)
     }
-    block[data.len()] = 0x80;
-    let bl = ((data.len() as u64) * 8).to_be_bytes();
-    let mut k = 0usize;
-    while k < 8 {
-        block[56 + k] = bl[k];
-        k += 1;
-    }
-    let mut state = H0;
-    sha256_compress_block(&mut state, &block);
-    state_to_bytes(state)
 }
 
 /// Direct 2-block RFC 6962 internal node hash (`SHA-256(0x01 || left[32] || right[32])`),
@@ -298,31 +307,34 @@ pub const fn sha256_rfc6962_leaf_96(raw: &[u8; 96]) -> [u8; 32] {
 /// Domain-separated SHA-256 (`H(domain || 0x00 || data)`).
 #[must_use]
 pub const fn domain_hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
-    let total = domain.len().saturating_add(1).saturating_add(data.len());
-    if total <= 55 {
-        let mut block = [0u8; 64];
-        let mut i = 0usize;
-        while i < domain.len() {
-            block[i] = domain[i];
-            i += 1;
+    #[cfg(not(target_os = "none"))]
+    {
+        let total = domain.len().saturating_add(1).saturating_add(data.len());
+        if total <= 55 {
+            let mut block = [0u8; 64];
+            let mut i = 0usize;
+            while i < domain.len() {
+                block[i] = domain[i];
+                i += 1;
+            }
+            block[domain.len()] = 0;
+            let data_start = domain.len() + 1;
+            let mut j = 0usize;
+            while j < data.len() {
+                block[data_start + j] = data[j];
+                j += 1;
+            }
+            block[total] = 0x80;
+            let bl = ((total as u64) * 8).to_be_bytes();
+            let mut k = 0usize;
+            while k < 8 {
+                block[56 + k] = bl[k];
+                k += 1;
+            }
+            let mut state = H0;
+            sha256_compress_block(&mut state, &block);
+            return state_to_bytes(state);
         }
-        block[domain.len()] = 0;
-        let data_start = domain.len() + 1;
-        let mut j = 0usize;
-        while j < data.len() {
-            block[data_start + j] = data[j];
-            j += 1;
-        }
-        block[total] = 0x80;
-        let bl = ((total as u64) * 8).to_be_bytes();
-        let mut k = 0usize;
-        while k < 8 {
-            block[56 + k] = bl[k];
-            k += 1;
-        }
-        let mut state = H0;
-        sha256_compress_block(&mut state, &block);
-        return state_to_bytes(state);
     }
     let mut h = Sha256::new();
     h.update(domain);
@@ -332,47 +344,35 @@ pub const fn domain_hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 /// Constant-time equality for secrets (nonces, MAC comparisons).
-/// Uses branch-free 8-byte word accumulation followed by tail byte accumulation.
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff64 = 0u64;
+    let mut diff = 0u8;
     let mut i = 0usize;
+    #[cfg(not(target_os = "none"))]
     while i + 8 <= a.len() {
-        let wa = u64::from_ne_bytes([
-            a[i],
-            a[i + 1],
-            a[i + 2],
-            a[i + 3],
-            a[i + 4],
-            a[i + 5],
-            a[i + 6],
-            a[i + 7],
-        ]);
-        let wb = u64::from_ne_bytes([
-            b[i],
-            b[i + 1],
-            b[i + 2],
-            b[i + 3],
-            b[i + 4],
-            b[i + 5],
-            b[i + 6],
-            b[i + 7],
-        ]);
-        diff64 |= wa ^ wb;
+        diff |= (a[i] ^ b[i])
+            | (a[i + 1] ^ b[i + 1])
+            | (a[i + 2] ^ b[i + 2])
+            | (a[i + 3] ^ b[i + 3])
+            | (a[i + 4] ^ b[i + 4])
+            | (a[i + 5] ^ b[i + 5])
+            | (a[i + 6] ^ b[i + 6])
+            | (a[i + 7] ^ b[i + 7]);
         i += 8;
     }
-    let mut diff8 = 0u8;
     while i < a.len() {
-        diff8 |= a[i] ^ b[i];
+        diff |= a[i] ^ b[i];
         i += 1;
     }
-    (diff64 == 0) & (diff8 == 0)
+    diff == 0
 }
 
 /// Reject all-zero or single-byte-repeated entropy/nonce buffers.
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn is_entropy_healthy(bytes: &[u8]) -> bool {
     if bytes.is_empty() {

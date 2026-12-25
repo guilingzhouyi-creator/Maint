@@ -114,6 +114,7 @@ const BAREMETAL_ELF_BUILD_SCRIPTS: &[&str] = &[
     "crates/boot/os-kernel/build.rs",
     "crates/ring1/os-sysd-bin/build.rs",
     "crates/ring2/os-console-bin/build.rs",
+    "crates/ring2/os-desktop-bin/build.rs",
     "crates/ring2/os-explorer-bin/build.rs",
     "crates/drivers/os-blkdrv-bin/build.rs",
     "crates/drivers/os-inputdrv-bin/build.rs",

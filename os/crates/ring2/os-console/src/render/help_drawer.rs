@@ -1,16 +1,16 @@
 //! Multi-line color-coded `F1` schema help panel and color-split `Tab` flag metadata
 //! renderer for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
+use os_abi::ascii_fmt::copy_ascii_at;
 use os_abi::color_abi::{
     PAL_BG, PAL_LIST_SEL_BG, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_ERROR, PAL_TOK_MUTED,
     PAL_TOK_NUMBER, PAL_TOK_PARAM, PAL_TOK_STRING, PAL_TOK_TYPE,
 };
 use os_abi::constants::IDL_PARAM_REQUIRED;
-use os_abi::idl::IdlPrimitiveType;
 use os_abi::locale_abi::{MSG_F1_DEFAULT_HELP, english_default_message};
 use os_abi::utf8::str_from_fixed;
 
+use crate::completion::schema_complete::format_param_constraint;
 use crate::render::table::{access_badge_for_entry, write_fitted};
 use crate::session::interactive_console::InteractiveConsole;
 
@@ -201,27 +201,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             );
             let (mut cbuf, mut dbuf) = ([0u8; 40], [0u8; 64]);
             let (clen, dlen, is_choice) = if let Some(cat) = self.catalog.as_ref() {
-                let hints = cat.param_value_hints(&entry, &spec);
-                let desc = cat.param_description(&entry, &spec);
-                let dl = copy_ascii_at(&mut dbuf, 0, desc);
-                if !hints.is_empty() {
-                    (copy_ascii_at(&mut cbuf, 0, hints), dl, true)
-                } else if spec.prim_type == IdlPrimitiveType::Bool {
-                    (copy_ascii_at(&mut cbuf, 0, "true|false"), dl, true)
-                } else if spec.max_val > 0 && spec.max_val < u64::MAX {
-                    let p = write_u64_dec(&mut cbuf, 0, spec.min_val);
-                    let p = copy_ascii_at(&mut cbuf, p, "..=");
-                    (write_u64_dec(&mut cbuf, p, spec.max_val), dl, false)
-                } else if spec.min_val > 0 && spec.max_val == u64::MAX {
-                    let p = copy_ascii_at(&mut cbuf, 0, ">=");
-                    (write_u64_dec(&mut cbuf, p, spec.min_val), dl, false)
-                } else if spec.max_inline_len > 0 {
-                    let p = copy_ascii_at(&mut cbuf, 0, "max:");
-                    let p = write_u64_dec(&mut cbuf, p, u64::from(spec.max_inline_len));
-                    (copy_ascii_at(&mut cbuf, p, "B"), dl, false)
-                } else {
-                    (0, dl, false)
-                }
+                let dl = copy_ascii_at(&mut dbuf, 0, cat.param_description(&entry, &spec));
+                let (cl, ch) = format_param_constraint(cat, &entry, &spec, &mut cbuf);
+                (cl, dl, ch)
             } else {
                 (0, 0, false)
             };

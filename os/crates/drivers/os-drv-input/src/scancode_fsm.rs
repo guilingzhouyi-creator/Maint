@@ -4,8 +4,9 @@
 //! (`Shift/Ctrl/Alt/CapsLock`), and emits focus-generation-stamped [`KeyEvent`] frames.
 
 use os_abi::constants::{
-    KEY_CAPSLOCK, KEY_ENTER, KEY_LALT, KEY_LCTRL, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CAPS,
-    KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_RSHIFT, KEY_TAB,
+    KEY_CAPSLOCK, KEY_ENTER, KEY_LALT, KEY_LCTRL, KEY_LSHIFT, KEY_LSUPER, KEY_MOD_ALT,
+    KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_MOD_SUPER, KEY_RALT, KEY_RSHIFT, KEY_RSUPER,
+    KEY_TAB,
 };
 use os_abi::input::ps2_emergency::ps2_e0_scancode_to_keycode;
 use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers, ps2_set1_to_ascii};
@@ -31,18 +32,21 @@ const fn build_e0_keycode_lut() -> [u16; 128] {
     lut
 }
 
-const fn build_mod_bit_lut() -> [u8; 64] {
-    let mut lut = [0u8; 64];
+const fn build_mod_bit_lut() -> [u8; 128] {
+    let mut lut = [0u8; 128];
     lut[KEY_LSHIFT as usize] = KEY_MOD_SHIFT;
     lut[KEY_RSHIFT as usize] = KEY_MOD_SHIFT;
     lut[KEY_LCTRL as usize] = KEY_MOD_CTRL;
     lut[KEY_LALT as usize] = KEY_MOD_ALT;
+    lut[KEY_RALT as usize] = KEY_MOD_ALT;
+    lut[KEY_LSUPER as usize] = KEY_MOD_SUPER;
+    lut[KEY_RSUPER as usize] = KEY_MOD_SUPER;
     lut[KEY_CAPSLOCK as usize] = KEY_MOD_CAPS;
     lut
 }
 
 static E0_KEYCODE_LUT: [u16; 128] = build_e0_keycode_lut();
-static MOD_BIT_LUT: [u8; 64] = build_mod_bit_lut();
+static MOD_BIT_LUT: [u8; 128] = build_mod_bit_lut();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ExtState {
@@ -185,7 +189,7 @@ impl ScancodeSet1Fsm {
 
     #[inline(always)]
     fn update_modifiers(&mut self, keycode: u16, released: bool) {
-        if keycode >= 64 {
+        if keycode >= 128 {
             return;
         }
         let bit = MOD_BIT_LUT[usize::from(keycode)];

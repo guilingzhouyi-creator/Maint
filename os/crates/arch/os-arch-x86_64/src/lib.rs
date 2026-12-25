@@ -25,6 +25,7 @@ pub mod simd;
 pub mod sync;
 pub mod time;
 pub mod trap;
+pub mod user_vspace;
 
 pub use arch::X86_64Arch;
 pub use cpu::CpuFeatures;

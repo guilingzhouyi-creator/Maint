@@ -8,35 +8,36 @@ EXPLORER_VMA = 0x0000008000500000;
 
 PHDRS
 {
-    text   PT_LOAD FLAGS(5); /* PF_R | PF_X (strictly non-writable) */
-    rodata PT_LOAD FLAGS(4); /* PF_R        (strictly non-writable, non-executable) */
-    data   PT_LOAD FLAGS(6); /* PF_R | PF_W (strictly non-executable) */
+    rodata PT_LOAD FLAGS(4) FILEHDR PHDRS; /* PF_R        (strictly non-writable, non-executable) */
+    text   PT_LOAD FLAGS(5);               /* PF_R | PF_X (strictly non-writable) */
+    data   PT_LOAD FLAGS(6);               /* PF_R | PF_W (strictly non-executable) */
 }
 
 SECTIONS
 {
     . = EXPLORER_VMA;
+    . = EXPLORER_VMA + SIZEOF_HEADERS;
+
+    .rodata :
+    {
+        *(.rodata .rodata.*)
+        *(.data.rel.ro .data.rel.ro.*)
+        *(.got .got.*)
+    } :rodata
+    . = ALIGN(4096);
 
     .text ALIGN(4096) :
     {
         *(.text._start)
         *(.text .text.*)
-        . = ALIGN(4096);
     } :text
-
-    .rodata ALIGN(4096) :
-    {
-        *(.rodata .rodata.*)
-        *(.data.rel.ro .data.rel.ro.*)
-        *(.got .got.*)
-        . = ALIGN(4096);
-    } :rodata
+    . = ALIGN(4096);
 
     .data ALIGN(4096) :
     {
         *(.data .data.*)
-        . = ALIGN(4096);
     } :data
+    . = ALIGN(4096);
 
     .bss ALIGN(4096) :
     {

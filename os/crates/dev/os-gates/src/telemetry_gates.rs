@@ -170,3 +170,48 @@ pub(crate) fn check_no_blocking_modal_or_string_decision(
         }
     }
 }
+
+/// Gate #31 (`OS_DEV_PROD_ISOLATION_STRICT`):
+/// - Enforces compile-time `dev-mode` feature gating on selfcheck/probe harnesses so production
+///   packaging (`--no-default-features`) contains 0 dev/selfcheck code.
+/// - Enforces boot-time `boot_dev_mode` lockdown preventing `settings.set --profile dev` in Production Mode.
+pub(crate) fn check_dev_prod_isolation_strict(os_root: &Path, out: &mut Vec<GateViolation>) {
+    let required_pairs: &[(&str, &str)] = &[
+        ("crates/user/os-user-rt/Cargo.toml", "dev-mode = []"),
+        (
+            "crates/ring1/os-sysd-bin/Cargo.toml",
+            "dev-mode = [\"os-user-rt/dev-mode\"]",
+        ),
+        (
+            "crates/ring2/os-console-bin/Cargo.toml",
+            "dev-mode = [\"os-user-rt/dev-mode\"]",
+        ),
+        (
+            "crates/ring2/os-desktop-bin/Cargo.toml",
+            "dev-mode = [\"os-user-rt/dev-mode\"]",
+        ),
+        (
+            "crates/user/os-user-rt/src/app_rt.rs",
+            "#[cfg(feature = \"dev-mode\")]",
+        ),
+        (
+            "crates/ring1/os-sysd-bin/src/lib.rs",
+            "#[cfg(feature = \"dev-mode\")]",
+        ),
+        (
+            "crates/ring1/os-sysd-bin/src/providers/ops_ext_mut.rs",
+            "if !self.boot_dev_mode",
+        ),
+    ];
+    for &(rel, needle) in required_pairs {
+        let raw = fs::read_to_string(os_root.join(rel)).unwrap_or_default();
+        if !raw.contains(needle) {
+            out.push(GateViolation {
+                code: "OS_DEV_PROD_ISOLATION_STRICT",
+                file: rel.to_owned(),
+                line: 1,
+                message: format!("Missing required Dev/Prod isolation guard `{needle}`."),
+            });
+        }
+    }
+}

@@ -43,6 +43,9 @@ impl<A: Ring2AppCore> Ring2AppCore for HeadlessApp<A> {
     fn on_pointer_event(&mut self, ev: PointerEvent, now_tick: u64) {
         self.0.on_pointer_event(ev, now_tick);
     }
+    fn on_post_input_batch(&mut self, host: &mut Ring2LoopHost<'_>) {
+        self.0.on_post_input_batch(host);
+    }
     fn on_idle_tick(&mut self, now_tick: u64) -> bool {
         self.0.on_idle_tick(now_tick)
     }

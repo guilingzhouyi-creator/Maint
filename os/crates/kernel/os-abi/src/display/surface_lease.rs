@@ -16,6 +16,13 @@ use crate::error::KernelErrorCode;
 pub const SURFACE_LEASE_MAX_OCCLUDERS: usize = 4;
 /// Maximum active client surface leases synced per epoch in Domain B (`4 x 48 B + 64 B = 256 B`).
 pub const SURFACE_LEASE_SYNC_MAX_SLOTS: usize = 4;
+/// Flag bits packed in `SurfaceLease::active` (preserves exact 48 B ABI layout).
+pub const SURFACE_LEASE_FLAG_ACTIVE: u8 = 1 << 0;
+/// Client coordinates in `ConsoleDirtyBatch` are window-local `(0..clip_rect.width, 0..clip_rect.height)`
+/// and translated by `(clip_rect.x, clip_rect.y)` in Ring 0 before hardware clipping.
+pub const SURFACE_LEASE_FLAG_WINDOW_LOCAL: u8 = 1 << 1;
+/// Client surface currently holds interactive focus.
+pub const SURFACE_LEASE_FLAG_FOCUSED: u8 = 1 << 2;
 
 /// Ring 1 -> Ring 0 hardware clipping lease for one visible client surface.
 #[repr(C)]
@@ -52,7 +59,15 @@ impl SurfaceLease {
     #[inline(always)]
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.active != 0 && self.owner_pid != 0 && !self.clip_rect.is_empty()
+        (self.active & SURFACE_LEASE_FLAG_ACTIVE) != 0
+            && self.owner_pid != 0
+            && !self.clip_rect.is_empty()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_window_local(&self) -> bool {
+        (self.active & SURFACE_LEASE_FLAG_WINDOW_LOCAL) != 0
     }
 
     pub fn push_occluder(&mut self, rect: DirtyRect) -> bool {
@@ -67,22 +82,10 @@ impl SurfaceLease {
 }
 
 #[inline(never)]
-fn push_clipped_strip(
-    dst: &mut [DirtyRect; 16],
-    next_n: &mut usize,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-) {
+fn push_clipped_strip(dst: &mut [DirtyRect; 16], next_n: &mut usize, rect: DirtyRect) {
     let idx = *next_n;
-    if w != 0 && h != 0 && idx < 16 {
-        dst[idx] = DirtyRect {
-            x: x as u16,
-            y: y as u16,
-            width: w as u16,
-            height: h as u16,
-        };
+    if !rect.is_empty() && idx < 16 {
+        dst[idx] = rect;
         *next_n = idx + 1;
     }
 }
@@ -109,77 +112,73 @@ pub fn clip_rect_against_lease(
         out[0] = base;
         return 1;
     }
-    let mut bufs = [[DirtyRect::default(); 16]; 2];
-    let mut active_buf = 0usize;
-    bufs[0][0] = base;
+    let mut cur = [DirtyRect::ZERO; 16];
+    let mut nxt = [DirtyRect::ZERO; 16];
+    cur[0] = base;
     let mut cur_n = 1usize;
     for occ in &lease.occluders[..occ_n] {
         if occ.is_empty() {
             continue;
         }
-        let next_buf = active_buf ^ 1;
         let mut next_n = 0usize;
-        let mut rect_idx = 0usize;
-        while rect_idx < cur_n {
-            let r = bufs[active_buf][rect_idx & 15];
+        for &r in &cur[..cur_n] {
             let inter = r.intersect(*occ);
-            let dst_buf = &mut bufs[next_buf];
             if inter.is_empty() {
-                push_clipped_strip(
-                    dst_buf,
-                    &mut next_n,
-                    r.x as u32,
-                    r.y as u32,
-                    r.width as u32,
-                    r.height as u32,
-                );
+                push_clipped_strip(&mut nxt, &mut next_n, r);
             } else {
-                let (sx0, sy0, sx1, sy1) = (r.x as u32, r.y as u32, r.right(), r.bottom());
-                let (ix0, inter_y0, ix1, inter_y1) = (
-                    inter.x as u32,
-                    inter.y as u32,
-                    inter.right(),
-                    inter.bottom(),
+                let (sx0, sy0, sx1, sy1) = (r.x, r.y, r.right() as u16, r.bottom() as u16);
+                let (clip_x0, clip_y0, clip_x1, clip_y1) = (
+                    inter.x,
+                    inter.y,
+                    inter.right() as u16,
+                    inter.bottom() as u16,
                 );
-                push_clipped_strip(dst_buf, &mut next_n, sx0, sy0, sx1 - sx0, inter_y0 - sy0);
-                push_clipped_strip(
-                    dst_buf,
-                    &mut next_n,
-                    sx0,
-                    inter_y1,
-                    sx1 - sx0,
-                    sy1 - inter_y1,
-                );
-                push_clipped_strip(
-                    dst_buf,
-                    &mut next_n,
-                    sx0,
-                    inter_y0,
-                    ix0 - sx0,
-                    inter_y1 - inter_y0,
-                );
-                push_clipped_strip(
-                    dst_buf,
-                    &mut next_n,
-                    ix1,
-                    inter_y0,
-                    sx1 - ix1,
-                    inter_y1 - inter_y0,
-                );
+                let pieces = [
+                    DirtyRect {
+                        x: sx0,
+                        y: sy0,
+                        width: sx1 - sx0,
+                        height: clip_y0 - sy0,
+                    },
+                    DirtyRect {
+                        x: sx0,
+                        y: clip_y1,
+                        width: sx1 - sx0,
+                        height: sy1 - clip_y1,
+                    },
+                    DirtyRect {
+                        x: sx0,
+                        y: clip_y0,
+                        width: clip_x0 - sx0,
+                        height: clip_y1 - clip_y0,
+                    },
+                    DirtyRect {
+                        x: clip_x1,
+                        y: clip_y0,
+                        width: sx1 - clip_x1,
+                        height: clip_y1 - clip_y0,
+                    },
+                ];
+                for p in pieces {
+                    push_clipped_strip(&mut nxt, &mut next_n, p);
+                }
             }
-            rect_idx += 1;
         }
-        active_buf = next_buf;
         cur_n = next_n;
         if cur_n == 0 {
             return 0;
         }
+        let mut copy_idx = 0usize;
+        while copy_idx < cur_n {
+            cur[copy_idx] = nxt[copy_idx];
+            copy_idx += 1;
+        }
     }
     let n = cur_n.min(out.len());
-    let mut out_idx = 0usize;
-    while out_idx < n {
-        out[out_idx] = bufs[active_buf][out_idx & 15];
-        out_idx += 1;
+    let mut oi = 0usize;
+    while oi < n {
+        out[oi] = cur[oi];
+        oi += 1;
     }
     n
 }
@@ -325,7 +324,17 @@ pub struct SurfaceLeaseSyncSlot {
     pub lease_count: AtomicU32,
     /// Non-zero once Ring 1's watchdog confirms Ring 2 acknowledged a forced rerender epoch `>= 2`.
     pub watchdog_rerender_acked: AtomicU32,
-    pub reserved0: [u32; 12],
+    /// Domain B Ring 1 -> Ring 0 global hotkey enable mask (`GLOBAL_HOTKEY_BIT_*`).
+    pub global_hotkey_mask: AtomicU32,
+    /// Ring 1 -> Ring 0 session mirror word 0 (`mode | flags<<8 | hotkey_mode<<16 | consoles<<24`).
+    pub session_state_lo: AtomicU32,
+    /// Ring 1 -> Ring 0 session mirror word 1 (`focused_pid | desktop_pid<<16`).
+    pub session_pids: AtomicU32,
+    /// Ring 1 -> Ring 0 viewport scaling word 0 (`canvas_ratio_permille | window_w_permille<<16`).
+    pub viewport_scale_lo: AtomicU32,
+    /// Ring 1 -> Ring 0 viewport scaling word 1 (`window_h_permille | ui_scale_x100<<16`).
+    pub viewport_scale_hi: AtomicU32,
+    pub reserved0: [u32; 7],
     pub leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
 }
 
@@ -346,7 +355,12 @@ impl SurfaceLeaseSyncSlot {
             trusted_modal_active: AtomicU32::new(0),
             lease_count: AtomicU32::new(0),
             watchdog_rerender_acked: AtomicU32::new(0),
-            reserved0: [0; 12],
+            global_hotkey_mask: AtomicU32::new(0),
+            session_state_lo: AtomicU32::new(0),
+            session_pids: AtomicU32::new(0),
+            viewport_scale_lo: AtomicU32::new(0),
+            viewport_scale_hi: AtomicU32::new(0),
+            reserved0: [0; 7],
             leases: [SurfaceLease::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS],
         }
     }
@@ -409,5 +423,27 @@ impl SurfaceLeaseSyncSlot {
     #[inline(always)]
     pub fn mark_watchdog_rerender_acked(&self) {
         self.watchdog_rerender_acked.store(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn publish_session_mirror(&self, hk: u32, lo: u32, pids: u32, sc_lo: u32, sc_hi: u32) {
+        self.global_hotkey_mask.store(hk, Ordering::Release);
+        self.session_state_lo.store(lo, Ordering::Release);
+        self.session_pids.store(pids, Ordering::Release);
+        self.viewport_scale_lo.store(sc_lo, Ordering::Release);
+        self.viewport_scale_hi.store(sc_hi, Ordering::Release);
+    }
+
+    /// Read Ring 1 session/desktop config mirror words on Ring 0 (`(hotkey, lo, pids, sc_lo, sc_hi)`).
+    #[inline]
+    #[must_use]
+    pub fn read_session_mirror(&self) -> (u32, u32, u32, u32, u32) {
+        (
+            self.global_hotkey_mask.load(Ordering::Acquire),
+            self.session_state_lo.load(Ordering::Acquire),
+            self.session_pids.load(Ordering::Acquire),
+            self.viewport_scale_lo.load(Ordering::Acquire),
+            self.viewport_scale_hi.load(Ordering::Acquire),
+        )
     }
 }

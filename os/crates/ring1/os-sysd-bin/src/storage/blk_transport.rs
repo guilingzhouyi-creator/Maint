@@ -87,6 +87,7 @@ pub struct IsolatedBlkDrvPort<'a> {
 }
 
 impl<'a> IsolatedBlkDrvPort<'a> {
+    #[cfg_attr(target_os = "none", inline(never))]
     fn bind_and_start(portal: &'a mut Ring1PortalView) -> Result<Self, KernelErrorCode> {
         let epoch = sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_BIND, 0, 0);
         if epoch == 0 || epoch == u64::MAX {
@@ -120,6 +121,7 @@ impl<'a> IsolatedBlkDrvPort<'a> {
         })
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     fn submit_cmd(
         &mut self,
         op: u32,
@@ -240,6 +242,8 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
 /// Non-destructively bind an isolated CPL3 `BLKDRV.ELF` disk during interactive boot, probe GPT/MBR
 /// partitions, keep its persistent [`BlkDrvHandle`] and recovered [`BlockPoolStore`] alive in
 /// `SYSD_STATE`, and register its real geometry/generation into `volumes`.
+#[cold]
+#[inline(never)]
 pub fn probe_and_seed_online_volumes(
     portal: &mut Ring1PortalView,
     volumes: &mut MemoryVolumeTable<8, 16>,
@@ -287,27 +291,102 @@ pub fn probe_and_seed_online_volumes(
     }))
 }
 
-/// Supervise isolated CPL3 `BLKDRV.ELF` (`CR3 #3`), prove cold-reboot `SuperblockRecord` + `CommitLog`
-/// SHA-256 persistence, and verify Ring 0 fault containment + automatic Ring 1 driver restart.
-pub fn run_boot_block_persistence_probe(portal: &mut Ring1PortalView) {
-    if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1 {
-        return;
-    }
-    if portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err() {
-        return;
-    }
+/// Shared verified object read from `BLKDRV.ELF`.
+#[inline(never)]
+pub fn read_blk_object(
+    portal: &mut Ring1PortalView,
+    storage: &mut SysdStorageState,
+    obj_id: u64,
+    dst: &mut [u8],
+) -> Option<usize> {
+    storage
+        .blk_handle
+        .with_port(portal, |b| {
+            storage.blk_store.read_verified_object(b, obj_id, dst)
+        })?
+        .ok()
+}
 
+/// Shared durable CoW object write to `BLKDRV.ELF` + `FLUSH`.
+#[inline(never)]
+pub fn put_blk_object(
+    portal: &mut Ring1PortalView,
+    storage: &mut SysdStorageState,
+    obj_id: u64,
+    src: &[u8],
+) -> bool {
+    storage
+        .blk_handle
+        .with_port(portal, |b| {
+            (storage.blk_store.gen_epoch() != 0 || storage.blk_store.format_fresh(b).is_ok())
+                && storage.blk_store.put_durable_object(b, obj_id, src).is_ok()
+        })
+        .unwrap_or(false)
+}
+
+pub fn load_system_settings(
+    portal: &mut Ring1PortalView,
+    storage: &mut SysdStorageState,
+) -> Option<os_abi::system_settings::SystemSettingsBlob> {
+    let mut raw = [0u8; 64];
+    let n = read_blk_object(
+        portal,
+        storage,
+        os_abi::system_settings::SYSTEM_SETTINGS_OBJ_ID,
+        &mut raw,
+    )?;
+    os_abi::system_settings::SystemSettingsBlob::decode_bytes(&raw[..n]).ok()
+}
+
+pub fn persist_system_settings(
+    portal: &mut Ring1PortalView,
+    storage: &mut SysdStorageState,
+    blob: &os_abi::system_settings::SystemSettingsBlob,
+) -> bool {
+    let bytes = blob.normalized().seal().encode_bytes();
+    put_blk_object(
+        portal,
+        storage,
+        os_abi::system_settings::SYSTEM_SETTINGS_OBJ_ID,
+        &bytes,
+    )
+}
+
+#[inline(never)]
+fn verify_probe_obj(
+    pool: &BlockPoolStore<16>,
+    blk: &mut IsolatedBlkDrvPort<'_>,
+    id: u64,
+    exp: &[u8],
+) -> bool {
+    let mut rbuf = [0u8; 64];
+    pool.read_verified_object(blk, id, &mut rbuf)
+        .is_ok_and(|n| &rbuf[..n] == exp)
+}
+
+/// Supervise `BLKDRV.ELF`, prove cold-reboot persistence, and verify Ring 0 fault containment.
+#[cold]
+#[inline(never)]
+pub fn run_boot_block_persistence_probe(portal: &mut Ring1PortalView) {
+    if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1
+        || portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err()
+    {
+        return;
+    }
     let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
         return;
     };
     let mut pool = BlockPoolStore::<16>::new(BOOT_PERSIST_POOL_UUID);
-    let mut read_buf = [0u8; 64];
-
+    let mut marker: Option<u64> = None;
+    let (id1, p1, id2, p2_pl) = (
+        BOOT_SELFCHECK_PRIMARY_OBJ_ID,
+        BOOT_SELFCHECK_PRIMARY_PAYLOAD,
+        BOOT_SELFCHECK_RESTART_OBJ_ID,
+        BOOT_SELFCHECK_RESTART_PAYLOAD,
+    );
     if let Ok(rep) = pool.recover_from_disk(&mut blk)
         && rep.recovered_records >= 1
-        && let Ok(n) =
-            pool.read_verified_object(&mut blk, BOOT_SELFCHECK_PRIMARY_OBJ_ID, &mut read_buf)
-        && &read_buf[..n] == BOOT_SELFCHECK_PRIMARY_PAYLOAD
+        && verify_probe_obj(&pool, &mut blk, id1, p1)
     {
         let _ = sys_driver_grant_bind(
             SLOT_BLKDRV,
@@ -315,92 +394,46 @@ pub fn run_boot_block_persistence_probe(portal: &mut Ring1PortalView) {
             BLKDRV_MARKER_PERSIST_RECOVER,
             0,
         );
-
-        // Mode 5 isolation proof on Boot #2: inject a real `#PF` inside `BLKDRV.ELF` (`CR3 #3`),
-        // observe Ring 0 fault containment (`DomainFault` upcall + PCI Bus Master & VT-d revocation),
-        // enforce restart budget, re-bind `BLKDRV.ELF` (`grant_epoch += 1`), and verify post-restart
-        // SHA-256 read + durable write!
         if rep.recovered_records == 1 {
-            let fault_wake = blk
+            if blk
                 .submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None)
-                .unwrap_or(0);
-            if fault_wake == SYSD_WAKE_DRIVER_FAULT {
-                let mut saw_fault_upcall = false;
+                .unwrap_or(0)
+                == SYSD_WAKE_DRIVER_FAULT
+            {
+                let mut saw_fault = false;
                 while let Some(ev) = portal.poll_upcall_event() {
-                    if ev.validate().is_ok() && ev.kind == KernelUpcallKind::DomainFault as u16 {
-                        saw_fault_upcall = true;
-                    }
+                    saw_fault |=
+                        ev.validate().is_ok() && ev.kind == KernelUpcallKind::DomainFault as u16;
                 }
                 let restarts = portal.with_regions(|r| {
                     r.blkdrv_shm
                         .map_or(MAX_DRIVER_RESTARTS, |(h, _)| h.restart_count)
                 });
-                if saw_fault_upcall
+                if saw_fault
                     && restarts < MAX_DRIVER_RESTARTS
-                    && let Ok(mut restarted) = IsolatedBlkDrvPort::bind_and_start(portal)
-                    && restarted.grant_epoch >= 2
+                    && let Ok(mut rb) = IsolatedBlkDrvPort::bind_and_start(portal)
+                    && rb.grant_epoch >= 2
                 {
-                    let mut p2 = BlockPoolStore::<16>::new(BOOT_PERSIST_POOL_UUID);
-                    if p2.recover_from_disk(&mut restarted).is_ok()
-                        && let Ok(n1) = p2.read_verified_object(
-                            &mut restarted,
-                            BOOT_SELFCHECK_PRIMARY_OBJ_ID,
-                            &mut read_buf,
-                        )
-                        && &read_buf[..n1] == BOOT_SELFCHECK_PRIMARY_PAYLOAD
-                        && p2
-                            .put_durable_object(
-                                &mut restarted,
-                                BOOT_SELFCHECK_RESTART_OBJ_ID,
-                                BOOT_SELFCHECK_RESTART_PAYLOAD,
-                            )
-                            .is_ok()
-                        && let Ok(n2) = p2.read_verified_object(
-                            &mut restarted,
-                            BOOT_SELFCHECK_RESTART_OBJ_ID,
-                            &mut read_buf,
-                        )
-                        && &read_buf[..n2] == BOOT_SELFCHECK_RESTART_PAYLOAD
+                    pool = BlockPoolStore::<16>::new(BOOT_PERSIST_POOL_UUID);
+                    if pool.recover_from_disk(&mut rb).is_ok()
+                        && verify_probe_obj(&pool, &mut rb, id1, p1)
+                        && pool.put_durable_object(&mut rb, id2, p2_pl).is_ok()
+                        && verify_probe_obj(&pool, &mut rb, id2, p2_pl)
                     {
-                        let _ = sys_driver_grant_bind(
-                            SLOT_BLKDRV,
-                            DRV_GRANT_CMD_LOG_MARKER,
-                            BLKDRV_MARKER_DRIVER_RESTART,
-                            0,
-                        );
+                        marker = Some(BLKDRV_MARKER_DRIVER_RESTART);
                     }
                 }
             }
-        } else if rep.recovered_records >= 2
-            && let Ok(n2) =
-                pool.read_verified_object(&mut blk, BOOT_SELFCHECK_RESTART_OBJ_ID, &mut read_buf)
-            && &read_buf[..n2] == BOOT_SELFCHECK_RESTART_PAYLOAD
-        {
-            // Boot #3 verified BOTH pre-crash AND post-restart objects survived cold reboot!
-            let _ = sys_driver_grant_bind(
-                SLOT_BLKDRV,
-                DRV_GRANT_CMD_LOG_MARKER,
-                BLKDRV_MARKER_DRIVER_RESTART,
-                0,
-            );
+        } else if rep.recovered_records >= 2 && verify_probe_obj(&pool, &mut blk, id2, p2_pl) {
+            marker = Some(BLKDRV_MARKER_DRIVER_RESTART);
         }
     } else if pool.format_fresh(&mut blk).is_ok()
-        && pool
-            .put_durable_object(
-                &mut blk,
-                BOOT_SELFCHECK_PRIMARY_OBJ_ID,
-                BOOT_SELFCHECK_PRIMARY_PAYLOAD,
-            )
-            .is_ok()
-        && let Ok(n) =
-            pool.read_verified_object(&mut blk, BOOT_SELFCHECK_PRIMARY_OBJ_ID, &mut read_buf)
-        && &read_buf[..n] == BOOT_SELFCHECK_PRIMARY_PAYLOAD
+        && pool.put_durable_object(&mut blk, id1, p1).is_ok()
+        && verify_probe_obj(&pool, &mut blk, id1, p1)
     {
-        let _ = sys_driver_grant_bind(
-            SLOT_BLKDRV,
-            DRV_GRANT_CMD_LOG_MARKER,
-            BLKDRV_MARKER_PERSIST_WRITE,
-            0,
-        );
+        marker = Some(BLKDRV_MARKER_PERSIST_WRITE);
+    }
+    if let Some(mk) = marker {
+        let _ = sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_LOG_MARKER, mk, 0);
     }
 }

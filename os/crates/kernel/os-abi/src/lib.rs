@@ -27,7 +27,8 @@ pub use codec::{
 };
 pub(crate) use codec::{codec_bytes, locale_messages};
 pub use display::{
-    color_abi, compositor_abi, display_abi, display_geom, focus_lease, stream_abi, surface_lease,
+    color_abi, compositor_abi, display_abi, display_geom, display_scale, focus_lease,
+    render_partition, stream_abi, surface_lease,
 };
 pub(crate) use driver::driver_id;
 pub use driver::{
@@ -38,14 +39,16 @@ pub use idl::{catalog_view, typed_table_reply};
 pub use input::{input_abi, pointer_abi, ps2_emergency};
 pub(crate) use ipc::plan_fsm;
 pub use ipc::{
-    async_abi, batch_ipc, bus_frame, bus_payload, bus_reply, console_shm, descriptors, fast_ipc,
-    lease, native_bus, operation_abi, pipe_stage_abi, pipeline_abi, service_channel, upcall_abi,
+    async_abi, batch_ipc, bus_frame, bus_payload, bus_reply, client_mailbox, console_shm,
+    descriptors, fast_ipc, lease, native_bus, operation_abi, pipe_stage_abi, pipeline_abi,
+    public_notify, service_channel, upcall_abi,
 };
 pub(crate) use process::init_proc_abi;
 pub use process::{
-    addressing, arch_port, boot, boot_handoff, boot_info, cap_obj, fast_status, firmware_abi,
-    page_grant, proc_snapshot, procmgr_abi, pt_xray, rescue_diag, rescue_port, runtime_telemetry,
-    sys_log, syscall_abi, thread_abi, topology,
+    addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, fast_status,
+    firmware_abi, kernel_diag, mem_monitor, page_grant, proc_snapshot, procmgr_abi, pt_xray,
+    rescue_diag, rescue_port, runtime_telemetry, sys_config, sys_log, syscall_abi, system_settings,
+    thread_abi, topology,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -94,6 +97,11 @@ pub use boot_handoff::{
     UefiExitBootServicesMachine, UefiExitState, normalize_memory_map, validate_acpi_rsdp_v2,
     validate_acpi_sdt_table, validate_boot_info_with_memmap, validate_elf_wx_segments,
 };
+pub use boot_image_catalog::{
+    ABI_BOOT_IMAGE_CATALOG_MAGIC, BOOT_IMAGE_CATALOG_CAP, BOOT_IMAGE_ID_CONSOLE,
+    BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV, BootImageCatalog,
+    BootImageEntry,
+};
 pub use boot_info::{FirmwareAttest, HwTopologyDesc, KernelBootInfo};
 pub use bus_frame::{BusFrameHeader, OperationManifest, Ring0ClientPort};
 pub use bus_payload::{
@@ -103,6 +111,11 @@ pub use bus_payload::{
 pub use bus_reply::{BusReplyHeader, CapTransferDesc};
 pub use cap_obj::{CapSlotDesc, rights_mask_allowed_for_kind};
 pub use catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
+pub use client_mailbox::{
+    ClientControlMailbox, MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE,
+    MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_TOGGLE_QUICK_MENU, MAILBOX_EVENT_WINDOW_RESIZED,
+    MAILBOX_WIN_FLAG_BAR_VISIBLE, MAILBOX_WIN_FLAG_FOCUSED, MAILBOX_WIN_FLAG_WINDOWED,
+};
 pub use codec::crc32c::{
     Crc32cHasher, crc32c_abi, crc32c_const, crc32c_step_u32, crc32c_step_u64, crc32c_update,
     crc32c_update_const, is_all_zero, is_all_zero_fast, pack_u64_pair, ranges_overlap_u64,
@@ -119,8 +132,9 @@ pub use color_abi::{
     sanitize_display_byte,
 };
 pub use compositor_abi::{
-    CONSOLE_PORTAL_FLAG_ALL, CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP,
-    CONSOLE_PORTAL_FLAG_INTERACTIVE, CONSOLE_PORTAL_FLAG_SELFCHECK, CompositorLayerKind,
+    CONSOLE_PORTAL_FLAG_ALL, CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_DESKTOP_SHELL,
+    CONSOLE_PORTAL_FLAG_DEV_MODE, CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE,
+    CONSOLE_PORTAL_FLAG_SELFCHECK, CONSOLE_PORTAL_FLAG_WINDOWED, CompositorLayerKind,
     ConsoleShmPortalHeader, INIT_USER_FLAG_ALL, INIT_USER_FLAG_INTERACTIVE,
     INIT_USER_FLAG_SELFCHECK, InitUserProcessDesc, SURFACE_CAP_TRUSTED_OVERLAY,
     SURFACE_LAYER_FLAG_ALL, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
@@ -146,6 +160,11 @@ pub use display_abi::{
     BootFramebufferDesc, DirtyRect, DisplaySurfaceGrant, PackedCell, PackedGridBandParams,
     RasterGridParams, ScrollbarMetrics, SurfaceCommitReq, encode_pixel,
 };
+pub use display_scale::{
+    CANVAS_RATIO_DEFAULT_PERMILLE, CANVAS_RATIO_MIN_PERMILLE, ConsoleCellMetrics,
+    DesktopViewportLayout, DisplayScaleMetrics, WINDOW_HEIGHT_DEFAULT_PERMILLE,
+    WINDOW_RATIO_MIN_PERMILLE, WINDOW_WIDTH_DEFAULT_PERMILLE, safe_band_height_px,
+};
 pub use dma_nvme::{DmaSgEntry, IommuMapDesc};
 pub use driver_grant::{
     DRIVER_GRANT_FLAG_ALL, DRIVER_GRANT_FLAG_HAS_DMA, DRIVER_GRANT_FLAG_HAS_IRQ,
@@ -158,6 +177,11 @@ pub use driver_loop::{
 pub use driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 pub use error::KernelErrorCode;
 pub use fast_ipc::{FastIpcCapCall, FastIpcReply};
+pub use fast_status::{
+    SESSION_FLAG_BOTTOM_BAR_VISIBLE, SESSION_FLAG_COMPACT_AGENT_OUTPUT,
+    SESSION_FLAG_CONSOLE_FULLSCREEN, SESSION_FLAG_DESKTOP_ALIVE, SESSION_FLAG_DEV_PROFILE_ACTIVE,
+    SESSION_FLAG_QUICK_MENU_OPEN, SessionModeKind,
+};
 pub use firmware_abi::{
     FW_SNAPSHOT_DEFAULT_MAX_NODES, FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort,
     KernelFirmwareSnapshot,
@@ -174,14 +198,19 @@ pub use gpudrv_shm::{
 pub use hw_inventory_snapshot::{
     HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,
 };
+pub use idl::session_filter::{
+    complete_with_lcp_in_session, complete_with_lcp_in_session_profile,
+    is_contract_visible_in_session, is_contract_visible_in_session_profile,
+    is_entry_visible_in_session, is_entry_visible_in_session_profile,
+};
 pub use idl::{
     IdlCell, IdlColumnDesc, IdlDecodedField, IdlEffectMask, IdlFieldValue, IdlMessageHeader,
     IdlOpContract, IdlParamSpec, IdlPrimitiveType, IdlResultTable, IdlWireReader, IdlWireWriter,
     copy_fixed_ascii,
 };
 pub use input_abi::{
-    InputQueueGrant, KeyAction, KeyCode, KeyEvent, KeyModifiers, ps2_set1_to_ascii,
-    serial_byte_to_key_event,
+    InputQueueGrant, KeyAction, KeyCode, KeyEvent, KeyModifiers, match_global_hotkey,
+    ps2_set1_to_ascii, serial_byte_to_key_event,
 };
 pub use ipc::descriptors::{
     EndpointDesc, FaultFrame, IpcBufferDesc, MsgTag, NotificationDesc, ReplyDesc,
@@ -198,6 +227,11 @@ pub use locale_abi::{
     OverlayLocaleCatalog, ShmLocaleStagingBuffer, encode_locale_pack_v1, english_default_message,
 };
 pub use lockfree::{AtomicBitPool64, CachePadded, SeqLockWords};
+pub use mem_monitor::{
+    KernelMemEventKind, KernelMemMonitorRing, KernelMemMonitorSummary, KernelMemSample,
+    MEM_MONITOR_RING_SLOTS, PSI_EXP_10S, PSI_EXP_60S, PSI_EXP_300S, PSI_FIXED_ONE,
+    classify_pressure_2048, psi_ewma_step_2048,
+};
 pub use mpsc_ring::{MPSC_MAX_CAPACITY, MpscBatchRing, MpscEnqueueOutcome};
 pub use name_index::{NameBucketIndex128, fnv1a32_bucket_128, inline_prefix4, inline_prefix4_mask};
 pub use native_bus::{
@@ -225,9 +259,11 @@ pub use pointer_abi::{
 pub use policy::{BudgetContextDesc, PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
 pub use policy_desc::{SVC_POLICY_DESC_BYTES, StaticPolicyDesc};
 pub use ports::{
-    BlockCachePort, CpuTopologyProbePort, EventLogSinkPort, GpuQueuePort, HardwareEnumeratorPort,
-    LogSeverity, MemoryPressureLevel, PageTableInspectorPort, PageTableWalkTrace,
-    PurposeEnforcerPort, RenderBackendPort, SchedulerPolicyPort,
+    BlockCachePort, CompositorPartitionPort, CpuTopologyProbePort, EventLogSinkPort,
+    ExposedPartitionDamage, GpuQueuePort, HardwareEnumeratorPort, HistoryArchivePort, LogSeverity,
+    MemMonitorSourcePort, MemoryPressureLevel, PageTableInspectorPort, PageTableWalkTrace,
+    PurposeEnforcerPort, RenderBackendPort, RenderBufferGcPort, RenderBufferGcStats,
+    SchedulerPolicyPort, SessionLifecyclePort, SystemConfigSourcePort,
 };
 pub use proc_snapshot::{
     KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
@@ -272,6 +308,14 @@ pub use stream_abi::{
     STREAM_FLAG_PAGE_SCOPED, STREAM_FLAG_RECOVERED, STREAM_FLAG_RERENDER_EPOCH,
     STREAM_RING_DEFAULT_SLOTS, StreamBackpressureMode, StreamChunkHeader, StreamOriginBadge,
     StreamRenderHeartbeat,
+};
+pub use sys_config::{
+    ABI_SYS_CONFIG_MAGIC, OSCFG_DEFAULT_AUTO_FOLD_LINES, OSCFG_DEFAULT_BAND_HEIGHT_PX,
+    OSCFG_DEFAULT_COLD_ARCHIVE_BLOCKS, OSCFG_DEFAULT_MAX_RENDER_PAGES, OSCFG_DEFAULT_MAX_WINDOWS,
+    OSCFG_DEFAULT_MEM_SAMPLE_TICKS, OSCFG_DEFAULT_RES_H, OSCFG_DEFAULT_RES_W,
+    OSCFG_DEFAULT_VEIL_DIM_SHIFT, OSCFG_MAX_MEM_SAMPLE_TICKS, OSCFG_MAX_T2_TTL_SECS,
+    OsSystemConfigBlob, PLATFORM_FLAG_DEFAULT, PLATFORM_FLAG_EXPOSE_DAMAGE_ATOMIC,
+    PLATFORM_FLAG_STRICT_ZERO_ON_FREE, SYS_CONFIG_OBJ_ID,
 };
 pub use sys_log::{
     ABI_ANOMALY_LOG_MAGIC, AnomalyLogRecord, DualLogStats, DualTierSystemLog, NormalLogEntry,

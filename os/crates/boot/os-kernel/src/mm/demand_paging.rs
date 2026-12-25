@@ -8,7 +8,6 @@
 
 use os_abi::arch_port::PagePerms;
 use os_abi::constants::{KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE};
-use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
 use os_tcb::mm::DemandPagingController;
 
 use crate::drivers::vtd_blk::{map_4k_with_alloc, unmap_4k_page};
@@ -69,27 +68,22 @@ pub fn try_handle_user_page_fault(
     let Ok(frame) = mem_domain::alloc_zeroed_frame_for(action.mem_domain_id) else {
         return false;
     };
-    if map_4k_with_alloc(hhdm, pml4_phys, action.page_va, frame, action.perms, false).is_err() {
-        let _ = mem_domain::free_and_scrub_frame_for(action.mem_domain_id, frame);
-        return false;
-    }
-    if ctrl
-        .record_mapped_page(slot, action.page_va, frame, action.mem_domain_id)
-        .is_err()
+    let mapped =
+        map_4k_with_alloc(hhdm, pml4_phys, action.page_va, frame, action.perms, false).is_ok();
+    if mapped
+        && ctrl
+            .record_mapped_page(slot, action.page_va, frame, action.mem_domain_id)
+            .is_ok()
     {
+        st.cold[slot].committed_pages = st.cold[slot].committed_pages.saturating_add(1);
+        DEMAND_FAULTS_RESOLVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    if mapped {
         let _ = unmap_4k_page(hhdm, pml4_phys, action.page_va);
-        let _ = mem_domain::free_and_scrub_frame_for(action.mem_domain_id, frame);
-        return false;
     }
-    st.cold[slot].committed_pages = st.cold[slot].committed_pages.saturating_add(1);
-    DEMAND_FAULTS_RESOLVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if st.pcid_enabled && st.invpcid_enabled {
-        // SAFETY: Single-context INVPCID invalidation at CPL0 for this slot's ASID.
-        unsafe {
-            let _ = invpcid_hw(INVPCID_TYPE_SINGLE_CTX, st.hot[slot].asid, 0);
-        }
-    }
-    true
+    let _ = mem_domain::free_and_scrub_frame_for(action.mem_domain_id, frame);
+    false
 }
 
 /// Unmap and Zero-on-Free scrub all demand-paged frames owned by `slot` on exit or crash.

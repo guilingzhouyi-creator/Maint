@@ -6,13 +6,14 @@ use os_abi::color_abi::{ClientPalette, PAL_FG, PAL_LIST_SEL_BG};
 use os_abi::display_abi::{
     DirtyRect, DirtyRowMask128, PackedCell, PackedGridBandParams, ScrollbarDrawOp, ScrollbarMetrics,
 };
+use os_abi::display_scale::ConsoleCellMetrics;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::stream_abi::RenderFrameBudget;
 use os_abi::units::ByteFormatStyle;
 use os_gfx_raster::{
     coalesce_dirty_rects as abi_coalesce, coalesce_dirty_rects_exact as abi_coalesce_exact,
     erase_rect_band, rasterize_packed_grid_band, rasterize_scrollbar_band, slate_dark_palette,
-    viewport_row_y_bounds,
+    viewport_row_y_bounds_scaled,
 };
 use os_user_procmgr::UserProcessManager;
 
@@ -38,7 +39,7 @@ pub fn coalesce_dirty_rects_exact(src: &[DirtyRect], out: &mut [DirtyRect]) -> u
 // ALLOW_REASON: bare-metal band scheduler forwards scalar viewport bounds without heap structs.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
-pub fn next_dirty_band_span(
+pub fn next_dirty_band_span_scaled(
     dirty_rows: DirtyRowMask128,
     visible_rows: usize,
     has_status_bar: bool,
@@ -47,6 +48,7 @@ pub fn next_dirty_band_span(
     band_h: u16,
     fb_height: u16,
     sb_op: ScrollbarDrawOp,
+    cell_metrics: ConsoleCellMetrics,
 ) -> Option<(u16, u16)> {
     if after_y >= fb_height || band_h == 0 {
         return None;
@@ -54,8 +56,14 @@ pub fn next_dirty_band_span(
     let mut next_y = u16::MAX;
     let mut m = dirty_rows;
     while let Some(r) = m.pop_next() {
-        let (ry0, ry1, _) =
-            viewport_row_y_bounds(r, visible_rows, has_status_bar, pad_y, fb_height);
+        let (ry0, ry1, _) = viewport_row_y_bounds_scaled(
+            r,
+            visible_rows,
+            has_status_bar,
+            pad_y,
+            fb_height,
+            cell_metrics,
+        );
         if ry1 > after_y && ry0 < ry1 {
             next_y = next_y.min(ry0.max(after_y));
         }
@@ -69,9 +77,36 @@ pub fn next_dirty_band_span(
     (next_y < fb_height).then(|| (next_y, band_h.min(fb_height - next_y)))
 }
 
+// ALLOW_REASON: bare-metal band scheduler forwards scalar viewport bounds without heap structs.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn next_dirty_band_span(
+    dirty_rows: DirtyRowMask128,
+    visible_rows: usize,
+    has_status_bar: bool,
+    pad_y: u16,
+    after_y: u16,
+    band_h: u16,
+    fb_height: u16,
+    sb_op: ScrollbarDrawOp,
+) -> Option<(u16, u16)> {
+    next_dirty_band_span_scaled(
+        dirty_rows,
+        visible_rows,
+        has_status_bar,
+        pad_y,
+        after_y,
+        band_h,
+        fb_height,
+        sb_op,
+        ConsoleCellMetrics::SCALE_1X,
+    )
+}
+
 /// Band-staged Layer 0 packed-cell grid + optional right-margin scrollbar draw/erase rasterizer.
 // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn rasterize_l0_packed_band(
     params: &PackedGridBandParams<'_>,
     scrollbar_op: ScrollbarDrawOp,
@@ -293,6 +328,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             band_y_origin,
             band_height_px,
             pixel_format,
+            cell_metrics: self.cell_metrics(),
             theme,
         }
     }
@@ -310,6 +346,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             user_procmgr: UserProcessManager::ZERO,
             grid: TerminalGridSoA::ZERO,
             scrollback: ScrollbackRing::ZERO,
+            cold_history: crate::render::history_archive::ColdHistoryArchive::ZERO,
+            fold_index: crate::render::history_fold::CommandFoldIndex::ZERO,
             theme: ClientPalette::ZERO,
             history: ConsoleHistory::new(),
             stream_consumer: StreamOutputConsumer::ZERO,
@@ -348,6 +386,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             needs_backdrop_flush: false,
             in_input_batch: false,
             prompt_dirty: false,
+            abs_line_counter: 0,
+            is_windowed: false,
         }
     };
 

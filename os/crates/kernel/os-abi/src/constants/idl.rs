@@ -3,9 +3,9 @@
 /// Maximum parameter descriptors embedded in a single `IdlOpContract` (compact DOD bound; max core op uses 5).
 pub const IDL_MAX_PARAMS: usize = 6;
 /// Default projected IDL operation capacity in `CatalogProjectionView`.
-pub const CONSOLE_CATALOG_CAP: usize = 48;
+pub const CONSOLE_CATALOG_CAP: usize = 64;
 /// DOD flat SoA parameter pool capacity shared across all projected catalog entries.
-pub const CATALOG_PARAM_POOL_CAP: usize = 128;
+pub const CATALOG_PARAM_POOL_CAP: usize = 160;
 /// Maximum out-of-band capability handles carried in a single IDL message.
 pub const IDL_MAX_HANDLES: usize = 4;
 /// Maximum nested container depth accepted by `IdlWireReader`.
@@ -52,7 +52,17 @@ pub const IDL_CONTRACT_CANCELLABLE: u16 = 1 << 2;
 pub const IDL_CONTRACT_REVERSIBLE: u16 = 1 << 3;
 pub const IDL_CONTRACT_REQUIRES_APPROVAL: u16 = 1 << 4;
 pub const IDL_CONTRACT_LOCAL_RING2: u16 = 1 << 5;
-pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x003F;
+/// Context visibility gate: only visible/completable when no desktop session is currently alive.
+pub const IDL_CONTRACT_DESKTOP_ABSENT_ONLY: u16 = 1 << 6;
+/// Context visibility gate: only visible/completable when a desktop session is currently alive.
+pub const IDL_CONTRACT_DESKTOP_PRESENT_ONLY: u16 = 1 << 7;
+/// Profile visibility gate: hidden in production (`prod`) profile; exposed only in `dev` profile.
+pub const IDL_CONTRACT_DEV_DIAG_ONLY: u16 = 1 << 8;
+/// Context visibility gate: only visible/completable inside a windowed Ring 2 console (`desktop_alive && windowed`).
+pub const IDL_CONTRACT_WINDOWED_CONSOLE_ONLY: u16 = 1 << 9;
+/// Operation is eligible for asynchronous deferrable T2 approval queueing (non-focus-stealing).
+pub const IDL_CONTRACT_ASYNC_APPROVAL_ELIGIBLE: u16 = 1 << 10;
+pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x07FF;
 
 /// IDL parameter constraint flags (`IdlParamSpec::param_flags`).
 pub const IDL_PARAM_REQUIRED: u8 = 1 << 0;

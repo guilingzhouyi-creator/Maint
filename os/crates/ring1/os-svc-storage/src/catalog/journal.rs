@@ -1,7 +1,7 @@
 //! Compact CRC32C-sealed binary catalog journal codec (`<= 4 KiB` single-block CoW persistence)
 //! for [`CatalogTreeIndex`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
-use os_abi::codec::{crc32c_abi, read_u16_le, read_u32_le, read_u64_le, write_bytes};
+use os_abi::codec::{crc32c_abi, read_u16_le, read_u32_le, read_u64_le};
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::{
     STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT, StorageDirEntry, StorageEntryKind, StoragePageCursor,
@@ -132,34 +132,40 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
                 return Err(KernelErrorCode::BufferTooSmall);
             }
             let e = &self.entries[idx];
-            let _ = write_bytes(out, off, &e.entry_id.to_le_bytes());
-            let _ = write_bytes(out, off + 8, &e.parent_id.to_le_bytes());
-            let _ = write_bytes(out, off + 16, &e.logical_bytes.to_le_bytes());
-            let _ = write_bytes(out, off + 24, &e.physical_bytes.to_le_bytes());
-            let _ = write_bytes(out, off + 32, &e.version.to_le_bytes());
-            let _ = write_bytes(out, off + 40, &e.purpose_id.to_le_bytes());
-            out[off + 42] = e.entry_kind;
-            out[off + 43] = e.flags;
-            out[off + 44] = self.prev_kind[idx];
+            let rec = &mut out[off..off + CATALOG_JOURNAL_REC_BYTES];
+            let words = [
+                e.entry_id,
+                e.parent_id,
+                e.logical_bytes,
+                e.physical_bytes,
+                e.version,
+            ];
+            for (wi, &w) in words.iter().enumerate() {
+                rec[wi * 8..wi * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            }
+            rec[40..42].copy_from_slice(&e.purpose_id.to_le_bytes());
+            rec[42] = e.entry_kind;
+            rec[43] = e.flags;
+            rec[44] = self.prev_kind[idx];
             let nb = e.name_str().as_bytes();
             let nlen = nb.len().min(26);
-            out[off + 45] = nlen as u8;
-            out[off + 46..off + 72].fill(0);
-            out[off + 46..off + 46 + nlen].copy_from_slice(&nb[..nlen]);
+            rec[45] = nlen as u8;
+            rec[46..72].fill(0);
+            rec[46..46 + nlen].copy_from_slice(&nb[..nlen]);
             off += CATALOG_JOURNAL_REC_BYTES;
             count += 1;
         }
         if out.len() < CATALOG_JOURNAL_HDR_BYTES {
             return Err(KernelErrorCode::BufferTooSmall);
         }
-        let _ = write_bytes(out, 0, &CATALOG_JOURNAL_MAGIC.to_le_bytes());
-        let _ = write_bytes(out, 4, &self.catalog_epoch.to_le_bytes());
-        let _ = write_bytes(out, 8, &self.next_entry_id.to_le_bytes());
-        let _ = write_bytes(out, 16, &(count as u32).to_le_bytes());
+        out[0..4].copy_from_slice(&CATALOG_JOURNAL_MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&self.catalog_epoch.to_le_bytes());
+        out[8..16].copy_from_slice(&self.next_entry_id.to_le_bytes());
+        out[16..20].copy_from_slice(&(count as u32).to_le_bytes());
         let crc = crc32c_abi(&out[..20]);
         let payload_crc = crc32c_abi(&out[CATALOG_JOURNAL_HDR_BYTES..off]);
         let combined = crc ^ payload_crc.rotate_left(7);
-        let _ = write_bytes(out, 20, &combined.to_le_bytes());
+        out[20..24].copy_from_slice(&combined.to_le_bytes());
         Ok(off)
     }
 
@@ -186,20 +192,19 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         if stored_crc != combined {
             return Err(KernelErrorCode::InvalidCrc);
         }
-        self.used_mask = [0; 2];
-        self.quarantine_mask = [0; 2];
-        self.prev_kind = [0; CAP];
-        self.subtree_logical_bytes = [0; CAP];
-        self.subtree_physical_bytes = [0; CAP];
-        self.entries = [StorageDirEntry::ZERO; CAP];
+        self.init_zeroed();
         for i in 0..count {
             let off = CATALOG_JOURNAL_HDR_BYTES + i * CATALOG_JOURNAL_REC_BYTES;
+            let mut w = [0u64; 5];
+            for (wi, slot) in w.iter_mut().enumerate() {
+                *slot = read_u64_le(raw, off + wi * 8);
+            }
             let mut e = StorageDirEntry {
-                entry_id: read_u64_le(raw, off),
-                parent_id: read_u64_le(raw, off + 8),
-                logical_bytes: read_u64_le(raw, off + 16),
-                physical_bytes: read_u64_le(raw, off + 24),
-                version: read_u64_le(raw, off + 32),
+                entry_id: w[0],
+                parent_id: w[1],
+                logical_bytes: w[2],
+                physical_bytes: w[3],
+                version: w[4],
                 purpose_id: read_u16_le(raw, off + 40),
                 entry_kind: raw[off + 42],
                 flags: raw[off + 43],

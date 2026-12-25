@@ -252,7 +252,8 @@ pub unsafe fn discover_acpi_tables_hhdm(
     discover_acpi_tables(&reader, rsdp_phys)
 }
 
-/// Minimal Ring 0 boot ACPI summary (`~136 B`, zero `DmarInfo::scopes[32]` / FADT / HPET copies).
+/// Minimal Ring 0 boot ACPI summary (`<= 256 B`, handed off from `os-boot-uefi` at `boot_info + 1536`).
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootAcpiSummary {
     pub rsdp_valid: bool,

@@ -4,6 +4,8 @@ pub mod color_abi;
 pub mod compositor_abi;
 pub mod display_abi;
 pub mod display_geom;
+pub mod display_scale;
 pub mod focus_lease;
+pub mod render_partition;
 pub mod stream_abi;
 pub mod surface_lease;

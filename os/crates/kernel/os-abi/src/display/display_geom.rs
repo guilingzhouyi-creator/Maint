@@ -92,6 +92,14 @@ pub struct DirtyRect {
 }
 
 impl DirtyRect {
+    /// Zero-initialized `.bss` sentinel.
+    pub const ZERO: Self = Self {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+
     #[inline]
     #[must_use]
     pub const fn is_empty(self) -> bool {

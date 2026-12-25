@@ -2,12 +2,18 @@
 
 pub mod catalog_view;
 pub mod prim;
+pub mod session_filter;
 pub mod table;
 pub mod typed_table_reply;
 pub mod types;
 pub mod wire;
 
 pub use catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
+pub use session_filter::{
+    complete_with_lcp_in_session, complete_with_lcp_in_session_profile,
+    is_contract_visible_in_session, is_contract_visible_in_session_profile,
+    is_entry_visible_in_session, is_entry_visible_in_session_profile,
+};
 pub use table::{IdlCell, IdlColumnDesc, IdlResultTable};
 pub use typed_table_reply::{
     ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, REPLY_FLAG_ACTION_COMMITTED,

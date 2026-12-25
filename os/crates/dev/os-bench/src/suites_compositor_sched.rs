@@ -376,7 +376,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     ));
 
     // 75. Ring 2 live semantic token syntax highlighter (capability-scoped via CatalogProjectionView)
-    let reg = IdlSchemaRegistry::<48>::with_builtins().map_err(|e| format!("reg: {e:?}"))?;
+    let reg = IdlSchemaRegistry::<64>::with_builtins().map_err(|e| format!("reg: {e:?}"))?;
     let mut cat_view = CatalogProjectionView::new();
     let _ = project_registry_to_view(
         &reg,

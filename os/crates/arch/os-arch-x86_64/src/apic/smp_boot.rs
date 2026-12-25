@@ -91,24 +91,44 @@ const TEMP_GDT: [u64; 4] = [
     0x00AF_9A00_0000_FFFF,
 ];
 
-#[cold]
-#[inline(never)]
-fn put_bytes(dst: &mut [u8; 4096], off: usize, src: &[u8]) {
-    let mut i = 0usize;
-    while i < src.len() && off + i < dst.len() {
-        dst[off + i] = src[i];
+const TRAMP_TEMPLATE: [u8; 0x130] = {
+    let mut buf = [0u8; 0x130];
+    let mut i = 0;
+    while i < RM_STUB.len() {
+        buf[i] = RM_STUB[i];
         i += 1;
     }
-}
+    i = 0;
+    while i < PM_STUB.len() {
+        buf[0x40 + i] = PM_STUB[i];
+        i += 1;
+    }
+    i = 0;
+    while i < LM_STUB.len() {
+        buf[0x90 + i] = LM_STUB[i];
+        i += 1;
+    }
+    i = 0;
+    while i < 4 {
+        let bytes = TEMP_GDT[i].to_le_bytes();
+        let mut j = 0;
+        while j < 8 {
+            buf[AP_TRAMP_OFF_GDT + i * 8 + j] = bytes[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    buf
+};
 
 #[cold]
 #[inline(never)]
 fn put_le(dst: &mut [u8; 4096], off: usize, mut val: u64, n: usize) {
-    let mut i = 0usize;
-    while i < n && off + i < dst.len() {
-        dst[off + i] = val as u8;
-        val >>= 8;
-        i += 1;
+    for i in 0..n {
+        if off + i < dst.len() {
+            dst[off + i] = val as u8;
+            val >>= 8;
+        }
     }
 }
 
@@ -136,27 +156,41 @@ pub fn build_ap_trampoline_page(
     }
 
     out_page.fill(0);
+    out_page[..TRAMP_TEMPLATE.len()].copy_from_slice(&TRAMP_TEMPLATE);
     let b = tramp_phys as u32;
     let params = u64::from(b + (AP_TRAMP_OFF_PARAMS as u32));
-    put_bytes(out_page, 0x0000, &RM_STUB);
-    put_le(out_page, 0x001A, u64::from(b + 0x0040), 4);
-    put_bytes(out_page, 0x0040, &PM_STUB);
-    put_le(out_page, 0x0054, params, 4);
-    put_le(out_page, 0x0075, u64::from(b + 0x0090), 4);
-    put_bytes(out_page, 0x0090, &LM_STUB);
-    put_le(out_page, 0x00A2, params, 8);
-    put_le(
-        out_page,
-        AP_TRAMP_OFF_GDTR,
+    const OFFS: [u16; 9] = [
+        0x001A,
+        0x0054,
+        0x0075,
+        0x00A2,
+        AP_TRAMP_OFF_GDTR as u16,
+        AP_TRAMP_OFF_PARAMS as u16,
+        (AP_TRAMP_OFF_PARAMS + 8) as u16,
+        (AP_TRAMP_OFF_PARAMS + 16) as u16,
+        (AP_TRAMP_OFF_PARAMS + 24) as u16,
+    ];
+    const LENS: [u8; 9] = [4, 4, 4, 8, 6, 8, 8, 8, 8];
+    let vals: [u64; 9] = [
+        u64::from(b + 0x0040),
+        params,
+        u64::from(b + 0x0090),
+        params,
         31 | (u64::from(b + AP_TRAMP_OFF_GDT as u32) << 16),
-        6,
-    );
-    for (i, &d) in TEMP_GDT.iter().enumerate() {
-        put_le(out_page, AP_TRAMP_OFF_GDT + i * 8, d, 8);
-    }
-    let pwords = [cr3_phys, stack_top, entry_rip, u64::from(cpu_id)];
-    for (i, &w) in pwords.iter().enumerate() {
-        put_le(out_page, AP_TRAMP_OFF_PARAMS + i * 8, w, 8);
+        cr3_phys,
+        stack_top,
+        entry_rip,
+        u64::from(cpu_id),
+    ];
+    let mut i = 0usize;
+    while i < 9 {
+        put_le(
+            out_page,
+            usize::from(OFFS[i]),
+            vals[i],
+            usize::from(LENS[i]),
+        );
+        i += 1;
     }
     Ok((tramp_phys >> 12) as u8)
 }

@@ -10,7 +10,11 @@
 use core::ops::{Deref, DerefMut};
 
 use os_abi::compositor_abi::InitUserProcessDesc;
-use os_abi::constants::{KERN_TAG_KERNEL_RING2_ESCALATION_BLOCKED, KERN_USER_RFLAGS_IRQ_ENABLED};
+use os_abi::console_shm::{SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_RING2_FAULTED};
+use os_abi::constants::{
+    KERN_TAG_KERNEL_DRIVER_FAULT_CONTAINED, KERN_TAG_KERNEL_RING2_ESCALATION_BLOCKED,
+    KERN_TAG_KERNEL_RING2_FAULT_RECOVERED, KERN_USER_RFLAGS_IRQ_ENABLED,
+};
 use os_abi::operation_abi::ProcessRealm;
 use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
@@ -179,14 +183,91 @@ pub(crate) fn exit_to_kernel_start(k_pml4: u64, code: u64) {
 pub(crate) fn reject_escalation(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     frame: &mut TrapFrame,
-    caller_domain: u32,
-    caller_pid: u16,
-    op_code: u32,
+    percpu: &PerCpuArea,
 ) {
-    crate::ipc::portal_bridge::record_security_violation(caller_domain, caller_pid, op_code);
+    crate::ipc::portal_bridge::record_security_violation(
+        percpu.active_domain_id,
+        percpu.active_pid,
+        frame.rax as u32,
+    );
     if !st.logged_escalation_blocked {
         st.logged_escalation_blocked = true;
         crate::boot::arch_bringup::log_com1(KERN_TAG_KERNEL_RING2_ESCALATION_BLOCKED);
     }
     frame.rax = u64::MAX;
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn release_user_slot_ephemeral(
+    st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
+    slot_idx: usize,
+    pid: u16,
+) {
+    if pid != 0 {
+        let _ = crate::ipc::portal_bridge::teardown_ring2_terminal(pid);
+    }
+    crate::mm::demand_paging::teardown_slot(st, slot_idx);
+    crate::proc::waitset::clear_slot(slot_idx);
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn contain_cpl3_fault_inner(
+    st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
+    frame: &mut TrapFrame,
+    percpu: &mut PerCpuArea,
+) -> bool {
+    if !st.active || !frame.from_user_mode() {
+        return false;
+    }
+    let active = st.active_slot;
+    let cr2 = if frame.vector == 14 {
+        // SAFETY: Reading `CR2` inside CPL0 `#PF` exception handler has no side effects.
+        let v = unsafe {
+            let mut r: u64;
+            core::arch::asm!("mov {}, cr2", out(reg) r, options(nomem, nostack, preserves_flags));
+            r
+        };
+        if st.is_user_workload_slot(active)
+            && crate::mm::demand_paging::try_handle_user_page_fault(st, active, v, frame.error_code)
+        {
+            return true;
+        }
+        v
+    } else {
+        0
+    };
+    let fault_cr2 = cr2;
+    st.cold[active].fault_count = st.cold[active].fault_count.saturating_add(1);
+    let is_drv = st.is_driver_slot(active) && percpu.active_realm == ProcessRealm::DriverHost as u8;
+    let is_usr = st.is_user_workload_slot(active)
+        && os_tcb::sched::is_user_workload_realm(percpu.active_realm);
+    if !is_drv && !is_usr {
+        return false;
+    }
+    crate::ipc::rescue_io::publish_cpl3_fault_diag(is_drv, percpu, active, frame, fault_cr2);
+    let (wake, tag) = if is_drv {
+        crate::drivers::driver_slots::crash_driver_slot(st, active, frame.vector as u32);
+        crate::proc::waitset::clear_slot(active);
+        crate::ipc::portal_bridge::record_driver_fault(
+            percpu.active_domain_id,
+            percpu.active_pid,
+            frame.vector as u32,
+        );
+        (
+            SYSD_WAKE_DRIVER_FAULT,
+            KERN_TAG_KERNEL_DRIVER_FAULT_CONTAINED,
+        )
+    } else {
+        release_user_slot_ephemeral(st, active, percpu.active_pid);
+        st.reset_slot_frame(active, ProcessSlotState::Runnable);
+        (
+            SYSD_WAKE_RING2_FAULTED,
+            KERN_TAG_KERNEL_RING2_FAULT_RECOVERED,
+        )
+    };
+    crate::boot::arch_bringup::log_com1(tag);
+    st.activate_slot(frame, SLOT_SYSD, wake, percpu);
+    true
 }

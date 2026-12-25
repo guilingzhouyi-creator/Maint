@@ -3,7 +3,7 @@
 
 use os_abi::constants::IDL_MSG_FLAG_PREVIEW;
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
+use os_abi::idl::{IdlColumnDesc, IdlResultTable};
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
 
 use crate::idl_registry::IdlSchemaRegistry;
@@ -159,24 +159,25 @@ pub fn build_scoped_idl_list_table_into<const CAP: usize>(
     held_rights_mask: u32,
     out: &mut IdlResultTable,
 ) {
-    out.reset_with_title_bytes(b"CAPABILITY-SCOPED NATIVE IDL COMMANDS");
-    let _ = out.add_column(IdlColumnDesc::new("VERB", 24));
-    let _ = out.add_column(IdlColumnDesc::new("TIER", 5));
-    let _ = out.add_column(IdlColumnDesc::new("DOMAIN", 7));
-    let _ = out.add_column(IdlColumnDesc::new("SUMMARY", 32));
+    out.reset_with_packed_columns(
+        b"CAPABILITY-SCOPED NATIVE IDL COMMANDS",
+        b"VERB\x18TIER\x05DOMAIN\x07SUMMARY\x20",
+    );
     registry.for_each_scoped(principal_max_tier, held_rights_mask, "", |c| {
         let tier = match c.required_tier {
             0 => "T0",
             1 => "T1",
             _ => "T2",
         };
-        out.push_row(&[
-            IdlCell::text(c.name_str()),
-            IdlCell::text(tier),
-            IdlCell::U64(u64::from(c.domain_id)),
-            IdlCell::text(c.summary_str()),
-        ])
-        .is_ok()
+        if let Some(mut w) = out.begin_row() {
+            w.str(c.name_str())
+                .str(tier)
+                .u64(u64::from(c.domain_id))
+                .str(c.summary_str());
+            true
+        } else {
+            false
+        }
     });
 }
 

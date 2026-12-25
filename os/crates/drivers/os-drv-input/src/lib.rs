@@ -11,6 +11,7 @@ pub mod pointer_fsm;
 pub mod pointer_monitor;
 pub mod scancode_fsm;
 pub mod virtio_input;
+pub mod virtio_mmio;
 pub mod xhci_hid;
 
 pub use class_mgr::{
@@ -21,6 +22,10 @@ pub use pointer_fsm::{PointerSample, Ps2IntelliMouseFsm, VirtioPointerDecoder};
 pub use pointer_monitor::{DualPointerArbitrator, PointerDeviceSlot};
 pub use scancode_fsm::{ScancodeSet1Fsm, VirtioInputEventRaw, keycode_to_ascii};
 pub use virtio_input::{DecodedInputEvent, VirtioInputDecoder, map_evdev_to_keycode};
+pub use virtio_mmio::{
+    VIRTIO_INPUT_DMA_BYTES, VIRTIO_INPUT_QUEUE_SIZE, VirtioInputBarLayout,
+    VirtioInputModernTransport,
+};
 pub use xhci_hid::{
     XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder, XhciHidMouseDecoder,
     hid_usage_to_keycode,

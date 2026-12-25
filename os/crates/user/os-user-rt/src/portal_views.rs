@@ -58,13 +58,25 @@ impl Ring1PortalView {
         Ok(())
     }
 
+    /// Attach Ring 1 exclusive 256 KiB `TrustedOverlaySurface` (`KERN_RING1_TRUSTED_OVERLAY_VA`).
+    pub fn attach_trusted_overlay(&mut self, overlay_va: u64) -> Result<(), KernelErrorCode> {
+        if overlay_va == 0
+            || !overlay_va.is_multiple_of(4096)
+            || overlay_va as usize == self.inner.base_va
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        self.inner.trusted_overlay_va = overlay_va as usize;
+        Ok(())
+    }
+
     #[inline]
     #[must_use]
     pub const fn header(&self) -> &ConsoleShmPortalHeader {
         &self.inner.header
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn with_regions<R>(&mut self, f: impl FnOnce(Ring1PortalRegions<'_>) -> R) -> R {
         if let ProjectedPortal::Ring1(r) = self.inner.project(PortalMode::Ring1) {
             return f(r);
@@ -122,6 +134,23 @@ impl Ring1PortalView {
         })
     }
 
+    /// Stage band-relative dirty rects into Ring 1's exclusive `TrustedOverlaySurface` batch.
+    pub fn stage_trusted_overlay_band_rects(
+        &mut self,
+        rects: &[DirtyRect],
+        band_y_origin: u16,
+        frame_seq: u64,
+    ) -> u16 {
+        self.with_regions(|r| {
+            if let Some((batch, _)) = r.trusted_overlay {
+                batch.stage_band_rects(rects, band_y_origin, frame_seq)
+            } else {
+                r.dirty_batch
+                    .stage_band_rects(rects, band_y_origin, frame_seq)
+            }
+        })
+    }
+
     pub fn poll_upcall_event(&mut self) -> Option<KernelUpcallEvent> {
         let mask = (KERN_CONSOLE_SHM_UPCALL_SLOTS as u32) - 1;
         self.with_regions(|r| pop_spsc_ring(r.upcall_prod, r.upcall_cons, r.upcall_slots, mask))
@@ -151,7 +180,7 @@ impl Ring2PortalView {
         &self.inner.header
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn with_regions<R>(&mut self, f: impl FnOnce(Ring2PortalRegions<'_>) -> R) -> R {
         if let ProjectedPortal::Ring2(r) = self.inner.project(PortalMode::Ring2) {
             return f(r);

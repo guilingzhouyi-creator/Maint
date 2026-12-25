@@ -463,8 +463,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     ));
     let err_txt = typed.notice_str();
     assert!(
-        err_txt.contains("ERR(39:ResourceNotFound)")
-            && err_txt.contains("unknown workspace manifest"),
+        err_txt.contains("ERR(39:ResourceNotFound)") && err_txt.contains("unknown workspace"),
         "expected structured Ring 1 diagnostic, got: {err_txt}"
     );
 

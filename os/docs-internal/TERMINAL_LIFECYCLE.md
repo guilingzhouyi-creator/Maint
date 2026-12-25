@@ -1,21 +1,21 @@
 # GateOS 常驻桌面与按需终端进程
 
-架构提案 · 2026-12-23 · 现状按 `eaa6250b` 核对。本文规定实现顺序和验收条件。状态名、事件与字段组合描述语义，未分配新调用号或冻结 ABI。
+生命周期规范 · 2026-12-25 · 现状按 `4030cc32` 抽查。本文规定实现顺序和验收条件。状态名、事件与字段组合描述语义，未分配新调用号或冻结 ABI。
 
-**正常登录后，Ring2 桌面常驻，交互式终端进程数可以为零。** 用户请求打开控制台时，桌面向 Ring1 申请激活独立的 Ring2 进程。输入 `exit` 后能继续用桌面，再次打开获得干净的解释器上下文。同一会话的挂载、其他客户端及已提交操作保持各自生命周期。当前尚未实现桌面主循环。
+**正常登录后，Ring2 桌面常驻，交互式终端进程数可以为零。** 用户请求打开控制台时，桌面向 Ring1 申请激活独立的 Ring2 进程。输入 `exit` 后能继续用桌面，再次打开获得干净的解释器上下文。同一会话的挂载、其他客户端及已提交操作保持各自生命周期。[桌面入口](../crates/ring2/os-desktop-bin/src/lib.rs)已有独立循环，`dispatch_action` 通过 `OP_PROCMGR_SESSION_LAUNCH_CONSOLE` 申请终端。
 
-本文细化[进程分级](PROCESS_TOPOLOGY.md)中的图形会话。目标桌面为 `UserSession`，终端为 `UserApplication`，由独立表面和焦点租约赋予交互能力。当前直启控制台仍用 `UserSession`。终端申请的后台服务遵守[服务申请与回收](SERVICE_ACTIVATION.md)，不能继承前台权限。
+本文细化[进程分级](PROCESS_TOPOLOGY.md)中的图形会话。桌面为 `UserSession`，窗口终端为 `UserApplication`，由独立表面和焦点租约赋予交互能力。当前直启控制台仍用 `UserSession`。终端申请的后台服务遵守[服务申请与回收](SERVICE_ACTIVATION.md)，不能继承前台权限。
 
 ## 1. 先辨认今天的启动链
 
 | 证据 | 当前行为 | 迁移时的约束 |
 | --- | --- | --- |
-| [UEFI 预装](../crates/boot/os-boot-uefi/src/uefi_cpl3.rs)与[上下文切换](../crates/boot/os-kernel/src/proc/context_switch.rs) | 预置 `SYSD.ELF`、`CONSOLE.ELF` 等。`prepare_multi_cpl3` 直接安装两个可运行槽，初始用户焦点和懒映射绑定 `SLOT_CONSOLE` | 分离镜像可用、进程已创建、可交互三个条件。盘点初始槽、页表、scratch、焦点、启动失败回退和自检假设 |
-| [客户端运行时](../crates/user/os-user-rt/src/app_rt.rs)、[控制台入口](../crates/ring2/os-console-bin/src/lib.rs)与[独立浏览器](../crates/ring2/os-explorer-bin/src/lib.rs) | `run_user_console` 使用静态 `ConsoleApp` 和 `run_ring2_app_loop`。共享循环初始全屏绘制，空闲传入下一 tick 值。[内核分派](../crates/boot/os-kernel/src/proc/context_switch.rs)按调用者解释等待，实际唤醒时刻须另测。`ExplorerApp` 是另一应用 | 复用客户端调度框架。桌面另有驻留状态、事件源和重连逻辑。客户进程各自拥有运行时实例 |
+| [UEFI 预装](../crates/boot/os-boot-uefi/src/uefi_cpl3.rs)与[上下文切换](../crates/boot/os-kernel/src/proc/context_switch.rs) | 初始客户端按模式选 `DESK_LAYOUT` 或 `CON_LAYOUT`。`BootImageCatalog` 尝试登记控制台及可用的桌面模板。初始槽名不能代表当前应用身份 | 分离镜像可用、进程已创建、可交互三个条件。盘点初始槽、页表、scratch、焦点、启动失败回退和自检假设 |
+| [客户端运行时](../crates/user/os-user-rt/src/app_rt.rs)、[控制台入口](../crates/ring2/os-console-bin/src/lib.rs)与[独立浏览器](../crates/ring2/os-explorer-bin/src/lib.rs) | `run_user_console` 使用静态 `ConsoleApp` 和 `run_ring2_app_loop`。共享循环按客户端视口绘制，空闲传入下一 tick 值。[内核分派](../crates/boot/os-kernel/src/proc/context_switch.rs)按调用者解释等待，实际唤醒时刻须另测。`ExplorerApp` 是另一应用 | 复用客户端调度框架。桌面另有驻留状态、事件源和重连逻辑。客户进程各自拥有运行时实例 |
 | [进程契约](../crates/kernel/os-abi/src/process/procmgr_abi.rs)、[Ring1 进程管理](../crates/ring1/os-svc-procmgr/src/lib.rs)与[用户作业后端](../crates/ring2/os-user-procmgr/src/job_types.rs) | 已有 `ProcControlPort`、`ProcExitNotify`、`ProcMgrLoop`。控制台[本地作业路径](../crates/ring2/os-console/src/session/local_commands.rs)传入 `&mut ()`，其回调直接成功 | 分开证明本地作业登记、真实装载、通道建立和最终退出。仅有端口、测试替身或作业号不足以验收生产启动 |
-| [桥接层](../crates/boot/os-kernel/src/ipc/portal_bridge.rs)与[sysd 主循环](../crates/ring1/os-sysd-bin/src/lib.rs) | `teardown_ring2_terminal(pid)` 使用共享的 `active_proc_gen`，按 PID 清表面租约、清 `active_channel_id` 并推进代际。`sysd` 启动绑定固定客户端 2，收到 `SYSD_WAKE_RING2_EXITED/FAULTED` 时使用 `hdr.session_id.max(1)` 清挂载、审批并传给 `expire_pending_for_principal` | 单前端路径把用户槽终止与会话清理绑在一起。进入桌面模式前拆开这条路径，逐项核对 principal 与 session 的键。这里是迁移风险，尚无双客户端运行事故证据 |
+| [桥接层](../crates/boot/os-kernel/src/ipc/portal_bridge.rs)与[sysd 主循环](../crates/ring1/os-sysd-bin/src/lib.rs) | `sysd` 保留初始客户端 2 的绑定。[会话运行时](../crates/ring1/os-sysd-bin/src/boot/session_runtime.rs)动态建立进程与通道，按 `on_client_exited` 区分窗口退出和桌面退出 | 前者保留桌面并请求重绘，后者级联窗口并尝试启动系统全屏控制台。验证同轮多个退出、回收失败、返回控制台失败和显式注销各自的后果 |
 
-三种运行模式必须显式区分。现有直启模式继续承载全屏联调与自检。目标桌面模式由引导建立 sysd 和受控会话，Ring1 启动桌面，允许预置只读终端镜像，禁止预建隐藏终端充当零实例。单独的救援模式通过可信启动策略进入受限前端，保留独立诊断出口，不继承普通会话权限。桌面启动失败不能自动授予救援权限。自检完成码只在原自检条件下生效，关机始终经过独立策略和审批。
+三种运行模式必须显式区分。现有直启模式继续承载全屏联调与自检。桌面模式下引导建立 sysd 和初始桌面，运行期可由 Ring1 切换模式，允许预置只读终端镜像，禁止预建隐藏终端充当零实例。单独的救援模式通过可信启动策略进入受限前端，保留独立诊断出口，不继承普通会话权限。桌面启动失败不能自动授予救援权限。自检完成码只在原自检条件下生效，关机始终经过独立策略和审批。
 
 ## 2. 谁运行循环，谁拥有系统状态
 
@@ -23,11 +23,13 @@
 | --- | --- | --- |
 | Ring0 | 调度、地址空间、页权限、通道绑定、等待与唤醒、可信事件来源、撤销 | 不解释 shell 文本、业务路径、用户偏好或应用启动策略 |
 | Ring1 会话、进程管理与合成服务 | 认证主体，维护会话到实例的映射，选择批准镜像，分配预算，监督进程，裁决表面和输入租约，处理退出 | 即使发起者消失，仍能完成回收、审计与重连。策略与加载解析留在受限服务，内核仅执行校验过的机制 |
-| Ring2 常驻桌面，待建 | 等待会话事件、系统快捷动作、激活结果、表面变更与退出通知。提交激活意图，跟踪已公开的实例引用，恢复自己的交互 | 不代收终端原始输入、命令行或输出，不持有跨应用通道，不为子应用签发权限。激活等待期间继续处理桌面事件 |
+| Ring2 常驻桌面 | 等待会话事件、系统快捷动作、激活结果、表面变更与退出通知。提交激活意图，跟踪已公开的实例引用，恢复自己的交互 | 不代收终端原始输入、命令行或输出，不持有跨应用通道，不为子应用签发权限。激活等待期间继续处理桌面事件 |
 | Ring2 按需控制台 | 在自己的循环内承载终端宿主、行编辑和 shell，消费获准输入，提交局部绘制，连接作业和服务 | 终端退出后无需留下代理进程。资源浏览、应用启动入口和桌面任务管理由独立客户端承担 |
 | SDK、Agent 与非交互客户端 | 凭自己的委托调用同一操作契约，接收类型结果和回执 | 零终端也能查询。无权借桌面焦点、模拟按键或读取滚屏来获得授权 |
 
-首版建议每个已认证会话按需单实例，桌面与终端仍是两个隔离进程。先用最小驻留发起者证明下列时序，再接桌面。并发策略可替换，身份和隔离要求保持不变。
+[会话表](../crates/ring1/os-svc-procmgr/src/session_mode.rs)有两个终端名额。[请求入口](../crates/ring1/os-sysd-bin/src/providers/session_provider.rs)检查空位，满时 `QuotaExceeded`。两个不同的新建意图可各占一席，同请求重传才去重。其他资源可能更早耗尽。
+
+下图是**目标时序**。当前[唤醒处理](../crates/ring1/os-sysd-bin/src/boot/client_wake.rs)先准备回复再执行会话动作，启动分支丢弃 `spawn_client_image` 的返回值。受理、实际绑定、首个可编辑提示符和焦点授予须独立观测。
 
 ```mermaid
 sequenceDiagram
@@ -36,10 +38,10 @@ sequenceDiagram
     participant K as Ring0
     participant T as Ring2 终端
     D->>S: 申请激活并立即返回事件循环
-    S->>S: 验证来源和预算，按会话合并请求
-    alt 已有就绪实例
+    S->>S: 验证来源和预算，按通道代际和请求身份去重
+    alt 重传且原请求已就绪
         S-->>D: 返回原实例并独立申请焦点
-    else 首次启动
+    else 新请求且预留成功
         S->>K: 建立独立地址空间、通道和有界映射
         K->>T: 调度到受限入口
         T->>S: 从已绑定通道报告就绪
@@ -55,14 +57,14 @@ sequenceDiagram
 ## 3. 激活事务与资源归属
 
 1. **定位请求。** 桌面只送注册应用标识、请求号、显示意图和可选的受限工作区引用。Ring1 从绑定通道取真实 peer，校验主体、会话代际、当前策略、启动权及引用可见性。不得由客户端指定 ELF 路径、页表根、特权、继承句柄列表或要执行的命令串。拒绝理由不枚举其他会话。
-2. **串行决定。** 在有界表按会话代际和应用登记项原子预留 `Absent → Starting`。请求号仅在发起通道代际内去重。重复打开合并等待者，超额返回忙。`Ready` 返回现有引用，焦点另行申请。`Closing` 时等待回收或返回可重试忙。取消一个等待者不取消他人的激活。丢回复先查询原请求状态。
-3. **准备与装载。** Ring1 校验注册清单、镜像来源与测量值、ABI 版本、段边界、入口及资源上限。固定验证过的镜像至映射完成。先预留实例记录、退出记录和预算，再建立带代际的进程槽、独立页表、只读可执行代码、不可执行数据、清零栈和 scratch、独立 portal、等待集及表面租约。拒绝可写可执行映射、越界段及超限。复用 `spawn_process`、`bind_channel`、`teardown_cascade` 的契约，生产接线需单独证明。用户入口运行前只允许必要的启动通道和能力。
+2. **串行决定。** 在有界表按会话代际、应用登记项和窗口实例号原子预留 `Absent → Starting`。请求号仅在发起通道代际内去重。同号异参拒绝，新窗口超额拒绝。重查已就绪请求时返回原引用，焦点另行申请。`Closing` 时等待回收或返回可重试忙。取消一个等待者不取消他人的激活。丢回复先查询原请求状态。
+3. **准备与装载。** Ring1 校验注册清单、镜像来源与测量值、ABI 版本、段边界、入口及资源上限。固定验证过的镜像至映射完成。先预留实例记录、退出记录和预算，再建立带代际的进程槽、独立页表、只读可执行代码、不可执行数据、清零栈和 scratch、独立 portal、等待集及表面租约。拒绝可写可执行映射、越界段及超限。当前动态客户端走 `sys_proc_spawn_image` 与 `sys_service_bind_channel`。系统单元的 `spawn_process`、`bind_channel` 和 `teardown_cascade` 单独验收。用户入口运行前只允许必要的启动通道和能力。
 4. **就绪与公开。** `Starting` 有截止时间。客户端完成版本协商、绑定输入输出、初始化首帧后经本实例通道报告就绪。Ring1 复核进程与会话代际、撤销状态及表面有效性，单次发布 `Ready`。可见、就绪、取得焦点独立记录。迟来的就绪不能抢走用户已切换的焦点。桌面断线后按权限重新枚举。
 5. **停止与补偿。** 失败、撤权、超时、正常关闭或异常终止均进入 `Closing`。先禁止新调用并收回焦点和发布权，停调度与新映射，唤醒阻塞读写者，处理作业和在途效果，撤销通道及两侧映射。等待合成读取和所有页引用排空，完成必要的失效同步与清零，再返还页、配额和槽。只释放已经取得的资源。回收失败保留隔离记录，禁止复用，交监督者有界重试。`Reaped → Absent` 后才能以新代际重新启动，崩溃不得触发无限重启。
 
 ### 3.1 退出通知必须能归属到一个实例
 
-`ProcExitNotify` 已含 `pid`、`generation`、`domain_id`、`reason_code`、`exit_code` 和 `tick`，没有会话键。建议由 Ring0 在退槽前将最终事实锁存到预留记录。Ring1 用进程键与受信启动登记表关联会话代际、主体、角色和实例。先证明 `generation` 与装载分配的代际一一对应，不能直接等同于桥接全局计数或表面代际。`SYSD_WAKE_*` 只提示有工作，允许合并唤醒。按预算排空并确认记录，重复通知幂等，未确认槽禁止再分配。记录不全时冻结该槽并与权威进程表对账，禁止推测注销。代际耗尽禁止回绕复用。
+`ProcExitNotify` 已含 `pid`、`generation`、`domain_id`、`reason_code`、`exit_code` 和 `tick`，没有会话键。Ring0 已有 `SlotExitLatch`，须证明每条终止路径都在退槽前锁存最终事实。Ring1 用进程键与受信启动登记表关联会话代际、主体、角色和实例。先证明 `generation` 与装载分配的代际一一对应，不能直接等同于桥接全局计数或表面代际。`SYSD_WAKE_*` 只提示有工作，允许合并唤醒。按预算排空并确认记录，重复通知幂等，未确认槽禁止再分配。记录不全时冻结该槽并与权威进程表对账，禁止推测注销。代际耗尽禁止回绕复用。
 
 | 所有者与键 | 可随实例销毁 | 必须另行处理 |
 | --- | --- | --- |
@@ -101,10 +103,10 @@ sequenceDiagram
 | 顺序 | 修改边界 | 最小验收与拒绝条件 |
 | --- | --- | --- |
 | L0 退出归属 | `os-abi`、`os-kernel` 的 `context_switch` 和 `portal_bridge`、`os-sysd-bin` | 先用双客户端夹具暴露按会话误清风险。普通退出、故障、重复/漏唤醒、同槽晚到通知均不清另一实例挂载、审批或回执。显式注销只清目标会话。无前台时不回退到 `SLOT_CONSOLE`，设备完成和监督仍可推进。原自检与关机拒绝路径保持 |
-| L1 隔离 | `os-tcb`、`os-kernel`、`os-user-rt`、`os-sysd-bin` 与合成服务 | 同时运行两个受限客户端，交错请求、输入、心跳和脏区。验证后台 `UserApplication` 独存时可调度、默认无输入，越权映射失败、过期焦点无输入、旧帧无效、退出后无残留引用。未通过前保持单前端模式 |
-| L2 最小激活 | 引导、`os-svc-procmgr` 及实际控制端口、最小驻留发起者 | QEMU 从零终端启动，两次同时请求仅创建一次，关闭再开代际改变。逐步注入错误镜像、配额不足、绑定失败、撤权、就绪超时和发起者死亡。逐项比对页、槽、映射、通道、等待集和租约账目 |
+| L1 隔离 | `os-tcb`、`os-kernel`、`os-user-rt`、`os-sysd-bin` 与合成服务 | 同时运行两个受限客户端，交错请求、输入、心跳和脏区。验证后台 `UserApplication` 独存时可调度、默认无输入，越权映射失败、过期焦点无输入、旧帧无效、退出后无残留引用。隔离失败时禁止向受影响实例继续交付 |
+| L2 最小激活 | 引导、`os-svc-procmgr` 及实际控制端口、最小驻留发起者 | QEMU 从零终端启动，同请求重传仅创建一次，两个独立请求可分别建窗，满表拒绝第三个且前两者继续工作，关闭再开代际改变。逐步注入错误镜像、配额不足、绑定失败、撤权、就绪超时和发起者死亡。逐项比对页、槽、映射、通道、等待集和租约账目 |
 | L3 交互与作业 | `os-console-bin`、`os-console`、`os-user-procmgr`、`os-svc-bus` | 覆盖前台独占、审批抢焦、EOF、满管道取消、读端退出、原始模式崩溃、待批准关闭、提交后丢回复、托管作业重连。错误表不能结束为成功 |
-| L4 接入桌面 | 新建独立的常驻 Ring2 入口并接会话监督 | 登录后无终端，快捷动作打开并可输入，退出后桌面仍可再次激活。桌面故障后不重复提交。会话注销期间拒绝新激活。独立回归直启、自检、受限救援 |
+| L4 桌面恢复 | 加固已有桌面、会话监督和全屏回退 | 登录后无终端，快捷动作打开并可输入，退出后桌面仍可再次激活。桌面故障后不重复提交。会话注销期间拒绝新激活。独立回归直启、自检、受限救援 |
 
 各阶段先做可控时钟和固定容量替身测试，再用真实裸机路径确认可观察效果。可从[进程循环](../crates/ring1/os-svc-procmgr/tests/procmgr_loop_contracts.rs)、[用户作业](../crates/ring2/os-user-procmgr/tests/user_procmgr_contracts.rs)、[客户端运行时](../crates/user/os-user-rt/tests/ring2_app_runtime_contracts.rs)扩充。每阶段保留上一条已验证的启动路径。隔离证据不足时禁止混用新旧清理语义。
 

@@ -7,8 +7,17 @@ use os_abi::color_abi::{
     PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR, PAL_TOK_NUMBER, PAL_TOK_PARAM,
     PAL_TOK_STRING, PAL_TOK_TYPE,
 };
-use os_abi::utf8::{contains_ascii_ci, copy_bytes_at, floor_char_boundary, str_from_fixed};
+use os_abi::idl::is_entry_visible_in_session_profile;
+use os_abi::utf8::{contains_ascii_ci, floor_char_boundary, str_from_fixed};
 
+pub use crate::completion::prompt_fmt::{format_compact_ns_path, format_compact_ns_path_fixed};
+pub(crate) use crate::completion::prompt_fmt::{
+    format_epoch_tag, principal_label, tier_envelope_label,
+};
+
+use crate::completion::schema_complete::{
+    CompletionPlan, compute_schema_completion_in_session_profile_into,
+};
 use crate::parse::command::{
     next_token_span, parse_ascii_u64, parse_byte_size, parse_duration_secs, scan_forbidden_chars,
 };
@@ -84,19 +93,24 @@ impl PredictionResult {
     }
 }
 
-/// Single-pass zero-alloc capability-scoped semantic syntax highlighter driven strictly by
-/// Ring 1-projected [`CatalogProjectionView`] (never leaks unauthorized verb existence).
-pub fn highlight_input_line<const CAP: usize>(
+/// Single-pass zero-alloc capability, session & prod/dev profile semantic syntax highlighter.
+// ALLOW_REASON: highlighter takes explicit 6-quadrant visibility booleans without heap structs.
+#[allow(clippy::too_many_arguments)]
+pub fn highlight_input_line_in_session_profile<const CAP: usize>(
     input: &str,
     catalog: &CatalogProjectionView<CAP>,
     max_tier: u8,
     held_rights: u32,
+    desktop_alive: bool,
+    is_windowed: bool,
+    dev_profile_active: bool,
     out: &mut [StyledTokenSpan],
 ) -> usize {
     let bytes = input.as_bytes();
     let mut cursor = 0usize;
     let mut count = 0usize;
     let mut active_contract = None;
+    let mut active_flag_idx: Option<usize> = None;
     let mut in_pipeline = false;
     let mut expect_stage_op = false;
     let mut in_where_stage = false;
@@ -106,6 +120,8 @@ pub fn highlight_input_line<const CAP: usize>(
             break;
         }
         let tok_str = &input[off..off + tok.len()];
+        let is_last_tok = bytes[off + tok.len()..].iter().all(|&b| b == b' ');
+        let flag_idx_for_val = active_flag_idx.take();
         let pal = if tok == b"|>" {
             in_pipeline = true;
             expect_stage_op = true;
@@ -113,39 +129,45 @@ pub fn highlight_input_line<const CAP: usize>(
             PAL_TOK_TYPE
         } else if in_pipeline && expect_stage_op {
             expect_stage_op = false;
-            let is_stage = tok.eq_ignore_ascii_case(b"where")
-                || tok.eq_ignore_ascii_case(b"select")
-                || tok.eq_ignore_ascii_case(b"sort")
-                || tok.eq_ignore_ascii_case(b"limit")
-                || tok.eq_ignore_ascii_case(b"count")
-                || tok.eq_ignore_ascii_case(b"plumb");
+            let is_stage = crate::parse::pipeline::is_valid_pipe_stage(tok);
             in_where_stage = tok.eq_ignore_ascii_case(b"where");
             if is_stage {
                 PAL_TOK_COMMAND
             } else {
                 PAL_TOK_ERROR
             }
-        } else if in_where_stage
-            && matches!(
-                tok,
-                b"==" | b"=" | b"!=" | b"<" | b"<=" | b">" | b">=" | b"prefix" | b"contains"
-            )
-        {
+        } else if in_where_stage && crate::parse::pipeline::parse_pipe_cmp_op(tok).is_some() {
             PAL_TOK_TYPE
         } else if scan_forbidden_chars(tok_str).is_err() {
             PAL_TOK_ERROR
         } else if count == 0 {
-            if let Some(c) = catalog.lookup_by_name(tok_str)
+            if tok == b"exit" && is_windowed {
+                PAL_TOK_COMMAND
+            } else if let Some(c) = catalog.lookup_by_name(tok_str)
                 && c.required_tier <= max_tier
                 && (held_rights & c.required_cap_rights) == c.required_cap_rights
+                && is_entry_visible_in_session_profile(
+                    c,
+                    desktop_alive,
+                    is_windowed,
+                    dev_profile_active,
+                )
             {
                 active_contract = Some(c);
                 PAL_TOK_COMMAND
             } else {
                 let mut prefix_hit = false;
-                catalog.for_each_scoped(max_tier, held_rights, tok_str, |_| {
-                    prefix_hit = true;
-                    false
+                catalog.for_each_scoped(max_tier, held_rights, tok_str, |e| {
+                    if is_entry_visible_in_session_profile(
+                        e,
+                        desktop_alive,
+                        is_windowed,
+                        dev_profile_active,
+                    ) {
+                        prefix_hit = true;
+                        return false;
+                    }
+                    true
                 });
                 if prefix_hit {
                     PAL_TOK_TYPE
@@ -155,16 +177,65 @@ pub fn highlight_input_line<const CAP: usize>(
             }
         } else if tok.starts_with(b"--") {
             let fbytes = &tok[2..];
-            let valid_param = active_contract.is_some_and(|c| {
-                catalog
-                    .entry_params(c)
-                    .iter()
-                    .any(|p| p.name_bytes().starts_with(fbytes))
-            });
-            if valid_param {
-                PAL_TOK_PARAM
+            if in_pipeline {
+                if matches!(tok, b"--si" | b"--dual" | b"--desc" | b"--asc") {
+                    PAL_TOK_PARAM
+                } else {
+                    PAL_TOK_ERROR
+                }
+            } else if let Some(c) = active_contract {
+                let params = catalog.entry_params(c);
+                if let Some(exact) = params.iter().position(|p| p.name_bytes() == fbytes) {
+                    active_flag_idx = Some(exact);
+                    PAL_TOK_PARAM
+                } else if params.iter().any(|p| p.name_bytes().starts_with(fbytes)) {
+                    PAL_TOK_PARAM
+                } else {
+                    PAL_TOK_ERROR
+                }
             } else {
                 PAL_TOK_ERROR
+            }
+        } else if let Some(pidx) = flag_idx_for_val
+            && let Some(c) = active_contract
+            && let Some(spec) = catalog.entry_params(c).get(pidx)
+        {
+            use os_abi::idl::IdlPrimitiveType as Pt;
+            let bounded = (spec.param_flags & os_abi::constants::IDL_PARAM_HAS_BOUNDS) != 0;
+            match spec.prim_type {
+                Pt::DurationSecs | Pt::ByteSize | Pt::U8 | Pt::U16 | Pt::U32 | Pt::U64 => {
+                    let (parsed, ok_pal) = match spec.prim_type {
+                        Pt::DurationSecs => (parse_duration_secs(tok_str), PAL_TOK_DURATION),
+                        Pt::ByteSize => (parse_byte_size(tok_str), PAL_TOK_NUMBER),
+                        _ => (parse_ascii_u64(tok), PAL_TOK_NUMBER),
+                    };
+                    match parsed {
+                        Some(v) if !bounded || (v >= spec.min_val && v <= spec.max_val) => ok_pal,
+                        _ => PAL_TOK_ERROR,
+                    }
+                }
+                Pt::Bool => {
+                    let ok = matches!(tok_str, "true" | "false")
+                        || (is_last_tok
+                            && ("true".starts_with(tok_str) || "false".starts_with(tok_str)));
+                    if ok { PAL_TOK_TYPE } else { PAL_TOK_ERROR }
+                }
+                _ => {
+                    let hints = catalog.param_value_hints(c, spec);
+                    if !hints.is_empty() {
+                        let mut ok = false;
+                        crate::completion::schema_complete::for_each_pipe_choice(hints, |h| {
+                            if h == tok_str || (is_last_tok && h.starts_with(tok_str)) {
+                                ok = true;
+                                return false;
+                            }
+                            true
+                        });
+                        if ok { PAL_TOK_STRING } else { PAL_TOK_ERROR }
+                    } else {
+                        PAL_TOK_STRING
+                    }
+                }
             }
         } else if parse_duration_secs(tok_str).is_some() {
             PAL_TOK_DURATION
@@ -183,6 +254,38 @@ pub fn highlight_input_line<const CAP: usize>(
     count
 }
 
+/// Compatibility wrapper filtering session visibility with `dev_profile_active = true`.
+pub fn highlight_input_line_in_session<const CAP: usize>(
+    input: &str,
+    catalog: &CatalogProjectionView<CAP>,
+    max_tier: u8,
+    held_rights: u32,
+    desktop_alive: bool,
+    out: &mut [StyledTokenSpan],
+) -> usize {
+    highlight_input_line_in_session_profile(
+        input,
+        catalog,
+        max_tier,
+        held_rights,
+        desktop_alive,
+        desktop_alive,
+        true,
+        out,
+    )
+}
+
+/// Standalone console default wrapper around [`highlight_input_line_in_session`].
+pub fn highlight_input_line<const CAP: usize>(
+    input: &str,
+    catalog: &CatalogProjectionView<CAP>,
+    max_tier: u8,
+    held_rights: u32,
+    out: &mut [StyledTokenSpan],
+) -> usize {
+    highlight_input_line_in_session(input, catalog, max_tier, held_rights, false, out)
+}
+
 /// Secret-redacting history guard: returns true if the line contains sensitive keywords/tokens
 /// and must NOT be persisted in plaintext history.
 #[must_use]
@@ -197,19 +300,23 @@ pub fn is_sensitive_history_line(line: &str) -> bool {
         || contains_ascii_ci(b, b"approval-id")
 }
 
-/// Compute zero-blocking inline ghost suffix and up to 6 ListView candidates scoped by
-/// principal capabilities and redacted history.
+/// Compute zero-blocking inline ghost suffix and ListView candidates (6-quadrant visibility).
+// ALLOW_REASON: predictor forwards explicit 6-quadrant session visibility booleans without heap state.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
-pub fn compute_predictions<const CAP: usize, const HIST: usize>(
+pub fn compute_predictions_in_session_profile<const CAP: usize, const HIST: usize>(
     input: &str,
     catalog: &CatalogProjectionView<CAP>,
     history: &ConsoleHistory<HIST>,
     max_tier: u8,
     held_rights: u32,
+    desktop_alive: bool,
+    is_windowed: bool,
+    dev_profile_active: bool,
 ) -> PredictionResult {
     let mut res = PredictionResult::empty();
     let in_bytes = input.as_bytes();
-    if in_bytes.is_empty() || in_bytes.contains(&b' ') {
+    if in_bytes.is_empty() {
         return res;
     }
     // 1. Prefer most-recent history command matching prefix for inline ghost prediction.
@@ -225,8 +332,33 @@ pub fn compute_predictions<const CAP: usize, const HIST: usize>(
             }
         }
     }
-    // 2. Gather capability-scoped IDL matches for ListView and fallback ghost.
+    if in_bytes.contains(&b' ') {
+        let mut plan = CompletionPlan::empty();
+        compute_schema_completion_in_session_profile_into(
+            input,
+            catalog,
+            max_tier,
+            held_rights,
+            false,
+            desktop_alive,
+            is_windowed,
+            dev_profile_active,
+            &mut plan,
+        );
+        if res.ghost_len == 0 && plan.ghost_len > 0 {
+            res.ghost_buf = plan.ghost_buf;
+            res.ghost_len = plan.ghost_len;
+        }
+        res.list_count = plan.list_count;
+        res.list_items = plan.list_items;
+        res.list_lens = plan.list_lens;
+        return res;
+    }
+    // 2. Gather capability + session + profile-scoped IDL matches for ListView and fallback ghost.
     catalog.for_each_scoped(max_tier, held_rights, input, |c| {
+        if !is_entry_visible_in_session_profile(c, desktop_alive, is_windowed, dev_profile_active) {
+            return true;
+        }
         let nb = c.name_bytes();
         if res.ghost_len == 0 && nb.len() > in_bytes.len() {
             let suffix = &nb[in_bytes.len()..];
@@ -246,153 +378,36 @@ pub fn compute_predictions<const CAP: usize, const HIST: usize>(
     res
 }
 
-/// Compile-time compact namespace URI folding into a fixed `[u8; N]` buffer.
+/// Compatibility wrapper filtering session visibility with `dev_profile_active = true`.
 #[must_use]
-pub const fn format_compact_ns_path_fixed<const N: usize>(uri: &str) -> ([u8; N], usize) {
-    let b = uri.as_bytes();
-    let mut out = [0u8; N];
-    let mut scheme_pos = None;
-    let mut i = 0usize;
-    while i + 3 <= b.len() {
-        if b[i] == b':' && b[i + 1] == b'/' && b[i + 2] == b'/' {
-            scheme_pos = Some(i);
-            break;
-        }
-        i += 1;
-    }
-    let Some(sp) = scheme_pos else {
-        let n = floor_char_boundary(b, N);
-        let mut k = 0;
-        while k < n {
-            out[k] = b[k];
-            k += 1;
-        }
-        return (out, n);
-    };
-    let rest_start = sp + 3;
-    let mut last_slash = None;
-    let mut slashes = 0usize;
-    let mut j = rest_start;
-    while j < b.len() {
-        if b[j] == b'/' {
-            slashes += 1;
-            last_slash = Some(j);
-        }
-        j += 1;
-    }
-    if slashes <= 1 || b.len() <= 28 {
-        let n = floor_char_boundary(b, N);
-        let mut k = 0;
-        while k < n {
-            out[k] = b[k];
-            k += 1;
-        }
-        return (out, n);
-    }
-    let Some(ls) = last_slash else {
-        let n = floor_char_boundary(b, N);
-        let mut k = 0;
-        while k < n {
-            out[k] = b[k];
-            k += 1;
-        }
-        return (out, n);
-    };
-    let mut pos = 0usize;
-    let mut k = 0usize;
-    while k < rest_start && pos < N {
-        out[pos] = b[k];
-        pos += 1;
-        k += 1;
-    }
-    let mid = b"../";
-    let mut m = 0usize;
-    while m < mid.len() && pos < N {
-        out[pos] = mid[m];
-        pos += 1;
-        m += 1;
-    }
-    let mut t = ls + 1;
-    while t < b.len() && pos < N {
-        out[pos] = b[t];
-        pos += 1;
-        t += 1;
-    }
-    let final_len = floor_char_boundary(&out, pos);
-    (out, final_len)
+pub fn compute_predictions_in_session<const CAP: usize, const HIST: usize>(
+    input: &str,
+    catalog: &CatalogProjectionView<CAP>,
+    history: &ConsoleHistory<HIST>,
+    max_tier: u8,
+    held_rights: u32,
+    desktop_alive: bool,
+) -> PredictionResult {
+    compute_predictions_in_session_profile(
+        input,
+        catalog,
+        history,
+        max_tier,
+        held_rights,
+        desktop_alive,
+        desktop_alive,
+        true,
+    )
 }
 
-/// Fold a native namespace URI into compact POSIX-neutral forward-slash form:
-/// short (`<= 28 B`) or shallow (`slashes <= 1`) URIs remain full (e.g. `kern.ns://s1/workspace`);
-/// deep URIs (`slashes >= 2`) fold to `kern.storage://../cache`.
-pub fn format_compact_ns_path(uri: &str, out: &mut [u8]) -> usize {
-    let b = uri.as_bytes();
-    let Some(scheme_pos) = find_subslice(b, b"://") else {
-        let n = floor_char_boundary(b, out.len());
-        return copy_bytes_at(out, 0, &b[..n]);
-    };
-    let rest_start = scheme_pos + 3;
-    let rest = &b[rest_start..];
-    let mut last_slash = None;
-    let mut slashes = 0usize;
-    for (i, &ch) in rest.iter().enumerate() {
-        if ch == b'/' {
-            slashes += 1;
-            last_slash = Some(i);
-        }
-    }
-    if slashes <= 1 || b.len() <= 28 {
-        let n = floor_char_boundary(b, out.len());
-        return copy_bytes_at(out, 0, &b[..n]);
-    }
-    let mut pos = copy_bytes_at(out, 0, &b[..rest_start]);
-    pos = copy_bytes_at(out, pos, b"../");
-    if let Some(ls) = last_slash {
-        let tail = &rest[ls + 1..];
-        let tn = floor_char_boundary(tail, out.len().saturating_sub(pos));
-        pos = copy_bytes_at(out, pos, &tail[..tn]);
-    }
-    pos
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    let last = haystack.len() - needle.len();
-    let mut i = 0usize;
-    while i <= last {
-        if &haystack[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-pub(crate) const fn principal_label(kind: u8) -> &'static str {
-    match kind {
-        os_abi::constants::SVC_PRINCIPAL_HUMAN_CLI => "human",
-        os_abi::constants::SVC_PRINCIPAL_AI_AGENT => "agent",
-        os_abi::constants::SVC_PRINCIPAL_DAEMON_USER => "daemon",
-        os_abi::constants::SVC_PRINCIPAL_DAEMON_SYS => "sysd",
-        os_abi::constants::SVC_PRINCIPAL_KERNEL_SERVICE => "svc",
-        os_abi::constants::SVC_PRINCIPAL_USER_APP => "app",
-        os_abi::constants::SVC_PRINCIPAL_AUTOMATION => "auto",
-        _ => "scope",
-    }
-}
-
-pub(crate) const fn tier_envelope_label(max_tier: u8) -> (&'static str, u8) {
-    match max_tier {
-        0 => ("T0-RO", os_abi::color_abi::PAL_PROMPT_OK),
-        1 => ("T0..T1", os_abi::color_abi::PAL_TOK_PARAM),
-        _ => ("T0..T2", os_abi::color_abi::PAL_TOK_PARAM),
-    }
-}
-
-pub(crate) fn format_epoch_tag(epoch: u64, buf: &mut [u8; 24]) -> &str {
-    buf[..3].copy_from_slice(b"ep:");
-    let n = os_abi::ascii_fmt::write_u64_dec_slice(epoch, &mut buf[3..]);
-    str_from_fixed(buf, 3 + n)
+/// Standalone console default wrapper around [`compute_predictions_in_session`].
+#[must_use]
+pub fn compute_predictions<const CAP: usize, const HIST: usize>(
+    input: &str,
+    catalog: &CatalogProjectionView<CAP>,
+    history: &ConsoleHistory<HIST>,
+    max_tier: u8,
+    held_rights: u32,
+) -> PredictionResult {
+    compute_predictions_in_session(input, catalog, history, max_tier, held_rights, false)
 }

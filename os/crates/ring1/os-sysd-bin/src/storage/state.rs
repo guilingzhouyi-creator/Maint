@@ -81,9 +81,7 @@ impl SysdStorageState {
 
     pub fn init_zeroed(&mut self) {
         self.blk_store.init_zeroed(BOOT_PERSIST_POOL_UUID);
-        self.catalog.init_zeroed();
-        self.catalog.seed_default_hierarchy(1);
-        self.seed_system_projection(1);
+        self.ensure_catalog_seeded();
     }
 
     pub fn ensure_catalog_seeded(&mut self) {
@@ -96,24 +94,43 @@ impl SysdStorageState {
 
     /// Project real system/boot metadata into `/system` so top-level collections reflect live state.
     pub fn seed_system_projection(&mut self, now_tick: u64) {
-        let Some(sys_id) = self
+        if let Some(sys_id) = self
             .catalog
             .find_child_id_by_name(CATALOG_ROOT_ENTRY_ID, "system")
-        else {
-            return;
-        };
-        if self
-            .catalog
-            .find_child_id_by_name(sys_id, "catalog.journal")
-            .is_none()
         {
-            let _ = self.catalog.create_entry(
+            self.upsert_catalog_obj(
                 sys_id,
                 "catalog.journal",
-                StorageEntryKind::Object,
                 1,
                 ABI_PAGE_BYTES as u64,
                 ABI_PAGE_BYTES as u64,
+                now_tick,
+            );
+        }
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn upsert_catalog_obj(
+        &mut self,
+        dir_id: u64,
+        name: &str,
+        purpose: u16,
+        logical: u64,
+        phys: u64,
+        now_tick: u64,
+    ) {
+        if let Some(existing) = self.catalog.find_child_id_by_name(dir_id, name) {
+            let _ = self
+                .catalog
+                .update_object_size(existing, logical, phys, 0, now_tick);
+        } else {
+            let _ = self.catalog.create_entry(
+                dir_id,
+                name,
+                StorageEntryKind::Object,
+                purpose,
+                logical,
+                phys,
                 now_tick,
             );
         }
@@ -135,21 +152,7 @@ impl SysdStorageState {
         };
         let eff_logical = cap_bytes.max(used_bytes);
         let eff_phys = used_bytes.max(ABI_PAGE_BYTES as u64);
-        if let Some(existing) = self.catalog.find_child_id_by_name(vol_dir, "blk0") {
-            let _ = self
-                .catalog
-                .update_object_size(existing, eff_logical, eff_phys, 0, now_tick);
-        } else {
-            let _ = self.catalog.create_entry(
-                vol_dir,
-                "blk0",
-                StorageEntryKind::Object,
-                2,
-                eff_logical,
-                eff_phys,
-                now_tick,
-            );
-        }
+        self.upsert_catalog_obj(vol_dir, "blk0", 2, eff_logical, eff_phys, now_tick);
         let part_cnt = usize::from(self.partition_count).min(self.partitions.len());
         for i in 0..part_cnt {
             let p = self.partitions[i];
@@ -158,21 +161,7 @@ impl SysdStorageState {
             np = write_u64_dec(&mut nbuf, np, u64::from(p.index));
             let pname = os_abi::utf8::str_from_fixed(&nbuf, np);
             let pbytes = p.byte_len(512);
-            if let Some(existing) = self.catalog.find_child_id_by_name(vol_dir, pname) {
-                let _ = self
-                    .catalog
-                    .update_object_size(existing, pbytes, pbytes, 0, now_tick);
-            } else {
-                let _ = self.catalog.create_entry(
-                    vol_dir,
-                    pname,
-                    StorageEntryKind::Object,
-                    2,
-                    pbytes,
-                    pbytes,
-                    now_tick,
-                );
-            }
+            self.upsert_catalog_obj(vol_dir, pname, 2, pbytes, pbytes, now_tick);
         }
     }
 
@@ -307,90 +296,82 @@ impl SysdStorageState {
         );
     }
 
+    fn persist_journal_on_blk(
+        &mut self,
+        blk: &mut crate::storage::blk_transport::IsolatedBlkDrvPort<'_>,
+    ) {
+        if self.blk_store.is_formatted() {
+            let mut jbuf = [0u8; ABI_PAGE_BYTES];
+            if let Ok(jn) = self.catalog.serialize_journal(&mut jbuf) {
+                let _ = self
+                    .blk_store
+                    .put_durable_object(blk, CATALOG_JOURNAL_OBJ_ID, &jbuf[..jn]);
+            }
+        }
+    }
+
+    fn sync_blk0_from_live(&mut self) {
+        let cap = self.blk_handle.total_4k_blocks();
+        let live = self.live_used_bytes();
+        let ep = self.blk_store.gen_epoch();
+        self.sync_online_blk0(cap, live, ep);
+    }
+
     /// Execute any deferred real `BLKDRV.ELF` sector flush or durable CoW object/journal write.
+    #[inline(never)]
     pub fn drain_pending_blk_op(&mut self, portal: &mut Ring1PortalView) {
         let op = self.pending_op;
         self.pending_op = PendingBlkOp::None;
-        if !self.blk_handle.attached {
+        if !self.blk_handle.attached || matches!(op, PendingBlkOp::None) {
             return;
         }
-        match op {
-            PendingBlkOp::None => {}
-            PendingBlkOp::FlushBlk0 => {
-                let _ = self.blk_handle.with_port(portal, |blk| {
-                    if self.blk_store.is_formatted() {
-                        let mut jbuf = [0u8; ABI_PAGE_BYTES];
-                        if let Ok(jn) = self.catalog.serialize_journal(&mut jbuf) {
-                            let _ = self.blk_store.put_durable_object(
-                                blk,
-                                CATALOG_JOURNAL_OBJ_ID,
-                                &jbuf[..jn],
-                            );
-                        }
+        let mut h = self.blk_handle;
+        let sync_needed = h
+            .with_port(portal, |blk| match op {
+                PendingBlkOp::None => false,
+                PendingBlkOp::FlushBlk0 | PendingBlkOp::PersistCatalogJournal => {
+                    self.persist_journal_on_blk(blk);
+                    if matches!(op, PendingBlkOp::FlushBlk0) {
+                        let _ = blk.flush();
                     }
-                    blk.flush()
-                });
-            }
-            PendingBlkOp::PersistCatalogJournal => {
-                if !self.blk_store.is_formatted() {
-                    return;
+                    false
                 }
-                let mut jbuf = [0u8; ABI_PAGE_BYTES];
-                if let Ok(jn) = self.catalog.serialize_journal(&mut jbuf) {
-                    let _ = self.blk_handle.with_port(portal, |blk| {
-                        self.blk_store
-                            .put_durable_object(blk, CATALOG_JOURNAL_OBJ_ID, &jbuf[..jn])
-                    });
-                }
-            }
-            PendingBlkOp::PersistObject { entry_id, slot_idx } => {
-                if !self.blk_store.is_formatted() {
-                    return;
-                }
-                let idx = usize::from(slot_idx).min(INLINE_OBJ_SLOTS - 1);
-                let len = usize::from(self.obj_cache_lens[idx]).min(INLINE_OBJ_MAX_BYTES);
-                if self.obj_cache_ids[idx] == entry_id && len > 0 {
-                    let mut payload = [0u8; INLINE_OBJ_MAX_BYTES];
-                    payload[..len].copy_from_slice(&self.obj_cache_data[idx][..len]);
+                PendingBlkOp::PersistObject { entry_id, slot_idx } => {
+                    if !self.blk_store.is_formatted() {
+                        return false;
+                    }
+                    let idx = usize::from(slot_idx).min(INLINE_OBJ_SLOTS - 1);
+                    let len = usize::from(self.obj_cache_lens[idx]).min(INLINE_OBJ_MAX_BYTES);
+                    if self.obj_cache_ids[idx] != entry_id || len == 0 {
+                        return false;
+                    }
                     let obj_id = USER_OBJECT_ID_BASE | (entry_id & 0xFFFF_FFFF);
-                    if let Some(Ok(_)) = self.blk_handle.with_port(portal, |blk| {
-                        let _ = self
-                            .blk_store
-                            .put_durable_object(blk, obj_id, &payload[..len])?;
-                        let mut jbuf = [0u8; ABI_PAGE_BYTES];
-                        if let Ok(jn) = self.catalog.serialize_journal(&mut jbuf) {
-                            let _ = self.blk_store.put_durable_object(
-                                blk,
-                                CATALOG_JOURNAL_OBJ_ID,
-                                &jbuf[..jn],
-                            );
-                        }
-                        Ok::<(), os_abi::KernelErrorCode>(())
-                    }) {
-                        let cap = self.blk_handle.total_4k_blocks();
-                        let live = self.live_used_bytes();
-                        let ep = self.blk_store.gen_epoch();
-                        self.sync_online_blk0(cap, live, ep);
+                    let ok = self
+                        .blk_store
+                        .put_durable_object(blk, obj_id, &self.obj_cache_data[idx][..len])
+                        .is_ok();
+                    if ok {
+                        self.persist_journal_on_blk(blk);
                     }
+                    ok
                 }
-            }
-            PendingBlkOp::PersistSnapshot(snap_id) => {
-                if !self.blk_store.is_formatted() {
-                    return;
+                PendingBlkOp::PersistSnapshot(snap_id) => {
+                    if !self.blk_store.is_formatted() {
+                        return false;
+                    }
+                    let mut tag = [0u8; 32];
+                    let mut tp = copy_ascii_at(&mut tag, 0, "COW-SNAP-");
+                    tp = write_u64_dec(&mut tag, tp, u64::from(snap_id));
+                    let obj_id = SNAPSHOT_OBJECT_ID_BASE | u64::from(snap_id);
+                    self.blk_store
+                        .put_durable_object(blk, obj_id, &tag[..tp])
+                        .is_ok()
                 }
-                let mut tag = [0u8; 32];
-                let mut tp = copy_ascii_at(&mut tag, 0, "COW-SNAP-");
-                tp = write_u64_dec(&mut tag, tp, u64::from(snap_id));
-                let obj_id = SNAPSHOT_OBJECT_ID_BASE | u64::from(snap_id);
-                if let Some(Ok(_)) = self.blk_handle.with_port(portal, |blk| {
-                    self.blk_store.put_durable_object(blk, obj_id, &tag[..tp])
-                }) {
-                    let cap = self.blk_handle.total_4k_blocks();
-                    let live = self.live_used_bytes();
-                    let ep = self.blk_store.gen_epoch();
-                    self.sync_online_blk0(cap, live, ep);
-                }
-            }
+            })
+            .unwrap_or(false);
+        self.blk_handle = h;
+        if sync_needed {
+            self.sync_blk0_from_live();
         }
     }
 

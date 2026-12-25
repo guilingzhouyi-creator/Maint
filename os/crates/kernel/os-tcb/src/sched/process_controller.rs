@@ -16,60 +16,12 @@ use os_abi::proc_snapshot::{
 };
 use os_abi::procmgr_abi::ProcExitNotify;
 
-pub use super::process_lifecycle::{ProcessSlotCold, default_slot_label, realm_to_ring};
+pub use super::process_lifecycle::{
+    MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotHot, ProcessSlotState, SLOT_BLKDRV,
+    SLOT_CONSOLE, SLOT_DESKTOP, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD, default_slot_label,
+    realm_to_ring,
+};
 use super::process_lifecycle::{SlotExitLatch, is_user_workload_realm};
-
-/// Canonical fixed CPL3 boot slot indices shared across Ring 0 and Ring 1.
-pub const MAX_PROCESS_SLOTS: usize = 8;
-pub const SLOT_SYSD: usize = 0;
-pub const SLOT_CONSOLE: usize = 1;
-pub const SLOT_BLKDRV: usize = 2;
-pub const SLOT_EXPLORER: usize = 3;
-pub const SLOT_INPUTDRV: usize = 4;
-
-/// Lifecycle state of an installed Ring 1 / Ring 2 / Tier 1 process slot.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProcessSlotState {
-    #[default]
-    Empty = 0,
-    Runnable = 1,
-    Crashed = 2,
-    Quarantined = 3,
-}
-
-/// Hot 32-byte CPL3 scheduling/switching slot (`8 slots = 256 B = 4 cache lines`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcessSlotHot {
-    pub root_table_phys: u64,
-    pub vtime_ticks: u64,
-    pub slice_ticks: u32,
-    pub domain_id: u32,
-    pub asid: u16,
-    pub pid: u16,
-    pub state: ProcessSlotState,
-    pub sched_class: u8,
-    pub quantum_ticks: u8,
-    pub realm: u8,
-}
-
-const _: () = assert!(core::mem::size_of::<ProcessSlotHot>() == 32);
-
-impl ProcessSlotHot {
-    pub const EMPTY: Self = Self {
-        root_table_phys: 0,
-        vtime_ticks: 0,
-        slice_ticks: 0,
-        domain_id: 0,
-        asid: 0,
-        pid: 0,
-        state: ProcessSlotState::Empty,
-        sched_class: 0,
-        quantum_ticks: 0,
-        realm: 0,
-    };
-}
 
 /// Arch-neutral zero-heap CPL3 process-slot controller (`new_zero()` safe for `.bss`).
 #[derive(Debug, Clone)]
@@ -81,6 +33,9 @@ pub struct ProcessSlotController<const SLOTS: usize = MAX_PROCESS_SLOTS> {
     pub timer_irq_count: u64,
     pub preempt_switches: u64,
     pub voluntary_yields: u64,
+    pub sched_wakeup_boosts: u32,
+    pub idle_hlt_cycles: u16,
+    pub sched_profile: u8,
     pub hot: [ProcessSlotHot; SLOTS],
     pub cold: [ProcessSlotCold; SLOTS],
     pub exit_latch: SlotExitLatch<SLOTS>,
@@ -104,6 +59,9 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             timer_irq_count: 0,
             preempt_switches: 0,
             voluntary_yields: 0,
+            sched_wakeup_boosts: 0,
+            idle_hlt_cycles: 0,
+            sched_profile: 0,
             hot: [ProcessSlotHot::EMPTY; SLOTS],
             cold: [ProcessSlotCold::EMPTY; SLOTS],
             exit_latch: SlotExitLatch::new_zero(),
@@ -154,7 +112,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
 
     #[inline]
     #[must_use]
-    fn is_workload_runnable(&self, slot_idx: usize) -> bool {
+    pub fn is_workload_runnable(&self, slot_idx: usize) -> bool {
         self.hot.get(slot_idx).is_some_and(|slot| {
             slot.root_table_phys != 0
                 && is_user_workload_realm(slot.realm)
@@ -261,6 +219,15 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             }
         }
         None
+    }
+
+    /// Credit EEVDF interactive wakeup lag when live input arrives for a runnable user slot.
+    #[inline]
+    pub fn boost_interactive_slot(&mut self, slot_idx: usize) {
+        if self.is_workload_runnable(slot_idx) {
+            self.hot[slot_idx].vtime_ticks = self.hot[slot_idx].vtime_ticks.saturating_sub(2);
+            self.sched_wakeup_boosts = self.sched_wakeup_boosts.saturating_add(1);
+        }
     }
 
     /// Pick next runnable Ring 2 user slot via EEVDF minimum `vtime_ticks` (tie-breaking on focus).
@@ -402,22 +369,40 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                 };
                 st_packed += 1u64 << (u32::from(st_u8) * 8);
                 let cold = &self.cold[slot_idx];
-                row.pid = hot.pid;
-                row.asid = hot.asid;
-                row.domain_id = hot.domain_id as u16;
-                row.ring = realm_to_ring(hot.realm);
-                row.realm = hot.realm;
-                row.state = st_u8;
-                row.sched_class = hot.sched_class;
-                row.slot_idx = slot_idx as u8;
-                row.name_len = cold.name_len;
-                row.fault_count = cold.fault_count;
+                (
+                    row.pid,
+                    row.asid,
+                    row.domain_id,
+                    row.ring,
+                    row.realm,
+                    row.state,
+                ) = (
+                    hot.pid,
+                    hot.asid,
+                    hot.domain_id as u16,
+                    realm_to_ring(hot.realm),
+                    hot.realm,
+                    st_u8,
+                );
+                (row.sched_class, row.slot_idx, row.name_len, row.fault_count) = (
+                    hot.sched_class,
+                    slot_idx as u8,
+                    cold.name_len,
+                    cold.fault_count,
+                );
                 row.reserved0 =
                     (hot.slice_ticks.min(255) as u16) | (u16::from(hot.quantum_ticks) << 8);
-                row.committed_pages = cold.committed_pages;
-                row.quota_pages = cold.quota_pages;
-                row.vtime_ticks = hot.vtime_ticks;
-                row.name = cold.name;
+                (
+                    row.committed_pages,
+                    row.quota_pages,
+                    row.vtime_ticks,
+                    row.name,
+                ) = (
+                    cold.committed_pages,
+                    cold.quota_pages,
+                    hot.vtime_ticks,
+                    cold.name,
+                );
                 dst.write_slot_entry(count, &row);
                 count += 1;
             }
@@ -430,10 +415,12 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             self.focused_user_slot as u8,
             kernel_ticks,
         );
-        let running = ((st_packed >> 8) & 0xFF) as u8;
-        let runnable = ((st_packed >> 16) & 0xFF) as u8;
-        let blocked = ((st_packed >> 24) & 0xFF) as u8;
-        let quarantined = ((st_packed >> 40) & 0xFF) as u8;
+        let (running, runnable, blocked, quarantined) = (
+            ((st_packed >> 8) & 0xFF) as u8,
+            ((st_packed >> 16) & 0xFF) as u8,
+            ((st_packed >> 24) & 0xFF) as u8,
+            ((st_packed >> 40) & 0xFF) as u8,
+        );
         let counts = u64::from(count as u8)
             | (u64::from(rt) << 8)
             | (u64::from(fair) << 16)

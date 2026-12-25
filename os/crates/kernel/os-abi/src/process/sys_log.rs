@@ -102,22 +102,28 @@ impl AnomalyLogRecord {
     #[inline]
     const fn compute_crc(&self) -> u32 {
         let mut h = Crc32cHasher::new();
-        h.write_u32(self.magic);
-        h.write_u32((self.abi_version as u32) | ((self.subsystem_id as u32) << 16));
-        h.write_u32(
+        let words = [
+            self.magic,
+            (self.abi_version as u32) | ((self.subsystem_id as u32) << 16),
             (self.err_code as u32) | ((self.severity as u32) << 16) | ((self.flushed as u32) << 24),
-        );
-        h.write_u32(self.site_hash);
-        h.write_u32(self.repeat_count);
-        h.write_u32(self.first_seq);
-        h.write_u64(self.first_tick);
-        h.write_u64(self.last_tick);
-        h.write_u64(self.subject_id);
-        h.write_u64(self.sample_addr);
-        h.write_u32(self.hint_code as u32);
+            self.site_hash,
+            self.repeat_count,
+            self.first_seq,
+            self.first_tick as u32,
+            (self.first_tick >> 32) as u32,
+            self.last_tick as u32,
+            (self.last_tick >> 32) as u32,
+            self.subject_id as u32,
+            (self.subject_id >> 32) as u32,
+            self.sample_addr as u32,
+            (self.sample_addr >> 32) as u32,
+            self.hint_code as u32,
+        ];
+        h.write_u32_words(&words);
         h.finish()
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn seal(mut self) -> Self {
         self.magic = ABI_ANOMALY_LOG_MAGIC;
@@ -210,6 +216,7 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
     }
 
     /// Mark all currently recorded anomalies as durably flushed to Ring 1 `StoragePurposeId::Log`.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn mark_anomalies_flushed(&mut self) -> usize {
         let mut count = 0usize;
         let mut i = 0usize;
@@ -227,6 +234,7 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
 
     // ALLOW_REASON: zero-heap bare-metal log helper passes scalar event fields directly.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
     fn record_normal(
         &mut self,
         severity: LogSeverity,
@@ -263,6 +271,7 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
 
     // ALLOW_REASON: zero-heap bare-metal log helper passes scalar event fields directly.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
     fn record_anomaly(
         &mut self,
         severity: LogSeverity,
@@ -348,6 +357,7 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
 impl<const NORM: usize, const ANOM: usize> EventLogSinkPort for DualTierSystemLog<NORM, ANOM> {
     // ALLOW_REASON: zero-heap bare-metal log sink takes scalar fields directly without heap structs.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
     fn record_event(
         &mut self,
         severity: LogSeverity,
@@ -381,6 +391,7 @@ impl<const NORM: usize, const ANOM: usize> EventLogSinkPort for DualTierSystemLo
         }
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     fn expire_normal_before(&mut self, cutoff_tick: u64) -> u32 {
         let mut expired = 0u32;
         let mut i = 0usize;

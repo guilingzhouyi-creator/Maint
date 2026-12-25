@@ -1,0 +1,439 @@
+//! Pure zero-heap, zero-unsafe Ring 1 System Session & Desktop/Console Lifecycle FSM
+//! (`SystemSessionController`, `#![no_std]`, `#![forbid(unsafe_code)]`, `.bss`-safe).
+//!
+//! Enforces strict separation between:
+//! - `DesktopSession`: resident Ring 2 `DESKTOP.ELF` (`UserSession`) + 0..=2 on-demand `CONSOLE.ELF` windows
+//! - `SystemConsoleOnly`: standalone fullscreen `CONSOLE.ELF` (fallback when Desktop exits, NEVER halts OS)
+//! - `SelfcheckDirect`: legacy CI deterministic single-console mode
+//! - `Halting`: explicit Layer 2 T2-approved `power.halt`.
+
+use os_abi::display_scale::{CANVAS_RATIO_DEFAULT_PERMILLE, CANVAS_RATIO_MIN_PERMILLE};
+use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::{
+    SESSION_FLAG_BOTTOM_BAR_VISIBLE, SESSION_FLAG_COMPACT_AGENT_OUTPUT,
+    SESSION_FLAG_CONSOLE_FULLSCREEN, SESSION_FLAG_DESKTOP_ALIVE, SESSION_FLAG_DEV_PROFILE_ACTIVE,
+    SESSION_FLAG_QUICK_MENU_OPEN, SessionModeKind,
+};
+use os_abi::ports::SessionLifecyclePort;
+
+pub use crate::session_config::DesktopShellConfig;
+
+/// Maximum concurrent Ring 2 console windows tracked by Ring 1 session controller.
+pub const MAX_SESSION_CONSOLES: usize = 2;
+
+/// Active Ring 2 client slot descriptor managed by `SystemSessionController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LiveClientSlot {
+    pub active: bool,
+    pub is_desktop: bool,
+    pub is_windowed: bool,
+    pub slot_idx: u16,
+    pub pid: u16,
+    pub generation: u32,
+    pub surface_id: u32,
+}
+
+impl LiveClientSlot {
+    pub const EMPTY: Self = Self {
+        active: false,
+        is_desktop: false,
+        is_windowed: false,
+        slot_idx: 0,
+        pid: 0,
+        generation: 0,
+        surface_id: 0,
+    };
+}
+
+/// Action directive returned by [`SystemSessionController::on_client_exited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionExitDirective {
+    /// Unknown/already reaped PID — no-op.
+    Noop,
+    /// A windowed Console exited while Desktop remains alive: reap ONLY that console and refocus Desktop.
+    ReapConsoleKeepDesktop {
+        slot_idx: u16,
+        pid: u16,
+        generation: u32,
+        desktop_slot: u16,
+        desktop_pid: u16,
+    },
+    /// Desktop exited: cascade-terminate & reap child consoles + Desktop, then spawn fullscreen System Console.
+    CascadeDesktopToSystemConsole {
+        desktop_slot: u16,
+        desktop_pid: u16,
+        desktop_gen: u32,
+        child_slots: [(u16, u16, u32); MAX_SESSION_CONSOLES],
+        child_count: u8,
+    },
+    /// Standalone System Console exited cleanly without `power.halt`: reap & respawn clean System Console.
+    RespawnSystemConsole {
+        old_slot: u16,
+        old_pid: u16,
+        old_gen: u32,
+    },
+    /// Legacy CI self-check completed.
+    SelfcheckComplete {
+        old_slot: u16,
+        old_pid: u16,
+        old_gen: u32,
+    },
+}
+
+/// Authoritative Ring 1 session supervision controller (all-zero `.bss` safe via `ZERO`).
+#[derive(Debug, Clone)]
+pub struct SystemSessionController {
+    pub mode: u8,
+    pub quick_menu_open: bool,
+    pub config: DesktopShellConfig,
+    pub desktop: LiveClientSlot,
+    pub consoles: [LiveClientSlot; MAX_SESSION_CONSOLES],
+    pub focused_pid: u16,
+    pub next_surface_id: u32,
+    pub spawns_total: u32,
+    pub reaps_total: u32,
+    pub pages_reclaimed_total: u64,
+}
+
+impl Default for SystemSessionController {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl SystemSessionController {
+    pub const ZERO: Self = Self {
+        mode: 0,
+        quick_menu_open: false,
+        config: DesktopShellConfig::ZERO,
+        desktop: LiveClientSlot::EMPTY,
+        consoles: [LiveClientSlot::EMPTY; MAX_SESSION_CONSOLES],
+        focused_pid: 0,
+        next_surface_id: 0,
+        spawns_total: 0,
+        reaps_total: 0,
+        pages_reclaimed_total: 0,
+    };
+
+    /// Initialize session state at `SYSD.ELF` boot.
+    pub fn init_boot(
+        &mut self,
+        desktop_mode: bool,
+        selfcheck: bool,
+        init_slot: u16,
+        init_pid: u16,
+    ) {
+        self.config = DesktopShellConfig::DEFAULT;
+        self.quick_menu_open = false;
+        self.desktop = LiveClientSlot::EMPTY;
+        self.consoles = [LiveClientSlot::EMPTY; MAX_SESSION_CONSOLES];
+        self.next_surface_id = 2;
+        self.focused_pid = init_pid;
+        let init_slot_rec = LiveClientSlot {
+            active: true,
+            is_desktop: !selfcheck && desktop_mode,
+            is_windowed: false,
+            slot_idx: init_slot,
+            pid: init_pid,
+            generation: 1,
+            surface_id: 1,
+        };
+        if selfcheck {
+            self.mode = SessionModeKind::SelfcheckDirect as u8;
+            self.consoles[0] = init_slot_rec;
+        } else if desktop_mode {
+            // Desktop-first boot: 0 pre-launched console instances!
+            self.mode = SessionModeKind::DesktopSession as u8;
+            self.desktop = init_slot_rec;
+        } else {
+            self.mode = SessionModeKind::SystemConsoleOnly as u8;
+            self.consoles[0] = init_slot_rec;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn mode_kind(&self) -> SessionModeKind {
+        SessionModeKind::from_u8(self.mode)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn desktop_alive(&self) -> bool {
+        self.desktop.active && self.desktop.pid != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_console_count(&self) -> u8 {
+        let mut n = 0u8;
+        let mut i = 0usize;
+        while i < MAX_SESSION_CONSOLES {
+            if self.consoles[i].active {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    #[must_use]
+    pub fn first_active_console(&self) -> Option<LiveClientSlot> {
+        self.consoles.iter().copied().find(|c| c.active)
+    }
+
+    #[must_use]
+    pub fn find_client_by_pid(&self, pid: u16) -> Option<LiveClientSlot> {
+        if self.desktop.active && self.desktop.pid == pid {
+            return Some(self.desktop);
+        }
+        self.consoles
+            .iter()
+            .copied()
+            .find(|c| c.active && c.pid == pid)
+    }
+
+    /// Pack `(hotkey_mask, session_lo, session_pids, scale_lo, scale_hi)` for Domain B -> Domain A sync.
+    #[must_use]
+    pub const fn pack_domain_b_mirror(&self) -> (u32, u32, u32, u32, u32) {
+        let mut flags = 0u8;
+        if self.desktop_alive() {
+            flags |= SESSION_FLAG_DESKTOP_ALIVE;
+        }
+        if self.config.bottom_bar_visible {
+            flags |= SESSION_FLAG_BOTTOM_BAR_VISIBLE;
+        }
+        if !self.desktop_alive() && self.active_console_count() > 0 {
+            flags |= SESSION_FLAG_CONSOLE_FULLSCREEN;
+        }
+        if self.quick_menu_open {
+            flags |= SESSION_FLAG_QUICK_MENU_OPEN;
+        }
+        if self.config.dev_profile_active {
+            flags |= SESSION_FLAG_DEV_PROFILE_ACTIVE;
+        }
+        if self.config.compact_agent_output {
+            flags |= SESSION_FLAG_COMPACT_AGENT_OUTPUT;
+        }
+        let session_lo = (self.mode as u32)
+            | ((flags as u32) << 8)
+            | ((self.config.menu_hotkey_mode as u32) << 16)
+            | ((self.active_console_count() as u32) << 24);
+        let desktop_pid = if self.desktop.active {
+            self.desktop.pid
+        } else {
+            0
+        };
+        let session_pids = (self.focused_pid as u32) | ((desktop_pid as u32) << 16);
+        let scale_lo = (self.config.canvas_ratio_permille as u32)
+            | ((self.config.window_w_permille as u32) << 16);
+        let scale_hi =
+            (self.config.window_h_permille as u32) | ((self.config.ui_scale_x100 as u32) << 16);
+        let hk = if self.desktop_alive() {
+            self.config.hotkey_enable_mask()
+        } else {
+            0
+        };
+        (hk, session_lo, session_pids, scale_lo, scale_hi)
+    }
+
+    /// Reserve a console slot index before calling `sys_proc_spawn_image(BOOT_IMAGE_ID_CONSOLE)`.
+    pub fn find_free_console_slot(&self) -> Result<usize, KernelErrorCode> {
+        for (i, c) in self.consoles.iter().enumerate() {
+            if !c.active {
+                return Ok(i);
+            }
+        }
+        Err(KernelErrorCode::QuotaExceeded)
+    }
+
+    /// Record a freshly spawned Console instance and focus it.
+    pub fn record_console_spawned(
+        &mut self,
+        idx: usize,
+        slot_idx: u16,
+        pid: u16,
+        generation: u32,
+        windowed: bool,
+    ) -> u32 {
+        let sid = self.next_surface_id.max(2);
+        self.next_surface_id = sid.saturating_add(1);
+        if idx < MAX_SESSION_CONSOLES {
+            self.consoles[idx] = LiveClientSlot {
+                active: true,
+                is_desktop: false,
+                is_windowed: windowed,
+                slot_idx,
+                pid,
+                generation,
+                surface_id: sid,
+            };
+        }
+        self.quick_menu_open = false;
+        self.focused_pid = pid;
+        self.spawns_total = self.spawns_total.saturating_add(1);
+        sid
+    }
+
+    /// Record a freshly spawned Desktop Shell instance and enter `DesktopSession`.
+    pub fn record_desktop_spawned(&mut self, slot_idx: u16, pid: u16, generation: u32) -> u32 {
+        let sid = self.next_surface_id.max(2);
+        self.next_surface_id = sid.saturating_add(1);
+        self.mode = SessionModeKind::DesktopSession as u8;
+        self.desktop = LiveClientSlot {
+            active: true,
+            is_desktop: true,
+            is_windowed: false,
+            slot_idx,
+            pid,
+            generation,
+            surface_id: sid,
+        };
+        self.quick_menu_open = false;
+        self.focused_pid = pid;
+        self.spawns_total = self.spawns_total.saturating_add(1);
+        sid
+    }
+
+    /// Update desktop bottom bar visibility (only valid while Desktop is alive).
+    pub fn set_bottom_bar_visible(&mut self, visible: bool) -> Result<(), KernelErrorCode> {
+        if !self.desktop_alive() {
+            return Err(KernelErrorCode::InvalidRequest);
+        }
+        self.config.bottom_bar_visible = visible;
+        Ok(())
+    }
+
+    /// Update desktop canvas occupancy ratio (`500..=1000‰`) and/or quick-menu hotkey (`0=Super+X, 1=Alt+X`).
+    pub fn update_desktop_config(
+        &mut self,
+        canvas_ratio_permille: Option<u16>,
+        menu_hotkey_mode: Option<u8>,
+    ) -> Result<(), KernelErrorCode> {
+        if !self.desktop_alive() {
+            return Err(KernelErrorCode::InvalidRequest);
+        }
+        if let Some(r) = canvas_ratio_permille {
+            if !(CANVAS_RATIO_MIN_PERMILLE..=CANVAS_RATIO_DEFAULT_PERMILLE).contains(&r) {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            self.config.canvas_ratio_permille = r;
+        }
+        if let Some(m) = menu_hotkey_mode {
+            if m > 1 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            self.config.menu_hotkey_mode = m;
+        }
+        Ok(())
+    }
+
+    /// Process a Ring 2 client exit/termination and emit the deterministic supervision directive.
+    pub fn on_client_exited(&mut self, pid: u16) -> SessionExitDirective {
+        if self.desktop.active && self.desktop.pid == pid {
+            let d = self.desktop;
+            self.desktop = LiveClientSlot::EMPTY;
+            self.quick_menu_open = false;
+            let mut children = [(0u16, 0u16, 0u32); MAX_SESSION_CONSOLES];
+            let mut n = 0usize;
+            for c in &mut self.consoles {
+                if c.active {
+                    children[n] = (c.slot_idx, c.pid, c.generation);
+                    n += 1;
+                    *c = LiveClientSlot::EMPTY;
+                }
+            }
+            self.mode = SessionModeKind::SystemConsoleOnly as u8;
+            self.focused_pid = 0;
+            self.reaps_total = self.reaps_total.saturating_add(1 + n as u32);
+            return SessionExitDirective::CascadeDesktopToSystemConsole {
+                desktop_slot: d.slot_idx,
+                desktop_pid: d.pid,
+                desktop_gen: d.generation,
+                child_slots: children,
+                child_count: n as u8,
+            };
+        }
+        for c in &mut self.consoles {
+            if c.active && c.pid == pid {
+                let dead = *c;
+                *c = LiveClientSlot::EMPTY;
+                self.reaps_total = self.reaps_total.saturating_add(1);
+                if self.mode_kind() == SessionModeKind::SelfcheckDirect {
+                    self.focused_pid = 0;
+                    return SessionExitDirective::SelfcheckComplete {
+                        old_slot: dead.slot_idx,
+                        old_pid: dead.pid,
+                        old_gen: dead.generation,
+                    };
+                }
+                if self.desktop.active {
+                    self.focused_pid = self.desktop.pid;
+                    return SessionExitDirective::ReapConsoleKeepDesktop {
+                        slot_idx: dead.slot_idx,
+                        pid: dead.pid,
+                        generation: dead.generation,
+                        desktop_slot: self.desktop.slot_idx,
+                        desktop_pid: self.desktop.pid,
+                    };
+                }
+                self.focused_pid = 0;
+                return SessionExitDirective::RespawnSystemConsole {
+                    old_slot: dead.slot_idx,
+                    old_pid: dead.pid,
+                    old_gen: dead.generation,
+                };
+            }
+        }
+        SessionExitDirective::Noop
+    }
+
+    /// Record physical pages reclaimed from `sys_proc_reap_slot`.
+    pub fn record_pages_reclaimed(&mut self, pages: u64) {
+        self.pages_reclaimed_total = self.pages_reclaimed_total.saturating_add(pages);
+    }
+}
+
+impl SessionLifecyclePort for SystemSessionController {
+    fn active_mode(&self) -> SessionModeKind {
+        self.mode_kind()
+    }
+
+    fn desktop_alive(&self) -> bool {
+        self.desktop_alive()
+    }
+
+    fn active_console_count(&self) -> u8 {
+        self.active_console_count()
+    }
+
+    fn request_mode_transition(&mut self, target: SessionModeKind) -> Result<u32, KernelErrorCode> {
+        match target {
+            SessionModeKind::DesktopSession if !self.desktop_alive() => {
+                self.mode = SessionModeKind::DesktopSession as u8;
+                Ok(self.spawns_total.saturating_add(1))
+            }
+            SessionModeKind::SystemConsoleOnly if self.desktop_alive() => {
+                self.mode = SessionModeKind::SystemConsoleOnly as u8;
+                Ok(self.reaps_total.saturating_add(1))
+            }
+            SessionModeKind::Halting => {
+                self.mode = SessionModeKind::Halting as u8;
+                Ok(self.reaps_total)
+            }
+            _ => Err(KernelErrorCode::InvalidRequest),
+        }
+    }
+
+    fn on_instance_exit(
+        &mut self,
+        pid: u16,
+        _generation: u32,
+        _reason: u16,
+    ) -> Result<(), KernelErrorCode> {
+        match self.on_client_exited(pid) {
+            SessionExitDirective::Noop => Err(KernelErrorCode::ResourceNotFound),
+            _ => Ok(()),
+        }
+    }
+}

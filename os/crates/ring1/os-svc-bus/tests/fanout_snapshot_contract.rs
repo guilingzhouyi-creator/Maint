@@ -456,7 +456,7 @@ fn deny_precedes_skip_and_quotas_never_truncate() {
     ));
 
     // Linear Plan9TypedPipeline has at most 1 outgoing edge per stage -> SingleOrNoFanout skip.
-    let reg = must_ok!(IdlSchemaRegistry::<48>::with_builtins());
+    let reg = must_ok!(IdlSchemaRegistry::<64>::with_builtins());
     let Some(contract) = reg.lookup_by_name("jobs.list") else {
         assert_eq!("missing", "jobs.list");
         return;

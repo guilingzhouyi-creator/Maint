@@ -7,8 +7,8 @@
 
 use os_abi::constants::{
     KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_LALT, KEY_LCTRL,
-    KEY_LEFT, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN,
-    KEY_PGUP, KEY_RIGHT, KEY_RSHIFT, KEY_UP,
+    KEY_LEFT, KEY_LSHIFT, KEY_LSUPER, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT,
+    KEY_MOD_SUPER, KEY_PGDN, KEY_PGUP, KEY_RALT, KEY_RIGHT, KEY_RSHIFT, KEY_RSUPER, KEY_UP,
 };
 use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::pointer_abi::{
@@ -293,7 +293,8 @@ impl VirtioInputDecoder {
         let bit = match kc {
             KEY_LSHIFT | KEY_RSHIFT => KEY_MOD_SHIFT,
             KEY_LCTRL => KEY_MOD_CTRL,
-            KEY_LALT => KEY_MOD_ALT,
+            KEY_LALT | KEY_RALT => KEY_MOD_ALT,
+            KEY_LSUPER | KEY_RSUPER => KEY_MOD_SUPER,
             KEY_CAPSLOCK => {
                 if !released {
                     self.modifiers ^= KEY_MOD_CAPS;

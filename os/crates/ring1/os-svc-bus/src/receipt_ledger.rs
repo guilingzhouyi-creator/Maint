@@ -111,6 +111,18 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
         self.occupied_mask.count_ones() as usize
     }
 
+    /// Zero-alloc visitor over active receipts in ascending slot order (`audit.tail`).
+    pub fn for_each_active<F: FnMut(&ExecutionReceipt) -> bool>(&self, mut f: F) {
+        let mut m = self.occupied_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if !f(&self.entries[idx]) {
+                break;
+            }
+        }
+    }
+
     fn find_by_key(&self, key: IdempotencyScopeKey) -> Option<usize> {
         let mut m = self.occupied_mask;
         while m != 0 {

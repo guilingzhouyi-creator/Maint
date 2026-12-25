@@ -41,7 +41,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn build_catalog() -> CatalogProjectionView {
-    let mut reg: IdlSchemaRegistry<40> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut view = CatalogProjectionView::new();
     assert!(
@@ -173,7 +173,7 @@ fn schema_driven_param_value_pipe_completion_and_quiet_enter_zero_alloc() {
     }
     assert_eq!(
         c.feed_key_event(key(KEY_TAB), 14),
-        ConsoleLoopEvent::Completed(8)
+        ConsoleLoopEvent::Completed(10)
     );
     assert_eq!(c.draft.cand_kind, CompletionKind::PipeStage);
     for &b in b"wh" {

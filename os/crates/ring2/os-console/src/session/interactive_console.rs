@@ -30,7 +30,11 @@ use os_user_procmgr::UserProcessManager;
 
 use crate::completion::draft_drawer::{ActiveDrawer, DraftState};
 use crate::completion::schema_complete::{CompletionKind, CompletionPlan};
-use crate::completion::syntax_predict::{PredictionViewMode, compute_predictions};
+use crate::completion::syntax_predict::{
+    PredictionViewMode, compute_predictions_in_session_profile,
+};
+use crate::render::history_archive::ColdHistoryArchive;
+use crate::render::history_fold::CommandFoldIndex;
 use crate::render::scrollback::ScrollbackRing;
 use crate::render::terminal_grid::{
     DEFAULT_GRID_CELLS, DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, TerminalGridSoA,
@@ -50,6 +54,8 @@ pub struct InteractiveConsole<
     pub user_procmgr: UserProcessManager<16, 4>,
     pub grid: TerminalGridSoA<COLS, ROWS, CELLS>,
     pub scrollback: ScrollbackRing,
+    pub cold_history: ColdHistoryArchive,
+    pub fold_index: CommandFoldIndex<64>,
     pub theme: ClientPalette,
     pub history: ConsoleHistory<16>,
     pub stream_consumer: StreamOutputConsumer,
@@ -88,6 +94,8 @@ pub struct InteractiveConsole<
     pub(crate) needs_backdrop_flush: bool,
     pub(crate) in_input_batch: bool,
     pub(crate) prompt_dirty: bool,
+    pub(crate) abs_line_counter: u64,
+    pub(crate) is_windowed: bool,
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
@@ -185,6 +193,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.history.clear();
         self.history_nav = None;
         self.scrollback.clear();
+        self.cold_history.clear();
+        self.fold_index.clear();
+        self.abs_line_counter = 0;
         self.scroll_offset = 0;
         self.last_scrollbar = ScrollbarMetrics::EMPTY;
         self.scrollbar_vis = ScrollbarVisibility::Hidden;
@@ -219,21 +230,27 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if self.scroll_offset > 0 {
             let _ = self.snap_to_bottom();
         }
-        if (ev.modifiers & KEY_MOD_CTRL) != 0
-            && (ev.utf8_scalar == u32::from(b'l') || ev.utf8_scalar == u32::from(b'L'))
-        {
+        let ctrl_ch = if (ev.modifiers & KEY_MOD_CTRL) != 0 && ev.utf8_scalar <= 0x7F {
+            (ev.utf8_scalar as u8).to_ascii_lowercase()
+        } else {
+            0
+        };
+        if ctrl_ch == b'l' {
             self.draft.clear();
             self.reset_fullscreen_header();
             return ConsoleLoopEvent::Edited;
         }
-        if (ev.modifiers & KEY_MOD_CTRL) != 0
-            && (ev.utf8_scalar == u32::from(b'p') || ev.utf8_scalar == u32::from(b'P'))
-        {
+        if ctrl_ch == b'o' {
+            return if self.toggle_latest_fold_ui() {
+                ConsoleLoopEvent::Edited
+            } else {
+                ConsoleLoopEvent::NoOp
+            };
+        }
+        if ctrl_ch == b'p' {
             return self.submit_line(now_tick, true);
         }
-        if (ev.modifiers & KEY_MOD_CTRL) != 0
-            && (ev.utf8_scalar == u32::from(b'c') || ev.utf8_scalar == u32::from(b'C'))
-        {
+        if ctrl_ch == b'c' {
             // Editing state: clear draft & close drawer without disturbing background jobs.
             if !self.draft.is_empty() || !matches!(self.draft.drawer, ActiveDrawer::None) {
                 self.draft.clear();
@@ -318,6 +335,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 return ConsoleLoopEvent::NoOp;
             }
             let n = {
+                let desktop_alive = self.last_fast_status.desktop_alive();
+                let is_windowed = self.is_windowed;
+                let dev_profile = self.dev_profile_active();
                 let Self {
                     draft,
                     catalog,
@@ -330,12 +350,15 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 let pred = if completion_scratch.kind == CompletionKind::Verb
                     && let Some(cat) = catalog.as_ref()
                 {
-                    compute_predictions(
+                    compute_predictions_in_session_profile(
                         draft.as_str(),
                         cat,
                         history,
                         *principal_max_tier,
                         *held_rights,
+                        desktop_alive,
+                        is_windowed,
+                        dev_profile,
                     )
                 } else {
                     crate::completion::syntax_predict::PredictionResult::empty()
@@ -376,13 +399,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if n == 1 {
                 let Self {
                     draft,
-                    completion_scratch,
+                    completion_scratch: cs,
                     ..
                 } = self;
                 let _ = draft.replace_token(
-                    usize::from(completion_scratch.replace_start),
-                    completion_scratch.lcp_str(),
-                    completion_scratch.unique_append_space,
+                    usize::from(cs.replace_start),
+                    cs.lcp_str(),
+                    cs.unique_append_space,
                 );
                 draft.drawer = ActiveDrawer::None;
                 self.predict_mode = PredictionViewMode::Inline;
@@ -390,20 +413,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             } else if n > 1 {
                 let Self {
                     draft,
-                    completion_scratch,
+                    completion_scratch: cs,
                     ..
                 } = self;
-                let tok_len = draft
-                    .len
-                    .saturating_sub(usize::from(completion_scratch.replace_start));
-                if usize::from(completion_scratch.lcp_len) > tok_len {
-                    let _ = draft.replace_token(
-                        usize::from(completion_scratch.replace_start),
-                        completion_scratch.lcp_str(),
-                        false,
-                    );
+                let tok_len = draft.len.saturating_sub(usize::from(cs.replace_start));
+                if usize::from(cs.lcp_len) > tok_len {
+                    let _ = draft.replace_token(usize::from(cs.replace_start), cs.lcp_str(), false);
                 }
-                draft.open_completion_plan(completion_scratch);
+                draft.open_completion_plan(cs);
                 self.predict_mode = PredictionViewMode::ListView;
                 self.redraw_active_prompt();
             }

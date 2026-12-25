@@ -5,5 +5,6 @@ pub mod history;
 pub mod interactive_console;
 pub mod local_commands;
 pub mod local_pipe;
+pub mod status_bar;
 pub mod stream_consumer;
 pub mod user_iface;

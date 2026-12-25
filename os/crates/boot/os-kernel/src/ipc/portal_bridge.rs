@@ -1,8 +1,5 @@
 //! Bare-metal Ring 0 <-> Dual-CPL3 Console Shared-Memory Syscall Bridge (`#![cfg(target_os = "none")]`).
-//!
-//! Accesses `ConsoleShmPortal` strictly through supervisor HHDM (`PTE_USER=0`, 100% SMAP-safe),
-//! manages pinned channels, IPC leases, terminal lifecycle anchors, security-violation upcalls,
-//! PAT-WC dirty-rect blits, PS/2 + COM1 key pumping, and strictly truthful live telemetry.
+//! HHDM-only SMAP-safe SHM access, pinned channels, leases, PAT-WC blits, input pumping, live telemetry.
 
 #![cfg(target_os = "none")]
 
@@ -14,15 +11,19 @@ use os_abi::compositor_abi::{
     ConsoleShmPortalHeader, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease, SurfaceLeaseSyncSlot,
 };
 use os_abi::constants::{
-    DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+    DOMAIN_CONSOLE, KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_PEER_OFF,
     KERN_CONSOLE_SHM_SURFACE_LEASES_OFF,
 };
-use os_abi::display_abi::BootFramebufferDesc;
-use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, TerminalLifecycleAnchor};
+use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
 use os_abi::upcall_abi::KernelUpcallKind;
-use os_tcb::ipc::{ChannelPinSpec, PinnedChannelTable, TerminalLifecycleAnchorTable};
+use os_tcb::ipc::{PinnedChannelTable, TerminalLifecycleAnchorTable};
 
 use crate::drivers::input_decode::{InputDecoderState, pump_shm_input_events};
+pub use crate::ipc::rescue_io::{
+    pack_r0_diag, read_and_validate_portal_header, record_driver_fault, record_kernel_diag,
+    record_proc_exited, record_security_violation,
+};
+pub use crate::ipc::shm_io::BridgeInitFacts;
 use crate::ipc::shm_io::{
     FastStatusDyn, blit_dirty_batch_from_shm, compute_attached_domains_mask, has_pending_upcalls,
     publish_fast_status, push_shm_upcall_event,
@@ -39,11 +40,17 @@ struct ConsoleBridgeState {
     security_violations: u32,
     snapshot_seq: u32,
     attached_domains_mask: u32,
+    input_events_total: u32,
+    hotkey_hits: u16,
+    input_transport_flags: u16,
     focus_generation: u64,
     next_proc_gen: u32,
     decoder: InputDecoderState,
     channels: PinnedChannelTable<4>,
     anchors: TerminalLifecycleAnchorTable<4>,
+    client_pids: [u16; 4],
+    client_vaddrs: [u64; 4],
+    trusted_overlay_hhdm_va: u64,
     surface_leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
     surface_lease_count: u8,
     last_lease_epoch: u32,
@@ -60,34 +67,9 @@ fn bridge_mut() -> Option<&'static mut ConsoleBridgeState> {
     // SAFETY: Single-core BSP syscall/trap handler has exclusive access once `BRIDGE_READY` is `true`.
     Some(unsafe { &mut *(&raw mut BRIDGE).cast::<ConsoleBridgeState>() })
 }
-
 #[inline]
 fn bridge_ref() -> Option<&'static ConsoleBridgeState> {
     bridge_mut().map(|r| &*r)
-}
-
-/// Live kernel facts passed into `init_bridge` (zero hardcoded numbers).
-#[derive(Clone, Copy)]
-pub struct BridgeInitFacts {
-    pub fb_desc: Option<BootFramebufferDesc>,
-    pub portal_hhdm_va: u64,
-    pub multi_cpl3_active: bool,
-    pub ticks_executed: u64,
-    pub active_procs: u16,
-    pub active_timers: u16,
-    pub devices_discovered: u16,
-    pub devices_online: u16,
-    pub fw_nodes_verified: u16,
-    pub disks_online: u16,
-    pub pcie_devices_found: u16,
-    pub online_cpus: u8,
-    pub iommu_units: u8,
-    pub acpi_flags: u8,
-    pub cpu_sec_flags: u8,
-    pub hw_topology_epoch: u32,
-    pub mem_committed_pages: u64,
-    pub mem_total_pages: u64,
-    pub policy_epoch: u64,
 }
 
 /// Initialize the single-BSP bare-metal console bridge before entering CPL3.
@@ -100,90 +82,123 @@ pub struct BridgeInitFacts {
 #[cold]
 #[inline(never)]
 pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
-    // SAFETY: `portal_hhdm_va` is HHDM-mapped WB-RAM with a sealed `ConsoleShmPortalHeader` (`crc32c` @ 124).
-    let (hdr, hdr_crc) = unsafe {
-        let h = &*(facts_in.portal_hhdm_va as *const ConsoleShmPortalHeader);
-        let c = crate::ipc::shm_io::crc32c_raw_prefix(
-            core::ptr::from_ref(h).cast::<u8>(),
-            core::mem::offset_of!(ConsoleShmPortalHeader, crc32c),
-        );
-        (h, c)
-    };
-    if hdr.magic != os_abi::constants::ABI_CONSOLE_PORTAL_MAGIC
-        || hdr.abi_version != os_abi::constants::ABI_VERSION
-        || !hdr.input_ring_slots.is_power_of_two()
-        || hdr_crc != hdr.crc32c
-    {
+    // SAFETY: Caller guarantees `portal_hhdm_va` is HHDM-mapped WB-RAM holding a portal header.
+    let Some(hdr) = (unsafe { read_and_validate_portal_header(facts_in.portal_hhdm_va) }) else {
         return false;
-    }
+    };
     let p = (&raw mut BRIDGE).cast::<ConsoleBridgeState>();
     // SAFETY: Single-BSP init prior to CPL3 entry; `.bss` is zeroed, initialize non-zero fields only.
     unsafe {
-        (*p).facts = *facts_in;
-        (*p).facts.policy_epoch = (*p).facts.policy_epoch.max(1);
-        (*p).portal_hdr = *hdr;
-        (*p).tick_seq = facts_in.ticks_executed.max(1);
-        (*p).attached_domains_mask = compute_attached_domains_mask(&(*p).facts);
-        (*p).upcall_seq = 1;
-        (*p).focus_generation = 1;
-        (*p).next_proc_gen = 1;
+        let s = &mut *p;
+        s.facts = *facts_in;
+        s.facts.policy_epoch = s.facts.policy_epoch.max(1);
+        s.portal_hdr = hdr;
+        s.tick_seq = facts_in.ticks_executed.max(1);
+        s.attached_domains_mask = compute_attached_domains_mask(&s.facts);
+        (s.upcall_seq, s.focus_generation, s.next_proc_gen) = (1, 1, 1);
+        s.input_transport_flags = os_abi::constants::INPUT_TRANSPORT_FLAG_PS2_TIER0
+            | os_abi::constants::INPUT_TRANSPORT_FLAG_COM1_SERIAL;
         (*p).decoder.init_ps2_mouse();
         BRIDGE_READY.store(true, Ordering::Release);
         let st = &*p;
-        publish_bridge_status(st, 0, 0);
+        publish_bridge_status(
+            st,
+            0,
+            0,
+            os_abi::mem_monitor::KernelMemEventKind::Periodic as u8,
+        );
     }
     true
 }
 
 #[inline(never)]
-fn publish_bridge_status(st: &ConsoleBridgeState, op_id: u32, req_seq: u32) {
-    publish_fast_status(
-        &st.facts,
-        &st.portal_hdr,
-        &FastStatusDyn {
-            tick_seq: st.tick_seq,
-            ipc_switch_count: st.ipc_switch_count,
-            async_completed_count: st.async_completed_count,
-            snapshot_seq: st.snapshot_seq,
-            op_id,
-            req_seq,
-            attached_domains_mask: st.attached_domains_mask,
-            security_violations: st.security_violations,
-            upcalls_published: st.upcalls_published,
-        },
-    );
+fn publish_bridge_status(st: &ConsoleBridgeState, op_id: u32, req_seq: u32, mem_event_kind: u8) {
+    let n = (st.surface_lease_count as u16).max(1);
+    let d = FastStatusDyn {
+        tick_seq: st.tick_seq,
+        ipc_switch_count: st.ipc_switch_count,
+        async_completed_count: st.async_completed_count,
+        snapshot_seq: st.snapshot_seq,
+        op_id,
+        req_seq,
+        attached_domains_mask: st.attached_domains_mask,
+        security_violations: st.security_violations,
+        upcalls_published: st.upcalls_published,
+        input_events_total: st.input_events_total,
+        hotkey_hits: st.hotkey_hits,
+        input_transport_flags: st.input_transport_flags,
+        mem_event_kind,
+        surface_pages: ((st.portal_hdr.surface_bytes >> 12) as u16).wrapping_mul(n),
+    };
+    publish_fast_status(&st.facts, &st.portal_hdr, &d);
 }
 
-/// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): single-trap batched PAT-WC blit from SHM
-/// with Ring 0 `SurfaceLeaseTable` owner/occluder clipping synced from Domain B (0 Ring 1 hops).
 #[inline(never)]
-pub fn handle_surface_commit(caller_pid: u16, rect_count: u64) -> u64 {
+fn resolve_client_va(st: &ConsoleBridgeState, fallback: u64, pid: u16) -> u64 {
+    if pid != 0 {
+        for i in 0..4 {
+            if st.client_pids[i] == pid && st.client_vaddrs[i] != 0 {
+                return st.client_vaddrs[i];
+            }
+        }
+    }
+    fallback
+}
+
+#[cold]
+pub fn register_trusted_overlay(overlay_hhdm_va: u64) {
+    if let Some(st) = bridge_mut() {
+        st.trusted_overlay_hhdm_va = overlay_hhdm_va;
+    }
+}
+
+#[inline(never)]
+pub fn handle_surface_commit(caller_pid: u16, caller_realm: ProcessRealm, rect_count: u64) -> u64 {
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
     let Some(fb) = st.facts.fb_desc.as_ref() else {
         return 0;
     };
-    let slot = lease_sync_slot(st.facts.portal_hhdm_va);
-    if slot.lease_epoch.load(Ordering::Acquire) != st.last_lease_epoch {
-        let (snap_ep, count, _) = slot.read_snapshot(&mut st.surface_leases);
-        st.surface_lease_count = count as u8;
-        st.last_lease_epoch = snap_ep;
+    let portal_hhdm_va = st.facts.portal_hhdm_va;
+    let is_gov = caller_realm == ProcessRealm::GovernanceControl;
+    let slot = lease_sync_slot(portal_hhdm_va);
+    if slot.is_trusted_modal_active() && !is_gov {
+        record_kernel_diag(
+            os_abi::kernel_diag::DIAG_SITE_SURFACE_MODAL_DROP,
+            pack_r0_diag(os_abi::constants::DOMAIN_COMPOSITOR, 29, caller_pid, 0, 3),
+            rect_count,
+        );
+        return 0;
     }
-    let lease_n = usize::from(st.surface_lease_count).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
-    let active_lease = st.surface_leases[..lease_n]
-        .iter()
-        .find(|l| l.is_active() && l.owner_pid == caller_pid);
-    blit_dirty_batch_from_shm(
-        st.facts.portal_hhdm_va,
-        &st.portal_hdr,
-        fb,
-        active_lease,
-        rect_count,
-    )
+    let ov_flag = os_abi::constants::SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY;
+    let ov = if is_gov && (rect_count & ov_flag) != 0 {
+        st.trusted_overlay_hhdm_va
+    } else {
+        0
+    };
+    let cnt = rect_count & !ov_flag;
+    let mut active_lease = None;
+    if !is_gov {
+        if slot.lease_epoch.load(Ordering::Acquire) != st.last_lease_epoch {
+            let (snap_ep, n, _) = slot.read_snapshot(&mut st.surface_leases);
+            (st.surface_lease_count, st.last_lease_epoch) = (n as u8, snap_ep);
+        }
+        let lease_n = usize::from(st.surface_lease_count).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
+        let mut idx = 0usize;
+        while idx < lease_n {
+            if st.surface_leases[idx].is_active() && st.surface_leases[idx].owner_pid == caller_pid
+            {
+                active_lease = Some(&st.surface_leases[idx]);
+                break;
+            }
+            idx += 1;
+        }
+    }
+    let cva = resolve_client_va(st, portal_hhdm_va, caller_pid);
+    blit_dirty_batch_from_shm(cva, ov, &st.portal_hdr, fb, active_lease, cnt)
 }
 
-/// Handle `ClosedSyscallOp::PreAuthBatchSubmit` (12): Ring 1 pre-authorized fast batch submission.
 #[cold]
 #[inline(never)]
 pub fn handle_preauth_batch_submit(
@@ -200,25 +215,20 @@ pub fn handle_preauth_batch_submit(
     {
         return u64::MAX;
     }
-    let Some(st) = bridge_mut() else {
-        return u64::MAX;
-    };
-    st.async_completed_count = st
-        .async_completed_count
-        .saturating_add(u64::from(sqe_count));
-    u64::from(sqe_count)
+    bridge_mut().map_or(u64::MAX, |st| {
+        st.async_completed_count = st
+            .async_completed_count
+            .saturating_add(u64::from(sqe_count));
+        u64::from(sqe_count)
+    })
 }
 
-/// Handle `ClosedSyscallOp::InputQueueOp` (22): Ring 1-only monotonic `focus_generation` advance.
 pub fn handle_input_focus_bump(new_gen: u64) -> u64 {
-    let Some(st) = bridge_mut() else {
-        return u64::MAX;
-    };
-    st.focus_generation = st.focus_generation.max(new_gen);
-    st.focus_generation
+    bridge_mut().map_or(u64::MAX, |st| {
+        st.focus_generation = st.focus_generation.max(new_gen);
+        st.focus_generation
+    })
 }
-
-/// Ring 1-only broker syscall (`ServiceBindChannel`): pin Ring 2 channel & register lifecycle anchor.
 #[cold]
 #[inline(never)]
 pub fn handle_service_bind_channel(
@@ -226,52 +236,30 @@ pub fn handle_service_bind_channel(
     client_pid: u16,
     session_id: u32,
     rights_mask: u32,
-    max_tier: u8,
+    tier_and_realm: u16,
 ) -> u64 {
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
-    let sid = session_id.max(1);
-    let proc_gen = st.next_proc_gen;
-    st.next_proc_gen = st.next_proc_gen.saturating_add(1).max(1);
-    let spec = ChannelPinSpec {
+    let pg = st.next_proc_gen;
+    st.next_proc_gen = pg.saturating_add(1).max(1);
+    crate::ipc::rescue_io::pin_client_channel_and_anchor(
+        &mut st.channels,
+        &mut st.anchors,
+        &st.portal_hdr,
+        st.focus_generation,
+        broker_realm,
         client_pid,
-        client_proc_gen: proc_gen,
-        client_domain_id: DOMAIN_CONSOLE,
-        client_realm: ProcessRealm::UserSession,
-        service_domain_id: DOMAIN_GOV,
-        session_id: sid,
-        session_rights_mask: rights_mask,
-        session_max_tier: max_tier,
-        principal_kind: st.portal_hdr.principal_kind,
-        focus_generation: st.focus_generation,
-    };
-    let Ok(cid) = st.channels.pin_channel(broker_realm, spec) else {
-        return u64::MAX;
-    };
-    let anchor = TerminalLifecycleAnchor {
-        pid: client_pid,
-        domain_id: DOMAIN_CONSOLE,
-        job_slot: 0,
-        active: 1,
-        realm: ProcessRealm::UserSession as u8,
-        proc_gen,
-        session_id: sid,
-        surface_cap_slot: st.portal_hdr.surface_cap_slot,
-        input_cap_slot: st.portal_hdr.input_cap_slot,
-        bus_channel_id: cid,
-        stream_id: 1,
-    };
-    if st.anchors.register_anchor(broker_realm, anchor).is_err() {
-        let _ = st.channels.revoke_by_process(client_pid, proc_gen);
-        return u64::MAX;
-    }
-    u64::from(cid)
+        pg,
+        session_id,
+        rights_mask,
+        tier_and_realm,
+    )
 }
 
 #[cold]
 #[inline(never)]
-fn push_domain_upcall(
+pub(crate) fn push_domain_upcall(
     kind: KernelUpcallKind,
     source_domain_id: u32,
     subject_id: u16,
@@ -298,52 +286,47 @@ fn push_domain_upcall(
     }
 }
 
-/// Publish an isolated CPL3 driver fault into the lock-free SHM `UpcallRing` for Ring 1.
-#[inline]
-pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
-    push_domain_upcall(KernelUpcallKind::DomainFault, dom, pid, vec);
-}
-/// Publish an isolated user/service process exit into the lock-free SHM `UpcallRing` for Ring 1.
-#[inline]
-pub fn record_proc_exited(dom: u32, pid: u16, reason: u32) {
-    push_domain_upcall(KernelUpcallKind::ProcExited, dom, pid, reason);
-}
-/// Publish a Ring 2 privilege escalation block into the lock-free SHM `UpcallRing` for Ring 1.
-#[inline]
-pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
-    push_domain_upcall(KernelUpcallKind::SecurityViolation, dom, pid, op);
-}
-/// Atomically tear down ONLY `pid`'s Ring 2 terminal anchor, pinned channels & surface leases.
 #[cold]
 pub fn teardown_ring2_terminal(pid: u16) -> bool {
     let Some(st) = bridge_mut() else {
         return false;
     };
     let ok = st.anchors.teardown_by_pid(pid, &mut st.channels);
-    for l in &mut st.surface_leases {
-        if l.owner_pid == pid {
-            l.active = 0;
-            l.owner_pid = 0;
+    for i in 0..4 {
+        if st.client_pids[i] == pid {
+            (st.client_pids[i], st.client_vaddrs[i]) = (0, 0);
+        }
+        if st.surface_leases[i].owner_pid == pid {
+            (st.surface_leases[i].active, st.surface_leases[i].owner_pid) = (0, 0);
         }
     }
     ok
 }
+
+#[cold]
+pub fn register_client_portal(pid: u16, client_hhdm_va: u64) -> bool {
+    let Some(st) = bridge_mut() else { return false };
+    for i in 0..4 {
+        if st.client_pids[i] == 0 {
+            (st.client_pids[i], st.client_vaddrs[i]) = (pid, client_hhdm_va);
+            return true;
+        }
+    }
+    false
+}
+
 #[inline(always)]
 fn lease_sync_slot(portal_hhdm_va: u64) -> &'static SurfaceLeaseSyncSlot {
     let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_SURFACE_LEASES_OFF as u64);
     // SAFETY: Domain B Page 1 (`6144..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
     unsafe { &*(va as *const SurfaceLeaseSyncSlot) }
 }
-/// True iff Domain B `UpcallRing` has pending kernel events or Layer 2 Trusted Modal is active.
-#[inline(never)]
 pub fn has_pending_ring1_upcall_or_modal() -> bool {
     bridge_ref().is_some_and(|st| {
-        let va = st.facts.portal_hhdm_va;
-        has_pending_upcalls(va) || lease_sync_slot(va).is_trusted_modal_active()
+        has_pending_upcalls(st.facts.portal_hhdm_va)
+            || lease_sync_slot(st.facts.portal_hhdm_va).is_trusted_modal_active()
     })
 }
-/// True iff Ring 1's watchdog confirmed Ring 2 acknowledged a forced rerender epoch (Domain B).
-#[inline]
 pub fn is_watchdog_rerender_acked() -> bool {
     bridge_ref()
         .is_some_and(|st| lease_sync_slot(st.facts.portal_hhdm_va).is_watchdog_rerender_acked())
@@ -365,24 +348,25 @@ pub fn prepare_idl_handoff(
     st.snapshot_seq = st.snapshot_seq.saturating_add(1);
 
     let peer = if st.channels.active_count() > 0 {
-        match st
+        let Ok((_, p)) = st
             .channels
             .authenticate_client_call(caller_pid, caller_realm)
-        {
-            Ok((_, p)) => p,
-            Err(_) => return u64::MAX,
-        }
+        else {
+            return u64::MAX;
+        };
+        p
     } else {
+        let h = &st.portal_hdr;
         AuthenticatedPeer {
             caller_pid,
             caller_domain_id: DOMAIN_CONSOLE,
             caller_realm: caller_realm as u8,
-            principal_kind: st.portal_hdr.principal_kind,
-            session_max_tier: st.portal_hdr.session_max_tier,
+            principal_kind: h.principal_kind,
+            session_max_tier: h.session_max_tier,
             reserved0: 0,
             caller_proc_gen: st.next_proc_gen,
-            session_id: st.portal_hdr.session_id.max(1),
-            session_rights_mask: st.portal_hdr.session_rights_mask,
+            session_id: h.session_id.max(1),
+            session_rights_mask: h.session_rights_mask,
             channel_id: 0,
             focus_generation: st.focus_generation,
         }
@@ -392,43 +376,69 @@ pub fn prepare_idl_handoff(
         .portal_hhdm_va
         .wrapping_add(KERN_CONSOLE_SHM_PEER_OFF as u64);
     // SAFETY: `KERN_CONSOLE_SHM_PEER_OFF + 32` is within validated 64 KiB SHM control region.
-    unsafe {
-        core::ptr::write_volatile(peer_va as *mut AuthenticatedPeer, peer);
-    }
-
-    publish_bridge_status(st, op_id, req_seq);
+    unsafe { core::ptr::write_volatile(peer_va as *mut AuthenticatedPeer, peer) };
+    publish_bridge_status(st, op_id, req_seq, u8::MAX);
     0
 }
 
-/// Return validated HHDM VA of the active ConsoleShmPortal (or `0` prior to bridge init).
 pub fn portal_hhdm_va() -> u64 {
     bridge_mut().map_or(0, |st| st.facts.portal_hhdm_va)
 }
 
-/// Pump COM1 + PS/2 Set 1 keys into `InputRing` (does NOT fabricate IPC counters).
+pub fn boot_portal_geometry() -> (u64, u32, u32) {
+    bridge_ref().map_or((0, 0, 0), |s| {
+        let h = &s.portal_hdr;
+        (h.portal_phys_base, h.surface_bytes, h.fb_stride_pixels)
+    })
+}
+
+pub fn record_mem_event(kind: os_abi::mem_monitor::KernelMemEventKind) {
+    if let Some(st) = bridge_ref() {
+        publish_bridge_status(st, 0, 0, kind as u8);
+    }
+}
+
+/// Pump COM1 + PS/2 Set 1 keys into focused client's `InputRing`, intercepting global hotkeys.
 #[inline(never)]
 pub fn pump_input_events() -> u64 {
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
     st.tick_seq = st.tick_seq.saturating_add(1);
-    let ring_va = (st
-        .facts
-        .portal_hhdm_va
-        .wrapping_add(u64::from(st.portal_hdr.input_ring_offset))) as usize;
-    let cons_va = (st
-        .facts
-        .portal_hhdm_va
-        .wrapping_add(KERN_CONSOLE_SHM_INPUT_CONS_OFF as u64)) as usize;
+    let sync = lease_sync_slot(st.facts.portal_hhdm_va);
+    let hk_mask = sync.global_hotkey_mask.load(Ordering::Acquire);
+    let focused_pid = (sync.session_pids.load(Ordering::Acquire) & 0xFFFF) as u16;
+    let base_va = if sync.is_trusted_modal_active() {
+        st.facts.portal_hhdm_va
+    } else {
+        resolve_client_va(st, st.facts.portal_hhdm_va, focused_pid)
+    };
+    let ring_va = base_va.wrapping_add(u64::from(st.portal_hdr.input_ring_offset)) as usize;
+    let cons_va = base_va.wrapping_add(KERN_CONSOLE_SHM_INPUT_CONS_OFF as u64) as usize;
+    let slots = u32::from(st.portal_hdr.input_ring_slots);
     // SAFETY: `ring_va`, `cons_va`, and `input_ring_slots` were validated by `hdr.validate()` under HHDM.
-    unsafe {
+    let (pushed, hotkey_hit, seen_transports) = unsafe {
         pump_shm_input_events(
             ring_va,
             cons_va,
-            u32::from(st.portal_hdr.input_ring_slots),
+            slots,
             st.focus_generation,
             st.tick_seq,
+            hk_mask,
             &mut st.decoder,
         )
+    };
+    st.input_transport_flags |= seen_transports;
+    st.input_events_total = st.input_events_total.saturating_add(pushed as u32);
+    if hotkey_hit != 0 {
+        st.hotkey_hits = st.hotkey_hits.saturating_add(1);
+        push_domain_upcall(
+            KernelUpcallKind::GlobalHotkey,
+            u32::from(os_abi::constants::DOMAIN_INPUT),
+            focused_pid,
+            hotkey_hit,
+        );
+        return pushed.saturating_add(1);
     }
+    pushed
 }

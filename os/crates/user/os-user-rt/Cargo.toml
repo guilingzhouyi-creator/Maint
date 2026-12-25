@@ -10,9 +10,11 @@ description = "Audited CPL3 user-space SYSCALL thin wrapper and zero-copy Consol
 workspace = true
 
 [features]
-default = []
+default = ["dev-mode"]
 # Ring 1 governance broker APIs (`Ring1PortalView` + broker syscalls); strictly forbidden in Ring 2.
 ring1-broker = []
+# Developer Mode selfcheck & fault-injection harnesses (physically stripped in production builds).
+dev-mode = []
 
 [dependencies]
 os-abi = { workspace = true }

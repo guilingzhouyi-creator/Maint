@@ -60,7 +60,8 @@ pub(crate) fn check_jargon_secrets_and_color_isolation(
         if !src_dir.is_dir() {
             continue;
         }
-        let is_ring2_console = pkg == "os-console" || pkg == "os-console-bin";
+        let is_ring2_console =
+            pkg == "os-console" || pkg == "os-console-bin" || pkg == "os-desktop-bin";
         for file in collect_rs_files(&src_dir) {
             let Ok(raw) = fs::read_to_string(&file) else {
                 continue;

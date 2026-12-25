@@ -2,11 +2,9 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero fake `"OK"`, zero hardcoded `"data-vol"`).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_hex_byte_upper, write_u64_dec};
-use os_abi::constants::{
-    DOMAIN_STORAGE, IDL_MSG_FLAG_REQUEST, OP_STORAGE_MOUNT, OP_STORAGE_UNMOUNT,
-};
+use os_abi::constants::{DOMAIN_STORAGE, OP_STORAGE_MOUNT, OP_STORAGE_UNMOUNT};
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlFieldValue, IdlMessageHeader, IdlResultTable, IdlWireReader};
+use os_abi::idl::{IdlFieldValue, IdlResultTable, IdlWireReader};
 use os_abi::operation_abi::{MountAccessMode, MountLifetime};
 use os_svc_bus::{HandlerContext, ServiceDispatchOutcome, ServiceHandlerPort, WorkspaceManifest};
 use os_svc_governance::Ring1ApprovalChannel;
@@ -46,68 +44,32 @@ impl SysdBootManifest<'_> {
 }
 
 /// Inspect `storage.mount` wire args to detect `mode=rw` without a pre-consumed `approval_id`.
+#[inline(never)]
 #[must_use]
 pub fn mount_args_need_rw_approval(
     domain_id: u16,
     operation_id: u32,
-    schema_fingerprint: u64,
+    _schema_fingerprint: u64,
     wire_args: &[u8],
 ) -> bool {
     if domain_id != DOMAIN_STORAGE || operation_id != OP_STORAGE_MOUNT {
         return false;
     }
-    let Some(mut rdr) = open_wire_reader(domain_id, operation_id, schema_fingerprint, wire_args)
-    else {
-        return false;
-    };
-    let mut is_rw = false;
-    let mut has_approval = false;
-    while let Ok(Some(f)) = rdr.next_field() {
-        match f.field_id {
-            3 => {
-                if parse_str_field(f.value)
-                    .and_then(MountAccessMode::from_str_token)
-                    .is_some_and(|m| m == MountAccessMode::ReadWrite)
-                {
-                    is_rw = true;
-                }
-            }
-            5 => {
-                if matches!(f.value, IdlFieldValue::U64(aid) if aid != 0) {
-                    has_approval = true;
-                }
-            }
-            _ => {}
-        }
-    }
+    let is_rw = read_arg_str(wire_args, 3)
+        .ok()
+        .flatten()
+        .and_then(MountAccessMode::from_str_token)
+        .is_some_and(|m| m == MountAccessMode::ReadWrite);
+    let has_approval = read_arg_u64(wire_args, 5)
+        .ok()
+        .flatten()
+        .is_some_and(|aid| aid != 0);
     is_rw && !has_approval
 }
 
-#[inline(never)]
-pub(crate) fn open_wire_reader<'a>(
-    domain_id: u16,
-    operation_id: u32,
-    schema_fingerprint: u64,
-    wire_args: &'a [u8],
-) -> Option<IdlWireReader<'a>> {
-    if wire_args.is_empty() {
-        return None;
-    }
-    let hdr = IdlMessageHeader {
-        magic: 0,
-        abi_version: 0,
-        flags: IDL_MSG_FLAG_REQUEST,
-        domain_id,
-        payload_len: wire_args.len() as u16,
-        operation_id,
-        schema_fingerprint,
-        handle_count: 0,
-        depth: 1,
-        reserved0: 0,
-        crc32c: 0,
-    }
-    .seal();
-    IdlWireReader::new(&hdr, wire_args, &[]).ok()
+#[inline]
+pub(crate) fn open_wire_reader(wire_args: &[u8]) -> Option<IdlWireReader<'_>> {
+    (!wire_args.is_empty()).then(|| IdlWireReader::from_verified_payload(wire_args))
 }
 
 pub(crate) fn parse_str_field<'a>(val: IdlFieldValue<'a>) -> Option<&'a str> {
@@ -118,21 +80,116 @@ pub(crate) fn parse_str_field<'a>(val: IdlFieldValue<'a>) -> Option<&'a str> {
     }
 }
 
+#[inline(never)]
+fn find_wire_field(wire: &[u8], fid: u16) -> Result<Option<IdlFieldValue<'_>>, KernelErrorCode> {
+    if let Some(mut rdr) = open_wire_reader(wire) {
+        while let Some(f) = rdr.next_field()? {
+            if f.field_id == fid {
+                return Ok(Some(f.value));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[inline(never)]
+pub(crate) fn read_arg_u64(wire: &[u8], fid: u16) -> Result<Option<u64>, KernelErrorCode> {
+    Ok(match find_wire_field(wire, fid)? {
+        Some(
+            IdlFieldValue::U64(v) | IdlFieldValue::DurationSecs(v) | IdlFieldValue::ByteSize(v),
+        ) => Some(v),
+        _ => None,
+    })
+}
+
+#[inline(never)]
+pub(crate) fn read_arg_str(wire: &[u8], fid: u16) -> Result<Option<&str>, KernelErrorCode> {
+    match find_wire_field(wire, fid)? {
+        Some(v) => Ok(Some(
+            parse_str_field(v).ok_or(KernelErrorCode::InvalidField)?,
+        )),
+        None => Ok(None),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn read_arg_bool(wire: &[u8], fid: u16) -> Result<Option<bool>, KernelErrorCode> {
+    Ok(match find_wire_field(wire, fid)? {
+        Some(IdlFieldValue::Bool(b)) => Some(b),
+        _ => None,
+    })
+}
+
+#[inline(never)]
+pub(crate) fn write_hex_bytes(dst: &mut [u8], pos: usize, src: &[u8]) -> usize {
+    let mut p = pos;
+    for &b in src {
+        p = write_hex_byte_upper(dst, p, b);
+    }
+    p
+}
+
+/// Compact outlined ASCII message builder shrinking per-handler stack/call-site `.text`.
+pub(crate) struct MsgWriter {
+    buf: [u8; 128],
+    pos: usize,
+}
+
+impl MsgWriter {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [0u8; 128],
+            pos: 0,
+        }
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn s(&mut self, txt: &str) -> &mut Self {
+        self.pos = copy_ascii_at(&mut self.buf, self.pos, txt);
+        self
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn u(&mut self, val: u64) -> &mut Self {
+        self.pos = write_u64_dec(&mut self.buf, self.pos, val);
+        self
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn hex4(&mut self, digest: &[u8; 32]) -> &mut Self {
+        self.pos = write_hex_bytes(&mut self.buf, self.pos, &digest[..4]);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf[..self.pos]
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn outcome(&self, committed: bool) -> ServiceDispatchOutcome {
+        if committed {
+            ServiceDispatchOutcome::committed_message_bytes(self.bytes())
+        } else {
+            ServiceDispatchOutcome::message_bytes(self.bytes())
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn fmt_msg_u64(prefix: &str, val: u64, suffix: &str) -> ServiceDispatchOutcome {
+    let mut w = MsgWriter::new();
+    w.s(prefix).u(val).s(suffix).outcome(false)
+}
+
 /// Storage domain T1 handler (`storage.mount` / `storage.unmount`) enforcing strict
 /// Preview (`0` writes) vs Commit separation, generation pinning, and RW approval verification.
 pub struct StorageMountHandler<'a> {
     pub volumes: &'a mut MemoryVolumeTable<8, 16>,
     pub approvals: &'a Ring1ApprovalChannel<8>,
     pub pending_blk_op: &'a mut crate::providers::storage_query::PendingBlkOp,
-    pub schema_fingerprint: u64,
     pub approved_rw_override: Option<u64>,
-}
-
-fn write_digest_hex4(buf: &mut [u8], mut pos: usize, digest: &[u8; 32]) -> usize {
-    for &b in digest.iter().take(4) {
-        pos = write_hex_byte_upper(buf, pos, b);
-    }
-    pos
 }
 
 impl ServiceHandlerPort for StorageMountHandler<'_> {
@@ -140,6 +197,7 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
         DOMAIN_STORAGE
     }
 
+    #[inline(never)]
     fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,
@@ -147,60 +205,26 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
     ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode> {
         match ctx.operation_id {
             OP_STORAGE_MOUNT => {
-                let mut vol_id: Option<u64> = None;
-                let mut target_hash: u64 = 0;
-                let mut target_str: &str = "";
-                let mut mode = MountAccessMode::ReadOnly;
-                let mut lifetime = MountLifetime::Session;
-                let mut expected_gen: Option<u32> = None;
-                let mut approval_id: Option<u64> = None;
-                if let Some(mut rdr) = open_wire_reader(
-                    ctx.domain_id,
-                    ctx.operation_id,
-                    self.schema_fingerprint,
-                    ctx.wire_args,
-                ) {
-                    while let Ok(Some(f)) = rdr.next_field() {
-                        match f.field_id {
-                            1 => {
-                                if let IdlFieldValue::U64(v) = f.value {
-                                    vol_id = Some(v);
-                                }
-                            }
-                            2 => {
-                                if let Some(s) = parse_str_field(f.value)
-                                    && !s.is_empty()
-                                {
-                                    target_str = s;
-                                    target_hash =
-                                        u64::from(os_abi::codec::crc32c_abi(s.as_bytes()));
-                                }
-                            }
-                            3 => {
-                                mode = parse_str_field(f.value)
-                                    .and_then(MountAccessMode::from_str_token)
-                                    .ok_or(KernelErrorCode::InvalidMountFlags)?;
-                            }
-                            4 => {
-                                if let IdlFieldValue::U64(g) = f.value {
-                                    expected_gen = u32::try_from(g).ok();
-                                }
-                            }
-                            5 => {
-                                if let IdlFieldValue::U64(aid) = f.value {
-                                    approval_id = Some(aid);
-                                }
-                            }
-                            6 => {
-                                lifetime = parse_str_field(f.value)
-                                    .and_then(MountLifetime::from_str_token)
-                                    .ok_or(KernelErrorCode::InvalidMountFlags)?;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let vid = vol_id.ok_or(KernelErrorCode::InvalidField)?;
+                let vid = read_arg_u64(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)?;
+                let target_str = read_arg_str(ctx.wire_args, 2)?.unwrap_or("");
+                let target_hash = if target_str.is_empty() {
+                    0
+                } else {
+                    u64::from(os_abi::codec::crc32c_abi(target_str.as_bytes()))
+                };
+                let mode = match read_arg_str(ctx.wire_args, 3)? {
+                    Some(s) => MountAccessMode::from_str_token(s)
+                        .ok_or(KernelErrorCode::InvalidMountFlags)?,
+                    None => MountAccessMode::ReadOnly,
+                };
+                let expected_gen =
+                    read_arg_u64(ctx.wire_args, 4)?.and_then(|g| u32::try_from(g).ok());
+                let approval_id = read_arg_u64(ctx.wire_args, 5)?;
+                let lifetime = match read_arg_str(ctx.wire_args, 6)? {
+                    Some(s) => MountLifetime::from_str_token(s)
+                        .ok_or(KernelErrorCode::InvalidMountFlags)?,
+                    None => MountLifetime::Session,
+                };
                 let vol = self
                     .volumes
                     .find_volume_by_id(vid)
@@ -214,76 +238,60 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                     ctx.peer.session_id.max(1),
                     DOMAIN_STORAGE,
                 )?;
-                let mut buf = [0u8; 128];
-                if ctx.is_preview() {
-                    let mut pos = copy_ascii_at(&mut buf, 0, "storage.mount PREVIEW: ");
-                    pos = copy_ascii_at(&mut buf, pos, vol.alias_str());
-                    pos = copy_ascii_at(&mut buf, pos, " gen=");
-                    pos = write_u64_dec(&mut buf, pos, u64::from(plan.volume_ref.generation));
-                    pos = copy_ascii_at(
-                        &mut buf,
-                        pos,
-                        if mode == MountAccessMode::ReadWrite {
-                            " mode=rw rw_req=1 digest="
-                        } else {
-                            " mode=ro rw_req=0 digest="
-                        },
-                    );
-                    pos = write_digest_hex4(&mut buf, pos, &plan.plan_digest);
-                    return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])));
-                }
-                if let Some(eg) = expected_gen
-                    && eg != plan.volume_ref.generation
-                {
-                    return Err(KernelErrorCode::StalePolicyEpoch);
-                }
-                let effective_approval_id = approval_id.or(self.approved_rw_override);
-                let rw_approved = if mode == MountAccessMode::ReadWrite {
-                    effective_approval_id.is_some_and(|aid| {
-                        self.approvals.has_consumed_permit(
-                            aid,
-                            ctx.peer.session_id,
-                            DOMAIN_STORAGE,
-                            OP_STORAGE_MOUNT,
-                            ctx.policy_epoch,
-                        )
-                    })
-                } else {
-                    false
-                };
-                let mref = self.volumes.commit_mount(&plan, rw_approved)?;
-                if !target_str.is_empty() {
-                    self.volumes
-                        .set_mount_target_path(mref.resource_id, target_str);
-                }
-                let mut pos = copy_ascii_at(&mut buf, 0, "storage.mount COMMITTED: ");
-                pos = copy_ascii_at(&mut buf, pos, vol.alias_str());
-                pos = copy_ascii_at(&mut buf, pos, " (gen=");
-                pos = write_u64_dec(&mut buf, pos, u64::from(vol.generation));
-                pos = copy_ascii_at(&mut buf, pos, ")");
-                Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])))
-            }
-            OP_STORAGE_UNMOUNT => {
-                let mut target_str: Option<&str> = None;
-                if let Some(mut rdr) = open_wire_reader(
-                    ctx.domain_id,
-                    ctx.operation_id,
-                    self.schema_fingerprint,
-                    ctx.wire_args,
-                ) {
-                    while let Ok(Some(f)) = rdr.next_field() {
-                        if f.field_id == 1 {
-                            target_str = parse_str_field(f.value).filter(|s| !s.is_empty());
-                        }
+                let mut w = MsgWriter::new();
+                let preview = ctx.is_preview();
+                if !preview {
+                    if let Some(eg) = expected_gen
+                        && eg != plan.volume_ref.generation
+                    {
+                        return Err(KernelErrorCode::StalePolicyEpoch);
+                    }
+                    let effective_approval_id = approval_id.or(self.approved_rw_override);
+                    let rw_approved = mode == MountAccessMode::ReadWrite
+                        && effective_approval_id.is_some_and(|aid| {
+                            self.approvals.has_consumed_permit(
+                                aid,
+                                ctx.peer.session_id,
+                                DOMAIN_STORAGE,
+                                OP_STORAGE_MOUNT,
+                                ctx.policy_epoch,
+                            )
+                        });
+                    let mref = self.volumes.commit_mount(&plan, rw_approved)?;
+                    if !target_str.is_empty() {
+                        self.volumes
+                            .set_mount_target_path(mref.resource_id, target_str);
                     }
                 }
-                let mut buf = [0u8; 128];
+                w.s(if preview {
+                    "storage.mount PREVIEW: "
+                } else {
+                    "storage.mount COMMITTED: "
+                })
+                .s(vol.alias_str())
+                .s(if preview { " gen=" } else { " (gen=" })
+                .u(u64::from(plan.volume_ref.generation));
+                if preview {
+                    w.s(if mode == MountAccessMode::ReadWrite {
+                        " mode=rw rw_req=1 digest="
+                    } else {
+                        " mode=ro rw_req=0 digest="
+                    })
+                    .hex4(&plan.plan_digest);
+                } else {
+                    w.s(")");
+                }
+                Ok(Some(w.outcome(false)))
+            }
+            OP_STORAGE_UNMOUNT => {
+                let target_str = read_arg_str(ctx.wire_args, 1)?.filter(|s| !s.is_empty());
                 if ctx.is_preview() {
                     let cur = self.volumes.active_mount_count();
-                    let mut pos = copy_ascii_at(&mut buf, 0, "storage.unmount PREVIEW (active=");
-                    pos = write_u64_dec(&mut buf, pos, cur as u64);
-                    pos = copy_ascii_at(&mut buf, pos, ")");
-                    return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])));
+                    return Ok(Some(fmt_msg_u64(
+                        "storage.unmount PREVIEW (active=",
+                        cur as u64,
+                        ")",
+                    )));
                 }
                 let target = target_str.ok_or(KernelErrorCode::InvalidField)?;
                 let target_hash = u64::from(os_abi::codec::crc32c_abi(target.as_bytes())).max(1);
@@ -291,12 +299,13 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                     .volumes
                     .unmount_by_target(target_hash, ctx.peer.session_id.max(1))?;
                 *self.pending_blk_op = crate::providers::storage_query::PendingBlkOp::FlushBlk0;
-                let mut pos = copy_ascii_at(&mut buf, 0, "storage.unmount OK: ");
-                pos = copy_ascii_at(&mut buf, pos, target);
-                pos = copy_ascii_at(&mut buf, pos, " (vol=");
-                pos = write_u64_dec(&mut buf, pos, vol_id);
-                pos = copy_ascii_at(&mut buf, pos, " flushed)");
-                Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])))
+                let mut w = MsgWriter::new();
+                w.s("storage.unmount OK: ")
+                    .s(target)
+                    .s(" (vol=")
+                    .u(vol_id)
+                    .s(" flushed)");
+                Ok(Some(w.outcome(false)))
             }
             _ => Ok(None),
         }

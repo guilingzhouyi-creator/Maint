@@ -25,6 +25,7 @@ pub enum KernelUpcallKind {
     MemoryPressure = 7,
     CapRevoked = 8,
     SecurityViolation = 9,
+    GlobalHotkey = 10,
 }
 
 impl KernelUpcallKind {
@@ -41,6 +42,7 @@ impl KernelUpcallKind {
             7 => Some(Self::MemoryPressure),
             8 => Some(Self::CapRevoked),
             9 => Some(Self::SecurityViolation),
+            10 => Some(Self::GlobalHotkey),
             _ => None,
         }
     }

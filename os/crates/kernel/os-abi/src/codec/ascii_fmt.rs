@@ -20,7 +20,8 @@ pub const fn hex_nibble_lower(n: u8) -> u8 {
 }
 
 /// Copy `s` into `dst[pos..]` with saturating bounds, returning the new cursor position.
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
+#[cfg_attr(not(target_os = "none"), inline)]
 #[must_use]
 pub const fn copy_ascii_at(dst: &mut [u8], pos: usize, s: &str) -> usize {
     let b = s.as_bytes();
@@ -77,6 +78,7 @@ pub const fn write_u64_dec_slice(mut v: u64, dst: &mut [u8]) -> usize {
 }
 
 /// Format `v` as unsigned base-10 ASCII into `dst[pos..]`, returning the new cursor position.
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn write_u64_dec(dst: &mut [u8], pos: usize, v: u64) -> usize {
     if pos >= dst.len() {
@@ -87,7 +89,8 @@ pub const fn write_u64_dec(dst: &mut [u8], pos: usize, v: u64) -> usize {
 }
 
 /// Write `b` as 2 uppercase ASCII hex digits into `dst[pos..]`, returning the new cursor position.
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
+#[cfg_attr(not(target_os = "none"), inline)]
 #[must_use]
 pub const fn write_hex_byte_upper(dst: &mut [u8], pos: usize, b: u8) -> usize {
     if pos >= dst.len() {
@@ -104,6 +107,7 @@ pub const fn write_hex_byte_upper(dst: &mut [u8], pos: usize, b: u8) -> usize {
 }
 
 /// Write `v` as 8 zero-padded uppercase ASCII hex digits (no `0x` prefix) into `dst[pos..]`.
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn write_hex32_upper(dst: &mut [u8], pos: usize, v: u32) -> usize {
     if pos >= dst.len() {

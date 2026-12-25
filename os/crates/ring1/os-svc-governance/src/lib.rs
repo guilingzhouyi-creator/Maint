@@ -19,6 +19,7 @@
 extern crate alloc;
 
 pub mod approval_channel;
+pub mod async_approval;
 pub mod audit_merkle;
 pub mod audit_seal;
 pub mod dev_policy;
@@ -33,6 +34,10 @@ pub mod render_watchdog;
 
 pub use approval_channel::{
     ConsumedApprovalPermit, Ring1ApprovalChannel, StageApprovalSpec, StagedApprovalIntent,
+};
+pub use async_approval::{
+    ASYNC_APPROVAL_QUEUE_CAP, AsyncApprovalDecision, AsyncApprovalEntry, AsyncApprovalState,
+    PendingAsyncApprovalQueue, StateObjectRef,
 };
 pub use audit_merkle::{
     AuditAckReceipt, AuditCommitOutcome, DurableAuditSinkPort, Ring1AuditMerkleBridge,

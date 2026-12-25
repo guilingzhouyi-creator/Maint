@@ -81,6 +81,7 @@ pub fn format_entry_params<const CAP: usize>(
 }
 
 /// Write `text` clipped cleanly to `max_cols`, emitting `..` ONLY when genuine truncation occurs.
+#[inline(never)]
 pub fn write_fitted<const COLS: usize, const ROWS: usize, const CELLS: usize>(
     grid: &mut TerminalGridSoA<COLS, ROWS, CELLS>,
     row: usize,
@@ -163,26 +164,14 @@ fn write_cell_styled<const COLS: usize, const ROWS: usize, const CELLS: usize>(
         let mut tmp = [0u8; 48];
         let (prim_end, total_end) = format_bytes_dual_parts(v, eff, &mut tmp, 0);
         if total_end > prim_end && total_end <= max_cols {
-            let c2 = grid.write_str_at(
-                row,
-                col,
-                str_from_fixed(&tmp, prim_end),
-                PAL_TOK_NUMBER,
-                PAL_BG,
-            );
+            let p = str_from_fixed(&tmp, prim_end);
+            let c2 = grid.write_str_at(row, col, p, PAL_TOK_NUMBER, PAL_BG);
             let tail = core::str::from_utf8(&tmp[prim_end..total_end]).unwrap_or("");
             let _ = grid.write_str_at(row, c2, tail, PAL_TOK_MUTED, PAL_BG);
             return;
         }
-        write_fitted(
-            grid,
-            row,
-            col,
-            max_cols,
-            str_from_fixed(&tmp, total_end),
-            PAL_TOK_NUMBER,
-            PAL_BG,
-        );
+        let s = str_from_fixed(&tmp, total_end);
+        write_fitted(grid, row, col, max_cols, s, PAL_TOK_NUMBER, PAL_BG);
         return;
     }
     let mut tmp = [0u8; 48];
@@ -309,7 +298,17 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 text_mask |= 1u8 << i;
             }
         }
-        let byte_style = self.active_byte_format;
+        let byte_style = if self.active_byte_format == ByteFormatStyle::Compact
+            || self.last_fast_status.compact_agent_output()
+        {
+            ByteFormatStyle::Compact
+        } else {
+            self.active_byte_format
+        };
+        if byte_style == ByteFormatStyle::Compact {
+            self.render_table_compact(table, n_cols);
+            return;
+        }
         for r in 0..usize::from(table.row_count) {
             let Some(cells) = table.row_slice(r) else {
                 break;
@@ -407,8 +406,37 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
-    /// Render capability-scoped `console.help` / `idl.list` directly from [`CatalogProjectionView`]
-    /// across full viewport width (zero 32-byte `IdlCell::Text` summary truncation, semantic ACCESS badges).
+    fn render_table_compact(&mut self, table: &IdlResultTable, n_cols: usize) {
+        let hdr_row = self.newline_scrolled();
+        let mut cx = 0usize;
+        for (i, col_desc) in table.columns().iter().enumerate().take(n_cols) {
+            if i > 0 {
+                cx = self
+                    .grid
+                    .write_str_at(hdr_row, cx, " ", PAL_TOK_MUTED, PAL_BG);
+            }
+            cx = self
+                .grid
+                .write_str_at(hdr_row, cx, col_desc.title_str(), PAL_TOK_TYPE, PAL_BG);
+        }
+        for r in 0..usize::from(table.row_count) {
+            let Some(cells) = table.row_slice(r) else {
+                break;
+            };
+            let vr = self.newline_scrolled();
+            let mut x = 0usize;
+            for (i, cell) in cells.iter().enumerate().take(n_cols) {
+                if i > 0 {
+                    x = self.grid.write_str_at(vr, x, " ", PAL_TOK_MUTED, PAL_BG);
+                }
+                let mut tmp = [0u8; 48];
+                let (s, pal) = format_cell_colored(*cell, ByteFormatStyle::Compact, &mut tmp);
+                x = self.grid.write_str_at(vr, x, s, pal, PAL_BG);
+            }
+        }
+    }
+
+    /// Render capability-scoped `console.help` / `idl.list` directly from [`CatalogProjectionView`].
     pub fn render_projected_catalog_help(&mut self) {
         self.render_projected_catalog_help_filtered(&os_abi::pipe_stage_abi::PipeStageList::new());
     }

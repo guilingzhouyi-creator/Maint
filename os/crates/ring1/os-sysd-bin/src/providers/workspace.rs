@@ -1,6 +1,5 @@
 //! Namespace workspace activation handler and post-approval T2 power-halt executor (`<= 450` lines).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_NS, OP_CONSOLE_POWER_HALT, OP_NS_WORKSPACE_ACTIVATE,
 };
@@ -16,7 +15,7 @@ use os_svc_devmgr::DevMgrLoop;
 use os_svc_governance::{ConsumedApprovalPermit, Ring1ApprovalChannel};
 use os_svc_storage::MemoryVolumeTable;
 
-use crate::boot::services::{open_wire_reader, parse_str_field};
+use crate::boot::services::{MsgWriter, read_arg_str};
 
 /// Namespace domain T1 handler resolving declarative `WorkspaceManifest` profiles via live
 /// Ring 1 probes (`MemoryVolumeTable`, `IdlSchemaRegistry`, `DevMgrLoop`, `Ring1ApprovalChannel`).
@@ -26,8 +25,7 @@ pub struct WorkspaceActivateHandler<'a, const CAP: usize = 64> {
     pub registry: &'a IdlSchemaRegistry<CAP>,
     pub approvals: &'a Ring1ApprovalChannel<8>,
     pub dev_loop: &'a DevMgrLoop,
-    pub status: KernelFastStatusSnapshot,
-    pub schema_fingerprint: u64,
+    pub status: &'a KernelFastStatusSnapshot,
 }
 
 impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
@@ -119,6 +117,7 @@ impl<const CAP: usize> ServiceHandlerPort for WorkspaceActivateHandler<'_, CAP> 
         DOMAIN_NS
     }
 
+    #[inline(never)]
     fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,
@@ -127,50 +126,40 @@ impl<const CAP: usize> ServiceHandlerPort for WorkspaceActivateHandler<'_, CAP> 
         if ctx.operation_id != OP_NS_WORKSPACE_ACTIVATE {
             return Ok(None);
         }
-        let mut requested: Option<&str> = None;
-        if let Some(mut rdr) = open_wire_reader(
-            ctx.domain_id,
-            ctx.operation_id,
-            self.schema_fingerprint,
-            ctx.wire_args,
-        ) {
-            while let Ok(Some(f)) = rdr.next_field() {
-                if f.field_id == 1 {
-                    requested = parse_str_field(f.value);
-                }
-            }
-        }
-        let name = requested.ok_or(KernelErrorCode::InvalidField)?;
+        let name = read_arg_str(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)?;
         let manifest = self
             .manifests
             .iter()
             .find(|m| m.name == name)
             .ok_or(KernelErrorCode::ResourceNotFound)?;
-        let graph = manifest.build_graph(|dep| self.probe_live_dep(dep, ctx.peer.session_id))?;
-        let rep = graph.resolve()?;
-        let mut buf = [0u8; 128];
-        let prefix = match (ctx.is_preview(), rep.runnable) {
+        let mut blocker_count = 0usize;
+        let mut first_blocker = DependencyNodeState::Ready;
+        for dep in manifest.deps {
+            let st = self.probe_live_dep(dep, ctx.peer.session_id);
+            if st.is_blocking() && !dep.optional {
+                if blocker_count == 0 {
+                    first_blocker = st;
+                }
+                blocker_count += 1;
+            }
+        }
+        let runnable = blocker_count == 0;
+        let prefix = match (ctx.is_preview(), runnable) {
             (true, true) => "workspace.activate PREVIEW READY: ",
             (true, false) => "workspace.activate PREVIEW BLOCKED: ",
             (false, true) => "workspace.activate READY: ",
             (false, false) => "workspace.activate BLOCKED: ",
         };
-        let mut pos = copy_ascii_at(&mut buf, 0, prefix);
-        pos = copy_ascii_at(&mut buf, pos, manifest.name);
-        pos = copy_ascii_at(&mut buf, pos, " (blockers=");
-        pos = write_u64_dec(&mut buf, pos, rep.blocker_count as u64);
-        if rep.blocker_count > 0 {
-            pos = copy_ascii_at(&mut buf, pos, " first=");
-            pos = copy_ascii_at(&mut buf, pos, dep_state_tag(rep.blockers[0].state));
+        let mut w = MsgWriter::new();
+        w.s(prefix)
+            .s(manifest.name)
+            .s(" (blockers=")
+            .u(blocker_count as u64);
+        if blocker_count > 0 {
+            w.s(" first=").s(dep_state_tag(first_blocker));
         }
-        pos = copy_ascii_at(&mut buf, pos, ")");
-        if !ctx.is_preview() && rep.runnable {
-            Ok(Some(ServiceDispatchOutcome::committed_message_bytes(
-                &buf[..pos],
-            )))
-        } else {
-            Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])))
-        }
+        w.s(")");
+        Ok(Some(w.outcome(!ctx.is_preview() && runnable)))
     }
 }
 

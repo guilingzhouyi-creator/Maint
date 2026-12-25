@@ -24,6 +24,7 @@ pub struct CatalogTreeSizeSummary {
 }
 
 /// Validate a single collection/object display name (forbids path traversal, slashes, C0/DEL).
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn validate_entry_name(name: &str) -> Result<(), KernelErrorCode> {
     if name.is_empty() || name.len() > 43 || name == "." || name == ".." {
         return Err(KernelErrorCode::InvalidUri);
@@ -145,25 +146,26 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         })
         .map(|i| self.entries[i].entry_id)
     }
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn propagate_ancestors(
         &mut self,
-        start_parent_id: u64,
-        d_log: i128,
-        d_phys: i128,
+        mut cur: u64,
+        add_log: u64,
+        sub_log: u64,
+        add_phys: u64,
+        sub_phys: u64,
         bump_ver: bool,
     ) {
-        let mut cur = start_parent_id;
         for _ in 0..16 {
-            if cur == 0 {
-                break;
-            }
-            let Some(p_idx) = self.find_slot_by_id(cur) else {
+            let Some(p_idx) = (cur != 0).then(|| self.find_slot_by_id(cur)).flatten() else {
                 break;
             };
-            self.subtree_logical_bytes[p_idx] =
-                (self.subtree_logical_bytes[p_idx] as i128 + d_log).max(0) as u64;
-            self.subtree_physical_bytes[p_idx] =
-                (self.subtree_physical_bytes[p_idx] as i128 + d_phys).max(0) as u64;
+            self.subtree_logical_bytes[p_idx] = self.subtree_logical_bytes[p_idx]
+                .saturating_add(add_log)
+                .saturating_sub(sub_log);
+            self.subtree_physical_bytes[p_idx] = self.subtree_physical_bytes[p_idx]
+                .saturating_add(add_phys)
+                .saturating_sub(sub_phys);
             if bump_ver {
                 self.entries[p_idx].version = self.entries[p_idx].version.saturating_add(1);
             }
@@ -181,16 +183,11 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             let pb = self.entries[idx].physical_bytes;
             self.subtree_logical_bytes[idx] = self.subtree_logical_bytes[idx].saturating_add(lb);
             self.subtree_physical_bytes[idx] = self.subtree_physical_bytes[idx].saturating_add(pb);
-            self.propagate_ancestors(
-                self.entries[idx].parent_id,
-                i128::from(lb),
-                i128::from(pb),
-                false,
-            );
+            self.propagate_ancestors(self.entries[idx].parent_id, lb, 0, pb, 0, false);
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_os = "none"), inline(always))]
     fn alloc_slot(&mut self) -> Option<usize> {
         for (word, slot_bits) in self.used_mask.iter_mut().enumerate() {
             let base = word * 64;
@@ -237,6 +234,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         ]
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn find_slot_by_id(&self, entry_id: u64) -> Option<usize> {
         if entry_id == 0 {
             return None;
@@ -244,6 +242,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         Self::find_slot_matching(self.used_mask, |i| self.entries[i].entry_id == entry_id)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     fn has_live_sibling_name(&self, parent_id: u64, name: &str, ignore_id: u64) -> bool {
         Self::find_slot_matching(self.live_mask(), |i| {
             let e = &self.entries[i];
@@ -252,6 +251,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         .is_some()
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     fn find_live_slot(&self, entry_id: u64) -> Result<usize, KernelErrorCode> {
         let idx = self
             .find_slot_by_id(entry_id)
@@ -319,12 +319,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         self.prev_kind[slot] = kind as u8;
         self.subtree_logical_bytes[slot] = logical_bytes;
         self.subtree_physical_bytes[slot] = physical_bytes;
-        self.propagate_ancestors(
-            parent_id,
-            i128::from(logical_bytes),
-            i128::from(physical_bytes),
-            true,
-        );
+        self.propagate_ancestors(parent_id, logical_bytes, 0, physical_bytes, 0, true);
         self.catalog_epoch = self.catalog_epoch.saturating_add(1);
         Ok(eid)
     }
@@ -371,13 +366,21 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         e.physical_bytes = physical_bytes;
         e.version = version.max(e.version.saturating_add(1));
         e.modified_tick = now_tick;
-        let dl = i128::from(logical_bytes) - i128::from(old_lb);
-        let dp = i128::from(physical_bytes) - i128::from(old_pb);
-        self.subtree_logical_bytes[idx] =
-            (self.subtree_logical_bytes[idx] as i128 + dl).max(0) as u64;
-        self.subtree_physical_bytes[idx] =
-            (self.subtree_physical_bytes[idx] as i128 + dp).max(0) as u64;
-        self.propagate_ancestors(parent_id, dl, dp, true);
+        let (add_l, sub_l) = (
+            logical_bytes.saturating_sub(old_lb),
+            old_lb.saturating_sub(logical_bytes),
+        );
+        let (add_p, sub_p) = (
+            physical_bytes.saturating_sub(old_pb),
+            old_pb.saturating_sub(physical_bytes),
+        );
+        self.subtree_logical_bytes[idx] = self.subtree_logical_bytes[idx]
+            .saturating_add(add_l)
+            .saturating_sub(sub_l);
+        self.subtree_physical_bytes[idx] = self.subtree_physical_bytes[idx]
+            .saturating_add(add_p)
+            .saturating_sub(sub_p);
+        self.propagate_ancestors(parent_id, add_l, sub_l, add_p, sub_p, true);
         self.catalog_epoch = self.catalog_epoch.saturating_add(1);
         Ok(())
     }
@@ -409,7 +412,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         self.entries[idx].entry_kind = StorageEntryKind::Quarantined as u8;
         self.entries[idx].modified_tick = now_tick;
         self.quarantine_mask[idx >> 6] |= 1u64 << (idx & 63);
-        self.propagate_ancestors(parent_id, -i128::from(slb), -i128::from(spb), true);
+        self.propagate_ancestors(parent_id, 0, slb, 0, spb, true);
         self.catalog_epoch = self.catalog_epoch.saturating_add(1);
         Ok(entry_id)
     }
@@ -438,7 +441,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             self.subtree_logical_bytes[idx],
             self.subtree_physical_bytes[idx],
         );
-        self.propagate_ancestors(parent_id, i128::from(slb), i128::from(spb), true);
+        self.propagate_ancestors(parent_id, slb, 0, spb, 0, true);
         self.catalog_epoch = self.catalog_epoch.saturating_add(1);
         Ok(())
     }

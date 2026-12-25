@@ -40,6 +40,19 @@ pub struct FramePacer {
 }
 
 impl FramePacer {
+    /// All-zero `.bss` sentinel (`0 B` ELF `.data`). Call `set_frame_period` at runtime.
+    pub const ZERO: Self = Self {
+        frame_period_ticks: 0,
+        next_deadline_tick: 0,
+        frame_seq: 0,
+        pending_commits: 0,
+        urgent_overlay: false,
+        frames_presented: 0,
+        coalesced_commits: 0,
+        deadline_misses: 0,
+        occluded_pixels_saved: 0,
+    };
+
     /// Construct a pacer with `frame_period_ticks` (e.g. calibrated 60 Hz = 16.67 ms in ticks).
     #[must_use]
     pub const fn new(frame_period_ticks: u64) -> Self {

@@ -1,15 +1,23 @@
 //! Declarative Ring 1 route tables, compile-time completeness invariants, and IDL catalog
 //! inspection provider (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, `<= 450` lines).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_hex_byte_upper, write_hex32_upper, write_u64_dec};
+use os_abi::ascii_fmt::{copy_ascii_at, write_hex32_upper};
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
-    DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_NS, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
-    DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_REQUEST,
-    IDL_PARAM_REQUIRED, OP_COMPOSITOR_FOCUS_SWITCH, OP_COMPOSITOR_STATS, OP_CONSOLE_HELP,
-    OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_DEVMGR_PROBE, OP_DEVMGR_TREE,
-    OP_FW_TELEMETRY_READ, OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_NS_STAT,
-    OP_NS_WORKSPACE_ACTIVATE, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS,
+    DOMAIN_IDL_REGISTRY, DOMAIN_INPUT, DOMAIN_MEMORY, DOMAIN_NS, DOMAIN_PROCMGR, DOMAIN_RESCUE,
+    DOMAIN_SCHED, DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL,
+    IDL_PARAM_REQUIRED, OP_COMPOSITOR_DESKTOP_BAR, OP_COMPOSITOR_DESKTOP_CONFIG,
+    OP_COMPOSITOR_DISPLAY_INFO, OP_COMPOSITOR_FOCUS_SWITCH, OP_COMPOSITOR_STATS, OP_CONSOLE_HELP,
+    OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_DEVMGR_BIND, OP_DEVMGR_DEV_INSPECT,
+    OP_DEVMGR_DRV_LIST, OP_DEVMGR_PROBE, OP_DEVMGR_QUARANTINE, OP_DEVMGR_TREE,
+    OP_FW_TELEMETRY_READ, OP_GOV_APPROVAL_DECIDE, OP_GOV_APPROVAL_LIST, OP_GOV_AUDIT_TAIL,
+    OP_GOV_DIAG_LOG, OP_GOV_INSPECT, OP_GOV_NOTIFY_DISMISS, OP_GOV_NOTIFY_LIST,
+    OP_GOV_SETTINGS_GET, OP_GOV_SETTINGS_RESET, OP_GOV_SETTINGS_SET, OP_IDL_SCHEMA_INSPECT,
+    OP_IDL_SCHEMA_LIST, OP_INPUT_DEVICE_STAT, OP_NS_STAT, OP_NS_WORKSPACE_ACTIVATE,
+    OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_MONITOR, OP_PROCMGR_MEM_STATS, OP_PROCMGR_PROC_INSPECT,
+    OP_PROCMGR_PROC_TERMINATE, OP_PROCMGR_SCHED_POLICY, OP_PROCMGR_SCHED_STATS,
+    OP_PROCMGR_SESSION_CLOSE_CLIENT, OP_PROCMGR_SESSION_ENTER_DESKTOP,
+    OP_PROCMGR_SESSION_LAUNCH_CONSOLE, OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS,
     OP_RESCUE_DIAG, OP_STORAGE_CACHE_PLAN, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE,
     OP_STORAGE_DISK_FORMAT, OP_STORAGE_DISK_LIST, OP_STORAGE_DISK_PARTITIONS,
     OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST, OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT,
@@ -17,9 +25,7 @@ use os_abi::constants::{
     OP_STORAGE_WRITE_NEW_VERSION,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{
-    IdlCell, IdlColumnDesc, IdlFieldValue, IdlMessageHeader, IdlResultTable, IdlWireReader,
-};
+use os_abi::idl::IdlResultTable;
 use os_abi::utf8::str_from_fixed;
 use os_svc_bus::{
     IdlSchemaRegistry, QueryContext, QueryProviderPort, QueryProviderRegistry,
@@ -31,6 +37,7 @@ pub const CORE_TELEMETRY_ROUTES: &[(u16, u32)] = &[
     (DOMAIN_CONSOLE, OP_CONSOLE_STATUS),
     (DOMAIN_SCHED, OP_PROCMGR_SCHED_STATS),
     (DOMAIN_MEMORY, OP_PROCMGR_MEM_STATS),
+    (DOMAIN_MEMORY, OP_PROCMGR_MEM_MONITOR),
     (DOMAIN_GOV, OP_GOV_INSPECT),
     (DOMAIN_COMPOSITOR, OP_COMPOSITOR_STATS),
 ];
@@ -46,6 +53,23 @@ pub const CORE_HW_FW_ROUTES: &[(u16, u32)] = &[
 pub const CORE_PROC_RESCUE_ROUTES: &[(u16, u32)] = &[
     (DOMAIN_PROCMGR, OP_PROCMGR_INSPECT),
     (DOMAIN_RESCUE, OP_RESCUE_DIAG),
+];
+
+/// Declarative route table for live session & desktop supervision status (`provider_idx = 5`).
+pub const CORE_SESSION_QUERY_ROUTES: &[(u16, u32)] = &[(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_STATUS)];
+
+/// Declarative route table for extended zero-mock production queries (`provider_idx = 6`).
+pub const CORE_EXT_QUERY_ROUTES: &[(u16, u32)] = &[
+    (DOMAIN_GOV, OP_GOV_SETTINGS_GET),
+    (DOMAIN_GOV, OP_GOV_AUDIT_TAIL),
+    (DOMAIN_GOV, OP_GOV_APPROVAL_LIST),
+    (DOMAIN_GOV, OP_GOV_NOTIFY_LIST),
+    (DOMAIN_GOV, OP_GOV_DIAG_LOG),
+    (DOMAIN_DEVMGR, OP_DEVMGR_DRV_LIST),
+    (DOMAIN_DEVMGR, OP_DEVMGR_DEV_INSPECT),
+    (DOMAIN_INPUT, OP_INPUT_DEVICE_STAT),
+    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DISPLAY_INFO),
+    (DOMAIN_PROCMGR, OP_PROCMGR_PROC_INSPECT),
 ];
 
 /// Declarative route table for capability-scoped IDL catalog queries (`provider_idx = 1`).
@@ -69,7 +93,7 @@ pub const CORE_STORAGE_QUERY_ROUTES: &[(u16, u32)] = &[
 ];
 
 /// Declarative T0/T1 service handler route table (`(domain_id, op_id, handler_idx)`).
-pub const CORE_HANDLER_ROUTES: &[(u16, u32, usize)] = &[
+pub const CORE_HANDLER_ROUTES: &[(u16, u32, u8)] = &[
     (DOMAIN_STORAGE, OP_STORAGE_MOUNT, 0),
     (DOMAIN_STORAGE, OP_STORAGE_UNMOUNT, 0),
     (DOMAIN_NS, OP_NS_WORKSPACE_ACTIVATE, 1),
@@ -79,10 +103,24 @@ pub const CORE_HANDLER_ROUTES: &[(u16, u32, usize)] = &[
     (DOMAIN_STORAGE, OP_STORAGE_RENAME, 3),
     (DOMAIN_STORAGE, OP_STORAGE_WRITE_NEW_VERSION, 3),
     (DOMAIN_COMPOSITOR, OP_COMPOSITOR_FOCUS_SWITCH, 4),
+    (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE, 5),
+    (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_CLOSE_CLIENT, 5),
+    (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP, 5),
+    (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_ENTER_DESKTOP, 5),
+    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_BAR, 5),
+    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_CONFIG, 5),
+    (DOMAIN_GOV, OP_GOV_SETTINGS_SET, 6),
+    (DOMAIN_GOV, OP_GOV_SETTINGS_RESET, 6),
+    (DOMAIN_DEVMGR, OP_DEVMGR_BIND, 6),
+    (DOMAIN_DEVMGR, OP_DEVMGR_QUARANTINE, 6),
+    (DOMAIN_PROCMGR, OP_PROCMGR_PROC_TERMINATE, 6),
+    (DOMAIN_PROCMGR, OP_PROCMGR_SCHED_POLICY, 6),
+    (DOMAIN_GOV, OP_GOV_APPROVAL_DECIDE, 6),
+    (DOMAIN_GOV, OP_GOV_NOTIFY_DISMISS, 6),
 ];
 
 /// Declarative post-approval T2 action executor route table (`(domain_id, op_id, executor_idx)`).
-pub const CORE_T2_ROUTES: &[(u16, u32, usize)] = &[
+pub const CORE_T2_ROUTES: &[(u16, u32, u8)] = &[
     (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT, 0),
     (DOMAIN_STORAGE, OP_STORAGE_DISK_FORMAT, 1),
 ];
@@ -98,7 +136,7 @@ const fn slice_has_route(routes: &[(u16, u32)], dom: u16, op: u32) -> bool {
     false
 }
 
-const fn idx_slice_has_route(routes: &[(u16, u32, usize)], dom: u16, op: u32) -> bool {
+const fn idx_slice_has_route(routes: &[(u16, u32, u8)], dom: u16, op: u32) -> bool {
     let mut i = 0usize;
     while i < routes.len() {
         if routes[i].0 == dom && routes[i].1 == op {
@@ -123,7 +161,9 @@ const _: () = {
                     || slice_has_route(CORE_CATALOG_ROUTES, dom, op)
                     || slice_has_route(CORE_STORAGE_QUERY_ROUTES, dom, op)
                     || slice_has_route(CORE_PROC_RESCUE_ROUTES, dom, op)
-                    || slice_has_route(CORE_HW_FW_ROUTES, dom, op);
+                    || slice_has_route(CORE_HW_FW_ROUTES, dom, op)
+                    || slice_has_route(CORE_SESSION_QUERY_ROUTES, dom, op)
+                    || slice_has_route(CORE_EXT_QUERY_ROUTES, dom, op);
                 let in_h = idx_slice_has_route(CORE_HANDLER_ROUTES, dom, op);
                 let in_t2 = idx_slice_has_route(CORE_T2_ROUTES, dom, op);
                 assert!(in_q || in_h || in_t2, "unrouted core IDL operation");
@@ -141,20 +181,19 @@ const _: () = {
 pub fn register_core_query_routes<const CAP: usize>(
     qreg: &mut QueryProviderRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
-    for &(dom, op) in CORE_TELEMETRY_ROUTES {
-        let _ = qreg.register(dom, op, 0)?;
-    }
-    for &(dom, op) in CORE_CATALOG_ROUTES {
-        let _ = qreg.register(dom, op, 1)?;
-    }
-    for &(dom, op) in CORE_STORAGE_QUERY_ROUTES {
-        let _ = qreg.register(dom, op, 2)?;
-    }
-    for &(dom, op) in CORE_PROC_RESCUE_ROUTES {
-        let _ = qreg.register(dom, op, 3)?;
-    }
-    for &(dom, op) in CORE_HW_FW_ROUTES {
-        let _ = qreg.register(dom, op, 4)?;
+    const GROUPS: [&[(u16, u32)]; 7] = [
+        CORE_TELEMETRY_ROUTES,
+        CORE_CATALOG_ROUTES,
+        CORE_STORAGE_QUERY_ROUTES,
+        CORE_PROC_RESCUE_ROUTES,
+        CORE_HW_FW_ROUTES,
+        CORE_SESSION_QUERY_ROUTES,
+        CORE_EXT_QUERY_ROUTES,
+    ];
+    for (idx, group) in GROUPS.iter().enumerate() {
+        for &(dom, op) in *group {
+            let _ = qreg.register(dom, op, idx)?;
+        }
     }
     Ok(())
 }
@@ -164,7 +203,7 @@ pub fn register_core_handler_routes<const CAP: usize>(
     hreg: &mut ServiceHandlerRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
     for &(dom, op, idx) in CORE_HANDLER_ROUTES {
-        let _ = hreg.register(dom, op, idx)?;
+        let _ = hreg.register(dom, op, usize::from(idx))?;
     }
     Ok(())
 }
@@ -174,7 +213,7 @@ pub fn register_core_t2_routes<const CAP: usize>(
     t2reg: &mut T2ActionExecutorRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
     for &(dom, op, idx) in CORE_T2_ROUTES {
-        let _ = t2reg.register(dom, op, idx)?;
+        let _ = t2reg.register(dom, op, usize::from(idx))?;
     }
     Ok(())
 }
@@ -182,7 +221,6 @@ pub fn register_core_t2_routes<const CAP: usize>(
 /// Read-only query provider projecting capability-scoped IDL contracts (`idl.list`, `idl.inspect`).
 pub struct IdlCatalogQueryProvider<'a, const CAP: usize> {
     pub registry: &'a IdlSchemaRegistry<CAP>,
-    pub schema_fingerprint: u64,
 }
 
 impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
@@ -190,6 +228,7 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         DOMAIN_IDL_REGISTRY
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     fn query(
         &self,
         ctx: &QueryContext<'_>,
@@ -207,30 +246,8 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         if ctx.operation_id != OP_IDL_SCHEMA_INSPECT {
             return Ok(false);
         }
-        let hdr = IdlMessageHeader {
-            magic: 0,
-            abi_version: 0,
-            flags: IDL_MSG_FLAG_REQUEST,
-            domain_id: DOMAIN_IDL_REGISTRY,
-            payload_len: ctx.wire_args.len() as u16,
-            operation_id: OP_IDL_SCHEMA_INSPECT,
-            schema_fingerprint: self.schema_fingerprint,
-            handle_count: 0,
-            depth: 1,
-            reserved0: 0,
-            crc32c: 0,
-        }
-        .seal();
-        let mut name: Option<&str> = None;
-        let mut rdr = IdlWireReader::new(&hdr, ctx.wire_args, &[])?;
-        while let Some(f) = rdr.next_field()? {
-            if f.field_id == 1
-                && let IdlFieldValue::Utf8(s) = f.value
-            {
-                name = Some(s);
-            }
-        }
-        let verb = name.ok_or(KernelErrorCode::InvalidField)?;
+        let verb = crate::boot::services::read_arg_str(ctx.wire_args, 1)?
+            .ok_or(KernelErrorCode::InvalidField)?;
         let c = self
             .registry
             .lookup_by_name(verb)
@@ -240,55 +257,36 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         {
             return Err(KernelErrorCode::PermissionDenied);
         }
-        out.reset_with_columns(
-            b"IDL CONTRACT SPECIFICATION (idl.inspect)",
-            &[
-                IdlColumnDesc::new("FIELD", 20),
-                IdlColumnDesc::new("VALUE", 28),
-                IdlColumnDesc::new("SCOPE", 14),
-            ],
+        out.reset_with_packed_columns(
+            b"IDL CONTRACT (idl.inspect)",
+            b"FIELD\x14VALUE\x1cSCOPE\x0e",
         );
         let mut sha_buf = [0u8; 32];
-        let mut sp = 0usize;
-        for &b in c.schema_sha256.iter().take(12) {
-            sp = write_hex_byte_upper(&mut sha_buf, sp, b);
-        }
-        let mut dom_op = [0u8; 24];
-        let mut dp = copy_ascii_at(&mut dom_op, 0, "d");
-        dp = write_u64_dec(&mut dom_op, dp, u64::from(c.domain_id));
-        dp = copy_ascii_at(&mut dom_op, dp, ":0x");
-        dp = write_hex32_upper(&mut dom_op, dp, c.operation_id);
-        let rows = [
-            ("verb", IdlCell::from_str_trunc(c.name_str()), "ring1.idl"),
-            (
-                "route_id",
-                IdlCell::from_str_trunc(str_from_fixed(&dom_op, dp)),
-                "ring1.idl",
-            ),
-            (
-                "tier",
-                IdlCell::U64(u64::from(c.required_tier)),
-                "ring1.gov",
-            ),
-            (
-                "contract_version",
-                IdlCell::U64(u64::from(c.contract_version)),
-                "ring1.idl",
-            ),
-            (
-                "effect_mask",
-                IdlCell::Hex32(c.effect_mask.bits()),
-                "ring1.gov",
-            ),
-            (
-                "schema_sha256",
-                IdlCell::from_str_trunc(str_from_fixed(&sha_buf, sp)),
-                "ring1.idl",
-            ),
-        ];
-        for &(k, v, sc) in &rows {
-            crate::providers::telemetry::push_kv_row(out, k, v, sc);
-        }
+        let sp = crate::boot::services::write_hex_bytes(&mut sha_buf, 0, &c.schema_sha256[..12]);
+        let mut w = crate::boot::services::MsgWriter::new();
+        w.s("d").u(u64::from(c.domain_id)).s(":0x");
+        let mut hbuf = [0u8; 8];
+        let hp = write_hex32_upper(&mut hbuf, 0, c.operation_id);
+        w.s(str_from_fixed(&hbuf, hp));
+        use crate::providers::telemetry::{push_kv_hex32, push_kv_text_packed, push_kv_u64_packed};
+        push_kv_text_packed(
+            out,
+            "ring1.idl",
+            "verb|route_id|schema_sha256",
+            &[
+                c.name_str(),
+                str_from_fixed(w.bytes(), w.bytes().len()),
+                str_from_fixed(&sha_buf, sp),
+            ],
+        );
+        push_kv_u64_packed(
+            out,
+            "ring1.idl",
+            "tier|contract_version",
+            &[u64::from(c.required_tier), u64::from(c.contract_version)],
+            false,
+        );
+        push_kv_hex32(out, "effect_mask", c.effect_mask.bits(), "ring1.gov");
         for ps in c.active_params() {
             let mut pk = [0u8; 32];
             let kp = copy_ascii_at(&mut pk, 0, "--");

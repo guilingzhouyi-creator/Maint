@@ -8,26 +8,35 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+pub mod chrome;
 pub mod display_packed_raster;
 pub mod display_raster;
 pub mod glyph_font;
 pub mod palettes;
+pub mod scaled_raster;
 pub mod viewport;
 
+pub use chrome::{
+    draw_ascii_scaled_band, draw_desktop_gradient_band, draw_window_chrome_band, fill_rect_band,
+    stroke_rect_band,
+};
 pub use display_packed_raster::{
     BandPaletteCache, CONTRAST_OK_MASK, ENCODED_CLIENT_PALETTES, encode_palette_lut,
     rasterize_packed_grid_band, rasterize_packed_grid_band_with_cache,
 };
 pub use display_raster::{
-    coalesce_dirty_rects, coalesce_dirty_rects_exact, draw_ascii_clipped, erase_rect_band,
-    rasterize_scrollbar_band, rasterize_soa_grid_diff_raw, write_glyph_row_8px,
+    coalesce_dirty_rects, coalesce_dirty_rects_exact, draw_ascii_clipped, draw_ascii_clipped_band,
+    erase_rect_band, rasterize_scrollbar_band, rasterize_soa_grid_diff_raw, write_glyph_row_8px,
 };
 pub use glyph_font::{
     Ascii8x16FontAtlas, GLYPH_CHECK, GLYPH_CHEVRON, GLYPH_CROSS, GLYPH_DOT, GLYPH_ELLIPSIS,
-    GLYPH_OS_BADGE, GlyphAtlas8x16, glyph_8x16, glyph_8x16_ref,
+    GLYPH_OS_BADGE, GlyphAtlas8x16, ascii_glyph_8x16_ref, glyph_8x16, glyph_8x16_ref,
 };
 pub use palettes::{
     client_palette_by_preset, high_contrast_palette, midnight_blue_palette, slate_dark_palette,
     trusted_palette_by_preset, verify_preset_isolation,
 };
-pub use viewport::{viewport_pad_x, viewport_row_y_bounds};
+pub use scaled_raster::write_glyph_row_scaled;
+pub use viewport::{
+    viewport_pad_x, viewport_pad_x_scaled, viewport_row_y_bounds, viewport_row_y_bounds_scaled,
+};

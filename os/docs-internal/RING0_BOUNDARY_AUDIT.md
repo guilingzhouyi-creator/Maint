@@ -1,9 +1,9 @@
 # Ring0 Kernel Boundary Audit & Traceability (v4.0)
 
-This document is the implementation audit record for the Ring0 bare-metal boundary
-transformation. It is intentionally stored under `crates/kernel/os-abi/`
-(never in any `src/` tree and never in public user documentation) to keep experimental
-kernel symbols isolated from production documentation exposure checks.
+This internal record covers the v4.0 Ring0 boundary transformation. Keep experimental
+kernel symbols in the OS workspace. For the later `4030cc32` sample, check the
+[subsystem contracts](SUBSYSTEM_CONTRACTS.md) for teardown ordering, DMA revocation
+and recovery evidence before carrying older conclusions forward.
 
 ## 1. Trust Root & Crate Boundary
 

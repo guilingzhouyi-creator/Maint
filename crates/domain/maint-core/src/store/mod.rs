@@ -196,7 +196,7 @@ pub fn scan_tail_jsonl_bytes_rev(path: &Path, on_line: &mut dyn FnMut(&[u8]) -> 
     }
 
     if !carry.is_empty() {
-        let mut trimmed = carry.as_slice().strip_suffix(b"\r").unwrap_or(&carry);
+        let mut trimmed = carry.strip_suffix(b"\r").unwrap_or(&carry);
         trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
         if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
             let _ = on_line(trimmed);

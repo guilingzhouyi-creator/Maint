@@ -1,37 +1,15 @@
-//! Zero-heap, capability-scoped 4-state schema completion engine for Ring 2 (`#![no_std]`,
-//! `#![forbid(unsafe_code)]`, 0 hardcoded verbs/flags/values — 100% driven by Ring 1-projected
-//! [`CatalogProjectionView`]).
-//!
-//! Supported states:
-//! 1. `Verb`: command verb prefix completion (`storage.m` -> `storage.mount`)
-//! 2. `FlagName`: unused `--param` completion after a valid verb (required flags first)
-//! 3. `FlagValue`: declarative schema `value_hints` / `Bool` completion after `--param `
-//! 4. `PipeStage`: typed pipeline operator completion after `|>` (`where`/`select`/`sort`/`limit`/`count`/`plumb`)
+//! Zero-heap, capability-scoped 5-state schema completion engine for Ring 2 (`#![no_std]`,
+//! `#![forbid(unsafe_code)]`, 0 hardcoded verbs/flags/values — driven by [`CatalogProjectionView`]).
+//! States: 1.`Verb` 2.`FlagName` 3.`FlagValue` 4.`PipeStage` 5.`PipeArg` (columns/operators).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
 use os_abi::constants::{DOMAIN_IDL_REGISTRY, IDL_PARAM_REQUIRED, OP_IDL_SCHEMA_INSPECT};
-use os_abi::idl::{IdlParamSpec, IdlPrimitiveType};
+use os_abi::idl::{IdlParamSpec, IdlPrimitiveType, is_entry_visible_in_session_profile};
 use os_abi::utf8::{floor_char_boundary, str_from_fixed};
 
+use crate::completion::pipe_complete::complete_pipeline_tail_into;
 use crate::parse::command::next_token_span;
-
-const PIPE_STAGES: &[(&str, &str)] = &[
-    ("where", "Filter table rows by typed field predicate"),
-    ("select", "Project a subset of named table columns"),
-    ("sort", "Order rows ascending/descending by column"),
-    ("limit", "Cap emitted rows to first N entries"),
-    ("count", "Reduce table to a single row-count metric"),
-    (
-        "human",
-        "Format Bytes/Duration cells as human units [--si|--dual]",
-    ),
-    (
-        "raw",
-        "Display exact raw byte/second integers without scaling",
-    ),
-    ("plumb", "Forward typed output row into plumber route"),
-];
 
 /// Active completion context detected from the current draft up to cursor.
 #[repr(u8)]
@@ -42,6 +20,7 @@ pub enum CompletionKind {
     FlagName = 1,
     FlagValue = 2,
     PipeStage = 3,
+    PipeArg = 4,
 }
 
 /// Bounded zero-heap completion plan for Tab, `→` inline ghost, and F2/Tab candidate drawer.
@@ -112,7 +91,8 @@ impl CompletionPlan {
         str_from_fixed(&self.lcp_buf, usize::from(self.lcp_len))
     }
 
-    fn push_candidate(&mut self, item: &str, prefix_len: usize, meta: &str) {
+    #[inline(never)]
+    pub(crate) fn push_candidate(&mut self, item: &str, prefix_len: usize, meta: &str) {
         let ib = item.as_bytes();
         if self.match_count == 0 {
             let n = floor_char_boundary(ib, self.lcp_buf.len());
@@ -147,6 +127,35 @@ impl CompletionPlan {
     }
 }
 
+#[inline(never)]
+pub(crate) fn format_param_constraint<const CAP: usize>(
+    catalog: &CatalogProjectionView<CAP>,
+    entry: &CatalogProjectionEntry,
+    spec: &IdlParamSpec,
+    out: &mut [u8],
+) -> (usize, bool) {
+    let hints = catalog.param_value_hints(entry, spec);
+    if !hints.is_empty() {
+        (copy_ascii_at(out, 0, hints), true)
+    } else if spec.prim_type == IdlPrimitiveType::Bool {
+        (copy_ascii_at(out, 0, "true|false"), true)
+    } else if spec.max_val > 0 && spec.max_val < u64::MAX {
+        let p = write_u64_dec(out, 0, spec.min_val);
+        let p = copy_ascii_at(out, p, "..=");
+        (write_u64_dec(out, p, spec.max_val), false)
+    } else if spec.min_val > 0 && spec.max_val == u64::MAX {
+        let p = copy_ascii_at(out, 0, ">=");
+        (write_u64_dec(out, p, spec.min_val), false)
+    } else if spec.max_inline_len > 0 {
+        let p = copy_ascii_at(out, 0, "max:");
+        let p = write_u64_dec(out, p, u64::from(spec.max_inline_len));
+        (copy_ascii_at(out, p, "B"), false)
+    } else {
+        (0, false)
+    }
+}
+
+#[inline(never)]
 fn format_flag_meta<const CAP: usize>(
     catalog: &CatalogProjectionView<CAP>,
     entry: &CatalogProjectionEntry,
@@ -161,33 +170,11 @@ fn format_flag_meta<const CAP: usize>(
     let mut p = copy_ascii_at(out, 0, req);
     p = copy_ascii_at(out, p, spec.prim_type.type_label());
     p = copy_ascii_at(out, p, " ");
-    let hints = catalog.param_value_hints(entry, spec);
-    let has_constraint = if !hints.is_empty() {
-        p = copy_ascii_at(out, p, hints);
-        true
-    } else if spec.prim_type == IdlPrimitiveType::Bool {
-        p = copy_ascii_at(out, p, "true|false");
-        true
-    } else if spec.max_val > 0 && spec.max_val < u64::MAX {
-        p = write_u64_dec(out, p, spec.min_val);
-        p = copy_ascii_at(out, p, "..=");
-        p = write_u64_dec(out, p, spec.max_val);
-        true
-    } else if spec.min_val > 0 && spec.max_val == u64::MAX {
-        p = copy_ascii_at(out, p, ">=");
-        p = write_u64_dec(out, p, spec.min_val);
-        true
-    } else if spec.max_inline_len > 0 {
-        p = copy_ascii_at(out, p, "max:");
-        p = write_u64_dec(out, p, u64::from(spec.max_inline_len));
-        p = copy_ascii_at(out, p, "B");
-        true
-    } else {
-        false
-    };
+    let (clen, _) = format_param_constraint(catalog, entry, spec, &mut out[p..]);
+    p += clen;
     let desc = catalog.param_description(entry, spec);
     if !desc.is_empty() {
-        if has_constraint {
+        if clen > 0 {
             p = copy_ascii_at(out, p, " | ");
         }
         p = copy_ascii_at(out, p, desc);
@@ -195,22 +182,49 @@ fn format_flag_meta<const CAP: usize>(
     p
 }
 
-/// Analyze `input` and populate `out` in place (zero 808 B stack return copy on Ring 2 CPL3 stack).
-pub fn compute_schema_completion_into<const CAP: usize>(
+pub(crate) fn for_each_pipe_choice(hints: &str, mut f: impl FnMut(&str) -> bool) {
+    let b = hints.as_bytes();
+    let (mut start, mut i) = (0usize, 0usize);
+    while i <= b.len() {
+        if i == b.len() || b[i] == b'|' {
+            if i > start
+                && let Ok(c) = core::str::from_utf8(&b[start..i])
+                && !f(c)
+            {
+                return;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+
+/// Analyze `input` and populate `out` in place (6-quadrant session + prod/dev profile filtering).
+// ALLOW_REASON: completion entry forwards explicit 6-quadrant session visibility flags without heap state.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn compute_schema_completion_in_session_profile_into<const CAP: usize>(
     input: &str,
     catalog: &CatalogProjectionView<CAP>,
     max_tier: u8,
     held_rights: u32,
     allow_empty_verb: bool,
+    desktop_alive: bool,
+    is_windowed: bool,
+    dev_profile_active: bool,
     plan: &mut CompletionPlan,
 ) {
+    let has_l0_vis = |e: &CatalogProjectionEntry| {
+        is_entry_visible_in_session_profile(e, desktop_alive, is_windowed, dev_profile_active)
+    };
     plan.reset();
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         if allow_empty_verb {
             plan.kind = CompletionKind::Verb;
             catalog.for_each_scoped(max_tier, held_rights, "", |e| {
-                plan.push_candidate(e.name_str(), 0, "");
+                if has_l0_vis(e) {
+                    plan.push_candidate(e.name_str(), 0, "");
+                }
                 true
             });
         }
@@ -221,13 +235,15 @@ pub fn compute_schema_completion_into<const CAP: usize>(
     let Some((v_off, v_bytes)) = next_token_span(bytes, &mut cursor) else {
         return;
     };
-    // State 1: still editing the initial command verb (no space after verb yet).
     if !trailing_space && cursor >= bytes.len() {
         plan.kind = CompletionKind::Verb;
         plan.replace_start = v_off as u16;
         let prefix = &input[v_off..v_off + v_bytes.len()];
         let mut unique_has_params = false;
         catalog.for_each_scoped(max_tier, held_rights, prefix, |e| {
+            if !has_l0_vis(e) {
+                return true;
+            }
             if plan.match_count == 0 {
                 unique_has_params = e.param_count > 0;
             }
@@ -238,7 +254,6 @@ pub fn compute_schema_completion_into<const CAP: usize>(
         return;
     }
 
-    // Collect remaining tokens to detect pipeline `|>`, seen `--flags`, and active token.
     let verb_str = &input[v_off..v_off + v_bytes.len()];
     let mut toks: [(usize, usize); 24] = [(0, 0); 24];
     let mut tok_n = 0usize;
@@ -249,28 +264,16 @@ pub fn compute_schema_completion_into<const CAP: usize>(
         }
     }
 
-    // State 4: Pipe stage operator completion immediately after `|>`.
-    if tok_n > 0 {
-        let (last_off, last_len) = toks[tok_n - 1];
-        let last_bytes = &bytes[last_off..last_off + last_len];
-        if trailing_space && last_bytes == b"|>" {
-            complete_pipe_stage_into(bytes.len(), "", plan);
-            return;
-        }
-        if !trailing_space && tok_n >= 2 {
-            let (prev_off, prev_len) = toks[tok_n - 2];
-            if &bytes[prev_off..prev_off + prev_len] == b"|>" {
-                let pfx = &input[last_off..last_off + last_len];
-                complete_pipe_stage_into(last_off, pfx, plan);
-                return;
-            }
+    // States 4 & 5: Pipe stage operator (`|> <stage>`) and typed pipe arguments (`col`/`op`/flags).
+    let mut last_pipe = None;
+    for (ti, &(off, len)) in toks[..tok_n].iter().enumerate() {
+        if &bytes[off..off + len] == b"|>" {
+            last_pipe = Some(ti);
         }
     }
-    // If already past a `|>` pipe operator, do not suggest source-verb flags.
-    for &(off, len) in &toks[..tok_n] {
-        if &bytes[off..off + len] == b"|>" {
-            return;
-        }
+    if let Some(pi) = last_pipe {
+        complete_pipeline_tail_into(input, bytes, &toks[..tok_n], pi, trailing_space, plan);
+        return;
     }
 
     let Some(entry) = catalog.lookup_by_name(verb_str) else {
@@ -278,6 +281,7 @@ pub fn compute_schema_completion_into<const CAP: usize>(
     };
     if entry.required_tier > max_tier
         || (held_rights & entry.required_cap_rights) != entry.required_cap_rights
+        || !has_l0_vis(entry)
     {
         return;
     }
@@ -286,8 +290,6 @@ pub fn compute_schema_completion_into<const CAP: usize>(
         return;
     }
 
-    // Walk completed pairs `(flag, val)` before the active token to build `seen_mask` and detect
-    // whether the active token is a flag value or a new `--flag`.
     let active_idx = if trailing_space { tok_n } else { tok_n - 1 };
     let mut seen_mask = 0u16;
     let mut expecting_val_for: Option<usize> = None;
@@ -297,12 +299,13 @@ pub fn compute_schema_completion_into<const CAP: usize>(
             expecting_val_for = None;
             continue;
         }
-        if tb.len() > 2 && tb[0] == b'-' && tb[1] == b'-' {
-            let fname = &tb[2..];
-            if let Some(pidx) = params.iter().position(|p| p.name_bytes() == fname) {
-                seen_mask |= 1u16 << pidx;
-                expecting_val_for = Some(pidx);
-            }
+        if tb.len() > 2
+            && tb[0] == b'-'
+            && tb[1] == b'-'
+            && let Some(pidx) = params.iter().position(|p| p.name_bytes() == &tb[2..])
+        {
+            seen_mask |= 1u16 << pidx;
+            expecting_val_for = Some(pidx);
         }
     }
 
@@ -322,17 +325,17 @@ pub fn compute_schema_completion_into<const CAP: usize>(
         let hints = catalog.param_value_hints(entry, spec);
         let mut meta_buf = [0u8; 64];
         let mut mp = copy_ascii_at(&mut meta_buf, 0, "[VAL] --");
-        mp = copy_ascii_at(&mut meta_buf, mp, spec.name_str());
-        mp = copy_ascii_at(&mut meta_buf, mp, " (");
-        mp = copy_ascii_at(&mut meta_buf, mp, spec.prim_type.type_label());
-        mp = copy_ascii_at(&mut meta_buf, mp, ")");
+        for part in [spec.name_str(), " (", spec.prim_type.type_label(), ")"] {
+            mp = copy_ascii_at(&mut meta_buf, mp, part);
+        }
         let meta = str_from_fixed(&meta_buf, mp);
         if !hints.is_empty() {
-            for choice in hints.split('|') {
-                if !choice.is_empty() && choice.starts_with(active_prefix) {
+            for_each_pipe_choice(hints, |choice| {
+                if choice.starts_with(active_prefix) {
                     plan.push_candidate(choice, active_prefix.len(), meta);
                 }
-            }
+                true
+            });
         } else if spec.prim_type == IdlPrimitiveType::Bool {
             for choice in ["true", "false"] {
                 if choice.starts_with(active_prefix) {
@@ -343,13 +346,10 @@ pub fn compute_schema_completion_into<const CAP: usize>(
             && entry.operation_id == OP_IDL_SCHEMA_INSPECT
             && spec.field_id == 1
         {
-            // Dynamic capability-scoped verb completion for `idl.inspect --name <verb>`.
-            catalog.for_each_scoped(max_tier, held_rights, active_prefix, |verb_entry| {
-                plan.push_candidate(
-                    verb_entry.name_str(),
-                    active_prefix.len(),
-                    verb_entry.summary_str(),
-                );
+            catalog.for_each_scoped(max_tier, held_rights, active_prefix, |ve| {
+                if has_l0_vis(ve) {
+                    plan.push_candidate(ve.name_str(), active_prefix.len(), ve.summary_str());
+                }
                 true
             });
         }
@@ -383,8 +383,52 @@ pub fn compute_schema_completion_into<const CAP: usize>(
     }
 }
 
-/// Analyze `input` and build a zero-heap schema-driven completion plan for verb, `--flag`,
-/// flag value, or `|>` pipeline stage.
+/// Compatibility wrapper filtering session visibility with `dev_profile_active = true`.
+pub fn compute_schema_completion_in_session_into<const CAP: usize>(
+    input: &str,
+    catalog: &CatalogProjectionView<CAP>,
+    max_tier: u8,
+    held_rights: u32,
+    allow_empty_verb: bool,
+    desktop_alive: bool,
+    plan: &mut CompletionPlan,
+) {
+    compute_schema_completion_in_session_profile_into(
+        input,
+        catalog,
+        max_tier,
+        held_rights,
+        allow_empty_verb,
+        desktop_alive,
+        desktop_alive,
+        true,
+        plan,
+    );
+}
+
+/// Standalone console wrapper around [`compute_schema_completion_in_session_into`].
+pub fn compute_schema_completion_into<const CAP: usize>(
+    input: &str,
+    catalog: &CatalogProjectionView<CAP>,
+    max_tier: u8,
+    held_rights: u32,
+    allow_empty_verb: bool,
+    plan: &mut CompletionPlan,
+) {
+    compute_schema_completion_in_session_profile_into(
+        input,
+        catalog,
+        max_tier,
+        held_rights,
+        allow_empty_verb,
+        false,
+        false,
+        true,
+        plan,
+    );
+}
+
+/// Build a zero-heap 5-state schema-driven completion plan (`Verb`/`FlagName`/`FlagValue`/`PipeStage`/`PipeArg`).
 #[must_use]
 pub fn compute_schema_completion<const CAP: usize>(
     input: &str,
@@ -403,19 +447,4 @@ pub fn compute_schema_completion<const CAP: usize>(
         &mut plan,
     );
     plan
-}
-
-fn complete_pipe_stage_into(replace_start: usize, prefix: &str, plan: &mut CompletionPlan) {
-    plan.reset();
-    plan.kind = CompletionKind::PipeStage;
-    plan.replace_start = replace_start as u16;
-    plan.unique_append_space = true;
-    for &(op, desc) in PIPE_STAGES {
-        if op.starts_with(prefix) {
-            let mut mbuf = [0u8; 64];
-            let mut mp = copy_ascii_at(&mut mbuf, 0, "[PIPE] ");
-            mp = copy_ascii_at(&mut mbuf, mp, desc);
-            plan.push_candidate(op, prefix.len(), str_from_fixed(&mbuf, mp));
-        }
-    }
 }

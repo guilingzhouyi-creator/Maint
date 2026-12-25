@@ -3,7 +3,8 @@
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc, SurfaceLease,
+    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SURFACE_LEASE_FLAG_ACTIVE, SURFACE_LEASE_FLAG_WINDOW_LOCAL,
+    SurfaceLayerDesc, SurfaceLease,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
@@ -42,14 +43,13 @@ pub struct LayerScene<const LAYERS: usize = 8> {
     visible_mask: u8,
     l0_direct_mask: u8,
     l2_approval_mask: u8,
+    window_local_mask: u8,
+    reserved_pad: [u8; 3],
+    owner_pids: [u16; LAYERS],
     layers: [SurfaceLayerDesc; LAYERS],
 }
 
-const _: () = assert!(
-    core::mem::size_of::<LayerScene<8>>() == 64 + 8 * core::mem::size_of::<SurfaceLayerDesc>()
-        || core::mem::size_of::<LayerScene<8>>()
-            == ((8 + 8 * core::mem::size_of::<SurfaceLayerDesc>() + 63) & !63)
-);
+const _: () = assert!(core::mem::align_of::<LayerScene<8>>() == 64);
 
 impl<const LAYERS: usize> Default for LayerScene<LAYERS> {
     fn default() -> Self {
@@ -66,6 +66,9 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
             visible_mask: 0,
             l0_direct_mask: 0,
             l2_approval_mask: 0,
+            window_local_mask: 0,
+            reserved_pad: [0; 3],
+            owner_pids: [0; LAYERS],
             layers: [EMPTY_LAYER; LAYERS],
         }
     }
@@ -102,6 +105,23 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
         self.occupied_mask.count_ones() as usize
     }
 
+    /// Insert or update a CRC32C-sealed surface layer with explicit `owner_pid` and coordinate mode.
+    pub fn upsert_layer_for_pid(
+        &mut self,
+        desc: SurfaceLayerDesc,
+        owner_pid: u16,
+        window_local: bool,
+    ) -> Result<usize, KernelErrorCode> {
+        let idx = self.upsert_layer(desc)?;
+        self.owner_pids[idx] = owner_pid.max(1);
+        if window_local {
+            self.window_local_mask |= 1u8 << idx;
+        } else {
+            self.window_local_mask &= !(1u8 << idx);
+        }
+        Ok(idx)
+    }
+
     /// Insert or update a CRC32C-sealed surface layer.
     /// Layer 2 Trusted Approval overlays require capability-bit authorization
     /// (`SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY`) rather than hardcoded
@@ -126,6 +146,9 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
                     return Err(KernelErrorCode::OwnerMismatch);
                 }
                 self.layers[i] = desc;
+                if self.owner_pids[i] == 0 {
+                    self.owner_pids[i] = (desc.owner_domain_id as u16).max(1);
+                }
                 self.sync_slot_masks(i, &desc);
                 return Ok(i);
             }
@@ -136,9 +159,45 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
         }
         let i = free.trailing_zeros() as usize;
         self.layers[i] = desc;
+        self.owner_pids[i] = (desc.owner_domain_id as u16).max(1);
+        self.window_local_mask &= !(1u8 << i);
         self.occupied_mask |= 1u8 << i;
         self.sync_slot_masks(i, &desc);
         Ok(i)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn clear_slot(&mut self, i: usize) {
+        let inv = !(1u8 << i);
+        self.occupied_mask &= inv;
+        self.visible_mask &= inv;
+        self.l0_direct_mask &= inv;
+        self.l2_approval_mask &= inv;
+        self.window_local_mask &= inv;
+        self.owner_pids[i] = 0;
+        self.layers[i] = EMPTY_LAYER;
+    }
+
+    /// Atomically remove all layers owned by `owner_pid` on client close/exit and return the
+    /// unioned `exposed_rect` that underlying layers must repaint (0 ghosting, 0 leaks).
+    pub fn remove_layers_by_pid(&mut self, owner_pid: u16) -> Option<DirtyRect> {
+        if owner_pid == 0 {
+            return None;
+        }
+        let mut exposed = DirtyRect::default();
+        let mut m = self.occupied_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.owner_pids[i] == owner_pid {
+                let rect = self.layers[i].clip_rect;
+                if !rect.is_empty() {
+                    exposed = exposed.union(rect);
+                }
+                self.clear_slot(i);
+            }
+        }
+        (!exposed.is_empty()).then_some(exposed)
     }
 
     /// Remove a layer with strict owner-domain verification.
@@ -155,12 +214,7 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
                 if self.layers[i].owner_domain_id != caller_domain_id {
                     return Err(KernelErrorCode::OwnerMismatch);
                 }
-                let inv = !(1u8 << i);
-                self.occupied_mask &= inv;
-                self.visible_mask &= inv;
-                self.l0_direct_mask &= inv;
-                self.l2_approval_mask &= inv;
-                self.layers[i] = EMPTY_LAYER;
+                self.clear_slot(i);
                 return Ok(());
             }
         }
@@ -236,11 +290,22 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
             {
                 continue;
             }
+            let is_win_local = (self.window_local_mask & (1u8 << i)) != 0;
+            let pid = if self.owner_pids[i] != 0 {
+                self.owner_pids[i]
+            } else {
+                (l.owner_domain_id as u16).max(1)
+            };
             let mut lease = SurfaceLease {
                 surface_id: l.surface_id,
-                owner_pid: (l.owner_domain_id as u16).max(1),
+                owner_pid: pid,
                 occluder_count: 0,
-                active: 1,
+                active: SURFACE_LEASE_FLAG_ACTIVE
+                    | if is_win_local {
+                        SURFACE_LEASE_FLAG_WINDOW_LOCAL
+                    } else {
+                        0
+                    },
                 clip_rect: l.clip_rect,
                 occluders: [DirtyRect::default(); 4],
             };

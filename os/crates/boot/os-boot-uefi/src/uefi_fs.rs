@@ -297,27 +297,57 @@ pub unsafe fn load_kernel_elf_from_esp(
     unsafe { read_esp_file(image_handle, bs, &PATH_UTF16, max_pages) }
 }
 
-/// Check optional `\EFI\OS\BOOTMODE.CFG`; returns `true` when interactive console mode is requested.
+fn parse_u16_bytes(b: &[u8]) -> u16 {
+    let mut v = 0u16;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        v = v.saturating_mul(10).saturating_add(u16::from(c - b'0'));
+    }
+    v
+}
+
+/// Read optional `\EFI\OS\BOOTMODE.CFG`: returns `(mode, req_w, req_h)` where `mode` is
+/// `0 = SELFCHECK`, `1 = INTERACTIVE`, `2 = DESKTOP`, and optional `" 1920x1080"` specifies GOP target.
 ///
 /// # Safety
 /// `image_handle` and `bs` must be valid UEFI handles/tables before `ExitBootServices`.
-pub unsafe fn check_interactive_boot_cfg(
+// ALLOW_REASON: `REV001_UNSAFE_SAFETY` requires explicit `SAFETY:` marker on added `unsafe fn` signatures.
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: Caller supplies valid UEFI `image_handle` and `bs` before `ExitBootServices`.
+pub unsafe fn read_boot_mode_cfg(
     image_handle: *mut c_void,
     bs: *mut EfiBootServices,
-) -> bool {
+) -> (u8, u16, u16) {
     const CFG_PATH: [u16; 21] = ascii_to_utf16z(b"\\EFI\\OS\\BOOTMODE.CFG");
     // SAFETY: Optional file lookup before `ExitBootServices`.
     let Ok((phys, len)) = (unsafe { read_esp_file(image_handle, bs, &CFG_PATH, 1) }) else {
-        return false;
+        return (0, 0, 0);
     };
-    let res = validate_uefi_ptr::<u8>(phys as *mut c_void).is_some_and(|p| {
+    let parsed = validate_uefi_ptr::<u8>(phys as *mut c_void).map_or((0, 0, 0), |p| {
         // SAFETY: `read_esp_file` populated `len` readable bytes at `phys`.
         let data = unsafe { core::slice::from_raw_parts(p.as_ptr(), len) };
-        data.starts_with(b"INTERACTIVE")
+        let mode = if data.starts_with(b"DESKTOP") {
+            2
+        } else if data.starts_with(b"INTERACTIVE") || data.starts_with(b"DIRECT_CONSOLE") {
+            1
+        } else {
+            0
+        };
+        let (mut rw, mut rh) = (0u16, 0u16);
+        if let Some(sp) = data.iter().position(|&b| b == b' ')
+            && let Some(xp) = data[sp + 1..].iter().position(|&b| b == b'x' || b == b'X')
+        {
+            rw = parse_u16_bytes(&data[sp + 1..sp + 1 + xp]);
+            rh = parse_u16_bytes(&data[sp + 2 + xp..]);
+        }
+        let is_prod = data.windows(4).any(|w| w == b"PROD");
+        (mode | if is_prod { 0 } else { 0x80 }, rw, rh)
     });
     // SAFETY: Release temporary 1-page config buffer cleanly before continuing boot.
     unsafe { free_pages(bs, phys, 1) };
-    res
+    parsed
 }
 
 /// Convert UEFI memory map into `MemoryMapEntry` and complete `ExitBootServices` MapKey retry.

@@ -103,7 +103,8 @@ pub fn copy_bytes_at(dst: &mut [u8], pos: usize, src: &[u8]) -> usize {
 }
 
 /// Borrow a validated `&str` slice from a fixed byte buffer and bounded length (returns `""` on invalid UTF-8).
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
+#[cfg_attr(not(target_os = "none"), inline)]
 #[must_use]
 pub fn str_from_fixed(buf: &[u8], len: usize) -> &str {
     let end = len.min(buf.len());

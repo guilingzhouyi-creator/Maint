@@ -152,25 +152,61 @@ pub(crate) fn pipe_limit_and_count(stages: &PipeStageList) -> (Option<usize>, bo
     (limit, is_count)
 }
 
+#[inline(never)]
+fn match_catalog_help_entry<const CAP: usize>(
+    cat: &os_abi::catalog_view::CatalogProjectionView<CAP>,
+    entry: &os_abi::catalog_view::CatalogProjectionEntry,
+    desktop_alive: bool,
+    is_windowed: bool,
+    dev_profile: bool,
+    stages: &PipeStageList,
+    pbuf: &mut [u8; 48],
+) -> Option<(usize, &'static str, u8)> {
+    if !os_abi::idl::is_entry_visible_in_session_profile(
+        entry,
+        desktop_alive,
+        is_windowed,
+        dev_profile,
+    ) {
+        return None;
+    }
+    let (badge, bpal) = access_badge_for_entry(entry);
+    let plen = format_entry_params(cat, entry, pbuf);
+    let p_str = str_from_fixed(pbuf, plen);
+    if !catalog_row_matches_pipe(stages, entry.name_str(), badge, p_str, entry.summary_str()) {
+        return None;
+    }
+    Some((plen, badge, bpal))
+}
+
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
     /// Render capability-scoped `console.help` / `idl.list` honoring local `where` / `limit` / `count` stages.
+    #[inline(never)]
     pub fn render_projected_catalog_help_filtered(&mut self, stages: &PipeStageList) {
         let Some(cat) = self.catalog.as_ref() else {
             return;
         };
+        let desktop_alive = self.last_fast_status.desktop_alive();
+        let is_windowed = self.is_windowed;
+        let dev_profile = self.dev_profile_active();
         let (row_limit, is_count) = pipe_limit_and_count(stages);
         let mut nat = [4usize, 7, 6, 7];
         let mut matched_total = 0usize;
         cat.for_each_scoped(self.principal_max_tier, self.held_rights, "", |c| {
             let mut pbuf = [0u8; 48];
-            let plen = format_entry_params(cat, c, &mut pbuf);
-            let p_str = str_from_fixed(&pbuf, plen);
-            let badge = access_badge_for_entry(c).0;
-            if !catalog_row_matches_pipe(stages, c.name_str(), badge, p_str, c.summary_str()) {
+            let Some((plen, badge, _)) = match_catalog_help_entry(
+                cat,
+                c,
+                desktop_alive,
+                is_windowed,
+                dev_profile,
+                stages,
+                &mut pbuf,
+            ) else {
                 return true;
-            }
+            };
             matched_total += 1;
             nat[0] = nat[0].max(c.name_str().chars().count());
             nat[1] = nat[1].max(badge.len());
@@ -212,6 +248,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             catalog,
             grid,
             scrollback,
+            cold_history,
             principal_max_tier,
             held_rights,
             ..
@@ -224,21 +261,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if row_limit.is_some_and(|m| emitted >= m) {
                 return false;
             }
-            let (badge, bpal) = access_badge_for_entry(entry);
             let mut pbuf = [0u8; 48];
-            let plen = format_entry_params(cat, entry, &mut pbuf);
-            let p_str = str_from_fixed(&pbuf, plen);
-            if !catalog_row_matches_pipe(
+            let Some((plen, badge, bpal)) = match_catalog_help_entry(
+                cat,
+                entry,
+                desktop_alive,
+                is_windowed,
+                dev_profile,
                 stages,
-                entry.name_str(),
-                badge,
-                p_str,
-                entry.summary_str(),
-            ) {
+                &mut pbuf,
+            ) else {
                 return true;
-            }
+            };
+            let p_str = str_from_fixed(&pbuf, plen);
             emitted += 1;
-            let vr = grid.newline_with(PAL_BG, |ev| scrollback.push_row(ev, PAL_BG));
+            let vr = grid.newline_with(PAL_BG, |ev| {
+                scrollback.push_row_with_archive(ev, PAL_BG, Some(cold_history))
+            });
             let p_pal = if p_str == "-" {
                 PAL_TOK_MUTED
             } else {

@@ -15,6 +15,7 @@ use os_abi::constants::{
     KERN_TAG_KERNEL_TRAP_UNHANDLED, KERN_USER_RFLAGS_DEFAULT, KERN_USER_RFLAGS_IRQ_ENABLED,
 };
 use os_abi::display_abi::BootFramebufferDesc;
+use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::apic::{
     LAPIC_DIVIDE_BY_16, LAPIC_TIMER_VECTOR, LAPIC_TLB_SHOOTDOWN_VECTOR, LapicTimerConfig,
     LocalApic, remap_and_disable_8259_pic,
@@ -28,7 +29,6 @@ use os_arch_x86_64::trap::{
     install_default_isr_stubs, register_trap_handlers, signal_cpl3_selftest_complete,
     syscall_entry_addr,
 };
-use os_arch_x86_64::{Uart16550, X86_64Arch};
 use os_kernel::ClosedSyscallOp;
 
 use crate::proc::context_switch as multi_cpl3;
@@ -285,6 +285,7 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
 }
 
 #[cold]
+#[inline(never)]
 fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
     let cr2: u64;
     // SAFETY: Reading `CR2` at CPL0 inside exception handler has no side effects.
@@ -292,16 +293,12 @@ fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
         asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }
     log_com1(KERN_TAG_KERNEL_TRAP_UNHANDLED);
-    for &val in &[frame.vector, frame.error_code, frame.rip, frame.rsp, cr2] {
-        crate::ipc::rescue_io::write_com1_u64(" 0x", val, 16);
+    let (a, b, c, d, e) = (frame.vector, frame.error_code, frame.rip, frame.rsp, cr2);
+    for val in [a, b, c, d, e] {
+        crate::ipc::rescue_io::write_com1_u64(b" 0x", val, 16);
     }
     log_com1("\r\n");
-    loop {
-        // SAFETY: Halting CPU on unexpected early hardware fault at CPL0.
-        unsafe {
-            asm!("cli", "hlt", options(nomem, nostack));
-        }
-    }
+    crate::baremetal_entry::halt_forever()
 }
 
 /// Complete real x86_64 hardware bring-up (GDT/TSS/IST/IDT/PAT/SMEP/SMAP/PIC/APIC/SYSCALL)
@@ -312,7 +309,7 @@ pub fn bringup_x86_64_and_verify_cpl3(
     boot_info: &KernelBootInfo,
     features: CpuFeatures,
     lapic_phys_base: u64,
-) -> (X86_64Arch, Option<BootFramebufferDesc>, u64) {
+) -> (Option<BootFramebufferDesc>, u64) {
     let cr3_phys = read_cr3_phys();
 
     let xapic_va =
@@ -375,8 +372,7 @@ pub fn bringup_x86_64_and_verify_cpl3(
         None
     };
 
-    let arch = X86_64Arch::new(boot_info.hhdm_offset, cr3_phys, xapic_va, None, features);
-    (arch, fb_desc, cpl3_tick)
+    (fb_desc, cpl3_tick)
 }
 
 /// Launch hardware-isolated Ring 1 `SYSD.ELF` (`CR3 #1`) + Ring 2 `CONSOLE.ELF` (`CR3 #2`).
@@ -398,8 +394,7 @@ pub unsafe fn launch_multi_cpl3(
     let kernel_pml4 = read_cr3_phys();
     // SAFETY: BSP (CPU 0) transition to audited Multi-CPL3 page tables.
     unsafe {
-        let percpu =
-            &mut *core::ptr::addr_of_mut!((*(&raw mut CPU_HW)).percpu).cast::<PerCpuArea>();
+        let percpu = percpu_slot_mut(0);
         if !multi_cpl3::prepare_multi_cpl3(
             kernel_pml4,
             sysd_desc,

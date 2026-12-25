@@ -10,6 +10,8 @@ use os_abi::syscall_abi::{
 #[cfg(feature = "ring1-broker")]
 use os_abi::syscall_abi::{
     KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_DRIVER_GRANT_BIND, KERN_SYS_PREAUTH_BATCH_SUBMIT,
+    KERN_SYS_PROC_LIFECYCLE_OP, PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
+    PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
 
 /// Pack a `DirtyRect` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
@@ -87,6 +89,21 @@ pub fn sys_surface_commit_batch(rect_count: u16, frame_seq: u64) -> u64 {
     )
 }
 
+/// Ring 1-only: commit dirty rectangles from hardware-isolated `TrustedOverlaySurface`.
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_trusted_overlay_commit_batch(rect_count: u16, frame_seq: u64) -> u64 {
+    raw_syscall5(
+        KERN_SYS_SURFACE_COMMIT_OP,
+        u64::from(rect_count) | os_abi::constants::SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY,
+        frame_seq,
+        0,
+        0,
+        0,
+    )
+}
+
 /// Submit a pre-authorized Ring 1 driver/service batch in ONE Ring 0 trap (`12 = PreAuthBatchSubmit`).
 #[cfg(feature = "ring1-broker")]
 #[inline]
@@ -118,6 +135,69 @@ pub fn sys_input_focus_switch(new_focus_gen: u64, target_slot: u64) -> u64 {
     raw_syscall5(KERN_SYS_INPUT_QUEUE_OP, new_focus_gen, target_slot, 0, 0, 0)
 }
 
+/// Ring 1-only: dynamically instantiate a measured ELF from `BootImageCatalog` (`ProcLifecycleOp` #17).
+/// Returns packed `pid | (slot_idx << 16) | (generation << 32)`, or `u64::MAX` on error.
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_spawn_image(image_id: u16, realm: u8, hint_slot: u16, win_rect: DirtyRect) -> u64 {
+    let a1 = u64::from(image_id) | (u64::from(realm) << 16);
+    let a2 = u64::from(hint_slot) << 16;
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE,
+        a1,
+        a2,
+        pack_dirty_rect_u64(win_rect),
+        0,
+    )
+}
+
+/// Ring 1-only: mark a Ring 2 slot terminated & latch exit before reaping (`ProcLifecycleOp` #17).
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_terminate_slot(slot_idx: u16, reason_code: u16) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
+        u64::from(slot_idx) | (u64::from(reason_code) << 16),
+        0,
+        0,
+        0,
+    )
+}
+
+/// Ring 1-only: destroy PML4, Zero-on-Free scrub private frames, and free slot (`ProcLifecycleOp` #17).
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_reap_slot(slot_idx: u16, expected_gen: u32) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_REAP_SLOT,
+        u64::from(slot_idx) | (u64::from(expected_gen) << 16),
+        0,
+        0,
+        0,
+    )
+}
+
+/// Ring 1-only: set interactive window focus (`u64::MAX` cycles runnable Ring 2 windows).
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_set_focus(slot_idx: u64) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_SET_FOCUS,
+        slot_idx,
+        0,
+        0,
+        0,
+    )
+}
+
 /// Invoke Ring 1 over the pinned IDL channel with explicit request sequence correlation.
 #[inline]
 #[must_use]
@@ -140,14 +220,14 @@ pub fn sys_service_bind_channel(
     client_pid: u16,
     session_id: u32,
     rights_mask: u32,
-    max_tier: u8,
+    tier_and_realm: u16,
 ) -> u64 {
     raw_syscall5(
         KERN_SYS_SERVICE_BIND_CHANNEL,
         u64::from(client_pid),
         u64::from(session_id),
         u64::from(rights_mask),
-        u64::from(max_tier),
+        u64::from(tier_and_realm),
         0,
     )
 }

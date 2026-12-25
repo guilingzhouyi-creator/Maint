@@ -17,6 +17,9 @@ use crate::error::KernelErrorCode;
 const DEV_DESC_MAGIC_SEED: u32 = Crc32cHasher::const_seed(&ABI_DEVICE_DESC_MAGIC.to_le_bytes());
 const MATCH_RULE_MAGIC_SEED: u32 = Crc32cHasher::const_seed(&ABI_MATCH_RULE_MAGIC.to_le_bytes());
 
+pub use crate::driver::driver_cluster::{
+    DriverClassCluster, DriverIsolationTier, DriverMountPolicy,
+};
 pub use crate::driver_ports::{BusEnumeratorPort, DeviceAdmissionPort, DriverClassManagerPort};
 pub use crate::passthrough_abi::DriverBindPlan;
 

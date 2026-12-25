@@ -58,9 +58,9 @@
 **已完成实现与权威盘点**　在 `graph/placement` 下落地零堆可信适配 [snapshot_types.rs](../crates/ring1/os-svc-bus/src/graph/placement/snapshot_types.rs)（181 行）与 [snapshot.rs](../crates/ring1/os-svc-bus/src/graph/placement/snapshot.rs)（384 行），以及测试侧模拟权威 [fanout_snapshot_contract.rs](../crates/ring1/os-svc-bus/tests/fanout_snapshot_contract.rs)（4 项专项测试，无生产侧绕过桩）。
 
 1. **Ring1 权威归属与真实缺口盘点**：
-   - **对象身份与版本**：[native_bus.rs](../crates/kernel/os-abi/src/native_bus.rs) 已有 `ObjectId`/`ObjectVersion`，[storage_types.rs](../crates/ring1/os-svc-storage/src/storage_types.rs) 的 `LogicalObjectRecord` 仅存静态落盘 `content_hash`，尚无按接收者区分的线上传输表示摘要 `wire_digest`（且按层 DAG 门禁 `os-svc-bus` 仅能依赖 `os-abi`）。
+   - **对象身份与版本**：[native_bus.rs](../crates/kernel/os-abi/src/ipc/native_bus.rs) 已有 `ObjectId`/`ObjectVersion`，[types.rs](../crates/ring1/os-svc-storage/src/pool/types.rs) 的 `LogicalObjectRecord` 仅存静态落盘 `content_hash`，尚无按接收者区分的线上传输表示摘要 `wire_digest`（且按层 DAG 门禁 `os-svc-bus` 仅能依赖 `os-abi`）。
    - **能力与代次**：`TypedOpGraph` 节点记录 `cap_slot`/`cap_generation`，但尚无实时对接 Ring0 CSpace 的 Ring1 权威查询服务；已通过 `FanoutAuthority::verify_capability_live`、`boot_instance_id` 重启失效、以及 `0` / `u64::MAX` 代次回绕哨兵固定边界。
-   - **物理网格拓扑与坐标**：[topology.rs](../crates/kernel/os-abi/src/topology.rs) 仅含 CPU/LLC/NUMA 掩码，[orchestrator_types.rs](../crates/ring1/os-svc-devmgr/src/orchestrator_types.rs) 仅含总线设备槽，**仓库当前无权威二维网格 `GridPoint` 与 `topology_epoch` 来源**，严格保持离线/测试提供者边界。
+   - **物理网格拓扑与坐标**：[topology.rs](../crates/kernel/os-abi/src/process/topology.rs) 仅含 CPU/LLC/NUMA 掩码，[orchestrator_types.rs](../crates/ring1/os-svc-devmgr/src/orchestrator_types.rs) 仅含总线设备槽，**仓库当前无权威二维网格 `GridPoint` 与 `topology_epoch` 来源**，严格保持离线/测试提供者边界。
 2. **三态结果与防跨请求重用**：`bind_snapshot` 借助调用方 `SnapshotBuf`（1,520 B，0 堆分配），使 `BoundFanoutSnapshot` 收敛至 8 B、`SnapshotOutcome` 为 16 B。严格先执行全图校验、代次合法性、实时能力与源身份核验，之后才允许返回 `Skip(SkipReason)`；任何预算、撤权、槽位复用、同版异字节、超限（`R>16` / `K>64`）或重复副本均返回 `Err(KernelErrorCode)`。两阶段代次核对 + `os_abi::crypto::Sha256` 绑定摘要 `binding_digest` 确保 `BoundAdvice::revalidate` 拒绝旧快照、重启、撤权、槽位复用及候选重排。
 3. **A1 验证记录（2026-12-18）**：`cargo test --locked --release -p os-svc-bus --test fanout_snapshot_contract` 4/4 通过，含 `Plan9TypedPipeline::compile_into_graph` 返回 `Skip(SingleOrNoFanout)`；宿主与裸机 `x86_64-unknown-none` Clippy 0 告警；生产路径调用数 0。
 
@@ -98,7 +98,7 @@
 ### [ ] A4　验证传输提交边界和中断恢复（模拟对照与账本缺口审计已完成，生产接入 BLOCKED）
 
 - **A4-sim 已完成**：[fanout_commit_sim.rs](../crates/ring1/os-svc-bus/tests/fanout_commit_sim.rs) 验证模拟有向链路数与 `advice.plan.link_units` 一致、共享链路不折减逻辑目标/字节预算、提交前代次变化零发送零泄漏、预留不足原子回滚、首目标可见后禁止整组盲目重发。
-- **前置 #3 已补齐（A4 生产接入仍保持 `[ ] BLOCKED`）**：Stage Q5 已在 [receipt_ledger.rs](../crates/ring1/os-svc-bus/src/receipt_ledger.rs) 嵌入零堆 `TargetReceiptMask`（`<= 16` 目标单调位图、`VisibleCommitted` 不可逆、`retryable_mask()` 严格排除已提交/已失败目标），并将 [plan_fsm.rs](../crates/kernel/os-abi/src/plan_fsm.rs) 中 `Partial` / `NeedsRecovery` 调整为可恢复对账态，配套 Kani 有界证明 `proof_receipt_ledger_per_target_monotonicity` 与 [fanout_commit_sim.rs](../crates/ring1/os-svc-bus/tests/fanout_commit_sim.rs) 验证。因尚缺前置 #1（权威二维物理网格拓扑）与前置 #2（真实 1-to-N 分支复制传输），A4 生产启用继续保持 `BLOCKED`。
+- **前置 #3 已补齐（A4 生产接入仍保持 `[ ] BLOCKED`）**：Stage Q5 已在 [receipt_ledger.rs](../crates/ring1/os-svc-bus/src/receipt_ledger.rs) 嵌入零堆 `TargetReceiptMask`（`<= 16` 目标单调位图、`VisibleCommitted` 不可逆、`retryable_mask()` 严格排除已提交/已失败目标），并将 [plan_fsm.rs](../crates/kernel/os-abi/src/ipc/plan_fsm.rs) 中 `Partial` / `NeedsRecovery` 调整为可恢复对账态，配套 Kani 有界证明 `proof_receipt_ledger_per_target_monotonicity` 与 [fanout_commit_sim.rs](../crates/ring1/os-svc-bus/tests/fanout_commit_sim.rs) 验证。因尚缺前置 #1（权威二维物理网格拓扑）与前置 #2（真实 1-to-N 分支复制传输），A4 生产启用继续保持 `BLOCKED`。
 
 ### [ ] A5　受控启用与回退（BLOCKED，等待真实拓扑、传输与目标机实测）
 

@@ -168,7 +168,6 @@ impl<const W: usize> SeqLockWords<W> {
     }
 
     /// Publish a new snapshot (single-writer). Increments `seq` by 2 across the write window.
-    #[inline]
     pub fn write(&self, data: &[u64; W]) {
         let s = self.seq.load(Ordering::Relaxed);
         let writing = s.wrapping_add(1) | 1;

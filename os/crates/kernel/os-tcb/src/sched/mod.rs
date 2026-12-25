@@ -39,8 +39,8 @@ pub use process::{
 };
 pub use process_controller::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
-    SLOT_BLKDRV, SLOT_CONSOLE, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD, default_slot_label,
-    realm_to_ring,
+    SLOT_BLKDRV, SLOT_CONSOLE, SLOT_DESKTOP, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD,
+    default_slot_label, realm_to_ring,
 };
 pub use process_lifecycle::{
     EMPTY_PROC_EXIT_NOTIFY, SlotExitLatch, is_user_workload_realm, validate_cpl3_caller_realm,

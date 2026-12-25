@@ -74,6 +74,13 @@ pub struct KernelRuntimeTelemetrySnapshot {
     pub acpi_flags: u8,
     pub vtd_enforced: u8,
     pub cpu_sec_flags: u8,
+    pub input_events_total: u32,
+    pub hotkey_hits: u16,
+    pub input_transport_flags: u16,
+    pub sched_wakeup_boosts: u32,
+    pub sched_quantum_ticks: u8,
+    pub sched_profile: u8,
+    pub idle_hlt_cycles: u16,
 }
 
 impl KernelRuntimeTelemetrySnapshot {
@@ -122,6 +129,13 @@ impl KernelRuntimeTelemetrySnapshot {
         acpi_flags: 0,
         vtd_enforced: 0,
         cpu_sec_flags: 0,
+        input_events_total: 0,
+        hotkey_hits: 0,
+        input_transport_flags: 0,
+        sched_wakeup_boosts: 0,
+        sched_quantum_ticks: 0,
+        sched_profile: 0,
+        idle_hlt_cycles: 0,
     };
 
     #[inline(always)]
@@ -190,6 +204,16 @@ impl KernelRuntimeTelemetry {
         odd
     }
 
+    #[inline(never)]
+    pub fn store_words(&self, start: usize, vals: &[u64]) {
+        let n = vals.len().min(31usize.saturating_sub(start));
+        let mut i = 0usize;
+        while i < n {
+            self.words[start + i].store(vals[i], Ordering::Relaxed);
+            i += 1;
+        }
+    }
+
     /// Store one packed `u64` telemetry word directly into `words[idx]` (zero stack buffer).
     #[inline(always)]
     pub fn store_word(&self, idx: usize, val: u64) {
@@ -205,8 +229,8 @@ impl KernelRuntimeTelemetry {
         self.seq.store(odd.wrapping_add(1), Ordering::Release);
     }
 
-    /// Compact single-writer Seqlock publication from pre-packed `(slot_meta, words[..21])`.
-    pub fn publish_words(&self, slot_meta: u32, w: &[u64; 21]) {
+    /// Compact single-writer Seqlock publication from pre-packed `(slot_meta, words[..23])`.
+    pub fn publish_words(&self, slot_meta: u32, w: &[u64]) {
         let odd = self.begin_publish();
         for (dst, &val) in self.words.iter().zip(w.iter()) {
             dst.store(val, Ordering::Relaxed);
@@ -254,6 +278,13 @@ impl KernelRuntimeTelemetry {
                 | (u64::from(s.fw_table_count) << 32)
                 | (u64::from(s.pcie_devices_found) << 48),
             u64::from(s.driver_restarts) | (u64::from(s.blk_grant_epoch) << 32),
+            u64::from(s.input_events_total)
+                | (u64::from(s.hotkey_hits) << 32)
+                | (u64::from(s.input_transport_flags) << 48),
+            u64::from(s.sched_wakeup_boosts)
+                | (u64::from(s.sched_quantum_ticks) << 32)
+                | (u64::from(s.sched_profile) << 40)
+                | (u64::from(s.idle_hlt_cycles) << 48),
         ];
         self.publish_words(slot_meta, &w);
     }
@@ -268,9 +299,9 @@ impl KernelRuntimeTelemetry {
                 continue;
             }
             let sm = self.slot_meta.load(Ordering::Relaxed);
-            let mut w = [0u64; 21];
+            let mut w = [0u64; 23];
             let mut i = 0usize;
-            while i < 21 {
+            while i < 23 {
                 w[i] = self.words[i].load(Ordering::Relaxed);
                 i += 1;
             }
@@ -319,6 +350,13 @@ impl KernelRuntimeTelemetry {
                 pcie_devices_found: ((w[19] >> 48) & 0xFFFF) as u16,
                 driver_restarts: w[20] as u32,
                 blk_grant_epoch: (w[20] >> 32) as u32,
+                input_events_total: w[21] as u32,
+                hotkey_hits: ((w[21] >> 32) & 0xFFFF) as u16,
+                input_transport_flags: ((w[21] >> 48) & 0xFFFF) as u16,
+                sched_wakeup_boosts: w[22] as u32,
+                sched_quantum_ticks: ((w[22] >> 32) & 0xFF) as u8,
+                sched_profile: ((w[22] >> 40) & 0xFF) as u8,
+                idle_hlt_cycles: ((w[22] >> 48) & 0xFFFF) as u16,
             };
             core::sync::atomic::fence(Ordering::Acquire);
             if self.seq.load(Ordering::Acquire) == s1 {

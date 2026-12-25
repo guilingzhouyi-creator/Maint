@@ -293,6 +293,18 @@ pub struct IdlWireReader<'a> {
 }
 
 impl<'a> IdlWireReader<'a> {
+    /// Construct a wire reader over an already-authenticated Ring 1 payload slice (0 redundant CRC).
+    #[inline]
+    #[must_use]
+    pub const fn from_verified_payload(buf: &'a [u8]) -> Self {
+        Self {
+            buf,
+            handles: &[],
+            pos: 0,
+        }
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn new(
         hdr: &IdlMessageHeader,
         buf: &'a [u8],
@@ -315,7 +327,8 @@ impl<'a> IdlWireReader<'a> {
         })
     }
 
-    #[inline]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn next_field(&mut self) -> Result<Option<IdlDecodedField<'a>>, KernelErrorCode> {
         let rem = &self.buf[self.pos..];
         if rem.is_empty() {

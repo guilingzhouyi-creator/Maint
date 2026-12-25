@@ -3,9 +3,11 @@
 
 use crate::codec::Crc32cHasher;
 use crate::constants::{
-    ABI_INPUT_GRANT_MAGIC, ABI_KEY_EVENT_MAGIC, ABI_VERSION, KEY_ACTION_PRESS, KEY_ACTION_RELEASE,
-    KEY_ACTION_REPEAT, KEY_BACKSPACE, KEY_C, KEY_ENTER, KEY_ESC, KEY_L, KEY_MOD_ALL, KEY_MOD_CTRL,
-    KEY_MOD_SHIFT, KEY_NONE, KEY_TAB, UI_INPUT_FLAG_ALL,
+    ABI_INPUT_GRANT_MAGIC, ABI_KEY_EVENT_MAGIC, ABI_VERSION, GLOBAL_HOTKEY_BIT_ALT_TAB,
+    GLOBAL_HOTKEY_BIT_ALT_X, GLOBAL_HOTKEY_BIT_CUSTOM, GLOBAL_HOTKEY_BIT_SUPER_X,
+    HOTKEY_ID_FOCUS_CYCLE, HOTKEY_ID_QUICK_MENU, KEY_ACTION_PRESS, KEY_ACTION_RELEASE,
+    KEY_ACTION_REPEAT, KEY_BACKSPACE, KEY_C, KEY_ENTER, KEY_ESC, KEY_L, KEY_MOD_ALL, KEY_MOD_ALT,
+    KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_MOD_SUPER, KEY_NONE, KEY_TAB, KEY_X, UI_INPUT_FLAG_ALL,
 };
 use crate::error::KernelErrorCode;
 
@@ -33,6 +35,64 @@ impl KeyModifiers {
     pub const fn has_ctrl(self) -> bool {
         (self.0 & KEY_MOD_CTRL) != 0
     }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_alt(self) -> bool {
+        (self.0 & KEY_MOD_ALT) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_super(self) -> bool {
+        (self.0 & KEY_MOD_SUPER) != 0
+    }
+}
+
+/// Match a decoded key press against Ring 1's Domain B global hotkey enable mask, including an
+/// optional user-configured custom quick-menu hotkey `(custom_keycode, custom_mods)`.
+#[inline]
+#[must_use]
+pub const fn match_global_hotkey_ext(
+    keycode: u16,
+    modifiers: u8,
+    enabled_mask: u32,
+    custom_keycode: u16,
+    custom_mods: u8,
+) -> Option<u32> {
+    let m = KeyModifiers(modifiers);
+    if keycode == KEY_X {
+        if (enabled_mask & GLOBAL_HOTKEY_BIT_SUPER_X) != 0 && m.has_super() && !m.has_ctrl() {
+            return Some(HOTKEY_ID_QUICK_MENU);
+        }
+        if (enabled_mask & GLOBAL_HOTKEY_BIT_ALT_X) != 0 && m.has_alt() && !m.has_ctrl() {
+            return Some(HOTKEY_ID_QUICK_MENU);
+        }
+    }
+    if (enabled_mask & GLOBAL_HOTKEY_BIT_CUSTOM) != 0
+        && custom_keycode != 0
+        && keycode == custom_keycode
+        && (modifiers & custom_mods) == custom_mods
+    {
+        return Some(HOTKEY_ID_QUICK_MENU);
+    }
+    if keycode == KEY_TAB
+        && (enabled_mask & GLOBAL_HOTKEY_BIT_ALT_TAB) != 0
+        && m.has_alt()
+        && !m.has_ctrl()
+        && !m.has_super()
+    {
+        return Some(HOTKEY_ID_FOCUS_CYCLE);
+    }
+    None
+}
+
+/// Match a decoded key press against Ring 1's Domain B global hotkey enable mask.
+/// Returns `Some(HOTKEY_ID_*)` when intercepted by Ring 0 for Ring 1 arbitration (never leaked to unfocused Ring 2).
+#[inline]
+#[must_use]
+pub const fn match_global_hotkey(keycode: u16, modifiers: u8, enabled_mask: u32) -> Option<u32> {
+    match_global_hotkey_ext(keycode, modifiers, enabled_mask, 0, 0)
 }
 
 /// Key event transition action.
