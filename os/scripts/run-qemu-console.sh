@@ -24,13 +24,14 @@ BOOT_EFI="${OS_DIR}/target/x86_64-unknown-uefi/${PROFILE_DIR}/os-boot-uefi.efi"
 KERNEL_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-kernel"
 SYSD_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-sysd-bin"
 CONSOLE_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-console-bin"
+DESKTOP_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-desktop-bin"
 EXPLORER_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-explorer-bin"
 BLKDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-blkdrv-bin"
 INPUTDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-inputdrv-bin"
 GPUDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-gpudrv-bin"
 
-if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${EXPLORER_ELF}" || ! -f "${BLKDRV_ELF}" || ! -f "${INPUTDRV_ELF}" || ! -f "${GPUDRV_ELF}" ]]; then
-    echo "ERROR: Build all 8 release-baremetal artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-explorer-bin, os-blkdrv-bin, os-inputdrv-bin, os-gpudrv-bin)." >&2
+if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${DESKTOP_ELF}" || ! -f "${EXPLORER_ELF}" || ! -f "${BLKDRV_ELF}" || ! -f "${INPUTDRV_ELF}" || ! -f "${GPUDRV_ELF}" ]]; then
+    echo "ERROR: Build all 9 release-baremetal artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-desktop-bin, os-explorer-bin, os-blkdrv-bin, os-inputdrv-bin, os-gpudrv-bin)." >&2
     exit 1
 fi
 
@@ -38,12 +39,14 @@ stage_esp() {
     local esp_dir="$1"
     local boot_mode="$2"
     local include_blkdrv="${3:-no}"
+    local target_res="${4:-}"
     rm -rf "${esp_dir}"
     mkdir -p "${esp_dir}/EFI/BOOT" "${esp_dir}/EFI/OS"
     cp "${BOOT_EFI}" "${esp_dir}/EFI/BOOT/BOOTX64.EFI"
     cp "${KERNEL_ELF}" "${esp_dir}/EFI/OS/KERNEL.ELF"
     cp "${SYSD_ELF}" "${esp_dir}/EFI/OS/SYSD.ELF"
     cp "${CONSOLE_ELF}" "${esp_dir}/EFI/OS/CONSOLE.ELF"
+    cp "${DESKTOP_ELF}" "${esp_dir}/EFI/OS/DESKTOP.ELF"
     if [[ "${include_blkdrv}" == "yes" ]]; then
         cp "${BLKDRV_ELF}" "${esp_dir}/EFI/OS/BLKDRV.ELF"
     fi
@@ -53,17 +56,26 @@ stage_esp() {
     if [[ -f "${EXPLORER_ELF}" ]]; then
         cp "${EXPLORER_ELF}" "${esp_dir}/EFI/OS/EXPLORER.ELF"
     fi
-    if [[ "${boot_mode}" == "INTERACTIVE" ]]; then
-        printf "INTERACTIVE\n" > "${esp_dir}/EFI/OS/BOOTMODE.CFG"
+    if [[ "${boot_mode}" == "INTERACTIVE" || "${boot_mode}" == "DESKTOP" ]]; then
+        local prof="${OS_BOOT_PROFILE:-DEV}"
+        if [[ -n "${target_res}" ]]; then
+            printf "%s %s %s\n" "${boot_mode}" "${target_res}" "${prof}" > "${esp_dir}/EFI/OS/BOOTMODE.CFG"
+        else
+            printf "%s %s\n" "${boot_mode}" "${prof}" > "${esp_dir}/EFI/OS/BOOTMODE.CFG"
+        fi
     fi
 }
 
 if [[ "${MODE}" == "gui" ]]; then
     ESP_DIR="/tmp/nativeos-esp-gui"
     GUI_DISK_IMG="${GUI_DISK_IMG:-/tmp/nativeos-gui-disk.img}"
+    GUI_BOOT_MODE="${GUI_BOOT_MODE:-DESKTOP}"
+    GUI_RES="${GUI_RES:-1920x1080}"
+    GUI_W="${GUI_RES%x*}"
+    GUI_H="${GUI_RES#*x}"
     QEMU_DISK_ARGS=()
     if [[ "${GUI_NO_DISK:-0}" != "1" ]]; then
-        stage_esp "${ESP_DIR}" "INTERACTIVE" "yes"
+        stage_esp "${ESP_DIR}" "${GUI_BOOT_MODE}" "yes" "${GUI_RES}"
         if [[ ! -f "${GUI_DISK_IMG}" ]]; then
             truncate -s 16M "${GUI_DISK_IMG}"
         fi
@@ -73,25 +85,39 @@ if [[ "${MODE}" == "gui" ]]; then
             -device virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off
         )
     else
-        stage_esp "${ESP_DIR}" "INTERACTIVE" "no"
+        stage_esp "${ESP_DIR}" "${GUI_BOOT_MODE}" "no" "${GUI_RES}"
     fi
-    DISPLAY_OPT="gtk,zoom-to-fit=off"
+    GUI_FULLSCREEN="${GUI_FULLSCREEN:-1}"
+    DISPLAY_OPT="gtk,show-menubar=off,zoom-to-fit=on,show-cursor=off"
+    if [[ "${GUI_GRAB_ON_HOVER:-0}" == "1" ]]; then
+        DISPLAY_OPT="${DISPLAY_OPT},grab-on-hover=on"
+    fi
+    if [[ "${GUI_FULLSCREEN}" == "1" ]]; then
+        DISPLAY_OPT="${DISPLAY_OPT},full-screen=on"
+    fi
     if ! qemu-system-x86_64 -display help 2>/dev/null | grep -q "^gtk"; then
-        DISPLAY_OPT="sdl"
+        DISPLAY_OPT="sdl,show-cursor=off"
     fi
-    echo "[NativeOS] Launching Dual-CPL3 Console (SYSD.ELF CR3#1 + CONSOLE.ELF CR3#2 + BLKDRV.ELF CR3#3) in QEMU (${DISPLAY_OPT})..."
-    echo "[NativeOS] Click window to type: console.help, sys.status, dev.list, disk.list, storage.mount, workspace.activate, power.halt"
+    QEMU_INPUT_ARGS=()
+    if [[ "${GUI_VIRTIO_INPUT:-0}" == "1" ]]; then
+        QEMU_INPUT_ARGS=(
+            -device virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off
+            -device virtio-mouse-pci,iommu_platform=on,disable-legacy=on,disable-modern=off
+        )
+    fi
+    echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}: SYSD.ELF CR3#1 + DESKTOP.ELF/CONSOLE.ELF CR3#2 + BLKDRV.ELF CR3#3) in QEMU (${DISPLAY_OPT})..."
+    echo "[NativeOS] Host QEMU keys: Ctrl+Alt+F (toggle fullscreen/windowed) | Ctrl+Alt+G (release mouse)"
+    echo "[NativeOS] Desktop shortcut: Win+X or Alt+X (or click [GateOS]) -> Terminal [I] | Exit Desktop [E] | Shut Down [U]"
     exec qemu-system-x86_64 \
         -machine q35 \
         -cpu max \
         -m 256M \
-        -vga std \
+        -device "bochs-display,xres=${GUI_W},yres=${GUI_H},edid=on,vgamem=33554432" \
         -display "${DISPLAY_OPT}" \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         "${QEMU_DISK_ARGS[@]}" \
-        -device virtio-keyboard-pci \
-        -device virtio-mouse-pci \
+        "${QEMU_INPUT_ARGS[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -no-reboot
@@ -392,3 +418,214 @@ for marker in \
     fi
 done
 echo "[PASS] Mode 6 (Real SMP -smp 2 AP Bring-Up + Vector 0xFE TLB Shootdown + Hybrid Work-Stealing exit=33)"
+
+# Mode 7: Desktop Shell + Win+X 3-Item Quick Menu + On-Demand Console Spawn/Exit GC + Desktop Fallback + Re-Enter + T2 Halt
+ESP_M7="/tmp/nativeos-esp-ci-m7"
+LOG_M7="/tmp/nativeos-ci-m7.log"
+PPM_M7_DESK="/tmp/nativeos-ci-m7-desk.ppm"
+PPM_M7_WIN="/tmp/nativeos-ci-m7-win.ppm"
+MON_M7="/tmp/nativeos-ci-m7-mon.sock"
+SER_M7="/tmp/nativeos-ci-m7-ser.sock"
+stage_esp "${ESP_M7}" "DESKTOP" "no" "1920x1080"
+rm -f "${LOG_M7}" "${PPM_M7_DESK}" "${PPM_M7_WIN}" "${MON_M7}" "${SER_M7}"
+
+python3 - "${OVMF_CODE}" "${ESP_M7}" "${LOG_M7}" "${PPM_M7_DESK}" "${PPM_M7_WIN}" "${MON_M7}" "${SER_M7}" <<'PY'
+import os, socket, subprocess, sys, time
+
+ovmf, esp, log_p, ppm_desk, ppm_win, mon_sock, ser_sock = sys.argv[1:8]
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M", "-vga", "none",
+    "-device", "bochs-display,xres=1920,yres=1080,edid=on",
+    "-device", "virtio-keyboard-pci",
+    "-device", "virtio-mouse-pci",
+    "-display", "none",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"format=raw,file=fat:rw:{esp}",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-monitor", f"unix:{mon_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(mon_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    mon.connect(mon_sock)
+    mon.settimeout(0.5)
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+
+    buf = bytearray()
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(marker, timeout=15.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.1)
+            if marker.encode() in buf:
+                return True
+        return False
+
+    def mon_cmd(s, wait=0.25):
+        mon.sendall((s + "\n").encode())
+        time.sleep(wait)
+        try:
+            mon.recv(4096)
+        except socket.timeout:
+            pass
+
+    def send_ser(s, wait=0.45):
+        ser.sendall(s.encode())
+        drain(wait)
+
+    if not wait_for("OS_KERNEL_INTERACTIVE_READY", 15.0):
+        raise SystemExit("FAIL: Mode 7 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
+    drain(0.8)
+    mon_cmd(f"screendump {ppm_desk}", 0.4)
+
+    # 1. Open Alt+X / Win+X 3-item quick menu -> launch windowed Console [I]
+    mon_cmd("sendkey alt-x", 0.4)
+    mon_cmd("sendkey i", 0.9)
+    mon_cmd(f"screendump {ppm_win}", 0.4)
+
+    # 2. Interact inside windowed Console: exercise Wave H0-H4 zero-mock IDL commands,
+    #    live `mem.monitor`, `|> compact`, `prod` -> `dev` switch, and T2 Deny zero-ghosting recovery!
+    send_ser("sys.status\n", 0.5)
+    send_ser("mem.monitor\n", 0.5)
+    send_ser("display.info |> compact\n", 0.5)
+    send_ser("settings.get\n", 0.45)
+    send_ser("settings.set --profile dev --compact on\n", 0.45)
+    send_ser("input.status\n", 0.45)
+    send_ser("drv.list\n", 0.45)
+    send_ser("audit.tail --limit 6\n", 0.45)
+    send_ser("desktop.bar --visible off\n", 0.45)
+    send_ser("desktop.bar --visible on\n", 0.45)
+    send_ser("session.status\n", 0.45)
+    mon_cmd(f"screendump {ppm_win}.pre_t2", 0.4)
+
+    # 2b. Trigger Layer 2 T2 modal via `power.halt` from Windowed Terminal:
+    #     verify OSCFG1 ttl=0 keeps modal open >3s without silent auto-dismiss,
+    #     then press 'd' (Deny) and verify 1-frame full underlying pixel restoration (zero dark veil!).
+    send_ser("power.halt\n", 0.6)
+    mon_cmd(f"screendump {ppm_win}.t2_open", 0.4)
+    time.sleep(3.2)
+    mon_cmd(f"screendump {ppm_win}.t2_still", 0.4)
+    mon_cmd("sendkey d", 0.7)
+    mon_cmd(f"screendump {ppm_win}.post_deny", 0.4)
+    # Restore prod profile & compact off, then close ONLY the windowed console.
+    send_ser("settings.set --profile prod --compact off\n", 0.45)
+    send_ser("exit\n", 0.9)
+    mon_cmd(f"screendump {ppm_win}.after_exit", 0.4)
+
+    # 3. Desktop survives! Re-open Win+X -> Exit Desktop [E] -> fullscreen System Console fallback
+    mon_cmd("sendkey meta_l-x", 0.4)
+    mon_cmd("sendkey e", 0.9)
+    send_ser("session.status\n", 0.45)
+    send_ser("approval.list\n", 0.45)
+    send_ser("notify.list\n", 0.45)
+    send_ser("diag.log\n", 0.45)
+    # Standalone system console refuses `exit` gracefully (stays alive with zero watchdog banner).
+    send_ser("exit\n", 0.6)
+    mon_cmd(f"screendump {ppm_win}.syscon", 0.4)
+    # 3b. Verify Layer 2 T2 modal ALSO renders visibly in Fullscreen Standalone System Console!
+    send_ser("power.halt\n", 0.6)
+    mon_cmd(f"screendump {ppm_win}.syscon_t2", 0.4)
+    mon_cmd("sendkey d", 0.7)
+    mon_cmd(f"screendump {ppm_win}.syscon_post", 0.4)
+
+    # 4. Bidirectional roundtrip: System Console -> Desktop (Slot 5) -> System Console -> Desktop (proves 0 #PF!)
+    send_ser("session.enter-desktop\n", 1.0)
+    mon_cmd("sendkey meta_l-x", 0.4)
+    mon_cmd("sendkey e", 0.9)
+    send_ser("session.enter-desktop\n", 1.0)
+    mon_cmd("sendkey meta_l-x", 0.4)
+    mon_cmd("sendkey u", 0.6)
+    mon_cmd("sendkey a", 0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 8.0)
+    rc = proc.wait(timeout=8)
+    with open(log_p, "wb") as f:
+        f.write(buf)
+    print(f"=== MODE 7 DESKTOP LIFECYCLE SERIAL LOG (rc={rc}) ===")
+    print(buf.decode("utf-8", errors="replace"))
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 7 expected exit 33, got {rc}")
+    for ppm_path, tag in [(ppm_desk, "desktop"), (ppm_win, "console-window")]:
+        if not os.path.exists(ppm_path) or os.path.getsize(ppm_path) < 1024:
+            raise SystemExit(f"FAIL: Mode 7 missing {tag} screendump")
+    with open(ppm_desk, "rb") as f1, open(ppm_win, "rb") as f2, open(f"{ppm_win}.syscon", "rb") as f3:
+        d1, d2, d3 = f1.read(), f2.read(), f3.read()
+        if not d1.startswith(b"P6\n1920 1080\n") or not d3.startswith(b"P6\n1920 1080\n"):
+            raise SystemExit(f"FAIL: Mode 7 expected 1920x1080 GOP PPM, got {d1[:24]!r}")
+        if d1 == d2:
+            raise SystemExit("FAIL: Mode 7 windowed Console did not change GOP framebuffer vs bare Desktop")
+        # Verify Windowed Terminal responded to commands (framebuffer changed after sys.status/mem.monitor)
+        with open(f"{ppm_win}.pre_t2", "rb") as fp, open(f"{ppm_win}.t2_open", "rb") as fo, \
+             open(f"{ppm_win}.t2_still", "rb") as fs, open(f"{ppm_win}.post_deny", "rb") as fd:
+            d_pre, d_open, d_still, d_post = fp.read(), fo.read(), fs.read(), fd.read()
+            if d_pre == d2:
+                raise SystemExit("FAIL: Mode 7 windowed Console did not render command replies (sys.status/mem.monitor)")
+            if d_open == d_pre:
+                raise SystemExit("FAIL: Mode 7 Layer 2 T2 modal did not render on power.halt")
+            if d_still != d_open:
+                raise SystemExit("FAIL: Mode 7 Layer 2 T2 modal unexpectedly dismissed/mutated during 3.2s wait (ttl=0 broken!)")
+            if d_post == d_open:
+                raise SystemExit("FAIL: Mode 7 Layer 2 T2 modal did not repaint underlying layers after Deny [D]")
+            # Corner desktop pixel (x=12, y=12) MUST be dimmed by 50% L2 veil while open, and restored after Deny!
+            hdr_e = d_pre.find(b"\n255\n") + 5
+            px_off = hdr_e + (12 * 1920 + 12) * 3
+            pre_rgb = (d_pre[px_off], d_pre[px_off + 1], d_pre[px_off + 2])
+            open_rgb = (d_open[px_off], d_open[px_off + 1], d_open[px_off + 2])
+            post_rgb = (d_post[px_off], d_post[px_off + 1], d_post[px_off + 2])
+            if open_rgb == pre_rgb:
+                raise SystemExit(
+                    f"FAIL: Mode 7 Layer 2 T2 dim veil did NOT render in Windowed Terminal! pre={pre_rgb} open={open_rgb}"
+                )
+            if post_rgb != pre_rgb:
+                raise SystemExit(
+                    f"FAIL: Mode 7 desktop backdrop stayed dimmed after T2 Deny! pre={pre_rgb} open={open_rgb} post={post_rgb}"
+                )
+        # Verify Desktop after `exit`: 0 Watchdog banners at y=8 and y=248, AND bottom-bar [Terminal] pill GONE!
+        with open(f"{ppm_win}.after_exit", "rb") as fe:
+            d_exit = fe.read()
+            he = d_exit.find(b"\n255\n") + 5
+            for check_y in (8, 248):
+                o = he + (check_y * 1920 + 10) * 3
+                if (d_exit[o], d_exit[o + 1], d_exit[o + 2]) != (d1[o], d1[o + 1], d1[o + 2]):
+                    raise SystemExit(f"FAIL: Mode 7 stray banner/ghost pixel at y={check_y} after console exit!")
+            # Sample where [Terminal] pill sat on bottom bar (x=1010, y=1058): must match clean bare Desktop d1!
+            po = he + (1058 * 1920 + 1010) * 3
+            if (d_exit[po], d_exit[po + 1], d_exit[po + 2]) != (d1[po], d1[po + 1], d1[po + 2]):
+                raise SystemExit("FAIL: Mode 7 bottom-bar [Terminal] pill remained stuck after console exit!")
+        # Verify Layer 2 T2 modal ALSO rendered visibly in Fullscreen Standalone System Console!
+        with open(f"{ppm_win}.syscon_t2", "rb") as fst, open(f"{ppm_win}.syscon_post", "rb") as fsp:
+            d_st, d_sp = fst.read(), fsp.read()
+            if d_st == d3:
+                raise SystemExit("FAIL: Mode 7 Layer 2 T2 modal did NOT render in Fullscreen System Console!")
+            if d_sp == d_st:
+                raise SystemExit("FAIL: Mode 7 Fullscreen System Console did NOT repaint after T2 Deny!")
+        # Row 0 (y=8, x=10) in standalone System Console must have ZERO Watchdog L2/L3 banner!
+        hdr_end = d3.find(b"\n255\n") + 5
+        off = hdr_end + (8 * 1920 + 10) * 3
+        r0, g0, b0 = d3[off], d3[off + 1], d3[off + 2]
+        if r0 > 60 or g0 > 60 or b0 > 80:
+            raise SystemExit(f"FAIL: Mode 7 standalone System Console showed unexpected top-row banner RGB=({r0},{g0},{b0})")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+PY
+echo "[PASS] Mode 7 (Win11 Desktop Shell + Win+X 3-Item Menu + On-Demand Console GC + System Console Fallback + Re-Enter + T2 Halt exit=33)"

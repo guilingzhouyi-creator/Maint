@@ -53,6 +53,8 @@ fn arm_modal(state: &mut SysdRuntimeState, now_tick: u64, ttl_ticks: u64) {
             .is_ok()
     );
     state.pending_modal.arm(
+        3,
+        1,
         test_peer(),
         DOMAIN_CONSOLE,
         OP_CONSOLE_POWER_HALT,

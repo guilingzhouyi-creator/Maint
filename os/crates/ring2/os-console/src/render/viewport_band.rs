@@ -1,17 +1,16 @@
 //! Pixel-exact auto-hide scrollbar metrics and band-staged viewport rasterization
 //! for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
-use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX, UI_STATUS_BAR_HEIGHT_PX};
 use os_abi::display_abi::{
     DirtyRect, DirtyRowMask128, PackedCell, PackedGridBandParams, ScrollbarDrawOp, ScrollbarMetrics,
 };
 use os_gfx_raster::{
-    BandPaletteCache, rasterize_packed_grid_band_with_cache, viewport_pad_x, viewport_row_y_bounds,
+    BandPaletteCache, rasterize_packed_grid_band_with_cache, viewport_pad_x_scaled,
+    viewport_row_y_bounds_scaled,
 };
 
 use crate::render::l0_renderer::{
-    coalesce_dirty_rects_exact, next_dirty_band_span, rasterize_l0_packed_band,
-    rasterize_l0_scrollbar_op,
+    coalesce_dirty_rects_exact, next_dirty_band_span_scaled, rasterize_l0_scrollbar_op,
 };
 use crate::render::viewport_scroll::ScrollbarVisibility;
 use crate::session::interactive_console::InteractiveConsole;
@@ -23,28 +22,38 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// AND the user actively scrolled (`PinnedHistory`) or just returned to bottom (`Transient`).
     #[must_use]
     pub fn compute_scrollbar_metrics(&self, fb_width: u16, fb_height: u16) -> ScrollbarMetrics {
-        let sb_len = self.scrollback.len();
+        let sb_len = self.scrollback_len();
         if sb_len == 0 || matches!(self.scrollbar_vis, ScrollbarVisibility::Hidden) {
             return ScrollbarMetrics::EMPTY;
         }
-        let pad_x = viewport_pad_x(fb_width, self.grid.visible_cols(), self.theme.pad_x_px);
+        let cm = self.grid.cell_metrics();
+        let pad_x = viewport_pad_x_scaled(
+            fb_width,
+            self.grid.visible_cols(),
+            cm.cell_w,
+            self.theme.pad_x_px,
+        );
         let pad_y = usize::from(self.theme.pad_y_px);
         let dock_h = if self.grid.reserved_bottom_rows() >= 1 {
-            usize::from(UI_STATUS_BAR_HEIGHT_PX)
+            usize::from(cm.status_bar_h)
         } else {
             0
         };
-        let text_right = pad_x + self.grid.visible_cols() * usize::from(UI_GLYPH_WIDTH_PX);
+        let text_right = pad_x + self.grid.visible_cols() * usize::from(cm.cell_w);
         let right_margin = usize::from(fb_width).saturating_sub(text_right);
         let max_track = usize::from(fb_height)
             .saturating_sub(pad_y)
             .saturating_sub(dock_h);
-        let track_h = (self.grid.scroll_rows() * usize::from(UI_GLYPH_HEIGHT_PX)).min(max_track);
+        let track_h = (self.grid.scroll_rows() * usize::from(cm.cell_h)).min(max_track);
         if right_margin < 6 || track_h < 32 {
             return ScrollbarMetrics::EMPTY;
         }
-        let track_w = 4usize;
-        let track_x = (text_right + (right_margin - track_w) / 2) & !1usize;
+        let track_w = usize::from(cm.scrollbar_w).max(4);
+        let inset = usize::from(cm.scrollbar_inset_x).max(track_w + 2);
+        let track_x = usize::from(fb_width)
+            .saturating_sub(inset)
+            .max(text_right.saturating_add(1))
+            & !1usize;
         let vis = self.grid.scroll_rows().max(1);
         let total = vis.saturating_add(sb_len);
         let thumb_h = ((track_h * vis) / total.max(1)).clamp(24.min(track_h), track_h);
@@ -97,7 +106,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         fb_height: u16,
         sb_op: ScrollbarDrawOp,
     ) -> Option<(u16, u16)> {
-        next_dirty_band_span(
+        next_dirty_band_span_scaled(
             self.grid.dirty_rows(),
             self.grid.visible_rows(),
             self.grid.reserved_bottom_rows() >= 1,
@@ -106,6 +115,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             band_h,
             fb_height,
             sb_op,
+            self.grid.cell_metrics(),
         )
     }
 
@@ -120,12 +130,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let (sb, sb_op) = self.scrollbar_draw_op(fb_width, fb_height, force_scrollbar);
         let mut min_y = u16::MAX;
         let mut max_y = 0u16;
+        let cm = self.grid.cell_metrics();
         let vr = self.grid.visible_rows();
         let has_bar = self.grid.reserved_bottom_rows() >= 1;
         let pad_y = self.theme.pad_y_px;
         let mut m = self.grid.dirty_rows();
         while let Some(r) = m.pop_next() {
-            let (y0, y1, _) = viewport_row_y_bounds(r, vr, has_bar, pad_y, fb_height);
+            let (y0, y1, _) = viewport_row_y_bounds_scaled(r, vr, has_bar, pad_y, fb_height, cm);
             if y0 < y1 {
                 min_y = min_y.min(y0);
                 max_y = max_y.max(y1);
@@ -150,12 +161,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if rect.is_empty() || self.scroll_offset > 0 || fb_width == 0 || fb_height == 0 {
             return false;
         }
+        let cm = self.grid.cell_metrics();
         let vc = self.grid.visible_cols();
         let vr = self.grid.visible_rows();
         let has_bar = self.grid.reserved_bottom_rows() >= 1;
-        let pad_x = viewport_pad_x(fb_width, vc, self.theme.pad_x_px);
+        let pad_x = viewport_pad_x_scaled(fb_width, vc, cm.cell_w, self.theme.pad_x_px);
         let pad_y = self.theme.pad_y_px;
-        let gw = usize::from(UI_GLYPH_WIDTH_PX);
+        let gw = usize::from(cm.cell_w);
         let rx0 = usize::from(rect.x);
         let rx1 = rx0.saturating_add(usize::from(rect.width));
         let ry0 = rect.y;
@@ -164,7 +176,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut cov_bot = 0u16;
         let dirty = self.grid.dirty_rows();
         for r in 0..vr {
-            let (y0, y1, _) = viewport_row_y_bounds(r, vr, has_bar, pad_y, fb_height);
+            let (y0, y1, _) = viewport_row_y_bounds_scaled(r, vr, has_bar, pad_y, fb_height, cm);
             if y1 <= ry0 || y0 >= ry1 {
                 continue;
             }
@@ -209,7 +221,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         pixels: &mut [u32],
         out_rects: &mut [DirtyRect],
     ) -> (usize, u64) {
-        if self.scroll_offset == 0 {
+        let mut raw_rects = [DirtyRect::default(); 64];
+        let (mut raw_n, mut total_px) = if self.scroll_offset == 0 {
             let params = self.grid.packed_band_params(
                 fb_width,
                 fb_height,
@@ -219,79 +232,87 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 pixel_format,
                 self.theme,
             );
-            return rasterize_l0_packed_band(&params, scrollbar_op, pixels, out_rects);
-        }
-        let mut raw_rects = [DirtyRect::default(); 64];
-        let mut raw_n = 0usize;
-        let mut total_px = 0u64;
-        let vc = self.grid.visible_cols();
-        let vr = self.grid.visible_rows();
-        let sr = self.grid.scroll_rows();
-        let has_bar = self.grid.reserved_bottom_rows() >= 1;
-        let pad_y = self.theme.pad_y_px;
-        let band_y_end = band_y_origin.saturating_add(band_height_px).min(fb_height);
-        let sb_len = self.scrollback.len();
-        let pal_cache = BandPaletteCache::build(self.theme, pixel_format);
-        let mut row_buf = [PackedCell::SPACE_DEFAULT; COLS];
-        let mut single_span = [(0u8, 0u8); ROWS];
-        let mut m = self.grid.dirty_rows();
-        while let Some(r) = m.pop_next() {
-            if r >= vr {
-                continue;
-            }
-            let (ry0, ry1, _) = viewport_row_y_bounds(r, vr, has_bar, pad_y, fb_height);
-            if ry1 <= band_y_origin || ry0 >= band_y_end {
-                continue;
-            }
-            let Some(span) = self.grid.dirty_span(r) else {
-                continue;
-            };
-            single_span[r] = span;
-            let row_slice: &[PackedCell] = if r < sr {
-                let logical = sb_len.saturating_add(r).saturating_sub(self.scroll_offset);
-                if logical < sb_len {
-                    let _ = self.scrollback.decode_line(logical, &mut row_buf[..vc]);
-                    &row_buf[..vc]
-                } else {
-                    self.grid.row_cells(logical - sb_len)
-                }
+            if !params.dirty_rows.is_empty() {
+                os_gfx_raster::rasterize_packed_grid_band(&params, pixels, &mut raw_rects)
             } else {
-                self.grid.status_bar_cells()
-            };
-            let params = PackedGridBandParams {
-                cols: vc,
-                visible_cols: vc,
-                visible_rows: vr,
-                scroll_rows: sr,
-                ring_rows: 1,
-                ring_top: 0,
-                dirty_rows: DirtyRowMask128::single(r),
-                dirty_spans: &single_span,
-                cells: row_slice,
-                status_bar: self.grid.status_bar_cells(),
-                cursor_col: 0,
-                cursor_row: 0,
-                cursor_visible: false,
-                divider_above_status: self.grid.reserved_bottom_rows() >= 2,
-                fb_width,
-                fb_height,
-                fb_stride,
-                band_y_origin,
-                band_height_px,
-                pixel_format,
-                theme: self.theme,
-            };
-            let mut tmp = [DirtyRect::default(); 2];
-            let (rn, px) =
-                rasterize_packed_grid_band_with_cache(&params, &pal_cache, pixels, &mut tmp);
-            total_px = total_px.saturating_add(px);
-            for rect in tmp.iter().take(rn) {
-                if raw_n < raw_rects.len() {
-                    raw_rects[raw_n] = *rect;
-                    raw_n += 1;
+                (0, 0)
+            }
+        } else {
+            let mut raw_n = 0usize;
+            let mut total_px = 0u64;
+            let cm = self.grid.cell_metrics();
+            let vc = self.grid.visible_cols();
+            let vr = self.grid.visible_rows();
+            let sr = self.grid.scroll_rows();
+            let has_bar = self.grid.reserved_bottom_rows() >= 1;
+            let pad_y = self.theme.pad_y_px;
+            let band_y_end = band_y_origin.saturating_add(band_height_px).min(fb_height);
+            let sb_len = self.scrollback_len();
+            let pal_cache = BandPaletteCache::build(self.theme, pixel_format);
+            let mut row_buf = [PackedCell::SPACE_DEFAULT; COLS];
+            let mut single_span = [(0u8, 0u8); ROWS];
+            let mut m = self.grid.dirty_rows();
+            while let Some(r) = m.pop_next() {
+                if r >= vr {
+                    continue;
+                }
+                let (ry0, ry1, _) =
+                    viewport_row_y_bounds_scaled(r, vr, has_bar, pad_y, fb_height, cm);
+                if ry1 <= band_y_origin || ry0 >= band_y_end {
+                    continue;
+                }
+                let Some(span) = self.grid.dirty_span(r) else {
+                    continue;
+                };
+                single_span[r] = span;
+                let row_slice: &[PackedCell] = if r < sr {
+                    let logical = sb_len.saturating_add(r).saturating_sub(self.scroll_offset);
+                    if logical < sb_len {
+                        let _ = self.decode_history_line(logical, &mut row_buf[..vc]);
+                        &row_buf[..vc]
+                    } else {
+                        self.grid.row_cells(logical - sb_len)
+                    }
+                } else {
+                    self.grid.status_bar_cells()
+                };
+                let params = PackedGridBandParams {
+                    cols: vc,
+                    visible_cols: vc,
+                    visible_rows: vr,
+                    scroll_rows: sr,
+                    ring_rows: 1,
+                    ring_top: 0,
+                    dirty_rows: DirtyRowMask128::single(r),
+                    dirty_spans: &single_span,
+                    cells: row_slice,
+                    status_bar: self.grid.status_bar_cells(),
+                    cursor_col: 0,
+                    cursor_row: 0,
+                    cursor_visible: false,
+                    divider_above_status: self.grid.reserved_bottom_rows() >= 2,
+                    fb_width,
+                    fb_height,
+                    fb_stride,
+                    band_y_origin,
+                    band_height_px,
+                    pixel_format,
+                    cell_metrics: cm,
+                    theme: self.theme,
+                };
+                let mut tmp = [DirtyRect::default(); 2];
+                let (rn, px) =
+                    rasterize_packed_grid_band_with_cache(&params, &pal_cache, pixels, &mut tmp);
+                total_px = total_px.saturating_add(px);
+                for rect in tmp.iter().take(rn) {
+                    if raw_n < raw_rects.len() {
+                        raw_rects[raw_n] = *rect;
+                        raw_n += 1;
+                    }
                 }
             }
-        }
+            (raw_n, total_px)
+        };
         if let Some(rect) = rasterize_l0_scrollbar_op(
             scrollbar_op,
             band_y_origin,

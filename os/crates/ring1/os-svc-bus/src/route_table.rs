@@ -60,6 +60,7 @@ impl<const CAP: usize> RouteTable<CAP> {
         self.epoch
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn register(
         &mut self,
         domain_id: u16,
@@ -102,6 +103,7 @@ impl<const CAP: usize> RouteTable<CAP> {
         removed
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn resolve(&self, domain_id: u16, operation_id: u32) -> Option<usize> {
         for i in self.occupied.iter() {
             if self.slots[i].domain_id == domain_id && self.slots[i].operation_id == operation_id {

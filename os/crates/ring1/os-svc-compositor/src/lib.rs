@@ -12,21 +12,31 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+pub mod animation;
 pub mod clip;
 pub mod color_pipeline;
 pub use os_abi::display::focus_lease;
 pub mod frame_pacer;
 pub mod glyph_atlas;
+pub mod partition;
 pub mod pipeline;
 pub mod scene;
 pub mod trusted_attention;
 
+pub use animation::{
+    AnimBatchFrame, AnimSchedulerStats, AnimationScheduler, AnimationTrack, eval_curve_q16,
+    intent_channel, intent_target_q16,
+};
 pub use clip::{OcclusionClipper, intersect_rect, subtract_occluder_rect};
 pub use color_pipeline::TrustedColorPipeline;
 pub use frame_pacer::{FramePaceDecision, FramePacer};
 pub use glyph_atlas::{
     GLYPH_CHECK, GLYPH_CHEVRON, GLYPH_CROSS, GLYPH_DOT, GLYPH_ELLIPSIS, GLYPH_OS_BADGE,
     GlyphAtlas8x16, encode_pixel, glyph_8x16,
+};
+pub use partition::{
+    CompositorPartitionEntry, CompositorPartitionTable, DynamicCompositorAssembler,
+    DynamicCompositorAssembly, PartitionKind,
 };
 pub use pipeline::{
     CompositorEngine, CompositorStatsSnapshot, FocusLeaseTable, RasterGridParams,

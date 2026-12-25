@@ -44,6 +44,7 @@ pub fn parse_and_validate_blkdrv_elf64(raw: &[u8]) -> Result<Elf64ParsedImage, K
     parse_and_validate_elf64_range(raw, KERN_DRV_BLK_BASE_VA, KERN_DRV_BLK_STACK_GUARD_VA)
 }
 
+#[inline(never)]
 fn parse_and_validate_elf64_range(
     raw: &[u8],
     min_vaddr: u64,

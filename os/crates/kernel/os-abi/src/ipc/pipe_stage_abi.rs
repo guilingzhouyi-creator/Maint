@@ -185,4 +185,11 @@ impl PipeStageList {
         }
         style
     }
+
+    /// True iff this pipeline requests Token-compact AI-Agent output (`|> format compact` / `|> compact`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_compact_output(&self) -> bool {
+        matches!(self.active_byte_format(), ByteFormatStyle::Compact)
+    }
 }

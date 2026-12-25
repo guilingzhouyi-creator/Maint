@@ -32,19 +32,22 @@ fn ps2_emergency_decoder_handles_shift_ctrl_nav_and_wheel_jitter() {
     let (down_code, _, _) = decoder.decode_set1_scancode(0x50).unwrap_or((0, 0, 0));
     assert_eq!(down_code, KEY_DOWN);
 
-    // 4-byte IntelliMouse wheel packet: jitter-only packet suppressed; wheel scroll emitted.
+    // 4-byte IntelliMouse packet: emits signed (dx, -dy) motion AND wheel scroll!
     decoder.configure_aux_wheel(true);
     assert_eq!(decoder.decode_aux_byte(0x00), None); // invalid sync bit3=0 ignored
     assert_eq!(decoder.decode_aux_byte(0x08), None);
     assert_eq!(decoder.decode_aux_byte(5), None);
     assert_eq!(decoder.decode_aux_byte(3), None);
-    assert_eq!(decoder.decode_aux_byte(0), None); // motion-only packet suppressed
+    assert_eq!(
+        decoder.decode_aux_byte(0),
+        Some((PointerEventKind::Move, 0x00, 5, -3, 0))
+    );
 
     assert_eq!(decoder.decode_aux_byte(0x09), None); // left button + sync
     assert_eq!(decoder.decode_aux_byte(0), None);
     assert_eq!(decoder.decode_aux_byte(0), None);
     let wheel = decoder.decode_aux_byte(0xFE); // -2 raw => +2 vertical scroll
-    assert_eq!(wheel, Some((PointerEventKind::Wheel, 0x01, 2)));
+    assert_eq!(wheel, Some((PointerEventKind::Wheel, 0x01, 0, 0, 2)));
 }
 
 #[test]

@@ -731,6 +731,12 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
             true,
         ),
         (
+            "os-desktop-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-desktop-bin",
+            28_672u64,
+            true,
+        ),
+        (
             "os-explorer-bin",
             "target/x86_64-unknown-none/release-baremetal/os-explorer-bin",
             24_576u64,
@@ -1439,9 +1445,9 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     ));
 
     // 16. Ring 2 console::parse_typed_command (CatalogProjectionView-backed typed parser)
-    let idl_reg_16 = os_svc_bus::IdlSchemaRegistry::<48>::with_builtins()
+    let idl_reg_16 = os_svc_bus::IdlSchemaRegistry::<64>::with_builtins()
         .map_err(|e| format!("idl16: {e:?}"))?;
-    let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<48>::new();
+    let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<64>::new();
     let _ = os_svc_bus::project_registry_to_view(
         &idl_reg_16,
         SVC_TIER_MAX,

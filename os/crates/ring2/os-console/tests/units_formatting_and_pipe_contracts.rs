@@ -22,7 +22,7 @@ fn make_console<const C: usize, const R: usize, const N: usize>(
     fb_w: u16,
     fb_h: u16,
 ) -> InteractiveConsole<C, R, N> {
-    let mut reg: IdlSchemaRegistry<40> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
     let _ = register_core_domain_services(&mut reg);
     let mut view: CatalogProjectionView = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);

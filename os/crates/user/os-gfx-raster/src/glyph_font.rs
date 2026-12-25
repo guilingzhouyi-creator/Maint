@@ -8,6 +8,8 @@ pub const GLYPH_CHECK: u16 = 0x2713; // '✓'
 pub const GLYPH_CROSS: u16 = 0x2717; // '✗'
 pub const GLYPH_DOT: u16 = 0x25CF; // '●'
 pub const GLYPH_ELLIPSIS: u16 = 0x2026; // '…'
+pub const GLYPH_FOLD_CLOSED: u16 = 0x25B8; // '▸'
+pub const GLYPH_FOLD_OPEN: u16 = 0x25BE; // '▾'
 
 /// Compact `1,520 B` `.rodata` lookup table for printable ASCII `0x20..=0x7E` (replaces 95-arm
 /// inlined `match`, reclaiming ~12-16 KiB `.text` across CPL3 binaries).
@@ -287,7 +289,7 @@ impl GlyphAtlas8x16 {
     }
 }
 
-static SPECIAL_GLYPHS: [(u16, [u8; 16]); 12] = [
+static SPECIAL_GLYPHS: [(u16, [u8; 16]); 14] = [
     (
         GLYPH_CHEVRON,
         [
@@ -346,11 +348,34 @@ static SPECIAL_GLYPHS: [(u16, [u8; 16]); 12] = [
             0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x10, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0,
         ],
     ),
+    (
+        GLYPH_FOLD_CLOSED,
+        [
+            0, 0, 0, 0x30, 0x38, 0x3C, 0x3E, 0x3F, 0x3E, 0x3C, 0x38, 0x30, 0, 0, 0, 0,
+        ],
+    ),
+    (
+        GLYPH_FOLD_OPEN,
+        [
+            0, 0, 0, 0, 0, 0x7E, 0x7E, 0x3C, 0x3C, 0x18, 0x18, 0, 0, 0, 0, 0,
+        ],
+    ),
 ];
 
 static FALLBACK_GLYPH: [u8; 16] = [
     0, 0, 0x7E, 0x42, 0x5A, 0x5A, 0x5A, 0x5A, 0x42, 0x7E, 0, 0, 0, 0, 0, 0,
 ];
+
+/// Zero-copy static reference to the 16-byte 8x16 ASCII bitmap (`0x20..=0x7E`, zero `SPECIAL_GLYPHS`).
+#[inline]
+#[must_use]
+pub const fn ascii_glyph_8x16_ref(b: u8) -> &'static [u8; 16] {
+    if b >= 0x20 && b <= 0x7E {
+        &ASCII_GLYPHS_8X16[(b - 0x20) as usize]
+    } else {
+        &FALLBACK_GLYPH
+    }
+}
 
 /// Zero-copy static reference to the 16-byte 8x16 bitmap for `cp` (`0` stack copy).
 #[inline]

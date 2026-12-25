@@ -21,35 +21,24 @@ pub const PTE_ADDR_MASK: u64 = ABI_PAGE_FRAME_MASK_52;
 pub const PTE_NX: u64 = 1 << 63;
 
 /// Validate that `hhdm_offset`/`pml4_phys` form a usable 4-level paging configuration.
-pub const fn validate_paging_config(
-    hhdm_offset: u64,
-    pml4_phys: u64,
-) -> Result<(), KernelErrorCode> {
-    if hhdm_offset == 0
-        || (hhdm_offset & (PAGE_BYTES - 1)) != 0
-        || pml4_phys == 0
-        || (pml4_phys & (PAGE_BYTES - 1)) != 0
-    {
+pub const fn validate_paging_config(hhdm: u64, pml4: u64) -> Result<(), KernelErrorCode> {
+    if hhdm == 0 || (hhdm & (PAGE_BYTES - 1)) != 0 || pml4 == 0 || (pml4 & (PAGE_BYTES - 1)) != 0 {
         return Err(KernelErrorCode::UnsupportedArch);
     }
     Ok(())
 }
-
 /// Reject non-canonical x86_64 4-level virtual addresses (bits 47..63 must all be 0 or all 1).
 #[must_use]
 pub const fn is_canonical_vaddr(vaddr: u64) -> bool {
     let sign_ext = vaddr >> 47;
     sign_ext == 0 || sign_ext == 0x1_FFFF
 }
-
 /// True iff `vaddr` lies in the lower-half user canonical region (`0x0000_0000_0000_0000..=0x0000_7FFF_FFFF_FFFF`).
 #[must_use]
 pub const fn is_user_canonical_vaddr(vaddr: u64) -> bool {
     (vaddr >> 47) == 0
 }
-
-/// Reject any virtual range that wraps, is empty, contains a non-canonical address, or
-/// straddles the non-canonical hole between lower half (`bit47=0`) and upper half (`bit47=1`).
+/// Reject any virtual range that wraps, is empty, contains a non-canonical address, or straddles the hole.
 #[must_use]
 pub const fn is_canonical_range(vaddr: u64, len: u64) -> bool {
     if len == 0 {
@@ -60,7 +49,6 @@ pub const fn is_canonical_range(vaddr: u64, len: u64) -> bool {
     };
     is_canonical_vaddr(vaddr) && is_canonical_vaddr(last) && (vaddr >> 47) == (last >> 47)
 }
-
 /// Translate a physical address to its HHDM virtual address without wrapping.
 pub const fn phys_to_hhdm(hhdm_offset: u64, phys: u64) -> Result<u64, KernelErrorCode> {
     if phys & !PTE_ADDR_MASK != 0 {
@@ -79,16 +67,15 @@ pub fn validate_page_args(
     frame: FrameId,
     page_shift: u8,
 ) -> Result<(), KernelErrorCode> {
-    if vspace.0 == 0 {
-        return Err(KernelErrorCode::InvalidField);
-    }
     if page_shift != PAGE_SHIFT {
         return Err(KernelErrorCode::Unsupported);
     }
-    if frame.0 == 0 || !frame.0.is_multiple_of(PAGE_BYTES) {
-        return Err(KernelErrorCode::InvalidField);
-    }
-    if !vaddr.is_multiple_of(PAGE_BYTES) || !is_canonical_range(vaddr, PAGE_BYTES) {
+    if vspace.0 == 0
+        || frame.0 == 0
+        || !frame.0.is_multiple_of(PAGE_BYTES)
+        || !vaddr.is_multiple_of(PAGE_BYTES)
+        || !is_canonical_range(vaddr, PAGE_BYTES)
+    {
         return Err(KernelErrorCode::InvalidField);
     }
     Ok(())
@@ -157,15 +144,12 @@ fn pte_ptr(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<*mut u64, 
     Ok(addr as *mut u64)
 }
 
-#[inline(never)]
 fn read_pte(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<u64, KernelErrorCode> {
     let ptr = pte_ptr(hhdm_offset, table_phys, index)?;
-    // SAFETY: `ptr` lies in the HHDM-mapped page-table memory and is 8-byte aligned; the
-    // boot contract requires the page tables to remain mapped for the kernel lifetime.
+    // SAFETY: `ptr` lies in validated HHDM page-table memory and is 8-byte aligned.
     Ok(unsafe { core::ptr::read_volatile(ptr) })
 }
 
-#[inline(never)]
 fn write_pte(
     hhdm_offset: u64,
     table_phys: u64,
@@ -173,8 +157,7 @@ fn write_pte(
     value: u64,
 ) -> Result<(), KernelErrorCode> {
     let ptr = pte_ptr(hhdm_offset, table_phys, index)?;
-    // SAFETY: `ptr` targets the HHDM-mapped page-table slot for a valid index < 512;
-    // volatile write preserves the hardware walker's view of the entry.
+    // SAFETY: `ptr` targets an HHDM page-table slot for index < 512; volatile preserves walker view.
     unsafe { core::ptr::write_volatile(ptr, value) };
     Ok(())
 }
@@ -227,16 +210,13 @@ pub fn map_page(
 }
 
 #[cold]
-fn ensure_table_alloc<F>(
+fn ensure_table_alloc_dyn(
     hhdm_offset: u64,
     table_phys: u64,
     index: usize,
     user_accessible: bool,
-    alloc_frame: &mut F,
-) -> Result<u64, KernelErrorCode>
-where
-    F: FnMut() -> Result<FrameId, KernelErrorCode>,
-{
+    alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
+) -> Result<u64, KernelErrorCode> {
     let existing = read_pte(hhdm_offset, table_phys, index)?;
     if (existing & PTE_PRESENT) != 0 {
         if (existing & PTE_HUGE) != 0 {
@@ -249,10 +229,7 @@ where
     }
     let child = alloc_frame()?;
     zero_frame(hhdm_offset, child)?;
-    let mut flags = PTE_PRESENT | PTE_WRITE;
-    if user_accessible {
-        flags |= PTE_USER;
-    }
+    let flags = PTE_PRESENT | PTE_WRITE | if user_accessible { PTE_USER } else { 0 };
     write_pte(
         hhdm_offset,
         table_phys,
@@ -262,21 +239,18 @@ where
     Ok(child.0 & PTE_ADDR_MASK)
 }
 
-/// Map one 4 KiB page (device MMIO or normal frame) allocating any missing intermediate
-/// PML4/PDPT/PD/PT tables via `alloc_frame` (`0` new `unsafe` blocks; enforces W^X and UC on MMIO).
+/// Non-generic core of [`map_page_4k_alloc`] so all Ring 0 callers share ONE machine-code body.
 #[cold]
-pub fn map_page_4k_alloc<F>(
+#[inline(never)]
+pub fn map_page_4k_dyn(
     hhdm_offset: u64,
     pml4_phys: u64,
     vaddr: u64,
     frame: FrameId,
     perms: PagePerms,
     allow_user_mmio: bool,
-    alloc_frame: &mut F,
-) -> Result<(), KernelErrorCode>
-where
-    F: FnMut() -> Result<FrameId, KernelErrorCode>,
-{
+    alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
+) -> Result<(), KernelErrorCode> {
     validate_paging_config(hhdm_offset, pml4_phys)?;
     if frame.0 == 0
         || !frame.0.is_multiple_of(PAGE_BYTES)
@@ -294,16 +268,9 @@ where
     }
     let user_mid = (leaf & PTE_USER) != 0;
     let mut table = pml4_phys;
-    let mut sh = 39u8;
-    while sh >= 21 {
-        table = ensure_table_alloc(
-            hhdm_offset,
-            table,
-            ((vaddr >> sh) & 0x1FF) as usize,
-            user_mid,
-            alloc_frame,
-        )?;
-        sh -= 9;
+    for sh in [39u8, 30, 21] {
+        let i = ((vaddr >> sh) & 0x1FF) as usize;
+        table = ensure_table_alloc_dyn(hhdm_offset, table, i, user_mid, alloc_frame)?;
     }
     let idx = pt_index(vaddr);
     if (read_pte(hhdm_offset, table, idx)? & PTE_PRESENT) != 0 {
@@ -314,7 +281,59 @@ where
     Ok(())
 }
 
-/// Unmap a single present 4 KiB page without touching unrelated tables (`0` new `unsafe`).
+/// Map one 4 KiB page allocating missing intermediate tables via `alloc_frame` (W^X + UC MMIO).
+#[inline]
+pub fn map_page_4k_alloc<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
+    hhdm_offset: u64,
+    pml4_phys: u64,
+    vaddr: u64,
+    frame: FrameId,
+    perms: PagePerms,
+    allow_user_mmio: bool,
+    alloc_frame: &mut F,
+) -> Result<(), KernelErrorCode> {
+    map_page_4k_dyn(
+        hhdm_offset,
+        pml4_phys,
+        vaddr,
+        frame,
+        perms,
+        allow_user_mmio,
+        alloc_frame,
+    )
+}
+
+pub fn copy_kernel_upper_half_pml4(
+    hhdm: u64,
+    kernel_pml4: u64,
+    dst_pml4: u64,
+) -> Result<(), KernelErrorCode> {
+    validate_paging_config(hhdm, kernel_pml4)?;
+    validate_paging_config(hhdm, dst_pml4)?;
+    let src = phys_to_hhdm(hhdm, kernel_pml4)? as *const u64;
+    let dst = phys_to_hhdm(hhdm, dst_pml4)? as *mut u64;
+    for idx in 256..512usize {
+        // SAFETY: Both `src` and `dst` are validated 4 KiB-aligned HHDM PML4 pages (`idx < 512`).
+        unsafe {
+            let e = core::ptr::read_volatile(src.add(idx));
+            if (e & PTE_PRESENT) != 0 {
+                core::ptr::write_volatile(dst.add(idx), e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read the leaf PTE value for `vaddr` under `pml4_phys` via HHDM (`0` if unmapped).
+#[cold]
+pub fn lookup_leaf_pte_hhdm(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> u64 {
+    let Ok(pt_phys) = walk_pt_phys(hhdm_offset, pml4_phys, vaddr) else {
+        return 0;
+    };
+    read_pte(hhdm_offset, pt_phys, pt_index(vaddr)).unwrap_or(0)
+}
+
+/// Unmap a single present 4 KiB page without touching unrelated tables.
 #[cold]
 pub fn unmap_page_4k(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<(), KernelErrorCode> {
     let pt_phys = walk_pt_phys(hhdm_offset, pml4_phys, vaddr)?;
@@ -346,34 +365,22 @@ pub fn unmap_range(
     {
         return Err(KernelErrorCode::InvalidField);
     }
-    let pages = len / PAGE_BYTES;
-    for i in 0..pages {
+    for i in 0..(len / PAGE_BYTES) {
         let va = vaddr
             .checked_add(i * PAGE_BYTES)
             .ok_or(KernelErrorCode::InvalidField)?;
-        let pt_phys = walk_pt_phys(hhdm_offset, pml4_phys, va)?;
-        let idx = pt_index(va);
-        let existing = read_pte(hhdm_offset, pt_phys, idx)?;
-        if existing & PTE_PRESENT == 0 {
-            return Err(KernelErrorCode::ResourceNotFound);
-        }
-        write_pte(hhdm_offset, pt_phys, idx, 0)?;
-        invalidate_page(va);
+        unmap_page_4k(hhdm_offset, pml4_phys, va)?;
     }
     Ok(())
 }
 
 /// Invalidate one TLB line using the architectural `invlpg` instruction.
 pub fn invalidate_page(vaddr: u64) {
-    // SAFETY: `invlpg` only invalidates the TLB entry for the canonical virtual address in
-    // `reg`; it touches no memory and is permitted at CPL0/Ring0.
-    unsafe {
-        core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
-    }
+    // SAFETY: `invlpg` only invalidates the TLB entry for canonical `vaddr`; CPL0 only.
+    unsafe { core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags)) };
 }
 
-/// Invalidate a TLB range with active-PML4 protection so a foreign inactive VSpace can NEVER
-/// hijack the local CPU's CR3 on `> 2 MiB` shootdowns.
+/// Invalidate a TLB range with active-PML4 protection (`> 2 MiB` reloads active CR3 only).
 #[cold]
 pub fn invalidate_range_for_active(
     active_pml4_phys: u64,
@@ -389,26 +396,21 @@ pub fn invalidate_range_for_active(
         return Err(KernelErrorCode::InvalidField);
     }
     if len <= 2 * 1024 * 1024 {
-        let pages = len / PAGE_BYTES;
-        for i in 0..pages {
-            let va = vaddr
-                .checked_add(i * PAGE_BYTES)
-                .ok_or(KernelErrorCode::InvalidField)?;
-            invalidate_page(va);
+        for i in 0..(len / PAGE_BYTES) {
+            invalidate_page(
+                vaddr
+                    .checked_add(i * PAGE_BYTES)
+                    .ok_or(KernelErrorCode::InvalidField)?,
+            );
         }
         Ok(())
     } else if target_pml4_phys != active_pml4_phys {
         Err(KernelErrorCode::Unsupported)
     } else {
-        // SAFETY: `target_pml4_phys == active_pml4_phys` guarantees we only reload the
-        // currently active 4 KiB-aligned CR3 root page table to flush non-global TLB entries.
+        // SAFETY: `target_pml4_phys == active_pml4_phys` reloads active 4 KiB-aligned CR3.
         unsafe {
-            core::arch::asm!(
-                "mov cr3, {}",
-                in(reg) active_pml4_phys,
-                options(nostack, preserves_flags, readonly)
-            );
-        }
+            core::arch::asm!("mov cr3, {}", in(reg) active_pml4_phys, options(nostack, preserves_flags, readonly))
+        };
         Ok(())
     }
 }
@@ -422,22 +424,21 @@ pub fn invalidate_range(pml4_phys: u64, vaddr: u64, len: u64) -> Result<(), Kern
 #[cold]
 #[inline(never)]
 pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCode> {
-    if frame.0 == 0
-        || !frame.0.is_multiple_of(PAGE_BYTES)
-        || hhdm_offset == 0
-        || !hhdm_offset.is_multiple_of(PAGE_BYTES)
-    {
+    if hhdm_offset == 0 || frame.0 == 0 || (frame.0 & (PAGE_BYTES - 1)) != 0 {
         return Err(KernelErrorCode::InvalidField);
     }
     let base = phys_to_hhdm(hhdm_offset, frame.0)?;
     if base.checked_add(PAGE_BYTES).is_none() {
         return Err(KernelErrorCode::InternalCorruption);
     }
-    let ptr = base as *mut u64;
-    for i in 0..(PAGE_BYTES as usize / 8) {
-        // SAFETY: `[base, base + 4096)` is a non-wrapping HHDM alias of one 4 KiB physical frame
-        // and `ptr.add(i)` is 8-byte aligned; volatile zeroing cannot be optimized away.
-        unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
+    // SAFETY: `[base, base + 4096)` is a non-wrapping HHDM alias of one 4 KiB frame (`DF=0` SysV ABI).
+    unsafe {
+        #[cfg(target_os = "none")]
+        core::arch::asm!("rep stosq", inout("rdi") base => _, inout("rcx") (PAGE_BYTES / 8) => _, in("rax") 0u64, options(nostack, preserves_flags));
+        #[cfg(not(target_os = "none"))]
+        for i in 0..(PAGE_BYTES as usize / 8) {
+            core::ptr::write_volatile((base as *mut u64).add(i), 0);
+        }
     }
     Ok(())
 }

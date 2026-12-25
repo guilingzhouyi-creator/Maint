@@ -4,9 +4,60 @@
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::procmgr_abi::ProcExitNotify;
 
-use super::process_controller::{
-    MAX_PROCESS_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD,
-};
+use super::process_controller::ProcessSlotController;
+
+/// Canonical fixed CPL3 boot slot indices shared across Ring 0 and Ring 1.
+pub const MAX_PROCESS_SLOTS: usize = 8;
+pub const SLOT_SYSD: usize = 0;
+pub const SLOT_CONSOLE: usize = 1;
+pub const SLOT_BLKDRV: usize = 2;
+pub const SLOT_EXPLORER: usize = 3;
+pub const SLOT_INPUTDRV: usize = 4;
+pub const SLOT_DESKTOP: usize = 5;
+
+/// Lifecycle state of an installed Ring 1 / Ring 2 / Tier 1 process slot.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSlotState {
+    #[default]
+    Empty = 0,
+    Runnable = 1,
+    Crashed = 2,
+    Quarantined = 3,
+}
+
+/// Hot 32-byte CPL3 scheduling/switching slot (`8 slots = 256 B = 4 cache lines`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessSlotHot {
+    pub root_table_phys: u64,
+    pub vtime_ticks: u64,
+    pub slice_ticks: u32,
+    pub domain_id: u32,
+    pub asid: u16,
+    pub pid: u16,
+    pub state: ProcessSlotState,
+    pub sched_class: u8,
+    pub quantum_ticks: u8,
+    pub realm: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<ProcessSlotHot>() == 32);
+
+impl ProcessSlotHot {
+    pub const EMPTY: Self = Self {
+        root_table_phys: 0,
+        vtime_ticks: 0,
+        slice_ticks: 0,
+        domain_id: 0,
+        asid: 0,
+        pid: 0,
+        state: ProcessSlotState::Empty,
+        sched_class: 0,
+        quantum_ticks: 0,
+        realm: 0,
+    };
+}
 
 /// Cold boot/reset metadata read only on `install_slot`, fault reset, and process snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +103,7 @@ pub const fn default_slot_label(slot_idx: usize, ring: u8) -> &'static [u8] {
         SLOT_BLKDRV => b"BLKDRV.ELF",
         SLOT_EXPLORER => b"EXPLORER.ELF",
         SLOT_INPUTDRV => b"INPUTDRV.ELF",
+        SLOT_DESKTOP => b"DESKTOP.ELF",
         _ if ring == 3 => b"DRV.ELF",
         _ => b"USERAPP.ELF",
     }
@@ -193,5 +245,104 @@ impl<const SLOTS: usize> SlotExitLatch<SLOTS> {
         }
         self.pending_mask &= !(1u8 << (slot_idx as u8));
         Some(rec)
+    }
+}
+
+impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
+    /// Explicitly grant interactive window focus to a runnable Ring 2 slot (`UserSession` or
+    /// Ring 1-authorized windowed `UserApplication` such as on-demand `CONSOLE.ELF`).
+    #[inline(never)]
+    pub fn set_window_focus_slot(&mut self, slot_idx: usize) -> bool {
+        if slot_idx > SLOT_SYSD && self.is_workload_runnable(slot_idx) {
+            self.focused_user_slot = slot_idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cycle interactive window focus across all runnable Ring 2 windows (`Desktop` <-> `Console`).
+    pub fn cycle_window_focus_slot(&mut self) -> Option<usize> {
+        let start = self.focused_user_slot;
+        for step in 1..SLOTS {
+            let candidate = (start + step) % SLOTS;
+            if self.set_window_focus_slot(candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Locate the active runnable `UserSession` (Desktop Shell) slot, if present.
+    #[must_use]
+    pub fn find_user_session_slot(&self) -> Option<usize> {
+        (1..SLOTS).find(|&slot_idx| {
+            self.is_user_session_slot(slot_idx)
+                && self.hot[slot_idx].state == ProcessSlotState::Runnable
+                && !self.exit_latch.has_pending_exit(slot_idx)
+        })
+    }
+
+    /// Find a free non-SYSD CPL3 slot for dynamic process instantiation (honoring `hint` if empty).
+    #[must_use]
+    pub fn find_free_user_slot(&self, hint: usize) -> Option<usize> {
+        let mut try_idx = 0usize;
+        while try_idx <= SLOTS {
+            let slot_idx = if try_idx == 0 { hint } else { try_idx };
+            try_idx += 1;
+            if slot_idx == SLOT_SYSD
+                || slot_idx >= SLOTS
+                || (try_idx > 1 && (slot_idx == SLOT_BLKDRV || slot_idx == SLOT_INPUTDRV))
+            {
+                continue;
+            }
+            if self.hot[slot_idx].state == ProcessSlotState::Empty
+                && self.hot[slot_idx].root_table_phys == 0
+                && !self.exit_latch.has_pending_exit(slot_idx)
+            {
+                return Some(slot_idx);
+            }
+        }
+        None
+    }
+
+    /// Stamp a human/diagnostic process label (`"DESKTOP.ELF"`, `"CONSOLE.ELF"`) into cold metadata.
+    pub fn set_slot_label(&mut self, slot_idx: usize, label: &[u8]) {
+        if let Some(cold) = self.cold.get_mut(slot_idx) {
+            cold.name = [0; 24];
+            let n = label.len().min(24);
+            cold.name[..n].copy_from_slice(&label[..n]);
+            cold.name_len = n as u8;
+        }
+    }
+
+    /// Atomically reap and scrub `slot_idx` after acknowledging `expected_gen` (if latched).
+    /// Returns the reaped `(pid, root_table_phys)` on success.
+    pub fn teardown_slot(&mut self, slot_idx: usize, expected_gen: u32) -> Option<(u16, u64)> {
+        if slot_idx == SLOT_SYSD || slot_idx >= SLOTS {
+            return None;
+        }
+        if self.exit_latch.has_pending_exit(slot_idx) {
+            let want_gen = if expected_gen != 0 {
+                expected_gen
+            } else {
+                self.exit_latch.slot_generation(slot_idx)
+            };
+            self.exit_latch.ack_exit(slot_idx, want_gen)?;
+        }
+        let old = self.hot[slot_idx];
+        if old.root_table_phys == 0 && old.pid == 0 {
+            return None;
+        }
+        self.hot[slot_idx] = ProcessSlotHot::EMPTY;
+        self.cold[slot_idx] = ProcessSlotCold::EMPTY;
+        self.flush_slot_mask |= 1u8 << (slot_idx as u8);
+        if self.focused_user_slot == slot_idx {
+            self.focused_user_slot = self.find_user_session_slot().unwrap_or(0);
+        }
+        if self.last_user_slot == slot_idx {
+            self.last_user_slot = self.focused_user_slot;
+        }
+        Some((old.pid, old.root_table_phys))
     }
 }

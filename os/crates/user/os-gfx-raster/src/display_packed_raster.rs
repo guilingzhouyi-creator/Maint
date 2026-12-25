@@ -5,16 +5,16 @@ use os_abi::color_abi::{
     CLIENT_COLOR_COUNT, ClientPalette, ConsoleThemePreset, MIN_FG_BG_CONTRAST, PAL_BG,
     PAL_CONTEXT_FG, PAL_CURSOR, PAL_FG, PAL_LIST_SEL_BG, rgb_manhattan_distance,
 };
-use os_abi::constants::{
-    UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX, UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888,
-};
+use os_abi::constants::{UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888};
 use os_abi::display_abi::{PackedCell, PackedGridBandParams};
 use os_abi::display_geom::{DirtyRect, encode_pixel};
 
+#[cfg(not(target_os = "none"))]
 use crate::display_raster::write_glyph_row_8px;
 use crate::glyph_font::glyph_8x16_ref;
 use crate::palettes::client_palette_by_preset;
-use crate::viewport::{viewport_pad_x, viewport_row_y_bounds};
+use crate::scaled_raster::{fill_blank_cell_scaled, raster_glyph_scaled_band};
+use crate::viewport::{viewport_pad_x_scaled, viewport_row_y_bounds_scaled};
 
 const PRESET_ORDER: [ConsoleThemePreset; 3] = [
     ConsoleThemePreset::SlateDark,
@@ -134,52 +134,6 @@ pub const fn encode_palette_lut(
     lut
 }
 
-#[inline(always)]
-fn fill_blank_cell_clipped(
-    pixels: &mut [u32],
-    stride: usize,
-    px: usize,
-    rel_y: usize,
-    y_start: usize,
-    y_end: usize,
-    bg: u32,
-) -> u64 {
-    let mut drawn = 0u64;
-    for r in y_start..y_end {
-        let off = (rel_y + (r - y_start)) * stride + px;
-        if let Some(dst) = pixels.get_mut(off..off + 8) {
-            dst.fill(bg);
-            drawn += 8;
-        }
-    }
-    drawn
-}
-
-// ALLOW_REASON: bare-metal rasterizer passes scalar slice geometry without heap wrapper structs.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn raster_glyph_clipped_band(
-    pixels: &mut [u32],
-    stride: usize,
-    px: usize,
-    rel_y: usize,
-    y_start: usize,
-    y_end: usize,
-    bits: &[u8; 16],
-    bg: u32,
-    fg: u32,
-) -> u64 {
-    let mut drawn = 0u64;
-    for (r, &row_mask) in bits.iter().enumerate().take(y_end).skip(y_start) {
-        let off = (rel_y + (r - y_start)) * stride + px;
-        if let Some(dst) = pixels.get_mut(off..off + 8) {
-            write_glyph_row_8px(dst, row_mask, bg, fg);
-            drawn += 8;
-        }
-    }
-    drawn
-}
-
 /// Band-aware incremental packed-cell grid rasterizer writing strictly to Ring 2's WB-RAM
 /// band staging surface (`[band_y_origin, band_y_origin + band_height_px)`).
 pub fn rasterize_packed_grid_band(
@@ -192,7 +146,7 @@ pub fn rasterize_packed_grid_band(
 }
 
 /// Band-aware packed-cell rasterizer reusing a caller-hoisted [`BandPaletteCache`] (eliminates
-/// per-row palette encoding & contrast setup on scrolled multi-row bands).
+/// per-row palette encoding & contrast setup on scrolled multi-row bands; supports 1x/1.5x/2x/3x).
 pub fn rasterize_packed_grid_band_with_cache(
     params: &PackedGridBandParams<'_>,
     pal_cache: &BandPaletteCache,
@@ -207,33 +161,49 @@ pub fn rasterize_packed_grid_band_with_cache(
     {
         return (0, 0);
     }
-    let pad_x = viewport_pad_x(params.fb_width, params.visible_cols, params.theme.pad_x_px);
+    let cm = params.cell_metrics;
+    let is_1x = cm.scale_x2 <= 2;
+    let (gw, gh) = if is_1x {
+        (8usize, 16usize)
+    } else {
+        (
+            usize::from(cm.cell_w).max(8),
+            usize::from(cm.cell_h).max(16),
+        )
+    };
+    let pad_x = viewport_pad_x_scaled(
+        params.fb_width,
+        params.visible_cols,
+        gw as u16,
+        params.theme.pad_x_px,
+    );
     let pad_y = params.theme.pad_y_px;
-    let gw = usize::from(UI_GLYPH_WIDTH_PX);
-    let gh = usize::from(UI_GLYPH_HEIGHT_PX);
-    let fb_w = usize::from(params.fb_width);
-    let fb_h = usize::from(params.fb_height);
+    let (fb_w, fb_h) = (usize::from(params.fb_width), usize::from(params.fb_height));
     let band_y0 = usize::from(params.band_y_origin);
-    let band_h = usize::from(params.band_height_px);
-    let band_y1 = band_y0.saturating_add(band_h).min(fb_h);
+    let band_y1 = band_y0
+        .saturating_add(usize::from(params.band_height_px))
+        .min(fb_h);
     if band_y0 >= band_y1 {
         return (0, 0);
     }
     let stride = params.fb_stride;
-    let bar_w = usize::from(params.theme.cursor_bar_width_px).clamp(1, 3);
-    let cur_px = pal_cache.pal_lut[PAL_CURSOR as usize];
-    let divider_px = pal_cache.pal_lut[PAL_CONTEXT_FG as usize];
-    let status_bg_px = pal_cache.pal_lut[PAL_LIST_SEL_BG as usize];
+    let bar_w = if is_1x {
+        usize::from(params.theme.cursor_bar_width_px).clamp(1, 3)
+    } else {
+        ((usize::from(params.theme.cursor_bar_width_px) * usize::from(cm.scale_x2))
+            .saturating_add(1)
+            / 2)
+        .clamp(1, 5)
+    };
+    let (cur_px, divider_px, status_bg_px) = (
+        pal_cache.pal_lut[PAL_CURSOR as usize],
+        pal_cache.pal_lut[PAL_CONTEXT_FG as usize],
+        pal_cache.pal_lut[PAL_LIST_SEL_BG as usize],
+    );
     let status_vis_row = params.visible_rows.saturating_sub(1);
     let has_status_bar = !params.status_bar.is_empty() && params.scroll_rows < params.visible_rows;
-
-    let mut last_fg_slot = u8::MAX;
-    let mut last_bg_slot = u8::MAX;
-    let mut fg = 0u32;
-    let mut bg = 0u32;
-
-    let mut rects_written = 0usize;
-    let mut px_count = 0u64;
+    let (mut last_fg_slot, mut last_bg_slot, mut fg, mut bg) = (u8::MAX, u8::MAX, 0u32, 0u32);
+    let (mut rects_written, mut px_count) = (0usize, 0u64);
     let mut row_bits = params.dirty_rows;
     while let Some(vis_row) = row_bits.pop_next() {
         if vis_row >= params.visible_rows || vis_row >= params.dirty_spans.len() {
@@ -246,23 +216,21 @@ pub fn rasterize_packed_grid_band_with_cache(
         if !is_status && c0 > c1 {
             continue;
         }
-        let (py_u16, py_end_u16, text_y0_u16) = viewport_row_y_bounds(
+        let (py_u16, py_end_u16, text_y0_u16) = viewport_row_y_bounds_scaled(
             vis_row,
             params.visible_rows,
             has_status_bar,
             pad_y,
             params.fb_height,
+            cm,
         );
-        let py = usize::from(py_u16);
-        let py_end = usize::from(py_end_u16);
+        let (py, py_end) = (usize::from(py_u16), usize::from(py_end_u16));
         if py >= py_end || py_end <= band_y0 || py >= band_y1 || py_end > fb_h {
             continue;
         }
-        let clip_y0 = py.max(band_y0);
-        let clip_y1 = py_end.min(band_y1);
+        let (clip_y0, clip_y1) = (py.max(band_y0), py_end.min(band_y1));
 
         if is_status {
-            // Full-bleed edge-to-edge bottom status dock (`x=0..fb_w`, flush to `fb_h`, 0 px seam).
             for y in clip_y0..clip_y1 {
                 let row_px = if y == py && params.divider_above_status {
                     divider_px
@@ -276,12 +244,9 @@ pub fn rasterize_packed_grid_band_with_cache(
             }
             px_count = px_count.saturating_add(((clip_y1 - clip_y0) * fb_w) as u64);
             let text_y0 = usize::from(text_y0_u16);
-            let ty0 = text_y0.max(clip_y0);
-            let ty1 = (text_y0 + gh).min(clip_y1);
+            let (ty0, ty1) = (text_y0.max(clip_y0), (text_y0 + gh).min(clip_y1));
             if ty0 < ty1 {
-                let y_start = ty0 - text_y0;
-                let y_end = ty1 - text_y0;
-                let rel_y = ty0 - band_y0;
+                let (y_start, y_end, rel_y) = (ty0 - text_y0, ty1 - text_y0, ty0 - band_y0);
                 for col in 0..params.visible_cols {
                     let px = pad_x + col * gw;
                     if px + gw > fb_w {
@@ -292,30 +257,29 @@ pub fn rasterize_packed_grid_band_with_cache(
                         .get(col)
                         .copied()
                         .unwrap_or(PackedCell::new(0x20, PAL_FG, PAL_LIST_SEL_BG, 0));
-                    let cp = cell.glyph();
-                    let fg_slot = cell.fg();
-                    let bg_slot = cell.bg();
+                    let (cp, fg_slot, bg_slot) = (cell.glyph(), cell.fg(), cell.bg());
                     if cp == 0x20 && bg_slot == PAL_LIST_SEL_BG {
                         continue;
                     }
                     if fg_slot != last_fg_slot || bg_slot != last_bg_slot {
-                        let (r_fg, r_bg) = pal_cache.resolve_pair(fg_slot, bg_slot);
-                        fg = r_fg;
-                        bg = r_bg;
-                        last_fg_slot = fg_slot;
-                        last_bg_slot = bg_slot;
+                        (fg, bg) = pal_cache.resolve_pair(fg_slot, bg_slot);
+                        (last_fg_slot, last_bg_slot) = (fg_slot, bg_slot);
                     }
                     if cp == 0x20 {
-                        let _ =
-                            fill_blank_cell_clipped(pixels, stride, px, rel_y, y_start, y_end, bg);
+                        let _ = fill_blank_cell_scaled(
+                            pixels, stride, px, rel_y, y_start, y_end, gw, bg,
+                        );
                     } else {
-                        let _ = raster_glyph_clipped_band(
+                        let _ = raster_glyph_scaled_band(
                             pixels,
                             stride,
                             px,
                             rel_y,
                             y_start,
                             y_end,
+                            gw,
+                            gh,
+                            cm.scale_x2,
                             glyph_8x16_ref(cp),
                             bg,
                             fg,
@@ -335,9 +299,7 @@ pub fn rasterize_packed_grid_band_with_cache(
             continue;
         }
 
-        let y_start = clip_y0 - py;
-        let y_end = clip_y1 - py;
-        let rel_base = clip_y0 - band_y0;
+        let (y_start, y_end, rel_base) = (clip_y0 - py, clip_y1 - py, clip_y0 - band_y0);
         let is_breathing_gap =
             has_status_bar && vis_row >= params.scroll_rows && vis_row < status_vis_row;
         let cursor_on_row =
@@ -347,6 +309,7 @@ pub fn rasterize_packed_grid_band_with_cache(
         } else {
             ((params.ring_top + vis_row) % params.ring_rows) * params.cols
         };
+        let full_1x_cell = is_1x && y_start == 0 && y_end == 16;
 
         for col in c0..=c1 {
             let px = pad_x + col * gw;
@@ -362,65 +325,89 @@ pub fn rasterize_packed_grid_band_with_cache(
                     .copied()
                     .unwrap_or(PackedCell::SPACE_DEFAULT)
             };
-            let cp = cell.glyph();
-            let fg_slot = cell.fg();
-            let bg_slot = cell.bg();
+            let (cp, fg_slot, bg_slot) = (cell.glyph(), cell.fg(), cell.bg());
             if fg_slot != last_fg_slot || bg_slot != last_bg_slot {
-                let (r_fg, r_bg) = pal_cache.resolve_pair(fg_slot, bg_slot);
-                fg = r_fg;
-                bg = r_bg;
-                last_fg_slot = fg_slot;
-                last_bg_slot = bg_slot;
+                (fg, bg) = pal_cache.resolve_pair(fg_slot, bg_slot);
+                (last_fg_slot, last_bg_slot) = (fg_slot, bg_slot);
             }
             if cp == 0x20 {
-                if y_start == 0 && y_end == 16 {
-                    let fast_end = (rel_base + 15)
+                #[cfg(not(target_os = "none"))]
+                if full_1x_cell
+                    && (rel_base + 15)
                         .checked_mul(stride)
-                        .and_then(|o| o.checked_add(px + gw));
-                    if fast_end.is_some_and(|e| e <= pixels.len()) {
-                        let mut off = rel_base * stride + px;
-                        for _ in 0..16 {
-                            pixels[off..off + 8].fill(bg);
-                            off += stride;
-                        }
-                        px_count = px_count.saturating_add(128);
-                    } else {
-                        px_count = px_count.saturating_add(fill_blank_cell_clipped(
-                            pixels, stride, px, rel_base, 0, 16, bg,
-                        ));
+                        .and_then(|o| o.checked_add(px + 8))
+                        .is_some_and(|e| e <= pixels.len())
+                {
+                    let mut off = rel_base * stride + px;
+                    for _ in 0..16 {
+                        pixels[off..off + 8].fill(bg);
+                        off += stride;
                     }
+                    px_count = px_count.saturating_add(128);
                 } else {
-                    px_count = px_count.saturating_add(fill_blank_cell_clipped(
-                        pixels, stride, px, rel_base, y_start, y_end, bg,
+                    px_count = px_count.saturating_add(fill_blank_cell_scaled(
+                        pixels, stride, px, rel_base, y_start, y_end, gw, bg,
+                    ));
+                }
+                #[cfg(target_os = "none")]
+                {
+                    let _ = full_1x_cell;
+                    px_count = px_count.saturating_add(fill_blank_cell_scaled(
+                        pixels, stride, px, rel_base, y_start, y_end, gw, bg,
                     ));
                 }
             } else {
                 let bits = glyph_8x16_ref(cp);
-                if y_start == 0 && y_end == 16 {
-                    let fast_end = (rel_base + 15)
+                #[cfg(not(target_os = "none"))]
+                if full_1x_cell
+                    && (rel_base + 15)
                         .checked_mul(stride)
-                        .and_then(|o| o.checked_add(px + gw));
-                    if fast_end.is_some_and(|e| e <= pixels.len()) {
-                        let mut off = rel_base * stride + px;
-                        for &row_mask in bits {
-                            write_glyph_row_8px(&mut pixels[off..off + 8], row_mask, bg, fg);
-                            off += stride;
-                        }
-                        px_count = px_count.saturating_add(128);
-                    } else {
-                        px_count = px_count.saturating_add(raster_glyph_clipped_band(
-                            pixels, stride, px, rel_base, 0, 16, bits, bg, fg,
-                        ));
+                        .and_then(|o| o.checked_add(px + 8))
+                        .is_some_and(|e| e <= pixels.len())
+                {
+                    let mut off = rel_base * stride + px;
+                    for &row_mask in bits {
+                        write_glyph_row_8px(&mut pixels[off..off + 8], row_mask, bg, fg);
+                        off += stride;
                     }
+                    px_count = px_count.saturating_add(128);
                 } else {
-                    px_count = px_count.saturating_add(raster_glyph_clipped_band(
-                        pixels, stride, px, rel_base, y_start, y_end, bits, bg, fg,
+                    px_count = px_count.saturating_add(raster_glyph_scaled_band(
+                        pixels,
+                        stride,
+                        px,
+                        rel_base,
+                        y_start,
+                        y_end,
+                        gw,
+                        gh,
+                        cm.scale_x2,
+                        bits,
+                        bg,
+                        fg,
+                    ));
+                }
+                #[cfg(target_os = "none")]
+                {
+                    px_count = px_count.saturating_add(raster_glyph_scaled_band(
+                        pixels,
+                        stride,
+                        px,
+                        rel_base,
+                        y_start,
+                        y_end,
+                        gw,
+                        gh,
+                        cm.scale_x2,
+                        bits,
+                        bg,
+                        fg,
                     ));
                 }
             }
             if cursor_on_row && col == params.cursor_col {
-                let c_lo = y_start.max(1);
-                let c_hi = y_end.min(14);
+                let c_lo = y_start.max(gh / 16);
+                let c_hi = y_end.min(gh.saturating_sub(gh / 8));
                 for r in c_lo..c_hi {
                     let cur_off = (rel_base + (r - y_start)) * stride + px;
                     if let Some(dst) = pixels.get_mut(cur_off..cur_off + bar_w) {

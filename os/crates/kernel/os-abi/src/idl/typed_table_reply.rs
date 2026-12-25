@@ -209,21 +209,20 @@ impl ConsoleTypedTableReply {
 fn hash_cell(h: &mut Crc32cHasher, cell: IdlCell) {
     match cell {
         IdlCell::Empty => h.write_bytes(&[0]),
-        IdlCell::U64(v) => {
-            let b = v.to_le_bytes();
-            h.write_bytes(&[1, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        IdlCell::U64(v) | IdlCell::Bytes(v) | IdlCell::DurationSecs(v) => {
+            let tag = match cell {
+                IdlCell::U64(_) => 1,
+                IdlCell::Bytes(_) => 3,
+                _ => 4,
+            };
+            let mut b = [tag; 9];
+            b[1..9].copy_from_slice(&v.to_le_bytes());
+            h.write_bytes(&b);
         }
         IdlCell::Hex32(v) => {
-            let b = v.to_le_bytes();
-            h.write_bytes(&[2, b[0], b[1], b[2], b[3]]);
-        }
-        IdlCell::Bytes(v) => {
-            let b = v.to_le_bytes();
-            h.write_bytes(&[3, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        }
-        IdlCell::DurationSecs(v) => {
-            let b = v.to_le_bytes();
-            h.write_bytes(&[4, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let mut b = [2; 5];
+            b[1..5].copy_from_slice(&v.to_le_bytes());
+            h.write_bytes(&b);
         }
         IdlCell::Bool(b) => h.write_bytes(&[5, u8::from(b)]),
         IdlCell::Status(st) => {

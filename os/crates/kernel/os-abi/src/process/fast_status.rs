@@ -5,6 +5,38 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::constants::{KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE};
 
+/// Authoritative Ring 1 session mode projected into Domain A `KernelFastStatus`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionModeKind {
+    #[default]
+    SelfcheckDirect = 0,
+    DesktopSession = 1,
+    SystemConsoleOnly = 2,
+    Halting = 3,
+}
+
+impl SessionModeKind {
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::DesktopSession,
+            2 => Self::SystemConsoleOnly,
+            3 => Self::Halting,
+            _ => Self::SelfcheckDirect,
+        }
+    }
+}
+
+/// Bitmask flags for `KernelFastStatusSnapshot::session_flags` (published by Ring 1 via Domain B -> Domain A).
+pub const SESSION_FLAG_DESKTOP_ALIVE: u8 = 1 << 0;
+pub const SESSION_FLAG_BOTTOM_BAR_VISIBLE: u8 = 1 << 1;
+pub const SESSION_FLAG_CONSOLE_FULLSCREEN: u8 = 1 << 2;
+pub const SESSION_FLAG_QUICK_MENU_OPEN: u8 = 1 << 3;
+pub const SESSION_FLAG_DEV_PROFILE_ACTIVE: u8 = 1 << 4;
+pub const SESSION_FLAG_COMPACT_AGENT_OUTPUT: u8 = 1 << 5;
+
 /// Immutable snapshot returned by [`KernelFastStatus::read_consistent`].
 ///
 /// Single authoritative Domain A Ring 0 -> Ring 1/2 status & telemetry snapshot (zero CRC32C,
@@ -39,6 +71,17 @@ pub struct KernelFastStatusSnapshot {
     pub freshness: u8,
     pub provider_ready_flags: u8,
     pub locale_ready: bool,
+    /// Authoritative session mode (`SessionModeKind`), flags, and scaling mirror from Ring 1.
+    pub session_mode: u8,
+    pub session_flags: u8,
+    pub menu_hotkey_mode: u8,
+    pub active_console_count: u8,
+    pub focused_pid: u16,
+    pub desktop_pid: u16,
+    pub canvas_ratio_permille: u16,
+    pub window_w_permille: u16,
+    pub window_h_permille: u16,
+    pub ui_scale_x100: u16,
 }
 
 impl KernelFastStatusSnapshot {
@@ -72,7 +115,55 @@ impl KernelFastStatusSnapshot {
         freshness: 0,
         provider_ready_flags: 0,
         locale_ready: false,
+        session_mode: 0,
+        session_flags: 0,
+        menu_hotkey_mode: 0,
+        active_console_count: 0,
+        focused_pid: 0,
+        desktop_pid: 0,
+        canvas_ratio_permille: 0,
+        window_w_permille: 0,
+        window_h_permille: 0,
+        ui_scale_x100: 0,
     };
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn desktop_alive(&self) -> bool {
+        (self.session_flags & SESSION_FLAG_DESKTOP_ALIVE) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn bottom_bar_visible(&self) -> bool {
+        (self.session_flags & SESSION_FLAG_BOTTOM_BAR_VISIBLE) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn dev_profile_active(&self) -> bool {
+        (self.session_flags & SESSION_FLAG_DEV_PROFILE_ACTIVE) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn compact_agent_output(&self) -> bool {
+        (self.session_flags & SESSION_FLAG_COMPACT_AGENT_OUTPUT) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn scale_metrics(&self) -> crate::display_scale::DisplayScaleMetrics {
+        crate::display_scale::DisplayScaleMetrics {
+            fb_width: self.fb_width,
+            fb_height: self.fb_height,
+            canvas_ratio_permille: self.canvas_ratio_permille,
+            window_w_permille: self.window_w_permille,
+            window_h_permille: self.window_h_permille,
+            ui_scale_x100: self.ui_scale_x100,
+        }
+        .normalized()
+    }
 
     pub const EMPTY: Self = Self {
         policy_epoch: 1,
@@ -102,7 +193,9 @@ pub struct KernelFastStatus {
     domains_and_seq: AtomicU64,
     last_req_and_op: AtomicU64,
     async_completed: AtomicU64,
-    reserved_tail: [AtomicU64; 3],
+    session_state_word: AtomicU64,
+    viewport_scale_word: AtomicU64,
+    reserved_tail: AtomicU64,
 }
 
 const _: () = {
@@ -135,15 +228,38 @@ impl KernelFastStatus {
             domains_and_seq: AtomicU64::new(0),
             last_req_and_op: AtomicU64::new(0),
             async_completed: AtomicU64::new(0),
-            reserved_tail: [const { AtomicU64::new(0) }; 3],
+            session_state_word: AtomicU64::new(0),
+            viewport_scale_word: AtomicU64::new(0),
+            reserved_tail: AtomicU64::new(0),
         }
+    }
+
+    /// Ring 0 compact single-writer seqlock publication from pre-packed raw words (zero 128 B stack copy).
+    /// Ring 0 compact single-writer seqlock publication from pre-packed raw words (zero 128 B stack copy).
+    pub fn publish_raw_words(&self, flags: u32, pt: u32, dv: u32, q: &[u64; 13]) {
+        let odd = (self.seq.load(Ordering::Relaxed) & !1u32).wrapping_add(1);
+        self.seq.store(odd, Ordering::Release);
+        self.flags_and_counts.store(flags, Ordering::Relaxed);
+        self.procs_and_timers.store(pt, Ordering::Relaxed);
+        self.devices_packed.store(dv, Ordering::Relaxed);
+        self.policy_epoch.store(q[0], Ordering::Relaxed);
+        self.mem_committed_pages.store(q[1], Ordering::Relaxed);
+        self.mem_total_pages.store(q[2], Ordering::Relaxed);
+        self.mem_free_pages.store(q[3], Ordering::Relaxed);
+        self.ipc_switches.store(q[4], Ordering::Relaxed);
+        self.ticks_executed.store(q[5], Ordering::Relaxed);
+        self.sched_and_fw.store(q[6], Ordering::Relaxed);
+        self.display_and_theme.store(q[7], Ordering::Relaxed);
+        self.domains_and_seq.store(q[8], Ordering::Relaxed);
+        self.last_req_and_op.store(q[9], Ordering::Relaxed);
+        self.async_completed.store(q[10], Ordering::Relaxed);
+        self.session_state_word.store(q[11], Ordering::Relaxed);
+        self.viewport_scale_word.store(q[12], Ordering::Relaxed);
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
     }
 
     /// Ring 0 single-writer seqlock publication (odd while writing, even when consistent).
     pub fn publish(&self, s: &KernelFastStatusSnapshot) {
-        let cur = self.seq.load(Ordering::Relaxed);
-        let odd = (cur & !1u32).wrapping_add(1);
-        self.seq.store(odd, Ordering::Release);
         let flags = u32::from(s.locale_ready)
             | ((u32::from(s.freshness) & 0x07) << 1)
             | ((u32::from(s.provider_ready_flags) & 0x0F) << 4)
@@ -152,35 +268,43 @@ impl KernelFastStatus {
             | (u32::from(s.storage_epoch) << 24);
         let pt = u32::from(s.active_procs) | (u32::from(s.active_timers) << 16);
         let dv = u32::from(s.devices_discovered) | (u32::from(s.devices_online) << 16);
-        let sf = u64::from(s.fw_nodes_verified)
-            | (u64::from(s.runnable_rt) << 16)
-            | (u64::from(s.runnable_fair) << 32)
-            | (u64::from(s.async_pending) << 48);
-        let dt = u64::from(s.fb_width)
-            | (u64::from(s.fb_height) << 16)
-            | (u64::from(s.theme_preset_id) << 32);
-        let ds = u64::from(s.attached_domains_mask) | (u64::from(s.snapshot_seq) << 32);
-        let ro = u64::from(s.req_seq) | (u64::from(s.last_op_id) << 32);
-        self.flags_and_counts.store(flags, Ordering::Relaxed);
-        self.procs_and_timers.store(pt, Ordering::Relaxed);
-        self.devices_packed.store(dv, Ordering::Relaxed);
-        self.policy_epoch.store(s.policy_epoch, Ordering::Relaxed);
-        self.mem_committed_pages
-            .store(s.mem_committed_pages, Ordering::Relaxed);
-        self.mem_total_pages
-            .store(s.mem_total_pages, Ordering::Relaxed);
-        self.mem_free_pages
-            .store(s.mem_free_pages, Ordering::Relaxed);
-        self.ipc_switches.store(s.ipc_switches, Ordering::Relaxed);
-        self.ticks_executed
-            .store(s.ticks_executed, Ordering::Relaxed);
-        self.sched_and_fw.store(sf, Ordering::Relaxed);
-        self.display_and_theme.store(dt, Ordering::Relaxed);
-        self.domains_and_seq.store(ds, Ordering::Relaxed);
-        self.last_req_and_op.store(ro, Ordering::Relaxed);
-        self.async_completed
-            .store(s.async_completed, Ordering::Relaxed);
-        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+        let q = [
+            s.policy_epoch,
+            s.mem_committed_pages,
+            s.mem_total_pages,
+            s.mem_free_pages,
+            s.ipc_switches,
+            s.ticks_executed,
+            u64::from(s.fw_nodes_verified)
+                | (u64::from(s.runnable_rt) << 16)
+                | (u64::from(s.runnable_fair) << 32)
+                | (u64::from(s.async_pending) << 48),
+            u64::from(s.fb_width)
+                | (u64::from(s.fb_height) << 16)
+                | (u64::from(s.theme_preset_id) << 32),
+            u64::from(s.attached_domains_mask) | (u64::from(s.snapshot_seq) << 32),
+            u64::from(s.req_seq) | (u64::from(s.last_op_id) << 32),
+            s.async_completed,
+            u64::from(s.session_mode)
+                | (u64::from(s.session_flags) << 8)
+                | (u64::from(s.menu_hotkey_mode) << 16)
+                | (u64::from(s.active_console_count) << 24)
+                | (u64::from(s.focused_pid) << 32)
+                | (u64::from(s.desktop_pid) << 48),
+            u64::from(s.canvas_ratio_permille)
+                | (u64::from(s.window_w_permille) << 16)
+                | (u64::from(s.window_h_permille) << 32)
+                | (u64::from(s.ui_scale_x100) << 48),
+        ];
+        self.publish_raw_words(flags, pt, dv, &q);
+    }
+
+    /// Update only the 2 atomic session & viewport-scaling words in Domain A (0 stack staging).
+    #[inline]
+    pub fn publish_session_words(&self, sess_word: u64, scale_word: u64) {
+        self.session_state_word.store(sess_word, Ordering::Relaxed);
+        self.viewport_scale_word
+            .store(scale_word, Ordering::Release);
     }
 
     /// Current monotonic seqlock sequence (even when quiescent, odd during Ring 0 write).
@@ -206,6 +330,8 @@ impl KernelFastStatus {
             let dt = self.display_and_theme.load(Ordering::Relaxed);
             let ds = self.domains_and_seq.load(Ordering::Relaxed);
             let ro = self.last_req_and_op.load(Ordering::Relaxed);
+            let sess = self.session_state_word.load(Ordering::Relaxed);
+            let scale = self.viewport_scale_word.load(Ordering::Relaxed);
             let snap = KernelFastStatusSnapshot {
                 policy_epoch: self.policy_epoch.load(Ordering::Relaxed),
                 mem_committed_pages: self.mem_committed_pages.load(Ordering::Relaxed),
@@ -235,6 +361,16 @@ impl KernelFastStatus {
                 freshness: ((flags >> 1) & 0x07) as u8,
                 provider_ready_flags: ((flags >> 4) & 0x0F) as u8,
                 locale_ready: (flags & 1) != 0,
+                session_mode: (sess & 0xFF) as u8,
+                session_flags: ((sess >> 8) & 0xFF) as u8,
+                menu_hotkey_mode: ((sess >> 16) & 0xFF) as u8,
+                active_console_count: ((sess >> 24) & 0xFF) as u8,
+                focused_pid: ((sess >> 32) & 0xFFFF) as u16,
+                desktop_pid: ((sess >> 48) & 0xFFFF) as u16,
+                canvas_ratio_permille: (scale & 0xFFFF) as u16,
+                window_w_permille: ((scale >> 16) & 0xFFFF) as u16,
+                window_h_permille: ((scale >> 32) & 0xFFFF) as u16,
+                ui_scale_x100: ((scale >> 48) & 0xFFFF) as u16,
             };
             let s1 = self.seq.load(Ordering::Acquire);
             if s0 == s1 {
@@ -258,13 +394,7 @@ pub struct ShmDomainPageSlice {
 const RO: u8 = KERN_PAGE_PERM_READ;
 const RW: u8 = KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE;
 
-/// SSOT asymmetric 4 KiB PTE layout covering all 16 control pages (`0..65536`) of `ConsoleShmPortal`:
-/// - Page 0 (Domain A): Header + 128 B KernelFastStatus Seqlock + ProcessTable + RescueDiag -> R1:RO, R2:RO
-/// - Page 1 (Domain B): AuthenticatedPeer + UpcallRing -> R1:RW, R2:UNMAPPED (`#PF`)
-/// - Page 2 (Domain C1): InputRing prod_head + KeyEvent slots -> R1:RO, R2:RO
-/// - Page 3 (Domain C2): InputRing cons_tail + Heartbeat + DirtyBatch -> R1:RW, R2:RW
-/// - Page 4 (Domain C3): ConsoleIpcRequest (Ring 2 -> Ring 1 TX) -> R1:RO, R2:RW
-/// - Pages 5..15 (Domain D): ConsoleIpcReply + Catalog<32> + LocalePack -> R1:RW, R2:RO
+/// SSOT asymmetric 4 KiB PTE layout covering all 16 control pages (`0..65536`) of `ConsoleShmPortal`.
 pub const CONSOLE_SHM_CONTROL_DOMAINS: [ShmDomainPageSlice; 6] = [
     ShmDomainPageSlice {
         page_offset: 0,

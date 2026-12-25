@@ -155,26 +155,21 @@ impl DiskStorageQueryService {
     /// Zero-stack-copy in-place projection for live disks (`disk.list`) with typed byte capacities.
     pub fn query_disk_list_into(devices: &[PhysicalDevice], out: &mut IdlResultTable) {
         let pgb = ABI_PAGE_BYTES as u64;
-        out.reset_with_title_bytes(b"STORAGE DISKS & MEDIA PROFILES (disk.list)");
-        let _ = out.add_column(IdlColumnDesc::new("DISK", 6));
-        let _ = out.add_column(IdlColumnDesc::new("MEDIA", 10));
-        let _ = out.add_column(IdlColumnDesc::new("ALLOC_USED", 14));
-        let _ = out.add_column(IdlColumnDesc::new("CAPACITY", 16));
-        let _ = out.add_column(IdlColumnDesc::new("GEN", 5));
-        let _ = out.add_column(IdlColumnDesc::new("STATE", 8));
+        out.reset_with_packed_columns(
+            b"STORAGE DISKS & MEDIA (disk.list)",
+            b"DISK\x06MEDIA\x0aALLOC_USED\x0eCAPACITY\x10GEN\x05STATE\x08",
+        );
         for dev in devices {
             let state = if dev.online { "ONLINE" } else { "OFFLINE" };
-            let row = [
-                IdlCell::U64(u64::from(dev.device_id)),
-                IdlCell::text(Self::media_label(dev.kind)),
-                IdlCell::Bytes(dev.used_blocks.saturating_mul(pgb)),
-                IdlCell::Bytes(dev.capacity_blocks.saturating_mul(pgb)),
-                IdlCell::U64(dev.gen_epoch),
-                IdlCell::text(state),
-            ];
-            if out.push_row(&row).is_err() {
+            let Some(mut w) = out.begin_row() else {
                 break;
-            }
+            };
+            w.u64(u64::from(dev.device_id))
+                .str(Self::media_label(dev.kind))
+                .bytes(dev.used_blocks.saturating_mul(pgb))
+                .bytes(dev.capacity_blocks.saturating_mul(pgb))
+                .u64(dev.gen_epoch)
+                .str(state);
         }
     }
 
@@ -188,45 +183,42 @@ impl DiskStorageQueryService {
     ) {
         let pgb = ABI_PAGE_BYTES as u64;
         let total_bytes = cap.total_online_blocks.saturating_mul(pgb);
-        out.reset_with_title_bytes(b"NATIVE STORAGE POOL (storage.pool.inspect)");
-        let _ = out.add_column(IdlColumnDesc::new("METRIC", 22));
-        let _ = out.add_column(IdlColumnDesc::new("VALUE", 22));
-        let _ = out.add_column(IdlColumnDesc::new("DETAIL", 16));
-        let _ = out.push_row(&[
-            IdlCell::text("pool_epoch"),
-            IdlCell::U64(pool_epoch),
-            IdlCell::text("S0-CRC32C"),
-        ]);
-        let _ = out.push_row(&[
-            IdlCell::text("online_fault_domains"),
-            IdlCell::U64(u64::from(cap.online_fault_domains)),
-            IdlCell::text(if cap.degraded { "DEGRADED" } else { "HEALTHY" }),
-        ]);
-        let _ = out.push_row(&[
-            IdlCell::text("pool_used"),
-            IdlCell::Bytes(used_bytes),
-            IdlCell::text("CoW-live"),
-        ]);
-        let _ = out.push_row(&[
-            IdlCell::text("pool_capacity"),
-            IdlCell::Bytes(total_bytes),
-            IdlCell::text("online-disk"),
-        ]);
-        let _ = out.push_row(&[
-            IdlCell::text("r2_dual_capacity"),
-            IdlCell::Bytes(cap.r2_dual_capacity_blocks.saturating_mul(pgb)),
-            IdlCell::text("cross-domain"),
-        ]);
-        let _ = out.push_row(&[
-            IdlCell::text("r1_single_capacity"),
-            IdlCell::Bytes(cap.r1_single_capacity_blocks.saturating_mul(pgb)),
-            IdlCell::text("reclaimable"),
-        ]);
-        let _ = out.push_row(&[
-            IdlCell::text("live_objects"),
-            IdlCell::U64(live_objects),
-            IdlCell::text("CoW-CAS"),
-        ]);
+        out.reset_with_packed_columns(
+            b"STORAGE POOL (storage.pool.inspect)",
+            b"METRIC\x16VALUE\x16DETAIL\x10",
+        );
+        let push_u = |t: &mut IdlResultTable, k: &str, v: u64, d: &str| {
+            if let Some(mut w) = t.begin_row() {
+                w.str(k).u64(v).str(d);
+            }
+        };
+        let push_b = |t: &mut IdlResultTable, k: &str, v: u64, d: &str| {
+            if let Some(mut w) = t.begin_row() {
+                w.str(k).bytes(v).str(d);
+            }
+        };
+        push_u(out, "pool_epoch", pool_epoch, "S0-CRC32C");
+        push_u(
+            out,
+            "online_fault_domains",
+            u64::from(cap.online_fault_domains),
+            if cap.degraded { "DEGRADED" } else { "HEALTHY" },
+        );
+        push_b(out, "pool_used", used_bytes, "CoW-live");
+        push_b(out, "pool_capacity", total_bytes, "online-disk");
+        push_b(
+            out,
+            "r2_dual_capacity",
+            cap.r2_dual_capacity_blocks.saturating_mul(pgb),
+            "cross-domain",
+        );
+        push_b(
+            out,
+            "r1_single_capacity",
+            cap.r1_single_capacity_blocks.saturating_mul(pgb),
+            "reclaimable",
+        );
+        push_u(out, "live_objects", live_objects, "CoW-CAS");
     }
 
     /// Zero-stack-copy in-place projection for `storage.growth`.
@@ -235,37 +227,32 @@ impl DiskStorageQueryService {
         window_secs: u64,
         out: &mut IdlResultTable,
     ) {
-        out.reset_with_title_bytes(b"STORAGE GROWTH ATTRIBUTION (storage.growth)");
-        let _ = out.add_column(IdlColumnDesc::new("DOMAIN", 7));
-        let _ = out.add_column(IdlColumnDesc::new("PURPOSE", 12));
-        let _ = out.add_column(IdlColumnDesc::new("ADDED", 14));
-        let _ = out.add_column(IdlColumnDesc::new("FREED", 14));
-        let _ = out.add_column(IdlColumnDesc::new("RETAINED", 14));
-        let _ = out.add_column(IdlColumnDesc::new("STATUS", 12));
+        out.reset_with_packed_columns(
+            b"STORAGE GROWTH (storage.growth)",
+            b"DOMAIN\x07PURPOSE\x0cADDED\x0eFREED\x0eRETAINED\x0eSTATUS\x0c",
+        );
         for entry in entries {
-            let row = [
-                IdlCell::U64(u64::from(entry.owner_domain_id)),
-                IdlCell::text(entry.purpose_label),
-                IdlCell::Bytes(entry.added_bytes),
-                IdlCell::Bytes(entry.freed_bytes),
-                IdlCell::Bytes(entry.retained_ref_bytes),
-                IdlCell::text(if entry.attributed {
+            let Some(mut w) = out.begin_row() else {
+                break;
+            };
+            w.u64(u64::from(entry.owner_domain_id))
+                .str(entry.purpose_label)
+                .bytes(entry.added_bytes)
+                .bytes(entry.freed_bytes)
+                .bytes(entry.retained_ref_bytes)
+                .str(if entry.attributed {
                     "ATTRIBUTED"
                 } else {
                     "UNATTRIBUTED"
-                }),
-            ];
-            if out.push_row(&row).is_err() {
-                break;
-            }
+                });
         }
-        let _ = out.push_row(&[
-            IdlCell::U64(0),
-            IdlCell::text("window"),
-            IdlCell::DurationSecs(window_secs),
-            IdlCell::Empty,
-            IdlCell::Empty,
-            IdlCell::text("PROVEN"),
-        ]);
+        if let Some(mut w) = out.begin_row() {
+            w.u64(0)
+                .str("window")
+                .cell(IdlCell::DurationSecs(window_secs))
+                .cell(IdlCell::Empty)
+                .cell(IdlCell::Empty)
+                .str("PROVEN");
+        }
     }
 }

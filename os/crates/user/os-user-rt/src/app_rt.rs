@@ -1,6 +1,7 @@
 //! Generic zero-unsafe Ring 2 CPL3 application runtime SDK (`Ring2App`, `Ring2LoopHost`,
 //! `run_ring2_app_loop`, `#![no_std]`, 0 heap, shared by `CONSOLE.ELF` and future Ring 2 apps).
 
+use os_abi::client_mailbox::{ClientViewportSnapshot, MAILBOX_WIN_FLAG_WINDOWED};
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeader,
 };
@@ -52,6 +53,17 @@ pub trait Ring2AppCore {
     fn end_input_batch(&mut self) {}
     fn on_key_event(&mut self, ev: KeyEvent, now_tick: u64, host: &mut Ring2LoopHost<'_>);
     fn on_pointer_event(&mut self, ev: PointerEvent, now_tick: u64);
+    /// Optional hook executed immediately after each input batch with mutable `host` access (e.g. pointer clicks).
+    fn on_post_input_batch(&mut self, _host: &mut Ring2LoopHost<'_>) {}
+    /// Receive zero-syscall Ring 1 control events (expose damage, quick menu toggle, config/viewport sync).
+    fn on_mailbox_events(
+        &mut self,
+        _events: u32,
+        _expose_rect: DirtyRect,
+        _viewport: ClientViewportSnapshot,
+        _host: &mut Ring2LoopHost<'_>,
+    ) {
+    }
     fn on_idle_tick(&mut self, _now_tick: u64) -> bool {
         false
     }
@@ -180,12 +192,23 @@ impl<'a> Ring2LoopHost<'a> {
         cancel_ring1_job(self.portal, target_req_seq)
     }
 
-    /// Edge-to-edge full-screen backdrop repaint + theme atomic sync to Domain C2.
+    /// Effective render surface `(width, height)`: window-local dimensions when `MAILBOX_WIN_FLAG_WINDOWED`
+    /// is active, otherwise full physical framebuffer dimensions.
+    #[inline]
+    pub fn active_viewport_dims(&mut self) -> (u16, u16) {
+        let vp = self.portal.with_regions(|reg| reg.mailbox.read_viewport());
+        if (vp.win_flags & MAILBOX_WIN_FLAG_WINDOWED) != 0 && !vp.rect.is_empty() {
+            (vp.rect.width, vp.rect.height)
+        } else {
+            (self.hdr.fb_width as u16, self.hdr.fb_height as u16)
+        }
+    }
+
+    /// Edge-to-edge full-screen or full-window backdrop repaint + theme atomic sync to Domain C2.
     pub fn fill_backdrop_and_flush<A: Ring2RenderSurface>(&mut self, app: &mut A) {
         let preset = app.active_theme_preset();
         let now_tick = user_monotonic_ticks();
-        let fb_w = self.hdr.fb_width as u16;
-        let fb_h = self.hdr.fb_height as u16;
+        let (fb_w, fb_h) = self.active_viewport_dims();
         if (self.hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) == 0
             || !app.prepare_dirty_frame(fb_w, fb_h, true)
         {
@@ -246,8 +269,7 @@ impl<'a> Ring2LoopHost<'a> {
     /// Incremental band-staged dirty flush with optional deferred last-band commit coalescing.
     pub fn flush_dirty_now<A: Ring2RenderSurface>(&mut self, app: &mut A, defer_commit: bool) {
         let now_tick = user_monotonic_ticks();
-        let fb_w = self.hdr.fb_width as u16;
-        let fb_h = self.hdr.fb_height as u16;
+        let (fb_w, fb_h) = self.active_viewport_dims();
         if (self.hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) == 0 {
             if app.prepare_dirty_frame(fb_w, fb_h, false) {
                 self.frame_seq = self.frame_seq.saturating_add(1);
@@ -333,7 +355,16 @@ impl<'a> Ring2LoopHost<'a> {
             self.fill_backdrop_and_flush(app);
         }
         self.sync_fast_status(app);
+        let (mb_events, mb_expose, mb_vp) = self.portal.with_regions(|r| {
+            let (ev, dmg) = r.mailbox.consume_events();
+            let vp = r.mailbox.read_viewport();
+            (ev, dmg, vp)
+        });
         let mut drained = false;
+        if mb_events != 0 {
+            drained = true;
+            app.on_mailbox_events(mb_events, mb_expose, mb_vp, self);
+        }
         app.begin_input_batch();
         while let Some(key) = self.portal.poll_key_event() {
             drained = true;
@@ -344,6 +375,7 @@ impl<'a> Ring2LoopHost<'a> {
             app.on_pointer_event(pev, user_monotonic_ticks());
         }
         app.end_input_batch();
+        app.on_post_input_batch(self);
         let idle_dirty = app.on_idle_tick(now_tick);
         if app.take_needs_backdrop_flush() {
             self.fill_backdrop_and_flush(app);
@@ -371,6 +403,7 @@ pub fn run_ring2_app_loop<A: Ring2AppCore + Ring2RenderSurface>(portal_va: u64, 
     let mut host = Ring2LoopHost::new(&mut portal);
     host.sync_fast_status(app);
     host.fill_backdrop_and_flush(app);
+    #[cfg(feature = "dev-mode")]
     if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0 {
         if app.run_selfcheck(&mut host) {
             sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
@@ -394,8 +427,11 @@ pub fn run_ring2_app_loop<A: Ring2AppCore + Ring2RenderSurface>(portal_va: u64, 
                 };
             host.discard_pending_dirty();
             let _ = sys_wait_notify(wait_arg);
-            host.portal
-                .with_regions(|r| r.heartbeat.set_idle_sleeping(false));
+            let wake_now = user_monotonic_ticks();
+            host.portal.with_regions(|r| {
+                r.heartbeat.pulse_loop(wake_now, 0);
+                r.heartbeat.set_idle_sleeping(false);
+            });
         }
     }
 }

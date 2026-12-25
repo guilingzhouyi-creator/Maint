@@ -193,6 +193,31 @@ impl IdlResultTable {
         }
     }
 
+    /// Reset table metadata and decode compact packed columns (`<ASCII_NAME><min_width:1..=31>`).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn reset_with_packed_columns(&mut self, title: &[u8], spec: &[u8]) {
+        self.reset_with_title_bytes(title);
+        let mut i = 0usize;
+        while i < spec.len() {
+            let start = i;
+            while i < spec.len() && spec[i] >= 0x2D {
+                i += 1;
+            }
+            if i >= spec.len() {
+                break;
+            }
+            let min_w = spec[i];
+            let name_bytes = &spec[start..i];
+            let mut col = IdlColumnDesc::empty();
+            let n = name_bytes.len().min(col.title.len());
+            col.title[..n].copy_from_slice(&name_bytes[..n]);
+            col.title_len = n as u8;
+            col.min_width = min_w;
+            let _ = self.add_column(col);
+            i += 1;
+        }
+    }
+
     /// Reset table metadata and add columns in-place (shared across all Ring 1 providers).
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn reset_with_columns(&mut self, title: &[u8], cols: &[IdlColumnDesc]) {
@@ -265,5 +290,60 @@ impl IdlResultTable {
         }
         let cols = usize::from(self.col_count).min(IDL_MAX_TABLE_COLS);
         Some(&self.rows[row][..cols])
+    }
+
+    /// Begin writing a row directly into `self.rows[r]` with zero `[IdlCell; N]` stack array.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn begin_row(&mut self) -> Option<IdlRowWriter<'_>> {
+        let r = usize::from(self.row_count);
+        if r >= IDL_MAX_TABLE_ROWS {
+            self.truncated = true;
+            return None;
+        }
+        let max_cols = usize::from(self.col_count).min(IDL_MAX_TABLE_COLS);
+        self.row_count += 1;
+        Some(IdlRowWriter {
+            row: &mut self.rows[r],
+            col: 0,
+            max_cols,
+        })
+    }
+}
+
+/// Zero-stack-copy row writer appending [`IdlCell`] values directly into [`IdlResultTable`].
+pub struct IdlRowWriter<'a> {
+    row: &'a mut [IdlCell; IDL_MAX_TABLE_COLS],
+    col: usize,
+    max_cols: usize,
+}
+
+impl IdlRowWriter<'_> {
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn cell(&mut self, c: IdlCell) -> &mut Self {
+        if self.col < self.max_cols {
+            self.row[self.col] = c;
+            self.col += 1;
+        }
+        self
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn u64(&mut self, v: u64) -> &mut Self {
+        self.cell(IdlCell::U64(v))
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn bytes(&mut self, v: u64) -> &mut Self {
+        self.cell(IdlCell::Bytes(v))
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn hex32(&mut self, v: u32) -> &mut Self {
+        self.cell(IdlCell::Hex32(v))
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn str(&mut self, s: &str) -> &mut Self {
+        self.cell(IdlCell::from_str_trunc(s))
     }
 }

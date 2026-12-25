@@ -212,14 +212,14 @@ impl KernelErrorCode {
         s
     };
 
-    const NAME_PACKED: ([u8; Self::NAME_TOTAL], [u16; 64]) = {
+    const NAME_PACKED: ([u8; Self::NAME_TOTAL], [u8; 63]) = {
         let mut buf = [0u8; Self::NAME_TOTAL];
-        let mut offs = [0u16; 64];
+        let mut lens = [0u8; 63];
         let mut pos = 0usize;
         let mut i = 0usize;
         while i < Self::NAME_LIST.len() {
-            offs[i] = pos as u16;
             let b = Self::NAME_LIST[i].as_bytes();
+            lens[i] = b.len() as u8;
             let mut j = 0usize;
             while j < b.len() {
                 buf[pos + j] = b[j];
@@ -228,26 +228,25 @@ impl KernelErrorCode {
             pos += b.len();
             i += 1;
         }
-        offs[Self::NAME_LIST.len()] = pos as u16;
-        (buf, offs)
+        (buf, lens)
     };
 
     const HINT_LIST: [&'static str; 15] = [
         "ok",
-        "target resource not found or offline",
-        "operation not registered in Ring 1 sysd",
-        "T2 approval required (confirm Layer 2 card)",
-        "approval token invalid or already consumed",
-        "insufficient session tier or capability rights",
-        "stale generation or policy epoch; refresh and retry",
+        "target not found or offline",
+        "op not registered in Ring 1",
+        "T2 approval required",
+        "approval invalid or consumed",
+        "insufficient tier or rights",
+        "stale generation or epoch; retry",
         "resource already bound or mounted",
-        "invalid argument value or flag combination (press F1 for schema)",
-        "quota, budget, or queue capacity exceeded",
-        "subsystem or driver not initialized",
-        "unsupported operation or ABI version",
+        "invalid argument or flag (F1)",
+        "quota or queue limit exceeded",
+        "subsystem not initialized",
+        "unsupported op or ABI",
         "operation cancelled",
-        "target busy; retry shortly",
-        "request rejected by Ring 1 service contract",
+        "target busy; retry",
+        "rejected by Ring 1 contract",
     ];
 
     const HINT_TOTAL: usize = {
@@ -260,14 +259,14 @@ impl KernelErrorCode {
         s
     };
 
-    const HINT_PACKED: ([u8; Self::HINT_TOTAL], [u16; 16]) = {
+    const HINT_PACKED: ([u8; Self::HINT_TOTAL], [u8; 15]) = {
         let mut buf = [0u8; Self::HINT_TOTAL];
-        let mut offs = [0u16; 16];
+        let mut lens = [0u8; 15];
         let mut pos = 0usize;
         let mut i = 0usize;
         while i < Self::HINT_LIST.len() {
-            offs[i] = pos as u16;
             let b = Self::HINT_LIST[i].as_bytes();
+            lens[i] = b.len() as u8;
             let mut j = 0usize;
             while j < b.len() {
                 buf[pos + j] = b[j];
@@ -276,8 +275,7 @@ impl KernelErrorCode {
             pos += b.len();
             i += 1;
         }
-        offs[Self::HINT_LIST.len()] = pos as u16;
-        (buf, offs)
+        (buf, lens)
     };
 
     const HINT_MAP: [u8; 63] = {
@@ -340,8 +338,13 @@ impl KernelErrorCode {
     #[must_use]
     pub const fn name(self) -> &'static str {
         let idx = self as usize;
-        let start = Self::NAME_PACKED.1[idx] as usize;
-        let end = Self::NAME_PACKED.1[idx + 1] as usize;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < idx {
+            start += Self::NAME_PACKED.1[i] as usize;
+            i += 1;
+        }
+        let end = start + Self::NAME_PACKED.1[idx] as usize;
         match core::str::from_utf8(Self::NAME_PACKED.0.split_at(end).0.split_at(start).1) {
             Ok(s) => s,
             Err(_) => "",
@@ -352,8 +355,13 @@ impl KernelErrorCode {
     #[must_use]
     pub const fn default_hint(self) -> &'static str {
         let hidx = Self::HINT_MAP[self as usize] as usize;
-        let start = Self::HINT_PACKED.1[hidx] as usize;
-        let end = Self::HINT_PACKED.1[hidx + 1] as usize;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < hidx {
+            start += Self::HINT_PACKED.1[i] as usize;
+            i += 1;
+        }
+        let end = start + Self::HINT_PACKED.1[hidx] as usize;
         match core::str::from_utf8(Self::HINT_PACKED.0.split_at(end).0.split_at(start).1) {
             Ok(s) => s,
             Err(_) => "",

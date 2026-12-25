@@ -109,24 +109,7 @@ os_arch_syscall_entry:
     sysretq
 
 .Lsyscall_iret_fallback:
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rbp
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
-    add rsp, 16
-    swapgs
-    iretq
+    jmp .Lcommon_pop_iret
 
 .Lselftest_resume:
     mov byte ptr gs:[43], 0
@@ -175,7 +158,6 @@ os_arch_enter_cpl3_selftest:
     iretq
 
 .macro ISR_NOERR vec
-.align 8
 isr_stub_\vec:
     push 0
     push \vec
@@ -183,13 +165,11 @@ isr_stub_\vec:
 .endm
 
 .macro ISR_ERR vec
-.align 8
 isr_stub_\vec:
     push \vec
     jmp os_arch_common_isr
 .endm
 
-.align 16
 os_arch_isr_base:
 ISR_NOERR 0
 ISR_NOERR 1
@@ -243,6 +223,7 @@ os_arch_common_isr:
     mov rdi, rsp
     call os_arch_trap_rust_entry
 
+.Lcommon_pop_iret:
     pop r15
     pop r14
     pop r13

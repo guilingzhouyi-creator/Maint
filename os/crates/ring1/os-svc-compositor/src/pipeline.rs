@@ -8,10 +8,7 @@ use os_abi::constants::{
 use os_abi::display_abi::DirtyRect;
 pub use os_abi::display_abi::RasterGridParams;
 use os_abi::display_geom::encode_pixel;
-use os_gfx_raster::{
-    draw_ascii_clipped, glyph_8x16_ref, rasterize_soa_grid_diff_raw, trusted_palette_by_preset,
-    write_glyph_row_8px,
-};
+use os_gfx_raster::{draw_ascii_clipped, rasterize_soa_grid_diff_raw, trusted_palette_by_preset};
 
 use crate::scene::LayerScene;
 
@@ -141,34 +138,21 @@ pub fn rasterize_approval_card_band(
     ];
     let max_x = x0 + w.saturating_sub(pad_x);
     for (ly, text, fg) in lines {
-        let ly_end = ly.saturating_add(gh);
-        if ly_end <= y0 || ly >= y1 {
+        if ly.saturating_add(gh) <= y0 || ly >= y1 {
             continue;
         }
-        let mut cx = x0 + pad_x;
-        for ch in text.chars() {
-            if cx + usize::from(UI_GLYPH_WIDTH_PX) > max_x {
-                break;
-            }
-            let cp = u32::from(ch);
-            let g = if cp <= u32::from(u16::MAX) {
-                cp as u16
-            } else {
-                0x3F
-            };
-            let bits = glyph_8x16_ref(g);
-            for (gr, &row_bits) in bits.iter().enumerate() {
-                let py = ly + gr;
-                if py < y0 || py >= y1 {
-                    continue;
-                }
-                let off = (py - band_y0) * fb_stride + cx;
-                if let Some(dst) = pixels.get_mut(off..off + 8) {
-                    write_glyph_row_8px(dst, row_bits, bg, fg);
-                }
-            }
-            cx += usize::from(UI_GLYPH_WIDTH_PX);
-        }
+        os_gfx_raster::draw_ascii_clipped_band(
+            pixels,
+            fb_stride,
+            x0 + pad_x,
+            ly,
+            band_y0,
+            y1,
+            max_x,
+            text,
+            fg,
+            bg,
+        );
     }
     Some(DirtyRect {
         x: card.x,

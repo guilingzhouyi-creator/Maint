@@ -25,13 +25,11 @@ impl<T> BssSlotOption<T> {
             value: zero,
         }
     }
-
     #[inline(always)]
     #[must_use]
     pub const fn is_some(&self) -> bool {
         self.present
     }
-
     #[inline(always)]
     #[must_use]
     pub const fn as_ref(&self) -> Option<&T> {
@@ -41,7 +39,6 @@ impl<T> BssSlotOption<T> {
             None
         }
     }
-
     #[inline(always)]
     pub fn emplace_with(&mut self, f: impl FnOnce(&mut T)) {
         f(&mut self.value);
@@ -168,11 +165,49 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.selected_job_id = job_id;
     }
 
-    /// Switch client theme preset live at runtime and schedule a full-screen backdrop flush.
+    /// Switch client theme preset live at runtime while preserving windowed top chrome inset.
     pub fn set_theme_preset(&mut self, preset: os_abi::color_abi::ConsoleThemePreset) {
-        self.theme = os_gfx_raster::client_palette_by_preset(preset);
+        let prev_pad_y = self.theme.pad_y_px;
+        let mut next = os_gfx_raster::client_palette_by_preset(preset);
+        if prev_pad_y > next.pad_y_px {
+            next.pad_y_px = prev_pad_y;
+        }
+        self.theme = next;
         self.needs_backdrop_flush = true;
         self.grid.mark_all_dirty();
+    }
+
+    /// Reconfigure viewport dimensions, optional top window-chrome inset, and UI scale override.
+    pub fn reconfigure_viewport_geometry_scaled(
+        &mut self,
+        fb_w: u16,
+        fb_h: u16,
+        extra_top_px: u16,
+        ui_scale_x100: u16,
+    ) {
+        let base = os_gfx_raster::client_palette_by_preset(
+            os_abi::color_abi::ConsoleThemePreset::from_u16(self.theme.preset_id)
+                .unwrap_or(os_abi::color_abi::ConsoleThemePreset::SlateDark),
+        );
+        self.theme.pad_y_px = base.pad_y_px.saturating_add(extra_top_px);
+        let cm = os_abi::display_scale::ConsoleCellMetrics::for_viewport(fb_w, fb_h, ui_scale_x100);
+        self.grid.set_visible_for_framebuffer_scaled(
+            fb_w,
+            fb_h,
+            self.theme.pad_x_px,
+            self.theme.pad_y_px,
+            cm,
+        );
+        let vr = self.grid.visible_rows();
+        self.grid
+            .set_reserved_bottom_rows(if vr >= 6 { 2 } else { u8::from(vr >= 4) });
+        self.needs_backdrop_flush = true;
+        self.grid.mark_all_dirty();
+    }
+
+    /// Reconfigure viewport dimensions and optional top window-chrome inset (resolution-independent).
+    pub fn reconfigure_viewport_geometry(&mut self, fb_w: u16, fb_h: u16, extra_top_px: u16) {
+        self.reconfigure_viewport_geometry_scaled(fb_w, fb_h, extra_top_px, 0);
     }
 
     #[inline(always)]
@@ -307,24 +342,32 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.scroll_offset
     }
 
-    /// Number of compressed lines currently retained in [`ScrollbackRing`].
+    /// Number of compressed lines currently retained across cold LZ77 + hot RLE tiers.
     #[inline(always)]
     #[must_use]
     pub const fn scrollback_len(&self) -> usize {
-        self.scrollback.len()
+        self.cold_history
+            .total_lines()
+            .saturating_add(self.scrollback.len())
     }
 
-    /// Advance the live grid by one line, archiving any evicted top row into `self.scrollback`.
+    /// Advance the live grid by one line, archiving evicted top rows through hot RLE -> cold LZ77.
     pub(crate) fn newline_scrolled(&mut self) -> usize {
+        self.abs_line_counter = self.abs_line_counter.saturating_add(1);
         let Self {
-            grid, scrollback, ..
+            grid,
+            scrollback,
+            cold_history,
+            ..
         } = self;
-        grid.newline_with(PAL_BG, |evicted| scrollback.push_row(evicted, PAL_BG))
+        grid.newline_with(PAL_BG, |ev| {
+            scrollback.push_row_with_archive(ev, PAL_BG, Some(cold_history))
+        })
     }
 
     /// Scroll history viewport by `delta` lines with explicit tick for transient auto-hide.
     pub fn scroll_by_delta_at(&mut self, delta: i16, now_tick: u64) -> bool {
-        let max_off = self.scrollback.len();
+        let max_off = self.scrollback_len();
         let next = if delta >= 0 {
             self.scroll_offset
                 .saturating_add(delta as usize)
@@ -343,7 +386,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// Jump to `offset` lines back in history, updating auto-hide visibility (`PinnedHistory`/`Transient`).
     pub fn set_scroll_offset_at(&mut self, offset: usize, now_tick: u64) -> bool {
-        let clamped = offset.min(self.scrollback.len());
+        let clamped = offset.min(self.scrollback_len());
         if clamped == self.scroll_offset {
             return false;
         }
@@ -352,6 +395,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
         let was_scrolled = self.scroll_offset > 0;
         self.scroll_offset = clamped;
+        self.warm_cold_history_for_viewport();
         self.scrollbar_vis = if clamped > 0 {
             ScrollbarVisibility::PinnedHistory
         } else if was_scrolled {
@@ -382,27 +426,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Read cell `(glyph, fg, bg)` from the currently visible viewport (respecting `scroll_offset`).
     #[must_use]
     pub fn cell_at_view(&self, vis_row: usize, col: usize) -> Option<(u16, u8, u8)> {
-        let sr = self.grid.scroll_rows();
-        if self.scroll_offset == 0 || vis_row >= sr {
+        if self.scroll_offset == 0 || vis_row >= self.grid.scroll_rows() {
             return self.grid.cell_at(vis_row, col);
         }
         if col >= self.grid.visible_cols() {
             return None;
         }
-        let sb_len = self.scrollback.len();
+        let sb_len = self.scrollback_len();
         let logical = sb_len
             .saturating_add(vis_row)
             .saturating_sub(self.scroll_offset);
         if logical < sb_len {
             let mut row_buf = [PackedCell::SPACE_DEFAULT; COLS];
-            if self
-                .scrollback
-                .decode_line(logical, &mut row_buf[..self.grid.visible_cols()])
-            {
+            let ok = self.decode_history_line(logical, &mut row_buf[..self.grid.visible_cols()]);
+            ok.then(|| {
                 let c = row_buf[col];
-                return Some((c.glyph(), c.fg(), c.bg()));
-            }
-            None
+                (c.glyph(), c.fg(), c.bg())
+            })
         } else {
             self.grid.cell_at(logical - sb_len, col)
         }

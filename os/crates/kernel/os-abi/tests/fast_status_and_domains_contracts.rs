@@ -48,6 +48,16 @@ fn fast_status_seqlock_roundtrip_and_monotonic_sequence() {
         freshness: 1,
         provider_ready_flags: 1,
         locale_ready: true,
+        session_mode: os_abi::SessionModeKind::DesktopSession as u8,
+        session_flags: os_abi::SESSION_FLAG_DESKTOP_ALIVE | os_abi::SESSION_FLAG_BOTTOM_BAR_VISIBLE,
+        menu_hotkey_mode: 0,
+        active_console_count: 1,
+        focused_pid: 3,
+        desktop_pid: 2,
+        canvas_ratio_permille: 1000,
+        window_w_permille: 800,
+        window_h_permille: 780,
+        ui_scale_x100: 100,
     };
     cell.publish(&snap);
     assert_eq!(cell.read_consistent(), Some(snap));

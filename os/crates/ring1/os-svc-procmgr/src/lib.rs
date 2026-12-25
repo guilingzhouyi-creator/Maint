@@ -14,6 +14,8 @@ pub mod reconcile;
 pub mod session_activation;
 mod session_activation_drain;
 mod session_activation_types;
+pub mod session_config;
+pub mod session_mode;
 pub mod unit_types;
 
 pub use async_sched::{AsyncSchedStats, AsyncTaskScheduler, AsyncTaskSpec};
@@ -25,4 +27,8 @@ pub use session_activation::{
     ACT_FLAG_ALLOW_SHARED, ACT_FLAG_PREVIEW_ONLY, ACT_FLAG_PRIVILEGED_UI, ActivationOutcome,
     ActivationRequest, CreateReqDedupKey, SessionActivationTable, SessionInstanceKey,
     SessionInstanceRecord, SessionInstanceState, SessionLeaseHandle, SessionLeaseRecord,
+};
+pub use session_mode::{
+    DesktopShellConfig, LiveClientSlot, MAX_SESSION_CONSOLES, SessionExitDirective,
+    SystemSessionController,
 };

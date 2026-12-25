@@ -31,6 +31,7 @@ pub fn run_all_gates(os_root: &Path) -> Vec<GateViolation> {
     crate::isolation_dod::check_data_driver_isolation_and_dod(os_root, &crates, &mut out);
     crate::telemetry_gates::check_no_mock_telemetry_and_page0_locks(os_root, &crates, &mut out);
     crate::telemetry_gates::check_no_blocking_modal_or_string_decision(os_root, &crates, &mut out);
+    crate::telemetry_gates::check_dev_prod_isolation_strict(os_root, &mut out);
     crate::arch_kani::check_arch_submodule_unsafe_budgets(os_root, &mut out);
     crate::arch_kani::check_kani_unwind_and_shards(os_root, &mut out);
     out
@@ -254,7 +255,7 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
                     "os-abi" | "os-gfx-raster" | "os-console" | "os-user-rt"
                 )
             }
-            "os-explorer-bin" => {
+            "os-explorer-bin" | "os-desktop-bin" => {
                 matches!(dep, "os-abi" | "os-gfx-raster" | "os-user-rt")
             }
             _ => dep == "os-abi",

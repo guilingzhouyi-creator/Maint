@@ -79,6 +79,12 @@ jobs:
             filter: "kani_core_drv_log::"
           - shard: lifecycle-activation
             filter: "kani_lifecycle_activation::"
+          - shard: desktop-session-gc
+            filter: "kani_desktop_session_gc::"
+          - shard: config-partition
+            filter: "kani_config_partition::"
+          - shard: anim-async-diag
+            filter: "kani_anim_async_diag::"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

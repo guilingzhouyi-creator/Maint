@@ -3,11 +3,9 @@
 //! cell-level diffing, and frame-level cursor damage closure).
 
 use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_LIST_SEL_BG, sanitize_display_byte};
-use os_abi::constants::{
-    UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX, UI_GRID_DEFAULT_CELLS, UI_GRID_DEFAULT_COLS,
-    UI_GRID_DEFAULT_ROWS, UI_STATUS_BAR_HEIGHT_PX,
-};
+use os_abi::constants::{UI_GRID_DEFAULT_CELLS, UI_GRID_DEFAULT_COLS, UI_GRID_DEFAULT_ROWS};
 use os_abi::display_abi::{DirtyRowMask128, PackedCell};
+use os_abi::display_scale::ConsoleCellMetrics;
 use os_abi::utf8::is_ascii_swar;
 
 /// Default grid geometry fitting `1280x720` (`156x44`) and `1280x800` (`156x49`) with
@@ -27,18 +25,6 @@ const fn clamp1(v: u16, hi: u16) -> u16 {
     }
 }
 
-#[inline(always)]
-const fn grid_dims(fb_w: u16, fb_h: u16, pad_x: u16, pad_y: u16) -> (u16, u16) {
-    let cols = fb_w.saturating_sub(pad_x.saturating_mul(2)) / UI_GLYPH_WIDTH_PX;
-    let dock_overhead = pad_y.saturating_add(UI_STATUS_BAR_HEIGHT_PX);
-    let rows = if fb_h >= dock_overhead.saturating_add(UI_GLYPH_HEIGHT_PX) {
-        ((fb_h - dock_overhead) / UI_GLYPH_HEIGHT_PX).saturating_add(1)
-    } else {
-        fb_h.saturating_sub(pad_y.saturating_mul(2)) / UI_GLYPH_HEIGHT_PX
-    };
-    (cols, rows)
-}
-
 /// Fixed-capacity packed-cell terminal grid (`COLS * ROWS == CELLS`, `ROWS <= 128`, 0 heap).
 #[derive(Debug, Clone)]
 pub struct TerminalGridSoA<
@@ -50,6 +36,7 @@ pub struct TerminalGridSoA<
     pub(crate) visible_cols: u16,
     pub(crate) visible_rows: u16,
     pub(crate) reserved_bottom_rows: u8,
+    pub(crate) cell_scale_x2: u8,
     pub cursor_col: u16,
     pub cursor_row: u16,
     pub cursor_visible: bool,
@@ -79,6 +66,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         visible_cols: 0,
         visible_rows: 0,
         reserved_bottom_rows: 0,
+        cell_scale_x2: 0,
         cursor_col: 0,
         cursor_row: 0,
         cursor_visible: false,
@@ -109,14 +97,36 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
 
     #[must_use]
     pub const fn for_framebuffer(fb_w: u16, fb_h: u16, pad_x: u16, pad_y: u16) -> Self {
-        let (c, r) = grid_dims(fb_w, fb_h, pad_x, pad_y);
-        Self::new(c, r)
+        let cm = ConsoleCellMetrics::for_viewport(fb_w, fb_h, 0);
+        let (c, r) = cm.grid_dims(fb_w, fb_h, pad_x, pad_y);
+        let mut this = Self::new(c, r);
+        this.cell_scale_x2 = cm.scale_x2;
+        this
+    }
+
+    pub fn set_visible_for_framebuffer_scaled(
+        &mut self,
+        fb_w: u16,
+        fb_h: u16,
+        pad_x: u16,
+        pad_y: u16,
+        cm: ConsoleCellMetrics,
+    ) {
+        let (c, r) = cm.grid_dims(fb_w, fb_h, pad_x, pad_y);
+        self.cell_scale_x2 = cm.scale_x2;
+        self.visible_cols = c.clamp(1, COLS as u16);
+        self.visible_rows = r.clamp(1, ROWS as u16);
     }
 
     pub fn set_visible_for_framebuffer(&mut self, fb_w: u16, fb_h: u16, pad_x: u16, pad_y: u16) {
-        let (c, r) = grid_dims(fb_w, fb_h, pad_x, pad_y);
-        self.visible_cols = c.clamp(1, COLS as u16);
-        self.visible_rows = r.clamp(1, ROWS as u16);
+        let cm = ConsoleCellMetrics::for_viewport(fb_w, fb_h, 0);
+        self.set_visible_for_framebuffer_scaled(fb_w, fb_h, pad_x, pad_y, cm);
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn cell_metrics(&self) -> ConsoleCellMetrics {
+        ConsoleCellMetrics::from_scale_x2(self.cell_scale_x2)
     }
 
     pub const fn visible_cols(&self) -> usize {

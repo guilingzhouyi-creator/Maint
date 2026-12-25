@@ -5,8 +5,8 @@
 
 use crate::constants::{
     KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_HOME,
-    KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT,
-    KEY_TAB, KEY_UP,
+    KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LSUPER, KEY_MENU, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_SHIFT,
+    KEY_MOD_SUPER, KEY_PGDN, KEY_PGUP, KEY_RALT, KEY_RIGHT, KEY_RSUPER, KEY_TAB, KEY_UP,
 };
 use crate::input_abi::ps2_set1_to_ascii;
 use crate::pointer_abi::{PTR_BTN_SIDE4, PTR_BTN_SIDE5, PointerEventKind};
@@ -28,7 +28,10 @@ pub const fn ps2_e0_scancode_to_keycode(make: u8) -> u16 {
     match make {
         0x1C => KEY_ENTER,
         0x1D => KEY_LCTRL,
-        0x38 => KEY_LALT,
+        0x38 => KEY_RALT,
+        0x5B => KEY_LSUPER,
+        0x5C => KEY_RSUPER,
+        0x5D => KEY_MENU,
         _ => 0,
     }
 }
@@ -81,8 +84,7 @@ const SPECIAL_KEYS: [(u8, u16, u8); 6] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Ps2EmergencyDecoder {
     e0_prefix: bool,
-    shift_held: bool,
-    ctrl_held: bool,
+    mods: u8,
     aux_buf: [u8; 4],
     aux_idx: u8,
     aux_has_wheel: bool,
@@ -95,8 +97,7 @@ impl Ps2EmergencyDecoder {
     pub const fn new_zero() -> Self {
         Self {
             e0_prefix: false,
-            shift_held: false,
-            ctrl_held: false,
+            mods: 0,
             aux_buf: [0; 4],
             aux_idx: 0,
             aux_has_wheel: false,
@@ -110,8 +111,8 @@ impl Ps2EmergencyDecoder {
         self.aux_has_wheel = has_wheel;
     }
 
-    /// Decode one PS/2 AUX byte into `(kind, buttons, wheel_vertical)` when scroll or buttons change.
-    pub fn decode_aux_byte(&mut self, byte: u8) -> Option<(PointerEventKind, u8, i16)> {
+    /// Decode one PS/2 AUX byte into `(kind, buttons, dx, dy, wheel_vertical)` on motion, scroll, or button edge.
+    pub fn decode_aux_byte(&mut self, byte: u8) -> Option<(PointerEventKind, u8, i16, i16, i16)> {
         let packet_len = 3 + u8::from(self.aux_has_wheel);
         if self.aux_idx == 0 && !ps2_aux_packet_valid_header(byte) {
             return None;
@@ -122,7 +123,19 @@ impl Ps2EmergencyDecoder {
             return None;
         }
         self.aux_idx = 0;
-        let buttons = self.aux_buf[0] & 0x07;
+        let b0 = self.aux_buf[0];
+        let buttons = b0 & 0x07;
+        let dx = if (b0 & 0x10) != 0 {
+            i16::from(self.aux_buf[1]) - 256
+        } else {
+            i16::from(self.aux_buf[1])
+        };
+        let raw_dy = if (b0 & 0x20) != 0 {
+            i16::from(self.aux_buf[2]) - 256
+        } else {
+            i16::from(self.aux_buf[2])
+        };
+        let dy = raw_dy.saturating_neg();
         let wheel_vertical = if self.aux_has_wheel {
             ps2_aux_decode_wheel(self.aux_buf[3], false).0
         } else {
@@ -130,15 +143,17 @@ impl Ps2EmergencyDecoder {
         };
         let buttons_changed = buttons != self.aux_prev_buttons;
         self.aux_prev_buttons = buttons;
-        if wheel_vertical == 0 && !buttons_changed {
+        if wheel_vertical == 0 && !buttons_changed && dx == 0 && dy == 0 {
             return None;
         }
         let kind = if wheel_vertical != 0 {
             PointerEventKind::Wheel
-        } else {
+        } else if buttons_changed && dx == 0 && dy == 0 {
             PointerEventKind::Button
+        } else {
+            PointerEventKind::Move
         };
-        Some((kind, buttons, wheel_vertical))
+        Some((kind, buttons, dx, dy, wheel_vertical))
     }
 
     /// Decode one PS/2 Set-1 scancode into `(keycode, modifiers, ascii)`.
@@ -151,25 +166,44 @@ impl Ps2EmergencyDecoder {
         self.e0_prefix = false;
         let released = (scancode & 0x80) != 0;
         let code = scancode & 0x7F;
-        if !extended && (code == 0x2A || code == 0x36) {
-            self.shift_held = !released;
-            return None;
-        }
-        if code == 0x1D {
-            self.ctrl_held = !released;
+        let mod_bit = if !extended && (code == 0x2A || code == 0x36) {
+            KEY_MOD_SHIFT
+        } else if code == 0x1D {
+            KEY_MOD_CTRL
+        } else if code == 0x38 {
+            KEY_MOD_ALT
+        } else if extended && (code == 0x5B || code == 0x5C) {
+            KEY_MOD_SUPER
+        } else {
+            0
+        };
+        if mod_bit != 0 {
+            if released {
+                self.mods &= !mod_bit;
+            } else {
+                self.mods |= mod_bit;
+            }
             return None;
         }
         if released {
             return None;
         }
-        let modifiers = (if self.shift_held { KEY_MOD_SHIFT } else { 0 })
-            | (if self.ctrl_held { KEY_MOD_CTRL } else { 0 });
+        let modifiers = self.mods;
         let (keycode, ascii) = if extended {
             let mapped = ps2_e0_scancode_to_keycode(code);
-            if mapped == 0 || mapped == KEY_ENTER || mapped == KEY_LCTRL || mapped == KEY_LALT {
+            if mapped == KEY_ENTER {
+                (KEY_ENTER, b'\n')
+            } else if mapped == 0
+                || mapped == KEY_LCTRL
+                || mapped == KEY_LALT
+                || mapped == KEY_RALT
+                || mapped == KEY_LSUPER
+                || mapped == KEY_RSUPER
+            {
                 return None;
+            } else {
+                (mapped, 0u8)
             }
-            (mapped, 0u8)
         } else {
             let mut special_match = None;
             for &(scan_key, keycode_val, ascii_val) in &SPECIAL_KEYS {
@@ -180,7 +214,10 @@ impl Ps2EmergencyDecoder {
             }
             match special_match {
                 Some(pair) => pair,
-                None => (u16::from(code), ps2_set1_to_ascii(code, self.shift_held)?),
+                None => (
+                    u16::from(code),
+                    ps2_set1_to_ascii(code, (modifiers & KEY_MOD_SHIFT) != 0)?,
+                ),
             }
         };
         Some((keycode, modifiers, ascii))

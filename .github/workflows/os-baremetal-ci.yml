@@ -56,6 +56,8 @@ jobs:
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-console-bin --bin os-console-bin -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
+            -p os-desktop-bin --bin os-desktop-bin -- -D warnings
+          cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-blkdrv-bin --bin os-blkdrv-bin -- -D warnings
           cargo rustc --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-kernel --bin os-kernel -- -C code-model=kernel -C relocation-model=static
@@ -63,6 +65,8 @@ jobs:
             -p os-sysd-bin --bin os-sysd-bin
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-console-bin --bin os-console-bin
+          cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
+            -p os-desktop-bin --bin os-desktop-bin
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-explorer-bin --bin os-explorer-bin
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \

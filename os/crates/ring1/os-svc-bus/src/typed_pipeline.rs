@@ -23,6 +23,7 @@ use crate::pipe_ops::{
 use crate::plumber::{PlumberDispatch, PlumberRouter};
 
 const PIPE_TABLE_SCHEMA_ID: u16 = 1;
+type PlumbCallback<'a> = &'a mut dyn FnMut((u32, u16), u32) -> Result<(), KernelErrorCode>;
 
 /// Bounded zero-heap Plan 9 strongly-typed pipeline (`<= 8` stages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +202,20 @@ impl Plan9TypedPipeline {
         Ok(())
     }
 
+    /// Apply a read-only Plan 9 pipeline directly onto `table` without plumber router dispatch.
+    pub fn execute_table_in_place_no_plumb(
+        &self,
+        table: &mut IdlResultTable,
+        freshness: DataFreshness,
+    ) -> Result<(), KernelErrorCode> {
+        if !freshness.is_computable() && self.stage_count > 0 {
+            return Err(KernelErrorCode::StalePolicyEpoch);
+        }
+        let plan = self.eval_stage_plan_inner(table, None)?;
+        apply_plan_in_place(table, &plan);
+        Ok(())
+    }
+
     /// Guarded in-place execution avoiding a 7.8 KiB temporary `IdlResultTable` on Ring 1's stack
     /// across all Plan 9 stages (`where`, `sort`, `select`, `limit`, `count`, `plumb`).
     pub fn execute_table_in_place_with_freshness<const R: usize, const E: usize>(
@@ -226,22 +241,47 @@ impl Plan9TypedPipeline {
         auth_domain: u32,
         sender_badge: u64,
     ) -> Result<PipeStagePlan, KernelErrorCode> {
+        self.eval_stage_plan_inner(
+            input,
+            Some(&mut |rule_id_ev, active_len| {
+                if let Some(router) = plumber.as_deref_mut() {
+                    let _ = router.dispatch_ref(
+                        rule_id_ev.0,
+                        auth_domain,
+                        sender_badge,
+                        0,
+                        0,
+                        active_len,
+                        &PlumberDispatch {
+                            event_kind: rule_id_ev.1,
+                            requires_approval: false,
+                            destructive: false,
+                            hops_so_far: 0,
+                        },
+                    )?;
+                }
+                Ok(())
+            }),
+        )
+    }
+
+    fn eval_stage_plan_inner(
+        &self,
+        input: &IdlResultTable,
+        mut on_plumb: Option<PlumbCallback<'_>>,
+    ) -> Result<PipeStagePlan, KernelErrorCode> {
         self.ensure_runnable()?;
         let total_rows = usize::from(input.row_count).min(IDL_MAX_TABLE_ROWS);
         let total_cols = usize::from(input.col_count).min(IDL_MAX_TABLE_COLS);
         let mut order = [0u8; IDL_MAX_TABLE_ROWS];
         let mut active_len = total_rows;
-        let mut r = 0usize;
-        while r < total_rows {
-            order[r] = r as u8;
-            r += 1;
+        for (r, slot) in order.iter_mut().take(total_rows).enumerate() {
+            *slot = r as u8;
         }
         let mut col_map = [0u8; IDL_MAX_TABLE_COLS];
         let mut out_cols = total_cols;
-        let mut c = 0usize;
-        while c < total_cols {
-            col_map[c] = c as u8;
-            c += 1;
+        for (c, slot) in col_map.iter_mut().take(total_cols).enumerate() {
+            *slot = c as u8;
         }
         let mut is_count_agg = false;
 
@@ -343,21 +383,8 @@ impl Plan9TypedPipeline {
                     rule_id,
                     event_kind,
                 } => {
-                    if let Some(router) = plumber.as_deref_mut() {
-                        let _ = router.dispatch_ref(
-                            *rule_id,
-                            auth_domain,
-                            sender_badge,
-                            0,
-                            0,
-                            active_len as u32,
-                            &PlumberDispatch {
-                                event_kind: *event_kind,
-                                requires_approval: false,
-                                destructive: false,
-                                hops_so_far: 0,
-                            },
-                        )?;
+                    if let Some(cb) = on_plumb.as_deref_mut() {
+                        cb((*rule_id, *event_kind), active_len as u32)?;
                     }
                 }
                 PipeStageSpec::FormatUnits { .. } => {}

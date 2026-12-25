@@ -31,6 +31,7 @@ mod mm {
 mod proc {
     pub mod context_switch;
     pub mod cpl3_table;
+    pub mod proc_lifecycle;
     pub mod waitset;
 }
 
@@ -42,9 +43,10 @@ mod baremetal_entry {
     use os_abi::compositor_abi::InitUserProcessDesc;
     use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SELFCHECK_OK};
     use os_abi::constants::{
-        ABI_PAGE_BYTES, KERN_BOOT_FLAG_HAS_BLKDRV, KERN_BOOT_FLAG_HAS_INIT_CONSOLE,
-        KERN_BOOT_FLAG_HAS_SYSD, KERN_BOOT_FLAG_INTERACTIVE_CONSOLE, KERN_BOOT_INFO_BLKDRV_OFF,
-        KERN_BOOT_INFO_SYSD_OFF, KERN_EXIT_CODE_KERNEL_CPL3_FAIL,
+        ABI_PAGE_BYTES, KERN_BOOT_FLAG_HAS_ACPI_SUMMARY, KERN_BOOT_FLAG_HAS_BLKDRV,
+        KERN_BOOT_FLAG_HAS_INIT_CONSOLE, KERN_BOOT_FLAG_HAS_SYSD,
+        KERN_BOOT_FLAG_INTERACTIVE_CONSOLE, KERN_BOOT_INFO_ACPI_SUMMARY_OFF,
+        KERN_BOOT_INFO_BLKDRV_OFF, KERN_BOOT_INFO_SYSD_OFF, KERN_EXIT_CODE_KERNEL_CPL3_FAIL,
         KERN_EXIT_CODE_KERNEL_HW_CAPS_FAIL, KERN_EXIT_CODE_KERNEL_INVALID_INFO,
         KERN_EXIT_CODE_KERNEL_NULL_INFO, KERN_EXIT_CODE_KERNEL_PANIC,
         KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL, KERN_EXIT_CODE_KERNEL_TSC_FAIL,
@@ -59,7 +61,7 @@ mod baremetal_entry {
         KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH, KERN_TAG_KERNEL_WX_FAIL,
         KERN_TAG_USER_CONSOLE_HALT_REQ, KERN_TAG_USER_CONSOLE_SELFCHECK_OK,
     };
-    use os_arch_x86_64::acpi::discover_acpi_boot_tables_hhdm;
+    use os_arch_x86_64::acpi::BootAcpiSummary;
     use os_arch_x86_64::cpu::{X86_CR0_WP, X86_EFER_NXE, X86_MSR_IA32_EFER};
     use os_arch_x86_64::{CpuFeatures, Uart16550};
 
@@ -78,6 +80,17 @@ mod baremetal_entry {
 
     #[cold]
     #[inline(never)]
+    pub(crate) fn halt_forever() -> ! {
+        loop {
+            // SAFETY: Halting CPU cleanly at CPL0.
+            unsafe {
+                asm!("cli", "hlt", options(nomem, nostack));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn qemu_debug_exit(code: u32) -> ! {
         // SAFETY: QEMU `isa-debug-exit` (`iobase=0xf4,iosize=0x04`) exits headless VM cleanly.
         unsafe {
@@ -88,12 +101,7 @@ mod baremetal_entry {
                 options(nomem, nostack)
             );
         }
-        loop {
-            // SAFETY: Halting CPU cleanly at CPL0 if `isa-debug-exit` is not attached.
-            unsafe {
-                asm!("cli", "hlt", options(nomem, nostack));
-            }
-        }
+        halt_forever()
     }
 
     #[cold]
@@ -101,6 +109,22 @@ mod baremetal_entry {
     fn fail_boot(tag: &str, code: u32) -> ! {
         log_com1(tag);
         qemu_debug_exit(code);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_if(cond: bool, tag: &str, code: u32) {
+        if cond {
+            fail_boot(tag, code);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_if(cond: bool, tag: &str) {
+        if cond {
+            log_com1(tag);
+        }
     }
 
     fn verify_linker_wx_boundaries() -> bool {
@@ -161,26 +185,32 @@ mod baremetal_entry {
     }
 
     #[cold]
+    #[inline(never)]
+    fn read_opt_user_desc(flags: u64, bit: u64, va: u64) -> Option<&'static InitUserProcessDesc> {
+        ((flags & bit) != 0 && va != 0).then(|| read_validated_user_desc(va))
+    }
+
+    #[cold]
     #[unsafe(no_mangle)]
     #[unsafe(link_section = ".text._start")]
     pub extern "sysv64" fn _start(boot_info_ptr: *const KernelBootInfo) -> ! {
         let serial = Uart16550::com1();
         serial.init();
-        if boot_info_ptr.is_null() {
-            fail_boot(
-                KERN_TAG_KERNEL_BOOT_NULL_INFO,
-                KERN_EXIT_CODE_KERNEL_NULL_INFO,
-            );
-        }
-        if !verify_linker_wx_boundaries() {
-            fail_boot(KERN_TAG_KERNEL_WX_FAIL, KERN_EXIT_CODE_KERNEL_WX_FAIL);
-        }
-        if !verify_cpu_wp_and_nxe() {
-            fail_boot(
-                KERN_TAG_KERNEL_CPU_SEC_FAIL,
-                KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL,
-            );
-        }
+        fail_if(
+            boot_info_ptr.is_null(),
+            KERN_TAG_KERNEL_BOOT_NULL_INFO,
+            KERN_EXIT_CODE_KERNEL_NULL_INFO,
+        );
+        fail_if(
+            !verify_linker_wx_boundaries(),
+            KERN_TAG_KERNEL_WX_FAIL,
+            KERN_EXIT_CODE_KERNEL_WX_FAIL,
+        );
+        fail_if(
+            !verify_cpu_wp_and_nxe(),
+            KERN_TAG_KERNEL_CPU_SEC_FAIL,
+            KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL,
+        );
         // SAFETY: Bootloader passes a non-null aligned pointer to a validated `KernelBootInfo`.
         let boot_info = unsafe { &*boot_info_ptr };
         // SAFETY: `KernelBootInfo` is `#[repr(C)]` 192 B with `header_crc32c` at offset 184.
@@ -201,39 +231,39 @@ mod baremetal_entry {
             && boot_info.mem_map_entries != 0
             && !os_abi::codec::is_all_zero(&boot_info.entropy_seed)
             && boot_crc == boot_info.header_crc32c;
-        if !valid {
-            fail_boot(
-                KERN_TAG_KERNEL_BOOT_INVALID,
-                KERN_EXIT_CODE_KERNEL_INVALID_INFO,
-            );
-        }
+        fail_if(
+            !valid,
+            KERN_TAG_KERNEL_BOOT_INVALID,
+            KERN_EXIT_CODE_KERNEL_INVALID_INFO,
+        );
         let features = CpuFeatures::detect();
         let cpu_caps = (features.bits() & u64::from(KERN_HW_CAP_ALL)) as u8;
-        if cpu_caps != boot_info.hw_caps_flags {
-            fail_boot(
-                KERN_TAG_KERNEL_HW_CAPS_MISMATCH,
-                KERN_EXIT_CODE_KERNEL_HW_CAPS_FAIL,
-            );
-        }
+        fail_if(
+            cpu_caps != boot_info.hw_caps_flags,
+            KERN_TAG_KERNEL_HW_CAPS_MISMATCH,
+            KERN_EXIT_CODE_KERNEL_HW_CAPS_FAIL,
+        );
         // SAFETY: Two consecutive RDTSC reads verify real hardware monotonic TSC progression.
         let (r0, r1) = unsafe { (core::arch::x86_64::_rdtsc(), core::arch::x86_64::_rdtsc()) };
-        if r1 < r0 {
-            fail_boot(
-                KERN_TAG_KERNEL_TSC_NONMONOTONIC,
-                KERN_EXIT_CODE_KERNEL_TSC_FAIL,
-            );
-        }
+        fail_if(
+            r1 < r0,
+            KERN_TAG_KERNEL_TSC_NONMONOTONIC,
+            KERN_EXIT_CODE_KERNEL_TSC_FAIL,
+        );
         log_com1(KERN_TAG_KERNEL_HW_SELFCHECK_OK);
         log_com1(KERN_TAG_KERNEL_HIGHER_HALF_OK);
 
-        // Discover real ACPI 2.0 tables (XSDT -> MADT/MCFG/DMAR/SRAT/FADT/HPET) via full 0..4 GiB HHDM.
-        // SAFETY: `os-boot-uefi` mapped full `[0, 4 GiB)` physical space under `boot_info.hhdm_offset`.
-        let acpi = unsafe {
-            discover_acpi_boot_tables_hhdm(
-                boot_info.acpi_or_dtb_phys,
-                boot_info.hhdm_offset,
-                HHDM_MAPPED_PHYS_LIMIT,
-            )
+        let boot_va = boot_info_ptr as u64;
+        // SAFETY: Caller verified `boot_info.boot_flags` and aligned `boot_info_ptr`.
+        let acpi = if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_ACPI_SUMMARY) != 0 {
+            // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
+            unsafe {
+                core::ptr::read(
+                    boot_va.wrapping_add(KERN_BOOT_INFO_ACPI_SUMMARY_OFF) as *const BootAcpiSummary
+                )
+            }
+        } else {
+            BootAcpiSummary::empty()
         };
         let lapic_phys =
             if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {
@@ -243,26 +273,27 @@ mod baremetal_entry {
             };
 
         // Bring up real GDT/TSS/IST/IDT/PAT-WC/SMEP/SMAP/APIC/SYSCALL + verify real CPL3 roundtrip!
-        let (mut arch, fb_desc, cpl3_tick) =
-            bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys);
-        if cpl3_tick == 0 {
-            fail_boot(KERN_TAG_KERNEL_CPL3_FAIL, KERN_EXIT_CODE_KERNEL_CPL3_FAIL);
-        }
+        let (fb_desc, cpl3_tick) = bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys);
+        fail_if(
+            cpl3_tick == 0,
+            KERN_TAG_KERNEL_CPL3_FAIL,
+            KERN_EXIT_CODE_KERNEL_CPL3_FAIL,
+        );
         log_com1(KERN_TAG_KERNEL_CPL3_SYSCALL_OK);
-        if fb_desc.is_some() {
-            log_com1(KERN_TAG_KERNEL_GOP_READY);
-        }
+        log_if(fb_desc.is_some(), KERN_TAG_KERNEL_GOP_READY);
 
         // Read validated init console descriptor early so PCIe/ACPI discovery populates Domain A Page 0 in 1 pass.
-        let init_desc_opt = ((boot_info.boot_flags & KERN_BOOT_FLAG_HAS_INIT_CONSOLE) != 0
-            && boot_info.init_bundle_phys != 0)
-            .then(|| {
-                read_validated_user_desc(
-                    boot_info
-                        .hhdm_offset
-                        .wrapping_add(boot_info.init_bundle_phys),
-                )
-            });
+        let init_desc_opt = read_opt_user_desc(
+            boot_info.boot_flags,
+            KERN_BOOT_FLAG_HAS_INIT_CONSOLE,
+            if boot_info.init_bundle_phys != 0 {
+                boot_info
+                    .hhdm_offset
+                    .wrapping_add(boot_info.init_bundle_phys)
+            } else {
+                0
+            },
+        );
         let portal_hhdm_opt =
             init_desc_opt.map(|d| boot_info.hhdm_offset.wrapping_add(d.shm_portal_phys));
 
@@ -287,9 +318,10 @@ mod baremetal_entry {
                 hw_ptr,
             );
         let acpi_flags = crate::boot::fw_snapshot::populate_firmware_snapshot(&acpi, fw_ptr);
-        if acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0 {
-            log_com1(KERN_TAG_KERNEL_ACPI_PCIE_OK);
-        }
+        log_if(
+            acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0,
+            KERN_TAG_KERNEL_ACPI_PCIE_OK,
+        );
 
         // Seed reusable Ring 0 buddy memory domains and bring up real SMP AP cores (`-smp N`).
         let (usable_pages, frame_base, frame_end, tramp_phys) = scan_usable_mem(boot_info);
@@ -304,34 +336,36 @@ mod baremetal_entry {
             tramp_phys,
             features,
             &acpi,
-            &mut arch,
         );
         let boot_ticks = u64::from(KERN_SELFCHECK_LOOP_TICKS);
 
         // Handoff to measured Ring 2 CPL3 fullscreen console (`\EFI\OS\CONSOLE.ELF`) if staged!
         if let (Some(init_desc), Some(portal_hhdm)) = (init_desc_opt, portal_hhdm_opt) {
-            let sysd_desc = ((boot_info.boot_flags & KERN_BOOT_FLAG_HAS_SYSD) != 0).then(|| {
-                read_validated_user_desc(
-                    (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_SYSD_OFF),
-                )
-            });
-            let blkdrv_desc =
-                ((boot_info.boot_flags & KERN_BOOT_FLAG_HAS_BLKDRV) != 0).then(|| {
-                    read_validated_user_desc(
-                        (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_BLKDRV_OFF),
-                    )
-                });
+            let sysd_desc = read_opt_user_desc(
+                boot_info.boot_flags,
+                KERN_BOOT_FLAG_HAS_SYSD,
+                (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_SYSD_OFF),
+            );
+            let blkdrv_desc = read_opt_user_desc(
+                boot_info.boot_flags,
+                KERN_BOOT_FLAG_HAS_BLKDRV,
+                (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_BLKDRV_OFF),
+            );
             let dual_active = sysd_desc.is_some();
-            let sysd_bytes = sysd_desc.map_or(0u64, |d| u64::from(d.image_bytes));
-            let blk_bytes = blkdrv_desc.map_or(0u64, |d| u64::from(d.image_bytes));
+            let mut b = 0u32;
+            if let Some(d) = sysd_desc {
+                b += d.image_bytes;
+            }
+            if let Some(d) = blkdrv_desc {
+                b += d.image_bytes;
+            }
             let blk_shm_hhdm = blkdrv_desc.map_or(0u64, |d| {
                 boot_info.hhdm_offset.wrapping_add(d.shm_portal_phys)
             });
             let committed_pages = (u64::from(init_desc.shm_total_bytes)
                 + u64::from(init_desc.image_bytes)
-                + sysd_bytes
-                + blk_bytes)
-                .div_ceil(ABI_PAGE_BYTES as u64);
+                + u64::from(b))
+            .div_ceil(ABI_PAGE_BYTES as u64);
             let disks_online = crate::drivers::vtd_blk::init_vtd_blk_authority(
                 boot_info.hhdm_offset,
                 blkdrv_desc.map_or(0, |d| d.page_table_root_phys),
@@ -372,18 +406,20 @@ mod baremetal_entry {
             if !unsafe { init_bridge(&facts) } {
                 qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
             }
-            if dual_active {
-                log_com1(KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH);
-            }
+            crate::proc::proc_lifecycle::init_boot_image_catalog(
+                boot_info_ptr as u64,
+                boot_info.boot_flags,
+            );
+            log_if(dual_active, KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH);
             log_com1(KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH);
-            if (boot_info.boot_flags & KERN_BOOT_FLAG_INTERACTIVE_CONSOLE) != 0 {
-                log_com1(KERN_TAG_KERNEL_INTERACTIVE_READY);
-            }
-            let exit_reason = if let Some(sysd) = sysd_desc {
+            log_if(
+                (boot_info.boot_flags & KERN_BOOT_FLAG_INTERACTIVE_CONSOLE) != 0,
+                KERN_TAG_KERNEL_INTERACTIVE_READY,
+            );
+            let exit_reason = match sysd_desc {
                 // SAFETY: `sysd`, `init_desc`, and optional `blkdrv_desc` were W^X audited by UEFI.
-                unsafe { launch_multi_cpl3(sysd, init_desc, blkdrv_desc, features) }
-            } else {
-                u64::MAX
+                Some(sysd) => unsafe { launch_multi_cpl3(sysd, init_desc, blkdrv_desc, features) },
+                None => u64::MAX,
             };
             if exit_reason == KERN_USER_EXIT_SELFCHECK_OK {
                 log_com1(KERN_TAG_USER_CONSOLE_SELFCHECK_OK);
@@ -394,8 +430,6 @@ mod baremetal_entry {
             }
             qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
         }
-
-        // Minimal kernel-only CI image without `\EFI\OS\CONSOLE.ELF`: exit cleanly after self-check.
         fail_boot(KERN_TAG_KERNEL_LOOP_OK, KERN_EXIT_CODE_OK);
     }
 
@@ -407,9 +441,8 @@ mod baremetal_entry {
 
 #[cfg(not(target_os = "none"))]
 fn main() {
-    use os_kernel::ClosedSyscallOp;
     for op in 1u64..=24 {
-        assert!(ClosedSyscallOp::from_u64(op).is_some());
+        assert!(os_kernel::ClosedSyscallOp::from_u64(op).is_some());
     }
-    assert_eq!(ClosedSyscallOp::from_u64(25), None);
+    assert_eq!(os_kernel::ClosedSyscallOp::from_u64(25), None);
 }

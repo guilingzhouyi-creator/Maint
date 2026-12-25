@@ -195,3 +195,24 @@ fn render_watchdog_ignores_voluntary_idle_sleep_even_across_large_tsc_gaps() {
     assert_eq!(d_frozen.state, RenderWatchdogState::L2RerenderForced);
     assert_eq!(d_frozen.action, RenderWatchdogAction::ForceFullRerender);
 }
+
+#[test]
+fn render_watchdog_reset_for_client_prevents_false_alarm_on_portal_switch() {
+    let old_hb = StreamRenderHeartbeat::new();
+    old_hb.pulse_loop(100, 0);
+    let mut wd = RenderLivenessWatchdog::new(RenderWatchdogConfig::DEFAULT_INTERACTIVE);
+    let escalated = wd.poll_heartbeat(&old_hb, 100 + 30_000_000_000);
+    assert_eq!(escalated.state, RenderWatchdogState::L3RestartRequired);
+
+    // Transition to a newly spawned fullscreen console portal on slot 3: reset clears stale L3.
+    let new_hb = StreamRenderHeartbeat::new();
+    let switch_tick = 35_000_000_000u64;
+    new_hb.pulse_loop(switch_tick, 0);
+    new_hb.set_idle_sleeping(true);
+    wd.reset_for_client(switch_tick);
+    assert_eq!(wd.state(), RenderWatchdogState::Healthy);
+
+    let after = wd.poll_heartbeat(&new_hb, switch_tick + 50_000_000_000);
+    assert_eq!(after.state, RenderWatchdogState::Healthy);
+    assert_eq!(after.action, RenderWatchdogAction::None);
+}

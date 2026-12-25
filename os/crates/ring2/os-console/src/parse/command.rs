@@ -77,7 +77,8 @@ const fn build_char_class_lut() -> [u8; 256] {
 
 const CHAR_CLASS_LUT: [u8; 256] = build_char_class_lut();
 
-#[inline(always)]
+#[cfg_attr(not(target_os = "none"), inline(always))]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() || bytes.len() > 20 {
         return None;
@@ -100,7 +101,8 @@ fn parse_ascii_u16(bytes: &[u8]) -> Option<u16> {
 }
 
 /// Scan raw input for forbidden shell metacharacters or terminal/ANSI control characters (LUT).
-#[inline]
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn scan_forbidden_chars(input: &str) -> Result<(), ConsoleParseError> {
     let bytes = input.as_bytes();
     let mut idx = 0usize;
@@ -136,7 +138,8 @@ pub fn parse_byte_size(raw: &str) -> Option<u64> {
     os_abi::units::parse_byte_size(raw.as_bytes())
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_os = "none"), inline(always))]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn next_token_span<'a>(
     bytes: &'a [u8],
     cursor: &mut usize,
@@ -191,7 +194,8 @@ fn finalize_err_with_tail_scan(
 }
 
 /// Single-pass fused tokenizer + forbidden-char LUT scanner (zero double scan on happy path).
-#[inline(always)]
+#[cfg_attr(not(target_os = "none"), inline(always))]
+#[cfg_attr(target_os = "none", inline(never))]
 fn next_token_checked<'a>(
     bytes: &'a [u8],
     cursor: &mut usize,

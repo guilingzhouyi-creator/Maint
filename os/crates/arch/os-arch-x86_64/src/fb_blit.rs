@@ -82,6 +82,9 @@ pub struct WcBlitTarget {
     pub width_px: usize,
     pub height_px: usize,
     pub band_y_origin: usize,
+    /// Screen-space `(x, y)` origin of the client's local surface (`(0, 0)` for full-screen).
+    pub src_origin_x: usize,
+    pub src_origin_y: usize,
 }
 
 /// Drain x86_64 Write-Combining store buffers cleanly to VRAM (`sfence`).
@@ -118,6 +121,8 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
         width_px,
         height_px,
         band_y_origin,
+        src_origin_x,
+        src_origin_y,
     } = target;
     if dst_fb_va == 0 || !dst_fb_va.is_multiple_of(4) || dst_len_bytes < 4 {
         return Err(KernelErrorCode::InvalidField);
@@ -130,26 +135,22 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
     let ry = usize::from(clipped.y);
     let rw = usize::from(clipped.width);
     let rh = usize::from(clipped.height);
-    if ry < band_y_origin {
+    let src_y_base = src_origin_y.saturating_add(band_y_origin);
+    if rx < src_origin_x || ry < src_y_base {
         return Err(KernelErrorCode::Overrun);
     }
-    let max_px = dst_len_bytes / 4;
-    let last_src_y = (ry - band_y_origin) + (rh - 1);
-    let last_dst_y = ry + (rh - 1);
-    let last_src_end = last_src_y
-        .checked_mul(src_stride_px)
-        .and_then(|v| v.checked_add(rx))
-        .and_then(|v| v.checked_add(rw))
-        .ok_or(KernelErrorCode::InvalidLength)?;
-    let last_dst_end = last_dst_y
-        .checked_mul(dst_stride_px)
-        .and_then(|v| v.checked_add(rx))
-        .and_then(|v| v.checked_add(rw))
-        .ok_or(KernelErrorCode::InvalidLength)?;
-    if last_dst_end > max_px || last_src_end > src_pixels.len() {
+    let src_x = rx - src_origin_x;
+    let src_y0 = ry - src_y_base;
+    let last_dst = (ry + rh - 1)
+        .saturating_mul(dst_stride_px)
+        .saturating_add(rx + rw);
+    let last_src = (src_y0 + rh - 1)
+        .saturating_mul(src_stride_px)
+        .saturating_add(src_x + rw);
+    if last_dst > dst_len_bytes / 4 || last_src > src_pixels.len() {
         return Err(KernelErrorCode::Overrun);
     }
-    let mut src_off = (ry - band_y_origin) * src_stride_px + rx;
+    let mut src_off = src_y0 * src_stride_px + src_x;
     let mut dst_off = ry * dst_stride_px + rx;
     for _ in 0..rh {
         // SAFETY: Endpoint bounds for row `rh - 1` were checked above; every row

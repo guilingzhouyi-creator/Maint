@@ -5,22 +5,16 @@
 use core::ffi::c_void;
 
 use os_abi::blkdrv_shm::{BLKDRV_SHM_BYTES, BlkDrvPortal};
+use os_abi::boot_image_catalog::{
+    BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP, BootImageCatalog, BootImageEntry,
+};
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE,
+    CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_DESKTOP_SHELL,
+    CONSOLE_PORTAL_FLAG_DEV_MODE, CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE,
     CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeader, InitUserProcessDesc,
 };
-use os_abi::constants::{
-    ABI_PAGE_BYTES, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL,
-    KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
-    KERN_CONSOLE_SHM_IDL_BUF_BYTES, KERN_CONSOLE_SHM_IDL_REP_OFF, KERN_CONSOLE_SHM_IDL_REQ_OFF,
-    KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS, KERN_CONSOLE_SHM_SURFACE_OFF,
-    KERN_DRV_BLK_MAX_IMAGE_BYTES, KERN_DRV_BLK_STACK_GUARD_VA, KERN_DRV_BLK_STACK_PAGES,
-    KERN_HHDM_OFFSET, KERN_RING1_SYSD_MAX_IMAGE_BYTES, KERN_RING1_SYSD_STACK_GUARD_VA,
-    KERN_RING1_SYSD_STACK_PAGES, KERN_USER_CONSOLE_MAX_IMAGE_BYTES, KERN_USER_CONSOLE_SHM_VA,
-    KERN_USER_CONSOLE_STACK_GUARD_VA, KERN_USER_CONSOLE_STACK_PAGES, SVC_PRINCIPAL_HUMAN_CLI,
-    SVC_TIER_MAX, UI_PIXEL_FMT_BGRX8888,
-};
+use os_abi::constants::*;
 use os_abi::crypto::sha256;
 use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::error::KernelErrorCode;
@@ -37,11 +31,14 @@ use super::uefi_fs::{
     EfiBootServices, alloc_zeroed_pages, ascii_to_utf16z, free_pages, read_esp_file,
 };
 
-/// Result of staging optional Ring 1 `SYSD.ELF`, Ring 2 `CONSOLE.ELF`, and isolated `BLKDRV.ELF`.
+/// Result of staging optional Ring 1 `SYSD.ELF`, initial Ring 2 (`CONSOLE.ELF` or `DESKTOP.ELF`),
+/// isolated `BLKDRV.ELF`, and measured read-only `BootImageCatalog`.
 pub struct MultiCpl3Staged {
     pub sysd: Option<InitUserProcessDesc>,
     pub console: Option<InitUserProcessDesc>,
     pub blkdrv: Option<InitUserProcessDesc>,
+    pub image_catalog: Option<BootImageCatalog>,
+    pub desktop_active: bool,
 }
 
 struct EspPagesGuard {
@@ -73,11 +70,14 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
     kernel_entry_vaddr: u64,
     kernel_sha256: &[u8; 32],
     gop_fb: Option<&BootFramebufferDesc>,
-    interactive_mode: bool,
+    boot_mode: u8,
 ) -> Result<MultiCpl3Staged, KernelErrorCode> {
     const CONSOLE_PATH: [u16; 20] = ascii_to_utf16z(b"\\EFI\\OS\\CONSOLE.ELF");
+    const DESKTOP_PATH: [u16; 20] = ascii_to_utf16z(b"\\EFI\\OS\\DESKTOP.ELF");
     const SYSD_PATH: [u16; 17] = ascii_to_utf16z(b"\\EFI\\OS\\SYSD.ELF");
     const BLKDRV_PATH: [u16; 19] = ascii_to_utf16z(b"\\EFI\\OS\\BLKDRV.ELF");
+    let (dev_mode, mode_kind) = ((boot_mode & 0x80) != 0, boot_mode & 0x7F);
+    let (interactive_mode, desktop_requested) = (mode_kind != 0, mode_kind == 2);
 
     let load_opt = |path: &[u16], max_pages: usize| -> Option<(u64, usize, EspPagesGuard)> {
         // SAFETY: Optional measured CPL3 ELF read from ESP before ExitBootServices.
@@ -101,11 +101,27 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
             sysd: None,
             console: None,
             blkdrv: None,
+            image_catalog: None,
+            desktop_active: false,
         });
     };
     // SAFETY: `read_esp_file` populated `con_len` bytes at `con_phys`.
     let con_bytes = unsafe { core::slice::from_raw_parts(con_phys as *const u8, con_len) };
     let con_parsed = parse_and_validate_user_elf64(con_bytes)?;
+
+    let desk_opt = load_opt(
+        &DESKTOP_PATH,
+        KERN_USER_DESKTOP_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
+    );
+    let desk_loaded = match &desk_opt {
+        Some((d_phys, d_len, _)) => {
+            // SAFETY: `read_esp_file` populated `d_len` bytes at `d_phys`.
+            let d_bytes = unsafe { core::slice::from_raw_parts(*d_phys as *const u8, *d_len) };
+            Some((d_bytes, parse_and_validate_user_elf64(d_bytes)?))
+        }
+        None => None,
+    };
+    let desktop_active = desktop_requested && desk_loaded.is_some();
 
     let sysd_opt = load_opt(&SYSD_PATH, KERN_RING1_SYSD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES);
     let sysd_loaded = match &sysd_opt {
@@ -129,9 +145,13 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
 
     let (fb_w, fb_h, fb_stride, px_fmt, surf_bytes, has_gop) = match gop_fb {
         Some(fb) => {
-            // Allocate L2-cache-hot 64px (4 text rows) band staging buffer (`256 KiB` @ 1024px /
-            // `320 KiB` @ 1280px) instead of a 3.00 MiB full-screen shadow framebuffer.
-            let band_h = fb.height.min(KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX);
+            // Allocate L2-cache-hot band staging buffer (64px @ <=2K, 32px @ 4K -> <= 480 KiB).
+            let max_band = if fb.stride_pixels >= 3200 {
+                32
+            } else {
+                KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX
+            };
+            let band_h = fb.height.min(max_band);
             (
                 fb.width,
                 fb.height,
@@ -195,10 +215,20 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
         CONSOLE_PORTAL_FLAG_INTERACTIVE
     } else {
         CONSOLE_PORTAL_FLAG_SELFCHECK
+    } | if has_gop {
+        CONSOLE_PORTAL_FLAG_HAS_GOP | CONSOLE_PORTAL_FLAG_BAND_STAGING
+    } else {
+        0
+    } | if desktop_active {
+        CONSOLE_PORTAL_FLAG_DESKTOP_SHELL
+    } else {
+        0
+    } | if dev_mode {
+        CONSOLE_PORTAL_FLAG_DEV_MODE
+    } else {
+        0
     };
-    if has_gop {
-        portal_flags |= CONSOLE_PORTAL_FLAG_HAS_GOP | CONSOLE_PORTAL_FLAG_BAND_STAGING;
-    }
+    let _ = &mut portal_flags;
     let portal_hdr = ConsoleShmPortalHeader {
         magic: 0,
         abi_version: 0,
@@ -297,9 +327,25 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
         None
     };
 
-    // SAFETY: `bs` valid; builds isolated Ring 2 PML4 #2 (zero SYSD/BLKDRV mappings!).
-    let console_desc = unsafe {
-        build_isolated_cpl3_desc(bs, sink, &build_ctx, con_bytes, &con_parsed, &CON_LAYOUT)?
+    let console_desc = if let (true, Some((d_bytes, d_parsed))) = (desktop_active, &desk_loaded) {
+        const DESK_LAYOUT: Cpl3ImageLayout = Cpl3ImageLayout {
+            stack_guard_va: KERN_USER_DESKTOP_STACK_GUARD_VA,
+            stack_pages: KERN_USER_DESKTOP_STACK_PAGES as u16,
+            domain_id: DOMAIN_CONSOLE,
+            asid: 2,
+            realm: ProcessRealm::UserSession,
+            pid: 2,
+            map_ring1_private: false,
+            map_console_shm: true,
+            map_blkdrv_shm: false,
+        };
+        // SAFETY: `bs` valid; builds isolated Ring 2 Desktop Shell PML4 #2.
+        unsafe { build_isolated_cpl3_desc(bs, sink, &build_ctx, d_bytes, d_parsed, &DESK_LAYOUT)? }
+    } else {
+        // SAFETY: `bs` valid; builds isolated Ring 2 Console PML4 #2 (zero SYSD/BLKDRV mappings!).
+        unsafe {
+            build_isolated_cpl3_desc(bs, sink, &build_ctx, con_bytes, &con_parsed, &CON_LAYOUT)?
+        }
     };
 
     let blkdrv_desc = if let Some((b_bytes, b_parsed)) = blk_loaded {
@@ -311,9 +357,89 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
         None
     };
 
+    // Stage pre-verified zero-copy RO/RX segment templates into HHDM for dynamic `SpawnFromImage`.
+    let mut catalog = BootImageCatalog::empty();
+    let stage_template = |image_id: u16,
+                          realm: ProcessRealm,
+                          stack_guard_va: u64,
+                          stack_pages: u16,
+                          bytes: &[u8],
+                          parsed: &os_boot_uefi::Elf64ParsedImage|
+     -> Result<BootImageEntry, KernelErrorCode> {
+        let mut ent = BootImageEntry {
+            image_id,
+            default_realm: realm as u8,
+            flags: 0,
+            domain_id: DOMAIN_CONSOLE,
+            stack_pages,
+            entry_vaddr: parsed.entry_vaddr,
+            stack_guard_va,
+            ..BootImageEntry::EMPTY
+        };
+        let hash = sha256(bytes);
+        ent.image_hash_lo = u64::from_le_bytes([
+            hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+        ]);
+        for idx in 0..parsed.load_count {
+            let seg = parsed.load_segments[idx];
+            let seg_va = seg.vaddr & !(ABI_PAGE_BYTES as u64 - 1);
+            let page_off = (seg.vaddr & (ABI_PAGE_BYTES as u64 - 1)) as usize;
+            let pages = page_off
+                .saturating_add(seg.mem_len as usize)
+                .div_ceil(ABI_PAGE_BYTES);
+            if (seg.flags & os_abi::boot_handoff::ELF_PF_W) != 0 {
+                (ent.rw_vaddr, ent.rw_pages) = (seg_va, pages as u16);
+                continue;
+            }
+            // SAFETY: Allocates immutable 4 KiB-aligned RO/RX template pages before ExitBootServices.
+            let phys = unsafe { alloc_zeroed_pages(bs, pages, false)? };
+            let flen = seg.file_len as usize;
+            if flen > 0 {
+                let foff = parsed.file_offsets[idx] as usize;
+                // SAFETY: Bounds validated by ELF64 parser.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr().add(foff),
+                        (phys as *mut u8).add(page_off),
+                        flen,
+                    )
+                };
+            }
+            if (seg.flags & os_abi::boot_handoff::ELF_PF_X) != 0 {
+                (ent.rx_vaddr, ent.rx_phys, ent.rx_pages) = (seg_va, phys, pages as u16);
+            } else {
+                (ent.ro_vaddr, ent.ro_phys, ent.ro_pages) = (seg_va, phys, pages as u16);
+            }
+        }
+        Ok(ent)
+    };
+    if let Ok(e) = stage_template(
+        BOOT_IMAGE_ID_CONSOLE,
+        ProcessRealm::UserApplication,
+        KERN_USER_CONSOLE_STACK_GUARD_VA,
+        KERN_USER_CONSOLE_STACK_PAGES as u16,
+        con_bytes,
+        &con_parsed,
+    ) {
+        let _ = catalog.push(e);
+    }
+    if let Some((b, ref p)) = desk_loaded
+        && let Ok(e) = stage_template(
+            BOOT_IMAGE_ID_DESKTOP,
+            ProcessRealm::UserSession,
+            KERN_USER_DESKTOP_STACK_GUARD_VA,
+            KERN_USER_DESKTOP_STACK_PAGES as u16,
+            b,
+            p,
+        )
+    {
+        let _ = catalog.push(e);
+    }
     Ok(MultiCpl3Staged {
         sysd: sysd_desc,
         console: Some(console_desc),
         blkdrv: blkdrv_desc,
+        image_catalog: Some(catalog.seal()),
+        desktop_active,
     })
 }

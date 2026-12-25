@@ -5,6 +5,7 @@ pub mod batch_ipc;
 pub mod bus_frame;
 pub mod bus_payload;
 pub mod bus_reply;
+pub mod client_mailbox;
 pub mod console_shm;
 pub mod descriptors;
 pub mod fast_ipc;
@@ -14,6 +15,7 @@ pub mod operation_abi;
 pub mod pipe_stage_abi;
 pub mod pipeline_abi;
 pub(crate) mod plan_fsm;
+pub mod public_notify;
 pub mod service_channel;
 pub mod upcall_abi;
 

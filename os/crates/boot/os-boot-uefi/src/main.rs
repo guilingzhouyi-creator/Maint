@@ -1,13 +1,6 @@
 //! Bare-metal `x86_64-unknown-uefi` PE32+ bootloader (`os-boot-uefi.efi`).
-//!
-//! Live QEMU+OVMF measured boot flow:
-//! 1. Initialize COM1 UART16550 & run A/B anti-rollback + CRC32C/Rescue self-test
-//! 2. Load real `\EFI\OS\KERNEL.ELF` via UEFI `LoadedImage` -> `SimpleFileSystem` -> `File`
-//! 3. Verify SHA-256 + ELF64 W^X PHDRs + entry-in-`.text` -> emit `OS_BOOT_UEFI_ELF_LOADED`
-//! 4. Build 4-level higher-half PML4 (unmapped null `0x0`, unmapped stack guard, strict W^X)
-//!    and verify via independent `audit_page_tables_strict` -> emit `OS_BOOT_UEFI_PT_AUDITED`
-//! 5. Run `GetMemoryMap` -> `ExitBootServices` MapKey retry -> seal `KernelBootInfo`
-//! 6. Enable `CR0.WP`/`EFER.NXE`, switch `CR3`, and jump to `os-kernel::_start`!
+//! Measured boot: UART16550 -> load/verify `\EFI\OS\KERNEL.ELF` + CPL3 bundle -> strict W^X
+//! higher-half PML4 audit -> `ExitBootServices` -> seal `KernelBootInfo` -> jump to `_start`.
 
 #![cfg_attr(target_os = "uefi", no_std)]
 #![cfg_attr(target_os = "uefi", no_main)]
@@ -25,6 +18,7 @@ mod uefi_proto;
 #[cfg(target_os = "uefi")]
 mod uefi_trampoline;
 
+#[cfg(not(target_os = "uefi"))]
 use os_boot_uefi::run_boot_loader_selftest;
 
 #[cfg(target_os = "uefi")]
@@ -35,40 +29,19 @@ mod uefi_runtime {
     use os_abi::arch_port::PagePerms;
     use os_abi::boot::{BootRingTable, MemoryMapEntry};
     use os_abi::boot_handoff::normalize_memory_map;
+    use os_abi::boot_image_catalog::BootImageCatalog;
     use os_abi::boot_info::{FirmwareAttest, KernelBootInfo};
     use os_abi::compositor_abi::InitUserProcessDesc;
-    use os_abi::constants::{
-        ABI_BOOT_MAGIC, ABI_CRLF, ABI_FW_ATTEST_MAGIC, ABI_PAGE_BYTES, ABI_PAGE_SHIFT_4K,
-        ABI_VERSION, KERN_ARCH_X86_64, KERN_BOOT_FLAG_HAS_BLKDRV, KERN_BOOT_FLAG_HAS_FRAMEBUFFER,
-        KERN_BOOT_FLAG_HAS_INIT_CONSOLE, KERN_BOOT_FLAG_HAS_SYSD,
-        KERN_BOOT_FLAG_INTERACTIVE_CONSOLE, KERN_BOOT_FLAG_SELFCHECK_EXIT,
-        KERN_BOOT_FLAG_STRICT_ABI, KERN_BOOT_FLAG_ZERO_PTY, KERN_BOOT_INFO_ACPI_FALLBACK_OFF,
-        KERN_BOOT_INFO_ATTEST_OFF, KERN_BOOT_INFO_BLKDRV_OFF, KERN_BOOT_INFO_CMD_RING_OFF,
-        KERN_BOOT_INFO_FB_OFF, KERN_BOOT_INFO_INIT_OFF, KERN_BOOT_INFO_RING_TABLE_OFF,
-        KERN_BOOT_INFO_ROOT_CNODE_OFF, KERN_BOOT_INFO_SYSD_OFF, KERN_BOOT_INFO_TOPO_OFF,
-        KERN_BOOT_PT_POOL_PAGES, KERN_EXIT_CODE_ALLOC_FAIL, KERN_EXIT_CODE_BOOT_PANIC,
-        KERN_EXIT_CODE_BS_FAIL, KERN_EXIT_CODE_ELF_FAIL, KERN_EXIT_CODE_EXIT_BS_FAIL,
-        KERN_EXIT_CODE_FS_FAIL, KERN_EXIT_CODE_H0_FAIL, KERN_EXIT_CODE_PT_AUDIT_FAIL,
-        KERN_EXIT_CODE_PT_FAIL, KERN_HHDM_OFFSET, KERN_HW_CAP_ALL, KERN_KERNEL_STACK_BASE_VA,
-        KERN_KERNEL_STACK_GUARD_VA, KERN_KERNEL_STACK_PAGES, KERN_PAGE_PERM_READ,
-        KERN_PAGE_PERM_WRITE, KERN_QEMU_DEBUG_EXIT_PORT, KERN_TAG_BOOT_ACPI_OK,
-        KERN_TAG_BOOT_BLKDRV_LOADED, KERN_TAG_BOOT_CONSOLE_LOADED, KERN_TAG_BOOT_ELF_LOADED,
-        KERN_TAG_BOOT_ERR_ALLOC, KERN_TAG_BOOT_ERR_BS, KERN_TAG_BOOT_ERR_ELF,
-        KERN_TAG_BOOT_ERR_EXIT, KERN_TAG_BOOT_ERR_FS, KERN_TAG_BOOT_ERR_PT,
-        KERN_TAG_BOOT_ERR_PT_AUDIT, KERN_TAG_BOOT_GOP_OK, KERN_TAG_BOOT_H0_FAIL,
-        KERN_TAG_BOOT_H0_OK, KERN_TAG_BOOT_PANIC, KERN_TAG_BOOT_PT_AUDITED,
-        KERN_TAG_BOOT_SYSD_LOADED, KERN_UEFI_DEFAULT_POLICY_LABEL,
-    };
+    use os_abi::constants::*;
     use os_abi::crypto::sha256;
     use os_abi::display_abi::BootFramebufferDesc;
-    use os_arch_x86_64::{CpuFeatures, Uart16550};
+    use os_arch_x86_64::{CpuFeatures, Uart16550, crc32c_gpr};
     use os_boot_uefi::{PageTableBuilder, audit_page_tables_strict, parse_and_validate_elf64};
 
-    use super::run_boot_loader_selftest;
     use super::uefi_cpl3::{map_parsed_elf_segments, stage_multi_cpl3_bundle};
     use super::uefi_fs::{
-        EfiSystemTable, alloc_zeroed_pages, check_interactive_boot_cfg,
-        fetch_memmap_and_exit_boot_services, find_acpi20_rsdp, load_kernel_elf_from_esp,
+        EfiSystemTable, alloc_zeroed_pages, fetch_memmap_and_exit_boot_services, find_acpi20_rsdp,
+        load_kernel_elf_from_esp, read_boot_mode_cfg,
     };
     use super::uefi_gop::{acquire_uefi_gop, map_framebuffer_wc, stage_and_map_cpl3_selftest};
     use super::uefi_trampoline::{PhysPoolFrameSink, switch_cr3_and_jump_higher_half};
@@ -101,7 +74,9 @@ mod uefi_runtime {
     pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_void) -> usize {
         let serial = Uart16550::com1();
         serial.init();
-        if !run_boot_loader_selftest() || system_table.is_null() {
+        if system_table.is_null()
+            || crc32c_gpr(b"123456789") != os_abi::constants::CRC32C_RFC3720_CHECK_VALUE
+        {
             fail_tag(&serial, KERN_TAG_BOOT_H0_FAIL, KERN_EXIT_CODE_H0_FAIL);
         }
         serial.write_str(KERN_TAG_BOOT_H0_OK);
@@ -117,13 +92,15 @@ mod uefi_runtime {
         if real_acpi_rsdp.is_some() {
             serial.write_str(KERN_TAG_BOOT_ACPI_OK);
         }
+        // SAFETY: Optional `\EFI\OS\BOOTMODE.CFG` toggle (`0=SELFCHECK`, `1=INTERACTIVE`, `2=DESKTOP [WxH] [DEV|PROD]`).
+        let (raw_boot_mode, req_w, req_h) = unsafe { read_boot_mode_cfg(image_handle, bs) };
+        let dev_boot_mode = (raw_boot_mode & 0x80) != 0;
+        let boot_mode = raw_boot_mode & 0x7F;
         // SAFETY: Acquire optional 32bpp UEFI GOP linear framebuffer before `ExitBootServices`.
-        let gop_fb = unsafe { acquire_uefi_gop(bs) };
+        let gop_fb = unsafe { acquire_uefi_gop(bs, boot_mode == 2, req_w, req_h) };
         if gop_fb.is_some() {
             serial.write_str(KERN_TAG_BOOT_GOP_OK);
         }
-        // SAFETY: Optional `\EFI\OS\BOOTMODE.CFG` toggle for live interactive console vs CI self-check.
-        let interactive_mode = unsafe { check_interactive_boot_cfg(image_handle, bs) };
 
         // 1. Load real `\EFI\OS\KERNEL.ELF` from ESP (up to 192 pages = 768 KiB).
         // SAFETY: `image_handle` and `bs` are valid before `ExitBootServices`.
@@ -227,7 +204,7 @@ mod uefi_runtime {
                 parsed.entry_vaddr,
                 &kernel_sha256,
                 gop_fb.as_ref(),
-                interactive_mode,
+                raw_boot_mode,
             )
         } {
             Ok(staged) => {
@@ -247,6 +224,8 @@ mod uefi_runtime {
         let init_sysd_desc = multi_cpl3.sysd;
         let init_console_desc = multi_cpl3.console;
         let init_blkdrv_desc = multi_cpl3.blkdrv;
+        let image_catalog = multi_cpl3.image_catalog;
+        let desktop_active = multi_cpl3.desktop_active;
         if audit_page_tables_strict(
             &sink,
             pml4_phys,
@@ -315,11 +294,17 @@ mod uefi_runtime {
             )
         });
         let mut boot_flags = KERN_BOOT_FLAG_ZERO_PTY | KERN_BOOT_FLAG_STRICT_ABI;
-        boot_flags |= if interactive_mode {
+        boot_flags |= if boot_mode != 0 {
             KERN_BOOT_FLAG_INTERACTIVE_CONSOLE
         } else {
             KERN_BOOT_FLAG_SELFCHECK_EXIT
         };
+        if desktop_active {
+            boot_flags |= KERN_BOOT_FLAG_DESKTOP_SESSION;
+        }
+        if image_catalog.is_some() {
+            boot_flags |= KERN_BOOT_FLAG_HAS_IMAGE_CATALOG;
+        }
         if gop_fb.is_some() {
             boot_flags |= KERN_BOOT_FLAG_HAS_FRAMEBUFFER;
         }
@@ -331,6 +316,16 @@ mod uefi_runtime {
         }
         if init_blkdrv_desc.is_some() {
             boot_flags |= KERN_BOOT_FLAG_HAS_BLKDRV;
+        }
+        // SAFETY: UEFI identity-maps `[0, 4 GiB)` physical space prior to CR3 switch.
+        let acpi_summary = real_acpi_rsdp.map(|rsdp| unsafe {
+            os_arch_x86_64::acpi::discover_acpi_boot_tables_hhdm(rsdp, 0, 4u64 << 30)
+        });
+        if acpi_summary.is_some() {
+            boot_flags |= KERN_BOOT_FLAG_HAS_ACPI_SUMMARY;
+        }
+        if dev_boot_mode {
+            boot_flags |= os_abi::constants::KERN_BOOT_FLAG_DEV_MODE;
         }
         let boot_info = KernelBootInfo {
             magic: ABI_BOOT_MAGIC,
@@ -381,23 +376,35 @@ mod uefi_runtime {
             if let Some(fb) = gop_fb {
                 core::ptr::write(fb_desc_phys as *mut BootFramebufferDesc, fb);
             }
-            if let Some(init_desc) = init_console_desc {
-                core::ptr::write(init_desc_phys as *mut InitUserProcessDesc, init_desc);
+            if let Some(d) = init_console_desc {
+                core::ptr::write(init_desc_phys as *mut InitUserProcessDesc, d);
             }
-            if let Some(sysd_desc) = init_sysd_desc {
+            if let Some(d) = init_sysd_desc {
                 core::ptr::write(
                     (boot_info_phys + KERN_BOOT_INFO_SYSD_OFF) as *mut InitUserProcessDesc,
-                    sysd_desc,
+                    d,
                 );
             }
-            if let Some(blkdrv_desc) = init_blkdrv_desc {
+            if let Some(d) = init_blkdrv_desc {
                 core::ptr::write(
                     (boot_info_phys + KERN_BOOT_INFO_BLKDRV_OFF) as *mut InitUserProcessDesc,
-                    blkdrv_desc,
+                    d,
+                );
+            }
+            if let Some(c) = image_catalog {
+                core::ptr::write(
+                    (boot_info_phys + KERN_BOOT_INFO_IMAGE_CATALOG_OFF) as *mut BootImageCatalog,
+                    c,
+                );
+            }
+            if let Some(a) = acpi_summary {
+                core::ptr::write(
+                    (boot_info_phys + KERN_BOOT_INFO_ACPI_SUMMARY_OFF)
+                        as *mut os_arch_x86_64::acpi::BootAcpiSummary,
+                    a,
                 );
             }
         }
-
         // 6. Switch CR3 to audited W^X higher-half page tables and jump to `os-kernel::_start`.
         let stack_top =
             KERN_KERNEL_STACK_BASE_VA + (KERN_KERNEL_STACK_PAGES * ABI_PAGE_BYTES) as u64 - 16;

@@ -1,6 +1,6 @@
 # GateOS 终端命令输出、类型记录与诊断
 
-设计补充 · 源码基线 `eaa6250b` · 依据 Native Console 0.1.0 三张 QEMU 截图。截图没有构建标识，只用来固定交互场景。截图只展示现有全屏客户端。正常模式由未来常驻桌面按需激活终端，见[生命周期主规范](TERMINAL_LIFECYCLE.md)。以下行为和状态名均为提案，不变更 ABI。操作语义见[命令解释器](CONSOLE_ARCHITECTURE.md)，硬件和驱动边界见[系统架构](SYSTEM_ARCHITECTURE.md)。
+设计补充 · 源码基线 `eaa6250b` · 依据 Native Console 0.1.0 三张 QEMU 截图。截图没有构建标识，只用来固定交互场景。截图只展示当时的全屏客户端。`4030cc32` 中桌面已有独立循环，可申请窗口终端，见[生命周期主规范](TERMINAL_LIFECYCLE.md)。以下行为和状态名均为提案，不变更 ABI。操作语义见[命令解释器](CONSOLE_ARCHITECTURE.md)，硬件和驱动边界见[系统架构](SYSTEM_ARCHITECTURE.md)。
 
 ## 1. 从用户需要做的判断倒推
 

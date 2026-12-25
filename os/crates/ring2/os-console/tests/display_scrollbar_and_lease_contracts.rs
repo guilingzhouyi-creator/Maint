@@ -26,7 +26,7 @@ use os_svc_compositor::CompositorEngine;
 const POISON_PX: u32 = 0xDEAD_BEEF;
 
 fn build_catalog() -> CatalogProjectionView {
-    let mut reg: IdlSchemaRegistry<40> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut view = CatalogProjectionView::new();
     assert!(
@@ -92,7 +92,16 @@ fn w1_1280x720_seamless_fullbleed_dock_and_midglyph_band_split() {
     assert_eq!((gap_y0, gap_y1), (682, 698));
     let g800 = TerminalGridSoA::<160, 50, 8000>::for_framebuffer(1280, 800, 16, 10);
     assert_eq!((g800.visible_cols(), g800.visible_rows()), (156, 49));
-    let g1080 = TerminalGridSoA::<240, 70, 16800>::for_framebuffer(1920, 1080, 16, 10);
+    let mut g1080 = TerminalGridSoA::<240, 70, 16800>::for_framebuffer(1920, 1080, 16, 10);
+    assert_eq!((g1080.visible_cols(), g1080.visible_rows()), (157, 44));
+    assert_eq!(g1080.cell_metrics().scale_x2, 3);
+    g1080.set_visible_for_framebuffer_scaled(
+        1920,
+        1080,
+        16,
+        10,
+        os_abi::display_scale::ConsoleCellMetrics::SCALE_1X,
+    );
     assert_eq!((g1080.visible_cols(), g1080.visible_rows()), (236, 66));
     let mut m128 = DirtyRowMask128::EMPTY;
     m128.set(65);

@@ -119,6 +119,7 @@ pub struct DraftState {
     pub cand_kind: CompletionKind,
     pub cand_replace_start: u16,
     pub cand_append_space: bool,
+    pub cand_total: u8,
     pub drawer: ActiveDrawer,
 }
 
@@ -145,6 +146,7 @@ impl DraftState {
             cand_kind: CompletionKind::Verb,
             cand_replace_start: 0,
             cand_append_space: false,
+            cand_total: 0,
             drawer: ActiveDrawer::None,
         }
     }
@@ -181,6 +183,7 @@ impl DraftState {
         self.cand_kind = CompletionKind::Verb;
         self.cand_replace_start = 0;
         self.cand_append_space = false;
+        self.cand_total = 0;
         self.drawer = ActiveDrawer::None;
     }
 
@@ -299,14 +302,23 @@ impl DraftState {
         }
         let mut lines = 0u8;
         let mut first: &str = "";
-        for part in raw.split(['\n', '\r']) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                if first.is_empty() {
-                    first = trimmed;
+        let rb = raw.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i <= rb.len() {
+            if i == rb.len() || rb[i] == b'\n' || rb[i] == b'\r' {
+                if let Ok(part) = core::str::from_utf8(&rb[start..i]) {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        if first.is_empty() {
+                            first = trimmed;
+                        }
+                        lines = lines.saturating_add(1);
+                    }
                 }
-                lines = lines.saturating_add(1);
+                start = i + 1;
             }
+            i += 1;
         }
         let fb = first.as_bytes();
         let flen = floor_char_boundary(fb, MAX_CONSOLE_LINE_BYTES);
@@ -369,6 +381,7 @@ impl DraftState {
         self.cand_kind = plan.kind;
         self.cand_replace_start = plan.replace_start;
         self.cand_append_space = plan.kind != CompletionKind::Verb;
+        self.cand_total = plan.match_count;
         self.drawer = ActiveDrawer::CandidateList {
             selected: 0,
             count: plan.list_count.min(6),

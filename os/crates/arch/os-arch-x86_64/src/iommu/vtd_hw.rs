@@ -59,6 +59,7 @@ pub struct VtdHwController {
 }
 
 #[cold]
+#[inline(never)]
 fn vtd_mmio_read(drhd_va: u64, off: usize, is_64: bool) -> u64 {
     let addr = drhd_va.wrapping_add(off as u64);
     // SAFETY: `drhd_va` is a validated 4 KiB-aligned UC HHDM alias of an ACPI DMAR DRHD unit.
@@ -72,6 +73,7 @@ fn vtd_mmio_read(drhd_va: u64, off: usize, is_64: bool) -> u64 {
 }
 
 #[cold]
+#[inline(never)]
 fn vtd_mmio_write(drhd_va: u64, off: usize, val: u64, is_64: bool) {
     let addr = drhd_va.wrapping_add(off as u64);
     // SAFETY: `drhd_va` is a validated 4 KiB-aligned UC HHDM alias of an ACPI DMAR DRHD unit.
@@ -167,14 +169,19 @@ impl VtdHwController {
         }
         let root_frame = alloc_frame()?;
         zero_frame(hhdm_offset, root_frame)?;
-        *self = Self::new_zeroed();
+        self.domains = [DomainSlptSlot {
+            domain_id: 0,
+            slpt_root_phys: 0,
+        }; MAX_DOMAINS];
+        self.enabled = false;
+        self.iotlb_flushes = 0;
         (
             self.hhdm_offset,
             self.drhd_va,
             self.iotlb_reg_off,
             self.aw_is_48,
-        ) = (hhdm_offset, drhd_va, iotlb_reg_off, aw_is_48);
-        self.root_table_phys = root_frame.0;
+            self.root_table_phys,
+        ) = (hhdm_offset, drhd_va, iotlb_reg_off, aw_is_48, root_frame.0);
         Ok(())
     }
 

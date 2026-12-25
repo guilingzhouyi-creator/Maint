@@ -233,16 +233,20 @@ impl<const WORDS: usize, const MAX_DOMAINS: usize> PagePoolController<WORDS, MAX
         MAX_DOMAINS
     }
 
-    /// Allocate one 4 KiB physical frame in O(1) charged to `domain_id`.
-    /// Returns `(frame_id, needs_zero_scrub)`. Enforces domain quota and rescue reserve floor.
-    pub fn alloc_frame_for(&mut self, domain_id: u16) -> Result<(FrameId, bool), KernelErrorCode> {
-        if self.total_pages == 0 || self.nonempty_mask == 0 {
-            self.quota_rejects = self.quota_rejects.saturating_add(1);
-            return Err(KernelErrorCode::QuotaExceeded);
-        }
+    #[inline]
+    fn reserve_domain_slot(
+        &mut self,
+        domain_id: u16,
+        count: u16,
+    ) -> Result<usize, KernelErrorCode> {
         let free_now = self.free_pages();
         let reserve = self.effective_rescue_reserve();
-        if domain_id != POOL_RESCUE_DOMAIN_ID && free_now <= reserve {
+        let need = if domain_id == POOL_RESCUE_DOMAIN_ID {
+            count
+        } else {
+            reserve.saturating_add(count)
+        };
+        if self.total_pages == 0 || self.nonempty_mask == 0 || free_now < need {
             self.quota_rejects = self.quota_rejects.saturating_add(1);
             return Err(KernelErrorCode::QuotaExceeded);
         }
@@ -256,11 +260,17 @@ impl<const WORDS: usize, const MAX_DOMAINS: usize> PagePoolController<WORDS, MAX
         } else {
             self.domain_quota[slot]
         };
-        if self.domain_used[slot] >= effective_quota {
+        if self.domain_used[slot].saturating_add(count) > effective_quota {
             self.quota_rejects = self.quota_rejects.saturating_add(1);
             return Err(KernelErrorCode::QuotaExceeded);
         }
+        Ok(slot)
+    }
 
+    /// Allocate one 4 KiB physical frame in O(1) charged to `domain_id`.
+    /// Returns `(frame_id, needs_zero_scrub)`. Enforces domain quota and rescue reserve floor.
+    pub fn alloc_frame_for(&mut self, domain_id: u16) -> Result<(FrameId, bool), KernelErrorCode> {
+        let slot = self.reserve_domain_slot(domain_id, 1)?;
         let word_idx = (self.nonempty_mask.trailing_zeros() as usize) % WORDS;
         let bit_idx = self.free_bits[word_idx].trailing_zeros() as usize;
         let bit_mask = 1u64 << bit_idx;
@@ -278,6 +288,54 @@ impl<const WORDS: usize, const MAX_DOMAINS: usize> PagePoolController<WORDS, MAX
         let page_index = ((word_idx << 6) | bit_idx) as u64;
         let frame = FrameId(self.base_phys + page_index * ABI_PAGE_BYTES_U64);
         Ok((frame, needs_scrub))
+    }
+
+    /// Allocate `count` physically contiguous 4 KiB frames charged against `domain_id`
+    /// (used for dynamically spawned isolated Ring 2 client SHM portals).
+    pub fn alloc_contiguous_for(
+        &mut self,
+        domain_id: u16,
+        count: usize,
+    ) -> Result<FrameId, KernelErrorCode> {
+        if count == 0 || count > u16::MAX as usize {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let count_u16 = count as u16;
+        let slot = self.reserve_domain_slot(domain_id, count_u16)?;
+        let limit = usize::from(self.total_pages).min(Self::max_capacity_pages());
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for idx in 0..limit {
+            let is_free = (self.free_bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
+            if is_free {
+                if run_len == 0 {
+                    run_start = idx;
+                }
+                run_len += 1;
+                if run_len == count {
+                    for p in run_start..run_start + count {
+                        let w = p >> 6;
+                        let mask = 1u64 << (p & 63);
+                        self.free_bits[w] &= !mask;
+                        if self.free_bits[w] == 0 {
+                            self.nonempty_mask &= !(1u16 << w);
+                        }
+                        if (self.scrub_dirty_bits[w] & mask) != 0 {
+                            self.scrub_dirty_bits[w] &= !mask;
+                            self.dirty_scrub_pending = self.dirty_scrub_pending.saturating_sub(1);
+                        }
+                    }
+                    self.used_pages = self.used_pages.saturating_add(count_u16);
+                    self.domain_used[slot] = self.domain_used[slot].saturating_add(count_u16);
+                    return Ok(FrameId(
+                        self.base_phys + (run_start as u64) * ABI_PAGE_BYTES_U64,
+                    ));
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        Err(KernelErrorCode::QuotaExceeded)
     }
 
     /// Release `frame` back to the pool, crediting `domain_id`.

@@ -1,7 +1,6 @@
 //! Ring 1 `SYSD.ELF` registry-driven request dispatch and Plan 9 pipeline streaming
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, zero hardcoded `if`-chains or fake `"OK"`).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest,
     ConsoleTypedTableReply, REPLY_FLAG_ACTION_COMMITTED, REPLY_FLAG_HAS_MORE_PAGES,
@@ -13,49 +12,23 @@ use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase, ProcessRealm};
 use os_abi::stream_abi::StreamOriginBadge;
 use os_svc_bus::{
-    HandlerContext, IdempotencyScopeKey, LedgerRegisterOutcome, QueryContext, QueryProviderPort,
+    HandlerContext, IdempotencyScopeKey, LedgerRegisterOutcome, QueryContext,
     ServiceDispatchOutcome, ServiceHandlerPort, WorkspaceManifest,
 };
 
 use crate::SysdRuntimeState;
-use crate::boot::services::{
-    IdlCatalogQueryProvider, LiveTelemetryQueryProvider, StorageMountHandler,
-    WorkspaceActivateHandler,
-};
+use crate::boot::services::{MsgWriter, StorageMountHandler, WorkspaceActivateHandler};
 pub use crate::dispatch::reply_fmt::{
     DEFAULT_BOOT_WORKSPACES, apply_pipe_stages_in_place, compute_op_plan_digest,
-    diagnostic_reason_for_op, seal_error_table_reply, seal_notice_table_reply,
+    diagnostic_reason_for_op, fail_reply, seal_error_table_reply, seal_notice_table_reply,
     seal_notice_table_reply_flagged, seal_t2_preview_reply, seal_typed_table_reply,
     validate_operation_ir,
 };
-use crate::providers::hw_fw_provider::HwAndFirmwareQueryProvider;
-use crate::providers::proc_provider::{FocusSwitchHandler, ProcAndRescueQueryProvider};
+use crate::providers::ops_ext_mut::ExtendedMutHandler;
+use crate::providers::proc_provider::FocusSwitchHandler;
+use crate::providers::session_provider::SessionAndDesktopHandler;
 use crate::providers::storage_fs::StorageFsHandler;
-use crate::providers::storage_query::{StorageQueryProvider, StorageSnapshotHandler};
-
-// ALLOW_REASON: bare-metal reply helper forwards scalar SHM metadata without heap wrappers.
-#[allow(clippy::too_many_arguments)]
-fn fail_reply(
-    reply: &mut ConsoleIpcReply,
-    typed_table: &mut ConsoleTypedTableReply,
-    req: &ConsoleIpcRequest,
-    freshness: DataFreshness,
-    render_epoch: u32,
-    err: KernelErrorCode,
-    label: &str,
-) -> bool {
-    seal_error_table_reply(
-        reply,
-        typed_table,
-        req.req_seq,
-        req.domain_id,
-        freshness,
-        render_epoch,
-        err,
-        label,
-    );
-    false
-}
+use crate::providers::storage_query::StorageSnapshotHandler;
 
 impl SysdRuntimeState {
     /// Execute a T0/T1 request and seal the single authoritative Domain D [`ConsoleTypedTableReply`]
@@ -103,9 +76,9 @@ impl SysdRuntimeState {
                 Ok(v) => v,
                 Err(err) => {
                     let label = if err == KernelErrorCode::ToolNotFound {
-                        "operation not registered in Ring 1 sysd"
+                        "op not registered"
                     } else {
-                        "Operation IR validation rejected request"
+                        "IR validation rejected"
                     };
                     return fail_reply(
                         reply,
@@ -135,54 +108,8 @@ impl SysdRuntimeState {
             return true;
         }
 
-        // 1. Registered read-only QueryProviderRegistry dispatch.
+        // 1. Registered read-only QueryProviderRegistry dispatch (direct match: zero vtables).
         if let Some(pidx) = self.query_routes.resolve(req.domain_id, req.operation_id) {
-            let wd_lbl = match self.watchdog.state() {
-                os_abi::stream_abi::RenderWatchdogState::Healthy => "healthy",
-                os_abi::stream_abi::RenderWatchdogState::L1Throttled => "l1_throttle",
-                os_abi::stream_abi::RenderWatchdogState::L2RerenderForced => "l2_rerender",
-                os_abi::stream_abi::RenderWatchdogState::L3RestartRequired => "l3_restart",
-            };
-            let telem_prov = LiveTelemetryQueryProvider {
-                status,
-                rt: self.runtime_telem,
-                proc_view: &self.proc_snapshot,
-                comp: self.compositor.snapshot_stats(),
-                active_theme_id: self.active_theme_id,
-                storage_epoch: self.storage.blk_store.gen_epoch(),
-                approvals_pending: self.approvals.pending_count() as u64,
-                receipts_active: self.receipts.count() as u64,
-                upcalls_drained: self.upcalls_drained,
-                watchdog_state: wd_lbl,
-                schema_fingerprint: req.schema_fingerprint,
-            };
-            let idl_prov = IdlCatalogQueryProvider {
-                registry: &self.registry,
-                schema_fingerprint: req.schema_fingerprint,
-            };
-            let stor_prov = StorageQueryProvider {
-                storage: &self.storage,
-                volumes: &self.volumes,
-                schema_fingerprint: req.schema_fingerprint,
-            };
-            let diag_n = usize::from(self.rescue_diag_count).min(self.rescue_diags.len());
-            let proc_prov = ProcAndRescueQueryProvider {
-                proc_view: &self.proc_snapshot,
-                rescue_diags: &self.rescue_diags[..diag_n],
-                schema_fingerprint: req.schema_fingerprint,
-            };
-            let hw_n = usize::from(self.hw_device_count).min(self.hw_devices.len());
-            let fw_n = usize::from(self.fw_node_count).min(self.fw_nodes.len());
-            let hw_fw_prov = HwAndFirmwareQueryProvider {
-                hw_devices: &self.hw_devices[..hw_n],
-                hw_epoch: self.hw_topology_epoch,
-                fw_nodes: &self.fw_nodes[..fw_n],
-                runtime_telem: self.runtime_telem,
-                disks_online: u16::from(self.storage.device_count),
-                schema_fingerprint: req.schema_fingerprint,
-            };
-            let providers: [&dyn QueryProviderPort; 5] =
-                [&telem_prov, &idl_prov, &stor_prov, &proc_prov, &hw_fw_prov];
             let qctx = QueryContext {
                 operation_id: req.operation_id,
                 peer,
@@ -194,12 +121,9 @@ impl SysdRuntimeState {
             let query_freshness = self
                 .source_freshness
                 .effective_for_domain(req.domain_id, freshness);
-            let outcome = match self.query_routes.dispatch_resolved(
-                pidx,
-                &qctx,
-                &providers,
-                &mut typed_table.table,
-            ) {
+            let raw_out =
+                self.dispatch_query_provider(pidx, &status, &qctx, &mut typed_table.table);
+            let outcome = match raw_out {
                 Ok(true) => {
                     if !req.pipe_stages.is_empty() {
                         apply_pipe_stages_in_place(
@@ -244,7 +168,7 @@ impl SysdRuntimeState {
                         query_freshness,
                         render_epoch,
                         err,
-                        "query provider or pipeline rejected request",
+                        "query/pipeline rejected",
                     );
                 }
             }
@@ -282,9 +206,8 @@ impl SysdRuntimeState {
                     reply.receipt_id = rec.receipt_id;
                 }
                 Ok(LedgerRegisterOutcome::ReplayedExisting(rec)) => {
-                    let mut buf = [0u8; 128];
-                    let mut pos = copy_ascii_at(&mut buf, 0, "REPLAYED RECEIPT id=");
-                    pos = write_u64_dec(&mut buf, pos, rec.receipt_id);
+                    let mut w = MsgWriter::new();
+                    w.s("REPLAYED RECEIPT id=").u(rec.receipt_id);
                     seal_notice_table_reply(
                         reply,
                         typed_table,
@@ -293,7 +216,7 @@ impl SysdRuntimeState {
                         req.domain_id,
                         DataFreshness::Live,
                         render_epoch,
-                        &buf[..pos],
+                        w.bytes(),
                         rec.receipt_id,
                     );
                     return true;
@@ -306,7 +229,7 @@ impl SysdRuntimeState {
                         DataFreshness::Live,
                         render_epoch,
                         err,
-                        "receipt idempotency conflict or ledger full",
+                        "receipt conflict/full",
                     );
                 }
             }
@@ -325,64 +248,78 @@ impl SysdRuntimeState {
         };
         let route = self.handler_routes.resolve(req.domain_id, req.operation_id);
         typed_table.table.reset_with_title_bytes(b"");
-        let dispatch_res = match route {
-            Some(0) => {
-                let mut storage_h = StorageMountHandler {
-                    volumes: &mut self.volumes,
-                    approvals: &self.approvals,
-                    pending_blk_op: &mut self.storage.pending_op,
-                    schema_fingerprint: req.schema_fingerprint,
-                    approved_rw_override: None,
-                };
-                storage_h
-                    .handle(&hctx, &mut typed_table.table)
-                    .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound))
+        let opt_res: Result<Option<ServiceDispatchOutcome>, KernelErrorCode> = match route {
+            Some(0) => StorageMountHandler {
+                volumes: &mut self.volumes,
+                approvals: &self.approvals,
+                pending_blk_op: &mut self.storage.pending_op,
+                approved_rw_override: None,
             }
-            Some(1) => {
-                let mut ws_h = WorkspaceActivateHandler {
-                    manifests: workspaces,
-                    volumes: &self.volumes,
-                    registry: &self.registry,
-                    approvals: &self.approvals,
-                    dev_loop: &self.dev_loop,
-                    status,
-                    schema_fingerprint: req.schema_fingerprint,
-                };
-                ws_h.handle(&hctx, &mut typed_table.table)
-                    .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound))
+            .handle(&hctx, &mut typed_table.table),
+            Some(1) => WorkspaceActivateHandler {
+                manifests: workspaces,
+                volumes: &self.volumes,
+                registry: &self.registry,
+                approvals: &self.approvals,
+                dev_loop: &self.dev_loop,
+                status: &status,
             }
+            .handle(&hctx, &mut typed_table.table),
             Some(2) => StorageSnapshotHandler {
                 storage: &mut self.storage,
             }
-            .handle(&hctx, &mut typed_table.table)
-            .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound)),
+            .handle(&hctx, &mut typed_table.table),
             Some(3) => StorageFsHandler {
                 storage: &mut self.storage,
-                schema_fingerprint: req.schema_fingerprint,
             }
-            .handle(&hctx, &mut typed_table.table)
-            .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound)),
+            .handle(&hctx, &mut typed_table.table),
             Some(4) => FocusSwitchHandler {
                 focus_gen: &mut self.focus_gen,
-                schema_fingerprint: req.schema_fingerprint,
             }
-            .handle(&hctx, &mut typed_table.table)
-            .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound)),
-            _ => Err(KernelErrorCode::ToolNotFound),
+            .handle(&hctx, &mut typed_table.table),
+            Some(5) => SessionAndDesktopHandler {
+                session: &mut self.session,
+                pending: &mut self.pending_session_action,
+            }
+            .handle(&hctx, &mut typed_table.table),
+            Some(6) => {
+                let _ = self.sync_drv_registry_if_needed();
+                let res = ExtendedMutHandler {
+                    settings: &mut self.settings,
+                    settings_dirty_persist: &mut self.settings_dirty_persist,
+                    drv_registry: &mut self.drv_registry,
+                    session: &mut self.session,
+                    pending: &mut self.pending_session_action,
+                    active_theme_id: &mut self.active_theme_id,
+                    boot_dev_mode: self.boot_dev_mode,
+                    rt: &self.runtime_telem,
+                    async_approvals: &mut self.async_approvals,
+                    pending_notify_dismiss_id: &mut self.pending_notify_dismiss_id,
+                    storage_gen_epoch: self.storage.blk_store.gen_epoch(),
+                }
+                .handle(&hctx);
+                if let Some(p) =
+                    os_abi::color_abi::ConsoleThemePreset::from_u16(self.active_theme_id)
+                {
+                    self.color_pipeline.set_preset(p);
+                }
+                res.map(Some)
+            }
+            _ => Ok(None),
         };
+        let dispatch_res = opt_res.and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound));
         let receipt_id = active_receipt_id.unwrap_or(0);
+        let (ph, ok_n, err_u16) = match &dispatch_res {
+            Ok(_) => (PlanLifecyclePhase::Succeeded, 1u64, 0u16),
+            Err(e) => (PlanLifecyclePhase::Failed, 0u64, e.as_u16()),
+        };
+        if let Some(rid) = active_receipt_id {
+            let _ = self
+                .receipts
+                .transition(rid, ph, 0, ok_n, err_u16, now_tick);
+        }
         match dispatch_res {
             Ok(ServiceDispatchOutcome::TableWritten) => {
-                if let Some(rid) = active_receipt_id {
-                    let _ = self.receipts.transition(
-                        rid,
-                        PlanLifecyclePhase::Succeeded,
-                        0,
-                        1,
-                        0,
-                        now_tick,
-                    );
-                }
                 seal_typed_table_reply(
                     reply,
                     typed_table,
@@ -407,16 +344,6 @@ impl SysdRuntimeState {
                 };
                 self.storage
                     .record_mount_watch(req.operation_id, is_preview);
-                if let Some(rid) = active_receipt_id {
-                    let _ = self.receipts.transition(
-                        rid,
-                        PlanLifecyclePhase::Succeeded,
-                        0,
-                        1,
-                        0,
-                        now_tick,
-                    );
-                }
                 seal_notice_table_reply_flagged(
                     reply,
                     typed_table,
@@ -431,19 +358,64 @@ impl SysdRuntimeState {
                 );
                 true
             }
+            Err(err) => fail_reply(
+                reply,
+                typed_table,
+                req,
+                freshness,
+                render_epoch,
+                err,
+                diagnostic_reason_for_op(req.operation_id, err),
+            ),
+        }
+    }
+
+    pub(crate) fn handle_cancel_job_request(
+        &mut self,
+        req: &ConsoleIpcRequest,
+        peer: AuthenticatedPeer,
+        render_epoch: u32,
+        now_tick: u64,
+        typed_table: &mut ConsoleTypedTableReply,
+        reply: &mut ConsoleIpcReply,
+    ) -> bool {
+        let target_rid = if req.wire_len >= 8 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&req.wire_args[..8]);
+            u64::from_le_bytes(b)
+        } else {
+            u64::from(req.req_seq)
+        };
+        match self
+            .receipts
+            .request_cancel_for_principal(peer.session_id, target_rid, now_tick)
+        {
+            Ok(_) => {
+                seal_notice_table_reply(
+                    reply,
+                    typed_table,
+                    0,
+                    req.req_seq,
+                    req.domain_id,
+                    DataFreshness::Live,
+                    render_epoch,
+                    b"CANCEL_REQUESTED",
+                    target_rid,
+                );
+                true
+            }
             Err(err) => {
-                if let Some(rid) = active_receipt_id {
-                    let _ = self.receipts.transition(
-                        rid,
-                        PlanLifecyclePhase::Failed,
-                        0,
-                        0,
-                        err.as_u16(),
-                        now_tick,
-                    );
-                }
-                let label = diagnostic_reason_for_op(req.operation_id, err);
-                fail_reply(reply, typed_table, req, freshness, render_epoch, err, label)
+                seal_error_table_reply(
+                    reply,
+                    typed_table,
+                    req.req_seq,
+                    req.domain_id,
+                    DataFreshness::Live,
+                    render_epoch,
+                    err,
+                    "cancel denied/inactive",
+                );
+                false
             }
         }
     }

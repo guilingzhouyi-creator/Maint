@@ -94,6 +94,17 @@
 
 对照[系统架构](SYSTEM_ARCHITECTURE.md)中的 QNX 消息传递、Plan 9 命名空间和 seL4 能力委托。分别检查同步等待环、对象可见范围和每一跳的授权衰减。用[依赖图](../crates/ring1/os-svc-procmgr/src/dag.rs)管理硬依赖，用[监督循环](../crates/ring1/os-svc-procmgr/src/loop_engine.rs)处理故障。启动图无环仍要拒绝互等的同步调用。名称可解析仍要检查对象权限。收到消息仍要重验当前代际。不得据此声称继承其他内核的实时性或证明结果。
 
+### 3.2 跨域交接的成熟机制
+
+以下取自上游接口说明。只引入可验证的约束，具体接口和存储继续复用本地实现。故障注入位置见[子系统契约](SUBSYSTEM_CONTRACTS.md)。
+
+| 来源与适用前提 | 本地实现与适配要求 | 拒绝条件 |
+| --- | --- | --- |
+| [Linux seqcount](https://docs.kernel.org/locking/seqlock.html) 要求写者串行，读前后序号相同且为偶数。写者被长时间抢占会拖住读者 | 复用 [SeqLockWords](../crates/kernel/os-abi/src/sync/lockfree.rs) 发布可复制的值。给读取设重试上限，失败显示过期或不可用 | 不保护可能被释放的指针，不用读到的序号证明授权。写者停在奇序时监督仍推进 |
+| [Windows KMDF 取消已发送请求](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/synchronizing-cancellation-of-sent-requests) 要协调取消者、完成者和句柄寿命 | 固定请求表先持有代际引用，取消仅改变意图。完成与复位争用唯一终态，确认后才释放缓冲 | 迟到完成不得写到重用槽。不能把发起取消当作设备已停 |
+| [Linux DMA API](https://docs.kernel.org/core-api/dma-api-howto.html) 区分 CPU 虚拟地址、物理页与设备地址 | [VT-d 授权](../crates/boot/os-kernel/src/drivers/vtd_blk.rs) 逐代登记设备、域、IOVA、帧、方向与长度。失效确认纳入撤销事务 | 不由 DMAR 存在推断保护生效，不用物理地址替代 IOVA。撤销超时先隔离 |
+| [Linux 写缓存控制](https://docs.kernel.org/block/writeback_cache_control.html) 区分先前写入的预刷新与本次写入的 FUA | [块传输](../crates/ring1/os-sysd-bin/src/storage/blk_transport.rs) 依据实际协商的能力，验证数据、日志和提交点的持久顺序。缺少等价保障时降级 | 不假定 VirtIO 支持同名标志。队列完成、刷新成功和断电回读分别取证 |
+
 ## 4. 算法和数据结构的选择门
 
 ### 4.1 允许直接使用的类别

@@ -2,58 +2,68 @@
 //! (`disk.partitions`, `storage.list`, `storage.stat`, `storage.collection.create`,
 //! `storage.delete` / `--restore`, `#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, `<= 450` L).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::constants::{
     DOMAIN_STORAGE, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_PARTITIONS,
     OP_STORAGE_LIST, OP_STORAGE_READ, OP_STORAGE_STAT,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCell, IdlColumnDesc, IdlFieldValue, IdlResultTable};
+use os_abi::idl::IdlResultTable;
 use os_abi::storage_fs_abi::{StorageDirEntry, StorageEntryKind, StorageWatchKind};
 use os_svc_bus::{HandlerContext, QueryContext, ServiceDispatchOutcome, ServiceHandlerPort};
 use os_svc_storage::CATALOG_ROOT_ENTRY_ID;
 
-use crate::boot::services::open_wire_reader;
+use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_bool, read_arg_str, read_arg_u64};
 use crate::providers::storage_objects::{
     handle_storage_object_mutation, handle_storage_object_read,
 };
 use crate::storage::state::{PendingBlkOp, SysdStorageState};
+
+fn push_catalog_row(
+    out: &mut IdlResultTable,
+    id: u64,
+    kind: &str,
+    name: &str,
+    bytes: u64,
+    ver: u64,
+) {
+    if let Some(mut w) = out.begin_row() {
+        w.u64(id).str(kind).str(name).bytes(bytes).u64(ver);
+    }
+}
 
 /// Read-only `disk.partitions`, `storage.list`, and `storage.stat` query dispatch helper.
 #[inline(never)]
 pub(crate) fn handle_storage_fs_query(
     storage: &SysdStorageState,
     ctx: &QueryContext<'_>,
-    schema_fingerprint: u64,
     out: &mut IdlResultTable,
 ) -> Result<bool, KernelErrorCode> {
     match ctx.operation_id {
         OP_STORAGE_DISK_PARTITIONS => {
-            out.reset_with_columns(
-                b"BLOCK PARTITION TABLE (disk.partitions)",
-                &[
-                    IdlColumnDesc::new("PART", 6),
-                    IdlColumnDesc::new("SCHEME", 8),
-                    IdlColumnDesc::new("START_LBA", 11),
-                    IdlColumnDesc::new("SIZE", 22),
-                    IdlColumnDesc::new("NAME", 18),
-                ],
+            out.reset_with_packed_columns(
+                b"DISK PARTITIONS",
+                b"PART\x06SCHEME\x08START_LBA\x0bSIZE\x16NAME\x12",
             );
+            let mut push_part = |idx, sch, lba, sz, name| {
+                if let Some(mut w) = out.begin_row() {
+                    w.u64(idx).str(sch).u64(lba).bytes(sz).str(name);
+                }
+            };
             let parts = storage.active_partitions();
             let scheme_lbl = storage.partition_scheme.label();
             if parts.is_empty() {
                 let total_b = storage.blk_handle.total_sectors.saturating_mul(512);
-                let _ = out.push_row(&[
-                    IdlCell::U64(0),
-                    IdlCell::from_str_trunc(scheme_lbl),
-                    IdlCell::U64(0),
-                    IdlCell::Bytes(total_b),
-                    IdlCell::from_str_trunc(if storage.blk_handle.attached {
+                push_part(
+                    0,
+                    scheme_lbl,
+                    0,
+                    total_b,
+                    if storage.blk_handle.attached {
                         "raw-s0-pool"
                     } else {
                         "no-disk"
-                    }),
-                ]);
+                    },
+                );
             } else {
                 for p in parts {
                     let name = if p.name_str().is_empty() {
@@ -61,37 +71,29 @@ pub(crate) fn handle_storage_fs_query(
                     } else {
                         p.name_str()
                     };
-                    let _ = out.push_row(&[
-                        IdlCell::U64(u64::from(p.index)),
-                        IdlCell::from_str_trunc(p.scheme_kind().label()),
-                        IdlCell::U64(p.start_lba),
-                        IdlCell::Bytes(p.byte_len(512)),
-                        IdlCell::from_str_trunc(name),
-                    ]);
+                    push_part(
+                        u64::from(p.index),
+                        p.scheme_kind().label(),
+                        p.start_lba,
+                        p.byte_len(512),
+                        name,
+                    );
                 }
             }
             Ok(true)
         }
         OP_STORAGE_LIST => {
-            let (mut parent_id, mut cursor, mut limit, mut purpose, mut include_self) =
-                (CATALOG_ROOT_ENTRY_ID, 0u32, 16u16, 0u16, false);
-            if let Some(mut rdr) = open_wire_reader(
-                DOMAIN_STORAGE,
-                ctx.operation_id,
-                schema_fingerprint,
-                ctx.wire_args,
-            ) {
-                while let Ok(Some(f)) = rdr.next_field() {
-                    match (f.field_id, f.value) {
-                        (1, IdlFieldValue::U64(v)) => parent_id = v.max(1),
-                        (2, IdlFieldValue::U64(v)) => cursor = v.min(u64::from(u32::MAX)) as u32,
-                        (3, IdlFieldValue::U64(v)) => limit = (v.clamp(1, 24)) as u16,
-                        (4, IdlFieldValue::U64(v)) => purpose = v.min(u64::from(u16::MAX)) as u16,
-                        (5, IdlFieldValue::Bool(v)) => include_self = v,
-                        _ => {}
-                    }
-                }
-            }
+            let parent_id = read_arg_u64(ctx.wire_args, 1)?
+                .unwrap_or(CATALOG_ROOT_ENTRY_ID)
+                .max(1);
+            let cursor = read_arg_u64(ctx.wire_args, 2)?
+                .unwrap_or(0)
+                .min(u64::from(u32::MAX)) as u32;
+            let limit = read_arg_u64(ctx.wire_args, 3)?.unwrap_or(16).clamp(1, 24) as u16;
+            let purpose = read_arg_u64(ctx.wire_args, 4)?
+                .unwrap_or(0)
+                .min(u64::from(u16::MAX)) as u16;
+            let include_self = read_arg_bool(ctx.wire_args, 5)?.unwrap_or(false);
             let mut page = [StorageDirEntry::ZERO; 24];
             let child_limit = if include_self {
                 limit.saturating_sub(1)
@@ -108,108 +110,86 @@ pub(crate) fn handle_storage_fs_query(
                 &mut page,
             );
             let parent_entry = storage.catalog.stat_entry(parent_id);
-            let mut tbuf = [0u8; 64];
-            let mut tp = copy_ascii_at(&mut tbuf, 0, "STORAGE CATALOG [id=");
-            tp = write_u64_dec(&mut tbuf, tp, parent_id);
-            tp = copy_ascii_at(&mut tbuf, tp, " name=");
-            tp = copy_ascii_at(&mut tbuf, tp, parent_entry.map_or("/", |e| e.name_str()));
-            tp = copy_ascii_at(&mut tbuf, tp, " entries=");
-            tp = write_u64_dec(&mut tbuf, tp, u64::from(cur.total_rows));
-            tp = copy_ascii_at(&mut tbuf, tp, "]");
-            out.reset_with_columns(
-                &tbuf[..tp],
-                &[
-                    IdlColumnDesc::new("ID", 5),
-                    IdlColumnDesc::new("KIND", 11),
-                    IdlColumnDesc::new("NAME", 20),
-                    IdlColumnDesc::new("LOGICAL", 14),
-                    IdlColumnDesc::new("VER", 5),
-                ],
-            );
+            let mut tw = MsgWriter::new();
+            tw.s("STORAGE CATALOG [id=")
+                .u(parent_id)
+                .s(" name=")
+                .s(parent_entry.map_or("/", |e| e.name_str()))
+                .s(" entries=")
+                .u(u64::from(cur.total_rows))
+                .s("]");
+            out.reset_with_packed_columns(tw.bytes(), b"ID\x05KIND\x0bNAME\x14LOGICAL\x0eVER\x05");
             if include_self && let Some(pe) = parent_entry {
                 let sz = if pe.kind() == StorageEntryKind::Collection {
                     storage.catalog.subtree_logical_bytes(pe.entry_id)
                 } else {
                     pe.logical_bytes
                 };
-                let _ = out.push_row(&[
-                    IdlCell::U64(pe.entry_id),
-                    IdlCell::from_str_trunc("self"),
-                    IdlCell::from_str_trunc(pe.name_str()),
-                    IdlCell::Bytes(sz),
-                    IdlCell::U64(pe.version),
-                ]);
+                push_catalog_row(out, pe.entry_id, "self", pe.name_str(), sz, pe.version);
             }
             for e in page.iter().take(n) {
-                let _ = out.push_row(&[
-                    IdlCell::U64(e.entry_id),
-                    IdlCell::from_str_trunc(e.kind().label()),
-                    IdlCell::from_str_trunc(e.name_str()),
-                    IdlCell::Bytes(e.logical_bytes),
-                    IdlCell::U64(e.version),
-                ]);
+                push_catalog_row(
+                    out,
+                    e.entry_id,
+                    e.kind().label(),
+                    e.name_str(),
+                    e.logical_bytes,
+                    e.version,
+                );
             }
             out.truncated = cur.has_more != 0;
             Ok(true)
         }
-        OP_STORAGE_READ => handle_storage_object_read(storage, ctx, schema_fingerprint, out),
+        OP_STORAGE_READ => handle_storage_object_read(storage, ctx, out),
         OP_STORAGE_STAT => {
-            let (mut entry_id, mut include_tree) = (CATALOG_ROOT_ENTRY_ID, false);
-            if let Some(mut rdr) = open_wire_reader(
-                DOMAIN_STORAGE,
-                ctx.operation_id,
-                schema_fingerprint,
-                ctx.wire_args,
-            ) {
-                while let Ok(Some(f)) = rdr.next_field() {
-                    match (f.field_id, f.value) {
-                        (1, IdlFieldValue::U64(v)) => entry_id = v.max(1),
-                        (2, IdlFieldValue::Bool(v)) => include_tree = v,
-                        _ => {}
-                    }
-                }
-            }
+            let entry_id = read_arg_u64(ctx.wire_args, 1)?
+                .unwrap_or(CATALOG_ROOT_ENTRY_ID)
+                .max(1);
+            let include_tree = read_arg_bool(ctx.wire_args, 2)?.unwrap_or(false);
             let e = storage
                 .catalog
                 .stat_entry(entry_id)
                 .ok_or(KernelErrorCode::ResourceNotFound)?;
-            out.reset_with_columns(
-                b"STORAGE ENTRY METADATA (storage.stat)",
-                &[
-                    IdlColumnDesc::new("METRIC", 22),
-                    IdlColumnDesc::new("VALUE", 26),
-                    IdlColumnDesc::new("DOMAIN", 14),
-                ],
+            crate::providers::telemetry::reset_kv_table(out, "STORAGE ENTRY");
+            crate::providers::telemetry::push_kv_u64_packed(
+                out,
+                "ring1.storage",
+                "entry_id|parent_id|version",
+                &[e.entry_id, e.parent_id, e.version],
+                false,
             );
-            let base_rows = [
-                ("entry_id", IdlCell::U64(e.entry_id)),
-                ("parent_id", IdlCell::U64(e.parent_id)),
-                ("kind", IdlCell::from_str_trunc(e.kind().label())),
-                ("name", IdlCell::from_str_trunc(e.name_str())),
-                ("logical_bytes", IdlCell::Bytes(e.logical_bytes)),
-                ("physical_bytes", IdlCell::Bytes(e.physical_bytes)),
-                ("version", IdlCell::U64(e.version)),
-            ];
-            for &(k, v) in &base_rows {
-                crate::providers::telemetry::push_kv_row(out, k, v, "ring1.storage");
-            }
+            crate::providers::telemetry::push_kv_text_packed(
+                out,
+                "ring1.storage",
+                "kind|name",
+                &[e.kind().label(), e.name_str()],
+            );
+            crate::providers::telemetry::push_kv_u64_packed(
+                out,
+                "ring1.storage",
+                "logical_bytes|physical_bytes",
+                &[e.logical_bytes, e.physical_bytes],
+                true,
+            );
             if include_tree && let Ok(sz) = storage.catalog.size_tree_for(entry_id) {
-                let tree_rows = [
-                    ("tree_entries", IdlCell::U64(u64::from(sz.total_entries))),
-                    ("tree_logical", IdlCell::Bytes(sz.logical_bytes)),
-                    (
-                        "tree_exclusive",
-                        IdlCell::Bytes(sz.exclusive_physical_bytes),
-                    ),
-                    ("tree_shared_snap", IdlCell::Bytes(sz.shared_snapshot_bytes)),
-                    (
-                        "tree_quarantined",
-                        IdlCell::U64(u64::from(sz.quarantined_count)),
-                    ),
-                ];
-                for &(k, v) in &tree_rows {
-                    crate::providers::telemetry::push_kv_row(out, k, v, "ring1.tree");
-                }
+                crate::providers::telemetry::push_kv_u64_packed(
+                    out,
+                    "ring1.tree",
+                    "tree_entries|tree_quarantined",
+                    &[u64::from(sz.total_entries), u64::from(sz.quarantined_count)],
+                    false,
+                );
+                crate::providers::telemetry::push_kv_u64_packed(
+                    out,
+                    "ring1.tree",
+                    "tree_logical|tree_exclusive|tree_shared_snap",
+                    &[
+                        sz.logical_bytes,
+                        sz.exclusive_physical_bytes,
+                        sz.shared_snapshot_bytes,
+                    ],
+                    true,
+                );
             }
             Ok(true)
         }
@@ -220,7 +200,14 @@ pub(crate) fn handle_storage_fs_query(
 /// T1 handler for `storage.collection.create` and `storage.delete` (`handler_idx = 3`).
 pub struct StorageFsHandler<'a> {
     pub storage: &'a mut SysdStorageState,
-    pub schema_fingerprint: u64,
+}
+
+impl StorageFsHandler<'_> {
+    #[inline(never)]
+    fn commit_catalog_op(&mut self, kind: StorageWatchKind, parent_id: u64, entry_id: u64) {
+        self.storage.pending_op = PendingBlkOp::PersistCatalogJournal;
+        self.storage.record_watch(kind, 1, parent_id, entry_id);
+    }
 }
 
 impl ServiceHandlerPort for StorageFsHandler<'_> {
@@ -228,75 +215,55 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
         DOMAIN_STORAGE
     }
 
+    #[inline(never)]
     fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,
         _out_table: &mut IdlResultTable,
     ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode> {
-        let mut rdr = open_wire_reader(
-            DOMAIN_STORAGE,
-            ctx.operation_id,
-            self.schema_fingerprint,
-            ctx.wire_args,
-        )
-        .ok_or(KernelErrorCode::InvalidRequest)?;
-        let mut buf = [0u8; 128];
+        let mut w = MsgWriter::new();
 
         match ctx.operation_id {
             OP_STORAGE_COLLECTION_CREATE => {
-                let (mut parent_id, mut kind, mut purpose) =
-                    (CATALOG_ROOT_ENTRY_ID, StorageEntryKind::Collection, 1u16);
-                let mut name: Option<&str> = None;
-                while let Ok(Some(f)) = rdr.next_field() {
-                    match (f.field_id, f.value) {
-                        (1, IdlFieldValue::U64(v)) => parent_id = v.max(1),
-                        (2, IdlFieldValue::Utf8(s)) => name = Some(s),
-                        (3, IdlFieldValue::Utf8(s)) => {
-                            kind = StorageEntryKind::from_str_token(s)
-                                .ok_or(KernelErrorCode::InvalidField)?;
-                        }
-                        (4, IdlFieldValue::U64(v)) => purpose = v.min(u64::from(u16::MAX)) as u16,
-                        _ => {}
+                let parent_id = read_arg_u64(ctx.wire_args, 1)?
+                    .unwrap_or(CATALOG_ROOT_ENTRY_ID)
+                    .max(1);
+                let entry_name =
+                    read_arg_str(ctx.wire_args, 2)?.ok_or(KernelErrorCode::InvalidField)?;
+                let kind = match read_arg_str(ctx.wire_args, 3)? {
+                    Some(s) => {
+                        StorageEntryKind::from_str_token(s).ok_or(KernelErrorCode::InvalidField)?
                     }
-                }
-                let entry_name = name.ok_or(KernelErrorCode::InvalidField)?;
+                    None => StorageEntryKind::Collection,
+                };
+                let purpose = read_arg_u64(ctx.wire_args, 4)?
+                    .unwrap_or(1)
+                    .min(u64::from(u16::MAX)) as u16;
                 os_svc_storage::validate_entry_name(entry_name)?;
-                if ctx.is_preview() {
-                    let mut p = copy_ascii_at(&mut buf, 0, "storage.collection.create PREVIEW: ");
-                    p = copy_ascii_at(&mut buf, p, kind.label());
-                    p = copy_ascii_at(&mut buf, p, " ");
-                    p = copy_ascii_at(&mut buf, p, entry_name);
-                    return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])));
+                let preview = ctx.is_preview();
+                if preview {
+                    w.s("storage.collection.create PREVIEW: ");
+                } else {
+                    let eid = self.storage.catalog.create_entry(
+                        parent_id,
+                        entry_name,
+                        kind,
+                        purpose,
+                        0,
+                        0,
+                        ctx.now_tick,
+                    )?;
+                    self.commit_catalog_op(StorageWatchKind::EntryCreated, parent_id, eid);
+                    w.s("CREATED id=").u(eid).s(" kind=");
                 }
-                let eid = self.storage.catalog.create_entry(
-                    parent_id,
-                    entry_name,
-                    kind,
-                    purpose,
-                    0,
-                    0,
-                    ctx.now_tick,
-                )?;
-                self.storage.pending_op = PendingBlkOp::PersistCatalogJournal;
-                self.storage
-                    .record_watch(StorageWatchKind::EntryCreated, 1, parent_id, eid);
-                let mut p = copy_ascii_at(&mut buf, 0, "CREATED id=");
-                p = write_u64_dec(&mut buf, p, eid);
-                p = copy_ascii_at(&mut buf, p, " kind=");
-                p = copy_ascii_at(&mut buf, p, kind.label());
-                p = copy_ascii_at(&mut buf, p, " name=");
-                p = copy_ascii_at(&mut buf, p, entry_name);
-                Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])))
+                w.s(kind.label())
+                    .s(if preview { " " } else { " name=" })
+                    .s(entry_name);
+                Ok(Some(w.outcome(false)))
             }
             OP_STORAGE_DELETE => {
-                let (mut entry_id, mut restore) = (0u64, false);
-                while let Ok(Some(f)) = rdr.next_field() {
-                    match (f.field_id, f.value) {
-                        (1, IdlFieldValue::U64(v)) => entry_id = v,
-                        (2, IdlFieldValue::Bool(v)) => restore = v,
-                        _ => {}
-                    }
-                }
+                let entry_id = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(0);
+                let restore = read_arg_bool(ctx.wire_args, 2)?.unwrap_or(false);
                 if entry_id < 2 {
                     return Err(KernelErrorCode::PermissionDenied);
                 }
@@ -307,50 +274,40 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
                     .map(|e| e.parent_id)
                     .ok_or(KernelErrorCode::ResourceNotFound)?;
                 if ctx.is_preview() {
-                    let mut p = copy_ascii_at(
-                        &mut buf,
-                        0,
+                    return Ok(Some(fmt_msg_u64(
                         if restore {
                             "storage.delete PREVIEW restore id="
                         } else {
                             "storage.delete PREVIEW quarantine id="
                         },
-                    );
-                    p = write_u64_dec(&mut buf, p, entry_id);
-                    return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])));
+                        entry_id,
+                        "",
+                    )));
                 }
-                if restore {
+                let (wkind, msg, id_out) = if restore {
                     self.storage
                         .catalog
                         .restore_quarantined(entry_id, ctx.now_tick)?;
-                    self.storage.pending_op = PendingBlkOp::PersistCatalogJournal;
-                    self.storage.record_watch(
+                    (
                         StorageWatchKind::EntryRestored,
-                        1,
-                        parent_id,
+                        "RESTORED FROM QUARANTINE id=",
                         entry_id,
-                    );
-                    let mut p = copy_ascii_at(&mut buf, 0, "RESTORED FROM QUARANTINE id=");
-                    p = write_u64_dec(&mut buf, p, entry_id);
-                    Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])))
+                    )
                 } else {
                     let receipt = self
                         .storage
                         .catalog
                         .quarantine_delete(entry_id, ctx.now_tick)?;
-                    self.storage.pending_op = PendingBlkOp::PersistCatalogJournal;
-                    self.storage.record_watch(
+                    (
                         StorageWatchKind::EntryQuarantined,
-                        1,
-                        parent_id,
-                        entry_id,
-                    );
-                    let mut p = copy_ascii_at(&mut buf, 0, "QUARANTINED (reversible) id=");
-                    p = write_u64_dec(&mut buf, p, receipt);
-                    Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])))
-                }
+                        "QUARANTINED (reversible) id=",
+                        receipt,
+                    )
+                };
+                self.commit_catalog_op(wkind, parent_id, entry_id);
+                Ok(Some(fmt_msg_u64(msg, id_out, "")))
             }
-            _ => handle_storage_object_mutation(self.storage, ctx, rdr),
+            _ => handle_storage_object_mutation(self.storage, ctx),
         }
     }
 }

@@ -10,15 +10,25 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
+mod render;
+
+use os_abi::client_mailbox::{
+    ClientViewportSnapshot, MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE,
+    MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_WINDOW_RESIZED, MAILBOX_WIN_FLAG_FOCUSED,
+    MAILBOX_WIN_FLAG_WINDOWED,
+};
+use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
-use os_abi::console_shm::{CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR};
+use os_abi::console_shm::{
+    CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_RING2_TERMINATED,
+};
 use os_abi::constants::{
     DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL,
     KERN_CONSOLE_SHM_LOCALE_BYTES, OP_STORAGE_MOUNT, UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX,
     UI_GRID_DEFAULT_CELLS, UI_GRID_DEFAULT_COLS, UI_GRID_DEFAULT_ROWS,
 };
 use os_abi::display_abi::{DirtyRect, ScrollbarDrawOp, ScrollbarMetrics};
+use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlFieldValue, IdlWireReader};
@@ -29,21 +39,25 @@ use os_abi::pipeline_abi::UserSessionScope;
 use os_abi::pointer_abi::PointerEvent;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_console::{ConsoleLoopEvent, InteractiveConsole};
-use os_user_rt::app::{
-    FrameBandContext, Ring2AppCore, Ring2LoopHost, Ring2RenderSurface, run_ring2_app_loop,
-};
+use os_user_rt::app::{Ring2AppCore, Ring2LoopHost, run_ring2_app_loop};
 use os_user_rt::idl::IdlCallSpec;
 use os_user_rt::mem::StaticBssSlot;
 use os_user_rt::portal::Ring2PortalRegions;
 use os_user_rt::selftest::verify_ring2_escalation_denied;
 use os_user_rt::sys::{sys_exit_console, user_monotonic_ticks};
 
-struct ConsoleApp {
-    console: InteractiveConsole<UI_GRID_DEFAULT_COLS, UI_GRID_DEFAULT_ROWS, UI_GRID_DEFAULT_CELLS>,
-    frame_sb: ScrollbarMetrics,
-    frame_sb_op: ScrollbarDrawOp,
-    last_fb_w: u16,
-    last_fb_h: u16,
+pub(crate) struct ConsoleApp {
+    pub(crate) console:
+        InteractiveConsole<UI_GRID_DEFAULT_COLS, UI_GRID_DEFAULT_ROWS, UI_GRID_DEFAULT_CELLS>,
+    pub(crate) frame_sb: ScrollbarMetrics,
+    pub(crate) frame_sb_op: ScrollbarDrawOp,
+    pub(crate) last_fb_w: u16,
+    pub(crate) last_fb_h: u16,
+    pub(crate) windowed: bool,
+    pub(crate) focused: bool,
+    pub(crate) ui_scale: u16,
+    pub(crate) last_ui_scale_x100: u16,
+    pub(crate) force_window_repaint: bool,
 }
 
 impl ConsoleApp {
@@ -53,6 +67,11 @@ impl ConsoleApp {
         frame_sb_op: ScrollbarDrawOp::None,
         last_fb_w: 0,
         last_fb_h: 0,
+        windowed: false,
+        focused: false,
+        ui_scale: 0,
+        last_ui_scale_x100: 0,
+        force_window_repaint: false,
     };
 
     fn dispatch_to_ring1(
@@ -170,8 +189,20 @@ impl Ring2AppCore for ConsoleApp {
     ) -> Result<(), KernelErrorCode> {
         let preset = ConsoleThemePreset::from_u16(hdr.theme_preset_id)
             .unwrap_or(ConsoleThemePreset::SlateDark);
-        let fb_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
-        let fb_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;
+        let vp = regions.mailbox.read_viewport();
+        self.windowed = (vp.win_flags & MAILBOX_WIN_FLAG_WINDOWED) != 0 && !vp.rect.is_empty();
+        self.focused = !self.windowed || (vp.win_flags & MAILBOX_WIN_FLAG_FOCUSED) != 0;
+        let phys_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
+        let phys_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;
+        self.ui_scale = DisplayScaleMetrics::new(phys_w, phys_h).effective_scale_factor();
+        let (fb_w, fb_h) = if self.windowed {
+            (vp.rect.width.max(320), vp.rect.height.max(200))
+        } else {
+            (phys_w, phys_h)
+        };
+        self.last_fb_w = fb_w;
+        self.last_fb_h = fb_h;
+        self.last_ui_scale_x100 = 0;
         let scope = UserSessionScope {
             principal_kind: hdr.principal_kind,
             max_tier: hdr.session_max_tier,
@@ -186,7 +217,15 @@ impl Ring2AppCore for ConsoleApp {
         }
         .seal();
         self.console
-            .init_in_place_ref(fb_w, fb_h, preset, scope, regions.catalog)
+            .init_in_place_ref(fb_w, fb_h, preset, scope, regions.catalog)?;
+        self.console.set_windowed(self.windowed);
+        if self.windowed {
+            let title_h = 26u16.saturating_mul(self.ui_scale.clamp(1, 2));
+            self.console
+                .reconfigure_viewport_geometry(fb_w, fb_h, title_h);
+            self.console.reset_fullscreen_header();
+        }
+        Ok(())
     }
 
     fn on_fast_status(
@@ -204,6 +243,22 @@ impl Ring2AppCore for ConsoleApp {
         } else {
             let loc = OverlayLocaleCatalog::from_staged_bytes(locale_bytes);
             self.console.update_fast_status_with(seq, snap, &loc);
+        }
+        if snap.ui_scale_x100 != self.last_ui_scale_x100 && self.last_fb_w > 0 && self.last_fb_h > 0
+        {
+            self.last_ui_scale_x100 = snap.ui_scale_x100;
+            let title_h = if self.windowed {
+                26u16.saturating_mul(self.ui_scale.clamp(1, 2))
+            } else {
+                0
+            };
+            self.console.reconfigure_viewport_geometry_scaled(
+                self.last_fb_w,
+                self.last_fb_h,
+                title_h,
+                snap.ui_scale_x100,
+            );
+            self.force_window_repaint = true;
         }
     }
 
@@ -235,7 +290,54 @@ impl Ring2AppCore for ConsoleApp {
                 self.dispatch_remote_cancel(host);
                 self.console.begin_input_batch();
             }
+            ConsoleLoopEvent::ExitRequested => {
+                self.console.end_input_batch();
+                host.flush_dirty_now(self, false);
+                host.commit_pending_dirty();
+                sys_exit_console(KERN_USER_EXIT_RING2_TERMINATED);
+            }
             _ => {}
+        }
+    }
+
+    fn on_mailbox_events(
+        &mut self,
+        events: u32,
+        _expose_rect: DirtyRect,
+        vp: ClientViewportSnapshot,
+        _host: &mut Ring2LoopHost<'_>,
+    ) {
+        if (events
+            & (MAILBOX_EVENT_CONFIG_SYNC
+                | MAILBOX_EVENT_FOCUS_CHANGED
+                | MAILBOX_EVENT_WINDOW_RESIZED))
+            != 0
+        {
+            let next_win = (vp.win_flags & MAILBOX_WIN_FLAG_WINDOWED) != 0 && !vp.rect.is_empty();
+            let next_foc = !next_win || (vp.win_flags & MAILBOX_WIN_FLAG_FOCUSED) != 0;
+            if next_win != self.windowed
+                || next_foc != self.focused
+                || (next_win
+                    && (vp.rect.width != self.last_fb_w || vp.rect.height != self.last_fb_h))
+            {
+                self.windowed = next_win;
+                self.focused = next_foc;
+                self.console.set_windowed(next_win);
+                if next_win {
+                    let title_h = 26u16.saturating_mul(self.ui_scale.clamp(1, 2));
+                    self.console.reconfigure_viewport_geometry_scaled(
+                        vp.rect.width,
+                        vp.rect.height,
+                        title_h,
+                        self.last_ui_scale_x100,
+                    );
+                }
+                self.force_window_repaint = true;
+            }
+        }
+        if (events & MAILBOX_EVENT_EXPOSE_DAMAGE) != 0 {
+            self.console.grid.mark_all_dirty();
+            self.force_window_repaint = true;
         }
     }
 
@@ -273,82 +375,6 @@ impl Ring2AppCore for ConsoleApp {
             core::hint::spin_loop();
         }
         true
-    }
-}
-
-impl Ring2RenderSurface for ConsoleApp {
-    fn backdrop_color_rgb(&self) -> u32 {
-        self.console.theme.color(PAL_BG)
-    }
-
-    fn active_theme_preset(&self) -> u16 {
-        self.console.theme_preset_id()
-    }
-
-    fn take_needs_backdrop_flush(&mut self) -> bool {
-        self.console.take_needs_backdrop_flush()
-    }
-
-    fn has_pending_dirty(&self) -> bool {
-        self.console.grid.has_dirty_rows()
-    }
-
-    fn prepare_dirty_frame(&mut self, fb_width: u16, fb_height: u16, force_full: bool) -> bool {
-        self.last_fb_w = fb_width;
-        self.last_fb_h = fb_height;
-        if force_full {
-            self.console.grid.mark_all_dirty();
-            let sb = self.console.compute_scrollbar_metrics(fb_width, fb_height);
-            self.frame_sb = sb;
-            self.frame_sb_op = if sb.visible {
-                ScrollbarDrawOp::Draw(sb)
-            } else {
-                ScrollbarDrawOp::None
-            };
-            return true;
-        }
-        let _ = self.console.grid.prune_unchanged_dirty_rows();
-        if let Some((_, _, sb, sb_op)) = self.console.dirty_pixel_bounds(fb_width, fb_height, false)
-        {
-            self.frame_sb = sb;
-            self.frame_sb_op = sb_op;
-            true
-        } else {
-            self.console.grid.has_dirty_rows()
-        }
-    }
-
-    fn next_dirty_band(&self, after_y: u16, band_h: u16, fb_height: u16) -> Option<(u16, u16)> {
-        self.console
-            .next_dirty_band(after_y, band_h, fb_height, self.frame_sb_op)
-    }
-
-    fn dirty_covers_rect(&self, rect: DirtyRect) -> bool {
-        self.console
-            .dirty_covers_pixel_rect(rect, self.last_fb_w, self.last_fb_h)
-    }
-
-    fn rasterize_band(&self, ctx: &mut FrameBandContext<'_>) -> usize {
-        let (n, _) = self.console.rasterize_viewport_band(
-            ctx.fb_width,
-            ctx.fb_height,
-            ctx.fb_stride,
-            ctx.band_y_origin,
-            ctx.band_height_px,
-            ctx.pixel_format,
-            self.frame_sb_op,
-            ctx.surface,
-            ctx.out_rects,
-        );
-        n
-    }
-
-    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64, frame_seq: u64) {
-        self.console
-            .stream_consumer
-            .record_frame_commit(hb, now_tick, frame_seq);
-        self.console.grid.clear_dirty();
-        self.console.mark_scrollbar_committed(self.frame_sb);
     }
 }
 

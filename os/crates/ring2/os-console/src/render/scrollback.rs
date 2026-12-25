@@ -12,10 +12,45 @@ use os_abi::display_abi::PackedCell;
 /// Maximum logical history lines indexed in O(1).
 pub const SCROLLBACK_MAX_LINES: usize = 256;
 const SCROLLBACK_LINE_MASK: usize = SCROLLBACK_MAX_LINES - 1;
-/// Fixed circular byte pool holding Color-Run compressed history rows (`16 KiB`, power-of-two).
-pub const SCROLLBACK_ARENA_BYTES: usize = 16_384;
-const SCROLLBACK_ARENA_MASK: usize = SCROLLBACK_ARENA_BYTES - 1;
+/// Fixed circular byte pool holding Color-Run compressed history rows (`24 KiB`).
+pub const SCROLLBACK_ARENA_BYTES: usize = 24_576;
 const MAX_ENCODED_ROW_BYTES: usize = 512;
+
+/// Decode a contiguous Color-Run RLE byte slice into `out`, padding trailing spaces.
+#[inline(never)]
+pub(crate) fn decode_encoded_rle(src: &[u8], cell_len: u8, default_bg: u8, out: &mut [PackedCell]) {
+    let total = src.len();
+    let max_col = out.len().min(usize::from(cell_len));
+    let mut pos = 0usize;
+    let mut col = 0usize;
+    while pos + 3 <= total && col < max_col {
+        let fg = src[pos];
+        let bg = src[pos + 1];
+        let run_len = usize::from(src[pos + 2]);
+        pos += 3;
+        for _ in 0..run_len {
+            if pos >= total || col >= max_col {
+                break;
+            }
+            let b0 = src[pos];
+            pos += 1;
+            let glyph = if b0 != 0 {
+                u16::from(b0)
+            } else if pos + 2 <= total {
+                let g = u16::from_le_bytes([src[pos], src[pos + 1]]);
+                pos += 2;
+                g
+            } else {
+                break;
+            };
+            out[col] = PackedCell::new(glyph, fg, bg, 0);
+            col += 1;
+        }
+    }
+    if col < out.len() {
+        out[col..].fill(PackedCell::new(0x20, PAL_FG, default_bg, 0));
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ScrollLineDesc {
@@ -43,7 +78,9 @@ impl Default for ScrollbackRing {
 }
 
 impl ScrollbackRing {
-    /// All-zero const initializer for zero-copy in-place stack placement (`0` `.rodata` bytes).
+    /// All-zero const initializer for zero-copy in-place `.bss` placement (`0` `.rodata` bytes).
+    // ALLOW_REASON: const ZERO initializer is placed strictly into static `.bss` (zero stack frame copy).
+    #[allow(clippy::large_stack_arrays)]
     pub(crate) const ZERO: Self = Self {
         descs: [ScrollLineDesc {
             arena_off: 0,
@@ -58,6 +95,8 @@ impl ScrollbackRing {
         oldest_byte_pos: 0,
     };
 
+    // ALLOW_REASON: const constructor for host unit tests; bare-metal uses `ZERO` in `.bss`.
+    #[allow(clippy::large_stack_arrays)]
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -101,12 +140,34 @@ impl ScrollbackRing {
         self.oldest_byte_pos = 0;
     }
 
+    #[inline(never)]
+    fn read_arena_wrapped(&self, base: usize, total: usize, dst: &mut [u8]) {
+        let mut idx = base;
+        for slot in dst.iter_mut().take(total) {
+            if idx >= SCROLLBACK_ARENA_BYTES {
+                idx = 0;
+            }
+            *slot = self.arena[idx];
+            idx += 1;
+        }
+    }
+
     #[inline]
-    fn evict_oldest(&mut self) {
+    fn evict_oldest_into(
+        &mut self,
+        cold: Option<&mut crate::render::history_archive::ColdHistoryArchive>,
+    ) {
         if self.head == self.tail {
             return;
         }
         let desc = self.descs[(self.head as usize) & SCROLLBACK_LINE_MASK];
+        if let Some(archive) = cold {
+            let total = usize::from(desc.byte_len).min(MAX_ENCODED_ROW_BYTES);
+            let base = (desc.arena_off as usize) % SCROLLBACK_ARENA_BYTES;
+            let mut tmp = [0u8; MAX_ENCODED_ROW_BYTES];
+            self.read_arena_wrapped(base, total, &mut tmp);
+            archive.push_encoded_rle_line(&tmp[..total], desc.cell_len, desc.default_bg);
+        }
         self.head = self.head.wrapping_add(1);
         self.oldest_byte_pos = self
             .oldest_byte_pos
@@ -118,15 +179,13 @@ impl ScrollbackRing {
 
     #[inline]
     fn write_arena_wrapped(&mut self, src: &[u8]) {
-        if src.is_empty() {
-            return;
-        }
-        let start = (self.write_pos as usize) & SCROLLBACK_ARENA_MASK;
-        let first = src.len().min(SCROLLBACK_ARENA_BYTES - start);
-        self.arena[start..start + first].copy_from_slice(&src[..first]);
-        let rem = src.len() - first;
-        if rem > 0 {
-            self.arena[..rem].copy_from_slice(&src[first..]);
+        let mut idx = (self.write_pos as usize) % SCROLLBACK_ARENA_BYTES;
+        for &b in src {
+            self.arena[idx] = b;
+            idx += 1;
+            if idx >= SCROLLBACK_ARENA_BYTES {
+                idx = 0;
+            }
         }
         self.write_pos = self.write_pos.saturating_add(src.len() as u64);
     }
@@ -173,9 +232,15 @@ impl ScrollbackRing {
         ep
     }
 
-    fn commit_encoded(&mut self, bytes: &[u8], eff_len: usize, default_bg: u8) {
+    fn commit_encoded(
+        &mut self,
+        bytes: &[u8],
+        eff_len: usize,
+        default_bg: u8,
+        mut cold: Option<&mut crate::render::history_archive::ColdHistoryArchive>,
+    ) {
         while self.len() >= SCROLLBACK_MAX_LINES {
-            self.evict_oldest();
+            self.evict_oldest_into(cold.as_deref_mut());
         }
         while !self.is_empty()
             && self
@@ -184,9 +249,9 @@ impl ScrollbackRing {
                 .saturating_sub(self.oldest_byte_pos)
                 > SCROLLBACK_ARENA_BYTES as u64
         {
-            self.evict_oldest();
+            self.evict_oldest_into(cold.as_deref_mut());
         }
-        let start_off = ((self.write_pos as usize) & SCROLLBACK_ARENA_MASK) as u32;
+        let start_off = ((self.write_pos as usize) % SCROLLBACK_ARENA_BYTES) as u32;
         self.write_arena_wrapped(bytes);
         let slot = (self.tail as usize) & SCROLLBACK_LINE_MASK;
         self.descs[slot] = ScrollLineDesc {
@@ -198,8 +263,15 @@ impl ScrollbackRing {
         self.tail = self.tail.wrapping_add(1);
     }
 
-    /// Compress and append one evicted screen row into the circular scrollback ring in O(1).
-    pub fn push_row(&mut self, row: &[PackedCell], default_bg: u8) {
+    /// Compress and append one evicted screen row into the circular scrollback ring in O(1),
+    /// spilling oldest hot rows into `cold` when provided.
+    #[inline(never)]
+    pub fn push_row_with_archive(
+        &mut self,
+        row: &[PackedCell],
+        default_bg: u8,
+        cold: Option<&mut crate::render::history_archive::ColdHistoryArchive>,
+    ) {
         let mut eff_len = row.len().min(u8::MAX as usize);
         while eff_len > 0 {
             let c = row[eff_len - 1];
@@ -209,93 +281,34 @@ impl ScrollbackRing {
                 break;
             }
         }
-        if eff_len == 0 {
-            self.commit_encoded(&[], 0, default_bg);
-        } else if eff_len <= 10 {
-            let mut small = [0u8; 64];
-            let ep = Self::encode_into(row, eff_len, &mut small);
-            self.commit_encoded(&small[..ep], eff_len, default_bg);
+        let mut enc = [0u8; MAX_ENCODED_ROW_BYTES];
+        let ep = if eff_len == 0 {
+            0
         } else {
-            let mut enc = [0u8; MAX_ENCODED_ROW_BYTES];
-            let ep = Self::encode_into(row, eff_len, &mut enc);
-            self.commit_encoded(&enc[..ep], eff_len, default_bg);
-        }
+            Self::encode_into(row, eff_len, &mut enc)
+        };
+        self.commit_encoded(&enc[..ep], eff_len, default_bg, cold);
     }
 
-    #[inline(always)]
-    fn read_byte_at(&self, off: usize) -> u8 {
-        self.arena[off & SCROLLBACK_ARENA_MASK]
+    /// Compress and append one evicted screen row into the circular scrollback ring in O(1).
+    pub fn push_row(&mut self, row: &[PackedCell], default_bg: u8) {
+        self.push_row_with_archive(row, default_bg, None);
     }
 
     /// Decode logical history line `idx` (`0` = oldest retained, `len - 1` = most recently evicted)
     /// into `out` in O(line_len), padding ONLY the undecoded tail with default-bg spaces.
+    #[inline(never)]
     pub fn decode_line(&self, logical_idx: usize, out: &mut [PackedCell]) -> bool {
         if logical_idx >= self.len() {
             return false;
         }
         let slot = (self.head.wrapping_add(logical_idx as u32) as usize) & SCROLLBACK_LINE_MASK;
         let desc = self.descs[slot];
-        let total = usize::from(desc.byte_len);
-        let max_col = out.len().min(usize::from(desc.cell_len));
-        let mut pos = 0usize;
-        let mut col = 0usize;
-        let base = desc.arena_off as usize;
-        if base.saturating_add(total) <= SCROLLBACK_ARENA_BYTES {
-            let src = &self.arena[base..base + total];
-            while pos + 3 <= total && col < max_col {
-                let fg = src[pos];
-                let bg = src[pos + 1];
-                let run_len = usize::from(src[pos + 2]);
-                pos += 3;
-                for _ in 0..run_len {
-                    if pos >= total || col >= max_col {
-                        break;
-                    }
-                    let b0 = src[pos];
-                    pos += 1;
-                    let glyph = if b0 != 0 {
-                        u16::from(b0)
-                    } else if pos + 2 <= total {
-                        let g = u16::from_le_bytes([src[pos], src[pos + 1]]);
-                        pos += 2;
-                        g
-                    } else {
-                        break;
-                    };
-                    out[col] = PackedCell::new(glyph, fg, bg, 0);
-                    col += 1;
-                }
-            }
-        } else {
-            while pos + 3 <= total && col < max_col {
-                let fg = self.read_byte_at(base + pos);
-                let bg = self.read_byte_at(base + pos + 1);
-                let run_len = usize::from(self.read_byte_at(base + pos + 2));
-                pos += 3;
-                for _ in 0..run_len {
-                    if pos >= total || col >= max_col {
-                        break;
-                    }
-                    let b0 = self.read_byte_at(base + pos);
-                    pos += 1;
-                    let glyph = if b0 != 0 {
-                        u16::from(b0)
-                    } else if pos + 2 <= total {
-                        let lo = self.read_byte_at(base + pos);
-                        let hi = self.read_byte_at(base + pos + 1);
-                        pos += 2;
-                        u16::from_le_bytes([lo, hi])
-                    } else {
-                        break;
-                    };
-                    out[col] = PackedCell::new(glyph, fg, bg, 0);
-                    col += 1;
-                }
-            }
-        }
-        if col < out.len() {
-            out[col..].fill(PackedCell::new(0x20, PAL_FG, desc.default_bg, 0));
-        }
+        let total = usize::from(desc.byte_len).min(MAX_ENCODED_ROW_BYTES);
+        let base = (desc.arena_off as usize) % SCROLLBACK_ARENA_BYTES;
+        let mut tmp = [0u8; MAX_ENCODED_ROW_BYTES];
+        self.read_arena_wrapped(base, total, &mut tmp);
+        decode_encoded_rle(&tmp[..total], desc.cell_len, desc.default_bg, out);
         true
     }
 }

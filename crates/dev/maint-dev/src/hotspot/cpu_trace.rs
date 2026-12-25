@@ -104,6 +104,8 @@ pub fn parse_chrome_trace_json(raw: &str, top_n: usize) -> anyhow::Result<(u64, 
 
 pub fn parse_wperf_report_json(raw: &str, top_n: usize) -> anyhow::Result<(u64, Vec<CpuSpanRow>)> {
     let val: Value = serde_json::from_str(raw)?;
+    const WPERF_SHAPE_ERR: &str =
+        "unrecognized wperf JSON shape (expected `samples`/`functions`/`rows`)";
     let items = val
         .get("samples")
         // INTEROP_EXTERNAL: 0cch/wperf JSON report schema uses `samples`, `functions`, or `rows` across modes.
@@ -111,7 +113,7 @@ pub fn parse_wperf_report_json(raw: &str, top_n: usize) -> anyhow::Result<(u64, 
         // INTEROP_EXTERNAL: 0cch/wperf JSON report schema uses `samples`, `functions`, or `rows` across modes.
         .or_else(|| val.get("rows"))
         .and_then(Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("unrecognized wperf JSON shape (expected `samples`/`functions`/`rows`)"))?;
+        .ok_or_else(|| anyhow::anyhow!(WPERF_SHAPE_ERR))?;
     let mut total = 0u64;
     let mut rows = Vec::new();
     for item in items {

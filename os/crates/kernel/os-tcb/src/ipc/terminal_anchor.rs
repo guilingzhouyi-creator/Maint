@@ -72,7 +72,8 @@ impl<const CAP: usize> TerminalLifecycleAnchorTable<CAP> {
         self.active_mask.count_ones() as usize
     }
 
-    /// Register a terminal anchor strictly on behalf of Ring 1 for a `UserSession` Ring 2 process.
+    /// Register a terminal anchor strictly on behalf of Ring 1 for a `UserSession` or
+    /// `UserApplication` Ring 2 process (e.g. resident Desktop, standalone Console, or windowed Terminal).
     #[cold]
     pub fn register_anchor(
         &mut self,
@@ -88,7 +89,8 @@ impl<const CAP: usize> TerminalLifecycleAnchorTable<CAP> {
         if anchor.pid == 0
             || anchor.proc_gen == 0
             || anchor.session_id == 0
-            || anchor.realm != ProcessRealm::UserSession as u8
+            || (anchor.realm != ProcessRealm::UserSession as u8
+                && anchor.realm != ProcessRealm::UserApplication as u8)
         {
             return Err(KernelErrorCode::InvalidField);
         }

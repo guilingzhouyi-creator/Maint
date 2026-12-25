@@ -370,6 +370,7 @@ pub struct PackedGridBandParams<'a> {
     pub band_y_origin: u16,
     pub band_height_px: u16,
     pub pixel_format: u16,
+    pub cell_metrics: crate::display_scale::ConsoleCellMetrics,
     pub theme: crate::color_abi::ClientPalette,
 }
 

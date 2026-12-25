@@ -77,7 +77,7 @@ pub fn populate_firmware_snapshot(
             pk(RT_ACPI_FLAG_MCFG, 2, FirmwareNodeKind::UEFI_CAPSULE),
             u32::from_le_bytes(*b"MCFG"),
             acpi.mcfg_segments[0].ecam_base_phys,
-            acpi.mcfg_count as u64,
+            u64::from(acpi.mcfg_count),
         );
     }
     if acpi.dmar_present {

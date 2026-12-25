@@ -90,9 +90,19 @@ impl SysdRuntimeState {
         dev_loop: os_svc_devmgr::DevMgrLoop::new(),
         gov_loop: os_svc_governance::GovAuditLoop::new(),
         compositor: os_svc_compositor::CompositorEngine::new(),
+        partitions: os_svc_compositor::CompositorPartitionTable::ZERO,
+        animator: os_svc_compositor::AnimationScheduler::ZERO,
+        frame_pacer: os_svc_compositor::FramePacer::ZERO,
         color_pipeline: os_svc_compositor::TrustedColorPipeline::ZERO,
         overlay: os_svc_compositor::ApprovalCardOverlay::new(),
         approvals: os_svc_governance::Ring1ApprovalChannel::ZERO,
+        async_approvals: os_svc_governance::PendingAsyncApprovalQueue::ZERO,
+        sys_log: os_abi::process::sys_log::DualTierSystemLog::new_zero(),
+        persisted_diags: [os_abi::process::sys_log::AnomalyLogRecord::EMPTY; 16],
+        persisted_diag_count: 0,
+        notify_snapshot: [os_abi::public_notify::SystemNotificationRecord::EMPTY; 8],
+        notify_snapshot_count: 0,
+        pending_notify_dismiss_id: None,
         watchdog: os_svc_governance::RenderLivenessWatchdog::ZERO,
         volumes: os_svc_storage::MemoryVolumeTable::ZERO,
         storage: SysdStorageState::ZERO,
@@ -110,6 +120,14 @@ impl SysdRuntimeState {
             os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
         hw_device_count: 0,
         hw_topology_epoch: 0,
+        drv_registry: os_svc_devmgr::DriverClusterRegistry::ZERO,
+        platform_config: os_abi::sys_config::OsSystemConfigBlob::ZERO,
+        settings: os_abi::system_settings::SystemSettingsBlob::ZERO,
+        settings_dirty_persist: false,
+        mem_samples: [os_abi::mem_monitor::KernelMemSample::ZERO;
+            os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
+        mem_sample_count: 0,
+        mem_summary: os_abi::mem_monitor::KernelMemMonitorSummary::ZERO,
         fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc::empty();
             os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
         fw_node_count: 0,
@@ -118,11 +136,19 @@ impl SysdRuntimeState {
         rescue_diag_count: 0,
         source_freshness: SourceFreshnessTracker::ZERO,
         pending_modal: crate::ui::pending_modal::PendingT2Modal::ZERO,
+        session: os_svc_procmgr::SystemSessionController::ZERO,
+        pending_session_action: crate::providers::session_provider::PendingSessionAction::None,
+        last_exited_pid: 0,
+        last_hotkey_id: 0,
+        mapped_secondary_slots_mask: 0,
+        watchdog_banner_visible: false,
+        boot_dev_mode: false,
     };
 
     /// Handle a single Ring 2 client instance exit/fault without wiping unrelated session mounts or receipts.
     pub fn on_ring2_instance_terminated(&mut self, portal: &mut os_user_rt::Ring1PortalView) {
-        self.release_t2_modal_layer(portal);
+        let hdr = *portal.header();
+        self.release_t2_modal_layer(portal, hdr);
     }
 
     /// Route one validated Ring 0 `KernelUpcallEvent` to the owning Ring 1 supervisor loop.
@@ -132,9 +158,15 @@ impl SysdRuntimeState {
         }
         self.upcalls_drained = self.upcalls_drained.saturating_add(1);
         match os_abi::upcall_abi::KernelUpcallKind::from_u16(ev.kind) {
+            Some(os_abi::upcall_abi::KernelUpcallKind::ProcExited) => {
+                self.last_exited_pid = ev.subject_id as u16;
+                self.proc_loop.record_watchdog_tick();
+            }
+            Some(os_abi::upcall_abi::KernelUpcallKind::GlobalHotkey) => {
+                self.last_hotkey_id = ev.detail_code;
+            }
             Some(
-                os_abi::upcall_abi::KernelUpcallKind::ProcExited
-                | os_abi::upcall_abi::KernelUpcallKind::DomainFault
+                os_abi::upcall_abi::KernelUpcallKind::DomainFault
                 | os_abi::upcall_abi::KernelUpcallKind::WatchdogAlert
                 | os_abi::upcall_abi::KernelUpcallKind::MemoryPressure,
             ) => self.proc_loop.record_watchdog_tick(),
@@ -197,6 +229,14 @@ impl SysdRuntimeState {
         };
         self.source_freshness.fw_snapshot.record(fw_ok);
         self.rescue_diag_count = r.rescue_diag.snapshot_latest(&mut self.rescue_diags) as u8;
+        let (mcnt, msum) = r.mem_monitor.read_recent_and_summary(&mut self.mem_samples);
+        self.mem_sample_count = mcnt as u8;
+        if let Some(ms) = msum {
+            self.mem_summary = ms;
+        }
+        let _ = r.diag_ring.drain_into_log(&mut self.sys_log);
+        let (ncnt, _) = r.public_notify.snapshot_active(&mut self.notify_snapshot);
+        self.notify_snapshot_count = ncnt as u8;
     }
 
     /// Initialize an all-zero `.bss` `SysdRuntimeState` in-place (zero stack copy).
@@ -218,6 +258,27 @@ impl SysdRuntimeState {
             .init_zeroed(os_abi::stream_abi::StreamBackpressureMode::DropOldestWithGapMarker);
         self.focus_gen = 1;
         self.nonce_counter = 1;
+        self.platform_config = os_abi::sys_config::OsSystemConfigBlob::BUILTIN_PROD_SEALED;
+        self.frame_pacer = os_svc_compositor::FramePacer::new(16_667);
+        os_abi::ports::CompositorPartitionPort::assemble_from_config(
+            &mut self.partitions,
+            &self.platform_config,
+        );
+        self.settings = os_abi::system_settings::SystemSettingsBlob::DEFAULT_SEALED;
+    }
+
+    /// Apply a validated [`SystemSettingsBlob`] to live Ring 1 session config & theme pipeline.
+    #[inline(never)]
+    pub fn apply_settings_blob(&mut self, blob: os_abi::system_settings::SystemSettingsBlob) {
+        let norm = blob.normalized().seal();
+        self.settings = norm;
+        self.session.config.apply_settings_blob(&norm);
+        if let Some(p) =
+            os_abi::color_abi::ConsoleThemePreset::from_u16(u16::from(norm.theme_preset_id))
+        {
+            self.color_pipeline.set_preset(p);
+            self.active_theme_id = p as u16;
+        }
     }
 
     /// Execute one unified Ring 1 daemon orchestration tick across `ProcMgrLoop`, `DevMgrLoop`,
@@ -331,55 +392,5 @@ impl SysdRuntimeState {
     /// Initialize with the default neutral empty manifest.
     pub fn init_default(&mut self) -> Result<(), KernelErrorCode> {
         self.init_from_manifest(&SysdBootManifest::EMPTY)
-    }
-
-    pub(crate) fn handle_cancel_job_request(
-        &mut self,
-        req: &os_abi::console_shm::ConsoleIpcRequest,
-        peer: os_abi::operation_abi::AuthenticatedPeer,
-        render_epoch: u32,
-        now_tick: u64,
-        typed_table: &mut os_abi::console_shm::ConsoleTypedTableReply,
-        reply: &mut os_abi::console_shm::ConsoleIpcReply,
-    ) -> bool {
-        let target_rid = if req.wire_len >= 8 {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&req.wire_args[..8]);
-            u64::from_le_bytes(b)
-        } else {
-            u64::from(req.req_seq)
-        };
-        match self
-            .receipts
-            .request_cancel_for_principal(peer.session_id, target_rid, now_tick)
-        {
-            Ok(_) => {
-                crate::dispatch::reply_fmt::seal_notice_table_reply(
-                    reply,
-                    typed_table,
-                    0,
-                    req.req_seq,
-                    req.domain_id,
-                    os_abi::operation_abi::DataFreshness::Live,
-                    render_epoch,
-                    b"RING1 CANCEL_REQUESTED (same-principal)",
-                    target_rid,
-                );
-                true
-            }
-            Err(err) => {
-                crate::dispatch::reply_fmt::seal_error_table_reply(
-                    reply,
-                    typed_table,
-                    req.req_seq,
-                    req.domain_id,
-                    os_abi::operation_abi::DataFreshness::Live,
-                    render_epoch,
-                    err,
-                    "cancel denied or receipt not cancellable",
-                );
-                false
-            }
-        }
     }
 }

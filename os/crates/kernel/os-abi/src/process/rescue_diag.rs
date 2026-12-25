@@ -41,13 +41,8 @@ impl RescueLayer {
 
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Ring0 => "R0",
-            Self::Ring1 => "R1",
-            Self::Ring2 => "R2",
-            Self::Driver => "DR",
-            Self::Boot => "BOOT",
-        }
+        const LABELS: [&str; 5] = ["R0", "R1", "R2", "DR", "BOOT"];
+        LABELS[self as usize]
     }
 }
 
@@ -87,18 +82,19 @@ impl RescueDiagClass {
 
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::CpuFault => "cpu_fault",
-            Self::CapDenied => "cap_denied",
-            Self::DmaFault => "dma_fault",
-            Self::WatchdogTimeout => "watchdog",
-            Self::StorageIoErr => "storage_io",
-            Self::DriverCrash => "driver_crash",
-            Self::ProtocolErr => "protocol",
-            Self::QuotaExceeded => "quota",
-            Self::BootSelfcheck => "boot_check",
-        }
+        const LABELS: [&str; 10] = [
+            "none",
+            "cpu_fault",
+            "cap_denied",
+            "dma_fault",
+            "watchdog",
+            "storage_io",
+            "driver_crash",
+            "protocol",
+            "quota",
+            "boot_check",
+        ];
+        LABELS[self as usize]
     }
 }
 
@@ -134,16 +130,17 @@ impl RescueHintCode {
 
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::InspectHealth => "inspect_health",
-            Self::CheckCapRights => "check_cap_rights",
-            Self::InspectFaultAddr => "inspect_fault_addr",
-            Self::RestartDriverSlot => "restart_driver",
-            Self::CheckStorageMount => "check_mount",
-            Self::VerifyAuthToken => "verify_auth",
-            Self::RaiseMemQuota => "raise_quota",
-            Self::SwitchBootSlot => "switch_slot",
-        }
+        const LABELS: [&str; 8] = [
+            "inspect_health",
+            "check_cap_rights",
+            "inspect_fault_addr",
+            "restart_driver",
+            "check_mount",
+            "verify_auth",
+            "raise_quota",
+            "switch_slot",
+        ];
+        LABELS[self as usize]
     }
 }
 

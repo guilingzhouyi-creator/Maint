@@ -181,6 +181,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-desktop-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-gfx-raster",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-drv-accel"
 version = "0.1.0"
 dependencies = [

@@ -78,6 +78,7 @@ pub fn proof_fast_status_128b_seqlock_roundtrip_and_odd_reject() {
         freshness,
         provider_ready_flags: provider_ready,
         locale_ready,
+        ..KernelFastStatusSnapshot::ZERO
     };
 
     let cell = KernelFastStatus::new();

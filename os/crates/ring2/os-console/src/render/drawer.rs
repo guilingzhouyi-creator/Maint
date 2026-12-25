@@ -152,28 +152,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     pub(crate) fn paint_active_drawer(&mut self, base_row: usize, row_end: usize) -> usize {
         match self.draft.drawer {
             ActiveDrawer::CandidateList { selected, count } => {
-                let kind = self.draft.cand_kind;
-                let n = usize::from(count).min(6);
-                let mut drawn = 0usize;
-                for i in 0..n {
-                    if base_row + i >= row_end {
-                        break;
-                    }
-                    let (mut ic, mut mc) = ([0u8; 48], [0u8; 64]);
-                    let ilen = usize::from(self.draft.cand_lens[i]).min(48);
-                    let mlen = usize::from(self.draft.cand_meta_lens[i]).min(64);
-                    ic[..ilen].copy_from_slice(&self.draft.cand_items[i][..ilen]);
-                    mc[..mlen].copy_from_slice(&self.draft.cand_meta[i][..mlen]);
-                    self.paint_enriched_candidate_row(
-                        base_row + i,
-                        kind,
-                        str_from_fixed(&ic, ilen),
-                        str_from_fixed(&mc, mlen),
-                        i == usize::from(selected),
-                    );
-                    drawn = i + 1;
-                }
-                drawn
+                self.paint_candidate_rows(base_row, row_end, selected, count, true)
             }
             ActiveDrawer::FieldHelp => self.paint_field_help_drawer(base_row, row_end),
             ActiveDrawer::PreviewConfirm { req_seq } if base_row < row_end => self
@@ -191,31 +170,65 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                     "] Enter=load line 1 | Esc=discard",
                 ),
             _ if self.predict_mode == PredictionViewMode::ListView => {
-                let kind = self.completion_scratch.kind;
-                let count = usize::from(self.completion_scratch.list_count).min(6);
-                let mut drawn = 0usize;
-                for i in 0..count {
-                    if base_row + i >= row_end {
-                        break;
-                    }
-                    let (mut ic, mut mc) = ([0u8; 48], [0u8; 64]);
-                    let ilen = usize::from(self.completion_scratch.list_lens[i]).min(48);
-                    let mlen = usize::from(self.completion_scratch.list_meta_lens[i]).min(64);
-                    ic[..ilen].copy_from_slice(&self.completion_scratch.list_items[i][..ilen]);
-                    mc[..mlen].copy_from_slice(&self.completion_scratch.list_meta[i][..mlen]);
-                    self.paint_enriched_candidate_row(
-                        base_row + i,
-                        kind,
-                        str_from_fixed(&ic, ilen),
-                        str_from_fixed(&mc, mlen),
-                        i == 0,
-                    );
-                    drawn = i + 1;
-                }
-                drawn
+                let count = self.completion_scratch.list_count;
+                self.paint_candidate_rows(base_row, row_end, 0, count, false)
             }
             _ => 0,
         }
+    }
+
+    #[inline(never)]
+    fn paint_candidate_rows(
+        &mut self,
+        base_row: usize,
+        row_end: usize,
+        selected: u8,
+        count: u8,
+        from_draft: bool,
+    ) -> usize {
+        let kind = if from_draft {
+            self.draft.cand_kind
+        } else {
+            self.completion_scratch.kind
+        };
+        let total = if from_draft {
+            self.draft.cand_total.max(count)
+        } else {
+            count
+        };
+        let n = usize::from(count).min(6);
+        let mut drawn = 0usize;
+        for i in 0..n {
+            if base_row + i >= row_end {
+                break;
+            }
+            let (mut ic, mut mc) = ([0u8; 48], [0u8; 64]);
+            let (ilen, mlen) = if from_draft {
+                let il = usize::from(self.draft.cand_lens[i]).min(48);
+                let ml = usize::from(self.draft.cand_meta_lens[i]).min(64);
+                ic[..il].copy_from_slice(&self.draft.cand_items[i][..il]);
+                mc[..ml].copy_from_slice(&self.draft.cand_meta[i][..ml]);
+                (il, ml)
+            } else {
+                let il = usize::from(self.completion_scratch.list_lens[i]).min(48);
+                let ml = usize::from(self.completion_scratch.list_meta_lens[i]).min(64);
+                ic[..il].copy_from_slice(&self.completion_scratch.list_items[i][..il]);
+                mc[..ml].copy_from_slice(&self.completion_scratch.list_meta[i][..ml]);
+                (il, ml)
+            };
+            self.paint_enriched_candidate_row(
+                base_row + i,
+                kind,
+                str_from_fixed(&ic, ilen),
+                str_from_fixed(&mc, mlen),
+                i == usize::from(selected),
+            );
+            if from_draft && i == 0 && total > 6 {
+                self.paint_cand_counter(base_row, n as u64, u64::from(total), selected == 0);
+            }
+            drawn = i + 1;
+        }
+        drawn
     }
 
     fn paint_enriched_candidate_row(
@@ -242,6 +255,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             CompletionKind::FlagName => PAL_TOK_PARAM,
             CompletionKind::FlagValue => PAL_TOK_STRING,
             CompletionKind::PipeStage => PAL_TOK_COMMAND,
+            CompletionKind::PipeArg => PAL_TOK_TYPE,
         };
         write_fitted(&mut self.grid, draw_r, 4, verb_w, item, item_pal, bg);
         let mut col = 4 + verb_w + 1;
@@ -300,6 +314,22 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 PAL_TOK_MUTED,
                 bg,
             );
+        }
+    }
+
+    fn paint_cand_counter(&mut self, row: usize, shown: u64, total: u64, sel: bool) {
+        let mut b = [0u8; 16];
+        let mut p = copy_ascii_at(&mut b, 0, "[1-");
+        p = write_u64_dec(&mut b, p, shown);
+        p = copy_ascii_at(&mut b, p, "/");
+        p = write_u64_dec(&mut b, p, total);
+        p = copy_ascii_at(&mut b, p, "]");
+        let vc = self.grid.visible_cols();
+        if vc > p + 2 {
+            let bg = if sel { PAL_LIST_SEL_BG } else { PAL_BG };
+            let _ =
+                self.grid
+                    .write_str_at(row, vc - p - 1, str_from_fixed(&b, p), PAL_TOK_MUTED, bg);
         }
     }
 

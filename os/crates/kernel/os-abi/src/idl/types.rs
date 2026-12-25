@@ -62,7 +62,7 @@ impl IdlParamSpec {
 
     #[must_use]
     pub fn name_str(&self) -> &str {
-        core::str::from_utf8(self.name_bytes()).unwrap_or("")
+        crate::utf8::str_from_fixed(&self.name, usize::from(self.name_len))
     }
 
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
@@ -154,13 +154,12 @@ impl IdlOpContract {
 
     #[must_use]
     pub fn name_str(&self) -> &str {
-        core::str::from_utf8(self.name_bytes()).unwrap_or("")
+        crate::utf8::str_from_fixed(&self.name, usize::from(self.name_len))
     }
 
     #[must_use]
     pub fn summary_str(&self) -> &str {
-        let end = usize::from(self.summary_len).min(self.summary.len());
-        core::str::from_utf8(&self.summary[..end]).unwrap_or("")
+        crate::utf8::str_from_fixed(&self.summary, usize::from(self.summary_len))
     }
 
     #[must_use]
@@ -216,30 +215,91 @@ impl IdlOpContract {
     #[must_use]
     pub const fn compute_schema_sha256(&self) -> [u8; 32] {
         let mut h = Sha256::new();
+        let d = self.domain_id.to_le_bytes();
+        let op = self.operation_id.to_le_bytes();
+        let ver = self.contract_version.to_le_bytes();
+        let cf = self.contract_flags.to_le_bytes();
+        let em = self.effect_mask.bits().to_le_bytes();
+        let rr = self.required_cap_rights.to_le_bytes();
+        let rk = self.required_cap_kind.to_le_bytes();
+        let ma = self.max_args_bytes.to_le_bytes();
+        let mr = self.max_reply_bytes.to_le_bytes();
+        let rs = self.return_schema_id.to_le_bytes();
+        let hdr = [
+            d[0],
+            d[1],
+            op[0],
+            op[1],
+            op[2],
+            op[3],
+            ver[0],
+            ver[1],
+            self.op_kind as u8,
+            self.required_tier,
+            self.param_count,
+            cf[0],
+            cf[1],
+            em[0],
+            em[1],
+            em[2],
+            em[3],
+            rr[0],
+            rr[1],
+            rr[2],
+            rr[3],
+            rk[0],
+            rk[1],
+            ma[0],
+            ma[1],
+            mr[0],
+            mr[1],
+            rs[0],
+            rs[1],
+        ];
         h.update(ABI_DOM_IDL_CONTRACT_V2);
-        h.update(&self.domain_id.to_le_bytes());
-        h.update(&self.operation_id.to_le_bytes());
-        h.update(&self.contract_version.to_le_bytes());
-        h.update(&[self.op_kind as u8, self.required_tier, self.param_count]);
-        h.update(&self.contract_flags.to_le_bytes());
-        h.update(&self.effect_mask.bits().to_le_bytes());
-        h.update(&self.required_cap_rights.to_le_bytes());
-        h.update(&self.required_cap_kind.to_le_bytes());
-        h.update(&self.max_args_bytes.to_le_bytes());
-        h.update(&self.max_reply_bytes.to_le_bytes());
-        h.update(&self.return_schema_id.to_le_bytes());
+        h.update(&hdr);
         h.update(self.name_bytes());
         let params = self.active_params();
         let mut i = 0usize;
         while i < params.len() {
             let p = &params[i];
-            h.update(&p.field_id.to_le_bytes());
-            h.update(&[p.prim_type as u8, p.param_flags]);
-            h.update(&p.cap_object_kind.to_le_bytes());
-            h.update(&p.max_inline_len.to_le_bytes());
-            h.update(&p.required_cap_rights.to_le_bytes());
-            h.update(&p.min_val.to_le_bytes());
-            h.update(&p.max_val.to_le_bytes());
+            let fid = p.field_id.to_le_bytes();
+            let ck = p.cap_object_kind.to_le_bytes();
+            let ml = p.max_inline_len.to_le_bytes();
+            let pr = p.required_cap_rights.to_le_bytes();
+            let mn = p.min_val.to_le_bytes();
+            let mx = p.max_val.to_le_bytes();
+            let phdr = [
+                fid[0],
+                fid[1],
+                p.prim_type as u8,
+                p.param_flags,
+                ck[0],
+                ck[1],
+                ml[0],
+                ml[1],
+                pr[0],
+                pr[1],
+                pr[2],
+                pr[3],
+                mn[0],
+                mn[1],
+                mn[2],
+                mn[3],
+                mn[4],
+                mn[5],
+                mn[6],
+                mn[7],
+                mx[0],
+                mx[1],
+                mx[2],
+                mx[3],
+                mx[4],
+                mx[5],
+                mx[6],
+                mx[7],
+            ];
+            h.update(&phdr);
             h.update(p.name_bytes());
             let hints = self.param_value_hints_bytes(p);
             if !hints.is_empty() {

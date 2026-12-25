@@ -6,7 +6,9 @@ For system-level design, hardware use, driver isolation, human interaction, or A
 
 For boot, process, event loop or service work, use [process topology](docs-internal/PROCESS_TOPOLOGY.md) and [service activation](docs-internal/SERVICE_ACTIVATION.md). Distinguish libraries, buildable binaries and running instances. State the boot mode, required functions, execution realm, event consumer, budget and teardown owner. Prove progress with no foreground process and instance-scoped exit before adding clients. Business service requests confer no system role or direct spawn authority.
 
-For desktop, console and SDK work, also read the [terminal lifecycle](docs-internal/TERMINAL_LIFECYCLE.md), then check [shell operations](docs-internal/CONSOLE_ARCHITECTURE.md) and [command output](docs-internal/CONSOLE_PROJECTION.md). The resident Ring2 desktop loop is pending. It will request a separate on-demand terminal process. Keep terminal exit independent of session logout. Verify actual producers and consumers before relying on a full-screen boot demo, a port or a display label.
+For desktop, console and SDK work, also read the [terminal lifecycle](docs-internal/TERMINAL_LIFECYCLE.md), then check [shell operations](docs-internal/CONSOLE_ARCHITECTURE.md) and [command output](docs-internal/CONSOLE_PROJECTION.md). The Ring2 desktop has its own loop and requests separate windowed terminals. Distinguish this path from the full-screen system console. An accepted request alone cannot prove a usable prompt. Keep terminal exit independent of session logout. Verify actual producers and consumers before relying on a full-screen boot demo, a port or a display label.
+
+Use [subsystem contracts](docs-internal/SUBSYSTEM_CONTRACTS.md) to trace publication, failure ownership and release before extending a provider. Check the sampled revision against live callers. Distinguish host contracts from production boot, device and recovery evidence.
 
 ## Protect the trust boundary
 

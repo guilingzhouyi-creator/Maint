@@ -29,7 +29,7 @@ use os_svc_bus::{
 };
 
 fn build_catalog(max_tier: u8, rights: u32) -> CatalogProjectionView {
-    let reg = IdlSchemaRegistry::<48>::with_builtins()
+    let reg = IdlSchemaRegistry::<64>::with_builtins()
         .ok()
         .unwrap_or_default();
     let mut view = CatalogProjectionView::new();
