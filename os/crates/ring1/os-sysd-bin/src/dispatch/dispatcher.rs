@@ -76,9 +76,9 @@ impl SysdRuntimeState {
                 Ok(v) => v,
                 Err(err) => {
                     let label = if err == KernelErrorCode::ToolNotFound {
-                        "op not registered"
+                        "unregistered op"
                     } else {
-                        "IR validation rejected"
+                        "invalid IR"
                     };
                     return fail_reply(
                         reply,
@@ -168,7 +168,7 @@ impl SysdRuntimeState {
                         query_freshness,
                         render_epoch,
                         err,
-                        "query/pipeline rejected",
+                        "query rejected",
                     );
                 }
             }
@@ -229,7 +229,7 @@ impl SysdRuntimeState {
                         DataFreshness::Live,
                         render_epoch,
                         err,
-                        "receipt conflict/full",
+                        "receipt full",
                     );
                 }
             }
@@ -286,11 +286,7 @@ impl SysdRuntimeState {
                     state: self,
                 }
                 .handle(&hctx);
-                if let Some(p) =
-                    os_abi::color_abi::ConsoleThemePreset::from_u16(self.active_theme_id)
-                {
-                    self.color_pipeline.set_preset(p);
-                }
+                self.apply_theme_id(self.active_theme_id);
                 res.map(Some)
             }
             _ => Ok(None),
@@ -392,19 +388,15 @@ impl SysdRuntimeState {
                 );
                 true
             }
-            Err(err) => {
-                seal_error_table_reply(
-                    reply,
-                    typed_table,
-                    req.req_seq,
-                    req.domain_id,
-                    DataFreshness::Live,
-                    render_epoch,
-                    err,
-                    "cancel denied/inactive",
-                );
-                false
-            }
+            Err(err) => fail_reply(
+                reply,
+                typed_table,
+                req,
+                DataFreshness::Live,
+                render_epoch,
+                err,
+                "cancel denied",
+            ),
         }
     }
 }

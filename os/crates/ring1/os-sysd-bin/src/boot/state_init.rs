@@ -29,6 +29,7 @@ pub use crate::boot::services::{SourceFreshnessSlot, SourceFreshnessTracker};
 impl SysdRuntimeState {
     /// All-zero sentinel ensuring `SYSD_STATE` lives in `SHT_NOBITS` `.bss` (`0 B` `.data`, 0 stack copy).
     pub const ZERO: Self = Self {
+        hot: crate::SysdHotLoopState::ZERO,
         registry: os_svc_bus::IdlSchemaRegistry::ZERO,
         query_routes: os_svc_bus::QueryProviderRegistry::ZERO,
         handler_routes: os_svc_bus::ServiceHandlerRegistry::ZERO,
@@ -62,8 +63,6 @@ impl SysdRuntimeState {
         focus_gen: 0,
         frame_seq: 0,
         nonce_counter: 0,
-        upcalls_drained: 0,
-        observed_l0_frames: 0,
         active_theme_id: 0,
         proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
         runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
@@ -88,12 +87,11 @@ impl SysdRuntimeState {
         source_freshness: SourceFreshnessTracker::ZERO,
         pending_modal: crate::ui::pending_modal::PendingT2Modal::ZERO,
         session: os_svc_procmgr::SystemSessionController::ZERO,
+        activation: os_svc_procmgr::SessionActivationTable::ZERO,
         pending_session_action: crate::providers::session_provider::PendingSessionAction::None,
         pending_exited_pids: crate::storage::diag_persist::Ring8U32::ZERO,
         pending_hotkeys: crate::storage::diag_persist::Ring8U32::ZERO,
-        pending_mem_pressure: 0,
         mapped_secondary_slots_mask: 0,
-        watchdog_banner_visible: false,
         boot_dev_mode: false,
     };
 
@@ -125,7 +123,7 @@ impl SysdRuntimeState {
         if ev.validate().is_err() {
             return false;
         }
-        self.upcalls_drained = self.upcalls_drained.saturating_add(1);
+        self.hot.upcalls_drained = self.hot.upcalls_drained.saturating_add(1);
         match os_abi::upcall_abi::KernelUpcallKind::from_u16(ev.kind) {
             Some(os_abi::upcall_abi::KernelUpcallKind::ProcExited) => {
                 self.pending_exited_pids.push(ev.subject_id);
@@ -136,7 +134,7 @@ impl SysdRuntimeState {
             }
             Some(os_abi::upcall_abi::KernelUpcallKind::MemoryPressure) => {
                 let lvl = (ev.detail_code as u8).max(1);
-                self.pending_mem_pressure = self.pending_mem_pressure.max(lvl);
+                self.hot.pending_mem_pressure = self.hot.pending_mem_pressure.max(lvl);
                 self.proc_loop.record_watchdog_tick();
             }
             Some(
@@ -212,6 +210,7 @@ impl SysdRuntimeState {
     /// Initialize an all-zero `.bss` `SysdRuntimeState` in-place (zero stack copy).
     pub fn init_zeroed_runtime(&mut self) {
         self.registry.init_zeroed();
+        self.activation.init_zeroed();
         self.query_routes.init_zeroed();
         self.handler_routes.init_zeroed();
         self.t2_routes.init_zeroed();
@@ -235,17 +234,20 @@ impl SysdRuntimeState {
         self.settings = os_abi::system_settings::SystemSettingsBlob::DEFAULT_SEALED;
     }
 
-    /// Apply a validated [`SystemSettingsBlob`] to live Ring 1 session config & theme pipeline.
-    pub fn apply_settings_blob(&mut self, blob: os_abi::system_settings::SystemSettingsBlob) {
-        let norm = blob.normalized().seal();
-        self.settings = norm;
-        self.session.config.apply_settings_blob(&norm);
-        if let Some(p) =
-            os_abi::color_abi::ConsoleThemePreset::from_u16(u16::from(norm.theme_preset_id))
-        {
+    #[inline(never)]
+    pub(crate) fn apply_theme_id(&mut self, theme_id: u16) {
+        if let Some(p) = os_abi::color_abi::ConsoleThemePreset::from_u16(theme_id) {
             self.color_pipeline.set_preset(p);
             self.active_theme_id = p as u16;
         }
+    }
+
+    /// Apply a validated [`SystemSettingsBlob`] to live Ring 1 session config & theme pipeline.
+    pub fn apply_settings_blob(&mut self, blob: os_abi::system_settings::SystemSettingsBlob) {
+        let norm = blob.seal();
+        self.settings = norm;
+        self.session.config.apply_settings_blob(&norm);
+        self.apply_theme_id(u16::from(norm.theme_preset_id));
     }
 
     /// Execute one unified Ring 1 daemon tick across `ProcMgrLoop`, `DevMgrLoop`, and `GovAuditLoop`.

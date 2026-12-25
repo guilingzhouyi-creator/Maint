@@ -254,9 +254,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             return Some(hint_slot);
         }
         let focused = self.focused_user_slot;
-        if self.is_workload_runnable(focused)
-            && self.hot[focused].realm == ProcessRealm::UserSession as u8
-        {
+        if self.is_workload_runnable(focused) {
             return Some(focused);
         }
         self.pick_next_eevdf_user_slot(SLOT_SYSD)
@@ -321,7 +319,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         dst: &KernelProcessTableSnapshot,
     ) -> (u64, u32) {
         let odd_seq = dst.begin_publish();
-        let k_words = [
+        let mut w = [
             0u64,
             u64::from(ProcessSnapshotState::Running as u8) | (0xFFu64 << 16) | (6u64 << 24),
             KERN_KERNEL_STACK_PAGES as u64,
@@ -331,7 +329,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             0,
             0,
         ];
-        dst.write_slot_words(0, &k_words);
+        dst.write_slot_words(0, &w);
         let (mut count, mut rt, mut fair) = (1usize, 0u8, 0u8);
         // Branchless packed per-state counters: byte k = count of slots with ProcessSnapshotState == k.
         let mut st_packed = 1u64 << ((ProcessSnapshotState::Running as u32) * 8);
@@ -362,7 +360,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                 st_packed += 1u64 << (u32::from(st_u8) * 8);
                 let cold = &self.cold[slot_idx];
                 let res0 = (hot.slice_ticks.min(255) as u16) | (u16::from(hot.quantum_ticks) << 8);
-                let mut w = [
+                w = [
                     u64::from(hot.pid)
                         | (u64::from(hot.asid) << 16)
                         | (u64::from(hot.domain_id as u16) << 32)
@@ -381,19 +379,10 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                     0,
                     0,
                 ];
+                let (chunks, _) = cold.name.as_chunks::<8>();
                 let mut ni = 0usize;
                 while ni < 3 {
-                    let b = ni * 8;
-                    w[4 + ni] = u64::from_le_bytes([
-                        cold.name[b],
-                        cold.name[b + 1],
-                        cold.name[b + 2],
-                        cold.name[b + 3],
-                        cold.name[b + 4],
-                        cold.name[b + 5],
-                        cold.name[b + 6],
-                        cold.name[b + 7],
-                    ]);
+                    w[4 + ni] = u64::from_le_bytes(chunks[ni]);
                     ni += 1;
                 }
                 dst.write_slot_words(count, &w);

@@ -23,7 +23,7 @@ pub(crate) const SLATE_DARK_CLIENT_COLORS: [u32; CLIENT_COLOR_COUNT] = [
     0x00F9_E2AF, // 14: TokDuration
     0x0094_E2D5, // 15: TokType
     0x00F3_8BA8, // 16: TokError
-    0x006C_7086, // 17: TokMuted
+    0x0093_99B2, // 17: TokMuted (Catppuccin Overlay2, WCAG AA 5.81:1)
     0x0058_5B70, // 18: GhostPredict
     0x00A6_ADC8, // 19: ListFg
     0x0045_475A, // 20: ListSelBg
@@ -75,6 +75,54 @@ pub(crate) const HIGH_CONTRAST_CLIENT_COLORS: [u32; CLIENT_COLOR_COUNT] = [
     0x0077_7777, // 18: GhostPredict
     0x00EE_EEEE, // 19: ListFg
     0x0033_3333, // 20: ListSelBg
+];
+
+pub(crate) const OBSIDIAN_GLASS_CLIENT_COLORS: [u32; CLIENT_COLOR_COUNT] = [
+    0x0011_1622, // 0: Bg (Surface1)
+    0x00E6_ECF5, // 1: Fg (15.22:1)
+    0x00F5_E0DC, // 2: Cursor
+    0x001E_273A, // 3: SelectionBg
+    0x00B0_BDD1, // 4: OsBadge
+    0x00D9_8B68, // 5: PathFg
+    0x006F_B1FC, // 6: ContextFg
+    0x00EB_C986, // 7: ElapsedFg
+    0x006F_B1FC, // 8: PromptOk
+    0x00EE_7F97, // 9: PromptErr
+    0x006F_B1FC, // 10: TokCommand
+    0x008C_E0A6, // 11: TokParam
+    0x00F0_AC84, // 12: TokString
+    0x00C1_A8F5, // 13: TokNumber
+    0x00EB_C986, // 14: TokDuration
+    0x007C_DAD1, // 15: TokType
+    0x00EE_7F97, // 16: TokError
+    0x0076_849C, // 17: TokMuted (4.78:1)
+    0x0056_6278, // 18: GhostPredict
+    0x00B0_BDD1, // 19: ListFg
+    0x0017_1E2E, // 20: ListSelBg
+];
+
+pub(crate) const CLAUDE_DARK_CLIENT_COLORS: [u32; CLIENT_COLOR_COUNT] = [
+    0x001A_1A18, // 0: Bg (Surface1)
+    0x00F0_EFEC, // 1: Fg (15.16:1)
+    0x00E8_9578, // 2: Cursor
+    0x002A_2926, // 3: SelectionBg
+    0x00C3_C2B7, // 4: OsBadge
+    0x006D_A7EC, // 5: PathFg
+    0x00D9_7757, // 6: ContextFg
+    0x00DF_B872, // 7: ElapsedFg
+    0x00D9_7757, // 8: PromptOk
+    0x00E5_7D78, // 9: PromptErr
+    0x00D9_7757, // 10: TokCommand
+    0x0092_C58F, // 11: TokParam
+    0x00E6_A57E, // 12: TokString
+    0x00B9_A6E8, // 13: TokNumber
+    0x00DF_B872, // 14: TokDuration
+    0x0084_C7C3, // 15: TokType
+    0x00E5_7D78, // 16: TokError
+    0x0089_8781, // 17: TokMuted (4.85:1)
+    0x0062_605B, // 18: GhostPredict
+    0x00C3_C2B7, // 19: ListFg
+    0x0021_211F, // 20: ListSelBg
 ];
 
 pub(crate) const DARK_TRUSTED_COLORS: [u32; TRUSTED_COLOR_COUNT] = [
@@ -134,18 +182,58 @@ pub const fn high_contrast_palette() -> ClientPalette {
 }
 
 #[must_use]
+pub const fn obsidian_glass_palette() -> ClientPalette {
+    ClientPalette {
+        preset_id: ConsoleThemePreset::ObsidianGlass as u16,
+        pad_x_px: 12,
+        pad_y_px: 10,
+        cursor_bar_width_px: 2,
+        transient_prompt_enabled: 1,
+        colors: OBSIDIAN_GLASS_CLIENT_COLORS,
+    }
+}
+
+#[must_use]
+pub const fn claude_dark_palette() -> ClientPalette {
+    ClientPalette {
+        preset_id: ConsoleThemePreset::ClaudeDark as u16,
+        pad_x_px: 12,
+        pad_y_px: 10,
+        cursor_bar_width_px: 2,
+        transient_prompt_enabled: 1,
+        colors: CLAUDE_DARK_CLIENT_COLORS,
+    }
+}
+
+const ALL_CLIENT_COLORS: [[u32; CLIENT_COLOR_COUNT]; 5] = [
+    SLATE_DARK_CLIENT_COLORS,
+    MIDNIGHT_BLUE_CLIENT_COLORS,
+    HIGH_CONTRAST_CLIENT_COLORS,
+    OBSIDIAN_GLASS_CLIENT_COLORS,
+    CLAUDE_DARK_CLIENT_COLORS,
+];
+
+#[must_use]
 pub const fn client_palette_by_preset(preset: ConsoleThemePreset) -> ClientPalette {
-    match preset {
-        ConsoleThemePreset::SlateDark => slate_dark_palette(),
-        ConsoleThemePreset::MidnightBlue => midnight_blue_palette(),
-        ConsoleThemePreset::HighContrast => high_contrast_palette(),
+    let id = preset as usize;
+    let pad_x_px = if id >= 3 { 12 } else { 16 };
+    ClientPalette {
+        preset_id: preset as u16,
+        pad_x_px,
+        pad_y_px: 10,
+        cursor_bar_width_px: 2,
+        transient_prompt_enabled: 1,
+        colors: ALL_CLIENT_COLORS[id],
     }
 }
 
 #[must_use]
 pub const fn trusted_palette_by_preset(preset: ConsoleThemePreset) -> TrustedPalette {
     match preset {
-        ConsoleThemePreset::SlateDark | ConsoleThemePreset::MidnightBlue => TrustedPalette {
+        ConsoleThemePreset::SlateDark
+        | ConsoleThemePreset::MidnightBlue
+        | ConsoleThemePreset::ObsidianGlass
+        | ConsoleThemePreset::ClaudeDark => TrustedPalette {
             preset_id: preset as u16,
             reserved0: 0,
             colors: DARK_TRUSTED_COLORS,
@@ -171,4 +259,6 @@ const _: () = {
     assert!(verify_preset_isolation(ConsoleThemePreset::SlateDark));
     assert!(verify_preset_isolation(ConsoleThemePreset::MidnightBlue));
     assert!(verify_preset_isolation(ConsoleThemePreset::HighContrast));
+    assert!(verify_preset_isolation(ConsoleThemePreset::ObsidianGlass));
+    assert!(verify_preset_isolation(ConsoleThemePreset::ClaudeDark));
 };

@@ -119,32 +119,15 @@ impl DirtyRect {
     }
 
     /// Clip this rectangle cleanly against `(max_w, max_h)` without overflow.
+    #[inline]
     #[must_use]
     pub const fn clip(self, max_w: u16, max_h: u16) -> Self {
-        if self.is_empty() || self.x >= max_w || self.y >= max_h {
-            return Self {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            };
-        }
-        let avail_w = max_w - self.x;
-        let avail_h = max_h - self.y;
-        Self {
-            x: self.x,
-            y: self.y,
-            width: if self.width < avail_w {
-                self.width
-            } else {
-                avail_w
-            },
-            height: if self.height < avail_h {
-                self.height
-            } else {
-                avail_h
-            },
-        }
+        self.intersect(Self {
+            x: 0,
+            y: 0,
+            width: max_w,
+            height: max_h,
+        })
     }
 
     /// Exact intersection of two rectangles (empty if disjoint).

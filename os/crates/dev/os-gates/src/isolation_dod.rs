@@ -66,8 +66,23 @@ const STRICT_ZERO_HEAP_RING1_CRATES: &[&str] = &[
     "os-svc-bus",
     "os-svc-compositor",
     "os-svc-devmgr",
+    "os-svc-governance",
     "os-svc-procmgr",
+    "os-svc-rescue",
+    "os-svc-storage",
     "os-sysd-bin",
+];
+
+/// Opt-in host-only `alloc-bridge` / `pkg-txn` adapter files excluded from bare-metal zero-heap scan.
+const OPTIONAL_HOST_ALLOC_BRIDGE_FILES: &[&str] = &[
+    "crates/ring1/os-svc-governance/src/lib.rs",
+    "crates/ring1/os-svc-governance/src/policy_bridge.rs",
+    "crates/ring1/os-svc-governance/src/radix_bridge.rs",
+    "crates/ring1/os-svc-rescue/src/lib.rs",
+    "crates/ring1/os-svc-rescue/src/pkg_txn.rs",
+    "crates/ring1/os-svc-storage/src/lib.rs",
+    "crates/ring1/os-svc-storage/src/media/engine.rs",
+    "crates/ring1/os-svc-storage/src/pool/core_index.rs",
 ];
 
 const FORBIDDEN_HEAP_TOKENS: &[&str] = &[
@@ -222,7 +237,8 @@ pub(crate) fn check_data_driver_isolation_and_dod(
                         }
                     }
                 }
-                if is_strict_zero_heap {
+                if is_strict_zero_heap && !OPTIONAL_HOST_ALLOC_BRIDGE_FILES.contains(&rel.as_str())
+                {
                     for tok in FORBIDDEN_HEAP_TOKENS {
                         if code.contains(tok) {
                             out.push(GateViolation {
@@ -371,6 +387,10 @@ pub(crate) fn check_data_driver_isolation_and_dod(
         (
             "crates/kernel/os-abi/src/ipc/console_shm.rs",
             "size_of::<ConsoleIpcReply>() == 64",
+        ),
+        (
+            "crates/ring1/os-sysd-bin/src/lib.rs",
+            "size_of::<SysdHotLoopState>() == 64",
         ),
     ];
     for (rel_file, lock_expr) in required_abi_locks {

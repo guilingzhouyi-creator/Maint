@@ -52,9 +52,10 @@ const fn hotkey_mask_label(mask: u32) -> &'static str {
 
 fn phase_label(ph: PlanLifecyclePhase) -> &'static str {
     crate::providers::telemetry::nth_pipe_key(
-        "draft|other|other|other|preview|await_appr|commit_ready|running|canceling|other|succeeded|failed|cancelled|other|other|other|expired",
+        "draft||||preview|await_appr|commit_ready|running|canceling||succeeded|failed|cancelled||||expired",
         ph as usize,
     )
+    .filter(|s| !s.is_empty())
     .unwrap_or("other")
 }
 
@@ -90,7 +91,7 @@ impl ExtendedQueryProvider<'_> {
     fn query_settings(&self, out: &mut IdlResultTable) -> Result<(), KernelErrorCode> {
         let s = &self.state.settings;
         let pc = &self.state.platform_config;
-        reset_kv_table(out, "SYSTEM SETTINGS (settings.get)");
+        reset_kv_table(out, "SYSTEM SETTINGS");
         let theme = ConsoleThemePreset::from_u16(u16::from(s.theme_preset_id))
             .unwrap_or(ConsoleThemePreset::SlateDark)
             .name();
@@ -111,13 +112,22 @@ impl ExtendedQueryProvider<'_> {
             "bottom_bar_visible|compact_agent_output",
             &[s.bottom_bar_visible(), s.compact_agent_output()],
         );
+        let w = if s.reserved1[0] != 0 {
+            s.reserved1[0]
+        } else {
+            os_abi::appearance_abi::SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD
+        };
         push_kv_u64_packed(
             out,
             DOM_DISP,
-            "canvas_ratio_permille|t2_modal_ttl_secs",
+            "canvas_ratio_permille|t2_modal_ttl_secs|opacity|material|cursor|motion",
             &[
                 u64::from(s.canvas_ratio_permille),
                 u64::from(pc.t2_modal_ttl_secs),
+                500u64 + (w & 0x3FF),
+                (w >> 10) & 0x03,
+                (w >> 34) & 0x03,
+                (w >> 41) & 0x03,
             ],
             false,
         );
@@ -145,17 +155,27 @@ impl ExtendedQueryProvider<'_> {
     ) -> Result<(), KernelErrorCode> {
         let limit = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(12).clamp(1, 16) as usize;
         out.reset_with_packed_columns(b"RECEIPT AUDIT TAIL", AUDIT_COLS);
-        let mut push_audit = |rid, dom, op, ph, req, tick| {
+        #[inline(never)]
+        fn push_audit(
+            out: &mut IdlResultTable,
+            rid: u64,
+            dom: u64,
+            op: u32,
+            ph: &str,
+            req: u64,
+            tick: u64,
+        ) {
             if let Some(mut w) = out.begin_row() {
                 w.u64(rid).u64(dom).hex32(op).str(ph).u64(req).u64(tick);
             }
-        };
+        }
         let mut pushed = 0usize;
         self.state.receipts.for_each_active(|rec| {
             if pushed >= limit {
                 return false;
             }
             push_audit(
+                out,
                 rec.receipt_id,
                 u64::from(rec.key.domain_id),
                 rec.key.operation_id,
@@ -168,11 +188,12 @@ impl ExtendedQueryProvider<'_> {
         });
         if pushed == 0 {
             push_audit(
+                out,
                 0,
                 u64::from(DOMAIN_GOV),
                 0,
                 "idle",
-                self.state.upcalls_drained,
+                self.state.hot.upcalls_drained,
                 self.status.ticks_executed,
             );
         }
@@ -311,7 +332,7 @@ impl ExtendedQueryProvider<'_> {
             ui_scale_x100: st.settings.ui_scale_x100,
         };
         let layout = m.compute_layout(st.settings.bottom_bar_visible());
-        reset_kv_table(out, "DISPLAY & SCALE (display.info)");
+        reset_kv_table(out, "DISPLAY & SCALE");
         push_kv_u64_packed(
             out,
             DOM_DISP,
@@ -333,6 +354,12 @@ impl ExtendedQueryProvider<'_> {
             out,
             "bottom_bar_visible",
             st.settings.bottom_bar_visible(),
+            DOM_COMP,
+        );
+        push_kv_hex32(
+            out,
+            "comp_caps",
+            os_abi::ports::SurfaceAppearancePort::compositor_capabilities(&st.partitions),
             DOM_COMP,
         );
         push_kv_u64_packed(

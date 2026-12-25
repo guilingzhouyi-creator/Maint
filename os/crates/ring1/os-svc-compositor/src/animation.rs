@@ -197,16 +197,21 @@ impl<const N: usize> AnimationScheduler<N> {
             return false;
         }
         let target = intent_target_q16(intent);
-        let existing_idx = self.tracks.iter().position(|t| {
-            t.partition_id == partition_id
+        let mut existing_idx = None;
+        let mut free_idx = None;
+        for (i, t) in self.tracks.iter().enumerate() {
+            if t.partition_id == partition_id
                 && t.channel == channel
                 && t.intent != AnimIntentKind::None
-        });
-        let slot_idx = if let Some(idx) = existing_idx {
-            idx
-        } else if let Some(idx) = self.tracks.iter().position(|t| !t.active) {
-            idx
-        } else {
+            {
+                existing_idx = Some(i);
+                break;
+            }
+            if free_idx.is_none() && !t.active {
+                free_idx = Some(i);
+            }
+        }
+        let Some(slot_idx) = existing_idx.or(free_idx) else {
             return false;
         };
 
@@ -271,13 +276,7 @@ impl<const N: usize> AnimationScheduler<N> {
             if t.intent == AnimIntentKind::TrustedVeilFade {
                 has_veil = true;
             }
-            if !t.damage_rect.is_empty() {
-                damage = if damage.is_empty() {
-                    t.damage_rect
-                } else {
-                    damage.union(t.damage_rect)
-                };
-            }
+            damage = damage.union(t.damage_rect);
         }
         if any {
             self.stats.batches_emitted = self.stats.batches_emitted.saturating_add(1);

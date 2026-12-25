@@ -116,7 +116,20 @@ impl ProcAndRescueQueryProvider<'_> {
         .map(|i| LAYERS[(i / 2).min(4)]);
         let limit = read_arg_u64(ctx.wire_args, 2)?.unwrap_or(8).clamp(1, 8) as usize;
         out.reset_with_packed_columns(b"RESCUE DIAGNOSTICS (rescue.diag)", RESCUE_COLS);
-        let mut push_diag = |seq, lay, cls, pid, err, stg, det, hint| {
+        #[inline(never)]
+        // ALLOW_REASON: bare-metal 8-column rescue row helper avoids duplicating row writer inline.
+        #[allow(clippy::too_many_arguments)]
+        fn push_diag(
+            out: &mut IdlResultTable,
+            seq: u64,
+            lay: &str,
+            cls: &str,
+            pid: u64,
+            err: u64,
+            stg: u64,
+            det: u64,
+            hint: &str,
+        ) {
             if let Some(mut w) = out.begin_row() {
                 w.u64(seq)
                     .str(lay)
@@ -127,7 +140,7 @@ impl ProcAndRescueQueryProvider<'_> {
                     .u64(det)
                     .str(hint);
             }
-        };
+        }
         let mut pushed = 0usize;
         let diag_n = usize::from(self.state.rescue_diag_count).min(self.state.rescue_diags.len());
         for rec in &self.state.rescue_diags[..diag_n] {
@@ -144,6 +157,7 @@ impl ProcAndRescueQueryProvider<'_> {
                 continue;
             }
             push_diag(
+                out,
                 u64::from(rec.seq),
                 layer.label(),
                 RescueDiagClass::from_u8(rec.diag_class).label(),
@@ -156,7 +170,7 @@ impl ProcAndRescueQueryProvider<'_> {
             pushed += 1;
         }
         if pushed == 0 {
-            push_diag(0, "R0", "healthy", 0, 0, 0, 0, "no_faults");
+            push_diag(out, 0, "R0", "healthy", 0, 0, 0, 0, "no_faults");
         }
         Ok(true)
     }

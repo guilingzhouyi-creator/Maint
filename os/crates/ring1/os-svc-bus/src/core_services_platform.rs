@@ -120,7 +120,7 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             F_PERSIST_T1,
             F_SESS_T1,
             P_SETTINGS_SET,
-            "\x01slate-dark|midnight|high-contrast\x02both|super+x|alt+x\x03prod|dev\x05on|off\x06true|false",
+            "\x01slate-dark|midnight|high-contrast|obsidian-glass|claude-dark\x02both|super+x|alt+x\x03prod|dev\x05on|off\x06true|false",
         ),
         t1(
             "settings.reset",

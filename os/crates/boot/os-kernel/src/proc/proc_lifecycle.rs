@@ -145,6 +145,7 @@ fn flush_sysd_tlb_now(sysd_pml4: u64, pcid_enabled: bool) {
 }
 
 #[cold]
+#[inline(never)]
 fn cleanup_ledger(lc: &mut ProcLifecycleState, sysd_pml4: u64, slot_idx: usize) -> usize {
     let hhdm = mem_domain::hhdm_offset();
     let ledger = &mut lc.ledgers[slot_idx];
@@ -284,6 +285,11 @@ fn spawn_from_image(
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
     let _ = console_bridge::register_client_portal(pid, priv_hhdm_va);
     demand_paging::register_user_scratch_vma(slot_idx, dom);
+    mem_domain::track_slot_lifecycle(
+        slot_idx,
+        u64::from(pid) | (u64::from(realm as u8) << 16) | (u64::from(instance_gen) << 32),
+        lc.ledgers[slot_idx].len() as u32,
+    );
     let _ = st.set_window_focus_slot(slot_idx);
     console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Spawn);
     u64::from(pid) | ((slot_idx as u64) << 16) | (u64::from(instance_gen) << 32)
@@ -334,6 +340,7 @@ pub fn handle_proc_lifecycle_op(
             crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, reaped_pid);
             let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
             let freed = cleanup_ledger(lc, sysd_pml4, slot_idx);
+            mem_domain::track_slot_lifecycle(slot_idx, 0, 0);
             st.flush_slot_mask |= 1u64 << (SLOT_SYSD as u32);
             flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
             console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Reap);

@@ -3,6 +3,7 @@
 pub mod block_backend;
 #[cfg(feature = "alloc-bridge")]
 pub mod engine;
+pub mod engine_static;
 pub mod gpt_probe;
 
 pub use block_backend::{
@@ -12,4 +13,5 @@ pub use block_backend::{
 };
 #[cfg(feature = "alloc-bridge")]
 pub use engine::{GcReclaimReport, OutboxEntry, OutboxState, PutObjectReq, StorageEngine};
+pub use engine_static::{StaticGcReport, StaticOutboxEntry, ZeroAllocCowEngine};
 pub use gpt_probe::{crc32_ieee, crc32_ieee_update, probe_partition_table};

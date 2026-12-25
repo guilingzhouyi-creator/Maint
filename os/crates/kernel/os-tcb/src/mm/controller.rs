@@ -10,7 +10,7 @@
 
 use os_abi::constants::{MEM_COMPACT_CRITICAL_BUDGET_PAGES, MEM_COMPACT_ELEVATED_BUDGET_PAGES};
 use os_abi::operation_abi::ProcessRealm;
-use os_abi::ports::MemoryPressureLevel;
+use os_abi::ports::{MemoryGovernancePort, MemoryGovernanceSnapshot, MemoryPressureLevel};
 
 use super::leak_detector::{LeakVerdict, LeakVictimChoice, SlotLeakDetector};
 use super::zone_pool::{DynamicPoolStats, DynamicZonePool, MAX_PHYS_ZONES};
@@ -32,19 +32,39 @@ impl MemCgWatermarks {
     /// Derive proportional 4-watermark policy strictly from hardware-probed `total_pages`.
     #[must_use]
     pub const fn derive_for_total_pages(total_pages: u64, reserve_pages: u64) -> Self {
+        Self::derive_with_policy(total_pages, reserve_pages, 65, 80, 90)
+    }
+
+    /// Derive proportional 4-watermark policy using `OSCFG1` percentages `(low, high, crit)`.
+    #[must_use]
+    pub const fn derive_with_policy(
+        total_pages: u64,
+        reserve_pages: u64,
+        low_pct: u8,
+        high_pct: u8,
+        crit_pct: u8,
+    ) -> Self {
         let min_reserve_pages = if reserve_pages < total_pages {
             reserve_pages
         } else {
             0
         };
-        let low_compact_pages = total_pages.saturating_mul(65) / 100;
-        let high_reclaim_pages = total_pages.saturating_mul(80) / 100;
-        let max_hard_pages = total_pages.saturating_mul(90) / 100;
+        let (lp, hp, cp) =
+            if low_pct >= 30 && high_pct > low_pct && crit_pct > high_pct && crit_pct <= 98 {
+                (low_pct as u64, high_pct as u64, crit_pct as u64)
+            } else {
+                (65, 80, 90)
+            };
+        let cap = if total_pages > u64::MAX / 100 {
+            u64::MAX / 100
+        } else {
+            total_pages
+        };
         Self {
             min_reserve_pages,
-            low_compact_pages,
-            high_reclaim_pages,
-            max_hard_pages,
+            low_compact_pages: (cap * lp) / 100,
+            high_reclaim_pages: (cap * hp) / 100,
+            max_hard_pages: (cap * cp) / 100,
         }
     }
 
@@ -150,13 +170,31 @@ impl<const ZONES: usize, const SLOTS: usize> KernelMemoryController<ZONES, SLOTS
         self.pressure_transitions
     }
 
+    #[inline]
+    pub fn set_watermarks_for_total(&mut self, total_pages: u32, reserve_pages: u32) {
+        self.watermarks = MemCgWatermarks::derive_for_total_pages(
+            u64::from(total_pages),
+            u64::from(reserve_pages),
+        );
+    }
+
     /// Recalculate `MemCgWatermarks` dynamically after probing or hot-adding physical zones.
     pub fn refresh_watermarks_from_pool(&mut self) {
         let s = self.pool.stats();
-        self.watermarks = MemCgWatermarks::derive_for_total_pages(
+        self.set_watermarks_for_total(s.total_pages, s.rescue_reserve_pages);
+    }
+
+    /// Apply `OSCFG1` dynamic watermark percentages and leak quarantine streak.
+    pub fn apply_oscfg_policy(&mut self, low_pct: u8, high_pct: u8, crit_pct: u8, leak_streak: u8) {
+        let s = self.pool.stats();
+        self.watermarks = MemCgWatermarks::derive_with_policy(
             u64::from(s.total_pages),
             u64::from(s.rescue_reserve_pages),
+            low_pct,
+            high_pct,
+            crit_pct,
         );
+        self.leak_detector.set_quarantine_streak_min(leak_streak);
     }
 
     /// Strict physical page conservation audit (`free + used + quarantined == total`).
@@ -246,5 +284,41 @@ impl<const ZONES: usize, const SLOTS: usize> KernelMemoryController<ZONES, SLOTS
                 leak_victim: forced_victim,
             },
         }
+    }
+}
+
+impl<const ZONES: usize, const SLOTS: usize> MemoryGovernancePort
+    for KernelMemoryController<ZONES, SLOTS>
+{
+    fn governance_snapshot(&self) -> MemoryGovernanceSnapshot {
+        let s = self.pool.stats();
+        let used_total = u64::from(s.used_pages).saturating_add(u64::from(s.quarantined_pages));
+        let level = self.watermarks.classify_pressure(used_total);
+        let victim = self
+            .leak_detector
+            .select_victim(level == MemoryPressureLevel::Critical);
+        MemoryGovernanceSnapshot {
+            total_pages: s.total_pages,
+            used_pages: s.used_pages,
+            free_pages: s.free_pages,
+            quarantined_pages: s.quarantined_pages,
+            pressure_level: level as u8,
+            conservation_ok: u8::from(self.verify_conservation()),
+            victim_slot: victim.map_or(u16::MAX, |v| v.slot_idx),
+        }
+    }
+
+    fn current_pressure(&self) -> MemoryPressureLevel {
+        let s = self.pool.stats();
+        let used_total = u64::from(s.used_pages).saturating_add(u64::from(s.quarantined_pages));
+        self.watermarks.classify_pressure(used_total)
+    }
+
+    fn verify_page_conservation(&self) -> bool {
+        self.verify_conservation()
+    }
+
+    fn request_compaction_budget(&mut self, max_pages: u32) -> u32 {
+        self.evaluate_pressure().compact_budget_pages.min(max_pages)
     }
 }

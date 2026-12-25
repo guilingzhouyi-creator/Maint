@@ -139,6 +139,7 @@ impl<const MAX_ZONES: usize, const MAX_DOMAINS: usize> DynamicZonePool<MAX_ZONES
         Ok(())
     }
 
+    #[inline(never)]
     fn find_domain_slot(&mut self, domain_id: u16, create: bool) -> usize {
         let (mut i, mut free) = (0usize, MAX_DOMAINS);
         while i < MAX_DOMAINS {

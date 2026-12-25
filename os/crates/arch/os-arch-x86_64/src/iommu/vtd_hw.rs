@@ -86,33 +86,7 @@ fn vtd_mmio_write(drhd_va: u64, off: usize, val: u64, is_64: bool) {
     }
 }
 
-#[cold]
-fn slpt_ptr(hhdm: u64, table_phys: u64, idx: usize) -> Result<*mut u64, KernelErrorCode> {
-    if idx >= 512 {
-        return Err(KernelErrorCode::InvalidField);
-    }
-    let addr = phys_to_hhdm(hhdm, table_phys)?
-        .checked_add((idx as u64) * 8)
-        .ok_or(KernelErrorCode::InternalCorruption)?;
-    Ok(addr as *mut u64)
-}
-
-#[cold]
-#[inline(never)]
-fn slpt_read_u64(hhdm: u64, table_phys: u64, idx: usize) -> Result<u64, KernelErrorCode> {
-    let ptr = slpt_ptr(hhdm, table_phys, idx)?;
-    // SAFETY: `table_phys` is a validated 4 KiB physical VT-d table frame mapped via HHDM.
-    Ok(unsafe { core::ptr::read_volatile(ptr) })
-}
-
-#[cold]
-#[inline(never)]
-fn slpt_write_u64(hhdm: u64, table_phys: u64, idx: usize, val: u64) -> Result<(), KernelErrorCode> {
-    let ptr = slpt_ptr(hhdm, table_phys, idx)?;
-    // SAFETY: `table_phys` is a validated 4 KiB physical VT-d table frame mapped via HHDM.
-    unsafe { core::ptr::write_volatile(ptr, val) };
-    Ok(())
-}
+use crate::paging::{read_pte as slpt_read_u64, write_pte as slpt_write_u64};
 
 impl VtdHwController {
     /// All-zero `.bss` initializer (`0 B` `.data`); call [`Self::init_from_drhd_in_place`] before use.

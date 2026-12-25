@@ -273,15 +273,15 @@ impl Plan9TypedPipeline {
         self.ensure_runnable()?;
         let total_rows = usize::from(input.row_count).min(IDL_MAX_TABLE_ROWS);
         let total_cols = usize::from(input.col_count).min(IDL_MAX_TABLE_COLS);
-        let mut order = [0u8; IDL_MAX_TABLE_ROWS];
-        let mut active_len = total_rows;
-        for (r, slot) in order.iter_mut().take(total_rows).enumerate() {
-            *slot = r as u8;
-        }
-        let mut col_map = [0u8; IDL_MAX_TABLE_COLS];
-        let mut out_cols = total_cols;
-        for (c, slot) in col_map.iter_mut().take(total_cols).enumerate() {
-            *slot = c as u8;
+        let (mut order, mut col_map) = ([0u8; IDL_MAX_TABLE_ROWS], [0u8; IDL_MAX_TABLE_COLS]);
+        let (mut active_len, mut out_cols) = (total_rows, total_cols);
+        for idx in 0..total_rows.max(total_cols) {
+            if idx < total_rows {
+                order[idx] = idx as u8;
+            }
+            if idx < total_cols {
+                col_map[idx] = idx as u8;
+            }
         }
         let mut is_count_agg = false;
 

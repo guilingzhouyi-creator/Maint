@@ -155,21 +155,34 @@ pub fn publish_fast_status(
         | (u64::from(f.acpi_flags) << 40)
         | (u64::from(vtd_enforced) << 48)
         | (u64::from(f.cpu_sec_flags) << 56);
-    let tail = [
+    rt.store_word(
+        15,
         u64::from(demand_mapped) | (u64::from(demand_resolved) << 32),
+    );
+    rt.store_word(
+        16,
         u64::from(demand_rejected) | (u64::from(d.security_violations) << 32),
-        w17,
+    );
+    rt.store_word(17, w17);
+    rt.store_word(
+        18,
         u64::from(d.upcalls_published) | (u64::from(upcall_dropped_count(base)) << 32),
+    );
+    rt.store_word(
+        19,
         u64::from(f.hw_topology_epoch)
             | (u64::from(f.fw_nodes_verified) << 32)
             | (u64::from(f.pcie_devices_found) << 48),
+    );
+    rt.store_word(
+        20,
         u64::from(slot_restarts.max(vtd_restarts)) | (u64::from(blk_grant_epoch) << 32),
+    );
+    rt.store_word(
+        21,
         u64::from(d.input_events_total)
             | (u64::from(d.hotkey_hits) << 32)
             | (u64::from(d.input_transport_flags) << 48),
-    ];
-    for (i, &w) in tail.iter().enumerate() {
-        rt.store_word(15 + i, w);
-    }
+    );
     rt.finish_publish(rt_odd, slot_meta);
 }

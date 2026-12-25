@@ -133,6 +133,7 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                     b"MOUNT\x06VOL\x06TARGET\x14MODE\x06LIFETIME\x0aNS_VER\x07",
                 );
                 let ns_ver = u64::from(volumes.namespace_version());
+                #[inline(never)]
                 fn push_ns(
                     out: &mut IdlResultTable,
                     mid: u64,

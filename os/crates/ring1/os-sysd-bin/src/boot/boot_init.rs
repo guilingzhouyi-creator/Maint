@@ -2,7 +2,6 @@
 //! watchdog calibration, and optional block-backed settings/vault hydration).
 
 use crate::{RING2_CONSOLE_CLIENT_PID, SysdRuntimeState, storage};
-use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_DESKTOP_SHELL, CONSOLE_PORTAL_FLAG_DEV_MODE, CONSOLE_PORTAL_FLAG_SELFCHECK,
     ConsoleShmPortalHeader,
@@ -22,17 +21,15 @@ pub(crate) fn init_sysd_boot(
     if state.init_default().is_err() {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     }
-    let preset =
-        ConsoleThemePreset::from_u16(hdr.theme_preset_id).unwrap_or(ConsoleThemePreset::SlateDark);
-    state.color_pipeline.set_preset(preset);
-    state.active_theme_id = preset as u16;
+    state.apply_theme_id(hdr.theme_preset_id);
     let l0_rect = DirtyRect {
         x: 0,
         y: 0,
         width: hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16,
         height: hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16,
     };
-    let selfcheck_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
+    let selfcheck_mode =
+        cfg!(feature = "dev-mode") && (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
     let desktop_boot = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_DESKTOP_SHELL) != 0;
     state.boot_dev_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_DEV_MODE) != 0;
     state
@@ -62,7 +59,10 @@ pub(crate) fn init_sysd_boot(
     );
     if selfcheck_mode {
         #[cfg(feature = "dev-mode")]
-        storage::blk_transport::run_boot_block_persistence_probe(portal);
+        storage::blk_transport::run_boot_block_persistence_probe(
+            portal,
+            &mut state.storage.blk_store,
+        );
     } else if let Some(rep) = storage::blk_transport::probe_and_seed_online_volumes(
         portal,
         &mut state.volumes,

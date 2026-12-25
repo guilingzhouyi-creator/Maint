@@ -309,3 +309,78 @@ pub fn verify_memory_controller_conservation_and_r2_only_leak_victim() {
     assert_eq!(victim.verdict, LeakVerdict::QuarantineRequired);
     assert!(mc.verify_conservation());
 }
+
+#[kani::proof]
+#[kani::unwind(4)]
+pub fn verify_surface_appearance_spec_mailbox_and_set1_roundtrip_fail_closed() {
+    use os_abi::appearance_abi::SurfaceAppearanceSpec;
+
+    let raw = SurfaceAppearanceSpec {
+        opacity_permille: kani::any(),
+        line_height_permille: kani::any(),
+        elapsed_threshold_ms: kani::any(),
+        padding_tb_px: kani::any(),
+        padding_lr_px: kani::any(),
+        backdrop_material: kani::any(),
+        blur_radius_step: kani::any(),
+        corner_radius_px: kani::any(),
+        cursor_shape: kani::any(),
+        cursor_smooth: kani::any(),
+        scrollbar_mode: kani::any(),
+        unit_format_mode: kani::any(),
+        motion_profile: kani::any(),
+        font_scale_step: kani::any(),
+        reserved0: [0; 3],
+    };
+    let norm = raw.normalized();
+    let word = norm.pack_mailbox_word();
+    assert_ne!(word & (1u64 << 63), 0);
+    let back = SurfaceAppearanceSpec::unpack_mailbox_word(word);
+    assert_eq!(back.pack_mailbox_word(), word);
+
+    let set1 = norm.pack_set1_words();
+    let decoded = SurfaceAppearanceSpec::unpack_set1_words(set1).unwrap();
+    assert_eq!(decoded.pack_mailbox_word(), word);
+
+    // Fail-closed: any nonzero reserved word or reserved bits [54..62] MUST be rejected.
+    let bad_w1: u64 = kani::any();
+    kani::assume(bad_w1 != 0);
+    assert_eq!(
+        SurfaceAppearanceSpec::unpack_set1_words([word, bad_w1]),
+        Err(KernelErrorCode::ReservedNonZero)
+    );
+    let bad_bit: u32 = kani::any();
+    kani::assume((54..63).contains(&bad_bit));
+    assert_eq!(
+        SurfaceAppearanceSpec::unpack_set1_words([word | (1u64 << bad_bit), 0]),
+        Err(KernelErrorCode::ReservedNonZero)
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+pub fn verify_memcg_watermarks_policy_monotonic_and_overflow_safe() {
+    use os_tcb::mm::MemCgWatermarks;
+
+    let total: u32 = kani::any();
+    let reserve: u32 = kani::any();
+    let low_pct: u8 = kani::any();
+    let high_pct: u8 = kani::any();
+    let crit_pct: u8 = kani::any();
+
+    let t64 = u64::from(total);
+    let wm =
+        MemCgWatermarks::derive_with_policy(t64, u64::from(reserve), low_pct, high_pct, crit_pct);
+    assert!(wm.min_reserve_pages <= t64);
+    assert!(wm.low_compact_pages <= wm.high_reclaim_pages);
+    assert!(wm.high_reclaim_pages <= wm.max_hard_pages);
+    assert!(wm.max_hard_pages <= t64);
+
+    // Explicit u64::MAX saturation boundary check (no overflow on huge 64-bit totals).
+    let wm_max =
+        MemCgWatermarks::derive_with_policy(u64::MAX, u64::MAX, low_pct, high_pct, crit_pct);
+    assert_eq!(wm_max.min_reserve_pages, 0);
+    assert!(wm_max.low_compact_pages <= wm_max.high_reclaim_pages);
+    assert!(wm_max.high_reclaim_pages <= wm_max.max_hard_pages);
+    assert!(wm_max.max_hard_pages <= u64::MAX);
+}

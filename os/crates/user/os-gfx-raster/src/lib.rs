@@ -14,6 +14,7 @@ pub mod display_raster;
 pub mod glyph_font;
 pub mod palettes;
 pub mod scaled_raster;
+pub mod swar_pixel;
 pub mod viewport;
 
 pub use chrome::{
@@ -37,6 +38,11 @@ pub use palettes::{
     trusted_palette_by_preset, verify_preset_isolation,
 };
 pub use scaled_raster::write_glyph_row_scaled;
+pub use swar_pixel::{
+    SCROLL_FADE_7STOP_Q8, blend_argb32_pair_swar, blend_argb32_row_solid_swar,
+    blend_argb32_row_swar, blend_argb32_scalar, box_blur_horizontal_u32, diff_u32_span_swar,
+    dim_scanline_50pct_swar, fade_scanline_7stop_swar,
+};
 pub use viewport::{
     viewport_pad_x, viewport_pad_x_scaled, viewport_row_y_bounds, viewport_row_y_bounds_scaled,
 };

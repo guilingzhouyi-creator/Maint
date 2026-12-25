@@ -57,6 +57,12 @@ fn theme_palette_rgb(preset_id: u16) -> (u32, u32, u32, u32, u32, u32, u32, u32)
         ConsoleThemePreset::MidnightBlue => (
             0x0B1528, 0x050914, 0x10141F, 0x161A26, 0x26324B, 0x3A445C, 0x56B6F7, 0xE6EDF3,
         ),
+        ConsoleThemePreset::ObsidianGlass => (
+            0x0D1322, 0x060912, 0x111622, 0x151B29, 0x23304A, 0x364460, 0x7DCFFF, 0xE2E8F0,
+        ),
+        ConsoleThemePreset::ClaudeDark => (
+            0x261E19, 0x14100D, 0x1E1916, 0x251F1B, 0x3B2E26, 0x524237, 0xDA7756, 0xECE5DC,
+        ),
         ConsoleThemePreset::SlateDark => (
             0x0E1F3D, 0x071022, 0x161B26, 0x1E222D, 0x2D3852, 0x3E4659, 0x4CC2FF, 0xECEFF4,
         ),

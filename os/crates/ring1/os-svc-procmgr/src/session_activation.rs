@@ -38,6 +38,21 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize> Default
 impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
     SessionActivationTable<INSTANCES, LEASES, WAITERS>
 {
+    /// All-zero `.bss` sentinel (`0 B` ELF `.data`).
+    pub const ZERO: Self = Self {
+        instances: [SessionInstanceRecord::EMPTY; INSTANCES],
+        leases: [SessionLeaseRecord::EMPTY; LEASES],
+        waiters: [ActivationWaiter::EMPTY; WAITERS],
+        next_instance_gen: 0,
+        next_lease_gen: 0,
+    };
+
+    /// Initialize an all-zero `.bss` table in-place.
+    pub fn init_zeroed(&mut self) {
+        self.next_instance_gen = 1;
+        self.next_lease_gen = 1;
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self {

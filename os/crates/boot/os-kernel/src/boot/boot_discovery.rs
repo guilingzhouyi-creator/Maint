@@ -213,6 +213,7 @@ const fn pack_hw_meta(bus: u16, seg: u16, irq: u16, flags: u16) -> u64 {
 /// `HardwareInventorySnapshot<24>` directly in one pass (`+0 B` RAM, zero duplicate walk).
 /// Returns `(total_devices, online_platform_devices, pcie_devices_found, virtio_blk_bdf, hw_epoch)`.
 #[cold]
+#[inline(never)]
 pub fn discover_platform_and_pcie(
     hhdm: u64,
     fb_desc: Option<&BootFramebufferDesc>,

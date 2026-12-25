@@ -111,42 +111,43 @@ pub fn flush_persisted_vaults(
 
 #[cfg(feature = "dev-mode")]
 #[inline(never)]
-fn put_and_verify_probe(
+fn probe_obj(
     pool: &mut os_svc_storage::BlockPoolStore<16>,
     blk: &mut crate::storage::blk_transport::IsolatedBlkDrvPort<'_>,
     id: u64,
     exp: &[u8],
+    write: bool,
 ) -> bool {
-    pool.put_durable_object(blk, id, exp).is_ok() && verify_probe_obj(pool, blk, id, exp)
+    if write && pool.put_durable_object(blk, id, exp).is_err() {
+        return false;
+    }
+    let mut rbuf = [0u8; 64];
+    pool.read_verified_object(blk, id, &mut rbuf)
+        .is_ok_and(|n| &rbuf[..n] == exp)
 }
 
 #[cfg(feature = "dev-mode")]
 #[inline(never)]
-fn verify_probe_obj(
-    pool: &os_svc_storage::BlockPoolStore<16>,
-    blk: &mut crate::storage::blk_transport::IsolatedBlkDrvPort<'_>,
-    id: u64,
-    exp: &[u8],
-) -> bool {
-    let mut rbuf = [0u8; 64];
-    pool.read_verified_object(blk, id, &mut rbuf)
-        .is_ok_and(|n| &rbuf[..n] == exp)
+fn log_blk_marker(mk: u64) {
+    let _ =
+        os_user_rt::sys_driver_grant_bind(2, os_abi::blkdrv_shm::DRV_GRANT_CMD_LOG_MARKER, mk, 0);
 }
 
 /// Supervise `BLKDRV.ELF`, prove cold-reboot persistence, and verify Ring 0 fault containment.
 #[cfg(feature = "dev-mode")]
 #[cold]
 #[inline(never)]
-pub fn run_boot_block_persistence_probe(portal: &mut Ring1PortalView) {
+pub fn run_boot_block_persistence_probe(
+    portal: &mut Ring1PortalView,
+    pool: &mut os_svc_storage::BlockPoolStore<16>,
+) {
     use os_abi::blkdrv_shm::{
         BLKDRV_MARKER_DRIVER_RESTART, BLKDRV_MARKER_PERSIST_RECOVER, BLKDRV_MARKER_PERSIST_WRITE,
-        BLKDRV_REQ_FAULT_INJECT, DRV_GRANT_CMD_LOG_MARKER, DRV_GRANT_CMD_QUERY,
-        MAX_DRIVER_RESTARTS,
+        BLKDRV_REQ_FAULT_INJECT, DRV_GRANT_CMD_QUERY, MAX_DRIVER_RESTARTS,
     };
     use os_abi::console_shm::SYSD_WAKE_DRIVER_FAULT;
     use os_abi::constants::KERN_DRV_BLK_SHM_VA;
     use os_abi::upcall_abi::KernelUpcallKind;
-    use os_svc_storage::BlockPoolStore;
     use os_user_rt::sys_driver_grant_bind;
 
     use crate::storage::blk_transport::{BOOT_PERSIST_POOL_UUID, IsolatedBlkDrvPort};
@@ -164,17 +165,12 @@ pub fn run_boot_block_persistence_probe(portal: &mut Ring1PortalView) {
     let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
         return;
     };
-    let mut pool = BlockPoolStore::<16>::new(BOOT_PERSIST_POOL_UUID);
+    pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
     let marker = if let Ok(rep) = pool.recover_from_disk(&mut blk)
         && rep.recovered_records >= 1
-        && verify_probe_obj(&pool, &mut blk, ID1, P1)
+        && probe_obj(pool, &mut blk, ID1, P1, false)
     {
-        let _ = sys_driver_grant_bind(
-            2,
-            DRV_GRANT_CMD_LOG_MARKER,
-            BLKDRV_MARKER_PERSIST_RECOVER,
-            0,
-        );
+        log_blk_marker(BLKDRV_MARKER_PERSIST_RECOVER);
         let ok = if rep.recovered_records == 1 {
             if blk
                 .submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None)
@@ -198,22 +194,21 @@ pub fn run_boot_block_persistence_probe(portal: &mut Ring1PortalView) {
                         pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
                         rb.grant_epoch >= 2
                             && pool.recover_from_disk(&mut rb).is_ok()
-                            && verify_probe_obj(&pool, &mut rb, ID1, P1)
-                            && put_and_verify_probe(&mut pool, &mut rb, ID2, P2)
+                            && probe_obj(pool, &mut rb, ID1, P1, false)
+                            && probe_obj(pool, &mut rb, ID2, P2, true)
                     })
             }
         } else {
-            verify_probe_obj(&pool, &mut blk, ID2, P2)
+            probe_obj(pool, &mut blk, ID2, P2, false)
         };
         ok.then_some(BLKDRV_MARKER_DRIVER_RESTART)
-    } else if pool.format_fresh(&mut blk).is_ok()
-        && put_and_verify_probe(&mut pool, &mut blk, ID1, P1)
-    {
+    } else if pool.format_fresh(&mut blk).is_ok() && probe_obj(pool, &mut blk, ID1, P1, true) {
         Some(BLKDRV_MARKER_PERSIST_WRITE)
     } else {
         None
     };
     if let Some(mk) = marker {
-        let _ = sys_driver_grant_bind(2, DRV_GRANT_CMD_LOG_MARKER, mk, 0);
+        log_blk_marker(mk);
     }
+    pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
 }

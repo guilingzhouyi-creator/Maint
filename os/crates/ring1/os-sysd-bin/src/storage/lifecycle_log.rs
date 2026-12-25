@@ -10,22 +10,41 @@ use os_abi::ports::{EventLogSinkPort, LogSeverity};
 
 use crate::SysdRuntimeState;
 
+/// Pack `(dag_kind, dag_edge, severity, reason_code)` into one `u64` register arg for `emit_lifecycle_event`.
+#[inline(always)]
+pub(crate) const fn pack_lifecycle_evt(
+    dag_kind: OpDagKind,
+    dag_edge: OpDagEdge,
+    severity: LogSeverity,
+    reason_code: u16,
+) -> u64 {
+    (dag_kind as u64)
+        | ((dag_edge as u64) << 8)
+        | ((severity as u64) << 16)
+        | ((reason_code as u64) << 24)
+}
+
 impl SysdRuntimeState {
     /// Emit one correlated lifecycle/failure record across all 3 structured sinks for AI-Agent triage.
-    // ALLOW_REASON: bare-metal logger takes flat scalar diagnostic fields without heap allocation.
-    #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
     pub(crate) fn emit_lifecycle_event(
         &mut self,
-        dag_kind: OpDagKind,
-        dag_edge: OpDagEdge,
-        severity: LogSeverity,
-        reason_code: u16,
+        evt_meta: u64,
         slot_and_pid: u32,
         detail_a: u64,
         now_tick: u64,
     ) {
+        let dag_kind = OpDagKind::from_u8(evt_meta as u8);
+        let dag_edge = OpDagEdge::from_u8((evt_meta >> 8) as u8);
+        let severity = match (evt_meta >> 16) as u8 {
+            1 => LogSeverity::Info,
+            2 => LogSeverity::Warn,
+            3 => LogSeverity::Error,
+            4 => LogSeverity::Critical,
+            _ => LogSeverity::Debug,
+        };
+        let reason_code = ((evt_meta >> 24) & 0xFFFF) as u16;
         let slot_idx = (slot_and_pid >> 16) as u16;
         let pid = (slot_and_pid & 0xFFFF) as u16;
         let parent_pid = self.session.parent_pid_of(pid);

@@ -105,6 +105,9 @@ fn desktop_band_rasterizer_paints_gradient_bar_and_quick_menu_without_overflow()
         band_y_origin: 656,
         band_height_px: 64,
         pixel_format: 0,
+        appearance_word: 0,
+        appearance_meta: 0,
+        backdrop_pixels: None,
         surface: &mut surface,
         out_rects: &mut rects,
     };

@@ -68,7 +68,7 @@ fn five_state_completion_covers_pipe_args_and_post_space_ghost() {
         true,
     );
     assert_eq!(p3.kind, CompletionKind::FlagValue);
-    assert_eq!(p3.match_count, 3);
+    assert_eq!(p3.match_count, 5);
     let pred3 = compute_predictions_in_session(
         "settings.set --theme ",
         &cat,

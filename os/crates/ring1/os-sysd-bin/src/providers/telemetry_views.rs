@@ -119,20 +119,11 @@ impl LiveTelemetryQueryProvider<'_> {
         push_kv_u64_packed(
             out,
             DOM_SCHED,
-            "online_cpus|p_core_count|e_core_count",
+            "online_cpus|p_core_count|e_core_count|preempt_switches|voluntary_yields|tlb_shootdowns|ap_sched_ticks|slots_running|slots_runnable|slots_blocked|slots_quarantined|band0_rt_runnable|band1_eevdf_runnable|direct_ipc_switches",
             &[
                 u64::from(s.online_cpus.max(1)),
                 u64::from(rt.p_core_mask.count_ones()),
                 u64::from(rt.e_core_mask.count_ones()),
-            ],
-            false,
-        );
-        push_kv_u64(out, "timer_irq_count", rt.timer_irq_count, DOM_TIMER);
-        push_kv_u64_packed(
-            out,
-            DOM_SCHED,
-            "preempt_switches|voluntary_yields|tlb_shootdowns|ap_sched_ticks|slots_running|slots_runnable|slots_blocked|slots_quarantined",
-            &[
                 rt.preempt_switches,
                 rt.voluntary_yields,
                 rt.tlb_shootdowns,
@@ -141,25 +132,18 @@ impl LiveTelemetryQueryProvider<'_> {
                 u64::from(rt.slots_runnable),
                 u64::from(rt.slots_blocked),
                 u64::from(rt.slots_quarantined),
-            ],
-            false,
-        );
-        push_kv_hex32(
-            out,
-            "waitset_blocked_mask",
-            rt.waitset_blocked_mask as u32,
-            DOM_SCHED,
-        );
-        push_kv_u64_packed(
-            out,
-            DOM_SCHED,
-            "band0_rt_runnable|band1_eevdf_runnable|direct_ipc_switches",
-            &[
                 u64::from(s.runnable_rt),
                 u64::from(s.runnable_fair),
                 s.ipc_switches,
             ],
             false,
+        );
+        push_kv_u64(out, "timer_irq_count", rt.timer_irq_count, DOM_TIMER);
+        push_kv_hex32(
+            out,
+            "waitset_blocked_mask",
+            rt.waitset_blocked_mask as u32,
+            DOM_SCHED,
         );
         push_kv_u64_packed(
             out,
@@ -235,7 +219,7 @@ impl LiveTelemetryQueryProvider<'_> {
                 ],
                 false,
             );
-            push_kv_u64(out, "upcalls_drained", st.upcalls_drained, DOM_GOV);
+            push_kv_u64(out, "upcalls_drained", st.hot.upcalls_drained, DOM_GOV);
         }
         if (sec_mask & 0x08) != 0 {
             let cf = rt.cpu_sec_flags;

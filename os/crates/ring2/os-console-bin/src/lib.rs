@@ -13,9 +13,9 @@
 mod render;
 
 use os_abi::client_mailbox::{
-    ClientViewportSnapshot, MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE,
-    MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_WINDOW_RESIZED, MAILBOX_WIN_FLAG_FOCUSED,
-    MAILBOX_WIN_FLAG_WINDOWED,
+    ClientViewportSnapshot, MAILBOX_EVENT_APPEARANCE_SYNC, MAILBOX_EVENT_CONFIG_SYNC,
+    MAILBOX_EVENT_EXPOSE_DAMAGE, MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_MEM_TRIM,
+    MAILBOX_EVENT_WINDOW_RESIZED, MAILBOX_WIN_FLAG_FOCUSED, MAILBOX_WIN_FLAG_WINDOWED,
 };
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
@@ -43,6 +43,7 @@ use os_user_rt::app::{Ring2AppCore, Ring2LoopHost, run_ring2_app_loop};
 use os_user_rt::idl::IdlCallSpec;
 use os_user_rt::mem::StaticBssSlot;
 use os_user_rt::portal::Ring2PortalRegions;
+#[cfg(feature = "dev-mode")]
 use os_user_rt::selftest::verify_ring2_escalation_denied;
 use os_user_rt::sys::{sys_exit_console, user_monotonic_ticks};
 
@@ -174,6 +175,17 @@ impl ConsoleApp {
         }
     }
 
+    #[inline(never)]
+    fn apply_viewport_geometry(&mut self, w: u16, h: u16, scale_x100: u16) {
+        let title_h = if self.windowed {
+            26u16.saturating_mul(self.ui_scale.clamp(1, 2))
+        } else {
+            0
+        };
+        self.console
+            .reconfigure_viewport_geometry_scaled(w, h, title_h, scale_x100);
+    }
+
     fn dispatch_remote_cancel(&self, host: &mut Ring2LoopHost<'_>) {
         let target_seq = self.console.active_req_seq();
         if target_seq != 0 {
@@ -220,10 +232,8 @@ impl Ring2AppCore for ConsoleApp {
         self.console
             .init_in_place_ref(fb_w, fb_h, preset, scope, regions.catalog)?;
         self.console.set_windowed(self.windowed);
-        let title_h = 26u16.saturating_mul(self.ui_scale.clamp(1, 2));
         if self.windowed {
-            self.console
-                .reconfigure_viewport_geometry(fb_w, fb_h, title_h);
+            self.apply_viewport_geometry(fb_w, fb_h, 0);
             self.console.reset_fullscreen_header();
         } else {
             self.console
@@ -251,17 +261,7 @@ impl Ring2AppCore for ConsoleApp {
         if snap.ui_scale_x100 != self.last_ui_scale_x100 && self.last_fb_w > 0 && self.last_fb_h > 0
         {
             self.last_ui_scale_x100 = snap.ui_scale_x100;
-            let title_h = if self.windowed {
-                26u16.saturating_mul(self.ui_scale.clamp(1, 2))
-            } else {
-                0
-            };
-            self.console.reconfigure_viewport_geometry_scaled(
-                self.last_fb_w,
-                self.last_fb_h,
-                title_h,
-                snap.ui_scale_x100,
-            );
+            self.apply_viewport_geometry(self.last_fb_w, self.last_fb_h, snap.ui_scale_x100);
             self.force_window_repaint = true;
         }
     }
@@ -328,18 +328,19 @@ impl Ring2AppCore for ConsoleApp {
                 self.focused = next_foc;
                 self.console.set_windowed(next_win);
                 if next_win {
-                    let title_h = 26u16.saturating_mul(self.ui_scale.clamp(1, 2));
-                    self.console.reconfigure_viewport_geometry_scaled(
+                    self.apply_viewport_geometry(
                         vp.rect.width,
                         vp.rect.height,
-                        title_h,
                         self.last_ui_scale_x100,
                     );
                 }
                 self.force_window_repaint = true;
             }
         }
-        if (events & MAILBOX_EVENT_EXPOSE_DAMAGE) != 0 {
+        if (events & MAILBOX_EVENT_MEM_TRIM) != 0 {
+            self.console.cold_history.clear();
+        }
+        if (events & (MAILBOX_EVENT_EXPOSE_DAMAGE | MAILBOX_EVENT_APPEARANCE_SYNC)) != 0 {
             self.console.grid.mark_all_dirty();
             self.force_window_repaint = true;
         }
@@ -359,6 +360,8 @@ impl Ring2AppCore for ConsoleApp {
         self.console.stream_consumer.check_watchdog_epoch(hb)
     }
 
+    #[cfg(feature = "dev-mode")]
+    #[inline(always)]
     fn run_selfcheck(&mut self, host: &mut Ring2LoopHost<'_>) -> bool {
         if !verify_ring2_escalation_denied() {
             return false;

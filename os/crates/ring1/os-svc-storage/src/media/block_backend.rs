@@ -62,21 +62,10 @@ impl PersistedLogRecord {
             u64::from(self.byte_len) | (u64::from(self.prev_crc32c) << 32),
         ];
         os_abi::process::kernel_diag::write_u64_words_le(&mut out, 0, &hdr_words);
-        let mut i = 0usize;
-        while i < 32 {
-            out[48 + i] = self.content_sha256[i];
-            i += 1;
-        }
-        i = 0;
-        while i < 12 {
-            out[80 + i] = self.reserved0[i];
-            i += 1;
-        }
+        out[48..80].copy_from_slice(&self.content_sha256);
+        out[80..92].copy_from_slice(&self.reserved0);
         let crc = crc32c_abi(&out[..92]).to_le_bytes();
-        out[92] = crc[0];
-        out[93] = crc[1];
-        out[94] = crc[2];
-        out[95] = crc[3];
+        out[92..96].copy_from_slice(&crc);
         out
     }
 
@@ -346,7 +335,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
             transport.read_sectors(BLOCK_POOL_LOG_START_LBA + (idx as u64), &mut sec)?;
             raw.copy_from_slice(&sec[..COMMIT_LOG_REC_BYTES]);
             let Ok(rec) = PersistedLogRecord::decode_and_verify(&raw) else {
-                if raw.iter().any(|&b| b != 0) {
+                if !os_abi::is_all_zero(&raw) {
                     truncated += 1;
                 }
                 break;

@@ -30,7 +30,8 @@ pub use contract::{LegacyFatVolume, StorageControlBus, StoragePurposeCap, Storag
 pub use media::{
     BLOCK_POOL_DATA_START_LBA, BLOCK_POOL_LOG_START_LBA, BLOCK_POOL_MAX_OBJECT_BYTES,
     BLOCK_POOL_SB_SLOT_A_LBA, BLOCK_POOL_SB_SLOT_B_LBA, BLOCK_POOL_SECTOR_BYTES, BlockPoolStore,
-    BlockRecoveryReport, PersistedLogRecord, crc32_ieee, crc32_ieee_update, probe_partition_table,
+    BlockRecoveryReport, PersistedLogRecord, StaticGcReport, StaticOutboxEntry, ZeroAllocCowEngine,
+    crc32_ieee, crc32_ieee_update, probe_partition_table,
 };
 #[cfg(feature = "alloc-bridge")]
 pub use media::{GcReclaimReport, OutboxEntry, OutboxState, PutObjectReq, StorageEngine};

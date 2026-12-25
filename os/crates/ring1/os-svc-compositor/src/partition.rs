@@ -4,13 +4,18 @@
 //! Aligns with Wayland `wlroots` (`wlr_scene` opaque subtraction & expose-damage propagation),
 //! Linux DRM (`drm_atomic` commit epoch & damage clips), and WinNT Secure Desktop exclusive L2 lease.
 
+use os_abi::appearance_abi::{
+    COMP_CAP_DEFAULT_BAND, ConfigProvenance, EffectiveAppearanceSnapshot, SurfaceAppearanceSpec,
+};
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::ports::{
     CompositorPartitionPort, ExposedPartitionDamage, RenderBufferGcPort, RenderBufferGcStats,
+    SurfaceAppearancePort,
 };
 use os_abi::sys_config::OsSystemConfigBlob;
+use os_abi::system_settings::SystemSettingsBlob;
 
 /// Partition semantic class mapped onto explicit compositor Z tiers (`0..=2`).
 #[repr(u8)]
@@ -71,6 +76,7 @@ impl CompositorPartitionEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DynamicCompositorAssembly {
     pub config_epoch: u32,
+    pub compositor_caps: u32,
     pub band_height_px: u16,
     pub max_render_buffer_pages: u16,
     pub max_windows: u8,
@@ -82,6 +88,7 @@ pub struct DynamicCompositorAssembly {
 impl DynamicCompositorAssembly {
     pub const ZERO: Self = Self {
         config_epoch: 0,
+        compositor_caps: 0,
         band_height_px: 0,
         max_render_buffer_pages: 0,
         max_windows: 0,
@@ -95,6 +102,7 @@ impl DynamicCompositorAssembly {
         let norm = cfg.normalized();
         Self {
             config_epoch: norm.config_epoch,
+            compositor_caps: norm.compositor_caps(),
             band_height_px: norm.compositor_band_height_px,
             max_render_buffer_pages: norm.max_render_buffer_pages,
             max_windows: norm.partition_max_windows,
@@ -219,10 +227,7 @@ impl<const N: usize> CompositorPartitionTable<N> {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
             if self.entries[i].owner_pid == owner_pid {
-                let r = self.entries[i].rect;
-                if !r.is_empty() {
-                    exposed = exposed.union(r);
-                }
+                exposed = exposed.union(self.entries[i].rect);
                 reclaimed_pages = reclaimed_pages.saturating_add(self.entries[i].buffer_pages);
                 self.entries[i] = CompositorPartitionEntry::ZERO;
                 self.occupied_mask &= !(1u8 << i);
@@ -326,6 +331,48 @@ impl<const N: usize> RenderBufferGcPort for CompositorPartitionTable<N> {
 
     fn gc_stats(&self) -> RenderBufferGcStats {
         self.gc
+    }
+}
+
+impl<const N: usize> SurfaceAppearancePort for CompositorPartitionTable<N> {
+    fn compositor_capabilities(&self) -> u32 {
+        if self.assembly.compositor_caps == 0 {
+            COMP_CAP_DEFAULT_BAND
+        } else {
+            self.assembly.compositor_caps
+        }
+    }
+
+    fn is_policy_locked(&self) -> bool {
+        self.trusted_modal_exclusive
+    }
+
+    fn effective_appearance(&self, settings: &SystemSettingsBlob) -> EffectiveAppearanceSnapshot {
+        let spec = settings.appearance_spec();
+        let provenance = if self.trusted_modal_exclusive {
+            ConfigProvenance::PolicyLocked
+        } else if settings.settings_epoch > 1 || !spec.is_default_neutral() {
+            ConfigProvenance::Persisted
+        } else {
+            ConfigProvenance::CompiledDefault
+        };
+        EffectiveAppearanceSnapshot {
+            spec,
+            compositor_caps: self.compositor_capabilities(),
+            settings_epoch: settings.settings_epoch,
+            theme_preset_id: settings.theme_preset_id,
+            provenance,
+        }
+    }
+
+    fn validate_appearance_update(
+        &self,
+        next: SurfaceAppearanceSpec,
+    ) -> Result<SurfaceAppearanceSpec, KernelErrorCode> {
+        if self.trusted_modal_exclusive {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        Ok(next.normalized())
     }
 }
 

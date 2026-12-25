@@ -195,12 +195,8 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 }
                 let target = if frame.rdi == 0 {
                     None
-                } else if pending > 0 && st.is_workload_runnable(pending) {
-                    Some(pending)
-                } else if st.is_workload_runnable(st.focused_user_slot) {
-                    Some(st.focused_user_slot)
                 } else {
-                    st.resolve_resume_user_slot(0)
+                    st.resolve_resume_user_slot(pending)
                 };
                 if let Some(target) = target {
                     waitset::clear_slot(target);

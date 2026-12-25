@@ -277,87 +277,75 @@ impl SysdRuntimeState {
                 width: hdr.fb_width as u16,
                 height: hdr.fb_height as u16,
             };
-            self.broadcast_expose_damage_to_all_clients(portal, &hdr, full, 2);
+            self.broadcast_clients_mailbox(
+                portal,
+                hdr,
+                true,
+                true,
+                os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE
+                    | os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
+                Some(full),
+            );
         }
     }
 
     #[inline(never)]
-    fn post_expose_slot(
+    pub(crate) fn broadcast_clients_mailbox(
         &self,
-        primary_portal: &mut Ring1PortalView,
-        primary_va: u64,
-        notified_mask: &mut u16,
-        slot_idx: u16,
-        rect: DirtyRect,
+        portal: &mut Ring1PortalView,
+        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+        include_desktop: bool,
+        sync_appearance: bool,
+        ev_bits: u32,
+        rect: Option<DirtyRect>,
     ) {
-        let bit = 1u16.checked_shl(u32::from(slot_idx)).unwrap_or(0);
-        if (*notified_mask & bit) != 0 {
-            return;
-        }
-        *notified_mask |= bit;
-        let mut dv = None;
-        let Some(target) = self.open_client_portal(primary_portal, slot_idx, primary_va, &mut dv)
-        else {
-            return;
-        };
-        target.with_regions(|r| {
-            r.mailbox.post_event(
-                os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE,
-                Some(rect),
-            );
-        });
-    }
-
-    /// Broadcast `MAILBOX_EVENT_EXPOSE_DAMAGE` to EVERY exposed underlying client partition (Desktop
-    /// Layer 0 + all active Windowed Consoles Layer 1) when an upper layer such as L2 closes.
-    #[inline(never)]
-    pub(crate) fn broadcast_expose_damage_to_all_clients(
-        &self,
-        primary_portal: &mut Ring1PortalView,
-        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
-        removed_rect: DirtyRect,
-        removed_z: u8,
-    ) {
-        let mut exposed = [os_abi::ports::ExposedPartitionDamage::ZERO; 8];
-        let n = os_abi::ports::CompositorPartitionPort::compute_expose_damage_on_removal(
-            &self.partitions,
-            removed_rect,
-            removed_z,
-            &mut exposed,
-        );
-        let mut notified_mask = 0u16;
-        for item in exposed.iter().take(n) {
-            self.post_expose_slot(
-                primary_portal,
-                hdr.portal_user_va,
-                &mut notified_mask,
-                item.slot_idx,
-                item.exposed_rect,
-            );
-        }
-        if self.session.desktop.active {
-            self.post_expose_slot(
-                primary_portal,
-                hdr.portal_user_va,
-                &mut notified_mask,
-                self.session.desktop.slot_idx,
-                removed_rect,
-            );
-        }
-        let mut p_idx = 0usize;
-        let slots = &self.session.consoles;
-        while p_idx < slots.len() {
-            if slots[p_idx].active {
-                self.post_expose_slot(
-                    primary_portal,
-                    hdr.portal_user_va,
-                    &mut notified_mask,
-                    slots[p_idx].slot_idx,
-                    removed_rect,
-                );
+        let mut idx = 0usize;
+        let total = self.session.consoles.len() + 1;
+        while idx < total {
+            let slot_opt = if idx == 0 {
+                (include_desktop && self.session.desktop.active)
+                    .then_some(self.session.desktop.slot_idx)
+            } else {
+                let c = self.session.consoles[idx - 1];
+                c.active.then_some(c.slot_idx)
+            };
+            if let Some(slot_idx) = slot_opt {
+                let mut dv = None;
+                if let Some(v) =
+                    self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dv)
+                {
+                    v.with_regions(|r| {
+                        if sync_appearance {
+                            self.publish_appearance_to_mailbox(r.mailbox);
+                        }
+                        r.mailbox.post_event(ev_bits, rect);
+                    });
+                }
             }
-            p_idx += 1;
+            idx += 1;
         }
+    }
+
+    pub(crate) fn broadcast_appearance_to_clients(
+        &self,
+        portal: &mut Ring1PortalView,
+        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+    ) {
+        self.broadcast_clients_mailbox(
+            portal,
+            hdr,
+            false,
+            true,
+            os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
+            None,
+        );
+        self.sync_desktop_and_mirror(
+            portal,
+            hdr,
+            os_abi::client_mailbox::MAILBOX_EVENT_CONFIG_SYNC
+                | os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
+            None,
+        );
     }
     #[inline(never)]
     pub(crate) fn render_t2_modal_overlay(

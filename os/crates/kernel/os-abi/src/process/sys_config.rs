@@ -5,6 +5,7 @@
 //! user preferences (`SystemSettingsBlob` `"SET1"`): zero overlapping fields, zero JSON parsing,
 //! zero heap allocation, compiled into `.rodata` with optional CRC32C-verified disk override.
 
+use crate::appearance_abi::{COMP_CAP_ALL, COMP_CAP_DEFAULT_BAND};
 use crate::codec::crc32c::{crc32c_abi, crc32c_const};
 use crate::constants::ABI_VERSION;
 use crate::error::KernelErrorCode;
@@ -184,7 +185,25 @@ impl OsSystemConfigBlob {
             OSCFG_DEFAULT_COLD_ARCHIVE_BLOCKS,
         );
         self.reserved0 = 0;
+        let caps = read_u32(&self.reserved_body, 82) & COMP_CAP_ALL;
+        let (lo, hi, cr, st) = (
+            self.reserved_body[86],
+            self.reserved_body[87],
+            self.reserved_body[88],
+            self.reserved_body[89],
+        );
         self.reserved_body = [0; 90];
+        if caps != 0 {
+            put_u32(&mut self.reserved_body, 82, caps);
+        }
+        if lo >= 30 && hi > lo && cr > hi && cr <= 98 {
+            self.reserved_body[86] = lo;
+            self.reserved_body[87] = hi;
+            self.reserved_body[88] = cr;
+        }
+        if st >= 2 && st <= 32 {
+            self.reserved_body[89] = st;
+        }
         self
     }
 
@@ -236,8 +255,25 @@ impl OsSystemConfigBlob {
         if self.abi_version != ABI_VERSION {
             return Err(KernelErrorCode::UnsupportedVersion);
         }
-        if self.reserved0 != 0 || !crate::crc32c::is_all_zero(&self.reserved_body) {
+        if self.reserved0 != 0 || !crate::crc32c::is_all_zero(&self.reserved_body[..82]) {
             return Err(KernelErrorCode::ReservedNonZero);
+        }
+        let caps_raw = read_u32(&self.reserved_body, 82);
+        if (caps_raw & !COMP_CAP_ALL) != 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let (lo, hi, cr, st) = (
+            self.reserved_body[86],
+            self.reserved_body[87],
+            self.reserved_body[88],
+            self.reserved_body[89],
+        );
+        let pct_nonzero = lo != 0 || hi != 0 || cr != 0;
+        if pct_nonzero && !(lo >= 30 && hi > lo && cr > hi && cr <= 98) {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if st != 0 && !(2..=32).contains(&st) {
+            return Err(KernelErrorCode::InvalidField);
         }
         if (self.platform_flags & !PLATFORM_FLAG_DEFAULT) != 0 {
             return Err(KernelErrorCode::InvalidField);
@@ -331,6 +367,47 @@ impl OsSystemConfigBlob {
     pub const fn anim_enabled(&self) -> bool {
         (self.platform_flags & PLATFORM_FLAG_ANIM_ENABLED) != 0
     }
+
+    /// Platform-advertised compositor capabilities (`0` in legacy blobs resolves to `COMP_CAP_DEFAULT_BAND`).
+    #[inline]
+    #[must_use]
+    pub const fn compositor_caps(&self) -> u32 {
+        let raw = read_u32(&self.reserved_body, 82) & COMP_CAP_ALL;
+        if raw == 0 { COMP_CAP_DEFAULT_BAND } else { raw }
+    }
+
+    #[inline]
+    pub const fn set_compositor_caps(&mut self, caps: u32) {
+        put_u32(&mut self.reserved_body, 82, caps & COMP_CAP_ALL);
+    }
+
+    /// Memory controller percentage watermarks `(low_pct, high_pct, crit_pct, leak_quarantine_streak)`.
+    #[inline]
+    #[must_use]
+    pub const fn mem_governance_policy(&self) -> (u8, u8, u8, u8) {
+        let [lo, hi, cr, st] = [
+            self.reserved_body[86],
+            self.reserved_body[87],
+            self.reserved_body[88],
+            self.reserved_body[89],
+        ];
+        let (l, h, c) = if lo >= 30 && hi > lo && cr > hi && cr <= 98 {
+            (lo, hi, cr)
+        } else {
+            (65, 80, 90)
+        };
+        (l, h, c, if st >= 2 && st <= 32 { st } else { 6 })
+    }
+
+    #[inline]
+    pub const fn set_mem_governance_policy(&mut self, low: u8, high: u8, crit: u8, streak: u8) {
+        (
+            self.reserved_body[86],
+            self.reserved_body[87],
+            self.reserved_body[88],
+            self.reserved_body[89],
+        ) = (low, high, crit, streak);
+    }
 }
 
 const fn clamp_u16(v: u16, lo: u16, hi: u16, default: u16) -> u16 {
@@ -344,7 +421,6 @@ const fn clamp_u16(v: u16, lo: u16, hi: u16, default: u16) -> u16 {
         v
     }
 }
-
 const fn clamp_u8(v: u8, lo: u8, hi: u8, default: u8) -> u8 {
     if v == 0 {
         default
@@ -356,25 +432,17 @@ const fn clamp_u8(v: u8, lo: u8, hi: u8, default: u8) -> u8 {
         v
     }
 }
-
 const fn put_u16(dst: &mut [u8], off: usize, v: u16) {
     let b = v.to_le_bytes();
-    dst[off] = b[0];
-    dst[off + 1] = b[1];
+    (dst[off], dst[off + 1]) = (b[0], b[1]);
 }
-
 const fn put_u32(dst: &mut [u8], off: usize, v: u32) {
     let b = v.to_le_bytes();
-    dst[off] = b[0];
-    dst[off + 1] = b[1];
-    dst[off + 2] = b[2];
-    dst[off + 3] = b[3];
+    (dst[off], dst[off + 1], dst[off + 2], dst[off + 3]) = (b[0], b[1], b[2], b[3]);
 }
-
 const fn read_u16(src: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([src[off], src[off + 1]])
 }
-
 const fn read_u32(src: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
 }

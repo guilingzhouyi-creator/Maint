@@ -7,7 +7,8 @@
 pub mod sys_ports;
 pub use sys_ports::{
     CompositorPartitionPort, ExposedPartitionDamage, HistoryArchivePort, MemMonitorSourcePort,
-    RenderBufferGcPort, RenderBufferGcStats, SessionLifecyclePort, SystemConfigSourcePort,
+    MemoryGovernancePort, MemoryGovernanceSnapshot, RenderBufferGcPort, RenderBufferGcStats,
+    SessionLifecyclePort, SurfaceAppearancePort, SystemConfigSourcePort,
 };
 
 use crate::device_abi::{BusKind, DeviceDesc};

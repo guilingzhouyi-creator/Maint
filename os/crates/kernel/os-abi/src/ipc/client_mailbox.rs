@@ -6,6 +6,9 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::appearance_abi::{
+    COMP_CAP_BAND_STAGING, ConfigProvenance, EffectiveAppearanceSnapshot, SurfaceAppearanceSpec,
+};
 use crate::constants::KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF;
 use crate::display_abi::DirtyRect;
 
@@ -15,6 +18,10 @@ pub const MAILBOX_EVENT_TOGGLE_QUICK_MENU: u32 = 1 << 1;
 pub const MAILBOX_EVENT_CONFIG_SYNC: u32 = 1 << 2;
 pub const MAILBOX_EVENT_FOCUS_CHANGED: u32 = 1 << 3;
 pub const MAILBOX_EVENT_WINDOW_RESIZED: u32 = 1 << 4;
+/// Ring 1 High-pressure advisory asking Ring 2 clients to trim/archive transient caches.
+pub const MAILBOX_EVENT_MEM_TRIM: u32 = 1 << 5;
+/// Ring 1 appearance / compositor capability / PolicyLocked change notification.
+pub const MAILBOX_EVENT_APPEARANCE_SYNC: u32 = 1 << 6;
 
 /// Flags packed in `ClientControlMailbox::window_flags_and_scale` low 16 bits.
 pub const MAILBOX_WIN_FLAG_WINDOWED: u16 = 1 << 0;
@@ -185,5 +192,75 @@ impl ClientControlMailbox {
             client_pid,
             instance_gen,
         }
+    }
+
+    /// Ring 1 atomically publishes a pre-packed `SET1` appearance word + metadata (zero re-pack).
+    #[inline(never)]
+    pub fn publish_appearance_raw(
+        &self,
+        raw_word: u64,
+        compositor_caps: u32,
+        settings_epoch: u16,
+        theme_preset_id: u8,
+        provenance: ConfigProvenance,
+    ) {
+        let caps_meta = u64::from(compositor_caps)
+            | (u64::from(settings_epoch) << 32)
+            | (u64::from(theme_preset_id) << 48)
+            | (u64::from(provenance as u8) << 56);
+        let word = if raw_word == 0 {
+            SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD
+        } else {
+            raw_word
+        };
+        self.reserved[1].store(caps_meta, Ordering::Relaxed);
+        self.reserved[0].store(word, Ordering::Release);
+    }
+
+    /// Ring 1 atomically publishes live [`EffectiveAppearanceSnapshot`] into Domain C2 (0 syscalls).
+    pub fn publish_appearance(&self, snap: EffectiveAppearanceSnapshot) {
+        self.publish_appearance_raw(
+            snap.spec.pack_mailbox_word(),
+            snap.compositor_caps,
+            snap.settings_epoch,
+            snap.theme_preset_id,
+            snap.provenance,
+        );
+    }
+
+    /// Ring 2 lock-free raw `(appearance_word, caps_meta_word)` read for zero-overhead band framing.
+    #[inline(always)]
+    #[must_use]
+    pub fn read_appearance_raw(&self) -> (u64, u64) {
+        let w = self.reserved[0].load(Ordering::Acquire);
+        let m = self.reserved[1].load(Ordering::Relaxed);
+        (w, m)
+    }
+
+    /// Decode `(appearance_word, caps_meta_word)` into [`EffectiveAppearanceSnapshot`].
+    #[must_use]
+    pub const fn decode_appearance_raw(word: u64, meta: u64) -> EffectiveAppearanceSnapshot {
+        if (word & (1u64 << 63)) == 0 {
+            return EffectiveAppearanceSnapshot::DEFAULT_NEUTRAL;
+        }
+        let caps = (meta & 0xFFFF_FFFF) as u32;
+        EffectiveAppearanceSnapshot {
+            spec: SurfaceAppearanceSpec::unpack_mailbox_word(word),
+            compositor_caps: if caps == 0 {
+                COMP_CAP_BAND_STAGING
+            } else {
+                caps
+            },
+            settings_epoch: ((meta >> 32) & 0xFFFF) as u16,
+            theme_preset_id: ((meta >> 48) & 0xFF) as u8,
+            provenance: ConfigProvenance::from_u8(((meta >> 56) & 0xFF) as u8),
+        }
+    }
+
+    /// Ring 2 lock-free read of the current [`EffectiveAppearanceSnapshot`] from Domain C2.
+    #[must_use]
+    pub fn read_appearance(&self) -> EffectiveAppearanceSnapshot {
+        let (w, m) = self.read_appearance_raw();
+        Self::decode_appearance_raw(w, m)
     }
 }

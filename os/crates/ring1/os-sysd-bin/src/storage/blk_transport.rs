@@ -367,7 +367,7 @@ pub fn persist_system_settings(
         portal,
         storage,
         os_abi::system_settings::SYSTEM_SETTINGS_OBJ_ID,
-        &blob.normalized().seal().encode_bytes(),
+        &blob.encode_bytes(),
     )
 }
 

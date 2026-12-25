@@ -2,7 +2,6 @@
 //! and declarative client animation stepping (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
-use os_abi::constants::DOMAIN_GOV;
 use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
 use os_abi::ports::LogSeverity;
 use os_abi::stream_abi::RenderWatchdogAction;
@@ -23,6 +22,7 @@ impl SysdRuntimeState {
         self.proc_loop.record_watchdog_tick();
         self.dev_loop.record_watchdog_tick();
         self.gov_loop.record_watchdog_tick();
+        let selfcheck_mode = cfg!(feature = "dev-mode") && selfcheck_mode;
         let Some((slot_idx, pid, generation, is_windowed)) = (if selfcheck_mode {
             Some((1u16, 2u16, 1u32, false))
         } else {
@@ -71,13 +71,11 @@ impl SysdRuntimeState {
         let sp = (u32::from(slot_idx) << 16) | u32::from(pid);
         let mut should_clear_banner = false;
         if directive.action == RenderWatchdogAction::None {
-            should_clear_banner = self.watchdog_banner_visible;
+            should_clear_banner = self.hot.watchdog_banner_visible;
         } else {
             let is_l3 = directive.action == RenderWatchdogAction::RestartTerminalAndRerender;
             let is_l2 = directive.action == RenderWatchdogAction::ForceFullRerender;
-            let _ = self
-                .stream_ring
-                .force_rerender_resync(is_l2 || is_l3, DOMAIN_GOV, now_tick);
+            let _ = self.stream_ring.bump_render_epoch(is_l2 || is_l3);
             const WD_META: [(OpDagEdge, LogSeverity, LifecycleFailureReason); 3] = [
                 (
                     OpDagEdge::Accepted,
@@ -97,10 +95,12 @@ impl SysdRuntimeState {
             ];
             let (edge, sev, reason) = WD_META[if is_l3 { 2 } else { usize::from(is_l2) }];
             self.emit_lifecycle_event(
-                OpDagKind::WatchdogAlert,
-                edge,
-                sev,
-                reason as u16,
+                crate::storage::lifecycle_log::pack_lifecycle_evt(
+                    OpDagKind::WatchdogAlert,
+                    edge,
+                    sev,
+                    reason as u16,
+                ),
                 sp,
                 directive.stall_ticks,
                 now_tick,
@@ -115,13 +115,15 @@ impl SysdRuntimeState {
                 );
                 if allow_respawn || is_windowed {
                     self.reap_exited_client(portal, hdr, pid);
-                    should_clear_banner = self.watchdog_banner_visible;
+                    should_clear_banner = self.hot.watchdog_banner_visible;
                 } else {
                     self.emit_lifecycle_event(
-                        OpDagKind::WatchdogAlert,
-                        OpDagEdge::Rejected,
-                        LogSeverity::Critical,
-                        LifecycleFailureReason::CircuitTripped as u16,
+                        crate::storage::lifecycle_log::pack_lifecycle_evt(
+                            OpDagKind::WatchdogAlert,
+                            OpDagEdge::Rejected,
+                            LogSeverity::Critical,
+                            LifecycleFailureReason::CircuitTripped as u16,
+                        ),
                         sp,
                         0,
                         now_tick,
@@ -164,7 +166,7 @@ impl SysdRuntimeState {
             self.frame_seq = self.frame_seq.saturating_add(1);
             let n = portal.stage_trusted_overlay_band_rects(&[banner], 0, self.frame_seq);
             let _ = os_user_rt::sys_trusted_overlay_commit_batch(n, self.frame_seq);
-            self.watchdog_banner_visible = true;
+            self.hot.watchdog_banner_visible = true;
         }
     }
 
@@ -174,14 +176,21 @@ impl SysdRuntimeState {
         portal: &mut Ring1PortalView,
         hdr: &ConsoleShmPortalHeader,
     ) {
-        self.watchdog_banner_visible = false;
+        self.hot.watchdog_banner_visible = false;
         let strip = os_abi::display_abi::DirtyRect {
             x: 0,
             y: 0,
             width: hdr.fb_width as u16,
             height: 24,
         };
-        self.broadcast_expose_damage_to_all_clients(portal, hdr, strip, 2);
+        self.broadcast_clients_mailbox(
+            portal,
+            *hdr,
+            true,
+            false,
+            os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE,
+            Some(strip),
+        );
     }
 
     /// Consume client declarative animation intents and step `AnimationScheduler<16>` in one batch.

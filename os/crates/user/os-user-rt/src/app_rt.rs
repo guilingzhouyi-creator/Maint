@@ -1,14 +1,12 @@
 //! Generic zero-unsafe Ring 2 CPL3 application runtime SDK (`Ring2App`, `Ring2LoopHost`,
 //! `run_ring2_app_loop`, `#![no_std]`, 0 heap, shared by `CONSOLE.ELF` and future Ring 2 apps).
 
-use os_abi::client_mailbox::{ClientViewportSnapshot, MAILBOX_WIN_FLAG_WINDOWED};
-use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeader,
+use os_abi::appearance_abi::EffectiveAppearanceSnapshot;
+use os_abi::client_mailbox::{
+    ClientControlMailbox, ClientViewportSnapshot, MAILBOX_WIN_FLAG_WINDOWED,
 };
-use os_abi::console_shm::{
-    ConsoleIpcReply, ConsoleTypedTableReply, KERN_USER_EXIT_PORTAL_ERR,
-    KERN_USER_EXIT_SELFCHECK_OK, KERN_WAIT_FLAG_COMMIT_DIRTY,
-};
+use os_abi::compositor_abi::*;
+use os_abi::console_shm::*;
 use os_abi::constants::{KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_USER_CONSOLE_SHM_VA};
 use os_abi::display_abi::DirtyRect;
 use os_abi::display_geom::encode_pixel;
@@ -20,9 +18,7 @@ use os_abi::stream_abi::StreamRenderHeartbeat;
 
 use crate::idl_client::{IdlCallSpec, cancel_ring1_job, invoke_ring1_idl};
 use crate::portal::{Ring2PortalRegions, Ring2PortalView};
-use crate::syscall::{
-    sys_exit_console, sys_surface_commit_batch, sys_wait_notify, user_monotonic_ticks,
-};
+use crate::syscall::*;
 
 /// Band-staged L0 rasterization context handed to [`Ring2RenderSurface::rasterize_band`].
 pub struct FrameBandContext<'a> {
@@ -32,8 +28,20 @@ pub struct FrameBandContext<'a> {
     pub band_y_origin: u16,
     pub band_height_px: u16,
     pub pixel_format: u16,
+    pub appearance_word: u64,
+    pub appearance_meta: u64,
+    pub backdrop_pixels: Option<&'a [u32]>,
     pub surface: &'a mut [u32],
     pub out_rects: &'a mut [DirtyRect],
+}
+
+impl FrameBandContext<'_> {
+    /// Lazily decode the Ring 1 Domain C2 [`EffectiveAppearanceSnapshot`] (zero overhead if unused).
+    #[inline]
+    #[must_use]
+    pub const fn appearance(&self) -> EffectiveAppearanceSnapshot {
+        ClientControlMailbox::decode_appearance_raw(self.appearance_word, self.appearance_meta)
+    }
 }
 
 /// Core lifecycle, status, and input contract for any Ring 2 CPL3 application (`0` unsafe/alloc).
@@ -240,6 +248,7 @@ impl<'a> Ring2LoopHost<'a> {
             let n = self.portal.with_regions(|r| {
                 let lim = fill_len.min(r.surface.len());
                 r.surface[..lim].fill(bg_px);
+                let (appearance_word, appearance_meta) = r.mailbox.read_appearance_raw();
                 let mut ctx = FrameBandContext {
                     fb_width: fb_w,
                     fb_height: fb_h,
@@ -247,6 +256,9 @@ impl<'a> Ring2LoopHost<'a> {
                     band_y_origin: y,
                     band_height_px: cur_h,
                     pixel_format: self.hdr.pixel_format,
+                    appearance_word,
+                    appearance_meta,
+                    backdrop_pixels: None,
                     surface: r.surface,
                     out_rects: &mut r.dirty_batch.rects,
                 };
@@ -304,6 +316,7 @@ impl<'a> Ring2LoopHost<'a> {
             let next_band = app.next_dirty_band(y.saturating_add(cur_h), band_h, fb_h);
             let is_last = next_band.is_none();
             let (staged, first_rect) = self.portal.with_regions(|r| {
+                let (appearance_word, appearance_meta) = r.mailbox.read_appearance_raw();
                 let mut ctx = FrameBandContext {
                     fb_width: fb_w,
                     fb_height: fb_h,
@@ -311,6 +324,9 @@ impl<'a> Ring2LoopHost<'a> {
                     band_y_origin: y,
                     band_height_px: cur_h,
                     pixel_format: self.hdr.pixel_format,
+                    appearance_word,
+                    appearance_meta,
+                    backdrop_pixels: None,
                     surface: r.surface,
                     out_rects: &mut r.dirty_batch.rects,
                 };
@@ -327,8 +343,7 @@ impl<'a> Ring2LoopHost<'a> {
             });
             if staged > 0 {
                 if is_last && defer_commit {
-                    self.pending_dirty = staged;
-                    self.pending_dirty_rect = first_rect;
+                    (self.pending_dirty, self.pending_dirty_rect) = (staged, first_rect);
                 } else {
                     let _ = sys_surface_commit_batch(staged, self.frame_seq);
                 }
@@ -341,7 +356,6 @@ impl<'a> Ring2LoopHost<'a> {
         });
     }
 
-    /// Pulse loop heartbeat and set idle-sleeping flag in one outlined helper (shrinks Ring 2 call sites).
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn pulse_idle_state(&mut self, idle: bool) -> u64 {
         let now = user_monotonic_ticks();
@@ -352,24 +366,23 @@ impl<'a> Ring2LoopHost<'a> {
         now
     }
 
-    /// Execute one non-blocking Ring 2 event-loop iteration; returns `true` if any input was drained.
     pub fn step_once<A: Ring2AppCore + Ring2RenderSurface>(
         &mut self,
         app: &mut A,
         now_tick: u64,
     ) -> bool {
-        let wd_bump = self
+        if self
             .portal
-            .with_regions(|r| app.check_watchdog_rerender(r.heartbeat));
-        if wd_bump.is_some() {
+            .with_regions(|r| app.check_watchdog_rerender(r.heartbeat))
+            .is_some()
+        {
             self.sync_fast_status(app);
             self.fill_backdrop_and_flush(app);
         }
         self.sync_fast_status(app);
         let (mb_events, mb_expose, mb_vp) = self.portal.with_regions(|r| {
             let (ev, dmg) = r.mailbox.consume_events();
-            let vp = r.mailbox.read_viewport();
-            (ev, dmg, vp)
+            (ev, dmg, r.mailbox.read_viewport())
         });
         let mut drained = false;
         if mb_events != 0 {
@@ -397,7 +410,6 @@ impl<'a> Ring2LoopHost<'a> {
     }
 }
 
-/// Standard Ring 2 CPL3 event loop entrypoint shared by all user applications (`0` unsafe).
 pub fn run_ring2_app_loop<A: Ring2AppCore + Ring2RenderSurface>(portal_va: u64, app: &mut A) -> ! {
     let va = if portal_va != 0 {
         portal_va
@@ -416,26 +428,19 @@ pub fn run_ring2_app_loop<A: Ring2AppCore + Ring2RenderSurface>(portal_va: u64, 
     host.fill_backdrop_and_flush(app);
     #[cfg(feature = "dev-mode")]
     if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0 {
-        if app.run_selfcheck(&mut host) {
-            sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
-        }
-        sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
+        sys_exit_console(if app.run_selfcheck(&mut host) {
+            KERN_USER_EXIT_SELFCHECK_OK
+        } else {
+            KERN_USER_EXIT_PORTAL_ERR
+        });
     }
     loop {
-        let now = user_monotonic_ticks();
-        let drained = host.step_once(app, now);
-        if drained {
-            let _ = host.pulse_idle_state(false);
-        } else {
-            let sleep_now = host.pulse_idle_state(true);
-            let wait_arg = sleep_now.saturating_add(1)
-                | if host.pending_dirty > 0 {
-                    KERN_WAIT_FLAG_COMMIT_DIRTY
-                } else {
-                    0
-                };
+        let drained = host.step_once(app, user_monotonic_ticks());
+        let _ = host.pulse_idle_state(!drained);
+        if !drained {
+            let flag = u64::from(host.pending_dirty > 0) * KERN_WAIT_FLAG_COMMIT_DIRTY;
             host.discard_pending_dirty();
-            let _ = sys_wait_notify(wait_arg);
+            let _ = sys_wait_notify(user_monotonic_ticks().saturating_add(1) | flag);
             let _ = host.pulse_idle_state(false);
         }
     }

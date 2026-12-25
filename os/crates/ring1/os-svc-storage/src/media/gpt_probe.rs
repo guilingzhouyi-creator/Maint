@@ -75,15 +75,6 @@ fn decode_utf16le_name(raw: &[u8], out: &mut [u8; 32]) -> u8 {
     pos as u8
 }
 
-#[inline]
-fn is_zero_guid(guid: &[u8]) -> bool {
-    let mut acc = 0u8;
-    for &b in guid {
-        acc |= b;
-    }
-    acc == 0
-}
-
 /// Strictly read-only GPT / MBR partition table probe over any [`BlockTransportPort`].
 ///
 /// - Unpartitioned disks (e.g. raw `SuperblockRecord` GateOS disks) return `Ok((Raw, 0))`.
@@ -216,7 +207,7 @@ pub fn probe_partition_table<B: BlockTransportPort>(
             let raw = &sec[off..off + 128];
             let cur_idx = entry_idx;
             entry_idx += 1;
-            if is_zero_guid(&raw[0..16]) {
+            if os_abi::is_all_zero(&raw[0..16]) {
                 continue;
             }
             let start_lba = read_u64_le(raw, 32);

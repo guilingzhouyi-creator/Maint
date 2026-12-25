@@ -27,8 +27,8 @@ pub use codec::{
 };
 pub(crate) use codec::{codec_bytes, locale_messages};
 pub use display::{
-    anim_curve, color_abi, compositor_abi, display_abi, display_geom, display_scale, focus_lease,
-    render_partition, stream_abi, surface_lease,
+    anim_curve, appearance_abi, color_abi, compositor_abi, display_abi, display_geom,
+    display_scale, focus_lease, render_partition, stream_abi, surface_lease,
 };
 pub(crate) use driver::driver_id;
 pub use driver::{

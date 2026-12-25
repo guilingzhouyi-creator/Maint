@@ -5,7 +5,9 @@
 //! persistent object storage (`SYSTEM_SETTINGS_OBJ_ID`), Ring 2 Console/Desktop, and future
 //! Ring 2 System Settings GUI so every configuration mutation is live-applied and cold-boot durable.
 
+use crate::appearance_abi::SurfaceAppearanceSpec;
 use crate::codec::crc32c_abi;
+use crate::color_abi::CONSOLE_THEME_PRESET_MAX_ID;
 use crate::constants::{
     ABI_VERSION, GLOBAL_HOTKEY_BIT_ALT_TAB, GLOBAL_HOTKEY_BIT_ALT_X, GLOBAL_HOTKEY_BIT_CUSTOM,
     GLOBAL_HOTKEY_BIT_SUPER_X, GLOBAL_HOTKEY_MASK_DEFAULT,
@@ -137,6 +139,7 @@ impl SystemSettingsBlob {
     };
 
     /// Normalize out-of-range fields safely and clear reserved bytes prior to sealing.
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn normalized(mut self) -> Self {
         self.magic = ABI_SYS_SETTINGS_MAGIC;
@@ -152,7 +155,7 @@ impl SystemSettingsBlob {
         if self.hotkey_enable_mask == 0 {
             self.hotkey_enable_mask = GLOBAL_HOTKEY_MASK_DEFAULT;
         }
-        if self.theme_preset_id > 2 {
+        if self.theme_preset_id > CONSOLE_THEME_PRESET_MAX_ID {
             self.theme_preset_id = 0;
         }
         self.canvas_ratio_permille = clamp_u16(
@@ -188,7 +191,10 @@ impl SystemSettingsBlob {
             self.input_policy = INPUT_POLICY_AUTO_TIER1_WITH_FALLBACK;
         }
         self.reserved0 = 0;
-        self.reserved1 = [0; 3];
+        let w0 = self.reserved1[0];
+        let valid_w0 = self.reserved1[1] == 0
+            && (w0 == 0 || (((w0 >> 54) & 0x1FF) == 0 && (w0 & (1u64 << 63)) != 0));
+        self.reserved1 = [if valid_w0 { w0 } else { 0 }, 0, 0];
         self.reserved_tail = 0;
         self
     }
@@ -231,57 +237,66 @@ impl SystemSettingsBlob {
     /// Serialize sealed 64 B blob into little-endian bytes for `BlockPoolStore`.
     #[must_use]
     pub fn encode_bytes(&self) -> [u8; 64] {
-        let sealed = self.seal();
+        let s = self.normalized();
+        let prefix = s.encode_prefix_const();
+        let crc = crc32c_abi(&prefix);
         let mut out = [0u8; 64];
-        let prefix = sealed.encode_prefix_const();
         out[..56].copy_from_slice(&prefix);
-        out[56..60].copy_from_slice(&sealed.crc32c.to_le_bytes());
+        out[56..60].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
     /// Deserialize and strictly validate a persisted 64 B `SystemSettingsBlob`.
     pub fn decode_bytes(raw: &[u8]) -> Result<Self, KernelErrorCode> {
+        use crate::codec::{read_u16_le, read_u32_le, read_u64_le};
         if raw.len() < 64 {
             return Err(KernelErrorCode::InvalidLength);
         }
-        let magic = read_u32(raw, 0);
+        let magic = read_u32_le(raw, 0);
         if magic != ABI_SYS_SETTINGS_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
         }
-        let abi_version = read_u16(raw, 4);
+        let abi_version = read_u16_le(raw, 4);
         if abi_version != ABI_VERSION {
             return Err(KernelErrorCode::UnsupportedVersion);
         }
-        let crc_stored = read_u32(raw, 56);
-        let tail = read_u32(raw, 60);
+        let crc_stored = read_u32_le(raw, 56);
+        let tail = read_u32_le(raw, 60);
         if tail != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
         if crc32c_abi(&raw[..56]) != crc_stored {
             return Err(KernelErrorCode::InvalidCrc);
         }
+        let w0 = read_u64_le(raw, 32);
+        let w1 = read_u64_le(raw, 40);
+        let w2 = read_u64_le(raw, 48);
+        if raw[31] != 0 || w2 != 0 {
+            return Err(KernelErrorCode::ReservedNonZero);
+        }
+        let _ = SurfaceAppearanceSpec::unpack_set1_words([w0, w1])?;
         let blob = Self {
             magic,
             abi_version,
-            settings_epoch: read_u16(raw, 6),
-            flags: read_u32(raw, 8),
-            hotkey_enable_mask: read_u32(raw, 12),
-            menu_custom_keycode: read_u16(raw, 16),
+            settings_epoch: read_u16_le(raw, 6),
+            flags: read_u32_le(raw, 8),
+            hotkey_enable_mask: read_u32_le(raw, 12),
+            menu_custom_keycode: read_u16_le(raw, 16),
             menu_custom_mods: raw[18],
             theme_preset_id: raw[19],
-            canvas_ratio_permille: read_u16(raw, 20),
-            window_w_permille: read_u16(raw, 22),
-            window_h_permille: read_u16(raw, 24),
-            ui_scale_x100: read_u16(raw, 26),
+            canvas_ratio_permille: read_u16_le(raw, 20),
+            window_w_permille: read_u16_le(raw, 22),
+            window_h_permille: read_u16_le(raw, 24),
+            ui_scale_x100: read_u16_le(raw, 26),
             sched_quantum_ticks: raw[28],
             sched_profile: raw[29],
             input_policy: raw[30],
             reserved0: raw[31],
-            reserved1: [read_u64(raw, 32), read_u64(raw, 40), read_u64(raw, 48)],
+            reserved1: [w0, w1, w2],
             crc32c: crc_stored,
             reserved_tail: tail,
         };
-        Ok(blob.normalized().seal())
+        Ok(blob.seal())
     }
 
     #[inline]
@@ -319,6 +334,25 @@ impl SystemSettingsBlob {
     pub const fn compact_agent_output(&self) -> bool {
         (self.flags & SETTINGS_FLAG_COMPACT_AGENT_OUTPUT) != 0
     }
+
+    /// Decode the data-driven [`SurfaceAppearanceSpec`] stored in `SET1` (`reserved1[0..2]`).
+    #[inline]
+    #[must_use]
+    pub const fn appearance_spec(&self) -> SurfaceAppearanceSpec {
+        match SurfaceAppearanceSpec::unpack_set1_words([self.reserved1[0], self.reserved1[1]]) {
+            Ok(s) => s,
+            Err(_) => SurfaceAppearanceSpec::DEFAULT_NEUTRAL,
+        }
+    }
+
+    /// Store a normalized [`SurfaceAppearanceSpec`] into `SET1` (`reserved1[0..2]`, 0 struct bloat).
+    #[inline]
+    pub const fn set_appearance_spec(&mut self, spec: SurfaceAppearanceSpec) {
+        let words = spec.pack_set1_words();
+        self.reserved1[0] = words[0];
+        self.reserved1[1] = words[1];
+        self.reserved1[2] = 0;
+    }
 }
 
 const fn clamp_u16(v: u16, lo: u16, hi: u16, default: u16) -> u16 {
@@ -354,25 +388,4 @@ const fn put_u64(dst: &mut [u8], off: usize, v: u64) {
         dst[off + i] = b[i];
         i += 1;
     }
-}
-
-const fn read_u16(src: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([src[off], src[off + 1]])
-}
-
-const fn read_u32(src: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-
-const fn read_u64(src: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        src[off],
-        src[off + 1],
-        src[off + 2],
-        src[off + 3],
-        src[off + 4],
-        src[off + 5],
-        src[off + 6],
-        src[off + 7],
-    ])
 }

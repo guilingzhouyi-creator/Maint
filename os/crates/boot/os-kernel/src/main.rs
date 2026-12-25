@@ -47,25 +47,7 @@ mod baremetal_entry {
     use os_abi::boot_info::KernelBootInfo;
     use os_abi::compositor_abi::InitUserProcessDesc;
     use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SELFCHECK_OK};
-    use os_abi::constants::{
-        ABI_PAGE_BYTES, KERN_BOOT_FLAG_HAS_ACPI_SUMMARY, KERN_BOOT_FLAG_HAS_BLKDRV,
-        KERN_BOOT_FLAG_HAS_INIT_CONSOLE, KERN_BOOT_FLAG_HAS_SYSD,
-        KERN_BOOT_FLAG_INTERACTIVE_CONSOLE, KERN_BOOT_INFO_ACPI_SUMMARY_OFF,
-        KERN_BOOT_INFO_BLKDRV_OFF, KERN_BOOT_INFO_SYSD_OFF, KERN_EXIT_CODE_KERNEL_CPL3_FAIL,
-        KERN_EXIT_CODE_KERNEL_HW_CAPS_FAIL, KERN_EXIT_CODE_KERNEL_INVALID_INFO,
-        KERN_EXIT_CODE_KERNEL_NULL_INFO, KERN_EXIT_CODE_KERNEL_PANIC,
-        KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL, KERN_EXIT_CODE_KERNEL_TSC_FAIL,
-        KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL, KERN_EXIT_CODE_KERNEL_WX_FAIL, KERN_EXIT_CODE_OK,
-        KERN_HW_CAP_ALL, KERN_QEMU_DEBUG_EXIT_PORT, KERN_SELFCHECK_LOOP_TICKS,
-        KERN_TAG_KERNEL_ACPI_PCIE_OK, KERN_TAG_KERNEL_BOOT_INVALID, KERN_TAG_KERNEL_BOOT_NULL_INFO,
-        KERN_TAG_KERNEL_CPL3_FAIL, KERN_TAG_KERNEL_CPL3_SYSCALL_OK, KERN_TAG_KERNEL_CPU_SEC_FAIL,
-        KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH, KERN_TAG_KERNEL_GOP_READY,
-        KERN_TAG_KERNEL_HIGHER_HALF_OK, KERN_TAG_KERNEL_HW_CAPS_MISMATCH,
-        KERN_TAG_KERNEL_HW_SELFCHECK_OK, KERN_TAG_KERNEL_INTERACTIVE_READY,
-        KERN_TAG_KERNEL_LOOP_OK, KERN_TAG_KERNEL_PANIC, KERN_TAG_KERNEL_TSC_NONMONOTONIC,
-        KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH, KERN_TAG_KERNEL_WX_FAIL,
-        KERN_TAG_USER_CONSOLE_HALT_REQ, KERN_TAG_USER_CONSOLE_SELFCHECK_OK,
-    };
+    use os_abi::constants::*;
     use os_arch_x86_64::acpi::BootAcpiSummary;
     use os_arch_x86_64::cpu::{X86_CR0_WP, X86_EFER_NXE, X86_MSR_IA32_EFER};
     use os_arch_x86_64::{CpuFeatures, Uart16550};
@@ -116,33 +98,76 @@ mod baremetal_entry {
         qemu_debug_exit(code);
     }
 
+    const BOOT_FAILS: [(&str, u32); 7] = [
+        (
+            KERN_TAG_KERNEL_BOOT_NULL_INFO,
+            KERN_EXIT_CODE_KERNEL_NULL_INFO,
+        ),
+        (KERN_TAG_KERNEL_WX_FAIL, KERN_EXIT_CODE_KERNEL_WX_FAIL),
+        (
+            KERN_TAG_KERNEL_CPU_SEC_FAIL,
+            KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL,
+        ),
+        (
+            KERN_TAG_KERNEL_BOOT_INVALID,
+            KERN_EXIT_CODE_KERNEL_INVALID_INFO,
+        ),
+        (
+            KERN_TAG_KERNEL_HW_CAPS_MISMATCH,
+            KERN_EXIT_CODE_KERNEL_HW_CAPS_FAIL,
+        ),
+        (
+            KERN_TAG_KERNEL_TSC_NONMONOTONIC,
+            KERN_EXIT_CODE_KERNEL_TSC_FAIL,
+        ),
+        (KERN_TAG_KERNEL_CPL3_FAIL, KERN_EXIT_CODE_KERNEL_CPL3_FAIL),
+    ];
+
     #[cold]
     #[inline(never)]
-    fn fail_if(cond: bool, tag: &str, code: u32) {
-        if cond {
+    fn fail_if(cond: bool, idx: usize) {
+        if cond && let Some(&(tag, code)) = BOOT_FAILS.get(idx) {
             fail_boot(tag, code);
         }
     }
 
+    const BOOT_LOGS: [&str; 9] = [
+        KERN_TAG_KERNEL_HW_SELFCHECK_OK,
+        KERN_TAG_KERNEL_HIGHER_HALF_OK,
+        KERN_TAG_KERNEL_CPL3_SYSCALL_OK,
+        KERN_TAG_KERNEL_GOP_READY,
+        KERN_TAG_KERNEL_ACPI_PCIE_OK,
+        KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH,
+        KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH,
+        KERN_TAG_KERNEL_INTERACTIVE_READY,
+        KERN_TAG_USER_CONSOLE_SELFCHECK_OK,
+    ];
+
     #[cold]
     #[inline(never)]
-    fn log_if(cond: bool, tag: &str) {
-        if cond {
+    fn log_if(cond: bool, idx: usize) {
+        if cond && let Some(&tag) = BOOT_LOGS.get(idx) {
             log_com1(tag);
         }
     }
 
     fn verify_linker_wx_boundaries() -> bool {
-        let ts = (&raw const __text_start) as u64;
-        let te = (&raw const __text_end) as u64;
-        let rs = (&raw const __rodata_start) as u64;
-        let re = (&raw const __rodata_end) as u64;
-        let ds = (&raw const __data_start) as u64;
-        let be = (&raw const __bss_end) as u64;
+        let (ts, te, rs, re, ds, be) = (
+            (&raw const __text_start) as u64,
+            (&raw const __text_end) as u64,
+            (&raw const __rodata_start) as u64,
+            (&raw const __rodata_end) as u64,
+            (&raw const __data_start) as u64,
+            (&raw const __bss_end) as u64,
+        );
         let mask = (ABI_PAGE_BYTES as u64) - 1;
-        let aligned = ((ts | te | rs | re | ds | be) & mask) == 0;
-        let higher_half = rs >= os_abi::constants::KERN_HIGHER_HALF_VMA;
-        aligned && higher_half && rs < re && re <= ts && ts < te && te <= ds && ds <= be
+        ((ts | te | rs | re | ds | be) & mask) == 0
+            && rs >= os_abi::constants::KERN_HIGHER_HALF_VMA
+            && rs < re
+            && re <= ts
+            && ts < te
+            && te <= ds
+            && ds <= be
     }
 
     fn verify_cpu_wp_and_nxe() -> bool {
@@ -192,26 +217,14 @@ mod baremetal_entry {
     }
 
     #[cold]
-    #[unsafe(no_mangle)]
-    #[unsafe(link_section = ".text._start")]
-    pub extern "sysv64" fn _start(boot_info_ptr: *const KernelBootInfo) -> ! {
-        let serial = Uart16550::com1();
-        serial.init();
-        fail_if(
-            boot_info_ptr.is_null(),
-            KERN_TAG_KERNEL_BOOT_NULL_INFO,
-            KERN_EXIT_CODE_KERNEL_NULL_INFO,
-        );
-        fail_if(
-            !verify_linker_wx_boundaries(),
-            KERN_TAG_KERNEL_WX_FAIL,
-            KERN_EXIT_CODE_KERNEL_WX_FAIL,
-        );
-        fail_if(
-            !verify_cpu_wp_and_nxe(),
-            KERN_TAG_KERNEL_CPU_SEC_FAIL,
-            KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL,
-        );
+    #[inline(never)]
+    fn verify_boot_and_cpu(
+        boot_info_ptr: *const KernelBootInfo,
+    ) -> (&'static KernelBootInfo, CpuFeatures) {
+        Uart16550::com1().init();
+        fail_if(boot_info_ptr.is_null(), 0);
+        fail_if(!verify_linker_wx_boundaries(), 1);
+        fail_if(!verify_cpu_wp_and_nxe(), 2);
         // SAFETY: Bootloader passes a non-null aligned pointer to a validated `KernelBootInfo`.
         let boot_info = unsafe { &*boot_info_ptr };
         // SAFETY: `KernelBootInfo` is `#[repr(C)]` 192 B with `header_crc32c` at offset 184.
@@ -222,36 +235,30 @@ mod baremetal_entry {
                 core::mem::offset_of!(KernelBootInfo, header_crc32c),
             )
         };
+        let req = os_abi::constants::KERN_BOOT_FLAG_ZERO_PTY
+            | os_abi::constants::KERN_BOOT_FLAG_STRICT_ABI;
         let valid = hdr_ok
-            && (boot_info.boot_flags
-                & (os_abi::constants::KERN_BOOT_FLAG_ZERO_PTY
-                    | os_abi::constants::KERN_BOOT_FLAG_STRICT_ABI))
-                == (os_abi::constants::KERN_BOOT_FLAG_ZERO_PTY
-                    | os_abi::constants::KERN_BOOT_FLAG_STRICT_ABI)
+            && (boot_info.boot_flags & req) == req
             && boot_info.mem_map_phys_addr != 0
             && boot_info.mem_map_entries != 0
             && !os_abi::codec::is_all_zero(&boot_info.entropy_seed);
-        fail_if(
-            !valid,
-            KERN_TAG_KERNEL_BOOT_INVALID,
-            KERN_EXIT_CODE_KERNEL_INVALID_INFO,
-        );
+        fail_if(!valid, 3);
         let features = CpuFeatures::detect();
         let cpu_caps = (features.bits() & u64::from(KERN_HW_CAP_ALL)) as u8;
-        fail_if(
-            cpu_caps != boot_info.hw_caps_flags,
-            KERN_TAG_KERNEL_HW_CAPS_MISMATCH,
-            KERN_EXIT_CODE_KERNEL_HW_CAPS_FAIL,
-        );
+        fail_if(cpu_caps != boot_info.hw_caps_flags, 4);
         // SAFETY: Two consecutive RDTSC reads verify real hardware monotonic TSC progression.
         let (r0, r1) = unsafe { (core::arch::x86_64::_rdtsc(), core::arch::x86_64::_rdtsc()) };
-        fail_if(
-            r1 < r0,
-            KERN_TAG_KERNEL_TSC_NONMONOTONIC,
-            KERN_EXIT_CODE_KERNEL_TSC_FAIL,
-        );
-        log_com1(KERN_TAG_KERNEL_HW_SELFCHECK_OK);
-        log_com1(KERN_TAG_KERNEL_HIGHER_HALF_OK);
+        fail_if(r1 < r0, 5);
+        log_if(true, 0);
+        log_if(true, 1);
+        (boot_info, features)
+    }
+
+    #[cold]
+    #[unsafe(no_mangle)]
+    #[unsafe(link_section = ".text._start")]
+    pub extern "sysv64" fn _start(boot_info_ptr: *const KernelBootInfo) -> ! {
+        let (boot_info, features) = verify_boot_and_cpu(boot_info_ptr);
 
         let boot_va = boot_info_ptr as u64;
         static EMPTY_ACPI: BootAcpiSummary = BootAcpiSummary::empty();
@@ -274,13 +281,9 @@ mod baremetal_entry {
 
         // Bring up real GDT/TSS/IST/IDT/PAT-WC/SMEP/SMAP/APIC/SYSCALL + verify real CPL3 roundtrip!
         let (fb_desc, cpl3_tick) = bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys);
-        fail_if(
-            cpl3_tick == 0,
-            KERN_TAG_KERNEL_CPL3_FAIL,
-            KERN_EXIT_CODE_KERNEL_CPL3_FAIL,
-        );
-        log_com1(KERN_TAG_KERNEL_CPL3_SYSCALL_OK);
-        log_if(fb_desc.is_some(), KERN_TAG_KERNEL_GOP_READY);
+        fail_if(cpl3_tick == 0, 6);
+        log_if(true, 2);
+        log_if(fb_desc.is_some(), 3);
 
         // Read validated init console descriptor early so PCIe/ACPI discovery populates Domain A Page 0 in 1 pass.
         let init_desc_opt = read_opt_user_desc(
@@ -318,10 +321,7 @@ mod baremetal_entry {
                 hw_ptr,
             );
         let acpi_flags = crate::boot::fw_snapshot::populate_firmware_snapshot(acpi, fw_ptr);
-        log_if(
-            acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0,
-            KERN_TAG_KERNEL_ACPI_PCIE_OK,
-        );
+        log_if(acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0, 4);
 
         // Seed reusable Ring 0 buddy memory domains and bring up real SMP AP cores (`-smp N`).
         let mut usable_zones = crate::boot::boot_discovery::UsableZoneTable::EMPTY;
@@ -382,25 +382,20 @@ mod baremetal_entry {
             // SAFETY: Single-BSP initialization prior to `init_bridge` and CPL3 launch.
             let bridge_ok = unsafe {
                 let f = &mut *init_facts_ptr();
-                f.fb_desc = fb_desc;
-                f.portal_hhdm_va = portal_hhdm;
-                f.multi_cpl3_active = dual_active;
-                f.ticks_executed = boot_ticks;
-                f.active_procs = live_procs;
-                f.active_timers = 1;
-                f.devices_discovered = verified_devs;
-                f.devices_online = online_devs.saturating_add(disks_online);
-                f.fw_nodes_verified = acpi.tables_verified;
-                f.disks_online = disks_online;
-                f.pcie_devices_found = pcie_found as u16;
-                f.online_cpus = online_cpus;
-                f.iommu_units = acpi.dmar_unit_count;
-                f.acpi_flags = acpi_flags;
-                f.cpu_sec_flags = cpu_sec_flags;
-                f.hw_topology_epoch = hw_topology_epoch;
-                f.mem_committed_pages = committed_pages;
-                f.mem_total_pages = usable_pages;
-                f.policy_epoch = 1;
+                (f.fb_desc, f.portal_hhdm_va, f.multi_cpl3_active) =
+                    (fb_desc, portal_hhdm, dual_active);
+                (f.ticks_executed, f.active_procs, f.active_timers) = (boot_ticks, live_procs, 1);
+                (f.devices_discovered, f.devices_online, f.fw_nodes_verified) = (
+                    verified_devs,
+                    online_devs.saturating_add(disks_online),
+                    acpi.tables_verified,
+                );
+                (f.disks_online, f.pcie_devices_found, f.online_cpus) =
+                    (disks_online, pcie_found as u16, online_cpus);
+                (f.iommu_units, f.acpi_flags, f.cpu_sec_flags) =
+                    (acpi.dmar_unit_count, acpi_flags, cpu_sec_flags);
+                (f.hw_topology_epoch, f.mem_committed_pages) = (hw_topology_epoch, committed_pages);
+                (f.mem_total_pages, f.policy_epoch) = (usable_pages, 1);
                 init_bridge()
             };
             if !bridge_ok {
@@ -410,11 +405,11 @@ mod baremetal_entry {
                 boot_info_ptr as u64,
                 boot_info.boot_flags,
             );
-            log_if(dual_active, KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH);
-            log_com1(KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH);
+            log_if(dual_active, 5);
+            log_if(true, 6);
             log_if(
                 (boot_info.boot_flags & KERN_BOOT_FLAG_INTERACTIVE_CONSOLE) != 0,
-                KERN_TAG_KERNEL_INTERACTIVE_READY,
+                7,
             );
             let exit_reason = match sysd_desc {
                 // SAFETY: `sysd`, `init_desc`, and optional `blkdrv_desc` were W^X audited by UEFI.
@@ -422,7 +417,7 @@ mod baremetal_entry {
                 None => u64::MAX,
             };
             if exit_reason == KERN_USER_EXIT_SELFCHECK_OK {
-                log_com1(KERN_TAG_USER_CONSOLE_SELFCHECK_OK);
+                log_if(true, 8);
                 fail_boot(KERN_TAG_KERNEL_LOOP_OK, KERN_EXIT_CODE_OK);
             }
             if exit_reason == KERN_USER_EXIT_POWER_HALT {

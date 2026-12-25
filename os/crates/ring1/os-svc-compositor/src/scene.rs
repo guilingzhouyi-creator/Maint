@@ -190,10 +190,7 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
             if self.owner_pids[i] == owner_pid {
-                let rect = self.layers[i].clip_rect;
-                if !rect.is_empty() {
-                    exposed = exposed.union(rect);
-                }
+                exposed = exposed.union(self.layers[i].clip_rect);
                 self.clear_slot(i);
             }
         }

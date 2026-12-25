@@ -44,10 +44,12 @@ impl SysdRuntimeState {
             );
         } else {
             self.emit_lifecycle_event(
-                OpDagKind::ProcReap,
-                OpDagEdge::Faulted,
-                LogSeverity::Error,
-                LifecycleFailureReason::ReapFailedQuarantine as u16,
+                crate::storage::lifecycle_log::pack_lifecycle_evt(
+                    OpDagKind::ProcReap,
+                    OpDagEdge::Faulted,
+                    LogSeverity::Error,
+                    LifecycleFailureReason::ReapFailedQuarantine as u16,
+                ),
                 (u32::from(slot_idx) << 16) | u32::from(pid),
                 u64::from(generation),
                 user_monotonic_ticks(),

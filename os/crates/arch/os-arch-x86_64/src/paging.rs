@@ -138,25 +138,32 @@ fn pt_index(vaddr: u64) -> usize {
 }
 
 fn pte_ptr(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<*mut u64, KernelErrorCode> {
+    if index >= 512 {
+        return Err(KernelErrorCode::InvalidField);
+    }
     let addr = phys_to_hhdm(hhdm_offset, table_phys)?
         .checked_add((index as u64) * 8)
         .ok_or(KernelErrorCode::InternalCorruption)?;
     Ok(addr as *mut u64)
 }
 
-fn read_pte(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<u64, KernelErrorCode> {
-    let ptr = pte_ptr(hhdm_offset, table_phys, index)?;
+#[cold]
+#[inline(never)]
+pub(crate) fn read_pte(hhdm: u64, table_phys: u64, index: usize) -> Result<u64, KernelErrorCode> {
+    let ptr = pte_ptr(hhdm, table_phys, index)?;
     // SAFETY: `ptr` lies in validated HHDM page-table memory and is 8-byte aligned.
     Ok(unsafe { core::ptr::read_volatile(ptr) })
 }
 
-fn write_pte(
-    hhdm_offset: u64,
+#[cold]
+#[inline(never)]
+pub(crate) fn write_pte(
+    hhdm: u64,
     table_phys: u64,
     index: usize,
     value: u64,
 ) -> Result<(), KernelErrorCode> {
-    let ptr = pte_ptr(hhdm_offset, table_phys, index)?;
+    let ptr = pte_ptr(hhdm, table_phys, index)?;
     // SAFETY: `ptr` targets an HHDM page-table slot for index < 512; volatile preserves walker view.
     unsafe { core::ptr::write_volatile(ptr, value) };
     Ok(())
@@ -282,23 +289,15 @@ pub fn map_page_4k_dyn(
 /// Map one 4 KiB page allocating missing intermediate tables via `alloc_frame` (W^X + UC MMIO).
 #[inline]
 pub fn map_page_4k_alloc<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
-    hhdm_offset: u64,
-    pml4_phys: u64,
+    hhdm: u64,
+    pml4: u64,
     vaddr: u64,
     frame: FrameId,
     perms: PagePerms,
-    allow_user_mmio: bool,
-    alloc_frame: &mut F,
+    allow_mmio: bool,
+    alloc: &mut F,
 ) -> Result<(), KernelErrorCode> {
-    map_page_4k_dyn(
-        hhdm_offset,
-        pml4_phys,
-        vaddr,
-        frame,
-        perms,
-        allow_user_mmio,
-        alloc_frame,
-    )
+    map_page_4k_dyn(hhdm, pml4, vaddr, frame, perms, allow_mmio, alloc)
 }
 
 pub fn copy_kernel_upper_half_pml4(

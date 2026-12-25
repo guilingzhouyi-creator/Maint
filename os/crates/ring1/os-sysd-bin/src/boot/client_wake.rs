@@ -76,15 +76,14 @@ impl SysdRuntimeState {
                 let ep = self.stream_ring.render_epoch();
                 let target = dyn_view.as_mut().unwrap_or(primary_portal);
                 target.with_regions(|r| {
-                    crate::dispatch::reply_fmt::seal_error_table_reply(
+                    let _ = crate::dispatch::reply_fmt::fail_reply(
                         r.ipc_reply,
                         r.typed_table,
-                        req.req_seq,
-                        req.domain_id,
+                        &req,
                         DataFreshness::Live,
                         ep,
                         os_abi::error::KernelErrorCode::Busy,
-                        "failed to stage T2 modal",
+                        "T2 modal busy",
                     );
                 });
             }
@@ -101,9 +100,7 @@ impl SysdRuntimeState {
             {
                 *selfcheck_watchdog_injected = true;
             }
-            let next_ep = self
-                .stream_ring
-                .force_rerender_resync(false, DOMAIN_GOV, now_tick);
+            let next_ep = self.stream_ring.bump_render_epoch(false);
             primary_portal.with_regions(|r| r.heartbeat.request_rerender_epoch(next_ep));
         }
         primary_portal.with_regions(|r| self.refresh_domain_a_snapshots(&r));
@@ -224,7 +221,7 @@ impl SysdRuntimeState {
         let Some(target) =
             self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dyn_view)
         else {
-            return (self.observed_l0_frames, None);
+            return (self.hot.observed_l0_frames, None);
         };
         let (live_theme_id, l0_frames, render_ep, directive) = target.with_regions(|r| {
             let dir = now_tick.map(|t| {
@@ -245,10 +242,7 @@ impl SysdRuntimeState {
         if render_ep >= 2 {
             portal.with_regions(|r| r.surface_leases.mark_watchdog_rerender_acked());
         }
-        if let Some(p) = os_abi::color_abi::ConsoleThemePreset::from_u16(live_theme_id) {
-            self.color_pipeline.set_preset(p);
-            self.active_theme_id = p as u16;
-        }
+        self.apply_theme_id(live_theme_id);
         (l0_frames, directive)
     }
 }

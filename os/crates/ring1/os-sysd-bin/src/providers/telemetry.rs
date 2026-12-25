@@ -77,7 +77,7 @@ fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
         i += 1;
     }
     *cursor = i + 1;
-    keys.get(start..i)
+    kb.get(start..i).and_then(|s| core::str::from_utf8(s).ok())
 }
 
 #[inline(never)]
@@ -94,25 +94,34 @@ pub(crate) fn nth_pipe_key(keys: &str, target_idx: usize) -> Option<&str> {
 }
 
 #[inline(never)]
-pub(crate) fn push_kv_text_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[&str]) {
+fn push_kv_packed_dyn(
+    t: &mut IdlResultTable,
+    dom: &str,
+    keys: &str,
+    len: usize,
+    cell_at: &mut dyn FnMut(usize) -> IdlCell,
+) {
     let mut cur = 0usize;
-    for &v in vals {
+    let mut idx = 0usize;
+    while idx < len {
         let Some(k) = next_pipe_key(keys, &mut cur) else {
             break;
         };
-        push_kv_text(t, k, v, dom);
+        push_kv_row(t, k, cell_at(idx), dom);
+        idx += 1;
     }
 }
 
 #[inline(never)]
+pub(crate) fn push_kv_text_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[&str]) {
+    push_kv_packed_dyn(t, dom, keys, vals.len(), &mut |i| {
+        IdlCell::from_str_trunc(vals[i])
+    });
+}
+
+#[inline(never)]
 pub(crate) fn push_kv_bool_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[bool]) {
-    let mut cur = 0usize;
-    for &v in vals {
-        let Some(k) = next_pipe_key(keys, &mut cur) else {
-            break;
-        };
-        push_kv_bool(t, k, v, dom);
-    }
+    push_kv_packed_dyn(t, dom, keys, vals.len(), &mut |i| IdlCell::Bool(vals[i]));
 }
 
 #[inline(never)]
@@ -123,18 +132,13 @@ pub(crate) fn push_kv_u64_packed(
     vals: &[u64],
     as_bytes: bool,
 ) {
-    let mut cur = 0usize;
-    for &v in vals {
-        let Some(k) = next_pipe_key(keys, &mut cur) else {
-            break;
-        };
-        let cell = if as_bytes {
-            IdlCell::Bytes(v)
+    push_kv_packed_dyn(t, dom, keys, vals.len(), &mut |i| {
+        if as_bytes {
+            IdlCell::Bytes(vals[i])
         } else {
-            IdlCell::U64(v)
-        };
-        push_kv_row(t, k, cell, dom);
-    }
+            IdlCell::U64(vals[i])
+        }
+    });
 }
 
 #[inline(never)]

@@ -50,6 +50,7 @@ fn push_fw_node(
 /// Populate Domain A `KernelFirmwareSnapshot<8>` from verified live ACPI 2.0 discovery tables
 /// and return the bitmask `acpi_flags` (`RT_ACPI_FLAG_*`).
 #[cold]
+#[inline(never)]
 pub fn populate_firmware_snapshot(
     acpi: &BootAcpiSummary,
     fw_out: *mut KernelFirmwareSnapshot<KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES>,

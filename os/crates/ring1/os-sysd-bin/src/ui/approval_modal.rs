@@ -4,7 +4,6 @@ use crate::dispatch::reply_fmt::sha256_tagged;
 use os_abi::ascii_fmt::copy_ascii_at;
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
-    SurfaceLayerDesc,
 };
 use os_abi::constants::{
     ABI_DOM_RING1_ARGS_V2, ABI_DOM_RING1_NONCE_V2, ABI_DOM_RING1_PROFILE_V2, ABI_DOM_RING1_URI_V2,
@@ -115,25 +114,16 @@ impl SysdRuntimeState {
             width: UI_APPROVAL_CARD_WIDTH_PX.min(fb_w),
             height: UI_APPROVAL_CARD_HEIGHT_PX.min(fb_h),
         };
-        let l2 = SurfaceLayerDesc {
-            magic: 0,
-            abi_version: 0,
-            z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
-            visible: 1,
-            surface_id: 2,
-            owner_domain_id: u32::from(DOMAIN_GOV),
-            clip_rect: card,
-            shm_va_or_phys: hdr.portal_user_va,
-            width: hdr.fb_width,
-            height: hdr.fb_height,
-            stride_pixels: hdr.fb_stride_pixels,
-            pixel_format: hdr.pixel_format,
-            flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
-            generation: intent.approval_id,
-            reserved0: 0,
-            crc32c: 0,
-        }
-        .seal();
+        let l2 = Self::make_layer_desc(
+            *hdr,
+            2,
+            u32::from(DOMAIN_GOV),
+            CompositorLayerKind::Layer2TrustedApproval,
+            card,
+            (hdr.fb_width, hdr.fb_height),
+            SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
+            intent.approval_id,
+        );
         let _ = self.compositor.scene_mut().upsert_layer(l2);
         self.compositor.record_l2_approval_occlusion();
         Some(card)
@@ -298,6 +288,7 @@ impl SysdRuntimeState {
             true,
             full,
         );
+        self.broadcast_appearance_to_clients(portal, hdr);
         self.publish_compositor_leases(portal, true);
         self.render_t2_modal_overlay(portal, &hdr, domain_id, operation_id, card);
         let ttl_secs = self.platform_config.t2_modal_ttl_secs;

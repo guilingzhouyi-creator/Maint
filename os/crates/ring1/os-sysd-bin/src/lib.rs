@@ -38,8 +38,42 @@ use os_user_rt::{
 pub use services::{BootVolumeSpec, SysdBootManifest};
 use storage_handlers::SysdStorageState;
 
+/// Cache-line-aligned (`64 B`) hot wake-loop counters touched on every Ring 1 `sys_wait_notify`
+/// wakeup, eliminating false-sharing bounces across cold `.bss` registries in `SysdRuntimeState`.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SysdHotLoopState {
+    pub upcalls_drained: u64,
+    pub observed_l0_frames: u64,
+    pub wakes_total: u64,
+    pub last_wake_tick: u64,
+    pub watchdog_ticks_total: u64,
+    pub pending_mem_pressure: u8,
+    pub watchdog_banner_visible: bool,
+    pub _reserved: [u8; 22],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SysdHotLoopState>() == 64);
+    assert!(core::mem::align_of::<SysdHotLoopState>() == 64);
+};
+
+impl SysdHotLoopState {
+    pub const ZERO: Self = Self {
+        upcalls_drained: 0,
+        observed_l0_frames: 0,
+        wakes_total: 0,
+        last_wake_tick: 0,
+        watchdog_ticks_total: 0,
+        pending_mem_pressure: 0,
+        watchdog_banner_visible: false,
+        _reserved: [0u8; 22],
+    };
+}
+
 /// Aggregated zero-heap Ring 1 daemon runtime state (`0` unsafe, `0` alloc).
 pub struct SysdRuntimeState {
+    pub hot: SysdHotLoopState,
     pub registry: IdlSchemaRegistry<80>,
     pub query_routes: QueryProviderRegistry<48>,
     pub handler_routes: ServiceHandlerRegistry<48>,
@@ -73,8 +107,6 @@ pub struct SysdRuntimeState {
     pub focus_gen: u64,
     pub frame_seq: u64,
     pub nonce_counter: u64,
-    pub upcalls_drained: u64,
-    pub observed_l0_frames: u64,
     pub active_theme_id: u16,
     pub proc_snapshot: os_abi::proc_snapshot::ProcessTableView,
     pub runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot,
@@ -99,12 +131,11 @@ pub struct SysdRuntimeState {
     pub source_freshness: boot::state_init::SourceFreshnessTracker,
     pub pending_modal: ui::pending_modal::PendingT2Modal,
     pub session: os_svc_procmgr::SystemSessionController,
+    pub activation: os_svc_procmgr::SessionActivationTable<4, 8, 4>,
     pub pending_session_action: providers::session_provider::PendingSessionAction,
     pub pending_exited_pids: storage::diag_persist::Ring8U32,
     pub pending_hotkeys: storage::diag_persist::Ring8U32,
-    pub pending_mem_pressure: u8,
     pub mapped_secondary_slots_mask: u16,
-    pub watchdog_banner_visible: bool,
     pub boot_dev_mode: bool,
 }
 
@@ -140,6 +171,7 @@ impl SysdRuntimeState {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            hot: SysdHotLoopState::ZERO,
             registry: IdlSchemaRegistry::new(),
             query_routes: QueryProviderRegistry::new(),
             handler_routes: ServiceHandlerRegistry::new(),
@@ -175,8 +207,6 @@ impl SysdRuntimeState {
             focus_gen: 1,
             frame_seq: 0,
             nonce_counter: 1,
-            upcalls_drained: 0,
-            observed_l0_frames: 0,
             active_theme_id: ConsoleThemePreset::SlateDark as u16,
             proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
             runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
@@ -201,12 +231,11 @@ impl SysdRuntimeState {
             source_freshness: boot::state_init::SourceFreshnessTracker::ZERO,
             pending_modal: ui::pending_modal::PendingT2Modal::ZERO,
             session: os_svc_procmgr::SystemSessionController::ZERO,
+            activation: os_svc_procmgr::SessionActivationTable::new(),
             pending_session_action: providers::session_provider::PendingSessionAction::None,
             pending_exited_pids: storage::diag_persist::Ring8U32::ZERO,
             pending_hotkeys: storage::diag_persist::Ring8U32::ZERO,
-            pending_mem_pressure: 0,
             mapped_secondary_slots_mask: 0,
-            watchdog_banner_visible: false,
             boot_dev_mode: true,
         }
     }
@@ -239,7 +268,8 @@ fn run_sysd_loop(
     state: &mut SysdRuntimeState,
     hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
 ) -> ! {
-    let (selfcheck_mode, _desktop_boot) = boot::boot_init::init_sysd_boot(portal, state, hdr);
+    let (selfcheck_raw, _desktop_boot) = boot::boot_init::init_sysd_boot(portal, state, hdr);
+    let selfcheck_mode = cfg!(feature = "dev-mode") && selfcheck_raw;
     #[cfg(feature = "dev-mode")]
     let mut selfcheck_watchdog_injected = false;
     #[cfg(not(feature = "dev-mode"))]
@@ -249,6 +279,8 @@ fn run_sysd_loop(
         let modal_was_active = state.pending_modal.active;
         let wake = sys_wait_notify(u64::from(!modal_was_active));
         let now_tick = user_monotonic_ticks();
+        state.hot.wakes_total = state.hot.wakes_total.wrapping_add(1);
+        state.hot.last_wake_tick = now_tick;
         while let Some(ev) = portal.poll_upcall_event() {
             let _ = state.route_kernel_upcall(&ev);
         }
@@ -263,8 +295,8 @@ fn run_sysd_loop(
             );
             state.handle_global_hotkey(portal, hdr, hk);
         }
-        if state.pending_mem_pressure > 0 {
-            let lvl = core::mem::take(&mut state.pending_mem_pressure);
+        if state.hot.pending_mem_pressure > 0 {
+            let lvl = core::mem::take(&mut state.hot.pending_mem_pressure);
             state.handle_memory_pressure(portal, hdr, lvl, now_tick);
         }
         if wake == SYSD_WAKE_RING2_EXITED
@@ -299,6 +331,7 @@ fn run_sysd_loop(
             let _ = state.step_pending_t2_modal(portal, hdr, now_tick);
         }
         if wake == SYSD_WAKE_WATCHDOG_TICK {
+            state.hot.watchdog_ticks_total = state.hot.watchdog_ticks_total.wrapping_add(1);
             state.handle_watchdog_tick_wake(
                 portal,
                 hdr,
@@ -328,8 +361,8 @@ fn run_sysd_loop(
                 active_gen,
                 None,
             );
-            let delta = l0_frames.saturating_sub(state.observed_l0_frames);
-            state.observed_l0_frames = l0_frames;
+            let delta = l0_frames.saturating_sub(state.hot.observed_l0_frames);
+            state.hot.observed_l0_frames = l0_frames;
             state.compositor.record_l0_direct_blit_delta(delta);
             state.handle_client_idl_wake(
                 portal,

@@ -214,6 +214,7 @@ fn shootdown_probe_va(ap_apic_id: u32) -> bool {
 /// cross-core TLB shootdown, and execute hybrid work-stealing.
 /// Returns the live online logical CPU count (`>= 1`).
 #[cold]
+#[inline(never)]
 pub fn bringup_smp_and_verify(
     hhdm: u64,
     tramp_phys: u64,

@@ -72,10 +72,12 @@ pub struct LeakVictimChoice {
     pub verdict: LeakVerdict,
 }
 
-/// Fixed-capacity zero-heap per-slot leak detector (`SLOTS <= 64`, `.bss`-safe).
+/// Fixed-capacity zero-heap per-slot leak detector (`SLOTS <= 64`, `.bss`-safe, O(active) scan).
 #[derive(Debug, Clone)]
 pub struct SlotLeakDetector<const SLOTS: usize = 16> {
     slots: [SlotLeakRecord; SLOTS],
+    active_mask: u64,
+    quarantine_streak_min: u8,
     suspected_total: u64,
     quarantined_total: u64,
 }
@@ -91,9 +93,31 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
     pub const fn new_zero() -> Self {
         Self {
             slots: [SlotLeakRecord::EMPTY; SLOTS],
+            active_mask: 0,
+            quarantine_streak_min: 0,
             suspected_total: 0,
             quarantined_total: 0,
         }
+    }
+
+    #[inline]
+    pub fn set_quarantine_streak_min(&mut self, streak: u8) {
+        self.quarantine_streak_min = streak.clamp(2, 32);
+    }
+
+    #[inline]
+    #[must_use]
+    const fn effective_quarantine_streak(&self) -> u8 {
+        if self.quarantine_streak_min == 0 {
+            LEAK_QUARANTINE_STREAK_MIN
+        } else {
+            self.quarantine_streak_min
+        }
+    }
+
+    #[must_use]
+    pub const fn active_mask(&self) -> u64 {
+        self.active_mask
     }
 
     #[must_use]
@@ -109,6 +133,40 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
     #[must_use]
     pub fn record(&self, slot_idx: usize) -> Option<&SlotLeakRecord> {
         self.slots.get(slot_idx).filter(|r| r.active)
+    }
+
+    /// Compact raw slot lifecycle update (`packed_meta == 0` clears slot; otherwise
+    /// `pid | (realm << 16) | (generation << 32)` arms tracking).
+    pub fn track_slot_raw(
+        &mut self,
+        slot_idx: usize,
+        packed_meta: u64,
+        baseline_pages: u32,
+        quota_pages: u32,
+    ) {
+        let Some(r) = self.slots.get_mut(slot_idx) else {
+            return;
+        };
+        let bit = 1u64 << (slot_idx & 63);
+        let pid = packed_meta as u16;
+        if pid == 0 {
+            *r = SlotLeakRecord::EMPTY;
+            self.active_mask &= !bit;
+        } else {
+            *r = SlotLeakRecord {
+                active: true,
+                realm: (packed_meta >> 16) as u8,
+                growth_streak: 0,
+                zero_reclaim_streak: 0,
+                pid,
+                generation: (packed_meta >> 32) as u32,
+                baseline_pages,
+                last_pages: baseline_pages,
+                peak_pages: baseline_pages,
+                quota_pages: quota_pages.max(baseline_pages).max(1),
+            };
+            self.active_mask |= bit;
+        }
     }
 
     /// Arm tracking when a slot is spawned or re-initialized with a fresh generation.
@@ -134,6 +192,9 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
                 peak_pages: baseline_pages,
                 quota_pages: quota_pages.max(baseline_pages.max(1)),
             };
+            if slot_idx < 64 {
+                self.active_mask |= 1u64 << slot_idx;
+            }
         }
     }
 
@@ -141,6 +202,9 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
     pub fn clear_slot(&mut self, slot_idx: usize) {
         if let Some(r) = self.slots.get_mut(slot_idx) {
             *r = SlotLeakRecord::EMPTY;
+            if slot_idx < 64 {
+                self.active_mask &= !(1u64 << slot_idx);
+            }
         }
     }
 
@@ -151,6 +215,7 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
         current_pages: u32,
         reclaimed_pages: u32,
     ) -> LeakVerdict {
+        let q_min = self.effective_quarantine_streak();
         let Some(r) = self.slots.get_mut(slot_idx) else {
             return LeakVerdict::Healthy;
         };
@@ -174,7 +239,7 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
         r.peak_pages = r.peak_pages.max(current_pages);
 
         let high_mark = r.quota_pages.saturating_mul(85) / 100;
-        if current_pages >= high_mark && r.zero_reclaim_streak >= LEAK_QUARANTINE_STREAK_MIN {
+        if current_pages >= high_mark && r.zero_reclaim_streak >= q_min {
             self.quarantined_total = self.quarantined_total.saturating_add(1);
             LeakVerdict::QuarantineRequired
         } else if r.growth_streak >= LEAK_SUSPECT_STREAK_MIN
@@ -191,21 +256,28 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
 
     /// Deterministically pick the highest-priority Ring 2 victim (`UserApplication` strictly before
     /// `UserSession`; Ring 0 / Ring 1 / `DriverHost` are unconditionally immune).
-    #[must_use]
-    pub fn select_victim(&self, allow_user_session: bool) -> Option<LeakVictimChoice> {
-        let mut best: Option<(u8, u32, LeakVictimChoice)> = None;
-        for (idx, r) in self.slots.iter().enumerate() {
-            if !r.is_reclaimable_ring2() {
-                continue;
+    /// Compact internal scan returning `(slot_idx, verdict)` of the highest-priority victim.
+    fn select_victim_idx(&self, allow_user_session: bool) -> Option<(usize, LeakVerdict)> {
+        let mut best_key = 0u64;
+        let mut best_idx = usize::MAX;
+        let mut best_verdict = LeakVerdict::Healthy;
+        let q_min = self.effective_quarantine_streak();
+        let mut m = self.active_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if idx >= SLOTS {
+                break;
             }
+            let r = &self.slots[idx];
             let is_app = r.realm == ProcessRealm::UserApplication as u8;
-            if !is_app && !allow_user_session {
+            if !r.active
+                || (!is_app && !(allow_user_session && r.realm == ProcessRealm::UserSession as u8))
+            {
                 continue;
             }
-            let high_mark = r.quota_pages.saturating_mul(85) / 100;
-            let verdict = if r.last_pages >= high_mark
-                && r.zero_reclaim_streak >= LEAK_QUARANTINE_STREAK_MIN
-            {
+            let high_mark = ((u64::from(r.quota_pages) * 85) / 100) as u32;
+            let verdict = if r.last_pages >= high_mark && r.zero_reclaim_streak >= q_min {
                 LeakVerdict::QuarantineRequired
             } else if r.growth_streak >= LEAK_SUSPECT_STREAK_MIN {
                 LeakVerdict::LeakSuspected
@@ -214,24 +286,64 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
             } else {
                 continue;
             };
-            // Priority key: (is_app << 4) | verdict, tie-broken by largest current_pages.
-            let prio = (u8::from(is_app) << 4) | (verdict as u8);
-            let cand = LeakVictimChoice {
-                slot_idx: idx as u16,
-                pid: r.pid,
-                generation: r.generation,
-                current_pages: r.last_pages,
-                quota_pages: r.quota_pages,
-                verdict,
-            };
-            let better = match best {
-                None => true,
-                Some((bp, bpg, _)) => prio > bp || (prio == bp && r.last_pages > bpg),
-            };
-            if better {
-                best = Some((prio, r.last_pages, cand));
+            let key =
+                ((u64::from(is_app) << 36) | ((verdict as u64) << 32) | u64::from(r.last_pages))
+                    .max(1);
+            if key > best_key {
+                best_key = key;
+                best_idx = idx;
+                best_verdict = verdict;
             }
         }
-        best.map(|(_, _, c)| c)
+        (best_idx < SLOTS).then_some((best_idx, best_verdict))
+    }
+
+    /// Minimal Ring 0 victim slot index (`0xFF` if none): selects highest-page active Ring 2 slot
+    /// (`UserApplication` preferred over `UserSession`).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn highest_ring2_slot_u8(&self, allow_user_session: bool) -> u8 {
+        let mut best_score = 0u32;
+        let mut best_slot = 0xFFu8;
+        let mut idx = 0usize;
+        while idx < SLOTS {
+            let r = &self.slots[idx];
+            if r.active {
+                let is_app = r.realm == ProcessRealm::UserApplication as u8;
+                if is_app || (allow_user_session && r.realm == ProcessRealm::UserSession as u8) {
+                    let score = ((u32::from(is_app) << 24) | (r.last_pages & 0x00FF_FFFF)) + 1;
+                    if score >= best_score {
+                        best_score = score;
+                        best_slot = idx as u8;
+                    }
+                }
+            }
+            idx += 1;
+        }
+        best_slot
+    }
+
+    /// Compact Ring 0 victim slot index (`0xFF` if none) without constructing a 24-byte struct.
+    #[must_use]
+    pub fn select_victim_slot_u8(&self, allow_user_session: bool) -> u8 {
+        self.select_victim_idx(allow_user_session)
+            .map_or(0xFF, |(i, _)| i as u8)
+    }
+
+    /// Deterministically pick the highest-priority Ring 2 victim (`UserApplication` strictly before
+    /// `UserSession`; Ring 0 / Ring 1 / `DriverHost` are unconditionally immune).
+    #[must_use]
+    pub fn select_victim(&self, allow_user_session: bool) -> Option<LeakVictimChoice> {
+        let (idx, verdict) = self.select_victim_idx(allow_user_session)?;
+        let r = &self.slots[idx];
+        Some(LeakVictimChoice {
+            slot_idx: idx as u16,
+            pid: r.pid,
+            generation: r.generation,
+            current_pages: r.last_pages,
+            quota_pages: r.quota_pages,
+            verdict,
+        })
     }
 }

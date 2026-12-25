@@ -101,6 +101,7 @@ pub fn alloc_kernel_frame() -> Result<FrameId, KernelErrorCode> {
 /// Discover Intel VT-d `DMAR`, enforce hardware `GCMD.TE` default-deny DMA, locate PCIe Modern
 /// VirtIO-blk BAR/caps, and stage Ring 0 authority state (WITHOUT enabling Bus Master yet!).
 #[cold]
+#[inline(never)]
 pub fn init_vtd_blk_authority(
     hhdm: u64,
     blkdrv_pml4: u64,

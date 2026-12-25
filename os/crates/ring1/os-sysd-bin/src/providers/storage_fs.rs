@@ -20,6 +20,7 @@ use crate::providers::storage_objects::{
 };
 use crate::storage::state::{PendingBlkOp, SysdStorageState};
 
+#[inline(never)]
 fn push_catalog_row(
     out: &mut IdlResultTable,
     id: u64,
@@ -52,16 +53,25 @@ pub(crate) fn handle_storage_fs_query(
                 b"DISK PARTITIONS",
                 b"PART\x06SCHEME\x08START_LBA\x0bSIZE\x16NAME\x12",
             );
-            let mut push_part = |idx, sch, lba, sz, name| {
+            #[inline(never)]
+            fn push_part(
+                out: &mut IdlResultTable,
+                idx: u64,
+                sch: &str,
+                lba: u64,
+                sz: u64,
+                name: &str,
+            ) {
                 if let Some(mut w) = out.begin_row() {
                     w.u64(idx).str(sch).u64(lba).bytes(sz).str(name);
                 }
-            };
+            }
             let parts = storage.active_partitions();
             let scheme_lbl = storage.partition_scheme.label();
             if parts.is_empty() {
                 let total_b = storage.blk_handle.total_sectors.saturating_mul(512);
                 push_part(
+                    out,
                     0,
                     scheme_lbl,
                     0,
@@ -80,6 +90,7 @@ pub(crate) fn handle_storage_fs_query(
                         p.name_str()
                     };
                     push_part(
+                        out,
                         u64::from(p.index),
                         p.scheme_kind().label(),
                         p.start_lba,

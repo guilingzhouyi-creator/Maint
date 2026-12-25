@@ -1,10 +1,17 @@
-//! Ring 1 / Ring 2 isolated x86_64 SIMD batch kernels (`simd` unsafe bucket <= 8; uses **3**).
+//! Ring 1 / Ring 2 isolated x86_64 SIMD batch kernels (`simd` unsafe bucket <= 8; uses **6**).
 //!
 //! **Ring-Boundary Safety Contract**:
 //! - All SIMD intrinsics are strictly compiled ONLY under `target_feature = "sse2"` (`not(miri)`).
 //! - Ring 0 bare-metal targets (`x86_64-unknown-none`, `-sse`) compile ONLY the pure scalar
 //!   fallbacks, guaranteeing **0 XMM/YMM/ZMM instructions** in Ring 0 and preserving lazy `XSAVEOPT`.
 //! - Every SIMD kernel is verified 100% bit-equivalent to its scalar counterpart across all lengths.
+
+mod pixel_cell;
+
+pub use pixel_cell::{
+    blend_argb32_row_scalar, blend_argb32_row_simd, diff_packed_cells_scalar,
+    diff_packed_cells_simd, fill_u32_row_scalar, fill_u32_row_simd,
+};
 
 use crate::sha256_hw::sha256_compress_block_accel;
 
