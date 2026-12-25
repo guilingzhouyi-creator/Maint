@@ -109,7 +109,7 @@ pub fn flush_wc_write_buffers() {
 #[allow(clippy::unnecessary_safety_comment)]
 // SAFETY: Caller guarantees `target` addresses a mapped writable PAT-WC linear framebuffer.
 pub unsafe fn blit_dirty_rect_wc_nofence(
-    target: WcBlitTarget,
+    target: &WcBlitTarget,
     src_pixels: &[u32],
     src_stride_px: usize,
     rect: DirtyRect,
@@ -123,7 +123,7 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
         band_y_origin,
         src_origin_x,
         src_origin_y,
-    } = target;
+    } = *target;
     if dst_fb_va == 0 || !dst_fb_va.is_multiple_of(4) || dst_len_bytes < 4 {
         return Err(KernelErrorCode::InvalidField);
     }
@@ -184,7 +184,7 @@ pub unsafe fn blit_dirty_rect_wc(
     rect: DirtyRect,
 ) -> Result<usize, KernelErrorCode> {
     // SAFETY: Forwarded from caller's identical framebuffer mapping precondition.
-    let copied = unsafe { blit_dirty_rect_wc_nofence(target, src_pixels, src_stride_px, rect)? };
+    let copied = unsafe { blit_dirty_rect_wc_nofence(&target, src_pixels, src_stride_px, rect)? };
     flush_wc_write_buffers();
     Ok(copied)
 }

@@ -8,7 +8,7 @@ use os_abi::constants::{
     KERN_OBJ_NAMESPACE, KERN_OBJ_TCB,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, copy_fixed_ascii};
+use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec};
 use os_abi::native_bus::NativeOpKind;
 
 use crate::core_services::{CORE_DOMAIN_CONTRACT_COUNT, CORE_DOMAIN_SERVICES};
@@ -92,28 +92,32 @@ const fn copy_str_into(dst: &mut [u8; PACKED_STR_LEN], mut sp: usize, src: &[u8]
     sp
 }
 
+const ZERO_POLICY: PackedPolicy = PackedPolicy {
+    contract_flags: 0,
+    required_rights: 0,
+    op_kind_tier: 0,
+    effect_bits: 0,
+};
+const ZERO_PARAM: PackedParamDef = PackedParamDef {
+    name_len: 0,
+    prim_type: 0,
+    field_and_flags: 0,
+    bounds_idx: 0,
+};
+const ZERO_OP: PackedOpDef = PackedOpDef {
+    operation_id: 0,
+    domain_id: 0,
+    policy_idx: 0,
+    name_len: 0,
+    summary_len: 0,
+    hints_len: 0,
+    params_len: 0,
+};
+
 const fn build_raw_catalog() -> RawCatalog {
-    let mut ops = [PackedOpDef {
-        operation_id: 0,
-        domain_id: 0,
-        policy_idx: 0,
-        name_len: 0,
-        summary_len: 0,
-        hints_len: 0,
-        params_len: 0,
-    }; CORE_DOMAIN_CONTRACT_COUNT];
-    let mut params = [PackedParamDef {
-        name_len: 0,
-        prim_type: 0,
-        field_and_flags: 0,
-        bounds_idx: 0,
-    }; PACKED_PARAM_LEN];
-    let mut policies = [PackedPolicy {
-        contract_flags: 0,
-        required_rights: 0,
-        op_kind_tier: 0,
-        effect_bits: 0,
-    }; MAX_UNIQUE_POLICIES];
+    let mut ops = [ZERO_OP; CORE_DOMAIN_CONTRACT_COUNT];
+    let mut params = [ZERO_PARAM; PACKED_PARAM_LEN];
+    let mut policies = [ZERO_POLICY; MAX_UNIQUE_POLICIES];
     let (mut pcount, mut bcount) = (0usize, 0usize);
     let (mut bmax, mut bmin) = ([0u32; MAX_UNIQUE_BOUNDS], [0u16; MAX_UNIQUE_BOUNDS]);
     let mut strings = [0u8; PACKED_STR_LEN];
@@ -308,44 +312,30 @@ struct PackedCoreCatalog {
     comp_strings: [u8; COMP_STR_LEN],
 }
 
-const PACKED_CORE_CATALOG: PackedCoreCatalog = {
-    let raw = build_raw_catalog();
-    let (buf, len) = lzss_compress_buf(&raw.strings);
-    let mut policies = [PackedPolicy {
-        contract_flags: 0,
-        required_rights: 0,
-        op_kind_tier: 0,
-        effect_bits: 0,
-    }; UNIQUE_POLICIES_LEN];
-    let mut pi = 0;
-    while pi < UNIQUE_POLICIES_LEN {
-        policies[pi] = raw.policies[pi];
-        pi += 1;
-    }
-    let mut bmax = [0u32; UNIQUE_BOUNDS_LEN];
-    let mut bmin = [0u16; UNIQUE_BOUNDS_LEN];
-    let mut bi = 0;
-    while bi < UNIQUE_BOUNDS_LEN {
-        bmax[bi] = raw.bmax[bi];
-        bmin[bi] = raw.bmin[bi];
-        bi += 1;
-    }
-    let mut comp_strings = [0u8; COMP_STR_LEN];
+const fn copy_slice<T: Copy, const M: usize, const K: usize>(src: &[T; M], zero: T) -> [T; K] {
+    let mut dst = [zero; K];
     let mut i = 0;
-    while i < len {
-        comp_strings[i] = buf[i];
+    while i < K {
+        dst[i] = src[i];
         i += 1;
     }
+    dst
+}
+
+const PACKED_CORE_CATALOG: PackedCoreCatalog = {
+    let raw = build_raw_catalog();
+    let (buf, _len) = lzss_compress_buf(&raw.strings);
     PackedCoreCatalog {
         ops: raw.ops,
         params: raw.params,
-        policies,
-        bmax,
-        bmin,
-        comp_strings,
+        policies: copy_slice(&raw.policies, ZERO_POLICY),
+        bmax: copy_slice(&raw.bmax, 0),
+        bmin: copy_slice(&raw.bmin, 0),
+        comp_strings: copy_slice(&buf, 0),
     }
 };
 
+#[cfg_attr(target_os = "none", inline(never))]
 fn take_str<'a>(pool: &'a [u8], cursor: &mut usize, len: u8) -> &'a str {
     let s = *cursor;
     let e = (s + usize::from(len)).min(pool.len());
@@ -383,6 +373,14 @@ fn lzss_decompress(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
+fn copy_ascii_slice(dst: &mut [u8], s: &str) -> u8 {
+    let b = s.as_bytes();
+    let n = b.len().min(dst.len());
+    dst[..n].copy_from_slice(&b[..n]);
+    n as u8
+}
+
 #[inline(never)]
 pub(crate) fn register_packed_core_services<const CAP: usize>(
     registry: &mut IdlSchemaRegistry<CAP>,
@@ -391,9 +389,10 @@ pub(crate) fn register_packed_core_services<const CAP: usize>(
     lzss_decompress(&PACKED_CORE_CATALOG.comp_strings, &mut pool);
     let (mut sp, mut pp) = (0usize, 0usize);
     for op in &PACKED_CORE_CATALOG.ops {
-        let (name, name_len) = copy_fixed_ascii::<48>(take_str(&pool, &mut sp, op.name_len));
-        let (summary, summary_len) =
-            copy_fixed_ascii::<64>(take_str(&pool, &mut sp, op.summary_len));
+        let mut name = [0u8; 48];
+        let name_len = copy_ascii_slice(&mut name, take_str(&pool, &mut sp, op.name_len));
+        let mut summary = [0u8; 64];
+        let summary_len = copy_ascii_slice(&mut summary, take_str(&pool, &mut sp, op.summary_len));
         let hints = take_str(&pool, &mut sp, op.hints_len);
         let mut params = [IdlParamSpec::empty(); IDL_MAX_PARAMS];
         let pcount = usize::from(op.params_len).min(IDL_MAX_PARAMS);

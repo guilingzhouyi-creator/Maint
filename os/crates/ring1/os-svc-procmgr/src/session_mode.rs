@@ -157,32 +157,23 @@ impl SystemSessionController {
         SessionModeKind::from_u8(self.mode)
     }
 
-    #[inline]
     #[must_use]
     pub const fn desktop_alive(&self) -> bool {
         self.desktop.active && self.desktop.pid != 0
     }
-
-    #[inline]
     #[must_use]
     pub const fn active_console_count(&self) -> u8 {
-        let mut n = 0u8;
-        let mut i = 0usize;
+        let (mut n, mut i) = (0u8, 0usize);
         while i < MAX_SESSION_CONSOLES {
-            if self.consoles[i].active {
-                n += 1;
-            }
+            n += self.consoles[i].active as u8;
             i += 1;
         }
         n
     }
-
     #[must_use]
     pub fn first_active_console(&self) -> Option<LiveClientSlot> {
         self.consoles.iter().copied().find(|c| c.active)
     }
-
-    #[must_use]
     pub fn find_client_by_pid(&self, pid: u16) -> Option<LiveClientSlot> {
         if self.desktop.active && self.desktop.pid == pid {
             return Some(self.desktop);
@@ -192,8 +183,26 @@ impl SystemSessionController {
             .copied()
             .find(|c| c.active && c.pid == pid)
     }
+    #[must_use]
+    pub fn parent_pid_of(&self, pid: u16) -> u16 {
+        match self.find_client_by_pid(pid) {
+            Some(c) if c.is_windowed && self.desktop.active => self.desktop.pid,
+            Some(_) => 1,
+            None => 0,
+        }
+    }
+    #[must_use]
+    pub fn find_orphan_console(&self) -> Option<(u16, u16)> {
+        (!self.desktop_alive())
+            .then(|| {
+                self.consoles
+                    .iter()
+                    .find(|c| c.active && c.is_windowed)
+                    .map(|c| (c.slot_idx, c.pid))
+            })
+            .flatten()
+    }
 
-    /// Pack `(hotkey_mask, session_lo, session_pids, scale_lo, scale_hi)` for Domain B -> Domain A sync.
     #[must_use]
     pub const fn pack_domain_b_mirror(&self) -> (u32, u32, u32, u32, u32) {
         let mut flags = 0u8;
@@ -237,14 +246,11 @@ impl SystemSessionController {
         (hk, session_lo, session_pids, scale_lo, scale_hi)
     }
 
-    /// Reserve a console slot index before calling `sys_proc_spawn_image(BOOT_IMAGE_ID_CONSOLE)`.
     pub fn find_free_console_slot(&self) -> Result<usize, KernelErrorCode> {
-        for (i, c) in self.consoles.iter().enumerate() {
-            if !c.active {
-                return Ok(i);
-            }
-        }
-        Err(KernelErrorCode::QuotaExceeded)
+        self.consoles
+            .iter()
+            .position(|c| !c.active)
+            .ok_or(KernelErrorCode::QuotaExceeded)
     }
 
     /// Record a freshly spawned Console instance and focus it.
@@ -388,7 +394,6 @@ impl SystemSessionController {
         SessionExitDirective::Noop
     }
 
-    /// Record physical pages reclaimed from `sys_proc_reap_slot`.
     pub fn record_pages_reclaimed(&mut self, pages: u64) {
         self.pages_reclaimed_total = self.pages_reclaimed_total.saturating_add(pages);
     }
@@ -398,15 +403,12 @@ impl SessionLifecyclePort for SystemSessionController {
     fn active_mode(&self) -> SessionModeKind {
         self.mode_kind()
     }
-
     fn desktop_alive(&self) -> bool {
         self.desktop_alive()
     }
-
     fn active_console_count(&self) -> u8 {
         self.active_console_count()
     }
-
     fn request_mode_transition(&mut self, target: SessionModeKind) -> Result<u32, KernelErrorCode> {
         match target {
             SessionModeKind::DesktopSession if !self.desktop_alive() => {
@@ -424,11 +426,10 @@ impl SessionLifecyclePort for SystemSessionController {
             _ => Err(KernelErrorCode::InvalidRequest),
         }
     }
-
     fn on_instance_exit(
         &mut self,
         pid: u16,
-        _generation: u32,
+        _gen: u32,
         _reason: u16,
     ) -> Result<(), KernelErrorCode> {
         match self.on_client_exited(pid) {

@@ -4,37 +4,41 @@
 use core::sync::atomic::{Ordering, fence};
 
 use os_abi::blkdrv_shm::{
-    BLKDRV_MARKER_DRIVER_RESTART, BLKDRV_MARKER_PERSIST_RECOVER, BLKDRV_MARKER_PERSIST_WRITE,
-    BLKDRV_REQ_FAULT_INJECT, BLKDRV_REQ_FLUSH, BLKDRV_REQ_READ, BLKDRV_REQ_WRITE,
-    DRV_GRANT_CMD_BIND, DRV_GRANT_CMD_LOG_MARKER, DRV_GRANT_CMD_QUERY, DRV_GRANT_CMD_STEP,
-    MAX_DRIVER_RESTARTS,
+    BLKDRV_REQ_FLUSH, BLKDRV_REQ_READ, BLKDRV_REQ_WRITE, DRV_GRANT_CMD_BIND, DRV_GRANT_CMD_QUERY,
+    DRV_GRANT_CMD_STEP,
 };
 use os_abi::block_abi::{BlockGeometry, BlockTransportPort};
-use os_abi::console_shm::SYSD_WAKE_DRIVER_FAULT;
 use os_abi::constants::{
     ABI_PAGE_BYTES, BLK_SECTOR_BYTES, BLK_SECTOR_BYTES_U64, KERN_DRV_BLK_SHM_VA,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::upcall_abi::KernelUpcallKind;
-use os_svc_storage::{
-    BlockPoolStore, BlockRecoveryReport, MemoryVolumeTable, probe_partition_table,
-};
+use os_svc_storage::{BlockRecoveryReport, MemoryVolumeTable, probe_partition_table};
 use os_user_rt::{Ring1PortalView, sys_driver_grant_bind};
 
 use crate::storage::state::SysdStorageState;
 
 const SLOT_BLKDRV: u64 = 2;
 pub const BOOT_PERSIST_POOL_UUID: u64 = 0x4741_5445_4F53_5132;
-const BOOT_SELFCHECK_PRIMARY_OBJ_ID: u64 = 0x2026;
-const BOOT_SELFCHECK_PRIMARY_PAYLOAD: &[u8] = b"GATEOS_Q2_VTD_VIRTIO_PERSIST_V1";
-const BOOT_SELFCHECK_RESTART_OBJ_ID: u64 = 0x2027;
-const BOOT_SELFCHECK_RESTART_PAYLOAD: &[u8] = b"GATEOS_Q3_BLKDRV_POST_RESTART_OK";
 const SECTORS_PER_4K_BLOCK: u64 = (ABI_PAGE_BYTES as u64) / BLK_SECTOR_BYTES_U64;
+
+/// Verified media ownership & recovery classification (`SUBSYSTEM_CONTRACTS.md §2.7`).
+/// Regular writes are permitted ONLY when `DiskMediaState::Recovered`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiskMediaState {
+    #[default]
+    Detached = 0,
+    Recovered = 1,
+    BlankUninitialized = 2,
+    ForeignPool = 3,
+    CorruptOrIoError = 4,
+}
 
 /// Persistent zero-`.data` value handle to the live CPL3 `BLKDRV.ELF` transport (`0` heap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlkDrvHandle {
     pub attached: bool,
+    pub media_state: DiskMediaState,
     pub grant_epoch: u32,
     pub next_seq: u32,
     pub total_sectors: u64,
@@ -44,6 +48,7 @@ pub struct BlkDrvHandle {
 impl BlkDrvHandle {
     pub const ZERO: Self = Self {
         attached: false,
+        media_state: DiskMediaState::Detached,
         grant_epoch: 0,
         next_seq: 0,
         total_sectors: 0,
@@ -80,7 +85,7 @@ impl BlkDrvHandle {
 
 pub struct IsolatedBlkDrvPort<'a> {
     portal: &'a mut Ring1PortalView,
-    grant_epoch: u32,
+    pub(crate) grant_epoch: u32,
     next_seq: u32,
     total_sectors: u64,
     supports_flush: bool,
@@ -88,7 +93,7 @@ pub struct IsolatedBlkDrvPort<'a> {
 
 impl<'a> IsolatedBlkDrvPort<'a> {
     #[cfg_attr(target_os = "none", inline(never))]
-    fn bind_and_start(portal: &'a mut Ring1PortalView) -> Result<Self, KernelErrorCode> {
+    pub(crate) fn bind_and_start(portal: &'a mut Ring1PortalView) -> Result<Self, KernelErrorCode> {
         let epoch = sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_BIND, 0, 0);
         if epoch == 0 || epoch == u64::MAX {
             return Err(KernelErrorCode::PermissionDenied);
@@ -122,7 +127,7 @@ impl<'a> IsolatedBlkDrvPort<'a> {
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
-    fn submit_cmd(
+    pub(crate) fn submit_cmd(
         &mut self,
         op: u32,
         lba: u64,
@@ -193,11 +198,9 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
             return Err(KernelErrorCode::InvalidLength);
         }
         let w = self.submit_cmd(BLKDRV_REQ_READ, lba, dst.len(), None, Some(dst))?;
-        if w == 0 {
-            Ok(())
-        } else {
-            Err(KernelErrorCode::InternalCorruption)
-        }
+        (w == 0)
+            .then_some(())
+            .ok_or(KernelErrorCode::InternalCorruption)
     }
 
     fn write_sectors(
@@ -212,8 +215,7 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
         {
             return Err(KernelErrorCode::InvalidLength);
         }
-        let w = self.submit_cmd(BLKDRV_REQ_WRITE, lba, src.len(), Some(src), None)?;
-        if w != 0 {
+        if self.submit_cmd(BLKDRV_REQ_WRITE, lba, src.len(), Some(src), None)? != 0 {
             return Err(KernelErrorCode::InternalCorruption);
         }
         if flush_fua {
@@ -227,11 +229,9 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
             return Ok(());
         }
         let w = self.submit_cmd(BLKDRV_REQ_FLUSH, 0, 0, None, None)?;
-        if w == 0 {
-            Ok(())
-        } else {
-            Err(KernelErrorCode::InternalCorruption)
-        }
+        (w == 0)
+            .then_some(())
+            .ok_or(KernelErrorCode::InternalCorruption)
     }
 
     fn quiesce_and_reset(&mut self) -> Result<(), KernelErrorCode> {
@@ -249,10 +249,9 @@ pub fn probe_and_seed_online_volumes(
     volumes: &mut MemoryVolumeTable<8, 16>,
     storage: &mut SysdStorageState,
 ) -> Option<BlockRecoveryReport> {
-    if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1 {
-        return None;
-    }
-    if portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err() {
+    if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1
+        || portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err()
+    {
         return None;
     }
     let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
@@ -262,29 +261,47 @@ pub fn probe_and_seed_online_volumes(
         storage.partition_scheme = scheme;
         storage.partition_count = count as u8;
     }
-    let report = storage.blk_store.recover_from_disk(&mut blk).ok();
-    if report.is_some() {
-        let mut jbuf = [0u8; 4096];
-        if let Ok(jn) = storage.blk_store.read_verified_object(
-            &mut blk,
-            crate::storage::state::CATALOG_JOURNAL_OBJ_ID,
-            &mut jbuf,
-        ) {
-            let _ = storage.catalog.deserialize_journal(&jbuf[..jn]);
+    let (report, media_state) = match storage.blk_store.recover_from_disk(&mut blk) {
+        Ok(rep) => {
+            let mut jbuf = [0u8; 4096];
+            if let Ok(jn) = storage.blk_store.read_verified_object(
+                &mut blk,
+                crate::storage::state::CATALOG_JOURNAL_OBJ_ID,
+                &mut jbuf,
+            ) {
+                let _ = storage.catalog.deserialize_journal(&jbuf[..jn]);
+            }
+            (Some(rep), DiskMediaState::Recovered)
         }
-    }
-    let sb_gen = report.map_or(1u32, |rep| (rep.recovered_records as u32).saturating_add(1));
+        Err(KernelErrorCode::OwnerMismatch) => (None, DiskMediaState::ForeignPool),
+        Err(KernelErrorCode::InvalidMagic) => {
+            let mut buf = [0u8; BLK_SECTOR_BYTES];
+            let blank = (0..2u64)
+                .all(|lba| blk.read_sectors(lba, &mut buf).is_ok() && os_abi::is_all_zero(&buf));
+            (
+                None,
+                if blank {
+                    DiskMediaState::BlankUninitialized
+                } else {
+                    DiskMediaState::CorruptOrIoError
+                },
+            )
+        }
+        Err(_) => (None, DiskMediaState::CorruptOrIoError),
+    };
+    let sb_gen = report.map_or(0u32, |rep| (rep.recovered_records as u32).saturating_add(1));
     storage.blk_handle = BlkDrvHandle {
         attached: true,
+        media_state,
         grant_epoch: blk.grant_epoch,
         next_seq: blk.next_seq,
         total_sectors: blk.total_sectors,
         supports_flush: blk.supports_flush,
     };
-    let _ = volumes.register_volume(1, sb_gen, "blk0", false, false);
+    let _ = volumes.register_volume(1, sb_gen.max(1), "blk0", false, false);
     let _ = volumes.bind_volume_device(1, 1);
     report.or(Some(BlockRecoveryReport {
-        gen_epoch: 1,
+        gen_epoch: 0,
         recovered_records: 0,
         truncated_tail_slots: 0,
         live_physical_bytes: 0,
@@ -307,7 +324,7 @@ pub fn read_blk_object(
         .ok()
 }
 
-/// Shared durable CoW object write to `BLKDRV.ELF` + `FLUSH`.
+/// Durable CoW write to `BLKDRV.ELF` + `FLUSH`. Forbids implicit `format_fresh` (`SUBSYSTEM_CONTRACTS.md §2.7`).
 #[inline(never)]
 pub fn put_blk_object(
     portal: &mut Ring1PortalView,
@@ -315,11 +332,15 @@ pub fn put_blk_object(
     obj_id: u64,
     src: &[u8],
 ) -> bool {
+    if storage.blk_handle.media_state != DiskMediaState::Recovered
+        || storage.blk_store.gen_epoch() == 0
+    {
+        return false;
+    }
     storage
         .blk_handle
         .with_port(portal, |b| {
-            (storage.blk_store.gen_epoch() != 0 || storage.blk_store.format_fresh(b).is_ok())
-                && storage.blk_store.put_durable_object(b, obj_id, src).is_ok()
+            storage.blk_store.put_durable_object(b, obj_id, src).is_ok()
         })
         .unwrap_or(false)
 }
@@ -337,103 +358,18 @@ pub fn load_system_settings(
     )?;
     os_abi::system_settings::SystemSettingsBlob::decode_bytes(&raw[..n]).ok()
 }
-
 pub fn persist_system_settings(
     portal: &mut Ring1PortalView,
     storage: &mut SysdStorageState,
     blob: &os_abi::system_settings::SystemSettingsBlob,
 ) -> bool {
-    let bytes = blob.normalized().seal().encode_bytes();
     put_blk_object(
         portal,
         storage,
         os_abi::system_settings::SYSTEM_SETTINGS_OBJ_ID,
-        &bytes,
+        &blob.normalized().seal().encode_bytes(),
     )
 }
 
-#[inline(never)]
-fn verify_probe_obj(
-    pool: &BlockPoolStore<16>,
-    blk: &mut IsolatedBlkDrvPort<'_>,
-    id: u64,
-    exp: &[u8],
-) -> bool {
-    let mut rbuf = [0u8; 64];
-    pool.read_verified_object(blk, id, &mut rbuf)
-        .is_ok_and(|n| &rbuf[..n] == exp)
-}
-
-/// Supervise `BLKDRV.ELF`, prove cold-reboot persistence, and verify Ring 0 fault containment.
-#[cold]
-#[inline(never)]
-pub fn run_boot_block_persistence_probe(portal: &mut Ring1PortalView) {
-    if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1
-        || portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err()
-    {
-        return;
-    }
-    let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
-        return;
-    };
-    let mut pool = BlockPoolStore::<16>::new(BOOT_PERSIST_POOL_UUID);
-    let mut marker: Option<u64> = None;
-    let (id1, p1, id2, p2_pl) = (
-        BOOT_SELFCHECK_PRIMARY_OBJ_ID,
-        BOOT_SELFCHECK_PRIMARY_PAYLOAD,
-        BOOT_SELFCHECK_RESTART_OBJ_ID,
-        BOOT_SELFCHECK_RESTART_PAYLOAD,
-    );
-    if let Ok(rep) = pool.recover_from_disk(&mut blk)
-        && rep.recovered_records >= 1
-        && verify_probe_obj(&pool, &mut blk, id1, p1)
-    {
-        let _ = sys_driver_grant_bind(
-            SLOT_BLKDRV,
-            DRV_GRANT_CMD_LOG_MARKER,
-            BLKDRV_MARKER_PERSIST_RECOVER,
-            0,
-        );
-        if rep.recovered_records == 1 {
-            if blk
-                .submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None)
-                .unwrap_or(0)
-                == SYSD_WAKE_DRIVER_FAULT
-            {
-                let mut saw_fault = false;
-                while let Some(ev) = portal.poll_upcall_event() {
-                    saw_fault |=
-                        ev.validate().is_ok() && ev.kind == KernelUpcallKind::DomainFault as u16;
-                }
-                let restarts = portal.with_regions(|r| {
-                    r.blkdrv_shm
-                        .map_or(MAX_DRIVER_RESTARTS, |(h, _)| h.restart_count)
-                });
-                if saw_fault
-                    && restarts < MAX_DRIVER_RESTARTS
-                    && let Ok(mut rb) = IsolatedBlkDrvPort::bind_and_start(portal)
-                    && rb.grant_epoch >= 2
-                {
-                    pool = BlockPoolStore::<16>::new(BOOT_PERSIST_POOL_UUID);
-                    if pool.recover_from_disk(&mut rb).is_ok()
-                        && verify_probe_obj(&pool, &mut rb, id1, p1)
-                        && pool.put_durable_object(&mut rb, id2, p2_pl).is_ok()
-                        && verify_probe_obj(&pool, &mut rb, id2, p2_pl)
-                    {
-                        marker = Some(BLKDRV_MARKER_DRIVER_RESTART);
-                    }
-                }
-            }
-        } else if rep.recovered_records >= 2 && verify_probe_obj(&pool, &mut blk, id2, p2_pl) {
-            marker = Some(BLKDRV_MARKER_DRIVER_RESTART);
-        }
-    } else if pool.format_fresh(&mut blk).is_ok()
-        && pool.put_durable_object(&mut blk, id1, p1).is_ok()
-        && verify_probe_obj(&pool, &mut blk, id1, p1)
-    {
-        marker = Some(BLKDRV_MARKER_PERSIST_WRITE);
-    }
-    if let Some(mk) = marker {
-        let _ = sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_LOG_MARKER, mk, 0);
-    }
-}
+#[cfg(feature = "dev-mode")]
+pub use crate::storage::diag_persist::run_boot_block_persistence_probe;

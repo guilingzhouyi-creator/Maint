@@ -218,25 +218,22 @@ fn ensure_table_alloc_dyn(
     alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
 ) -> Result<u64, KernelErrorCode> {
     let existing = read_pte(hhdm_offset, table_phys, index)?;
-    if (existing & PTE_PRESENT) != 0 {
+    let next = if (existing & PTE_PRESENT) != 0 {
         if (existing & PTE_HUGE) != 0 {
             return Err(KernelErrorCode::Unsupported);
         }
-        if user_accessible && (existing & PTE_USER) == 0 {
-            write_pte(hhdm_offset, table_phys, index, existing | PTE_USER)?;
+        if !user_accessible || (existing & PTE_USER) != 0 {
+            return Ok(existing & PTE_ADDR_MASK);
         }
-        return Ok(existing & PTE_ADDR_MASK);
-    }
-    let child = alloc_frame()?;
-    zero_frame(hhdm_offset, child)?;
-    let flags = PTE_PRESENT | PTE_WRITE | if user_accessible { PTE_USER } else { 0 };
-    write_pte(
-        hhdm_offset,
-        table_phys,
-        index,
-        (child.0 & PTE_ADDR_MASK) | flags,
-    )?;
-    Ok(child.0 & PTE_ADDR_MASK)
+        existing | PTE_USER
+    } else {
+        let child = alloc_frame()?;
+        zero_frame(hhdm_offset, child)?;
+        let flags = PTE_PRESENT | PTE_WRITE | if user_accessible { PTE_USER } else { 0 };
+        (child.0 & PTE_ADDR_MASK) | flags
+    };
+    write_pte(hhdm_offset, table_phys, index, next)?;
+    Ok(next & PTE_ADDR_MASK)
 }
 
 /// Non-generic core of [`map_page_4k_alloc`] so all Ring 0 callers share ONE machine-code body.
@@ -253,9 +250,8 @@ pub fn map_page_4k_dyn(
 ) -> Result<(), KernelErrorCode> {
     validate_paging_config(hhdm_offset, pml4_phys)?;
     if frame.0 == 0
-        || !frame.0.is_multiple_of(PAGE_BYTES)
         || vaddr == 0
-        || !vaddr.is_multiple_of(PAGE_BYTES)
+        || ((frame.0 | vaddr) & (PAGE_BYTES - 1)) != 0
         || !is_canonical_vaddr(vaddr)
     {
         return Err(KernelErrorCode::InvalidField);
@@ -268,9 +264,11 @@ pub fn map_page_4k_dyn(
     }
     let user_mid = (leaf & PTE_USER) != 0;
     let mut table = pml4_phys;
-    for sh in [39u8, 30, 21] {
+    let mut sh = 39u8;
+    while sh >= 21 {
         let i = ((vaddr >> sh) & 0x1FF) as usize;
         table = ensure_table_alloc_dyn(hhdm_offset, table, i, user_mid, alloc_frame)?;
+        sh -= 9;
     }
     let idx = pt_index(vaddr);
     if (read_pte(hhdm_offset, table, idx)? & PTE_PRESENT) != 0 {
@@ -308,8 +306,13 @@ pub fn copy_kernel_upper_half_pml4(
     kernel_pml4: u64,
     dst_pml4: u64,
 ) -> Result<(), KernelErrorCode> {
-    validate_paging_config(hhdm, kernel_pml4)?;
-    validate_paging_config(hhdm, dst_pml4)?;
+    if hhdm == 0
+        || kernel_pml4 == 0
+        || dst_pml4 == 0
+        || ((hhdm | kernel_pml4 | dst_pml4) & (PAGE_BYTES - 1)) != 0
+    {
+        return Err(KernelErrorCode::UnsupportedArch);
+    }
     let src = phys_to_hhdm(hhdm, kernel_pml4)? as *const u64;
     let dst = phys_to_hhdm(hhdm, dst_pml4)? as *mut u64;
     for idx in 256..512usize {
@@ -374,10 +377,15 @@ pub fn unmap_range(
     Ok(())
 }
 
-/// Invalidate one TLB line using the architectural `invlpg` instruction.
+/// Invalidate one TLB line using `invlpg`.
 pub fn invalidate_page(vaddr: u64) {
-    // SAFETY: `invlpg` only invalidates the TLB entry for canonical `vaddr`; CPL0 only.
-    unsafe { core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags)) };
+    #[cfg(target_os = "none")]
+    // SAFETY: `invlpg` invalidates one canonical `vaddr` TLB entry; CPL0 only.
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags))
+    };
+    #[cfg(not(target_os = "none"))]
+    let _ = vaddr;
 }
 
 /// Invalidate a TLB range with active-PML4 protection (`> 2 MiB` reloads active CR3 only).
@@ -388,11 +396,7 @@ pub fn invalidate_range_for_active(
     vaddr: u64,
     len: u64,
 ) -> Result<(), KernelErrorCode> {
-    if len == 0
-        || !len.is_multiple_of(PAGE_BYTES)
-        || !vaddr.is_multiple_of(PAGE_BYTES)
-        || !is_canonical_range(vaddr, len)
-    {
+    if len == 0 || ((len | vaddr) & (PAGE_BYTES - 1)) != 0 || !is_canonical_range(vaddr, len) {
         return Err(KernelErrorCode::InvalidField);
     }
     if len <= 2 * 1024 * 1024 {
@@ -415,12 +419,11 @@ pub fn invalidate_range_for_active(
     }
 }
 
-/// Invalidate a TLB range on the currently active PML4 (`invlpg` per page or CR3 reload).
+/// Invalidate a TLB range on the active PML4.
 pub fn invalidate_range(pml4_phys: u64, vaddr: u64, len: u64) -> Result<(), KernelErrorCode> {
     invalidate_range_for_active(pml4_phys, pml4_phys, vaddr, len)
 }
-
-/// Zero one 4 KiB physical frame through the HHDM (volatile stores, no accidental elision).
+/// Zero one 4 KiB physical frame through the HHDM (volatile stores).
 #[cold]
 #[inline(never)]
 pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCode> {

@@ -258,10 +258,7 @@ impl SysdRuntimeState {
             .handle(&hctx, &mut typed_table.table),
             Some(1) => WorkspaceActivateHandler {
                 manifests: workspaces,
-                volumes: &self.volumes,
-                registry: &self.registry,
-                approvals: &self.approvals,
-                dev_loop: &self.dev_loop,
+                state: self,
                 status: &status,
             }
             .handle(&hctx, &mut typed_table.table),
@@ -285,17 +282,8 @@ impl SysdRuntimeState {
             Some(6) => {
                 let _ = self.sync_drv_registry_if_needed();
                 let res = ExtendedMutHandler {
-                    settings: &mut self.settings,
-                    settings_dirty_persist: &mut self.settings_dirty_persist,
-                    drv_registry: &mut self.drv_registry,
-                    session: &mut self.session,
-                    pending: &mut self.pending_session_action,
-                    active_theme_id: &mut self.active_theme_id,
                     boot_dev_mode: self.boot_dev_mode,
-                    rt: &self.runtime_telem,
-                    async_approvals: &mut self.async_approvals,
-                    pending_notify_dismiss_id: &mut self.pending_notify_dismiss_id,
-                    storage_gen_epoch: self.storage.blk_store.gen_epoch(),
+                    state: self,
                 }
                 .handle(&hctx);
                 if let Some(p) =

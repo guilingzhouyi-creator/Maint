@@ -1,5 +1,6 @@
 //! Ring 1 exclusive Layer 2 T2 human approval modal & 50% L0 dim veil (`os-sysd-bin`, `CR3 #1`).
 
+use crate::dispatch::reply_fmt::sha256_tagged;
 use os_abi::ascii_fmt::copy_ascii_at;
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
@@ -11,7 +12,6 @@ use os_abi::constants::{
     OP_STORAGE_MOUNT, SVC_APPROVAL_DECISION_APPROVE, UI_APPROVAL_CARD_HEIGHT_PX,
     UI_APPROVAL_CARD_WIDTH_PX,
 };
-use os_abi::crypto::{Sha256, sha256_one_block};
 use os_abi::display_abi::DirtyRect;
 use os_abi::native_bus::ApprovalAuthority;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
@@ -29,24 +29,14 @@ use crate::SysdRuntimeState;
 use crate::boot::services::{PowerHaltT2Executor, StorageMountHandler};
 use crate::providers::storage_query::DiskFormatT2Executor;
 
-fn t2_uri_sha256(domain_id: u16, operation_id: u32) -> [u8; 32] {
-    let mut pre = [0u8; 15];
-    pre[0..9].copy_from_slice(ABI_DOM_RING1_URI_V2);
-    pre[9..11].copy_from_slice(&domain_id.to_le_bytes());
-    pre[11..15].copy_from_slice(&operation_id.to_le_bytes());
-    sha256_one_block(&pre)
-}
-
 impl SysdRuntimeState {
     fn derive_hw_nonce(&mut self, lo: u32, hi: u32, tick: u64) -> [u8; 16] {
         self.nonce_counter = self.nonce_counter.saturating_add(1);
-        let mut pre = [0u8; 41];
-        pre[0..17].copy_from_slice(ABI_DOM_RING1_NONCE_V2);
-        pre[17..21].copy_from_slice(&lo.to_le_bytes());
-        pre[21..25].copy_from_slice(&hi.to_le_bytes());
-        pre[25..33].copy_from_slice(&tick.to_le_bytes());
-        pre[33..41].copy_from_slice(&self.nonce_counter.to_le_bytes());
-        let d = sha256_one_block(&pre);
+        let a = (u64::from(lo) | (u64::from(hi) << 32)).to_le_bytes();
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&tick.to_le_bytes());
+        b[8..].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        let d = sha256_tagged(ABI_DOM_RING1_NONCE_V2, &a, &b);
         let mut out = [0u8; 16];
         out.copy_from_slice(&d[..16]);
         out
@@ -66,16 +56,17 @@ impl SysdRuntimeState {
         now_tick: u64,
     ) -> Option<DirtyRect> {
         let nonce = self.derive_hw_nonce(hdr.session_entropy_lo, hdr.session_entropy_hi, now_tick);
-        let uri_sha = t2_uri_sha256(domain_id, operation_id);
-        let mut ah = Sha256::new();
-        ah.update(ABI_DOM_RING1_ARGS_V2);
-        ah.update(wire_args);
-        let args_sha = ah.finalize();
-        let mut ppre = [0u8; 25];
-        ppre[0..13].copy_from_slice(ABI_DOM_RING1_PROFILE_V2);
-        ppre[13..21].copy_from_slice(&policy_epoch.to_le_bytes());
-        ppre[21..25].copy_from_slice(&peer.session_id.to_le_bytes());
-        let profile_sha = sha256_one_block(&ppre);
+        let uri_sha = sha256_tagged(
+            ABI_DOM_RING1_URI_V2,
+            &domain_id.to_le_bytes(),
+            &operation_id.to_le_bytes(),
+        );
+        let args_sha = sha256_tagged(ABI_DOM_RING1_ARGS_V2, wire_args, &[]);
+        let profile_sha = sha256_tagged(
+            ABI_DOM_RING1_PROFILE_V2,
+            &policy_epoch.to_le_bytes(),
+            &peer.session_id.to_le_bytes(),
+        );
 
         let ttl_secs = self.platform_config.t2_modal_ttl_secs;
         let intent_ttl = if ttl_secs == 0 {

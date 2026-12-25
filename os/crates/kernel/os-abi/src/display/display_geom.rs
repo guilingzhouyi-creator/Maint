@@ -153,19 +153,18 @@ impl DirtyRect {
     pub const fn intersect(self, other: Self) -> Self {
         let x0 = if self.x > other.x { self.x } else { other.x } as u32;
         let y0 = if self.y > other.y { self.y } else { other.y } as u32;
-        let sr = self.right();
-        let or = other.right();
-        let x1 = if sr < or { sr } else { or };
-        let sb = self.bottom();
-        let ob = other.bottom();
-        let y1 = if sb < ob { sb } else { ob };
+        let x1 = if self.right() < other.right() {
+            self.right()
+        } else {
+            other.right()
+        };
+        let y1 = if self.bottom() < other.bottom() {
+            self.bottom()
+        } else {
+            other.bottom()
+        };
         if x1 <= x0 || y1 <= y0 {
-            return Self {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            };
+            return Self::ZERO;
         }
         Self {
             x: x0 as u16,

@@ -9,6 +9,7 @@ mod boot {
     pub mod boot_discovery;
     pub mod fw_snapshot;
     pub mod smp;
+    pub mod trap_entry;
 }
 #[cfg(target_os = "none")]
 mod drivers {
@@ -18,9 +19,12 @@ mod drivers {
 }
 #[cfg(target_os = "none")]
 mod ipc {
+    pub mod crash_xray;
+    pub mod input_pump;
     pub mod portal_bridge;
     pub mod rescue_io;
     pub mod shm_io;
+    pub mod status_pub;
 }
 #[cfg(target_os = "none")]
 mod mm {
@@ -32,6 +36,7 @@ mod proc {
     pub mod context_switch;
     pub mod cpl3_table;
     pub mod proc_lifecycle;
+    pub mod syscall_entry;
     pub mod waitset;
 }
 
@@ -67,7 +72,7 @@ mod baremetal_entry {
 
     use crate::boot::arch_bringup::{bringup_x86_64_and_verify_cpl3, launch_multi_cpl3, log_com1};
     use crate::boot::boot_discovery::{HHDM_MAPPED_PHYS_LIMIT, scan_usable_mem};
-    use crate::ipc::portal_bridge::{BridgeInitFacts, init_bridge};
+    use crate::ipc::portal_bridge::{init_bridge, init_facts_ptr};
 
     unsafe extern "C" {
         static __text_start: u8;
@@ -161,33 +166,29 @@ mod baremetal_entry {
 
     #[cold]
     #[inline(never)]
-    fn read_validated_user_desc(va: u64) -> &'static InitUserProcessDesc {
+    fn read_opt_user_desc(flags: u64, bit: u64, va: u64) -> Option<&'static InitUserProcessDesc> {
+        if (flags & bit) == 0 || va == 0 {
+            return None;
+        }
         // SAFETY: Bootloader sealed immutable `InitUserProcessDesc` (`#[repr(C)]`, 128 B, `crc32c` @ 124).
         let d = unsafe { &*(va as *const InitUserProcessDesc) };
         // SAFETY: `d` is valid initialized 128 B `#[repr(C)]` memory; prefix `[0..124)` precedes `crc32c`.
-        let crc_ok = unsafe {
-            crate::ipc::shm_io::crc32c_raw_prefix(
+        let hdr_ok = unsafe {
+            crate::ipc::shm_io::verify_magic_ver_crc(
                 (d as *const InitUserProcessDesc).cast::<u8>(),
+                os_abi::constants::ABI_INIT_USER_MAGIC,
                 core::mem::offset_of!(InitUserProcessDesc, crc32c),
             )
-        } == d.crc32c;
-        if d.magic != os_abi::constants::ABI_INIT_USER_MAGIC
-            || d.abi_version != os_abi::constants::ABI_VERSION
+        };
+        if !hdr_ok
             || d.entry_vaddr == 0
             || d.shm_portal_vaddr == 0
             || d.shm_portal_phys == 0
             || d.image_bytes == 0
-            || !crc_ok
         {
             qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
         }
-        d
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn read_opt_user_desc(flags: u64, bit: u64, va: u64) -> Option<&'static InitUserProcessDesc> {
-        ((flags & bit) != 0 && va != 0).then(|| read_validated_user_desc(va))
+        Some(d)
     }
 
     #[cold]
@@ -214,14 +215,14 @@ mod baremetal_entry {
         // SAFETY: Bootloader passes a non-null aligned pointer to a validated `KernelBootInfo`.
         let boot_info = unsafe { &*boot_info_ptr };
         // SAFETY: `KernelBootInfo` is `#[repr(C)]` 192 B with `header_crc32c` at offset 184.
-        let boot_crc = unsafe {
-            crate::ipc::shm_io::crc32c_raw_prefix(
+        let hdr_ok = unsafe {
+            crate::ipc::shm_io::verify_magic_ver_crc(
                 boot_info_ptr.cast::<u8>(),
+                os_abi::constants::ABI_BOOT_MAGIC,
                 core::mem::offset_of!(KernelBootInfo, header_crc32c),
             )
         };
-        let valid = boot_info.magic == os_abi::constants::ABI_BOOT_MAGIC
-            && boot_info.abi_version == os_abi::constants::ABI_VERSION
+        let valid = hdr_ok
             && (boot_info.boot_flags
                 & (os_abi::constants::KERN_BOOT_FLAG_ZERO_PTY
                     | os_abi::constants::KERN_BOOT_FLAG_STRICT_ABI))
@@ -229,8 +230,7 @@ mod baremetal_entry {
                     | os_abi::constants::KERN_BOOT_FLAG_STRICT_ABI)
             && boot_info.mem_map_phys_addr != 0
             && boot_info.mem_map_entries != 0
-            && !os_abi::codec::is_all_zero(&boot_info.entropy_seed)
-            && boot_crc == boot_info.header_crc32c;
+            && !os_abi::codec::is_all_zero(&boot_info.entropy_seed);
         fail_if(
             !valid,
             KERN_TAG_KERNEL_BOOT_INVALID,
@@ -254,16 +254,16 @@ mod baremetal_entry {
         log_com1(KERN_TAG_KERNEL_HIGHER_HALF_OK);
 
         let boot_va = boot_info_ptr as u64;
-        // SAFETY: Caller verified `boot_info.boot_flags` and aligned `boot_info_ptr`.
-        let acpi = if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_ACPI_SUMMARY) != 0 {
-            // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
+        static EMPTY_ACPI: BootAcpiSummary = BootAcpiSummary::empty();
+        // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
+        let acpi: &BootAcpiSummary = if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_ACPI_SUMMARY)
+            != 0
+        {
             unsafe {
-                core::ptr::read(
-                    boot_va.wrapping_add(KERN_BOOT_INFO_ACPI_SUMMARY_OFF) as *const BootAcpiSummary
-                )
+                &*(boot_va.wrapping_add(KERN_BOOT_INFO_ACPI_SUMMARY_OFF) as *const BootAcpiSummary)
             }
         } else {
-            BootAcpiSummary::empty()
+            &EMPTY_ACPI
         };
         let lapic_phys =
             if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {
@@ -313,29 +313,29 @@ mod baremetal_entry {
         let (verified_devs, online_devs, pcie_found, virtio_blk_bdf, hw_topology_epoch) =
             crate::boot::boot_discovery::discover_platform_and_pcie(
                 boot_info.hhdm_offset,
-                fb_desc.as_ref(),
-                &acpi,
+                fb_desc,
+                acpi,
                 hw_ptr,
             );
-        let acpi_flags = crate::boot::fw_snapshot::populate_firmware_snapshot(&acpi, fw_ptr);
+        let acpi_flags = crate::boot::fw_snapshot::populate_firmware_snapshot(acpi, fw_ptr);
         log_if(
             acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0,
             KERN_TAG_KERNEL_ACPI_PCIE_OK,
         );
 
         // Seed reusable Ring 0 buddy memory domains and bring up real SMP AP cores (`-smp N`).
-        let (usable_pages, frame_base, frame_end, tramp_phys) = scan_usable_mem(boot_info);
+        let mut usable_zones = crate::boot::boot_discovery::UsableZoneTable::EMPTY;
+        let (usable_pages, tramp_phys) = scan_usable_mem(boot_info, &mut usable_zones);
         crate::mm::mem_domain::init_kernel_memory_domains(
             boot_info.hhdm_offset,
-            frame_base,
-            frame_end,
+            &usable_zones,
             usable_pages,
         );
         let online_cpus = crate::boot::smp::bringup_smp_and_verify(
             boot_info.hhdm_offset,
             tramp_phys,
             features,
-            &acpi,
+            acpi,
         );
         let boot_ticks = u64::from(KERN_SELFCHECK_LOOP_TICKS);
 
@@ -370,40 +370,40 @@ mod baremetal_entry {
                 boot_info.hhdm_offset,
                 blkdrv_desc.map_or(0, |d| d.page_table_root_phys),
                 blk_shm_hhdm,
-                &acpi,
+                acpi,
                 virtio_blk_bdf,
             );
-            let cpu_sec_flags = u8::from(features.has_pcid()) * os_abi::RT_CPU_FLAG_PCID
-                | u8::from(features.has_invpcid()) * os_abi::RT_CPU_FLAG_INVPCID
-                | u8::from(features.has_smep()) * os_abi::RT_CPU_FLAG_SMEP
-                | u8::from(features.has_smap()) * os_abi::RT_CPU_FLAG_SMAP
-                | u8::from(features.has_waitpkg()) * os_abi::RT_CPU_FLAG_WAITPKG
-                | u8::from(features.has_hybrid()) * os_abi::RT_CPU_FLAG_HYBRID;
+            let fb = features.bits();
+            let cpu_sec_flags =
+                (((fb >> 1) & 0x3) | ((fb >> 7) & 0xC) | ((fb >> 10) & 0x10) | ((fb >> 18) & 0x20))
+                    as u8;
             // Truthful live process count: Ring 0 kernel (1) + staged CPL3 domains (SYSD/CONSOLE/BLKDRV).
             let live_procs = 1u16 + u16::from(dual_active) + u16::from(blkdrv_desc.is_some()) + 1;
-            let facts = BridgeInitFacts {
-                fb_desc,
-                portal_hhdm_va: portal_hhdm,
-                multi_cpl3_active: dual_active,
-                ticks_executed: boot_ticks,
-                active_procs: live_procs,
-                active_timers: 1,
-                devices_discovered: verified_devs,
-                devices_online: online_devs.saturating_add(disks_online),
-                fw_nodes_verified: acpi.tables_verified,
-                disks_online,
-                pcie_devices_found: pcie_found as u16,
-                online_cpus,
-                iommu_units: acpi.dmar_unit_count,
-                acpi_flags,
-                cpu_sec_flags,
-                hw_topology_epoch,
-                mem_committed_pages: committed_pages,
-                mem_total_pages: usable_pages,
-                policy_epoch: 1,
+            // SAFETY: Single-BSP initialization prior to `init_bridge` and CPL3 launch.
+            let bridge_ok = unsafe {
+                let f = &mut *init_facts_ptr();
+                f.fb_desc = fb_desc;
+                f.portal_hhdm_va = portal_hhdm;
+                f.multi_cpl3_active = dual_active;
+                f.ticks_executed = boot_ticks;
+                f.active_procs = live_procs;
+                f.active_timers = 1;
+                f.devices_discovered = verified_devs;
+                f.devices_online = online_devs.saturating_add(disks_online);
+                f.fw_nodes_verified = acpi.tables_verified;
+                f.disks_online = disks_online;
+                f.pcie_devices_found = pcie_found as u16;
+                f.online_cpus = online_cpus;
+                f.iommu_units = acpi.dmar_unit_count;
+                f.acpi_flags = acpi_flags;
+                f.cpu_sec_flags = cpu_sec_flags;
+                f.hw_topology_epoch = hw_topology_epoch;
+                f.mem_committed_pages = committed_pages;
+                f.mem_total_pages = usable_pages;
+                f.policy_epoch = 1;
+                init_bridge()
             };
-            // SAFETY: Single-BSP initialization before launching CPL3 user processes.
-            if !unsafe { init_bridge(&facts) } {
+            if !bridge_ok {
                 qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
             }
             crate::proc::proc_lifecycle::init_boot_image_catalog(

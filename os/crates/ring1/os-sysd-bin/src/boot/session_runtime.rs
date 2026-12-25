@@ -3,9 +3,8 @@
 
 use os_abi::boot_image_catalog::{BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP};
 use os_abi::client_mailbox::{
-    MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE, MAILBOX_EVENT_FOCUS_CHANGED,
-    MAILBOX_EVENT_TOGGLE_QUICK_MENU, MAILBOX_WIN_FLAG_BAR_VISIBLE, MAILBOX_WIN_FLAG_FOCUSED,
-    MAILBOX_WIN_FLAG_WINDOWED,
+    MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_TOGGLE_QUICK_MENU,
+    MAILBOX_WIN_FLAG_BAR_VISIBLE, MAILBOX_WIN_FLAG_FOCUSED, MAILBOX_WIN_FLAG_WINDOWED,
 };
 use os_abi::compositor_abi::{
     CompositorLayerKind, ConsoleShmPortalHeader, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
@@ -18,7 +17,6 @@ use os_abi::constants::{
 use os_abi::display_abi::DirtyRect;
 use os_abi::operation_abi::ProcessRealm;
 use os_svc_bus::project_registry_to_view_checked;
-use os_svc_procmgr::SessionExitDirective;
 use os_user_rt::{
     Ring1PortalView, sys_proc_reap_slot, sys_proc_set_focus, sys_proc_spawn_image,
     sys_proc_terminate_slot, sys_service_bind_channel,
@@ -28,6 +26,14 @@ use crate::SysdRuntimeState;
 use crate::providers::session_provider::PendingSessionAction;
 
 impl SysdRuntimeState {
+    #[inline(never)]
+    fn reset_focused_watchdog_grace(&mut self) {
+        if let Some((slot, pid, gen_id, _)) = self.focused_watchdog_client() {
+            self.watchdog
+                .reset_client_grace(slot, pid, gen_id, os_user_rt::user_monotonic_ticks());
+        }
+    }
+
     /// Mirror Ring 1 session state, hotkey mask, and viewport scaling into Domain B -> Domain A.
     #[inline(never)]
     pub(crate) fn sync_session_mirror(&self, portal: &mut Ring1PortalView) {
@@ -62,7 +68,55 @@ impl SysdRuntimeState {
         });
     }
 
+    /// Shared compositor + partition + lease + watchdog registration for boot & spawned clients.
+    // ALLOW_REASON: bare-metal surface registration passes flat scalar metadata without heap wrappers.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
+    pub(crate) fn register_client_surface(
+        &mut self,
+        portal: &mut Ring1PortalView,
+        hdr: ConsoleShmPortalHeader,
+        sid: u32,
+        slot_idx: u16,
+        pid: u16,
+        gen_id: u32,
+        rect: DirtyRect,
+        is_windowed: bool,
+        is_backdrop: bool,
+        sync_ev: u32,
+    ) {
+        let z = if is_windowed {
+            CompositorLayerKind::Layer1FloatingPopover
+        } else {
+            CompositorLayerKind::Layer0ClientFullscreen
+        };
+        let layer = Self::make_client_layer(hdr, sid, z, rect, !is_windowed);
+        let _ = self
+            .compositor
+            .scene_mut()
+            .upsert_layer_for_pid(layer, pid, is_windowed);
+        let pkind = if is_backdrop {
+            os_svc_compositor::PartitionKind::DesktopBackdrop
+        } else {
+            os_svc_compositor::PartitionKind::ClientWindow
+        };
+        let surf_pg = (hdr.surface_bytes >> 12) as u16;
+        let _ = self
+            .partitions
+            .upsert_partition(pkind, pid, slot_idx, rect, surf_pg);
+        if !is_backdrop {
+            os_abi::ports::RenderBufferGcPort::record_surface_alloc(
+                &mut self.partitions,
+                slot_idx,
+                surf_pg,
+            );
+        }
+        self.publish_compositor_leases(portal, self.pending_modal.active);
+        self.watchdog
+            .reset_client_grace(slot_idx, pid, gen_id, os_user_rt::user_monotonic_ticks());
+        self.sync_desktop_and_mirror(portal, hdr, sync_ev, None);
+    }
+
     pub(crate) fn make_client_layer(
         hdr: ConsoleShmPortalHeader,
         surface_id: u32,
@@ -120,7 +174,6 @@ impl SysdRuntimeState {
     }
 
     /// Notify Desktop Shell mailbox about config/child-window/expose-damage changes (0 syscalls).
-    #[inline(never)]
     pub(crate) fn sync_desktop_mailbox(
         &self,
         primary_portal: &mut Ring1PortalView,
@@ -137,9 +190,13 @@ impl SysdRuntimeState {
             | (u16::from(self.session.focused_pid == self.session.desktop.pid)
                 * MAILBOX_WIN_FLAG_FOCUSED);
         let child_pid = self.session.first_active_console().map_or(0, |c| c.pid);
-        let mut dyn_view =
-            self.open_mapped_secondary_portal(self.session.desktop.slot_idx, hdr.portal_user_va);
-        let target = dyn_view.as_mut().unwrap_or(primary_portal);
+        let dslot = self.session.desktop.slot_idx;
+        let mut dyn_view = None;
+        let Some(target) =
+            self.open_client_portal(primary_portal, dslot, hdr.portal_user_va, &mut dyn_view)
+        else {
+            return;
+        };
         target.with_regions(|r| {
             r.mailbox.update_window_state(
                 lay.canvas_rect,
@@ -238,59 +295,24 @@ impl SysdRuntimeState {
                 });
             }
         }
-        let z = if !is_desktop && windowed {
-            CompositorLayerKind::Layer1FloatingPopover
-        } else {
-            CompositorLayerKind::Layer0ClientFullscreen
-        };
-        let layer = Self::make_client_layer(hdr, sid, z, rect, is_desktop || !windowed);
-        let _ =
-            self.compositor
-                .scene_mut()
-                .upsert_layer_for_pid(layer, pid, !is_desktop && windowed);
-        let pkind = if is_desktop {
-            os_svc_compositor::PartitionKind::DesktopBackdrop
-        } else {
-            os_svc_compositor::PartitionKind::ClientWindow
-        };
-        let surf_pg = (hdr.surface_bytes >> 12) as u16;
-        let _ = self
-            .partitions
-            .upsert_partition(pkind, pid, slot_idx, rect, surf_pg);
-        os_abi::ports::RenderBufferGcPort::record_surface_alloc(
-            &mut self.partitions,
+        self.register_client_surface(
+            primary_portal,
+            hdr,
+            sid,
             slot_idx,
-            surf_pg,
+            pid,
+            instance_gen,
+            rect,
+            !is_desktop && windowed,
+            is_desktop,
+            MAILBOX_EVENT_CONFIG_SYNC,
         );
-        self.publish_compositor_leases(primary_portal, self.pending_modal.active);
-        self.watchdog
-            .reset_for_client(os_user_rt::user_monotonic_ticks());
-        self.sync_desktop_and_mirror(primary_portal, hdr, MAILBOX_EVENT_CONFIG_SYNC, None);
         true
     }
 
-    fn reap_single_slot(&mut self, slot_idx: u16, pid: u16, generation: u32) -> Option<DirtyRect> {
-        if slot_idx < 16 {
-            self.mapped_secondary_slots_mask &= !(1u16 << slot_idx);
-        }
-        let exposed = self.compositor.scene_mut().remove_layers_by_pid(pid);
-        let (_, surf_pg) = self.partitions.remove_partitions_by_pid(pid);
-        let freed = sys_proc_reap_slot(slot_idx, generation);
-        if freed != u64::MAX {
-            self.session.record_pages_reclaimed(freed);
-            let vspace_pg = (freed as u16).saturating_sub(surf_pg.saturating_add(16));
-            os_abi::ports::RenderBufferGcPort::record_surface_reclaim(
-                &mut self.partitions,
-                slot_idx,
-                surf_pg,
-                16,
-                vspace_pg,
-            );
-        }
-        exposed
-    }
-
     /// Execute any pending post-reply Ring 1 session action (`LaunchConsole`/`LeaveDesktop`/etc.).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn execute_pending_session_action(
         &mut self,
         portal: &mut Ring1PortalView,
@@ -334,6 +356,8 @@ impl SysdRuntimeState {
     }
 
     /// Handle Ring 0 `KernelUpcallKind::GlobalHotkey` (`Win+X` quick menu / `Alt+Tab` focus cycle).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn handle_global_hotkey(
         &mut self,
         portal: &mut Ring1PortalView,
@@ -353,8 +377,7 @@ impl SysdRuntimeState {
                     let _ = sys_proc_set_focus(u64::from(c.slot_idx));
                     self.session.focused_pid = c.pid;
                 }
-                self.watchdog
-                    .reset_for_client(os_user_rt::user_monotonic_ticks());
+                self.reset_focused_watchdog_grace();
                 self.sync_desktop_and_mirror(
                     portal,
                     hdr,
@@ -366,80 +389,11 @@ impl SysdRuntimeState {
                 let next_pid = sys_proc_set_focus(u64::MAX);
                 if next_pid != 0 && next_pid != u64::MAX {
                     self.session.focused_pid = next_pid as u16;
-                    self.watchdog
-                        .reset_for_client(os_user_rt::user_monotonic_ticks());
+                    self.reset_focused_watchdog_grace();
                     self.sync_desktop_and_mirror(portal, hdr, MAILBOX_EVENT_FOCUS_CHANGED, None);
                 }
             }
             _ => {}
         }
-    }
-
-    /// Authoritative full GC when any Ring 2 process exits or faults.
-    #[inline(never)]
-    pub(crate) fn reap_exited_client(
-        &mut self,
-        portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
-        exited_pid: u16,
-    ) {
-        self.release_t2_modal_layer(portal, hdr);
-        self.watchdog
-            .reset_for_client(os_user_rt::user_monotonic_ticks());
-        match self.session.on_client_exited(exited_pid) {
-            SessionExitDirective::Noop | SessionExitDirective::SelfcheckComplete { .. } => {}
-            SessionExitDirective::ReapConsoleKeepDesktop {
-                slot_idx,
-                pid,
-                generation,
-                desktop_slot,
-                ..
-            } => {
-                self.sync_session_mirror(portal);
-                let exposed = self.reap_single_slot(slot_idx, pid, generation);
-                self.publish_compositor_leases(portal, false);
-                let _ = sys_proc_set_focus(u64::from(desktop_slot));
-                self.sync_desktop_and_mirror(
-                    portal,
-                    hdr,
-                    MAILBOX_EVENT_EXPOSE_DAMAGE
-                        | MAILBOX_EVENT_CONFIG_SYNC
-                        | MAILBOX_EVENT_FOCUS_CHANGED,
-                    exposed,
-                );
-            }
-            SessionExitDirective::CascadeDesktopToSystemConsole {
-                desktop_slot,
-                desktop_pid,
-                desktop_gen,
-                child_slots,
-                child_count,
-            } => {
-                for &(cs, cp, cg) in child_slots.iter().take(usize::from(child_count)) {
-                    let _ = sys_proc_terminate_slot(cs, 0);
-                    let _ = self.reap_single_slot(cs, cp, cg);
-                }
-                let _ = self.reap_single_slot(desktop_slot, desktop_pid, desktop_gen);
-                self.respawn_system_console(portal, hdr);
-            }
-            SessionExitDirective::RespawnSystemConsole {
-                old_slot,
-                old_pid,
-                old_gen,
-            } => {
-                let _ = self.reap_single_slot(old_slot, old_pid, old_gen);
-                self.respawn_system_console(portal, hdr);
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn respawn_system_console(
-        &mut self,
-        portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
-    ) {
-        self.publish_compositor_leases(portal, false);
-        let _ = self.spawn_client_image(portal, hdr, BOOT_IMAGE_ID_CONSOLE, false);
     }
 }

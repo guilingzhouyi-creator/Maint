@@ -12,7 +12,9 @@ use os_abi::storage_fs_abi::{StorageDirEntry, StorageEntryKind, StorageWatchKind
 use os_svc_bus::{HandlerContext, QueryContext, ServiceDispatchOutcome, ServiceHandlerPort};
 use os_svc_storage::CATALOG_ROOT_ENTRY_ID;
 
-use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_bool, read_arg_str, read_arg_u64};
+use crate::boot::services::{
+    MsgWriter, fmt_msg_u64, read_arg_bool, read_arg_str, read_arg_u64, read_req_str,
+};
 use crate::providers::storage_objects::{
     handle_storage_object_mutation, handle_storage_object_read,
 };
@@ -29,6 +31,12 @@ fn push_catalog_row(
     if let Some(mut w) = out.begin_row() {
         w.u64(id).str(kind).str(name).bytes(bytes).u64(ver);
     }
+}
+
+fn read_arg_id_or_root(wire_args: &[u8]) -> Result<u64, KernelErrorCode> {
+    Ok(read_arg_u64(wire_args, 1)?
+        .unwrap_or(CATALOG_ROOT_ENTRY_ID)
+        .max(1))
 }
 
 /// Read-only `disk.partitions`, `storage.list`, and `storage.stat` query dispatch helper.
@@ -83,9 +91,7 @@ pub(crate) fn handle_storage_fs_query(
             Ok(true)
         }
         OP_STORAGE_LIST => {
-            let parent_id = read_arg_u64(ctx.wire_args, 1)?
-                .unwrap_or(CATALOG_ROOT_ENTRY_ID)
-                .max(1);
+            let parent_id = read_arg_id_or_root(ctx.wire_args)?;
             let cursor = read_arg_u64(ctx.wire_args, 2)?
                 .unwrap_or(0)
                 .min(u64::from(u32::MAX)) as u32;
@@ -142,9 +148,7 @@ pub(crate) fn handle_storage_fs_query(
         }
         OP_STORAGE_READ => handle_storage_object_read(storage, ctx, out),
         OP_STORAGE_STAT => {
-            let entry_id = read_arg_u64(ctx.wire_args, 1)?
-                .unwrap_or(CATALOG_ROOT_ENTRY_ID)
-                .max(1);
+            let entry_id = read_arg_id_or_root(ctx.wire_args)?;
             let include_tree = read_arg_bool(ctx.wire_args, 2)?.unwrap_or(false);
             let e = storage
                 .catalog
@@ -203,7 +207,6 @@ pub struct StorageFsHandler<'a> {
 }
 
 impl StorageFsHandler<'_> {
-    #[inline(never)]
     fn commit_catalog_op(&mut self, kind: StorageWatchKind, parent_id: u64, entry_id: u64) {
         self.storage.pending_op = PendingBlkOp::PersistCatalogJournal;
         self.storage.record_watch(kind, 1, parent_id, entry_id);
@@ -221,15 +224,11 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
         ctx: &HandlerContext<'_>,
         _out_table: &mut IdlResultTable,
     ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode> {
-        let mut w = MsgWriter::new();
-
         match ctx.operation_id {
             OP_STORAGE_COLLECTION_CREATE => {
-                let parent_id = read_arg_u64(ctx.wire_args, 1)?
-                    .unwrap_or(CATALOG_ROOT_ENTRY_ID)
-                    .max(1);
-                let entry_name =
-                    read_arg_str(ctx.wire_args, 2)?.ok_or(KernelErrorCode::InvalidField)?;
+                let mut w = MsgWriter::new();
+                let parent_id = read_arg_id_or_root(ctx.wire_args)?;
+                let entry_name = read_req_str(ctx.wire_args, 2)?;
                 let kind = match read_arg_str(ctx.wire_args, 3)? {
                     Some(s) => {
                         StorageEntryKind::from_str_token(s).ok_or(KernelErrorCode::InvalidField)?

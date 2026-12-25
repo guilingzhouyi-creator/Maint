@@ -11,8 +11,7 @@ use os_abi::constants::{
 };
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::proc_snapshot::{
-    KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
-    ProcessSnapshotState,
+    KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotState,
 };
 use os_abi::procmgr_abi::ProcExitNotify;
 
@@ -29,7 +28,7 @@ pub struct ProcessSlotController<const SLOTS: usize = MAX_PROCESS_SLOTS> {
     pub active_slot: usize,
     pub focused_user_slot: usize,
     pub last_user_slot: usize,
-    pub flush_slot_mask: u8,
+    pub flush_slot_mask: u64,
     pub timer_irq_count: u64,
     pub preempt_switches: u64,
     pub voluntary_yields: u64,
@@ -113,12 +112,9 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     #[inline]
     #[must_use]
     pub fn is_workload_runnable(&self, slot_idx: usize) -> bool {
-        self.hot.get(slot_idx).is_some_and(|slot| {
-            slot.root_table_phys != 0
-                && is_user_workload_realm(slot.realm)
-                && slot.state == ProcessSlotState::Runnable
-                && !self.exit_latch.has_pending_exit(slot_idx)
-        })
+        self.is_user_workload_slot(slot_idx)
+            && self.hot[slot_idx].state == ProcessSlotState::Runnable
+            && !self.exit_latch.has_pending_exit(slot_idx)
     }
 
     #[inline]
@@ -142,10 +138,14 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             return false;
         }
         let realm = ProcessRealm::from_u8(desc.realm).unwrap_or(default_realm);
-        let (sched_class, quantum_ticks) = match realm {
-            ProcessRealm::GovernanceControl => (0u8, 2u8),
-            ProcessRealm::DriverHost => (2u8, 1u8),
-            _ => (1u8, 2u8),
+        let (sched_class, quantum_ticks, committed_pages) = match realm {
+            ProcessRealm::GovernanceControl => (
+                0u8,
+                2u8,
+                (KERN_RING1_SYSD_STACK_PAGES + KERN_RING1_PRIVATE_PAGES) as u32,
+            ),
+            ProcessRealm::DriverHost => (2u8, 1u8, KERN_DRV_BLK_STACK_PAGES as u32),
+            _ => (1u8, 2u8, KERN_USER_CONSOLE_STACK_PAGES as u32),
         };
         let pid = u16::from(if desc.pid != 0 { desc.pid } else { default_id });
         let asid = if desc.asid != 0 {
@@ -153,22 +153,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         } else {
             u16::from(default_id)
         };
-        let committed_pages = match realm {
-            ProcessRealm::GovernanceControl => {
-                (KERN_RING1_SYSD_STACK_PAGES + KERN_RING1_PRIVATE_PAGES) as u32
-            }
-            ProcessRealm::DriverHost => KERN_DRV_BLK_STACK_PAGES as u32,
-            _ => KERN_USER_CONSOLE_STACK_PAGES as u32,
-        };
         let quota_pages = committed_pages.saturating_mul(4);
-        let label = default_slot_label(slot_idx, realm_to_ring(realm as u8));
-        let mut name = [0u8; 24];
-        let mut idx = 0usize;
-        while idx < label.len() && idx < name.len() {
-            name[idx] = label[idx];
-            idx += 1;
-        }
-
         self.hot[slot_idx] = ProcessSlotHot {
             root_table_phys: desc.page_table_root_phys,
             vtime_ticks: 0,
@@ -187,10 +172,16 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             shm_portal_vaddr: desc.shm_portal_vaddr,
             committed_pages,
             quota_pages,
+            parent_gen: 0,
             fault_count: 0,
-            name_len: idx as u8,
-            name,
+            parent_slot: 0,
+            name_len: 0,
+            name: [0; 24],
         };
+        self.set_slot_label(
+            slot_idx,
+            default_slot_label(slot_idx, realm_to_ring(realm as u8)),
+        );
         true
     }
 
@@ -282,7 +273,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         if next_slot < SLOTS {
             self.hot[next_slot].slice_ticks = 0;
         }
-        let slot_bit = 1u8 << (next_slot as u8);
+        let slot_bit = 1u64 << ((next_slot & 63) as u32);
         let needs_flush = (self.flush_slot_mask & slot_bit) != 0;
         self.flush_slot_mask &= !slot_bit;
         needs_flush
@@ -299,7 +290,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         } else {
             ProcessSlotState::Crashed
         };
-        self.flush_slot_mask |= 1u8 << (slot_idx as u8);
+        self.flush_slot_mask |= 1u64 << ((slot_idx & 63) as u32);
     }
 
     /// Count currently installed non-empty CPL3 slots (plus Ring 0 kernel).
@@ -330,16 +321,17 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         dst: &KernelProcessTableSnapshot,
     ) -> (u64, u32) {
         let odd_seq = dst.begin_publish();
-        let mut row = ProcessSnapshotEntry {
-            state: ProcessSnapshotState::Running as u8,
-            slot_idx: 0xFF,
-            name_len: 6,
-            committed_pages: KERN_KERNEL_STACK_PAGES as u32,
-            vtime_ticks: kernel_ticks,
-            name: *b"kernel\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
-            ..ProcessSnapshotEntry::EMPTY
-        };
-        dst.write_slot_entry(0, &row);
+        let k_words = [
+            0u64,
+            u64::from(ProcessSnapshotState::Running as u8) | (0xFFu64 << 16) | (6u64 << 24),
+            KERN_KERNEL_STACK_PAGES as u64,
+            kernel_ticks,
+            u64::from_le_bytes(*b"kernel\0\0"),
+            0,
+            0,
+            0,
+        ];
+        dst.write_slot_words(0, &k_words);
         let (mut count, mut rt, mut fair) = (1usize, 0u8, 0u8);
         // Branchless packed per-state counters: byte k = count of slots with ProcessSnapshotState == k.
         let mut st_packed = 1u64 << ((ProcessSnapshotState::Running as u32) * 8);
@@ -369,41 +361,42 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                 };
                 st_packed += 1u64 << (u32::from(st_u8) * 8);
                 let cold = &self.cold[slot_idx];
-                (
-                    row.pid,
-                    row.asid,
-                    row.domain_id,
-                    row.ring,
-                    row.realm,
-                    row.state,
-                ) = (
-                    hot.pid,
-                    hot.asid,
-                    hot.domain_id as u16,
-                    realm_to_ring(hot.realm),
-                    hot.realm,
-                    st_u8,
-                );
-                (row.sched_class, row.slot_idx, row.name_len, row.fault_count) = (
-                    hot.sched_class,
-                    slot_idx as u8,
-                    cold.name_len,
-                    cold.fault_count,
-                );
-                row.reserved0 =
-                    (hot.slice_ticks.min(255) as u16) | (u16::from(hot.quantum_ticks) << 8);
-                (
-                    row.committed_pages,
-                    row.quota_pages,
-                    row.vtime_ticks,
-                    row.name,
-                ) = (
-                    cold.committed_pages,
-                    cold.quota_pages,
+                let res0 = (hot.slice_ticks.min(255) as u16) | (u16::from(hot.quantum_ticks) << 8);
+                let mut w = [
+                    u64::from(hot.pid)
+                        | (u64::from(hot.asid) << 16)
+                        | (u64::from(hot.domain_id as u16) << 32)
+                        | (u64::from(realm_to_ring(hot.realm)) << 48)
+                        | (u64::from(hot.realm) << 56),
+                    u64::from(st_u8)
+                        | (u64::from(hot.sched_class) << 8)
+                        | ((slot_idx as u64) << 16)
+                        | (u64::from(cold.name_len) << 24)
+                        | (u64::from(cold.fault_count) << 32)
+                        | (u64::from(res0) << 48),
+                    u64::from(cold.committed_pages) | (u64::from(cold.quota_pages) << 32),
                     hot.vtime_ticks,
-                    cold.name,
-                );
-                dst.write_slot_entry(count, &row);
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                let mut ni = 0usize;
+                while ni < 3 {
+                    let b = ni * 8;
+                    w[4 + ni] = u64::from_le_bytes([
+                        cold.name[b],
+                        cold.name[b + 1],
+                        cold.name[b + 2],
+                        cold.name[b + 3],
+                        cold.name[b + 4],
+                        cold.name[b + 5],
+                        cold.name[b + 6],
+                        cold.name[b + 7],
+                    ]);
+                    ni += 1;
+                }
+                dst.write_slot_words(count, &w);
                 count += 1;
             }
             slot_idx += 1;

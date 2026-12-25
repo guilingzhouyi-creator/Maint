@@ -385,17 +385,14 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         hits
     }
 
-    /// Zero-copy visitor over capability-scoped contracts matching `prefix` (0 stack buffer).
-    #[inline]
-    pub fn for_each_scoped<F>(
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn for_each_scoped_dyn(
         &self,
         principal_max_tier: u8,
         held_rights_mask: u32,
         prefix: &str,
-        mut f: F,
-    ) where
-        F: FnMut(&IdlOpContract) -> bool,
-    {
+        f: &mut dyn FnMut(&IdlOpContract) -> bool,
+    ) {
         let pbytes = prefix.as_bytes();
         let short_prefix = pbytes.len() <= 8;
         let mask = self.scoped_match_mask(principal_max_tier, held_rights_mask, pbytes);
@@ -415,6 +412,20 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         }
     }
 
+    /// Zero-copy visitor over capability-scoped contracts matching `prefix` (0 stack buffer).
+    #[inline]
+    pub fn for_each_scoped<F>(
+        &self,
+        principal_max_tier: u8,
+        held_rights_mask: u32,
+        prefix: &str,
+        mut f: F,
+    ) where
+        F: FnMut(&IdlOpContract) -> bool,
+    {
+        self.for_each_scoped_dyn(principal_max_tier, held_rights_mask, prefix, &mut f);
+    }
+
     /// Capability-scoped contract discovery & prefix completion (identical filter for human & AI).
     #[inline]
     pub fn discover_scoped(
@@ -424,26 +435,13 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         prefix: &str,
         out: &mut [IdlOpContract],
     ) -> usize {
-        if out.is_empty() {
-            return 0;
-        }
-        let pbytes = prefix.as_bytes();
-        let short_prefix = pbytes.len() <= 8;
-        let mask = self.scoped_match_mask(principal_max_tier, held_rights_mask, pbytes);
         let mut matched = 0usize;
-        for (w, &bits) in mask.iter().enumerate() {
-            let mut m = bits;
-            while m != 0 && matched < out.len() {
-                let b = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let i = (w << 6) + b;
-                if let Some(c) = self.slots[i].as_ref()
-                    && (short_prefix || c.name_bytes().starts_with(pbytes))
-                {
-                    out[matched] = *c;
-                    matched += 1;
-                }
-            }
+        if !out.is_empty() {
+            self.for_each_scoped_dyn(principal_max_tier, held_rights_mask, prefix, &mut |c| {
+                out[matched] = *c;
+                matched += 1;
+                matched < out.len()
+            });
         }
         matched
     }

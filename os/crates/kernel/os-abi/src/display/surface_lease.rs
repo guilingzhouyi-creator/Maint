@@ -115,70 +115,77 @@ pub fn clip_rect_against_lease(
     let mut cur = [DirtyRect::ZERO; 16];
     let mut nxt = [DirtyRect::ZERO; 16];
     cur[0] = base;
-    let mut cur_n = 1usize;
-    for occ in &lease.occluders[..occ_n] {
+    let (mut cur_n, mut oi) = (1usize, 0usize);
+    while oi < occ_n {
+        let occ = lease.occluders[oi];
+        oi += 1;
         if occ.is_empty() {
             continue;
         }
-        let mut next_n = 0usize;
-        for &r in &cur[..cur_n] {
-            let inter = r.intersect(*occ);
+        let (mut next_n, mut ci) = (0usize, 0usize);
+        while ci < cur_n {
+            let r = cur[ci];
+            ci += 1;
+            let inter = r.intersect(occ);
             if inter.is_empty() {
                 push_clipped_strip(&mut nxt, &mut next_n, r);
             } else {
                 let (sx0, sy0, sx1, sy1) = (r.x, r.y, r.right() as u16, r.bottom() as u16);
-                let (clip_x0, clip_y0, clip_x1, clip_y1) = (
+                let (cx0, cy0, cx1, cy1) = (
                     inter.x,
                     inter.y,
                     inter.right() as u16,
                     inter.bottom() as u16,
                 );
+                let (sw, ch) = (sx1 - sx0, cy1 - cy0);
                 let pieces = [
                     DirtyRect {
                         x: sx0,
                         y: sy0,
-                        width: sx1 - sx0,
-                        height: clip_y0 - sy0,
+                        width: sw,
+                        height: cy0 - sy0,
                     },
                     DirtyRect {
                         x: sx0,
-                        y: clip_y1,
-                        width: sx1 - sx0,
-                        height: sy1 - clip_y1,
+                        y: cy1,
+                        width: sw,
+                        height: sy1 - cy1,
                     },
                     DirtyRect {
                         x: sx0,
-                        y: clip_y0,
-                        width: clip_x0 - sx0,
-                        height: clip_y1 - clip_y0,
+                        y: cy0,
+                        width: cx0 - sx0,
+                        height: ch,
                     },
                     DirtyRect {
-                        x: clip_x1,
-                        y: clip_y0,
-                        width: sx1 - clip_x1,
-                        height: clip_y1 - clip_y0,
+                        x: cx1,
+                        y: cy0,
+                        width: sx1 - cx1,
+                        height: ch,
                     },
                 ];
-                for p in pieces {
-                    push_clipped_strip(&mut nxt, &mut next_n, p);
+                let mut pi = 0usize;
+                while pi < 4 {
+                    push_clipped_strip(&mut nxt, &mut next_n, pieces[pi]);
+                    pi += 1;
                 }
             }
         }
-        cur_n = next_n;
+        cur_n = next_n.min(16);
         if cur_n == 0 {
             return 0;
         }
-        let mut copy_idx = 0usize;
-        while copy_idx < cur_n {
-            cur[copy_idx] = nxt[copy_idx];
-            copy_idx += 1;
+        let mut k = 0usize;
+        while k < cur_n {
+            cur[k] = nxt[k];
+            k += 1;
         }
     }
-    let n = cur_n.min(out.len());
-    let mut oi = 0usize;
-    while oi < n {
-        out[oi] = cur[oi];
-        oi += 1;
+    let n = cur_n.min(out.len()).min(16);
+    let mut k = 0usize;
+    while k < n {
+        out[k] = cur[k];
+        k += 1;
     }
     n
 }
@@ -312,27 +319,17 @@ impl<const N: usize> SurfaceLeaseTable<N> {
     }
 }
 
-/// Ring 1 -> Ring 0 Domain B (`R0:RW, R1:RW, R2:UNMAPPED`) hardware-enforced compositor lease &
-/// trusted-modal sync slot (256 B at `KERN_CONSOLE_SHM_SURFACE_LEASES_OFF`, `+0 B` to locked ABI).
+/// Ring 1 -> Ring 0 Domain B compositor lease & trusted-modal sync slot (256 B).
 #[repr(C, align(64))]
 pub struct SurfaceLeaseSyncSlot {
-    /// Monotonic epoch bumped with `Ordering::Release` by Ring 1 after writing `leases`.
     pub lease_epoch: AtomicU32,
-    /// Non-zero while Ring 1 Layer 2 Trusted Approval modal owns exclusive focus & occlusion.
     pub trusted_modal_active: AtomicU32,
-    /// Number of valid entries in `leases` (`0..=SURFACE_LEASE_SYNC_MAX_SLOTS`).
     pub lease_count: AtomicU32,
-    /// Non-zero once Ring 1's watchdog confirms Ring 2 acknowledged a forced rerender epoch `>= 2`.
     pub watchdog_rerender_acked: AtomicU32,
-    /// Domain B Ring 1 -> Ring 0 global hotkey enable mask (`GLOBAL_HOTKEY_BIT_*`).
     pub global_hotkey_mask: AtomicU32,
-    /// Ring 1 -> Ring 0 session mirror word 0 (`mode | flags<<8 | hotkey_mode<<16 | consoles<<24`).
     pub session_state_lo: AtomicU32,
-    /// Ring 1 -> Ring 0 session mirror word 1 (`focused_pid | desktop_pid<<16`).
     pub session_pids: AtomicU32,
-    /// Ring 1 -> Ring 0 viewport scaling word 0 (`canvas_ratio_permille | window_w_permille<<16`).
     pub viewport_scale_lo: AtomicU32,
-    /// Ring 1 -> Ring 0 viewport scaling word 1 (`window_h_permille | ui_scale_x100<<16`).
     pub viewport_scale_hi: AtomicU32,
     pub reserved0: [u32; 7],
     pub leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
@@ -368,12 +365,8 @@ impl SurfaceLeaseSyncSlot {
     /// Publish a fresh lease table and trusted-modal state from Ring 1 (`SYSD.ELF`) to Ring 0.
     pub fn publish_leases(&mut self, leases: &[SurfaceLease], modal_active: bool) -> u32 {
         let count = leases.len().min(SURFACE_LEASE_SYNC_MAX_SLOTS);
-        for i in 0..SURFACE_LEASE_SYNC_MAX_SLOTS {
-            self.leases[i] = if i < count {
-                leases[i]
-            } else {
-                SurfaceLease::EMPTY
-            };
+        for (i, dst) in self.leases.iter_mut().enumerate() {
+            *dst = leases.get(i).copied().unwrap_or(SurfaceLease::EMPTY);
         }
         self.lease_count.store(count as u32, Ordering::Relaxed);
         self.trusted_modal_active
@@ -387,7 +380,7 @@ impl SurfaceLeaseSyncSlot {
         next
     }
 
-    /// Snapshot current leases into `out` on Ring 0; returns `(epoch, count, trusted_modal_active)`.
+    /// Snapshot leases into `out` on Ring 0; returns `(epoch, count, trusted_modal_active)`.
     pub fn read_snapshot(
         &self,
         out: &mut [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
@@ -397,12 +390,12 @@ impl SurfaceLeaseSyncSlot {
             (self.lease_count.load(Ordering::Acquire) as usize).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
         let modal = self.trusted_modal_active.load(Ordering::Acquire) != 0;
         let mut i = 0usize;
-        while i < count {
-            out[i] = self.leases[i];
-            i += 1;
-        }
         while i < SURFACE_LEASE_SYNC_MAX_SLOTS {
-            out[i] = SurfaceLease::EMPTY;
+            out[i] = if i < count {
+                self.leases[i]
+            } else {
+                SurfaceLease::EMPTY
+            };
             i += 1;
         }
         (ep, count, modal)

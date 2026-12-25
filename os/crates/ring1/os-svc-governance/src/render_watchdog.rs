@@ -12,8 +12,9 @@
 use core::sync::atomic::Ordering;
 
 use os_abi::constants::{
-    SVC_WATCHDOG_L1_STALL_TICKS, SVC_WATCHDOG_L2_STALL_TICKS, SVC_WATCHDOG_L3_RESTART_TICKS,
-    SVC_WATCHDOG_MAX_CONSECUTIVE_L2,
+    SVC_WATCHDOG_DEFAULT_TSC_KHZ, SVC_WATCHDOG_L1_STALL_MS, SVC_WATCHDOG_L1_STALL_TICKS,
+    SVC_WATCHDOG_L2_STALL_MS, SVC_WATCHDOG_L2_STALL_TICKS, SVC_WATCHDOG_L3_RESTART_MS,
+    SVC_WATCHDOG_L3_RESTART_TICKS, SVC_WATCHDOG_MAX_CONSECUTIVE_L2,
 };
 use os_abi::stream_abi::{RenderWatchdogAction, RenderWatchdogState, StreamRenderHeartbeat};
 
@@ -39,6 +40,23 @@ impl RenderWatchdogConfig {
         l3_stall_ticks: SVC_WATCHDOG_L3_RESTART_TICKS,
         max_consecutive_l2: SVC_WATCHDOG_MAX_CONSECUTIVE_L2,
     };
+
+    /// Calibrate stall thresholds to real milliseconds using measured/conservative `tsc_khz`
+    /// so 4–5 GHz CPUs never falsely trip L3 after 3 seconds.
+    #[must_use]
+    pub const fn for_tsc_khz(tsc_khz: u64) -> Self {
+        let khz = if tsc_khz == 0 {
+            SVC_WATCHDOG_DEFAULT_TSC_KHZ
+        } else {
+            tsc_khz
+        };
+        Self {
+            l1_stall_ticks: khz.saturating_mul(SVC_WATCHDOG_L1_STALL_MS),
+            l2_stall_ticks: khz.saturating_mul(SVC_WATCHDOG_L2_STALL_MS),
+            l3_stall_ticks: khz.saturating_mul(SVC_WATCHDOG_L3_RESTART_MS),
+            max_consecutive_l2: SVC_WATCHDOG_MAX_CONSECUTIVE_L2,
+        }
+    }
 }
 
 /// Structured verdict returned by [`RenderLivenessWatchdog::poll_heartbeat`].
@@ -116,9 +134,10 @@ impl RenderLivenessWatchdog {
         self.stats
     }
 
-    /// Inspect shared atomic [`StreamRenderHeartbeat`] and emit a deterministic recovery directive.
-    pub fn poll_heartbeat(
+    /// Inspect shared atomic [`StreamRenderHeartbeat`] using an external [`RenderWatchdogConfig`].
+    pub fn poll_heartbeat_with_cfg(
         &mut self,
+        cfg: &RenderWatchdogConfig,
         hb: &StreamRenderHeartbeat,
         now_tick: u64,
     ) -> RenderWatchdogDirective {
@@ -130,20 +149,21 @@ impl RenderLivenessWatchdog {
 
         if frame_seq > self.last_observed_frame_seq {
             self.last_observed_frame_seq = frame_seq;
-            self.last_progress_tick = commit_tick.max(now_tick);
+            self.last_progress_tick = self.last_progress_tick.max(commit_tick);
         } else if self.last_progress_tick == 0 {
             self.last_progress_tick = loop_tick.max(commit_tick);
         }
 
-        let loop_age = now_tick.saturating_sub(loop_tick);
+        let effective_loop_tick = loop_tick.max(self.last_progress_tick);
+        let loop_age = now_tick.saturating_sub(effective_loop_tick);
         let commit_age = now_tick.saturating_sub(commit_tick.max(self.last_progress_tick));
         let stalled_loop = !hb.is_idle_sleeping()
             && loop_tick > 0
-            && loop_age >= self.cfg.l1_stall_ticks
+            && loop_age >= cfg.l1_stall_ticks
             && (pending > 0
                 || hb.requested_rerender_epoch() > cur_epoch
-                || loop_age >= self.cfg.l2_stall_ticks);
-        let stalled_stream = pending > 0 && commit_age >= self.cfg.l1_stall_ticks;
+                || loop_age >= cfg.l2_stall_ticks);
+        let stalled_stream = pending > 0 && commit_age >= cfg.l1_stall_ticks;
 
         if !stalled_loop && !stalled_stream {
             if self.state != RenderWatchdogState::Healthy {
@@ -169,56 +189,57 @@ impl RenderLivenessWatchdog {
             commit_age
         };
 
-        if stall_ticks >= self.cfg.l3_stall_ticks
-            || self.consecutive_l2 >= self.cfg.max_consecutive_l2
-        {
-            let next_epoch = hb
-                .requested_rerender_epoch()
-                .max(cur_epoch)
-                .saturating_add(1);
-            hb.request_rerender_epoch(next_epoch);
-            hb.stall_flags.store(3, Ordering::Release);
-            self.state = RenderWatchdogState::L3RestartRequired;
-            self.stats.l3_terminal_restarts = self.stats.l3_terminal_restarts.saturating_add(1);
-            return RenderWatchdogDirective {
-                state: RenderWatchdogState::L3RestartRequired,
-                action: RenderWatchdogAction::RestartTerminalAndRerender,
-                target_render_epoch: next_epoch,
-                stall_ticks,
-                pending_stream_depth: pending,
+        let base_ep = hb.requested_rerender_epoch().max(cur_epoch);
+        let (state, action, target_render_epoch, flag) =
+            if stall_ticks >= cfg.l3_stall_ticks || self.consecutive_l2 >= cfg.max_consecutive_l2 {
+                let next_ep = base_ep.saturating_add(1);
+                hb.request_rerender_epoch(next_ep);
+                self.stats.l3_terminal_restarts = self.stats.l3_terminal_restarts.saturating_add(1);
+                (
+                    RenderWatchdogState::L3RestartRequired,
+                    RenderWatchdogAction::RestartTerminalAndRerender,
+                    next_ep,
+                    3u16,
+                )
+            } else if stall_ticks >= cfg.l2_stall_ticks {
+                let next_ep = base_ep.saturating_add(1);
+                hb.request_rerender_epoch(next_ep);
+                self.consecutive_l2 = self.consecutive_l2.saturating_add(1);
+                self.stats.l2_forced_rerenders = self.stats.l2_forced_rerenders.saturating_add(1);
+                (
+                    RenderWatchdogState::L2RerenderForced,
+                    RenderWatchdogAction::ForceFullRerender,
+                    next_ep,
+                    2u16,
+                )
+            } else {
+                self.stats.l1_throttles = self.stats.l1_throttles.saturating_add(1);
+                (
+                    RenderWatchdogState::L1Throttled,
+                    RenderWatchdogAction::ThrottleAndResync,
+                    base_ep,
+                    1u16,
+                )
             };
-        }
-
-        if stall_ticks >= self.cfg.l2_stall_ticks {
-            let next_epoch = hb
-                .requested_rerender_epoch()
-                .max(cur_epoch)
-                .saturating_add(1);
-            hb.request_rerender_epoch(next_epoch);
-            hb.stall_flags.store(2, Ordering::Release);
-            self.state = RenderWatchdogState::L2RerenderForced;
-            self.consecutive_l2 = self.consecutive_l2.saturating_add(1);
-            self.stats.l2_forced_rerenders = self.stats.l2_forced_rerenders.saturating_add(1);
-            return RenderWatchdogDirective {
-                state: RenderWatchdogState::L2RerenderForced,
-                action: RenderWatchdogAction::ForceFullRerender,
-                target_render_epoch: next_epoch,
-                stall_ticks,
-                pending_stream_depth: pending,
-            };
-        }
-
-        let next_epoch = hb.requested_rerender_epoch().max(cur_epoch);
-        hb.stall_flags.store(1, Ordering::Release);
-        self.state = RenderWatchdogState::L1Throttled;
-        self.stats.l1_throttles = self.stats.l1_throttles.saturating_add(1);
+        hb.stall_flags.store(flag, Ordering::Release);
+        self.state = state;
         RenderWatchdogDirective {
-            state: RenderWatchdogState::L1Throttled,
-            action: RenderWatchdogAction::ThrottleAndResync,
-            target_render_epoch: next_epoch,
+            state,
+            action,
+            target_render_epoch,
             stall_ticks,
             pending_stream_depth: pending,
         }
+    }
+
+    /// Inspect shared atomic [`StreamRenderHeartbeat`] and emit a deterministic recovery directive.
+    pub fn poll_heartbeat(
+        &mut self,
+        hb: &StreamRenderHeartbeat,
+        now_tick: u64,
+    ) -> RenderWatchdogDirective {
+        let cfg = self.cfg;
+        self.poll_heartbeat_with_cfg(&cfg, hb, now_tick)
     }
 
     /// Reset watchdog state cleanly when Ring 1 spawns, reaps, or switches the focused client.

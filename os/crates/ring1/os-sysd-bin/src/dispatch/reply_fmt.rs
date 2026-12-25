@@ -131,14 +131,20 @@ pub const fn diagnostic_reason_for_op(op_id: u32, err: KernelErrorCode) -> &'sta
 }
 
 #[inline(never)]
-pub fn compute_op_plan_digest(req: &ConsoleIpcRequest, wire_args: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_tagged(tag: &[u8], a: &[u8], b: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(ABI_DOM_RING1_OP_IR_V1);
-    h.update(&req.domain_id.to_le_bytes());
-    h.update(&req.operation_id.to_le_bytes());
-    h.update(&req.schema_fingerprint.to_le_bytes());
-    h.update(wire_args);
+    h.update(tag);
+    h.update(a);
+    h.update(b);
     h.finalize()
+}
+
+pub fn compute_op_plan_digest(req: &ConsoleIpcRequest, wire_args: &[u8]) -> [u8; 32] {
+    let mut hdr = [0u8; 14];
+    hdr[0..2].copy_from_slice(&req.domain_id.to_le_bytes());
+    hdr[2..6].copy_from_slice(&req.operation_id.to_le_bytes());
+    hdr[6..14].copy_from_slice(&req.schema_fingerprint.to_le_bytes());
+    sha256_tagged(ABI_DOM_RING1_OP_IR_V1, &hdr, wire_args)
 }
 
 /// Unified 6-layer Ring 1 `Operation IR` pre-dispatch validation (L1..L5):
@@ -344,7 +350,6 @@ pub fn seal_error_table_reply(
 }
 
 /// Apply Plan 9 typed pipeline stages in place (zero 7.8 KiB temporary `IdlResultTable` on Ring 1 stack).
-#[inline(never)]
 pub fn apply_pipe_stages_in_place(
     stages: &os_abi::pipe_stage_abi::PipeStageList,
     target_tbl: &mut IdlResultTable,
@@ -382,6 +387,7 @@ pub fn seal_t2_preview_reply(
 
 // ALLOW_REASON: bare-metal reply helper forwards scalar SHM metadata without heap wrappers.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn fail_reply(
     reply: &mut ConsoleIpcReply,
     typed_table: &mut ConsoleTypedTableReply,

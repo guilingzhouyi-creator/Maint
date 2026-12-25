@@ -26,15 +26,22 @@ impl SysdRuntimeState {
         selfcheck_mode: bool,
         selfcheck_watchdog_injected: &mut bool,
     ) {
-        let (caller_slot, caller_gen) = self
-            .session
-            .find_client_by_pid(peer.caller_pid)
-            .map_or((1, 0), |c| (c.slot_idx, c.generation));
-        let mut dyn_view = self.open_mapped_secondary_portal(caller_slot, hdr.portal_user_va);
-        let req = dyn_view
-            .as_mut()
-            .unwrap_or(primary_portal)
-            .with_regions(|r| *r.ipc_req);
+        let Some(c) = self.session.find_client_by_pid(peer.caller_pid) else {
+            return;
+        };
+        let (caller_slot, caller_gen) = (c.slot_idx, c.generation);
+        let mut dyn_view = None;
+        let Some(req) = self
+            .open_client_portal(
+                primary_portal,
+                caller_slot,
+                hdr.portal_user_va,
+                &mut dyn_view,
+            )
+            .map(|p| p.with_regions(|r| *r.ipc_req))
+        else {
+            return;
+        };
         let is_preview =
             (req.request_flags & (CONSOLE_IPC_FLAG_PREVIEW | IDL_MSG_FLAG_PREVIEW)) != 0;
         let wire_len = usize::from(req.wire_len).min(req.wire_args.len());
@@ -49,10 +56,11 @@ impl SysdRuntimeState {
                 req.schema_fingerprint,
                 &req.wire_args[..wire_len],
             );
-        let ir_ok =
-            crate::dispatch::reply_fmt::validate_operation_ir(&self.registry, &req, peer, true)
-                .is_ok();
-        if !is_preview && (is_t2 || rw_modal) && ir_ok {
+        if !is_preview
+            && (is_t2 || rw_modal)
+            && crate::dispatch::reply_fmt::validate_operation_ir(&self.registry, &req, peer, true)
+                .is_ok()
+        {
             if !self.begin_t2_approval_modal(
                 primary_portal,
                 caller_slot,
@@ -160,6 +168,20 @@ impl SysdRuntimeState {
     }
 
     #[inline(never)]
+    pub(crate) fn open_client_portal<'a>(
+        &self,
+        primary: &'a mut Ring1PortalView,
+        slot_idx: u16,
+        primary_va: u64,
+        scratch: &'a mut Option<Ring1PortalView>,
+    ) -> Option<&'a mut Ring1PortalView> {
+        if slot_idx <= 1 {
+            return Some(primary);
+        }
+        *scratch = self.open_mapped_secondary_portal(slot_idx, primary_va);
+        scratch.as_mut()
+    }
+
     pub(crate) fn open_mapped_secondary_portal(
         &self,
         slot_idx: u16,
@@ -175,13 +197,17 @@ impl SysdRuntimeState {
         Ring1PortalView::from_user_va(va).ok()
     }
 
-    #[inline]
-    pub(crate) fn focused_watchdog_slot(&self) -> Option<u16> {
+    #[inline(never)]
+    pub(crate) fn focused_watchdog_client(&self) -> Option<(u16, u16, u32, bool)> {
         let s = &self.session;
-        s.find_client_by_pid(s.focused_pid)
-            .map(|c| c.slot_idx)
-            .or_else(|| s.desktop.active.then_some(s.desktop.slot_idx))
-            .or_else(|| s.first_active_console().map(|c| c.slot_idx))
+        let c = s.find_client_by_pid(s.focused_pid).or_else(|| {
+            if s.desktop.active {
+                Some(s.desktop)
+            } else {
+                s.first_active_console()
+            }
+        })?;
+        Some((c.slot_idx, c.pid, c.generation, c.is_windowed))
     }
 
     #[inline(never)]
@@ -190,23 +216,32 @@ impl SysdRuntimeState {
         portal: &mut Ring1PortalView,
         hdr: ConsoleShmPortalHeader,
         slot_idx: u16,
+        pid: u16,
+        generation: u32,
         now_tick: Option<u64>,
     ) -> (u64, Option<os_svc_governance::RenderWatchdogDirective>) {
-        let mut dyn_view = self.open_mapped_secondary_portal(slot_idx, hdr.portal_user_va);
-        let (live_theme_id, l0_frames, render_ep, directive) =
-            dyn_view.as_mut().unwrap_or(portal).with_regions(|r| {
-                let dir = now_tick.map(|t| self.watchdog.poll_heartbeat(r.heartbeat, t));
-                (
-                    r.heartbeat.active_theme(hdr.theme_preset_id),
-                    r.heartbeat
-                        .last_committed_frame_seq
-                        .load(core::sync::atomic::Ordering::Acquire),
-                    r.heartbeat
-                        .render_epoch
-                        .load(core::sync::atomic::Ordering::Acquire),
-                    dir,
-                )
+        let mut dyn_view = None;
+        let Some(target) =
+            self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dyn_view)
+        else {
+            return (self.observed_l0_frames, None);
+        };
+        let (live_theme_id, l0_frames, render_ep, directive) = target.with_regions(|r| {
+            let dir = now_tick.map(|t| {
+                self.watchdog
+                    .poll_client(slot_idx, pid, generation, r.heartbeat, t)
             });
+            (
+                r.heartbeat.active_theme(hdr.theme_preset_id),
+                r.heartbeat
+                    .last_committed_frame_seq
+                    .load(core::sync::atomic::Ordering::Acquire),
+                r.heartbeat
+                    .render_epoch
+                    .load(core::sync::atomic::Ordering::Acquire),
+                dir,
+            )
+        });
         if render_ep >= 2 {
             portal.with_regions(|r| r.surface_leases.mark_watchdog_rerender_acked());
         }
@@ -215,128 +250,5 @@ impl SysdRuntimeState {
             self.active_theme_id = p as u16;
         }
         (l0_frames, directive)
-    }
-
-    #[inline(never)]
-    pub(crate) fn handle_watchdog_tick_wake(
-        &mut self,
-        portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
-        now_tick: u64,
-        selfcheck_mode: bool,
-        selfcheck_watchdog_injected: bool,
-    ) {
-        self.proc_loop.record_watchdog_tick();
-        self.dev_loop.record_watchdog_tick();
-        self.gov_loop.record_watchdog_tick();
-        let Some(slot_idx) = (if selfcheck_mode {
-            Some(1)
-        } else {
-            self.focused_watchdog_slot()
-        }) else {
-            return;
-        };
-        if selfcheck_mode && selfcheck_watchdog_injected {
-            portal.with_regions(|r| {
-                let next = r.heartbeat.requested_rerender_epoch().saturating_add(1);
-                r.heartbeat.request_rerender_epoch(next);
-            });
-        }
-        let (_, Some(directive)) =
-            self.sync_focused_client_heartbeat(portal, hdr, slot_idx, Some(now_tick))
-        else {
-            return;
-        };
-        self.step_client_animations(portal, hdr, slot_idx, now_tick);
-        portal.with_regions(|r| {
-            let _ = r.diag_ring.drain_into_log(&mut self.sys_log);
-        });
-        let _ = os_abi::ports::EventLogSinkPort::expire_normal_before(
-            &mut self.sys_log,
-            now_tick.saturating_sub(30_000_000_000),
-        );
-        if self.sys_log.stats().pending_flush_anomalies > 0
-            && crate::storage::diag_persist::persist_diag_vault(
-                portal,
-                &mut self.storage,
-                self.sys_log.anomalies(),
-            )
-        {
-            let _ = self.sys_log.mark_anomalies_flushed();
-        }
-        if directive.action != os_abi::stream_abi::RenderWatchdogAction::None {
-            let _ = self.stream_ring.force_rerender_resync(
-                directive.action != os_abi::stream_abi::RenderWatchdogAction::ThrottleAndResync,
-                DOMAIN_GOV,
-                now_tick,
-            );
-            if (hdr.boot_mode_flags & os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_HAS_GOP) != 0 {
-                let banner = portal.with_regions(|r| {
-                    let Some((_, dst)) = r.trusted_overlay else {
-                        return os_abi::display_abi::DirtyRect::ZERO;
-                    };
-                    self.color_pipeline.rasterize_watchdog_banner(
-                        dst,
-                        hdr.fb_stride_pixels as usize,
-                        hdr.fb_width as u16,
-                        hdr.pixel_format,
-                        directive.state,
-                    )
-                });
-                if !banner.is_empty() {
-                    self.frame_seq = self.frame_seq.saturating_add(1);
-                    let n = portal.stage_trusted_overlay_band_rects(&[banner], 0, self.frame_seq);
-                    let _ = os_user_rt::sys_trusted_overlay_commit_batch(n, self.frame_seq);
-                    self.watchdog_banner_visible = true;
-                }
-            }
-        } else if self.watchdog_banner_visible {
-            self.watchdog_banner_visible = false;
-            let strip = os_abi::display_abi::DirtyRect {
-                x: 0,
-                y: 0,
-                width: hdr.fb_width as u16,
-                height: 24,
-            };
-            self.broadcast_expose_damage_to_all_clients(portal, &hdr, strip, 2);
-        }
-    }
-
-    /// Consume client declarative animation intents and step `AnimationScheduler<16>` in one batch.
-    #[inline(never)]
-    pub(crate) fn step_client_animations(
-        &mut self,
-        portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
-        slot_idx: u16,
-        now_tick: u64,
-    ) {
-        let anim_on = self.platform_config.anim_enabled();
-        let mut dv = self.open_mapped_secondary_portal(slot_idx, hdr.portal_user_va);
-        dv.as_mut().unwrap_or(portal).with_regions(|r| {
-            if let Some((kind, curve, dur_ms)) = r.anim_state.poll_intent() {
-                let full = os_abi::display_abi::DirtyRect {
-                    x: 0,
-                    y: 0,
-                    width: hdr.fb_width as u16,
-                    height: hdr.fb_height as u16,
-                };
-                let _ = self.animator.submit_or_retarget(
-                    slot_idx as u8,
-                    kind,
-                    curve,
-                    u64::from(dur_ms).saturating_mul(1_000_000),
-                    now_tick,
-                    full,
-                    anim_on,
-                );
-            }
-            let batch = self.animator.step_batch(now_tick, &mut self.frame_pacer);
-            if batch.any_advanced {
-                let ch = self.animator.channel_values_4(slot_idx as u8);
-                r.anim_state
-                    .publish_progress(batch.active_mask, ch[0], ch[1], ch[2], ch[3]);
-            }
-        });
     }
 }

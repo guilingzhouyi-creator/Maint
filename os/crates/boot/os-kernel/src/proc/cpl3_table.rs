@@ -94,7 +94,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         if slot_idx < N && self.ctrl.hot[slot_idx].root_table_phys != 0 {
             self.ctrl.hot[slot_idx].state = new_state;
             write_initial_user_frame(&mut self.saved_frames[slot_idx], &self.ctrl.cold[slot_idx]);
-            self.ctrl.flush_slot_mask |= 1u8 << (slot_idx as u8);
+            self.ctrl.flush_slot_mask |= 1u64 << (slot_idx as u32);
         }
     }
 
@@ -218,7 +218,7 @@ pub(crate) fn contain_cpl3_fault_inner(
     frame: &mut TrapFrame,
     percpu: &mut PerCpuArea,
 ) -> bool {
-    if !st.active || !frame.from_user_mode() {
+    if !st.active || !frame.from_user_mode() || st.active_slot >= MAX_CPL3_SLOTS {
         return false;
     }
     let active = st.active_slot;

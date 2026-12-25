@@ -186,39 +186,32 @@ impl LocalApic {
     #[cfg(target_os = "none")]
     // SAFETY: Caller executes at CPL0 after `init_hardware()` with IDT vector `0x20` installed.
     pub unsafe fn configure_timer(&self, cfg: LapicTimerConfig) -> Result<(), KernelErrorCode> {
-        match cfg {
-            LapicTimerConfig::Disarmed => {
-                self.write_apic_reg(
-                    X86_MSR_X2APIC_LVT_TIMER,
-                    0x320,
-                    u32::from(LAPIC_TIMER_VECTOR) | LAPIC_LVT_MASKED,
-                );
-                self.write_apic_reg(X86_MSR_X2APIC_TIMER_INIT, 0x380, 0);
-            }
+        let (lvt_bits, init_val, deadline) = match cfg {
+            LapicTimerConfig::Disarmed => (LAPIC_LVT_MASKED, Some(0u32), 0u64),
             LapicTimerConfig::Periodic {
                 initial_count,
                 divide_cfg,
             } => {
                 self.write_apic_reg(X86_MSR_X2APIC_TIMER_DIV, 0x3E0, divide_cfg);
-                self.write_apic_reg(
-                    X86_MSR_X2APIC_LVT_TIMER,
-                    0x320,
-                    u32::from(LAPIC_TIMER_VECTOR) | LAPIC_LVT_TIMER_PERIODIC,
-                );
-                self.write_apic_reg(X86_MSR_X2APIC_TIMER_INIT, 0x380, initial_count.max(1));
+                (LAPIC_LVT_TIMER_PERIODIC, Some(initial_count.max(1)), 0u64)
             }
             LapicTimerConfig::TscDeadline { target_tsc } => {
                 if !self.tsc_deadline_supported || target_tsc == 0 {
                     return Err(KernelErrorCode::Unsupported);
                 }
-                self.write_apic_reg(
-                    X86_MSR_X2APIC_LVT_TIMER,
-                    0x320,
-                    u32::from(LAPIC_TIMER_VECTOR) | LAPIC_LVT_TIMER_TSC_DEADLINE,
-                );
-                // SAFETY: Caller verified `tsc_deadline_supported` and `target_tsc != 0`.
-                unsafe { self.arm_tsc_deadline(target_tsc)? };
+                (LAPIC_LVT_TIMER_TSC_DEADLINE, None, target_tsc)
             }
+        };
+        self.write_apic_reg(
+            X86_MSR_X2APIC_LVT_TIMER,
+            0x320,
+            u32::from(LAPIC_TIMER_VECTOR) | lvt_bits,
+        );
+        if let Some(init) = init_val {
+            self.write_apic_reg(X86_MSR_X2APIC_TIMER_INIT, 0x380, init);
+        } else {
+            // SAFETY: Validated `tsc_deadline_supported && target_tsc != 0` above.
+            unsafe { self.arm_tsc_deadline(deadline)? };
         }
         Ok(())
     }

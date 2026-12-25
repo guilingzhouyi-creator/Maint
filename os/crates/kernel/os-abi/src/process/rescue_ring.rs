@@ -59,33 +59,56 @@ impl RescueDiagnosticRing {
         }
     }
 
-    /// Append a structured diagnostic record, assigning monotonic `seq` and sealing CRC32C.
-    #[cold]
-    #[inline(never)]
-    pub fn push_record(&self, mut rec: RescueDiagnosticRecord) -> RescueDiagnosticRecord {
-        let next_seq = self
-            .write_seq
+    /// Reserve the next monotonic sequence (`>= 1`) for an external pre-sealed write.
+    #[inline]
+    #[must_use]
+    pub fn next_sequence(&self) -> u32 {
+        self.write_seq
             .load(Ordering::Relaxed)
             .wrapping_add(1)
-            .max(1);
-        rec.seq = next_seq;
-        let sealed = rec.seal();
+            .max(1)
+    }
+
+    /// Commit 8 pre-sealed `u64` words (with `seq` & `crc32c` already stamped) into the ring.
+    #[cold]
+    #[inline(never)]
+    pub fn commit_presealed_words(
+        &self,
+        next_seq: u32,
+        err_code: u16,
+        layer_class: u32,
+        tick: u64,
+        words: &[u64; 8],
+    ) {
         let slot_idx = ((next_seq - 1) as usize) & (RESCUE_DIAG_RING_SLOTS - 1);
-        let words = sealed.to_words();
-        for (wi, &val) in words.iter().enumerate() {
-            self.slots[slot_idx].words[wi].store(val, Ordering::Relaxed);
+        let mut wi = 0usize;
+        while wi < 8 {
+            self.slots[slot_idx].words[wi].store(words[wi], Ordering::Relaxed);
+            wi += 1;
         }
         if next_seq > RESCUE_DIAG_RING_SLOTS as u32 {
             self.overflow_count.fetch_add(1, Ordering::Relaxed);
         }
         self.last_err_code
-            .store(u32::from(sealed.err_code), Ordering::Relaxed);
-        self.last_layer_class.store(
-            u32::from(sealed.layer) | (u32::from(sealed.diag_class) << 8),
-            Ordering::Relaxed,
-        );
-        self.last_tick.store(sealed.tick, Ordering::Relaxed);
+            .store(u32::from(err_code), Ordering::Relaxed);
+        self.last_layer_class.store(layer_class, Ordering::Relaxed);
+        self.last_tick.store(tick, Ordering::Relaxed);
         self.write_seq.store(next_seq, Ordering::Release);
+    }
+
+    /// Append a structured diagnostic record, assigning monotonic `seq` and sealing CRC32C.
+    #[cold]
+    pub fn push_record(&self, mut rec: RescueDiagnosticRecord) -> RescueDiagnosticRecord {
+        let next_seq = self.next_sequence();
+        rec.seq = next_seq;
+        let sealed = rec.seal();
+        self.commit_presealed_words(
+            next_seq,
+            sealed.err_code,
+            u32::from(sealed.layer) | (u32::from(sealed.diag_class) << 8),
+            sealed.tick,
+            &sealed.to_words(),
+        );
         sealed
     }
 

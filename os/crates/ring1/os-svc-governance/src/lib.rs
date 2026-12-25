@@ -22,6 +22,7 @@ pub mod approval_channel;
 pub mod async_approval;
 pub mod audit_merkle;
 pub mod audit_seal;
+pub mod client_watchdog;
 pub mod dev_policy;
 pub mod loop_engine;
 #[cfg(feature = "alloc-bridge")]
@@ -42,6 +43,7 @@ pub use async_approval::{
 pub use audit_merkle::{
     AuditAckReceipt, AuditCommitOutcome, DurableAuditSinkPort, Ring1AuditMerkleBridge,
 };
+pub use client_watchdog::ClientWatchdogTable;
 pub use dev_policy::{
     DENY_REASON_ACS_REQUIRED, DENY_REASON_DMA_BUDGET_EXCEEDED, DENY_REASON_IMAGE_HASH_DENIED,
     DENY_REASON_NO_POLICY_RULE, DENY_REASON_NONE, DENY_REASON_PASID_DENIED,

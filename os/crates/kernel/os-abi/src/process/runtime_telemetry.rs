@@ -292,6 +292,15 @@ impl KernelRuntimeTelemetry {
     /// Lock-free bounded consistent read (zero syscalls, returns `None` if writer held odd seq).
     #[must_use]
     pub fn read_consistent(&self) -> Option<KernelRuntimeTelemetrySnapshot> {
+        let mut snap = KernelRuntimeTelemetrySnapshot::ZERO;
+        self.read_consistent_into(&mut snap).then_some(snap)
+    }
+
+    /// Lock-free bounded consistent read into `dst` (zero 224 B copy on bare-metal).
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[cfg_attr(not(target_os = "none"), inline(always))]
+    #[must_use]
+    pub fn read_consistent_into(&self, dst: &mut KernelRuntimeTelemetrySnapshot) -> bool {
         for _ in 0..8 {
             let s1 = self.seq.load(Ordering::Acquire);
             if (s1 & 1) != 0 {
@@ -360,9 +369,10 @@ impl KernelRuntimeTelemetry {
             };
             core::sync::atomic::fence(Ordering::Acquire);
             if self.seq.load(Ordering::Acquire) == s1 {
-                return Some(snap);
+                *dst = snap;
+                return true;
             }
         }
-        None
+        false
     }
 }

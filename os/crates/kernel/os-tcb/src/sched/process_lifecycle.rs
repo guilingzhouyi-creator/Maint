@@ -6,8 +6,8 @@ use os_abi::procmgr_abi::ProcExitNotify;
 
 use super::process_controller::ProcessSlotController;
 
-/// Canonical fixed CPL3 boot slot indices shared across Ring 0 and Ring 1.
-pub const MAX_PROCESS_SLOTS: usize = 8;
+/// Canonical CPL3 process slot capacity (scalable up to 64 via 64-bit masks; boot slots `0..=5`).
+pub const MAX_PROCESS_SLOTS: usize = 16;
 pub const SLOT_SYSD: usize = 0;
 pub const SLOT_CONSOLE: usize = 1;
 pub const SLOT_BLKDRV: usize = 2;
@@ -67,7 +67,9 @@ pub struct ProcessSlotCold {
     pub shm_portal_vaddr: u64,
     pub committed_pages: u32,
     pub quota_pages: u32,
+    pub parent_gen: u32,
     pub fault_count: u16,
+    pub parent_slot: u8,
     pub name_len: u8,
     pub name: [u8; 24],
 }
@@ -79,7 +81,9 @@ impl ProcessSlotCold {
         shm_portal_vaddr: 0,
         committed_pages: 0,
         quota_pages: 0,
+        parent_gen: 0,
         fault_count: 0,
+        parent_slot: 0,
         name_len: 0,
         name: [0; 24],
     };
@@ -149,7 +153,7 @@ pub const fn is_user_workload_realm(raw_realm: u8) -> bool {
 pub struct SlotExitLatch<const SLOTS: usize = MAX_PROCESS_SLOTS> {
     pub records: [ProcExitNotify; SLOTS],
     pub generations: [u32; SLOTS],
-    pub pending_mask: u8,
+    pub pending_mask: u64,
 }
 
 impl<const SLOTS: usize> Default for SlotExitLatch<SLOTS> {
@@ -171,7 +175,7 @@ impl<const SLOTS: usize> SlotExitLatch<SLOTS> {
     #[inline]
     #[must_use]
     pub const fn has_pending_exit(&self, slot_idx: usize) -> bool {
-        slot_idx < 8 && (self.pending_mask & (1u8 << (slot_idx as u8))) != 0
+        slot_idx < 64 && slot_idx < SLOTS && (self.pending_mask & (1u64 << (slot_idx as u32))) != 0
     }
 
     #[inline]
@@ -201,7 +205,7 @@ impl<const SLOTS: usize> SlotExitLatch<SLOTS> {
         exit_code: i32,
         tick: u64,
     ) -> bool {
-        if slot_idx >= SLOTS || slot_idx >= 8 {
+        if slot_idx >= SLOTS || slot_idx >= 64 {
             return false;
         }
         let generation = self.generations[slot_idx].max(1);
@@ -216,7 +220,7 @@ impl<const SLOTS: usize> SlotExitLatch<SLOTS> {
             threads_drained: 1,
             tick,
         };
-        self.pending_mask |= 1u8 << (slot_idx as u8);
+        self.pending_mask |= 1u64 << (slot_idx as u32);
         true
     }
 
@@ -243,7 +247,7 @@ impl<const SLOTS: usize> SlotExitLatch<SLOTS> {
         if rec.generation != expected_gen {
             return None;
         }
-        self.pending_mask &= !(1u8 << (slot_idx as u8));
+        self.pending_mask &= !(1u64 << (slot_idx as u32));
         Some(rec)
     }
 }
@@ -311,7 +315,11 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         if let Some(cold) = self.cold.get_mut(slot_idx) {
             cold.name = [0; 24];
             let n = label.len().min(24);
-            cold.name[..n].copy_from_slice(&label[..n]);
+            let mut i = 0usize;
+            while i < n {
+                cold.name[i] = label[i];
+                i += 1;
+            }
             cold.name_len = n as u8;
         }
     }
@@ -336,7 +344,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         }
         self.hot[slot_idx] = ProcessSlotHot::EMPTY;
         self.cold[slot_idx] = ProcessSlotCold::EMPTY;
-        self.flush_slot_mask |= 1u8 << (slot_idx as u8);
+        self.flush_slot_mask |= 1u64 << (slot_idx as u32);
         if self.focused_user_slot == slot_idx {
             self.focused_user_slot = self.find_user_session_slot().unwrap_or(0);
         }

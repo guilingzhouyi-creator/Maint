@@ -1,12 +1,4 @@
-//! Zero-unsafe Ring 1 CPL3 System & Governance Daemon runtime (`os-sysd-bin`, `\EFI\OS\SYSD.ELF`).
-//!
-//! Executes strictly in isolated hardware address space `CR3 #1 / ASID=1` (`ProcessRealm::GovernanceControl`):
-//! - Owns `IdlSchemaRegistry<40>`, `CompositorEngine<8>`, `TrustedColorPipeline`,
-//!   `ApprovalCardOverlay`, `Ring1ApprovalChannel<8>`, `RenderLivenessWatchdog`,
-//!   `MemoryVolumeTable<8, 16>`, `OperationReceiptLedger<32>`, and `OutputStreamRing<32>`.
-//! - Projects read-only `CatalogProjectionView<32>` to Ring 2 `CONSOLE.ELF` (`CR3 #2 / ASID=2`).
-//! - Exclusively handles Layer 2 T2 human approval cards (+ 50% L0 dim veil + `[A]`/`[D]` keys)
-//!   and is the SOLE CPL3 process permitted to invoke hardware `SystemPowerHalt` on exact `power.halt` permit.
+//! Zero-unsafe Ring 1 CPL3 System & Governance Daemon runtime (`os-sysd-bin`, `\EFI\OS\SYSD.ELF`, `CR3 #1 / ASID=1`).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -23,19 +15,12 @@ pub use dispatch::dispatcher::DEFAULT_BOOT_WORKSPACES;
 pub use providers::{storage_query as storage_handlers, telemetry as query_providers};
 
 use os_abi::color_abi::ConsoleThemePreset;
-use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_DESKTOP_SHELL, CONSOLE_PORTAL_FLAG_DEV_MODE, CONSOLE_PORTAL_FLAG_SELFCHECK,
-    CompositorLayerKind, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease,
-};
+use os_abi::compositor_abi::{SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease};
 use os_abi::console_shm::{
     KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK, SYSD_WAKE_IDL_REQUEST,
     SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
 };
-use os_abi::constants::{
-    DOMAIN_CONSOLE, KERN_RING1_TRUSTED_OVERLAY_VA, KERN_USER_CONSOLE_SHM_VA, UI_FB_MIN_HEIGHT_PX,
-    UI_FB_MIN_WIDTH_PX,
-};
-use os_abi::display_abi::DirtyRect;
+use os_abi::constants::{DOMAIN_CONSOLE, KERN_RING1_TRUSTED_OVERLAY_VA, KERN_USER_CONSOLE_SHM_VA};
 use os_abi::stream_abi::StreamBackpressureMode;
 use os_svc_bus::{
     IdlSchemaRegistry, OperationReceiptLedger, OutputStreamRing, QueryProviderRegistry,
@@ -43,14 +28,11 @@ use os_svc_bus::{
 };
 use os_svc_compositor::{ApprovalCardOverlay, CompositorEngine, TrustedColorPipeline};
 use os_svc_devmgr::DevMgrLoop;
-use os_svc_governance::{
-    GovAuditLoop, RenderLivenessWatchdog, RenderWatchdogConfig, Ring1ApprovalChannel,
-};
+use os_svc_governance::{ClientWatchdogTable, GovAuditLoop, Ring1ApprovalChannel};
 use os_svc_procmgr::ProcMgrLoop;
 use os_svc_storage::MemoryVolumeTable;
 use os_user_rt::{
-    Ring1PortalView, StaticBssSlot, sys_exit_console, sys_service_bind_channel, sys_wait_notify,
-    user_monotonic_ticks,
+    Ring1PortalView, StaticBssSlot, sys_exit_console, sys_wait_notify, user_monotonic_ticks,
 };
 
 pub use services::{BootVolumeSpec, SysdBootManifest};
@@ -76,10 +58,14 @@ pub struct SysdRuntimeState {
     pub sys_log: os_abi::process::sys_log::DualTierSystemLog<64, 32>,
     pub persisted_diags: [os_abi::process::sys_log::AnomalyLogRecord; 16],
     pub persisted_diag_count: u8,
+    pub op_dag: os_abi::process::op_dag::OpDagRing<32>,
+    pub persisted_dag: [os_abi::process::op_dag::OpDagNode; 16],
+    pub persisted_dag_count: u8,
+    pub op_dag_dirty: bool,
     pub notify_snapshot: [os_abi::public_notify::SystemNotificationRecord; 8],
     pub notify_snapshot_count: u8,
     pub pending_notify_dismiss_id: Option<u32>,
-    pub watchdog: RenderLivenessWatchdog,
+    pub watchdog: ClientWatchdogTable<16>,
     pub volumes: MemoryVolumeTable<8, 16>,
     pub storage: SysdStorageState,
     pub receipts: OperationReceiptLedger<32>,
@@ -114,8 +100,9 @@ pub struct SysdRuntimeState {
     pub pending_modal: ui::pending_modal::PendingT2Modal,
     pub session: os_svc_procmgr::SystemSessionController,
     pub pending_session_action: providers::session_provider::PendingSessionAction,
-    pub last_exited_pid: u16,
-    pub last_hotkey_id: u32,
+    pub pending_exited_pids: storage::diag_persist::Ring8U32,
+    pub pending_hotkeys: storage::diag_persist::Ring8U32,
+    pub pending_mem_pressure: u8,
     pub mapped_secondary_slots_mask: u16,
     pub watchdog_banner_visible: bool,
     pub boot_dev_mode: bool,
@@ -127,11 +114,12 @@ impl Default for SysdRuntimeState {
     }
 }
 
-const RING2_CONSOLE_CLIENT_PID: u16 = 2;
+pub(crate) const RING2_CONSOLE_CLIENT_PID: u16 = os_abi::constants::RING2_INITIAL_CLIENT_PID;
 
 impl SysdRuntimeState {
     /// Export visible client `SurfaceLease` records into Domain B so Ring 0 enforces hardware
     /// occluder clipping inline on `SurfaceCommitOp` without per-frame Ring 1 hops.
+    #[inline(never)]
     pub(crate) fn publish_compositor_leases(
         &self,
         portal: &mut Ring1PortalView,
@@ -164,7 +152,7 @@ impl SysdRuntimeState {
                 &os_abi::sys_config::OsSystemConfigBlob::BUILTIN_PROD_SEALED,
             ),
             animator: os_svc_compositor::AnimationScheduler::ZERO,
-            frame_pacer: os_svc_compositor::FramePacer::new(16_667),
+            frame_pacer: os_svc_compositor::FramePacer::new(os_abi::constants::FRAME_PACER_60HZ_US),
             color_pipeline: TrustedColorPipeline::from_preset(ConsoleThemePreset::SlateDark),
             overlay: ApprovalCardOverlay::new(),
             approvals: Ring1ApprovalChannel::new(),
@@ -172,10 +160,14 @@ impl SysdRuntimeState {
             sys_log: os_abi::process::sys_log::DualTierSystemLog::new_zero(),
             persisted_diags: [os_abi::process::sys_log::AnomalyLogRecord::EMPTY; 16],
             persisted_diag_count: 0,
+            op_dag: os_abi::process::op_dag::OpDagRing::new_zero(),
+            persisted_dag: [os_abi::process::op_dag::OpDagNode::EMPTY; 16],
+            persisted_dag_count: 0,
+            op_dag_dirty: false,
             notify_snapshot: [os_abi::public_notify::SystemNotificationRecord::EMPTY; 8],
             notify_snapshot_count: 0,
             pending_notify_dismiss_id: None,
-            watchdog: RenderLivenessWatchdog::new(RenderWatchdogConfig::DEFAULT_INTERACTIVE),
+            watchdog: ClientWatchdogTable::ZERO,
             volumes: MemoryVolumeTable::new(),
             storage: SysdStorageState::ZERO,
             receipts: OperationReceiptLedger::new(),
@@ -210,8 +202,9 @@ impl SysdRuntimeState {
             pending_modal: ui::pending_modal::PendingT2Modal::ZERO,
             session: os_svc_procmgr::SystemSessionController::ZERO,
             pending_session_action: providers::session_provider::PendingSessionAction::None,
-            last_exited_pid: 0,
-            last_hotkey_id: 0,
+            pending_exited_pids: storage::diag_persist::Ring8U32::ZERO,
+            pending_hotkeys: storage::diag_persist::Ring8U32::ZERO,
+            pending_mem_pressure: 0,
             mapped_secondary_slots_mask: 0,
             watchdog_banner_visible: false,
             boot_dev_mode: true,
@@ -240,101 +233,16 @@ pub fn run_sysd(portal_va: u64) -> ! {
     sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
 }
 
-#[cold]
-#[inline(never)]
-fn init_sysd_boot(
-    portal: &mut Ring1PortalView,
-    state: &mut SysdRuntimeState,
-    hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
-) -> (bool, bool) {
-    if state.init_default().is_err() {
-        sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
-    }
-    let preset =
-        ConsoleThemePreset::from_u16(hdr.theme_preset_id).unwrap_or(ConsoleThemePreset::SlateDark);
-    state.color_pipeline.set_preset(preset);
-    state.active_theme_id = preset as u16;
-    let l0_rect = DirtyRect {
-        x: 0,
-        y: 0,
-        width: hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16,
-        height: hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16,
-    };
-    let l0 = SysdRuntimeState::make_client_layer(
-        hdr,
-        1,
-        CompositorLayerKind::Layer0ClientFullscreen,
-        l0_rect,
-        true,
-    );
-    let _ = state
-        .compositor
-        .scene_mut()
-        .upsert_layer_for_pid(l0, RING2_CONSOLE_CLIENT_PID, false);
-    let _ = state.partitions.upsert_partition(
-        os_svc_compositor::PartitionKind::DesktopBackdrop,
-        RING2_CONSOLE_CLIENT_PID,
-        1,
-        l0_rect,
-        (hdr.surface_bytes >> 12) as u16,
-    );
-    let selfcheck_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
-    let desktop_boot = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_DESKTOP_SHELL) != 0;
-    state.boot_dev_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_DEV_MODE) != 0;
-    state
-        .session
-        .init_boot(desktop_boot, selfcheck_mode, 1, RING2_CONSOLE_CLIENT_PID);
-    state.publish_compositor_leases(portal, false);
-    state.sync_desktop_and_mirror(portal, hdr, 0, None);
-    let boot_domains_mask = portal
-        .read_fast_status()
-        .map_or(0, |status| status.attached_domains_mask);
-    state.project_catalog_to_portal(portal, hdr, boot_domains_mask);
-    let _ = sys_service_bind_channel(
-        2,
-        hdr.session_id.max(1),
-        hdr.session_rights_mask,
-        u16::from(hdr.session_max_tier),
-    );
-    if selfcheck_mode {
-        #[cfg(feature = "dev-mode")]
-        storage::blk_transport::run_boot_block_persistence_probe(portal);
-    } else if let Some(rep) = storage::blk_transport::probe_and_seed_online_volumes(
-        portal,
-        &mut state.volumes,
-        &mut state.storage,
-    ) {
-        let cap = state.storage.blk_handle.total_4k_blocks();
-        state
-            .storage
-            .sync_online_blk0(cap, rep.live_physical_bytes, rep.gen_epoch);
-        if let Some(loaded) =
-            storage::blk_transport::load_system_settings(portal, &mut state.storage)
-        {
-            state.apply_settings_blob(loaded);
-            state.sync_desktop_and_mirror(
-                portal,
-                hdr,
-                os_abi::client_mailbox::MAILBOX_EVENT_CONFIG_SYNC,
-                None,
-            );
-        }
-        state.persisted_diag_count = storage::diag_persist::load_persisted_diag_vault(
-            portal,
-            &mut state.storage,
-            &mut state.persisted_diags,
-        ) as u8;
-    }
-    (selfcheck_mode, desktop_boot)
-}
-
 #[inline(never)]
 fn run_sysd_loop(
     portal: &mut Ring1PortalView,
     state: &mut SysdRuntimeState,
     hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
 ) -> ! {
-    let (selfcheck_mode, _desktop_boot) = init_sysd_boot(portal, state, hdr);
+    let (selfcheck_mode, _desktop_boot) = boot::boot_init::init_sysd_boot(portal, state, hdr);
+    #[cfg(feature = "dev-mode")]
+    let mut selfcheck_watchdog_injected = false;
+    #[cfg(not(feature = "dev-mode"))]
     let mut selfcheck_watchdog_injected = false;
 
     loop {
@@ -344,23 +252,44 @@ fn run_sysd_loop(
         while let Some(ev) = portal.poll_upcall_event() {
             let _ = state.route_kernel_upcall(&ev);
         }
-        if state.last_hotkey_id != 0 {
-            let hk = core::mem::take(&mut state.last_hotkey_id);
+        while let Some(hk) = state.pending_hotkeys.pop() {
+            state.record_r1_dag(
+                os_abi::op_dag::OpDagKind::InputHotkey,
+                os_abi::op_dag::OpDagEdge::Accepted,
+                0,
+                hk,
+                0,
+                now_tick,
+            );
             state.handle_global_hotkey(portal, hdr, hk);
         }
-
-        if wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED {
-            let exited_pid = core::mem::take(&mut state.last_exited_pid);
-            if !modal_was_active && selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
-                state.on_ring2_instance_terminated(portal);
-                state.teardown_explicit_session_logout(hdr.session_id.max(1), now_tick);
-                sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
+        if state.pending_mem_pressure > 0 {
+            let lvl = core::mem::take(&mut state.pending_mem_pressure);
+            state.handle_memory_pressure(portal, hdr, lvl, now_tick);
+        }
+        if wake == SYSD_WAKE_RING2_EXITED
+            || wake == SYSD_WAKE_RING2_FAULTED
+            || !state.pending_exited_pids.is_empty()
+        {
+            let mut reaped_any = false;
+            while let Some(exited_raw) = state.pending_exited_pids.pop() {
+                let exited_pid = exited_raw as u16;
+                if !modal_was_active && selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
+                    state.on_ring2_instance_terminated(portal);
+                    state.teardown_explicit_session_logout(hdr.session_id.max(1), now_tick);
+                    sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
+                }
+                if exited_pid != 0 {
+                    state.reap_exited_client(portal, hdr, exited_pid);
+                    reaped_any = true;
+                }
             }
-            if exited_pid != 0 {
-                state.reap_exited_client(portal, hdr, exited_pid);
+            if reaped_any {
                 continue;
             }
-            if !modal_was_active {
+            if !modal_was_active
+                && (wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED)
+            {
                 state.on_ring2_instance_terminated(portal);
                 continue;
             }
@@ -368,9 +297,7 @@ fn run_sysd_loop(
 
         if modal_was_active {
             let _ = state.step_pending_t2_modal(portal, hdr, now_tick);
-            continue;
         }
-
         if wake == SYSD_WAKE_WATCHDOG_TICK {
             state.handle_watchdog_tick_wake(
                 portal,
@@ -381,15 +308,26 @@ fn run_sysd_loop(
             );
             continue;
         }
+        if modal_was_active {
+            continue;
+        }
 
         if wake == SYSD_WAKE_IDL_REQUEST {
             let status = portal
                 .read_fast_status()
                 .unwrap_or(os_abi::fast_status::KernelFastStatusSnapshot::EMPTY);
-            let active_slot = state.focused_watchdog_slot().unwrap_or(1);
+            let (active_slot, active_pid, active_gen, _) = state
+                .focused_watchdog_client()
+                .unwrap_or((1, RING2_CONSOLE_CLIENT_PID, 1, false));
             let peer = portal.with_regions(|r| *r.peer);
-            let (l0_frames, _) =
-                state.sync_focused_client_heartbeat(portal, hdr, active_slot, None);
+            let (l0_frames, _) = state.sync_focused_client_heartbeat(
+                portal,
+                hdr,
+                active_slot,
+                active_pid,
+                active_gen,
+                None,
+            );
             let delta = l0_frames.saturating_sub(state.observed_l0_frames);
             state.observed_l0_frames = l0_frames;
             state.compositor.record_l0_direct_blit_delta(delta);

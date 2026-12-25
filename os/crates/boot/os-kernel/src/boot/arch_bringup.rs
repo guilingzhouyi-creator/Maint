@@ -8,29 +8,26 @@ use core::mem::MaybeUninit;
 
 use os_abi::boot_info::KernelBootInfo;
 use os_abi::compositor_abi::InitUserProcessDesc;
-use os_abi::console_shm::KERN_USER_EXIT_SYSCALL_OP;
 use os_abi::constants::{
     KERN_BOOT_FLAG_HAS_FRAMEBUFFER, KERN_CPL3_SELFTEST_CODE_VA, KERN_CPL3_SELFTEST_STACK_TOP_VA,
-    KERN_FB_BASE_VA, KERN_KSTACK_IST_BYTES, KERN_KSTACK_SYSCALL_BYTES,
-    KERN_TAG_KERNEL_TRAP_UNHANDLED, KERN_USER_RFLAGS_DEFAULT, KERN_USER_RFLAGS_IRQ_ENABLED,
+    KERN_FB_BASE_VA, KERN_KSTACK_IST_BYTES, KERN_KSTACK_SYSCALL_BYTES, KERN_USER_RFLAGS_DEFAULT,
+    KERN_USER_RFLAGS_IRQ_ENABLED,
 };
 use os_abi::display_abi::BootFramebufferDesc;
 use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::apic::{
-    LAPIC_DIVIDE_BY_16, LAPIC_TIMER_VECTOR, LAPIC_TLB_SHOOTDOWN_VECTOR, LapicTimerConfig,
-    LocalApic, remap_and_disable_8259_pic,
+    LAPIC_DIVIDE_BY_16, LapicTimerConfig, LocalApic, remap_and_disable_8259_pic,
 };
 use os_arch_x86_64::cpu::{
     CpuClockInfo, CpuFeatures, GdtTable, IdtTable256, PerCpuArea, SyscallMsrConfig, Tss64,
     enable_cpu_security_and_pat, write_cr3_with_pcid,
 };
 use os_arch_x86_64::trap::{
-    CPL3_SELFTEST_OP_DONE, TrapFrame, enter_cpl3_selftest, enter_cpl3_user_process,
-    install_default_isr_stubs, register_trap_handlers, signal_cpl3_selftest_complete,
-    syscall_entry_addr,
+    enter_cpl3_selftest, enter_cpl3_user_process, install_default_isr_stubs,
+    register_trap_handlers, syscall_entry_addr,
 };
-use os_kernel::ClosedSyscallOp;
 
+use crate::boot::trap_entry::{baremetal_syscall_handler, baremetal_trap_handler};
 use crate::proc::context_switch as multi_cpl3;
 
 pub const MAX_SMP_CPUS: usize = 4;
@@ -80,11 +77,21 @@ static mut BOOT_TIMER: BootApicTimerState = BootApicTimerState {
     lapic: MaybeUninit::zeroed(),
 };
 
+/// Write a byte slice to COM1 via one shared cold stub.
+#[cold]
+#[inline(never)]
+pub fn write_com1_bytes(bytes: &[u8]) {
+    let uart = Uart16550::com1();
+    for &b in bytes {
+        uart.write_byte(b);
+    }
+}
+
 /// Emit a kernel serial diagnostic tag on COM1 via one shared cold stub.
 #[cold]
 #[inline(never)]
 pub fn log_com1(msg: &str) {
-    Uart16550::com1().write_str(msg);
+    write_com1_bytes(msg.as_bytes());
 }
 
 #[inline]
@@ -154,16 +161,15 @@ pub unsafe fn init_cpu_local_hardware(cpu_id: usize, cr3_phys: u64, features: Cp
     // SAFETY: `cpu_id` owns its disjoint per-CPU TSS, GDT, stacks, and `PerCpuArea` slot in `.bss`.
     unsafe {
         let hw = &raw mut CPU_HW;
-        let tss = (*core::ptr::addr_of_mut!((*hw).tss)
-            .cast::<MaybeUninit<Tss64>>()
-            .add(cpu_id))
-        .write(Tss64::new());
-        let _ = tss.configure_stacks(rsp0, ist1, ist2, ist3);
-        let tss_addr = (tss as *const Tss64) as u64;
+        let tss = core::ptr::addr_of_mut!((*hw).tss)
+            .cast::<Tss64>()
+            .add(cpu_id);
+        (*tss).iomap_base = 104;
+        let _ = (*tss).configure_stacks(rsp0, ist1, ist2, ist3);
         let gdt = (*core::ptr::addr_of_mut!((*hw).gdt)
             .cast::<MaybeUninit<GdtTable>>()
             .add(cpu_id))
-        .write(GdtTable::build_for_tss_addr(tss_addr));
+        .write(GdtTable::build_for_tss_addr(tss as u64));
         gdt.load_gdt_and_tss();
         let _ = enable_cpu_security_and_pat(features);
         let percpu_ptr = core::ptr::addr_of_mut!((*hw).percpu)
@@ -212,93 +218,34 @@ pub fn read_cr3_phys() -> u64 {
     cr3 & os_abi::constants::ABI_PAGE_FRAME_MASK_52
 }
 
-#[inline]
-fn percpu_slot_mut(cpu_idx: usize) -> &'static mut PerCpuArea {
-    // SAFETY: Each CPU accesses exclusively its own zero-initialized `CPU_HW.percpu[cpu_idx]` slot at CPL0.
+#[inline(always)]
+pub(crate) fn percpu_slot_ptr(cpu_idx: usize) -> *mut PerCpuArea {
+    // SAFETY: Projects raw pointer into `.bss` `CPU_HW.percpu[cpu_idx]` without aliasing.
     unsafe {
-        &mut *core::ptr::addr_of_mut!((*(&raw mut CPU_HW)).percpu)
+        core::ptr::addr_of_mut!((*(&raw mut CPU_HW)).percpu)
             .cast::<PerCpuArea>()
             .add(cpu_idx)
     }
 }
 
-fn baremetal_syscall_handler(frame: &mut TrapFrame) {
-    let cpu_idx = (current_cpu_id() as usize).min(MAX_SMP_CPUS - 1);
-    let percpu = percpu_slot_mut(cpu_idx);
-    if multi_cpl3::handle_multi_cpl3_syscall(frame, percpu) {
-        return;
-    }
-    let op = frame.rax;
-    if op == ClosedSyscallOp::ClockRead as u64 {
-        // SAFETY: `RDTSC` is architecturally available on x86_64 and has no memory side effects.
-        frame.rax = unsafe { core::arch::x86_64::_rdtsc() }.max(1);
-        return;
-    }
-    if op == CPL3_SELFTEST_OP_DONE || op == KERN_USER_EXIT_SYSCALL_OP {
-        // SAFETY: Inside `os_arch_syscall_rust_entry` with active `PerCpuArea`.
-        unsafe { signal_cpl3_selftest_complete(frame.rdi) };
-        return;
-    }
-    frame.rax = u64::MAX;
-}
-
-fn baremetal_trap_handler(frame: &mut TrapFrame) {
-    if frame.vector == 255 {
-        return;
-    }
-    let cpu_idx = (current_cpu_id() as usize).min(MAX_SMP_CPUS - 1);
-    let percpu = percpu_slot_mut(cpu_idx);
-    if frame.vector == u64::from(LAPIC_TLB_SHOOTDOWN_VECTOR) {
-        crate::boot::smp::on_tlb_shootdown_ipi(cpu_idx as u16);
+#[inline(always)]
+pub(crate) fn on_lapic_timer_eoi_and_rearm() {
+    // SAFETY: Hardware LAPIC timer IRQ at CPL0; ACK EOI first, re-arm TSC-Deadline if active.
+    unsafe {
+        let timer_state = &*(&raw const BOOT_TIMER);
         if let Some(lapic) = boot_lapic() {
-            // SAFETY: Hardware LAPIC EOI at CPL0 inside Vector `0xFE` interrupt gate.
-            unsafe { lapic.send_eoi() };
-        }
-        return;
-    }
-    if frame.vector == u64::from(LAPIC_TIMER_VECTOR) {
-        // SAFETY: Hardware LAPIC timer IRQ at CPL0; ACK EOI first, re-arm TSC-Deadline if active.
-        unsafe {
-            let timer_state = &*(&raw const BOOT_TIMER);
-            if let Some(lapic) = boot_lapic() {
-                lapic.send_eoi();
-                if timer_state.timer_armed && timer_state.use_tsc_deadline {
-                    let delta = if timer_state.idle_backoff {
-                        timer_state.tsc_delta.wrapping_mul(3)
-                    } else {
-                        timer_state.tsc_delta
-                    };
-                    let next = core::arch::x86_64::_rdtsc().wrapping_add(delta);
-                    let _ = lapic.arm_tsc_deadline(next);
-                }
+            lapic.send_eoi();
+            if timer_state.timer_armed && timer_state.use_tsc_deadline {
+                let delta = if timer_state.idle_backoff {
+                    timer_state.tsc_delta.wrapping_mul(3)
+                } else {
+                    timer_state.tsc_delta
+                };
+                let next = core::arch::x86_64::_rdtsc().wrapping_add(delta);
+                let _ = lapic.arm_tsc_deadline(next);
             }
         }
-        if frame.from_user_mode() {
-            multi_cpl3::on_hardware_timer_irq(frame, percpu);
-        }
-        return;
     }
-    if multi_cpl3::contain_cpl3_fault(frame, percpu) {
-        return;
-    }
-    unhandled_trap_halt(frame);
-}
-
-#[cold]
-#[inline(never)]
-fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
-    let cr2: u64;
-    // SAFETY: Reading `CR2` at CPL0 inside exception handler has no side effects.
-    unsafe {
-        asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
-    }
-    log_com1(KERN_TAG_KERNEL_TRAP_UNHANDLED);
-    let (a, b, c, d, e) = (frame.vector, frame.error_code, frame.rip, frame.rsp, cr2);
-    for val in [a, b, c, d, e] {
-        crate::ipc::rescue_io::write_com1_u64(b" 0x", val, 16);
-    }
-    log_com1("\r\n");
-    crate::baremetal_entry::halt_forever()
 }
 
 /// Complete real x86_64 hardware bring-up (GDT/TSS/IST/IDT/PAT/SMEP/SMAP/PIC/APIC/SYSCALL)
@@ -309,7 +256,7 @@ pub fn bringup_x86_64_and_verify_cpl3(
     boot_info: &KernelBootInfo,
     features: CpuFeatures,
     lapic_phys_base: u64,
-) -> (Option<BootFramebufferDesc>, u64) {
+) -> (Option<&'static BootFramebufferDesc>, u64) {
     let cr3_phys = read_cr3_phys();
 
     let xapic_va =
@@ -351,22 +298,21 @@ pub fn bringup_x86_64_and_verify_cpl3(
         let fb_va = boot_info
             .hhdm_offset
             .wrapping_add(boot_info.framebuffer_desc_phys);
-        // SAFETY: Bootloader sealed 64 B `BootFramebufferDesc` (`crc32c` @ 60) inside HHDM `boot_info`.
-        let (c, crc) = unsafe {
-            let c = core::ptr::read(fb_va as *const BootFramebufferDesc);
-            let crc = crate::ipc::shm_io::crc32c_raw_prefix(
-                core::ptr::from_ref(&c).cast::<u8>(),
+        // SAFETY: Bootloader sealed immutable 64 B `BootFramebufferDesc` (`crc32c` @ 60) inside HHDM `boot_info`.
+        let (c, hdr_ok) = unsafe {
+            let c = &*(fb_va as *const BootFramebufferDesc);
+            let ok = crate::ipc::shm_io::verify_magic_ver_crc(
+                fb_va as *const u8,
+                os_abi::constants::ABI_FB_DESC_MAGIC,
                 core::mem::offset_of!(BootFramebufferDesc, crc32c),
             );
-            (c, crc)
+            (c, ok)
         };
-        (c.magic == os_abi::constants::ABI_FB_DESC_MAGIC
-            && c.abi_version == os_abi::constants::ABI_VERSION
+        (hdr_ok
             && c.width != 0
             && c.height != 0
             && c.stride_pixels >= c.width
-            && c.virt_base == KERN_FB_BASE_VA
-            && crc == c.crc32c)
+            && c.virt_base == KERN_FB_BASE_VA)
             .then_some(c)
     } else {
         None
@@ -394,7 +340,7 @@ pub unsafe fn launch_multi_cpl3(
     let kernel_pml4 = read_cr3_phys();
     // SAFETY: BSP (CPU 0) transition to audited Multi-CPL3 page tables.
     unsafe {
-        let percpu = percpu_slot_mut(0);
+        let percpu = &mut *percpu_slot_ptr(0);
         if !multi_cpl3::prepare_multi_cpl3(
             kernel_pml4,
             sysd_desc,

@@ -1,0 +1,353 @@
+//! Hardware-probed multi-zone dynamic physical frame pool (`DynamicZonePool`).
+//!
+//! `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero `.data`: hosts zone bitmaps in
+//! caller-managed physical RAM via [`ZoneBitmapAccess`], removing the 1024-page `.bss` ceiling.
+
+use os_abi::arch_port::FrameId;
+use os_abi::error::KernelErrorCode;
+use os_abi::ports::MemoryPressureLevel;
+
+pub use super::compaction::{
+    DynamicPoolStats, MAX_PHYS_ZONES, PhysZoneMeta, ZONE_MAX_RESCUE_RESERVE_PAGES,
+    ZONE_MIN_RESCUE_RESERVE_PAGES, ZONE_RESCUE_DOMAIN_ID, ZoneBitmapAccess, derive_domain_quota,
+    required_bitmap_pages, required_bitmap_words,
+};
+
+/// Dynamic multi-zone physical frame allocator with self-hosted external bitmaps.
+pub struct DynamicZonePool<const MAX_ZONES: usize = MAX_PHYS_ZONES, const MAX_DOMAINS: usize = 16> {
+    zones: [PhysZoneMeta; MAX_ZONES],
+    zone_count: u8,
+    total_pages: u32,
+    used_pages: u32,
+    quarantined_pages: u32,
+    rescue_reserve_pages: u32,
+    default_domain_quota: u32,
+    double_free_rejects: u32,
+    quota_rejects: u32,
+    dom_ids: [u16; MAX_DOMAINS],
+    dom_used: [u32; MAX_DOMAINS],
+    dom_quota: [u32; MAX_DOMAINS],
+}
+
+impl<const MAX_ZONES: usize, const MAX_DOMAINS: usize> Default
+    for DynamicZonePool<MAX_ZONES, MAX_DOMAINS>
+{
+    fn default() -> Self {
+        Self::new_zero()
+    }
+}
+
+impl<const MAX_ZONES: usize, const MAX_DOMAINS: usize> DynamicZonePool<MAX_ZONES, MAX_DOMAINS> {
+    #[must_use]
+    pub const fn new_zero() -> Self {
+        Self {
+            zones: [PhysZoneMeta::ZERO; MAX_ZONES],
+            zone_count: 0,
+            total_pages: 0,
+            used_pages: 0,
+            quarantined_pages: 0,
+            rescue_reserve_pages: 0,
+            default_domain_quota: 0,
+            double_free_rejects: 0,
+            quota_rejects: 0,
+            dom_ids: [0; MAX_DOMAINS],
+            dom_used: [0; MAX_DOMAINS],
+            dom_quota: [0; MAX_DOMAINS],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn total_pages(&self) -> u32 {
+        self.total_pages
+    }
+    #[inline]
+    #[must_use]
+    pub const fn used_pages(&self) -> u32 {
+        self.used_pages
+    }
+    #[inline]
+    #[must_use]
+    pub const fn free_pages(&self) -> u32 {
+        self.total_pages
+            .saturating_sub(self.used_pages)
+            .saturating_sub(self.quarantined_pages)
+    }
+    #[inline]
+    #[must_use]
+    pub const fn quarantined_pages(&self) -> u32 {
+        self.quarantined_pages
+    }
+    #[inline]
+    #[must_use]
+    pub const fn zone_count(&self) -> usize {
+        self.zone_count as usize
+    }
+    #[inline]
+    #[must_use]
+    pub const fn rescue_reserve_pages(&self) -> u32 {
+        self.rescue_reserve_pages
+    }
+
+    /// Register a page-aligned usable physical zone whose external bitmap is zeroed.
+    #[cold]
+    pub fn register_zone(
+        &mut self,
+        base_phys: u64,
+        page_count: u32,
+    ) -> Result<usize, KernelErrorCode> {
+        let zidx = self.zone_count as usize;
+        let end = base_phys
+            .checked_add(u64::from(page_count) << 12)
+            .ok_or(KernelErrorCode::Overrun)?;
+        if zidx >= MAX_ZONES || base_phys == 0 || (base_phys & 0xFFF) != 0 || page_count == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let mut i = 0usize;
+        while i < zidx {
+            if base_phys < self.zones[i].end_phys() && self.zones[i].base_phys < end {
+                return Err(KernelErrorCode::ProviderConflict);
+            }
+            i += 1;
+        }
+        self.zones[zidx] = PhysZoneMeta {
+            base_phys,
+            total_pages: page_count,
+            used_pages: 0,
+        };
+        self.zone_count = (zidx + 1) as u8;
+        let tot = self.total_pages.saturating_add(page_count);
+        self.total_pages = tot;
+        self.rescue_reserve_pages = (tot >> 5)
+            .clamp(ZONE_MIN_RESCUE_RESERVE_PAGES, ZONE_MAX_RESCUE_RESERVE_PAGES)
+            .min(tot >> 2);
+        self.default_domain_quota = (tot >> 1).max(128).min(tot);
+        Ok(zidx)
+    }
+
+    #[cold]
+    pub fn set_domain_quota(
+        &mut self,
+        domain_id: u16,
+        quota_pages: u32,
+    ) -> Result<(), KernelErrorCode> {
+        let slot = self.find_domain_slot(domain_id, true);
+        if slot >= MAX_DOMAINS {
+            return Err(KernelErrorCode::CapTableFull);
+        }
+        self.dom_quota[slot] = quota_pages.max(1);
+        Ok(())
+    }
+
+    fn find_domain_slot(&mut self, domain_id: u16, create: bool) -> usize {
+        let (mut i, mut free) = (0usize, MAX_DOMAINS);
+        while i < MAX_DOMAINS {
+            let q = self.dom_quota[i];
+            if q > 0 && self.dom_ids[i] == domain_id {
+                return i;
+            }
+            if q == 0 && free == MAX_DOMAINS {
+                free = i;
+            }
+            i += 1;
+        }
+        if !create || free >= MAX_DOMAINS {
+            return MAX_DOMAINS;
+        }
+        self.dom_ids[free] = domain_id;
+        self.dom_used[free] = 0;
+        self.dom_quota[free] = self.default_domain_quota.max(128);
+        free
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn pressure_level(&self) -> MemoryPressureLevel {
+        if self.total_pages == 0 {
+            return MemoryPressureLevel::Critical;
+        }
+        let free = self.free_pages();
+        if free <= self.rescue_reserve_pages || free <= (self.total_pages >> 3) {
+            MemoryPressureLevel::Critical
+        } else if free <= (self.total_pages >> 2) {
+            MemoryPressureLevel::Elevated
+        } else {
+            MemoryPressureLevel::Normal
+        }
+    }
+
+    #[must_use]
+    pub const fn stats(&self) -> DynamicPoolStats {
+        DynamicPoolStats {
+            total_pages: self.total_pages,
+            used_pages: self.used_pages,
+            free_pages: self.free_pages(),
+            quarantined_pages: self.quarantined_pages,
+            zone_count: self.zone_count,
+            double_free_rejects: self.double_free_rejects,
+            quota_rejects: self.quota_rejects,
+            rescue_reserve_pages: self.rescue_reserve_pages,
+            pressure: self.pressure_level(),
+        }
+    }
+
+    #[inline]
+    pub fn record_quarantine(&mut self) {
+        self.quarantined_pages = self.quarantined_pages.saturating_add(1);
+    }
+
+    /// Allocate `count` physically contiguous 4 KiB frames charged against `domain_id`.
+    pub fn alloc_contiguous_for<B: ZoneBitmapAccess>(
+        &mut self,
+        bm: &mut B,
+        domain_id: u16,
+        count: usize,
+    ) -> Result<FrameId, KernelErrorCode> {
+        let need = count as u32;
+        if count == 0 || count > (u32::MAX as usize) || self.zone_count == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let is_rescue = domain_id == ZONE_RESCUE_DOMAIN_ID;
+        let free = self.free_pages();
+        if free < need || (!is_rescue && (free - need) < self.rescue_reserve_pages) {
+            self.quota_rejects = self.quota_rejects.saturating_add(1);
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        let dom_slot = if is_rescue {
+            MAX_DOMAINS
+        } else {
+            let idx = self.find_domain_slot(domain_id, true);
+            if idx >= MAX_DOMAINS {
+                return Err(KernelErrorCode::CapTableFull);
+            }
+            if self.dom_used[idx].saturating_add(need) > self.dom_quota[idx] {
+                self.quota_rejects = self.quota_rejects.saturating_add(1);
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            idx
+        };
+        let zcount = (self.zone_count as usize).min(MAX_ZONES);
+        let mut zidx = 0usize;
+        while zidx < zcount {
+            if self.zones[zidx].free_pages() >= need {
+                let total = self.zones[zidx].total_pages;
+                let (mut p, mut run_start, mut run_len) = (0u32, 0u32, 0u32);
+                while p < total {
+                    let bits = bm.word_load(zidx, (p >> 6) as usize);
+                    if bits == u64::MAX {
+                        p = (p & !63).wrapping_add(64);
+                        run_len = 0;
+                        continue;
+                    }
+                    if ((bits >> (p & 63)) & 1) == 0 {
+                        if run_len == 0 {
+                            run_start = p;
+                        }
+                        run_len += 1;
+                        if run_len >= need {
+                            let mut q = run_start;
+                            while q < run_start + need {
+                                let wi = (q >> 6) as usize;
+                                bm.word_store(
+                                    zidx,
+                                    wi,
+                                    bm.word_load(zidx, wi) | (1u64 << (q & 63)),
+                                );
+                                q += 1;
+                            }
+                            self.zones[zidx].used_pages += need;
+                            self.used_pages += need;
+                            if dom_slot < MAX_DOMAINS {
+                                self.dom_used[dom_slot] += need;
+                            }
+                            return Ok(FrameId(
+                                self.zones[zidx].base_phys + (u64::from(run_start) << 12),
+                            ));
+                        }
+                    } else {
+                        run_len = 0;
+                    }
+                    p += 1;
+                }
+            }
+            zidx += 1;
+        }
+        Err(KernelErrorCode::QuotaExceeded)
+    }
+
+    /// Free one verified frame back to its owning zone (rejects double-free or foreign phys).
+    #[cold]
+    pub fn free_frame_for<B: ZoneBitmapAccess>(
+        &mut self,
+        bm: &mut B,
+        domain_id: u16,
+        frame: FrameId,
+        scrubbed: bool,
+    ) -> bool {
+        if !scrubbed || frame.0 == 0 || (frame.0 & 0xFFF) != 0 {
+            return false;
+        }
+        let zcount = (self.zone_count as usize).min(MAX_ZONES);
+        let mut zidx = 0usize;
+        while zidx < zcount {
+            let base = self.zones[zidx].base_phys;
+            if frame.0 >= base {
+                let p64 = (frame.0 - base) >> 12;
+                if p64 < u64::from(self.zones[zidx].total_pages) {
+                    let p = p64 as u32;
+                    let (w, b) = ((p >> 6) as usize, p & 63);
+                    let bits = bm.word_load(zidx, w);
+                    if ((bits >> b) & 1) == 0 {
+                        self.double_free_rejects = self.double_free_rejects.saturating_add(1);
+                        return false;
+                    }
+                    bm.word_store(zidx, w, bits & !(1u64 << b));
+                    self.zones[zidx].used_pages = self.zones[zidx].used_pages.saturating_sub(1);
+                    self.used_pages = self.used_pages.saturating_sub(1);
+                    if domain_id != ZONE_RESCUE_DOMAIN_ID {
+                        let idx = self.find_domain_slot(domain_id, false);
+                        if idx < MAX_DOMAINS {
+                            self.dom_used[idx] = self.dom_used[idx].saturating_sub(1);
+                        }
+                    }
+                    return true;
+                }
+            }
+            zidx += 1;
+        }
+        false
+    }
+
+    /// External fragmentation (`0..=1000` permille) from largest contiguous free run vs total free.
+    #[must_use]
+    pub fn fragmentation_permille<B: ZoneBitmapAccess>(&self, bm: &B) -> u16 {
+        let free = self.free_pages();
+        if free <= 1 {
+            return 0;
+        }
+        let mut best_run = 0u32;
+        for (zidx, zone) in self.zones.iter().enumerate().take(self.zone_count as usize) {
+            let (total, words, mut cur) = (zone.total_pages, zone.bitmap_words(), 0u32);
+            for w in 0..words {
+                let (bits, base_p) = (bm.word_load(zidx, w as usize), w.saturating_mul(64));
+                if bits == 0 && base_p.saturating_add(64) <= total {
+                    cur = cur.saturating_add(64);
+                    best_run = best_run.max(cur);
+                } else if bits == u64::MAX {
+                    cur = 0;
+                } else {
+                    for b in 0..total.saturating_sub(base_p).min(64) {
+                        cur = if ((bits >> b) & 1) == 0 {
+                            cur.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        best_run = best_run.max(cur);
+                    }
+                }
+            }
+        }
+        (((free.saturating_sub(best_run) as u64).saturating_mul(1000)) / (free as u64)).min(1000)
+            as u16
+    }
+}

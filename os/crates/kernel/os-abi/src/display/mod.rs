@@ -1,5 +1,6 @@
 //! Display geometry, color isolation palettes, compositor layers, surface leases, and streaming.
 
+pub mod anim_curve;
 pub mod color_abi;
 pub mod compositor_abi;
 pub mod display_abi;

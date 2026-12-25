@@ -1,0 +1,260 @@
+//! Ring 0 CPL3 syscall authorization, realm enforcement, and waitset dispatch (`#![cfg(target_os = "none")]`).
+
+#![cfg(target_os = "none")]
+
+use os_abi::async_abi::{WaitInterestMask, WaitWakeReason};
+use os_abi::console_shm::{
+    KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP, KERN_WAIT_FLAG_COMMIT_DIRTY,
+    SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_WATCHDOG_TICK,
+};
+use os_abi::constants::{KERN_TAG_KERNEL_WATCHDOG_RERENDER_OK, KERN_TAG_SYSD_HALT_AUTHORIZED};
+use os_abi::operation_abi::ProcessRealm;
+use os_abi::syscall_abi::ClosedSyscallOp;
+use os_arch_x86_64::cpu::PerCpuArea;
+use os_arch_x86_64::trap::TrapFrame;
+use os_tcb::ipc::SyscallRealmPolicy;
+use os_tcb::sched::ProcessSlotState;
+
+use crate::boot::arch_bringup::log_com1;
+use crate::drivers::driver_slots::{crash_driver_slot, handle_driver_grant_bind};
+use crate::ipc::portal_bridge as console_bridge;
+use crate::proc::context_switch::proc_table_ptr;
+use crate::proc::cpl3_table::{
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_SYSD, WAKE_KEEP_RAX, exit_to_kernel_start,
+    reject_escalation,
+};
+use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
+
+#[cold]
+#[inline(never)]
+fn maybe_log_watchdog_rerender(st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
+    if !st.logged_watchdog_ok && console_bridge::is_watchdog_rerender_acked() {
+        st.logged_watchdog_ok = true;
+        log_com1(KERN_TAG_KERNEL_WATCHDOG_RERENDER_OK);
+    }
+}
+
+#[inline(never)]
+fn wait_and_account(
+    st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
+    slot: usize,
+    interest: WaitInterestMask,
+    sample_mem: bool,
+) -> (u64, os_abi::async_abi::WaitWakeOutcome) {
+    let (pushed, outcome, hlt_ticks) = waitset::wait_until_event_or_deadline(
+        slot,
+        st.focused_user_slot,
+        interest,
+        IDLE_WATCHDOG_DEADLINE_TICKS,
+    );
+    if hlt_ticks > 0 {
+        let prev = st.timer_irq_count;
+        st.timer_irq_count = prev.saturating_add(hlt_ticks);
+        st.idle_hlt_cycles = st.idle_hlt_cycles.saturating_add(1);
+        if sample_mem && (prev >> 4) != (st.timer_irq_count >> 4) {
+            console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Periodic);
+        }
+    }
+    (pushed, outcome)
+}
+
+/// Handle a CPL3 syscall under hardware-isolated Multi-CPL3 (`SYSD` / `CONSOLE` / `BLKDRV`).
+pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bool {
+    // SAFETY: Single-core BSP syscall handler (`IF=0`).
+    let st = unsafe { &mut *proc_table_ptr() };
+    if !st.active {
+        return false;
+    }
+    let op = frame.rax;
+    let caller_pid = percpu.active_pid;
+    let caller_domain = percpu.active_domain_id;
+    let Some(caller_realm) = os_tcb::sched::validate_cpl3_caller_realm(percpu.active_realm) else {
+        reject_escalation(st, frame, percpu);
+        return true;
+    };
+
+    if op == KERN_USER_EXIT_SYSCALL_OP {
+        if frame.rdi == KERN_USER_EXIT_POWER_HALT {
+            if SyscallRealmPolicy::authorize_power_halt(caller_realm).is_err() {
+                reject_escalation(st, frame, percpu);
+                return true;
+            }
+            log_com1(KERN_TAG_SYSD_HALT_AUTHORIZED);
+            exit_to_kernel_start(st.kernel_pml4_phys, KERN_USER_EXIT_POWER_HALT);
+            return true;
+        }
+        let active = st.active_slot;
+        if st.is_user_workload_slot(active) {
+            maybe_log_watchdog_rerender(st);
+            let tick = st.timer_irq_count;
+            let _ = st.latch_slot_exit_flag(
+                active,
+                caller_pid,
+                caller_domain,
+                0,
+                frame.rdi as i32,
+                tick,
+            );
+            console_bridge::record_proc_exited(caller_domain, caller_pid, frame.rdi as u32);
+            crate::proc::cpl3_table::release_user_slot_ephemeral(st, active, caller_pid);
+            if let Some(slot) = st.hot.get_mut(active) {
+                slot.state = ProcessSlotState::Empty;
+            }
+            st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_RING2_EXITED, percpu);
+        } else if st.is_driver_slot(active) {
+            crash_driver_slot(st, active, 0);
+            waitset::clear_slot(active);
+            st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_DRIVER_FAULT, percpu);
+        } else if active == SLOT_SYSD && caller_realm == ProcessRealm::GovernanceControl {
+            exit_to_kernel_start(st.kernel_pml4_phys, frame.rdi);
+        } else {
+            reject_escalation(st, frame, percpu);
+        }
+        return true;
+    }
+
+    let Some(cop) = ClosedSyscallOp::from_u64(op) else {
+        frame.rax = u64::MAX;
+        return true;
+    };
+    let is_focus_switch = matches!(cop, ClosedSyscallOp::InputQueueOp);
+    if SyscallRealmPolicy::authorize_syscall(caller_realm, cop, None, is_focus_switch).is_err() {
+        reject_escalation(st, frame, percpu);
+        return true;
+    }
+
+    match cop {
+        ClosedSyscallOp::ClockRead => {
+            // SAFETY: `RDTSC` is architecturally available on x86_64 with no memory side effects.
+            frame.rax = unsafe { core::arch::x86_64::_rdtsc() }.max(1);
+        }
+        ClosedSyscallOp::PreAuthBatchSubmit => {
+            frame.rax = console_bridge::handle_preauth_batch_submit(
+                caller_realm,
+                frame.rdi as u32,
+                frame.rsi as u32,
+                frame.rdx as u32,
+            );
+        }
+        ClosedSyscallOp::SurfaceCommitOp => {
+            frame.rax = console_bridge::handle_surface_commit(caller_pid, caller_realm, frame.rdi);
+        }
+        ClosedSyscallOp::InputQueueOp => {
+            if frame.rsi == u64::MAX {
+                let _ = st.cycle_window_focus_slot();
+            } else if frame.rsi != 0 {
+                let _ = st.set_window_focus_slot(frame.rsi as usize);
+            }
+            frame.rax = console_bridge::handle_input_focus_bump(frame.rdi);
+        }
+        ClosedSyscallOp::DriverGrantBind => handle_driver_grant_bind(st, frame, percpu),
+        ClosedSyscallOp::ProcLifecycleOp => {
+            frame.rax = crate::proc::proc_lifecycle::handle_proc_lifecycle_op(st, frame);
+        }
+        ClosedSyscallOp::ServiceBindChannel => {
+            frame.rax = console_bridge::handle_service_bind_channel(
+                caller_realm,
+                frame.rdi as u16,
+                frame.rsi as u32,
+                frame.rdx as u32,
+                frame.r10 as u16,
+            );
+        }
+        ClosedSyscallOp::IdlChannelCall => {
+            let active = st.active_slot;
+            if st.is_user_workload_slot(active) {
+                st.last_user_slot = active;
+                let rc = console_bridge::prepare_idl_handoff(
+                    frame.rdi as u16,
+                    frame.rsi as u32,
+                    frame.r10 as u32,
+                    caller_pid,
+                    caller_realm,
+                );
+                frame.rax = rc;
+                if rc == 0 {
+                    let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::IPC);
+                    st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_IDL_REQUEST, percpu);
+                }
+            } else {
+                frame.rax = u64::MAX;
+            }
+        }
+        ClosedSyscallOp::UserWaitNotify => match st.active_slot {
+            SLOT_SYSD => {
+                let pending = core::mem::take(&mut st.last_user_slot);
+                let has_exit = st.exit_latch.pending_mask != 0;
+                let has_upcall = console_bridge::has_pending_ring1_work(false);
+                if frame.rdi != 0 && (has_exit || has_upcall) {
+                    frame.rax = if has_exit {
+                        SYSD_WAKE_RING2_EXITED
+                    } else {
+                        SYSD_WAKE_WATCHDOG_TICK
+                    };
+                    return true;
+                }
+                let target = if frame.rdi == 0 {
+                    None
+                } else if pending > 0 && st.is_workload_runnable(pending) {
+                    Some(pending)
+                } else if st.is_workload_runnable(st.focused_user_slot) {
+                    Some(st.focused_user_slot)
+                } else {
+                    st.resolve_resume_user_slot(0)
+                };
+                if let Some(target) = target {
+                    waitset::clear_slot(target);
+                    st.voluntary_yields = st.voluntary_yields.saturating_add(1);
+                    st.switch_to_slot(frame, target, WAKE_KEEP_RAX, percpu);
+                } else {
+                    const SYSD_WAIT: WaitInterestMask = WaitInterestMask::INPUT
+                        .union(WaitInterestMask::IPC)
+                        .union(WaitInterestMask::UPCALL)
+                        .union(WaitInterestMask::TIMER);
+                    let (pushed, _) = wait_and_account(st, SLOT_SYSD, SYSD_WAIT, false);
+                    frame.rax = if frame.rdi == 0 { pushed } else { 0 };
+                }
+            }
+            s if st.is_driver_slot(s) => {
+                frame.rax = 0;
+                let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::DRIVER_IRQ);
+                st.voluntary_yields = st.voluntary_yields.saturating_add(1);
+                st.switch_to_slot(frame, SLOT_SYSD, 0, percpu);
+            }
+            active => {
+                if (frame.rdi & KERN_WAIT_FLAG_COMMIT_DIRTY) != 0 {
+                    let _ = console_bridge::handle_surface_commit(
+                        caller_pid,
+                        caller_realm,
+                        u64::MAX & !os_abi::constants::SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY,
+                    );
+                }
+                maybe_log_watchdog_rerender(st);
+                if active != st.focused_user_slot && st.is_workload_runnable(st.focused_user_slot) {
+                    frame.rax = 0;
+                    st.switch_to_slot(frame, st.focused_user_slot, WAKE_KEEP_RAX, percpu);
+                    return true;
+                }
+                const USER_WAIT: WaitInterestMask = WaitInterestMask::INPUT
+                    .union(WaitInterestMask::UPCALL)
+                    .union(WaitInterestMask::STORAGE_WATCH)
+                    .union(WaitInterestMask::TIMER);
+                let (pushed, outcome) = wait_and_account(st, active, USER_WAIT, true);
+                if active < MAX_CPL3_SLOTS {
+                    st.hot[active].slice_ticks = 0;
+                }
+                if outcome.reason == WaitWakeReason::UpcallReady
+                    || console_bridge::has_pending_ring1_work(true)
+                    || (pushed == 0 && outcome.reason == WaitWakeReason::TimerExpired)
+                {
+                    frame.rax = 0;
+                    st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
+                } else {
+                    frame.rax = pushed;
+                }
+            }
+        },
+        _ => frame.rax = u64::MAX,
+    }
+    true
+}

@@ -246,8 +246,7 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         if ctx.operation_id != OP_IDL_SCHEMA_INSPECT {
             return Ok(false);
         }
-        let verb = crate::boot::services::read_arg_str(ctx.wire_args, 1)?
-            .ok_or(KernelErrorCode::InvalidField)?;
+        let verb = crate::boot::services::read_req_str(ctx.wire_args, 1)?;
         let c = self
             .registry
             .lookup_by_name(verb)

@@ -9,27 +9,22 @@ use os_abi::constants::{
     OP_DEVMGR_DEV_INSPECT, OP_DEVMGR_DRV_LIST, OP_GOV_AUDIT_TAIL, OP_GOV_SETTINGS_GET,
     OP_INPUT_DEVICE_STAT, OP_PROCMGR_PROC_INSPECT,
 };
-use os_abi::device_abi::{DeviceDesc, DriverClassCluster};
+use os_abi::device_abi::DriverClassCluster;
 use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::IdlResultTable;
 use os_abi::operation_abi::PlanLifecyclePhase;
-use os_abi::proc_snapshot::ProcessTableView;
-use os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot;
-use os_abi::system_settings::{
-    SCHED_PROFILE_LOW_LATENCY_INPUT, SCHED_PROFILE_THROUGHPUT, SystemSettingsBlob,
-};
-use os_svc_bus::{OperationReceiptLedger, QueryContext};
-use os_svc_compositor::CompositorStatsSnapshot;
-use os_svc_devmgr::DriverClusterRegistry;
-use os_svc_procmgr::SystemSessionController;
+use os_abi::system_settings::{SCHED_PROFILE_LOW_LATENCY_INPUT, SCHED_PROFILE_THROUGHPUT};
+use os_svc_bus::QueryContext;
 
-use crate::boot::services::{read_arg_str, read_arg_u64};
+use crate::SysdRuntimeState;
+
+use crate::boot::services::{read_arg_u64, read_req_u64};
 use crate::providers::telemetry::{
-    DOM_COMP, DOM_DEVMGR, DOM_DISP, DOM_GOV, DOM_PROCMGR, DOM_SCHED, match_ascii_choice,
-    push_kv_bool, push_kv_bool_packed, push_kv_bytes, push_kv_hex32, push_kv_text,
-    push_kv_text_packed, push_kv_u64, push_kv_u64_packed, reset_kv_table,
+    DOM_COMP, DOM_DEVMGR, DOM_DISP, DOM_GOV, DOM_PROCMGR, DOM_SCHED, push_kv_bool,
+    push_kv_bool_packed, push_kv_bytes, push_kv_hex32, push_kv_text, push_kv_text_packed,
+    push_kv_u64, push_kv_u64_packed, read_choice_arg, reset_kv_table,
 };
 
 const DRV_COLS: &[u8] = b"UID\x0aCLUSTER\x0cDRIVER\x0cTIER\x08POLICY\x0aSTATE\x0bEPOCH\x06";
@@ -65,22 +60,8 @@ fn phase_label(ph: PlanLifecyclePhase) -> &'static str {
 
 /// Unified read-only query provider for the 10 extended zero-mock production commands (`pidx = 6`).
 pub struct ExtendedQueryProvider<'a> {
+    pub state: &'a SysdRuntimeState,
     pub status: &'a KernelFastStatusSnapshot,
-    pub rt: &'a KernelRuntimeTelemetrySnapshot,
-    pub platform_config: &'a os_abi::sys_config::OsSystemConfigBlob,
-    pub settings: &'a SystemSettingsBlob,
-    pub drv_registry: &'a DriverClusterRegistry<24>,
-    pub hw_devices: &'a [DeviceDesc],
-    pub proc_view: &'a ProcessTableView,
-    pub session: &'a SystemSessionController,
-    pub comp: CompositorStatsSnapshot,
-    pub receipts: &'a OperationReceiptLedger<32>,
-    pub upcalls_drained: u64,
-    pub focus_gen: u64,
-    pub async_approvals: &'a os_svc_governance::PendingAsyncApprovalQueue<8>,
-    pub notifications: &'a [os_abi::public_notify::SystemNotificationRecord],
-    pub sys_log: &'a os_abi::process::sys_log::DualTierSystemLog<64, 32>,
-    pub persisted_anomalies: &'a [os_abi::process::sys_log::AnomalyLogRecord],
 }
 
 impl ExtendedQueryProvider<'_> {
@@ -99,22 +80,16 @@ impl ExtendedQueryProvider<'_> {
             OP_COMPOSITOR_DISPLAY_INFO => self.query_display_info(out),
             OP_PROCMGR_PROC_INSPECT => self.query_proc_inspect(ctx, out),
             _ => {
-                return crate::providers::gov_ops::GovAsyncDiagQueryProvider {
-                    async_approvals: self.async_approvals,
-                    notifications: self.notifications,
-                    sys_log: self.sys_log,
-                    persisted_anomalies: self.persisted_anomalies,
-                }
-                .query(ctx, out);
+                return crate::providers::gov_ops::GovAsyncDiagQueryProvider { state: self.state }
+                    .query(ctx, out);
             }
         }?;
         Ok(true)
     }
 
-    #[inline(never)]
     fn query_settings(&self, out: &mut IdlResultTable) -> Result<(), KernelErrorCode> {
-        let s = self.settings;
-        let pc = self.platform_config;
+        let s = &self.state.settings;
+        let pc = &self.state.platform_config;
         reset_kv_table(out, "SYSTEM SETTINGS (settings.get)");
         let theme = ConsoleThemePreset::from_u16(u16::from(s.theme_preset_id))
             .unwrap_or(ConsoleThemePreset::SlateDark)
@@ -163,7 +138,6 @@ impl ExtendedQueryProvider<'_> {
         Ok(())
     }
 
-    #[inline(never)]
     fn query_audit_tail(
         &self,
         ctx: &QueryContext<'_>,
@@ -177,7 +151,7 @@ impl ExtendedQueryProvider<'_> {
             }
         };
         let mut pushed = 0usize;
-        self.receipts.for_each_active(|rec| {
+        self.state.receipts.for_each_active(|rec| {
             if pushed >= limit {
                 return false;
             }
@@ -198,7 +172,7 @@ impl ExtendedQueryProvider<'_> {
                 u64::from(DOMAIN_GOV),
                 0,
                 "idle",
-                self.upcalls_drained,
+                self.state.upcalls_drained,
                 self.status.ticks_executed,
             );
         }
@@ -210,20 +184,16 @@ impl ExtendedQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
-        let cluster_filter = if let Some(s) = read_arg_str(ctx.wire_args, 1)? {
-            match match_ascii_choice(
-                s,
-                "all|boot_core|input_hid|display_gpu|storage_block|platform_bus|accel_net",
-            ) {
-                Some(0) => None,
-                Some(idx) => DriverClassCluster::from_u8((idx - 1) as u8),
-                None => return Err(KernelErrorCode::InvalidField),
-            }
-        } else {
-            None
+        let cluster_filter = match read_choice_arg(
+            ctx.wire_args,
+            1,
+            "all|boot_core|input_hid|display_gpu|storage_block|platform_bus|accel_net",
+        )? {
+            None | Some(0) => None,
+            Some(idx) => DriverClassCluster::from_u8((idx - 1) as u8),
         };
         out.reset_with_packed_columns(b"DRIVER REGISTRY", DRV_COLS);
-        for ent in self.drv_registry.active_slice() {
+        for ent in self.state.drv_registry.active_slice() {
             if let Some(cf) = cluster_filter
                 && ent.cluster != cf
             {
@@ -247,9 +217,9 @@ impl ExtendedQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
-        let uid = read_arg_u64(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)? as u32;
-        let dev = self
-            .hw_devices
+        let uid = read_req_u64(ctx.wire_args, 1)? as u32;
+        let hw_n = usize::from(self.state.hw_device_count).min(self.state.hw_devices.len());
+        let dev = self.state.hw_devices[..hw_n]
             .iter()
             .find(|d| d.device_uid == uid)
             .ok_or(KernelErrorCode::ResourceNotFound)?;
@@ -275,7 +245,7 @@ impl ExtendedQueryProvider<'_> {
             false,
         );
         push_kv_bytes(out, "bar0_len", u64::from(dev.bar0_len), DOM_DEVMGR);
-        if let Some(ent) = self.drv_registry.lookup(uid) {
+        if let Some(ent) = self.state.drv_registry.lookup(uid) {
             push_kv_text_packed(
                 out,
                 DOM_DEVMGR,
@@ -294,17 +264,18 @@ impl ExtendedQueryProvider<'_> {
     }
 
     fn query_input_status(&self, out: &mut IdlResultTable) -> Result<(), KernelErrorCode> {
-        let f = self.rt.input_transport_flags;
+        let st = self.state;
+        let f = st.runtime_telem.input_transport_flags;
         reset_kv_table(out, "INPUT STATUS");
         push_kv_u64_packed(
             out,
             "ring1.input",
             "input_events_total|hotkey_hits|focus_generation|focused_pid",
             &[
-                u64::from(self.rt.input_events_total),
-                u64::from(self.rt.hotkey_hits),
-                self.focus_gen,
-                u64::from(self.session.focused_pid),
+                u64::from(st.runtime_telem.input_events_total),
+                u64::from(st.runtime_telem.hotkey_hits),
+                st.focus_gen,
+                u64::from(st.session.focused_pid),
             ],
             false,
         );
@@ -322,22 +293,24 @@ impl ExtendedQueryProvider<'_> {
         push_kv_text(
             out,
             "quick_menu_hotkey",
-            hotkey_mask_label(self.settings.hotkey_enable_mask),
+            hotkey_mask_label(st.settings.hotkey_enable_mask),
             DOM_GOV,
         );
         Ok(())
     }
 
     fn query_display_info(&self, out: &mut IdlResultTable) -> Result<(), KernelErrorCode> {
+        let st = self.state;
+        let comp = st.compositor.snapshot_stats();
         let m = DisplayScaleMetrics {
             fb_width: self.status.fb_width.max(1280),
             fb_height: self.status.fb_height.max(720),
-            canvas_ratio_permille: self.settings.canvas_ratio_permille,
-            window_w_permille: self.settings.window_w_permille,
-            window_h_permille: self.settings.window_h_permille,
-            ui_scale_x100: self.settings.ui_scale_x100,
+            canvas_ratio_permille: st.settings.canvas_ratio_permille,
+            window_w_permille: st.settings.window_w_permille,
+            window_h_permille: st.settings.window_h_permille,
+            ui_scale_x100: st.settings.ui_scale_x100,
         };
-        let layout = m.compute_layout(self.settings.bottom_bar_visible());
+        let layout = m.compute_layout(st.settings.bottom_bar_visible());
         reset_kv_table(out, "DISPLAY & SCALE (display.info)");
         push_kv_u64_packed(
             out,
@@ -347,7 +320,7 @@ impl ExtendedQueryProvider<'_> {
                 u64::from(self.status.fb_width),
                 u64::from(self.status.fb_height),
                 u64::from(m.effective_scale_factor()),
-                u64::from(self.settings.canvas_ratio_permille),
+                u64::from(st.settings.canvas_ratio_permille),
                 u64::from(layout.bottom_bar_rect.height),
                 u64::from(layout.work_area_rect.width),
                 u64::from(layout.work_area_rect.height),
@@ -359,17 +332,14 @@ impl ExtendedQueryProvider<'_> {
         push_kv_bool(
             out,
             "bottom_bar_visible",
-            self.settings.bottom_bar_visible(),
+            st.settings.bottom_bar_visible(),
             DOM_COMP,
         );
         push_kv_u64_packed(
             out,
             DOM_COMP,
             "active_layers|direct_blit_hits",
-            &[
-                u64::from(self.comp.active_layers),
-                self.comp.direct_blit_hits,
-            ],
+            &[u64::from(comp.active_layers), comp.direct_blit_hits],
             false,
         );
         Ok(())
@@ -380,9 +350,10 @@ impl ExtendedQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
-        let pid = read_arg_u64(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)? as u16;
+        let pid = read_req_u64(ctx.wire_args, 1)? as u16;
         let p = self
-            .proc_view
+            .state
+            .proc_snapshot
             .active_entries()
             .iter()
             .find(|e| e.pid == pid)
@@ -417,7 +388,7 @@ impl ExtendedQueryProvider<'_> {
         push_kv_bool(
             out,
             "is_focused",
-            self.session.focused_pid == p.pid,
+            self.state.session.focused_pid == p.pid,
             DOM_PROCMGR,
         );
         Ok(())

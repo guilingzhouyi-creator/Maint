@@ -8,36 +8,34 @@ use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::IdlResultTable;
 use os_abi::operation_abi::{DependencyNodeState, ResourceKind};
 use os_svc_bus::{
-    ApprovedActionBinding, HandlerContext, IdlSchemaRegistry, ServiceDispatchOutcome,
-    ServiceHandlerPort, T2ActionExecutorPort, WorkspaceDepSpec, WorkspaceManifest,
+    ApprovedActionBinding, HandlerContext, ServiceDispatchOutcome, ServiceHandlerPort,
+    T2ActionExecutorPort, WorkspaceDepSpec, WorkspaceManifest,
 };
-use os_svc_devmgr::DevMgrLoop;
 use os_svc_governance::{ConsumedApprovalPermit, Ring1ApprovalChannel};
 use os_svc_storage::MemoryVolumeTable;
 
-use crate::boot::services::{MsgWriter, read_arg_str};
+use crate::SysdRuntimeState;
+use crate::boot::services::{MsgWriter, read_req_str};
 
 /// Namespace domain T1 handler resolving declarative `WorkspaceManifest` profiles via live
 /// Ring 1 probes (`MemoryVolumeTable`, `IdlSchemaRegistry`, `DevMgrLoop`, `Ring1ApprovalChannel`).
-pub struct WorkspaceActivateHandler<'a, const CAP: usize = 64> {
+pub struct WorkspaceActivateHandler<'a> {
     pub manifests: &'a [WorkspaceManifest<'a>],
-    pub volumes: &'a MemoryVolumeTable<8, 16>,
-    pub registry: &'a IdlSchemaRegistry<CAP>,
-    pub approvals: &'a Ring1ApprovalChannel<8>,
-    pub dev_loop: &'a DevMgrLoop,
+    pub state: &'a SysdRuntimeState,
     pub status: &'a KernelFastStatusSnapshot,
 }
 
-impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
+impl WorkspaceActivateHandler<'_> {
     fn probe_live_dep(&self, dep: &WorkspaceDepSpec, session_id: u32) -> DependencyNodeState {
-        if self
+        let st = self.state;
+        if st
             .approvals
             .has_pending_for(session_id, 0, dep.resource_id as u32)
         {
             return DependencyNodeState::ApprovalRequired;
         }
         match dep.kind {
-            ResourceKind::Volume => match self.volumes.inspect_volume_by_id(dep.resource_id) {
+            ResourceKind::Volume => match st.volumes.inspect_volume_by_id(dep.resource_id) {
                 None => DependencyNodeState::Missing,
                 Some(v) if !v.online => DependencyNodeState::Pending,
                 Some(v) if dep.generation != 0 && v.generation != dep.generation => {
@@ -46,7 +44,7 @@ impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
                 Some(_) => DependencyNodeState::Ready,
             },
             ResourceKind::Mount => {
-                if self.volumes.has_active_mount(dep.resource_id) {
+                if st.volumes.has_active_mount(dep.resource_id) {
                     DependencyNodeState::Ready
                 } else {
                     DependencyNodeState::Missing
@@ -56,7 +54,7 @@ impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
                 let hi = (dep.resource_id >> 32) as u16;
                 let dom = if hi != 0 { hi } else { dep.resource_id as u16 };
                 let op = dep.resource_id as u32;
-                if let Some(c) = self.registry.lookup_by_id(dom, op) {
+                if let Some(c) = st.registry.lookup_by_id(dom, op) {
                     if dep.required_interface_ver != 0
                         && c.contract_version < dep.required_interface_ver
                     {
@@ -80,12 +78,12 @@ impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
             ResourceKind::Device
                 if self.status.devices_online > 0
                     && (u64::from(self.status.devices_online) >= dep.resource_id
-                        || self.dev_loop.ticks_executed() > 0) =>
+                        || st.dev_loop.ticks_executed() > 0) =>
             {
                 DependencyNodeState::Ready
             }
             ResourceKind::Namespace
-                if dep.generation == 0 || self.volumes.namespace_version() >= dep.generation =>
+                if dep.generation == 0 || st.volumes.namespace_version() >= dep.generation =>
             {
                 DependencyNodeState::Ready
             }
@@ -99,20 +97,14 @@ impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
 }
 
 fn dep_state_tag(st: DependencyNodeState) -> &'static str {
-    match st {
-        DependencyNodeState::Ready => "ready",
-        DependencyNodeState::Missing => "missing",
-        DependencyNodeState::Incompatible => "incompatible",
-        DependencyNodeState::Pending => "pending",
-        DependencyNodeState::Unknown => "unknown",
-        DependencyNodeState::ApprovalRequired => "approval-required",
-        DependencyNodeState::Denied => "denied",
-        DependencyNodeState::Conflict => "conflict",
-        DependencyNodeState::Stale => "stale",
-    }
+    crate::providers::telemetry::nth_pipe_key(
+        "ready|missing|incompatible|pending|unknown|approval-required|denied|conflict|stale",
+        st as usize,
+    )
+    .unwrap_or("unknown")
 }
 
-impl<const CAP: usize> ServiceHandlerPort for WorkspaceActivateHandler<'_, CAP> {
+impl ServiceHandlerPort for WorkspaceActivateHandler<'_> {
     fn domain_id(&self) -> u16 {
         DOMAIN_NS
     }
@@ -126,7 +118,7 @@ impl<const CAP: usize> ServiceHandlerPort for WorkspaceActivateHandler<'_, CAP> 
         if ctx.operation_id != OP_NS_WORKSPACE_ACTIVATE {
             return Ok(None);
         }
-        let name = read_arg_str(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)?;
+        let name = read_req_str(ctx.wire_args, 1)?;
         let manifest = self
             .manifests
             .iter()
@@ -144,14 +136,12 @@ impl<const CAP: usize> ServiceHandlerPort for WorkspaceActivateHandler<'_, CAP> 
             }
         }
         let runnable = blocker_count == 0;
-        let prefix = match (ctx.is_preview(), runnable) {
-            (true, true) => "workspace.activate PREVIEW READY: ",
-            (true, false) => "workspace.activate PREVIEW BLOCKED: ",
-            (false, true) => "workspace.activate READY: ",
-            (false, false) => "workspace.activate BLOCKED: ",
-        };
         let mut w = MsgWriter::new();
-        w.s(prefix)
+        w.s("workspace.activate ");
+        if ctx.is_preview() {
+            w.s("PREVIEW ");
+        }
+        w.s(if runnable { "READY: " } else { "BLOCKED: " })
             .s(manifest.name)
             .s(" (blockers=")
             .u(blocker_count as u64);

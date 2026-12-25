@@ -8,33 +8,21 @@ use os_abi::constants::{
     OP_GOV_SETTINGS_SET, OP_PROCMGR_PROC_TERMINATE, OP_PROCMGR_SCHED_POLICY,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot;
 use os_abi::system_settings::{
     SETTINGS_FLAG_COMPACT_AGENT_OUTPUT, SETTINGS_FLAG_DEV_PROFILE_ACTIVE, SystemSettingsBlob,
 };
 use os_svc_bus::{HandlerContext, ServiceDispatchOutcome};
-use os_svc_devmgr::DriverClusterRegistry;
-use os_svc_governance::PendingAsyncApprovalQueue;
-use os_svc_procmgr::SystemSessionController;
 
-use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_bool, read_arg_str, read_arg_u64};
+use crate::SysdRuntimeState;
+use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_bool, read_arg_u64, read_req_u64};
 use crate::providers::ops_ext::sched_profile_label;
 use crate::providers::session_provider::{PendingSessionAction, msg_ok as msg_out};
-use crate::providers::telemetry::match_ascii_choice;
+use crate::providers::telemetry::read_choice_arg;
 
 /// Unified T1 mutation handler for the 6 extended production commands (`handler_idx = 6`).
 pub struct ExtendedMutHandler<'a> {
-    pub settings: &'a mut SystemSettingsBlob,
-    pub settings_dirty_persist: &'a mut bool,
-    pub drv_registry: &'a mut DriverClusterRegistry<24>,
-    pub session: &'a mut SystemSessionController,
-    pub pending: &'a mut PendingSessionAction,
-    pub active_theme_id: &'a mut u16,
     pub boot_dev_mode: bool,
-    pub rt: &'a KernelRuntimeTelemetrySnapshot,
-    pub async_approvals: &'a mut PendingAsyncApprovalQueue<8>,
-    pub pending_notify_dismiss_id: &'a mut Option<u32>,
-    pub storage_gen_epoch: u64,
+    pub state: &'a mut SysdRuntimeState,
 }
 
 impl ExtendedMutHandler<'_> {
@@ -62,20 +50,18 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let id = read_arg_u64(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)?;
-        let dec_s = read_arg_str(ctx.wire_args, 2)?.ok_or(KernelErrorCode::InvalidField)?;
-        let approve = match match_ascii_choice(dec_s, "approve|deny") {
-            Some(0) => true,
-            Some(1) => false,
-            _ => return Err(KernelErrorCode::InvalidField),
-        };
+        let id = read_req_u64(ctx.wire_args, 1)?;
+        let approve = read_choice_arg(ctx.wire_args, 2, "approve|deny")?
+            .ok_or(KernelErrorCode::InvalidField)?
+            == 0;
         if preview {
             return Ok(msg_out("PREVIEW approval.decide valid", false));
         }
-        let dec = self.async_approvals.decide(
+        let gen_ep = self.state.storage.blk_store.gen_epoch();
+        let dec = self.state.async_approvals.decide(
             id,
             approve,
-            self.storage_gen_epoch,
+            gen_ep,
             ctx.policy_epoch,
             ctx.now_tick,
         )?;
@@ -95,22 +81,23 @@ impl ExtendedMutHandler<'_> {
         if preview {
             return Ok(msg_out("PREVIEW notify.dismiss valid", false));
         }
-        *self.pending_notify_dismiss_id = Some(id);
+        self.state.pending_notify_dismiss_id = Some(id);
         Ok(fmt_msg_u64("NOTIFICATION DISMISSED id=", u64::from(id), ""))
     }
 
     #[inline(never)]
     fn commit_settings(&mut self, mut next: SystemSettingsBlob, sync_desktop: bool, persist: bool) {
-        next.settings_epoch = self.settings.settings_epoch.saturating_add(1).max(1);
+        let st = &mut *self.state;
+        next.settings_epoch = st.settings.settings_epoch.saturating_add(1).max(1);
         let sealed = next.normalized().seal();
-        *self.settings = sealed;
+        st.settings = sealed;
         if sync_desktop {
-            self.session.config.apply_settings_blob(&sealed);
-            *self.active_theme_id = u16::from(sealed.theme_preset_id);
-            *self.pending = PendingSessionAction::SyncDesktopConfig;
+            st.session.config.apply_settings_blob(&sealed);
+            st.active_theme_id = u16::from(sealed.theme_preset_id);
+            st.pending_session_action = PendingSessionAction::SyncDesktopConfig;
         }
         if persist {
-            *self.settings_dirty_persist = true;
+            st.settings_dirty_persist = true;
         }
     }
 
@@ -119,29 +106,26 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let mut next = *self.settings;
-        if let Some(s) = read_arg_str(ctx.wire_args, 1)? {
-            next.theme_preset_id = match_ascii_choice(s, "slate-dark|midnight|high-contrast")
-                .ok_or(KernelErrorCode::InvalidField)? as u8;
+        let mut next = self.state.settings;
+        if let Some(i) = read_choice_arg(ctx.wire_args, 1, "slate-dark|midnight|high-contrast")? {
+            next.theme_preset_id = i as u8;
         }
-        if let Some(s) = read_arg_str(ctx.wire_args, 2)? {
-            next.hotkey_enable_mask = match match_ascii_choice(s, "both|super+x|alt+x") {
-                Some(0) => GLOBAL_HOTKEY_MASK_DEFAULT,
-                Some(1) => GLOBAL_HOTKEY_BIT_SUPER_X | GLOBAL_HOTKEY_BIT_ALT_TAB,
-                Some(2) => GLOBAL_HOTKEY_BIT_ALT_X | GLOBAL_HOTKEY_BIT_ALT_TAB,
-                _ => return Err(KernelErrorCode::InvalidField),
-            };
+        if let Some(i) = read_choice_arg(ctx.wire_args, 2, "both|super+x|alt+x")? {
+            const HK: [u32; 3] = [
+                GLOBAL_HOTKEY_MASK_DEFAULT,
+                GLOBAL_HOTKEY_BIT_SUPER_X | GLOBAL_HOTKEY_BIT_ALT_TAB,
+                GLOBAL_HOTKEY_BIT_ALT_X | GLOBAL_HOTKEY_BIT_ALT_TAB,
+            ];
+            next.hotkey_enable_mask = HK[i.min(2)];
         }
-        if let Some(s) = read_arg_str(ctx.wire_args, 3)? {
-            match match_ascii_choice(s, "prod|dev") {
-                Some(0) => next.flags &= !SETTINGS_FLAG_DEV_PROFILE_ACTIVE,
-                Some(1) => {
-                    if !self.boot_dev_mode {
-                        return Err(KernelErrorCode::PermissionDenied);
-                    }
-                    next.flags |= SETTINGS_FLAG_DEV_PROFILE_ACTIVE;
+        if let Some(i) = read_choice_arg(ctx.wire_args, 3, "prod|dev")? {
+            if i == 0 {
+                next.flags &= !SETTINGS_FLAG_DEV_PROFILE_ACTIVE;
+            } else {
+                if !self.boot_dev_mode {
+                    return Err(KernelErrorCode::PermissionDenied);
                 }
-                _ => return Err(KernelErrorCode::InvalidField),
+                next.flags |= SETTINGS_FLAG_DEV_PROFILE_ACTIVE;
             }
         }
         if let Some(v) = read_arg_u64(ctx.wire_args, 4)? {
@@ -150,11 +134,11 @@ impl ExtendedMutHandler<'_> {
             }
             next.canvas_ratio_permille = v as u16;
         }
-        if let Some(s) = read_arg_str(ctx.wire_args, 5)? {
-            match match_ascii_choice(s, "on|off") {
-                Some(0) => next.flags |= SETTINGS_FLAG_COMPACT_AGENT_OUTPUT,
-                Some(1) => next.flags &= !SETTINGS_FLAG_COMPACT_AGENT_OUTPUT,
-                _ => return Err(KernelErrorCode::InvalidField),
+        if let Some(i) = read_choice_arg(ctx.wire_args, 5, "on|off")? {
+            if i == 0 {
+                next.flags |= SETTINGS_FLAG_COMPACT_AGENT_OUTPUT;
+            } else {
+                next.flags &= !SETTINGS_FLAG_COMPACT_AGENT_OUTPUT;
             }
         }
         let persist = read_arg_bool(ctx.wire_args, 6)?.unwrap_or(false);
@@ -189,27 +173,24 @@ impl ExtendedMutHandler<'_> {
         preview: bool,
         is_bind: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let uid = read_arg_u64(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)? as u32;
+        let uid = read_req_u64(ctx.wire_args, 1)? as u32;
         if preview {
-            if self.drv_registry.lookup(uid).is_none() {
-                return Err(KernelErrorCode::ResourceNotFound);
-            }
-            return Ok(msg_out(
-                if is_bind {
-                    "PREVIEW drv.bind"
-                } else {
-                    "PREVIEW drv.quarantine"
-                },
-                false,
-            ));
-        }
-        if is_bind {
-            let _ = self.drv_registry.bind_device(uid)?;
-            Ok(msg_out("driver bound", true))
+            self.state
+                .drv_registry
+                .lookup(uid)
+                .ok_or(KernelErrorCode::ResourceNotFound)?;
+        } else if is_bind {
+            let _ = self.state.drv_registry.bind_device(uid)?;
         } else {
-            self.drv_registry.quarantine_device(uid)?;
-            Ok(msg_out("driver quarantined", true))
+            self.state.drv_registry.quarantine_device(uid)?;
         }
+        let (ws_ok, msg_s) = match (preview, is_bind) {
+            (true, true) => (false, "PREVIEW drv.bind"),
+            (true, false) => (false, "PREVIEW drv.quarantine"),
+            (false, true) => (true, "driver bound"),
+            (false, false) => (true, "driver quarantined"),
+        };
+        Ok(msg_out(msg_s, ws_ok))
     }
 
     fn handle_proc_terminate(
@@ -217,15 +198,15 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let pid = read_arg_u64(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)? as u16;
-        let Some(client) = self.session.find_client_by_pid(pid) else {
+        let pid = read_req_u64(ctx.wire_args, 1)? as u16;
+        let Some(client) = self.state.session.find_client_by_pid(pid) else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
         if client.is_desktop {
             return Err(KernelErrorCode::PermissionDenied);
         }
         if !preview {
-            *self.pending = PendingSessionAction::CloseClient(pid);
+            self.state.pending_session_action = PendingSessionAction::CloseClient(pid);
         }
         Ok(msg_out("terminating client", !preview))
     }
@@ -235,12 +216,11 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let s = read_arg_str(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)?;
-        let next_p = match_ascii_choice(s, "balanced|low-latency|throughput")
+        let next_p = read_choice_arg(ctx.wire_args, 1, "balanced|low-latency|throughput")?
             .ok_or(KernelErrorCode::InvalidField)? as u8;
         let persist = read_arg_bool(ctx.wire_args, 2)?.unwrap_or(false);
         if !preview {
-            let mut next = *self.settings;
+            let mut next = self.state.settings;
             next.sched_profile = next_p;
             self.commit_settings(next, false, persist);
         }
@@ -248,7 +228,7 @@ impl ExtendedMutHandler<'_> {
         w.s("sched.policy=")
             .s(sched_profile_label(next_p))
             .s(" boosts=")
-            .u(u64::from(self.rt.sched_wakeup_boosts));
+            .u(u64::from(self.state.runtime_telem.sched_wakeup_boosts));
         Ok(w.outcome(!preview))
     }
 }

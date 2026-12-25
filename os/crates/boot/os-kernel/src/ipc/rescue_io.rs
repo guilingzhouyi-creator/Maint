@@ -6,83 +6,50 @@
 use os_abi::constants::KERN_CONSOLE_SHM_RESCUE_DIAG_OFF;
 use os_abi::rescue_diag::{
     RESCUE_FLAG_QUARANTINED, RESCUE_FLAG_RECOVERABLE, RESCUE_FLAG_RESTARTED, RescueDiagClass,
-    RescueDiagnosticRecord, RescueDiagnosticRing, RescueHintCode, RescueLayer,
+    RescueDiagnosticRing, RescueHintCode, RescueLayer,
 };
 
-use crate::boot::arch_bringup::log_com1;
+use crate::boot::arch_bringup::{log_com1, write_com1_bytes};
+pub use crate::ipc::crash_xray::{pack_r0_dag_meta, record_r0_dag};
 
 /// Write a decimal (`hex_nibbles == 0`) or fixed-width uppercase hex `val` after `key` on COM1.
 #[cold]
 #[inline(never)]
 pub fn write_com1_u64(key: &[u8], mut val: u64, hex_nibbles: u8) {
-    let uart = os_arch_x86_64::Uart16550::com1();
-    for &b in key {
-        uart.write_byte(b);
-    }
-    let mut digits = [0u8; 20];
+    write_com1_bytes(key);
+    let mut digits = [0u8; 16];
     let mut n = 0usize;
-    let base = if hex_nibbles > 0 { 16u64 } else { 10u64 };
-    let min_n = usize::from(hex_nibbles).clamp(1, 16);
-    while n < digits.len() && (val != 0 || n < min_n) {
-        let d = (val % base) as u8;
-        digits[n] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
-        val /= base;
-        n += 1;
+    if hex_nibbles > 0 {
+        let min_n = usize::from(hex_nibbles).min(16);
+        while n < min_n {
+            let d = (val & 0xF) as u8;
+            digits[15 - n] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
+            val >>= 4;
+            n += 1;
+        }
+    } else {
+        let mut v = val as u32;
+        loop {
+            digits[15 - (n & 15)] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+            if v == 0 {
+                break;
+            }
+        }
     }
-    while n > 0 {
-        n -= 1;
-        uart.write_byte(digits[n]);
-    }
+    write_com1_bytes(&digits[16 - n.min(16)..]);
 }
 
-#[cold]
-fn emit_kv_str(key: &str, val: &str) {
-    log_com1(key);
-    log_com1(val);
-}
-
-/// Record a CRC32C-sealed Ring 0 diagnostic into Domain A `RescueDiagnosticRing` and emit a
-/// deterministic single-line `RESCUE_EVT ...` record on COM1 for AI-agent root-cause triage.
 #[cold]
 #[inline(never)]
-pub fn publish_rescue_diagnostic(portal_hhdm_va: u64, rec: &RescueDiagnosticRecord) {
-    if portal_hhdm_va == 0 {
-        return;
+pub(crate) fn emit_hex_list(prefix: &str, sep: &[u8], vals: &[u64]) {
+    log_com1(prefix);
+    let mut i = 0usize;
+    while i < vals.len() {
+        write_com1_u64(sep, vals[i], 16);
+        i += 1;
     }
-    let diag_va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_RESCUE_DIAG_OFF as u64);
-    // SAFETY: Domain A Page 0 (`1088..1664`) holds `RescueDiagnosticRing` under HHDM RW.
-    let r = unsafe { &*(diag_va as *const RescueDiagnosticRing) }.push_record(*rec);
-    const KEYS_PACKED: &[u8] =
-        b" dom=\0 pid=\0 asid=\0 err=\0 stage=\0 vec=\0 subj=0x\0 addr=0x\0 detail=\0 flags=0x\0";
-    const WIDTHS: [u8; 10] = [0, 0, 0, 0, 0, 0, 8, 16, 0, 8];
-    let vals: [u64; 10] = [
-        u64::from(r.domain_id),
-        u64::from(r.pid),
-        u64::from(r.asid),
-        u64::from(r.err_code),
-        u64::from(r.stage_id),
-        u64::from(r.fault_vector),
-        u64::from(r.subject_id as u32),
-        r.fault_addr,
-        u64::from(r.detail_code),
-        u64::from(r.flags),
-    ];
-    write_com1_u64(b"RESCUE_EVT seq=", u64::from(r.seq), 0);
-    emit_kv_str(" layer=", RescueLayer::from_u8(r.layer).label());
-    let (mut p, mut off) = (0usize, 0usize);
-    while p < 10 && off < KEYS_PACKED.len() {
-        let mut end = off;
-        while end < KEYS_PACKED.len() && KEYS_PACKED[end] != 0 {
-            end += 1;
-        }
-        if p == 3 {
-            emit_kv_str(" cls=", RescueDiagClass::from_u8(r.diag_class).label());
-        }
-        write_com1_u64(&KEYS_PACKED[off..end], vals[p], WIDTHS[p]);
-        off = end + 1;
-        p += 1;
-    }
-    emit_kv_str(" hint=", RescueHintCode::from_u16(r.hint_code).label());
     log_com1("\n");
 }
 
@@ -123,8 +90,8 @@ pub const fn pack_r0_diag(sub: u16, err: u16, pid: u16, slot: u8, sev: u8) -> u6
         | ((sev as u64) << 56)
 }
 
-/// Build and emit a structured CPL3 fault diagnostic (driver crash or Ring 2 exception),
-/// plus a deterministic `RESCUE_PT` X-Ray line (`cr3 pte rip`) on `#PF` for AI-agent triage.
+/// Build, commit, and emit a structured CPL3 fault diagnostic (driver crash or Ring 2 exception),
+/// plus a deterministic `RESCUE_PT` X-Ray line (`cr3 pte`) on `#PF` for AI-agent triage.
 #[cold]
 pub fn publish_cpl3_fault_diag(
     is_driver: bool,
@@ -133,54 +100,148 @@ pub fn publish_cpl3_fault_diag(
     frame: &os_arch_x86_64::trap::TrapFrame,
     fault_cr2: u64,
 ) {
-    const FAULT_PROFILES: [(u8, u8, u16, u8, u32, u16); 2] = [
-        (
-            RescueLayer::Ring2 as u8,
-            RescueDiagClass::CpuFault as u8,
-            os_abi::KernelErrorCode::InvalidRequest.as_u16(),
-            RESCUE_FLAG_RECOVERABLE | RESCUE_FLAG_RESTARTED,
-            0x02,
-            RescueHintCode::InspectFaultAddr as u16,
-        ),
-        (
-            RescueLayer::Driver as u8,
-            RescueDiagClass::DriverCrash as u8,
-            os_abi::KernelErrorCode::InternalCorruption.as_u16(),
+    let portal_va = crate::ipc::portal_bridge::portal_hhdm_va();
+    if portal_va == 0 {
+        return;
+    }
+    struct FaultProf {
+        w0_hi: u64,
+        w1_hi: u64,
+        layer_cls: u32,
+        err: u16,
+        hint: u16,
+        flags: u8,
+        stage: u8,
+        s_layer: &'static str,
+        s_cls: &'static str,
+        s_hint: &'static str,
+    }
+    const fn mk_prof(
+        layer: RescueLayer,
+        cls: RescueDiagClass,
+        err: os_abi::KernelErrorCode,
+        flags: u8,
+        stage: u8,
+        hint: RescueHintCode,
+        s_layer: &'static str,
+        s_cls: &'static str,
+        s_hint: &'static str,
+    ) -> FaultProf {
+        let (l, c, e, h) = (layer as u8, cls as u8, err.as_u16(), hint as u16);
+        FaultProf {
+            w0_hi: ((l as u64) << 32) | ((c as u64) << 40),
+            w1_hi: ((e as u64) << 32) | ((flags as u64) << 56),
+            layer_cls: (l as u32) | ((c as u32) << 8),
+            err: e,
+            hint: h,
+            flags,
+            stage,
+            s_layer,
+            s_cls,
+            s_hint,
+        }
+    }
+    static PROFILES: [FaultProf; 2] = [
+        mk_prof(
+            RescueLayer::Driver,
+            RescueDiagClass::DriverCrash,
+            os_abi::KernelErrorCode::InternalCorruption,
             RESCUE_FLAG_RECOVERABLE | RESCUE_FLAG_QUARANTINED,
-            0x01,
-            RescueHintCode::RestartDriverSlot as u16,
+            1,
+            RescueHintCode::RestartDriverSlot,
+            " layer=DR",
+            " cls=driver_crash",
+            " hint=restart_driver\n",
+        ),
+        mk_prof(
+            RescueLayer::Ring2,
+            RescueDiagClass::CpuFault,
+            os_abi::KernelErrorCode::InvalidRequest,
+            RESCUE_FLAG_RECOVERABLE | RESCUE_FLAG_RESTARTED,
+            2,
+            RescueHintCode::InspectFaultAddr,
+            " layer=R2",
+            " cls=cpu_fault",
+            " hint=inspect_fault_addr\n",
         ),
     ];
-    let (layer, cls, err, flags, stage, hint) = FAULT_PROFILES[usize::from(is_driver)];
-    let mut rec = RescueDiagnosticRecord::EMPTY;
-    (
-        rec.layer,
-        rec.diag_class,
-        rec.err_code,
-        rec.flags,
-        rec.stage_id,
-        rec.hint_code,
-    ) = (layer, cls, err, flags, stage, hint);
-    rec.domain_id = percpu.active_domain_id as u16;
-    rec.pid = percpu.active_pid;
-    rec.asid = percpu.active_asid;
-    rec.fault_vector = frame.vector as u8;
-    rec.detail_code = frame.error_code as u32;
-    rec.subject_id = slot_idx as u64;
-    rec.fault_addr = if frame.vector == 14 && fault_cr2 != 0 {
+    let prof = &PROFILES[usize::from(!is_driver)];
+    let (dom, pid, asid) = (
+        percpu.active_domain_id as u16,
+        percpu.active_pid,
+        percpu.active_asid,
+    );
+    let (vec, detail) = (frame.vector as u8, frame.error_code as u32);
+    let fault_addr = if vec == 14 && fault_cr2 != 0 {
         fault_cr2
     } else {
         frame.rip
     };
-    publish_rescue_diagnostic(crate::ipc::portal_bridge::portal_hhdm_va(), &rec);
+    let diag_va = portal_va.wrapping_add(KERN_CONSOLE_SHM_RESCUE_DIAG_OFF as u64);
+    let seq;
+    // SAFETY: Domain A Page 0 (`1088..1664`) holds `RescueDiagnosticRing` under HHDM RW;
+    // `[u64; 8]` matches `RescueDiagnosticRecord` (`#[repr(C)]`, 64 B, `crc32c` @ 52).
+    unsafe {
+        let ring = &*(diag_va as *const RescueDiagnosticRing);
+        seq = ring.next_sequence();
+        let mut words = [
+            u64::from(seq) | prof.w0_hi | (u64::from(dom) << 48),
+            u64::from(pid) | (u64::from(asid) << 16) | prof.w1_hi | (u64::from(vec) << 48),
+            0,
+            u64::from(prof.stage) | (u64::from(detail) << 32),
+            slot_idx as u64,
+            fault_addr,
+            u64::from(prof.hint),
+            0,
+        ];
+        let crc = crate::ipc::shm_io::crc32c_raw_prefix(words.as_ptr().cast::<u8>(), 52);
+        words[6] |= u64::from(crc) << 32;
+        ring.commit_presealed_words(seq, prof.err, prof.layer_cls, 0, &words);
+    }
+    const KEYS: [&[u8]; 11] = [
+        b"RESCUE_EVT seq=",
+        b" dom=",
+        b" pid=",
+        b" asid=",
+        b" err=",
+        b" stage=",
+        b" vec=",
+        b" subj=0x",
+        b" addr=0x",
+        b" detail=",
+        b" flags=0x",
+    ];
+    const WIDTHS: [u8; 11] = [0, 0, 0, 0, 0, 0, 0, 8, 16, 0, 8];
+    let vals: [u64; 11] = [
+        u64::from(seq),
+        u64::from(dom),
+        u64::from(pid),
+        u64::from(asid),
+        u64::from(prof.err),
+        u64::from(prof.stage),
+        u64::from(vec),
+        u64::from(slot_idx as u32),
+        fault_addr,
+        u64::from(detail),
+        u64::from(prof.flags),
+    ];
+    let mut p = 0usize;
+    while p < 11 {
+        if p == 1 {
+            log_com1(prof.s_layer);
+        } else if p == 4 {
+            log_com1(prof.s_cls);
+        }
+        write_com1_u64(KEYS[p], vals[p], WIDTHS[p]);
+        p += 1;
+    }
+    log_com1(prof.s_hint);
     if frame.vector == 14 {
         let hhdm = crate::mm::mem_domain::hhdm_offset();
         let active_pml4 = crate::boot::arch_bringup::read_cr3_phys();
         if hhdm != 0 && active_pml4 != 0 {
             let leaf = os_arch_x86_64::paging::lookup_leaf_pte_hhdm(hhdm, active_pml4, fault_cr2);
-            write_com1_u64(b"RESCUE_PT cr3=0x", active_pml4, 16);
-            write_com1_u64(b" pte=0x", leaf, 16);
-            log_com1("\n");
+            emit_hex_list("RESCUE_PT", b" 0x", &[active_pml4, leaf]);
         }
     }
 }
@@ -221,8 +282,8 @@ pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
 #[cold]
 #[inline(always)]
 pub(crate) fn pin_client_channel_and_anchor(
-    channels: &mut os_tcb::ipc::PinnedChannelTable<4>,
-    anchors: &mut os_tcb::ipc::TerminalLifecycleAnchorTable<4>,
+    channels: &mut os_tcb::ipc::PinnedChannelTable<8>,
+    anchors: &mut os_tcb::ipc::TerminalLifecycleAnchorTable<8>,
     hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
     focus_generation: u64,
     broker_realm: os_abi::operation_abi::ProcessRealm,
@@ -290,19 +351,13 @@ pub unsafe fn read_and_validate_portal_header(
 ) -> Option<os_abi::compositor_abi::ConsoleShmPortalHeader> {
     // SAFETY: `portal_hhdm_va` is HHDM-mapped WB-RAM with a sealed `ConsoleShmPortalHeader` (`crc32c` @ 124).
     let hdr = unsafe { *(portal_hhdm_va as *const os_abi::compositor_abi::ConsoleShmPortalHeader) };
-    // SAFETY: `hdr` is a local stack value whose prefix up to `crc32c` is initialized.
-    let hdr_crc = unsafe {
-        crate::ipc::shm_io::crc32c_raw_prefix(
+    // SAFETY: `hdr` is a local `#[repr(C)]` struct with `magic`, `abi_version`, and `crc32c` @ 124.
+    let valid = unsafe {
+        crate::ipc::shm_io::verify_magic_ver_crc(
             core::ptr::from_ref(&hdr).cast::<u8>(),
+            os_abi::constants::ABI_CONSOLE_PORTAL_MAGIC,
             core::mem::offset_of!(os_abi::compositor_abi::ConsoleShmPortalHeader, crc32c),
         )
     };
-    if hdr.magic != os_abi::constants::ABI_CONSOLE_PORTAL_MAGIC
-        || hdr.abi_version != os_abi::constants::ABI_VERSION
-        || !hdr.input_ring_slots.is_power_of_two()
-        || hdr_crc != hdr.crc32c
-    {
-        return None;
-    }
-    Some(hdr)
+    (valid && hdr.input_ring_slots.is_power_of_two()).then_some(hdr)
 }

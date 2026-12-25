@@ -61,7 +61,6 @@ impl KernelMemEventKind {
 }
 
 /// Zero-float Linux `psi.c`-style fixed-point EWMA update scaled by `2^11 = 2048`.
-#[inline(always)]
 #[must_use]
 pub const fn psi_ewma_step_2048(prev: u16, sample: u16, exp: u32) -> u16 {
     let e = if exp > PSI_FIXED_ONE {
@@ -284,10 +283,12 @@ impl KernelMemMonitorRing {
         }
         let available = (sample_seq as usize).min(MEM_MONITOR_RING_SLOTS);
         let first_seq = sample_seq.saturating_sub((available as u64).saturating_sub(1));
-        let mut all = [KernelMemSample::ZERO; MEM_MONITOR_RING_SLOTS];
         let (mut count, mut prev_committed, mut peak) = (0usize, 0u32, 0u32);
         let (mut ewma_s, mut ewma_l, mut spawns, mut reaps) = (0u16, 0u16, 0u16, 0u16);
         let mut last_total = 0u32;
+        let mut last_sample = KernelMemSample::ZERO;
+        let mut out_len = 0usize;
+        let out_cap = out.len();
         for i in 0..available {
             let slot =
                 ((first_seq.wrapping_add(i as u64) - 1) as usize) & (MEM_MONITOR_RING_SLOTS - 1);
@@ -319,7 +320,7 @@ impl KernelMemMonitorRing {
                 reaps = reaps.saturating_add(1);
             }
             prev_committed = committed;
-            all[count] = KernelMemSample {
+            let sample = KernelMemSample {
                 tick: w[0],
                 committed_pages: committed,
                 dynamic_used_pages: (w[1] >> 32) as u16,
@@ -333,26 +334,33 @@ impl KernelMemMonitorRing {
                 event_kind: ev_kind,
                 pressure_level: classify_pressure_2048(ratio) as u8,
             };
+            last_sample = sample;
+            if out_cap > 0 {
+                if out_len < out_cap {
+                    out[out_len] = sample;
+                    out_len += 1;
+                } else {
+                    out.copy_within(1..out_cap, 0);
+                    out[out_cap - 1] = sample;
+                }
+            }
             count += 1;
         }
         if count == 0 {
             return (0, None);
         }
-        let take = count.min(out.len());
-        out[..take].copy_from_slice(&all[count - take..count]);
-        let last = all[count - 1];
         (
-            take,
+            out_len,
             Some(KernelMemMonitorSummary {
                 sample_seq,
                 total_pages: last_total,
                 peak_pages: peak,
-                total_scrubbed_gc_pages: u32::from(last.scrubbed_gc_pages),
+                total_scrubbed_gc_pages: u32::from(last_sample.scrubbed_gc_pages),
                 total_spawn_events: spawns,
                 total_reap_events: reaps,
                 ewma_short_2048: ewma_s,
                 ewma_long_2048: ewma_l,
-                last_committed_pages: last.committed_pages,
+                last_committed_pages: last_sample.committed_pages,
             }),
         )
     }

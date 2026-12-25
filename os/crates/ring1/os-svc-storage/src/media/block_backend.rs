@@ -53,18 +53,30 @@ impl PersistedLogRecord {
     #[must_use]
     pub fn seal_bytes(&self) -> [u8; COMMIT_LOG_REC_BYTES] {
         let mut out = [0u8; COMMIT_LOG_REC_BYTES];
-        out[0..4].copy_from_slice(&self.magic.to_le_bytes());
-        out[4..8].copy_from_slice(&self.slot_index.to_le_bytes());
-        out[8..16].copy_from_slice(&self.pool_uuid.to_le_bytes());
-        out[16..24].copy_from_slice(&self.gen_epoch.to_le_bytes());
-        out[24..32].copy_from_slice(&self.object_id.to_le_bytes());
-        out[32..40].copy_from_slice(&self.data_lba.to_le_bytes());
-        out[40..44].copy_from_slice(&self.byte_len.to_le_bytes());
-        out[44..48].copy_from_slice(&self.prev_crc32c.to_le_bytes());
-        out[48..80].copy_from_slice(&self.content_sha256);
-        out[80..92].copy_from_slice(&self.reserved0);
-        let crc = crc32c_abi(&out[..92]);
-        out[92..96].copy_from_slice(&crc.to_le_bytes());
+        let hdr_words = [
+            u64::from(self.magic) | (u64::from(self.slot_index) << 32),
+            self.pool_uuid,
+            self.gen_epoch,
+            self.object_id,
+            self.data_lba,
+            u64::from(self.byte_len) | (u64::from(self.prev_crc32c) << 32),
+        ];
+        os_abi::process::kernel_diag::write_u64_words_le(&mut out, 0, &hdr_words);
+        let mut i = 0usize;
+        while i < 32 {
+            out[48 + i] = self.content_sha256[i];
+            i += 1;
+        }
+        i = 0;
+        while i < 12 {
+            out[80 + i] = self.reserved0[i];
+            i += 1;
+        }
+        let crc = crc32c_abi(&out[..92]).to_le_bytes();
+        out[92] = crc[0];
+        out[93] = crc[1];
+        out[94] = crc[2];
+        out[95] = crc[3];
         out
     }
 
@@ -284,9 +296,13 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         };
         let sealed_bytes = sealed.seal_bytes();
         sealed.crc32c = read_u32_le(&sealed_bytes, 92);
-        let mut log_sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
-        log_sec[..COMMIT_LOG_REC_BYTES].copy_from_slice(&sealed_bytes);
-        transport.write_sectors(BLOCK_POOL_LOG_START_LBA + (slot_idx as u64), &log_sec, true)?;
+        buf[..BLOCK_POOL_SECTOR_BYTES].fill(0);
+        buf[..COMMIT_LOG_REC_BYTES].copy_from_slice(&sealed_bytes);
+        transport.write_sectors(
+            BLOCK_POOL_LOG_START_LBA + (slot_idx as u64),
+            &buf[..BLOCK_POOL_SECTOR_BYTES],
+            true,
+        )?;
 
         // 3. Advance state and commit alternating Ping-Pong SuperblockRecord + FLUSH barrier.
         self.records[slot_idx] = sealed;
@@ -321,12 +337,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
             return Err(KernelErrorCode::OwnerMismatch);
         }
 
-        self.gen_epoch = latest.gen_epoch;
-        self.live_physical_bytes = 0;
-        self.last_log_crc = 0;
-        self.next_data_lba = BLOCK_POOL_DATA_START_LBA;
-        self.log_count = 0;
-        self.records = [const { PersistedLogRecord::empty() }; MAX_LOGS];
+        self.reset_volatile_state(latest.gen_epoch);
 
         let max_slots = MAX_LOGS.min(32);
         let mut truncated = 0usize;

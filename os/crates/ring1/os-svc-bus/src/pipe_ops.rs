@@ -13,7 +13,7 @@ pub(crate) fn bounded_bytes(buf: &[u8], len: u8) -> &[u8] {
     &buf[..n]
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn find_col_ci(
     table: &IdlResultTable,
     active_cols: &[u8],
@@ -51,7 +51,7 @@ fn matches_ord(ord: core::cmp::Ordering, cmp: PipeCmpOp) -> bool {
     }
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn cell_matches(
     cell: &IdlCell,
     cmp: PipeCmpOp,
@@ -75,7 +75,7 @@ pub(crate) fn cell_matches(
     }
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn cmp_cells(a: &IdlCell, b: &IdlCell) -> core::cmp::Ordering {
     if let (Some(x), Some(y)) = (cell_numeric(a), cell_numeric(b)) {
         return x.cmp(&y);

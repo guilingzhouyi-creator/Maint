@@ -556,5 +556,70 @@ fn tcb_hot_paths_allocate_zero_heap() {
         let _ = port.submit_batch(&[sqe], sched.timer_wheel_mut(), 25);
         let _ = port.poll_timer_completions(sched.timer_wheel_mut(), 40);
         let _ = port.teardown_domain(1, sched.timer_wheel_mut());
+
+        // DynamicZonePool, overflow-chained ProcessPageLedger, and DemandPagingController::fold_zero_pages.
+        struct FixedBm([u64; 2]);
+        impl os_tcb::mm::ZoneBitmapAccess for FixedBm {
+            fn word_load(&self, _z: usize, w: usize) -> u64 {
+                self.0[w & 1]
+            }
+            fn word_store(&mut self, _z: usize, w: usize, v: u64) {
+                self.0[w & 1] = v;
+            }
+        }
+        struct FixedLedgerAcc([[u64; 512]; 1]);
+        impl os_tcb::mm::LedgerOverflowAccess for FixedLedgerAcc {
+            fn read_word(&self, _p: u64, i: usize) -> u64 {
+                self.0[0][i]
+            }
+            fn write_word(&mut self, _p: u64, i: usize, v: u64) {
+                self.0[0][i] = v;
+            }
+        }
+        let mut zpool = os_tcb::mm::DynamicZonePool::<2, 4>::new_zero();
+        let mut zbm = FixedBm([0; 2]);
+        if zpool.register_zone(0x0100_0000, 128).is_ok() {
+            let _ = zpool.set_domain_quota(2, 32);
+            if let Ok(f0) = zpool.alloc_contiguous_for(&mut zbm, 2, 1) {
+                let _ = zpool.free_frame_for(&mut zbm, 2, f0, true);
+            }
+        }
+        let mut ledger = os_tcb::mm::ProcessPageLedger::<2>::new_zero();
+        ledger.domain_id = 2;
+        let mut lacc = FixedLedgerAcc([[0; 512]; 1]);
+        for i in 0..4u64 {
+            let _ = ledger.push_chained(FrameId(0x0200_0000 + i * 4096), &mut lacc, |_| {
+                Ok(FrameId(0x0400_0000))
+            });
+        }
+        let _ = ledger.drain_all_chained(&lacc, |_, _| true);
+        let mut dp = os_tcb::mm::DemandPagingController::<2, 2, 4>::new();
+        let rw = PagePerms(
+            os_abi::constants::KERN_PAGE_PERM_READ | os_abi::constants::KERN_PAGE_PERM_WRITE,
+        );
+        if dp.register_vma(1, 0x0080_0000, 8192, rw, 2).is_ok() {
+            let _ = dp.record_mapped_page(1, 0x0080_0000, FrameId(0x0500_0000), 2);
+            let _ = dp.fold_zero_pages(1, 4, |_, _, _| true);
+        }
+
+        // Hierarchical KernelMemoryController + SlotLeakDetector zero-alloc check.
+        let mut mc = os_tcb::mm::KernelMemoryController::<2, 8>::new_zero();
+        if mc.pool_mut().register_zone(0x0300_0000, 128).is_ok() {
+            mc.refresh_watermarks_from_pool();
+            mc.on_slot_spawned(
+                3,
+                5,
+                1,
+                os_abi::operation_abi::ProcessRealm::UserApplication,
+                10,
+                40,
+            );
+            for step in 1..=7u32 {
+                let _ = mc.observe_slot_pages(3, 10 + step * 5, 0);
+            }
+            let _ = mc.verify_conservation();
+            let _ = mc.evaluate_pressure();
+            mc.on_slot_reaped(3);
+        }
     });
 }

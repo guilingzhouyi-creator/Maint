@@ -44,7 +44,6 @@ impl SysdBootManifest<'_> {
 }
 
 /// Inspect `storage.mount` wire args to detect `mode=rw` without a pre-consumed `approval_id`.
-#[inline(never)]
 #[must_use]
 pub fn mount_args_need_rw_approval(
     domain_id: u16,
@@ -55,11 +54,10 @@ pub fn mount_args_need_rw_approval(
     if domain_id != DOMAIN_STORAGE || operation_id != OP_STORAGE_MOUNT {
         return false;
     }
-    let is_rw = read_arg_str(wire_args, 3)
+    let is_rw = crate::providers::telemetry::read_choice_arg(wire_args, 3, "ro|rw")
         .ok()
         .flatten()
-        .and_then(MountAccessMode::from_str_token)
-        .is_some_and(|m| m == MountAccessMode::ReadWrite);
+        == Some(1);
     let has_approval = read_arg_u64(wire_args, 5)
         .ok()
         .flatten()
@@ -103,6 +101,11 @@ pub(crate) fn read_arg_u64(wire: &[u8], fid: u16) -> Result<Option<u64>, KernelE
 }
 
 #[inline(never)]
+pub(crate) fn read_req_u64(wire: &[u8], fid: u16) -> Result<u64, KernelErrorCode> {
+    read_arg_u64(wire, fid)?.ok_or(KernelErrorCode::InvalidField)
+}
+
+#[inline(never)]
 pub(crate) fn read_arg_str(wire: &[u8], fid: u16) -> Result<Option<&str>, KernelErrorCode> {
     match find_wire_field(wire, fid)? {
         Some(v) => Ok(Some(
@@ -110,6 +113,11 @@ pub(crate) fn read_arg_str(wire: &[u8], fid: u16) -> Result<Option<&str>, Kernel
         )),
         None => Ok(None),
     }
+}
+
+#[inline(never)]
+pub(crate) fn read_req_str(wire: &[u8], fid: u16) -> Result<&str, KernelErrorCode> {
+    read_arg_str(wire, fid)?.ok_or(KernelErrorCode::InvalidField)
 }
 
 #[inline(never)]
@@ -205,24 +213,36 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
     ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode> {
         match ctx.operation_id {
             OP_STORAGE_MOUNT => {
-                let vid = read_arg_u64(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)?;
+                let vid = read_req_u64(ctx.wire_args, 1)?;
                 let target_str = read_arg_str(ctx.wire_args, 2)?.unwrap_or("");
                 let target_hash = if target_str.is_empty() {
                     0
                 } else {
                     u64::from(os_abi::codec::crc32c_abi(target_str.as_bytes()))
                 };
-                let mode = match read_arg_str(ctx.wire_args, 3)? {
-                    Some(s) => MountAccessMode::from_str_token(s)
-                        .ok_or(KernelErrorCode::InvalidMountFlags)?,
-                    None => MountAccessMode::ReadOnly,
-                };
+                let mode =
+                    match crate::providers::telemetry::read_choice_arg(ctx.wire_args, 3, "ro|rw")
+                        .map_err(|_| KernelErrorCode::InvalidMountFlags)?
+                    {
+                        Some(1) => MountAccessMode::ReadWrite,
+                        _ => MountAccessMode::ReadOnly,
+                    };
                 let expected_gen =
                     read_arg_u64(ctx.wire_args, 4)?.and_then(|g| u32::try_from(g).ok());
                 let approval_id = read_arg_u64(ctx.wire_args, 5)?;
-                let lifetime = match read_arg_str(ctx.wire_args, 6)? {
-                    Some(s) => MountLifetime::from_str_token(s)
-                        .ok_or(KernelErrorCode::InvalidMountFlags)?,
+                const LIFETIMES: [MountLifetime; 3] = [
+                    MountLifetime::Task,
+                    MountLifetime::Session,
+                    MountLifetime::Persistent,
+                ];
+                let lifetime = match crate::providers::telemetry::read_choice_arg(
+                    ctx.wire_args,
+                    6,
+                    "task|session|persistent",
+                )
+                .map_err(|_| KernelErrorCode::InvalidMountFlags)?
+                {
+                    Some(i) => LIFETIMES[i.min(2)],
                     None => MountLifetime::Session,
                 };
                 let vol = self
@@ -308,6 +328,82 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                 Ok(Some(w.outcome(false)))
             }
             _ => Ok(None),
+        }
+    }
+}
+
+/// Per-source Domain A read validity state (distinguishes `Live` vs `Stale` vs `Unavailable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceFreshnessSlot {
+    pub attempted: bool,
+    pub seen_ok: bool,
+    pub last_ok: bool,
+}
+
+impl SourceFreshnessSlot {
+    pub const ZERO: Self = Self {
+        attempted: false,
+        seen_ok: false,
+        last_ok: false,
+    };
+
+    #[inline]
+    pub fn record(&mut self, ok: bool) {
+        self.attempted = true;
+        self.last_ok = ok;
+        if ok {
+            self.seen_ok = true;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolve(
+        self,
+        base: os_abi::operation_abi::DataFreshness,
+    ) -> os_abi::operation_abi::DataFreshness {
+        if !self.attempted || self.last_ok {
+            base
+        } else if self.seen_ok {
+            os_abi::operation_abi::DataFreshness::Stale
+        } else {
+            os_abi::operation_abi::DataFreshness::Unavailable
+        }
+    }
+}
+
+/// Aggregated per-source Domain A snapshot freshness tracker (`12 B`, all-zero `.bss` compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceFreshnessTracker {
+    pub proc_table: SourceFreshnessSlot,
+    pub runtime_telem: SourceFreshnessSlot,
+    pub hw_inventory: SourceFreshnessSlot,
+    pub fw_snapshot: SourceFreshnessSlot,
+}
+
+impl SourceFreshnessTracker {
+    pub const ZERO: Self = Self {
+        proc_table: SourceFreshnessSlot::ZERO,
+        runtime_telem: SourceFreshnessSlot::ZERO,
+        hw_inventory: SourceFreshnessSlot::ZERO,
+        fw_snapshot: SourceFreshnessSlot::ZERO,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn effective_for_domain(
+        self,
+        domain_id: u16,
+        base: os_abi::operation_abi::DataFreshness,
+    ) -> os_abi::operation_abi::DataFreshness {
+        match domain_id {
+            os_abi::constants::DOMAIN_PROCMGR => self.proc_table.resolve(base),
+            os_abi::constants::DOMAIN_SCHED
+            | os_abi::constants::DOMAIN_MEMORY
+            | os_abi::constants::DOMAIN_CONSOLE => self.runtime_telem.resolve(base),
+            os_abi::constants::DOMAIN_DEVMGR => self.hw_inventory.resolve(base),
+            os_abi::constants::DOMAIN_FIRMWARE => self.fw_snapshot.resolve(base),
+            _ => base,
         }
     }
 }

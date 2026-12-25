@@ -8,7 +8,7 @@ use os_abi::pipe_stage_abi::PipeStageList;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 
 use crate::portal::Ring2PortalView;
-use crate::syscall::sys_idl_channel_call;
+use crate::syscall::{sys_idl_channel_call, user_monotonic_ticks};
 
 /// Typed invocation envelope staged into Domain C3 (`ConsoleIpcRequest`) for a Ring 1 call.
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +22,15 @@ pub struct IdlCallSpec<'a> {
     pub wire_args: &'a [u8],
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
+fn pulse_hb(portal: &mut Ring2PortalView, idle: bool) {
+    let now = user_monotonic_ticks();
+    portal.with_regions(|r| {
+        r.heartbeat.pulse_loop(now, 0);
+        r.heartbeat.set_idle_sleeping(idle);
+    });
+}
+
 /// Stage `spec` in Domain C3, perform a synchronous Dual-CPL3 Ring 1 call, and borrow Domain D
 /// (`ipc_reply`, `typed_table`) plus Domain C2 (`heartbeat`) zero-copy.
 pub fn invoke_ring1_idl<R>(
@@ -29,6 +38,13 @@ pub fn invoke_ring1_idl<R>(
     spec: &IdlCallSpec<'_>,
     on_reply: impl FnOnce(&ConsoleIpcReply, &ConsoleTypedTableReply, &StreamRenderHeartbeat) -> R,
 ) -> R {
+    stage_and_call_ring1_idl(portal, spec);
+    pulse_hb(portal, false);
+    portal.with_regions(|r| on_reply(r.ipc_reply, r.typed_table, r.heartbeat))
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn stage_and_call_ring1_idl(portal: &mut Ring2PortalView, spec: &IdlCallSpec<'_>) {
     let wire_len = spec.wire_args.len().min(256);
     let mut wire_buf = [0u8; 256];
     wire_buf[..wire_len].copy_from_slice(&spec.wire_args[..wire_len]);
@@ -45,13 +61,14 @@ pub fn invoke_ring1_idl<R>(
             wire_args: wire_buf,
         };
     });
+    // Bug W1b fix: mark idle-sleeping while blocked synchronously on Ring 1 IDL/T2 modal.
+    pulse_hb(portal, true);
     let _ = sys_idl_channel_call(
         spec.domain_id,
         spec.operation_id,
         spec.req_seq,
         wire_len as u32,
     );
-    portal.with_regions(|r| on_reply(r.ipc_reply, r.typed_table, r.heartbeat))
 }
 
 /// Request Ring 1 cancellation of an active remote session job (`target_req_seq != 0`).

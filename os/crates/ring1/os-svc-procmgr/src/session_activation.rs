@@ -312,7 +312,9 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
         Ok(false)
     }
 
-    /// Promote a `Starting` instance to `Ready` and convert all queued waiters into active leases.
+    /// Promote a `Starting` instance to `Ready` and atomically convert ALL queued waiters into
+    /// active leases (`SERVICE_ACTIVATION.md §4.3` batch pre-check: zero partial mutation on short
+    /// output slice, insufficient free lease slots, or generation exhaustion).
     pub fn mark_ready(
         &mut self,
         inst_slot: usize,
@@ -320,13 +322,32 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
         now_tick: u64,
         out_leases: &mut [SessionLeaseHandle],
     ) -> Result<usize, KernelErrorCode> {
-        let Some(inst) = self.instances.get_mut(inst_slot) else {
+        let Some(inst) = self.instances.get(inst_slot) else {
             return Err(KernelErrorCode::SlotNotFound);
         };
         if inst.state != SessionInstanceState::Starting || inst.instance_gen != expected_gen {
             return Err(KernelErrorCode::InvalidGeneration);
         }
-        inst.state = SessionInstanceState::Ready;
+        let mut needed = 0usize;
+        for w in &self.waiters {
+            if w.active
+                && usize::from(w.instance_slot) == inst_slot
+                && w.instance_gen == expected_gen
+            {
+                needed += 1;
+            }
+        }
+        if needed > out_leases.len() {
+            return Err(KernelErrorCode::BufferTooSmall);
+        }
+        let free_leases = self.leases.iter().filter(|l| !l.active).count();
+        if needed > free_leases {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        if self.next_lease_gen.checked_add(needed as u32).is_none() {
+            return Err(KernelErrorCode::CapRetired);
+        }
+        self.instances[inst_slot].state = SessionInstanceState::Ready;
         let mut issued = 0usize;
         for w_idx in 0..WAITERS {
             let w = self.waiters[w_idx];
@@ -337,18 +358,15 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
                 self.waiters[w_idx].active = false;
                 self.instances[inst_slot].waiter_count =
                     self.instances[inst_slot].waiter_count.saturating_sub(1);
-                if let Ok(lh) = self.alloc_lease(
+                let lh = self.alloc_lease(
                     inst_slot,
                     w.dedup,
                     w.principal_id,
                     w.allowed_ops_mask,
                     now_tick.saturating_add(w.lease_ttl_ticks),
-                ) {
-                    if issued < out_leases.len() {
-                        out_leases[issued] = lh;
-                    }
-                    issued += 1;
-                }
+                )?;
+                out_leases[issued] = lh;
+                issued += 1;
             }
         }
         self.arm_idle_if_unused(inst_slot, now_tick);

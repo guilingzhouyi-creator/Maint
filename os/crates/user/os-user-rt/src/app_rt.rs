@@ -143,7 +143,7 @@ impl<'a> Ring2LoopHost<'a> {
     }
 
     /// Commit any deferred last-band rects BEFORE mutating `r.surface` / `r.dirty_batch` (Bug R2 guard).
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn commit_pending_dirty(&mut self) {
         if self.pending_dirty > 0 {
             let n = self.pending_dirty;
@@ -194,7 +194,7 @@ impl<'a> Ring2LoopHost<'a> {
 
     /// Effective render surface `(width, height)`: window-local dimensions when `MAILBOX_WIN_FLAG_WINDOWED`
     /// is active, otherwise full physical framebuffer dimensions.
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn active_viewport_dims(&mut self) -> (u16, u16) {
         let vp = self.portal.with_regions(|reg| reg.mailbox.read_viewport());
         if (vp.win_flags & MAILBOX_WIN_FLAG_WINDOWED) != 0 && !vp.rect.is_empty() {
@@ -341,6 +341,17 @@ impl<'a> Ring2LoopHost<'a> {
         });
     }
 
+    /// Pulse loop heartbeat and set idle-sleeping flag in one outlined helper (shrinks Ring 2 call sites).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn pulse_idle_state(&mut self, idle: bool) -> u64 {
+        let now = user_monotonic_ticks();
+        self.portal.with_regions(|r| {
+            r.heartbeat.pulse_loop(now, 0);
+            r.heartbeat.set_idle_sleeping(idle);
+        });
+        now
+    }
+
     /// Execute one non-blocking Ring 2 event-loop iteration; returns `true` if any input was drained.
     pub fn step_once<A: Ring2AppCore + Ring2RenderSurface>(
         &mut self,
@@ -413,12 +424,10 @@ pub fn run_ring2_app_loop<A: Ring2AppCore + Ring2RenderSurface>(portal_va: u64, 
     loop {
         let now = user_monotonic_ticks();
         let drained = host.step_once(app, now);
-        if !drained {
-            let sleep_now = user_monotonic_ticks();
-            host.portal.with_regions(|r| {
-                r.heartbeat.pulse_loop(sleep_now, 0);
-                r.heartbeat.set_idle_sleeping(true);
-            });
+        if drained {
+            let _ = host.pulse_idle_state(false);
+        } else {
+            let sleep_now = host.pulse_idle_state(true);
             let wait_arg = sleep_now.saturating_add(1)
                 | if host.pending_dirty > 0 {
                     KERN_WAIT_FLAG_COMMIT_DIRTY
@@ -427,11 +436,7 @@ pub fn run_ring2_app_loop<A: Ring2AppCore + Ring2RenderSurface>(portal_va: u64, 
                 };
             host.discard_pending_dirty();
             let _ = sys_wait_notify(wait_arg);
-            let wake_now = user_monotonic_ticks();
-            host.portal.with_regions(|r| {
-                r.heartbeat.pulse_loop(wake_now, 0);
-                r.heartbeat.set_idle_sleeping(false);
-            });
+            let _ = host.pulse_idle_state(false);
         }
     }
 }

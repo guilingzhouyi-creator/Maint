@@ -7,31 +7,38 @@
 
 #![cfg(target_os = "none")]
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use os_abi::async_abi::{WaitInterestMask, WaitWakeOutcome, WaitWakeReason};
 use os_arch_x86_64::trap::halt_until_irq;
 use os_tcb::waitset::KernelWaitsetTable;
 
 use crate::boot::arch_bringup;
 use crate::ipc::portal_bridge as console_bridge;
-use crate::proc::cpl3_table::MAX_CPL3_SLOTS;
+use crate::proc::cpl3_table::{MAX_CPL3_SLOTS, SLOT_SYSD};
 
 /// Default idle watchdog deadline span (in LAPIC timer ticks) before waking Ring 1 watchdog.
 pub const IDLE_WATCHDOG_DEADLINE_TICKS: u64 = 4;
 
 static mut WAITSET: KernelWaitsetTable<MAX_CPL3_SLOTS> = KernelWaitsetTable::new();
-static mut WAITSET_TICK: u64 = 0;
+static WAITSET_TICK: AtomicU64 = AtomicU64::new(0);
+static HLT_IRQ_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free LAPIC timer IRQ counter bumped when a timer IRQ wakes Ring 0 `halt_until_irq()`
+/// (`!frame.from_user_mode()`), avoiding any mutable aliasing of `PROC_TABLE`/`WAITSET`.
+#[inline]
+pub fn record_kernel_timer_irq() {
+    HLT_IRQ_TICKS.fetch_add(1, Ordering::Release);
+}
 
 /// Reset waitset state on single-BSP boot or teardown.
 #[cold]
-#[inline(never)]
 pub fn reset_all() {
     let ptr = &raw mut WAITSET;
-    let tptr = &raw mut WAITSET_TICK;
+    WAITSET_TICK.store(0, Ordering::Release);
+    HLT_IRQ_TICKS.store(0, Ordering::Release);
     // SAFETY: Single-BSP Ring 0 initialization/teardown with interrupts masked.
-    unsafe {
-        *ptr = KernelWaitsetTable::new();
-        *tptr = 0;
-    }
+    unsafe { *ptr = KernelWaitsetTable::new() };
 }
 
 /// Signal `events` to a single CPL3 slot.
@@ -62,11 +69,10 @@ pub fn clear_slot(slot: usize) {
 #[inline]
 pub fn on_timer_tick(pushed_input: u64) -> u64 {
     let ptr = &raw mut WAITSET;
-    let tptr = &raw mut WAITSET_TICK;
+    let now = WAITSET_TICK.load(Ordering::Relaxed).saturating_add(1);
+    WAITSET_TICK.store(now, Ordering::Release);
     // SAFETY: Single-BSP Ring 0 IDT interrupt gate (`IF=0`).
     unsafe {
-        let now = (*tptr).saturating_add(1);
-        *tptr = now;
         let mut woken = (*ptr).expire_deadlines(now);
         if pushed_input > 0 {
             woken |= (*ptr).broadcast_interest(WaitInterestMask::INPUT);
@@ -76,32 +82,35 @@ pub fn on_timer_tick(pushed_input: u64) -> u64 {
 }
 
 #[inline(never)]
-fn poll_and_signal(slot: usize, pushed: &mut u64) {
+fn poll_and_signal(slot: usize, focused_slot: usize, pushed: &mut u64) {
     let delta = console_bridge::pump_input_events();
     if delta > 0 {
         *pushed = pushed.saturating_add(delta);
         let _ = signal_slot(slot, WaitInterestMask::INPUT);
+        if focused_slot != slot {
+            let _ = signal_slot(focused_slot, WaitInterestMask::INPUT);
+        }
     }
-    if console_bridge::has_pending_ring1_upcall_or_modal() {
+    if console_bridge::has_pending_ring1_work(slot != SLOT_SYSD) {
         let _ = signal_slot(slot, WaitInterestMask::UPCALL);
     }
 }
 
 /// Event-driven idle wait for `slot`: drains live input immediately, or arms the kernel waitset
 /// with `deadline_delta_ticks` and enters low-power `HLT` until any interested event arrives.
-#[inline(never)]
+/// Returns `(pushed_input, wake_outcome, hlt_timer_ticks_elapsed)`.
 pub fn wait_until_event_or_deadline(
     slot: usize,
+    focused_slot: usize,
     interest: WaitInterestMask,
     deadline_delta_ticks: u64,
-) -> (u64, WaitWakeOutcome) {
+) -> (u64, WaitWakeOutcome, u64) {
     let mut pushed = 0u64;
-    poll_and_signal(slot, &mut pushed);
+    let mut hlt_ticks = 0u64;
+    poll_and_signal(slot, focused_slot, &mut pushed);
 
     let ptr = &raw mut WAITSET;
-    let tptr = &raw mut WAITSET_TICK;
-    // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`, IDT armed).
-    let now = unsafe { *tptr };
+    let now = WAITSET_TICK.load(Ordering::Acquire);
     let deadline = if deadline_delta_ticks > 0 {
         now.saturating_add(deadline_delta_ticks)
     } else {
@@ -109,13 +118,13 @@ pub fn wait_until_event_or_deadline(
     };
     // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`).
     if let Some(outcome) = unsafe { (*ptr).arm_wait(slot, interest, deadline) } {
-        return (pushed, outcome);
+        return (pushed, outcome, 0);
     }
 
     if !arch_bringup::is_timer_armed() {
         // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`).
         let outcome = unsafe { (*ptr).take_ready(slot) };
-        return (pushed, outcome);
+        return (pushed, outcome, 0);
     }
 
     arch_bringup::set_timer_idle_backoff(true);
@@ -124,7 +133,19 @@ pub fn wait_until_event_or_deadline(
     loop {
         // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`, IDT & LAPIC timer armed).
         unsafe { halt_until_irq() };
-        poll_and_signal(slot, &mut pushed);
+        let irq_delta = HLT_IRQ_TICKS.swap(0, Ordering::Acquire);
+        if irq_delta > 0 {
+            hlt_ticks = hlt_ticks.saturating_add(irq_delta);
+            let next_tick = WAITSET_TICK
+                .load(Ordering::Relaxed)
+                .saturating_add(irq_delta);
+            WAITSET_TICK.store(next_tick, Ordering::Release);
+            // SAFETY: Single-BSP Ring 0 (`IF=0` immediately after `halt_until_irq()`).
+            unsafe {
+                let _ = (*ptr).expire_deadlines(next_tick);
+            }
+        }
+        poll_and_signal(slot, focused_slot, &mut pushed);
         // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`).
         if !unsafe { (*ptr).is_waiting(slot) } {
             break;
@@ -140,5 +161,5 @@ pub fn wait_until_event_or_deadline(
             ready_mask: WaitInterestMask::INPUT,
         };
     }
-    (pushed, outcome)
+    (pushed, outcome, hlt_ticks)
 }

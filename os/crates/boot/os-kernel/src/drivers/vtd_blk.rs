@@ -23,7 +23,7 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::acpi::BootAcpiSummary;
 use os_arch_x86_64::iommu::VtdHwController;
-use os_arch_x86_64::paging::{map_page_4k_alloc, unmap_page_4k};
+use os_arch_x86_64::paging::{map_page_4k_dyn, unmap_page_4k};
 use os_arch_x86_64::pci::EcamReadWindow;
 
 use crate::boot::arch_bringup::log_com1;
@@ -101,7 +101,6 @@ pub fn alloc_kernel_frame() -> Result<FrameId, KernelErrorCode> {
 /// Discover Intel VT-d `DMAR`, enforce hardware `GCMD.TE` default-deny DMA, locate PCIe Modern
 /// VirtIO-blk BAR/caps, and stage Ring 0 authority state (WITHOUT enabling Bus Master yet!).
 #[cold]
-#[inline(never)]
 pub fn init_vtd_blk_authority(
     hhdm: u64,
     blkdrv_pml4: u64,
@@ -143,11 +142,8 @@ pub fn init_vtd_blk_authority(
         return 0;
     };
     let bus = (bdf >> 8) as u8;
-    let slot = ((bdf >> 3) & 0x1F) as u8;
-    let func = (bdf & 0x07) as u8;
-
     let Some((bar_phys, common_off, notify_off, notify_mult, device_off)) =
-        find_virtio_blk_caps(&ecam, bus, slot, func)
+        find_virtio_blk_caps(&ecam, bdf)
     else {
         return 0;
     };
@@ -169,10 +165,7 @@ pub fn init_vtd_blk_authority(
     st.blkdrv_pml4 = blkdrv_pml4;
     st.blkdrv_shm_hhdm = blkdrv_shm_hhdm;
     st.pci_cmd_va = hhdm.wrapping_add(seg.ecam_base_phys).wrapping_add(
-        (u64::from(bus.wrapping_sub(seg.start_bus)) << 20)
-            | (u64::from(slot) << 15)
-            | (u64::from(func) << 12)
-            | 4,
+        (u64::from(bus.wrapping_sub(seg.start_bus)) << 20) | (u64::from(bdf & 0xFF) << 12) | 4,
     );
     st.bar_phys = bar_phys;
     st.bar_pages = bar_pages;
@@ -201,7 +194,7 @@ pub fn map_4k_with_alloc(
     perms: PagePerms,
     allow_mmio: bool,
 ) -> Result<(), KernelErrorCode> {
-    map_page_4k_alloc(
+    map_page_4k_dyn(
         hhdm,
         pml4,
         va,
@@ -245,7 +238,6 @@ fn set_pci_cmd(st: &VtdBlkAuthorityState, set: u16, clear: u16) -> Result<u16, K
 /// Ring 1 `ClosedSyscallOp::DriverGrantBind(BIND)`: scrub DMA, bind VT-d IOVAs, map UC+NX BAR &
 /// RW+NX DMA into `BLKDRV.ELF` `PML4 #3`, enable PCI Bus Master, and stamp `BlkDrvPortal`.
 #[cold]
-#[inline(never)]
 pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
     let p = &raw mut AUTH_STATE;
     // SAFETY: Single-BSP CPL0 syscall handler has exclusive access to `AUTH_STATE`.
@@ -253,41 +245,42 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
     if !st.vtd_ready || st.quarantined || st.bound {
         return Err(KernelErrorCode::PermissionDenied);
     }
-    if st.grant_epoch > MAX_DRIVER_RESTARTS {
-        st.quarantined = true;
-        write_portal_state(st, BLKDRV_STATE_QUARANTINED);
-        return Err(KernelErrorCode::PermissionDenied);
-    }
-    let base_dma = alloc_contiguous_zeroed_frames_for(DOMAIN_STORAGE, 2)?;
-    st.dma = [base_dma, FrameId(base_dma.0 + ABI_PAGE_BYTES_U64)];
+    let Some(base_phys) = (match st.grant_epoch {
+        e if e > MAX_DRIVER_RESTARTS => {
+            st.quarantined = true;
+            write_portal_state(st, BLKDRV_STATE_QUARANTINED);
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        _ => alloc_contiguous_zeroed_frames_for(DOMAIN_STORAGE, 2).ok(),
+    }) else {
+        return Err(KernelErrorCode::QuotaExceeded);
+    };
+    st.dma = [base_phys, FrameId(base_phys.0 + ABI_PAGE_BYTES_U64)];
     if st.dma[0].0 == IOVA_QUEUE_PAGE {
         free_dma_frames(&mut st.dma);
         return Err(KernelErrorCode::InvalidField);
     }
-    for &(iova, frame) in &[(IOVA_QUEUE_PAGE, st.dma[0]), (IOVA_DATA_PAGE, st.dma[1])] {
-        vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, iova, frame.0)?;
-    }
+    vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, IOVA_QUEUE_PAGE, st.dma[0].0)?;
+    vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, IOVA_DATA_PAGE, st.dma[1].0)?;
 
-    let bar_perms = u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_DEVICE);
-    let dma_perms = u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
-    for &(va, phys, pages, perms) in &[
-        (
-            KERN_DRV_BLK_BAR_VA,
-            st.bar_phys,
-            st.bar_pages as u32,
-            bar_perms,
-        ),
-        (KERN_DRV_BLK_DMA_VA, base_dma.0, 2, dma_perms),
-    ] {
-        os_arch_x86_64::user_vspace::map_run(
-            st.hhdm,
-            st.blkdrv_pml4,
-            va,
-            phys,
-            pages | (perms << 16),
-            &mut alloc_kernel_frame,
-        )?;
-    }
+    let bar_pp = (st.bar_pages as u32)
+        | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_DEVICE) << 16);
+    let dma_pp = 2u32 | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE) << 16);
+    let blk_dst = [st.hhdm, st.blkdrv_pml4];
+    os_arch_x86_64::user_vspace::map_run(
+        &blk_dst,
+        KERN_DRV_BLK_BAR_VA,
+        st.bar_phys,
+        bar_pp,
+        &mut alloc_kernel_frame,
+    )?;
+    os_arch_x86_64::user_vspace::map_run(
+        &blk_dst,
+        KERN_DRV_BLK_DMA_VA,
+        base_phys.0,
+        dma_pp,
+        &mut alloc_kernel_frame,
+    )?;
 
     let cmd_bits = PCI_SPEC_CMD_MEM_SPACE | PCI_SPEC_CMD_BUS_MASTER | PCI_SPEC_CMD_INTX_DISABLE;
     set_pci_cmd(st, cmd_bits, 0)?;
@@ -324,6 +317,7 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
 }
 
 /// Strict `SYSTEM_ARCHITECTURE.md §8.2` hardware quiesce & revocation on `BLKDRV.ELF` fault or revoke.
+/// Quarantines DMA frames and blocks rebind whenever PCI Bus Master stop or VT-d unmap/IOTLB fails.
 #[cold]
 #[inline(never)]
 pub fn quiesce_and_revoke_driver_grant() {
@@ -333,25 +327,37 @@ pub fn quiesce_and_revoke_driver_grant() {
     if !st.vtd_ready || !st.bound {
         return;
     }
-    let _ = set_pci_cmd(st, 0, PCI_SPEC_CMD_BUS_MASTER);
-    for &iova in &[IOVA_QUEUE_PAGE, IOVA_DATA_PAGE] {
-        let _ = st.vtd.unmap_domain_4k(VTD_BLK_DOMAIN_ID, iova);
-    }
-    for &(base, count) in &[
-        (KERN_DRV_BLK_BAR_VA, st.bar_pages),
-        (KERN_DRV_BLK_DMA_VA, 2),
-    ] {
-        os_arch_x86_64::user_vspace::unmap_ring1_client_portal(
-            st.hhdm,
-            st.blkdrv_pml4,
-            base,
-            count,
-        );
-    }
-    // Reclaim and zero-scrub DMA frames back to Ring 0 frame domain (zero frame leak!).
-    free_dma_frames(&mut st.dma);
+    let revoke_ok = set_pci_cmd(st, 0, PCI_SPEC_CMD_BUS_MASTER).is_ok()
+        & st.vtd
+            .unmap_domain_4k(VTD_BLK_DOMAIN_ID, IOVA_QUEUE_PAGE)
+            .is_ok()
+        & st.vtd
+            .unmap_domain_4k(VTD_BLK_DOMAIN_ID, IOVA_DATA_PAGE)
+            .is_ok();
+    os_arch_x86_64::user_vspace::unmap_ring1_client_portal(
+        st.hhdm,
+        st.blkdrv_pml4,
+        KERN_DRV_BLK_BAR_VA,
+        st.bar_pages,
+    );
+    os_arch_x86_64::user_vspace::unmap_ring1_client_portal(
+        st.hhdm,
+        st.blkdrv_pml4,
+        KERN_DRV_BLK_DMA_VA,
+        2,
+    );
     st.bound = false;
-    write_portal_state(st, BLKDRV_STATE_FAULTED);
+    if revoke_ok {
+        // Hardware Bus Master disabled & VT-d IOTLB flushed: safe to scrub & reclaim DMA frames.
+        free_dma_frames(&mut st.dma);
+        write_portal_state(st, BLKDRV_STATE_FAULTED);
+    } else {
+        // Revocation unverified: permanently quarantine DMA frames and forbid driver rebind!
+        st.quarantined = true;
+        crate::mm::mem_domain::record_quarantined_frame();
+        crate::mm::mem_domain::record_quarantined_frame();
+        write_portal_state(st, BLKDRV_STATE_QUARANTINED);
+    }
 }
 
 #[cold]

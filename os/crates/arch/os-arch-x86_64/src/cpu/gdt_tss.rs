@@ -66,10 +66,13 @@ impl Tss64 {
         ist_nmi: u64,
         ist_mc: u64,
     ) -> Result<(), KernelErrorCode> {
-        for top in [rsp0, ist_df, ist_nmi, ist_mc] {
-            if top == 0 || !top.is_multiple_of(16) {
-                return Err(KernelErrorCode::InvalidField);
-            }
+        if rsp0 == 0
+            || ist_df == 0
+            || ist_nmi == 0
+            || ist_mc == 0
+            || ((rsp0 | ist_df | ist_nmi | ist_mc) & 15) != 0
+        {
+            return Err(KernelErrorCode::InvalidField);
         }
         self.rsp[0] = rsp0;
         self.ist[(IST_DOUBLE_FAULT - 1) as usize] = ist_df;

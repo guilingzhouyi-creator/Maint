@@ -66,7 +66,6 @@ struct MappedDemandPage {
     page_va: u64,
     frame: FrameId,
     mem_domain_id: u16,
-    used: bool,
 }
 
 impl MappedDemandPage {
@@ -74,7 +73,6 @@ impl MappedDemandPage {
         page_va: 0,
         frame: FrameId(0),
         mem_domain_id: 0,
-        used: false,
     };
 }
 
@@ -179,8 +177,7 @@ impl<const MAX_SLOTS: usize, const MAX_VMAS: usize, const MAX_PAGES: usize>
         };
         if start_va == 0
             || len_bytes == 0
-            || !start_va.is_multiple_of(ABI_PAGE_BYTES_U64)
-            || !len_bytes.is_multiple_of(ABI_PAGE_BYTES_U64)
+            || ((start_va | len_bytes) & (ABI_PAGE_BYTES_U64 - 1)) != 0
             || mem_domain_id == 0
         {
             return Err(KernelErrorCode::InvalidField);
@@ -231,47 +228,40 @@ impl<const MAX_SLOTS: usize, const MAX_VMAS: usize, const MAX_PAGES: usize>
         let Some(st) = self.slots.get_mut(slot) else {
             return Err(KernelErrorCode::SlotNotFound);
         };
-        let res = (|| {
-            // Present-page fault (protection violation) or non-user fault is never demand-paged.
-            if (err_code & PF_ERR_PRESENT) != 0
-                || (err_code & PF_ERR_USER) == 0
-                || fault_va < ABI_PAGE_BYTES_U64
-            {
-                return Err(KernelErrorCode::PermissionDenied);
-            }
+        let mut err = KernelErrorCode::PermissionDenied;
+        if (err_code & PF_ERR_PRESENT) == 0
+            && (err_code & PF_ERR_USER) != 0
+            && fault_va >= ABI_PAGE_BYTES_U64
+        {
             let page_va = fault_va & !(ABI_PAGE_BYTES_U64 - 1);
-            let mut found: Option<DemandVmaEntry> = None;
-            for vma in &st.vmas {
-                if vma.contains_page(page_va) {
-                    found = Some(*vma);
-                    break;
+            let mut vi = 0usize;
+            while vi < MAX_VMAS && !st.vmas[vi].contains_page(page_va) {
+                vi += 1;
+            }
+            if vi >= MAX_VMAS {
+                err = KernelErrorCode::ResourceNotFound;
+            } else {
+                let vma = &st.vmas[vi];
+                let allow_w = (vma.perms.bits() & KERN_PAGE_PERM_WRITE) != 0;
+                let allow_x = (vma.perms.bits() & KERN_PAGE_PERM_EXEC) != 0;
+                let bad_w = (err_code & PF_ERR_WRITE) != 0 && !allow_w;
+                let bad_x = (err_code & PF_ERR_INSTR_FETCH) != 0 && !allow_x;
+                if !bad_w && !bad_x {
+                    if st.committed_pages < st.effective_quota()
+                        && (st.committed_pages as usize) < MAX_PAGES
+                    {
+                        return Ok(DemandPageAction {
+                            page_va,
+                            perms: vma.perms,
+                            mem_domain_id: vma.mem_domain_id,
+                        });
+                    }
+                    err = KernelErrorCode::QuotaExceeded;
                 }
             }
-            let Some(vma) = found else {
-                return Err(KernelErrorCode::ResourceNotFound);
-            };
-            let is_write = (err_code & PF_ERR_WRITE) != 0;
-            let is_exec = (err_code & PF_ERR_INSTR_FETCH) != 0;
-            let allow_w = (vma.perms.bits() & KERN_PAGE_PERM_WRITE) != 0;
-            let allow_x = (vma.perms.bits() & KERN_PAGE_PERM_EXEC) != 0;
-            if (is_write && !allow_w) || (is_exec && !allow_x) {
-                return Err(KernelErrorCode::PermissionDenied);
-            }
-            if st.committed_pages >= st.effective_quota()
-                || (st.committed_pages as usize) >= MAX_PAGES
-            {
-                return Err(KernelErrorCode::QuotaExceeded);
-            }
-            Ok(DemandPageAction {
-                page_va,
-                perms: vma.perms,
-                mem_domain_id: vma.mem_domain_id,
-            })
-        })();
-        if res.is_err() {
-            st.rejected_faults = st.rejected_faults.saturating_add(1);
         }
-        res
+        st.rejected_faults = st.rejected_faults.saturating_add(1);
+        Err(err)
     }
 
     /// Record a freshly zero-allocated & mapped demand page in O(1) for deterministic teardown.
@@ -294,10 +284,62 @@ impl<const MAX_SLOTS: usize, const MAX_VMAS: usize, const MAX_PAGES: usize>
             page_va,
             frame,
             mem_domain_id,
-            used: true,
         };
         st.committed_pages = st.committed_pages.saturating_add(1);
         Ok(st.committed_pages)
+    }
+
+    /// Shared slot-page reclamation loop used by both [`Self::fold_zero_pages`] and
+    /// [`Self::teardown_slot`] (single monomorphization when called directly).
+    #[cold]
+    pub fn reclaim_slot_pages<F>(
+        &mut self,
+        slot: usize,
+        max_reclaim: usize,
+        clear_vmas: bool,
+        mut pred: F,
+    ) -> usize
+    where
+        F: FnMut(u64, u16, FrameId) -> bool,
+    {
+        if slot >= MAX_SLOTS {
+            return 0;
+        }
+        let st = &mut self.slots[slot];
+        let count = (st.committed_pages as usize).min(MAX_PAGES);
+        let (mut reclaimed, mut write_idx, mut i) = (0usize, 0usize, 0usize);
+        while i < count {
+            let p = st.pages[i];
+            if reclaimed < max_reclaim && pred(p.page_va, p.mem_domain_id, p.frame) {
+                reclaimed += 1;
+            } else if !clear_vmas && write_idx < MAX_PAGES {
+                st.pages[write_idx] = p;
+                write_idx += 1;
+            }
+            i += 1;
+        }
+        if clear_vmas {
+            let mut v = 0usize;
+            while v < MAX_VMAS {
+                st.vmas[v].active = 0;
+                v += 1;
+            }
+            st.committed_pages = 0;
+            count
+        } else {
+            st.committed_pages = write_idx as u32;
+            reclaimed
+        }
+    }
+
+    /// Reclaim all-zero mapped demand pages for `slot` (zero-page folding / working-set trim)
+    /// while keeping registered VMAs intact so future writes fault cleanly back in.
+    #[cold]
+    pub fn fold_zero_pages<F>(&mut self, slot: usize, max_reclaim: usize, try_fold_fn: F) -> usize
+    where
+        F: FnMut(u64, u16, FrameId) -> bool,
+    {
+        self.reclaim_slot_pages(slot, max_reclaim, false, try_fold_fn)
     }
 
     /// Reclaim every demand-paged frame owned by `slot` via `reclaim_fn(page_va, domain_id, frame)`.
@@ -307,21 +349,9 @@ impl<const MAX_SLOTS: usize, const MAX_VMAS: usize, const MAX_PAGES: usize>
     where
         F: FnMut(u64, u16, FrameId),
     {
-        let Some(st) = self.slots.get_mut(slot) else {
-            return 0;
-        };
-        let count = (st.committed_pages as usize).min(MAX_PAGES);
-        let mut i = 0usize;
-        while i < count {
-            let p = st.pages[i];
-            if p.used {
-                reclaim_fn(p.page_va, p.mem_domain_id, p.frame);
-                st.pages[i] = MappedDemandPage::EMPTY;
-            }
-            i += 1;
-        }
-        st.vmas = [DemandVmaEntry::EMPTY; MAX_VMAS];
-        st.committed_pages = 0;
-        count
+        self.reclaim_slot_pages(slot, MAX_PAGES, true, |va, dom, frame| {
+            reclaim_fn(va, dom, frame);
+            true
+        })
     }
 }

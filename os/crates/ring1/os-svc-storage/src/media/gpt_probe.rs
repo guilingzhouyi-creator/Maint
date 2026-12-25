@@ -100,16 +100,15 @@ pub fn probe_partition_table<B: BlockTransportPort>(
         return Err(KernelErrorCode::InvalidField);
     }
 
-    let mut lba0 = [0u8; SECTOR_BYTES];
-    transport.read_sectors(0, &mut lba0)?;
-    if lba0[510] != 0x55 || lba0[511] != 0xAA {
+    let mut sec = [0u8; SECTOR_BYTES];
+    transport.read_sectors(0, &mut sec)?;
+    if sec[510] != 0x55 || sec[511] != 0xAA {
         return Ok((PartitionScheme::Raw, 0));
     }
 
     let mut has_protective_mbr = false;
     for idx in 0..4usize {
-        let base = 446 + idx * 16;
-        if lba0[base + 4] == MBR_PROTECTIVE_TYPE {
+        if sec[450 + idx * 16] == MBR_PROTECTIVE_TYPE {
             has_protective_mbr = true;
             break;
         }
@@ -119,9 +118,9 @@ pub fn probe_partition_table<B: BlockTransportPort>(
         let mut written = 0usize;
         for idx in 0..4usize {
             let base = 446 + idx * 16;
-            let ptype = lba0[base + 4];
-            let start = u64::from(read_u32_le(&lba0, base + 8));
-            let count = u64::from(read_u32_le(&lba0, base + 12));
+            let ptype = sec[base + 4];
+            let start = u64::from(read_u32_le(&sec, base + 8));
+            let count = u64::from(read_u32_le(&sec, base + 12));
             if ptype == 0 || count == 0 {
                 continue;
             }
@@ -132,21 +131,19 @@ pub fn probe_partition_table<B: BlockTransportPort>(
                 return Err(KernelErrorCode::InvalidLength);
             }
             if written < out.len() {
-                let mut name = [0u8; 32];
-                name[..3].copy_from_slice(b"mbr");
-                name[3] = b'1' + (idx as u8);
-                out[written] = PartitionDesc {
-                    start_lba: start,
-                    sector_count: count,
-                    type_guid_crc32: u32::from(ptype),
-                    part_guid_crc32: 0,
-                    index: (idx + 1) as u16,
-                    scheme: PartitionScheme::Mbr as u8,
-                    flags: lba0[base],
-                    name_len: 4,
-                    reserved0: [0; 3],
-                    name,
-                };
+                let d = &mut out[written];
+                *d = PartitionDesc::ZERO;
+                d.start_lba = start;
+                d.sector_count = count;
+                d.type_guid_crc32 = u32::from(ptype);
+                d.index = (idx + 1) as u16;
+                d.scheme = PartitionScheme::Mbr as u8;
+                d.flags = sec[base];
+                d.name_len = 4;
+                d.name[0] = b'm';
+                d.name[1] = b'b';
+                d.name[2] = b'r';
+                d.name[3] = b'1' + (idx as u8);
                 written += 1;
             }
         }
@@ -154,27 +151,26 @@ pub fn probe_partition_table<B: BlockTransportPort>(
     }
 
     // Protective MBR present -> parse and strictly validate UEFI GPT Header at LBA 1.
-    let mut lba1 = [0u8; SECTOR_BYTES];
-    transport.read_sectors(1, &mut lba1)?;
-    if &lba1[0..8] != GPT_SIGNATURE {
+    transport.read_sectors(1, &mut sec)?;
+    if &sec[0..8] != GPT_SIGNATURE {
         return Err(KernelErrorCode::InvalidMagic);
     }
-    let header_size = read_u32_le(&lba1, 12) as usize;
+    let header_size = read_u32_le(&sec, 12) as usize;
     if !(GPT_MIN_HEADER_SIZE..=SECTOR_BYTES).contains(&header_size) {
         return Err(KernelErrorCode::InvalidLength);
     }
-    let stored_hdr_crc = read_u32_le(&lba1, 16);
-    lba1[16..20].fill(0);
-    if crc32_ieee(&lba1[..header_size]) != stored_hdr_crc {
+    let stored_hdr_crc = read_u32_le(&sec, 16);
+    sec[16..20].fill(0);
+    if crc32_ieee(&sec[..header_size]) != stored_hdr_crc {
         return Err(KernelErrorCode::InvalidCrc);
     }
-    let my_lba = read_u64_le(&lba1, 24);
-    let first_usable = read_u64_le(&lba1, 40);
-    let last_usable = read_u64_le(&lba1, 48);
-    let entries_lba = read_u64_le(&lba1, 72);
-    let num_entries = read_u32_le(&lba1, 80) as usize;
-    let entry_size = read_u32_le(&lba1, 84) as usize;
-    let stored_entries_crc = read_u32_le(&lba1, 88);
+    let my_lba = read_u64_le(&sec, 24);
+    let first_usable = read_u64_le(&sec, 40);
+    let last_usable = read_u64_le(&sec, 48);
+    let entries_lba = read_u64_le(&sec, 72);
+    let num_entries = read_u32_le(&sec, 80) as usize;
+    let entry_size = read_u32_le(&sec, 84) as usize;
+    let stored_entries_crc = read_u32_le(&sec, 88);
 
     if my_lba != 1
         || first_usable > last_usable
@@ -203,14 +199,13 @@ pub fn probe_partition_table<B: BlockTransportPort>(
     // Stream partition entry sectors once: verify full IEEE CRC32 AND extract active partitions.
     let mut running_crc = 0u32;
     let mut remaining_bytes = array_bytes;
-    let mut sec_buf = [0u8; SECTOR_BYTES];
     let mut written = 0usize;
     let mut entry_idx = 0usize;
 
     for s in 0..array_sectors {
-        transport.read_sectors(entries_lba + s, &mut sec_buf)?;
+        transport.read_sectors(entries_lba + s, &mut sec)?;
         let take_bytes = remaining_bytes.min(SECTOR_BYTES);
-        running_crc = crc32_ieee_update(running_crc, &sec_buf[..take_bytes]);
+        running_crc = crc32_ieee_update(running_crc, &sec[..take_bytes]);
         remaining_bytes -= take_bytes;
 
         for slot in 0..entries_per_sec {
@@ -218,7 +213,7 @@ pub fn probe_partition_table<B: BlockTransportPort>(
                 break;
             }
             let off = slot * entry_size;
-            let raw = &sec_buf[off..off + 128];
+            let raw = &sec[off..off + 128];
             let cur_idx = entry_idx;
             entry_idx += 1;
             if is_zero_guid(&raw[0..16]) {
@@ -232,20 +227,16 @@ pub fn probe_partition_table<B: BlockTransportPort>(
             let sector_count = end_lba - start_lba + 1;
             let attrs = read_u64_le(raw, 48);
             if written < out.len() {
-                let mut name = [0u8; 32];
-                let name_len = decode_utf16le_name(&raw[56..128], &mut name);
-                out[written] = PartitionDesc {
-                    start_lba,
-                    sector_count,
-                    type_guid_crc32: crc32_ieee(&raw[0..16]),
-                    part_guid_crc32: crc32_ieee(&raw[16..32]),
-                    index: (cur_idx + 1) as u16,
-                    scheme: PartitionScheme::Gpt as u8,
-                    flags: (attrs & 0xFF) as u8,
-                    name_len,
-                    reserved0: [0; 3],
-                    name,
-                };
+                let d = &mut out[written];
+                *d = PartitionDesc::ZERO;
+                d.start_lba = start_lba;
+                d.sector_count = sector_count;
+                d.type_guid_crc32 = crc32_ieee(&raw[0..16]);
+                d.part_guid_crc32 = crc32_ieee(&raw[16..32]);
+                d.index = (cur_idx + 1) as u16;
+                d.scheme = PartitionScheme::Gpt as u8;
+                d.flags = (attrs & 0xFF) as u8;
+                d.name_len = decode_utf16le_name(&raw[56..128], &mut d.name);
                 written += 1;
             }
         }

@@ -45,3 +45,267 @@ pub fn verify_async_approval_toctou_version_drift_never_approves() {
         assert_eq!(res, Err(KernelErrorCode::ApprovalConflict));
     }
 }
+
+#[kani::proof]
+#[kani::unwind(8)]
+pub fn verify_dynamic_zone_pool_conservation_double_free_and_quarantine() {
+    use os_tcb::mm::{DynamicZonePool, ZoneBitmapAccess};
+
+    struct SmallBm([[u64; 1]; 2]);
+    impl ZoneBitmapAccess for SmallBm {
+        fn word_load(&self, z: usize, w: usize) -> u64 {
+            self.0[z & 1][w & 0]
+        }
+        fn word_store(&mut self, z: usize, w: usize, v: u64) {
+            self.0[z & 1][w & 0] = v;
+        }
+    }
+
+    let mut pool = DynamicZonePool::<2, 4>::new_zero();
+    let mut bm = SmallBm([[0; 1]; 2]);
+    assert_eq!(pool.register_zone(0x0100_0000, 32), Ok(0));
+    assert_eq!(pool.register_zone(0x0200_0000, 32), Ok(1));
+    assert!(pool.set_domain_quota(2, 4).is_ok());
+
+    let f0 = pool.alloc_contiguous_for(&mut bm, 2, 1).unwrap();
+    let f1 = pool.alloc_contiguous_for(&mut bm, 2, 1).unwrap();
+    assert_ne!(f0, f1);
+    assert!(!pool.free_frame_for(&mut bm, 2, f0, false));
+    assert!(pool.free_frame_for(&mut bm, 2, f0, true));
+    assert!(!pool.free_frame_for(&mut bm, 2, f0, true));
+    assert_eq!(pool.stats().double_free_rejects, 1);
+
+    pool.record_quarantine();
+    let st = pool.stats();
+    assert_eq!(
+        st.used_pages + st.free_pages + st.quarantined_pages,
+        st.total_pages
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn verify_slot_exit_latch_64bit_mask_and_generation_monotonicity() {
+    use os_tcb::sched::SlotExitLatch;
+
+    let slot: usize = kani::any();
+    kani::assume((8..16).contains(&slot));
+    let mut latch = SlotExitLatch::<16>::new_zero();
+
+    let g1 = latch.arm_slot_generation(slot).unwrap();
+    assert!(g1 >= 1);
+    assert!(latch.latch_exit_flag(slot, 10, 2, 0, 0, 50));
+    assert!(latch.has_pending_exit(slot));
+    assert_ne!(latch.pending_mask & (1u64 << (slot as u32)), 0);
+    // Re-arming before ack fails closed; wrong gen ack fails closed.
+    assert!(latch.arm_slot_generation(slot).is_none());
+    assert!(latch.ack_exit(slot, g1.wrapping_add(1)).is_none());
+    assert!(latch.ack_exit(slot, g1).is_some());
+    assert!(!latch.has_pending_exit(slot));
+
+    let g2 = latch.arm_slot_generation(slot).unwrap();
+    assert!(g2 > g1);
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+pub fn verify_session_activation_mark_ready_atomic_zero_partial_mutation() {
+    use os_abi::operation_abi::ProcessRealm;
+    use os_svc_procmgr::{
+        ACT_FLAG_ALLOW_SHARED, ActivationOutcome, ActivationRequest, CreateReqDedupKey,
+        SessionActivationTable, SessionInstanceKey, SessionInstanceState, SessionLeaseHandle,
+    };
+
+    let mut table = SessionActivationTable::<2, 2, 2>::new();
+    let key = SessionInstanceKey {
+        service_id: 9,
+        image_sha256_prefix: 0xAA,
+        session_gen: 1,
+        workspace_gen: 1,
+        scope_hash: 1,
+        policy_epoch: 1,
+        isolation_owner_or_group: 1,
+        shared: true,
+    };
+    let req1 = ActivationRequest {
+        dedup: CreateReqDedupKey {
+            caller_channel_gen: 1,
+            req_seq: 1,
+            canonical_args_hash: 1,
+        },
+        instance_key: key,
+        target_realm: ProcessRealm::UserApplication,
+        principal_id: 10,
+        allowed_ops_mask: 1,
+        lease_ttl_ticks: 50,
+        idle_ttl_ticks: 20,
+        common_budget_pages: 16,
+        flags: ACT_FLAG_ALLOW_SHARED,
+        now_tick: 5,
+    };
+    let mut req2 = req1;
+    req2.dedup.caller_channel_gen = 2;
+    req2.principal_id = 20;
+
+    let Ok(ActivationOutcome::WaiterQueued {
+        instance_slot,
+        instance_gen,
+        ..
+    }) = table.request_activation(&req1)
+    else {
+        return;
+    };
+    assert!(table.request_activation(&req2).is_ok());
+
+    // Output buffer too small (len 1 for 2 waiters) -> BufferTooSmall & ZERO partial mutation!
+    let mut out1 = [SessionLeaseHandle::default(); 1];
+    assert_eq!(
+        table.mark_ready(usize::from(instance_slot), instance_gen, 8, &mut out1),
+        Err(KernelErrorCode::BufferTooSmall)
+    );
+    assert_eq!(
+        table.instance(usize::from(instance_slot)).map(|i| i.state),
+        Some(SessionInstanceState::Starting)
+    );
+    assert_eq!(
+        table
+            .instance(usize::from(instance_slot))
+            .map(|i| i.active_leases),
+        Some(0)
+    );
+    assert_eq!(table.principal_lease_count(10), 0);
+    assert_eq!(table.principal_lease_count(20), 0);
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn verify_client_watchdog_focus_switch_never_false_l3() {
+    use os_abi::stream_abi::{RenderWatchdogAction, RenderWatchdogState, StreamRenderHeartbeat};
+    use os_svc_governance::{ClientWatchdogTable, RenderWatchdogConfig};
+
+    let cfg = RenderWatchdogConfig {
+        l1_stall_ticks: 100,
+        l2_stall_ticks: 250,
+        l3_stall_ticks: 500,
+        max_consecutive_l2: 3,
+    };
+    let mut wd = ClientWatchdogTable::<4>::ZERO;
+    wd.set_config(cfg);
+
+    let old_hb_tick: u64 = kani::any();
+    let switch_tick: u64 = kani::any();
+    let poll_delta: u64 = kani::any();
+    kani::assume(old_hb_tick > 0 && old_hb_tick <= 1_000_000);
+    kani::assume(switch_tick >= old_hb_tick && switch_tick <= 10_000_000);
+    kani::assume(poll_delta < cfg.l1_stall_ticks);
+
+    let hb = StreamRenderHeartbeat::new();
+    hb.pulse_loop(old_hb_tick, 0);
+    hb.set_idle_sleeping(false);
+
+    wd.reset_client_grace(3, 5, 1, switch_tick);
+    let dir = wd.poll_client(3, 5, 1, &hb, switch_tick + poll_delta);
+    assert_eq!(dir.state, RenderWatchdogState::Healthy);
+    assert_eq!(dir.action, RenderWatchdogAction::None);
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+pub fn verify_fractal_process_tree_subtree_teardown_and_anti_escalation() {
+    use os_abi::op_dag::LifecycleFailureReason;
+    use os_abi::operation_abi::ProcessRealm;
+    use os_svc_procmgr::{FractalProcRole, FractalProcessTree};
+
+    let mut tree = FractalProcessTree::<4>::ZERO;
+    assert!(tree.register_root(0, 1, 1, 100).is_ok());
+    assert!(
+        tree.spawn_child(
+            1,
+            1,
+            1,
+            2,
+            1,
+            ProcessRealm::UserSession,
+            FractalProcRole::DesktopShell,
+            80
+        )
+        .is_ok()
+    );
+    assert!(tree.mark_running(2, 1).is_ok());
+    // Ring 2 parent must NEVER escalate to GovernanceControl or exceed parent quota.
+    assert_eq!(
+        tree.spawn_child(
+            2,
+            1,
+            2,
+            3,
+            1,
+            ProcessRealm::GovernanceControl,
+            FractalProcRole::SystemDaemon,
+            40,
+        ),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+    assert_eq!(
+        tree.spawn_child(
+            2,
+            1,
+            2,
+            3,
+            1,
+            ProcessRealm::UserApplication,
+            FractalProcRole::WindowedApp,
+            81,
+        ),
+        Err(KernelErrorCode::PolicyDowngradeDenied)
+    );
+    assert!(
+        tree.spawn_child(
+            2,
+            1,
+            2,
+            3,
+            1,
+            ProcessRealm::UserApplication,
+            FractalProcRole::WindowedApp,
+            40,
+        )
+        .is_ok()
+    );
+    assert!(tree.mark_running(3, 1).is_ok());
+
+    let plan = tree.plan_subtree_teardown(2, LifecycleFailureReason::NormalExit);
+    assert_eq!(plan.count, 2);
+    // Strict post-order: child PID 3 before parent PID 2.
+    assert_eq!(plan.entries[0].pid, 3);
+    assert_eq!(plan.entries[1].pid, 2);
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+pub fn verify_memory_controller_conservation_and_r2_only_leak_victim() {
+    use os_abi::operation_abi::ProcessRealm;
+    use os_tcb::mm::{KernelMemoryController, LeakVerdict};
+
+    let mut mc = KernelMemoryController::<2, 4>::new_zero();
+    assert_eq!(mc.pool_mut().register_zone(0x0100_0000, 64), Ok(0));
+    mc.refresh_watermarks_from_pool();
+    assert!(mc.verify_conservation());
+
+    // Slot 0 = Ring 1 GovernanceControl (must remain strictly immune), Slot 1 = Ring 2 App.
+    mc.on_slot_spawned(0, 1, 1, ProcessRealm::GovernanceControl, 4, 20);
+    mc.on_slot_spawned(1, 3, 1, ProcessRealm::UserApplication, 4, 20);
+
+    let mut i = 1u32;
+    while i <= 6 {
+        let p = 4 + i * 3;
+        assert_eq!(mc.observe_slot_pages(0, p, 0), LeakVerdict::Healthy);
+        let _ = mc.observe_slot_pages(1, p, 0);
+        i += 1;
+    }
+    let victim = mc.leak_detector().select_victim(true).unwrap();
+    assert_eq!(victim.slot_idx, 1);
+    assert_eq!(victim.pid, 3);
+    assert_eq!(victim.verdict, LeakVerdict::QuarantineRequired);
+    assert!(mc.verify_conservation());
+}

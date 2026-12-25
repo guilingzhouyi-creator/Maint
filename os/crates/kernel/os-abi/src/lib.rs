@@ -27,7 +27,7 @@ pub use codec::{
 };
 pub(crate) use codec::{codec_bytes, locale_messages};
 pub use display::{
-    color_abi, compositor_abi, display_abi, display_geom, display_scale, focus_lease,
+    anim_curve, color_abi, compositor_abi, display_abi, display_geom, display_scale, focus_lease,
     render_partition, stream_abi, surface_lease,
 };
 pub(crate) use driver::driver_id;
@@ -46,9 +46,9 @@ pub use ipc::{
 pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, fast_status,
-    firmware_abi, kernel_diag, mem_monitor, page_grant, proc_snapshot, procmgr_abi, pt_xray,
-    rescue_diag, rescue_port, runtime_telemetry, sys_config, sys_log, syscall_abi, system_settings,
-    thread_abi, topology,
+    firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant, proc_snapshot, procmgr_abi,
+    pt_xray, rescue_diag, rescue_port, runtime_telemetry, sys_config, sys_log, syscall_abi,
+    system_settings, thread_abi, topology,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -240,6 +240,10 @@ pub use native_bus::{
     approval_action_sha256,
 };
 pub use nvme::{NvmeFdpZoneDesc, NvmeQueueCapDesc, ZnsObjectZoneHint};
+pub use op_dag::{
+    DAG_VAULT_MAGIC, DIAG_DAG_VAULT_OBJ_ID, LifecycleFailureReason, OP_DAG_RING_DEFAULT_SLOTS,
+    OpDagEdge, OpDagKind, OpDagNode, OpDagRing, decode_op_dag_vault, encode_op_dag_vault,
+};
 pub use operation_abi::{
     AuthenticatedPeer, CatalogEntryState, DataFreshness, DependencyNodeState, MountAccessMode,
     MountLifetime, PLAN_LIFECYCLE_FSM, PlanLifecyclePhase, PrivilegeRing, ProcessRealm,

@@ -208,8 +208,15 @@ impl SysdRuntimeState {
             return;
         }
         let render_ep = self.stream_ring.render_epoch();
-        let mut dyn_view = self.open_mapped_secondary_portal(caller_slot, hdr.portal_user_va);
-        let target = dyn_view.as_mut().unwrap_or(primary_portal);
+        let mut dyn_view = None;
+        let Some(target) = self.open_client_portal(
+            primary_portal,
+            caller_slot,
+            hdr.portal_user_va,
+            &mut dyn_view,
+        ) else {
+            return;
+        };
         target.with_regions(|r| {
             r.ipc_reply.reset_header();
             if table_written && r.typed_table.table.col_count > 0 {
@@ -242,6 +249,7 @@ impl SysdRuntimeState {
 
     /// Release Layer 2 modal occlusion, bump focus generation, restore Ring 0 leases, and
     /// atomically broadcast `MAILBOX_EVENT_EXPOSE_DAMAGE` to all occluded underlying partitions.
+    #[inline(never)]
     pub(crate) fn release_t2_modal_layer(
         &mut self,
         portal: &mut Ring1PortalView,
@@ -273,6 +281,33 @@ impl SysdRuntimeState {
         }
     }
 
+    #[inline(never)]
+    fn post_expose_slot(
+        &self,
+        primary_portal: &mut Ring1PortalView,
+        primary_va: u64,
+        notified_mask: &mut u16,
+        slot_idx: u16,
+        rect: DirtyRect,
+    ) {
+        let bit = 1u16.checked_shl(u32::from(slot_idx)).unwrap_or(0);
+        if (*notified_mask & bit) != 0 {
+            return;
+        }
+        *notified_mask |= bit;
+        let mut dv = None;
+        let Some(target) = self.open_client_portal(primary_portal, slot_idx, primary_va, &mut dv)
+        else {
+            return;
+        };
+        target.with_regions(|r| {
+            r.mailbox.post_event(
+                os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE,
+                Some(rect),
+            );
+        });
+    }
+
     /// Broadcast `MAILBOX_EVENT_EXPOSE_DAMAGE` to EVERY exposed underlying client partition (Desktop
     /// Layer 0 + all active Windowed Consoles Layer 1) when an upper layer such as L2 closes.
     #[inline(never)]
@@ -291,30 +326,37 @@ impl SysdRuntimeState {
             &mut exposed,
         );
         let mut notified_mask = 0u16;
-        let mut notify = |slot_idx: u16, rect: DirtyRect| {
-            let bit = 1u16.checked_shl(u32::from(slot_idx)).unwrap_or(0);
-            if (notified_mask & bit) != 0 {
-                return;
-            }
-            notified_mask |= bit;
-            let mut dv = self.open_mapped_secondary_portal(slot_idx, hdr.portal_user_va);
-            dv.as_mut().unwrap_or(primary_portal).with_regions(|r| {
-                r.mailbox.post_event(
-                    os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE,
-                    Some(rect),
-                );
-            });
-        };
         for item in exposed.iter().take(n) {
-            notify(item.slot_idx, item.exposed_rect);
+            self.post_expose_slot(
+                primary_portal,
+                hdr.portal_user_va,
+                &mut notified_mask,
+                item.slot_idx,
+                item.exposed_rect,
+            );
         }
         if self.session.desktop.active {
-            notify(self.session.desktop.slot_idx, removed_rect);
+            self.post_expose_slot(
+                primary_portal,
+                hdr.portal_user_va,
+                &mut notified_mask,
+                self.session.desktop.slot_idx,
+                removed_rect,
+            );
         }
-        for c in &self.session.consoles {
-            if c.active {
-                notify(c.slot_idx, removed_rect);
+        let mut p_idx = 0usize;
+        let slots = &self.session.consoles;
+        while p_idx < slots.len() {
+            if slots[p_idx].active {
+                self.post_expose_slot(
+                    primary_portal,
+                    hdr.portal_user_va,
+                    &mut notified_mask,
+                    slots[p_idx].slot_idx,
+                    removed_rect,
+                );
             }
+            p_idx += 1;
         }
     }
     #[inline(never)]
