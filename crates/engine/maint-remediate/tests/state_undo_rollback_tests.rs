@@ -1,3 +1,10 @@
+#![cfg(all(
+    windows,
+    feature = "sqlite-sessions",
+    feature = "dedup",
+    feature = "full-scanners"
+))]
+
 use maint_core::{RegistryHive, RegistryValueSnapshot, StateUndoEntry};
 use maint_remediate::plan_engine::{RollbackItem, RollbackReceipt};
 
