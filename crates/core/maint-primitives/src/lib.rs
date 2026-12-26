@@ -34,6 +34,7 @@ pub mod state_undo;
 pub mod stats;
 pub mod strings;
 pub mod uri_radix;
+pub mod win_codecs;
 
 pub use arena::{
     CompactName, FastBuildHasher, GuardedTarget, InlineText, PathNodeId, PathStyle, PathTrieArena,
@@ -92,4 +93,9 @@ pub use strings::{
 pub use uri_radix::{
     CompactUriRadixBuilder, CompactUriRadixTrie, KleenePrefixPolicy, KleeneVerdict,
     cmp_path_style_str,
+};
+pub use win_codecs::{
+    PCW_PROCESSOR_BASE_ID, PCW_PROCESSOR_NUMERATOR_ID, PROCESS_DISK_COUNTERS_LEN, PcwFreqSample,
+    ProcessDiskCounters, WindowedShrinkTracker, decode_pcw_freq_counterset,
+    decode_process_disk_counters_trailer,
 };

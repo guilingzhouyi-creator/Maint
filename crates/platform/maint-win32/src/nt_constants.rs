@@ -89,5 +89,23 @@ pub const DEVPKEY_DEVICE_POWER_DATA_FMTID: GUID = GUID {
 };
 pub const DEVPKEY_DEVICE_POWER_DATA_PID: u32 = 30;
 
+// --- P4: Win11 24H2+ disk trailer, PnP device interface notify, PCW clock ---
+pub const WIN11_24H2_BUILD: u32 = 26_100;
+pub const NT_STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
+pub const CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE: u32 = 0;
+pub const CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL: u32 = 0;
+pub const CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL: u32 = 1;
+pub const PCW_COUNTERSET_PROCESSOR_INFO: &str = "Processor Information";
+pub const PCW_INSTANCE_WILDCARD: &str = "*";
+pub const PCW_INSTANCE_TOTAL: &str = "_Total";
+
+/// `GUID_DEVINTERFACE_DISK` (`{53f56307-b6bf-11d0-94f2-00a0c91efb8b}`).
+pub const GUID_DEVINTERFACE_DISK: GUID = GUID {
+    data1: 0x53f5_6307,
+    data2: 0xb6bf,
+    data3: 0x11d0,
+    data4: [0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b],
+};
+
 // Compile-time guard verifying our alias type matches `windows-sys`.
 const _: fn(_Ignore) = |_| {};

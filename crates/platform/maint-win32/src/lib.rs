@@ -1,6 +1,7 @@
 pub mod companion;
 pub mod constants;
 pub mod daemon_rt;
+pub mod disk_counters_24h2;
 pub mod doh;
 #[cfg(feature = "win32-admin-com")]
 pub mod dxgi_gpu;
@@ -21,7 +22,9 @@ pub mod ntfs_dedup;
 pub mod nvml;
 pub mod os_env;
 pub mod pal_ports;
+pub mod pcw_clock;
 pub mod pe_audit;
+pub mod pnp_watch;
 pub mod refs_clone;
 pub mod reg_helpers;
 pub mod signatures;
@@ -60,6 +63,9 @@ pub use daemon_rt::{
     PrevDaemonStateMeta, ResidentDaemonsSnapshot, build_daemon_status_payload,
     canonical_daemon_bin_name, create_named_event_or_exit, discover_resident_daemons,
     read_prev_daemon_meta, trigger_daemon_reload_and_verify, write_daemon_state_json,
+};
+pub use disk_counters_24h2::{
+    process_disk_counters_24h2_supported, query_process_disk_counters_24h2,
 };
 pub use doh::{
     DohApplyOpts, DohGuardReport, DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
@@ -165,11 +171,13 @@ pub use os_env::{
     write_third_party_component_log_file_only,
 };
 pub use pal_ports::{WIN32_KERNEL_PROBE_PORT, Win32KernelProbePort, init_win32_pal_ports};
+pub use pcw_clock::PcwCpuFreqSampler;
 pub use pe_audit::{
     PeAuditInfo, inspect_pe_bytes, inspect_prod_pe_markers, read_pe_file_version,
     self_test_marker_needle, verify_pe_execution_level, verify_prod_pe_hygiene,
     verify_stripped_pe32_plus,
 };
+pub use pnp_watch::{DiskInterfaceWatcher, take_disk_interface_dirty};
 pub use refs_clone::{RefsCloneOutcome, clone_file_extents_refs};
 pub use reg_helpers::{
     OrphanAuditSummary, OrphanSystemEntry, apply_memory_mgmt_and_hiberboot_tuning,
