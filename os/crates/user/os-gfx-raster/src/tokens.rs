@@ -5,7 +5,11 @@
 //! hardcoded per-app color tables. Every surface token is compile-time verified against Layer 2
 //! `TrustedPalette` L1 color isolation (`TRUSTED_COLOR_MIN_DELTA = 48`).
 
-use os_abi::color_abi::{ConsoleThemePreset, TRUSTED_COLOR_MIN_DELTA, rgb_manhattan_distance};
+use os_abi::color_abi::{
+    ConsoleThemePreset, PAL_CURSOR, PAL_FG, PAL_GHOST_PREDICT, PAL_LIST_FG, PAL_LIST_SEL_BG,
+    PAL_PROMPT_ERR, PAL_PROMPT_OK, PAL_SELECTION_BG, PAL_TOK_COMMAND, PAL_TOK_ERROR, PAL_TOK_MUTED,
+    PAL_TOK_NUMBER, TRUSTED_COLOR_MIN_DELTA, rgb_manhattan_distance,
+};
 
 use crate::palettes::{DARK_TRUSTED_COLORS, HIGH_CONTRAST_TRUSTED_COLORS};
 
@@ -137,6 +141,29 @@ pub const fn theme_tokens_by_id(preset_id: u16) -> &'static ThemeTokenRecord {
     match ConsoleThemePreset::from_u16(preset_id) {
         Some(p) => theme_tokens_by_preset(p),
         None => &THEME_TOKENS[0],
+    }
+}
+
+/// Background-paired WCAG 2.2 AA foreground promotion guard across all 5 built-in presets.
+///
+/// Guarantees `>= 4.5:1` relative-luminance contrast on `PAL_LIST_SEL_BG` and `PAL_SELECTION_BG`
+/// without altering unhighlighted `PAL_BG` syntax coloring or introducing FPU math in `#![no_std]`.
+#[cfg_attr(target_os = "none", inline(never))]
+#[must_use]
+pub const fn resolve_accessible_fg(fg_slot: u8, bg_slot: u8) -> u8 {
+    if bg_slot == PAL_LIST_SEL_BG {
+        match fg_slot {
+            PAL_TOK_MUTED | PAL_LIST_FG | PAL_TOK_COMMAND | PAL_PROMPT_OK | PAL_TOK_NUMBER
+            | PAL_TOK_ERROR | PAL_PROMPT_ERR | PAL_GHOST_PREDICT => PAL_FG,
+            _ => fg_slot,
+        }
+    } else if bg_slot == PAL_SELECTION_BG {
+        match fg_slot {
+            PAL_FG | PAL_CURSOR => fg_slot,
+            _ => PAL_FG,
+        }
+    } else {
+        fg_slot
     }
 }
 

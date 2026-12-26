@@ -123,12 +123,19 @@ impl SysdRuntimeState {
         });
         self.storage.drain_pending_blk_op(primary_portal);
         self.storage.flush_pending_watch(primary_portal);
+        let target_ep = self.config.settings.settings_epoch;
         let persisted_ok = if self.config.take_dirty_persist() {
-            crate::storage::blk_transport::persist_system_settings(
+            let ok = crate::storage::blk_transport::persist_system_settings(
                 primary_portal,
                 &mut self.storage,
                 &self.config.settings,
-            )
+            );
+            if ok {
+                self.config.mark_persisted(target_ep);
+            } else {
+                self.config.mark_persist_failed();
+            }
+            ok
         } else {
             false
         };

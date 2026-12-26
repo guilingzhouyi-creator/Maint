@@ -29,8 +29,8 @@ use os_abi::units::ByteFormatStyle;
 use os_user_procmgr::UserProcessManager;
 
 use crate::completion::draft_drawer::{ActiveDrawer, DraftState};
-use crate::completion::schema_complete::{CompletionKind, CompletionPlan};
-use crate::completion::syntax_predict::{PredictionViewMode, compute_predictions};
+use crate::completion::schema_complete::CompletionPlan;
+use crate::completion::syntax_predict::PredictionViewMode;
 use crate::render::appearance_bind::ConsoleAppearanceState;
 use crate::render::history_archive::ColdHistoryArchive;
 use crate::render::history_fold::CommandFoldIndex;
@@ -96,6 +96,9 @@ pub struct InteractiveConsole<
     pub(crate) prompt_dirty: bool,
     pub(crate) abs_line_counter: u64,
     pub(crate) is_windowed: bool,
+    pub cmd_palette: crate::render::cmd_palette::CommandPaletteState<24>,
+    pub(crate) last_verb: [u8; 40],
+    pub(crate) last_verb_len: u8,
     pub(crate) status_bar_anim: crate::session::status_bar_anim::StatusBarAssemblyAnim,
 }
 
@@ -186,19 +189,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.active_req_seq = 0;
         self.draft.clear();
         self.predict_mode = PredictionViewMode::Inline;
-        self.listview_drawn_rows = 0;
-        self.drawer_upward = false;
-        self.drawer_overlay_start = 0;
-        self.drawer_overlay_rows = 0;
         self.history.clear();
         self.history_nav = None;
-        self.scrollback.clear();
-        self.cold_history.clear();
-        self.fold_index.clear();
-        self.abs_line_counter = 0;
-        self.scroll_offset = 0;
+        self.reset_scroll_and_drawer_state();
         self.last_scrollbar = ScrollbarMetrics::EMPTY;
-        self.scrollbar_vis = ScrollbarVisibility::Hidden;
         self.needs_backdrop_flush = false;
         self.prompt_dirty = false;
         self.stream_consumer = StreamOutputConsumer::new(RenderFrameBudget::DEFAULT_INTERACTIVE);
@@ -235,6 +229,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         } else {
             0
         };
+        if let Some(pal_ev) = self.try_handle_palette_key(ev, ctrl_ch) {
+            return pal_ev;
+        }
         if ctrl_ch == b'l' {
             self.draft.clear();
             self.reset_fullscreen_header();
@@ -300,18 +297,17 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
             return ConsoleLoopEvent::NoOp;
         }
-        if ev.keycode == KEY_F1 {
-            self.draft.drawer = if matches!(self.draft.drawer, ActiveDrawer::FieldHelp) {
-                ActiveDrawer::None
+        if ev.keycode == KEY_F1 || ev.keycode == KEY_F2 {
+            if ev.keycode == KEY_F1 {
+                self.draft.drawer = if matches!(self.draft.drawer, ActiveDrawer::FieldHelp) {
+                    ActiveDrawer::None
+                } else {
+                    ActiveDrawer::FieldHelp
+                };
             } else {
-                ActiveDrawer::FieldHelp
-            };
-            self.redraw_active_prompt();
-            return ConsoleLoopEvent::Edited;
-        }
-        if ev.keycode == KEY_F2 {
-            self.predict_mode = self.predict_mode.toggle();
-            self.refresh_candidate_drawer();
+                self.predict_mode = self.predict_mode.toggle();
+                self.refresh_candidate_drawer();
+            }
             self.redraw_active_prompt();
             return ConsoleLoopEvent::Edited;
         }
@@ -334,29 +330,17 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if !self.fill_completion_scratch(false) {
                 return ConsoleLoopEvent::NoOp;
             }
-            let n = {
-                let access = self.access_context();
-                let Self {
-                    draft,
-                    catalog,
-                    history,
-                    completion_scratch,
-                    ..
-                } = self;
-                let pred = if completion_scratch.kind == CompletionKind::Verb
-                    && let Some(cat) = catalog.as_ref()
-                {
-                    compute_predictions(draft.as_str(), cat, history, access)
-                } else {
-                    crate::completion::syntax_predict::PredictionResult::empty()
-                };
-                let ghost = if !pred.ghost_suffix().is_empty() {
-                    pred.ghost_suffix()
-                } else {
-                    completion_scratch.ghost_suffix()
-                };
-                draft.append_suffix(ghost)
-            };
+            let Self {
+                draft,
+                history,
+                completion_scratch,
+                ..
+            } = self;
+            let n = draft.append_suffix(Self::resolve_ghost_suffix(
+                draft,
+                history,
+                completion_scratch,
+            ));
             if n > 0 {
                 self.refresh_candidate_drawer();
                 self.redraw_active_prompt();
@@ -371,8 +355,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
             return self.navigate_history(ev.keycode == KEY_UP);
         }
-        if ev.keycode == KEY_BACKSPACE {
-            let _ = self.draft.backspace_scalar();
+        if ev.keycode == KEY_BACKSPACE || (ev.utf8_scalar >= 0x20 && ev.utf8_scalar != 0x7F) {
+            if ev.keycode == KEY_BACKSPACE {
+                let _ = self.draft.backspace_scalar();
+            } else {
+                let _ = self.draft.insert_scalar(ev.utf8_scalar);
+            }
             self.history_nav = None;
             self.refresh_candidate_drawer();
             self.schedule_prompt_redraw();
@@ -424,13 +412,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 return ConsoleLoopEvent::Edited;
             }
             return self.submit_line(now_tick, false);
-        }
-        if ev.utf8_scalar >= 0x20 && ev.utf8_scalar != 0x7F {
-            let _ = self.draft.insert_scalar(ev.utf8_scalar);
-            self.history_nav = None;
-            self.refresh_candidate_drawer();
-            self.schedule_prompt_redraw();
-            return ConsoleLoopEvent::Edited;
         }
         ConsoleLoopEvent::NoOp
     }

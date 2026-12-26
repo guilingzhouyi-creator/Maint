@@ -32,8 +32,8 @@ use os_abi::pointer_abi::PointerEvent;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::utf8::str_from_fixed;
 use os_gfx_raster::{
-    apply_rounded_corners_band, blend_or_fill_rect_band, draw_ascii_scaled_band,
-    draw_specular_rim_band, draw_window_chrome_band, theme_tokens_by_id,
+    blend_or_fill_rect_band, draw_ascii_scaled_band, draw_specular_rim_band,
+    draw_window_chrome_band, theme_tokens_by_id,
 };
 use os_user_rt::app::{
     FrameBandContext, Ring2AppCore, Ring2LoopHost, Ring2RenderSurface, run_ring2_app_loop,
@@ -320,7 +320,7 @@ impl Ring2RenderSurface for ExplorerApp {
             ctx.band_y_origin,
             ctx.band_height_px,
             win_rect,
-            app.spec.corner_radius_px,
+            0,
             s,
             border_px,
             self.focused,
@@ -343,7 +343,7 @@ impl Ring2RenderSurface for ExplorerApp {
             s,
         );
 
-        let eff_mat = app.effective_material(true, false);
+        let eff_mat = app.effective_material(false, false);
         let row_h = ROW_H_PX.saturating_mul(s);
         let list_y0 = hint_y.saturating_add(20u16.saturating_mul(s));
         for i in 0..usize::from(self.row_count) {
@@ -381,19 +381,6 @@ impl Ring2RenderSurface for ExplorerApp {
                 fg,
                 if is_sel { sel_bg } else { bg },
                 s,
-            );
-        }
-
-        if app.spec.corner_radius_px > 0 {
-            let outer_px = encode_pixel(tok.bg_top, ctx.pixel_format);
-            apply_rounded_corners_band(
-                ctx.surface,
-                stride,
-                ctx.band_y_origin,
-                ctx.band_height_px,
-                win_rect,
-                app.spec.corner_radius_px,
-                outer_px,
             );
         }
 

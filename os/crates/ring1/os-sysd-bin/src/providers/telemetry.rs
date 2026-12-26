@@ -299,16 +299,22 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
             OP_PROCMGR_MEM_MONITOR => self.handle_mem_monitor(ctx, out)?,
             OP_COMPOSITOR_STATS => {
                 let comp = st.compositor.snapshot_stats();
+                let fp = &st.frame_pacer;
                 reset_kv_table(out, "RENDER COMPOSITOR TELEMETRY");
                 push_kv_u64_packed(
                     out,
                     DOM_COMP,
-                    "frames_committed|direct_blit_hits|layer2_occlusions|active_layers",
+                    "frames_committed|direct_blit_hits|layer2_occlusions|active_layers|frames_submitted|frames_flush_acked|frames_presented|buffers_released|deadline_misses",
                     &[
                         comp.frames_committed,
                         comp.direct_blit_hits,
                         comp.approval_occlusions,
                         u64::from(comp.active_layers),
+                        fp.frames_submitted(),
+                        fp.frames_flush_acked(),
+                        fp.frames_presented(),
+                        fp.buffers_released(),
+                        fp.deadline_misses(),
                     ],
                     false,
                 );

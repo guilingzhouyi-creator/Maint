@@ -50,4 +50,19 @@ impl ConsoleAccessContext {
             dev_profile_active,
         }
     }
+
+    /// Single SSOT capability + session-profile visibility check shared across completion,
+    /// highlighting, command palette, and grouped help.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub const fn allows_entry(self, e: &os_abi::catalog_view::CatalogProjectionEntry) -> bool {
+        e.required_tier <= self.max_tier
+            && (self.held_rights & e.required_cap_rights) == e.required_cap_rights
+            && os_abi::idl::is_entry_visible_in_session_profile(
+                e,
+                self.desktop_alive,
+                self.is_windowed,
+                self.dev_profile_active,
+            )
+    }
 }

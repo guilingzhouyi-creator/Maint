@@ -4,7 +4,7 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
 use os_abi::color_abi::{
-    PAL_BG, PAL_FG, PAL_TOK_COMMAND, PAL_TOK_MUTED, PAL_TOK_NUMBER, PAL_TOK_PARAM, PAL_TOK_TYPE,
+    PAL_BG, PAL_FG, PAL_TOK_COMMAND, PAL_TOK_MUTED, PAL_TOK_NUMBER, PAL_TOK_PARAM,
 };
 use os_abi::constants::IDL_PARAM_REQUIRED;
 use os_abi::locale_abi::{MSG_HELP_TITLE, english_default_message};
@@ -25,15 +25,6 @@ const HELP_FOLD_HINT: &str = "  F1 <cmd>=params";
 pub struct HelpQueryOptions<'a> {
     pub domain: Option<&'a str>,
     pub detail: bool,
-}
-
-struct HelpFilter<'a> {
-    desktop_alive: bool,
-    is_windowed: bool,
-    dev_profile: bool,
-    detail: bool,
-    domain: Option<&'a str>,
-    stages: &'a PipeStageList,
 }
 
 /// Extract the command domain prefix before `.` dynamically from any catalog verb.
@@ -64,33 +55,33 @@ pub fn parse_help_query(line: &str) -> Result<Option<HelpQueryOptions<'_>>, Cons
             detail = true;
             continue;
         }
-        let val_b = if tok == b"--domain" {
+        let (val_b, err_k) = if tok == b"--domain" {
             match next_token_span(bytes, &mut cur) {
-                Some((_, v)) if !v.starts_with(b"--") => v,
-                _ => {
-                    return Err(ConsoleParseError {
-                        kind: ConsoleParseErrorKind::MissingFlagValue,
-                        offset: off,
-                        len: tok.len(),
-                    });
-                }
+                Some((_, v)) if !v.starts_with(b"--") => (v, None),
+                _ => (
+                    b"".as_slice(),
+                    Some(ConsoleParseErrorKind::MissingFlagValue),
+                ),
             }
         } else if let Some(rest) = tok.strip_prefix(b"--domain=") {
             if rest.is_empty() {
-                return Err(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::MissingFlagValue,
-                    offset: off,
-                    len: tok.len(),
-                });
+                (
+                    b"".as_slice(),
+                    Some(ConsoleParseErrorKind::MissingFlagValue),
+                )
+            } else {
+                (rest, None)
             }
-            rest
         } else {
+            (b"".as_slice(), Some(ConsoleParseErrorKind::UnknownFlag))
+        };
+        if let Some(kind) = err_k {
             return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::UnknownFlag,
+                kind,
                 offset: off,
                 len: tok.len(),
             });
-        };
+        }
         let Ok(dom_str) = core::str::from_utf8(val_b) else {
             return Err(ConsoleParseError {
                 kind: ConsoleParseErrorKind::ControlCharForbidden,
@@ -141,40 +132,6 @@ pub fn format_help_params<const CAP: usize>(
     (pos, false)
 }
 
-fn match_help_entry<const CAP: usize>(
-    cat: &CatalogProjectionView<CAP>,
-    entry: &CatalogProjectionEntry,
-    flt: &HelpFilter<'_>,
-    pbuf: &mut [u8; 72],
-) -> Option<(usize, bool, &'static str, u8)> {
-    if !os_abi::idl::is_entry_visible_in_session_profile(
-        entry,
-        flt.desktop_alive,
-        flt.is_windowed,
-        flt.dev_profile,
-    ) {
-        return None;
-    }
-    if let Some(dom) = flt.domain
-        && !entry_domain_prefix(entry.name_str()).eq_ignore_ascii_case(dom)
-    {
-        return None;
-    }
-    let (badge, bpal) = access_badge_for_entry(entry);
-    let (plen, folded) = format_help_params(cat, entry, flt.detail, pbuf);
-    let p_str = str_from_fixed(pbuf, plen);
-    if !catalog_row_matches_pipe(
-        flt.stages,
-        entry.name_str(),
-        badge,
-        p_str,
-        entry.summary_str(),
-    ) {
-        return None;
-    }
-    Some((plen, folded, badge, bpal))
-}
-
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
@@ -186,16 +143,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         detail: bool,
         stages: &PipeStageList,
     ) {
+        let access = self.access_context();
         let Some(cat) = self.catalog.as_ref() else {
             return;
-        };
-        let flt = HelpFilter {
-            desktop_alive: self.last_fast_status.desktop_alive(),
-            is_windowed: self.is_windowed,
-            dev_profile: self.dev_profile_active(),
-            detail,
-            domain: domain_filter,
-            stages,
         };
         let (row_limit, is_count) = pipe_limit_and_count(stages);
         let max_p_w = if detail { 44usize } else { 25usize };
@@ -204,18 +154,30 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut matched_total = 0usize;
         let mut any_folded = false;
         let total_entries = cat.len().min(matched_idx.len());
+        let mut pbuf = [0u8; 72];
         for i in 0..total_entries {
             let Some(c) = cat.entry(i) else {
                 break;
             };
-            let req_r = c.required_cap_rights;
-            if c.required_tier > self.principal_max_tier || (req_r & self.held_rights) != req_r {
+            if !access.allows_entry(c) {
                 continue;
             }
-            let mut pbuf = [0u8; 72];
-            let Some((plen, folded, badge, _)) = match_help_entry(cat, c, &flt, &mut pbuf) else {
+            if let Some(dom) = domain_filter
+                && !entry_domain_prefix(c.name_str()).eq_ignore_ascii_case(dom)
+            {
                 continue;
-            };
+            }
+            let (badge, _) = access_badge_for_entry(c);
+            let (plen, folded) = format_help_params(cat, c, detail, &mut pbuf);
+            if !catalog_row_matches_pipe(
+                stages,
+                c.name_str(),
+                badge,
+                str_from_fixed(&pbuf, plen),
+                c.summary_str(),
+            ) {
+                continue;
+            }
             if matched_total < matched_idx.len() {
                 matched_idx[matched_total] = i as u8;
             }
@@ -245,17 +207,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         );
         self.push_status_line(english_default_message(MSG_HELP_TITLE), PAL_TOK_COMMAND);
         let hdr_row = self.newline_scrolled();
-        for (i, label) in ["VERB", "ACCESS", "PARAMS", "SUMMARY"].iter().enumerate() {
-            write_fitted(
-                &mut self.grid,
-                hdr_row,
-                layout.starts[i],
-                layout.widths[i],
-                label,
-                PAL_TOK_TYPE,
-                PAL_BG,
-            );
-        }
+        crate::render::table::write_pipe_headers(
+            &mut self.grid,
+            hdr_row,
+            &layout,
+            "VERB|ACCESS|PARAMS|SUMMARY",
+        );
         let Self {
             catalog,
             grid,

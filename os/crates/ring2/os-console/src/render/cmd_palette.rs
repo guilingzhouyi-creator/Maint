@@ -7,41 +7,147 @@ use os_abi::color_abi::{
     PAL_BG, PAL_FG, PAL_LIST_SEL_BG, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_MUTED, PAL_TOK_TYPE,
 };
 use os_abi::utf8::{contains_ascii_ci, copy_bytes_at, str_from_fixed};
+use os_gfx_raster::resolve_accessible_fg;
 
 use crate::completion::ConsoleAccessContext;
 use crate::render::table::{access_badge_for_entry, write_fitted};
 use crate::render::terminal_grid::TerminalGridSoA;
 
-/// One ranked command match inside [`CommandPaletteState`].
+/// One ranked command match inside [`CommandPaletteState`], bound to stable catalog identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CommandPaletteEntry {
     pub catalog_idx: u16,
     pub score: u8,
+    pub domain_id: u16,
+    pub operation_id: u32,
+    pub schema_fingerprint: u64,
 }
 
-/// Bounded stack-only `Ctrl+K` command palette state (`0` heap, `.bss`-safe).
+impl CommandPaletteEntry {
+    #[inline]
+    #[must_use]
+    pub const fn identity(self) -> (u16, u32, u64) {
+        (self.domain_id, self.operation_id, self.schema_fingerprint)
+    }
+}
+
+/// Bounded stack-only `Ctrl+K` command palette state (`0` heap, `.bss`-safe, SoA layout).
+/// SoA parallel arrays eliminate 168 B of AoS struct tail padding (`576 B -> 408 B` for 24 matches).
 #[derive(Debug, Clone, Copy)]
 pub struct CommandPaletteState<const MAX_MATCHES: usize = 24> {
-    pub open: bool,
+    pub match_fingerprints: [u64; MAX_MATCHES],
+    pub match_op_ids: [u32; MAX_MATCHES],
+    pub match_domain_ids: [u16; MAX_MATCHES],
+    pub match_cat_indices: [u16; MAX_MATCHES],
+    pub match_scores: [u8; MAX_MATCHES],
+    pub selected_fp: u64,
+    pub selected_op_id: u32,
+    pub selected_domain_id: u16,
     pub query: [u8; 40],
     pub query_len: u8,
-    pub matches: [CommandPaletteEntry; MAX_MATCHES],
     pub match_count: u8,
     pub selected: u8,
+    pub selected_valid: bool,
+    pub open: bool,
 }
 
 impl<const MAX_MATCHES: usize> CommandPaletteState<MAX_MATCHES> {
     pub const ZERO: Self = Self {
-        open: false,
+        match_fingerprints: [0u64; MAX_MATCHES],
+        match_op_ids: [0u32; MAX_MATCHES],
+        match_domain_ids: [0u16; MAX_MATCHES],
+        match_cat_indices: [0u16; MAX_MATCHES],
+        match_scores: [0u8; MAX_MATCHES],
+        selected_fp: 0,
+        selected_op_id: 0,
+        selected_domain_id: 0,
         query: [0u8; 40],
         query_len: 0,
-        matches: [CommandPaletteEntry {
-            catalog_idx: 0,
-            score: 0,
-        }; MAX_MATCHES],
         match_count: 0,
         selected: 0,
+        selected_valid: false,
+        open: false,
     };
+
+    #[inline]
+    #[must_use]
+    pub const fn match_identity(&self, idx: usize) -> (u16, u32, u64) {
+        (
+            self.match_domain_ids[idx],
+            self.match_op_ids[idx],
+            self.match_fingerprints[idx],
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn match_entry(&self, idx: usize) -> CommandPaletteEntry {
+        CommandPaletteEntry {
+            catalog_idx: self.match_cat_indices[idx],
+            score: self.match_scores[idx],
+            domain_id: self.match_domain_ids[idx],
+            operation_id: self.match_op_ids[idx],
+            schema_fingerprint: self.match_fingerprints[idx],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn selected_identity(&self) -> Option<(u16, u32, u64)> {
+        if self.selected_valid {
+            Some((
+                self.selected_domain_id,
+                self.selected_op_id,
+                self.selected_fp,
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn bind_selected(&mut self, idx: usize) {
+        self.selected = idx as u8;
+        self.selected_domain_id = self.match_domain_ids[idx];
+        self.selected_op_id = self.match_op_ids[idx];
+        self.selected_fp = self.match_fingerprints[idx];
+        self.selected_valid = true;
+    }
+
+    #[inline]
+    fn clear_selection(&mut self, sentinel: u8) {
+        self.selected = sentinel;
+        self.selected_domain_id = 0;
+        self.selected_op_id = 0;
+        self.selected_fp = 0;
+        self.selected_valid = false;
+    }
+
+    #[inline]
+    fn insert_match_sorted(&mut self, cand: CommandPaletteEntry) {
+        let cur = usize::from(self.match_count);
+        let mut pos = if cur < MAX_MATCHES {
+            self.match_count += 1;
+            cur
+        } else if cand.score <= self.match_scores[MAX_MATCHES - 1] {
+            return;
+        } else {
+            MAX_MATCHES - 1
+        };
+        while pos > 0 && cand.score > self.match_scores[pos - 1] {
+            self.match_cat_indices[pos] = self.match_cat_indices[pos - 1];
+            self.match_scores[pos] = self.match_scores[pos - 1];
+            self.match_domain_ids[pos] = self.match_domain_ids[pos - 1];
+            self.match_op_ids[pos] = self.match_op_ids[pos - 1];
+            self.match_fingerprints[pos] = self.match_fingerprints[pos - 1];
+            pos -= 1;
+        }
+        self.match_cat_indices[pos] = cand.catalog_idx;
+        self.match_scores[pos] = cand.score;
+        self.match_domain_ids[pos] = cand.domain_id;
+        self.match_op_ids[pos] = cand.operation_id;
+        self.match_fingerprints[pos] = cand.schema_fingerprint;
+    }
 
     #[must_use]
     pub fn query_str(&self) -> &str {
@@ -52,39 +158,65 @@ impl<const MAX_MATCHES: usize> CommandPaletteState<MAX_MATCHES> {
         self.open = true;
         self.query.fill(0);
         self.query_len = copy_bytes_at(&mut self.query, 0, query.as_bytes()) as u8;
-        self.selected = 0;
+        self.match_count = 0;
+        self.clear_selection(0);
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.match_count = 0;
-        self.selected = 0;
+        self.clear_selection(0);
     }
 
     pub fn move_selection(&mut self, delta: i8) {
         let cnt = self.match_count;
         if cnt == 0 {
-            self.selected = 0;
+            self.clear_selection(0);
             return;
         }
-        if delta < 0 {
-            self.selected = if self.selected == 0 {
+        let next = if self.selected >= cnt {
+            0
+        } else if delta < 0 {
+            if self.selected == 0 {
                 cnt - 1
             } else {
                 self.selected - 1
-            };
+            }
         } else if delta > 0 {
-            self.selected = (self.selected + 1) % cnt;
-        }
+            (self.selected + 1) % cnt
+        } else {
+            self.selected
+        };
+        self.bind_selected(usize::from(next));
     }
 
-    /// Re-rank live catalog entries matching `self.query_str()` under `access` scope.
-    /// Prefix match = score 3, verb substring = score 2, summary substring = score 1.
+    /// Re-rank after operator query edit: preserves matching identity if still present,
+    /// otherwise snaps cleanly to the top new match (`0`) so typing + Enter always works.
+    pub fn refresh_for_query_edit<const CAP: usize>(
+        &mut self,
+        catalog: &CatalogProjectionView<CAP>,
+        access: ConsoleAccessContext,
+    ) -> usize {
+        self.refresh_inner(catalog, access, true)
+    }
+
+    /// Re-rank on background catalog/capability refresh: preserves selection strictly by
+    /// `(domain_id, operation_id, schema_fingerprint)` and clears selection if revoked.
     pub fn refresh_from_catalog<const CAP: usize>(
         &mut self,
         catalog: &CatalogProjectionView<CAP>,
         access: ConsoleAccessContext,
     ) -> usize {
+        self.refresh_inner(catalog, access, false)
+    }
+
+    fn refresh_inner<const CAP: usize>(
+        &mut self,
+        catalog: &CatalogProjectionView<CAP>,
+        access: ConsoleAccessContext,
+        select_top_on_miss: bool,
+    ) -> usize {
+        let prev_identity = self.selected_identity();
         self.match_count = 0;
         let qbuf = self.query;
         let q = str_from_fixed(&qbuf, usize::from(self.query_len))
@@ -95,16 +227,7 @@ impl<const MAX_MATCHES: usize> CommandPaletteState<MAX_MATCHES> {
             let Some(entry) = catalog.entry(idx) else {
                 break;
             };
-            let req_r = entry.required_cap_rights;
-            if entry.required_tier > access.max_tier || (req_r & access.held_rights) != req_r {
-                continue;
-            }
-            if !os_abi::idl::is_entry_visible_in_session_profile(
-                entry,
-                access.desktop_alive,
-                access.is_windowed,
-                access.dev_profile_active,
-            ) {
+            if !access.allows_entry(entry) {
                 continue;
             }
             let name = entry.name_str().as_bytes();
@@ -123,43 +246,56 @@ impl<const MAX_MATCHES: usize> CommandPaletteState<MAX_MATCHES> {
             if score == 0 {
                 continue;
             }
-            let cand = CommandPaletteEntry {
+            self.insert_match_sorted(CommandPaletteEntry {
                 catalog_idx: idx as u16,
                 score,
-            };
-            let cur = usize::from(self.match_count);
-            let mut pos = cur.min(MAX_MATCHES.saturating_sub(1));
-            if cur < MAX_MATCHES {
-                self.matches[cur] = cand;
-                self.match_count += 1;
-                pos = cur;
-            } else if cand.score <= self.matches[pos].score {
-                continue;
+                domain_id: entry.domain_id,
+                operation_id: entry.operation_id,
+                schema_fingerprint: entry.schema_fingerprint,
+            });
+        }
+        let cnt = usize::from(self.match_count);
+        if let Some(target_id) = prev_identity {
+            if let Some(pos) = (0..cnt).find(|&i| self.match_identity(i) == target_id) {
+                self.bind_selected(pos);
+            } else if select_top_on_miss && cnt > 0 {
+                self.bind_selected(0);
             } else {
-                self.matches[pos] = cand;
+                self.clear_selection(u8::MAX);
             }
-            while pos > 0 && self.matches[pos].score > self.matches[pos - 1].score {
-                self.matches.swap(pos, pos - 1);
-                pos -= 1;
-            }
+        } else if cnt > 0 && (select_top_on_miss || self.selected == 0) {
+            self.bind_selected(0);
+        } else {
+            self.clear_selection(u8::MAX);
         }
-        if self.selected >= self.match_count {
-            self.selected = 0;
-        }
-        usize::from(self.match_count)
+        cnt
     }
 
-    /// Return the currently selected catalog verb name (if any).
+    /// Return the currently selected catalog verb name iff its stable identity still matches
+    /// the live entry at `catalog_idx` (prevents stale-index execution after revocation/reorder).
     #[must_use]
     pub fn selected_verb<'a, const CAP: usize>(
         &self,
         catalog: &'a CatalogProjectionView<CAP>,
     ) -> Option<&'a str> {
+        let bound_id = self.selected_identity()?;
         if self.selected >= self.match_count {
             return None;
         }
-        let idx = usize::from(self.matches[usize::from(self.selected)].catalog_idx);
-        catalog.entry(idx).map(|e| e.name_str())
+        let idx = usize::from(self.selected);
+        if self.match_identity(idx) != bound_id {
+            return None;
+        }
+        let entry = catalog.entry(usize::from(self.match_cat_indices[idx]))?;
+        if (
+            entry.domain_id,
+            entry.operation_id,
+            entry.schema_fingerprint,
+        ) != bound_id
+        {
+            return None;
+        }
+        Some(entry.name_str())
     }
 }
 
@@ -191,33 +327,39 @@ pub fn render_palette_to_grid<
         if drawn >= max_rows || row >= limit {
             break;
         }
-        let idx = usize::from(palette.matches[i].catalog_idx);
+        let idx = usize::from(palette.match_cat_indices[i]);
         let Some(entry) = catalog.entry(idx) else {
             continue;
         };
         let is_sel = i == usize::from(palette.selected);
         let bg = if is_sel { PAL_LIST_SEL_BG } else { PAL_BG };
         grid.clear_row(row, bg);
-        let _ = grid.write_str_at(row, 1, if is_sel { "> " } else { "  " }, PAL_PROMPT_OK, bg);
+        let _ = grid.write_str_at(
+            row,
+            1,
+            if is_sel { "> " } else { "  " },
+            resolve_accessible_fg(PAL_PROMPT_OK, bg),
+            bg,
+        );
         write_fitted(
             grid,
             row,
             3,
             24.min(vc.saturating_sub(4)),
             entry.name_str(),
-            PAL_TOK_COMMAND,
+            resolve_accessible_fg(PAL_TOK_COMMAND, bg),
             bg,
         );
-        let (badge, bpal) = access_badge_for_entry(entry);
         if vc > 38 {
-            let _ = grid.write_str_at(row, 28, badge, bpal, bg);
+            let (badge, bpal) = access_badge_for_entry(entry);
+            let _ = grid.write_str_at(row, 28, badge, resolve_accessible_fg(bpal, bg), bg);
             write_fitted(
                 grid,
                 row,
                 37,
-                vc.saturating_sub(38),
+                vc - 38,
                 entry.summary_str(),
-                PAL_TOK_MUTED,
+                resolve_accessible_fg(PAL_TOK_MUTED, bg),
                 bg,
             );
         }

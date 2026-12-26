@@ -9,7 +9,7 @@ use os_abi::appearance_abi::{
     MotionProfile, ScrollbarMode, SurfaceAppearanceSpec, UnitFormatMode,
 };
 use os_abi::catalog_view::CatalogProjectionView;
-use os_abi::color_abi::{ConsoleThemePreset, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_MUTED};
+use os_abi::color_abi::{ConsoleThemePreset, PAL_FG, PAL_TOK_MUTED};
 use os_abi::constants::{CONSOLE_CATALOG_CAP, KERN_CAP_RIGHT_ALL, SVC_TIER_T2_ELEVATED};
 use os_abi::error::KernelErrorCode;
 use os_abi::op_dag::{OpDagEdge, OpDagKind, OpDagRing};
@@ -109,16 +109,21 @@ fn appearance_snapshot_binding_and_v4_v6_console_contracts() {
     assert_eq!(c.theme.cursor_bar_width_px, 8);
     assert_eq!(c.appearance.cursor_shape, CursorShapeKind::Block);
     assert!(c.appearance.cursor_smooth);
+    // Anti-fake-transparency: default binding without real backdrop stays Solid.
+    assert_eq!(c.appearance.effective_material, BackdropMaterial::Solid);
+    // Explicit live intra-window backdrop allows Acrylic until PolicyLocked.
+    assert!(c.apply_appearance_snapshot_with_backdrop(w, m, snap, true));
     assert_eq!(c.appearance.effective_material, BackdropMaterial::Acrylic);
 
-    // V6: Bottom bar dims labels with PAL_TOK_MUTED and keeps numeric values bright with PAL_FG.
+    // V6: Bottom bar dims labels with PAL_TOK_MUTED and keeps numeric values bright with PAL_FG
+    // on PAL_BG so every preset preserves >= 4.5:1 WCAG 2.2 AA contrast.
     c.paint_pinned_status_bar();
     let bar_row = c.grid.visible_rows() - 1;
     let lbl_cell = c.grid.cell_at(bar_row, 1);
     assert!(lbl_cell.is_some());
     if let Some((_, lbl_fg, lbl_bg)) = lbl_cell {
         assert_eq!(lbl_fg, PAL_TOK_MUTED);
-        assert_eq!(lbl_bg, PAL_LIST_SEL_BG);
+        assert_eq!(lbl_bg, os_abi::color_abi::PAL_BG);
     }
     let val_cell = c.grid.cell_at(bar_row, 5);
     assert!(val_cell.is_some());
@@ -297,4 +302,35 @@ fn p4_reusable_components_zero_hardcoding_contracts() {
     let rows_pal = render_palette_to_grid(&mut c.grid, 15, 6, &pal, &cat);
     assert!(rows_pal >= 3);
     assert!(row_text(&c, 15).contains("[Ctrl+K]"));
+
+    // Δ0-6: Dropping tier must revoke a previously selected mutating command instead of
+    // substituting whichever command shifts into the same array index.
+    let mut mut_idx = None;
+    for (i, &cat_idx) in pal
+        .match_cat_indices
+        .iter()
+        .enumerate()
+        .take(usize::from(pal.match_count))
+    {
+        if let Some(e) = cat.entry(usize::from(cat_idx))
+            && e.required_tier > 0
+        {
+            mut_idx = Some(i);
+            break;
+        }
+    }
+    assert!(
+        mut_idx.is_some(),
+        "expected at least one T1/T2 settings command"
+    );
+    if let Some(target_i) = mut_idx {
+        while usize::from(pal.selected) != target_i {
+            pal.move_selection(1);
+        }
+        assert!(pal.selected_verb(&cat).is_some());
+        let ro_access = ConsoleAccessContext::session(0, KERN_CAP_RIGHT_ALL, false, false, false);
+        let _ = pal.refresh_from_catalog(&cat, ro_access);
+        assert_eq!(pal.selected_verb(&cat), None);
+        assert_eq!(pal.selected_identity(), None);
+    }
 }

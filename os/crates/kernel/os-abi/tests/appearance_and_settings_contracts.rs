@@ -191,3 +191,47 @@ fn oscfg1_caps_and_mem_watermarks_roundtrip_and_reject_invalid() {
         Err(KernelErrorCode::InvalidField)
     );
 }
+
+#[test]
+fn client_mailbox_seqlock_viewport_even_epoch_and_snapshot_consistency() {
+    use os_abi::display_abi::DirtyRect;
+
+    let mb = ClientControlMailbox::new_zeroed();
+    let r0 = DirtyRect {
+        x: 40,
+        y: 30,
+        width: 800,
+        height: 500,
+    };
+    mb.init_viewport(7, 11, r0, 0x03, 100);
+    let checked = mb.read_viewport_checked();
+    assert!(checked.is_some());
+    if let Some((vp, ep)) = checked {
+        assert_eq!(ep & 1, 0, "seqlock epoch must be even after init_viewport");
+        assert!(ep >= 2);
+        assert_eq!(vp.rect, r0);
+        assert_eq!(vp.client_pid, 7);
+        assert_eq!(vp.instance_gen, 11);
+        assert_eq!(vp.win_flags, 0x03);
+        assert_eq!(vp.ui_scale_x100, 100);
+    }
+
+    let r1 = DirtyRect {
+        x: 80,
+        y: 60,
+        width: 1024,
+        height: 640,
+    };
+    mb.update_window_state(r1, 0x07, 125, 19);
+    let checked2 = mb.read_viewport_checked();
+    assert!(checked2.is_some());
+    if let Some((vp2, ep2)) = checked2 {
+        assert_eq!(ep2 & 1, 0, "seqlock epoch must be even after update");
+        assert!(ep2 > 2);
+        assert_eq!(vp2.rect, r1);
+        assert_eq!(vp2.win_flags, 0x07);
+        assert_eq!(vp2.ui_scale_x100, 125);
+        assert_eq!(vp2.active_child_pid, 19);
+    }
+    assert_eq!(mb.read_viewport().rect, r1);
+}

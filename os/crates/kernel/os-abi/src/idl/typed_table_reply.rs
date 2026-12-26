@@ -54,6 +54,30 @@ impl Default for ConsoleTypedTableReply {
 }
 
 impl ConsoleTypedTableReply {
+    /// Strict all-zero `.bss` sentinel (`0 B` `.data`, `0 B` `.rodata`); fails `validate()`.
+    pub const ZERO: Self = Self {
+        magic: 0,
+        abi_version: 0,
+        status: 0,
+        req_seq: 0,
+        domain_id: 0,
+        freshness: 0,
+        notice_len: 0,
+        render_epoch: 0,
+        flags: 0,
+        origin_badge: StreamOriginBadge {
+            origin_domain_id: 0,
+            origin_realm: 0,
+            freshness: 0,
+            job_id: 0,
+        },
+        receipt_id: 0,
+        notice: [0; TYPED_TABLE_NOTICE_MAX_BYTES],
+        reserved0: 0,
+        crc32c: 0,
+        table: IdlResultTable::new(""),
+    };
+
     #[must_use]
     pub const fn empty() -> Self {
         Self {

@@ -61,39 +61,32 @@ impl ViewportColumnLayout {
             }
         } else if used > budget {
             let mut over = used - budget;
-            while over > 0 {
-                let mut best = None;
-                let mut best_slack = 0usize;
-                for i in 0..n {
-                    if (effective_mask & (1u8 << i)) != 0 {
-                        let slack = widths[i].saturating_sub(min_w[i].max(4));
+            for elastic_only in [true, false] {
+                while over > 0 {
+                    let mut best = None;
+                    let mut best_slack = 0usize;
+                    for i in 0..n {
+                        if elastic_only && (effective_mask & (1u8 << i)) == 0 {
+                            continue;
+                        }
+                        let floor = if elastic_only { min_w[i].max(4) } else { 4 };
+                        let slack = widths[i].saturating_sub(floor);
                         if slack > best_slack {
                             best_slack = slack;
                             best = Some(i);
                         }
                     }
+                    let Some(idx) = best else {
+                        break;
+                    };
+                    let cut = if elastic_only {
+                        over.min(best_slack)
+                    } else {
+                        1
+                    };
+                    widths[idx] -= cut;
+                    over -= cut;
                 }
-                let Some(idx) = best else {
-                    break;
-                };
-                let cut = over.min(best_slack);
-                widths[idx] -= cut;
-                over -= cut;
-            }
-            while over > 0 {
-                let mut best = None;
-                let mut best_w = 4usize;
-                for (i, &w) in widths.iter().enumerate().take(n) {
-                    if w > best_w {
-                        best_w = w;
-                        best = Some(i);
-                    }
-                }
-                let Some(idx) = best else {
-                    break;
-                };
-                widths[idx] -= 1;
-                over -= 1;
             }
         }
         let mut cursor = 0usize;
@@ -105,6 +98,46 @@ impl ViewportColumnLayout {
             col_count: n,
             widths,
             starts,
+        }
+    }
+
+    /// Compact 3-column KV table allocator (`METRIC / VALUE / DOMAIN`), capping column drift so
+    /// wide terminals stay tightly scanable without giant mid-row voids or narrow clipping.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub fn compute_kv_three_col(
+        viewport_cols: usize,
+        gap: usize,
+        min_w: [usize; 3],
+        nat_w: [usize; 3],
+    ) -> Self {
+        let max_table_w = viewport_cols.min(os_gfx_raster::COMMAND_TABLE_MAX_COLS);
+        let eff_budget = max_table_w.saturating_sub(gap.saturating_mul(2)).max(6);
+        let mut w = [
+            nat_w[0].max(min_w[0]).max(4).saturating_add(2).min(28),
+            nat_w[1].max(min_w[1]).max(4).saturating_add(2).min(32),
+            nat_w[2].max(min_w[2]).clamp(4, 24),
+        ];
+        let sum = w[0].saturating_add(w[1]).saturating_add(w[2]);
+        if sum > eff_budget {
+            let mut over = sum - eff_budget;
+            for i in (0..3).rev() {
+                let cut = over.min(w[i].saturating_sub(min_w[i].max(4)));
+                w[i] -= cut;
+                over -= cut;
+            }
+        } else if sum < eff_budget && eff_budget - sum <= 20 {
+            let rem = eff_budget - sum;
+            let add1 = (rem / 2).min(8);
+            w[1] = w[1].saturating_add(add1);
+            w[2] = w[2].saturating_add(rem.saturating_sub(add1).min(8));
+        }
+        let s1 = w[0].saturating_add(gap);
+        let s2 = s1.saturating_add(w[1]).saturating_add(gap);
+        Self {
+            col_count: 3,
+            widths: [w[0], w[1], w[2], 0, 0, 0, 0, 0],
+            starts: [0, s1, s2, 0, 0, 0, 0, 0],
         }
     }
 }

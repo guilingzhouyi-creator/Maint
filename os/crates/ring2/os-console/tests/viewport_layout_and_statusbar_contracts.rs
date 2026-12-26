@@ -8,7 +8,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 
 use os_abi::catalog_view::CatalogProjectionView;
-use os_abi::color_abi::{ConsoleThemePreset, PAL_LIST_SEL_BG};
+use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
 use os_abi::constants::{
     KERN_CAP_RIGHT_ALL, KEY_ESC, KEY_TAB, SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MAX,
 };
@@ -280,9 +280,11 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
             "Refactored fullscreen bar must NOT contain legacy {forbidden:?}, got: {bar_before:?}"
         );
     }
+    // Δ2 WCAG 2.2 AA: bottom status bar sits on PAL_BG so dimmed PAL_TOK_MUTED labels stay >= 4.5:1
+    // across all 5 presets while preserving dimmed-label vs bright-value hierarchy.
     assert_eq!(
         c.grid.cell_at(bar_row, 0).map(|(_, _, bg)| bg),
-        Some(PAL_LIST_SEL_BG)
+        Some(PAL_BG)
     );
 
     for _ in 0..60 {

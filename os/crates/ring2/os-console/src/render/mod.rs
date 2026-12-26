@@ -1,6 +1,8 @@
 //! Terminal SoA grid, band-staged L0 rasterizer, prompt, compact tables, and drawers.
 
 pub mod appearance_bind;
+pub mod chart_render;
+pub mod chart_truth;
 pub mod cmd_palette;
 pub mod dag_lane;
 pub mod draft_diff;

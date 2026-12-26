@@ -110,8 +110,9 @@ pub(crate) fn handle_storage_fs_query(
                 .unwrap_or(0)
                 .min(u64::from(u16::MAX)) as u16;
             let include_self = read_arg_bool(ctx.wire_args, 5)?.unwrap_or(false);
+            let emit_self = include_self && cursor == 0;
             let mut page = [StorageDirEntry::ZERO; 24];
-            let child_limit = if include_self {
+            let child_limit = if emit_self {
                 limit.saturating_sub(1)
             } else {
                 limit
@@ -135,7 +136,7 @@ pub(crate) fn handle_storage_fs_query(
                 .u(u64::from(cur.total_rows))
                 .s("]");
             out.reset_with_packed_columns(tw.bytes(), b"ID\x05KIND\x0bNAME\x14LOGICAL\x0eVER\x05");
-            if include_self && let Some(pe) = parent_entry {
+            if emit_self && let Some(pe) = parent_entry {
                 let sz = if pe.kind() == StorageEntryKind::Collection {
                     storage.catalog.subtree_logical_bytes(pe.entry_id)
                 } else {

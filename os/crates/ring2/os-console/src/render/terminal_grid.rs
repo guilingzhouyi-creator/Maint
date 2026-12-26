@@ -327,8 +327,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             return start_col;
         };
         let (mut lo, mut hi) = (usize::MAX, 0usize);
-        let bytes = text.as_bytes();
-        let end_col = if is_ascii_swar(bytes) {
+        #[cfg(not(target_os = "none"))]
+        if is_ascii_swar(text.as_bytes()) {
+            let bytes = text.as_bytes();
             let n = bytes.len().min(row_slice.len().saturating_sub(start_col));
             for (i, &b) in bytes[..n].iter().enumerate() {
                 let col = start_col + i;
@@ -339,28 +340,33 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
                     hi = hi.max(col);
                 }
             }
-            start_col + n
-        } else {
-            let mut col = start_col;
-            for ch in text.chars() {
-                if col >= row_slice.len() {
-                    break;
-                }
-                let g = match u32::from(ch) {
-                    cp @ 0..=0x7F => u16::from(sanitize_display_byte(cp as u8)),
-                    cp @ 0x80..=0xFFFF => cp as u16,
-                    _ => 0x3F,
-                };
-                let cell = PackedCell::new(g, fg, bg, 0);
-                if row_slice[col] != cell {
-                    row_slice[col] = cell;
-                    lo = lo.min(col);
-                    hi = hi.max(col);
-                }
-                col += 1;
+            if lo <= hi {
+                self.bump_row_used(vis_row, hi + 1);
+                self.mark_dirty_span(vis_row, lo, hi);
             }
-            col
-        };
+            return start_col + n;
+        }
+        #[cfg(target_os = "none")]
+        let _ = is_ascii_swar;
+        let mut col = start_col;
+        for ch in text.chars() {
+            if col >= row_slice.len() {
+                break;
+            }
+            let g = match u32::from(ch) {
+                cp @ 0..=0x7F => u16::from(sanitize_display_byte(cp as u8)),
+                cp @ 0x80..=0xFFFF => cp as u16,
+                _ => 0x3F,
+            };
+            let cell = PackedCell::new(g, fg, bg, 0);
+            if row_slice[col] != cell {
+                row_slice[col] = cell;
+                lo = lo.min(col);
+                hi = hi.max(col);
+            }
+            col += 1;
+        }
+        let end_col = col;
         if lo <= hi {
             self.bump_row_used(vis_row, hi + 1);
             self.mark_dirty_span(vis_row, lo, hi);

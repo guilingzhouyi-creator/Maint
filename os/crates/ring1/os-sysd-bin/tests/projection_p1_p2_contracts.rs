@@ -292,4 +292,36 @@ fn per_source_freshness_degrades_to_unavailable_or_stale_and_storage_list_has_ze
     ));
     assert_eq!(tt.table.row_count, 2);
     assert_ne!(tt.flags & REPLY_FLAG_HAS_MORE_PAGES, 0);
+
+    // 5. C3 pagination regression: include_self=true & limit=1 MUST emit at most 1 row
+    //    and MUST NOT advance cursor past undelivered child 0.
+    let mut p1 = [0u8; 48];
+    let mut pw1 = IdlWireWriter::new(&mut p1);
+    assert!(pw1.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
+    assert!(pw1.write_scalar(3, IdlPrimitiveType::U16, 1).is_ok());
+    assert!(pw1.write_scalar(5, IdlPrimitiveType::Bool, 1).is_ok());
+    let l1 = pw1.bytes_written();
+    let list_one = req_for(&state, 14, DOMAIN_STORAGE, OP_STORAGE_LIST, 0, &p1[..l1]);
+    assert!(state.dispatch_request(
+        &list_one,
+        peer(),
+        live_telem(),
+        25,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert_eq!(
+        tt.table.row_count, 1,
+        "include_self=true with limit=1 must emit exactly 1 row (self only)"
+    );
+    assert_ne!(tt.flags & REPLY_FLAG_HAS_MORE_PAGES, 0);
+    let mut out_zero = [os_abi::storage_fs_abi::StorageDirEntry::ZERO; 4];
+    let (w0, cur0) = state
+        .storage
+        .catalog
+        .list_children_page(1, 0, 0, None, false, &mut out_zero);
+    assert_eq!(w0, 0);
+    assert_eq!(cur0.next_cursor, 0, "limit=0 must not advance cursor");
+    assert_eq!(cur0.has_more, 1);
 }

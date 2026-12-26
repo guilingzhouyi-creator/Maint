@@ -35,6 +35,12 @@ fn sysd_routes_appearance_ux_and_enforces_t2_policy_locked_snapshot() {
         "OP_GOV_SETTINGS_UX must be routed in sysd handler registry"
     );
 
+    // Untouched compiled default must never report fake Persisted provenance.
+    assert_eq!(
+        state.config.provenance(false),
+        ConfigProvenance::CompiledDefault
+    );
+
     // Apply ObsidianGlass + Acrylic spec via SET1 and verify anti-fake-transparency guard.
     let spec = SurfaceAppearanceSpec {
         backdrop_material: BackdropMaterial::Acrylic as u8,
@@ -47,10 +53,15 @@ fn sysd_routes_appearance_ux_and_enforces_t2_policy_locked_snapshot() {
     state.config.settings.theme_preset_id = ConsoleThemePreset::ObsidianGlass as u8;
     state.config.settings = state.config.settings.seal();
 
+    // Unpersisted in-memory mutation must stay EphemeralPreview until BLKDRV ACK or hydration.
+    assert_eq!(
+        state.config.provenance(false),
+        ConfigProvenance::EphemeralPreview
+    );
     let snap = state
         .partitions
         .effective_appearance(&state.config.settings);
-    assert_eq!(snap.provenance, ConfigProvenance::Persisted);
+    assert_eq!(snap.provenance, ConfigProvenance::EphemeralPreview);
     // Anti-fake-transparency: without a real backdrop sample, must degrade to Solid.
     assert_eq!(
         snap.effective_material(false, false),
@@ -81,19 +92,43 @@ fn sysd_routes_appearance_ux_and_enforces_t2_policy_locked_snapshot() {
         snap_locked.effective_material(true, false),
         BackdropMaterial::Solid
     );
+    assert_eq!(
+        state.config.provenance(true),
+        ConfigProvenance::PolicyLocked
+    );
 
-    // Releasing modal restores normal Acrylic material.
+    // Releasing modal restores normal Acrylic material (still EphemeralPreview until writeback ACK).
     let _ = state
         .partitions
         .set_trusted_modal_exclusive(false, DirtyRect::ZERO);
     let snap_restored = state
         .partitions
         .effective_appearance(&state.config.settings);
-    assert_eq!(snap_restored.provenance, ConfigProvenance::Persisted);
+    assert_eq!(snap_restored.provenance, ConfigProvenance::EphemeralPreview);
     assert_eq!(
         snap_restored.effective_material(true, false),
         BackdropMaterial::Acrylic
     );
+
+    // Failed writeback keeps EphemeralPreview; ACK promotes to Persisted; next mutation drops back.
+    let next = state.config.settings;
+    let committed_ep = state.config.commit_mutation(&next, true).settings_epoch;
+    let _ = state.config.take_dirty_persist();
+    state.config.mark_persist_failed();
+    assert_eq!(
+        state.config.provenance(false),
+        ConfigProvenance::EphemeralPreview
+    );
+    state.config.mark_persisted(committed_ep);
+    assert_eq!(state.config.provenance(false), ConfigProvenance::Persisted);
+    state.config.commit_mutation(&next, true);
+    assert_eq!(
+        state.config.provenance(false),
+        ConfigProvenance::EphemeralPreview
+    );
+    let hydrated = state.config.settings;
+    state.config.hydrate_persisted(hydrated);
+    assert_eq!(state.config.provenance(false), ConfigProvenance::Persisted);
 }
 
 #[test]

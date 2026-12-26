@@ -151,6 +151,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     /// Reject a parse error and clear the draft buffer.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn reject_parse_err(&mut self, err: ConsoleParseError) -> ConsoleLoopEvent {
         self.fold_prompt_transient(false);
         self.draft.clear();

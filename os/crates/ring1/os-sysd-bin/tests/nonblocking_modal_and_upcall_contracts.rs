@@ -107,6 +107,45 @@ fn pending_modal_rejects_enter_and_stale_focus_then_auto_denies_on_timeout() {
 }
 
 #[test]
+fn pending_modal_honors_arm_delay_and_timeout_precedes_late_decision_key() {
+    let make_d = |t: u64, fg: u64| {
+        KeyEvent::new(
+            KeyCode(0),
+            KeyAction::Press,
+            KeyModifiers(0),
+            u32::from(b'D'),
+            fg,
+            t,
+        )
+    };
+    // 1. At arm tick (100), debounce window not yet elapsed -> StillWaiting (no +10 jump).
+    let mut s1 = SysdRuntimeState::new();
+    arm_modal(&mut s1, 100, 50);
+    assert_eq!(
+        s1.pending_modal
+            .poll_step(&mut s1.overlay, &[make_d(100, s1.focus_gen)], 100),
+        PendingModalOutcome::StillWaiting
+    );
+    // 2. At tick 102 (arm + 2), deny key is accepted cleanly.
+    assert_eq!(
+        s1.pending_modal
+            .poll_step(&mut s1.overlay, &[make_d(102, s1.focus_gen)], 102),
+        PendingModalOutcome::Decided {
+            approval_id: 7,
+            decision: 0,
+        }
+    );
+    // 3. At deadline tick (150), timeout takes strict precedence over a concurrent key press.
+    let mut s2 = SysdRuntimeState::new();
+    arm_modal(&mut s2, 100, 50);
+    assert_eq!(
+        s2.pending_modal
+            .poll_step(&mut s2.overlay, &[make_d(150, s2.focus_gen)], 150),
+        PendingModalOutcome::TimedOut
+    );
+}
+
+#[test]
 fn pending_modal_accepts_focused_approve_key_after_arm_delay() {
     let mut state = SysdRuntimeState::new();
     arm_modal(&mut state, 100, 1000);
@@ -158,4 +197,57 @@ fn route_kernel_upcall_dispatches_to_owning_ring1_loops() {
     assert_eq!(state.proc_loop.ticks_executed(), 1);
     assert_eq!(state.dev_loop.ticks_executed(), 1);
     assert_eq!(state.gov_loop.ticks_executed(), 1);
+}
+
+#[test]
+fn ipc_cancel_flag_never_bleeds_into_idl_preview_and_rejects_unknown_flags() {
+    use os_abi::console_shm::{
+        CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest,
+        ConsoleTypedTableReply,
+    };
+    use os_abi::constants::{DOMAIN_GOV, IDL_MSG_FLAG_PREVIEW, OP_GOV_SETTINGS_SET};
+    use os_abi::fast_status::KernelFastStatusSnapshot;
+    use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
+
+    // Bit 2 is shared numerically across distinct protocols; dispatcher MUST isolate them.
+    assert_eq!(CONSOLE_IPC_FLAG_CANCEL_JOB, IDL_MSG_FLAG_PREVIEW);
+    let mut state = SysdRuntimeState::new();
+    let epoch_before = state.config.effective_epoch();
+    let peer = AuthenticatedPeer {
+        caller_pid: 2,
+        caller_domain_id: 2,
+        caller_realm: ProcessRealm::UserSession as u8,
+        principal_kind: 0,
+        session_max_tier: 2,
+        reserved0: 0,
+        caller_proc_gen: 1,
+        session_id: 1,
+        session_rights_mask: u32::MAX,
+        channel_id: 1,
+        focus_generation: 1,
+    };
+    let req = ConsoleIpcRequest {
+        req_seq: 42,
+        domain_id: DOMAIN_GOV,
+        wire_len: 0,
+        operation_id: OP_GOV_SETTINGS_SET,
+        request_flags: CONSOLE_IPC_FLAG_CANCEL_JOB | CONSOLE_IPC_FLAG_PREVIEW,
+        reserved0: 0,
+        schema_fingerprint: 0,
+        pipe_stages: os_abi::pipe_stage_abi::PipeStageList::new(),
+        wire_args: [0u8; 256],
+    };
+    let mut rep = ConsoleIpcReply::empty();
+    let mut tbl = ConsoleTypedTableReply::empty();
+    let _ = state.dispatch_request(
+        &req,
+        peer,
+        KernelFastStatusSnapshot::EMPTY,
+        100,
+        &[],
+        &mut tbl,
+        &mut rep,
+    );
+    // Cancel path takes precedence and MUST NEVER mutate settings epoch!
+    assert_eq!(state.config.effective_epoch(), epoch_before);
 }

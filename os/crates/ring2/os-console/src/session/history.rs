@@ -90,6 +90,7 @@ impl<const N: usize> ConsoleHistory<N> {
         self.ring.is_empty()
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn record_redacted_head(&mut self, command_head: &str) {
         let bytes = command_head.as_bytes();
         let copy_len = bytes.len().min(48);

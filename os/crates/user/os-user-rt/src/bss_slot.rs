@@ -35,19 +35,30 @@ impl<T> StaticBssSlot<T> {
         }
     }
 
-    /// Acquire exclusive `&mut T` access in place with ZERO stack copy (`None` on re-entry).
-    pub fn with_exclusive<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+    /// Acquire exclusive `&mut T` access in place with ZERO stack copy, invoking `on_busy(arg)`
+    /// without panicking if re-entered.
+    pub fn with_exclusive_or<A, R>(
+        &self,
+        arg: A,
+        f: impl FnOnce(&mut T, A) -> R,
+        on_busy: impl FnOnce(A) -> R,
+    ) -> R {
         if self
             .claimed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return None;
+            return on_busy(arg);
         }
         let _guard = ReleaseGuard(&self.claimed);
         // SAFETY: `compare_exchange(false -> true, AcqRel)` guarantees sole ownership of
         // `self.storage` while `val` is live; `_guard` releases only after `f` returns.
         let val = unsafe { &mut *self.storage.get() };
-        Some(f(val))
+        f(val, arg)
+    }
+
+    /// Acquire exclusive `&mut T` access in place with ZERO stack copy (`None` on re-entry).
+    pub fn with_exclusive<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.with_exclusive_or(f, |v, cb| Some(cb(v)), |_| None)
     }
 }

@@ -352,7 +352,7 @@ impl<const N: usize> SurfaceAppearancePort for CompositorPartitionTable<N> {
         let provenance = if self.trusted_modal_exclusive {
             ConfigProvenance::PolicyLocked
         } else if settings.settings_epoch > 1 || !spec.is_default_neutral() {
-            ConfigProvenance::Persisted
+            ConfigProvenance::EphemeralPreview
         } else {
             ConfigProvenance::CompiledDefault
         };

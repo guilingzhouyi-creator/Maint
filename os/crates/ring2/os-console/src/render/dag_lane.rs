@@ -46,20 +46,47 @@ impl DagLaneNode {
     }
 }
 
+/// Semantic origin of a [`DagLaneGraph`]: never conflate event-order traces with dependency plans.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DagSourceKind {
+    #[default]
+    Unknown = 0,
+    /// Causal flight-recorder trace from `OpDagRing (0x1003)`.
+    OpDagRing = 1,
+    /// Declared static dependency graph (`PlanDag`).
+    PlanDag = 2,
+}
+
+impl DagSourceKind {
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::OpDagRing => "OpDagRing(0x1003)",
+            Self::PlanDag => "PlanDag",
+        }
+    }
+}
+
 /// Directed causal edge `(from_idx -> to_idx)` inside [`DagLaneGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DagLaneEdge {
     pub from_idx: u8,
     pub to_idx: u8,
+    pub is_back_edge: bool,
 }
 
 /// Pure-stack bounded DAG lane layout (`<= 32` nodes, `<= 64` edges, depth `<= 8`).
 #[derive(Debug, Clone, Copy)]
 pub struct DagLaneGraph {
+    pub source_kind: DagSourceKind,
     pub nodes: [DagLaneNode; DAG_LANE_MAX_NODES],
     pub node_count: u8,
     pub edges: [DagLaneEdge; DAG_LANE_MAX_EDGES],
     pub edge_count: u8,
+    pub back_edge_count: u8,
     pub max_depth: u8,
 }
 
@@ -91,13 +118,16 @@ const fn op_dag_kind_label(kind: OpDagKind) -> &'static str {
 
 impl DagLaneGraph {
     pub const ZERO: Self = Self {
+        source_kind: DagSourceKind::Unknown,
         nodes: [DagLaneNode::ZERO; DAG_LANE_MAX_NODES],
         node_count: 0,
         edges: [DagLaneEdge {
             from_idx: 0,
             to_idx: 0,
+            is_back_edge: false,
         }; DAG_LANE_MAX_EDGES],
         edge_count: 0,
+        back_edge_count: 0,
         max_depth: 0,
     };
 
@@ -140,7 +170,11 @@ impl DagLaneGraph {
         self.edges[ec] = DagLaneEdge {
             from_idx: from_idx as u8,
             to_idx: to_idx as u8,
+            is_back_edge: from_idx > to_idx,
         };
+        if from_idx > to_idx {
+            self.back_edge_count = self.back_edge_count.saturating_add(1);
+        }
         self.edge_count += 1;
         true
     }
@@ -150,6 +184,7 @@ impl DagLaneGraph {
     pub fn from_op_dag_ring<const N: usize>(ring: &OpDagRing<N>) -> Self {
         let count = ring.recent_count(DAG_LANE_MAX_NODES);
         let mut g = Self::ZERO;
+        g.source_kind = DagSourceKind::OpDagRing;
         for i in 0..count {
             let Some(node) = ring.get_recent(count, i) else {
                 break;
@@ -237,7 +272,8 @@ pub fn render_dag_lanes_to_grid<const COLS: usize, const ROWS: usize, const CELL
     let nc = usize::from(graph.node_count).min(max_rows);
     let limit = grid.scroll_rows();
     let mut written = 0usize;
-    for n in graph.nodes.iter().take(nc) {
+    let ec = usize::from(graph.edge_count);
+    for (idx, n) in graph.nodes.iter().take(nc).enumerate() {
         let row = start_row + written;
         if row >= limit {
             break;
@@ -262,6 +298,14 @@ pub fn render_dag_lanes_to_grid<const COLS: usize, const ROWS: usize, const CELL
             OpDagEdge::Issued => (" NEW", PAL_TOK_MUTED),
         };
         col = grid.write_str_at(row, col, st_str, st_pal, PAL_BG);
+        let has_back = graph
+            .edges
+            .iter()
+            .take(ec)
+            .any(|e| e.is_back_edge && usize::from(e.from_idx) == idx);
+        if has_back {
+            col = grid.write_str_at(row, col, " [BACK]", PAL_PROMPT_ERR, PAL_BG);
+        }
         grid.clear_row_tail(row, col, PAL_BG);
         written += 1;
     }

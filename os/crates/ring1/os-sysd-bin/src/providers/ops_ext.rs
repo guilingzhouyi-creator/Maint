@@ -98,13 +98,12 @@ impl ExtendedQueryProvider<'_> {
         let w = s.appearance_word();
         let cur_smooth = ((w >> 36) & 1) != 0;
         let pad_tb = ((w >> 17) & 0x3F) as u8;
-        let prov_i = if self.state.partitions.is_trusted_modal_exclusive() {
-            25usize
-        } else if s.settings_epoch > 0 {
-            23
-        } else {
-            11
-        };
+        const PROV_IDX: [u8; 4] = [11, 23, 24, 25];
+        let prov_i = PROV_IDX[self
+            .state
+            .config
+            .provenance(self.state.partitions.is_trusted_modal_exclusive())
+            as usize];
         let idxs: [u8; 7] = [
             ((w >> 10) & 3) as u8,
             (4 + (((w >> 34) & 3) as u8).min(2) + u8::from(cur_smooth) * 3),
@@ -112,25 +111,17 @@ impl ExtendedQueryProvider<'_> {
             13 + (((w >> 37) & 3) as u8).min(2),
             16 + (((w >> 39) & 3) as u8).min(2),
             19 + ((w >> 41) & 3) as u8,
-            prov_i as u8,
+            prov_i,
         ];
-        let mut vals = [
-            self.state.config.active_theme_preset().name(),
-            if s.dev_profile_active() {
-                "dev"
-            } else {
-                "prod"
-            },
-            hotkey_mask_label(s.hotkey_enable_mask),
-            sched_profile_label(s.sched_profile),
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-        ];
+        let mut vals = [""; 11];
+        vals[0] = self.state.config.active_theme_preset().name();
+        vals[1] = if s.dev_profile_active() {
+            "dev"
+        } else {
+            "prod"
+        };
+        vals[2] = hotkey_mask_label(s.hotkey_enable_mask);
+        vals[3] = sched_profile_label(s.sched_profile);
         for (i, &idx) in idxs.iter().enumerate() {
             vals[4 + i] = crate::providers::telemetry::nth_pipe_key(
                 crate::providers::ops_ext_mut::APPEARANCE_CHOICES,
@@ -365,7 +356,7 @@ impl ExtendedQueryProvider<'_> {
         push_kv_u64_packed(
             out,
             DOM_DISP,
-            "fb_width_px|fb_height_px|scale_factor|canvas_ratio_permille|bottom_bar_h_px|work_area_w_px|work_area_h_px|console_win_w_px|console_win_h_px",
+            "fb_width_px|fb_height_px|scale_factor|canvas_ratio_permille|bottom_bar_h_px|work_area_w_px|work_area_h_px|console_win_w_px|console_win_h_px|active_layers|direct_blit_hits",
             &[
                 u64::from(self.status.fb_width),
                 u64::from(self.status.fb_height),
@@ -376,6 +367,8 @@ impl ExtendedQueryProvider<'_> {
                 u64::from(layout.work_area_rect.height),
                 u64::from(layout.console_window_rect.width),
                 u64::from(layout.console_window_rect.height),
+                u64::from(comp.active_layers),
+                comp.direct_blit_hits,
             ],
             false,
         );
@@ -385,13 +378,6 @@ impl ExtendedQueryProvider<'_> {
             "comp_caps",
             os_abi::ports::SurfaceAppearancePort::compositor_capabilities(&st.partitions),
             DOM_COMP,
-        );
-        push_kv_u64_packed(
-            out,
-            DOM_COMP,
-            "active_layers|direct_blit_hits",
-            &[u64::from(comp.active_layers), comp.direct_blit_hits],
-            false,
         );
         Ok(())
     }
@@ -410,7 +396,6 @@ impl ExtendedQueryProvider<'_> {
             .find(|e| e.pid == pid)
             .ok_or(KernelErrorCode::ResourceNotFound)?;
         reset_kv_table(out, "PROCESS INSPECT");
-        push_kv_u64(out, "pid", u64::from(p.pid), DOM_PROCMGR);
         push_kv_text_packed(
             out,
             DOM_PROCMGR,
@@ -426,8 +411,9 @@ impl ExtendedQueryProvider<'_> {
         push_kv_u64_packed(
             out,
             DOM_SCHED,
-            "domain_id|vtime_ticks|fault_count|slice_ticks|quantum_ticks",
+            "pid|domain_id|vtime_ticks|fault_count|slice_ticks|quantum_ticks",
             &[
+                u64::from(p.pid),
                 u64::from(p.domain_id),
                 p.vtime_ticks,
                 u64::from(p.fault_count),

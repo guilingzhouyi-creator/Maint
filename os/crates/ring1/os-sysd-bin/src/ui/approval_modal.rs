@@ -128,25 +128,24 @@ impl SysdRuntimeState {
         Some(card)
     }
 
-    // ALLOW_REASON: bare-metal sibling stage helper keeps T2 modal decision frame shallow & non-overlapping.
-    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn commit_t2_modal_decision(
         &mut self,
         portal: &mut Ring1PortalView,
         hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
-        caller_slot: u16,
-        caller_gen: u32,
-        peer: AuthenticatedPeer,
+        snap: &crate::ui::pending_modal::PendingT2Modal,
         resp: &os_abi::bus_payload::ElicitationRespondPayload,
-        domain_id: u16,
-        operation_id: u32,
-        req_seq: u32,
-        _schema_fingerprint: u64,
-        wire_args: &[u8],
-        policy_epoch: u64,
         modal_tick: u64,
     ) -> Option<u64> {
+        let (domain_id, operation_id, req_seq, policy_epoch, peer) = (
+            snap.domain_id,
+            snap.operation_id,
+            snap.req_seq,
+            snap.policy_epoch,
+            snap.peer,
+        );
+        let wlen = usize::from(snap.wire_len).min(snap.wire_args.len());
+        let wire_args = &snap.wire_args[..wlen];
         let verified = self.approvals.verify_and_consume(
             resp,
             domain_id,
@@ -237,8 +236,8 @@ impl SysdRuntimeState {
         self.finalize_t2_reply(
             portal,
             hdr,
-            caller_slot,
-            caller_gen,
+            snap.caller_slot,
+            snap.caller_generation,
             peer.caller_pid,
             reply_status,
             req_seq,
@@ -267,8 +266,10 @@ impl SysdRuntimeState {
     ) -> bool {
         let hdr = *portal.header();
         let now_tick = user_monotonic_ticks();
-        let ttl_ticks =
-            u64::from(self.config.platform.t2_modal_ttl_secs).saturating_mul(4_000_000_000);
+        // Conservative upper-bound fallback until runtime TSC frequency calibration is wired.
+        const FALLBACK_TSC_TICKS_PER_SEC: u64 = 4_000_000_000;
+        let ttl_ticks = u64::from(self.config.platform.t2_modal_ttl_secs)
+            .saturating_mul(FALLBACK_TSC_TICKS_PER_SEC);
         let Some(card) = self.stage_t2_approval_intent(
             &hdr,
             peer,
@@ -321,35 +322,6 @@ impl SysdRuntimeState {
         if !self.pending_modal.active {
             return false;
         }
-        while let Some(key) = portal.poll_key_event() {
-            let tick = now_tick.max(self.pending_modal.last_tick.saturating_add(10));
-            self.pending_modal.last_tick = tick;
-            if let ApprovalKeyOutcome::Decided(resp) =
-                self.overlay
-                    .handle_key_event(key, tick, ApprovalAuthority::HumanSupervisor)
-            {
-                let snap = self.pending_modal;
-                self.pending_modal.clear();
-                let wlen = usize::from(snap.wire_len).min(snap.wire_args.len());
-                let _ = self.commit_t2_modal_decision(
-                    portal,
-                    hdr,
-                    snap.caller_slot,
-                    snap.caller_generation,
-                    snap.peer,
-                    &resp,
-                    snap.domain_id,
-                    snap.operation_id,
-                    snap.req_seq,
-                    snap.schema_fingerprint,
-                    &snap.wire_args[..wlen],
-                    snap.policy_epoch,
-                    tick,
-                );
-                self.storage.flush_pending_watch(portal);
-                return true;
-            }
-        }
         if self.pending_modal.deadline_tick != u64::MAX
             && now_tick >= self.pending_modal.deadline_tick
         {
@@ -374,6 +346,19 @@ impl SysdRuntimeState {
                 0,
             );
             return true;
+        }
+        while let Some(key) = portal.poll_key_event() {
+            self.pending_modal.last_tick = self.pending_modal.last_tick.max(now_tick);
+            if let ApprovalKeyOutcome::Decided(resp) =
+                self.overlay
+                    .handle_key_event(key, now_tick, ApprovalAuthority::HumanSupervisor)
+            {
+                let snap = self.pending_modal;
+                self.pending_modal.clear();
+                let _ = self.commit_t2_modal_decision(portal, hdr, &snap, &resp, now_tick);
+                self.storage.flush_pending_watch(portal);
+                return true;
+            }
         }
         false
     }

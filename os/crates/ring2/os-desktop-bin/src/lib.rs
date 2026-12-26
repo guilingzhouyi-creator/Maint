@@ -40,14 +40,11 @@ use os_user_rt::app::{FrameBandContext, Ring2AppCore, Ring2LoopHost, run_ring2_a
 use os_user_rt::idl::IdlCallSpec;
 use os_user_rt::mem::StaticBssSlot;
 use os_user_rt::portal::Ring2PortalRegions;
+#[cfg(feature = "dev-mode")]
 use os_user_rt::selftest::verify_ring2_escalation_denied;
 use os_user_rt::sys::sys_exit_console;
 
-use crate::pointer::{
-    DesktopPointerState, MenuKeyEffect, compute_bottom_bar_zones, decode_menu_key,
-    hit_test_menu_item, menu_idx_to_action, rect_contains,
-};
-use crate::render::DesktopRenderView;
+use crate::pointer::{DesktopPointerState, MenuKeyEffect, decode_menu_key, menu_idx_to_action};
 
 /// Strictly 3 items in the `Win+X` quick-link menu.
 pub const QUICK_MENU_ITEM_COUNT: usize = 3;
@@ -71,6 +68,7 @@ pub struct DesktopShellApp {
     pub(crate) quick_menu_open: bool,
     pub(crate) menu_selected: u8,
     pub(crate) active_console_count: u8,
+    launch_inflight: bool,
     pub(crate) pointer: DesktopPointerState,
     pending_click_action: QuickMenuAction,
     pub(crate) needs_backdrop_flush: bool,
@@ -79,9 +77,10 @@ pub struct DesktopShellApp {
     fp_launch_console: u64,
     fp_leave_desktop: u64,
     fp_power_halt: u64,
-    last_notify_seq: u32,
-    toast_len: u8,
-    toast_msg: [u8; 32],
+    pub(crate) last_notify_seq: u32,
+    pub(crate) toast_expire_tick: u64,
+    pub(crate) toast_len: u8,
+    pub(crate) toast_msg: [u8; 32],
 }
 
 impl DesktopShellApp {
@@ -95,6 +94,7 @@ impl DesktopShellApp {
         quick_menu_open: false,
         menu_selected: 0,
         active_console_count: 0,
+        launch_inflight: false,
         pointer: DesktopPointerState::ZERO,
         pending_click_action: QuickMenuAction::None,
         needs_backdrop_flush: false,
@@ -104,20 +104,28 @@ impl DesktopShellApp {
         fp_leave_desktop: 0,
         fp_power_halt: 0,
         last_notify_seq: 0,
+        toast_expire_tick: 0,
         toast_len: 0,
         toast_msg: [0u8; 32],
     };
 
-    /// Toggle the 3-item `Win+X` quick-link menu and mark affected screen rects dirty.
-    pub fn toggle_quick_menu(&mut self) {
-        self.quick_menu_open = !self.quick_menu_open;
-        if self.quick_menu_open {
-            self.menu_selected = 0;
-        }
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn dirty_menu_and_bar(&mut self) {
         self.union_dirty(self.layout.quick_menu_rect);
         if self.bottom_bar_visible {
             self.union_dirty(self.layout.bottom_bar_rect);
         }
+    }
+
+    /// Toggle the 3-item `Win+X` quick-link menu and mark affected screen rects dirty.
+    pub fn toggle_quick_menu(&mut self) {
+        self.pointer
+            .cancel_capture(os_gfx_raster::CaptureCancelReason::LayoutChanged);
+        self.quick_menu_open = !self.quick_menu_open;
+        if self.quick_menu_open {
+            self.menu_selected = 0;
+        }
+        self.dirty_menu_and_bar();
     }
 
     /// Pure keyboard handler for the 3-item `Win+X` / `Alt+X` quick-link menu.
@@ -139,64 +147,67 @@ impl DesktopShellApp {
 
     fn activate_menu_item(&mut self, idx: u8) -> QuickMenuAction {
         self.quick_menu_open = false;
-        self.union_dirty(self.layout.quick_menu_rect);
-        if self.bottom_bar_visible {
-            self.union_dirty(self.layout.bottom_bar_rect);
-        }
+        self.dirty_menu_and_bar();
         menu_idx_to_action(idx)
     }
 
-    /// Process one pointer event (software cursor motion, menu hover, and left-click hit-testing).
+    /// Process one pointer event (software cursor motion, menu hover, and capture-safe click).
     pub fn handle_pointer_event(&mut self, ev: PointerEvent) -> QuickMenuAction {
         if !self.focused {
+            self.pointer
+                .cancel_capture(os_gfx_raster::CaptureCancelReason::FocusLost);
             return QuickMenuAction::None;
         }
         let scale = self.metrics.pointer_scale_px();
-        let (old_r, new_r, clicked) =
-            self.pointer
-                .apply_event(ev, self.metrics.fb_width, self.metrics.fb_height, scale);
+        let ptr_flags = u8::from(self.quick_menu_open)
+            | (u8::from(self.bottom_bar_visible) << 1)
+            | (u8::from(self.focused) << 2)
+            | (u8::from(!self.launch_inflight) << 3);
+        let (old_r, new_r, hover, toggle, action) = self.pointer.step_pointer_fsm(
+            ev,
+            self.layout,
+            self.metrics.fb_width,
+            self.metrics.fb_height,
+            scale,
+            self.active_console_count,
+            ptr_flags,
+        );
         self.union_dirty(old_r);
         self.union_dirty(new_r);
-        let (px, py) = (self.pointer.x, self.pointer.y);
-        if self.quick_menu_open
-            && let Some(idx) = hit_test_menu_item(self.layout, px, py)
+        if let Some(idx) = hover
+            && idx != self.menu_selected
         {
-            if idx != self.menu_selected {
-                self.menu_selected = idx;
-                self.union_dirty(self.layout.quick_menu_rect);
-            }
-            if clicked {
-                return self.activate_menu_item(idx);
-            }
-            return QuickMenuAction::None;
+            self.menu_selected = idx;
+            self.union_dirty(self.layout.quick_menu_rect);
         }
-        if !clicked {
-            return QuickMenuAction::None;
-        }
-        if self.bottom_bar_visible {
-            let zones = compute_bottom_bar_zones(self.layout, self.active_console_count);
-            if rect_contains(zones.badge_rect, px, py) {
-                self.toggle_quick_menu();
-                return QuickMenuAction::None;
-            }
-            if rect_contains(zones.pill_rect, px, py) {
-                return QuickMenuAction::LaunchConsole;
-            }
-        }
-        if self.quick_menu_open {
+        if toggle {
             self.toggle_quick_menu();
         }
-        QuickMenuAction::None
+        if matches!(
+            action,
+            QuickMenuAction::LeaveDesktop | QuickMenuAction::PowerHalt
+        ) || (self.quick_menu_open && action == QuickMenuAction::LaunchConsole)
+        {
+            self.quick_menu_open = false;
+            self.dirty_menu_and_bar();
+        }
+        action
     }
 
     fn dispatch_action(&mut self, action: QuickMenuAction, host: &mut Ring2LoopHost<'_>) {
         let (domain_id, operation_id, schema_fingerprint) = match action {
             QuickMenuAction::None => return,
-            QuickMenuAction::LaunchConsole => (
-                DOMAIN_PROCMGR,
-                OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
-                self.fp_launch_console,
-            ),
+            QuickMenuAction::LaunchConsole => {
+                if self.launch_inflight {
+                    return;
+                }
+                self.launch_inflight = true;
+                (
+                    DOMAIN_PROCMGR,
+                    OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
+                    self.fp_launch_console,
+                )
+            }
             QuickMenuAction::LeaveDesktop => (
                 DOMAIN_PROCMGR,
                 OP_PROCMGR_SESSION_LEAVE_DESKTOP,
@@ -206,8 +217,16 @@ impl DesktopShellApp {
                 (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT, self.fp_power_halt)
             }
         };
+        if let Some(tid) = self.next_req_seq.checked_add(1) {
+            self.next_req_seq = tid;
+        } else {
+            if action == QuickMenuAction::LaunchConsole {
+                self.launch_inflight = false;
+            }
+            self.show_local_toast("Session seq exhausted");
+            return;
+        }
         host.flush_dirty_now(self, false);
-        self.next_req_seq = self.next_req_seq.saturating_add(1).max(1);
         let spec = IdlCallSpec {
             domain_id,
             operation_id,
@@ -217,31 +236,18 @@ impl DesktopShellApp {
             pipe_stages: PipeStageList::new(),
             wire_args: &[],
         };
-        let approval_applied =
-            host.call_ring1_idl(&spec, |reply, _, _| reply.approval_applied != 0);
-        if approval_applied {
-            self.needs_backdrop_flush = true;
-        }
+        let (status, approval_applied) = match host.try_call_ring1_idl(&spec, |reply, _, _| {
+            (reply.status, reply.approval_applied != 0)
+        }) {
+            Ok(pair) => pair,
+            Err(err) => (err.as_u16(), false),
+        };
+        self.finish_dispatch_outcome(action, status, approval_applied);
     }
 
     /// Rasterize desktop gradient canvas + optional zero-telemetry bottom bar + optional 3-item menu.
     pub fn rasterize_desktop_band(&self, ctx: &mut FrameBandContext<'_>) -> usize {
-        render::rasterize_desktop_band(
-            DesktopRenderView {
-                layout: self.layout,
-                bottom_bar_visible: self.bottom_bar_visible,
-                quick_menu_open: self.quick_menu_open,
-                menu_selected: self.menu_selected,
-                active_console_count: self.active_console_count,
-                cursor_x: self.pointer.x,
-                cursor_y: self.pointer.y,
-                cursor_visible: self.focused && self.pointer.visible,
-                pointer_scale: self.metrics.pointer_scale_px(),
-                toast_len: self.toast_len,
-                toast_msg: self.toast_msg,
-            },
-            ctx,
-        )
+        render::rasterize_desktop_band(self, ctx)
     }
 }
 
@@ -265,15 +271,10 @@ impl Ring2AppCore for DesktopShellApp {
         self.dirty_rect = DirtyRect::default();
         self.next_req_seq = 0;
         let cat = regions.catalog;
-        self.fp_launch_console = cat
-            .lookup_by_name("session.launch-console")
-            .map_or(0, |e| e.schema_fingerprint);
-        self.fp_leave_desktop = cat
-            .lookup_by_name("session.leave-desktop")
-            .map_or(0, |e| e.schema_fingerprint);
-        self.fp_power_halt = cat
-            .lookup_by_name("power.halt")
-            .map_or(0, |e| e.schema_fingerprint);
+        let lookup = |n| cat.lookup_by_name(n).map_or(0, |e| e.schema_fingerprint);
+        self.fp_launch_console = lookup("session.launch-console");
+        self.fp_leave_desktop = lookup("session.leave-desktop");
+        self.fp_power_halt = lookup("power.halt");
         self.recompute_layout();
         Ok(())
     }
@@ -307,6 +308,8 @@ impl Ring2AppCore for DesktopShellApp {
             changed = true;
         }
         if snap.theme_preset_id != self.theme_preset_id && snap.theme_preset_id <= 4 {
+            self.pointer
+                .cancel_capture(os_gfx_raster::CaptureCancelReason::ThemeChanged);
             self.theme_preset_id = snap.theme_preset_id;
             changed = true;
         }
@@ -346,14 +349,13 @@ impl Ring2AppCore for DesktopShellApp {
     ) {
         if (events & MAILBOX_EVENT_TOGGLE_QUICK_MENU) != 0 {
             self.toggle_quick_menu();
-            let k = if self.quick_menu_open {
-                os_abi::render_partition::AnimIntentKind::QuickMenuReveal
-            } else {
-                os_abi::render_partition::AnimIntentKind::QuickMenuHide
-            };
             toast::submit_desktop_anim(
                 host,
-                k,
+                if self.quick_menu_open {
+                    os_abi::render_partition::AnimIntentKind::QuickMenuReveal
+                } else {
+                    os_abi::render_partition::AnimIntentKind::QuickMenuHide
+                },
                 os_abi::render_partition::AnimEasingCurve::EaseOutCubic,
                 140,
             );
@@ -372,6 +374,10 @@ impl Ring2AppCore for DesktopShellApp {
             let next_foc = (vp.win_flags & MAILBOX_WIN_FLAG_FOCUSED) != 0;
             if next_foc != self.focused {
                 self.focused = next_foc;
+                if !self.focused {
+                    self.pointer
+                        .cancel_capture(os_gfx_raster::CaptureCancelReason::FocusLost);
+                }
                 if !self.focused && self.pointer.visible {
                     let old_r = self.pointer.cursor_rect(self.metrics.pointer_scale_px());
                     self.pointer.visible = false;
@@ -379,17 +385,21 @@ impl Ring2AppCore for DesktopShellApp {
                 }
             }
             let next_bar = (vp.win_flags & MAILBOX_WIN_FLAG_BAR_VISIBLE) != 0;
-            let next_consoles = u8::from(vp.active_child_pid != 0);
+            // Mailbox only conveys presence (0/1); preserve exact >=2 count from fast status.
+            let next_consoles = if vp.active_child_pid == 0 {
+                0
+            } else {
+                self.active_console_count.max(1)
+            };
             if next_consoles != self.active_console_count {
                 self.active_console_count = next_consoles;
-                let pk = if next_consoles > 0 {
-                    os_abi::render_partition::AnimIntentKind::TaskbarPillEnter
-                } else {
-                    os_abi::render_partition::AnimIntentKind::TaskbarPillExit
-                };
                 toast::submit_desktop_anim(
                     host,
-                    pk,
+                    if next_consoles > 0 {
+                        os_abi::render_partition::AnimIntentKind::TaskbarPillEnter
+                    } else {
+                        os_abi::render_partition::AnimIntentKind::TaskbarPillExit
+                    },
                     os_abi::render_partition::AnimEasingCurve::SpringDamped,
                     160,
                 );
@@ -413,6 +423,11 @@ impl Ring2AppCore for DesktopShellApp {
         }
     }
 
+    fn on_idle_tick(&mut self, now_tick: u64) -> bool {
+        self.tick_local_toast(now_tick)
+    }
+
+    #[cfg(feature = "dev-mode")]
     fn run_selfcheck(&mut self, _host: &mut Ring2LoopHost<'_>) -> bool {
         verify_ring2_escalation_denied()
     }

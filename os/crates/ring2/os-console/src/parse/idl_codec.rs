@@ -84,16 +84,27 @@ pub fn format_redacted_command_summary<const CAP: usize>(
                     p.name_bytes() == fname && (p.param_flags & IDL_PARAM_SECRET_REDACT) != 0
                 })
             });
-            let name_secret = fname.eq_ignore_ascii_case(b"approval-id")
-                || fname.eq_ignore_ascii_case(b"token")
-                || fname.eq_ignore_ascii_case(b"secret")
-                || fname.eq_ignore_ascii_case(b"password")
-                || fname.eq_ignore_ascii_case(b"data");
+            let mut name_secret = false;
+            crate::completion::schema_complete::for_each_pipe_choice(
+                "approval-id|token|secret|password|data",
+                |k| {
+                    if fname.eq_ignore_ascii_case(k.as_bytes()) {
+                        name_secret = true;
+                        return false;
+                    }
+                    true
+                },
+            );
             redact_next = schema_secret || name_secret;
         }
         pos = copy_ascii_at(out, pos, tok);
     }
     pos
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn idl_err(kind: ConsoleParseErrorKind, offset: usize, len: usize) -> ConsoleParseError {
+    ConsoleParseError { kind, offset, len }
 }
 
 /// Full dynamic IDL command parser driven strictly by read-only [`CatalogProjectionView`]:
@@ -106,29 +117,25 @@ pub fn parse_idl_command<const CAP: usize>(
     wire_out: &mut [u8],
 ) -> Result<ParsedIdlInvocation, ConsoleParseError> {
     if input.len() > MAX_CONSOLE_LINE_BYTES {
-        return Err(ConsoleParseError {
-            kind: ConsoleParseErrorKind::LineTooLong,
-            offset: MAX_CONSOLE_LINE_BYTES,
-            len: input.len() - MAX_CONSOLE_LINE_BYTES,
-        });
+        return Err(idl_err(
+            ConsoleParseErrorKind::LineTooLong,
+            MAX_CONSOLE_LINE_BYTES,
+            input.len() - MAX_CONSOLE_LINE_BYTES,
+        ));
     }
     scan_forbidden_chars(input)?;
     let bytes = input.as_bytes();
     let mut cursor = 0usize;
     let Some((cmd_off, cmd_verb)) = next_token_span(bytes, &mut cursor) else {
-        return Err(ConsoleParseError {
-            kind: ConsoleParseErrorKind::EmptyInput,
-            offset: 0,
-            len: 0,
-        });
+        return Err(idl_err(ConsoleParseErrorKind::EmptyInput, 0, 0));
     };
     let verb_str = &input[cmd_off..cmd_off + cmd_verb.len()];
     let Some(contract) = catalog.lookup_by_name(verb_str) else {
-        return Err(ConsoleParseError {
-            kind: ConsoleParseErrorKind::UnknownCommand,
-            offset: cmd_off,
-            len: cmd_verb.len(),
-        });
+        return Err(idl_err(
+            ConsoleParseErrorKind::UnknownCommand,
+            cmd_off,
+            cmd_verb.len(),
+        ));
     };
 
     let params = catalog.entry_params(contract);
@@ -137,11 +144,11 @@ pub fn parse_idl_command<const CAP: usize>(
 
     while let Some((flag_off, flag)) = next_token_span(bytes, &mut cursor) {
         if flag.len() <= 2 || flag[0] != b'-' || flag[1] != b'-' {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::TrailingArgs,
-                offset: flag_off,
-                len: flag.len(),
-            });
+            return Err(idl_err(
+                ConsoleParseErrorKind::TrailingArgs,
+                flag_off,
+                flag.len(),
+            ));
         }
         let flag_bytes = &flag[2..];
         let Some((p_idx, spec)) = params
@@ -149,127 +156,101 @@ pub fn parse_idl_command<const CAP: usize>(
             .enumerate()
             .find(|(_, p)| p.name_bytes() == flag_bytes)
         else {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::UnknownFlag,
-                offset: flag_off,
-                len: flag.len(),
-            });
+            return Err(idl_err(
+                ConsoleParseErrorKind::UnknownFlag,
+                flag_off,
+                flag.len(),
+            ));
         };
         let bit = 1u16 << p_idx;
         if (seen_mask & bit) != 0 {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::DuplicateFlag,
-                offset: flag_off,
-                len: flag.len(),
-            });
+            return Err(idl_err(
+                ConsoleParseErrorKind::DuplicateFlag,
+                flag_off,
+                flag.len(),
+            ));
         }
         seen_mask |= bit;
 
         let Some((val_off, val_bytes)) = next_token_span(bytes, &mut cursor) else {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::MissingFlagValue,
-                offset: flag_off,
-                len: flag.len(),
-            });
+            return Err(idl_err(
+                ConsoleParseErrorKind::MissingFlagValue,
+                flag_off,
+                flag.len(),
+            ));
         };
         let val = &input[val_off..val_off + val_bytes.len()];
-        let check_bounds = |v: u64| -> Result<u64, ConsoleParseError> {
-            if (spec.param_flags & IDL_PARAM_HAS_BOUNDS) != 0
-                && (v < spec.min_val || (spec.max_val != 0 && v > spec.max_val))
-            {
-                return Err(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::ValueOutOfRange,
-                    offset: val_off,
-                    len: val_bytes.len(),
-                });
-            }
-            Ok(v)
-        };
-
+        let val_err = |k| idl_err(k, val_off, val_bytes.len());
         let encode_res = match spec.prim_type {
-            IdlPrimitiveType::DurationSecs => {
-                let secs = check_bounds(parse_duration_secs(val).ok_or(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::InvalidDuration,
-                    offset: val_off,
-                    len: val_bytes.len(),
-                })?)?;
-                writer.write_scalar(spec.field_id, spec.prim_type, secs)
-            }
-            IdlPrimitiveType::ByteSize => {
-                let sz = check_bounds(parse_byte_size(val).ok_or(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::InvalidByteSize,
-                    offset: val_off,
-                    len: val_bytes.len(),
-                })?)?;
-                writer.write_scalar(spec.field_id, spec.prim_type, sz)
-            }
-            IdlPrimitiveType::U8
-            | IdlPrimitiveType::U16
-            | IdlPrimitiveType::U32
-            | IdlPrimitiveType::U64 => {
-                let raw = parse_ascii_u64(val_bytes).ok_or(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::InvalidInteger,
-                    offset: val_off,
-                    len: val_bytes.len(),
-                })?;
-                let type_max = match spec.prim_type {
-                    IdlPrimitiveType::U8 => u64::from(u8::MAX),
-                    IdlPrimitiveType::U16 => u64::from(u16::MAX),
-                    IdlPrimitiveType::U32 => u64::from(u32::MAX),
-                    _ => u64::MAX,
-                };
-                if raw > type_max {
-                    return Err(ConsoleParseError {
-                        kind: ConsoleParseErrorKind::ValueOutOfRange,
-                        offset: val_off,
-                        len: val_bytes.len(),
-                    });
-                }
-                let n = check_bounds(raw)?;
-                writer.write_scalar(spec.field_id, spec.prim_type, n)
-            }
-            IdlPrimitiveType::Bool => {
-                let b = match val_bytes {
-                    b"true" | b"1" => 1u64,
-                    b"false" | b"0" => 0u64,
-                    _ => {
-                        return Err(ConsoleParseError {
-                            kind: ConsoleParseErrorKind::InvalidBool,
-                            offset: val_off,
-                            len: val_bytes.len(),
-                        });
-                    }
-                };
-                writer.write_scalar(spec.field_id, spec.prim_type, b)
-            }
             IdlPrimitiveType::BoundedUtf8 | IdlPrimitiveType::CanonicalUri => {
                 if val.len() > usize::from(spec.max_inline_len) {
-                    return Err(ConsoleParseError {
-                        kind: ConsoleParseErrorKind::ValueOutOfRange,
-                        offset: val_off,
-                        len: val_bytes.len(),
-                    });
+                    return Err(val_err(ConsoleParseErrorKind::ValueOutOfRange));
                 }
                 writer.write_bytes_field(spec.field_id, spec.prim_type, val.as_bytes())
+            }
+            IdlPrimitiveType::DurationSecs
+            | IdlPrimitiveType::ByteSize
+            | IdlPrimitiveType::U8
+            | IdlPrimitiveType::U16
+            | IdlPrimitiveType::U32
+            | IdlPrimitiveType::U64
+            | IdlPrimitiveType::Bool => {
+                let (v, check_b) = match spec.prim_type {
+                    IdlPrimitiveType::DurationSecs => (
+                        parse_duration_secs(val)
+                            .ok_or_else(|| val_err(ConsoleParseErrorKind::InvalidDuration))?,
+                        true,
+                    ),
+                    IdlPrimitiveType::ByteSize => (
+                        parse_byte_size(val)
+                            .ok_or_else(|| val_err(ConsoleParseErrorKind::InvalidByteSize))?,
+                        true,
+                    ),
+                    IdlPrimitiveType::Bool => (
+                        match val_bytes {
+                            b"true" | b"1" => 1u64,
+                            b"false" | b"0" => 0u64,
+                            _ => return Err(val_err(ConsoleParseErrorKind::InvalidBool)),
+                        },
+                        false,
+                    ),
+                    pt => {
+                        let raw = parse_ascii_u64(val_bytes)
+                            .ok_or_else(|| val_err(ConsoleParseErrorKind::InvalidInteger))?;
+                        let tmax = match pt {
+                            IdlPrimitiveType::U8 => u64::from(u8::MAX),
+                            IdlPrimitiveType::U16 => u64::from(u16::MAX),
+                            IdlPrimitiveType::U32 => u64::from(u32::MAX),
+                            _ => u64::MAX,
+                        };
+                        if raw > tmax {
+                            return Err(val_err(ConsoleParseErrorKind::ValueOutOfRange));
+                        }
+                        (raw, true)
+                    }
+                };
+                if check_b
+                    && (spec.param_flags & IDL_PARAM_HAS_BOUNDS) != 0
+                    && (v < spec.min_val || (spec.max_val != 0 && v > spec.max_val))
+                {
+                    return Err(val_err(ConsoleParseErrorKind::ValueOutOfRange));
+                }
+                writer.write_scalar(spec.field_id, spec.prim_type, v)
             }
             _ => Err(KernelErrorCode::Unsupported),
         };
         if encode_res.is_err() {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::WireEncodeFailed,
-                offset: val_off,
-                len: val_bytes.len(),
-            });
+            return Err(val_err(ConsoleParseErrorKind::WireEncodeFailed));
         }
     }
 
     for (p_idx, spec) in params.iter().enumerate() {
         if (spec.param_flags & IDL_PARAM_REQUIRED) != 0 && (seen_mask & (1u16 << p_idx)) == 0 {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::MissingRequiredFlag,
-                offset: cmd_off,
-                len: cmd_verb.len(),
-            });
+            return Err(idl_err(
+                ConsoleParseErrorKind::MissingRequiredFlag,
+                cmd_off,
+                cmd_verb.len(),
+            ));
         }
     }
 

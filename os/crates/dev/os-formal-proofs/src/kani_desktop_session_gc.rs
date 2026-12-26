@@ -340,3 +340,120 @@ fn proof_console_cell_metrics_scaled_bounds() {
         assert!(ty0 >= y0 && ty0 <= y1);
     }
 }
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_client_mailbox_seqlock_even_epoch_and_checked_read() {
+    use os_abi::client_mailbox::{
+        ClientControlMailbox, ClientViewportSnapshot, MAILBOX_WIN_FLAG_FOCUSED,
+        MAILBOX_WIN_FLAG_WINDOWED,
+    };
+    use os_abi::display_abi::DirtyRect;
+
+    let mb = ClientControlMailbox::new_zeroed();
+    let (w, h, pid): (u16, u16, u16) = (kani::any(), kani::any(), kani::any());
+    kani::assume(w > 0 && h > 0);
+    let rect = DirtyRect {
+        x: 16,
+        y: 24,
+        width: w,
+        height: h,
+    };
+    let flags = MAILBOX_WIN_FLAG_WINDOWED | MAILBOX_WIN_FLAG_FOCUSED;
+    mb.init_viewport(4, 7, rect, flags, 150);
+    mb.update_window_state(rect, flags, 150, pid);
+    let expected = ClientViewportSnapshot {
+        rect,
+        win_flags: flags,
+        ui_scale_x100: 150,
+        active_child_pid: pid,
+        client_pid: 4,
+        instance_gen: 7,
+    };
+    let got = mb.read_viewport_checked();
+    assert!(got.is_some());
+    if let Some((s, ep)) = got {
+        assert_eq!(ep & 1, 0);
+        assert_eq!(s, expected);
+    }
+    assert_eq!(
+        mb.read_viewport_or(ClientViewportSnapshot::default()),
+        expected
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_storage_list_pagination_budget_and_zero_limit() {
+    use os_abi::storage_fs_abi::StorageDirEntry;
+    use os_svc_storage::{CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex};
+
+    let mut cat = CatalogTreeIndex::<8>::default();
+    cat.seed_default_hierarchy(1);
+    let (limit, cursor, include_self): (u16, u32, bool) = (kani::any(), kani::any(), kani::any());
+    kani::assume(limit <= 4 && cursor <= 3);
+    let emit_self = include_self && cursor == 0 && limit > 0;
+    let child_limit = if emit_self {
+        limit.saturating_sub(1)
+    } else {
+        limit
+    };
+    let mut page = [StorageDirEntry::ZERO; 4];
+    let (n, cur) = cat.list_children_page(
+        CATALOG_ROOT_ENTRY_ID,
+        cursor,
+        child_limit,
+        None,
+        false,
+        &mut page,
+    );
+    assert!(n + usize::from(emit_self) <= usize::from(limit));
+    if child_limit == 0 {
+        assert_eq!(n, 0);
+        assert_eq!(cur.next_cursor, cursor);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_pool_bar_conservation_and_swar_blend_equiv() {
+    use os_console::PoolBarLayout;
+    use os_gfx_raster::swar_pixel::{
+        blend_argb32_pair_swar, blend_argb32_scalar, pack_px2, unpack_px2,
+    };
+
+    let (used, free, width): (u32, u32, u16) = (kani::any(), kani::any(), kani::any());
+    kani::assume((4..=64).contains(&width));
+    let total = u64::from(used) + u64::from(free);
+    let res = PoolBarLayout::compute(total, u64::from(used), u64::from(free), width);
+    if total == 0 {
+        assert!(res.is_err());
+    } else {
+        assert!(res.is_ok());
+        if let Ok(lay) = res {
+            assert!(lay.used_edge_px <= width);
+            if used > 0 && lay.used_edge_px == 0 {
+                assert!(lay.used_sub_pixel_text_only);
+            }
+        }
+    }
+    if total > 0 && u64::from(used) < u64::MAX {
+        assert!(
+            PoolBarLayout::compute(total, u64::from(used) + 1, u64::from(free), width).is_err()
+        );
+    }
+    let (d0, d1, s0, s1, a): (u32, u32, u32, u32, u8) = (
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    let (o0, o1) = unpack_px2(blend_argb32_pair_swar(
+        pack_px2(d0, d1),
+        pack_px2(s0, s1),
+        a,
+    ));
+    assert_eq!(o0, blend_argb32_scalar(d0, s0, a));
+    assert_eq!(o1, blend_argb32_scalar(d1, s1, a));
+}

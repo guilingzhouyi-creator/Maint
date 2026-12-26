@@ -258,12 +258,39 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
         }
     }
     fn view_epoch(&self) -> u64 {
-        let mut h = 1u64;
-        for domain in self.registry.domains() {
-            h = h.wrapping_mul(31).wrapping_add(domain.len() as u64);
-            for b in domain.bytes() {
-                h = h.wrapping_mul(131).wrapping_add(u64::from(b));
+        // Hash sorted (domain, full_tool_name, description, input_schema) so ANY same-domain
+        // tool add, removal, rename, description, or schema change invalidates stale cursors.
+        let mut entries: Vec<(String, String, String)> = self
+            .registry
+            .list_tools_all()
+            .into_iter()
+            .map(|(full, spec)| {
+                let schema_s =
+                    os_wire_proto::to_json_string_strict(&spec.input_schema).unwrap_or_default();
+                (full, spec.description, schema_s)
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let feed = |state: &mut u64, bytes: &[u8]| {
+            *state ^= bytes.len() as u64;
+            *state = state.wrapping_mul(0x0100_0000_01b3);
+            for &b in bytes {
+                *state ^= u64::from(b);
+                *state = state.wrapping_mul(0x0100_0000_01b3);
             }
+        };
+        let mut domains: Vec<&str> = self.registry.domains();
+        domains.sort_unstable();
+        for domain in domains {
+            feed(&mut h, domain.as_bytes());
+        }
+        h ^= 0xFF;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for (name, desc, schema_s) in &entries {
+            feed(&mut h, name.as_bytes());
+            feed(&mut h, desc.as_bytes());
+            feed(&mut h, schema_s.as_bytes());
         }
         h
     }

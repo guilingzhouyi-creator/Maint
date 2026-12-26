@@ -31,6 +31,7 @@ pub struct ConsoleAppearanceState {
     pub effective_material: BackdropMaterial,
     pub opacity_permille: u16,
     pub blur_radius_step: u8,
+    pub elapsed_threshold_ms: u16,
 }
 
 impl ConsoleAppearanceState {
@@ -46,7 +47,19 @@ impl ConsoleAppearanceState {
         effective_material: BackdropMaterial::Solid,
         opacity_permille: 0,
         blur_radius_step: 0,
+        elapsed_threshold_ms: 0,
     };
+
+    /// Effective command elapsed display threshold (`0` in `.bss` resolves to `1500ms` default).
+    #[inline]
+    #[must_use]
+    pub const fn effective_elapsed_threshold_ms(&self) -> u16 {
+        if self.elapsed_threshold_ms == 0 {
+            os_abi::appearance_abi::APPEARANCE_DEFAULT_ELAPSED_MS
+        } else {
+            self.elapsed_threshold_ms
+        }
+    }
 
     /// Effective opacity permille (`0` in uninitialized `.bss` resolves to `1000` opaque).
     #[inline]
@@ -106,8 +119,14 @@ impl ConsoleAppearanceState {
         raw_word: u64,
         raw_meta: u64,
         snap: EffectiveAppearanceSnapshot,
+        has_real_backdrop: bool,
     ) -> bool {
-        if raw_word == self.last_word && raw_meta == self.last_meta && self.opacity_permille != 0 {
+        let next_mat = snap.effective_material(has_real_backdrop, false);
+        if raw_word == self.last_word
+            && raw_meta == self.last_meta
+            && self.opacity_permille != 0
+            && self.effective_material == next_mat
+        {
             return false;
         }
         self.last_word = raw_word;
@@ -118,9 +137,10 @@ impl ConsoleAppearanceState {
         self.motion_profile = snap.spec.motion_profile_kind();
         self.provenance = snap.provenance;
         self.corner_radius_px = snap.spec.corner_radius_px;
-        self.effective_material = snap.effective_material(true, false);
+        self.effective_material = next_mat;
         self.opacity_permille = snap.spec.opacity_permille;
         self.blur_radius_step = snap.spec.blur_radius_step;
+        self.elapsed_threshold_ms = snap.spec.elapsed_threshold_ms;
         true
     }
 }
@@ -128,9 +148,8 @@ impl ConsoleAppearanceState {
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
-    /// Apply a lock-free Ring 1 Domain C2 [`EffectiveAppearanceSnapshot`] directly to this console.
-    ///
-    /// Returns `true` iff any visual property changed (caller should trigger backdrop/dirty flush).
+    /// Apply a lock-free Ring 1 Domain C2 [`EffectiveAppearanceSnapshot`] without a live backdrop
+    /// sample (anti-fake-transparency: always resolves backdrop material to `Solid`).
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn apply_appearance_snapshot(
         &mut self,
@@ -138,7 +157,25 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         raw_meta: u64,
         snap: EffectiveAppearanceSnapshot,
     ) -> bool {
-        if !self.appearance.apply_snapshot(raw_word, raw_meta, snap) {
+        self.apply_appearance_snapshot_with_backdrop(raw_word, raw_meta, snap, false)
+    }
+
+    /// Apply a lock-free Ring 1 Domain C2 [`EffectiveAppearanceSnapshot`] with explicit live
+    /// intra-window backdrop availability (`has_real_backdrop`).
+    ///
+    /// Returns `true` iff any visual property changed (caller should trigger backdrop/dirty flush).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn apply_appearance_snapshot_with_backdrop(
+        &mut self,
+        raw_word: u64,
+        raw_meta: u64,
+        snap: EffectiveAppearanceSnapshot,
+        has_real_backdrop: bool,
+    ) -> bool {
+        if !self
+            .appearance
+            .apply_snapshot(raw_word, raw_meta, snap, has_real_backdrop)
+        {
             return false;
         }
         let preset = ConsoleThemePreset::from_u16(u16::from(snap.theme_preset_id))

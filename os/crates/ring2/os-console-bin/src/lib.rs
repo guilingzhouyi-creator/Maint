@@ -31,7 +31,7 @@ use os_abi::display_abi::{DirtyRect, ScrollbarDrawOp, ScrollbarMetrics};
 use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
-use os_abi::idl::{IdlFieldValue, IdlWireReader};
+use os_abi::idl::IdlFieldValue;
 use os_abi::input_abi::KeyEvent;
 use os_abi::operation_abi::DataFreshness;
 use os_abi::pipeline_abi::UserSessionScope;
@@ -102,8 +102,8 @@ impl ConsoleApp {
             wire_args: &wire_args[..wire_len],
         };
         self.console.stream_consumer.reset_tick_budget();
-        let (reply_status, force_full_redraw, prompt_already_advanced, ws_ready) = host
-            .call_ring1_idl(&spec, |reply, typed_table, heartbeat| {
+        let (reply_status, force_full_redraw, prompt_already_advanced, ws_ready) = match host
+            .try_call_ring1_idl(&spec, |reply, typed_table, heartbeat| {
                 let mut redraw = reply.approval_applied != 0;
                 if typed_table.validate(inv.req_seq).is_err() {
                     return (-1, redraw, false, false);
@@ -150,20 +150,21 @@ impl ConsoleApp {
                     true,
                     action_committed,
                 )
-            });
+            }) {
+            Ok(v) => v,
+            Err(err) => (i32::from(err.as_u16()), false, false, false),
+        };
         if ws_ready
             && !inv.is_preview()
             && inv.verb_name_str() == "workspace.activate"
-            && let Ok(mut reader) = IdlWireReader::new(&inv.header, &wire_args[..wire_len], &[])
+            && let Some(IdlFieldValue::Utf8(ws_name)) =
+                InteractiveConsole::<
+                    UI_GRID_DEFAULT_COLS,
+                    UI_GRID_DEFAULT_ROWS,
+                    UI_GRID_DEFAULT_CELLS,
+                >::read_first_wire_field(&inv.header, &wire_args[..wire_len])
         {
-            while let Ok(Some(f)) = reader.next_field() {
-                if f.field_id == 1
-                    && let IdlFieldValue::Utf8(ws_name) = f.value
-                {
-                    self.console.set_active_workspace(ws_name);
-                    break;
-                }
-            }
+            self.console.set_active_workspace(ws_name);
         }
         if !prompt_already_advanced {
             self.console.finish_stream_and_prompt(reply_status);
@@ -183,7 +184,12 @@ impl ConsoleApp {
     #[inline(never)]
     fn apply_viewport_geometry(&mut self, w: u16, h: u16, scale_x100: u16) {
         let title_h = if self.windowed {
-            26u16.saturating_mul(self.ui_scale.clamp(1, 2))
+            os_console::ChromeSizeMetrics::for_scale(
+                self.ui_scale,
+                os_console::WindowEdgeMode::Floating,
+                false,
+            )
+            .title_bar_h
         } else {
             0
         };
@@ -191,10 +197,10 @@ impl ConsoleApp {
             .reconfigure_viewport_geometry(w, h, title_h, scale_x100);
     }
 
-    fn dispatch_remote_cancel(&self, host: &mut Ring2LoopHost<'_>) {
+    fn dispatch_remote_cancel(&mut self, host: &mut Ring2LoopHost<'_>) {
         let target_seq = self.console.active_req_seq();
-        if target_seq != 0 {
-            let _ = host.cancel_ring1_job(target_seq);
+        if target_seq != 0 && !host.cancel_ring1_job(target_seq) {
+            self.console.report_cancel_unconfirmed();
         }
     }
 }

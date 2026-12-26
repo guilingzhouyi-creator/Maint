@@ -26,7 +26,10 @@ pub mod sys {
 
 /// Typed Ring 2 -> Ring 1 IDL channel client (`IdlCallSpec`, `invoke_ring1_idl`, `cancel_ring1_job`).
 pub mod idl {
-    pub use crate::idl_client::{IdlCallSpec, cancel_ring1_job, invoke_ring1_idl};
+    pub use crate::idl_client::{
+        IDL_CLIENT_MAX_WIRE_ARGS, IdlCallSpec, cancel_ring1_job, invoke_ring1_idl,
+        try_invoke_ring1_idl,
+    };
 }
 
 /// Orthogonal Ring 2 application runtime traits and loop host (`Ring2AppCore` + `Ring2RenderSurface`).
@@ -64,7 +67,9 @@ pub use app_rt::{
     run_ring2_app_loop,
 };
 pub use bss_slot::StaticBssSlot;
-pub use idl_client::{IdlCallSpec, cancel_ring1_job, invoke_ring1_idl};
+pub use idl_client::{
+    IDL_CLIENT_MAX_WIRE_ARGS, IdlCallSpec, cancel_ring1_job, invoke_ring1_idl, try_invoke_ring1_idl,
+};
 #[cfg(feature = "ring1-broker")]
 pub use portal::{Ring1PortalRegions, Ring1PortalView};
 pub use portal::{Ring2PortalRegions, Ring2PortalView};

@@ -2,7 +2,7 @@
 //! Strictly restricted to [`ClientPalette`] (`0..=20`); NEVER touches `TrustedPalette` or Layer 2.
 
 use os_abi::catalog_view::CatalogProjectionView;
-use os_abi::color_abi::{ClientPalette, PAL_FG, PAL_LIST_SEL_BG};
+use os_abi::color_abi::{ClientPalette, PAL_BG, PAL_FG};
 use os_abi::display_abi::{
     DirtyRect, DirtyRowMask128, PackedCell, PackedGridBandParams, ScrollbarDrawOp, ScrollbarMetrics,
 };
@@ -357,6 +357,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             prompt_dirty: false,
             abs_line_counter: 0,
             is_windowed: false,
+            cmd_palette: crate::render::cmd_palette::CommandPaletteState::ZERO,
+            last_verb: [0u8; 40],
+            last_verb_len: 0,
             status_bar_anim: crate::session::status_bar_anim::StatusBarAssemblyAnim::ZERO,
         }
     };
@@ -387,7 +390,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         this.grid.dirty_spans.fill((0xFF, 0));
         this.grid
             .status_bar
-            .fill(PackedCell::new(0x20, PAL_FG, PAL_LIST_SEL_BG, 0));
+            .fill(PackedCell::new(0x20, PAL_FG, PAL_BG, 0));
         this.grid.cells.fill(PackedCell::SPACE_DEFAULT);
         f(&mut this)
     }

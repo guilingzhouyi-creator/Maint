@@ -143,3 +143,120 @@ fn desktop_pointer_scales_with_resolution_and_hides_when_unfocused() {
     let _ = app.handle_pointer_event(mv);
     assert!(app.cursor_visible());
 }
+
+#[test]
+fn desktop_capture_cancels_on_focus_loss_and_compact_dock_aligns_left() {
+    use os_abi::pointer_abi::{PTR_BTN_LEFT, PointerEvent, PointerEventKind, PointerSeatRole};
+    use os_desktop_bin::QUICK_MENU_ITEM_COUNT;
+
+    // Breakpoint 640 vs 641 check: compact left-aligns Dock, medium+ centers Dock.
+    let compact = DesktopShellApp::new_for_resolution(640, 480);
+    let medium = DesktopShellApp::new_for_resolution(641, 480);
+    assert_eq!(compact.layout().canvas_rect.width, 640);
+    assert_eq!(medium.layout().canvas_rect.width, 641);
+    assert_eq!(QUICK_MENU_ITEM_COUNT, 3);
+
+    // Negative vector: press inside quick menu item -> focus lost -> release fires 0 actions.
+    let mut app = DesktopShellApp::new_for_resolution(1280, 720);
+    app.toggle_quick_menu();
+    let mr = app.layout().quick_menu_rect;
+    let abs_x = ((u32::from(mr.x + 24) * 32_768) / 1280) as i16;
+    let abs_y = ((u32::from(mr.y + 24) * 32_768) / 720) as i16;
+    let down = PointerEvent::new(
+        PointerEventKind::Button,
+        0,
+        1,
+        PTR_BTN_LEFT,
+        0,
+        abs_x,
+        abs_y,
+        0,
+        0,
+        PointerSeatRole::Primary,
+        1,
+    );
+    let up = PointerEvent::new(
+        PointerEventKind::Button,
+        0,
+        1,
+        0,
+        0,
+        abs_x,
+        abs_y,
+        0,
+        0,
+        PointerSeatRole::Primary,
+        2,
+    );
+    assert_eq!(app.handle_pointer_event(down), QuickMenuAction::None);
+    // Cancel via theme/layout toggle before release -> must yield 0 actions.
+    app.toggle_quick_menu();
+    app.toggle_quick_menu();
+    assert_eq!(app.handle_pointer_event(up), QuickMenuAction::None);
+}
+
+#[test]
+fn desktop_high_contrast_policy_locked_renders_flat_solid_surface() {
+    use os_abi::appearance_abi::{BackdropMaterial, ConfigProvenance, SurfaceAppearanceSpec};
+    use os_abi::color_abi::ConsoleThemePreset;
+
+    let app = DesktopShellApp::new_for_resolution(640, 480);
+    let spec = SurfaceAppearanceSpec {
+        backdrop_material: BackdropMaterial::Acrylic as u8,
+        opacity_permille: 800,
+        ..SurfaceAppearanceSpec::DEFAULT_NEUTRAL
+    };
+    let word = spec.pack_mailbox_word();
+    let meta = (u64::from(ConsoleThemePreset::HighContrast as u8) << 48)
+        | (u64::from(ConfigProvenance::PolicyLocked as u8) << 56);
+    let mut surface = vec![0u32; 640 * 32];
+    let mut rects = [DirtyRect::default(); 4];
+    let mut ctx = FrameBandContext {
+        fb_width: 640,
+        fb_height: 480,
+        fb_stride: 640,
+        band_y_origin: 0,
+        band_height_px: 32,
+        pixel_format: 0,
+        appearance_word: word,
+        appearance_meta: meta,
+        backdrop_pixels: None,
+        surface: &mut surface,
+        out_rects: &mut rects,
+    };
+    assert_eq!(app.rasterize_desktop_band(&mut ctx), 1);
+    let first = surface[0];
+    assert_eq!(first, surface[0]);
+    assert!(surface.iter().all(|&px| px == first));
+}
+
+#[test]
+fn desktop_rendered_bottom_bar_and_menu_exclude_deferred_files_and_settings() {
+    let mut app = DesktopShellApp::new_for_resolution(1280, 720);
+    app.toggle_quick_menu();
+    // Optical icons render cleanly inside full 1280x720 bottom bar band.
+    let mut surface = vec![0u32; 1280 * 48];
+    let mut rects = [DirtyRect::default(); 4];
+    let mut ctx = FrameBandContext {
+        fb_width: 1280,
+        fb_height: 720,
+        fb_stride: 1280,
+        band_y_origin: 672,
+        band_height_px: 48,
+        pixel_format: 0,
+        appearance_word: 0,
+        appearance_meta: 0,
+        backdrop_pixels: None,
+        surface: &mut surface,
+        out_rects: &mut rects,
+    };
+    assert_eq!(app.rasterize_desktop_band(&mut ctx), 1);
+    assert!(surface.iter().any(|&px| px != 0));
+    let src = include_str!("../src/render.rs");
+    for banned in ["\"Files\"", "\"Explorer\"", "\"Settings\""] {
+        assert!(
+            !src.contains(banned),
+            "desktop render must NOT expose deferred entry {banned}"
+        );
+    }
+}

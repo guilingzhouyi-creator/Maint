@@ -80,6 +80,7 @@ impl PendingT2Modal {
     /// When `ttl_ticks == 0`, `deadline_tick = u64::MAX` (no silent auto-dismiss).
     // ALLOW_REASON: zero-alloc scalar staging keeps Ring 1 stack frame flat without extra wrappers.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn arm(
         &mut self,
         caller_slot: u16,
@@ -134,11 +135,15 @@ impl PendingT2Modal {
         if !self.active {
             return PendingModalOutcome::Inactive;
         }
+        if self.deadline_tick != u64::MAX && now_tick >= self.deadline_tick {
+            overlay.dismiss();
+            self.active = false;
+            return PendingModalOutcome::TimedOut;
+        }
         for &key in keys {
-            let tick = now_tick.max(self.last_tick.saturating_add(10));
-            self.last_tick = tick;
+            self.last_tick = self.last_tick.max(now_tick);
             if let ApprovalKeyOutcome::Decided(resp) =
-                overlay.handle_key_event(key, tick, ApprovalAuthority::HumanSupervisor)
+                overlay.handle_key_event(key, now_tick, ApprovalAuthority::HumanSupervisor)
             {
                 self.active = false;
                 return PendingModalOutcome::Decided {
@@ -146,11 +151,6 @@ impl PendingT2Modal {
                     decision: resp.decision,
                 };
             }
-        }
-        if self.deadline_tick != u64::MAX && now_tick >= self.deadline_tick {
-            overlay.dismiss();
-            self.active = false;
-            return PendingModalOutcome::TimedOut;
         }
         PendingModalOutcome::StillWaiting
     }
