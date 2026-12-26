@@ -415,12 +415,9 @@ fn proof_storage_list_pagination_budget_and_zero_limit() {
 }
 
 #[kani::proof]
-#[kani::unwind(6)]
-fn proof_pool_bar_conservation_and_swar_blend_equiv() {
+#[kani::unwind(18)]
+fn proof_pool_bar_conservation_and_scale_bounds() {
     use os_console::PoolBarLayout;
-    use os_gfx_raster::swar_pixel::{
-        blend_argb32_pair_swar, blend_argb32_scalar, pack_px2, unpack_px2,
-    };
 
     let (used, free, width): (u32, u32, u16) = (kani::any(), kani::any(), kani::any());
     kani::assume((4..=64).contains(&width));
@@ -442,6 +439,15 @@ fn proof_pool_bar_conservation_and_swar_blend_equiv() {
             PoolBarLayout::compute(total, u64::from(used) + 1, u64::from(free), width).is_err()
         );
     }
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn proof_swar_blend_pair_bit_equiv() {
+    use os_gfx_raster::swar_pixel::{
+        blend_argb32_pair_swar, blend_argb32_scalar, pack_px2, unpack_px2,
+    };
+
     let (d0, d1, s0, s1, a): (u32, u32, u32, u32, u8) = (
         kani::any(),
         kani::any(),

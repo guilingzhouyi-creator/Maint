@@ -50,6 +50,22 @@ fn mem_stats_pool_bar_exact_floor_and_conservation_rejection() {
             ..
         })
     ));
+
+    // 64-bit multiplication overflow boundary: 16-step restoring division MUST match u128 floor exactly.
+    let overflow_cases: &[(u64, u64, u16)] = &[
+        (u64::MAX, u64::MAX - 1, u16::MAX),
+        (u64::MAX, u64::MAX / 2, u16::MAX),
+        (u64::MAX, (1u64 << 62) + 123_457, 1920),
+        (u64::MAX - 17, (u64::MAX / 65535) + 999_983, 65535),
+        ((1u64 << 63) + 7, (1u64 << 62) + 3, 4096),
+        (u64::MAX, u64::MAX - (1u64 << 48), 256),
+    ];
+    for &(total, used, width) in overflow_cases {
+        let free = total - used;
+        let expected = ((u128::from(used) * u128::from(width)) / u128::from(total)) as u16;
+        let got = PoolBarLayout::compute(total, used, free, width);
+        assert!(matches!(got, Ok(lay) if lay.used_edge_px == expected));
+    }
 }
 
 #[test]

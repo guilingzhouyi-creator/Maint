@@ -22,22 +22,26 @@ const fn scale_u64_bar(val: u64, total: u64, width_px: u16) -> u16 {
     if let Some(prod) = val.checked_mul(w) {
         return (prod / total) as u16;
     }
-    // Exact 64-step restoring division of `(val * w)` by `total` (zero `__udivti3` libcall).
+    // Exact 16-step restoring division of `(val * w)` by `total` (zero `__udivti3` libcall).
+    // Since `0 < val < total` and `w <= 65535 < 2^16`, `P = val * w < total * 2^16`, so
+    // `P >> 16 < total` holds identically and only the low 16 bits of `P` need restoring steps.
     let v_hi = val >> 32;
     let v_lo = val & 0xFFFF_FFFF;
     let p_lo = v_lo * w;
     let p_hi = v_hi * w + (p_lo >> 32);
-    let mut hi = p_hi >> 32;
-    let mut lo = (p_hi << 32) | (p_lo & 0xFFFF_FFFF);
+    let hi = p_hi >> 32;
+    let lo = (p_hi << 32) | (p_lo & 0xFFFF_FFFF);
+    let mut rem = (hi << 48) | (lo >> 16);
+    let mut rem_lo = lo << 48;
     let mut q = 0u16;
     let mut i = 0u8;
-    while i < 64 {
-        let carry = (hi >> 63) != 0;
-        hi = (hi << 1) | (lo >> 63);
-        lo <<= 1;
+    while i < 16 {
+        let carry = (rem >> 63) != 0;
+        rem = (rem << 1) | (rem_lo >> 63);
+        rem_lo <<= 1;
         q = q.wrapping_shl(1);
-        if carry || hi >= total {
-            hi = hi.wrapping_sub(total);
+        if carry || rem >= total {
+            rem = rem.wrapping_sub(total);
             q |= 1;
         }
         i += 1;
