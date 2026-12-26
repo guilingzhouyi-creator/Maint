@@ -241,6 +241,9 @@ fn merge_boot_snapshot_rows(
     }
     let c1 = existing.boot_samples_count.unwrap_or(1);
     let c2 = incoming.boot_samples_count.unwrap_or(1);
+    let same_sample = existing.captured_at.is_some()
+        && existing.captured_at == incoming.captured_at
+        && existing.uptime_hours == incoming.uptime_hours;
 
     let (mut base, other) = if new_up < cur_up {
         (incoming, existing)
@@ -308,7 +311,12 @@ fn merge_boot_snapshot_rows(
         offenders.truncate(BOOT_SNAPSHOT_MAX_OFFENDERS);
         base.startup_offenders = offenders;
     }
-    base.boot_samples_count = Some(c1.saturating_add(c2).min(BOOT_SNAPSHOT_MAX_SAMPLES));
+    let next_count = if same_sample {
+        c1.max(c2)
+    } else {
+        c1.saturating_add(c2)
+    };
+    base.boot_samples_count = Some(next_count.min(BOOT_SNAPSHOT_MAX_SAMPLES));
     base
 }
 
@@ -329,7 +337,8 @@ pub fn save_boot_snapshot_entry(
         &mtx_name,
         BOOT_SNAPSHOT_LOCK_TIMEOUT_MS,
         &mut || {
-            let track_raw = new_entry.is_none();
+            // Always compare serialized output against disk bytes to skip redundant fsync/rename writes
+            // when a periodic sample produces no envelope change (reduces SSD write amplification).
             let mut raw_buf: Vec<u8> = Vec::new();
             let mut raw_count = 0usize;
             let mut by_boot: BTreeMap<i64, (String, BootSnapshotRow)> = BTreeMap::new();
@@ -367,10 +376,8 @@ pub fn save_boot_snapshot_entry(
                     return;
                 }
                 raw_count += 1;
-                if track_raw {
-                    raw_buf.extend_from_slice(bl.as_bytes());
-                    raw_buf.push(b'\n');
-                }
+                raw_buf.extend_from_slice(bl.as_bytes());
+                raw_buf.push(b'\n');
                 if let Ok(bo) = serde_json::from_str::<BootSnapshotRow>(bl) {
                     insert_row(bo);
                 }
@@ -405,7 +412,7 @@ pub fn save_boot_snapshot_entry(
                             rows_ok += 1;
                         }
                     }
-                    let changed = !track_raw || buf.as_slice() != raw_buf.as_slice();
+                    let changed = buf.as_slice() != raw_buf.as_slice();
                     if changed {
                         maint_core::sync::write_atomic_bytes(boot_snap_path, &buf)?;
                     }
