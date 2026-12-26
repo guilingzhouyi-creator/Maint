@@ -110,7 +110,7 @@ pub(crate) fn handle_storage_fs_query(
                 .unwrap_or(0)
                 .min(u64::from(u16::MAX)) as u16;
             let include_self = read_arg_bool(ctx.wire_args, 5)?.unwrap_or(false);
-            let emit_self = include_self && cursor == 0;
+            let emit_self = include_self && cursor == 0 && limit > 0;
             let mut page = [StorageDirEntry::ZERO; 24];
             let child_limit = if emit_self {
                 limit.saturating_sub(1)

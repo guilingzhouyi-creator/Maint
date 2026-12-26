@@ -263,6 +263,7 @@ impl DagLaneGraph {
 }
 
 /// Render bounded DAG lanes into `grid` starting at `start_row`; returns number of rows written.
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn render_dag_lanes_to_grid<const COLS: usize, const ROWS: usize, const CELLS: usize>(
     grid: &mut TerminalGridSoA<COLS, ROWS, CELLS>,
     start_row: usize,
@@ -273,6 +274,7 @@ pub fn render_dag_lanes_to_grid<const COLS: usize, const ROWS: usize, const CELL
     let limit = grid.scroll_rows();
     let mut written = 0usize;
     let ec = usize::from(graph.edge_count);
+    let mut g_buf = [0u8; 32];
     for (idx, n) in graph.nodes.iter().take(nc).enumerate() {
         let row = start_row + written;
         if row >= limit {
@@ -283,13 +285,12 @@ pub fn render_dag_lanes_to_grid<const COLS: usize, const ROWS: usize, const CELL
             grid.fill_span(row, 0, col, 0x20, PAL_FG, PAL_BG);
             col = grid.write_str_at(row, col, "|- ", PAL_TOK_MUTED, PAL_BG);
         }
-        let mut badge = [0u8; 16];
-        let mut bp = copy_ascii_at(&mut badge, 0, "[R");
-        bp = write_u64_dec(&mut badge, bp, u64::from(n.ring));
-        bp = copy_ascii_at(&mut badge, bp, " #");
-        bp = write_u64_dec(&mut badge, bp, u64::from(n.id));
-        bp = copy_ascii_at(&mut badge, bp, "] ");
-        col = grid.write_str_at(row, col, str_from_fixed(&badge, bp), PAL_TOK_TYPE, PAL_BG);
+        let mut bp = copy_ascii_at(&mut g_buf, 0, "[R");
+        bp = write_u64_dec(&mut g_buf, bp, u64::from(n.ring));
+        bp = copy_ascii_at(&mut g_buf, bp, " #");
+        bp = write_u64_dec(&mut g_buf, bp, u64::from(n.id));
+        bp = copy_ascii_at(&mut g_buf, bp, "] ");
+        col = grid.write_str_at(row, col, str_from_fixed(&g_buf, bp), PAL_TOK_TYPE, PAL_BG);
         col = grid.write_str_at(row, col, n.label_str(), PAL_TOK_COMMAND, PAL_BG);
         let (st_str, st_pal) = match OpDagEdge::from_u8(n.status_edge) {
             OpDagEdge::Completed => (" OK", PAL_PROMPT_OK),
@@ -298,12 +299,12 @@ pub fn render_dag_lanes_to_grid<const COLS: usize, const ROWS: usize, const CELL
             OpDagEdge::Issued => (" NEW", PAL_TOK_MUTED),
         };
         col = grid.write_str_at(row, col, st_str, st_pal, PAL_BG);
-        let has_back = graph
+        if graph
             .edges
             .iter()
             .take(ec)
-            .any(|e| e.is_back_edge && usize::from(e.from_idx) == idx);
-        if has_back {
+            .any(|e| e.is_back_edge && usize::from(e.from_idx) == idx)
+        {
             col = grid.write_str_at(row, col, " [BACK]", PAL_PROMPT_ERR, PAL_BG);
         }
         grid.clear_row_tail(row, col, PAL_BG);

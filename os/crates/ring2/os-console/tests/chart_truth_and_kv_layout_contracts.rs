@@ -348,4 +348,54 @@ fn c2_live_wiring_ctrl_k_error_card_draft_diff_dag_and_mem_pool_bar() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(full2.contains("POOL [##"));
+
+    // R1-C regressions:
+    // 1. Live 9-row `compositor.stats` table produces real summary without fake FPS.
+    let mut comp9 = IdlResultTable::new("RENDER COMPOSITOR TELEMETRY");
+    comp9.col_count = 2;
+    comp9.columns[0] = IdlColumnDesc::new("METRIC", 18);
+    comp9.columns[1] = IdlColumnDesc::new("VALUE", 12);
+    for (k, v) in [
+        ("active_layers", 3u64),
+        ("direct_blit_hits", 4),
+        ("layer2_occlusions", 1),
+        ("pace_decisions", 20),
+        ("frames_submitted", 18),
+        ("frames_flush_acked", 15),
+        ("frames_presented", 15),
+        ("buffers_released", 12),
+        ("deadline_misses", 0),
+    ] {
+        if let Some(mut w) = comp9.begin_row() {
+            w.str(k).u64(v);
+        }
+    }
+    assert_eq!(comp9.row_count, 9);
+    c.render_table_chart_addon(&comp9);
+
+    // 2. `proc_sel_guard` clears stale generation-pinned selection on live `proc.list` (no gen col).
+    c.proc_sel_guard.select(1, 77);
+    c.render_table_chart_addon(&proc_tbl);
+    assert_eq!(c.proc_sel_guard.selected_pid, 0);
+    assert_eq!(c.proc_sel_guard.selected_gen, 0);
+
+    // 3. `OP DAG LIVE` table routes through `render_dag_graph_view` with OpDagRing(0x1003) label.
+    let mut dag_tbl = IdlResultTable::new("OP DAG LIVE");
+    dag_tbl.col_count = 2;
+    dag_tbl.columns[0] = IdlColumnDesc::new("RING", 5);
+    dag_tbl.columns[1] = IdlColumnDesc::new("SEV", 5);
+    if let Some(mut w) = dag_tbl.begin_row() {
+        w.str("R1").str("OK");
+    }
+    if let Some(mut w) = dag_tbl.begin_row() {
+        w.str("R2").str("ACC");
+    }
+    c.render_table_chart_addon(&dag_tbl);
+
+    let full3: String = (0..c.grid.visible_rows())
+        .map(|r| row_s(&c, r))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(full3.contains("COMP sub=18 pres=15 layers=3 (no FPS window)"));
+    assert!(full3.contains("[SOURCE: OpDagRing(0x1003)] nodes=2 (no edge cols)"));
 }

@@ -9,7 +9,7 @@ use os_abi::idl::{IdlCell, IdlResultTable};
 use os_abi::utf8::{contains_ascii_ci, str_from_fixed};
 
 use crate::render::chart_truth::{PoolBarLayout, ProcCommitBar};
-use crate::render::dag_lane::{DagLaneGraph, render_dag_lanes_to_grid};
+use crate::render::dag_lane::{DagLaneGraph, DagSourceKind, render_dag_lanes_to_grid};
 use crate::render::error_card::ErrorRecoveryCard;
 use crate::render::help_grouped::entry_domain_prefix;
 use crate::session::interactive_console::InteractiveConsole;
@@ -21,7 +21,6 @@ fn cell_as_u64(cell: IdlCell) -> Option<u64> {
     }
 }
 
-#[cfg_attr(target_os = "none", inline(never))]
 fn row_col_u64(table: &IdlResultTable, r: usize, col: usize) -> Option<u64> {
     table
         .row_slice(r)
@@ -54,6 +53,11 @@ fn write_bar_ascii(dst: &mut [u8], mut p: usize, fill: usize, total: usize, empt
         }
     }
     copy_ascii_at(dst, p, "]")
+}
+
+fn write_tag_u64(dst: &mut [u8], p: usize, tag: &str, v: u64) -> usize {
+    let p = copy_ascii_at(dst, p, tag);
+    write_u64_dec(dst, p, v)
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
@@ -122,10 +126,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut buf = [0u8; 80];
         let mut p = copy_ascii_at(&mut buf, 0, "[SOURCE: ");
         p = copy_ascii_at(&mut buf, p, graph.source_kind.label());
-        p = copy_ascii_at(&mut buf, p, "] nodes=");
-        p = write_u64_dec(&mut buf, p, u64::from(graph.node_count));
-        p = copy_ascii_at(&mut buf, p, " back_edges=");
-        p = write_u64_dec(&mut buf, p, u64::from(graph.back_edge_count));
+        p = write_tag_u64(&mut buf, p, "] nodes=", u64::from(graph.node_count));
+        p = write_tag_u64(
+            &mut buf,
+            p,
+            " back_edges=",
+            u64::from(graph.back_edge_count),
+        );
         self.push_status_line(str_from_fixed(&buf, p), PAL_TOK_PARAM);
         let start = self.newline_scrolled();
         let drawn = render_dag_lanes_to_grid(&mut self.grid, start, max_rows, graph);
@@ -172,12 +179,26 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
             let Some(mc) = mem_col else { return };
             let rows = usize::from(table.row_count);
+            // Fuse generation-bound selection guard (`instance_gen = 0`: current `proc.list`
+            // has no instance generation column) with `max_b` scan in a single pass.
+            let mut live_pids = [(0u16, 0u32); 16];
+            let mut live_n = 0usize;
             let mut max_b = 0u64;
             for r in 0..rows {
+                if let Some(pc) = pid_col
+                    && live_n < live_pids.len()
+                    && let Some(pid) = row_col_u64(table, r, pc)
+                {
+                    live_pids[live_n] = (pid.min(u64::from(u16::MAX)) as u16, 0);
+                    live_n += 1;
+                }
                 if let Some(b) = row_col_u64(table, r, mc) {
                     max_b = max_b.max(b);
                 }
             }
+            let _ = self
+                .proc_sel_guard
+                .apply_snapshot(self.active_req_seq, &live_pids[..live_n]);
             if max_b == 0 {
                 return;
             }
@@ -213,14 +234,24 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let pres = find_kv_u64(table, b"frames_presented").unwrap_or(0);
             let active = find_kv_u64(table, b"active_layers").unwrap_or(0);
             let mut buf = [0u8; 80];
-            let mut p = copy_ascii_at(&mut buf, 0, "COMP sub=");
-            p = write_u64_dec(&mut buf, p, sub);
-            p = copy_ascii_at(&mut buf, p, " pres=");
-            p = write_u64_dec(&mut buf, p, pres);
-            p = copy_ascii_at(&mut buf, p, " layers=");
-            p = write_u64_dec(&mut buf, p, active);
+            let mut p = write_tag_u64(&mut buf, 0, "COMP sub=", sub);
+            p = write_tag_u64(&mut buf, p, " pres=", pres);
+            p = write_tag_u64(&mut buf, p, " layers=", active);
             p = copy_ascii_at(&mut buf, p, " (no FPS window)");
             self.push_status_line(str_from_fixed(&buf, p), PAL_TOK_MUTED);
+            return;
+        }
+        if contains_ascii_ci(title, b"OP DAG") {
+            // Live `OP DAG LIVE/PERSISTED` tables omit parent/edge columns: report honest
+            // node count & source without fabricating `parent_id = 0` lane graphs (keeps
+            // `os-console-bin` within its 4 KiB `.text <= 0x18000` ceiling). Full multi-lane
+            // rendering via `render_dag_graph_view` activates once Ring 1 exports span/parent cols.
+            let mut buf = [0u8; 80];
+            let mut p = copy_ascii_at(&mut buf, 0, "[SOURCE: ");
+            p = copy_ascii_at(&mut buf, p, DagSourceKind::OpDagRing.label());
+            p = write_tag_u64(&mut buf, p, "] nodes=", u64::from(table.row_count));
+            p = copy_ascii_at(&mut buf, p, " (no edge cols)");
+            self.push_status_line(str_from_fixed(&buf, p), PAL_TOK_PARAM);
         }
     }
 }

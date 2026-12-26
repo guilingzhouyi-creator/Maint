@@ -267,42 +267,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             } else {
                 PAL_TOK_PARAM
             };
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[0],
-                layout.widths[0],
-                entry.name_str(),
-                PAL_TOK_COMMAND,
-                PAL_BG,
-            );
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[1],
-                layout.widths[1],
-                badge,
-                bpal,
-                PAL_BG,
-            );
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[2],
-                layout.widths[2],
-                p_str,
-                p_pal,
-                PAL_BG,
-            );
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[3],
-                layout.widths[3],
-                entry.summary_str(),
-                PAL_FG,
-                PAL_BG,
-            );
+            let cols = [
+                (entry.name_str(), PAL_TOK_COMMAND),
+                (badge, bpal),
+                (p_str, p_pal),
+                (entry.summary_str(), PAL_FG),
+            ];
+            for (ci, (txt, pal)) in cols.iter().enumerate() {
+                write_fitted(
+                    grid,
+                    vr,
+                    layout.starts[ci],
+                    layout.widths[ci],
+                    txt,
+                    *pal,
+                    PAL_BG,
+                );
+            }
         }
         let leg_row = self.newline_scrolled();
         let mut c = self

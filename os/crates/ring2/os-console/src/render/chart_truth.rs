@@ -12,7 +12,37 @@
 
 #[cfg_attr(target_os = "none", inline(never))]
 const fn scale_u64_bar(val: u64, total: u64, width_px: u16) -> u16 {
-    (((val as u128) * (width_px as u128)) / (total as u128)) as u16
+    if total == 0 || val == 0 || width_px == 0 {
+        return 0;
+    }
+    if val >= total {
+        return width_px;
+    }
+    let w = width_px as u64;
+    if let Some(prod) = val.checked_mul(w) {
+        return (prod / total) as u16;
+    }
+    // Exact 64-step restoring division of `(val * w)` by `total` (zero `__udivti3` libcall).
+    let v_hi = val >> 32;
+    let v_lo = val & 0xFFFF_FFFF;
+    let p_lo = v_lo * w;
+    let p_hi = v_hi * w + (p_lo >> 32);
+    let mut hi = p_hi >> 32;
+    let mut lo = (p_hi << 32) | (p_lo & 0xFFFF_FFFF);
+    let mut q = 0u16;
+    let mut i = 0u8;
+    while i < 64 {
+        let carry = (hi >> 63) != 0;
+        hi = (hi << 1) | (lo >> 63);
+        lo <<= 1;
+        q = q.wrapping_shl(1);
+        if carry || hi >= total {
+            hi = hi.wrapping_sub(total);
+            q |= 1;
+        }
+        i += 1;
+    }
+    q
 }
 
 /// Typed rejection reason when a pool bar sample violates conservation or bounds.

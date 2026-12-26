@@ -172,15 +172,14 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
             METHOD_TOOLS_LIST => {
                 self.session.require_ready()?;
                 let params = parse_tools_list_params(req.params.as_ref())?;
-                let view_epoch = self.view_epoch();
+                let (mut all, view_epoch) = self.snapshot_tools_and_epoch()?;
                 let offset = parse_bound_cursor(
                     params.cursor.as_deref(),
                     self.session_badge,
                     view_epoch,
                     't',
                 )?;
-                let mut all = tool_call::reserved_tools();
-                all.extend(self.registry.list_tools_all());
+                all.extend(tool_call::reserved_tools());
                 all.sort_by(|a, b| a.0.cmp(&b.0));
                 paginate_tools(&all, offset, self.session_badge, view_epoch)
             }
@@ -213,7 +212,7 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
             METHOD_RESOURCES_LIST => {
                 self.session.require_ready()?;
                 let params = parse_tools_list_params(req.params.as_ref())?;
-                let view_epoch = self.view_epoch();
+                let (_, view_epoch) = self.snapshot_tools_and_epoch()?;
                 let offset = parse_bound_cursor(
                     params.cursor.as_deref(),
                     self.session_badge,
@@ -257,20 +256,13 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
             )),
         }
     }
-    fn view_epoch(&self) -> u64 {
-        // Hash sorted (domain, full_tool_name, description, input_schema) so ANY same-domain
-        // tool add, removal, rename, description, or schema change invalidates stale cursors.
-        let mut entries: Vec<(String, String, String)> = self
-            .registry
-            .list_tools_all()
-            .into_iter()
-            .map(|(full, spec)| {
-                let schema_s =
-                    os_wire_proto::to_json_string_strict(&spec.input_schema).unwrap_or_default();
-                (full, spec.description, schema_s)
-            })
-            .collect();
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    /// Capture a single immutable snapshot of dynamic registry tools and compute the
+    /// matching cursor `view_epoch` (fail-closed on strict schema serialization failure).
+    fn snapshot_tools_and_epoch(
+        &self,
+    ) -> Result<(Vec<(String, crate::ToolSpec)>, u64), ProtoError> {
+        let mut raw = self.registry.list_tools_all();
+        raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let feed = |state: &mut u64, bytes: &[u8]| {
             *state ^= bytes.len() as u64;
@@ -287,12 +279,13 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
         }
         h ^= 0xFF;
         h = h.wrapping_mul(0x0100_0000_01b3);
-        for (name, desc, schema_s) in &entries {
+        for (name, spec) in &raw {
+            let schema_s = os_wire_proto::to_json_string_strict(&spec.input_schema)?;
             feed(&mut h, name.as_bytes());
-            feed(&mut h, desc.as_bytes());
+            feed(&mut h, spec.description.as_bytes());
             feed(&mut h, schema_s.as_bytes());
         }
-        h
+        Ok((raw, h))
     }
 }
 

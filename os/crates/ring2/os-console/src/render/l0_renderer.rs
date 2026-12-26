@@ -358,6 +358,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             abs_line_counter: 0,
             is_windowed: false,
             cmd_palette: crate::render::cmd_palette::CommandPaletteState::ZERO,
+            proc_sel_guard: crate::render::chart_truth::ProcSelectionGuard::ZERO,
             last_verb: [0u8; 40],
             last_verb_len: 0,
             status_bar_anim: crate::session::status_bar_anim::StatusBarAssemblyAnim::ZERO,

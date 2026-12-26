@@ -227,7 +227,9 @@ impl<const MAX_MATCHES: usize> CommandPaletteState<MAX_MATCHES> {
             let Some(entry) = catalog.entry(idx) else {
                 break;
             };
-            if !access.allows_entry(entry) {
+            if !access.allows_entry(entry)
+                || !ConsoleAccessContext::is_gui_recommendable_entry(entry)
+            {
                 continue;
             }
             let name = entry.name_str().as_bytes();

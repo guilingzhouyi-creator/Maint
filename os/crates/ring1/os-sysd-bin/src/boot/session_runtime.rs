@@ -259,20 +259,21 @@ impl SysdRuntimeState {
             hdr.session_rights_mask,
             u16::from(hdr.session_max_tier) | (u16::from(realm as u8) << 8),
         );
-        if bind_rc == u64::MAX {
+        if bind_rc == u64::MAX
+            || (!is_desktop
+                && windowed
+                && !self.activation.activate_spawned_client(
+                    image_id,
+                    pid,
+                    instance_gen,
+                    hdr.session_id,
+                    hdr.session_rights_mask,
+                    os_user_rt::user_monotonic_ticks(),
+                ))
+        {
             let _ = sys_proc_terminate_slot(slot_idx, 1);
             let _ = sys_proc_reap_slot(slot_idx, instance_gen);
             return false;
-        }
-        if !is_desktop && windowed {
-            let _ = self.activation.activate_spawned_client(
-                image_id,
-                pid,
-                instance_gen,
-                hdr.session_id,
-                hdr.session_rights_mask,
-                os_user_rt::user_monotonic_ticks(),
-            );
         }
         let sid = if is_desktop {
             self.session

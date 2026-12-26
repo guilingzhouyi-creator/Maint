@@ -110,7 +110,7 @@ impl DesktopShellApp {
             self.launch_inflight = false;
         }
         if status == os_abi::error::KernelErrorCode::QuotaExceeded.as_u16() {
-            self.show_local_toast("Terminal quota full (max 2)");
+            self.show_local_toast("Terminal quota full");
         } else if status != 0 {
             self.show_local_toast("Action rejected");
         }

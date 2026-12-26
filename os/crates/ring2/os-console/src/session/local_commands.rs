@@ -176,11 +176,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.reset_fullscreen_header();
             return true;
         }
+        if op_id == OP_USER_JOBS_LIST {
+            self.handle_local_jobs_list();
+            return true;
+        }
+        let plen = inv.payload_len.min(self.wire_scratch.len());
+        let first_field = Self::read_first_wire_field(&inv.header, &self.wire_scratch[..plen]);
         if op_id == OP_CONSOLE_THEME {
-            let plen = inv.payload_len.min(self.wire_scratch.len());
-            if let Some(IdlFieldValue::Utf8(name)) =
-                Self::read_first_wire_field(&inv.header, &self.wire_scratch[..plen])
-            {
+            if let Some(IdlFieldValue::Utf8(name)) = first_field {
                 if let Some(preset) =
                     ConsoleThemePreset::from_name_bytes(name.trim_ascii().as_bytes())
                 {
@@ -197,20 +200,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.advance_to_new_prompt();
             return true;
         }
-        if op_id == OP_USER_JOBS_LIST {
-            self.handle_local_jobs_list();
-            return true;
-        }
-        let plen = inv.payload_len.min(self.wire_scratch.len());
-        let jid_opt = match Self::read_first_wire_field(&inv.header, &self.wire_scratch[..plen]) {
-            Some(IdlFieldValue::U64(jid)) => Some(jid),
-            _ => None,
-        };
-        let ok = jid_opt.is_some_and(|jid| {
-            self.user_procmgr
-                .cancel_job(self.active_session_id, jid as u32, &mut (), now_tick)
-                .is_ok()
-        });
+        let ok = matches!(first_field, Some(IdlFieldValue::U64(jid)) if self
+            .user_procmgr
+            .cancel_job(self.active_session_id, jid as u32, &mut (), now_tick)
+            .is_ok());
         let (msg, col, code) = if ok {
             ("RING 2 USER JOB CANCELLED", PAL_TOK_PARAM, 0)
         } else {

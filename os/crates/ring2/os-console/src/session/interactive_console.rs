@@ -97,6 +97,7 @@ pub struct InteractiveConsole<
     pub(crate) abs_line_counter: u64,
     pub(crate) is_windowed: bool,
     pub cmd_palette: crate::render::cmd_palette::CommandPaletteState<24>,
+    pub proc_sel_guard: crate::render::chart_truth::ProcSelectionGuard,
     pub(crate) last_verb: [u8; 40],
     pub(crate) last_verb_len: u8,
     pub(crate) status_bar_anim: crate::session::status_bar_anim::StatusBarAssemblyAnim,

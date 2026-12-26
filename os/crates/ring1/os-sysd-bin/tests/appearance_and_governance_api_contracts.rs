@@ -129,6 +129,21 @@ fn sysd_routes_appearance_ux_and_enforces_t2_policy_locked_snapshot() {
     let hydrated = state.config.settings;
     state.config.hydrate_persisted(hydrated);
     assert_eq!(state.config.provenance(false), ConfigProvenance::Persisted);
+
+    // Two-generation interleave: gen A (persist=true) followed by gen B (persist=false) while
+    // gen A's ACK is delayed -> ACK records gen A as persisted without dragging gen B to disk.
+    let ep_a = state.config.commit_mutation(&next, true).settings_epoch;
+    let ep_b = state.config.commit_mutation(&next, false).settings_epoch;
+    assert_eq!(ep_b, ep_a + 1);
+    assert!(state.config.take_dirty_persist());
+    state.config.mark_persisted(ep_a);
+    assert_eq!(state.config.persisted_epoch, ep_a);
+    assert_eq!(state.config.settings.settings_epoch, ep_b);
+    assert_eq!(
+        state.config.provenance(false),
+        ConfigProvenance::EphemeralPreview
+    );
+    assert!(!state.config.dirty_persist);
 }
 
 #[test]

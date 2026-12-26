@@ -283,28 +283,62 @@ fn p4_reusable_components_zero_hardcoding_contracts() {
     assert!(row_text(&c, 10).contains("[DRAFT]"));
     assert!(row_text(&c, 11).contains("solid -> acrylic"));
 
-    // 5. cmd_palette dynamically queries CatalogProjectionView
-    let mut pal = CommandPaletteState::<16>::ZERO;
-    pal.open_with_query("settings.");
-    let access = ConsoleAccessContext::session(
+    // 5. cmd_palette separates library discoverability (`allows_entry`) from product GUI scope
+    //    (`is_gui_recommendable_entry`: deferred `storage.*` and `settings.*` stay runnable as
+    //    explicit text commands, yet NEVER appear in `Ctrl+K` recommendations per #233).
+    let access_fs = ConsoleAccessContext::session(
         SVC_TIER_T2_ELEVATED,
         KERN_CAP_RIGHT_ALL,
         false,
         false,
         false,
     );
-    let found = pal.refresh_from_catalog(&cat, access);
-    assert!(found >= 3);
-    assert!(
-        pal.selected_verb(&cat)
-            .is_some_and(|v| v.starts_with("settings."))
-    );
+    let access_win =
+        ConsoleAccessContext::session(SVC_TIER_T2_ELEVATED, KERN_CAP_RIGHT_ALL, true, true, false);
+    for deferred in ["settings.get", "settings.appearance", "storage.list"] {
+        let ent_opt = cat.lookup_by_name(deferred);
+        assert!(ent_opt.is_some(), "expected `{deferred}` in core catalog");
+        if let Some(ent) = ent_opt {
+            assert!(
+                access_fs.allows_entry(ent),
+                "explicit command `{deferred}` must remain authorized via allows_entry"
+            );
+            assert!(
+                !ConsoleAccessContext::is_gui_recommendable_entry(ent),
+                "`{deferred}` must be filtered from GUI command palette recommendations"
+            );
+        }
+    }
+    let mut pal = CommandPaletteState::<24>::ZERO;
+    for access in [access_fs, access_win] {
+        for q in ["", "settings.", "storage.", "appearance", "catalog"] {
+            pal.open_with_query(q);
+            let n = pal.refresh_from_catalog(&cat, access);
+            for &cat_idx in pal.match_cat_indices.iter().take(n) {
+                let ci = usize::from(cat_idx);
+                if let Some(e) = cat.entry(ci) {
+                    assert!(
+                        ConsoleAccessContext::is_gui_recommendable_entry(e),
+                        "palette leaked deferred entry `{}` for query `{q}`",
+                        e.name_str()
+                    );
+                }
+            }
+        }
+    }
+    // Allowed operational verbs remain discoverable in Ctrl+K and render cleanly.
+    pal.open_with_query("sys.status");
+    assert!(pal.refresh_from_catalog(&cat, access_fs) >= 1);
+    assert_eq!(pal.selected_verb(&cat), Some("sys.status"));
     let rows_pal = render_palette_to_grid(&mut c.grid, 15, 6, &pal, &cat);
-    assert!(rows_pal >= 3);
+    assert!(rows_pal >= 2);
     assert!(row_text(&c, 15).contains("[Ctrl+K]"));
 
-    // Δ0-6: Dropping tier must revoke a previously selected mutating command instead of
-    // substituting whichever command shifts into the same array index.
+    // Δ0-6: Dropping tier must revoke a previously selected recommendable mutating command
+    // instead of substituting whichever command shifts into the same array index.
+    pal.open_with_query("");
+    let found = pal.refresh_from_catalog(&cat, access_fs);
+    assert!(found >= 1);
     let mut mut_idx = None;
     for (i, &cat_idx) in pal
         .match_cat_indices
@@ -321,7 +355,7 @@ fn p4_reusable_components_zero_hardcoding_contracts() {
     }
     assert!(
         mut_idx.is_some(),
-        "expected at least one T1/T2 settings command"
+        "expected at least one recommendable T1/T2 command"
     );
     if let Some(target_i) = mut_idx {
         while usize::from(pal.selected) != target_i {

@@ -65,4 +65,33 @@ impl ConsoleAccessContext {
                 self.dev_profile_active,
             )
     }
+
+    /// Product-level Ring 2 GUI recommendation filter (separate from `allows_entry`
+    /// capability checks and explicit typed-command execution).
+    /// Excludes deferred Filesystem (`DOMAIN_STORAGE`) and Settings (`OP_GOV_SETTINGS_*`)
+    /// operations by exact `(domain_id, operation_id)` identity per `RING2_UI_CONTRACTS.md §2.2`.
+    #[inline]
+    #[must_use]
+    pub const fn is_gui_recommendable_entry(
+        e: &os_abi::catalog_view::CatalogProjectionEntry,
+    ) -> bool {
+        use os_abi::constants::{
+            DOMAIN_GOV, DOMAIN_STORAGE, OP_GOV_SETTINGS_APPEARANCE, OP_GOV_SETTINGS_GET,
+            OP_GOV_SETTINGS_RESET, OP_GOV_SETTINGS_SET, OP_GOV_SETTINGS_UX,
+        };
+        if e.domain_id == DOMAIN_STORAGE {
+            return false;
+        }
+        if e.domain_id == DOMAIN_GOV {
+            return !matches!(
+                e.operation_id,
+                OP_GOV_SETTINGS_GET
+                    | OP_GOV_SETTINGS_SET
+                    | OP_GOV_SETTINGS_APPEARANCE
+                    | OP_GOV_SETTINGS_UX
+                    | OP_GOV_SETTINGS_RESET
+            );
+        }
+        true
+    }
 }

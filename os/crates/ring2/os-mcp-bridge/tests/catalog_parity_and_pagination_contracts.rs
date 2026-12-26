@@ -358,3 +358,37 @@ fn core_read_catalog_parity_and_undelegated_gui_action_rejection() {
         );
     }
 }
+
+#[test]
+fn tools_list_fails_closed_when_schema_serialization_errors() {
+    use os_wire_proto::JsonNumber;
+
+    let mut bridge = KernelMcpBridge::new(
+        StubKernelPort::default(),
+        InMemoryApprovalChannel::new(true),
+        101,
+    );
+    let bad_spec = ToolSpec {
+        name: "broken".to_owned(),
+        description: "non-finite schema".to_owned(),
+        input_schema: JsonValue::object(vec![(
+            "bad",
+            JsonValue::Number(JsonNumber::F64(f64::NAN)),
+        )]),
+    };
+    let tools = Arc::new(Mutex::new(vec![bad_spec]));
+    expect_ok(
+        bridge.registry.register(Box::new(MutableCatalogProvider {
+            domain: "bad",
+            tools,
+        })),
+        "register bad schema",
+    );
+    let _ = expect_some(bridge.handle_text(INIT_REQ), "init");
+    let _ = bridge.handle_text(INITIALIZED_NOTE);
+    let resp = list_page(&mut bridge, 301, None);
+    assert!(
+        rpc_err_code(&resp).is_some(),
+        "tools/list MUST fail closed on non-finite input_schema instead of hashing empty string"
+    );
+}
