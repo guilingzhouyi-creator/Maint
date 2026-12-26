@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Services::{
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, RegType};
 use winreg::{RegKey, RegValue};
 
-const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+use crate::nt_constants::ERROR_SERVICE_DOES_NOT_EXIST_U32;
 
 #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
@@ -218,7 +218,7 @@ pub fn query_service_start_mode(service_name: &str) -> Result<Option<ServiceStar
     if svc.0.is_null() {
         // SAFETY: reads error code immediately after failed service open.
         let code = unsafe { GetLastError() };
-        if code == ERROR_SERVICE_DOES_NOT_EXIST {
+        if code == ERROR_SERVICE_DOES_NOT_EXIST_U32 {
             return Ok(None);
         }
         return Err(MaintError::Win32 {
@@ -318,7 +318,7 @@ pub fn restore_service_start_mode(
     if svc.0.is_null() {
         // SAFETY: reads error code immediately after failed service open.
         let code = unsafe { GetLastError() };
-        if code == ERROR_SERVICE_DOES_NOT_EXIST {
+        if code == ERROR_SERVICE_DOES_NOT_EXIST_U32 {
             return Ok(StateRestoreStatus::AbsentSkipped);
         }
         return Err(MaintError::Win32 {

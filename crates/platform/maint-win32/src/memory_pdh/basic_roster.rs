@@ -8,10 +8,11 @@ use windows_sys::Wdk::System::SystemInformation::{
 };
 use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
 
-const SYSTEM_BASIC_PROCESS_INFO_CLASS: SYSTEM_INFORMATION_CLASS = 252;
-const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002_u32 as i32;
-const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
-const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
+use crate::nt_constants::{
+    NT_STATUS_INVALID_INFO_CLASS, NT_STATUS_NOT_IMPLEMENTED, NT_STATUS_NOT_SUPPORTED,
+    SYSTEM_BASIC_PROCESS_INFO_CLASS,
+};
+const BASIC_PROCESS_INFO_CLASS: SYSTEM_INFORMATION_CLASS = SYSTEM_BASIC_PROCESS_INFO_CLASS;
 
 static BASIC_ROSTER_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
@@ -54,7 +55,7 @@ pub fn query_basic_process_roster() -> Option<Vec<BasicProcessRosterEntry>> {
             // SAFETY: `u64_buf` holds `cap_bytes` writable 8-byte-aligned bytes.
             let status = unsafe {
                 NtQuerySystemInformation(
-                    SYSTEM_BASIC_PROCESS_INFO_CLASS,
+                    BASIC_PROCESS_INFO_CLASS,
                     u64_buf.as_mut_ptr().cast(),
                     cap_bytes as u32,
                     &mut ret_len,
@@ -66,7 +67,7 @@ pub fn query_basic_process_roster() -> Option<Vec<BasicProcessRosterEntry>> {
             }
             if matches!(
                 status,
-                STATUS_NOT_IMPLEMENTED | STATUS_INVALID_INFO_CLASS | STATUS_NOT_SUPPORTED
+                NT_STATUS_NOT_IMPLEMENTED | NT_STATUS_INVALID_INFO_CLASS | NT_STATUS_NOT_SUPPORTED
             ) {
                 BASIC_ROSTER_UNSUPPORTED.store(true, Ordering::Relaxed);
                 return None;

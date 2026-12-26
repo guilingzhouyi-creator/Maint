@@ -16,6 +16,7 @@ pub mod job_supervisor;
 pub mod lock_probe;
 pub mod memory_pdh;
 pub mod network_win;
+pub mod nt_constants;
 pub mod ntfs_dedup;
 pub mod nvml;
 pub mod os_env;
@@ -41,6 +42,7 @@ pub mod tasks {
 pub mod tz_lookup;
 pub mod usn_journal;
 pub mod vhd_compact;
+pub mod win11_perception_ext;
 pub mod win_event_log;
 #[cfg(feature = "win32-admin-com")]
 pub mod wmi_storage;
@@ -243,6 +245,10 @@ pub use usn_journal::{
     query_ntfs_usn_head, stat_mft_parent_dirs_batch,
 };
 pub use vhd_compact::{VhdCompactResult, compact_vhdx_native};
+pub use win11_perception_ext::{
+    VolumeTopologyCache, is_exclusive_fullscreen_active, is_racy_file_stamp,
+    query_process_sequence_number,
+};
 #[cfg(feature = "win32-admin-com")]
 pub use wmi_storage::{
     MmAgentStatus, PhysicalDiskHealth, VideoAdapterStatus, VolumeDevDriveInfo,

@@ -8,18 +8,22 @@
 mod ffi;
 
 use self::ffi::{
-    CERT_E_EXPIRED, CERT_E_REVOKED, CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDTESTROOT,
-    CRYPT_E_REVOKED, CatAdminGuard, CryptCATAdminAcquireContext2,
-    CryptCATAdminCalcHashFromFileHandle2, CryptCATAdminEnumCatalogFromHash,
-    CryptCATAdminReleaseCatalogContext, CryptCATCatalogInfoFromContext, ERROR_NOT_FOUND,
-    INVALID_FILE_ATTRIBUTES, RawCatalogInfo, RawWinTrustCatalogInfo, RawWinTrustData,
-    RawWinTrustFileInfo, RawWinTrustUnion, S_OK, TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST,
-    TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_NOT_TRUSTED, WINTRUST_ACTION_GENERIC_VERIFY_V2,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4,
-    WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
-    WTD_UI_NONE, WinVerifyTrust,
+    CatAdminGuard, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATCatalogInfoFromContext, RawCatalogInfo, RawWinTrustCatalogInfo, RawWinTrustData,
+    RawWinTrustFileInfo, RawWinTrustUnion, WinVerifyTrust,
 };
+use crate::constants::{NT_EXTENDED_PREFIX, NT_EXTENDED_UNC_PREFIX};
 use crate::hw_guard::BackgroundThreadPriorityGuard;
+use crate::nt_constants::{
+    CATALOG_HASH_ALGORITHMS, CERT_E_EXPIRED_HR, CERT_E_REVOKED_HR, CERT_E_UNTRUSTEDROOT_HR,
+    CERT_E_UNTRUSTEDTESTROOT_HR, CRYPT_E_REVOKED_HR, ERROR_NOT_FOUND_U32, HRESULT_S_OK,
+    INVALID_FILE_ATTRIBUTES_U32, TRUST_E_BAD_DIGEST_HR, TRUST_E_EXPLICIT_DISTRUST_HR,
+    TRUST_E_NOSIGNATURE_HR, TRUST_E_SUBJECT_NOT_TRUSTED_HR, WINTRUST_ACTION_GENERIC_VERIFY_V2_GUID,
+    WTD_CACHE_ONLY_URL_RETRIEVAL_U32, WTD_CHOICE_CATALOG_U32, WTD_CHOICE_FILE_U32,
+    WTD_DISABLE_MD2_MD4_U32, WTD_REVOCATION_CHECK_NONE_U32, WTD_REVOKE_NONE_U32,
+    WTD_STATEACTION_CLOSE_U32, WTD_STATEACTION_VERIFY_U32, WTD_UI_NONE_U32,
+};
 use crate::os_env::to_wide_nul;
 use maint_core::{FileStamp, SignatureAuditPolicy, SignatureAuditResult, SignatureState};
 use std::fs::File;
@@ -42,7 +46,8 @@ fn now_unix_ms() -> i64 {
 
 fn is_unc_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\"))
+    s.starts_with(NT_EXTENDED_UNC_PREFIX)
+        || (s.starts_with(r"\\") && !s.starts_with(NT_EXTENDED_PREFIX))
 }
 
 fn is_under_system_root(path: &Path) -> bool {
@@ -138,16 +143,16 @@ fn pe_has_cert_table(file: &mut File, file_size: u64) -> bool {
 
 fn map_wvt_result(hr: i32, good: SignatureState) -> SignatureState {
     match hr {
-        S_OK => good,
-        TRUST_E_NOSIGNATURE => SignatureState::Unsigned,
-        TRUST_E_BAD_DIGEST => SignatureState::Modified,
-        CERT_E_EXPIRED => SignatureState::Expired,
-        CERT_E_UNTRUSTEDROOT
-        | CERT_E_UNTRUSTEDTESTROOT
-        | CERT_E_REVOKED
-        | CRYPT_E_REVOKED
-        | TRUST_E_SUBJECT_NOT_TRUSTED
-        | TRUST_E_EXPLICIT_DISTRUST => SignatureState::Untrusted,
+        HRESULT_S_OK => good,
+        TRUST_E_NOSIGNATURE_HR => SignatureState::Unsigned,
+        TRUST_E_BAD_DIGEST_HR => SignatureState::Modified,
+        CERT_E_EXPIRED_HR => SignatureState::Expired,
+        CERT_E_UNTRUSTEDROOT_HR
+        | CERT_E_UNTRUSTEDTESTROOT_HR
+        | CERT_E_REVOKED_HR
+        | CRYPT_E_REVOKED_HR
+        | TRUST_E_SUBJECT_NOT_TRUSTED_HR
+        | TRUST_E_EXPLICIT_DISTRUST_HR => SignatureState::Untrusted,
         _ => SignatureState::Unconfirmed,
     }
 }
@@ -157,24 +162,24 @@ fn run_wvt_offline(choice: u32, subject: RawWinTrustUnion, good: SignatureState)
         cb_struct: core::mem::size_of::<RawWinTrustData>() as u32,
         p_policy_callback_data: std::ptr::null_mut(),
         p_sip_client_data: std::ptr::null_mut(),
-        dw_ui_choice: WTD_UI_NONE,
-        fdw_revocation_checks: WTD_REVOKE_NONE,
+        dw_ui_choice: WTD_UI_NONE_U32,
+        fdw_revocation_checks: WTD_REVOKE_NONE_U32,
         dw_union_choice: choice,
         subject,
-        dw_state_action: WTD_STATEACTION_VERIFY,
+        dw_state_action: WTD_STATEACTION_VERIFY_U32,
         h_wvt_state_data: std::ptr::null_mut(),
         pwsz_url_reference: std::ptr::null_mut(),
-        dw_prov_flags: WTD_REVOCATION_CHECK_NONE
-            | WTD_CACHE_ONLY_URL_RETRIEVAL
-            | WTD_DISABLE_MD2_MD4,
+        dw_prov_flags: WTD_REVOCATION_CHECK_NONE_U32
+            | WTD_CACHE_ONLY_URL_RETRIEVAL_U32
+            | WTD_DISABLE_MD2_MD4_U32,
         dw_ui_context: 0,
         p_signature_settings: std::ptr::null_mut(),
     };
-    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2_GUID;
     // SAFETY: `data` and `action` live across both `VERIFY` and mandatory paired `CLOSE`.
     let hr = unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action, (&raw mut data).cast()) };
     let state = map_wvt_result(hr, good);
-    data.dw_state_action = WTD_STATEACTION_CLOSE;
+    data.dw_state_action = WTD_STATEACTION_CLOSE_U32;
     // SAFETY: releases provider state allocated during `WTD_STATEACTION_VERIFY`.
     unsafe {
         let _ = WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action, (&raw mut data).cast());
@@ -184,7 +189,7 @@ fn run_wvt_offline(choice: u32, subject: RawWinTrustUnion, good: SignatureState)
 
 fn check_catalogs_offline(path_w: &[u16], file: &File) -> SignatureState {
     let mut saw_error = false;
-    for alg in ["SHA256", "SHA1"] {
+    for alg in CATALOG_HASH_ALGORITHMS {
         let alg_w = to_wide_nul(Path::new(alg));
         let mut admin = CatAdminGuard(0);
         // SAFETY: `alg_w` is NUL-terminated UTF-16 hash algorithm name.
@@ -239,7 +244,7 @@ fn check_catalogs_offline(path_w: &[u16], file: &File) -> SignatureState {
             if cat == 0 {
                 // SAFETY: inspect error immediately after catalog enumeration terminates.
                 let err = unsafe { GetLastError() };
-                if err != ERROR_NOT_FOUND {
+                if err != ERROR_NOT_FOUND_U32 {
                     saw_error = true;
                 }
                 break;
@@ -269,7 +274,7 @@ fn check_catalogs_offline(path_w: &[u16], file: &File) -> SignatureState {
                 h_cat_admin: admin.0,
             };
             let st = run_wvt_offline(
-                WTD_CHOICE_CATALOG,
+                WTD_CHOICE_CATALOG_U32,
                 RawWinTrustUnion {
                     p_catalog: &mut subject,
                 },
@@ -312,7 +317,7 @@ pub fn verify_file_signature_offline(
     let path_w = to_wide_nul(path);
     // SAFETY: NUL-terminated UTF-16 path; avoids hydrating cloud placeholders.
     let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
-    if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
+    if attrs == INVALID_FILE_ATTRIBUTES_U32 || (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
         return unknown(FileStamp::default());
     }
     let _bg = BackgroundThreadPriorityGuard::enter(true);
@@ -335,7 +340,7 @@ pub fn verify_file_signature_offline(
             pg_known_subject: std::ptr::null_mut(),
         };
         let st = run_wvt_offline(
-            WTD_CHOICE_FILE,
+            WTD_CHOICE_FILE_U32,
             RawWinTrustUnion { p_file: &mut fi },
             SignatureState::Embedded,
         );

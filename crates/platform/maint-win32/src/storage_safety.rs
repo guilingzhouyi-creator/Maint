@@ -29,16 +29,12 @@ pub const DEFAULT_ALLOWED_NVME_DRIVERS: &[&str] = &["stornvme"];
 pub const DEFAULT_ALLOWED_TEMP_DRIVERS: &[&str] =
     &["stornvme", "storahci", "atapi", "usbstor", "uaspstor"];
 
-const CR_SUCCESS: u32 = 0;
-const CM_DRP_SERVICE: u32 = 0x0000_0005;
-const DRIVER_CACHE_TTL: Duration = Duration::from_secs(60);
-
-const DISPLAY_CLASS_GUID: GUID = GUID {
-    data1: 0x4d36_e968,
-    data2: 0xe325,
-    data3: 0x11ce,
-    data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
+use crate::constants::DEFAULT_GPU_DRIVER_CACHE_TTL_SEC;
+use crate::nt_constants::{
+    CM_DRP_SERVICE_PROP, CR_SUCCESS_U32, DEVPKEY_DEVICE_POWER_DATA_FMTID,
+    DEVPKEY_DEVICE_POWER_DATA_PID, DISPLAY_ADAPTER_CLASS_GUID,
 };
+const DRIVER_CACHE_TTL: Duration = Duration::from_secs(DEFAULT_GPU_DRIVER_CACHE_TTL_SEC);
 
 #[repr(C)]
 struct RawDevPropKey {
@@ -47,13 +43,8 @@ struct RawDevPropKey {
 }
 
 const DEVPKEY_DEVICE_POWER_DATA: RawDevPropKey = RawDevPropKey {
-    fmtid: GUID {
-        data1: 0xa45c_254e,
-        data2: 0xdf1c,
-        data3: 0x4efd,
-        data4: [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0],
-    },
-    pid: 30,
+    fmtid: DEVPKEY_DEVICE_POWER_DATA_FMTID,
+    pid: DEVPKEY_DEVICE_POWER_DATA_PID,
 };
 
 #[link(name = "cfgmgr32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
@@ -98,7 +89,7 @@ fn wide_nul_to_string(buf: &[u16]) -> String {
 fn read_controller_service(dev_inst: u32) -> Option<String> {
     let mut parent: u32 = 0;
     // SAFETY: `dev_inst` comes from SetupAPI `SP_DEVINFO_DATA.DevInst`; `parent` is initialized stack storage.
-    if unsafe { CM_Get_Parent(&mut parent, dev_inst, 0) } != CR_SUCCESS || parent == 0 {
+    if unsafe { CM_Get_Parent(&mut parent, dev_inst, 0) } != CR_SUCCESS_U32 || parent == 0 {
         return None;
     }
     let mut reg_type = 0u32;
@@ -108,14 +99,14 @@ fn read_controller_service(dev_inst: u32) -> Option<String> {
     let rc = unsafe {
         CM_Get_DevNode_Registry_PropertyW(
             parent,
-            CM_DRP_SERVICE,
+            CM_DRP_SERVICE_PROP,
             &mut reg_type,
             buf.as_mut_ptr().cast(),
             &mut byte_len,
             0,
         )
     };
-    if rc != CR_SUCCESS || byte_len < 2 {
+    if rc != CR_SUCCESS_U32 || byte_len < 2 {
         return None;
     }
     let units = ((byte_len as usize) / 2).min(buf.len());
@@ -286,7 +277,7 @@ pub fn query_gpu_power_states() -> Vec<(String, GpuPowerState)> {
     // SAFETY: enumerates present display-class devnodes without waking GPU hardware.
     let h_dev = unsafe {
         SetupDiGetClassDevsW(
-            &DISPLAY_CLASS_GUID,
+            &DISPLAY_ADAPTER_CLASS_GUID,
             std::ptr::null(),
             std::ptr::null_mut(),
             DIGCF_PRESENT,
@@ -344,7 +335,7 @@ pub fn query_gpu_power_states() -> Vec<(String, GpuPowerState)> {
                 0,
             )
         };
-        let state = if rc == CR_SUCCESS && power_len >= 8 {
+        let state = if rc == CR_SUCCESS_U32 && power_len >= 8 {
             let most_recent_d =
                 u32::from_le_bytes([power_buf[4], power_buf[5], power_buf[6], power_buf[7]]);
             match most_recent_d {

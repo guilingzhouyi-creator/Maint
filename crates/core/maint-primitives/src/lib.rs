@@ -17,6 +17,7 @@ extern crate std;
 pub mod arena;
 pub mod bounds;
 pub mod cache_padded;
+pub mod dod_telemetry;
 pub mod eytzinger;
 pub mod fuse_filter;
 pub mod german_str;
@@ -45,6 +46,11 @@ pub use bounds::{
     BoundedU32, BoundedU64, BoundedUsize, NonEmptyTrimmed, OptF32,
 };
 pub use cache_padded::{CACHE_LINE_BYTES_ARM64_BIG, CACHE_LINE_BYTES_X86_RISCV, CachePadded};
+pub use dod_telemetry::{
+    AdaptiveSubtreeSet, PCT_GUARD_BELOW_75, PCT_GUARD_BELOW_85, PCT_GUARD_BELOW_90,
+    SparseOrderTable, TrigramBloom, dequantize_pct_eighth_guarded, diffuse_idle_residual,
+    quantize_pct_eighth_guarded,
+};
 pub use eytzinger::{BitSet64, BitSetOnesIter, EytzingerIndex};
 pub use fuse_filter::BinaryFuse8;
 pub use german_str::{GERMAN_STR_INLINE_MAX, GermanString16, GermanStringArena};

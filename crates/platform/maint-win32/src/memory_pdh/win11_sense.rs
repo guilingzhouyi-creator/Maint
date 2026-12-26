@@ -26,9 +26,12 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling,
 };
 
-const SYSTEM_PROCESS_ID_INFORMATION_CLASS: SYSTEM_INFORMATION_CLASS = 88;
-const SYSTEM_QPC_INFO_CLASS: SYSTEM_INFORMATION_CLASS = 124;
-const PROCESS_EXTENDED_IS_FROZEN: u32 = 1 << 4;
+use crate::nt_constants::{
+    PROCESS_EXTENDED_IS_FROZEN_FLAG, SYSTEM_PROCESS_ID_INFO_CLASS, SYSTEM_QPC_INFO_CLASS,
+};
+const SYSTEM_PROCESS_ID_INFORMATION_CLASS: SYSTEM_INFORMATION_CLASS = SYSTEM_PROCESS_ID_INFO_CLASS;
+const SYSTEM_QPC_INFO_CLASS_VAL: SYSTEM_INFORMATION_CLASS = SYSTEM_QPC_INFO_CLASS;
+const PROCESS_EXTENDED_IS_FROZEN: u32 = PROCESS_EXTENDED_IS_FROZEN_FLAG;
 
 struct ProcGuard(HANDLE);
 
@@ -89,7 +92,7 @@ pub fn query_qpc_uses_invariant_tsc() -> Option<bool> {
     // SAFETY: `info` is valid writable storage for `SYSTEM_QUERY_PERFORMANCE_COUNTER_INFORMATION`.
     let status = unsafe {
         NtQuerySystemInformation(
-            SYSTEM_QPC_INFO_CLASS,
+            SYSTEM_QPC_INFO_CLASS_VAL,
             (&raw mut info).cast(),
             core::mem::size_of::<RawQpcInfo>() as u32,
             &mut ret_len,

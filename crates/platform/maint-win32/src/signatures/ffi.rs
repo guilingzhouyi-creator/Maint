@@ -3,36 +3,6 @@
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::core::{BOOL, GUID};
 
-pub(super) const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
-pub(super) const ERROR_NOT_FOUND: u32 = 1168;
-pub(super) const S_OK: i32 = 0;
-pub(super) const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
-pub(super) const TRUST_E_BAD_DIGEST: i32 = 0x8009_6010_u32 as i32;
-pub(super) const TRUST_E_SUBJECT_NOT_TRUSTED: i32 = 0x800B_0004_u32 as i32;
-pub(super) const TRUST_E_EXPLICIT_DISTRUST: i32 = 0x800B_0111_u32 as i32;
-pub(super) const CERT_E_EXPIRED: i32 = 0x800B_0101_u32 as i32;
-pub(super) const CERT_E_UNTRUSTEDROOT: i32 = 0x800B_0109_u32 as i32;
-pub(super) const CERT_E_UNTRUSTEDTESTROOT: i32 = 0x800B_010D_u32 as i32;
-pub(super) const CERT_E_REVOKED: i32 = 0x800B_010C_u32 as i32;
-pub(super) const CRYPT_E_REVOKED: i32 = 0x8009_2010_u32 as i32;
-
-pub(super) const WTD_UI_NONE: u32 = 2;
-pub(super) const WTD_REVOKE_NONE: u32 = 0;
-pub(super) const WTD_CHOICE_FILE: u32 = 1;
-pub(super) const WTD_CHOICE_CATALOG: u32 = 2;
-pub(super) const WTD_STATEACTION_VERIFY: u32 = 1;
-pub(super) const WTD_STATEACTION_CLOSE: u32 = 2;
-pub(super) const WTD_REVOCATION_CHECK_NONE: u32 = 0x0010;
-pub(super) const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x1000;
-pub(super) const WTD_DISABLE_MD2_MD4: u32 = 0x2000;
-
-pub(super) const WINTRUST_ACTION_GENERIC_VERIFY_V2: GUID = GUID {
-    data1: 0x00aa_c56b,
-    data2: 0xcd44,
-    data3: 0x11d0,
-    data4: [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee],
-};
-
 #[repr(C)]
 pub(super) struct RawWinTrustFileInfo {
     pub cb_struct: u32,

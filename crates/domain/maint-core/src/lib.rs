@@ -1,16 +1,18 @@
 #![forbid(unsafe_code)]
 
 pub use maint_primitives::{
-    FileStamp, GpuPowerState, HANDLE_SCAN_START_GATE, HandleScanConfig, HandleScanCursor,
-    HandleScanEvent, HandleScanHit, HandleScanOutcome, HandleScanRequest, HybridCpuTopology,
-    LeakTrendPolicy, MAX_HANDLE_SCAN_LINE_BYTES, NtBirthTicks, ProcessInstanceId,
+    AdaptiveSubtreeSet, FileStamp, GpuPowerState, HANDLE_SCAN_START_GATE, HandleScanConfig,
+    HandleScanCursor, HandleScanEvent, HandleScanHit, HandleScanOutcome, HandleScanRequest,
+    HybridCpuTopology, LeakTrendPolicy, MAX_HANDLE_SCAN_LINE_BYTES, NtBirthTicks,
+    PCT_GUARD_BELOW_75, PCT_GUARD_BELOW_85, PCT_GUARD_BELOW_90, ProcessInstanceId,
     ProcessInstanceState, ProcessPowerState, ProcessTerminateOutcome, RegistryHive,
     RegistryValueSnapshot, ServiceStartMode, SignatureAuditPolicy, SignatureAuditResult,
-    SignatureState, StateRestoreStatus, StateUndoEntry, StorageDriverSafety, TrendSample,
-    TrendVerdict, arena, bounds, cache_padded, ct_eq_bytes, eytzinger, fnv1a64_bytes, fnv1a64_str,
-    fnv1a64_update, fuse_filter, german_str, governance_port, handle_scan, hash_util, hex_nibble,
-    is_ascii_hex_with_len, is_nonzero_ascii_hex_id, limits, perception, process_id, radix_rules,
-    signatures, state_undo, stats, strings,
+    SignatureState, SparseOrderTable, StateRestoreStatus, StateUndoEntry, StorageDriverSafety,
+    TrendSample, TrendVerdict, TrigramBloom, arena, bounds, cache_padded, ct_eq_bytes,
+    dequantize_pct_eighth_guarded, diffuse_idle_residual, dod_telemetry, eytzinger, fnv1a64_bytes,
+    fnv1a64_str, fnv1a64_update, fuse_filter, german_str, governance_port, handle_scan, hash_util,
+    hex_nibble, is_ascii_hex_with_len, is_nonzero_ascii_hex_id, limits, perception, process_id,
+    quantize_pct_eighth_guarded, radix_rules, signatures, state_undo, stats, strings,
 };
 #[cfg(feature = "regex-rules")]
 #[doc(hidden)]

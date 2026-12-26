@@ -7,10 +7,14 @@
 mod ffi;
 
 use self::ffi::{
-    DuplicateHandle, FILE_OPEN, FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, GetFileType, HandleGuard,
-    NtCreateFile, NtQueryObject, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, OBJECT_TYPE_INFORMATION,
-    QueryDosDeviceW, RawFileIdInfo, RawIoStatusBlock, RawObjectAttributes, RawProcessHandleEntry,
+    DuplicateHandle, GetFileType, HandleGuard, NtCreateFile, NtQueryObject, QueryDosDeviceW,
+    RawFileIdInfo, RawIoStatusBlock, RawObjectAttributes, RawProcessHandleEntry,
     RawSystemHandleEntryEx, RawUnicodeString, query_self_process_handles, query_system_handles_ex,
+};
+use crate::constants::{NT_DEVICE_PREFIX, OBJ_CASE_INSENSITIVE_U32};
+use crate::nt_constants::{
+    FILE_OPEN_DISPOSITION, FILE_READ_ATTRIBUTES_MASK, FILE_TYPE_DISK_ID, NT_HARDDISK_VOLUME_PREFIX,
+    OBJ_DONT_REPARSE_FLAG, OBJECT_TYPE_INFO_CLASS,
 };
 use crate::os_env::to_wide_nul;
 use maint_core::{
@@ -83,7 +87,7 @@ fn is_harddisk_volume_drive(drive_colon: &str) -> bool {
     let cap = (n as usize).min(out.len());
     let end = out[..cap].iter().position(|&c| c == 0).unwrap_or(cap);
     let s = String::from_utf16_lossy(&out[..end]);
-    s.strip_prefix(r"\Device\HarddiskVolume")
+    s.strip_prefix(NT_HARDDISK_VOLUME_PREFIX)
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -112,7 +116,7 @@ fn resolve_target_file_id(path_str: &str) -> Option<RawFileIdInfo> {
     if !is_harddisk_volume_drive(&path_str[..2]) {
         return None;
     }
-    let nt_path = format!(r"\??\{path_str}");
+    let nt_path = format!("{NT_DEVICE_PREFIX}{path_str}");
     let mut nt_w: Vec<u16> = nt_path.encode_utf16().collect();
     let byte_len = u16::try_from(nt_w.len().checked_mul(2)?).ok()?;
     let us = RawUnicodeString {
@@ -124,7 +128,7 @@ fn resolve_target_file_id(path_str: &str) -> Option<RawFileIdInfo> {
         length: core::mem::size_of::<RawObjectAttributes>() as u32,
         root_directory: std::ptr::null_mut(),
         object_name: &us,
-        attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        attributes: OBJ_CASE_INSENSITIVE_U32 | OBJ_DONT_REPARSE_FLAG,
         security_descriptor: std::ptr::null_mut(),
         security_quality_of_service: std::ptr::null_mut(),
     };
@@ -137,13 +141,13 @@ fn resolve_target_file_id(path_str: &str) -> Option<RawFileIdInfo> {
     let st = unsafe {
         NtCreateFile(
             &mut h,
-            FILE_READ_ATTRIBUTES,
+            FILE_READ_ATTRIBUTES_MASK,
             &oa,
             &mut io_status,
             std::ptr::null(),
             0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
+            FILE_OPEN_DISPOSITION,
             0,
             std::ptr::null_mut(),
             0,
@@ -163,7 +167,7 @@ fn is_file_object_type(handle: HANDLE) -> bool {
     let st = unsafe {
         NtQueryObject(
             handle,
-            OBJECT_TYPE_INFORMATION,
+            OBJECT_TYPE_INFO_CLASS,
             buf.as_mut_ptr().cast(),
             buf.len() as u32,
             &mut ret_len,
@@ -318,7 +322,7 @@ pub fn scan_handles_with_callback(
             continue;
         }
         // SAFETY: `dup` is a verified `File` handle; skip pipes/char devices before reading metadata.
-        if unsafe { GetFileType(dup) } != FILE_TYPE_DISK {
+        if unsafe { GetFileType(dup) } != FILE_TYPE_DISK_ID {
             continue;
         }
         let Some(id) = read_file_id(dup) else {

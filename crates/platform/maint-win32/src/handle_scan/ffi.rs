@@ -1,20 +1,13 @@
 //! Raw NT & Win32 FFI bindings and bounded handle-table snapshot helpers (`raw-dylib +verbatim`).
 
 use crate::handles::close_raw_handle;
+use crate::nt_constants::{
+    MAX_PROC_HANDLE_BUF_BYTES, MAX_SYS_HANDLE_BUF_BYTES, PROCESS_HANDLE_INFO_CLASS,
+    SYSTEM_EXTENDED_HANDLE_INFO_CLASS,
+};
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-pub(super) const SYSTEM_EXTENDED_HANDLE_INFORMATION: u32 = 64;
-pub(super) const PROCESS_HANDLE_INFORMATION: u32 = 51;
-pub(super) const OBJECT_TYPE_INFORMATION: u32 = 2;
-pub(super) const FILE_TYPE_DISK: u32 = 1;
-pub(super) const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
-pub(super) const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
-pub(super) const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
-pub(super) const FILE_OPEN: u32 = 1;
-const MAX_SYS_HANDLE_BUF_BYTES: usize = 128 * 1024 * 1024;
-const MAX_PROC_HANDLE_BUF_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -151,7 +144,7 @@ pub(super) fn query_self_process_handles() -> Result<Vec<u8>, String> {
         let st = unsafe {
             NtQueryInformationProcess(
                 GetCurrentProcess(),
-                PROCESS_HANDLE_INFORMATION,
+                PROCESS_HANDLE_INFO_CLASS,
                 buf.as_mut_ptr().cast(),
                 cap as u32,
                 &mut ret_len,
@@ -186,7 +179,7 @@ pub(super) fn query_system_handles_ex() -> Result<Vec<u8>, String> {
         // SAFETY: writable `buf` of length `cap` for `SystemExtendedHandleInformation (64)`.
         let st = unsafe {
             NtQuerySystemInformation(
-                SYSTEM_EXTENDED_HANDLE_INFORMATION,
+                SYSTEM_EXTENDED_HANDLE_INFO_CLASS,
                 buf.as_mut_ptr().cast(),
                 cap as u32,
                 &mut ret_len,
