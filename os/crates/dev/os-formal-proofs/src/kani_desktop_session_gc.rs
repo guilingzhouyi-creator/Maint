@@ -189,6 +189,7 @@ fn proof_session_controller_and_client_portal_isolation() {
 #[kani::proof]
 #[kani::unwind(64)]
 fn proof_settings_blob_crc_and_bounds() {
+    use os_abi::color_abi::CONSOLE_THEME_PRESET_MAX_ID;
     use os_abi::display_scale::{CANVAS_RATIO_DEFAULT_PERMILLE, CANVAS_RATIO_MIN_PERMILLE};
     use os_abi::system_settings::SystemSettingsBlob;
 
@@ -215,7 +216,7 @@ fn proof_settings_blob_crc_and_bounds() {
         reserved_tail: 0,
     };
     let norm = blob.normalized();
-    assert!(norm.theme_preset_id <= 2);
+    assert!(norm.theme_preset_id <= CONSOLE_THEME_PRESET_MAX_ID);
     assert!(
         (CANVAS_RATIO_MIN_PERMILLE..=CANVAS_RATIO_DEFAULT_PERMILLE)
             .contains(&norm.canvas_ratio_permille)

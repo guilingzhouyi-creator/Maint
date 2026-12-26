@@ -277,7 +277,11 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
     );
 
     let bg_px = encode_pixel(c.theme.color(PAL_BG), UI_PIXEL_FMT_BGRX8888);
-    let mut fb = vec![bg_px; 1024 * 768];
+    let mut fb = if cfg!(miri) {
+        Vec::new()
+    } else {
+        vec![bg_px; 1024 * 768]
+    };
     let mut band = vec![POISON_PX; 1024 * 64];
 
     let before = ALLOCS.load(Ordering::Relaxed);

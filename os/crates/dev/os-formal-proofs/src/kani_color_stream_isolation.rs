@@ -10,8 +10,8 @@
 
 use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::color_abi::{
-    ClientColorResolver, ConsoleThemePreset, MIN_FG_BG_CONTRAST, TRUSTED_COLOR_COUNT,
-    TRUSTED_COLOR_MIN_DELTA, dim_pixel_half, rgb_manhattan_distance,
+    CONSOLE_THEME_PRESET_MAX_ID, ClientColorResolver, ConsoleThemePreset, MIN_FG_BG_CONTRAST,
+    TRUSTED_COLOR_COUNT, TRUSTED_COLOR_MIN_DELTA, dim_pixel_half, rgb_manhattan_distance,
 };
 use os_abi::constants::{
     BUS_KIND_ACPI_PLATFORM, BUS_KIND_PCIE_ECAM, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_NS,
@@ -88,8 +88,11 @@ fn stub_fast_crc32c(bytes: &[u8]) -> u32 {
     h
 }
 
-/// Deterministic O(1) single-block SHA-256 stub for structural Kani harnesses.
-fn stub_sha256_one_block(_data: &[u8]) -> [u8; 32] {
+/// Deterministic O(1) incremental SHA-256 update stub for structural Kani harnesses.
+fn stub_sha256_update(_this: &mut os_abi::crypto::Sha256, _data: &[u8]) {}
+
+/// Deterministic O(1) incremental SHA-256 finalize stub for structural Kani harnesses.
+fn stub_sha256_finalize(_this: os_abi::crypto::Sha256) -> [u8; 32] {
     [
         0x13, 0x27, 0x3B, 0x4F, 0x51, 0x65, 0x79, 0x8D, 0x91, 0xA5, 0xB9, 0xCD, 0xD1, 0xE5, 0xF9,
         0x0D, 0x17, 0x2B, 0x3F, 0x53, 0x67, 0x7B, 0x8F, 0x93, 0xA7, 0xBB, 0xCF, 0xE3, 0xF7, 0x0B,
@@ -123,12 +126,12 @@ const HEALTHY_DIGEST_C: [u8; 32] = [
     0x35, 0x49, 0x5D, 0x71, 0x85, 0x99, 0xAD, 0xC1, 0xD5, 0xE9, 0xFD, 0x11, 0x25, 0x39, 0x4D, 0x61,
 ];
 
-// 1. All 3 theme presets satisfy ColorIsolationContract disjointness and contrast bounds.
+// 1. All built-in theme presets satisfy ColorIsolationContract disjointness and contrast bounds.
 #[kani::proof]
 #[kani::unwind(24)]
 pub fn proof_color_isolation_contract_all_presets_disjoint() {
     let preset_raw: u16 = kani::any();
-    kani::assume(preset_raw < 3);
+    kani::assume(preset_raw <= u16::from(CONSOLE_THEME_PRESET_MAX_ID));
     let Some(preset) = ConsoleThemePreset::from_u16(preset_raw) else {
         return;
     };
@@ -143,7 +146,7 @@ pub fn proof_client_color_resolver_clamps_trusted_slots_and_blocks_camo() {
     let preset_raw: u16 = kani::any();
     let fg_slot: u8 = kani::any();
     let bg_slot: u8 = kani::any();
-    kani::assume(preset_raw < 3);
+    kani::assume(preset_raw <= u16::from(CONSOLE_THEME_PRESET_MAX_ID));
     let Some(preset) = ConsoleThemePreset::from_u16(preset_raw) else {
         return;
     };
@@ -526,8 +529,10 @@ pub fn proof_receipt_ledger_per_target_monotonicity() {
 //     and tears down session-scoped mounts on terminal session exit.
 #[kani::proof]
 #[kani::unwind(8)]
-// ALLOW_REASON: Deterministic single-block SHA-256 stub isolates mount generation/session-teardown state-machine invariants; real FIPS 180-4 SHA-256 is verified by golden vectors.
-#[kani::stub(os_abi::crypto::sha256_one_block, stub_sha256_one_block)]
+// ALLOW_REASON: Deterministic O(1) SHA-256 update stub isolates mount generation/session-teardown state-machine invariants; real FIPS 180-4 SHA-256 is verified by golden vectors.
+#[kani::stub(os_abi::crypto::Sha256::update, stub_sha256_update)]
+// ALLOW_REASON: Deterministic O(1) SHA-256 finalize stub pairs with stub_sha256_update for mount plan digest isolation.
+#[kani::stub(os_abi::crypto::Sha256::finalize, stub_sha256_finalize)]
 pub fn proof_volume_mount_generation_drift_and_session_teardown() {
     let session_a: u32 = kani::any();
     let session_b: u32 = kani::any();
