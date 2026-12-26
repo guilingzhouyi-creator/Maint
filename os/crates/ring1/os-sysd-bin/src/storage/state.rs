@@ -101,9 +101,10 @@ impl SysdStorageState {
             .catalog
             .find_child_id_by_name(CATALOG_ROOT_ENTRY_ID, "system")
         {
-            self.upsert_catalog_obj(
+            self.upsert_catalog_entry(
                 sys_id,
                 "catalog.journal",
+                StorageEntryKind::Object,
                 1,
                 ABI_PAGE_BYTES as u64,
                 ABI_PAGE_BYTES as u64,
@@ -112,30 +113,29 @@ impl SysdStorageState {
         }
     }
 
+    // ALLOW_REASON: zero-heap catalog upsert takes flat scalars without intermediate descriptor allocation.
+    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_os = "none", inline(never))]
-    fn upsert_catalog_obj(
+    fn upsert_catalog_entry(
         &mut self,
         dir_id: u64,
         name: &str,
+        kind: StorageEntryKind,
         purpose: u16,
         logical: u64,
         phys: u64,
         now_tick: u64,
     ) {
         if let Some(existing) = self.catalog.find_child_id_by_name(dir_id, name) {
+            if kind == StorageEntryKind::Object {
+                let _ = self
+                    .catalog
+                    .update_object_size(existing, logical, phys, 0, now_tick);
+            }
+        } else {
             let _ = self
                 .catalog
-                .update_object_size(existing, logical, phys, 0, now_tick);
-        } else {
-            let _ = self.catalog.create_entry(
-                dir_id,
-                name,
-                StorageEntryKind::Object,
-                purpose,
-                logical,
-                phys,
-                now_tick,
-            );
+                .create_entry(dir_id, name, kind, purpose, logical, phys, now_tick);
         }
     }
 
@@ -155,14 +155,30 @@ impl SysdStorageState {
         };
         let eff_logical = cap_bytes.max(used_bytes);
         let eff_phys = used_bytes.max(ABI_PAGE_BYTES as u64);
-        self.upsert_catalog_obj(vol_dir, "blk0", 2, eff_logical, eff_phys, now_tick);
+        self.upsert_catalog_entry(
+            vol_dir,
+            "blk0",
+            StorageEntryKind::Object,
+            2,
+            eff_logical,
+            eff_phys,
+            now_tick,
+        );
         let part_cnt = usize::from(self.partition_count).min(self.partitions.len());
         for i in 0..part_cnt {
             let p = self.partitions[i];
             let mut nbuf = [0u8; 24];
             let pname = fmt_prefixed_u64(&mut nbuf, "blk0p", u64::from(p.index));
             let pbytes = p.byte_len(512);
-            self.upsert_catalog_obj(vol_dir, pname, 2, pbytes, pbytes, now_tick);
+            self.upsert_catalog_entry(
+                vol_dir,
+                pname,
+                StorageEntryKind::Object,
+                2,
+                pbytes,
+                pbytes,
+                now_tick,
+            );
         }
     }
 
@@ -177,17 +193,15 @@ impl SysdStorageState {
         };
         let mut nbuf = [0u8; 24];
         let name = fmt_prefixed_u64(&mut nbuf, "snap-", u64::from(snap_id));
-        if self.catalog.find_child_id_by_name(snap_dir, name).is_none() {
-            let _ = self.catalog.create_entry(
-                snap_dir,
-                name,
-                StorageEntryKind::Snapshot,
-                3,
-                snap_bytes,
-                snap_bytes,
-                now_tick,
-            );
-        }
+        self.upsert_catalog_entry(
+            snap_dir,
+            name,
+            StorageEntryKind::Snapshot,
+            3,
+            snap_bytes,
+            snap_bytes,
+            now_tick,
+        );
         self.growth_ledger.record_io(
             u32::from(DOMAIN_STORAGE),
             GrowthPurposeKind::SnapshotCow,
@@ -216,7 +230,6 @@ impl SysdStorageState {
         self.obj_cache_ids[slot] = entry_id;
         self.obj_cache_lens[slot] = len as u16;
         self.obj_cache_sha256[slot] = digest;
-        self.obj_cache_data[slot].fill(0);
         self.obj_cache_data[slot][..len].copy_from_slice(&data[..len]);
         Some((slot as u8, digest))
     }

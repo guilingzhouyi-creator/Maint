@@ -2,15 +2,14 @@
 //! centered bottom bar, and 3-item keyboard-first `Win+X` quick-link menu).
 
 use os_abi::appearance_abi::BackdropMaterial;
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
+use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::display_abi::{DirtyRect, encode_pixel};
-use os_abi::display_scale::DesktopViewportLayout;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::utf8::str_from_fixed;
 use os_gfx_raster::{
-    blend_or_fill_rect_band, client_palette_by_preset, draw_ascii_scaled_band,
-    draw_desktop_gradient_band, fill_rect_band, stroke_rect_band, theme_tokens_by_id,
+    OpticalIconKind, WallpaperVariant, blend_argb32_row_solid_swar, draw_ascii_scaled_band,
+    draw_optical_icon_band, draw_silk_wallpaper_band, fill_rect_band, stroke_rect_band,
+    theme_tokens_by_id,
 };
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
 
@@ -24,69 +23,173 @@ const MENU_LABELS: [&str; QUICK_MENU_ITEM_COUNT] = [
 ];
 
 #[derive(Clone, Copy)]
-pub(crate) struct DesktopRenderView {
-    pub layout: DesktopViewportLayout,
-    pub bottom_bar_visible: bool,
-    pub quick_menu_open: bool,
-    pub menu_selected: u8,
-    pub active_console_count: u8,
-    pub cursor_x: u16,
-    pub cursor_y: u16,
-    pub cursor_visible: bool,
-    pub pointer_scale: u16,
-    pub toast_len: u8,
-    pub toast_msg: [u8; 32],
+struct DesktopPx {
+    bar: u32,
+    menu: u32,
+    sel: u32,
+    border: u32,
+    accent: u32,
+    fg: u32,
+    alpha_q8: u8,
 }
 
-const CURSOR_OUTLINE: [u16; 14] = [
-    0x001, 0x003, 0x007, 0x00F, 0x01F, 0x03F, 0x07F, 0x0FF, 0x1FF, 0x03F, 0x06B, 0x0C3, 0x180,
-    0x180,
-];
-const CURSOR_FILL: [u16; 14] = [
-    0x000, 0x000, 0x002, 0x006, 0x00E, 0x01E, 0x03E, 0x07E, 0x0FE, 0x01E, 0x022, 0x040, 0x000,
-    0x000,
-];
+#[cfg_attr(target_os = "none", inline(never))]
+pub(crate) fn fill_ctx(ctx: &mut FrameBandContext<'_>, r: DirtyRect, px: u32) {
+    fill_rect_band(
+        ctx.surface,
+        ctx.fb_stride,
+        ctx.band_y_origin,
+        ctx.band_height_px,
+        r,
+        px,
+    );
+}
 
-/// Rasterize empty proportional gradient canvas + optional zero-telemetry bottom bar + 3-item `Win+X` menu.
+#[cfg_attr(target_os = "none", inline(never))]
+pub(crate) fn stroke_ctx(ctx: &mut FrameBandContext<'_>, r: DirtyRect, w: u16, px: u32) {
+    stroke_rect_band(
+        ctx.surface,
+        ctx.fb_stride,
+        ctx.band_y_origin,
+        ctx.band_height_px,
+        r,
+        w,
+        px,
+    );
+}
+
+// ALLOW_REASON: zero-heap bare-metal band text helper forwards scalar glyph origin/color/scale.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", inline(never))]
+pub(crate) fn text_ctx(
+    ctx: &mut FrameBandContext<'_>,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    s: &str,
+    fg: u32,
+    bg: u32,
+    sc: u16,
+) {
+    draw_ascii_scaled_band(
+        ctx.surface,
+        ctx.fb_stride,
+        ctx.band_y_origin,
+        ctx.band_height_px,
+        x,
+        y,
+        max_x,
+        s,
+        fg,
+        bg,
+        sc,
+    );
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn icon_ctx(
+    ctx: &mut FrameBandContext<'_>,
+    x: u16,
+    y: u16,
+    sz: u16,
+    kind: OpticalIconKind,
+    active: bool,
+    p: DesktopPx,
+) {
+    draw_optical_icon_band(
+        ctx.surface,
+        ctx.fb_stride,
+        ctx.band_y_origin,
+        ctx.band_height_px,
+        x,
+        y,
+        sz,
+        kind,
+        active,
+        p.fg,
+        p.accent,
+    );
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn blend_ctx(ctx: &mut FrameBandContext<'_>, r: DirtyRect, px: u32, p: DesktopPx) {
+    if p.alpha_q8 == 255 {
+        fill_ctx(ctx, r, px);
+        return;
+    }
+    let b0 = usize::from(ctx.band_y_origin);
+    let y0 = usize::from(r.y).max(b0);
+    let y1 = (r.bottom() as usize).min(b0.saturating_add(usize::from(ctx.band_height_px)));
+    let x0 = usize::from(r.x).min(ctx.fb_stride);
+    let x1 = (r.right() as usize).min(ctx.fb_stride);
+    for y in y0..y1 {
+        let off = (y - b0).saturating_mul(ctx.fb_stride);
+        if x0 < x1
+            && let Some(row) = ctx.surface.get_mut(off + x0..off + x1)
+        {
+            blend_argb32_row_solid_swar(row, px, p.alpha_q8);
+        }
+    }
+}
+
+/// Rasterize empty proportional silk-arc canvas + optional zero-telemetry bottom bar + 3-item `Win+X` menu.
 pub(crate) fn rasterize_desktop_band(
-    view: DesktopRenderView,
+    view: &DesktopShellApp,
     ctx: &mut FrameBandContext<'_>,
 ) -> usize {
     let s = view.layout.scale_factor.clamp(1, 2);
     let app = ctx.appearance();
-    let eff_mat = app.effective_material(true, false);
-    let eff_op = app.spec.opacity_permille;
-    let eff_blur = app.spec.blur_radius_step;
-    let tok = theme_tokens_by_id(u16::from(app.theme_preset_id));
-
-    draw_desktop_gradient_band(
+    let tid = u16::from(app.theme_preset_id);
+    let is_locked = matches!(
+        app.provenance,
+        os_abi::appearance_abi::ConfigProvenance::PolicyLocked
+    );
+    let is_hc = tid == ConsoleThemePreset::HighContrast as u16;
+    let tok = theme_tokens_by_id(tid);
+    draw_silk_wallpaper_band(
         ctx.surface,
         ctx.fb_stride,
         ctx.band_y_origin,
         ctx.band_height_px,
         view.layout.canvas_rect,
-        tok.bg_top,
-        tok.bg_bot,
+        tid,
+        WallpaperVariant::resolve(ctx.fb_width, tid, is_locked, false),
         ctx.pixel_format,
     );
-
-    let bar_px = encode_pixel(tok.surface0, ctx.pixel_format);
-    let menu_bg_px = encode_pixel(tok.surface2, ctx.pixel_format);
-    let sel_px = encode_pixel(tok.surface3, ctx.pixel_format);
-    let border_px = encode_pixel(tok.border_blur, ctx.pixel_format);
-    let accent_px = encode_pixel(tok.accent, ctx.pixel_format);
-    let fg_px = encode_pixel(tok.fg_primary, ctx.pixel_format);
+    let raw = [
+        tok.surface0,
+        tok.surface2,
+        tok.surface3,
+        tok.border_blur,
+        tok.accent,
+        tok.fg_primary,
+        0x050810,
+    ];
+    let mut enc = [0u32; 7];
+    for (d, &c) in enc.iter_mut().zip(&raw) {
+        *d = encode_pixel(c, ctx.pixel_format);
+    }
+    let mat = app.effective_material(!ctx.surface.is_empty() && !is_hc, false);
+    let alpha_q8 = if mat == BackdropMaterial::Solid || app.spec.opacity_permille >= 1000 {
+        255
+    } else {
+        ((u32::from(app.spec.opacity_permille.clamp(500, 1000)) * 261) >> 10).min(255) as u8
+    };
+    let p = DesktopPx {
+        bar: enc[0],
+        menu: enc[1],
+        sel: enc[2],
+        border: enc[3],
+        accent: enc[4],
+        fg: enc[5],
+        alpha_q8,
+    };
 
     if view.bottom_bar_visible && !view.layout.bottom_bar_rect.is_empty() {
-        draw_bottom_bar_band(
-            view, ctx, s, bar_px, border_px, accent_px, fg_px, sel_px, eff_mat, eff_op, eff_blur,
-        );
+        draw_bottom_bar_band(view, ctx, s, p);
     }
     if view.quick_menu_open && !view.layout.quick_menu_rect.is_empty() {
-        draw_quick_menu_band(
-            view, ctx, s, menu_bg_px, sel_px, border_px, accent_px, fg_px, eff_mat, eff_op,
-            eff_blur,
-        );
+        draw_quick_menu_band(view, ctx, s, p);
     }
     if view.toast_len > 0 {
         let bh = if view.bottom_bar_visible {
@@ -94,23 +197,33 @@ pub(crate) fn rasterize_desktop_band(
         } else {
             0
         };
+        let rect = crate::toast::compute_toast_rect(ctx.fb_width, ctx.fb_height, s, bh);
         crate::toast::draw_public_toast_band(
             &view.toast_msg,
             view.toast_len,
-            bh,
+            rect,
             ctx,
             s,
-            menu_bg_px,
-            border_px,
-            accent_px,
-            fg_px,
+            p.menu,
+            p.border,
+            p.accent,
+            p.fg,
         );
     }
-    if view.cursor_visible {
-        let outline_px = encode_pixel(0x050810, ctx.pixel_format);
-        draw_pointer_cursor_band(view, ctx, view.pointer_scale.clamp(1, 3), outline_px, fg_px);
+    if view.focused && view.pointer.visible {
+        crate::pointer::draw_pointer_cursor_band(
+            view.pointer.x,
+            view.pointer.y,
+            ctx.surface,
+            ctx.fb_width,
+            ctx.fb_stride,
+            ctx.band_y_origin,
+            ctx.band_height_px,
+            view.metrics.pointer_scale_px().clamp(1, 3),
+            enc[6],
+            p.fg,
+        );
     }
-
     if ctx.out_rects.is_empty() {
         return 0;
     }
@@ -123,276 +236,160 @@ pub(crate) fn rasterize_desktop_band(
     1
 }
 
-// ALLOW_REASON: zero-alloc band rasterizer accepts encoded pixel values directly.
-#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", inline(never))]
 fn draw_bottom_bar_band(
-    view: DesktopRenderView,
+    view: &DesktopShellApp,
     ctx: &mut FrameBandContext<'_>,
     s: u16,
-    bar_px: u32,
-    border_px: u32,
-    accent_px: u32,
-    fg_px: u32,
-    sel_px: u32,
-    mat: BackdropMaterial,
-    opacity_permille: u16,
-    blur_step: u8,
+    p: DesktopPx,
 ) {
     let br = view.layout.bottom_bar_rect;
-    blend_or_fill_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        br,
-        bar_px,
-        mat,
-        opacity_permille,
-        blur_step,
-    );
-    fill_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
+    blend_ctx(ctx, br, p.bar, p);
+    fill_ctx(
+        ctx,
         DirtyRect {
             x: br.x,
             y: br.y,
             width: br.width,
             height: 1,
         },
-        border_px,
+        p.border,
     );
     let zones = compute_bottom_bar_zones(view.layout, view.active_console_count);
     let badge_rect = zones.badge_rect;
-    let text_y = zones.text_y;
-    let badge_bg = if view.quick_menu_open { sel_px } else { bar_px };
-    fill_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        badge_rect,
-        badge_bg,
-    );
-    stroke_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
+    let badge_bg = if view.quick_menu_open { p.sel } else { p.bar };
+    fill_ctx(ctx, badge_rect, badge_bg);
+    stroke_ctx(
+        ctx,
         badge_rect,
         1,
         if view.quick_menu_open {
-            accent_px
+            p.accent
         } else {
-            border_px
+            p.border
         },
     );
-    draw_ascii_scaled_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        badge_rect.x.saturating_add(12u16.saturating_mul(s)),
-        text_y,
+    let icon_sz = os_gfx_raster::snap_optical_icon_size(20u16.saturating_mul(s));
+    let badge_y = badge_rect
+        .y
+        .saturating_add(badge_rect.height.saturating_sub(icon_sz) / 2);
+    icon_ctx(
+        ctx,
+        badge_rect.x.saturating_add(8u16.saturating_mul(s)),
+        badge_y,
+        icon_sz,
+        OpticalIconKind::DesktopBadge,
+        view.quick_menu_open,
+        p,
+    );
+    text_ctx(
+        ctx,
+        badge_rect.x.saturating_add(32u16.saturating_mul(s)),
+        zones.text_y,
         badge_rect.x.saturating_add(badge_rect.width),
         "GateOS",
-        if view.quick_menu_open {
-            accent_px
-        } else {
-            fg_px
-        },
+        if view.quick_menu_open { p.accent } else { p.fg },
         badge_bg,
         s,
     );
 
     if !zones.pill_rect.is_empty() {
-        let pill_rect = zones.pill_rect;
-        fill_rect_band(
-            ctx.surface,
-            ctx.fb_stride,
-            ctx.band_y_origin,
-            ctx.band_height_px,
-            pill_rect,
-            sel_px,
-        );
-        fill_rect_band(
-            ctx.surface,
-            ctx.fb_stride,
-            ctx.band_y_origin,
-            ctx.band_height_px,
+        let pr = zones.pill_rect;
+        fill_ctx(ctx, pr, p.sel);
+        fill_ctx(
+            ctx,
             DirtyRect {
-                x: pill_rect.x.saturating_add(pill_rect.width / 4),
-                y: pill_rect
+                x: pr.x.saturating_add(pr.width / 4),
+                y: pr
                     .y
-                    .saturating_add(pill_rect.height.saturating_sub(2u16.saturating_mul(s))),
-                width: pill_rect.width / 2,
+                    .saturating_add(pr.height.saturating_sub(2u16.saturating_mul(s))),
+                width: pr.width / 2,
                 height: 2u16.saturating_mul(s),
             },
-            accent_px,
+            p.accent,
         );
-        let mut tbuf = [0u8; 16];
-        let mut tp = copy_ascii_at(&mut tbuf, 0, "Terminal");
-        if view.active_console_count > 1 {
-            tp = copy_ascii_at(&mut tbuf, tp, " x");
-            tp = write_u64_dec(&mut tbuf, tp, u64::from(view.active_console_count));
-        }
-        draw_ascii_scaled_band(
-            ctx.surface,
-            ctx.fb_stride,
-            ctx.band_y_origin,
-            ctx.band_height_px,
-            pill_rect.x.saturating_add(10u16.saturating_mul(s)),
-            text_y,
-            pill_rect.x.saturating_add(pill_rect.width),
-            str_from_fixed(&tbuf, tp),
-            fg_px,
-            sel_px,
+        let mut tbuf = *b"Terminal x0";
+        let tlen = if view.active_console_count > 1 {
+            tbuf[10] = b'0' + view.active_console_count.min(9);
+            11
+        } else {
+            8
+        };
+        icon_ctx(
+            ctx,
+            pr.x.saturating_add(8u16.saturating_mul(s)),
+            badge_y,
+            icon_sz,
+            OpticalIconKind::Terminal,
+            false,
+            p,
+        );
+        text_ctx(
+            ctx,
+            pr.x.saturating_add(32u16.saturating_mul(s)),
+            zones.text_y,
+            pr.x.saturating_add(pr.width),
+            str_from_fixed(&tbuf, tlen),
+            p.fg,
+            p.sel,
             s,
         );
     }
 }
 
-// ALLOW_REASON: zero-alloc band rasterizer accepts encoded pixel values directly.
-#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", inline(never))]
 fn draw_quick_menu_band(
-    view: DesktopRenderView,
+    view: &DesktopShellApp,
     ctx: &mut FrameBandContext<'_>,
     s: u16,
-    menu_bg_px: u32,
-    sel_px: u32,
-    border_px: u32,
-    accent_px: u32,
-    fg_px: u32,
-    mat: BackdropMaterial,
-    opacity_permille: u16,
-    blur_step: u8,
+    p: DesktopPx,
 ) {
     let mr = view.layout.quick_menu_rect;
-    blend_or_fill_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        mr,
-        menu_bg_px,
-        mat,
-        opacity_permille,
-        blur_step,
-    );
-    stroke_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        mr,
-        s,
-        border_px,
-    );
+    blend_ctx(ctx, mr, p.menu, p);
+    stroke_ctx(ctx, mr, s, p.border);
     let pad = 8u16.saturating_mul(s);
     let row_h = (mr.height.saturating_sub(pad.saturating_mul(2))) / (QUICK_MENU_ITEM_COUNT as u16);
     for (i, label) in MENU_LABELS.iter().enumerate() {
         let ry =
             mr.y.saturating_add(pad)
                 .saturating_add(row_h.saturating_mul(i as u16));
-        let item_rect = DirtyRect {
+        let ir = DirtyRect {
             x: mr.x.saturating_add(pad / 2),
             y: ry,
             width: mr.width.saturating_sub(pad),
             height: row_h.saturating_sub(2),
         };
         let is_sel = usize::from(view.menu_selected) == i;
-        let row_bg = if is_sel { sel_px } else { menu_bg_px };
+        let row_bg = if is_sel { p.sel } else { p.menu };
         if is_sel {
-            fill_rect_band(
-                ctx.surface,
-                ctx.fb_stride,
-                ctx.band_y_origin,
-                ctx.band_height_px,
-                item_rect,
-                row_bg,
-            );
-            fill_rect_band(
-                ctx.surface,
-                ctx.fb_stride,
-                ctx.band_y_origin,
-                ctx.band_height_px,
+            fill_ctx(ctx, ir, row_bg);
+            fill_ctx(
+                ctx,
                 DirtyRect {
-                    x: item_rect.x,
-                    y: item_rect.y + 4,
+                    x: ir.x,
+                    y: ir.y + 4,
                     width: 3u16.saturating_mul(s),
-                    height: item_rect.height.saturating_sub(8),
+                    height: ir.height.saturating_sub(8),
                 },
-                accent_px,
+                p.accent,
             );
         }
-        let ty = ry.saturating_add(item_rect.height.saturating_sub(16u16.saturating_mul(s)) / 2);
-        draw_ascii_scaled_band(
-            ctx.surface,
-            ctx.fb_stride,
-            ctx.band_y_origin,
-            ctx.band_height_px,
-            item_rect.x.saturating_add(12u16.saturating_mul(s)),
-            ty,
-            item_rect.x.saturating_add(item_rect.width),
+        text_ctx(
+            ctx,
+            ir.x.saturating_add(12u16.saturating_mul(s)),
+            ry.saturating_add(ir.height.saturating_sub(16u16.saturating_mul(s)) / 2),
+            ir.x.saturating_add(ir.width),
             label,
-            if is_sel { accent_px } else { fg_px },
+            if is_sel { p.accent } else { p.fg },
             row_bg,
             s,
         );
     }
 }
 
-fn draw_pointer_cursor_band(
-    view: DesktopRenderView,
-    ctx: &mut FrameBandContext<'_>,
-    s: u16,
-    outline_px: u32,
-    fill_px: u32,
-) {
-    let band_y0 = usize::from(ctx.band_y_origin);
-    let band_y1 = band_y0.saturating_add(usize::from(ctx.band_height_px));
-    let cy = usize::from(view.cursor_y);
-    let scale = usize::from(s);
-    if cy >= band_y1 || cy.saturating_add(14 * scale) <= band_y0 {
-        return;
-    }
-    let cx = usize::from(view.cursor_x);
-    let fb_w = usize::from(ctx.fb_width);
-    for (row, (&omask, &fmask)) in CURSOR_OUTLINE.iter().zip(CURSOR_FILL.iter()).enumerate() {
-        for sy in 0..scale {
-            let py = cy.saturating_add(row * scale + sy);
-            if py < band_y0 || py >= band_y1 {
-                continue;
-            }
-            let row_off = (py - band_y0).saturating_mul(ctx.fb_stride);
-            for col in 0..10usize {
-                let bit = 1u16 << col;
-                let px_val = if (fmask & bit) != 0 {
-                    fill_px
-                } else if (omask & bit) != 0 {
-                    outline_px
-                } else {
-                    continue;
-                };
-                for sx in 0..scale {
-                    let px = cx.saturating_add(col * scale + sx);
-                    if px < fb_w
-                        && let Some(dst) = ctx.surface.get_mut(row_off + px)
-                    {
-                        *dst = px_val;
-                    }
-                }
-            }
-        }
-    }
-}
-
 impl Ring2RenderSurface for DesktopShellApp {
     fn backdrop_color_rgb(&self) -> u32 {
-        let p = ConsoleThemePreset::from_u16(self.theme_preset_id)
-            .unwrap_or(ConsoleThemePreset::SlateDark);
-        client_palette_by_preset(p).color(PAL_BG)
+        theme_tokens_by_id(self.theme_preset_id).surface0
     }
 
     fn active_theme_preset(&self) -> u16 {

@@ -17,6 +17,9 @@ pub struct SysdConfigAuthority {
     pub platform: OsSystemConfigBlob,
     pub settings: SystemSettingsBlob,
     pub dirty_persist: bool,
+    pub hydrated_from_disk: bool,
+    pub persisted_epoch: u16,
+    pub persist_failed: bool,
 }
 
 impl SysdConfigAuthority {
@@ -25,6 +28,9 @@ impl SysdConfigAuthority {
         platform: OsSystemConfigBlob::ZERO,
         settings: SystemSettingsBlob::ZERO,
         dirty_persist: false,
+        hydrated_from_disk: false,
+        persisted_epoch: 0,
+        persist_failed: false,
     };
 
     /// Compiled production defaults (sealed `OSCFG1` + sealed `SET1`).
@@ -32,13 +38,19 @@ impl SysdConfigAuthority {
         platform: OsSystemConfigBlob::BUILTIN_PROD_SEALED,
         settings: SystemSettingsBlob::DEFAULT_SEALED,
         dirty_persist: false,
+        hydrated_from_disk: false,
+        persisted_epoch: 0,
+        persist_failed: false,
     };
 
-    /// Reset to compiled sealed defaults in-place (zero stack copy).
+    /// Reset to compiled sealed defaults in-place (zero stack copy, zero `.rodata` blob).
     pub fn init_defaults(&mut self) {
         self.platform = OsSystemConfigBlob::BUILTIN_PROD_SEALED;
         self.settings = SystemSettingsBlob::DEFAULT_SEALED;
         self.dirty_persist = false;
+        self.hydrated_from_disk = false;
+        self.persisted_epoch = 0;
+        self.persist_failed = false;
     }
 
     /// Authoritative active [`ConsoleThemePreset`] derived strictly from `SET1`.
@@ -67,6 +79,9 @@ impl SysdConfigAuthority {
         self.settings = blob;
         self.settings.seal_in_place();
         self.dirty_persist = false;
+        self.hydrated_from_disk = true;
+        self.persisted_epoch = self.settings.settings_epoch;
+        self.persist_failed = false;
         self.active_theme_preset()
     }
 
@@ -82,8 +97,54 @@ impl SysdConfigAuthority {
         self.settings.seal_in_place();
         if persist {
             self.dirty_persist = true;
+            self.persist_failed = false;
         }
         &self.settings
+    }
+
+    /// Record durable `BLKDRV.ELF` writeback acknowledgment for `epoch`.
+    pub fn mark_persisted(&mut self, epoch: u16) {
+        if epoch >= self.persisted_epoch {
+            self.hydrated_from_disk = true;
+            self.persisted_epoch = epoch;
+            self.persist_failed = false;
+        }
+        if self.settings.settings_epoch == epoch {
+            self.dirty_persist = false;
+        }
+    }
+
+    /// Record a failed durable `BLKDRV.ELF` writeback attempt (never fabricates `Persisted`).
+    pub fn mark_persist_failed(&mut self) {
+        self.persist_failed = true;
+    }
+
+    /// Honest configuration provenance derived solely from disk hydration/writeback ACK state.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub const fn provenance(&self, modal_exclusive: bool) -> ConfigProvenance {
+        if modal_exclusive {
+            return ConfigProvenance::PolicyLocked;
+        }
+        let eq_ep =
+            self.persisted_epoch > 0 && self.persisted_epoch == self.settings.settings_epoch;
+        let min_ep = if self.persisted_epoch > 1 {
+            self.persisted_epoch
+        } else {
+            1
+        };
+        if self.hydrated_from_disk && !self.dirty_persist && !self.persist_failed && eq_ep {
+            ConfigProvenance::Persisted
+        } else if self.dirty_persist
+            || self.persist_failed
+            || self.settings.settings_epoch > min_ep
+            || self.settings.appearance_word()
+                != os_abi::appearance_abi::SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD
+        {
+            ConfigProvenance::EphemeralPreview
+        } else {
+            ConfigProvenance::CompiledDefault
+        }
     }
 
     /// Take pending persistence flag atomically for `BLKDRV.ELF` writeback.
@@ -102,19 +163,14 @@ impl SysdConfigAuthority {
     }
 
     /// One-way zero-copy publication of authoritative appearance & theme to Domain C2 Mailbox.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn publish_to_mailbox(
         &self,
         mb: &ClientControlMailbox,
         compositor_caps: u32,
         modal_exclusive: bool,
     ) {
-        let prov = if modal_exclusive {
-            ConfigProvenance::PolicyLocked
-        } else if self.settings.settings_epoch > 0 {
-            ConfigProvenance::Persisted
-        } else {
-            ConfigProvenance::CompiledDefault
-        };
+        let prov = self.provenance(modal_exclusive);
         mb.publish_appearance_raw(
             self.settings.appearance_word(),
             compositor_caps,

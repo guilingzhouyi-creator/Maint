@@ -6,10 +6,21 @@ use os_abi::display_scale::{DesktopViewportLayout, DisplayScaleMetrics};
 use os_abi::public_notify::SystemNotificationRecord;
 use os_abi::render_partition::{AnimEasingCurve, AnimIntentKind};
 use os_abi::utf8::str_from_fixed;
-use os_gfx_raster::{draw_ascii_scaled_band, fill_rect_band, stroke_rect_band};
 use os_user_rt::app::{FrameBandContext, Ring2LoopHost};
 
 use crate::DesktopShellApp;
+use crate::render::{fill_ctx, stroke_ctx, text_ctx};
+
+pub(crate) fn compute_toast_rect(fb_w: u16, fb_h: u16, s: u16, bar_h: u16) -> DirtyRect {
+    let tw = 280u16.saturating_mul(s).min(fb_w.saturating_sub(24));
+    let th = 30u16.saturating_mul(s);
+    DirtyRect {
+        x: fb_w.saturating_sub(tw.saturating_add(16)),
+        y: fb_h.saturating_sub(bar_h.saturating_add(th).saturating_add(12)),
+        width: tw,
+        height: th,
+    }
+}
 
 impl DesktopShellApp {
     /// Construct an initialized desktop shell for unit tests on arbitrary resolutions.
@@ -48,8 +59,57 @@ impl DesktopShellApp {
         self.focused && self.pointer.visible
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn recompute_layout(&mut self) {
         self.layout = self.metrics.compute_layout(self.bottom_bar_visible);
+    }
+
+    pub(crate) fn toast_rect(&self) -> DirtyRect {
+        let s = self.layout.scale_factor.clamp(1, 2);
+        let bar_h = if self.bottom_bar_visible {
+            self.layout.bottom_bar_rect.height
+        } else {
+            0
+        };
+        compute_toast_rect(self.metrics.fb_width, self.metrics.fb_height, s, bar_h)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn show_local_toast(&mut self, msg: &str) {
+        let n = msg.len().min(self.toast_msg.len());
+        self.toast_msg[..n].copy_from_slice(&msg.as_bytes()[..n]);
+        self.toast_len = n as u8;
+        self.toast_expire_tick = 1; // armed; stamped to now_tick + TTL on next idle tick
+        self.union_dirty(self.toast_rect());
+    }
+
+    pub(crate) fn tick_local_toast(&mut self, now_tick: u64) -> bool {
+        if self.toast_len == 0 || self.toast_expire_tick == 0 {
+            return false;
+        }
+        if self.toast_expire_tick == 1 {
+            self.toast_expire_tick = now_tick.saturating_add(180);
+            return false;
+        }
+        if now_tick >= self.toast_expire_tick {
+            self.toast_len = 0;
+            self.toast_expire_tick = 0;
+            self.union_dirty(self.toast_rect());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn finish_dispatch_outcome(&mut self, status: u16, app_ok: bool) {
+        self.launch_inflight = false;
+        if status == os_abi::error::KernelErrorCode::QuotaExceeded.as_u16() {
+            self.show_local_toast("Terminal quota full");
+        } else if status != 0 {
+            self.show_local_toast("Action rejected");
+        }
+        if app_ok {
+            self.needs_backdrop_flush = true;
+        }
     }
 
     pub(crate) fn union_dirty(&mut self, r: DirtyRect) {
@@ -74,6 +134,7 @@ impl DesktopShellApp {
 }
 
 /// Submit a declarative animation intent into Domain C2 `ClientAnimStateSlot` (0 syscalls).
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn submit_desktop_anim(
     host: &mut Ring2LoopHost<'_>,
     kind: AnimIntentKind,
@@ -107,10 +168,11 @@ pub(crate) fn poll_public_toast(
 /// Draw a compact bottom-right public notification toast pill using strictly client palette colors.
 // ALLOW_REASON: zero-heap bare-metal band rasterizer passes encoded palette pixels directly.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn draw_public_toast_band(
     toast_msg: &[u8; 32],
     toast_len: u8,
-    bar_h: u16,
+    rect: DirtyRect,
     ctx: &mut FrameBandContext<'_>,
     s: u16,
     bg_px: u32,
@@ -118,59 +180,25 @@ pub(crate) fn draw_public_toast_band(
     accent_px: u32,
     fg_px: u32,
 ) {
-    let tw = 280u16
-        .saturating_mul(s)
-        .min(ctx.fb_width.saturating_sub(24));
-    let th = 30u16.saturating_mul(s);
-    let tx = ctx.fb_width.saturating_sub(tw.saturating_add(16));
-    let ty = ctx
-        .fb_height
-        .saturating_sub(bar_h.saturating_add(th).saturating_add(12));
-    let rect = DirtyRect {
-        x: tx,
-        y: ty,
-        width: tw,
-        height: th,
-    };
-    fill_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        rect,
-        bg_px,
-    );
-    stroke_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        rect,
-        1,
-        border_px,
-    );
-    fill_rect_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
+    fill_ctx(ctx, rect, bg_px);
+    stroke_ctx(ctx, rect, 1, border_px);
+    fill_ctx(
+        ctx,
         DirtyRect {
-            x: tx,
-            y: ty,
+            x: rect.x,
+            y: rect.y,
             width: 3u16.saturating_mul(s),
-            height: th,
+            height: rect.height,
         },
         accent_px,
     );
     let msg = str_from_fixed(toast_msg, usize::from(toast_len));
-    draw_ascii_scaled_band(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        tx.saturating_add(10u16.saturating_mul(s)),
-        ty.saturating_add(th.saturating_sub(16u16.saturating_mul(s)) / 2),
-        tx.saturating_add(tw),
+    text_ctx(
+        ctx,
+        rect.x.saturating_add(10u16.saturating_mul(s)),
+        rect.y
+            .saturating_add(rect.height.saturating_sub(16u16.saturating_mul(s)) / 2),
+        rect.x.saturating_add(rect.width),
         msg,
         fg_px,
         bg_px,

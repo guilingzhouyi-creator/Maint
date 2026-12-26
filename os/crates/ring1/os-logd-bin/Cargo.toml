@@ -1,0 +1,14 @@
+[package]
+name = "os-logd-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated Ring 1 CPL3 Causal Trace, OpDAG & Dual-Tier Log Daemon ELF64 (EFI/OS/LOGD.ELF)"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi = { workspace = true, features = ["compact-crc"] }
+os-user-rt = { workspace = true }

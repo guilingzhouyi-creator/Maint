@@ -4,7 +4,7 @@
 //! Enables zero-syscall delivery of exposed-damage invalidation, `Win+X` quick-menu toggles,
 //! desktop config syncs, and dynamic scaled window geometry to each isolated Ring 2 client.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::appearance_abi::{
     COMP_CAP_BAND_STAGING, ConfigProvenance, EffectiveAppearanceSnapshot, SurfaceAppearanceSpec,
@@ -106,7 +106,7 @@ impl ClientControlMailbox {
         }
     }
 
-    /// Initialize static identity and initial viewport geometry at spawn time.
+    /// Initialize static identity and initial viewport geometry at spawn time (seqlock writer).
     pub fn init_viewport(
         &self,
         client_pid: u16,
@@ -115,6 +115,10 @@ impl ClientControlMailbox {
         win_flags: u16,
         ui_scale_x100: u16,
     ) {
+        let e = self.geom_epoch.load(Ordering::Relaxed);
+        let odd = if (e & 1) == 0 { e.wrapping_add(1) } else { e };
+        self.geom_epoch.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
         self.client_pid
             .store(u32::from(client_pid), Ordering::Relaxed);
         self.instance_generation
@@ -125,10 +129,12 @@ impl ClientControlMailbox {
             u32::from(win_flags) | (u32::from(ui_scale_x100) << 16),
             Ordering::Relaxed,
         );
-        self.geom_epoch.fetch_add(1, Ordering::Release);
+        self.geom_epoch
+            .store(odd.wrapping_add(1), Ordering::Release);
     }
 
-    /// Ring 1 updates viewport/focus/bar flags and optional active child window PID.
+    /// Ring 1 updates viewport/focus/bar flags and optional active child window PID (seqlock writer).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn update_window_state(
         &self,
         win_rect: DirtyRect,
@@ -136,6 +142,10 @@ impl ClientControlMailbox {
         ui_scale_x100: u16,
         active_child_pid: u16,
     ) {
+        let e = self.geom_epoch.load(Ordering::Relaxed);
+        let odd = if (e & 1) == 0 { e.wrapping_add(1) } else { e };
+        self.geom_epoch.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
         self.window_rect_packed
             .store(pack_rect(win_rect), Ordering::Relaxed);
         self.window_flags_and_scale.store(
@@ -144,10 +154,12 @@ impl ClientControlMailbox {
         );
         self.active_child_pid
             .store(u32::from(active_child_pid), Ordering::Relaxed);
-        self.geom_epoch.fetch_add(1, Ordering::Release);
+        self.geom_epoch
+            .store(odd.wrapping_add(1), Ordering::Release);
     }
 
     /// Ring 1 posts an event bitmask and optional exposed damage rect (unioned with any pending).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn post_event(&self, event_bits: u32, expose: Option<DirtyRect>) {
         if let Some(r) = expose
             && !r.is_empty()
@@ -175,23 +187,57 @@ impl ClientControlMailbox {
         (bits, rect)
     }
 
-    /// Ring 2 reads current viewport geometry as a strongly typed [`ClientViewportSnapshot`].
+    /// Ring 2 tear-free bounded seqlock read returning snapshot and even `geom_epoch`.
+    /// Returns `None` if writer remained active across 8 bounded retries.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub fn read_viewport_checked(&self) -> Option<(ClientViewportSnapshot, u32)> {
+        let mut attempt = 0u32;
+        while attempt < 8 {
+            let e1 = self.geom_epoch.load(Ordering::Acquire);
+            if (e1 & 1) != 0 {
+                attempt += 1;
+                core::hint::spin_loop();
+                continue;
+            }
+            let rect = unpack_rect(self.window_rect_packed.load(Ordering::Relaxed));
+            let fs = self.window_flags_and_scale.load(Ordering::Relaxed);
+            let active_child_pid = self.active_child_pid.load(Ordering::Relaxed) as u16;
+            let client_pid = self.client_pid.load(Ordering::Relaxed) as u16;
+            let instance_gen = self.instance_generation.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let e2 = self.geom_epoch.load(Ordering::Relaxed);
+            if e1 == e2 {
+                return Some((
+                    ClientViewportSnapshot {
+                        rect,
+                        win_flags: (fs & 0xFFFF) as u16,
+                        ui_scale_x100: (fs >> 16) as u16,
+                        active_child_pid,
+                        client_pid,
+                        instance_gen,
+                    },
+                    e1,
+                ));
+            }
+            attempt += 1;
+        }
+        None
+    }
+
+    /// Ring 2 tear-free seqlock read returning the latest consistent snapshot, or `fallback`
+    /// (last-known-good) on sustained write contention so callers never observe spurious zeros.
+    #[must_use]
+    pub fn read_viewport_or(&self, fallback: ClientViewportSnapshot) -> ClientViewportSnapshot {
+        self.read_viewport_checked()
+            .map_or(fallback, |(snap, _)| snap)
+    }
+
+    /// Ring 2 reads current viewport geometry as a strongly typed [`ClientViewportSnapshot`]
+    /// using bounded seqlock verification (prefer [`Self::read_viewport_or`] in live loops).
     #[must_use]
     pub fn read_viewport(&self) -> ClientViewportSnapshot {
-        let _ep = self.geom_epoch.load(Ordering::Acquire);
-        let rect = unpack_rect(self.window_rect_packed.load(Ordering::Relaxed));
-        let fs = self.window_flags_and_scale.load(Ordering::Relaxed);
-        let active_child_pid = self.active_child_pid.load(Ordering::Relaxed) as u16;
-        let client_pid = self.client_pid.load(Ordering::Relaxed) as u16;
-        let instance_gen = self.instance_generation.load(Ordering::Relaxed);
-        ClientViewportSnapshot {
-            rect,
-            win_flags: (fs & 0xFFFF) as u16,
-            ui_scale_x100: (fs >> 16) as u16,
-            active_child_pid,
-            client_pid,
-            instance_gen,
-        }
+        self.read_viewport_or(ClientViewportSnapshot::default())
     }
 
     /// Ring 1 atomically publishes a pre-packed `SET1` appearance word + metadata (zero re-pack).

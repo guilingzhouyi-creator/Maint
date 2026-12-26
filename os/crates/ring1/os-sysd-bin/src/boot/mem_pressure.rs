@@ -37,7 +37,7 @@ impl SysdRuntimeState {
             now_tick,
         );
         if lvl >= 2 {
-            self.broadcast_clients_mailbox(portal, hdr, false, false, MAILBOX_EVENT_MEM_TRIM, None);
+            self.broadcast_clients_mailbox(portal, false, false, MAILBOX_EVENT_MEM_TRIM, None);
         }
         if lvl < 3 {
             return;

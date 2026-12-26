@@ -34,6 +34,16 @@ pub fn validate_entry_name(name: &str) -> Result<(), KernelErrorCode> {
     Ok(())
 }
 
+enum CatalogSlotQuery<'a> {
+    ById(u64),
+    AnyChild(u64),
+    NamedChild {
+        parent_id: u64,
+        name: &'a [u8],
+        ignore_id: u64,
+    },
+}
+
 /// Fixed-capacity bitmap-indexed hierarchical catalog tree (`1 <= CAP <= 128`, `.bss` safe).
 #[derive(Debug, Clone)]
 pub struct CatalogTreeIndex<const CAP: usize = 64> {
@@ -202,27 +212,42 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
-    fn find_slot_matching_dyn(
-        mask: [u64; 2],
-        pred: &mut dyn FnMut(usize) -> bool,
-    ) -> Option<usize> {
-        for (word, &bits) in mask.iter().enumerate() {
-            let mut m = bits;
+    fn find_slot_query(&self, mask: [u64; 2], query: CatalogSlotQuery<'_>) -> Option<usize> {
+        let words = if CAP <= 64 { 1 } else { 2 };
+        let mut word = 0usize;
+        while word < words {
+            let mut m = mask[word];
+            let base = word * 64;
             while m != 0 {
                 let bit = m.trailing_zeros() as usize;
                 m &= m - 1;
-                let idx = word * 64 + bit;
-                if idx < CAP && pred(idx) {
+                let idx = base + bit;
+                if idx >= CAP {
+                    break;
+                }
+                let e = &self.entries[idx];
+                let matched = match query {
+                    CatalogSlotQuery::ById(entry_id) => e.entry_id == entry_id,
+                    CatalogSlotQuery::AnyChild(parent_id) => e.parent_id == parent_id,
+                    CatalogSlotQuery::NamedChild {
+                        parent_id,
+                        name,
+                        ignore_id,
+                    } => {
+                        let nlen = usize::from(e.name_len).min(e.name.len());
+                        e.entry_id != ignore_id
+                            && e.parent_id == parent_id
+                            && nlen == name.len()
+                            && &e.name[..nlen] == name
+                    }
+                };
+                if matched {
                     return Some(idx);
                 }
             }
+            word += 1;
         }
         None
-    }
-
-    #[inline]
-    fn find_slot_matching(mask: [u64; 2], mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
-        Self::find_slot_matching_dyn(mask, &mut pred)
     }
 
     #[inline]
@@ -238,15 +263,19 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         if entry_id == 0 {
             return None;
         }
-        Self::find_slot_matching(self.used_mask, |i| self.entries[i].entry_id == entry_id)
+        self.find_slot_query(self.used_mask, CatalogSlotQuery::ById(entry_id))
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
     fn find_live_child_slot(&self, parent_id: u64, name: &str, ignore_id: u64) -> Option<usize> {
-        Self::find_slot_matching(self.live_mask(), |i| {
-            let e = &self.entries[i];
-            e.entry_id != ignore_id && e.parent_id == parent_id && e.name_str() == name
-        })
+        self.find_slot_query(
+            self.live_mask(),
+            CatalogSlotQuery::NamedChild {
+                parent_id,
+                name: name.as_bytes(),
+                ignore_id,
+            },
+        )
     }
 
     #[inline]
@@ -396,10 +425,9 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         }
         let idx = self.find_live_slot(entry_id)?;
         let has_child = self.entries[idx].kind() == StorageEntryKind::Collection
-            && Self::find_slot_matching(self.live_mask(), |ci| {
-                self.entries[ci].parent_id == entry_id
-            })
-            .is_some();
+            && self
+                .find_slot_query(self.live_mask(), CatalogSlotQuery::AnyChild(entry_id))
+                .is_some();
         if has_child {
             return Err(KernelErrorCode::BackpressureFull);
         }

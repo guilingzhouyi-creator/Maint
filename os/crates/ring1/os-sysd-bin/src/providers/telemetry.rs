@@ -32,6 +32,20 @@ pub(crate) const BOOT_INFRA_BYTES: u64 = ((KERN_BOOT_PT_POOL_PAGES
 
 pub(crate) const KV_COLS_SPEC: &[u8] = b"METRIC\x16VALUE\x14DOMAIN\x0e";
 
+pub(crate) const fn dom1(a: u8) -> u64 {
+    (a as u64) + 1
+}
+
+pub(crate) const fn dom_pack(tags: &[u8]) -> u64 {
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    while i < tags.len() && i < 8 {
+        acc |= ((tags[i] as u64) + 1) << (i * 8);
+        i += 1;
+    }
+    acc
+}
+
 #[inline(never)]
 pub(crate) fn push_kv_row(t: &mut IdlResultTable, key: &str, val: IdlCell, dom: &str) {
     if let Some(mut w) = t.begin_row() {
@@ -40,28 +54,33 @@ pub(crate) fn push_kv_row(t: &mut IdlResultTable, key: &str, val: IdlCell, dom: 
 }
 
 #[inline(never)]
-pub(crate) fn push_kv_u64(t: &mut IdlResultTable, key: &str, val: u64, dom: &str) {
-    push_kv_row(t, key, IdlCell::U64(val), dom);
+pub(crate) fn push_kv_row_tag(t: &mut IdlResultTable, dom: u8, key: &str, val: IdlCell) {
+    push_kv_row(t, key, val, dom_tag_str(dom));
 }
 
 #[inline(never)]
-pub(crate) fn push_kv_bytes(t: &mut IdlResultTable, key: &str, val: u64, dom: &str) {
-    push_kv_row(t, key, IdlCell::Bytes(val), dom);
+pub(crate) fn push_kv_u64(t: &mut IdlResultTable, dom: u8, key: &str, val: u64) {
+    push_kv_row_tag(t, dom, key, IdlCell::U64(val));
 }
 
 #[inline(never)]
-pub(crate) fn push_kv_text(t: &mut IdlResultTable, key: &str, val: &str, dom: &str) {
-    push_kv_row(t, key, IdlCell::from_str_trunc(val), dom);
+pub(crate) fn push_kv_bytes(t: &mut IdlResultTable, dom: u8, key: &str, val: u64) {
+    push_kv_row_tag(t, dom, key, IdlCell::Bytes(val));
 }
 
 #[inline(never)]
-pub(crate) fn push_kv_bool(t: &mut IdlResultTable, key: &str, val: bool, dom: &str) {
-    push_kv_row(t, key, IdlCell::Bool(val), dom);
+pub(crate) fn push_kv_text(t: &mut IdlResultTable, dom: u8, key: &str, val: &str) {
+    push_kv_row_tag(t, dom, key, IdlCell::from_str_trunc(val));
 }
 
 #[inline(never)]
-pub(crate) fn push_kv_hex32(t: &mut IdlResultTable, key: &str, val: u32, dom: &str) {
-    push_kv_row(t, key, IdlCell::Hex32(val), dom);
+pub(crate) fn push_kv_bool(t: &mut IdlResultTable, dom: u8, key: &str, val: bool) {
+    push_kv_row_tag(t, dom, key, IdlCell::Bool(val));
+}
+
+#[inline(never)]
+pub(crate) fn push_kv_hex32(t: &mut IdlResultTable, dom: u8, key: &str, val: u32) {
+    push_kv_row_tag(t, dom, key, IdlCell::Hex32(val));
 }
 
 #[inline(never)]
@@ -100,7 +119,7 @@ enum KvSlice<'a> {
 }
 
 #[inline(never)]
-fn push_kv_packed_slice(t: &mut IdlResultTable, dom: &str, keys: &str, vals: KvSlice<'_>) {
+fn push_kv_packed_slice(t: &mut IdlResultTable, doms: u64, keys: &str, vals: KvSlice<'_>) {
     let len = match vals {
         KvSlice::Text(s) => s.len(),
         KvSlice::Bool(s) => s.len(),
@@ -108,10 +127,17 @@ fn push_kv_packed_slice(t: &mut IdlResultTable, dom: &str, keys: &str, vals: KvS
         KvSlice::Hex32(s) => s.len(),
     };
     let mut cur = 0usize;
+    let mut last_dom = (doms as u8).saturating_sub(1);
     for idx in 0..len {
         let Some(k) = next_pipe_key(keys, &mut cur) else {
             break;
         };
+        if idx < 8 {
+            let b = ((doms >> (idx * 8)) & 0xFF) as u8;
+            if b != 0 {
+                last_dom = b - 1;
+            }
+        }
         let cell = match vals {
             KvSlice::Text(s) => IdlCell::from_str_trunc(s[idx]),
             KvSlice::Bool(s) => IdlCell::Bool(s[idx]),
@@ -124,30 +150,28 @@ fn push_kv_packed_slice(t: &mut IdlResultTable, dom: &str, keys: &str, vals: KvS
             }
             KvSlice::Hex32(s) => IdlCell::Hex32(s[idx]),
         };
-        push_kv_row(t, k, cell, dom);
+        push_kv_row_tag(t, last_dom, k, cell);
     }
 }
 
-pub(crate) fn push_kv_hex32_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[u32]) {
-    push_kv_packed_slice(t, dom, keys, KvSlice::Hex32(vals));
+pub(crate) fn push_kv_hex32_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[u32]) {
+    push_kv_packed_slice(t, doms, keys, KvSlice::Hex32(vals));
 }
 
-pub(crate) fn push_kv_text_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[&str]) {
-    push_kv_packed_slice(t, dom, keys, KvSlice::Text(vals));
+pub(crate) fn push_kv_text_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[&str]) {
+    push_kv_packed_slice(t, doms, keys, KvSlice::Text(vals));
 }
 
-pub(crate) fn push_kv_bool_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[bool]) {
-    push_kv_packed_slice(t, dom, keys, KvSlice::Bool(vals));
+pub(crate) fn push_kv_bool_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[bool]) {
+    push_kv_packed_slice(t, doms, keys, KvSlice::Bool(vals));
 }
 
-pub(crate) fn push_kv_u64_packed(
-    t: &mut IdlResultTable,
-    dom: &str,
-    keys: &str,
-    vals: &[u64],
-    as_bytes: bool,
-) {
-    push_kv_packed_slice(t, dom, keys, KvSlice::U64(vals, as_bytes));
+pub(crate) fn push_kv_u64_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[u64]) {
+    push_kv_packed_slice(t, doms, keys, KvSlice::U64(vals, false));
+}
+
+pub(crate) fn push_kv_bytes_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[u64]) {
+    push_kv_packed_slice(t, doms, keys, KvSlice::U64(vals, true));
 }
 
 #[inline(never)]
@@ -177,20 +201,34 @@ pub(crate) fn read_choice_arg(
     }
 }
 
-pub(crate) const DOM_PROCMGR: &str = "ring1.procmgr";
-pub(crate) const DOM_DEVMGR: &str = "ring1.devmgr";
-pub(crate) const DOM_MM: &str = "ring0.mm";
-pub(crate) const DOM_BOOT_MM: &str = "boot.mm";
-pub(crate) const DOM_GOV: &str = "ring1.gov";
-pub(crate) const DOM_DISP: &str = "drv.display";
-pub(crate) const DOM_CONSOLE: &str = "ring2.console";
-pub(crate) const DOM_BRIDGE: &str = "ring0.bridge";
-pub(crate) const DOM_SCHED: &str = "ring0.sched";
-pub(crate) const DOM_TIMER: &str = "ring0.timer";
-pub(crate) const DOM_ASYNC: &str = "ring1.async";
-pub(crate) const DOM_COMP: &str = "ring1.comp";
-pub(crate) const DOM_STORAGE: &str = "ring1.storage";
-pub(crate) const DOM_TCB: &str = "ring0.tcb";
+pub(crate) const DOM_PROCMGR: u8 = 0;
+pub(crate) const DOM_DEVMGR: u8 = 1;
+pub(crate) const DOM_MM: u8 = 2;
+pub(crate) const DOM_BOOT_MM: u8 = 3;
+pub(crate) const DOM_GOV: u8 = 4;
+pub(crate) const DOM_DISP: u8 = 5;
+pub(crate) const DOM_CONSOLE: u8 = 6;
+pub(crate) const DOM_BRIDGE: u8 = 7;
+pub(crate) const DOM_SCHED: u8 = 8;
+pub(crate) const DOM_TIMER: u8 = 9;
+pub(crate) const DOM_ASYNC: u8 = 10;
+pub(crate) const DOM_COMP: u8 = 11;
+pub(crate) const DOM_STORAGE: u8 = 12;
+pub(crate) const DOM_TCB: u8 = 13;
+pub(crate) const DOM_SESSION: u8 = 14;
+pub(crate) const DOM_DESKTOP: u8 = 15;
+pub(crate) const DOM_TREE: u8 = 16;
+pub(crate) const DOM_IDL: u8 = 17;
+pub(crate) const DOM_R1_INPUT: u8 = 18;
+pub(crate) const DOM_R0_INPUT: u8 = 19;
+
+pub(crate) fn dom_tag_str(tag: u8) -> &'static str {
+    nth_pipe_key(
+        "ring1.procmgr|ring1.devmgr|ring0.mm|boot.mm|ring1.gov|drv.display|ring2.console|ring0.bridge|ring0.sched|ring0.timer|ring1.async|ring1.comp|ring1.storage|ring0.tcb|ring1.session|ring1.desktop|ring1.tree|ring1.idl|ring1.input|ring0.input",
+        usize::from(tag),
+    )
+    .unwrap_or("ring1.gov")
+}
 
 #[inline(never)]
 pub(crate) fn reset_kv_table(t: &mut IdlResultTable, title: &str) {
@@ -238,79 +276,84 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
                     .max(u64::from(s.storage_epoch));
                 push_kv_u64_packed(
                     out,
-                    DOM_SCHED,
-                    "kernel_ticks|online_cpus|active_processes",
+                    dom_pack(&[
+                        DOM_SCHED,
+                        DOM_SCHED,
+                        DOM_SCHED,
+                        DOM_STORAGE,
+                        DOM_GOV,
+                        DOM_DISP,
+                        DOM_DISP,
+                        DOM_BRIDGE,
+                    ]),
+                    "kernel_ticks|online_cpus|active_processes|storage_epoch|policy_epoch|fb_resolution_w|fb_resolution_h|req_seq|snapshot_seq",
                     &[
                         s.ticks_executed,
                         u64::from(s.online_cpus.max(1)),
                         u64::from(s.active_procs),
+                        eff_storage_epoch,
+                        s.policy_epoch,
+                        u64::from(s.fb_width),
+                        u64::from(s.fb_height),
+                        u64::from(s.req_seq),
+                        u64::from(s.snapshot_seq),
                     ],
-                    false,
                 );
-                push_kv_row(
+                push_kv_row_tag(
                     out,
+                    DOM_DEVMGR,
                     "devices_online",
                     if s.provider_ready_flags == 0 && s.devices_online == 0 {
                         IdlCell::from_str_trunc("unavailable")
                     } else {
                         IdlCell::U64(u64::from(s.devices_online))
                     },
-                    DOM_DEVMGR,
                 );
                 push_kv_bytes(
                     out,
+                    DOM_MM,
                     "mem_committed",
                     s.mem_committed_pages.saturating_mul(pgb),
-                    DOM_MM,
                 );
-                push_kv_text(
-                    out,
-                    "mem_pressure",
-                    pressure_label(st.runtime_telem.pressure_level),
-                    DOM_MM,
-                );
-                push_kv_u64(out, "storage_epoch", eff_storage_epoch, DOM_STORAGE);
                 push_kv_bool(
                     out,
+                    DOM_TCB,
                     "vtd_enforced",
                     st.runtime_telem.vtd_enforced != 0,
-                    DOM_TCB,
                 );
-                push_kv_u64(out, "policy_epoch", s.policy_epoch, DOM_GOV);
-                push_kv_u64_packed(
+                push_kv_text_packed(
                     out,
-                    DOM_DISP,
-                    "fb_resolution_w|fb_resolution_h",
-                    &[u64::from(s.fb_width), u64::from(s.fb_height)],
-                    false,
+                    dom_pack(&[DOM_MM, DOM_CONSOLE, DOM_BRIDGE]),
+                    "mem_pressure|console_theme|freshness",
+                    &[
+                        pressure_label(st.runtime_telem.pressure_level),
+                        theme,
+                        freshness.label(),
+                    ],
                 );
-                push_kv_text(out, "console_theme", theme, DOM_CONSOLE);
-                push_kv_u64_packed(
-                    out,
-                    DOM_BRIDGE,
-                    "req_seq|snapshot_seq",
-                    &[u64::from(s.req_seq), u64::from(s.snapshot_seq)],
-                    false,
-                );
-                push_kv_text(out, "freshness", freshness.label(), DOM_BRIDGE);
             }
             OP_PROCMGR_SCHED_STATS => self.handle_sched_stats(ctx, out)?,
             OP_PROCMGR_MEM_STATS => self.handle_mem_stats(ctx, out)?,
             OP_PROCMGR_MEM_MONITOR => self.handle_mem_monitor(ctx, out)?,
             OP_COMPOSITOR_STATS => {
                 let comp = st.compositor.snapshot_stats();
+                let fp = &st.frame_pacer;
                 reset_kv_table(out, "RENDER COMPOSITOR TELEMETRY");
                 push_kv_u64_packed(
                     out,
-                    DOM_COMP,
-                    "frames_committed|direct_blit_hits|layer2_occlusions|active_layers",
+                    dom1(DOM_COMP),
+                    "frames_committed|direct_blit_hits|layer2_occlusions|active_layers|frames_submitted|frames_flush_acked|frames_presented|buffers_released|deadline_misses",
                     &[
                         comp.frames_committed,
                         comp.direct_blit_hits,
                         comp.approval_occlusions,
                         u64::from(comp.active_layers),
+                        fp.frames_submitted(),
+                        fp.frames_flush_acked(),
+                        fp.frames_presented(),
+                        fp.buffers_released(),
+                        fp.deadline_misses(),
                     ],
-                    false,
                 );
             }
             OP_GOV_INSPECT => self.handle_gov_inspect(ctx, out)?,
@@ -327,37 +370,36 @@ impl LiveTelemetryQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
-        let detail = crate::boot::services::read_arg_bool(ctx.wire_args, 1)?.unwrap_or(false);
+        let detail = crate::boot::services::read_arg_bool_or(ctx.wire_args, 1, false)?;
         let s = self.status;
         let rt = &self.state.runtime_telem;
         let pgb = ABI_PAGE_BYTES as u64;
         let shm_elf_bytes = s.mem_committed_pages.saturating_mul(pgb);
         reset_kv_table(out, "MEMORY & PAGE POOL (mem.stats)");
-        push_kv_bytes(out, "stacks_and_pt_pool", BOOT_INFRA_BYTES, DOM_BOOT_MM);
-        push_kv_u64_packed(
+        push_kv_bytes_packed(
             out,
-            DOM_MM,
-            "commit_boot_and_dyn|total_boot_committed|total_managed_bytes|pool_total_bytes|pool_used_bytes|pool_free_bytes",
+            dom_pack(&[DOM_BOOT_MM, DOM_MM]),
+            "stacks_and_pt_pool|commit_boot_and_dyn|total_boot_committed|total_managed_bytes|pool_total_bytes|pool_used_bytes|pool_free_bytes",
             &[
+                BOOT_INFRA_BYTES,
                 shm_elf_bytes,
                 shm_elf_bytes.saturating_add(BOOT_INFRA_BYTES),
                 s.mem_total_pages.saturating_mul(pgb),
-                u64::from(rt.pool_total_pages).saturating_mul(pgb),
-                u64::from(rt.pool_used_pages).saturating_mul(pgb),
-                u64::from(rt.pool_free_pages).saturating_mul(pgb),
+                u64::from(rt.pool_total_pages) << 12,
+                u64::from(rt.pool_used_pages) << 12,
+                u64::from(rt.pool_free_pages) << 12,
             ],
-            true,
         );
         push_kv_text(
             out,
+            DOM_MM,
             "mem_pressure",
             pressure_label(rt.pressure_level),
-            DOM_MM,
         );
         if detail {
             push_kv_u64_packed(
                 out,
-                DOM_MM,
+                dom1(DOM_MM),
                 "pool_peak_pages|pool_rescue_floor|pool_scrubbed_pages|pool_double_frees|pool_quota_rejects|demand_mapped_pages|demand_resolved|demand_rejected",
                 &[
                     u64::from(rt.pool_peak_pages),
@@ -369,7 +411,6 @@ impl LiveTelemetryQueryProvider<'_> {
                     u64::from(rt.demand_faults_resolved),
                     u64::from(rt.demand_faults_rejected),
                 ],
-                false,
             );
         }
         Ok(())

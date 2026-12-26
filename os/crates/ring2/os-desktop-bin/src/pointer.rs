@@ -9,11 +9,101 @@ use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::DesktopViewportLayout;
 use os_abi::input_abi::{KeyAction, KeyEvent};
 use os_abi::pointer_abi::{PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent};
+use os_gfx_raster::{BreakpointClass, CaptureCancelReason, PointerCaptureFsm};
 
 use crate::{QUICK_MENU_ITEM_COUNT, QuickMenuAction};
 
 pub(crate) const CURSOR_BASE_W: u16 = 10;
 pub(crate) const CURSOR_BASE_H: u16 = 14;
+
+const CURSOR_OUTLINE: [u16; 14] = [
+    0x001, 0x003, 0x007, 0x00F, 0x01F, 0x03F, 0x07F, 0x0FF, 0x1FF, 0x03F, 0x06B, 0x0C3, 0x180,
+    0x180,
+];
+const CURSOR_FILL: [u16; 14] = [
+    0x000, 0x000, 0x002, 0x006, 0x00E, 0x01E, 0x03E, 0x07E, 0x0FE, 0x01E, 0x022, 0x040, 0x000,
+    0x000,
+];
+
+// ALLOW_REASON: zero-heap bare-metal band rasterizer passes explicit surface bounds and pixels.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", inline(never))]
+pub(crate) fn draw_pointer_cursor_band(
+    cursor_x: u16,
+    cursor_y: u16,
+    surface: &mut [u32],
+    fb_w: u16,
+    fb_stride: usize,
+    band_y_origin: u16,
+    band_height_px: u16,
+    s: u16,
+    outline_px: u32,
+    fill_px: u32,
+) {
+    let band_y0 = usize::from(band_y_origin);
+    let band_y1 = band_y0.saturating_add(usize::from(band_height_px));
+    let (cy, cx, scale, fb_wu) = (
+        usize::from(cursor_y),
+        usize::from(cursor_x),
+        usize::from(s),
+        usize::from(fb_w),
+    );
+    if cy >= band_y1 || cy.saturating_add(14 * scale) <= band_y0 {
+        return;
+    }
+    for (row, (&omask, &fmask)) in CURSOR_OUTLINE.iter().zip(CURSOR_FILL.iter()).enumerate() {
+        for sy in 0..scale {
+            let py = cy.saturating_add(row * scale + sy);
+            if py < band_y0 || py >= band_y1 {
+                continue;
+            }
+            let row_off = (py - band_y0).saturating_mul(fb_stride);
+            for col in 0..10usize {
+                let bit = 1u16 << col;
+                let px_val = if (fmask & bit) != 0 {
+                    fill_px
+                } else if (omask & bit) != 0 {
+                    outline_px
+                } else {
+                    continue;
+                };
+                for sx in 0..scale {
+                    let px = cx.saturating_add(col * scale + sx);
+                    if px < fb_wu
+                        && let Some(dst) = surface.get_mut(row_off + px)
+                    {
+                        *dst = px_val;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared hit-test target identifier (`1`=badge, `2`=terminal pill, `10+i`=quick menu item).
+pub(crate) fn hit_test_desktop_target(
+    layout: DesktopViewportLayout,
+    quick_menu_open: bool,
+    bottom_bar_visible: bool,
+    active_console_count: u8,
+    px: u16,
+    py: u16,
+) -> Option<u32> {
+    if quick_menu_open {
+        hit_test_menu_item(layout, px, py).map(|idx| 10 + u32::from(idx))
+    } else if bottom_bar_visible {
+        let zones = compute_bottom_bar_zones(layout, active_console_count);
+        if rect_contains(zones.badge_rect, px, py) {
+            Some(1)
+        } else if rect_contains(zones.pill_rect, px, py) {
+            Some(2)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
 
 /// Shared bottom-bar button geometry (`[GateOS]` badge + optional `[Terminal]` pill).
 #[derive(Clone, Copy)]
@@ -30,9 +120,9 @@ pub(crate) fn compute_bottom_bar_zones(
 ) -> BottomBarHitZones {
     let s = layout.scale_factor.clamp(1, 2);
     let br = layout.bottom_bar_rect;
-    let badge_w = 88u16.saturating_mul(s);
+    let badge_w = 108u16.saturating_mul(s);
     let pill_w = if active_console_count > 0 {
-        116u16.saturating_mul(s)
+        140u16.saturating_mul(s)
     } else {
         0
     };
@@ -42,7 +132,12 @@ pub(crate) fn compute_bottom_bar_zones(
         0
     };
     let total_w = badge_w.saturating_add(gap).saturating_add(pill_w);
-    let start_x = br.x.saturating_add(br.width.saturating_sub(total_w) / 2);
+    let bp = BreakpointClass::from_width(br.width);
+    let start_x = if bp.dock_align_left() {
+        br.x.saturating_add(8u16.saturating_mul(s))
+    } else {
+        br.x.saturating_add(br.width.saturating_sub(total_w) / 2)
+    };
     let pad_v = 5u16.saturating_mul(s);
     let btn_h = br.height.saturating_sub(pad_v.saturating_mul(2)).max(16);
     let btn_y = br.y.saturating_add(pad_v);
@@ -73,11 +168,7 @@ pub(crate) fn compute_bottom_bar_zones(
 #[inline]
 #[must_use]
 pub(crate) fn rect_contains(r: DirtyRect, px: u16, py: u16) -> bool {
-    !r.is_empty()
-        && u32::from(px) >= u32::from(r.x)
-        && u32::from(px) < r.right()
-        && u32::from(py) >= u32::from(r.y)
-        && u32::from(py) < r.bottom()
+    px >= r.x && py >= r.y && u32::from(px) < r.right() && u32::from(py) < r.bottom()
 }
 
 /// Hit-test `(px, py)` against the 3-item `Win+X` menu; returns `Some(0 | 1 | 2)`.
@@ -105,6 +196,7 @@ pub(crate) struct DesktopPointerState {
     pub y: u16,
     pub visible: bool,
     pub prev_buttons: u8,
+    pub capture: PointerCaptureFsm,
 }
 
 impl DesktopPointerState {
@@ -113,7 +205,13 @@ impl DesktopPointerState {
         y: 0,
         visible: false,
         prev_buttons: 0,
+        capture: PointerCaptureFsm::ZERO,
     };
+
+    #[inline]
+    pub fn cancel_capture(&mut self, reason: CaptureCancelReason) {
+        self.capture.cancel(reason);
+    }
 
     #[must_use]
     pub fn cursor_rect(&self, scale: u16) -> DirtyRect {
@@ -162,6 +260,61 @@ impl DesktopPointerState {
         self.prev_buttons = ev.buttons;
         (old_rect, self.cursor_rect(scale), left_now && !left_prev)
     }
+
+    /// Full capture-aware pointer step (`flags`: bit0=menu_open, bit1=bar_vis, bit2=focused, bit3=enabled).
+    // ALLOW_REASON: zero-alloc desktop pointer step avoids wrapper struct.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_pointer_fsm(
+        &mut self,
+        ev: PointerEvent,
+        layout: DesktopViewportLayout,
+        fb_w: u16,
+        fb_h: u16,
+        scale: u16,
+        active_console_count: u8,
+        flags: u8,
+    ) -> (DirtyRect, DirtyRect, Option<u8>, bool, QuickMenuAction) {
+        let quick_menu_open = (flags & 1) != 0;
+        let bottom_bar_visible = (flags & 2) != 0;
+        let session_active = (flags & 4) != 0;
+        let target_enabled = (flags & 8) != 0;
+        let left_prev = (self.prev_buttons & PTR_BTN_LEFT) != 0;
+        let (old_r, new_r, pressed_edge) = self.apply_event(ev, fb_w, fb_h, scale);
+        let released_edge = left_prev && (self.prev_buttons & PTR_BTN_LEFT) == 0;
+        let hit = hit_test_desktop_target(
+            layout,
+            quick_menu_open,
+            bottom_bar_visible,
+            active_console_count,
+            self.x,
+            self.y,
+        );
+        let hover = hit.and_then(|t| (t >= 10).then_some((t - 10) as u8));
+        if pressed_edge {
+            if let Some(tid) = hit {
+                let _ = self
+                    .capture
+                    .on_press(tid, false, session_active, target_enabled);
+                return (old_r, new_r, hover, false, QuickMenuAction::None);
+            }
+            return (old_r, new_r, hover, quick_menu_open, QuickMenuAction::None);
+        }
+        if !released_edge {
+            return (old_r, new_r, hover, false, QuickMenuAction::None);
+        }
+        match self.capture.on_release(hit) {
+            Some(1) => (old_r, new_r, hover, true, QuickMenuAction::None),
+            Some(2) => (old_r, new_r, hover, false, QuickMenuAction::FocusConsole),
+            Some(t) if t >= 10 => (
+                old_r,
+                new_r,
+                hover,
+                false,
+                menu_idx_to_action((t - 10) as u8),
+            ),
+            _ => (old_r, new_r, hover, false, QuickMenuAction::None),
+        }
+    }
 }
 
 #[inline]
@@ -202,22 +355,16 @@ pub(crate) fn decode_menu_key(
     }
     match ev.keycode {
         KEY_ESC => MenuKeyEffect::ToggleMenu,
-        KEY_UP => MenuKeyEffect::Select(if menu_selected == 0 {
-            (QUICK_MENU_ITEM_COUNT - 1) as u8
-        } else {
-            menu_selected - 1
-        }),
-        KEY_DOWN => {
-            MenuKeyEffect::Select(((usize::from(menu_selected) + 1) % QUICK_MENU_ITEM_COUNT) as u8)
-        }
+        KEY_UP => MenuKeyEffect::Select((menu_selected + 2) % 3),
+        KEY_DOWN => MenuKeyEffect::Select((menu_selected + 1) % 3),
         KEY_I => MenuKeyEffect::Activate(0),
         KEY_E => MenuKeyEffect::Activate(1),
         KEY_U => MenuKeyEffect::Activate(2),
         KEY_ENTER => MenuKeyEffect::Activate(menu_selected),
-        _ => match ev.utf8_scalar {
-            0x69 | 0x49 => MenuKeyEffect::Activate(0),
-            0x65 | 0x45 => MenuKeyEffect::Activate(1),
-            0x75 | 0x55 => MenuKeyEffect::Activate(2),
+        _ => match ev.utf8_scalar | 0x20 {
+            0x69 => MenuKeyEffect::Activate(0),
+            0x65 => MenuKeyEffect::Activate(1),
+            0x75 => MenuKeyEffect::Activate(2),
             _ => MenuKeyEffect::None,
         },
     }

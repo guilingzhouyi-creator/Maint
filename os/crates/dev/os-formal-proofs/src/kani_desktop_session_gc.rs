@@ -340,3 +340,311 @@ fn proof_console_cell_metrics_scaled_bounds() {
         assert!(ty0 >= y0 && ty0 <= y1);
     }
 }
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_client_mailbox_seqlock_even_epoch_and_checked_read() {
+    use os_abi::client_mailbox::{
+        ClientControlMailbox, ClientViewportSnapshot, MAILBOX_WIN_FLAG_FOCUSED,
+        MAILBOX_WIN_FLAG_WINDOWED,
+    };
+    use os_abi::display_abi::DirtyRect;
+
+    let mb = ClientControlMailbox::new_zeroed();
+    let (w, h, pid): (u16, u16, u16) = (kani::any(), kani::any(), kani::any());
+    kani::assume(w > 0 && h > 0);
+    let rect = DirtyRect {
+        x: 16,
+        y: 24,
+        width: w,
+        height: h,
+    };
+    let flags = MAILBOX_WIN_FLAG_WINDOWED | MAILBOX_WIN_FLAG_FOCUSED;
+    mb.init_viewport(4, 7, rect, flags, 150);
+    mb.update_window_state(rect, flags, 150, pid);
+    let expected = ClientViewportSnapshot {
+        rect,
+        win_flags: flags,
+        ui_scale_x100: 150,
+        active_child_pid: pid,
+        client_pid: 4,
+        instance_gen: 7,
+    };
+    let got = mb.read_viewport_checked();
+    assert!(got.is_some());
+    if let Some((s, ep)) = got {
+        assert_eq!(ep & 1, 0);
+        assert_eq!(s, expected);
+    }
+    assert_eq!(
+        mb.read_viewport_or(ClientViewportSnapshot::default()),
+        expected
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_storage_list_pagination_budget_and_zero_limit() {
+    use os_abi::storage_fs_abi::StorageDirEntry;
+    use os_svc_storage::{CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex};
+
+    let mut cat = CatalogTreeIndex::<8>::default();
+    cat.seed_default_hierarchy(1);
+    let (limit, cursor, include_self): (u16, u32, bool) = (kani::any(), kani::any(), kani::any());
+    kani::assume(limit <= 4 && cursor <= 3);
+    let emit_self = include_self && cursor == 0 && limit > 0;
+    let child_limit = if emit_self {
+        limit.saturating_sub(1)
+    } else {
+        limit
+    };
+    let mut page = [StorageDirEntry::ZERO; 4];
+    let (n, cur) = cat.list_children_page(
+        CATALOG_ROOT_ENTRY_ID,
+        cursor,
+        child_limit,
+        None,
+        false,
+        &mut page,
+    );
+    assert!(n + usize::from(emit_self) <= usize::from(limit));
+    if child_limit == 0 {
+        assert_eq!(n, 0);
+        assert_eq!(cur.next_cursor, cursor);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_pool_bar_conservation_and_scale_bounds() {
+    use os_console::PoolBarLayout;
+
+    let (used, free, width): (u32, u32, u16) = (kani::any(), kani::any(), kani::any());
+    kani::assume((4..=64).contains(&width));
+    let total = u64::from(used) + u64::from(free);
+    let res = PoolBarLayout::compute(total, u64::from(used), u64::from(free), width);
+    if total == 0 {
+        assert!(res.is_err());
+    } else {
+        assert!(res.is_ok());
+        if let Ok(lay) = res {
+            assert!(lay.used_edge_px <= width);
+            if used > 0 && lay.used_edge_px == 0 {
+                assert!(lay.used_sub_pixel_text_only);
+            }
+        }
+    }
+    if total > 0 && u64::from(used) < u64::MAX {
+        assert!(
+            PoolBarLayout::compute(total, u64::from(used) + 1, u64::from(free), width).is_err()
+        );
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn proof_swar_blend_pair_bit_equiv() {
+    use os_gfx_raster::swar_pixel::{
+        blend_argb32_pair_swar, blend_argb32_scalar, pack_px2, unpack_px2,
+    };
+
+    let (d0, d1, s0, s1, a): (u32, u32, u32, u32, u8) = (
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    let (o0, o1) = unpack_px2(blend_argb32_pair_swar(
+        pack_px2(d0, d1),
+        pack_px2(s0, s1),
+        a,
+    ));
+    assert_eq!(o0, blend_argb32_scalar(d0, s0, a));
+    assert_eq!(o1, blend_argb32_scalar(d1, s1, a));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_idl_upgrade_monotonic_forbids_rights_and_approval_relaxation() {
+    use os_abi::constants::{IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MAX_PARAMS};
+    use os_abi::error::KernelErrorCode;
+    use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, IdlPrimitiveType};
+    use os_svc_bus::IdlSchemaRegistry;
+
+    let mut old = IdlOpContract::empty();
+    old.contract_version = kani::any::<u16>();
+    old.required_tier = kani::any::<u8>() % 3;
+    old.required_cap_rights = kani::any::<u32>();
+    old.contract_flags = if kani::any::<bool>() {
+        IDL_CONTRACT_REQUIRES_APPROVAL
+    } else {
+        0
+    };
+    old.effect_mask = IdlEffectMask(kani::any::<u32>());
+    old.param_count = 1;
+    old.params[0] = IdlParamSpec {
+        field_id: 1,
+        prim_type: IdlPrimitiveType::U64,
+        ..IdlParamSpec::empty()
+    };
+
+    let mut next = old;
+    next.contract_version = kani::any::<u16>();
+    next.required_tier = kani::any::<u8>() % 3;
+    next.required_cap_rights = kani::any::<u32>();
+    next.contract_flags = if kani::any::<bool>() {
+        IDL_CONTRACT_REQUIRES_APPROVAL
+    } else {
+        0
+    };
+    next.effect_mask = IdlEffectMask(kani::any::<u32>());
+    next.params[0].prim_type = if kani::any::<bool>() {
+        IdlPrimitiveType::U64
+    } else {
+        IdlPrimitiveType::Bool
+    };
+    kani::assume(old.param_count as usize <= IDL_MAX_PARAMS);
+
+    let res = IdlSchemaRegistry::<8>::verify_upgrade_monotonic(&old, &next);
+    if next.contract_version <= old.contract_version {
+        assert_eq!(res, Err(KernelErrorCode::StalePolicyEpoch));
+    } else if next.required_tier < old.required_tier
+        || (next.effect_mask.0 & !old.effect_mask.0) != 0
+        || (old.required_cap_rights & !next.required_cap_rights) != 0
+        || ((old.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0
+            && (next.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) == 0)
+    {
+        assert_eq!(res, Err(KernelErrorCode::PolicyDowngradeDenied));
+    } else if next.params[0].prim_type as u8 != old.params[0].prim_type as u8 {
+        assert_eq!(res, Err(KernelErrorCode::InvalidField));
+    } else {
+        assert!(res.is_ok());
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_shared_edge_split_conservation_and_no_overlap() {
+    use os_abi::display_abi::DirtyRect;
+    use os_gfx_raster::{anchor_popover_rect, compute_shared_edges};
+
+    let (x0, span, w0, w1, w2): (i32, i32, u32, u32, u32) = (
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    kani::assume((0..=512).contains(&x0) && (16..=2048).contains(&span));
+    kani::assume((1..=64).contains(&w0) && (1..=64).contains(&w1) && (1..=64).contains(&w2));
+    let x1 = x0 + span;
+    let mut edges = [0i32; 4];
+    let n = compute_shared_edges(x0, x1, &[w0, w1, w2], &mut edges);
+    assert_eq!(n, 4);
+    assert_eq!(edges[0], x0);
+    assert_eq!(edges[3], x1);
+    assert!(edges[0] <= edges[1] && edges[1] <= edges[2] && edges[2] <= edges[3]);
+    let sum = (edges[1] - edges[0]) + (edges[2] - edges[1]) + (edges[3] - edges[2]);
+    assert_eq!(sum, span);
+
+    let (w, h, ax, ay, pw, ph): (u16, u16, u16, u16, u16, u16) = (
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    kani::assume((16..=2048).contains(&w) && (16..=2048).contains(&h));
+    kani::assume(ax < w && ay < h && (1..=w).contains(&pw) && (1..=h).contains(&ph));
+    let vp = DirtyRect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+    let anchor = DirtyRect {
+        x: ax,
+        y: ay,
+        width: 1,
+        height: 1,
+    };
+    let pop = anchor_popover_rect(anchor, pw, ph, vp);
+    assert!(pop.x.saturating_add(pop.width) <= vp.width);
+    assert!(pop.y.saturating_add(pop.height) <= vp.height);
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_console_launch_plan_mutex_and_focus_invariants() {
+    use os_abi::error::KernelErrorCode;
+    use os_abi::session_mux::{ConsoleLaunchMode, TerminalSessionMuxMode};
+    use os_svc_procmgr::ConsoleLaunchPlan;
+
+    let mut sess = SystemSessionController::ZERO;
+    let desktop_alive: bool = kani::any();
+    if desktop_alive {
+        sess.init_boot(true, false, 1, 2);
+    }
+    let has_console: bool = kani::any();
+    if desktop_alive && has_console {
+        let _ = sess.record_console_spawned(0, 3, 16, 1, true);
+    }
+    let inflight: bool = kani::any();
+    sess.launch_in_progress = inflight;
+    let mode_raw: u8 = kani::any();
+    kani::assume(mode_raw <= 2);
+    sess.mux_mode = mode_raw;
+
+    let req_mode = match kani::any::<u8>() % 3 {
+        0 => ConsoleLaunchMode::Replace,
+        1 => ConsoleLaunchMode::FocusOrLaunch,
+        _ => ConsoleLaunchMode::NewTab,
+    };
+
+    let plan = sess.plan_console_launch(req_mode);
+    if !desktop_alive {
+        assert_eq!(
+            plan,
+            ConsoleLaunchPlan::Reject(KernelErrorCode::InvalidRequest)
+        );
+    } else if inflight {
+        assert_eq!(plan, ConsoleLaunchPlan::Reject(KernelErrorCode::Busy));
+    } else if !has_console {
+        assert!(matches!(
+            plan,
+            ConsoleLaunchPlan::SpawnFresh { target_idx: 0 }
+        ));
+    } else {
+        let mm = sess.mux_mode_enum();
+        if mm == TerminalSessionMuxMode::MultiTabMux && req_mode == ConsoleLaunchMode::NewTab {
+            assert!(matches!(
+                plan,
+                ConsoleLaunchPlan::SpawnFresh { target_idx: 1 }
+            ));
+        } else if req_mode == ConsoleLaunchMode::FocusOrLaunch
+            || mm == TerminalSessionMuxMode::SingleExclusive
+        {
+            assert!(matches!(plan, ConsoleLaunchPlan::FocusExisting(c) if c.pid == 16));
+        } else {
+            assert!(matches!(
+                plan,
+                ConsoleLaunchPlan::ReplaceExisting { old, target_idx: 0 } if old.pid == 16
+            ));
+        }
+    }
+    // Single-window default ReplaceInPlace invariant: clearing the old slot and spawning
+    // replacement always preserves `active_console_count() <= 1`.
+    if desktop_alive
+        && has_console
+        && !inflight
+        && sess.mux_mode_enum() == TerminalSessionMuxMode::ReplaceInPlace
+    {
+        sess.clear_console_slot(0);
+        assert_eq!(sess.active_console_count(), 0);
+        let _ = sess.record_console_spawned(0, 3, 17, 2, true);
+        assert_eq!(sess.active_console_count(), 1);
+        assert_eq!(sess.focused_pid, 17);
+    }
+}

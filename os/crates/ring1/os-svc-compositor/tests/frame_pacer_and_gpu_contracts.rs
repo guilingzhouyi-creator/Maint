@@ -95,6 +95,7 @@ struct CountingScanoutBackend {
     rects_seen: usize,
     flushes: u64,
     pixels_seen: u64,
+    fail_flush: bool,
 }
 
 impl RenderBackendPort for CountingScanoutBackend {
@@ -119,6 +120,9 @@ impl RenderBackendPort for CountingScanoutBackend {
     }
 
     fn flush_frame(&mut self, _frame_seq: u64) -> Result<(), KernelErrorCode> {
+        if self.fail_flush {
+            return Err(KernelErrorCode::Busy);
+        }
         self.flushes += 1;
         Ok(())
     }
@@ -156,6 +160,7 @@ fn frame_pacer_coalesces_commits_and_culls_occluded_pixels() {
         rects_seen: 0,
         flushes: 0,
         pixels_seen: 0,
+        fail_flush: false,
     };
     let Ok(px) = pacer.present_band_if_due(26, 0, 1000, &[], &damage, &occluders, &mut backend)
     else {
@@ -164,14 +169,42 @@ fn frame_pacer_coalesces_commits_and_culls_occluded_pixels() {
     assert_eq!(px, 500_000 - 20_000);
     assert_eq!(pacer.occluded_pixels_saved(), 20_000);
     assert_eq!(backend.flushes, 1);
+    assert_eq!(pacer.pace_decisions(), 1);
+    assert_eq!(pacer.frames_submitted(), 1);
+    assert_eq!(pacer.frames_flush_acked(), 1);
+    assert_eq!(pacer.frames_presented(), 1);
+    assert_eq!(pacer.buffers_released(), 0);
+    assert_eq!(pacer.pending_commits(), 0);
+    pacer.record_buffer_released();
+    assert_eq!(pacer.buffers_released(), 1);
 
-    // Urgent Layer 2 trusted overlay bypasses deadline wait immediately
+    // Empty damage after occlusion culling must NOT advance presented count or clear dirty state.
     pacer.mark_surface_dirty(27, true);
+    assert_eq!(
+        pacer.present_band_if_due(27, 0, 1000, &[], &[], &occluders, &mut backend),
+        Ok(0)
+    );
+    assert_eq!(pacer.frames_presented(), 1);
+    assert!(pacer.pending_commits() > 0);
+
+    // Flush failure must increment submitted ONLY, retain dirty state, and NOT count as presented.
+    backend.fail_flush = true;
+    assert_eq!(
+        pacer.present_band_if_due(28, 0, 1000, &[], &damage, &[], &mut backend),
+        Err(KernelErrorCode::Busy)
+    );
+    assert_eq!(pacer.frames_submitted(), 2);
+    assert_eq!(pacer.frames_flush_acked(), 1);
+    assert_eq!(pacer.frames_presented(), 1);
+    assert!(pacer.pending_commits() > 0);
+
+    // Urgent Layer 2 trusted overlay bypasses deadline wait immediately (pace decision only).
     assert!(matches!(
-        pacer.evaluate_tick(27),
+        pacer.evaluate_tick(29),
         FramePaceDecision::PresentNow {
             deadline_missed: false,
             ..
         }
     ));
+    assert_eq!(pacer.frames_presented(), 1);
 }

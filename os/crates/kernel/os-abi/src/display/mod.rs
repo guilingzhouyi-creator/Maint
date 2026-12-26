@@ -11,3 +11,4 @@ pub mod focus_lease;
 pub mod render_partition;
 pub mod stream_abi;
 pub mod surface_lease;
+pub mod ui_contract;

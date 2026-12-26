@@ -308,7 +308,7 @@ impl IdlResultTable {
             self.truncated = true;
             return None;
         }
-        let max_cols = usize::from(self.col_count).min(IDL_MAX_TABLE_COLS);
+        let max_cols = self.col_count.min(IDL_MAX_TABLE_COLS as u8);
         self.row_count += 1;
         Some(IdlRowWriter {
             row: &mut self.rows[r],
@@ -318,18 +318,19 @@ impl IdlResultTable {
     }
 }
 
-/// Zero-stack-copy row writer appending [`IdlCell`] values directly into [`IdlResultTable`].
+/// Zero-stack-copy row writer appending [`IdlCell`] values directly into [`IdlResultTable`]
+/// (`16 B` register-pair `Option<IdlRowWriter>` via non-null `&mut` niche, zero `sret` spill).
 pub struct IdlRowWriter<'a> {
     row: &'a mut [IdlCell; IDL_MAX_TABLE_COLS],
-    col: usize,
-    max_cols: usize,
+    col: u8,
+    max_cols: u8,
 }
 
 impl IdlRowWriter<'_> {
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn cell(&mut self, c: IdlCell) -> &mut Self {
         if self.col < self.max_cols {
-            self.row[self.col] = c;
+            self.row[usize::from(self.col)] = c;
             self.col += 1;
         }
         self

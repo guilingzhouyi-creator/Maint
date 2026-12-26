@@ -50,4 +50,48 @@ impl ConsoleAccessContext {
             dev_profile_active,
         }
     }
+
+    /// Single SSOT capability + session-profile visibility check shared across completion,
+    /// highlighting, command palette, and grouped help.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub const fn allows_entry(self, e: &os_abi::catalog_view::CatalogProjectionEntry) -> bool {
+        e.required_tier <= self.max_tier
+            && (self.held_rights & e.required_cap_rights) == e.required_cap_rights
+            && os_abi::idl::is_entry_visible_in_session_profile(
+                e,
+                self.desktop_alive,
+                self.is_windowed,
+                self.dev_profile_active,
+            )
+    }
+
+    /// Product-level Ring 2 GUI recommendation filter (separate from `allows_entry`
+    /// capability checks and explicit typed-command execution).
+    /// Excludes deferred Filesystem (`DOMAIN_STORAGE`) and Settings (`OP_GOV_SETTINGS_*`)
+    /// operations by exact `(domain_id, operation_id)` identity per `RING2_UI_CONTRACTS.md §2.2`.
+    #[inline]
+    #[must_use]
+    pub const fn is_gui_recommendable_entry(
+        e: &os_abi::catalog_view::CatalogProjectionEntry,
+    ) -> bool {
+        use os_abi::constants::{
+            DOMAIN_GOV, DOMAIN_STORAGE, OP_GOV_SETTINGS_APPEARANCE, OP_GOV_SETTINGS_GET,
+            OP_GOV_SETTINGS_RESET, OP_GOV_SETTINGS_SET, OP_GOV_SETTINGS_UX,
+        };
+        if e.domain_id == DOMAIN_STORAGE {
+            return false;
+        }
+        if e.domain_id == DOMAIN_GOV {
+            return !matches!(
+                e.operation_id,
+                OP_GOV_SETTINGS_GET
+                    | OP_GOV_SETTINGS_SET
+                    | OP_GOV_SETTINGS_APPEARANCE
+                    | OP_GOV_SETTINGS_UX
+                    | OP_GOV_SETTINGS_RESET
+            );
+        }
+        true
+    }
 }

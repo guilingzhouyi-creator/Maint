@@ -101,6 +101,21 @@ pub(crate) fn read_arg_u64(wire: &[u8], fid: u16) -> Result<Option<u64>, KernelE
 }
 
 #[inline(never)]
+pub(crate) fn read_arg_u64_or(wire: &[u8], fid: u16, default: u64) -> Result<u64, KernelErrorCode> {
+    Ok(read_arg_u64(wire, fid)?.unwrap_or(default))
+}
+
+#[inline(never)]
+pub(crate) fn read_arg_limit(
+    wire: &[u8],
+    fid: u16,
+    default: u64,
+    max: u64,
+) -> Result<usize, KernelErrorCode> {
+    Ok(read_arg_u64_or(wire, fid, default)?.clamp(1, max) as usize)
+}
+
+#[inline(never)]
 pub(crate) fn read_req_u64(wire: &[u8], fid: u16) -> Result<u64, KernelErrorCode> {
     read_arg_u64(wire, fid)?.ok_or(KernelErrorCode::InvalidField)
 }
@@ -120,12 +135,20 @@ pub(crate) fn read_req_str(wire: &[u8], fid: u16) -> Result<&str, KernelErrorCod
     read_arg_str(wire, fid)?.ok_or(KernelErrorCode::InvalidField)
 }
 
-#[inline(never)]
 pub(crate) fn read_arg_bool(wire: &[u8], fid: u16) -> Result<Option<bool>, KernelErrorCode> {
     Ok(match find_wire_field(wire, fid)? {
         Some(IdlFieldValue::Bool(b)) => Some(b),
         _ => None,
     })
+}
+
+#[inline(never)]
+pub(crate) fn read_arg_bool_or(
+    wire: &[u8],
+    fid: u16,
+    default: bool,
+) -> Result<bool, KernelErrorCode> {
+    Ok(read_arg_bool(wire, fid)?.unwrap_or(default))
 }
 
 #[inline(never)]
@@ -159,6 +182,16 @@ impl MsgWriter {
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn su(&mut self, txt: &str, val: u64) -> &mut Self {
+        self.s(txt).u(val)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn ss(&mut self, a: &str, b: &str) -> &mut Self {
+        self.s(a).s(b)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn u(&mut self, val: u64) -> &mut Self {
         self.pos = write_u64_dec(&mut self.buf, self.pos, val);
         self
@@ -187,9 +220,30 @@ impl MsgWriter {
 }
 
 #[inline(never)]
+pub(crate) fn verify_t2_binding(
+    binding: &os_svc_bus::ApprovedActionBinding<'_>,
+    expected_domain: u16,
+    expected_op: u32,
+) -> Result<(), KernelErrorCode> {
+    let permit = os_svc_governance::ConsumedApprovalPermit {
+        approval_id: binding.approval_id,
+        session_id: binding.session_id,
+        domain_id: binding.domain_id,
+        operation_id: binding.operation_id,
+        policy_epoch: binding.policy_epoch,
+    };
+    Ring1ApprovalChannel::<8>::verify_permit_binding(
+        &permit,
+        binding.caller_realm,
+        expected_domain,
+        expected_op,
+    )
+}
+
+#[inline(never)]
 pub(crate) fn fmt_msg_u64(prefix: &str, val: u64, suffix: &str) -> ServiceDispatchOutcome {
     let mut w = MsgWriter::new();
-    w.s(prefix).u(val).s(suffix).outcome(false)
+    w.su(prefix, val).s(suffix).outcome(false)
 }
 
 /// Storage domain T1 handler (`storage.mount` / `storage.unmount`) enforcing strict
@@ -284,14 +338,18 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                             .set_mount_target_path(mref.resource_id, target_str);
                     }
                 }
-                w.s(if preview {
-                    "storage.mount PREVIEW: "
-                } else {
-                    "storage.mount COMMITTED: "
-                })
-                .s(vol.alias_str())
-                .s(if preview { " gen=" } else { " (gen=" })
-                .u(u64::from(plan.volume_ref.generation));
+                w.ss(
+                    if preview {
+                        "storage.mount PREVIEW: "
+                    } else {
+                        "storage.mount COMMITTED: "
+                    },
+                    vol.alias_str(),
+                )
+                .su(
+                    if preview { " gen=" } else { " (gen=" },
+                    u64::from(plan.volume_ref.generation),
+                );
                 if preview {
                     w.s(if mode == MountAccessMode::ReadWrite {
                         " mode=rw rw_req=1 digest="
@@ -306,26 +364,25 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
             }
             OP_STORAGE_UNMOUNT => {
                 let target_str = read_arg_str(ctx.wire_args, 1)?.filter(|s| !s.is_empty());
-                if ctx.is_preview() {
-                    let cur = self.volumes.active_mount_count();
-                    return Ok(Some(fmt_msg_u64(
-                        "storage.unmount PREVIEW (active=",
-                        cur as u64,
-                        ")",
-                    )));
-                }
-                let target = target_str.ok_or(KernelErrorCode::InvalidField)?;
-                let target_hash = u64::from(os_abi::codec::crc32c_abi(target.as_bytes())).max(1);
-                let vol_id = self
-                    .volumes
-                    .unmount_by_target(target_hash, ctx.peer.session_id.max(1))?;
-                *self.pending_blk_op = crate::providers::storage_query::PendingBlkOp::FlushBlk0;
                 let mut w = MsgWriter::new();
-                w.s("storage.unmount OK: ")
-                    .s(target)
-                    .s(" (vol=")
-                    .u(vol_id)
-                    .s(" flushed)");
+                if ctx.is_preview() {
+                    w.su(
+                        "storage.unmount PREVIEW (active=",
+                        self.volumes.active_mount_count() as u64,
+                    )
+                    .s(")");
+                } else {
+                    let target = target_str.ok_or(KernelErrorCode::InvalidField)?;
+                    let target_hash =
+                        u64::from(os_abi::codec::crc32c_abi(target.as_bytes())).max(1);
+                    let vol_id = self
+                        .volumes
+                        .unmount_by_target(target_hash, ctx.peer.session_id.max(1))?;
+                    *self.pending_blk_op = crate::providers::storage_query::PendingBlkOp::FlushBlk0;
+                    w.ss("storage.unmount OK: ", target)
+                        .su(" (vol=", vol_id)
+                        .s(" flushed)");
+                }
                 Ok(Some(w.outcome(false)))
             }
             _ => Ok(None),

@@ -15,7 +15,9 @@ use os_abi::system_settings::{
 use os_svc_bus::{HandlerContext, ServiceDispatchOutcome};
 
 use crate::SysdRuntimeState;
-use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_bool, read_arg_u64, read_req_u64};
+use crate::boot::services::{
+    MsgWriter, fmt_msg_u64, read_arg_bool_or, read_arg_u64, read_arg_u64_or, read_req_u64,
+};
 use crate::providers::ops_ext::{SCHED_CHOICES, sched_profile_label};
 use crate::providers::session_provider::{PendingSessionAction, msg_ok as msg_out};
 use crate::providers::telemetry::read_choice_arg;
@@ -79,22 +81,28 @@ impl ExtendedMutHandler<'_> {
         let approve = read_choice_arg(ctx.wire_args, 2, "approve|deny")?
             .ok_or(KernelErrorCode::InvalidField)?
             == 0;
-        if preview {
-            return Ok(msg_out("PREVIEW approval.decide", false));
-        }
-        let gen_ep = self.state.storage.blk_store.gen_epoch();
-        let dec = self.state.async_approvals.decide(
-            id,
-            approve,
-            gen_ep,
-            ctx.policy_epoch,
-            ctx.now_tick,
-        )?;
-        Ok(fmt_msg_u64(
-            "ASYNC APPROVAL id=",
-            dec.id,
-            if dec.approved { " APPROVED" } else { " DENIED" },
-        ))
+        let (p, v, s) = if preview {
+            ("PREVIEW approval.decide", id, "")
+        } else {
+            let gen_ep = self.state.storage.blk_store.gen_epoch();
+            let dec = self.state.async_approvals.decide(
+                id,
+                approve,
+                gen_ep,
+                ctx.policy_epoch,
+                ctx.now_tick,
+            )?;
+            (
+                "ASYNC APPROVAL id=",
+                dec.id,
+                if dec.approved { " APPROVED" } else { " DENIED" },
+            )
+        };
+        Ok(if preview {
+            msg_out(p, false)
+        } else {
+            fmt_msg_u64(p, v, s)
+        })
     }
 
     fn handle_notify_dismiss(
@@ -102,7 +110,7 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let id = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(0) as u32;
+        let id = read_arg_u64_or(ctx.wire_args, 1, 0)? as u32;
         if preview {
             return Ok(msg_out("PREVIEW notify.dismiss", false));
         }
@@ -134,9 +142,9 @@ impl ExtendedMutHandler<'_> {
         }
         msg_out(
             if persist {
-                "settings saved"
+                "settings live (persist queued)"
             } else {
-                "settings live"
+                "settings live (ephemeral)"
             },
             !preview,
         )
@@ -177,13 +185,14 @@ impl ExtendedMutHandler<'_> {
             next.canvas_ratio_permille = v;
         }
         if let Some(i) = read_choice_arg(ctx.wire_args, 5, "on|off")? {
-            if i == 0 {
-                next.flags |= SETTINGS_FLAG_COMPACT_AGENT_OUTPUT;
+            let on = i == 0;
+            next.flags = if on {
+                next.flags | SETTINGS_FLAG_COMPACT_AGENT_OUTPUT
             } else {
-                next.flags &= !SETTINGS_FLAG_COMPACT_AGENT_OUTPUT;
-            }
+                next.flags & !SETTINGS_FLAG_COMPACT_AGENT_OUTPUT
+            };
         }
-        let persist = read_arg_bool(ctx.wire_args, 6)?.unwrap_or(false);
+        let persist = read_arg_bool_or(ctx.wire_args, 6, false)?;
         Ok(self.commit_settings_outcome(&next, preview, persist))
     }
 
@@ -196,8 +205,8 @@ impl ExtendedMutHandler<'_> {
         if self.state.partitions.is_trusted_modal_exclusive() {
             return Err(KernelErrorCode::PermissionDenied);
         }
-        let mut word = self.state.config.settings.appearance_word();
-        let w = ctx.wire_args;
+        let mut w = self.state.config.settings.appearance_word();
+        let wa = ctx.wire_args;
         const BOUNDS: [(u16, u16); 5] = [(0, 0), (500, 1000), (0, 4), (0, 12), (1000, 1500)];
         const MASKS: [u16; 5] = [0x03, 0x07, 0x1F, 0x3FF, 0xFFF];
         const fn row(
@@ -231,52 +240,38 @@ impl ExtendedMutHandler<'_> {
             let fid = (r & 7) as u16;
             let (lo, hi) = BOUNDS[((r >> 4) & 7) as usize];
             let off = ((r >> 19) & 0xFF) as usize;
-            let raw_len = ((r >> 27) & 0x1F) as usize;
-            let len = match raw_len {
+            let len = match ((r >> 27) & 0x1F) as usize {
                 31 => 33,
                 30 => 60,
                 v => v,
             };
-            let raw = if len == 0 {
-                read_range_u16_opt(w, fid, lo, hi)?
+            let Some(raw) = (if len == 0 {
+                read_range_u16_opt(wa, fid, lo, hi)?
             } else {
-                let ch = os_abi::utf8::str_from_fixed(&APPEARANCE_CHOICES.as_bytes()[off..], len);
-                read_choice_arg(w, fid, ch)?.map(|i| i as u16)
-            };
-            let Some(raw) = raw else {
+                read_choice_arg(
+                    wa,
+                    fid,
+                    os_abi::utf8::str_from_fixed(&APPEARANCE_CHOICES.as_bytes()[off..], len),
+                )?
+                .map(|i| i as u16)
+            }) else {
                 continue;
             };
             let shift = (r >> 7) & 0x3F;
-            let mode = (r >> 13) & 7;
             let mask = u64::from(MASKS[((r >> 16) & 7).min(4) as usize]);
-            let val = match mode {
-                1 => {
-                    if (raw & 3) != 0 {
-                        return Err(KernelErrorCode::InvalidField);
-                    }
-                    u64::from(raw >> 2)
-                }
-                2 => {
-                    let delta = raw.saturating_sub(lo);
-                    let q = delta / 25;
-                    if q * 25 != delta {
-                        return Err(KernelErrorCode::InvalidField);
-                    }
-                    u64::from(q)
-                }
-                3 => {
-                    let smooth = u64::from(raw >= 3);
-                    let shape = u64::from(if raw >= 3 { raw - 3 } else { raw });
-                    shape | (smooth << 2)
-                }
+            let val = match (r >> 13) & 7 {
+                1 if (raw & 3) == 0 => u64::from(raw >> 2),
+                2 if (raw - lo) % 25 == 0 => u64::from((raw - lo) / 25),
+                1 | 2 => return Err(KernelErrorCode::InvalidField),
+                3 => u64::from(if raw >= 3 { (raw - 3) | 4 } else { raw }),
                 4 => u64::from(PAD[(raw as usize).min(2)]),
                 _ => u64::from(raw.saturating_sub(lo)),
             };
-            word = (word & !(mask << shift)) | ((val & mask) << shift);
+            w = (w & !(mask << shift)) | ((val & mask) << shift);
         }
-        let persist = read_arg_bool(w, 6)?.unwrap_or(false);
+        let persist = read_arg_bool_or(wa, 6, false)?;
         let mut next = self.state.config.settings;
-        next.set_appearance_word(word);
+        next.set_appearance_word(w);
         Ok(self.commit_settings_outcome(&next, preview, persist))
     }
 
@@ -285,7 +280,7 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let persist = read_arg_bool(ctx.wire_args, 1)?.unwrap_or(false);
+        let persist = read_arg_bool_or(ctx.wire_args, 1, false)?;
         if !preview {
             self.commit_settings(&SystemSettingsBlob::DEFAULT_SEALED, true, persist);
         }
@@ -343,7 +338,7 @@ impl ExtendedMutHandler<'_> {
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
         let next_p = read_choice_arg(ctx.wire_args, 1, SCHED_CHOICES)?
             .ok_or(KernelErrorCode::InvalidField)? as u8;
-        let persist = read_arg_bool(ctx.wire_args, 2)?.unwrap_or(false);
+        let persist = read_arg_bool_or(ctx.wire_args, 2, false)?;
         if !preview {
             let mut next = self.state.config.settings;
             next.sched_profile = next_p;

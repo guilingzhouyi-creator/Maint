@@ -208,25 +208,9 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         self.insert_at_free(contract, p8)
     }
 
-    /// Pure monotonic-upgrade invariant check shared by `upgrade_contract` and bounded Kani proofs:
-    /// requires strictly greater `contract_version`, never lowers `required_tier`, and never widens
-    /// `effect_mask` bits.
-    pub const fn verify_upgrade_monotonic(
-        old: &IdlOpContract,
-        next: &IdlOpContract,
-    ) -> Result<(), KernelErrorCode> {
-        if next.contract_version <= old.contract_version {
-            return Err(KernelErrorCode::StalePolicyEpoch);
-        }
-        if next.required_tier < old.required_tier || (next.effect_mask.0 & !old.effect_mask.0) != 0
-        {
-            return Err(KernelErrorCode::PolicyDowngradeDenied);
-        }
-        Ok(())
-    }
-
     /// Dynamically upgrade an existing contract (`contract_version` strictly monotonic; forbids
-    /// silent privilege escalation: cannot lower `required_tier` or widen `effect_mask` bits).
+    /// silent privilege escalation: cannot lower `required_tier`, relax `required_cap_rights`,
+    /// strip approval, widen `effect_mask`, or mutate wire `prim_type` on existing `field_id`).
     pub fn upgrade_contract(&mut self, contract: IdlOpContract) -> Result<usize, KernelErrorCode> {
         contract.validate()?;
         for i in self.occupied.iter() {

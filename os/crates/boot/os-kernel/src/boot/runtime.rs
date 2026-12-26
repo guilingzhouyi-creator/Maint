@@ -2,6 +2,12 @@
 //! `KernelState`, `PreAuthLaneTable`, `FixedBufTable`, `DriverAuthorityTable`, `AccelAuthorityTable`,
 //! `DriverPassthroughTable`, `DeviceInventoryTable`, `FirmwareInventoryTable`, `MemoryCommitController`,
 //! `ProcessArena`, `ThreadArena`, and `CoreTopologyTable` (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//!
+//! Responsibilities:
+//! - Enforces zero-heap, fail-closed syscall dispatch across capability, driver, memory, and scheduler tables.
+//! - Keeps domain cascade teardown (`teardown_domain_cascade`) atomic and bounded.
+//! - Isolates architecture-specific primitives behind [`ArchPort`].
+//! - Preserves exact compile-time ABI layouts with zero `.data` bloat.
 
 use os_abi::arch_port::ArchPort;
 use os_abi::error::KernelErrorCode;

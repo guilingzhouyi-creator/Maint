@@ -3,7 +3,7 @@
 
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::{CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW};
-use os_abi::constants::{DOMAIN_GOV, IDL_CONTRACT_REQUIRES_APPROVAL};
+use os_abi::constants::DOMAIN_GOV;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness};
 use os_abi::stream_abi::STREAM_FLAG_RERENDER_EPOCH;
@@ -32,12 +32,7 @@ impl SysdRuntimeState {
         let (caller_slot, caller_gen) = (c.slot_idx, c.generation);
         let mut dyn_view = None;
         let Some(req) = self
-            .open_client_portal(
-                primary_portal,
-                caller_slot,
-                hdr.portal_user_va,
-                &mut dyn_view,
-            )
+            .open_client_portal(primary_portal, caller_slot, &mut dyn_view)
             .map(|p| p.with_regions(|r| *r.ipc_req))
         else {
             return;
@@ -45,10 +40,7 @@ impl SysdRuntimeState {
         let is_cancel = (req.request_flags & CONSOLE_IPC_FLAG_CANCEL_JOB) != 0;
         let is_preview = !is_cancel && (req.request_flags & CONSOLE_IPC_FLAG_PREVIEW) != 0;
         let wire_len = usize::from(req.wire_len).min(req.wire_args.len());
-        let is_t2 = self
-            .registry
-            .lookup_by_id(req.domain_id, req.operation_id)
-            .is_some_and(|c| (c.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0);
+        let is_t2 = self.t2_routes.has_route(req.domain_id, req.operation_id);
         let rw_modal = !is_preview
             && crate::boot::services::mount_args_need_rw_approval(
                 req.domain_id,
@@ -123,12 +115,19 @@ impl SysdRuntimeState {
         });
         self.storage.drain_pending_blk_op(primary_portal);
         self.storage.flush_pending_watch(primary_portal);
+        let target_ep = self.config.settings.settings_epoch;
         let persisted_ok = if self.config.take_dirty_persist() {
-            crate::storage::blk_transport::persist_system_settings(
+            let ok = crate::storage::blk_transport::persist_system_settings(
                 primary_portal,
                 &mut self.storage,
                 &self.config.settings,
-            )
+            );
+            if ok {
+                self.config.mark_persisted(target_ep);
+            } else {
+                self.config.mark_persist_failed();
+            }
+            ok
         } else {
             false
         };
@@ -153,45 +152,24 @@ impl SysdRuntimeState {
         self.execute_pending_session_action(primary_portal, hdr);
     }
 
-    pub(crate) fn client_portal_va(slot_idx: u16, primary_va: u64) -> u64 {
-        if slot_idx == 1 {
-            primary_va
-        } else {
-            os_abi::constants::KERN_RING1_CLIENT_PORTAL_BASE_VA.wrapping_add(
-                u64::from(slot_idx)
-                    .wrapping_mul(os_abi::constants::KERN_RING1_CLIENT_PORTAL_STRIDE),
-            )
-        }
-    }
-
     #[inline(never)]
     pub(crate) fn open_client_portal<'a>(
         &self,
         primary: &'a mut Ring1PortalView,
         slot_idx: u16,
-        primary_va: u64,
         scratch: &'a mut Option<Ring1PortalView>,
     ) -> Option<&'a mut Ring1PortalView> {
-        if slot_idx <= 1 {
+        if slot_idx == 1 {
             return Some(primary);
         }
-        *scratch = self.open_mapped_secondary_portal(slot_idx, primary_va);
-        scratch.as_mut()
-    }
-
-    pub(crate) fn open_mapped_secondary_portal(
-        &self,
-        slot_idx: u16,
-        primary_va: u64,
-    ) -> Option<Ring1PortalView> {
-        if slot_idx <= 1
-            || slot_idx >= 16
-            || (self.mapped_secondary_slots_mask & (1u16 << slot_idx)) == 0
-        {
+        if slot_idx >= 16 || (self.mapped_secondary_slots_mask & (1u16 << slot_idx)) == 0 {
             return None;
         }
-        let va = Self::client_portal_va(slot_idx, primary_va);
-        Ring1PortalView::from_user_va(va).ok()
+        let va = os_abi::constants::KERN_RING1_CLIENT_PORTAL_BASE_VA.wrapping_add(
+            u64::from(slot_idx).wrapping_mul(os_abi::constants::KERN_RING1_CLIENT_PORTAL_STRIDE),
+        );
+        *scratch = Ring1PortalView::from_user_va(va).ok();
+        scratch.as_mut()
     }
 
     #[inline(never)]
@@ -201,7 +179,7 @@ impl SysdRuntimeState {
             if s.desktop.active {
                 Some(s.desktop)
             } else {
-                s.first_active_console()
+                s.active_console()
             }
         })?;
         Some((c.slot_idx, c.pid, c.generation, c.is_windowed))
@@ -211,16 +189,13 @@ impl SysdRuntimeState {
     pub(crate) fn sync_focused_client_heartbeat(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
         slot_idx: u16,
         pid: u16,
         generation: u32,
         now_tick: Option<u64>,
     ) -> (u64, Option<os_svc_governance::RenderWatchdogDirective>) {
         let mut dyn_view = None;
-        let Some(target) =
-            self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dyn_view)
-        else {
+        let Some(target) = self.open_client_portal(portal, slot_idx, &mut dyn_view) else {
             return (self.hot.observed_l0_frames, None);
         };
         let (l0_frames, render_ep, directive) = target.with_regions(|r| {

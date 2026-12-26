@@ -11,10 +11,7 @@ use os_abi::constants::IDL_CONTRACT_LOCAL_RING2;
 use os_abi::idl::{IdlCell, IdlResultTable};
 use os_abi::operation_abi::{CatalogEntryState, DataFreshness};
 use os_abi::stream_abi::StreamOriginBadge;
-use os_abi::units::{
-    ByteFormatStyle, bytes_styled_width, duration_human_width, format_bytes_dual_parts,
-    format_duration_human,
-};
+use os_abi::units::{ByteFormatStyle, format_bytes_dual_parts, format_duration_human};
 use os_abi::utf8::str_from_fixed;
 
 use crate::render::terminal_grid::TerminalGridSoA;
@@ -66,6 +63,29 @@ pub fn utf8_char_count(s: &str) -> usize {
     n
 }
 
+/// Write `|`-delimited column header labels into `grid` using `layout`.
+#[cfg_attr(target_os = "none", inline(never))]
+pub(crate) fn write_pipe_headers<const COLS: usize, const ROWS: usize, const CELLS: usize>(
+    grid: &mut TerminalGridSoA<COLS, ROWS, CELLS>,
+    row: usize,
+    layout: &ViewportColumnLayout,
+    headers_pipe: &str,
+) {
+    let bytes = headers_pipe.as_bytes();
+    let (mut i, mut start) = (0usize, 0usize);
+    while start <= bytes.len() && i < layout.col_count {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'|' {
+            end += 1;
+        }
+        let label = headers_pipe.get(start..end).unwrap_or("");
+        let (st, wd) = (layout.starts[i], layout.widths[i]);
+        write_fitted(grid, row, st, wd, label, PAL_TOK_TYPE, PAL_BG);
+        i += 1;
+        start = end + 1;
+    }
+}
+
 /// Write `text` clipped cleanly to `max_cols`, emitting `..` ONLY when genuine truncation occurs.
 #[inline(never)]
 pub fn write_fitted<const COLS: usize, const ROWS: usize, const CELLS: usize>(
@@ -101,13 +121,11 @@ pub fn write_fitted<const COLS: usize, const ROWS: usize, const CELLS: usize>(
     let _ = grid.write_str_at(row, c2, "..", PAL_TOK_MUTED, bg);
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn cell_display_width(cell: IdlCell, style: ByteFormatStyle) -> usize {
-    match cell {
-        IdlCell::Bytes(v) => bytes_styled_width(v, style),
-        IdlCell::DurationSecs(v) if style != ByteFormatStyle::Raw => duration_human_width(v),
-        _ => cell.display_width(),
-    }
+    let mut tmp = [0u8; 48];
+    let (s, _) = format_cell_colored(cell, style, &mut tmp);
+    utf8_char_count(s)
 }
 
 #[cfg_attr(not(target_os = "none"), inline)]
@@ -125,7 +143,7 @@ pub(crate) fn format_cell_colored(
         IdlCell::Text(_, _) => PAL_TOK_STRING,
     };
     let n = match cell {
-        IdlCell::Bytes(v) => os_abi::units::format_bytes_styled(v, style, buf, 0),
+        IdlCell::Bytes(v) => format_bytes_dual_parts(v, style, buf, 0).1,
         IdlCell::DurationSecs(v) if style != ByteFormatStyle::Raw => {
             format_duration_human(v, buf, 0)
         }
@@ -143,27 +161,29 @@ fn write_cell_styled<const COLS: usize, const ROWS: usize, const CELLS: usize>(
     cell: IdlCell,
     style: ByteFormatStyle,
 ) {
-    if let IdlCell::Bytes(v) = cell {
-        let eff = if style.is_dual() && bytes_styled_width(v, style) > max_cols {
-            style.compact_fallback()
-        } else {
-            style
-        };
-        let mut tmp = [0u8; 48];
-        let (prim_end, total_end) = format_bytes_dual_parts(v, eff, &mut tmp, 0);
+    let mut tmp = [0u8; 48];
+    let (s, pal) = if let IdlCell::Bytes(v) = cell {
+        let (mut prim_end, mut total_end) = format_bytes_dual_parts(v, style, &mut tmp, 0);
+        if style.is_dual() && total_end > max_cols {
+            (prim_end, total_end) =
+                format_bytes_dual_parts(v, style.compact_fallback(), &mut tmp, 0);
+        }
         if total_end > prim_end && total_end <= max_cols {
-            let p = str_from_fixed(&tmp, prim_end);
-            let c2 = grid.write_str_at(row, col, p, PAL_TOK_NUMBER, PAL_BG);
+            let c2 = grid.write_str_at(
+                row,
+                col,
+                str_from_fixed(&tmp, prim_end),
+                PAL_TOK_NUMBER,
+                PAL_BG,
+            );
             let tail = core::str::from_utf8(&tmp[prim_end..total_end]).unwrap_or("");
             let _ = grid.write_str_at(row, c2, tail, PAL_TOK_MUTED, PAL_BG);
             return;
         }
-        let s = str_from_fixed(&tmp, total_end);
-        write_fitted(grid, row, col, max_cols, s, PAL_TOK_NUMBER, PAL_BG);
-        return;
-    }
-    let mut tmp = [0u8; 48];
-    let (s, pal) = format_cell_colored(cell, style, &mut tmp);
+        (str_from_fixed(&tmp, total_end), PAL_TOK_NUMBER)
+    } else {
+        format_cell_colored(cell, style, &mut tmp)
+    };
     write_fitted(grid, row, col, max_cols, s, pal, PAL_BG);
 }
 
@@ -186,6 +206,16 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.render_table_with_status_and_provenance(table, 0, freshness, badge);
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn finish_ring1_render(&mut self, status: u16) {
+        if status != 0 {
+            self.render_error_card_for_status(status);
+        }
+        self.set_last_cmd_ok(status == 0);
+        self.finish_active_job(i32::from(status));
+        self.advance_to_new_prompt();
+    }
+
     /// Render a Ring 1-delivered [`IdlResultTable`] preserving exact wire `status` on active job
     /// completion and emitting explicit zero-row sample semantics when `table.row_count == 0`.
     pub fn render_table_with_status_and_provenance(
@@ -196,20 +226,22 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         badge: StreamOriginBadge,
     ) {
         self.render_table_inner(table, Some((freshness, badge)));
-        if table.row_count == 0 && status == 0 {
-            let title = table.title_str().as_bytes();
-            let hint = if os_abi::utf8::contains_ascii_ci(title, b"PROCESS")
-                || os_abi::utf8::contains_ascii_ci(title, b"SCHED")
-            {
-                "0 matches in this sample (running = executing, runnable = ready to run)"
+        if status == 0 {
+            if table.row_count > 0 {
+                self.render_table_chart_addon(table);
             } else {
-                "0 matches in this sample"
-            };
-            self.push_status_line(hint, PAL_TOK_MUTED);
+                let title = table.title_str().as_bytes();
+                let hint = if os_abi::utf8::contains_ascii_ci(title, b"PROCESS")
+                    || os_abi::utf8::contains_ascii_ci(title, b"SCHED")
+                {
+                    "0 matches in this sample (running = executing, runnable = ready to run)"
+                } else {
+                    "0 matches in this sample"
+                };
+                self.push_status_line(hint, PAL_TOK_MUTED);
+            }
         }
-        self.set_last_cmd_ok(status == 0);
-        self.finish_active_job(i32::from(status));
-        self.advance_to_new_prompt();
+        self.finish_ring1_render(status);
     }
 
     /// Render a Ring 1-delivered single-line notice or error with its provenance badge.
@@ -238,9 +270,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let _ = self
             .grid
             .write_str_at(row, pfx_col.saturating_add(1), text, msg_fg, PAL_BG);
-        self.set_last_cmd_ok(status == 0);
-        self.finish_active_job(i32::from(status));
-        self.advance_to_new_prompt();
+        self.finish_ring1_render(status);
     }
 
     #[inline(never)]
@@ -312,56 +342,34 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
         }
         let vc = self.grid.visible_cols();
-        let total_nat = nat_w[..n_cols].iter().sum::<usize>() + 2 * n_cols.saturating_sub(1);
         let layout = if n_cols == 3 {
-            let w0 = nat_w[0].max(min_w[0]).saturating_add(4).min(34);
-            let w1 = nat_w[1].max(min_w[1]).saturating_add(4).min(40);
-            let s1 = w0 + 2;
-            let s2 = s1 + w1 + 2;
-            let w2 = vc.saturating_sub(s2).max(8);
-            ViewportColumnLayout {
-                col_count: 3,
-                widths: [w0, w1, w2, 0, 0, 0, 0, 0],
-                starts: [0, s1, s2, 0, 0, 0, 0, 0],
+            ViewportColumnLayout::compute_kv_three_col(
+                vc,
+                2,
+                [min_w[0], min_w[1], min_w[2]],
+                [nat_w[0], nat_w[1], nat_w[2]],
+            )
+        } else {
+            let mut total_nat = 2 * n_cols.saturating_sub(1);
+            for &w in &nat_w[..n_cols] {
+                total_nat = total_nat.saturating_add(w);
             }
-        } else if total_nat >= vc {
-            let mask = if text_mask != 0 {
+            let last = n_cols - 1;
+            let fallback_mask = if text_mask != 0 {
                 text_mask
             } else {
-                1u8 << (n_cols - 1)
+                1u8 << last
             };
-            ViewportColumnLayout::compute(vc, 2, &min_w[..n_cols], &nat_w[..n_cols], mask)
-        } else {
-            let (mut widths, mut starts) = ([0usize; 8], [0usize; 8]);
-            let (mut rem, last) = (vc.saturating_sub(total_nat), n_cols - 1);
-            for i in 0..n_cols {
-                let add = if i < last {
-                    (if (text_mask & (1u8 << i)) != 0 { 3 } else { 2 }).min(rem)
-                } else {
-                    0
-                };
-                rem = rem.saturating_sub(add);
-                widths[i] = nat_w[i].saturating_add(add);
-            }
-            if (text_mask & (1u8 << last)) != 0
-                && (nat_w[last] >= 18
-                    || matches!(
-                        cols[last].title_str(),
-                        "SUMMARY" | "COMMAND" | "DETAILS" | "PATH" | "DOMAIN" | "MESSAGE"
-                    ))
+            let (eff_vc, mask) = if total_nat >= vc {
+                (vc, fallback_mask)
+            } else if (text_mask & (1u8 << last)) != 0
+                && (nat_w[last] >= 18 || cols[last].min_width >= 16)
             {
-                widths[last] = widths[last].saturating_add(rem);
-            }
-            let mut cur = 0usize;
-            for i in 0..n_cols {
-                starts[i] = cur;
-                cur = cur.saturating_add(widths[i]).saturating_add(2);
-            }
-            ViewportColumnLayout {
-                col_count: n_cols,
-                widths,
-                starts,
-            }
+                (vc, 1u8 << last)
+            } else {
+                (total_nat.saturating_add(n_cols * 2).min(vc), text_mask)
+            };
+            ViewportColumnLayout::compute(eff_vc, 2, &min_w[..n_cols], &nat_w[..n_cols], mask)
         };
 
         let hdr_row = self.newline_scrolled();
@@ -408,6 +416,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 .grid
                 .write_str_at(hdr_row, cx, col_desc.title_str(), PAL_TOK_TYPE, PAL_BG);
         }
+        let mut tmp = [0u8; 48];
         for r in 0..usize::from(table.row_count) {
             let Some(cells) = table.row_slice(r) else {
                 break;
@@ -418,7 +427,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 if i > 0 {
                     x = self.grid.write_str_at(vr, x, " ", PAL_TOK_MUTED, PAL_BG);
                 }
-                let mut tmp = [0u8; 48];
                 let (s, pal) = format_cell_colored(*cell, ByteFormatStyle::Compact, &mut tmp);
                 x = self.grid.write_str_at(vr, x, s, pal, PAL_BG);
             }

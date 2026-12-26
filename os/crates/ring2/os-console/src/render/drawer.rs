@@ -1,5 +1,9 @@
 //! Interactive completion, F1 schema help, Ctrl+P preview, and paste-staging drawer rendering
 //! for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//!
+//! Overlay restoration contract:
+//! - Downward drawers clear strictly bounded scroll rows without touching the bottom status bar.
+//! - Upward overlays snapshot and restore displaced rows cell-for-cell on dismissal.
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::color_abi::{
@@ -8,6 +12,7 @@ use os_abi::color_abi::{
 };
 use os_abi::locale_abi::{MSG_OVERFLOW_WARN, english_default_message};
 use os_abi::utf8::str_from_fixed;
+use os_gfx_raster::resolve_accessible_fg;
 
 use crate::completion::draft_drawer::ActiveDrawer;
 use crate::completion::schema_complete::CompletionKind;
@@ -18,6 +23,7 @@ use crate::session::interactive_console::InteractiveConsole;
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn clear_downward_drawer(&mut self, r: usize) {
         let prev = usize::from(self.listview_drawn_rows);
         let vr = self.grid.scroll_rows();
@@ -29,6 +35,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.listview_drawn_rows = 0;
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn restore_drawer_overlay(&mut self) {
         let saved_cnt = usize::from(self.drawer_overlay_rows).min(6);
         let vc = self.grid.visible_cols().min(COLS);
@@ -100,56 +107,47 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         need_rows: usize,
         use_upward: bool,
     ) {
-        if use_upward {
+        let (base, row_end, prev_down) = if use_upward {
             if !self.drawer_upward && self.listview_drawn_rows > 0 {
                 self.clear_downward_drawer(r);
             }
-            let base = self.sync_upward_overlay(need_rows);
-            let cap = usize::from(self.drawer_overlay_rows);
-            let next_drawn = if self.draft.overflowed && cap > 0 {
-                let e = self.grid.write_str_at(
-                    base,
-                    2,
-                    english_default_message(MSG_OVERFLOW_WARN),
-                    PAL_TOK_ERROR,
-                    PAL_BG,
-                );
-                self.grid.clear_row_tail(base, e, PAL_BG);
-                1
-            } else {
-                self.paint_active_drawer(base, base + cap)
-            };
-            self.listview_drawn_rows = next_drawn as u8;
-            return;
-        }
-        let prev_down = if self.drawer_upward || self.drawer_overlay_rows > 0 {
-            self.restore_drawer_overlay();
-            0
+            let b = self.sync_upward_overlay(need_rows);
+            (b, b + usize::from(self.drawer_overlay_rows), 0usize)
         } else {
-            usize::from(self.listview_drawn_rows)
+            let pd = if self.drawer_upward || self.drawer_overlay_rows > 0 {
+                self.restore_drawer_overlay();
+                0
+            } else {
+                usize::from(self.listview_drawn_rows)
+            };
+            (r + 1, vr, pd)
         };
-        let next_drawn = if self.draft.overflowed && r + 1 < vr {
+        let next_drawn = if self.draft.overflowed && base < row_end {
             let e = self.grid.write_str_at(
-                r + 1,
+                base,
                 2,
                 english_default_message(MSG_OVERFLOW_WARN),
                 PAL_TOK_ERROR,
                 PAL_BG,
             );
-            self.grid.clear_row_tail(r + 1, e, PAL_BG);
+            self.grid.clear_row_tail(base, e, PAL_BG);
             1
         } else {
-            self.paint_active_drawer(r + 1, vr)
+            self.paint_active_drawer(base, row_end)
         };
-        let mut clear_i = next_drawn;
-        while clear_i < prev_down && r + 1 + clear_i < vr {
-            self.grid.clear_row(r + 1 + clear_i, PAL_BG);
-            clear_i += 1;
+        for clear_i in next_drawn..prev_down {
+            if r + 1 + clear_i < vr {
+                self.grid.clear_row(r + 1 + clear_i, PAL_BG);
+            }
         }
         self.listview_drawn_rows = next_drawn as u8;
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn paint_active_drawer(&mut self, base_row: usize, row_end: usize) -> usize {
+        if self.cmd_palette.open {
+            return self.paint_cmd_palette_drawer(base_row, row_end);
+        }
         match self.draft.drawer {
             ActiveDrawer::CandidateList { selected, count } => {
                 self.paint_candidate_rows(base_row, row_end, selected, count, true)
@@ -251,18 +249,26 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             draw_r,
             2,
             if is_selected { "> " } else { "  " },
-            PAL_PROMPT_OK,
+            resolve_accessible_fg(PAL_PROMPT_OK, bg),
             bg,
         );
         let verb_w = 22usize.min(vc.saturating_sub(6));
-        let item_pal = match kind {
-            CompletionKind::Verb => PAL_LIST_FG,
-            CompletionKind::FlagName => PAL_TOK_PARAM,
-            CompletionKind::FlagValue => PAL_TOK_STRING,
-            CompletionKind::PipeStage => PAL_TOK_COMMAND,
-            CompletionKind::PipeArg => PAL_TOK_TYPE,
-        };
-        write_fitted(&mut self.grid, draw_r, 4, verb_w, item, item_pal, bg);
+        const ITEM_PALS: [u8; 5] = [
+            PAL_LIST_FG,
+            PAL_TOK_PARAM,
+            PAL_TOK_STRING,
+            PAL_TOK_COMMAND,
+            PAL_TOK_TYPE,
+        ];
+        write_fitted(
+            &mut self.grid,
+            draw_r,
+            4,
+            verb_w,
+            item,
+            resolve_accessible_fg(ITEM_PALS[kind as usize], bg),
+            bg,
+        );
         let mut col = 4 + verb_w + 1;
         if kind != CompletionKind::Verb {
             let rem = vc.saturating_sub(col);
@@ -291,9 +297,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut bp = copy_ascii_at(&mut bbuf, 0, "[");
         bp = copy_ascii_at(&mut bbuf, bp, badge);
         bp = copy_ascii_at(&mut bbuf, bp, "]");
-        let _ = self
-            .grid
-            .write_str_at(draw_r, col, str_from_fixed(&bbuf, bp), bpal, bg);
+        let _ = self.grid.write_str_at(
+            draw_r,
+            col,
+            str_from_fixed(&bbuf, bp),
+            resolve_accessible_fg(bpal, bg),
+            bg,
+        );
         col += 10;
         if col + 8 >= vc {
             return;
@@ -316,7 +326,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 col,
                 rem,
                 entry.summary_str(),
-                PAL_TOK_MUTED,
+                resolve_accessible_fg(PAL_TOK_MUTED, bg),
                 bg,
             );
         }
@@ -332,12 +342,17 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let vc = self.grid.visible_cols();
         if vc > p + 2 {
             let bg = if sel { PAL_LIST_SEL_BG } else { PAL_BG };
-            let _ =
-                self.grid
-                    .write_str_at(row, vc - p - 1, str_from_fixed(&b, p), PAL_TOK_MUTED, bg);
+            let _ = self.grid.write_str_at(
+                row,
+                vc - p - 1,
+                str_from_fixed(&b, p),
+                resolve_accessible_fg(PAL_TOK_MUTED, bg),
+                bg,
+            );
         }
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     fn paint_notice_line(&mut self, row: usize, prefix: &str, val: u64, suffix: &str) -> usize {
         let mut b = [0u8; 96];
         let mut p = copy_ascii_at(&mut b, 0, prefix);

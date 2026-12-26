@@ -4,33 +4,32 @@
 //! - Zero Ring 1 governance/storage dependencies and zero access to `ConsoleShmPortal`.
 //! - Drives OASIS VirtIO 1.2 Modern PCI MMIO hardware directly via `os_drv_block::VirtioBlkModernTransport`
 //!   with `VIRTIO_F_ACCESS_PLATFORM` (mandatory VT-d IOVA translation) and `IsolatedBlockDomain`.
-//! - Serves `BlkDrvPortal` block requests from Ring 1 `SYSD.ELF` over dedicated 8 KiB SHM.
+//! - Implements [`os_abi::ports::DriverHostPort`] via [`BlkDrvHostState`] and serves `BlkDrvPortal`
+//!   block requests from Ring 1 `SYSD.ELF` over dedicated 8 KiB SHM.
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
 mod dma_window;
+pub mod io_loop;
 
 use core::sync::atomic::{Ordering, fence};
 
 use os_abi::arch_port::IommuDomainId;
 use os_abi::blkdrv_shm::{
-    BLKDRV_PORTAL_MAGIC, BLKDRV_REQ_FAULT_INJECT, BLKDRV_REQ_FLUSH, BLKDRV_REQ_QUIESCE,
-    BLKDRV_REQ_READ, BLKDRV_REQ_WRITE, BLKDRV_SHM_BYTES, BLKDRV_SHM_DATA_OFF, BLKDRV_STATE_READY,
-    BLKPORTAL_OFF_ABI_VER, BLKPORTAL_OFF_BAR_LEN, BLKPORTAL_OFF_BAR_VA, BLKPORTAL_OFF_COMMON_OFF,
-    BLKPORTAL_OFF_COMPLETED_OPS, BLKPORTAL_OFF_DEVICE_OFF, BLKPORTAL_OFF_DMA_IOVA,
-    BLKPORTAL_OFF_DMA_VA, BLKPORTAL_OFF_DRIVER_READY, BLKPORTAL_OFF_GRANT_EPOCH,
-    BLKPORTAL_OFF_MAGIC, BLKPORTAL_OFF_NOTIFY_MULT, BLKPORTAL_OFF_NOTIFY_OFF,
-    BLKPORTAL_OFF_REQ_EPOCH, BLKPORTAL_OFF_REQ_LBA, BLKPORTAL_OFF_REQ_LEN, BLKPORTAL_OFF_REQ_OP,
-    BLKPORTAL_OFF_REQ_SEQ, BLKPORTAL_OFF_RESP_EPOCH, BLKPORTAL_OFF_RESP_SEQ,
-    BLKPORTAL_OFF_RESP_STATUS, BLKPORTAL_OFF_SECTOR_BYTES, BLKPORTAL_OFF_STATE,
-    BLKPORTAL_OFF_SUPPORTS_FLUSH, BLKPORTAL_OFF_TOTAL_SECTORS,
+    BLKDRV_PORTAL_MAGIC, BLKDRV_SHM_BYTES, BLKDRV_STATE_READY, BLKPORTAL_OFF_ABI_VER,
+    BLKPORTAL_OFF_BAR_LEN, BLKPORTAL_OFF_BAR_VA, BLKPORTAL_OFF_COMMON_OFF,
+    BLKPORTAL_OFF_DEVICE_OFF, BLKPORTAL_OFF_DMA_IOVA, BLKPORTAL_OFF_DMA_VA,
+    BLKPORTAL_OFF_DRIVER_READY, BLKPORTAL_OFF_GRANT_EPOCH, BLKPORTAL_OFF_MAGIC,
+    BLKPORTAL_OFF_NOTIFY_MULT, BLKPORTAL_OFF_NOTIFY_OFF, BLKPORTAL_OFF_SECTOR_BYTES,
+    BLKPORTAL_OFF_STATE, BLKPORTAL_OFF_SUPPORTS_FLUSH, BLKPORTAL_OFF_TOTAL_SECTORS,
 };
 use os_abi::block_abi::{BlockTransportPort, MmioWidth, MmioWindowPort};
 use os_abi::constants::{ABI_VERSION, KERN_DRV_BLK_SHM_VA};
 use os_abi::device_abi::DriverClassId;
 use os_abi::error::KernelErrorCode;
+use os_abi::ports::DriverHostPort;
 use os_arch_x86_64::CheckedMmioWindow;
 use os_drv_block::{
     IsolatedBlockDomain, VIRTQ_MIN_DMA_BYTES, VirtioBlkBarLayout, VirtioBlkModernTransport,
@@ -38,52 +37,14 @@ use os_drv_block::{
 use os_user_rt::{sys_exit_console, sys_wait_notify};
 
 use crate::dma_window::WindowDmaRegion;
-
-const UNMAPPED_FAULT_PROBE_VA: u64 = 0x0000_0000_0000_1000;
-
-fn copy_sector_shm_to_buf(
-    shm: &CheckedMmioWindow,
-    base_off: usize,
-    dst: &mut [u8; 512],
-) -> Result<(), KernelErrorCode> {
-    let mut i = 0usize;
-    while i < 512 {
-        let w = shm.read(BLKDRV_SHM_DATA_OFF + base_off + i, MmioWidth::U64)?;
-        dst[i..i + 8].copy_from_slice(&w.to_le_bytes());
-        i += 8;
-    }
-    Ok(())
-}
-
-fn copy_sector_buf_to_shm(
-    shm: &CheckedMmioWindow,
-    base_off: usize,
-    src: &[u8; 512],
-) -> Result<(), KernelErrorCode> {
-    let mut i = 0usize;
-    while i < 512 {
-        let w = u64::from_le_bytes([
-            src[i],
-            src[i + 1],
-            src[i + 2],
-            src[i + 3],
-            src[i + 4],
-            src[i + 5],
-            src[i + 6],
-            src[i + 7],
-        ]);
-        shm.write(BLKDRV_SHM_DATA_OFF + base_off + i, MmioWidth::U64, w)?;
-        i += 8;
-    }
-    Ok(())
-}
+pub use crate::io_loop::BlkDrvHostState;
 
 fn init_transport_from_portal(
     shm: &CheckedMmioWindow,
 ) -> Result<
     (
         VirtioBlkModernTransport<CheckedMmioWindow, WindowDmaRegion, 4>,
-        u32,
+        BlkDrvHostState,
     ),
     KernelErrorCode,
 > {
@@ -145,7 +106,11 @@ fn init_transport_from_portal(
         u64::from(BLKDRV_STATE_READY),
     )?;
     fence(Ordering::Release);
-    Ok((transport, grant_epoch))
+    let mut host = BlkDrvHostState::ZERO;
+    host.total_sectors = geom.total_sectors;
+    host.supports_flush = geom.supports_flush;
+    host.init_host(grant_epoch.max(1))?;
+    Ok((transport, host))
 }
 
 /// Safe entry point executed inside isolated CPL3 `BLKDRV.ELF` (`ASID=3`, `ProcessRealm::DriverHost`).
@@ -158,101 +123,15 @@ pub fn run_blkdrv(shm_va: u64) -> ! {
     let Ok(shm) = CheckedMmioWindow::new_checked(base, BLKDRV_SHM_BYTES) else {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     };
-    let Ok((mut transport, my_grant_epoch)) = init_transport_from_portal(&shm) else {
+    let Ok((mut transport, mut host)) = init_transport_from_portal(&shm) else {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     };
 
-    let mut completed_ops = 0u64;
     let mut sector_buf = [0u8; 512];
-
-    // Yield back to Ring 1 `SYSD.ELF` immediately after reporting VirtIO geometry ready.
     let _ = sys_wait_notify(0);
 
     loop {
-        fence(Ordering::Acquire);
-        let req_seq = shm.read(BLKPORTAL_OFF_REQ_SEQ, MmioWidth::U32).unwrap_or(0) as u32;
-        let resp_seq = shm
-            .read(BLKPORTAL_OFF_RESP_SEQ, MmioWidth::U32)
-            .unwrap_or(0) as u32;
-        if req_seq == 0 || req_seq == resp_seq {
-            let _ = sys_wait_notify(0);
-            continue;
-        }
-
-        let req_op = shm.read(BLKPORTAL_OFF_REQ_OP, MmioWidth::U32).unwrap_or(0) as u32;
-        let req_lba = shm.read(BLKPORTAL_OFF_REQ_LBA, MmioWidth::U64).unwrap_or(0);
-        let req_len = shm.read(BLKPORTAL_OFF_REQ_LEN, MmioWidth::U32).unwrap_or(0) as usize;
-        let req_epoch = shm
-            .read(BLKPORTAL_OFF_REQ_EPOCH, MmioWidth::U32)
-            .unwrap_or(0) as u32;
-
-        let res: Result<(), KernelErrorCode> = if req_epoch != my_grant_epoch {
-            Err(KernelErrorCode::OwnerMismatch)
-        } else {
-            match req_op {
-                BLKDRV_REQ_READ | BLKDRV_REQ_WRITE => {
-                    if req_len == 0 || req_len > 4096 || !req_len.is_multiple_of(512) {
-                        Err(KernelErrorCode::InvalidLength)
-                    } else {
-                        let is_write = req_op == BLKDRV_REQ_WRITE;
-                        let mut ok = Ok(());
-                        for s in 0..(req_len / 512) {
-                            let step = if is_write {
-                                copy_sector_shm_to_buf(&shm, s * 512, &mut sector_buf).and_then(
-                                    |()| {
-                                        transport.write_sectors(
-                                            req_lba + s as u64,
-                                            &sector_buf,
-                                            false,
-                                        )
-                                    },
-                                )
-                            } else {
-                                transport
-                                    .read_sectors(req_lba + s as u64, &mut sector_buf)
-                                    .and_then(|()| {
-                                        copy_sector_buf_to_shm(&shm, s * 512, &sector_buf)
-                                    })
-                            };
-                            if let Err(e) = step {
-                                ok = Err(e);
-                                break;
-                            }
-                        }
-                        ok
-                    }
-                }
-                BLKDRV_REQ_FLUSH => transport.flush(),
-                BLKDRV_REQ_QUIESCE => transport.quiesce_and_reset(),
-                BLKDRV_REQ_FAULT_INJECT => {
-                    // Intentional controlled Mode 5 fault-containment probe: dereference an unmapped
-                    // page (`0x1000`) inside isolated `ASID=3` to prove Ring 0 silences PCI Bus Master,
-                    // unmaps VT-d DMA + flushes IOTLB, and lets Ring 1 `SYSD.ELF` restart cleanly.
-                    if let Ok(bad) = CheckedMmioWindow::new_checked(UNMAPPED_FAULT_PROBE_VA, 4096) {
-                        let _ = bad.read(0, MmioWidth::U32);
-                    }
-                    Err(KernelErrorCode::InternalCorruption)
-                }
-                _ => Err(KernelErrorCode::InvalidRequest),
-            }
-        };
-
-        let status = match res {
-            Ok(()) => {
-                completed_ops = completed_ops.saturating_add(1);
-                0u32
-            }
-            Err(e) => e as u32,
-        };
-        let _ = shm.write(BLKPORTAL_OFF_RESP_STATUS, MmioWidth::U32, u64::from(status));
-        let _ = shm.write(
-            BLKPORTAL_OFF_RESP_EPOCH,
-            MmioWidth::U32,
-            u64::from(my_grant_epoch),
-        );
-        let _ = shm.write(BLKPORTAL_OFF_COMPLETED_OPS, MmioWidth::U64, completed_ops);
-        fence(Ordering::Release);
-        let _ = shm.write(BLKPORTAL_OFF_RESP_SEQ, MmioWidth::U32, u64::from(req_seq));
+        let _ = io_loop::step_portal_request(&shm, &mut transport, &mut host, &mut sector_buf);
         let _ = sys_wait_notify(0);
     }
 }

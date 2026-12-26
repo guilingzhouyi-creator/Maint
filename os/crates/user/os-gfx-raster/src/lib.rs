@@ -12,13 +12,17 @@ pub mod chrome;
 pub mod display_packed_raster;
 pub mod display_raster;
 pub mod glyph_font;
+pub mod icons;
 pub mod input_ux;
+pub mod layout_geom;
 pub mod palettes;
 pub mod rounded;
 pub mod scaled_raster;
 pub mod swar_pixel;
 pub mod tokens;
 pub mod viewport;
+pub mod wallpaper;
+pub mod widgets;
 
 pub use chrome::{
     blend_or_fill_rect_band, draw_ascii_scaled_band, draw_desktop_gradient_band,
@@ -36,9 +40,17 @@ pub use glyph_font::{
     Ascii8x16FontAtlas, GLYPH_CHECK, GLYPH_CHEVRON, GLYPH_CROSS, GLYPH_DOT, GLYPH_ELLIPSIS,
     GLYPH_OS_BADGE, GlyphAtlas8x16, ascii_glyph_8x16_ref, glyph_8x16, glyph_8x16_ref,
 };
+pub use icons::{
+    OPTICAL_ICON_SIZES, OpticalIconKind, T2_MODAL_DARK_SPEC, T2_MODAL_HIGH_CONTRAST_SPEC,
+    T2ModalPaletteSpec, draw_optical_icon_band, optical_icon_safe_margin, snap_optical_icon_size,
+};
 pub use input_ux::{
     ImeCompositionGuard, POINTER_DRAG_DEADZONE_PX, PointerDeadzoneFilter, SCROLL_LOCK_COOLDOWN_MS,
     ScrollLockGuard, strip_nested_border_rect,
+};
+pub use layout_geom::{
+    BreakpointClass, COMMAND_TABLE_MAX_COLS, CaptureCancelReason, ChromeSizeMetrics, FocusIdentity,
+    PointerCaptureFsm, RectI32, WindowEdgeMode, anchor_popover_rect, compute_shared_edges,
 };
 pub use palettes::{
     claude_dark_palette, client_palette_by_preset, high_contrast_palette, midnight_blue_palette,
@@ -55,7 +67,16 @@ pub use swar_pixel::{
     dim_scanline_50pct_swar, fade_scanline_7stop_swar,
 };
 pub use tokens::{
-    THEME_TOKENS, ThemeTokenRecord, theme_tokens_by_id, theme_tokens_by_preset,
-    verify_token_isolation,
+    THEME_TOKENS, ThemeTokenRecord, resolve_accessible_fg, theme_tokens_by_id,
+    theme_tokens_by_preset, verify_token_isolation,
 };
 pub use viewport::{viewport_pad_x, viewport_row_y_bounds};
+pub use wallpaper::{
+    WALLPAPER_RIDGE_STOPS, WALLPAPER_SILK_STOPS, WALLPAPER_SKY_STOPS, WALLPAPER_WAVE_STOPS,
+    WallpaperVariant, draw_silk_wallpaper_band,
+};
+pub use widgets::{
+    BadgeKind, BadgeSpec, ButtonSpec, FocusRingSpec, ProgressBarSpec, StatusBannerSpec,
+    WidgetBandTarget, compute_progress_fill_px, draw_badge_band, draw_button_band,
+    draw_focus_ring_band, draw_progress_bar_band, draw_status_banner_band,
+};

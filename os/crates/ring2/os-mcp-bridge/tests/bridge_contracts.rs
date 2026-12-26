@@ -689,3 +689,72 @@ fn agent_transport_pump_roundtrip() {
     assert!(expect_ok(transport.recv_text(), "recv_text").is_none());
     let _ = (ABI_VERSION, SVC_PRINCIPAL_AI_AGENT);
 }
+
+#[test]
+fn tools_list_cursor_invalidates_when_same_domain_tool_removed() {
+    use std::sync::atomic::AtomicBool;
+    struct ShrinkingProvider {
+        count: usize,
+        drop_first: Arc<AtomicBool>,
+    }
+    impl DomainProvider for ShrinkingProvider {
+        fn domain_name(&self) -> &str {
+            "aaa"
+        }
+        fn is_reserved(&self) -> bool {
+            false
+        }
+        fn list_tools(&self) -> Vec<ToolSpec> {
+            let start = usize::from(self.drop_first.load(Ordering::Relaxed));
+            (start..self.count)
+                .map(|i| ToolSpec {
+                    name: format!("tool{i:02}"),
+                    description: "test tool".into(),
+                    input_schema: JsonValue::object(vec![("type", JsonValue::string("object"))]),
+                })
+                .collect()
+        }
+        fn call_tool(
+            &mut self,
+            _tool: &str,
+            _arguments: &JsonValue,
+        ) -> Result<ToolCallOutcome, ProtoError> {
+            Ok(ToolCallOutcome::text("ok"))
+        }
+    }
+    let drop_first = Arc::new(AtomicBool::new(false));
+    let mut bridge =
+        KernelMcpBridge::new(MockKernelPort::ok(), InMemoryApprovalChannel::new(true), 42);
+    expect_ok(
+        bridge.registry.register(Box::new(ShrinkingProvider {
+            count: 64,
+            drop_first: Arc::clone(&drop_first),
+        })),
+        "register aaa",
+    );
+    let _ = bridge.handle_text(init_text(true));
+    let _ = bridge.handle_text(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let page1_txt = expect_some(
+        bridge.handle_text(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+        "page 1",
+    );
+    let page1 = expect_ok(parse_json_strict(&page1_txt), "page1 json");
+    let cursor = page1
+        .get("result")
+        .and_then(|r| r.get("nextCursor"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+    assert!(cursor.is_some(), "expected nextCursor on 64-tool list");
+    let Some(cursor) = cursor else { return };
+
+    // Remove `tool00` inside the SAME domain `aaa` (domain set unchanged).
+    drop_first.store(true, Ordering::Relaxed);
+    let req2 = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{"cursor":"{cursor}"}}}}"#
+    );
+    let page2_txt = expect_some(bridge.handle_text(&req2), "page 2 after removal");
+    assert!(
+        rpc_error_code(&page2_txt).is_some(),
+        "stale cursor MUST be invalidated when same-domain tool00 is removed (got: {page2_txt})"
+    );
+}

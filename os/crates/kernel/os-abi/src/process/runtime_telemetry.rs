@@ -314,62 +314,59 @@ impl KernelRuntimeTelemetry {
                 w[i] = self.words[i].load(Ordering::Relaxed);
                 i += 1;
             }
-            let snap = KernelRuntimeTelemetrySnapshot {
-                timer_irq_count: w[0],
-                preempt_switches: w[1],
-                voluntary_yields: w[2],
-                tlb_shootdowns: w[3],
-                ap_sched_ticks: w[4],
-                online_cpu_mask: w[5],
-                waitset_blocked_mask: w[6],
-                p_core_mask: w[7],
-                e_core_mask: w[8],
-                apic_ids_packed: w[9],
-                core_types_packed: w[10],
-                pool_total_pages: w[11] as u32,
-                pool_used_pages: (w[11] >> 32) as u32,
-                pool_free_pages: w[12] as u32,
-                pool_peak_pages: (w[12] >> 32) as u32,
-                pool_double_frees: w[13] as u32,
-                pool_quota_rejects: (w[13] >> 32) as u32,
-                pool_scrubbed_pages: w[14] as u32,
-                pool_rescue_floor_pages: ((w[14] >> 32) & 0xFFFF) as u16,
-                pressure_level: ((w[14] >> 48) & 0xFF) as u8,
-                iommu_unit_count: ((w[14] >> 56) & 0xFF) as u8,
-                demand_mapped_pages: w[15] as u32,
-                demand_faults_resolved: (w[15] >> 32) as u32,
-                demand_faults_rejected: w[16] as u32,
-                security_violations: (w[16] >> 32) as u32,
-                active_slot: (sm & 0xFF) as u8,
-                focused_user_slot: ((sm >> 8) & 0xFF) as u8,
-                slots_running: ((sm >> 16) & 0xFF) as u8,
-                slots_runnable: ((sm >> 24) & 0xFF) as u8,
-                slots_blocked: (w[17] & 0xFF) as u8,
-                slots_quarantined: ((w[17] >> 8) & 0xFF) as u8,
-                drivers_registered: ((w[17] >> 16) & 0xFF) as u8,
-                drivers_bound: ((w[17] >> 24) & 0xFF) as u8,
-                drivers_quarantined: ((w[17] >> 32) & 0xFF) as u8,
-                acpi_flags: ((w[17] >> 40) & 0xFF) as u8,
-                vtd_enforced: ((w[17] >> 48) & 0xFF) as u8,
-                cpu_sec_flags: ((w[17] >> 56) & 0xFF) as u8,
-                upcalls_published: w[18] as u32,
-                upcalls_dropped: (w[18] >> 32) as u32,
-                hw_topology_epoch: w[19] as u32,
-                fw_table_count: ((w[19] >> 32) & 0xFFFF) as u16,
-                pcie_devices_found: ((w[19] >> 48) & 0xFFFF) as u16,
-                driver_restarts: w[20] as u32,
-                blk_grant_epoch: (w[20] >> 32) as u32,
-                input_events_total: w[21] as u32,
-                hotkey_hits: ((w[21] >> 32) & 0xFFFF) as u16,
-                input_transport_flags: ((w[21] >> 48) & 0xFFFF) as u16,
-                sched_wakeup_boosts: w[22] as u32,
-                sched_quantum_ticks: ((w[22] >> 32) & 0xFF) as u8,
-                sched_profile: ((w[22] >> 40) & 0xFF) as u8,
-                idle_hlt_cycles: ((w[22] >> 48) & 0xFFFF) as u16,
-            };
             core::sync::atomic::fence(Ordering::Acquire);
             if self.seq.load(Ordering::Acquire) == s1 {
-                *dst = snap;
+                dst.timer_irq_count = w[0];
+                dst.preempt_switches = w[1];
+                dst.voluntary_yields = w[2];
+                dst.tlb_shootdowns = w[3];
+                dst.ap_sched_ticks = w[4];
+                dst.online_cpu_mask = w[5];
+                dst.waitset_blocked_mask = w[6];
+                dst.p_core_mask = w[7];
+                dst.e_core_mask = w[8];
+                dst.apic_ids_packed = w[9];
+                dst.core_types_packed = w[10];
+                dst.pool_total_pages = w[11] as u32;
+                dst.pool_used_pages = (w[11] >> 32) as u32;
+                dst.pool_free_pages = w[12] as u32;
+                dst.pool_peak_pages = (w[12] >> 32) as u32;
+                dst.pool_double_frees = w[13] as u32;
+                dst.pool_quota_rejects = (w[13] >> 32) as u32;
+                dst.pool_scrubbed_pages = w[14] as u32;
+                dst.pool_rescue_floor_pages = ((w[14] >> 32) & 0xFFFF) as u16;
+                dst.pressure_level = ((w[14] >> 48) & 0xFF) as u8;
+                dst.iommu_unit_count = ((w[14] >> 56) & 0xFF) as u8;
+                dst.demand_mapped_pages = w[15] as u32;
+                dst.demand_faults_resolved = (w[15] >> 32) as u32;
+                dst.demand_faults_rejected = w[16] as u32;
+                dst.security_violations = (w[16] >> 32) as u32;
+                dst.active_slot = (sm & 0xFF) as u8;
+                dst.focused_user_slot = ((sm >> 8) & 0xFF) as u8;
+                dst.slots_running = ((sm >> 16) & 0xFF) as u8;
+                dst.slots_runnable = ((sm >> 24) & 0xFF) as u8;
+                dst.slots_blocked = (w[17] & 0xFF) as u8;
+                dst.slots_quarantined = ((w[17] >> 8) & 0xFF) as u8;
+                dst.drivers_registered = ((w[17] >> 16) & 0xFF) as u8;
+                dst.drivers_bound = ((w[17] >> 24) & 0xFF) as u8;
+                dst.drivers_quarantined = ((w[17] >> 32) & 0xFF) as u8;
+                dst.acpi_flags = ((w[17] >> 40) & 0xFF) as u8;
+                dst.vtd_enforced = ((w[17] >> 48) & 0xFF) as u8;
+                dst.cpu_sec_flags = ((w[17] >> 56) & 0xFF) as u8;
+                dst.upcalls_published = w[18] as u32;
+                dst.upcalls_dropped = (w[18] >> 32) as u32;
+                dst.hw_topology_epoch = w[19] as u32;
+                dst.fw_table_count = ((w[19] >> 32) & 0xFFFF) as u16;
+                dst.pcie_devices_found = ((w[19] >> 48) & 0xFFFF) as u16;
+                dst.driver_restarts = w[20] as u32;
+                dst.blk_grant_epoch = (w[20] >> 32) as u32;
+                dst.input_events_total = w[21] as u32;
+                dst.hotkey_hits = ((w[21] >> 32) & 0xFFFF) as u16;
+                dst.input_transport_flags = ((w[21] >> 48) & 0xFFFF) as u16;
+                dst.sched_wakeup_boosts = w[22] as u32;
+                dst.sched_quantum_ticks = ((w[22] >> 32) & 0xFF) as u8;
+                dst.sched_profile = ((w[22] >> 40) & 0xFF) as u8;
+                dst.idle_hlt_cycles = ((w[22] >> 48) & 0xFFFF) as u16;
                 return true;
             }
         }

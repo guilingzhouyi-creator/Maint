@@ -367,7 +367,12 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
         ..ConsoleIpcRequest::empty()
     };
     assert!(state.dispatch_request(&comp_req, peer, telem, 42, &[], &mut typed, &mut reply));
-    assert_eq!(typed.table.row_count, 4);
+    assert_eq!(typed.table.row_count, 9);
     assert_eq!(typed.table.rows[0][1], IdlCell::U64(4)); // 3 direct + 1 occlusion
     assert_eq!(typed.table.rows[2][1], IdlCell::U64(1)); // layer2_occlusions == 1
+    assert_eq!(typed.table.rows[4][0].as_text(), Some("frames_submitted"));
+    assert_eq!(typed.table.rows[5][0].as_text(), Some("frames_flush_acked"));
+    assert_eq!(typed.table.rows[6][0].as_text(), Some("frames_presented"));
+    assert_eq!(typed.table.rows[7][0].as_text(), Some("buffers_released"));
+    assert_eq!(typed.table.rows[8][0].as_text(), Some("deadline_misses"));
 }

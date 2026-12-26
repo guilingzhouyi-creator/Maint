@@ -161,3 +161,65 @@ fn input_ux_deadzone_scroll_lock_ime_and_nested_border_contracts() {
     assert_eq!(stripped.width, 96);
     assert_eq!(stripped.height, 56);
 }
+
+#[test]
+fn resolve_accessible_fg_enforces_wcag_22_aa_across_all_five_presets() {
+    use os_abi::color_abi::{
+        PAL_FG, PAL_LIST_FG, PAL_LIST_SEL_BG, PAL_PROMPT_ERR, PAL_PROMPT_OK, PAL_SELECTION_BG,
+        PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR, PAL_TOK_MUTED, PAL_TOK_NUMBER,
+        PAL_TOK_PARAM, PAL_TOK_STRING, PAL_TOK_TYPE,
+    };
+    use os_gfx_raster::resolve_accessible_fg;
+
+    fn rel_lum(rgb: u32) -> f64 {
+        let lin = |c: f64| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let r = lin(((rgb >> 16) & 0xFF) as f64 / 255.0);
+        let g = lin(((rgb >> 8) & 0xFF) as f64 / 255.0);
+        let b = lin((rgb & 0xFF) as f64 / 255.0);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let (la, lb) = (rel_lum(a), rel_lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    let fg_slots = [
+        PAL_FG,
+        PAL_PROMPT_OK,
+        PAL_PROMPT_ERR,
+        PAL_TOK_COMMAND,
+        PAL_TOK_PARAM,
+        PAL_TOK_STRING,
+        PAL_TOK_NUMBER,
+        PAL_TOK_DURATION,
+        PAL_TOK_TYPE,
+        PAL_TOK_ERROR,
+        PAL_TOK_MUTED,
+        PAL_LIST_FG,
+    ];
+    let bg_slots = [PAL_BG, PAL_SELECTION_BG, PAL_LIST_SEL_BG];
+    for id in 0u16..5 {
+        let Some(preset) = ConsoleThemePreset::from_u16(id) else {
+            return;
+        };
+        let pal = client_palette_by_preset(preset);
+        for bg in bg_slots {
+            for fg in fg_slots {
+                let resolved = resolve_accessible_fg(fg, bg);
+                let cr = contrast_ratio(pal.color(resolved), pal.color(bg));
+                assert!(
+                    cr >= 4.5,
+                    "preset {id} bg={bg} fg={fg} -> {resolved} contrast {cr:.3} < 4.5"
+                );
+            }
+        }
+    }
+    // Unhighlighted base background preserves exact semantic token slot unchanged.
+    assert_eq!(resolve_accessible_fg(PAL_TOK_MUTED, PAL_BG), PAL_TOK_MUTED);
+}

@@ -1,21 +1,22 @@
 //! Live scheduler (`sched.stats --view summary|cpus|slots`), memory (`mem.stats --detail`),
 //! and governance (`gov.policy.inspect --section`) table builders split from `telemetry.rs`
-//! (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, `<= 450` lines).
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//!
+//! Invariants:
+//! - Projects strictly live Ring 0 Domain A telemetry and process snapshots (zero hardcoded mocks).
+//! - Compile-time asserts lock `RT_CPU_FLAG_*` bit positions against packed flag labels.
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTable;
-use os_abi::runtime_telemetry::{
-    RT_CPU_FLAG_HYBRID, RT_CPU_FLAG_INVPCID, RT_CPU_FLAG_PCID, RT_CPU_FLAG_SMAP, RT_CPU_FLAG_SMEP,
-};
 use os_abi::utf8::str_from_fixed;
 use os_svc_bus::QueryContext;
 
 use crate::providers::telemetry::{
     DOM_ASYNC, DOM_BRIDGE, DOM_DEVMGR, DOM_GOV, DOM_SCHED, DOM_TCB, DOM_TIMER,
-    LiveTelemetryQueryProvider, push_kv_bool, push_kv_hex32, push_kv_text, push_kv_u64,
-    push_kv_u64_packed, read_choice_arg, reset_kv_table,
+    LiveTelemetryQueryProvider, dom_pack, dom1, push_kv_bool, push_kv_hex32, push_kv_text,
+    push_kv_u64, push_kv_u64_packed, read_choice_arg, reset_kv_table,
 };
 
 const SCHED_CPU_COLS: &[u8] = b"CPU\x04APIC\x06CLASS\x0cROLE\x08STATUS\x08";
@@ -46,7 +47,7 @@ fn fmt_signed_pages(delta: i16, buf: &mut [u8; 12]) -> &str {
 
 #[cfg_attr(target_os = "none", inline(never))]
 fn fmt_psi_pct(val_2048: u16, buf: &mut [u8; 10]) -> &str {
-    let tenths = (u64::from(val_2048).saturating_mul(1_000) / 2_048).min(1_000);
+    let tenths = ((u64::from(val_2048) * 1_000) >> 11).min(1_000);
     let mut p = write_u64_dec(buf, 0, tenths / 10);
     if p + 2 < buf.len() {
         buf[p] = b'.';
@@ -113,7 +114,7 @@ impl LiveTelemetryQueryProvider<'_> {
         reset_kv_table(out, "SCHEDULER TELEMETRY");
         push_kv_u64_packed(
             out,
-            DOM_SCHED,
+            dom1(DOM_SCHED),
             "online_cpus|p_core_count|e_core_count|preempt_switches|voluntary_yields|tlb_shootdowns|ap_sched_ticks|slots_running|slots_runnable|slots_blocked|slots_quarantined|band0_rt_runnable|band1_eevdf_runnable|direct_ipc_switches",
             &[
                 u64::from(s.online_cpus.max(1)),
@@ -131,21 +132,22 @@ impl LiveTelemetryQueryProvider<'_> {
                 u64::from(s.runnable_fair),
                 s.ipc_switches,
             ],
-            false,
         );
-        push_kv_u64(out, "timer_irq_count", rt.timer_irq_count, DOM_TIMER);
         push_kv_hex32(
             out,
+            DOM_SCHED,
             "waitset_blocked_mask",
             rt.waitset_blocked_mask as u32,
-            DOM_SCHED,
         );
         push_kv_u64_packed(
             out,
-            DOM_ASYNC,
-            "async_tasks_pending|async_cqe_completed",
-            &[u64::from(s.async_pending), s.async_completed],
-            false,
+            dom_pack(&[DOM_TIMER, DOM_ASYNC]),
+            "timer_irq_count|async_tasks_pending|async_cqe_completed",
+            &[
+                rt.timer_irq_count,
+                u64::from(s.async_pending),
+                s.async_completed,
+            ],
         );
         Ok(())
     }
@@ -167,90 +169,88 @@ impl LiveTelemetryQueryProvider<'_> {
         if (sec_mask & 0x01) != 0 {
             push_kv_u64_packed(
                 out,
-                DOM_GOV,
+                dom1(DOM_GOV),
                 "policy_epoch|session_max_tier|approvals_pending",
                 &[
                     self.status.policy_epoch,
                     u64::from(ctx.peer.session_max_tier),
                     st.approvals.pending_count() as u64,
                 ],
-                false,
             );
             push_kv_hex32(
                 out,
+                DOM_GOV,
                 "session_rights_mask",
                 ctx.peer.session_rights_mask,
-                DOM_GOV,
             );
         }
         if (sec_mask & 0x02) != 0 {
-            push_kv_u64(out, "receipts_active", st.receipts.count() as u64, DOM_GOV);
+            push_kv_u64(out, DOM_GOV, "receipts_active", st.receipts.count() as u64);
             let wd_lbl = crate::providers::telemetry::nth_pipe_key(
                 "healthy|l1_throttle|l2_rerender|l3_restart",
                 st.watchdog.worst_state() as usize,
             )
             .unwrap_or("healthy");
-            push_kv_text(out, "watchdog_state", wd_lbl, DOM_GOV);
+            push_kv_text(out, DOM_GOV, "watchdog_state", wd_lbl);
         }
         if (sec_mask & 0x04) != 0 {
-            push_kv_u64(
-                out,
-                "security_violations",
-                u64::from(rt.security_violations),
-                DOM_TCB,
-            );
             push_kv_u64_packed(
                 out,
-                DOM_BRIDGE,
-                "upcalls_published|upcalls_dropped",
+                dom_pack(&[DOM_TCB, DOM_BRIDGE, DOM_BRIDGE, DOM_GOV]),
+                "security_violations|upcalls_published|upcalls_dropped|upcalls_drained",
                 &[
+                    u64::from(rt.security_violations),
                     u64::from(rt.upcalls_published),
                     u64::from(rt.upcalls_dropped),
+                    st.hot.upcalls_drained,
                 ],
-                false,
             );
-            push_kv_u64(out, "upcalls_drained", st.hot.upcalls_drained, DOM_GOV);
         }
         if (sec_mask & 0x08) != 0 {
             let cf = rt.cpu_sec_flags;
-            const CPU_BITS: [u8; 5] = [
-                RT_CPU_FLAG_PCID,
-                RT_CPU_FLAG_INVPCID,
-                RT_CPU_FLAG_SMEP,
-                RT_CPU_FLAG_SMAP,
-                RT_CPU_FLAG_HYBRID,
-            ];
+            const _: () = {
+                use os_abi::runtime_telemetry::{
+                    RT_CPU_FLAG_HYBRID, RT_CPU_FLAG_INVPCID, RT_CPU_FLAG_PCID, RT_CPU_FLAG_SMAP,
+                    RT_CPU_FLAG_SMEP,
+                };
+                assert!(RT_CPU_FLAG_PCID == 1 << 0);
+                assert!(RT_CPU_FLAG_INVPCID == 1 << 1);
+                assert!(RT_CPU_FLAG_SMEP == 1 << 2);
+                assert!(RT_CPU_FLAG_SMAP == 1 << 3);
+                assert!(RT_CPU_FLAG_HYBRID == 1 << 5);
+            };
             let mut fbuf = [0u8; 32];
             let mut fp = 0usize;
-            let mut bi = 0usize;
-            while bi < 5 {
-                if (cf & CPU_BITS[bi]) != 0 {
+            let mut cur = 0usize;
+            let mut bit = 1u8;
+            while let Some(nm) = crate::providers::telemetry::next_pipe_key(
+                "pcid|invpcid|smep|smap||hybrid",
+                &mut cur,
+            ) {
+                if !nm.is_empty() && (cf & bit) != 0 {
                     if fp > 0 {
                         fp = copy_ascii_at(&mut fbuf, fp, "+");
                     }
-                    let nm = crate::providers::telemetry::nth_pipe_key(
-                        "pcid|invpcid|smep|smap|hybrid",
-                        bi,
-                    )
-                    .unwrap_or("");
                     fp = copy_ascii_at(&mut fbuf, fp, nm);
                 }
-                bi += 1;
+                bit <<= 1;
             }
             let cpu_lbl = if fp == 0 {
                 "base"
             } else {
                 str_from_fixed(&fbuf, fp)
             };
-            push_kv_bool(out, "vtd_enforced", rt.vtd_enforced != 0, DOM_TCB);
-            push_kv_u64(out, "iommu_units", u64::from(rt.iommu_unit_count), DOM_TCB);
-            push_kv_text(out, "cpu_hw_isolation", cpu_lbl, DOM_TCB);
+            push_kv_bool(out, DOM_TCB, "vtd_enforced", rt.vtd_enforced != 0);
+            push_kv_text(out, DOM_TCB, "cpu_hw_isolation", cpu_lbl);
             push_kv_u64_packed(
                 out,
-                DOM_DEVMGR,
-                "drivers_bound|driver_restarts",
-                &[u64::from(rt.drivers_bound), u64::from(rt.driver_restarts)],
-                false,
+                dom_pack(&[DOM_TCB, DOM_DEVMGR]),
+                "iommu_units|drivers_bound|driver_restarts",
+                &[
+                    u64::from(rt.iommu_unit_count),
+                    u64::from(rt.drivers_bound),
+                    u64::from(rt.driver_restarts),
+                ],
             );
         }
         Ok(())
@@ -262,11 +262,9 @@ impl LiveTelemetryQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
-        let limit = crate::boot::services::read_arg_u64(ctx.wire_args, 1)?
-            .unwrap_or(12)
-            .clamp(1, 16) as usize;
+        let limit = crate::boot::services::read_arg_limit(ctx.wire_args, 1, 12, 16)?;
         out.reset_with_packed_columns(b"MEMORY MONITOR", MEM_MON_COLS);
-        let pgb = ABI_PAGE_BYTES as u64;
+        const _: () = assert!(ABI_PAGE_BYTES == (1 << 12));
         let ratio = ((self.status.mem_committed_pages << 11) / self.status.mem_total_pages.max(1))
             .min(2_048) as u16;
         let gc_stats = os_abi::ports::RenderBufferGcPort::gc_stats(&self.state.partitions);
@@ -295,7 +293,7 @@ impl LiveTelemetryQueryProvider<'_> {
             if let Some(mut w) = out.begin_row() {
                 w.u64(s.tick)
                     .str(os_abi::mem_monitor::KernelMemEventKind::from_u8(s.event_kind).as_str())
-                    .bytes(u64::from(s.committed_pages).saturating_mul(pgb))
+                    .bytes(u64::from(s.committed_pages) << 12)
                     .str(fmt_signed_pages(s.delta_pages_signed, &mut db))
                     .u64(u64::from(s.surface_buffer_pages))
                     .u64(gc_pg)

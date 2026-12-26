@@ -44,30 +44,30 @@ impl ErrorRecoveryCard {
 
     /// Actionable recovery guidance keyed strictly on real [`KernelErrorCode`] variants.
     #[must_use]
-    pub const fn recovery_hint(&self) -> &'static str {
-        match self.code {
-            KernelErrorCode::InvalidField | KernelErrorCode::UnknownFlag => {
-                "Inspect parameter bounds with F1 <cmd> or console.help --detail"
-            }
+    pub const fn recovery_hint_for(code: KernelErrorCode) -> &'static str {
+        match code {
+            KernelErrorCode::InvalidField | KernelErrorCode::UnknownFlag => "Check flags (F1)",
             KernelErrorCode::ApprovalRequired | KernelErrorCode::ApprovalExpired => {
-                "Re-run command and confirm within the T2 approval window"
+                "Confirm T2 approval"
             }
             KernelErrorCode::TierDenied
             | KernelErrorCode::PermissionDenied
-            | KernelErrorCode::PrincipalDenied => {
-                "Operation exceeds current session capability tier or rights"
-            }
+            | KernelErrorCode::PrincipalDenied => "Insufficient tier/rights",
             KernelErrorCode::StalePolicyEpoch | KernelErrorCode::InvalidGeneration => {
-                "Policy or capability epoch advanced; refresh status and retry"
+                "Epoch changed; retry"
             }
-            KernelErrorCode::BackpressureFull | KernelErrorCode::Busy => {
-                "Target queue busy; wait briefly or cancel pending job with Ctrl+C"
-            }
+            KernelErrorCode::BackpressureFull | KernelErrorCode::Busy => "Queue busy; Ctrl+C",
             KernelErrorCode::ResourceNotFound | KernelErrorCode::ToolNotFound => {
-                "Target missing in live catalog; inspect available verbs via console.help"
+                "Not in live catalog"
             }
-            _ => "Check diag.log --source dag for causal trace details",
+            _ => "See diag.log --source dag",
         }
+    }
+
+    /// Actionable recovery guidance keyed strictly on real [`KernelErrorCode`] variants.
+    #[must_use]
+    pub const fn recovery_hint(&self) -> &'static str {
+        Self::recovery_hint_for(self.code)
     }
 }
 

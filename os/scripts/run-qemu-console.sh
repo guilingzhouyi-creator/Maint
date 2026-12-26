@@ -566,6 +566,17 @@ try:
     send_ser("proc.list\n", 0.5)
     send_ser("diag.log --source dag\n", 0.5)
     mon_cmd(f"screendump {ppm_win}.reopen_post", 0.4)
+
+    # 4b. Second-terminal open while Terminal #1 is active: Win+X -> [I] MUST atomically
+    #     terminate + reclaim + replace Terminal #1 in place (0 freeze, 0 focus loss, 0 leak)!
+    mon_cmd("sendkey meta_l-x", 0.4)
+    mon_cmd("sendkey i", 0.9)
+    mon_cmd(f"screendump {ppm_win}.replace_pre", 0.4)
+    send_ser("sys.status\n", 0.5)
+    send_ser("mem.monitor\n", 0.5)
+    send_ser("diag.log --source trace\n", 0.5)
+    mon_cmd(f"screendump {ppm_win}.replace_post", 0.4)
+
     send_ser("exit\n", 0.9)
     mon_cmd("sendkey meta_l-x", 0.4)
     mon_cmd("sendkey u", 0.6)
@@ -640,6 +651,12 @@ try:
                 raise SystemExit("FAIL: Mode 7 reopened Windowed Terminal after roundtrip did NOT render!")
             if d_rpost == d_rpre:
                 raise SystemExit("FAIL: Mode 7 reopened Windowed Terminal froze after idle HLT + commands!")
+        with open(f"{ppm_win}.replace_pre", "rb") as fx1, open(f"{ppm_win}.replace_post", "rb") as fx2:
+            d_xpre, d_xpost = fx1.read(), fx2.read()
+            if d_xpre == d1:
+                raise SystemExit("FAIL: Mode 7 in-place replaced Windowed Terminal #2 did NOT render!")
+            if d_xpost == d_xpre:
+                raise SystemExit("FAIL: Mode 7 in-place replaced Windowed Terminal #2 froze on sys.status/mem.monitor/diag.log --source trace!")
         # Row 0 (y=8, x=10) in standalone System Console must have ZERO Watchdog L2/L3 banner!
         hdr_end = d3.find(b"\n255\n") + 5
         off = hdr_end + (8 * 1920 + 10) * 3
@@ -651,4 +668,5 @@ finally:
         proc.kill()
         proc.wait()
 PY
-echo "[PASS] Mode 7 (Win11 Desktop Shell + Win+X 3-Item Menu + On-Demand Console GC + System Console Fallback + Re-Enter + T2 Halt exit=33)"
+python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M7}" --diagnose-hang --strict
+echo "[PASS] Mode 7 (Win11 Desktop Shell + Win+X 3-Item Menu + On-Demand Console GC + 2nd-Terminal Atomic Replace + TRACE_V2 Replay + T2 Halt exit=33)"

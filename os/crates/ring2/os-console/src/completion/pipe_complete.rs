@@ -7,40 +7,31 @@ use os_abi::utf8::str_from_fixed;
 use crate::completion::schema_complete::{CompletionKind, CompletionPlan};
 
 pub(crate) const PIPE_STAGES: &[(&str, &str)] = &[
-    ("where", "Filter table rows by typed field predicate"),
-    ("select", "Project a subset of named table columns"),
-    ("sort", "Order rows ascending/descending by column"),
-    ("limit", "Cap emitted rows to first N entries"),
-    ("count", "Reduce table to a single row-count metric"),
-    (
-        "human",
-        "Format Bytes/Duration cells as human units [--si|--dual]",
-    ),
-    (
-        "raw",
-        "Display exact raw byte/second integers without scaling",
-    ),
-    (
-        "compact",
-        "Render zero-padding TSV/KV compact output for AI agents",
-    ),
-    ("format", "Set output style (compact|human|raw|dual)"),
-    ("plumb", "Forward typed output row into plumber route"),
+    ("where", "Filter rows by field predicate"),
+    ("select", "Project named table columns"),
+    ("sort", "Order rows by column"),
+    ("limit", "Cap rows to first N"),
+    ("count", "Reduce table to row count"),
+    ("human", "Human units [--si|--dual]"),
+    ("raw", "Exact raw integers"),
+    ("compact", "Compact TSV/KV output"),
+    ("format", "Style (compact|human|raw|dual)"),
+    ("plumb", "Forward row to plumber"),
 ];
 
 const PIPE_COLS: &[(&str, &str)] = &[
-    ("pid", "Process identifier"),
-    ("name", "Object or process name"),
-    ("ring", "Privilege ring (0/1/2/dr)"),
-    ("state", "Live lifecycle state"),
-    ("bus", "Hardware bus kind"),
-    ("cluster", "Driver classification cluster"),
-    ("tier", "Isolation or governance tier"),
-    ("uid", "Stable device/object UID"),
-    ("domain", "Service domain identifier"),
-    ("size", "Byte size / memory commit"),
-    ("metric", "Telemetry metric key"),
-    ("value", "Telemetry metric value"),
+    ("pid", "Process ID"),
+    ("name", "Object/proc name"),
+    ("ring", "Ring (0/1/2/dr)"),
+    ("state", "Lifecycle state"),
+    ("bus", "HW bus kind"),
+    ("cluster", "Driver cluster"),
+    ("tier", "Isolation tier"),
+    ("uid", "Stable UID"),
+    ("domain", "Service domain"),
+    ("size", "Byte commit"),
+    ("metric", "Metric key"),
+    ("value", "Metric value"),
 ];
 
 const PIPE_OPS: &[(&str, &str)] = &[

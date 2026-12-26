@@ -3,8 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const MAX_MODULE_LINES: usize = 450;
-
 #[derive(Debug)]
 pub struct GateViolation {
     pub code: &'static str,
@@ -232,6 +230,14 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
             "os-svc-storage" => matches!(dep, "os-abi" | "maint-data-core" | "maint-primitives"),
             "os-svc-devmgr" => matches!(dep, "os-abi" | "os-svc-bus"),
             "os-svc-compositor" => matches!(dep, "os-abi" | "os-gfx-raster"),
+            "os-storaged-bin" => matches!(dep, "os-abi" | "os-svc-storage" | "os-user-rt"),
+            "os-logd-bin" => matches!(dep, "os-abi" | "os-user-rt"),
+            "os-compd-bin" => {
+                matches!(
+                    dep,
+                    "os-abi" | "os-gfx-raster" | "os-svc-compositor" | "os-user-rt"
+                )
+            }
             "os-sysd-bin" => matches!(
                 dep,
                 "os-abi"
@@ -406,16 +412,8 @@ fn check_crate_sources(
         };
         let rel = rel_path(os_root, &file);
         let lines: Vec<&str> = raw.lines().collect();
-        if governed_size && lines.len() > MAX_MODULE_LINES {
-            out.push(GateViolation {
-                code: "OS_MODULE_SIZE",
-                file: rel.clone(),
-                line: lines.len(),
-                message: format!(
-                    "File `{rel}` has {} lines (ceiling {MAX_MODULE_LINES}).",
-                    lines.len()
-                ),
-            });
+        if governed_size {
+            crate::density::check_file_density(&rel, &raw, out);
         }
         let is_boot_handoff = rel.ends_with("boot_handoff.rs") || rel.ends_with("boot_info.rs");
         for (idx, line) in lines.iter().enumerate() {

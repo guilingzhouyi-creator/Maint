@@ -5,7 +5,7 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
 use os_abi::constants::{DOMAIN_IDL_REGISTRY, IDL_PARAM_REQUIRED, OP_IDL_SCHEMA_INSPECT};
-use os_abi::idl::{IdlParamSpec, IdlPrimitiveType, is_entry_visible_in_session_profile};
+use os_abi::idl::{IdlParamSpec, IdlPrimitiveType};
 use os_abi::utf8::{floor_char_boundary, str_from_fixed};
 
 use super::ConsoleAccessContext;
@@ -214,16 +214,7 @@ fn push_scoped_verbs<const CAP: usize>(
         let Some(e) = catalog.entry(i) else {
             break;
         };
-        let req_r = e.required_cap_rights;
-        if e.required_tier > access.max_tier || (req_r & access.held_rights) != req_r {
-            continue;
-        }
-        if !is_entry_visible_in_session_profile(
-            e,
-            access.desktop_alive,
-            access.is_windowed,
-            access.dev_profile_active,
-        ) {
+        if !access.allows_entry(e) {
             continue;
         }
         if !e.name_bytes().starts_with(pfx) {
@@ -249,8 +240,6 @@ pub fn compute_schema_completion_into<const CAP: usize>(
     allow_empty_verb: bool,
     plan: &mut CompletionPlan,
 ) {
-    let max_tier = access.max_tier;
-    let held_rights = access.held_rights;
     plan.reset();
     let bytes = input.as_bytes();
     if bytes.is_empty() {
@@ -299,15 +288,7 @@ pub fn compute_schema_completion_into<const CAP: usize>(
     let Some(entry) = catalog.lookup_by_name(verb_str) else {
         return;
     };
-    if entry.required_tier > max_tier
-        || (held_rights & entry.required_cap_rights) != entry.required_cap_rights
-        || !is_entry_visible_in_session_profile(
-            entry,
-            access.desktop_alive,
-            access.is_windowed,
-            access.dev_profile_active,
-        )
-    {
+    if !access.allows_entry(entry) {
         return;
     }
     let params = catalog.entry_params(entry);
@@ -350,23 +331,25 @@ pub fn compute_schema_completion_into<const CAP: usize>(
         let hints = catalog.param_value_hints(entry, spec);
         let mut meta_buf = [0u8; 64];
         let mut mp = copy_ascii_at(&mut meta_buf, 0, "[VAL] --");
-        for part in [spec.name_str(), " (", spec.prim_type.type_label(), ")"] {
-            mp = copy_ascii_at(&mut meta_buf, mp, part);
-        }
+        mp = copy_ascii_at(&mut meta_buf, mp, spec.name_str());
+        mp = copy_ascii_at(&mut meta_buf, mp, " (");
+        mp = copy_ascii_at(&mut meta_buf, mp, spec.prim_type.type_label());
+        mp = copy_ascii_at(&mut meta_buf, mp, ")");
         let meta = str_from_fixed(&meta_buf, mp);
-        if !hints.is_empty() {
-            for_each_pipe_choice(hints, |choice| {
+        let choices = if !hints.is_empty() {
+            hints
+        } else if spec.prim_type == IdlPrimitiveType::Bool {
+            "true|false"
+        } else {
+            ""
+        };
+        if !choices.is_empty() {
+            for_each_pipe_choice(choices, |choice| {
                 if choice.starts_with(active_prefix) {
                     plan.push_candidate(choice, active_prefix.len(), meta);
                 }
                 true
             });
-        } else if spec.prim_type == IdlPrimitiveType::Bool {
-            for choice in ["true", "false"] {
-                if choice.starts_with(active_prefix) {
-                    plan.push_candidate(choice, active_prefix.len(), meta);
-                }
-            }
         } else if entry.domain_id == DOMAIN_IDL_REGISTRY
             && entry.operation_id == OP_IDL_SCHEMA_INSPECT
             && spec.field_id == 1

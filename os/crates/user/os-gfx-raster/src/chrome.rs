@@ -16,6 +16,7 @@ use crate::swar_pixel::{blend_argb32_row_solid_swar, box_blur_horizontal_u32};
 /// so Layer 2 `PolicyLocked` or `Solid` always renders opaque with zero fake transparency).
 // ALLOW_REASON: zero-alloc band rasterizer accepts scalar coordinates and material directly.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn blend_or_fill_rect_band(
     surface: &mut [u32],
     stride: usize,
@@ -52,11 +53,11 @@ pub fn blend_or_fill_rect_band(
         BackdropMaterial::Acrylic | BackdropMaterial::LiquidGlass
     ) && blur_radius_step > 0;
     let blur_r = blur_radius_step.min(4);
+    let mut tmp = [0u32; 512];
     for y in y0..y1 {
         let off = (y - b0).saturating_mul(stride);
         if let Some(row) = surface.get_mut(off + x0..off + x1) {
             if do_blur && row.len() <= 512 {
-                let mut tmp = [0u32; 512];
                 let n = row.len();
                 tmp[..n].copy_from_slice(row);
                 box_blur_horizontal_u32(&tmp[..n], row, blur_r);
@@ -292,7 +293,13 @@ pub fn draw_window_chrome_band(
     fg_px: u32,
 ) -> u16 {
     let s = scale.clamp(1, 2);
-    let title_h = 26u16.saturating_mul(s).min(win_h / 4);
+    let title_h = crate::layout_geom::ChromeSizeMetrics::for_scale(
+        s,
+        crate::layout_geom::WindowEdgeMode::Floating,
+        false,
+    )
+    .title_bar_h
+    .min(win_h / 4);
     let bar_rect = DirtyRect {
         x: 0,
         y: 0,

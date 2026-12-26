@@ -289,6 +289,7 @@ impl KernelMemMonitorRing {
         let mut last_sample = KernelMemSample::ZERO;
         let mut out_len = 0usize;
         let out_cap = out.len();
+        let keep_from = available.saturating_sub(out_cap);
         for i in 0..available {
             let slot =
                 ((first_seq.wrapping_add(i as u64) - 1) as usize) & (MEM_MONITOR_RING_SLOTS - 1);
@@ -335,14 +336,9 @@ impl KernelMemMonitorRing {
                 pressure_level: classify_pressure_2048(ratio) as u8,
             };
             last_sample = sample;
-            if out_cap > 0 {
-                if out_len < out_cap {
-                    out[out_len] = sample;
-                    out_len += 1;
-                } else {
-                    out.copy_within(1..out_cap, 0);
-                    out[out_cap - 1] = sample;
-                }
+            if out_cap > 0 && i >= keep_from && out_len < out_cap {
+                out[out_len] = sample;
+                out_len += 1;
             }
             count += 1;
         }
@@ -363,6 +359,68 @@ impl KernelMemMonitorRing {
                 last_committed_pages: last_sample.committed_pages,
             }),
         )
+    }
+
+    /// Compact lock-free recent-sample reader (avoids summary aggregation overhead when only rows are needed).
+    #[inline(never)]
+    pub fn read_recent_into(&self, out: &mut [KernelMemSample]) -> usize {
+        let sample_seq = self.sample_seq.0.load(Ordering::Acquire);
+        if sample_seq == 0 || out.is_empty() {
+            return 0;
+        }
+        let available = (sample_seq as usize).min(MEM_MONITOR_RING_SLOTS);
+        let first_seq = sample_seq.saturating_sub((available as u64).saturating_sub(1));
+        let keep_from = available.saturating_sub(out.len());
+        let (mut prev, mut peak, mut ewma_s, mut ewma_l) = (0u32, 0u32, 0u16, 0u16);
+        let (mut count, mut out_len) = (0usize, 0usize);
+        for i in 0..available {
+            let slot =
+                ((first_seq.wrapping_add(i as u64) - 1) as usize) & (MEM_MONITOR_RING_SLOTS - 1);
+            let Some((w, _)) = self.slots[slot].read_bounded(4) else {
+                continue;
+            };
+            let committed = w[1] as u32;
+            let total = (w[3] as u32).max(1);
+            peak = peak.max((w[2] >> 32) as u32).max(committed);
+            let delta = if count == 0 {
+                0i16
+            } else {
+                (committed.wrapping_sub(prev) as i32)
+                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+            };
+            let ratio = ((u64::from(committed) << 11) / u64::from(total))
+                .min(u64::from(PSI_FIXED_ONE)) as u16;
+            ewma_s = if count == 0 {
+                ratio
+            } else {
+                psi_ewma_step_2048(ewma_s, ratio, PSI_EXP_10S)
+            };
+            ewma_l = if count == 0 {
+                ratio
+            } else {
+                psi_ewma_step_2048(ewma_l, ratio, PSI_EXP_60S)
+            };
+            prev = committed;
+            if i >= keep_from && out_len < out.len() {
+                out[out_len] = KernelMemSample {
+                    tick: w[0],
+                    committed_pages: committed,
+                    dynamic_used_pages: (w[1] >> 32) as u16,
+                    surface_buffer_pages: (w[1] >> 48) as u16,
+                    demand_fault_pages: w[2] as u16,
+                    scrubbed_gc_pages: (w[2] >> 16) as u16,
+                    peak_pages: peak,
+                    delta_pages_signed: delta,
+                    ewma_short_2048: ewma_s,
+                    ewma_long_2048: ewma_l,
+                    event_kind: ((w[3] >> 32) & 0xFF) as u8,
+                    pressure_level: classify_pressure_2048(ratio) as u8,
+                };
+                out_len += 1;
+            }
+            count += 1;
+        }
+        out_len
     }
 
     /// Lock-free bounded summary snapshot read (derives PSI EWMA across retained ring samples).

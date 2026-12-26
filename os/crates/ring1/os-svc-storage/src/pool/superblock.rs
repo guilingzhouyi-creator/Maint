@@ -1,7 +1,7 @@
 //! Zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]` SSOT S0 dual-slot CRC32C-sealed
 //! ping-pong superblock (`SuperblockRecord`) shared across bare-metal `os-sysd-bin` and `StorageEngine`.
 
-use os_abi::codec::{crc32c_abi, read_u32_le, read_u64_le, write_bytes};
+use os_abi::codec::{crc32c_abi, read_u32_le, read_u64_le};
 use os_abi::error::KernelErrorCode;
 
 pub const S0_SUPERBLOCK_MAGIC: u32 = os_abi::constants::ABI_S0_SUPERBLOCK_MAGIC;
@@ -30,16 +30,18 @@ impl SuperblockRecord {
     #[must_use]
     pub fn seal_bytes(&self) -> [u8; 64] {
         let mut out = [0u8; 64];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.format_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.gen_epoch.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.active_extent_count.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.live_physical_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.outbox_commit_seq.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.root_digest_prefix);
-        let _ = write_bytes(&mut out, 56, &self.reserved0.to_le_bytes());
+        let words = [
+            u64::from(self.magic) | (u64::from(self.format_version) << 32),
+            self.gen_epoch,
+            self.active_extent_count,
+            self.live_physical_bytes,
+            self.outbox_commit_seq,
+        ];
+        os_abi::process::kernel_diag::write_u64_words_le(&mut out, 0, &words);
+        out[40..56].copy_from_slice(&self.root_digest_prefix);
+        out[56..60].copy_from_slice(&self.reserved0.to_le_bytes());
         let crc = crc32c_abi(&out[..60]);
-        let _ = write_bytes(&mut out, 60, &crc.to_le_bytes());
+        out[60..64].copy_from_slice(&crc.to_le_bytes());
         out
     }
 

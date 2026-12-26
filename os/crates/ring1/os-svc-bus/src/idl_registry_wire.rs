@@ -1,7 +1,9 @@
 //! Wire call parameter validation for [`IdlSchemaRegistry`] (`#![no_std]`,
 //! `#![forbid(unsafe_code)]`, zero heap).
 
-use os_abi::constants::{IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED};
+use os_abi::constants::{
+    IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MAX_PARAMS, IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED,
+};
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlFieldValue, IdlMessageHeader, IdlOpContract, IdlWireReader};
 use os_abi::native_bus::NativeCapRef;
@@ -9,6 +11,43 @@ use os_abi::native_bus::NativeCapRef;
 use crate::idl_registry::IdlSchemaRegistry;
 
 impl<const CAP: usize> IdlSchemaRegistry<CAP> {
+    /// Pure monotonic-upgrade invariant check shared by `upgrade_contract` and bounded Kani proofs:
+    /// requires strictly greater `contract_version`, never lowers `required_tier`, never relaxes
+    /// `required_cap_rights`, never strips `IDL_CONTRACT_REQUIRES_APPROVAL`, never widens
+    /// `effect_mask` bits, and preserves wire `prim_type` on existing `field_id` parameter slots.
+    pub const fn verify_upgrade_monotonic(
+        old: &IdlOpContract,
+        next: &IdlOpContract,
+    ) -> Result<(), KernelErrorCode> {
+        if next.contract_version <= old.contract_version {
+            return Err(KernelErrorCode::StalePolicyEpoch);
+        }
+        if next.required_tier < old.required_tier
+            || (next.effect_mask.0 & !old.effect_mask.0) != 0
+            || (old.required_cap_rights & !next.required_cap_rights) != 0
+            || ((old.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0
+                && (next.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) == 0)
+        {
+            return Err(KernelErrorCode::PolicyDowngradeDenied);
+        }
+        let old_n = old.param_count as usize;
+        let next_n = next.param_count as usize;
+        let mut i = 0usize;
+        while i < old_n && i < IDL_MAX_PARAMS {
+            let op = &old.params[i];
+            let mut j = 0usize;
+            while j < next_n && j < IDL_MAX_PARAMS {
+                let np = &next.params[j];
+                if np.field_id == op.field_id && np.prim_type as u8 != op.prim_type as u8 {
+                    return Err(KernelErrorCode::InvalidField);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
     /// Validate an incoming binary IDL wire call against its registered [`IdlOpContract`]:
     /// checks schema fingerprint, unknown fields, duplicate fields, type match, bounds, and required params.
     pub fn validate_wire_call(
