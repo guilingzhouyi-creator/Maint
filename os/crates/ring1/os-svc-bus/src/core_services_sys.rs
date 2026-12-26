@@ -269,7 +269,7 @@ pub const PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
         ),
         OpDef {
             name: "session.launch-console",
-            summary: "Spawn windowed console",
+            summary: "Spawn or focus console",
             domain_id: DOMAIN_PROCMGR as u8,
             operation_id: OP_PROCMGR_SESSION_LAUNCH_CONSOLE as u16,
             op_kind: NativeOpKind::Execute,
@@ -277,8 +277,8 @@ pub const PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             effect_bits: IDL_EFFECT_WRITE_EPHEMERAL as u8,
             contract_flags: F_SESS_T1 | IDL_CONTRACT_DESKTOP_PRESENT_ONLY,
             required_rights: KERN_CAP_RIGHT_INVOKE as u16,
-            params: &[],
-            value_hints: "",
+            params: &[param_spec(1, "mode", T::BoundedUtf8, 0, 1, 16)],
+            value_hints: "\x01replace|focus|tab\x1FMode",
         },
         t1(
             "session.close-client",

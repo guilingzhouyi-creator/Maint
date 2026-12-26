@@ -1,0 +1,15 @@
+[package]
+name = "os-compd-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated Ring 1 CPL3 Compositor, Partition, Animation & Frame Pacer Daemon ELF64 (EFI/OS/COMPD.ELF)"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi = { workspace = true, features = ["compact-crc"] }
+os-svc-compositor = { workspace = true }
+os-user-rt = { workspace = true }

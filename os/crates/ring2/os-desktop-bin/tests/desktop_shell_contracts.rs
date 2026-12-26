@@ -260,3 +260,39 @@ fn desktop_rendered_bottom_bar_and_menu_exclude_deferred_files_and_settings() {
         );
     }
 }
+
+#[test]
+fn desktop_wire_args_match_idl_wire_writer_and_split_replace_vs_focus() {
+    use os_abi::idl::{IdlPrimitiveType, IdlWireWriter};
+    use os_desktop_bin::{WIRE_ARGS_MODE_FOCUS, WIRE_ARGS_MODE_REPLACE, wire_args_for_action};
+
+    let mut rep_buf = [0u8; 32];
+    let mut w_rep = IdlWireWriter::new(&mut rep_buf);
+    assert!(
+        w_rep
+            .write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"replace")
+            .is_ok()
+    );
+    let rep_len = w_rep.bytes_written();
+    assert_eq!(&rep_buf[..rep_len], &WIRE_ARGS_MODE_REPLACE);
+    assert_eq!(
+        wire_args_for_action(QuickMenuAction::LaunchConsole),
+        &WIRE_ARGS_MODE_REPLACE
+    );
+
+    let mut foc_buf = [0u8; 32];
+    let mut w_foc = IdlWireWriter::new(&mut foc_buf);
+    assert!(
+        w_foc
+            .write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"focus")
+            .is_ok()
+    );
+    let foc_len = w_foc.bytes_written();
+    assert_eq!(&foc_buf[..foc_len], &WIRE_ARGS_MODE_FOCUS);
+    assert_eq!(
+        wire_args_for_action(QuickMenuAction::FocusConsole),
+        &WIRE_ARGS_MODE_FOCUS
+    );
+    assert!(wire_args_for_action(QuickMenuAction::LeaveDesktop).is_empty());
+    assert!(wire_args_for_action(QuickMenuAction::PowerHalt).is_empty());
+}

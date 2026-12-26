@@ -11,11 +11,11 @@ use os_svc_bus::{
     ApprovedActionBinding, HandlerContext, ServiceDispatchOutcome, ServiceHandlerPort,
     T2ActionExecutorPort, WorkspaceDepSpec, WorkspaceManifest,
 };
-use os_svc_governance::{ConsumedApprovalPermit, Ring1ApprovalChannel};
+use os_svc_governance::Ring1ApprovalChannel;
 use os_svc_storage::MemoryVolumeTable;
 
 use crate::SysdRuntimeState;
-use crate::boot::services::{MsgWriter, read_req_str};
+use crate::boot::services::{MsgWriter, read_req_str, verify_t2_binding};
 
 /// Namespace domain T1 handler resolving declarative `WorkspaceManifest` profiles via live
 /// Ring 1 probes (`MemoryVolumeTable`, `IdlSchemaRegistry`, `DevMgrLoop`, `Ring1ApprovalChannel`).
@@ -137,16 +137,17 @@ impl ServiceHandlerPort for WorkspaceActivateHandler<'_> {
         }
         let runnable = blocker_count == 0;
         let mut w = MsgWriter::new();
-        w.s("workspace.activate ");
-        if ctx.is_preview() {
-            w.s("PREVIEW ");
-        }
-        w.s(if runnable { "READY: " } else { "BLOCKED: " })
-            .s(manifest.name)
-            .s(" (blockers=")
-            .u(blocker_count as u64);
+        w.ss(
+            "workspace.activate ",
+            if ctx.is_preview() { "PREVIEW " } else { "" },
+        )
+        .ss(
+            if runnable { "READY: " } else { "BLOCKED: " },
+            manifest.name,
+        )
+        .su(" (blockers=", blocker_count as u64);
         if blocker_count > 0 {
-            w.s(" first=").s(dep_state_tag(first_blocker));
+            w.ss(" first=", dep_state_tag(first_blocker));
         }
         w.s(")");
         Ok(Some(w.outcome(!ctx.is_preview() && runnable)))
@@ -173,19 +174,7 @@ impl<F: FnMut(u64)> T2ActionExecutorPort for PowerHaltT2Executor<'_, F> {
         &mut self,
         binding: &ApprovedActionBinding<'_>,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let permit = ConsumedApprovalPermit {
-            approval_id: binding.approval_id,
-            session_id: binding.session_id,
-            domain_id: binding.domain_id,
-            operation_id: binding.operation_id,
-            policy_epoch: binding.policy_epoch,
-        };
-        Ring1ApprovalChannel::<8>::verify_permit_binding(
-            &permit,
-            binding.caller_realm,
-            DOMAIN_CONSOLE,
-            OP_CONSOLE_POWER_HALT,
-        )?;
+        verify_t2_binding(binding, DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT)?;
         let _ = self.volumes.teardown_session_mounts(binding.session_id);
         let _ = self.approvals.expire_for_session(binding.session_id);
         (self.on_halt)(binding.approval_id);

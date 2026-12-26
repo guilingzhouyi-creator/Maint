@@ -179,7 +179,7 @@ impl SysdRuntimeState {
             if s.desktop.active {
                 Some(s.desktop)
             } else {
-                s.first_active_console()
+                s.active_console()
             }
         })?;
         Some((c.slot_idx, c.pid, c.generation, c.is_windowed))

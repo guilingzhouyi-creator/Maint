@@ -220,22 +220,16 @@ const fn iommu_label(flags: u16, vtd_enforced: bool) -> &'static str {
 }
 
 fn format_dev_addr<'a>(dev: &DeviceDesc, buf: &'a mut [u8; 16]) -> &'a str {
-    let mut p = 0usize;
-    if dev.bus_kind == BUS_KIND_PCIE_ECAM {
-        let bus = ((dev.bus_addr_bdf >> 8) & 0xFF) as u8;
-        let slot = ((dev.bus_addr_bdf >> 3) & 0x1F) as u8;
-        let func = (dev.bus_addr_bdf & 0x07) as u8;
-        p = write_hex_byte_upper(buf, p, bus);
-        buf[p] = b':';
-        p = write_hex_byte_upper(buf, p + 1, slot);
-        buf[p] = b'.';
-        buf[p + 1] = b'0' + func;
-        p += 2;
+    let p = if dev.bus_kind == BUS_KIND_PCIE_ECAM {
+        let mut p = write_hex_byte_upper(buf, 0, ((dev.bus_addr_bdf >> 8) & 0xFF) as u8);
+        p = copy_ascii_at(buf, p, ":");
+        p = write_hex_byte_upper(buf, p, ((dev.bus_addr_bdf >> 3) & 0x1F) as u8);
+        p = copy_ascii_at(buf, p, ".");
+        write_u64_dec(buf, p, u64::from(dev.bus_addr_bdf & 0x07))
     } else {
-        buf[0] = b'0';
-        buf[1] = b'x';
-        p = write_hex32_upper(buf, 2, dev.bus_addr_bdf);
-    }
+        let p = copy_ascii_at(buf, 0, "0x");
+        write_hex32_upper(buf, p, dev.bus_addr_bdf)
+    };
     str_from_fixed(buf, p)
 }
 
@@ -253,16 +247,14 @@ fn format_parent_bus<'a>(dev: &DeviceDesc, buf: &'a mut [u8; 16]) -> &'a str {
 }
 
 fn format_vid_did(vid: u16, did: u16, buf: &mut [u8; 16]) -> &str {
-    let mut p = crate::boot::services::write_hex_bytes(buf, 0, &vid.to_be_bytes());
-    buf[p] = b':';
-    p = crate::boot::services::write_hex_bytes(buf, p + 1, &did.to_be_bytes());
+    let p = crate::boot::services::write_hex_bytes(buf, 0, &vid.to_be_bytes());
+    let p = copy_ascii_at(buf, p, ":");
+    let p = crate::boot::services::write_hex_bytes(buf, p, &did.to_be_bytes());
     str_from_fixed(buf, p)
 }
 
 fn format_phys_u64(val: u64, buf: &mut [u8; 20]) -> &str {
-    buf[0] = b'0';
-    buf[1] = b'x';
-    let mut p = 2usize;
+    let mut p = copy_ascii_at(buf, 0, "0x");
     let hi = (val >> 32) as u32;
     if hi != 0 {
         p = write_hex32_upper(buf, p, hi);

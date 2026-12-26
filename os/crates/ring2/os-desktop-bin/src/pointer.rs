@@ -304,7 +304,7 @@ impl DesktopPointerState {
         }
         match self.capture.on_release(hit) {
             Some(1) => (old_r, new_r, hover, true, QuickMenuAction::None),
-            Some(2) => (old_r, new_r, hover, false, QuickMenuAction::LaunchConsole),
+            Some(2) => (old_r, new_r, hover, false, QuickMenuAction::FocusConsole),
             Some(t) if t >= 10 => (
                 old_r,
                 new_r,

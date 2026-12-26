@@ -4,32 +4,36 @@
 #[inline]
 #[must_use]
 pub const fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    if buf.len() < 2 || off > buf.len() - 2 {
-        return 0;
+    if let Some((_, rest)) = buf.split_at_checked(off)
+        && let Some((chunk, _)) = rest.split_first_chunk::<2>()
+    {
+        return u16::from_le_bytes(*chunk);
     }
-    u16::from_le_bytes([buf[off], buf[off + 1]])
+    0
 }
 
 /// Panic-free little-endian `u32` reader.
 #[inline]
 #[must_use]
 pub const fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    if buf.len() < 4 || off > buf.len() - 4 {
-        return 0;
+    if let Some((_, rest)) = buf.split_at_checked(off)
+        && let Some((chunk, _)) = rest.split_first_chunk::<4>()
+    {
+        return u32::from_le_bytes(*chunk);
     }
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    0
 }
 
 /// Panic-free little-endian `u64` reader.
 #[inline]
 #[must_use]
 pub const fn read_u64_le(buf: &[u8], off: usize) -> u64 {
-    if buf.len() < 8 || off > buf.len() - 8 {
-        return 0;
+    if let Some((_, rest)) = buf.split_at_checked(off)
+        && let Some((chunk, _)) = rest.split_first_chunk::<8>()
+    {
+        return u64::from_le_bytes(*chunk);
     }
-    let lo = read_u32_le(buf, off) as u64;
-    let hi = read_u32_le(buf, off + 4) as u64;
-    lo | (hi << 32)
+    0
 }
 
 /// Copy `src` into `dst[off..off + src.len()]` if it fits; returns `true` on success.

@@ -269,10 +269,13 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         let rp = write_u64_dec(&mut rbuf, rp, u64::from(c.domain_id));
         let rp = copy_ascii_at(&mut rbuf, rp, ":0x");
         let rp = write_hex32_upper(&mut rbuf, rp, c.operation_id);
-        use crate::providers::telemetry::{push_kv_hex32, push_kv_text_packed, push_kv_u64_packed};
+        use crate::providers::telemetry::{
+            DOM_GOV, DOM_IDL, dom1, push_kv_hex32, push_kv_row, push_kv_text_packed,
+            push_kv_u64_packed,
+        };
         push_kv_text_packed(
             out,
-            "ring1.idl",
+            dom1(DOM_IDL),
             "verb|route_id|schema_sha256",
             &[
                 c.name_str(),
@@ -282,12 +285,11 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         );
         push_kv_u64_packed(
             out,
-            "ring1.idl",
+            dom1(DOM_IDL),
             "tier|contract_version",
             &[u64::from(c.required_tier), u64::from(c.contract_version)],
-            false,
         );
-        push_kv_hex32(out, "effect_mask", c.effect_mask.bits(), "ring1.gov");
+        push_kv_hex32(out, DOM_GOV, "effect_mask", c.effect_mask.bits());
         for ps in c.active_params() {
             let mut pk = [0u8; 32];
             let kp = copy_ascii_at(&mut pk, 0, "--");
@@ -297,10 +299,10 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
             } else {
                 "optional"
             };
-            crate::providers::telemetry::push_kv_text(
+            push_kv_row(
                 out,
                 str_from_fixed(&pk, kp),
-                ps.prim_type.type_label(),
+                os_abi::idl::IdlCell::from_str_trunc(ps.prim_type.type_label()),
                 req,
             );
         }

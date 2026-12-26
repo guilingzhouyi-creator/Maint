@@ -3,7 +3,7 @@
 //! Enforces all 29 locked gates (LD-1 through LD-7 + LD-W1/LD-W2 + Driver Isolation + Hygiene + Baseline v2 + User/IDL/Arch/NoHardcoded/Anti-Dup/NoJargon/ColorIsolation/DataDriverIsolation/StaticMutBudget/ZeroDataDOD/NoScatteredLiterals/ZeroHeapStrict/SingleAuthority/BaremetalIcf/NoMockTelemetry SSOT):
 //! 1. `OS_RING0_NO_CORE_OR_ALLOC`
 //! 2. `OS_RING1_CORE_WHITELIST`
-//! 3. `OS_MODULE_SIZE` (<= 450 lines/file, 0 unconditional dead_code, mandatory ALLOW_REASON)
+//! 3. `OS_MODULE_SIZE` (<= 600 effective SLOC, <= 900 physical lines, line density <= 96%, column density guards, 0 unconditional dead_code, mandatory ALLOW_REASON)
 //! 4. `OS_ZERO_UNSAFE_CORE`
 //! 5. `OS_ARCH_SUBMODULE_UNSAFE_BUDGET` (+ mandatory safety proof comments on every unsafe item)
 //! 6. `OS_NO_FLOAT_OR_SIMD_IN_RING0`
@@ -34,17 +34,11 @@
 
 #![forbid(unsafe_code)]
 
-mod arch_kani;
-mod checks;
-mod driver_hygiene;
-mod isolation_dod;
-mod security_gates;
-mod telemetry_gates;
-mod user_idl_gates;
-
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use os_gates::checks;
 
 fn locate_os_root() -> Result<PathBuf, String> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));

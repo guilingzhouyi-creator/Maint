@@ -159,6 +159,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-compd-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-svc-compositor",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-console"
 version = "0.1.0"
 dependencies = [
@@ -327,6 +336,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-logd-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-mcp-bridge"
 version = "0.1.0"
 dependencies = [
@@ -341,6 +358,15 @@ name = "os-native-runtime"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+]
+
+[[package]]
+name = "os-storaged-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-svc-storage",
+ "os-user-rt",
 ]
 
 [[package]]

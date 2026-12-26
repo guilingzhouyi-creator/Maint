@@ -15,7 +15,9 @@ use os_abi::system_settings::{
 use os_svc_bus::{HandlerContext, ServiceDispatchOutcome};
 
 use crate::SysdRuntimeState;
-use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_bool, read_arg_u64, read_req_u64};
+use crate::boot::services::{
+    MsgWriter, fmt_msg_u64, read_arg_bool_or, read_arg_u64, read_arg_u64_or, read_req_u64,
+};
 use crate::providers::ops_ext::{SCHED_CHOICES, sched_profile_label};
 use crate::providers::session_provider::{PendingSessionAction, msg_ok as msg_out};
 use crate::providers::telemetry::read_choice_arg;
@@ -79,22 +81,28 @@ impl ExtendedMutHandler<'_> {
         let approve = read_choice_arg(ctx.wire_args, 2, "approve|deny")?
             .ok_or(KernelErrorCode::InvalidField)?
             == 0;
-        if preview {
-            return Ok(msg_out("PREVIEW approval.decide", false));
-        }
-        let gen_ep = self.state.storage.blk_store.gen_epoch();
-        let dec = self.state.async_approvals.decide(
-            id,
-            approve,
-            gen_ep,
-            ctx.policy_epoch,
-            ctx.now_tick,
-        )?;
-        Ok(fmt_msg_u64(
-            "ASYNC APPROVAL id=",
-            dec.id,
-            if dec.approved { " APPROVED" } else { " DENIED" },
-        ))
+        let (p, v, s) = if preview {
+            ("PREVIEW approval.decide", id, "")
+        } else {
+            let gen_ep = self.state.storage.blk_store.gen_epoch();
+            let dec = self.state.async_approvals.decide(
+                id,
+                approve,
+                gen_ep,
+                ctx.policy_epoch,
+                ctx.now_tick,
+            )?;
+            (
+                "ASYNC APPROVAL id=",
+                dec.id,
+                if dec.approved { " APPROVED" } else { " DENIED" },
+            )
+        };
+        Ok(if preview {
+            msg_out(p, false)
+        } else {
+            fmt_msg_u64(p, v, s)
+        })
     }
 
     fn handle_notify_dismiss(
@@ -102,7 +110,7 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let id = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(0) as u32;
+        let id = read_arg_u64_or(ctx.wire_args, 1, 0)? as u32;
         if preview {
             return Ok(msg_out("PREVIEW notify.dismiss", false));
         }
@@ -184,7 +192,7 @@ impl ExtendedMutHandler<'_> {
                 next.flags & !SETTINGS_FLAG_COMPACT_AGENT_OUTPUT
             };
         }
-        let persist = read_arg_bool(ctx.wire_args, 6)?.unwrap_or(false);
+        let persist = read_arg_bool_or(ctx.wire_args, 6, false)?;
         Ok(self.commit_settings_outcome(&next, preview, persist))
     }
 
@@ -261,7 +269,7 @@ impl ExtendedMutHandler<'_> {
             };
             w = (w & !(mask << shift)) | ((val & mask) << shift);
         }
-        let persist = read_arg_bool(wa, 6)?.unwrap_or(false);
+        let persist = read_arg_bool_or(wa, 6, false)?;
         let mut next = self.state.config.settings;
         next.set_appearance_word(w);
         Ok(self.commit_settings_outcome(&next, preview, persist))
@@ -272,7 +280,7 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let persist = read_arg_bool(ctx.wire_args, 1)?.unwrap_or(false);
+        let persist = read_arg_bool_or(ctx.wire_args, 1, false)?;
         if !preview {
             self.commit_settings(&SystemSettingsBlob::DEFAULT_SEALED, true, persist);
         }
@@ -330,7 +338,7 @@ impl ExtendedMutHandler<'_> {
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
         let next_p = read_choice_arg(ctx.wire_args, 1, SCHED_CHOICES)?
             .ok_or(KernelErrorCode::InvalidField)? as u8;
-        let persist = read_arg_bool(ctx.wire_args, 2)?.unwrap_or(false);
+        let persist = read_arg_bool_or(ctx.wire_args, 2, false)?;
         if !preview {
             let mut next = self.state.config.settings;
             next.sched_profile = next_p;

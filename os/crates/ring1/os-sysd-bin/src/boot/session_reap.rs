@@ -10,8 +10,7 @@ use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
 use os_abi::ports::LogSeverity;
 use os_svc_procmgr::SessionExitDirective;
 use os_user_rt::{
-    Ring1PortalView, sys_proc_reap_slot, sys_proc_set_focus, sys_proc_terminate_slot,
-    user_monotonic_ticks,
+    Ring1PortalView, sys_proc_reap_slot, sys_proc_terminate_slot, user_monotonic_ticks,
 };
 
 use crate::SysdRuntimeState;
@@ -19,12 +18,22 @@ use crate::SysdRuntimeState;
 impl SysdRuntimeState {
     #[cold]
     #[inline(never)]
+    pub(crate) fn terminate_and_reap_console_slot(&mut self, cidx: usize, exit_code: u16) -> u64 {
+        let c = self.session.consoles[cidx];
+        let _ = sys_proc_terminate_slot(c.slot_idx, exit_code);
+        let (_, freed) = self.reap_single_slot(c.slot_idx, c.pid, c.generation);
+        self.session.clear_console_slot(cidx);
+        freed
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(crate) fn reap_single_slot(
         &mut self,
         slot_idx: u16,
         pid: u16,
         generation: u32,
-    ) -> Option<DirtyRect> {
+    ) -> (Option<DirtyRect>, u64) {
         if slot_idx < 16 {
             self.mapped_secondary_slots_mask &= !(1u16 << slot_idx);
         }
@@ -37,7 +46,7 @@ impl SysdRuntimeState {
             generation,
             freed != u64::MAX,
         );
-        if freed != u64::MAX {
+        let reclaimed_pg = if freed != u64::MAX {
             self.session.record_pages_reclaimed(freed);
             let vspace_pg = (freed as u16).saturating_sub(surf_pg.saturating_add(16));
             os_abi::ports::RenderBufferGcPort::record_surface_reclaim(
@@ -47,6 +56,7 @@ impl SysdRuntimeState {
                 16,
                 vspace_pg,
             );
+            freed
         } else {
             self.emit_lifecycle_event(
                 crate::storage::lifecycle_log::pack_lifecycle_evt(
@@ -59,8 +69,9 @@ impl SysdRuntimeState {
                 u64::from(generation),
                 user_monotonic_ticks(),
             );
-        }
-        exposed
+            0
+        };
+        (exposed, reclaimed_pg)
     }
 
     /// Authoritative full GC when any Ring 2 process exits, faults, or hits Watchdog L3.
@@ -83,19 +94,32 @@ impl SysdRuntimeState {
                 desktop_pid,
             } => {
                 self.sync_session_mirror(portal);
-                let exposed = self.reap_single_slot(slot_idx, pid, generation);
+                let (exposed, freed) = self.reap_single_slot(slot_idx, pid, generation);
+                let _ = self.emit_trace_packed(
+                    crate::storage::trace_sink::trace_meta(
+                        os_abi::trace_log::TraceEventKind::ProcReap,
+                        LogSeverity::Info,
+                        slot_idx as u8,
+                    ),
+                    crate::storage::trace_sink::trace_pid_code(pid, 0),
+                    crate::storage::trace_sink::trace_u64_pair(
+                        freed as u32,
+                        u32::from(desktop_pid),
+                    ),
+                    u64::from(generation),
+                );
                 self.publish_compositor_leases(portal, false);
-                let _ = sys_proc_set_focus(u64::from(desktop_slot));
-                self.watchdog.reset_client_grace(
+                self.apply_single_focus(
+                    portal,
+                    hdr,
                     desktop_slot,
                     desktop_pid,
-                    self.session.desktop.generation,
-                    user_monotonic_ticks(),
+                    MAILBOX_EVENT_EXPOSE_DAMAGE
+                        | MAILBOX_EVENT_CONFIG_SYNC
+                        | MAILBOX_EVENT_FOCUS_CHANGED,
+                    exposed,
+                    false,
                 );
-                let ev = MAILBOX_EVENT_EXPOSE_DAMAGE
-                    | MAILBOX_EVENT_CONFIG_SYNC
-                    | MAILBOX_EVENT_FOCUS_CHANGED;
-                self.sync_desktop_and_mirror(portal, hdr, ev, exposed);
             }
             SessionExitDirective::CascadeDesktopToSystemConsole {
                 desktop_slot,
@@ -143,6 +167,6 @@ impl SysdRuntimeState {
         hdr: ConsoleShmPortalHeader,
     ) {
         self.publish_compositor_leases(portal, false);
-        let _ = self.spawn_client_image(portal, hdr, BOOT_IMAGE_ID_CONSOLE, false);
+        let _ = self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_CONSOLE, false, 0);
     }
 }

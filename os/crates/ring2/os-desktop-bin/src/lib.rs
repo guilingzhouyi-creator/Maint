@@ -13,9 +13,14 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+mod actions;
 mod pointer;
 mod render;
 mod toast;
+
+pub use actions::{
+    QuickMenuAction, WIRE_ARGS_MODE_FOCUS, WIRE_ARGS_MODE_REPLACE, wire_args_for_action,
+};
 
 use os_abi::client_mailbox::{
     ClientViewportSnapshot, MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE,
@@ -24,20 +29,14 @@ use os_abi::client_mailbox::{
 };
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
-use os_abi::constants::{
-    DOMAIN_CONSOLE, DOMAIN_PROCMGR, KERN_CONSOLE_SHM_LOCALE_BYTES, OP_CONSOLE_POWER_HALT,
-    OP_PROCMGR_SESSION_LAUNCH_CONSOLE, OP_PROCMGR_SESSION_LEAVE_DESKTOP, UI_FB_MIN_HEIGHT_PX,
-    UI_FB_MIN_WIDTH_PX,
-};
+use os_abi::constants::{KERN_CONSOLE_SHM_LOCALE_BYTES, UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX};
 use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::{DesktopViewportLayout, DisplayScaleMetrics};
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::input_abi::KeyEvent;
-use os_abi::pipe_stage_abi::PipeStageList;
 use os_abi::pointer_abi::PointerEvent;
 use os_user_rt::app::{FrameBandContext, Ring2AppCore, Ring2LoopHost, run_ring2_app_loop};
-use os_user_rt::idl::IdlCallSpec;
 use os_user_rt::mem::StaticBssSlot;
 use os_user_rt::portal::Ring2PortalRegions;
 #[cfg(feature = "dev-mode")]
@@ -49,15 +48,6 @@ use crate::pointer::{DesktopPointerState, MenuKeyEffect, decode_menu_key, menu_i
 /// Strictly 3 items in the `Win+X` quick-link menu.
 pub const QUICK_MENU_ITEM_COUNT: usize = 3;
 
-/// High-level action produced by keyboard/pointer interaction on the 3-item `Win+X` menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuickMenuAction {
-    None,
-    LaunchConsole,
-    LeaveDesktop,
-    PowerHalt,
-}
-
 /// Event-driven Win11-style empty desktop shell state (hosted in `.bss`, `< 256 B`, zero telemetry).
 pub struct DesktopShellApp {
     pub(crate) metrics: DisplayScaleMetrics,
@@ -68,15 +58,15 @@ pub struct DesktopShellApp {
     pub(crate) quick_menu_open: bool,
     pub(crate) menu_selected: u8,
     pub(crate) active_console_count: u8,
-    launch_inflight: bool,
+    pub(crate) launch_inflight: bool,
     pub(crate) pointer: DesktopPointerState,
     pending_click_action: QuickMenuAction,
     pub(crate) needs_backdrop_flush: bool,
     pub(crate) dirty_rect: DirtyRect,
-    next_req_seq: u32,
-    fp_launch_console: u64,
-    fp_leave_desktop: u64,
-    fp_power_halt: u64,
+    pub(crate) next_req_seq: u32,
+    pub(crate) fp_launch_console: u64,
+    pub(crate) fp_leave_desktop: u64,
+    pub(crate) fp_power_halt: u64,
     pub(crate) last_notify_seq: u32,
     pub(crate) toast_expire_tick: u64,
     pub(crate) toast_len: u8,
@@ -183,65 +173,17 @@ impl DesktopShellApp {
         if toggle {
             self.toggle_quick_menu();
         }
-        if matches!(
-            action,
-            QuickMenuAction::LeaveDesktop | QuickMenuAction::PowerHalt
-        ) || (self.quick_menu_open && action == QuickMenuAction::LaunchConsole)
+        if action != QuickMenuAction::None
+            && (self.quick_menu_open
+                || matches!(
+                    action,
+                    QuickMenuAction::LeaveDesktop | QuickMenuAction::PowerHalt
+                ))
         {
             self.quick_menu_open = false;
             self.dirty_menu_and_bar();
         }
         action
-    }
-
-    fn dispatch_action(&mut self, action: QuickMenuAction, host: &mut Ring2LoopHost<'_>) {
-        let (domain_id, operation_id, schema_fingerprint) = match action {
-            QuickMenuAction::None => return,
-            QuickMenuAction::LaunchConsole => {
-                if self.launch_inflight {
-                    return;
-                }
-                self.launch_inflight = true;
-                (
-                    DOMAIN_PROCMGR,
-                    OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
-                    self.fp_launch_console,
-                )
-            }
-            QuickMenuAction::LeaveDesktop => (
-                DOMAIN_PROCMGR,
-                OP_PROCMGR_SESSION_LEAVE_DESKTOP,
-                self.fp_leave_desktop,
-            ),
-            QuickMenuAction::PowerHalt => {
-                (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT, self.fp_power_halt)
-            }
-        };
-        let Some(tid) = (schema_fingerprint != 0)
-            .then(|| self.next_req_seq.checked_add(1))
-            .flatten()
-        else {
-            self.finish_dispatch_outcome(action, KernelErrorCode::ToolNotFound.as_u16(), false);
-            return;
-        };
-        self.next_req_seq = tid;
-        host.flush_dirty_now(self, false);
-        let spec = IdlCallSpec {
-            domain_id,
-            operation_id,
-            req_seq: self.next_req_seq,
-            request_flags: 0,
-            schema_fingerprint,
-            pipe_stages: PipeStageList::new(),
-            wire_args: &[],
-        };
-        let (status, approval_applied) = match host.try_call_ring1_idl(&spec, |reply, _, _| {
-            (reply.status, reply.approval_applied != 0)
-        }) {
-            Ok(pair) => pair,
-            Err(err) => (err.as_u16(), false),
-        };
-        self.finish_dispatch_outcome(action, status, approval_applied);
     }
 
     /// Rasterize desktop gradient canvas + optional zero-telemetry bottom bar + optional 3-item menu.

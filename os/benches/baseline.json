@@ -180,6 +180,9 @@
     {"name": "os-explorer-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-explorer-bin", "maxBytes": 24576, "recordedBytes": 20904},
     {"name": "os-blkdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin", "maxBytes": 20480, "recordedBytes": 16808},
     {"name": "os-inputdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin", "maxBytes": 20480, "recordedBytes": 16808},
-    {"name": "os-gpudrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin", "maxBytes": 16384, "recordedBytes": 12712}
+    {"name": "os-gpudrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin", "maxBytes": 16384, "recordedBytes": 12712},
+    {"name": "os-storaged-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-storaged-bin", "maxBytes": 49152, "recordedBytes": 8544},
+    {"name": "os-logd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-logd-bin", "maxBytes": 32768, "recordedBytes": 8472},
+    {"name": "os-compd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-compd-bin", "maxBytes": 32768, "recordedBytes": 8544}
   ]
 }

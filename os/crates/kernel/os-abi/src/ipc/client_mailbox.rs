@@ -134,6 +134,7 @@ impl ClientControlMailbox {
     }
 
     /// Ring 1 updates viewport/focus/bar flags and optional active child window PID (seqlock writer).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn update_window_state(
         &self,
         win_rect: DirtyRect,
@@ -158,6 +159,7 @@ impl ClientControlMailbox {
     }
 
     /// Ring 1 posts an event bitmask and optional exposed damage rect (unioned with any pending).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn post_event(&self, event_bits: u32, expose: Option<DirtyRect>) {
         if let Some(r) = expose
             && !r.is_empty()

@@ -261,7 +261,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         let data_lba = self.next_data_lba;
         let mut buf = [0u8; BLOCK_POOL_MAX_OBJECT_BYTES];
         let padded_len = (sectors_needed as usize) * BLOCK_POOL_SECTOR_BYTES;
-        buf[..payload.len()].copy_from_slice(payload);
+        os_abi::codec::write_bytes(&mut buf, 0, payload);
         transport.write_sectors(data_lba, &buf[..padded_len], true)?;
 
         // 2. Seal & write hash-chained CommitLog record + FLUSH barrier.
@@ -284,7 +284,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         let sealed_bytes = sealed.seal_bytes();
         sealed.crc32c = read_u32_le(&sealed_bytes, 92);
         buf[..BLOCK_POOL_SECTOR_BYTES].fill(0);
-        buf[..COMMIT_LOG_REC_BYTES].copy_from_slice(&sealed_bytes);
+        os_abi::codec::write_bytes(&mut buf, 0, &sealed_bytes);
         transport.write_sectors(
             BLOCK_POOL_LOG_START_LBA + (slot_idx as u64),
             &buf[..BLOCK_POOL_SECTOR_BYTES],
@@ -300,7 +300,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         self.next_data_lba = data_lba.saturating_add(sectors_needed);
 
         let mut prefix = [0u8; 16];
-        prefix.copy_from_slice(&digest[..16]);
+        os_abi::codec::write_bytes(&mut prefix, 0, &digest[..16]);
         self.write_superblock(transport, prefix)?;
         Ok(sealed)
     }

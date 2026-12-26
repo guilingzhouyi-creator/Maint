@@ -1,5 +1,10 @@
 //! Multi-line color-coded `F1` schema help panel and color-split `Tab` flag metadata
 //! renderer for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//!
+//! Layout & contrast guarantees:
+//! - Resolves foreground colors via `resolve_accessible_fg` for WCAG AA legibility.
+//! - Bounds vertical expansion to 1..=6 rows so the prompt never overflows the viewport.
+//! - Uses zero heap buffers (fixed stack scratch slices only).
 
 use os_abi::ascii_fmt::copy_ascii_at;
 use os_abi::color_abi::{

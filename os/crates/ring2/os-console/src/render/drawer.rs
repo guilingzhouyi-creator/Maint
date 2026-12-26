@@ -1,5 +1,9 @@
 //! Interactive completion, F1 schema help, Ctrl+P preview, and paste-staging drawer rendering
 //! for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//!
+//! Overlay restoration contract:
+//! - Downward drawers clear strictly bounded scroll rows without touching the bottom status bar.
+//! - Upward overlays snapshot and restore displaced rows cell-for-cell on dismissal.
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::color_abi::{

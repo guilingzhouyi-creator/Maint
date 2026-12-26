@@ -2,15 +2,14 @@
 //! centered bottom bar, and 3-item keyboard-first `Win+X` quick-link menu).
 
 use os_abi::appearance_abi::BackdropMaterial;
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
+use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::utf8::str_from_fixed;
 use os_gfx_raster::{
-    OpticalIconKind, WallpaperVariant, blend_argb32_row_solid_swar, client_palette_by_preset,
-    draw_ascii_scaled_band, draw_optical_icon_band, draw_silk_wallpaper_band, fill_rect_band,
-    stroke_rect_band, theme_tokens_by_id,
+    OpticalIconKind, WallpaperVariant, blend_argb32_row_solid_swar, draw_ascii_scaled_band,
+    draw_optical_icon_band, draw_silk_wallpaper_band, fill_rect_band, stroke_rect_band,
+    theme_tokens_by_id,
 };
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
 
@@ -309,12 +308,13 @@ fn draw_bottom_bar_band(
             },
             p.accent,
         );
-        let mut tbuf = [0u8; 16];
-        let mut tp = copy_ascii_at(&mut tbuf, 0, "Terminal");
-        if view.active_console_count > 1 {
-            tp = copy_ascii_at(&mut tbuf, tp, " x");
-            tp = write_u64_dec(&mut tbuf, tp, u64::from(view.active_console_count));
-        }
+        let mut tbuf = *b"Terminal x0";
+        let tlen = if view.active_console_count > 1 {
+            tbuf[10] = b'0' + view.active_console_count.min(9);
+            11
+        } else {
+            8
+        };
         icon_ctx(
             ctx,
             pr.x.saturating_add(8u16.saturating_mul(s)),
@@ -329,7 +329,7 @@ fn draw_bottom_bar_band(
             pr.x.saturating_add(32u16.saturating_mul(s)),
             zones.text_y,
             pr.x.saturating_add(pr.width),
-            str_from_fixed(&tbuf, tp),
+            str_from_fixed(&tbuf, tlen),
             p.fg,
             p.sel,
             s,
@@ -389,9 +389,7 @@ fn draw_quick_menu_band(
 
 impl Ring2RenderSurface for DesktopShellApp {
     fn backdrop_color_rgb(&self) -> u32 {
-        let p = ConsoleThemePreset::from_u16(self.theme_preset_id)
-            .unwrap_or(ConsoleThemePreset::SlateDark);
-        client_palette_by_preset(p).color(PAL_BG)
+        theme_tokens_by_id(self.theme_preset_id).surface0
     }
 
     fn active_theme_preset(&self) -> u16 {

@@ -8,8 +8,8 @@ use os_abi::render_partition::{AnimEasingCurve, AnimIntentKind};
 use os_abi::utf8::str_from_fixed;
 use os_user_rt::app::{FrameBandContext, Ring2LoopHost};
 
+use crate::DesktopShellApp;
 use crate::render::{fill_ctx, stroke_ctx, text_ctx};
-use crate::{DesktopShellApp, QuickMenuAction};
 
 pub(crate) fn compute_toast_rect(fb_w: u16, fb_h: u16, s: u16, bar_h: u16) -> DirtyRect {
     let tw = 280u16.saturating_mul(s).min(fb_w.saturating_sub(24));
@@ -100,15 +100,8 @@ impl DesktopShellApp {
         false
     }
 
-    pub(crate) fn finish_dispatch_outcome(
-        &mut self,
-        action: QuickMenuAction,
-        status: u16,
-        app_ok: bool,
-    ) {
-        if action == QuickMenuAction::LaunchConsole {
-            self.launch_inflight = false;
-        }
+    pub(crate) fn finish_dispatch_outcome(&mut self, status: u16, app_ok: bool) {
+        self.launch_inflight = false;
         if status == os_abi::error::KernelErrorCode::QuotaExceeded.as_u16() {
             self.show_local_toast("Terminal quota full");
         } else if status != 0 {

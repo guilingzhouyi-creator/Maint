@@ -568,3 +568,77 @@ fn proof_shared_edge_split_conservation_and_no_overlap() {
     assert!(pop.x.saturating_add(pop.width) <= vp.width);
     assert!(pop.y.saturating_add(pop.height) <= vp.height);
 }
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_console_launch_plan_mutex_and_focus_invariants() {
+    use os_abi::error::KernelErrorCode;
+    use os_abi::session_mux::{ConsoleLaunchMode, TerminalSessionMuxMode};
+    use os_svc_procmgr::ConsoleLaunchPlan;
+
+    let mut sess = SystemSessionController::ZERO;
+    let desktop_alive: bool = kani::any();
+    if desktop_alive {
+        sess.init_boot(true, false, 1, 2);
+    }
+    let has_console: bool = kani::any();
+    if desktop_alive && has_console {
+        let _ = sess.record_console_spawned(0, 3, 16, 1, true);
+    }
+    let inflight: bool = kani::any();
+    sess.launch_in_progress = inflight;
+    let mode_raw: u8 = kani::any();
+    kani::assume(mode_raw <= 2);
+    sess.mux_mode = mode_raw;
+
+    let req_mode = match kani::any::<u8>() % 3 {
+        0 => ConsoleLaunchMode::Replace,
+        1 => ConsoleLaunchMode::FocusOrLaunch,
+        _ => ConsoleLaunchMode::NewTab,
+    };
+
+    let plan = sess.plan_console_launch(req_mode);
+    if !desktop_alive {
+        assert_eq!(
+            plan,
+            ConsoleLaunchPlan::Reject(KernelErrorCode::InvalidRequest)
+        );
+    } else if inflight {
+        assert_eq!(plan, ConsoleLaunchPlan::Reject(KernelErrorCode::Busy));
+    } else if !has_console {
+        assert!(matches!(
+            plan,
+            ConsoleLaunchPlan::SpawnFresh { target_idx: 0 }
+        ));
+    } else {
+        let mm = sess.mux_mode_enum();
+        if mm == TerminalSessionMuxMode::MultiTabMux && req_mode == ConsoleLaunchMode::NewTab {
+            assert!(matches!(
+                plan,
+                ConsoleLaunchPlan::SpawnFresh { target_idx: 1 }
+            ));
+        } else if req_mode == ConsoleLaunchMode::FocusOrLaunch
+            || mm == TerminalSessionMuxMode::SingleExclusive
+        {
+            assert!(matches!(plan, ConsoleLaunchPlan::FocusExisting(c) if c.pid == 16));
+        } else {
+            assert!(matches!(
+                plan,
+                ConsoleLaunchPlan::ReplaceExisting { old, target_idx: 0 } if old.pid == 16
+            ));
+        }
+    }
+    // Single-window default ReplaceInPlace invariant: clearing the old slot and spawning
+    // replacement always preserves `active_console_count() <= 1`.
+    if desktop_alive
+        && has_console
+        && !inflight
+        && sess.mux_mode_enum() == TerminalSessionMuxMode::ReplaceInPlace
+    {
+        sess.clear_console_slot(0);
+        assert_eq!(sess.active_console_count(), 0);
+        let _ = sess.record_console_spawned(0, 3, 17, 2, true);
+        assert_eq!(sess.active_console_count(), 1);
+        assert_eq!(sess.focused_pid, 17);
+    }
+}

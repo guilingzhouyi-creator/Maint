@@ -217,30 +217,19 @@ impl SysdRuntimeState {
         };
         target.with_regions(|r| {
             r.ipc_reply.reset_header();
-            if table_written && r.typed_table.table.col_count > 0 {
-                crate::dispatch::dispatcher::seal_typed_table_reply(
-                    r.ipc_reply,
-                    r.typed_table,
-                    req_seq,
-                    domain_id,
-                    os_abi::operation_abi::DataFreshness::Live,
-                    render_ep,
-                    0,
-                    permit_id,
-                );
-            } else {
-                crate::dispatch::dispatcher::seal_notice_table_reply(
-                    r.ipc_reply,
-                    r.typed_table,
-                    status,
-                    req_seq,
-                    domain_id,
-                    os_abi::operation_abi::DataFreshness::Live,
-                    render_ep,
-                    notice,
-                    permit_id,
-                );
-            }
+            let as_tbl = table_written && r.typed_table.table.col_count > 0;
+            crate::dispatch::reply_fmt::seal_reply_common(
+                r.ipc_reply,
+                r.typed_table,
+                if as_tbl { 0 } else { status },
+                req_seq,
+                domain_id,
+                os_abi::operation_abi::DataFreshness::Live,
+                render_ep,
+                0,
+                (!as_tbl).then_some(notice),
+                permit_id,
+            );
             r.ipc_reply.approval_applied = 1;
         });
     }

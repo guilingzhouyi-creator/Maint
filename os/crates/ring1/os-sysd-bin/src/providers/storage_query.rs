@@ -13,12 +13,13 @@ use os_svc_bus::{
     ApprovedActionBinding, HandlerContext, QueryContext, QueryProviderPort, ServiceDispatchOutcome,
     ServiceHandlerPort, T2ActionExecutorPort,
 };
-use os_svc_governance::{ConsumedApprovalPermit, Ring1ApprovalChannel};
 use os_svc_storage::{DiskStorageQueryService, MemoryVolumeTable};
 use os_user_rt::Ring1PortalView;
 
 use crate::SysdRuntimeState;
-use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_u64};
+use crate::boot::services::{
+    MsgWriter, fmt_msg_u64, read_arg_u64, read_arg_u64_or, verify_t2_binding,
+};
 pub use crate::storage::state::{PendingBlkOp, SysdStorageState};
 
 const DEFAULT_GROWTH_WINDOW_SECS: u64 = 86_400;
@@ -66,8 +67,7 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 Ok(true)
             }
             OP_STORAGE_GROWTH_QUERY => {
-                let window_secs =
-                    read_arg_u64(ctx.wire_args, 1)?.unwrap_or(DEFAULT_GROWTH_WINDOW_SECS);
+                let window_secs = read_arg_u64_or(ctx.wire_args, 1, DEFAULT_GROWTH_WINDOW_SECS)?;
                 storage.growth_ledger.query_into_table(
                     u32::from(DOMAIN_STORAGE),
                     storage.live_used_bytes(),
@@ -78,35 +78,27 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 Ok(true)
             }
             OP_STORAGE_CACHE_PLAN => {
-                let older_than = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(DEFAULT_CACHE_TTL_SECS);
-                let limit_bytes =
-                    read_arg_u64(ctx.wire_args, 2)?.unwrap_or(DEFAULT_CACHE_BUDGET_BYTES);
+                let older_than = read_arg_u64_or(ctx.wire_args, 1, DEFAULT_CACHE_TTL_SECS)?;
+                let limit_bytes = read_arg_u64_or(ctx.wire_args, 2, DEFAULT_CACHE_BUDGET_BYTES)?;
                 let reclaimable = storage.r1_reclaimable_bytes.min(limit_bytes);
                 out.reset_with_packed_columns(b"CACHE PLAN", b"METRIC\x16VALUE\x16POLICY\x10");
-                crate::providers::telemetry::push_kv_row(
-                    out,
-                    "ttl_threshold",
-                    IdlCell::DurationSecs(older_than),
-                    "r1-only",
-                );
-                crate::providers::telemetry::push_kv_bytes(
-                    out,
-                    "reclaim_budget",
-                    limit_bytes,
-                    "bounded",
-                );
-                crate::providers::telemetry::push_kv_bytes(
-                    out,
-                    "reclaimable_est",
-                    reclaimable,
-                    "preview-0w",
-                );
-                crate::providers::telemetry::push_kv_u64(
-                    out,
-                    "protected_snapshots",
-                    u64::from(storage.snapshot_count),
-                    "retained",
-                );
+                let rows = [
+                    (
+                        "ttl_threshold",
+                        IdlCell::DurationSecs(older_than),
+                        "r1-only",
+                    ),
+                    ("reclaim_budget", IdlCell::Bytes(limit_bytes), "bounded"),
+                    ("reclaimable_est", IdlCell::Bytes(reclaimable), "preview-0w"),
+                    (
+                        "protected_snapshots",
+                        IdlCell::U64(u64::from(storage.snapshot_count)),
+                        "retained",
+                    ),
+                ];
+                for (k, v, pol) in rows {
+                    crate::providers::telemetry::push_kv_row(out, k, v, pol);
+                }
                 Ok(true)
             }
             OP_NS_STAT => {
@@ -116,6 +108,7 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                     b"MOUNT\x06VOL\x06TARGET\x14MODE\x06LIFETIME\x0aNS_VER\x07",
                 );
                 let ns_ver = u64::from(volumes.namespace_version());
+                #[cfg_attr(target_os = "none", inline(never))]
                 fn push_ns(
                     out: &mut IdlResultTable,
                     mid: u64,
@@ -243,19 +236,7 @@ impl T2ActionExecutorPort for DiskFormatT2Executor<'_> {
         &mut self,
         binding: &ApprovedActionBinding<'_>,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let permit = ConsumedApprovalPermit {
-            approval_id: binding.approval_id,
-            session_id: binding.session_id,
-            domain_id: binding.domain_id,
-            operation_id: binding.operation_id,
-            policy_epoch: binding.policy_epoch,
-        };
-        Ring1ApprovalChannel::<8>::verify_permit_binding(
-            &permit,
-            binding.caller_realm,
-            DOMAIN_STORAGE,
-            OP_STORAGE_DISK_FORMAT,
-        )?;
+        verify_t2_binding(binding, DOMAIN_STORAGE, OP_STORAGE_DISK_FORMAT)?;
         let Some(portal) = self.portal.as_deref_mut() else {
             return Err(KernelErrorCode::ResourceNotFound);
         };

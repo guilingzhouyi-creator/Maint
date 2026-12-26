@@ -1,5 +1,9 @@
 //! Per-client Ring 1 watchdog supervision, real L3 containment/restart, banner clearing,
 //! and declarative client animation stepping (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`).
+//!
+//! Lifecycle containment policy:
+//! - L1/L2 throttle and force rerender without killing responsive clients.
+//! - L3 terminates hung slots, reclaims resources, emits unified lifecycle logs, and obeys circuit breakers.
 
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
@@ -71,7 +75,24 @@ impl SysdRuntimeState {
             let is_l3 = directive.action == RenderWatchdogAction::RestartTerminalAndRerender;
             let is_l2 = directive.action == RenderWatchdogAction::ForceFullRerender;
             let _ = self.bump_render_epoch();
-            const WD_META: [(OpDagEdge, LogSeverity, LifecycleFailureReason); 3] = [
+            let mut paint_banner = is_l2;
+            let mut circuit_tripped = false;
+            if is_l3 && !selfcheck_mode && slot_idx > 0 {
+                let allow_respawn =
+                    !is_windowed && self.watchdog.can_auto_restart(slot_idx, now_tick);
+                let _ = sys_proc_terminate_slot(
+                    slot_idx,
+                    LifecycleFailureReason::WatchdogL3HungKill as u16,
+                );
+                if allow_respawn || is_windowed {
+                    self.reap_exited_client(portal, hdr, pid);
+                    should_clear_banner = self.hot.watchdog_banner_visible;
+                } else {
+                    circuit_tripped = true;
+                    paint_banner = true;
+                }
+            }
+            const WD_META: [(OpDagEdge, LogSeverity, LifecycleFailureReason); 4] = [
                 (
                     OpDagEdge::Accepted,
                     LogSeverity::Warn,
@@ -87,8 +108,20 @@ impl SysdRuntimeState {
                     LogSeverity::Error,
                     LifecycleFailureReason::WatchdogL3HungKill,
                 ),
+                (
+                    OpDagEdge::Rejected,
+                    LogSeverity::Critical,
+                    LifecycleFailureReason::CircuitTripped,
+                ),
             ];
-            let (edge, sev, reason) = WD_META[if is_l3 { 2 } else { usize::from(is_l2) }];
+            let idx = if circuit_tripped {
+                3
+            } else if is_l3 {
+                2
+            } else {
+                usize::from(is_l2)
+            };
+            let (edge, sev, reason) = WD_META[idx];
             self.emit_lifecycle_event(
                 crate::storage::lifecycle_log::pack_lifecycle_evt(
                     OpDagKind::WatchdogAlert,
@@ -97,35 +130,13 @@ impl SysdRuntimeState {
                     reason as u16,
                 ),
                 sp,
-                directive.stall_ticks,
+                if circuit_tripped {
+                    0
+                } else {
+                    directive.stall_ticks
+                },
                 now_tick,
             );
-            let mut paint_banner = is_l2;
-            if is_l3 && !selfcheck_mode && slot_idx > 0 {
-                let allow_respawn =
-                    !is_windowed && self.watchdog.can_auto_restart(slot_idx, now_tick);
-                let _ = sys_proc_terminate_slot(
-                    slot_idx,
-                    LifecycleFailureReason::WatchdogL3HungKill as u16,
-                );
-                if allow_respawn || is_windowed {
-                    self.reap_exited_client(portal, hdr, pid);
-                    should_clear_banner = self.hot.watchdog_banner_visible;
-                } else {
-                    self.emit_lifecycle_event(
-                        crate::storage::lifecycle_log::pack_lifecycle_evt(
-                            OpDagKind::WatchdogAlert,
-                            OpDagEdge::Rejected,
-                            LogSeverity::Critical,
-                            LifecycleFailureReason::CircuitTripped as u16,
-                        ),
-                        sp,
-                        0,
-                        now_tick,
-                    );
-                    paint_banner = true;
-                }
-            }
             if paint_banner {
                 self.paint_watchdog_banner(portal, &hdr, directive.state);
             }

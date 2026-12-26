@@ -15,6 +15,7 @@ use core::sync::atomic::{Ordering, fence};
 
 use os_abi::block_abi::{MmioWidth, MmioWindowPort};
 use os_abi::constants::{ABI_VERSION, KERN_DRV_INPUT_SHM_VA};
+use os_abi::error::KernelErrorCode;
 use os_abi::input_abi::KeyEvent;
 use os_abi::inputdrv_shm::{
     INPUTDRV_KEY_RING_SLOTS, INPUTDRV_PORTAL_MAGIC, INPUTDRV_PTR_RING_SLOTS,
@@ -28,6 +29,7 @@ use os_abi::inputdrv_shm::{
     INPUTPORTAL_OFF_RAW_RING, INPUTPORTAL_OFF_STATE, INPUTPORTAL_OFF_TRANSPORT_KIND,
 };
 use os_abi::pointer_abi::PointerEvent;
+use os_abi::ports::{DRIVER_HOST_KIND_INPUT, DriverHealthDigest, DriverHostPort, DriverHostState};
 use os_arch_x86_64::CheckedMmioWindow;
 use os_drv_input::{
     DecodedInputEvent, VirtioInputDecoder, XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder,
@@ -106,6 +108,66 @@ fn push_pointer_event(shm: &CheckedMmioWindow, ev: &PointerEvent) {
         MmioWidth::U32,
         u64::from(head.wrapping_add(1)),
     );
+}
+
+/// Zero-heap lifecycle & health state implementing [`DriverHostPort`] for `os-inputdrv-bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputDrvHostState {
+    pub state: DriverHostState,
+    pub grant_epoch: u32,
+    pub processed_events: u64,
+    pub malformed_drops: u32,
+}
+
+impl InputDrvHostState {
+    pub const ZERO: Self = Self {
+        state: DriverHostState::Unbound,
+        grant_epoch: 0,
+        processed_events: 0,
+        malformed_drops: 0,
+    };
+}
+
+impl DriverHostPort for InputDrvHostState {
+    fn driver_kind(&self) -> u8 {
+        DRIVER_HOST_KIND_INPUT
+    }
+
+    fn init_host(&mut self, grant_epoch: u32) -> Result<(), KernelErrorCode> {
+        if grant_epoch == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        self.grant_epoch = grant_epoch;
+        self.state = DriverHostState::Ready;
+        Ok(())
+    }
+
+    fn step_once(&mut self) -> Result<u32, KernelErrorCode> {
+        if self.state != DriverHostState::Ready {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        Ok(0)
+    }
+
+    fn health_digest(&self) -> DriverHealthDigest {
+        DriverHealthDigest {
+            driver_kind: DRIVER_HOST_KIND_INPUT,
+            state: self.state as u8,
+            restart_count: 0,
+            grant_epoch: self.grant_epoch,
+            ops_completed: self.processed_events,
+            fault_count: self.malformed_drops,
+            last_err_code: 0,
+            reserved0: 0,
+            queue_depth: 0,
+            reserved1: 0,
+        }
+    }
+
+    fn quiesce_host(&mut self) -> Result<(), KernelErrorCode> {
+        self.state = DriverHostState::Quiesced;
+        Ok(())
+    }
 }
 
 /// Safe entry point executed inside isolated CPL3 `INPUTDRV.ELF` (`ASID=5`, `ProcessRealm::DriverHost`).

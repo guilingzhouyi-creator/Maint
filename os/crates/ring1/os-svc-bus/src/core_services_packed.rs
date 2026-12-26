@@ -377,8 +377,18 @@ fn lzss_decompress(src: &[u8], dst: &mut [u8]) {
 fn copy_ascii_slice(dst: &mut [u8], s: &str) -> u8 {
     let b = s.as_bytes();
     let n = b.len().min(dst.len());
-    dst[..n].copy_from_slice(&b[..n]);
+    copy_bytes_trunc(dst, b);
     n as u8
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn copy_bytes_trunc(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    while i < n {
+        dst[i] = src[i];
+        i += 1;
+    }
 }
 
 #[inline(never)]

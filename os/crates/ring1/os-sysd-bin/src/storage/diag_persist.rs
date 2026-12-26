@@ -86,25 +86,17 @@ pub fn flush_persisted_vaults(
     dag: Option<&OpDagRing<32>>,
 ) -> (bool, bool) {
     let mut raw = [0u8; 1024];
+    let mut flush_one = |obj_id: u64, bytes: &[u8]| -> bool {
+        !bytes.is_empty()
+            && crate::storage::blk_transport::put_blk_object(portal, storage, obj_id, bytes)
+    };
     let diag_ok = anomalies.is_some_and(|a| {
         let n = encode_anomaly_vault(a, &mut raw);
-        n > 0
-            && crate::storage::blk_transport::put_blk_object(
-                portal,
-                storage,
-                DIAG_LOG_VAULT_OBJ_ID,
-                &raw[..n],
-            )
+        flush_one(DIAG_LOG_VAULT_OBJ_ID, &raw[..n])
     });
     let dag_ok = dag.is_some_and(|r| {
         let n = r.encode_recent_vault(16, &mut raw);
-        n > 0
-            && crate::storage::blk_transport::put_blk_object(
-                portal,
-                storage,
-                DIAG_DAG_VAULT_OBJ_ID,
-                &raw[..n],
-            )
+        flush_one(DIAG_DAG_VAULT_OBJ_ID, &raw[..n])
     });
     (diag_ok, dag_ok)
 }

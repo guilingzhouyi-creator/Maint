@@ -10,14 +10,16 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTable;
+use os_abi::session_mux::ConsoleLaunchMode;
 use os_svc_bus::{
     HandlerContext, QueryContext, QueryProviderPort, ServiceDispatchOutcome, ServiceHandlerPort,
 };
-use os_svc_procmgr::SystemSessionController;
+use os_svc_procmgr::{ConsoleLaunchPlan, SystemSessionController};
 
-use crate::boot::services::{MsgWriter, read_arg_u64};
+use crate::boot::services::{MsgWriter, read_arg_u64, read_arg_u64_or};
 use crate::providers::telemetry::{
-    push_kv_bool, push_kv_text, push_kv_u64, push_kv_u64_packed, read_choice_arg,
+    DOM_DESKTOP, DOM_SESSION, dom_pack, push_kv_bool_packed, push_kv_text_packed,
+    push_kv_u64_packed, read_choice_arg,
 };
 
 /// Deferred Ring 1 post-dispatch session lifecycle command executed by `SYSD` main loop
@@ -26,7 +28,7 @@ use crate::providers::telemetry::{
 pub enum PendingSessionAction {
     #[default]
     None,
-    LaunchConsole,
+    LaunchConsole(ConsoleLaunchMode),
     CloseClient(u16),
     LeaveDesktop,
     EnterDesktop,
@@ -59,19 +61,35 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
             self.session.mode_kind() as usize,
         )
         .unwrap_or("desktop_session");
-        push_kv_text(out, "session_mode", mode_lbl, "ring1.session");
-        push_kv_bool(
+        push_kv_text_packed(
             out,
-            "desktop_alive",
-            self.session.desktop_alive(),
-            "ring1.session",
+            dom_pack(&[DOM_SESSION, DOM_DESKTOP]),
+            "session_mode|quick_menu_key",
+            &[
+                mode_lbl,
+                if self.session.config.menu_hotkey_mode == 1 {
+                    "alt+x"
+                } else {
+                    "super+x"
+                },
+            ],
+        );
+        push_kv_bool_packed(
+            out,
+            dom_pack(&[DOM_SESSION, DOM_DESKTOP]),
+            "desktop_alive|bottom_bar_visible",
+            &[
+                self.session.desktop_alive(),
+                self.session.config.bottom_bar_visible,
+            ],
         );
         let (act_insts, act_leases) = self.activation.active_counts();
         push_kv_u64_packed(
             out,
-            "ring1.session",
-            "desktop_pid|active_consoles|focused_pid|spawns_total|reaps_total|pages_reclaimed|act_insts|act_leases",
+            dom_pack(&[DOM_DESKTOP, DOM_SESSION]),
+            "canvas_ratio_permille|desktop_pid|active_consoles|focused_pid|spawns_total|reaps_total|pages_reclaimed|act_insts|act_leases",
             &[
+                u64::from(self.session.config.canvas_ratio_permille),
                 u64::from(if self.session.desktop.active {
                     self.session.desktop.pid
                 } else {
@@ -85,29 +103,6 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
                 u64::from(act_insts),
                 u64::from(act_leases),
             ],
-            false,
-        );
-        push_kv_bool(
-            out,
-            "bottom_bar_visible",
-            self.session.config.bottom_bar_visible,
-            "ring1.desktop",
-        );
-        push_kv_u64(
-            out,
-            "canvas_ratio_permille",
-            u64::from(self.session.config.canvas_ratio_permille),
-            "ring1.desktop",
-        );
-        push_kv_text(
-            out,
-            "quick_menu_key",
-            if self.session.config.menu_hotkey_mode == 1 {
-                "alt+x"
-            } else {
-                "super+x"
-            },
-            "ring1.desktop",
         );
         Ok(true)
     }
@@ -146,17 +141,24 @@ impl ServiceHandlerPort for SessionAndDesktopHandler<'_> {
                 (PendingSessionAction::EnterDesktop, "entering desktop")
             }
             (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE) => {
-                if !alive {
-                    return Err(KernelErrorCode::InvalidRequest);
+                let req_mode = match read_choice_arg(ctx.wire_args, 1, "replace|focus|tab")? {
+                    Some(1) => ConsoleLaunchMode::FocusOrLaunch,
+                    Some(2) => ConsoleLaunchMode::NewTab,
+                    _ => ConsoleLaunchMode::Replace,
+                };
+                if let ConsoleLaunchPlan::Reject(err) = self.session.plan_console_launch(req_mode) {
+                    return Err(err);
                 }
-                let _ = self.session.find_free_console_slot()?;
-                (PendingSessionAction::LaunchConsole, "launching console")
+                (
+                    PendingSessionAction::LaunchConsole(req_mode),
+                    "launching console",
+                )
             }
             (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_CLOSE_CLIENT) => {
                 if !alive {
                     return Err(KernelErrorCode::InvalidRequest);
                 }
-                let raw_pid = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(0);
+                let raw_pid = read_arg_u64_or(ctx.wire_args, 1, 0)?;
                 let pid = u16::try_from(raw_pid).map_err(|_| KernelErrorCode::InvalidField)?;
                 if pid == 0
                     || self
