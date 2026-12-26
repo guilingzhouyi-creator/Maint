@@ -23,6 +23,7 @@ pub mod german_str;
 pub mod governance_port;
 pub mod hash_util;
 pub mod limits;
+pub mod perception;
 pub mod process_id;
 pub mod radix_rules;
 pub mod ring_cursor;
@@ -50,6 +51,10 @@ pub use governance_port::GovernancePolicyPort;
 pub use hash_util::{
     FNV1A_OFFSET_BASIS, FNV1A_PRIME, ct_eq_bytes, fnv1a64_bytes, fnv1a64_str, fnv1a64_update,
     hex_nibble, is_ascii_hex_with_len, is_nonzero_ascii_hex_id,
+};
+pub use perception::{
+    GpuPowerState, HybridCpuTopology, LeakTrendPolicy, ProcessPowerState, StorageDriverSafety,
+    TrendSample, TrendVerdict, classify_storage_driver, evaluate_monotonic_trend,
 };
 pub use process_id::{
     NT_EPOCH_DIFF_100NS, NtBirthTicks, ProcessInstanceId, ProcessInstanceState,

@@ -18,6 +18,32 @@ struct MemoryStandbyLists {
 }
 
 #[derive(Serialize)]
+struct CompressionStorePayload {
+    #[serde(rename = "storePid")]
+    store_pid: u32,
+    #[serde(rename = "totalDataCompressedMb")]
+    total_data_compressed_mb: f64,
+    #[serde(rename = "totalCompressedSizeMb")]
+    total_compressed_size_mb: f64,
+    #[serde(rename = "compressionRatio")]
+    compression_ratio: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct Win11PerceptionPayload {
+    #[serde(rename = "osBuild")]
+    os_build: Option<u32>,
+    #[serde(rename = "qpcInvariantTsc")]
+    qpc_invariant_tsc: Option<bool>,
+    #[serde(rename = "hybridCpu")]
+    hybrid_cpu: maint_core::HybridCpuTopology,
+    #[serde(rename = "dgpuSleepSkipped")]
+    dgpu_sleep_skipped: bool,
+    #[serde(rename = "compressionStore", skip_serializing_if = "Option::is_none")]
+    compression_store: Option<CompressionStorePayload>,
+}
+
+#[derive(Serialize)]
 struct MemoryAuditTelemetry<'a> {
     #[serde(rename = "bootTimeUtc")]
     boot_time_utc: String,
@@ -118,6 +144,8 @@ struct MemoryAuditTelemetry<'a> {
     healthy: bool,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     standby_lists: Option<MemoryStandbyLists>,
+    #[serde(rename = "win11Perception", skip_serializing_if = "Option::is_none")]
+    win11_perception: Option<Win11PerceptionPayload>,
 }
 
 /// Build the memory/boot telemetry JSON object for the audit report.
@@ -180,6 +208,24 @@ pub(in crate::audit) fn build_memory_telemetry_value(
             standby_priority_mb: ml.standby_priority_mb,
             low_priority_standby_gb: ml.low_priority_standby_gb,
             high_priority_standby_gb: ml.high_priority_standby_gb,
+        }),
+        win11_perception: hw.os_build.map(|_| Win11PerceptionPayload {
+            os_build: hw.os_build,
+            qpc_invariant_tsc: hw.qpc_invariant_tsc,
+            hybrid_cpu: hw.hybrid_cpu,
+            dgpu_sleep_skipped: hw.dgpu_sleep_skipped,
+            compression_store: hw.compression.map(|c| CompressionStorePayload {
+                store_pid: c.store_pid,
+                total_data_compressed_mb: round_n(
+                    c.total_data_compressed_bytes as f64 / 1_048_576.0,
+                    1,
+                ),
+                total_compressed_size_mb: round_n(
+                    c.total_compressed_size_bytes as f64 / 1_048_576.0,
+                    1,
+                ),
+                compression_ratio: c.compression_ratio.map(|r| round_n(r, 3)),
+            }),
         }),
     };
     maint_core::to_json_value(&payload).unwrap_or_default()

@@ -1,10 +1,16 @@
+pub mod basic_roster;
 pub mod os_cpu;
 pub mod os_cpu_lists;
 pub mod os_cpu_power;
 pub mod pdh_sampler;
 pub mod proc_identity;
 pub mod processes;
+pub mod win11_sense;
 
+pub use basic_roster::{
+    BasicProcessRosterEntry, HostPerceptionSnapshot, query_basic_process_roster,
+    query_host_perception_snapshot,
+};
 pub use os_cpu::{
     CpuHwInfo, NtCpuPerfTotals, OsMemoryQuick, PowerAndIdleStatus, StandbyRescueDecision,
     StandbyRescueSkipReason, SystemMemoryListStats, combine_physical_memory_pages,
@@ -27,4 +33,8 @@ pub use processes::{
     is_pid_alive_fast, match_process_names_dual_ci, query_pid_exe_path, query_process_command_line,
     query_visible_window_pids, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
     snapshot_processes_soa, terminate_process_pid,
+};
+pub use win11_sense::{
+    query_hybrid_cpu_topology, query_process_image_path_no_handle, query_process_is_frozen,
+    query_process_power_state, query_qpc_uses_invariant_tsc, query_windows_build,
 };

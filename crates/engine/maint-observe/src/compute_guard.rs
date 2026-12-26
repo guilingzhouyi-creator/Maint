@@ -3,7 +3,7 @@
 
 use maint_core::config::HardwareGuardCfg;
 use maint_win32::{
-    PowerAndIdleStatus, query_max_nvme_temp_c_cached, query_power_and_idle_status,
+    PowerAndIdleStatus, query_max_nvme_temp_c_cached_with_allowlist, query_power_and_idle_status,
     set_global_simd_mode, snapshot_processes_soa, update_win32_scan_hints,
 };
 
@@ -156,7 +156,8 @@ pub fn evaluate_hardware_guard_with_mode(
         && cfg.nvme_temp_throttle_c > 0
         && mode == HardwareGuardMode::FullThermal
     {
-        query_max_nvme_temp_c_cached(cfg.nvme_temp_cache_ttl_sec)
+        let temp_allowlist = cfg.resolved_storage_temp_drivers();
+        query_max_nvme_temp_c_cached_with_allowlist(cfg.nvme_temp_cache_ttl_sec, &temp_allowlist)
     } else {
         None
     };

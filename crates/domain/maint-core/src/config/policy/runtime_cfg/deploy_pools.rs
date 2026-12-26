@@ -283,6 +283,13 @@ impl RuntimePoolsCfg {
     }
 }
 
+/// Neutral default Windows inbox storage controller allowlist for NVMe protocol IOCTLs.
+/// Excludes third-party RAID/VMD controllers (e.g. `iaStorVD`) known to hang or BSOD 0x139.
+pub const DEFAULT_ALLOWED_NVME_PROTOCOL_DRIVERS: &[&str] = &["stornvme"];
+/// Neutral default Windows inbox storage controller allowlist for temperature IOCTLs.
+pub const DEFAULT_ALLOWED_STORAGE_TEMP_DRIVERS: &[&str] =
+    &["stornvme", "storahci", "atapi", "usbstor", "uaspstor"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HardwareGuardCfg {
@@ -299,6 +306,20 @@ pub struct HardwareGuardCfg {
     pub nvme_temp_defer_c: i64,
     pub nvme_temp_cache_ttl_sec: f64,
     pub simd_mode: String,
+    /// Config-driven allowlist for raw NVMe protocol IOCTLs; empty uses neutral inbox defaults.
+    pub allowed_nvme_protocol_drivers: Vec<String>,
+    /// Config-driven allowlist for storage temperature IOCTLs; empty uses neutral inbox defaults.
+    pub allowed_storage_temp_drivers: Vec<String>,
+    /// Skip invasive dGPU telemetry polling when PnP reports low-power sleep (`D1..=D3`).
+    pub skip_sleeping_dgpu_probes: bool,
+    /// Minimum span (seconds) required before flagging a monotonic resource-leak trend.
+    pub leak_min_span_sec: u64,
+    /// Minimum OLS `R^2` in basis points (`8000` = `0.80`) for leak-trend detection.
+    pub leak_min_r_squared_bp: u32,
+    /// Minimum baseline handle count before tracking a process for sustained handle growth.
+    pub leak_handle_min_baseline: u64,
+    /// Immediate extreme handle-count alert ceiling for non-System processes.
+    pub leak_handle_extreme_threshold: u64,
 }
 
 impl Default for HardwareGuardCfg {
@@ -317,11 +338,55 @@ impl Default for HardwareGuardCfg {
             nvme_temp_defer_c: 72,
             nvme_temp_cache_ttl_sec: 15.0,
             simd_mode: "auto".to_owned(),
+            allowed_nvme_protocol_drivers: Vec::new(),
+            allowed_storage_temp_drivers: Vec::new(),
+            skip_sleeping_dgpu_probes: true,
+            leak_min_span_sec: 600,
+            leak_min_r_squared_bp: 8_000,
+            leak_handle_min_baseline: 1_000,
+            leak_handle_extreme_threshold: 100_000,
         }
     }
 }
 
 impl HardwareGuardCfg {
+    #[must_use]
+    pub fn resolved_nvme_protocol_drivers(&self) -> Vec<&str> {
+        if self.allowed_nvme_protocol_drivers.is_empty() {
+            DEFAULT_ALLOWED_NVME_PROTOCOL_DRIVERS.to_vec()
+        } else {
+            self.allowed_nvme_protocol_drivers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_storage_temp_drivers(&self) -> Vec<&str> {
+        if self.allowed_storage_temp_drivers.is_empty() {
+            DEFAULT_ALLOWED_STORAGE_TEMP_DRIVERS.to_vec()
+        } else {
+            self.allowed_storage_temp_drivers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_leak_trend_policy(&self) -> maint_primitives::LeakTrendPolicy {
+        maint_primitives::LeakTrendPolicy {
+            min_span_ms: self.leak_min_span_sec.max(60).saturating_mul(1_000),
+            bucket_count: 5,
+            min_r_squared_bp: self.leak_min_r_squared_bp.clamp(1, 10_000),
+            min_rise_abs: self.leak_handle_min_baseline.max(1),
+            min_rise_ratio_bp: 5_000,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.max_scan_threads == 0
             || self.battery_scan_threads == 0
@@ -351,6 +416,24 @@ impl HardwareGuardCfg {
         if !matches!(m, "auto" | "sse2" | "scalar") {
             return Err(MaintError::InvalidConfig(format!(
                 "hardware_guard.simd_mode must be 'auto', 'sse2', or 'scalar' (got '{m}')"
+            )));
+        }
+        if self.leak_min_span_sec < 60 {
+            return Err(MaintError::InvalidConfig(format!(
+                "hardware_guard.leak_min_span_sec must be >= 60 (got {})",
+                self.leak_min_span_sec
+            )));
+        }
+        if !(1..=10_000).contains(&self.leak_min_r_squared_bp) {
+            return Err(MaintError::InvalidConfig(format!(
+                "hardware_guard.leak_min_r_squared_bp must be in 1..=10000 (got {})",
+                self.leak_min_r_squared_bp
+            )));
+        }
+        if self.leak_handle_extreme_threshold < self.leak_handle_min_baseline {
+            return Err(MaintError::InvalidConfig(format!(
+                "hardware_guard.leak_handle_extreme_threshold ({}) must be >= leak_handle_min_baseline ({})",
+                self.leak_handle_extreme_threshold, self.leak_handle_min_baseline
             )));
         }
         Ok(())

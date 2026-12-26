@@ -23,6 +23,7 @@ pub mod refs_clone;
 pub mod reg_helpers;
 pub mod simd_crc32c;
 pub mod simd_utf16;
+pub mod storage_safety;
 pub mod sync;
 pub mod sys_info;
 pub mod sys_store_audit;
@@ -89,8 +90,10 @@ pub use fs_watch::{NativeDirWatcher, NativeWatchPollResult};
 pub use hw_guard::{
     BackgroundThreadPriorityGuard, NvmeSmartHealthSample, ProcessEcoQosGuard,
     ProcessMemoryPriorityGuard, apply_file_very_low_io_priority, parse_nvme_health_info_log,
-    probe_nvme_smart_ioctl_by_drive, query_max_nvme_temp_c_cached,
-    set_process_eco_qos_and_mem_priority, update_win32_scan_hints, win32_scan_hints,
+    probe_nvme_smart_ioctl_by_drive, probe_nvme_smart_ioctl_by_drive_with_allowlist,
+    probe_nvme_temp_ioctl_with_allowlist, query_max_nvme_temp_c_cached,
+    query_max_nvme_temp_c_cached_with_allowlist, set_process_eco_qos_and_mem_priority,
+    update_win32_scan_hints, win32_scan_hints,
 };
 pub use job_supervisor::{
     CompanionExecOpts, CompanionWorkerPool, JobAccountingSnapshot, JobObjectConfig, Win32JobGuard,
@@ -100,19 +103,22 @@ pub use lock_probe::{
     LockProbeError, LockingProcessInfo, query_locking_processes, try_query_locking_processes,
 };
 pub use memory_pdh::{
-    CpuHwInfo, DiskRawSample, MemCacheDelta, MemoryCompressionStats, NtCpuPerfTotals,
-    OsMemoryQuick, PdhSampler, PerfSnapshot, PowerAndIdleStatus, ProcActivity, ProcPerfBaseline,
-    ProcPerfRates, ProcessRowRef, ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason,
-    SystemMemoryListStats, any_process_matches_ci, check_process_instance_alive,
-    combine_physical_memory_pages, compute_mem_cache_delta, compute_proc_perf_deltas_soa,
-    evaluate_low_priority_standby_rescue, find_matching_process_pids_ci, is_pid_alive_fast,
-    match_process_names_dual_ci, purge_low_priority_standby_list, query_cpu_hardware_info,
-    query_cpu_perf_nt, query_handle_birth_ticks, query_memory_compression_stats,
-    query_os_memory_quick, query_pid_exe_path, query_power_and_idle_status,
-    query_process_command_line, query_system_memory_lists, query_visible_window_pids,
-    read_kuser_interrupt_time_ms, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
-    snapshot_processes_soa, terminate_process_instance, terminate_process_pid,
-    trim_process_working_set, trim_process_working_set_measured,
+    BasicProcessRosterEntry, CpuHwInfo, DiskRawSample, HostPerceptionSnapshot, MemCacheDelta,
+    MemoryCompressionStats, NtCpuPerfTotals, OsMemoryQuick, PdhSampler, PerfSnapshot,
+    PowerAndIdleStatus, ProcActivity, ProcPerfBaseline, ProcPerfRates, ProcessRowRef,
+    ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason, SystemMemoryListStats,
+    any_process_matches_ci, check_process_instance_alive, combine_physical_memory_pages,
+    compute_mem_cache_delta, compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
+    find_matching_process_pids_ci, is_pid_alive_fast, match_process_names_dual_ci,
+    purge_low_priority_standby_list, query_basic_process_roster, query_cpu_hardware_info,
+    query_cpu_perf_nt, query_handle_birth_ticks, query_host_perception_snapshot,
+    query_hybrid_cpu_topology, query_memory_compression_stats, query_os_memory_quick,
+    query_pid_exe_path, query_power_and_idle_status, query_process_command_line,
+    query_process_image_path_no_handle, query_process_is_frozen, query_process_power_state,
+    query_qpc_uses_invariant_tsc, query_system_memory_lists, query_visible_window_pids,
+    query_windows_build, read_kuser_interrupt_time_ms, snapshot_proc_perf_baseline,
+    snapshot_process_io_bytes, snapshot_processes_soa, terminate_process_instance,
+    terminate_process_pid, trim_process_working_set, trim_process_working_set_measured,
 };
 pub use network_win::{
     ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState, DefaultRouteRow, HttpResponse,
@@ -168,6 +174,10 @@ pub use simd_utf16::{
     SimdDispatchMode, active_simd_isa, current_simd_mode, set_global_simd_mode,
     utf16_ascii_lower_to_stack, utf16_decode_with_lower, utf16_ends_with_ascii_lower,
     utf16_eq_ignore_ascii_case, utf16_is_ascii, utf16_push_lower_lossy,
+};
+pub use storage_safety::{
+    DEFAULT_ALLOWED_NVME_DRIVERS, DEFAULT_ALLOWED_TEMP_DRIVERS, query_drive_driver_safety,
+    query_gpu_power_states, query_physical_drive_controller_service,
 };
 pub use sync::{
     DirChangeWatcher, NamedEvent, NamedMutex, TelemetryPipeListener, Win32LockPort,
