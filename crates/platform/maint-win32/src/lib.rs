@@ -1,3 +1,12 @@
+//! Windows platform boundary crate (`maint-win32`).
+//!
+//! Standardized public API surface grouped by governance capability:
+//! - **Perception & Topology**: [`memory_pdh`], [`win11_perception_ext`], [`pcw_clock`],
+//!   [`disk_counters_24h2`], [`pnp_watch`], [`storage_safety`], [`hw_guard`].
+//! - **Recovery & Integrity**: [`state_undo_win32`], [`signatures`], [`lock_probe`],
+//!   [`handle_scan`], [`handle_scan_host`].
+//! - **Constants (SSOT)**: [`constants`], [`nt_constants`].
+
 pub mod companion;
 pub mod constants;
 pub mod daemon_rt;

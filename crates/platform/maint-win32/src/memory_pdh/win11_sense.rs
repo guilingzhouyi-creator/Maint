@@ -55,7 +55,10 @@ pub fn query_windows_build() -> Option<u32> {
             platform: u32,
             service_pack: [u16; 128],
         }
-        #[link(name = "ntdll")]
+        // ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+        #[allow(clippy::unnecessary_safety_comment)]
+        // SAFETY: extern declaration matches documented Windows `ntdll.dll!RtlGetVersion` ABI.
+        #[link(name = "ntdll.dll", kind = "raw-dylib", modifiers = "+verbatim")]
         unsafe extern "system" {
             fn RtlGetVersion(version: *mut RtlOsVersionInfoW) -> i32;
         }

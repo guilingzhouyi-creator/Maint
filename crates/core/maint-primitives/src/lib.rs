@@ -95,7 +95,7 @@ pub use uri_radix::{
     cmp_path_style_str,
 };
 pub use win_codecs::{
-    PCW_PROCESSOR_BASE_ID, PCW_PROCESSOR_NUMERATOR_ID, PROCESS_DISK_COUNTERS_LEN, PcwFreqSample,
-    ProcessDiskCounters, WindowedShrinkTracker, decode_pcw_freq_counterset,
-    decode_process_disk_counters_trailer,
+    FastFxHasher64, MftDataRun, PCW_PROCESSOR_BASE_ID, PCW_PROCESSOR_NUMERATOR_ID,
+    PROCESS_DISK_COUNTERS_LEN, PcwFreqSample, ProcessDiskCounters, WindowedShrinkTracker,
+    decode_mft_run_list, decode_pcw_freq_counterset, decode_process_disk_counters_trailer,
 };

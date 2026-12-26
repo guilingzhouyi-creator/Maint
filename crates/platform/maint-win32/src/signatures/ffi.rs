@@ -62,6 +62,9 @@ const _: () = {
     assert!(core::mem::size_of::<RawCatalogInfo>() == 524);
 };
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: extern declarations match documented Windows `wintrust.dll` Authenticode/Catalog ABIs.
 #[link(name = "wintrust.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     pub(super) fn WinVerifyTrust(

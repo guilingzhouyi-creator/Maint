@@ -128,3 +128,27 @@ fn windowed_shrink_tracker_avoids_jitter() {
     assert_eq!(tr.observe(100, 16_384), None);
     assert_eq!(tr.observe(100, 16_384), None);
 }
+
+#[test]
+fn mft_run_list_decodes_positive_negative_and_sparse_runs() {
+    // Run 1: len=0x10 (1B), off=0x100 (2B positive) -> header=0x21
+    // Run 2: sparse (off_bytes=0), len=0x04 -> header=0x01
+    // Run 3: len=0x08 (1B), off=-0x80 (1B signed: 0x80) -> header=0x11
+    let raw = [0x21, 0x10, 0x00, 0x01, 0x01, 0x04, 0x11, 0x08, 0x80, 0x00];
+    let runs = maint_primitives::decode_mft_run_list(&raw);
+    assert!(runs.is_some());
+    let Some(list) = runs else { return };
+    assert_eq!(list.len(), 3);
+    assert_eq!((list[0].lcn, list[0].clusters), (0x0100, 0x10));
+    assert_eq!((list[1].lcn, list[1].clusters), (0, 0x04));
+    assert_eq!((list[2].lcn, list[2].clusters), (0x0080, 0x08));
+}
+
+#[test]
+fn fast_fx_hasher_distinguishes_inputs() {
+    let mut h1 = maint_primitives::FastFxHasher64::new();
+    h1.write_bytes(b"maint-win32-telemetry");
+    let mut h2 = maint_primitives::FastFxHasher64::new();
+    h2.write_bytes(b"maint-win32-telemetrz");
+    assert_ne!(h1.finish(), h2.finish());
+}

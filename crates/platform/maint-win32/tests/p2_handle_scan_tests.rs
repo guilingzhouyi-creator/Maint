@@ -5,6 +5,9 @@ use maint_win32::{probe_file_type_index, scan_handles_with_callback};
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: extern declarations match documented Windows `kernel32.dll` public API ABIs.
 #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn CreatePipe(

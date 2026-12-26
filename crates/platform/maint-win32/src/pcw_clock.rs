@@ -20,7 +20,13 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on fn pointer type (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: function pointer signatures match documented `api-ms-win-core-pcw` user-mode exports.
 type PcwCreateQueryFn = unsafe extern "system" fn(*mut HANDLE, *const c_void) -> i32;
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on fn pointer type (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: signature matches `PcwAddQueryItem` export in `kernelbase.dll`.
 type PcwAddQueryItemFn = unsafe extern "system" fn(
     *mut u32,
     HANDLE,
@@ -31,6 +37,9 @@ type PcwAddQueryItemFn = unsafe extern "system" fn(
     u64,
     *const c_void,
 ) -> i32;
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on fn pointer type (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: signature matches `PcwCollectData` export in `kernelbase.dll`.
 type PcwCollectDataFn = unsafe extern "system" fn(HANDLE, *mut c_void, u32, *mut u32) -> i32;
 
 const PCW_MASK: u64 = (1u64 << PCW_PROCESSOR_NUMERATOR_ID) | (1u64 << PCW_PROCESSOR_BASE_ID);

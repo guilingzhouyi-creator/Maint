@@ -47,6 +47,9 @@ const DEVPKEY_DEVICE_POWER_DATA: RawDevPropKey = RawDevPropKey {
     pid: DEVPKEY_DEVICE_POWER_DATA_PID,
 };
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: extern declarations match documented Windows `cfgmgr32.dll` DevNode API ABIs.
 #[link(name = "cfgmgr32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn CM_Get_DevNode_Registry_PropertyW(

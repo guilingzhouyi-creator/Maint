@@ -15,6 +15,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::HANDLE;
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: extern declaration matches documented `ntdll.dll!NtQueryInformationProcess` ABI.
 #[link(name = "ntdll.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn NtQueryInformationProcess(
@@ -26,11 +29,17 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: extern declaration matches documented `gdi32.dll!D3DKMTCheckExclusiveOwnership` ABI.
 #[link(name = "gdi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn D3DKMTCheckExclusiveOwnership() -> i32;
 }
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: extern declaration matches documented `shell32.dll!SHQueryUserNotificationState` ABI.
 #[link(name = "shell32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
@@ -41,6 +50,9 @@ unsafe extern "system" {
 /// # Safety
 /// `process_handle` must be a valid open process handle with at least `PROCESS_QUERY_LIMITED_INFORMATION`.
 #[must_use]
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on unsafe fn (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: signature enforces caller-provided valid handle contract documented in `# Safety`.
 pub unsafe fn query_process_sequence_number(process_handle: HANDLE) -> Option<u64> {
     if process_handle.is_null() {
         return None;

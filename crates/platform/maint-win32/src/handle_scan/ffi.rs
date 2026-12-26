@@ -73,6 +73,9 @@ const _: () = {
     assert!(core::mem::size_of::<RawObjectAttributes>() == 48);
 };
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: extern declarations match documented 64-bit Windows `ntdll.dll` native syscall ABIs.
 #[link(name = "ntdll.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     pub(super) fn NtQuerySystemInformation(
@@ -110,6 +113,9 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: extern declarations match documented Windows `kernel32.dll` public API ABIs.
 #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     pub(super) fn DuplicateHandle(

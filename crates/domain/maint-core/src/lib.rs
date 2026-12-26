@@ -1,21 +1,21 @@
 #![forbid(unsafe_code)]
 
 pub use maint_primitives::{
-    AdaptiveSubtreeSet, FileStamp, GpuPowerState, HANDLE_SCAN_START_GATE, HandleScanConfig,
-    HandleScanCursor, HandleScanEvent, HandleScanHit, HandleScanOutcome, HandleScanRequest,
-    HybridCpuTopology, LeakTrendPolicy, MAX_HANDLE_SCAN_LINE_BYTES, NtBirthTicks,
-    PCT_GUARD_BELOW_75, PCT_GUARD_BELOW_85, PCT_GUARD_BELOW_90, PCW_PROCESSOR_BASE_ID,
-    PCW_PROCESSOR_NUMERATOR_ID, PROCESS_DISK_COUNTERS_LEN, PcwFreqSample, ProcessDiskCounters,
-    ProcessInstanceId, ProcessInstanceState, ProcessPowerState, ProcessTerminateOutcome,
-    RegistryHive, RegistryValueSnapshot, ServiceStartMode, SignatureAuditPolicy,
-    SignatureAuditResult, SignatureState, SparseOrderTable, StateRestoreStatus, StateUndoEntry,
-    StorageDriverSafety, TrendSample, TrendVerdict, TrigramBloom, WindowedShrinkTracker, arena,
-    bounds, cache_padded, ct_eq_bytes, decode_pcw_freq_counterset,
-    decode_process_disk_counters_trailer, dequantize_pct_eighth_guarded, diffuse_idle_residual,
-    dod_telemetry, eytzinger, fnv1a64_bytes, fnv1a64_str, fnv1a64_update, fuse_filter, german_str,
-    governance_port, handle_scan, hash_util, hex_nibble, is_ascii_hex_with_len,
-    is_nonzero_ascii_hex_id, limits, perception, process_id, quantize_pct_eighth_guarded,
-    radix_rules, signatures, state_undo, stats, strings, win_codecs,
+    AdaptiveSubtreeSet, FastFxHasher64, FileStamp, GpuPowerState, HANDLE_SCAN_START_GATE,
+    HandleScanConfig, HandleScanCursor, HandleScanEvent, HandleScanHit, HandleScanOutcome,
+    HandleScanRequest, HybridCpuTopology, LeakTrendPolicy, MAX_HANDLE_SCAN_LINE_BYTES, MftDataRun,
+    NtBirthTicks, PCT_GUARD_BELOW_75, PCT_GUARD_BELOW_85, PCT_GUARD_BELOW_90,
+    PCW_PROCESSOR_BASE_ID, PCW_PROCESSOR_NUMERATOR_ID, PROCESS_DISK_COUNTERS_LEN, PcwFreqSample,
+    ProcessDiskCounters, ProcessInstanceId, ProcessInstanceState, ProcessPowerState,
+    ProcessTerminateOutcome, RegistryHive, RegistryValueSnapshot, ServiceStartMode,
+    SignatureAuditPolicy, SignatureAuditResult, SignatureState, SparseOrderTable,
+    StateRestoreStatus, StateUndoEntry, StorageDriverSafety, TrendSample, TrendVerdict,
+    TrigramBloom, WindowedShrinkTracker, arena, bounds, cache_padded, ct_eq_bytes,
+    decode_mft_run_list, decode_pcw_freq_counterset, decode_process_disk_counters_trailer,
+    dequantize_pct_eighth_guarded, diffuse_idle_residual, dod_telemetry, eytzinger, fnv1a64_bytes,
+    fnv1a64_str, fnv1a64_update, fuse_filter, german_str, governance_port, handle_scan, hash_util,
+    hex_nibble, is_ascii_hex_with_len, is_nonzero_ascii_hex_id, limits, perception, process_id,
+    quantize_pct_eighth_guarded, radix_rules, signatures, state_undo, stats, strings, win_codecs,
 };
 #[cfg(feature = "regex-rules")]
 #[doc(hidden)]

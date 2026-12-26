@@ -237,3 +237,107 @@ impl WindowedShrinkTracker {
         (target < current_cap / 2).then_some(target)
     }
 }
+
+/// Decoded NTFS `$DATA` attribute non-resident extent (`lcn == 0` denotes a sparse zero run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MftDataRun {
+    pub lcn: u64,
+    pub clusters: u64,
+}
+
+/// Pure `#![no_std]` NTFS run-list decoder with sign-extended LCN delta arithmetic.
+///
+/// Stops cleanly on the terminator byte (`0x00`) and returns `None` on malformed/truncated runs
+/// or overflow past `i64`/`u64` bounds.
+#[must_use]
+pub fn decode_mft_run_list(raw: &[u8]) -> Option<alloc::vec::Vec<MftDataRun>> {
+    let mut runs = alloc::vec::Vec::new();
+    let mut pos = 0usize;
+    let mut cur_lcn: i128 = 0;
+    while let Some(&header) = raw.get(pos) {
+        if header == 0 {
+            return Some(runs);
+        }
+        pos += 1;
+        let len_bytes = (header & 0x0F) as usize;
+        let off_bytes = (header >> 4) as usize;
+        if len_bytes == 0 || len_bytes > 8 || off_bytes > 8 {
+            return None;
+        }
+        let len_slice = raw.get(pos..pos.checked_add(len_bytes)?)?;
+        pos += len_bytes;
+        let mut clusters = 0u64;
+        for (i, &b) in len_slice.iter().enumerate() {
+            clusters |= u64::from(b) << (i * 8);
+        }
+        if off_bytes == 0 {
+            runs.push(MftDataRun { lcn: 0, clusters });
+            continue;
+        }
+        let off_slice = raw.get(pos..pos.checked_add(off_bytes)?)?;
+        pos += off_bytes;
+        let mut delta = 0i128;
+        for (i, &b) in off_slice.iter().enumerate() {
+            delta |= i128::from(b) << (i * 8);
+        }
+        let sign_bit = 1i128 << (off_bytes * 8 - 1);
+        if (delta & sign_bit) != 0 {
+            delta -= sign_bit << 1;
+        }
+        cur_lcn = cur_lcn.checked_add(delta)?;
+        if cur_lcn < 0 || cur_lcn > i128::from(u64::MAX) {
+            return None;
+        }
+        runs.push(MftDataRun {
+            lcn: cur_lcn as u64,
+            clusters,
+        });
+    }
+    Some(runs)
+}
+
+/// Fast non-cryptographic Fx-style 64-bit hasher for in-memory PID/path/event tables.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FastFxHasher64 {
+    state: u64,
+}
+
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FastFxHasher64 {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { state: 0 }
+    }
+
+    #[inline]
+    pub fn write_u64(&mut self, value: u64) {
+        self.state = (self.state.rotate_left(5) ^ value).wrapping_mul(FX_SEED);
+    }
+
+    #[inline]
+    pub fn write_bytes(&mut self, mut bytes: &[u8]) {
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.write_u64(u64::from_ne_bytes(*chunk));
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            self.write_u64(u64::from(u32::from_ne_bytes(*chunk)));
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
+            self.write_u64(u64::from(u16::from_ne_bytes(*chunk)));
+            bytes = rest;
+        }
+        if let Some((&last, _)) = bytes.split_first() {
+            self.write_u64(u64::from(last));
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn finish(self) -> u64 {
+        self.state
+    }
+}
