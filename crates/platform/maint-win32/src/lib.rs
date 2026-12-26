@@ -21,6 +21,7 @@ pub mod pal_ports;
 pub mod pe_audit;
 pub mod refs_clone;
 pub mod reg_helpers;
+pub mod signatures;
 pub mod simd_crc32c;
 pub mod simd_utf16;
 pub mod state_undo_win32;
@@ -171,6 +172,7 @@ pub use reg_helpers::{
 };
 #[cfg(feature = "win32-tasks")]
 pub use reg_helpers::{scan_orphan_registry_tasks_and_path, scan_task_script_orphans};
+pub use signatures::verify_file_signature_offline;
 pub use simd_utf16::{
     SimdDispatchMode, active_simd_isa, current_simd_mode, set_global_simd_mode,
     utf16_ascii_lower_to_stack, utf16_decode_with_lower, utf16_ends_with_ascii_lower,

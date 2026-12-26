@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
 pub use maint_primitives::{
-    GpuPowerState, HybridCpuTopology, LeakTrendPolicy, NtBirthTicks, ProcessInstanceId,
+    FileStamp, GpuPowerState, HybridCpuTopology, LeakTrendPolicy, NtBirthTicks, ProcessInstanceId,
     ProcessInstanceState, ProcessPowerState, ProcessTerminateOutcome, RegistryHive,
-    RegistryValueSnapshot, ServiceStartMode, StateRestoreStatus, StateUndoEntry,
-    StorageDriverSafety, TrendSample, TrendVerdict, arena, bounds, cache_padded, ct_eq_bytes,
-    eytzinger, fnv1a64_bytes, fnv1a64_str, fnv1a64_update, fuse_filter, german_str,
-    governance_port, hash_util, hex_nibble, is_ascii_hex_with_len, is_nonzero_ascii_hex_id, limits,
-    perception, process_id, radix_rules, state_undo, stats, strings,
+    RegistryValueSnapshot, ServiceStartMode, SignatureAuditPolicy, SignatureAuditResult,
+    SignatureState, StateRestoreStatus, StateUndoEntry, StorageDriverSafety, TrendSample,
+    TrendVerdict, arena, bounds, cache_padded, ct_eq_bytes, eytzinger, fnv1a64_bytes, fnv1a64_str,
+    fnv1a64_update, fuse_filter, german_str, governance_port, hash_util, hex_nibble,
+    is_ascii_hex_with_len, is_nonzero_ascii_hex_id, limits, perception, process_id, radix_rules,
+    signatures, state_undo, stats, strings,
 };
 #[cfg(feature = "regex-rules")]
 #[doc(hidden)]

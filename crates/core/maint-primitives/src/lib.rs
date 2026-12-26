@@ -27,6 +27,7 @@ pub mod perception;
 pub mod process_id;
 pub mod radix_rules;
 pub mod ring_cursor;
+pub mod signatures;
 pub mod state_undo;
 pub mod stats;
 pub mod strings;
@@ -63,6 +64,7 @@ pub use process_id::{
 };
 pub use radix_rules::{CidrPrefix, CidrRadixSet, DomainSuffixTrie, PortRangeSet};
 pub use ring_cursor::{SpscCursorModel, SpscRingCursor};
+pub use signatures::{FileStamp, SignatureAuditPolicy, SignatureAuditResult, SignatureState};
 pub use state_undo::{
     RegistryHive, RegistryValueSnapshot, ServiceStartMode, StateRestoreStatus, StateUndoEntry,
     push_oldest_wins,

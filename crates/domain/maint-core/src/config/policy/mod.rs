@@ -67,6 +67,7 @@ pub struct Policy {
     pub companion_supervisors: Vec<CompanionSupervisorSpec>,
     pub runtime_pools: RuntimePoolsCfg,
     pub hardware_guard: HardwareGuardCfg,
+    pub signature_audit: SignatureAuditCfg,
     pub memory_bridge: MemoryBridgeCfg,
     pub agent_adapters: Vec<AgentAdapterSpec>,
     pub custom_measures: Vec<CustomCommandMeasureSpec>,

@@ -73,9 +73,9 @@ pub use policy::{
     LedgerCategoryRuleSpec, LocaleTriplet, McpProfileCfg, MemoryBridgeCfg, MonitoredPluginSpec,
     NetworkLogRotationCfg, NetworkProfileCfg, OrphanPruneRuleSpec, PeerNodeSpec, PluginProbeSpec,
     Policy, ProcessIsolationCfg, RuntimeMonCfg, RuntimePoolsCfg, ScanZoneCfg,
-    ScheduledTaskTemplateSpec, SupervisorPolicyCfg, SystemTuningCfg, TaskEventTriggerSpec,
-    TaskHealthPolicyCfg, TaskPathBinding, TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg,
-    WslCleanCfg, WslCleanRuleSpec, WslGovCfg, parse_https_probe_target,
+    ScheduledTaskTemplateSpec, SignatureAuditCfg, SupervisorPolicyCfg, SystemTuningCfg,
+    TaskEventTriggerSpec, TaskHealthPolicyCfg, TaskPathBinding, TasksCatalogCfg, ThresholdsCfg,
+    WorkspaceAliasCfg, WslCleanCfg, WslCleanRuleSpec, WslGovCfg, parse_https_probe_target,
 };
 pub use prefix_trie::PathPrefixTrie;
 pub use session_cfg::{
