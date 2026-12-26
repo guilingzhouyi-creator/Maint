@@ -76,6 +76,8 @@ impl BlkDrvHandle {
             next_seq: self.next_seq.max(1),
             total_sectors: self.total_sectors,
             supports_flush: self.supports_flush,
+            #[cfg(feature = "dev-mode")]
+            restart_count: 0,
         };
         let out = f(&mut port);
         self.next_seq = port.next_seq;
@@ -89,6 +91,8 @@ pub struct IsolatedBlkDrvPort<'a> {
     next_seq: u32,
     total_sectors: u64,
     supports_flush: bool,
+    #[cfg(feature = "dev-mode")]
+    pub(crate) restart_count: u32,
 }
 
 impl<'a> IsolatedBlkDrvPort<'a> {
@@ -104,14 +108,15 @@ impl<'a> IsolatedBlkDrvPort<'a> {
             return Err(KernelErrorCode::InternalCorruption);
         }
         fence(Ordering::Acquire);
-        let (ready, sectors, supports_flush) = portal.with_regions(|r| {
+        let (ready, sectors, supports_flush, _restart_count) = portal.with_regions(|r| {
             let Some((hdr, _)) = r.blkdrv_shm else {
-                return (false, 0, false);
+                return (false, 0, false, u32::MAX);
             };
             (
                 hdr.driver_ready != 0,
                 hdr.total_sectors,
                 hdr.supports_flush != 0,
+                hdr.restart_count,
             )
         });
         if !ready || sectors == 0 {
@@ -123,6 +128,8 @@ impl<'a> IsolatedBlkDrvPort<'a> {
             next_seq: 1,
             total_sectors: sectors,
             supports_flush,
+            #[cfg(feature = "dev-mode")]
+            restart_count: _restart_count,
         })
     }
 
@@ -337,12 +344,32 @@ pub fn put_blk_object(
     {
         return false;
     }
-    storage
+    let ok = storage
         .blk_handle
         .with_port(portal, |b| {
             storage.blk_store.put_durable_object(b, obj_id, src).is_ok()
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if ok {
+        let purpose = match obj_id {
+            os_abi::system_settings::SYSTEM_SETTINGS_OBJ_ID => {
+                os_svc_storage::GrowthPurposeKind::SettingsPersist
+            }
+            os_abi::process::kernel_diag::DIAG_LOG_VAULT_OBJ_ID
+            | os_abi::process::op_dag::DIAG_DAG_VAULT_OBJ_ID => {
+                os_svc_storage::GrowthPurposeKind::DiagVault
+            }
+            _ => os_svc_storage::GrowthPurposeKind::StateCow,
+        };
+        storage.growth_ledger.record_io(
+            u32::from(os_abi::constants::DOMAIN_STORAGE),
+            purpose,
+            src.len() as u64,
+            0,
+            0,
+        );
+    }
+    ok
 }
 
 pub fn load_system_settings(
@@ -371,5 +398,6 @@ pub fn persist_system_settings(
     )
 }
 
+/// Compact zero-heap Ring 1 `SYSD.ELF` block persistence probe.
 #[cfg(feature = "dev-mode")]
-pub use crate::storage::diag_persist::run_boot_block_persistence_probe;
+pub(crate) use crate::storage::diag_persist::run_boot_block_persistence_probe;

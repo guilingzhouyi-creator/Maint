@@ -21,7 +21,8 @@ pub const fn unpack_px2(pair: u64) -> (u32, u32) {
 }
 
 /// Scalar reference Q8 alpha blend matching [`blend_argb32_pair_swar`] bit-for-bit (`0..=255`).
-#[inline(always)]
+#[cfg_attr(not(target_os = "none"), inline(always))]
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn blend_argb32_scalar(dst: u32, src: u32, alpha_q8: u8) -> u32 {
     if alpha_q8 == 0 {

@@ -33,6 +33,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         (1 + cat.entry_params(entry).len().clamp(1, 5)).min(6)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn paint_colored_flag_meta(
         &mut self,
         row: usize,
@@ -41,7 +42,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         meta: &str,
         bg: u8,
     ) {
-        let (head, desc) = meta.split_once(" | ").map_or((meta, ""), |(h, d)| (h, d));
+        let (head, desc) = match meta.as_bytes().windows(3).position(|w| w == b" | ") {
+            Some(i) => (&meta[..i], &meta[i + 3..]),
+            None => (meta, ""),
+        };
         let mut col = start_col;
         let (badge, rest) = if let Some(r) = head.strip_prefix("[REQ] ") {
             ("[REQ] ", r)
@@ -73,7 +77,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             };
             let max_c = vc.saturating_sub(col).min(24);
             write_fitted(&mut self.grid, row, col, max_c, constraint, cpal, bg);
-            col = col.saturating_add(constraint.chars().count().min(max_c));
+            col = col.saturating_add(crate::render::table::utf8_char_count(constraint).min(max_c));
         }
         if !desc.is_empty() && col + 4 < vc {
             col = self.grid.write_str_at(row, col, " | ", PAL_TOK_MUTED, bg);

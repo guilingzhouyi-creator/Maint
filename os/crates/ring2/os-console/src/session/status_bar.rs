@@ -2,7 +2,7 @@
 //! assembly reveal animation (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, 0 FPU).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::color_abi::{PAL_CONTEXT_FG, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND, PAL_TOK_MUTED};
+use os_abi::color_abi::{PAL_FG, PAL_LIST_SEL_BG, PAL_PATH_FG, PAL_TOK_COMMAND, PAL_TOK_MUTED};
 use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::display::render_partition::ANIM_Q16_ONE;
 use os_abi::locale_abi::{EnglishDefaultLocale, LocaleCatalogPort};
@@ -22,21 +22,39 @@ fn reveal_len(full_len: usize, progress_q16: i32) -> usize {
 }
 
 #[inline(never)]
-fn write_revealed<const C: usize, const R: usize, const N: usize>(
+fn write_labeled_revealed<const C: usize, const R: usize, const N: usize>(
     grid: &mut crate::render::terminal_grid::TerminalGridSoA<C, R, N>,
     row: usize,
-    col: usize,
-    buf: &[u8],
-    full_len: usize,
+    mut col: usize,
+    label: &str,
+    val_buf: &[u8],
+    val_len: usize,
     prog_q16: i32,
-    fg: u8,
 ) -> usize {
+    let full_len = label.len() + val_len;
     let shown = reveal_len(full_len, prog_q16);
-    if shown > 0 {
-        grid.write_str_at(row, col, str_from_fixed(buf, shown), fg, PAL_LIST_SEL_BG)
-    } else {
-        col
+    if shown == 0 {
+        return col;
     }
+    let lbl_shown = shown.min(label.len());
+    col = grid.write_str_at(
+        row,
+        col,
+        &label[..lbl_shown],
+        PAL_TOK_MUTED,
+        PAL_LIST_SEL_BG,
+    );
+    let rem = shown.saturating_sub(lbl_shown);
+    if rem > 0 {
+        col = grid.write_str_at(
+            row,
+            col,
+            str_from_fixed(val_buf, rem),
+            PAL_FG,
+            PAL_LIST_SEL_BG,
+        );
+    }
+    col
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
@@ -62,25 +80,24 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut buf = [0u8; 64];
         let mut col = 0usize;
 
-        // Module 0: MEM <used>/<total>
-        let mut p = copy_ascii_at(&mut buf, 0, " MEM ");
+        // Module 0: MEM <used>/<total> (V6: dimmed label, bright value)
         let used = snap
             .mem_committed_pages
             .saturating_mul(ABI_PAGE_BYTES as u64);
         let total = snap.mem_total_pages.saturating_mul(ABI_PAGE_BYTES as u64);
-        p = os_abi::units::format_bytes_iec_compact(used, &mut buf, p);
+        let mut p = os_abi::units::format_bytes_iec_compact(used, &mut buf, 0);
         if total > 0 {
             p = copy_ascii_at(&mut buf, p, "/");
             p = os_abi::units::format_bytes_iec_compact(total, &mut buf, p);
         }
-        col = write_revealed(
+        col = write_labeled_revealed(
             &mut self.grid,
             bar_row,
             col,
+            " MEM ",
             &buf,
             p,
             self.status_bar_anim.module_progress_q16(0),
-            PAL_FG,
         );
 
         // Modules 1..3: PROCS / CPU / DSK
@@ -93,10 +110,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if !enabled {
                 continue;
             }
-            let n = copy_ascii_at(&mut buf, 0, lbl);
-            let n = write_u64_dec(&mut buf, n, val);
+            let n = write_u64_dec(&mut buf, 0, val);
             let prog = self.status_bar_anim.module_progress_q16(i + 1);
-            if reveal_len(n, prog) == 0 {
+            if reveal_len(lbl.len() + n, prog) == 0 {
                 continue;
             }
             if col > 0 && col + 2 < vc {
@@ -104,7 +120,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                     .grid
                     .write_str_at(bar_row, col, " |", PAL_TOK_MUTED, PAL_LIST_SEL_BG);
             }
-            col = write_revealed(&mut self.grid, bar_row, col, &buf, n, prog, PAL_FG);
+            col = write_labeled_revealed(&mut self.grid, bar_row, col, lbl, &buf, n, prog);
         }
 
         if self.scroll_offset > 0 {
@@ -135,7 +151,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 bar_row,
                 start_c,
                 str_from_fixed(&buf, ws_shown),
-                PAL_CONTEXT_FG,
+                PAL_PATH_FG,
                 PAL_LIST_SEL_BG,
             );
         }

@@ -5,7 +5,7 @@
 //! single Ring 1 `sysd` event pump continues processing upcalls, watchdog ticks, driver faults,
 //! and Ring 2 lifecycle events while a Layer 2 modal is visible.
 
-use os_abi::color_abi::{PAL_BG, dim_pixel_half};
+use os_abi::color_abi::dim_pixel_half;
 use os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_HAS_GOP;
 use os_abi::constants::{KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES, UI_CONSOLE_APPROVAL_HINT};
 use os_abi::display_abi::{DirtyRect, encode_pixel};
@@ -158,21 +158,19 @@ impl PendingT2Modal {
 
 impl os_abi::ports::SystemConfigSourcePort for SysdRuntimeState {
     fn platform_config(&self) -> &os_abi::sys_config::OsSystemConfigBlob {
-        &self.platform_config
+        &self.config.platform
     }
     fn user_settings(&self) -> &os_abi::system_settings::SystemSettingsBlob {
-        &self.settings
+        &self.config.settings
     }
     fn effective_epoch(&self) -> u32 {
-        self.platform_config
-            .config_epoch
-            .saturating_add(u32::from(self.settings.settings_epoch))
+        self.config.effective_epoch()
     }
     fn is_dev_profile_active(&self) -> bool {
-        self.settings.dev_profile_active()
+        self.config.settings.dev_profile_active()
     }
     fn t2_modal_ttl_secs(&self) -> u16 {
-        self.platform_config.t2_modal_ttl_secs
+        self.config.platform.t2_modal_ttl_secs
     }
 }
 
@@ -207,7 +205,7 @@ impl SysdRuntimeState {
         if !caller_still_valid {
             return;
         }
-        let render_ep = self.stream_ring.render_epoch();
+        let render_ep = self.render_epoch;
         let mut dyn_view = None;
         let Some(target) = self.open_client_portal(
             primary_portal,
@@ -370,7 +368,9 @@ impl SysdRuntimeState {
         let ov_rows = (KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES / (stride * 4)).max(8);
         let band_h = (ov_rows as u16).min(fb_h).max(1);
         let veil_px = dim_pixel_half(encode_pixel(
-            self.color_pipeline.client_palette().color(PAL_BG),
+            self.color_pipeline
+                .trusted_palette()
+                .color(os_abi::color_abi::TrustedColorSlot::RecoveryBackdropBg),
             hdr.pixel_format,
         ));
         self.frame_seq = self.frame_seq.saturating_add(1);

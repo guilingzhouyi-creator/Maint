@@ -14,7 +14,7 @@ use os_svc_bus::{
     ServiceHandlerPort, T2ActionExecutorPort,
 };
 use os_svc_governance::{ConsumedApprovalPermit, Ring1ApprovalChannel};
-use os_svc_storage::{DiskStorageQueryService, MemoryVolumeTable, StorageGrowthAttributionEntry};
+use os_svc_storage::{DiskStorageQueryService, MemoryVolumeTable};
 use os_user_rt::Ring1PortalView;
 
 use crate::SysdRuntimeState;
@@ -68,27 +68,13 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
             OP_STORAGE_GROWTH_QUERY => {
                 let window_secs =
                     read_arg_u64(ctx.wire_args, 1)?.unwrap_or(DEFAULT_GROWTH_WINDOW_SECS);
-                let snap_bytes =
-                    u64::from(storage.snapshot_count).saturating_mul(ABI_PAGE_BYTES as u64);
-                let entries = [
-                    StorageGrowthAttributionEntry {
-                        owner_domain_id: u32::from(DOMAIN_STORAGE),
-                        purpose_label: "state-cow",
-                        added_bytes: storage.live_used_bytes(),
-                        freed_bytes: 0,
-                        retained_ref_bytes: snap_bytes,
-                        attributed: true,
-                    },
-                    StorageGrowthAttributionEntry {
-                        owner_domain_id: u32::from(DOMAIN_STORAGE),
-                        purpose_label: "cache-r1",
-                        added_bytes: storage.r1_reclaimable_bytes,
-                        freed_bytes: 0,
-                        retained_ref_bytes: 0,
-                        attributed: true,
-                    },
-                ];
-                DiskStorageQueryService::query_storage_growth_into(&entries, window_secs, out);
+                storage.growth_ledger.query_into_table(
+                    u32::from(DOMAIN_STORAGE),
+                    storage.live_used_bytes(),
+                    u64::from(storage.snapshot_count).saturating_mul(ABI_PAGE_BYTES as u64),
+                    window_secs,
+                    out,
+                );
                 Ok(true)
             }
             OP_STORAGE_CACHE_PLAN => {
@@ -96,10 +82,7 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 let limit_bytes =
                     read_arg_u64(ctx.wire_args, 2)?.unwrap_or(DEFAULT_CACHE_BUDGET_BYTES);
                 let reclaimable = storage.r1_reclaimable_bytes.min(limit_bytes);
-                out.reset_with_packed_columns(
-                    b"CACHE PLAN (storage.cache.plan)",
-                    b"METRIC\x16VALUE\x16POLICY\x10",
-                );
+                out.reset_with_packed_columns(b"CACHE PLAN", b"METRIC\x16VALUE\x16POLICY\x10");
                 crate::providers::telemetry::push_kv_row(
                     out,
                     "ttl_threshold",
@@ -129,11 +112,10 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
             OP_NS_STAT => {
                 let filter_vol = read_arg_u64(ctx.wire_args, 1)?;
                 out.reset_with_packed_columns(
-                    b"NAMESPACE MOUNTS (ns.mounts.stat)",
+                    b"NAMESPACE MOUNTS",
                     b"MOUNT\x06VOL\x06TARGET\x14MODE\x06LIFETIME\x0aNS_VER\x07",
                 );
                 let ns_ver = u64::from(volumes.namespace_version());
-                #[inline(never)]
                 fn push_ns(
                     out: &mut IdlResultTable,
                     mid: u64,

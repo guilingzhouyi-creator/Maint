@@ -310,7 +310,7 @@ fn proof_desktop_pointer_hit_test_bounds() {
 #[kani::unwind(4)]
 fn proof_console_cell_metrics_scaled_bounds() {
     use os_abi::display_scale::ConsoleCellMetrics;
-    use os_gfx_raster::{viewport_pad_x_scaled, viewport_row_y_bounds_scaled};
+    use os_gfx_raster::{viewport_pad_x, viewport_row_y_bounds};
 
     let fb_w: u16 = kani::any();
     let fb_h: u16 = kani::any();
@@ -327,12 +327,12 @@ fn proof_console_cell_metrics_scaled_bounds() {
     let (raw_cols, raw_rows) = cm.grid_dims(fb_w, fb_h, 16, 10);
     let cols = usize::from(raw_cols.clamp(1, 160));
     let rows = usize::from(raw_rows.clamp(1, 50));
-    let pad_x = viewport_pad_x_scaled(fb_w, cols, cm.cell_w, 16);
+    let pad_x = viewport_pad_x(fb_w, cols, cm.cell_w, 16);
     assert!(pad_x + cols * usize::from(cm.cell_w) <= usize::from(fb_w));
 
     let vis_row: usize = kani::any();
     kani::assume(vis_row < rows);
-    let (y0, y1, ty0) = viewport_row_y_bounds_scaled(vis_row, rows, true, 10, fb_h, cm);
+    let (y0, y1, ty0) = viewport_row_y_bounds(vis_row, rows, true, 10, fb_h, cm);
     assert!(y0 <= y1 && y1 <= fb_h);
     if vis_row + 1 == rows {
         assert_eq!(y1, fb_h);

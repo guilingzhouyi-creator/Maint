@@ -77,7 +77,7 @@ pub fn run_and_print_ddsketch_tail_probes() {
         let _ = rq.remove(tid);
     });
 
-    let reg = IdlSchemaRegistry::<64>::with_builtins().unwrap_or_default();
+    let reg = IdlSchemaRegistry::<72>::with_builtins().unwrap_or_default();
     let r_idl = probe_per_event("idl_registry_lookup_single", 20_000, |_| {
         black_box(
             reg.lookup_by_name(black_box("storage.mount"))

@@ -2,12 +2,12 @@
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::block_abi::BlockTransportPort;
-use os_abi::constants::{ABI_PAGE_BYTES, OP_STORAGE_MOUNT, OP_STORAGE_UNMOUNT};
+use os_abi::constants::{ABI_PAGE_BYTES, DOMAIN_STORAGE, OP_STORAGE_MOUNT, OP_STORAGE_UNMOUNT};
 use os_abi::crypto::sha256;
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageEntryKind, StorageWatchKind};
 use os_svc_storage::{
-    BlockMediaProfileId, BlockPoolStore, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, PhysicalDevice,
-    PoolCapacitySummary,
+    BlockMediaProfileId, BlockPoolStore, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex,
+    GrowthPurposeKind, PhysicalDevice, PoolCapacitySummary, StorageGrowthLedger,
 };
 use os_user_rt::Ring1PortalView;
 
@@ -37,6 +37,7 @@ pub struct SysdStorageState {
     pub blk_handle: BlkDrvHandle,
     pub blk_store: BlockPoolStore<16>,
     pub catalog: CatalogTreeIndex<64>,
+    pub growth_ledger: StorageGrowthLedger<8>,
     pub partitions: [PartitionDesc; 8],
     pub partition_count: u8,
     pub partition_scheme: PartitionScheme,
@@ -61,6 +62,7 @@ impl SysdStorageState {
         blk_handle: BlkDrvHandle::ZERO,
         blk_store: BlockPoolStore::ZERO,
         catalog: CatalogTreeIndex::ZERO,
+        growth_ledger: StorageGrowthLedger::ZERO,
         partitions: [PartitionDesc::ZERO; 8],
         partition_count: 0,
         partition_scheme: PartitionScheme::Raw,
@@ -186,6 +188,13 @@ impl SysdStorageState {
                 now_tick,
             );
         }
+        self.growth_ledger.record_io(
+            u32::from(DOMAIN_STORAGE),
+            GrowthPurposeKind::SnapshotCow,
+            snap_bytes,
+            0,
+            snap_bytes,
+        );
     }
 
     /// Stage an object payload in the bounded Ring 1 SHA-256-verified cache; returns slot index.
@@ -359,6 +368,13 @@ impl SysdStorageState {
                         .put_durable_object(blk, obj_id, &self.obj_cache_data[idx][..len])
                         .is_ok();
                     if ok {
+                        self.growth_ledger.record_io(
+                            u32::from(DOMAIN_STORAGE),
+                            GrowthPurposeKind::UserObject,
+                            len as u64,
+                            0,
+                            0,
+                        );
                         self.persist_journal_on_blk(blk);
                     }
                     ok

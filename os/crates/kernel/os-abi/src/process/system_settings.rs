@@ -200,6 +200,7 @@ impl SystemSettingsBlob {
     }
 
     /// Encode the 56-byte CRC32C-covered prefix in little-endian wire order (0 unsafe).
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn encode_prefix_const(&self) -> [u8; 56] {
         let mut b = [0u8; 56];
@@ -225,13 +226,19 @@ impl SystemSettingsBlob {
         b
     }
 
+    /// Normalize and stamp CRC32C in-place (avoids 64 B by-value return copies on bare-metal).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn seal_in_place(&mut self) {
+        *self = self.normalized();
+        let prefix = self.encode_prefix_const();
+        self.crc32c = crc32c_abi(&prefix);
+    }
+
     /// Normalize and stamp CRC32C for persistent storage commit.
     #[must_use]
-    pub fn seal(self) -> Self {
-        let mut s = self.normalized();
-        let prefix = s.encode_prefix_const();
-        s.crc32c = crc32c_abi(&prefix);
-        s
+    pub fn seal(mut self) -> Self {
+        self.seal_in_place();
+        self
     }
 
     /// Serialize sealed 64 B blob into little-endian bytes for `BlockPoolStore`.
@@ -333,6 +340,31 @@ impl SystemSettingsBlob {
     #[must_use]
     pub const fn compact_agent_output(&self) -> bool {
         (self.flags & SETTINGS_FLAG_COMPACT_AGENT_OUTPUT) != 0
+    }
+
+    /// Canonical packed 64-bit [`SurfaceAppearanceSpec`] mailbox word stored in `SET1`.
+    #[inline]
+    #[must_use]
+    pub const fn appearance_word(&self) -> u64 {
+        if self.reserved1[0] != 0 {
+            self.reserved1[0]
+        } else {
+            SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD
+        }
+    }
+
+    /// Store a canonical 64-bit [`SurfaceAppearanceSpec`] mailbox word into `SET1` (`0` = default).
+    #[inline]
+    pub const fn set_appearance_word(&mut self, word: u64) {
+        self.reserved1 = [
+            if word == SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD {
+                0
+            } else {
+                word
+            },
+            0,
+            0,
+        ];
     }
 
     /// Decode the data-driven [`SurfaceAppearanceSpec`] stored in `SET1` (`reserved1[0..2]`).

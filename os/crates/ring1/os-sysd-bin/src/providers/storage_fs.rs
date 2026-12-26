@@ -53,7 +53,6 @@ pub(crate) fn handle_storage_fs_query(
                 b"DISK PARTITIONS",
                 b"PART\x06SCHEME\x08START_LBA\x0bSIZE\x16NAME\x12",
             );
-            #[inline(never)]
             fn push_part(
                 out: &mut IdlResultTable,
                 idx: u64,
@@ -77,7 +76,7 @@ pub(crate) fn handle_storage_fs_query(
                     0,
                     total_b,
                     if storage.blk_handle.attached {
-                        "raw-s0-pool"
+                        "raw-pool"
                     } else {
                         "no-disk"
                     },
@@ -286,9 +285,9 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
                 if ctx.is_preview() {
                     return Ok(Some(fmt_msg_u64(
                         if restore {
-                            "storage.delete PREVIEW restore id="
+                            "PREVIEW restore id="
                         } else {
-                            "storage.delete PREVIEW quarantine id="
+                            "PREVIEW quarantine id="
                         },
                         entry_id,
                         "",

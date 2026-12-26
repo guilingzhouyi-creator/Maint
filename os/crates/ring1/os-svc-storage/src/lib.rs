@@ -23,8 +23,9 @@ pub use cache::{
 };
 pub use catalog::{
     ActiveMount, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, CatalogTreeSizeSummary,
-    DiskStorageQueryService, MemoryVolume, MemoryVolumeTable, MountPlan,
-    StorageGrowthAttributionEntry, journal as catalog_journal, validate_entry_name,
+    DiskStorageQueryService, GrowthLedgerSlot, GrowthPurposeKind, MemoryVolume, MemoryVolumeTable,
+    MountPlan, StorageGrowthAttributionEntry, StorageGrowthLedger, journal as catalog_journal,
+    validate_entry_name,
 };
 pub use contract::{LegacyFatVolume, StorageControlBus, StoragePurposeCap, StoragePurposeId};
 pub use media::{

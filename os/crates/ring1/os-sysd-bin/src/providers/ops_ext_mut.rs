@@ -1,7 +1,6 @@
 //! Extended T1 mutation handler (`settings.{set,reset}`, `drv.{bind,quarantine}`,
 //! `proc.terminate`, `sched.policy`) split from `ops_ext.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
-use os_abi::appearance_abi::SurfaceAppearanceSpec;
 use os_abi::constants::{
     DOMAIN_DEVMGR, DOMAIN_GOV, DOMAIN_PROCMGR, GLOBAL_HOTKEY_BIT_ALT_TAB, GLOBAL_HOTKEY_BIT_ALT_X,
     GLOBAL_HOTKEY_BIT_SUPER_X, GLOBAL_HOTKEY_MASK_DEFAULT, IDL_MSG_FLAG_PREVIEW, OP_DEVMGR_BIND,
@@ -17,11 +16,11 @@ use os_svc_bus::{HandlerContext, ServiceDispatchOutcome};
 
 use crate::SysdRuntimeState;
 use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_bool, read_arg_u64, read_req_u64};
-use crate::providers::ops_ext::sched_profile_label;
+use crate::providers::ops_ext::{SCHED_CHOICES, sched_profile_label};
 use crate::providers::session_provider::{PendingSessionAction, msg_ok as msg_out};
 use crate::providers::telemetry::read_choice_arg;
 
-#[inline(never)]
+#[cfg_attr(target_os = "none", inline(never))]
 fn read_range_u16_opt(
     wire: &[u8],
     fid: u16,
@@ -36,6 +35,8 @@ fn read_range_u16_opt(
     }
     Ok(Some(v as u16))
 }
+
+pub(crate) const APPEARANCE_CHOICES: &str = "solid|tinted|acrylic|liquid-glass|bar|block|underline|bar-smooth|block-smooth|underline-smooth|compact|default|spacious|auto|visible|hidden|dual|compact|raw|reduced|snappy|gentle|bouncy|persisted|ephemeral|policy-locked";
 
 /// Unified T1 mutation handler for the extended production commands (`handler_idx = 6`).
 pub struct ExtendedMutHandler<'a> {
@@ -110,24 +111,21 @@ impl ExtendedMutHandler<'_> {
     }
 
     #[inline(never)]
-    fn commit_settings(&mut self, mut next: SystemSettingsBlob, sync_desktop: bool, persist: bool) {
+    fn commit_settings(&mut self, next: &SystemSettingsBlob, sync_desktop: bool, persist: bool) {
         let st = &mut *self.state;
-        next.settings_epoch = st.settings.settings_epoch.saturating_add(1).max(1);
-        let sealed = next.seal();
-        st.settings = sealed;
+        let _ = st.config.commit_mutation(next, persist);
+        st.color_pipeline
+            .set_preset(st.config.active_theme_preset());
         if sync_desktop {
-            st.session.config.apply_settings_blob(&sealed);
-            st.active_theme_id = u16::from(sealed.theme_preset_id);
+            st.session.config.apply_settings_blob(&st.config.settings);
             st.pending_session_action = PendingSessionAction::SyncDesktopConfig;
-        }
-        if persist {
-            st.settings_dirty_persist = true;
         }
     }
 
+    #[inline(never)]
     fn commit_settings_outcome(
         &mut self,
-        next: SystemSettingsBlob,
+        next: &SystemSettingsBlob,
         preview: bool,
         persist: bool,
     ) -> ServiceDispatchOutcome {
@@ -149,7 +147,7 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let mut next = self.state.settings;
+        let mut next = self.state.config.settings;
         if let Some(i) = read_choice_arg(
             ctx.wire_args,
             1,
@@ -186,10 +184,9 @@ impl ExtendedMutHandler<'_> {
             }
         }
         let persist = read_arg_bool(ctx.wire_args, 6)?.unwrap_or(false);
-        Ok(self.commit_settings_outcome(next, preview, persist))
+        Ok(self.commit_settings_outcome(&next, preview, persist))
     }
 
-    #[inline(never)]
     fn handle_settings_appearance_or_ux(
         &mut self,
         ctx: &HandlerContext<'_>,
@@ -199,13 +196,8 @@ impl ExtendedMutHandler<'_> {
         if self.state.partitions.is_trusted_modal_exclusive() {
             return Err(KernelErrorCode::PermissionDenied);
         }
-        let mut word = if self.state.settings.reserved1[0] != 0 {
-            self.state.settings.reserved1[0]
-        } else {
-            SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD
-        };
+        let mut word = self.state.config.settings.appearance_word();
         let w = ctx.wire_args;
-        const CHOICES: &[u8] = b"solid|tinted|acrylic|liquid-glassbar|block|underline|smoothcompact|default|spaciousauto|visible|hiddendual|compact|rawreduced|snappy|gentle|bouncy";
         const BOUNDS: [(u16, u16); 5] = [(0, 0), (500, 1000), (0, 4), (0, 12), (1000, 1500)];
         const MASKS: [u16; 5] = [0x03, 0x07, 0x1F, 0x3FF, 0xFFF];
         const fn row(
@@ -224,12 +216,12 @@ impl ExtendedMutHandler<'_> {
             row(2, 0, 10, 0, 0, 0, 31),
             row(3, 2, 12, 0, 1, 0, 0),
             row(4, 3, 15, 1, 0, 0, 0),
-            row(5, 0, 34, 3, 1, 33, 26),
-            row(1 | 8, 0, 17, 4, 4, 59, 24),
+            row(5, 0, 34, 3, 1, 34, 30),
+            row(1 | 8, 0, 17, 4, 4, 95, 24),
             row(2 | 8, 4, 29, 2, 2, 0, 0),
-            row(3 | 8, 0, 37, 0, 0, 83, 19),
-            row(4 | 8, 0, 39, 0, 0, 102, 16),
-            row(5 | 8, 0, 41, 0, 0, 118, 28),
+            row(3 | 8, 0, 37, 0, 0, 120, 19),
+            row(4 | 8, 0, 39, 0, 0, 140, 16),
+            row(5 | 8, 0, 41, 0, 0, 157, 28),
         ];
         const PAD: [u16; 3] = [6 | (8 << 6), 10 | (12 << 6), 14 | (18 << 6)];
         for r in ROWS {
@@ -240,14 +232,15 @@ impl ExtendedMutHandler<'_> {
             let (lo, hi) = BOUNDS[((r >> 4) & 7) as usize];
             let off = ((r >> 19) & 0xFF) as usize;
             let raw_len = ((r >> 27) & 0x1F) as usize;
-            let len = if raw_len == 31 { 33 } else { raw_len };
+            let len = match raw_len {
+                31 => 33,
+                30 => 60,
+                v => v,
+            };
             let raw = if len == 0 {
                 read_range_u16_opt(w, fid, lo, hi)?
             } else {
-                let ch = CHOICES
-                    .get(off..off + len)
-                    .and_then(|b| core::str::from_utf8(b).ok())
-                    .unwrap_or("");
+                let ch = os_abi::utf8::str_from_fixed(&APPEARANCE_CHOICES.as_bytes()[off..], len);
                 read_choice_arg(w, fid, ch)?.map(|i| i as u16)
             };
             let Some(raw) = raw else {
@@ -256,32 +249,35 @@ impl ExtendedMutHandler<'_> {
             let shift = (r >> 7) & 0x3F;
             let mode = (r >> 13) & 7;
             let mask = u64::from(MASKS[((r >> 16) & 7).min(4) as usize]);
-            let (sh, mk, val) = match mode {
+            let val = match mode {
                 1 => {
                     if (raw & 3) != 0 {
                         return Err(KernelErrorCode::InvalidField);
                     }
-                    (shift, mask, u64::from(raw >> 2))
+                    u64::from(raw >> 2)
                 }
-                2 => (shift, mask, u64::from((raw - lo) / 25)),
-                3 if raw == 3 => (36, 1, 1),
-                4 => (shift, mask, u64::from(PAD[(raw as usize).min(2)])),
-                _ => (shift, mask, u64::from(raw.saturating_sub(lo))),
+                2 => {
+                    let delta = raw.saturating_sub(lo);
+                    let q = delta / 25;
+                    if q * 25 != delta {
+                        return Err(KernelErrorCode::InvalidField);
+                    }
+                    u64::from(q)
+                }
+                3 => {
+                    let smooth = u64::from(raw >= 3);
+                    let shape = u64::from(if raw >= 3 { raw - 3 } else { raw });
+                    shape | (smooth << 2)
+                }
+                4 => u64::from(PAD[(raw as usize).min(2)]),
+                _ => u64::from(raw.saturating_sub(lo)),
             };
-            word = (word & !(mk << sh)) | ((val & mk) << sh);
+            word = (word & !(mask << shift)) | ((val & mask) << shift);
         }
         let persist = read_arg_bool(w, 6)?.unwrap_or(false);
-        let mut next = self.state.settings;
-        next.reserved1 = [
-            if word == SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD {
-                0
-            } else {
-                word
-            },
-            0,
-            0,
-        ];
-        Ok(self.commit_settings_outcome(next, preview, persist))
+        let mut next = self.state.config.settings;
+        next.set_appearance_word(word);
+        Ok(self.commit_settings_outcome(&next, preview, persist))
     }
 
     fn handle_settings_reset(
@@ -291,7 +287,7 @@ impl ExtendedMutHandler<'_> {
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
         let persist = read_arg_bool(ctx.wire_args, 1)?.unwrap_or(false);
         if !preview {
-            self.commit_settings(SystemSettingsBlob::DEFAULT_SEALED, true, persist);
+            self.commit_settings(&SystemSettingsBlob::DEFAULT_SEALED, true, persist);
         }
         Ok(msg_out("settings reset", !preview))
     }
@@ -345,13 +341,13 @@ impl ExtendedMutHandler<'_> {
         ctx: &HandlerContext<'_>,
         preview: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
-        let next_p = read_choice_arg(ctx.wire_args, 1, "balanced|low-latency|throughput")?
+        let next_p = read_choice_arg(ctx.wire_args, 1, SCHED_CHOICES)?
             .ok_or(KernelErrorCode::InvalidField)? as u8;
         let persist = read_arg_bool(ctx.wire_args, 2)?.unwrap_or(false);
         if !preview {
-            let mut next = self.state.settings;
+            let mut next = self.state.config.settings;
             next.sched_profile = next_p;
-            self.commit_settings(next, false, persist);
+            self.commit_settings(&next, false, persist);
         }
         let mut w = MsgWriter::new();
         w.s("sched.policy=")

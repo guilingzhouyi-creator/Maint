@@ -255,7 +255,9 @@ mod baremetal_entry {
     }
 
     #[cold]
+    // SAFETY: Unique bare-metal ELF64 kernel `_start` symbol placed in `.text._start` by linker script.
     #[unsafe(no_mangle)]
+    // SAFETY: Linker script `x86_64-kernel.ld` requires `_start` in `.text._start` at kernel entry VA.
     #[unsafe(link_section = ".text._start")]
     pub extern "sysv64" fn _start(boot_info_ptr: *const KernelBootInfo) -> ! {
         let (boot_info, features) = verify_boot_and_cpu(boot_info_ptr);

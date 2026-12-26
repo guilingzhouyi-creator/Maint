@@ -429,7 +429,7 @@ fn trace5_differential_equivalence_native_ring1_vs_mcp_bridge_and_real_approval(
         ApprovalAuthority, FrontendKind, NativeCapRef, NativeOpKind, NativePrincipalRole,
         NativeRequest, OperationPhase,
     };
-    use os_console::user_iface::Ring2Session;
+    use os_console::session::user_iface::Ring2Session;
     use os_mcp_bridge::{ApprovalTemplate, KernelApprovalSink, PortApprovalSink};
     use os_tcb::cspace::{CapEntry, NO_CAP};
     use os_tcb::dispatch_native::args_sha256;

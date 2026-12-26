@@ -7,7 +7,8 @@ use os_abi::constants::{
     OP_DEVMGR_DRV_LIST, OP_DEVMGR_PROBE, OP_DEVMGR_QUARANTINE, OP_DEVMGR_TREE,
     OP_FW_TELEMETRY_READ, OP_GOV_APPROVAL_DECIDE, OP_GOV_APPROVAL_LIST, OP_GOV_AUDIT_TAIL,
     OP_GOV_DIAG_LOG, OP_GOV_INSPECT, OP_GOV_NOTIFY_DISMISS, OP_GOV_NOTIFY_LIST,
-    OP_GOV_SETTINGS_GET, OP_GOV_SETTINGS_RESET, OP_GOV_SETTINGS_SET, OP_INPUT_DEVICE_STAT,
+    OP_GOV_SETTINGS_APPEARANCE, OP_GOV_SETTINGS_GET, OP_GOV_SETTINGS_RESET, OP_GOV_SETTINGS_SET,
+    OP_GOV_SETTINGS_UX, OP_INPUT_DEVICE_STAT,
 };
 use os_abi::idl::IdlPrimitiveType as T;
 use os_abi::native_bus::NativeOpKind;
@@ -45,6 +46,22 @@ const P_SETTINGS_SET: &[ParamDef] = &[
     param_spec(3, "profile", T::BoundedUtf8, 0, 0, 8),
     param_spec(4, "canvas-ratio", T::U16, BND, 500, 1000),
     param_spec(5, "compact", T::BoundedUtf8, 0, 0, 8),
+    param_spec(6, "persist", T::Bool, 0, 0, 1),
+];
+const P_SETTINGS_APPEARANCE: &[ParamDef] = &[
+    param_spec(1, "opacity", T::U16, BND, 500, 1000),
+    param_spec(2, "material", T::BoundedUtf8, 0, 0, 16),
+    param_spec(3, "blur", T::U8, BND, 0, 4),
+    param_spec(4, "corner-radius", T::U8, BND, 0, 12),
+    param_spec(5, "cursor", T::BoundedUtf8, 0, 0, 16),
+    param_spec(6, "persist", T::Bool, 0, 0, 1),
+];
+const P_SETTINGS_UX: &[ParamDef] = &[
+    param_spec(1, "padding", T::BoundedUtf8, 0, 0, 12),
+    param_spec(2, "line-height", T::U16, BND, 1000, 1500),
+    param_spec(3, "scrollbar", T::BoundedUtf8, 0, 0, 12),
+    param_spec(4, "units", T::BoundedUtf8, 0, 0, 12),
+    param_spec(5, "motion", T::BoundedUtf8, 0, 0, 12),
     param_spec(6, "persist", T::Bool, 0, 0, 1),
 ];
 
@@ -123,6 +140,26 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             "\x01slate-dark|midnight|high-contrast|obsidian-glass|claude-dark\x02both|super+x|alt+x\x03prod|dev\x05on|off\x06true|false",
         ),
         t1(
+            "settings.appearance",
+            "Surface appearance",
+            DOMAIN_GOV,
+            OP_GOV_SETTINGS_APPEARANCE,
+            F_PERSIST_T1,
+            F_SESS_T1,
+            P_SETTINGS_APPEARANCE,
+            "\x02solid|tinted|acrylic|liquid-glass\x05bar|block|underline|bar-smooth|block-smooth|underline-smooth",
+        ),
+        t1(
+            "settings.ux",
+            "Console UX & motion",
+            DOMAIN_GOV,
+            OP_GOV_SETTINGS_UX,
+            F_PERSIST_T1,
+            F_SESS_T1,
+            P_SETTINGS_UX,
+            "\x01compact|default|spacious\x03auto|visible|hidden\x04dual|compact|raw\x05reduced|snappy|gentle|bouncy",
+        ),
+        t1(
             "settings.reset",
             "Reset settings to defaults",
             DOMAIN_GOV,
@@ -176,7 +213,9 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             NativeOpKind::Read,
             P_DIAG_LOG,
         )
-        .with_hints("\x01anomaly|all\x1FSev\x02all|R0|R1|R2|DRV\x1FRing\x03live|persisted\x1FSrc"),
+        .with_hints(
+            "\x01anomaly|all\x1FSev\x02all|R0|R1|R2|DRV\x1FRing\x03live|persisted|dag|dag-persisted\x1FSrc",
+        ),
     ],
 };
 

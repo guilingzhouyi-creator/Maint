@@ -30,7 +30,7 @@ use os_abi::native_bus::{
 use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
 use os_abi::policy_desc::StaticPolicyDesc;
 use os_abi::uri::CanonicalUri;
-use os_console::user_iface::{HandleBinding, Ring2Session};
+use os_console::session::user_iface::{HandleBinding, Ring2Session};
 use os_svc_bus::IdlSchemaRegistry;
 use os_svc_compositor::{ApprovalPromptSpec, ApprovalPromptView, ApprovalProxyQueue};
 use os_tcb::KernelState;

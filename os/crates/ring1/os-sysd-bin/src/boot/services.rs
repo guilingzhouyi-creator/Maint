@@ -177,10 +177,11 @@ impl MsgWriter {
 
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn outcome(&self, committed: bool) -> ServiceDispatchOutcome {
+        let len = self.pos.min(self.buf.len()) as u8;
         if committed {
-            ServiceDispatchOutcome::committed_message_bytes(self.bytes())
+            ServiceDispatchOutcome::CommittedMessage { buf: self.buf, len }
         } else {
-            ServiceDispatchOutcome::message_bytes(self.bytes())
+            ServiceDispatchOutcome::Message { buf: self.buf, len }
         }
     }
 }

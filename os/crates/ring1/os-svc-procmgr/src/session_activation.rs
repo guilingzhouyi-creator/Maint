@@ -23,8 +23,8 @@ pub struct SessionActivationTable<
     pub(crate) instances: [SessionInstanceRecord; INSTANCES],
     pub(crate) leases: [SessionLeaseRecord; LEASES],
     pub(crate) waiters: [ActivationWaiter; WAITERS],
-    next_instance_gen: u32,
-    next_lease_gen: u32,
+    pub(crate) next_instance_gen: u32,
+    pub(crate) next_lease_gen: u32,
 }
 
 impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize> Default

@@ -21,7 +21,7 @@ pub(crate) fn init_sysd_boot(
     if state.init_default().is_err() {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     }
-    state.apply_theme_id(hdr.theme_preset_id);
+    state.seed_boot_theme_id(hdr.theme_preset_id);
     let l0_rect = DirtyRect {
         x: 0,
         y: 0,

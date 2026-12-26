@@ -36,6 +36,7 @@ pub enum PendingSessionAction {
 /// Read-only `session.status` query provider (`provider_idx = 5`).
 pub struct SessionStatusQueryProvider<'a> {
     pub session: &'a SystemSessionController,
+    pub activation: &'a os_svc_procmgr::SessionActivationTable<4, 8, 4>,
 }
 
 impl QueryProviderPort for SessionStatusQueryProvider<'_> {
@@ -52,7 +53,7 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
         if ctx.operation_id != OP_PROCMGR_SESSION_STATUS {
             return Ok(false);
         }
-        crate::providers::telemetry::reset_kv_table(out, "SESSION STATUS (session.status)");
+        crate::providers::telemetry::reset_kv_table(out, "SESSION STATUS");
         let mode_lbl = crate::providers::telemetry::nth_pipe_key(
             "desktop_session|system_console|selfcheck_direct|halting",
             self.session.mode_kind() as usize,
@@ -65,10 +66,11 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
             self.session.desktop_alive(),
             "ring1.session",
         );
+        let (act_insts, act_leases) = self.activation.active_counts();
         push_kv_u64_packed(
             out,
             "ring1.session",
-            "desktop_pid|active_consoles|focused_pid|spawns_total|reaps_total|pages_reclaimed",
+            "desktop_pid|active_consoles|focused_pid|spawns_total|reaps_total|pages_reclaimed|act_insts|act_leases",
             &[
                 u64::from(if self.session.desktop.active {
                     self.session.desktop.pid
@@ -80,6 +82,8 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
                 u64::from(self.session.spawns_total),
                 u64::from(self.session.reaps_total),
                 self.session.pages_reclaimed_total,
+                u64::from(act_insts),
+                u64::from(act_leases),
             ],
             false,
         );

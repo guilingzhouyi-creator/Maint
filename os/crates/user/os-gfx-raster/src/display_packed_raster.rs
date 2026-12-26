@@ -14,7 +14,7 @@ use crate::display_raster::write_glyph_row_8px;
 use crate::glyph_font::glyph_8x16_ref;
 use crate::palettes::client_palette_by_preset;
 use crate::scaled_raster::{fill_blank_cell_scaled, raster_glyph_scaled_band};
-use crate::viewport::{viewport_pad_x_scaled, viewport_row_y_bounds_scaled};
+use crate::viewport::{viewport_pad_x, viewport_row_y_bounds};
 
 const PRESET_ORDER: [ConsoleThemePreset; 3] = [
     ConsoleThemePreset::SlateDark,
@@ -78,8 +78,9 @@ impl BandPaletteCache {
     #[inline]
     #[must_use]
     pub fn build(theme: ClientPalette, pixel_format: u16) -> Self {
-        let std_preset = ConsoleThemePreset::from_u16(theme.preset_id)
-            .filter(|&p| theme.colors == client_palette_by_preset(p).colors);
+        let std_preset = ConsoleThemePreset::from_u16(theme.preset_id).filter(|&p| {
+            (p as usize) < PRESET_ORDER.len() && theme.colors == client_palette_by_preset(p).colors
+        });
         let (pal_lut, contrast_mask) = match std_preset {
             Some(p) => {
                 let pi = p as usize;
@@ -99,7 +100,8 @@ impl BandPaletteCache {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_os = "none"), inline(always))]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn resolve_pair(&self, fg_slot: u8, bg_slot: u8) -> (u32, u32) {
         let (f_idx, b_idx) = (clamp_slot(fg_slot, PAL_FG), clamp_slot(bg_slot, PAL_BG));
@@ -147,6 +149,7 @@ pub fn rasterize_packed_grid_band(
 
 /// Band-aware packed-cell rasterizer reusing a caller-hoisted [`BandPaletteCache`] (eliminates
 /// per-row palette encoding & contrast setup on scrolled multi-row bands; supports 1x/1.5x/2x/3x).
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn rasterize_packed_grid_band_with_cache(
     params: &PackedGridBandParams<'_>,
     pal_cache: &BandPaletteCache,
@@ -171,7 +174,7 @@ pub fn rasterize_packed_grid_band_with_cache(
             usize::from(cm.cell_h).max(16),
         )
     };
-    let pad_x = viewport_pad_x_scaled(
+    let pad_x = viewport_pad_x(
         params.fb_width,
         params.visible_cols,
         gw as u16,
@@ -216,7 +219,7 @@ pub fn rasterize_packed_grid_band_with_cache(
         if !is_status && c0 > c1 {
             continue;
         }
-        let (py_u16, py_end_u16, text_y0_u16) = viewport_row_y_bounds_scaled(
+        let (py_u16, py_end_u16, text_y0_u16) = viewport_row_y_bounds(
             vis_row,
             params.visible_rows,
             has_status_bar,
@@ -406,11 +409,21 @@ pub fn rasterize_packed_grid_band_with_cache(
                 }
             }
             if cursor_on_row && col == params.cursor_col {
-                let c_lo = y_start.max(gh / 16);
-                let c_hi = y_end.min(gh.saturating_sub(gh / 8));
+                let raw_cw = params.theme.cursor_bar_width_px;
+                let (c_lo, c_hi, cw) = if raw_cw == 1 {
+                    let uh = (gh / 8).max(2);
+                    (y_start.max(gh.saturating_sub(uh)), y_end.min(gh), gw)
+                } else {
+                    let w = if raw_cw >= 8 { gw } else { bar_w };
+                    (
+                        y_start.max(gh / 16),
+                        y_end.min(gh.saturating_sub(gh / 8)),
+                        w,
+                    )
+                };
                 for r in c_lo..c_hi {
                     let cur_off = (rel_base + (r - y_start)) * stride + px;
-                    if let Some(dst) = pixels.get_mut(cur_off..cur_off + bar_w) {
+                    if let Some(dst) = pixels.get_mut(cur_off..cur_off + cw) {
                         dst.fill(cur_px);
                     }
                 }

@@ -19,8 +19,8 @@ use os_abi::stream_abi::StreamOriginBadge;
 use os_abi::units::ByteFormatStyle;
 use os_abi::utf8::str_from_fixed;
 use os_console::{
-    ColdHistoryArchive, CommandFoldIndex, InteractiveConsole, compress_lz77_block,
-    compute_predictions_in_session_profile, decompress_lz77_block, parse_plan9_pipeline,
+    ColdHistoryArchive, CommandFoldIndex, ConsoleAccessContext, InteractiveConsole,
+    compress_lz77_block, compute_predictions, decompress_lz77_block, parse_plan9_pipeline,
 };
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view, register_core_domain_services};
 
@@ -119,35 +119,27 @@ fn command_fold_index_formats_compact_summary_headers() {
 
 #[test]
 fn compact_pipe_rendering_and_prod_dev_visibility() {
-    let mut reg = IdlSchemaRegistry::<64>::new();
+    let mut reg = IdlSchemaRegistry::<72>::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
-    let mut view = CatalogProjectionView::<64>::new();
+    let mut view = CatalogProjectionView::<72>::new();
     assert!(
         project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view) > 0
     );
 
-    let hist = os_console::console_history::ConsoleHistory::<16>::new();
+    let hist = os_console::session::history::ConsoleHistory::<16>::new();
     // Prod mode hides `compositor.stats`; dev mode exposes it.
-    let p_prod = compute_predictions_in_session_profile(
+    let p_prod = compute_predictions(
         "compositor.",
         &view,
         &hist,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        false,
-        false,
+        ConsoleAccessContext::session(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, false, false, false),
     );
     assert_eq!(p_prod.list_count, 0);
-    let p_dev = compute_predictions_in_session_profile(
+    let p_dev = compute_predictions(
         "compositor.",
         &view,
         &hist,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        false,
-        true,
+        ConsoleAccessContext::session(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, false, false, true),
     );
     assert!(p_dev.list_count >= 1);
 

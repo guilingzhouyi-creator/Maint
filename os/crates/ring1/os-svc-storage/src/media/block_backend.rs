@@ -2,7 +2,7 @@
 //! over any [`BlockTransportPort`] (Ping-Pong `SuperblockRecord` + hash-chained `CommitLog` + SHA-256).
 
 use os_abi::block_abi::BlockTransportPort;
-use os_abi::codec::{crc32c_abi, read_u32_le, read_u64_le};
+use os_abi::codec::{crc32c_abi, read_u32_le};
 use os_abi::crypto::{ct_eq, sha256};
 use os_abi::error::KernelErrorCode;
 
@@ -79,9 +79,7 @@ impl PersistedLogRecord {
             return Err(KernelErrorCode::InvalidMagic);
         }
         let mut w = [0u64; 4];
-        for (i, slot) in w.iter_mut().enumerate() {
-            *slot = read_u64_le(raw, 8 + i * 8);
-        }
+        os_abi::process::kernel_diag::read_u64_words_le(raw, 8, &mut w);
         let mut sha = [0u8; 32];
         sha.copy_from_slice(&raw[48..80]);
         let mut res = [0u8; 12];

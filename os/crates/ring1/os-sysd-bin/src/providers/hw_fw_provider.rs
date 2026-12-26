@@ -62,9 +62,9 @@ impl HwAndFirmwareQueryProvider<'_> {
             read_arg_bool(ctx.wire_args, 2)?
         };
         if is_tree {
-            out.reset_with_packed_columns(b"BUS TOPOLOGY (dev.tree)", DEV_TREE_COLS);
+            out.reset_with_packed_columns(b"BUS TOPOLOGY", DEV_TREE_COLS);
         } else {
-            out.reset_with_packed_columns(b"HARDWARE INVENTORY (dev.list)", DEV_LIST_COLS);
+            out.reset_with_packed_columns(b"HARDWARE INVENTORY", DEV_LIST_COLS);
         }
         let st = self.state;
         let ep = u64::from(st.hw_topology_epoch.max(st.runtime_telem.hw_topology_epoch));
@@ -126,7 +126,7 @@ impl HwAndFirmwareQueryProvider<'_> {
     ) -> Result<bool, KernelErrorCode> {
         let sig_filter = read_arg_str(ctx.wire_args, 1)?
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
-        out.reset_with_packed_columns(b"ACPI FIRMWARE (fw.list)", FW_LIST_COLS);
+        out.reset_with_packed_columns(b"ACPI FIRMWARE", FW_LIST_COLS);
         let fw_n = usize::from(self.state.fw_node_count).min(self.state.fw_nodes.len());
         for node in &self.state.fw_nodes[..fw_n] {
             let sig = str_from_fixed(&node.acpi_sig, 4);

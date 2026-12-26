@@ -5,6 +5,7 @@
 #![doc(hidden)]
 
 pub mod boot;
+pub mod config;
 pub mod dispatch;
 pub mod providers;
 pub mod storage;
@@ -21,10 +22,9 @@ use os_abi::console_shm::{
     SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
 };
 use os_abi::constants::{DOMAIN_CONSOLE, KERN_RING1_TRUSTED_OVERLAY_VA, KERN_USER_CONSOLE_SHM_VA};
-use os_abi::stream_abi::StreamBackpressureMode;
 use os_svc_bus::{
-    IdlSchemaRegistry, OperationReceiptLedger, OutputStreamRing, QueryProviderRegistry,
-    ServiceHandlerRegistry, T2ActionExecutorRegistry,
+    IdlSchemaRegistry, OperationReceiptLedger, QueryProviderRegistry, ServiceHandlerRegistry,
+    T2ActionExecutorRegistry,
 };
 use os_svc_compositor::{ApprovalCardOverlay, CompositorEngine, TrustedColorPipeline};
 use os_svc_devmgr::DevMgrLoop;
@@ -103,11 +103,10 @@ pub struct SysdRuntimeState {
     pub volumes: MemoryVolumeTable<8, 16>,
     pub storage: SysdStorageState,
     pub receipts: OperationReceiptLedger<32>,
-    pub stream_ring: OutputStreamRing<32>,
+    pub render_epoch: u32,
     pub focus_gen: u64,
     pub frame_seq: u64,
     pub nonce_counter: u64,
-    pub active_theme_id: u16,
     pub proc_snapshot: os_abi::proc_snapshot::ProcessTableView,
     pub runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot,
     pub hw_devices:
@@ -115,9 +114,7 @@ pub struct SysdRuntimeState {
     pub hw_device_count: u8,
     pub hw_topology_epoch: u32,
     pub drv_registry: os_svc_devmgr::DriverClusterRegistry<24>,
-    pub platform_config: os_abi::sys_config::OsSystemConfigBlob,
-    pub settings: os_abi::system_settings::SystemSettingsBlob,
-    pub settings_dirty_persist: bool,
+    pub config: config::SysdConfigAuthority,
     pub mem_samples:
         [os_abi::mem_monitor::KernelMemSample; os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
     pub mem_sample_count: u8,
@@ -203,11 +200,10 @@ impl SysdRuntimeState {
             volumes: MemoryVolumeTable::new(),
             storage: SysdStorageState::ZERO,
             receipts: OperationReceiptLedger::new(),
-            stream_ring: OutputStreamRing::new(StreamBackpressureMode::DropOldestWithGapMarker),
+            render_epoch: 1,
             focus_gen: 1,
             frame_seq: 0,
             nonce_counter: 1,
-            active_theme_id: ConsoleThemePreset::SlateDark as u16,
             proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
             runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
             hw_devices: [os_abi::device_abi::DeviceDesc::empty();
@@ -215,9 +211,7 @@ impl SysdRuntimeState {
             hw_device_count: 0,
             hw_topology_epoch: 0,
             drv_registry: os_svc_devmgr::DriverClusterRegistry::ZERO,
-            platform_config: os_abi::sys_config::OsSystemConfigBlob::BUILTIN_PROD_SEALED,
-            settings: os_abi::system_settings::SystemSettingsBlob::DEFAULT_SEALED,
-            settings_dirty_persist: false,
+            config: config::SysdConfigAuthority::DEFAULT_SEALED,
             mem_samples: [os_abi::mem_monitor::KernelMemSample::ZERO;
                 os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
             mem_sample_count: 0,

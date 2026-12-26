@@ -65,6 +65,7 @@ impl SysdRuntimeState {
             }
             5 => SessionStatusQueryProvider {
                 session: &self.session,
+                activation: &self.activation,
             }
             .query(qctx, table),
             _ => Ok(false),

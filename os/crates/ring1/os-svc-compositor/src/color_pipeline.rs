@@ -58,9 +58,9 @@ impl TrustedColorPipeline {
         }
     }
 
+    #[inline(never)]
     pub fn set_preset(&mut self, preset: ConsoleThemePreset) {
         self.preset = preset;
-        self.client = client_palette_by_preset(preset);
         self.trusted = trusted_palette_by_preset(preset);
     }
 
@@ -71,7 +71,7 @@ impl TrustedColorPipeline {
 
     #[must_use]
     pub const fn client_palette(&self) -> ClientPalette {
-        self.client
+        client_palette_by_preset(self.preset)
     }
 
     #[must_use]

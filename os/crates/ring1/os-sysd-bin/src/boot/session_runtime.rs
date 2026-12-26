@@ -18,7 +18,6 @@ use crate::SysdRuntimeState;
 use crate::providers::session_provider::PendingSessionAction;
 
 impl SysdRuntimeState {
-    #[inline(never)]
     fn reset_focused_watchdog_grace(&mut self) {
         if let Some((slot, pid, gen_id, _)) = self.focused_watchdog_client() {
             self.watchdog
@@ -27,7 +26,6 @@ impl SysdRuntimeState {
     }
 
     /// Mirror Ring 1 session state, hotkey mask, and viewport scaling into Domain B -> Domain A.
-    #[inline(never)]
     pub(crate) fn sync_session_mirror(&self, portal: &mut Ring1PortalView) {
         let (hk, lo, pids, sc_lo, sc_hi) = self.session.pack_domain_b_mirror();
         portal.with_regions(|r| {
@@ -37,7 +35,6 @@ impl SysdRuntimeState {
     }
 
     /// Project capability-scoped IDL catalog into `target_portal`.
-    #[inline(never)]
     pub(crate) fn project_catalog_to_portal(
         &self,
         target_portal: &mut Ring1PortalView,
@@ -120,7 +117,6 @@ impl SysdRuntimeState {
 
     // ALLOW_REASON: bare-metal layer descriptor constructor packs scalar geometry without heap wrappers.
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
     pub(crate) fn make_layer_desc(
         hdr: ConsoleShmPortalHeader,
         surface_id: u32,
@@ -162,28 +158,16 @@ impl SysdRuntimeState {
             .scale_metrics(fb_w, fb_h)
             .compute_layout(self.session.config.bottom_bar_visible)
     }
-    #[inline(never)]
     pub(crate) fn publish_appearance_to_mailbox(
         &self,
         mb: &os_abi::client_mailbox::ClientControlMailbox,
     ) {
-        use os_abi::appearance_abi::ConfigProvenance;
-        let prov = if self.partitions.is_trusted_modal_exclusive() {
-            ConfigProvenance::PolicyLocked
-        } else if self.settings.settings_epoch > 0 {
-            ConfigProvenance::Persisted
-        } else {
-            ConfigProvenance::CompiledDefault
-        };
-        mb.publish_appearance_raw(
-            self.settings.reserved1[0],
+        self.config.publish_to_mailbox(
+            mb,
             self.partitions.compositor_capabilities(),
-            self.settings.settings_epoch,
-            self.settings.theme_preset_id,
-            prov,
+            self.partitions.is_trusted_modal_exclusive(),
         );
     }
-    #[inline(never)]
     pub(crate) fn sync_desktop_and_mirror(
         &self,
         primary_portal: &mut Ring1PortalView,
@@ -288,6 +272,16 @@ impl SysdRuntimeState {
             let _ = sys_proc_terminate_slot(slot_idx, 1);
             let _ = sys_proc_reap_slot(slot_idx, instance_gen);
             return false;
+        }
+        if !is_desktop && windowed {
+            let _ = self.activation.activate_spawned_client(
+                image_id,
+                pid,
+                instance_gen,
+                hdr.session_id,
+                hdr.session_rights_mask,
+                os_user_rt::user_monotonic_ticks(),
+            );
         }
         let sid = if is_desktop {
             self.session

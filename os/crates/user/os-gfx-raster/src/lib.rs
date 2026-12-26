@@ -12,14 +12,17 @@ pub mod chrome;
 pub mod display_packed_raster;
 pub mod display_raster;
 pub mod glyph_font;
+pub mod input_ux;
 pub mod palettes;
+pub mod rounded;
 pub mod scaled_raster;
 pub mod swar_pixel;
+pub mod tokens;
 pub mod viewport;
 
 pub use chrome::{
-    draw_ascii_scaled_band, draw_desktop_gradient_band, draw_window_chrome_band, fill_rect_band,
-    stroke_rect_band,
+    blend_or_fill_rect_band, draw_ascii_scaled_band, draw_desktop_gradient_band,
+    draw_window_chrome_band, fill_rect_band, stroke_rect_band,
 };
 pub use display_packed_raster::{
     BandPaletteCache, CONTRAST_OK_MASK, ENCODED_CLIENT_PALETTES, encode_palette_lut,
@@ -33,9 +36,17 @@ pub use glyph_font::{
     Ascii8x16FontAtlas, GLYPH_CHECK, GLYPH_CHEVRON, GLYPH_CROSS, GLYPH_DOT, GLYPH_ELLIPSIS,
     GLYPH_OS_BADGE, GlyphAtlas8x16, ascii_glyph_8x16_ref, glyph_8x16, glyph_8x16_ref,
 };
+pub use input_ux::{
+    ImeCompositionGuard, POINTER_DRAG_DEADZONE_PX, PointerDeadzoneFilter, SCROLL_LOCK_COOLDOWN_MS,
+    ScrollLockGuard, strip_nested_border_rect,
+};
 pub use palettes::{
-    client_palette_by_preset, high_contrast_palette, midnight_blue_palette, slate_dark_palette,
-    trusted_palette_by_preset, verify_preset_isolation,
+    claude_dark_palette, client_palette_by_preset, high_contrast_palette, midnight_blue_palette,
+    obsidian_glass_palette, slate_dark_palette, trusted_palette_by_preset, verify_preset_isolation,
+};
+pub use rounded::{
+    CORNER_SDF_R4, CORNER_SDF_R8, CORNER_SDF_R12, apply_rounded_corners_band, corner_alpha_q8,
+    draw_specular_rim_band, normalize_corner_radius,
 };
 pub use scaled_raster::write_glyph_row_scaled;
 pub use swar_pixel::{
@@ -43,6 +54,8 @@ pub use swar_pixel::{
     blend_argb32_row_swar, blend_argb32_scalar, box_blur_horizontal_u32, diff_u32_span_swar,
     dim_scanline_50pct_swar, fade_scanline_7stop_swar,
 };
-pub use viewport::{
-    viewport_pad_x, viewport_pad_x_scaled, viewport_row_y_bounds, viewport_row_y_bounds_scaled,
+pub use tokens::{
+    THEME_TOKENS, ThemeTokenRecord, theme_tokens_by_id, theme_tokens_by_preset,
+    verify_token_isolation,
 };
+pub use viewport::{viewport_pad_x, viewport_row_y_bounds};

@@ -59,11 +59,10 @@ impl SysdRuntimeState {
         volumes: os_svc_storage::MemoryVolumeTable::ZERO,
         storage: SysdStorageState::ZERO,
         receipts: os_svc_bus::OperationReceiptLedger::ZERO,
-        stream_ring: os_svc_bus::OutputStreamRing::ZERO,
+        render_epoch: 0,
         focus_gen: 0,
         frame_seq: 0,
         nonce_counter: 0,
-        active_theme_id: 0,
         proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
         runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
         hw_devices: [os_abi::device_abi::DeviceDesc::empty();
@@ -71,9 +70,7 @@ impl SysdRuntimeState {
         hw_device_count: 0,
         hw_topology_epoch: 0,
         drv_registry: os_svc_devmgr::DriverClusterRegistry::ZERO,
-        platform_config: os_abi::sys_config::OsSystemConfigBlob::ZERO,
-        settings: os_abi::system_settings::SystemSettingsBlob::ZERO,
-        settings_dirty_persist: false,
+        config: crate::config::SysdConfigAuthority::ZERO,
         mem_samples: [os_abi::mem_monitor::KernelMemSample::ZERO;
             os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
         mem_sample_count: 0,
@@ -220,34 +217,39 @@ impl SysdRuntimeState {
         self.volumes.init_zeroed();
         self.storage.init_zeroed();
         self.receipts.init_zeroed();
-        self.stream_ring
-            .init_zeroed(os_abi::stream_abi::StreamBackpressureMode::DropOldestWithGapMarker);
+        self.render_epoch = 1;
         self.focus_gen = 1;
         self.nonce_counter = 1;
-        self.platform_config = os_abi::sys_config::OsSystemConfigBlob::BUILTIN_PROD_SEALED;
+        self.config.init_defaults();
         self.frame_pacer =
             os_svc_compositor::FramePacer::new(os_abi::constants::FRAME_PACER_60HZ_US);
         os_abi::ports::CompositorPartitionPort::assemble_from_config(
             &mut self.partitions,
-            &self.platform_config,
+            &self.config.platform,
         );
-        self.settings = os_abi::system_settings::SystemSettingsBlob::DEFAULT_SEALED;
+        self.color_pipeline
+            .set_preset(self.config.active_theme_preset());
     }
 
-    #[inline(never)]
-    pub(crate) fn apply_theme_id(&mut self, theme_id: u16) {
-        if let Some(p) = os_abi::color_abi::ConsoleThemePreset::from_u16(theme_id) {
-            self.color_pipeline.set_preset(p);
-            self.active_theme_id = p as u16;
-        }
+    #[inline]
+    pub(crate) fn bump_render_epoch(&mut self) -> u32 {
+        self.render_epoch = self.render_epoch.saturating_add(1).max(1);
+        self.render_epoch
+    }
+
+    /// Seed initial theme preset from UEFI boot header before persistent `SET1` hydration.
+    pub(crate) fn seed_boot_theme_id(&mut self, theme_id: u16) {
+        let preset = self.config.seed_boot_theme(theme_id);
+        self.color_pipeline.set_preset(preset);
     }
 
     /// Apply a validated [`SystemSettingsBlob`] to live Ring 1 session config & theme pipeline.
     pub fn apply_settings_blob(&mut self, blob: os_abi::system_settings::SystemSettingsBlob) {
-        let norm = blob.seal();
-        self.settings = norm;
-        self.session.config.apply_settings_blob(&norm);
-        self.apply_theme_id(u16::from(norm.theme_preset_id));
+        let preset = self.config.hydrate_persisted(blob);
+        self.session
+            .config
+            .apply_settings_blob(&self.config.settings);
+        self.color_pipeline.set_preset(preset);
     }
 
     /// Execute one unified Ring 1 daemon tick across `ProcMgrLoop`, `DevMgrLoop`, and `GovAuditLoop`.

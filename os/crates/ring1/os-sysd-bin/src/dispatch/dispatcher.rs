@@ -9,8 +9,7 @@ use os_abi::console_shm::{
 use os_abi::constants::{IDL_MSG_FLAG_PREVIEW, SVC_RECEIPT_DEFAULT_TTL_TICKS};
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
-use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase, ProcessRealm};
-use os_abi::stream_abi::StreamOriginBadge;
+use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase};
 use os_svc_bus::{
     HandlerContext, IdempotencyScopeKey, LedgerRegisterOutcome, QueryContext,
     ServiceDispatchOutcome, ServiceHandlerPort, WorkspaceManifest,
@@ -47,14 +46,9 @@ impl SysdRuntimeState {
         reply: &mut ConsoleIpcReply,
     ) -> bool {
         reply.reset_header();
-        reply.req_seq = req.req_seq;
-        let render_epoch = self.stream_ring.render_epoch();
-        reply.render_epoch = render_epoch;
+        let render_epoch = self.render_epoch;
         let freshness =
             DataFreshness::from_u8(status.freshness).unwrap_or(DataFreshness::Unavailable);
-        reply.freshness = freshness as u8;
-        reply.origin_badge =
-            StreamOriginBadge::new(req.domain_id, ProcessRealm::GovernanceControl, freshness, 0);
         let policy_epoch = status.policy_epoch.max(1);
 
         // 0. Scoped Ring 2 `Ctrl+C` remote cancellation request (`CancelRequested`, same principal only).
@@ -69,8 +63,7 @@ impl SysdRuntimeState {
             );
         }
 
-        let is_preview =
-            (req.request_flags & (CONSOLE_IPC_FLAG_PREVIEW | IDL_MSG_FLAG_PREVIEW)) != 0;
+        let is_preview = (req.request_flags & CONSOLE_IPC_FLAG_PREVIEW) != 0;
         let (req_tier, wire_len, is_t2) =
             match validate_operation_ir(&self.registry, req, peer, is_preview) {
                 Ok(v) => v,
@@ -281,13 +274,12 @@ impl SysdRuntimeState {
             .handle(&hctx, &mut typed_table.table),
             Some(6) => {
                 let _ = self.sync_drv_registry_if_needed();
-                let res = ExtendedMutHandler {
+                ExtendedMutHandler {
                     boot_dev_mode: self.boot_dev_mode,
                     state: self,
                 }
-                .handle(&hctx);
-                self.apply_theme_id(self.active_theme_id);
-                res.map(Some)
+                .handle(&hctx)
+                .map(Some)
             }
             _ => Ok(None),
         };

@@ -35,7 +35,6 @@ fn ring_label(subj: u64) -> &'static str {
 
 // ALLOW_REASON: zero-heap bare-metal diag table helper passes scalar columns directly.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
 fn push_diag_row(
     out: &mut IdlResultTable,
     ring_filter: Option<&str>,

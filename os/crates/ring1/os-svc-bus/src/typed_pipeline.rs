@@ -286,9 +286,6 @@ impl Plan9TypedPipeline {
         let mut is_count_agg = false;
 
         for st in &self.stages[..usize::from(self.stage_count)] {
-            if self.cancelled {
-                return Err(KernelErrorCode::InvalidRequest);
-            }
             match st {
                 PipeStageSpec::Empty => return Err(KernelErrorCode::InvalidField),
                 PipeStageSpec::FilterWhere {

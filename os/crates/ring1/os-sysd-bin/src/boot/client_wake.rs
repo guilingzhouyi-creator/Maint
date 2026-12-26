@@ -2,8 +2,8 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, reads/writes strictly from caller's own portal).
 
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
-use os_abi::console_shm::CONSOLE_IPC_FLAG_PREVIEW;
-use os_abi::constants::{DOMAIN_GOV, IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_PREVIEW};
+use os_abi::console_shm::{CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW};
+use os_abi::constants::{DOMAIN_GOV, IDL_CONTRACT_REQUIRES_APPROVAL};
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness};
 use os_abi::stream_abi::STREAM_FLAG_RERENDER_EPOCH;
@@ -42,8 +42,8 @@ impl SysdRuntimeState {
         else {
             return;
         };
-        let is_preview =
-            (req.request_flags & (CONSOLE_IPC_FLAG_PREVIEW | IDL_MSG_FLAG_PREVIEW)) != 0;
+        let is_cancel = (req.request_flags & CONSOLE_IPC_FLAG_CANCEL_JOB) != 0;
+        let is_preview = !is_cancel && (req.request_flags & CONSOLE_IPC_FLAG_PREVIEW) != 0;
         let wire_len = usize::from(req.wire_len).min(req.wire_args.len());
         let is_t2 = self
             .registry
@@ -56,7 +56,8 @@ impl SysdRuntimeState {
                 req.schema_fingerprint,
                 &req.wire_args[..wire_len],
             );
-        if !is_preview
+        if !is_cancel
+            && !is_preview
             && (is_t2 || rw_modal)
             && crate::dispatch::reply_fmt::validate_operation_ir(&self.registry, &req, peer, true)
                 .is_ok()
@@ -73,7 +74,7 @@ impl SysdRuntimeState {
                 &req.wire_args[..wire_len],
                 status.policy_epoch.max(1),
             ) {
-                let ep = self.stream_ring.render_epoch();
+                let ep = self.render_epoch;
                 let target = dyn_view.as_mut().unwrap_or(primary_portal);
                 target.with_regions(|r| {
                     let _ = crate::dispatch::reply_fmt::fail_reply(
@@ -100,7 +101,7 @@ impl SysdRuntimeState {
             {
                 *selfcheck_watchdog_injected = true;
             }
-            let next_ep = self.stream_ring.bump_render_epoch(false);
+            let next_ep = self.bump_render_epoch();
             primary_portal.with_regions(|r| r.heartbeat.request_rerender_epoch(next_ep));
         }
         primary_portal.with_regions(|r| self.refresh_domain_a_snapshots(&r));
@@ -122,12 +123,11 @@ impl SysdRuntimeState {
         });
         self.storage.drain_pending_blk_op(primary_portal);
         self.storage.flush_pending_watch(primary_portal);
-        let persisted_ok = if self.settings_dirty_persist {
-            self.settings_dirty_persist = false;
+        let persisted_ok = if self.config.take_dirty_persist() {
             crate::storage::blk_transport::persist_system_settings(
                 primary_portal,
                 &mut self.storage,
-                &self.settings,
+                &self.config.settings,
             )
         } else {
             false
@@ -139,7 +139,7 @@ impl SysdRuntimeState {
                 let _ = r.public_notify.publish(
                     os_abi::public_notify::PublicNotificationKind::StoragePersisted,
                     DOMAIN_GOV,
-                    u64::from(self.settings.settings_epoch),
+                    u64::from(self.config.settings.settings_epoch),
                     b"settings persisted",
                     now_tick,
                     0,
@@ -223,13 +223,12 @@ impl SysdRuntimeState {
         else {
             return (self.hot.observed_l0_frames, None);
         };
-        let (live_theme_id, l0_frames, render_ep, directive) = target.with_regions(|r| {
+        let (l0_frames, render_ep, directive) = target.with_regions(|r| {
             let dir = now_tick.map(|t| {
                 self.watchdog
                     .poll_client(slot_idx, pid, generation, r.heartbeat, t)
             });
             (
-                r.heartbeat.active_theme(hdr.theme_preset_id),
                 r.heartbeat
                     .last_committed_frame_seq
                     .load(core::sync::atomic::Ordering::Acquire),
@@ -242,7 +241,6 @@ impl SysdRuntimeState {
         if render_ep >= 2 {
             portal.with_regions(|r| r.surface_leases.mark_watchdog_rerender_acked());
         }
-        self.apply_theme_id(live_theme_id);
         (l0_frames, directive)
     }
 }

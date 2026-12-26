@@ -17,7 +17,7 @@ use os_console::{ConsoleLoopEvent, InteractiveConsole};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view, register_core_domain_services};
 
 fn make_console() -> Box<InteractiveConsole<160, 45, 7200>> {
-    let mut reg = IdlSchemaRegistry::<64>::new();
+    let mut reg = IdlSchemaRegistry::<72>::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut cat = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut cat);

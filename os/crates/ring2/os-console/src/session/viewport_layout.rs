@@ -76,7 +76,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     /// Reconfigure viewport dimensions, optional top window-chrome inset, and UI scale override.
-    pub fn reconfigure_viewport_geometry_scaled(
+    pub fn reconfigure_viewport_geometry(
         &mut self,
         fb_w: u16,
         fb_h: u16,
@@ -99,11 +99,5 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.apply_bottom_bar_reservation();
         self.needs_backdrop_flush = true;
         self.grid.mark_all_dirty();
-    }
-
-    /// Reconfigure viewport dimensions and optional top window-chrome inset (resolution-independent).
-    #[inline]
-    pub fn reconfigure_viewport_geometry(&mut self, fb_w: u16, fb_h: u16, extra_top_px: u16) {
-        self.reconfigure_viewport_geometry_scaled(fb_w, fb_h, extra_top_px, 0);
     }
 }

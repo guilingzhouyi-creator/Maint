@@ -1,13 +1,13 @@
 //! Full-viewport dynamic table layout, zero-truncation catalog help, and pinned engineering
 //! status bar rendering for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
+use os_abi::ascii_fmt::copy_ascii_at;
 use os_abi::catalog_view::CatalogProjectionEntry;
 use os_abi::color_abi::{
     PAL_BG, PAL_FG, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR, PAL_TOK_MUTED,
     PAL_TOK_NUMBER, PAL_TOK_PARAM, PAL_TOK_STRING, PAL_TOK_TYPE,
 };
-use os_abi::constants::{IDL_CONTRACT_LOCAL_RING2, IDL_PARAM_REQUIRED};
+use os_abi::constants::IDL_CONTRACT_LOCAL_RING2;
 use os_abi::idl::{IdlCell, IdlResultTable};
 use os_abi::operation_abi::{CatalogEntryState, DataFreshness};
 use os_abi::stream_abi::StreamOriginBadge;
@@ -15,7 +15,7 @@ use os_abi::units::{
     ByteFormatStyle, bytes_styled_width, duration_human_width, format_bytes_dual_parts,
     format_duration_human,
 };
-use os_abi::utf8::{copy_bytes_at, str_from_fixed};
+use os_abi::utf8::str_from_fixed;
 
 use crate::render::terminal_grid::TerminalGridSoA;
 use crate::session::interactive_console::InteractiveConsole;
@@ -50,34 +50,20 @@ pub fn format_entry_params<const CAP: usize>(
     entry: &CatalogProjectionEntry,
     dst: &mut [u8],
 ) -> usize {
-    let params = catalog.entry_params(entry);
-    if params.is_empty() {
-        return copy_ascii_at(dst, 0, "-");
-    }
-    let cap = dst.len().min(25);
-    let mut pos = 0usize;
-    for (idx, spec) in params.iter().enumerate() {
-        let req = (spec.param_flags & IDL_PARAM_REQUIRED) != 0;
-        let name = spec.name_bytes();
-        let need = usize::from(idx > 0) + 2 + name.len() + usize::from(req);
-        let rem_after = params.len().saturating_sub(idx + 1);
-        let reserve = if rem_after > 0 { 4 } else { 0 };
-        if pos + need + reserve > cap && idx > 0 {
-            let left = params.len() - idx;
-            pos = copy_ascii_at(dst, pos, " +");
-            pos = write_u64_dec(dst, pos, left as u64);
-            return pos;
-        }
-        if idx > 0 {
-            pos = copy_ascii_at(dst, pos, " ");
-        }
-        pos = copy_ascii_at(dst, pos, "--");
-        pos = copy_bytes_at(dst, pos, name);
-        if req {
-            pos = copy_ascii_at(dst, pos, "*");
+    crate::render::help_grouped::format_help_params(catalog, entry, false, dst).0
+}
+
+/// Exact UTF-8 character count without pulling `core::str::count::do_count_chars` into bare metal.
+#[cfg_attr(target_os = "none", inline(never))]
+#[must_use]
+pub fn utf8_char_count(s: &str) -> usize {
+    let mut n = 0usize;
+    for &b in s.as_bytes() {
+        if (b & 0xC0) != 0x80 {
+            n += 1;
         }
     }
-    pos
+    n
 }
 
 /// Write `text` clipped cleanly to `max_cols`, emitting `..` ONLY when genuine truncation occurs.
@@ -94,7 +80,7 @@ pub fn write_fitted<const COLS: usize, const ROWS: usize, const CELLS: usize>(
     if max_cols == 0 {
         return;
     }
-    let char_cnt = text.chars().count();
+    let char_cnt = utf8_char_count(text);
     if char_cnt <= max_cols {
         let _ = grid.write_str_at(row, col, text, fg, bg);
         return;
@@ -124,7 +110,8 @@ pub(crate) fn cell_display_width(cell: IdlCell, style: ByteFormatStyle) -> usize
     }
 }
 
-#[inline]
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn format_cell_colored(
     cell: IdlCell,
     style: ByteFormatStyle,
@@ -147,6 +134,7 @@ pub(crate) fn format_cell_colored(
     (str_from_fixed(buf, n), pal)
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
 fn write_cell_styled<const COLS: usize, const ROWS: usize, const CELLS: usize>(
     grid: &mut TerminalGridSoA<COLS, ROWS, CELLS>,
     row: usize,
@@ -291,7 +279,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut nat_w = [4usize; 8];
         let mut text_mask = 0u8;
         for (i, col_desc) in cols.iter().enumerate().take(n_cols) {
-            let title_len = col_desc.title_str().chars().count();
+            let title_len = utf8_char_count(col_desc.title_str());
             min_w[i] = usize::from(col_desc.min_width).max(title_len).max(4);
             nat_w[i] = min_w[i];
             if col_desc.min_width >= 16 {
@@ -406,6 +394,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     fn render_table_compact(&mut self, table: &IdlResultTable, n_cols: usize) {
         let hdr_row = self.newline_scrolled();
         let mut cx = 0usize;

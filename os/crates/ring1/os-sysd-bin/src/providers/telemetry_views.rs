@@ -44,6 +44,7 @@ fn fmt_signed_pages(delta: i16, buf: &mut [u8; 12]) -> &str {
     str_from_fixed(buf, p)
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
 fn fmt_psi_pct(val_2048: u16, buf: &mut [u8; 10]) -> &str {
     let tenths = (u64::from(val_2048).saturating_mul(1_000) / 2_048).min(1_000);
     let mut p = write_u64_dec(buf, 0, tenths / 10);
@@ -66,10 +67,7 @@ impl LiveTelemetryQueryProvider<'_> {
         let view_idx = read_choice_arg(ctx.wire_args, 1, "summary|cpus|slots")?.unwrap_or(0);
         let rt = &self.state.runtime_telem;
         if view_idx == 1 {
-            out.reset_with_packed_columns(
-                b"SMP CPU TOPOLOGY (sched.stats --view cpus)",
-                SCHED_CPU_COLS,
-            );
+            out.reset_with_packed_columns(b"SMP CPU TOPOLOGY", SCHED_CPU_COLS);
             let online = rt.online_cpu_mask.max(1);
             for cpu in 0..8usize {
                 if ((online >> cpu) & 1) == 0 {
@@ -91,10 +89,7 @@ impl LiveTelemetryQueryProvider<'_> {
             return Ok(());
         }
         if view_idx == 2 {
-            out.reset_with_packed_columns(
-                b"SCHEDULER SLOTS (sched.stats --view slots)",
-                SCHED_SLOT_COLS,
-            );
+            out.reset_with_packed_columns(b"SCHEDULER SLOTS", SCHED_SLOT_COLS);
             for p in self.state.proc_snapshot.active_entries() {
                 let slice = p.reserved0 & 0xFF;
                 let quantum = (p.reserved0 >> 8) & 0xFF;
@@ -115,7 +110,7 @@ impl LiveTelemetryQueryProvider<'_> {
             return Ok(());
         }
         let s = self.status;
-        reset_kv_table(out, "SCHEDULER TELEMETRY (sched.stats)");
+        reset_kv_table(out, "SCHEDULER TELEMETRY");
         push_kv_u64_packed(
             out,
             DOM_SCHED,
@@ -173,10 +168,11 @@ impl LiveTelemetryQueryProvider<'_> {
             push_kv_u64_packed(
                 out,
                 DOM_GOV,
-                "policy_epoch|session_max_tier",
+                "policy_epoch|session_max_tier|approvals_pending",
                 &[
                     self.status.policy_epoch,
                     u64::from(ctx.peer.session_max_tier),
+                    st.approvals.pending_count() as u64,
                 ],
                 false,
             );
@@ -184,12 +180,6 @@ impl LiveTelemetryQueryProvider<'_> {
                 out,
                 "session_rights_mask",
                 ctx.peer.session_rights_mask,
-                DOM_GOV,
-            );
-            push_kv_u64(
-                out,
-                "approvals_pending",
-                st.approvals.pending_count() as u64,
                 DOM_GOV,
             );
         }
@@ -275,7 +265,7 @@ impl LiveTelemetryQueryProvider<'_> {
         let limit = crate::boot::services::read_arg_u64(ctx.wire_args, 1)?
             .unwrap_or(12)
             .clamp(1, 16) as usize;
-        out.reset_with_packed_columns(b"MEMORY MONITOR (mem.monitor)", MEM_MON_COLS);
+        out.reset_with_packed_columns(b"MEMORY MONITOR", MEM_MON_COLS);
         let pgb = ABI_PAGE_BYTES as u64;
         let ratio = ((self.status.mem_committed_pages << 11) / self.status.mem_total_pages.max(1))
             .min(2_048) as u16;

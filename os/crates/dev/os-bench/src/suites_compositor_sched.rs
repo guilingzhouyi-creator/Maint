@@ -19,8 +19,11 @@ use os_abi::constants::{
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::pipeline_abi::UserSessionScope;
-use os_console::console_history::ConsoleHistory;
-use os_console::{InteractiveConsole, StyledTokenSpan, compute_predictions, highlight_input_line};
+use os_console::session::history::ConsoleHistory;
+use os_console::{
+    ConsoleAccessContext, InteractiveConsole, StyledTokenSpan, compute_predictions,
+    highlight_input_line,
+};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 use os_svc_compositor::{CompositorEngine, RasterGridParams, rasterize_soa_grid_diff};
 use os_svc_procmgr::{AsyncTaskScheduler, AsyncTaskSpec};
@@ -376,7 +379,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     ));
 
     // 75. Ring 2 live semantic token syntax highlighter (capability-scoped via CatalogProjectionView)
-    let reg = IdlSchemaRegistry::<64>::with_builtins().map_err(|e| format!("reg: {e:?}"))?;
+    let reg = IdlSchemaRegistry::<72>::with_builtins().map_err(|e| format!("reg: {e:?}"))?;
     let mut cat_view = CatalogProjectionView::new();
     let _ = project_registry_to_view(
         &reg,
@@ -393,14 +396,10 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
         350.0,
         |iters| {
             let (mut ok, mut err) = (0u64, 0u64);
+            let access = ConsoleAccessContext::standalone(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL);
             for _ in 0..iters {
-                let n = highlight_input_line(
-                    black_box(sample_line),
-                    &cat_view,
-                    SVC_TIER_MAX,
-                    KERN_CAP_RIGHT_ALL,
-                    &mut spans_out,
-                );
+                let n =
+                    highlight_input_line(black_box(sample_line), &cat_view, access, &mut spans_out);
                 if n == 5 {
                     ok += 1;
                 } else {
@@ -441,14 +440,9 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
         3_500.0,
         |iters| {
             let (mut ok, mut err) = (0u64, 0u64);
+            let access = ConsoleAccessContext::standalone(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL);
             for i in 0..iters {
-                let pred = compute_predictions(
-                    black_box("storage."),
-                    &cat_view,
-                    &hist,
-                    SVC_TIER_MAX,
-                    KERN_CAP_RIGHT_ALL,
-                );
+                let pred = compute_predictions(black_box("storage."), &cat_view, &hist, access);
                 let _ = console.feed_serial_byte(b'\n', i + 1);
                 if pred.list_count >= 3 && !pred.ghost_suffix().is_empty() {
                     ok += 1;

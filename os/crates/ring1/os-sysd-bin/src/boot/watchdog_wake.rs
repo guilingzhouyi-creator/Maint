@@ -75,7 +75,7 @@ impl SysdRuntimeState {
         } else {
             let is_l3 = directive.action == RenderWatchdogAction::RestartTerminalAndRerender;
             let is_l2 = directive.action == RenderWatchdogAction::ForceFullRerender;
-            let _ = self.stream_ring.bump_render_epoch(is_l2 || is_l3);
+            let _ = self.bump_render_epoch();
             const WD_META: [(OpDagEdge, LogSeverity, LifecycleFailureReason); 3] = [
                 (
                     OpDagEdge::Accepted,
@@ -201,7 +201,7 @@ impl SysdRuntimeState {
         slot_idx: u16,
         now_tick: u64,
     ) {
-        let anim_on = self.platform_config.anim_enabled();
+        let anim_on = self.config.platform.anim_enabled();
         let mut dv = None;
         let Some(target) = self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dv)
         else {

@@ -1,16 +1,18 @@
 //! Pixel-exact auto-hide scrollbar metrics and band-staged viewport rasterization
 //! for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
+use os_abi::appearance_abi::BackdropMaterial;
+use os_abi::color_abi::{PAL_BG, PAL_LIST_SEL_BG};
 use os_abi::display_abi::{
     DirtyRect, DirtyRowMask128, PackedCell, PackedGridBandParams, ScrollbarDrawOp, ScrollbarMetrics,
 };
 use os_gfx_raster::{
-    BandPaletteCache, rasterize_packed_grid_band_with_cache, viewport_pad_x_scaled,
-    viewport_row_y_bounds_scaled,
+    BandPaletteCache, blend_argb32_scalar, fade_scanline_7stop_swar,
+    rasterize_packed_grid_band_with_cache, viewport_pad_x, viewport_row_y_bounds,
 };
 
 use crate::render::l0_renderer::{
-    coalesce_dirty_rects_exact, next_dirty_band_span_scaled, rasterize_l0_scrollbar_op,
+    coalesce_dirty_rects_exact, next_dirty_band_span, rasterize_l0_scrollbar_op,
 };
 use crate::render::viewport_scroll::ScrollbarVisibility;
 use crate::session::interactive_console::InteractiveConsole;
@@ -27,7 +29,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return ScrollbarMetrics::EMPTY;
         }
         let cm = self.grid.cell_metrics();
-        let pad_x = viewport_pad_x_scaled(
+        let pad_x = viewport_pad_x(
             fb_width,
             self.grid.visible_cols(),
             cm.cell_w,
@@ -106,7 +108,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         fb_height: u16,
         sb_op: ScrollbarDrawOp,
     ) -> Option<(u16, u16)> {
-        next_dirty_band_span_scaled(
+        next_dirty_band_span(
             self.grid.dirty_rows(),
             self.grid.visible_rows(),
             self.grid.reserved_bottom_rows() >= 1,
@@ -136,7 +138,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let pad_y = self.theme.pad_y_px;
         let mut m = self.grid.dirty_rows();
         while let Some(r) = m.pop_next() {
-            let (y0, y1, _) = viewport_row_y_bounds_scaled(r, vr, has_bar, pad_y, fb_height, cm);
+            let (y0, y1, _) = viewport_row_y_bounds(r, vr, has_bar, pad_y, fb_height, cm);
             if y0 < y1 {
                 min_y = min_y.min(y0);
                 max_y = max_y.max(y1);
@@ -165,7 +167,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let vc = self.grid.visible_cols();
         let vr = self.grid.visible_rows();
         let has_bar = self.grid.reserved_bottom_rows() >= 1;
-        let pad_x = viewport_pad_x_scaled(fb_width, vc, cm.cell_w, self.theme.pad_x_px);
+        let pad_x = viewport_pad_x(fb_width, vc, cm.cell_w, self.theme.pad_x_px);
         let pad_y = self.theme.pad_y_px;
         let gw = usize::from(cm.cell_w);
         let rx0 = usize::from(rect.x);
@@ -176,7 +178,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut cov_bot = 0u16;
         let dirty = self.grid.dirty_rows();
         for r in 0..vr {
-            let (y0, y1, _) = viewport_row_y_bounds_scaled(r, vr, has_bar, pad_y, fb_height, cm);
+            let (y0, y1, _) = viewport_row_y_bounds(r, vr, has_bar, pad_y, fb_height, cm);
             if y1 <= ry0 || y0 >= ry1 {
                 continue;
             }
@@ -209,6 +211,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Rasterize dirty grid rows + optional scrollbar draw/erase into a Domain E band buffer.
     // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn rasterize_viewport_band(
         &self,
         fb_width: u16,
@@ -222,6 +225,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         out_rects: &mut [DirtyRect],
     ) -> (usize, u64) {
         let mut raw_rects = [DirtyRect::default(); 64];
+        let pal_cache = BandPaletteCache::build(self.theme, pixel_format);
         let (mut raw_n, mut total_px) = if self.scroll_offset == 0 {
             let params = self.grid.packed_band_params(
                 fb_width,
@@ -233,7 +237,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 self.theme,
             );
             if !params.dirty_rows.is_empty() {
-                os_gfx_raster::rasterize_packed_grid_band(&params, pixels, &mut raw_rects)
+                rasterize_packed_grid_band_with_cache(&params, &pal_cache, pixels, &mut raw_rects)
             } else {
                 (0, 0)
             }
@@ -248,7 +252,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let pad_y = self.theme.pad_y_px;
             let band_y_end = band_y_origin.saturating_add(band_height_px).min(fb_height);
             let sb_len = self.scrollback_len();
-            let pal_cache = BandPaletteCache::build(self.theme, pixel_format);
             let mut row_buf = [PackedCell::SPACE_DEFAULT; COLS];
             let mut single_span = [(0u8, 0u8); ROWS];
             let mut m = self.grid.dirty_rows();
@@ -256,8 +259,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 if r >= vr {
                     continue;
                 }
-                let (ry0, ry1, _) =
-                    viewport_row_y_bounds_scaled(r, vr, has_bar, pad_y, fb_height, cm);
+                let (ry0, ry1, _) = viewport_row_y_bounds(r, vr, has_bar, pad_y, fb_height, cm);
                 if ry1 <= band_y_origin || ry0 >= band_y_end {
                     continue;
                 }
@@ -310,9 +312,73 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                         raw_n += 1;
                     }
                 }
+                // 7-stop SWAR nonlinear fade on scrolled top/bottom viewport boundary rows.
+                let bg_px = pal_cache.pal_lut[PAL_BG as usize];
+                let fade_top = r == 0 && self.scroll_offset < sb_len;
+                let fade_bot = sr > 1 && r + 1 == sr;
+                if fade_top || fade_bot {
+                    let y_lo = usize::from(ry0.max(band_y_origin));
+                    let y_hi = usize::from(ry1.min(band_y_end));
+                    for y in y_lo..y_hi {
+                        let stop = if fade_top {
+                            let d = y.saturating_sub(usize::from(ry0));
+                            if d < 7 { 6 - d } else { continue }
+                        } else {
+                            let d = usize::from(ry1).saturating_sub(y + 1);
+                            if d < 7 { 6 - d } else { continue }
+                        };
+                        let off = (y - usize::from(band_y_origin)).saturating_mul(fb_stride);
+                        if let Some(row) = pixels.get_mut(off..off + usize::from(fb_width)) {
+                            fade_scanline_7stop_swar(row, bg_px, stop as u8);
+                        }
+                    }
+                }
             }
             (raw_n, total_px)
         };
+        // Intra-window glass/tint backdrop on active drawer rows when effective_material != Solid,
+        // preserving razor-sharp drawer glyph foregrounds while tinting drawer backdrop cells.
+        if self.drawer_overlay_rows > 0
+            && self.appearance.effective_material != BackdropMaterial::Solid
+        {
+            let cm = self.grid.cell_metrics();
+            let vr = self.grid.visible_rows();
+            let has_bar = self.grid.reserved_bottom_rows() >= 1;
+            let start_dr = usize::from(self.drawer_overlay_start);
+            let (dy0, _, _) =
+                viewport_row_y_bounds(start_dr, vr, has_bar, self.theme.pad_y_px, fb_height, cm);
+            let dy1 = dy0
+                .saturating_add(u16::from(self.drawer_overlay_rows).saturating_mul(cm.cell_h))
+                .min(fb_height);
+            let b0 = usize::from(band_y_origin);
+            let b1 = b0
+                .saturating_add(usize::from(band_height_px))
+                .min(usize::from(fb_height));
+            let y0 = usize::from(dy0).max(b0);
+            let y1 = usize::from(dy1).min(b1);
+            if y0 < y1 {
+                let bg_px = pal_cache.pal_lut[PAL_BG as usize];
+                let tint_px = pal_cache.pal_lut[PAL_LIST_SEL_BG as usize];
+                let alpha_q8 = ((u32::from(
+                    self.appearance
+                        .effective_opacity_permille()
+                        .clamp(500, 1000),
+                ) * 261)
+                    >> 10)
+                    .min(255) as u8;
+                let blended_bg = blend_argb32_scalar(bg_px, tint_px, alpha_q8);
+                for y in y0..y1 {
+                    let off = (y - b0).saturating_mul(fb_stride);
+                    if let Some(row) = pixels.get_mut(off..off + usize::from(fb_width)) {
+                        for px in row.iter_mut() {
+                            if *px == bg_px {
+                                *px = blended_bg;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(rect) = rasterize_l0_scrollbar_op(
             scrollbar_op,
             band_y_origin,

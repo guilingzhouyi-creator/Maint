@@ -212,7 +212,7 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
     ));
 
     // 80. Ring 1 IdlSchemaRegistry<32> O(1) FNV-1a open-addressing lookup hit
-    let reg = IdlSchemaRegistry::<64>::with_builtins().map_err(|e| format!("reg: {e:?}"))?;
+    let reg = IdlSchemaRegistry::<72>::with_builtins().map_err(|e| format!("reg: {e:?}"))?;
     out.push(measure_7_rounds(
         "ring1_idl_dynamic_o1_lookup_hit",
         400_000,

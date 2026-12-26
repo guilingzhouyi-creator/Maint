@@ -10,16 +10,16 @@ use os_abi::constants::{KERN_CAP_RIGHT_ALL, SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MA
 use os_abi::fast_status::{KernelFastStatusSnapshot, SESSION_FLAG_DESKTOP_ALIVE, SessionModeKind};
 use os_abi::pipeline_abi::UserSessionScope;
 use os_console::{
-    CompletionPlan, ConsoleLoopEvent, InteractiveConsole, StyledTokenSpan,
-    compute_schema_completion_in_session_into, highlight_input_line_in_session,
+    CompletionPlan, ConsoleAccessContext, ConsoleLoopEvent, InteractiveConsole, StyledTokenSpan,
+    compute_schema_completion_into, highlight_input_line,
 };
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 
-fn make_full_catalog() -> CatalogProjectionView<64> {
-    let Ok(reg) = IdlSchemaRegistry::<64>::with_builtins() else {
-        return CatalogProjectionView::<64>::new();
+fn make_full_catalog() -> CatalogProjectionView<72> {
+    let Ok(reg) = IdlSchemaRegistry::<72>::with_builtins() else {
+        return CatalogProjectionView::<72>::new();
     };
-    let mut view = CatalogProjectionView::<64>::new();
+    let mut view = CatalogProjectionView::<72>::new();
     let n = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);
     assert_eq!(n, reg.count());
     view
@@ -117,119 +117,46 @@ fn session_aware_completion_and_highlighting_enforce_desktop_presence_rules() {
     let cat = make_full_catalog();
     let mut plan = CompletionPlan::empty();
     let mut spans = [StyledTokenSpan::default(); 8];
+    let desk_on = ConsoleAccessContext::session(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, true, true, true);
+    let desk_off = ConsoleAccessContext::standalone(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL);
 
     // Desktop ALIVE -> `session.enter-desktop` hidden from completion & red in highlighter;
     // `desktop.bar` visible & green in highlighter.
-    compute_schema_completion_in_session_into(
-        "session.enter",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        true,
-        &mut plan,
-    );
+    compute_schema_completion_into("session.enter", &cat, desk_on, false, &mut plan);
     assert_eq!(plan.match_count, 0);
 
-    let n1 = highlight_input_line_in_session(
-        "session.enter-desktop",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        true,
-        &mut spans,
-    );
+    let n1 = highlight_input_line("session.enter-desktop", &cat, desk_on, &mut spans);
     assert_eq!(n1, 1);
     assert_eq!(spans[0].pal_fg, PAL_TOK_ERROR);
 
-    let n2 = highlight_input_line_in_session(
-        "desktop.bar --visible off",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        true,
-        &mut spans,
-    );
+    let n2 = highlight_input_line("desktop.bar --visible off", &cat, desk_on, &mut spans);
     assert_eq!(n2, 3);
     assert_eq!(spans[0].pal_fg, PAL_TOK_COMMAND);
 
     // Desktop ABSENT -> `session.enter-desktop` exposed & green; `desktop.bar` hidden & red.
-    compute_schema_completion_in_session_into(
-        "session.enter",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        false,
-        &mut plan,
-    );
+    compute_schema_completion_into("session.enter", &cat, desk_off, false, &mut plan);
     assert_eq!(plan.match_count, 1);
     assert_eq!(plan.lcp_str(), "session.enter-desktop");
 
-    let n3 = highlight_input_line_in_session(
-        "session.enter-desktop",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        &mut spans,
-    );
+    let n3 = highlight_input_line("session.enter-desktop", &cat, desk_off, &mut spans);
     assert_eq!(n3, 1);
     assert_eq!(spans[0].pal_fg, PAL_TOK_COMMAND);
 
-    compute_schema_completion_in_session_into(
-        "desktop.",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        false,
-        &mut plan,
-    );
+    compute_schema_completion_into("desktop.", &cat, desk_off, false, &mut plan);
     assert_eq!(plan.match_count, 0);
 
     // `console.exit` is hidden in standalone System Console mode (`desktop_alive == false`),
     // and visible when Desktop is alive (`desktop_alive == true`).
-    compute_schema_completion_in_session_into(
-        "console.ex",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        false,
-        &mut plan,
-    );
+    compute_schema_completion_into("console.ex", &cat, desk_off, false, &mut plan);
     assert_eq!(plan.match_count, 0);
-    let n_ce_absent = highlight_input_line_in_session(
-        "console.exit",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        &mut spans,
-    );
+    let n_ce_absent = highlight_input_line("console.exit", &cat, desk_off, &mut spans);
     assert_eq!(n_ce_absent, 1);
     assert_eq!(spans[0].pal_fg, PAL_TOK_ERROR);
 
-    compute_schema_completion_in_session_into(
-        "console.ex",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        true,
-        &mut plan,
-    );
+    compute_schema_completion_into("console.ex", &cat, desk_on, false, &mut plan);
     assert_eq!(plan.match_count, 1);
     assert_eq!(plan.lcp_str(), "console.exit");
-    let n_ce_present = highlight_input_line_in_session(
-        "console.exit",
-        &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        true,
-        &mut spans,
-    );
+    let n_ce_present = highlight_input_line("console.exit", &cat, desk_on, &mut spans);
     assert_eq!(n_ce_present, 1);
     assert_eq!(spans[0].pal_fg, PAL_TOK_COMMAND);
 
@@ -248,7 +175,7 @@ fn session_aware_completion_and_highlighting_enforce_desktop_presence_rules() {
 #[test]
 fn scaled_console_viewport_1080p_2k_4k_edge_to_edge_and_right_scrollbar() {
     use os_abi::display_abi::{DirtyRect, ScrollbarDrawOp};
-    use os_gfx_raster::viewport_pad_x_scaled;
+    use os_gfx_raster::viewport_pad_x;
 
     for (fb_w, fb_h, exp_scale, exp_cell_w, exp_cell_h, max_pad_x) in [
         (1280u16, 720u16, 2u8, 8u16, 16u16, 16usize),
@@ -257,13 +184,13 @@ fn scaled_console_viewport_1080p_2k_4k_edge_to_edge_and_right_scrollbar() {
         (3840u16, 2160u16, 6u8, 24u16, 48u16, 28usize),
     ] {
         let mut c = make_console();
-        c.reconfigure_viewport_geometry_scaled(fb_w, fb_h, 0, 0);
+        c.reconfigure_viewport_geometry(fb_w, fb_h, 0, 0);
         let cm = c.grid.cell_metrics();
         assert_eq!(cm.scale_x2, exp_scale);
         assert_eq!(cm.cell_w, exp_cell_w);
         assert_eq!(cm.cell_h, exp_cell_h);
         assert!(c.grid.visible_cols() >= 156 && c.grid.visible_cols() <= 160);
-        let pad_x = viewport_pad_x_scaled(fb_w, c.grid.visible_cols(), cm.cell_w, c.theme.pad_x_px);
+        let pad_x = viewport_pad_x(fb_w, c.grid.visible_cols(), cm.cell_w, c.theme.pad_x_px);
         assert!(
             pad_x <= max_pad_x,
             "{fb_w}x{fb_h}: expected edge-to-edge pad_x <= {max_pad_x}, got {pad_x}"
@@ -277,7 +204,7 @@ fn scaled_console_viewport_1080p_2k_4k_edge_to_edge_and_right_scrollbar() {
 
     // Verify 1080p 1.5x (12x24) rasterization + right-edge-anchored scrollbar + runtime --ui-scale.
     let mut c = make_console();
-    c.reconfigure_viewport_geometry_scaled(1920, 1080, 0, 0);
+    c.reconfigure_viewport_geometry(1920, 1080, 0, 0);
     c.reset_fullscreen_header();
     c.render_projected_catalog_help();
     c.render_projected_catalog_help();
@@ -306,6 +233,6 @@ fn scaled_console_viewport_1080p_2k_4k_edge_to_edge_and_right_scrollbar() {
     assert!(band.iter().any(|&p| p != 0));
 
     // Runtime --ui-scale 200 override cleanly switches 1080p from 1.5x (3) to 2.0x (4).
-    c.reconfigure_viewport_geometry_scaled(1920, 1080, 0, 200);
+    c.reconfigure_viewport_geometry(1920, 1080, 0, 200);
     assert_eq!(c.grid.cell_metrics().scale_x2, 4);
 }

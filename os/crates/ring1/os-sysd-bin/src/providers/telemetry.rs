@@ -1,7 +1,6 @@
 //! Read-only live telemetry query provider (`LiveTelemetryQueryProvider`) for `os-sysd-bin`
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero hardcoded mock strings, `<= 450` lines).
 
-use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::constants::{
     ABI_PAGE_BYTES, DOMAIN_CONSOLE, KERN_BOOT_INFRA_EXTRA_PAGES, KERN_BOOT_PT_POOL_PAGES,
     KERN_DRV_BLK_STACK_PAGES, KERN_KERNEL_STACK_PAGES, KERN_RING1_PRIVATE_PAGES,
@@ -66,7 +65,7 @@ pub(crate) fn push_kv_hex32(t: &mut IdlResultTable, key: &str, val: u32, dom: &s
 }
 
 #[inline(never)]
-fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
+pub(crate) fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
     let kb = keys.as_bytes();
     if *cursor > kb.len() {
         return None;
@@ -77,7 +76,7 @@ fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
         i += 1;
     }
     *cursor = i + 1;
-    kb.get(start..i).and_then(|s| core::str::from_utf8(s).ok())
+    keys.get(start..i)
 }
 
 #[inline(never)]
@@ -93,38 +92,54 @@ pub(crate) fn nth_pipe_key(keys: &str, target_idx: usize) -> Option<&str> {
     None
 }
 
+enum KvSlice<'a> {
+    Text(&'a [&'a str]),
+    Bool(&'a [bool]),
+    U64(&'a [u64], bool),
+    Hex32(&'a [u32]),
+}
+
 #[inline(never)]
-fn push_kv_packed_dyn(
-    t: &mut IdlResultTable,
-    dom: &str,
-    keys: &str,
-    len: usize,
-    cell_at: &mut dyn FnMut(usize) -> IdlCell,
-) {
+fn push_kv_packed_slice(t: &mut IdlResultTable, dom: &str, keys: &str, vals: KvSlice<'_>) {
+    let len = match vals {
+        KvSlice::Text(s) => s.len(),
+        KvSlice::Bool(s) => s.len(),
+        KvSlice::U64(s, _) => s.len(),
+        KvSlice::Hex32(s) => s.len(),
+    };
     let mut cur = 0usize;
-    let mut idx = 0usize;
-    while idx < len {
+    for idx in 0..len {
         let Some(k) = next_pipe_key(keys, &mut cur) else {
             break;
         };
-        push_kv_row(t, k, cell_at(idx), dom);
-        idx += 1;
+        let cell = match vals {
+            KvSlice::Text(s) => IdlCell::from_str_trunc(s[idx]),
+            KvSlice::Bool(s) => IdlCell::Bool(s[idx]),
+            KvSlice::U64(s, as_bytes) => {
+                if as_bytes {
+                    IdlCell::Bytes(s[idx])
+                } else {
+                    IdlCell::U64(s[idx])
+                }
+            }
+            KvSlice::Hex32(s) => IdlCell::Hex32(s[idx]),
+        };
+        push_kv_row(t, k, cell, dom);
     }
 }
 
-#[inline(never)]
+pub(crate) fn push_kv_hex32_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[u32]) {
+    push_kv_packed_slice(t, dom, keys, KvSlice::Hex32(vals));
+}
+
 pub(crate) fn push_kv_text_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[&str]) {
-    push_kv_packed_dyn(t, dom, keys, vals.len(), &mut |i| {
-        IdlCell::from_str_trunc(vals[i])
-    });
+    push_kv_packed_slice(t, dom, keys, KvSlice::Text(vals));
 }
 
-#[inline(never)]
 pub(crate) fn push_kv_bool_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[bool]) {
-    push_kv_packed_dyn(t, dom, keys, vals.len(), &mut |i| IdlCell::Bool(vals[i]));
+    push_kv_packed_slice(t, dom, keys, KvSlice::Bool(vals));
 }
 
-#[inline(never)]
 pub(crate) fn push_kv_u64_packed(
     t: &mut IdlResultTable,
     dom: &str,
@@ -132,13 +147,7 @@ pub(crate) fn push_kv_u64_packed(
     vals: &[u64],
     as_bytes: bool,
 ) {
-    push_kv_packed_dyn(t, dom, keys, vals.len(), &mut |i| {
-        if as_bytes {
-            IdlCell::Bytes(vals[i])
-        } else {
-            IdlCell::U64(vals[i])
-        }
-    });
+    push_kv_packed_slice(t, dom, keys, KvSlice::U64(vals, as_bytes));
 }
 
 #[inline(never)]
@@ -168,7 +177,6 @@ pub(crate) fn read_choice_arg(
     }
 }
 
-pub(crate) const DOM_TICK: &str = "ring0.tick";
 pub(crate) const DOM_PROCMGR: &str = "ring1.procmgr";
 pub(crate) const DOM_DEVMGR: &str = "ring1.devmgr";
 pub(crate) const DOM_MM: &str = "ring0.mm";
@@ -222,27 +230,22 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
         match ctx.operation_id {
             OP_CONSOLE_STATUS => {
                 reset_kv_table(out, "GATEOS LIVE SYSTEM STATUS (sys.status)");
-                let theme = ConsoleThemePreset::from_u16(st.active_theme_id)
-                    .or_else(|| ConsoleThemePreset::from_u16(s.theme_preset_id))
-                    .unwrap_or(ConsoleThemePreset::SlateDark)
-                    .name();
+                let theme = st.config.active_theme_preset().name();
                 let eff_storage_epoch = st
                     .storage
                     .blk_store
                     .gen_epoch()
                     .max(u64::from(s.storage_epoch));
-                push_kv_u64(out, "kernel_ticks", s.ticks_executed, DOM_TICK);
-                push_kv_u64(
+                push_kv_u64_packed(
                     out,
-                    "online_cpus",
-                    u64::from(s.online_cpus.max(1)),
                     DOM_SCHED,
-                );
-                push_kv_u64(
-                    out,
-                    "active_processes",
-                    u64::from(s.active_procs),
-                    DOM_PROCMGR,
+                    "kernel_ticks|online_cpus|active_processes",
+                    &[
+                        s.ticks_executed,
+                        u64::from(s.online_cpus.max(1)),
+                        u64::from(s.active_procs),
+                    ],
+                    false,
                 );
                 push_kv_row(
                     out,
@@ -330,13 +333,13 @@ impl LiveTelemetryQueryProvider<'_> {
         let pgb = ABI_PAGE_BYTES as u64;
         let shm_elf_bytes = s.mem_committed_pages.saturating_mul(pgb);
         reset_kv_table(out, "MEMORY & PAGE POOL (mem.stats)");
-        push_kv_bytes(out, "commit_boot_and_dyn", shm_elf_bytes, DOM_MM);
         push_kv_bytes(out, "stacks_and_pt_pool", BOOT_INFRA_BYTES, DOM_BOOT_MM);
         push_kv_u64_packed(
             out,
             DOM_MM,
-            "total_boot_committed|total_managed_bytes|pool_total_bytes|pool_used_bytes|pool_free_bytes",
+            "commit_boot_and_dyn|total_boot_committed|total_managed_bytes|pool_total_bytes|pool_used_bytes|pool_free_bytes",
             &[
+                shm_elf_bytes,
                 shm_elf_bytes.saturating_add(BOOT_INFRA_BYTES),
                 s.mem_total_pages.saturating_mul(pgb),
                 u64::from(rt.pool_total_pages).saturating_mul(pgb),

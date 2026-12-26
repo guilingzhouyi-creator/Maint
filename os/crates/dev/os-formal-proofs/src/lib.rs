@@ -118,7 +118,7 @@ pub const fn verified_os_surface_anchors() -> usize {
         + core::mem::size_of::<os_drv_display::DamageCoalescer<4>>()
         + core::mem::size_of::<os_drv_input::ScancodeSet1Fsm>()
         + core::mem::size_of::<os_user_procmgr::UserProcessManager<4, 2>>()
-        + core::mem::size_of::<os_console::console::ConsoleParseErrorKind>()
+        + core::mem::size_of::<os_console::parse::command::ConsoleParseErrorKind>()
         + core::mem::size_of::<os_wire_proto::JsonValue>()
         + core::mem::size_of::<os_mcp_bridge::McpSession>()
         + core::mem::size_of::<maint_primitives::ring_cursor::SpscRingCursor<4>>()

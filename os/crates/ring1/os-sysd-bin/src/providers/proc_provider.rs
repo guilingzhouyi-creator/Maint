@@ -68,7 +68,7 @@ impl ProcAndRescueQueryProvider<'_> {
             "running|runnable|blocked|crashed|quarantined",
         )?
         .map(|i| STATES[i.min(4)]);
-        out.reset_with_packed_columns(b"PROCESS LIST (proc.list)", PROC_COLS);
+        out.reset_with_packed_columns(b"PROCESS LIST", PROC_COLS);
         for p in self.state.proc_snapshot.active_entries() {
             if let Some(rf) = ring_filter
                 && p.ring != rf
@@ -115,8 +115,7 @@ impl ProcAndRescueQueryProvider<'_> {
         )?
         .map(|i| LAYERS[(i / 2).min(4)]);
         let limit = read_arg_u64(ctx.wire_args, 2)?.unwrap_or(8).clamp(1, 8) as usize;
-        out.reset_with_packed_columns(b"RESCUE DIAGNOSTICS (rescue.diag)", RESCUE_COLS);
-        #[inline(never)]
+        out.reset_with_packed_columns(b"RESCUE DIAGNOSTICS", RESCUE_COLS);
         // ALLOW_REASON: bare-metal 8-column rescue row helper avoids duplicating row writer inline.
         #[allow(clippy::too_many_arguments)]
         fn push_diag(

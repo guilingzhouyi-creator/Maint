@@ -1,22 +1,21 @@
 //! Zero-telemetry band-staged rasterizer for `DesktopShellApp` (gradient canvas, optional
 //! centered bottom bar, and 3-item keyboard-first `Win+X` quick-link menu).
 
+use os_abi::appearance_abi::BackdropMaterial;
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::color_abi::ConsoleThemePreset;
+use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
 use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::display_scale::DesktopViewportLayout;
+use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::utf8::str_from_fixed;
 use os_gfx_raster::{
-    draw_ascii_scaled_band, draw_desktop_gradient_band, fill_rect_band, stroke_rect_band,
+    blend_or_fill_rect_band, client_palette_by_preset, draw_ascii_scaled_band,
+    draw_desktop_gradient_band, fill_rect_band, stroke_rect_band, theme_tokens_by_id,
 };
-use os_user_rt::app::FrameBandContext;
+use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
 
 use crate::pointer::compute_bottom_bar_zones;
 use crate::{DesktopShellApp, QUICK_MENU_ITEM_COUNT};
-use os_abi::color_abi::PAL_BG;
-use os_abi::stream_abi::StreamRenderHeartbeat;
-use os_gfx_raster::client_palette_by_preset;
-use os_user_rt::app::Ring2RenderSurface;
 
 const MENU_LABELS: [&str; QUICK_MENU_ITEM_COUNT] = [
     "Terminal          [I]",
@@ -27,7 +26,6 @@ const MENU_LABELS: [&str; QUICK_MENU_ITEM_COUNT] = [
 #[derive(Clone, Copy)]
 pub(crate) struct DesktopRenderView {
     pub layout: DesktopViewportLayout,
-    pub theme_preset_id: u16,
     pub bottom_bar_visible: bool,
     pub quick_menu_open: bool,
     pub menu_selected: u8,
@@ -49,34 +47,17 @@ const CURSOR_FILL: [u16; 14] = [
     0x000,
 ];
 
-fn theme_palette_rgb(preset_id: u16) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
-    match ConsoleThemePreset::from_u16(preset_id).unwrap_or(ConsoleThemePreset::SlateDark) {
-        ConsoleThemePreset::HighContrast => (
-            0x0A1020, 0x040710, 0x101420, 0x121622, 0x243456, 0x7090C8, 0x4CC2FF, 0xFFFFFF,
-        ),
-        ConsoleThemePreset::MidnightBlue => (
-            0x0B1528, 0x050914, 0x10141F, 0x161A26, 0x26324B, 0x3A445C, 0x56B6F7, 0xE6EDF3,
-        ),
-        ConsoleThemePreset::ObsidianGlass => (
-            0x0D1322, 0x060912, 0x111622, 0x151B29, 0x23304A, 0x364460, 0x7DCFFF, 0xE2E8F0,
-        ),
-        ConsoleThemePreset::ClaudeDark => (
-            0x261E19, 0x14100D, 0x1E1916, 0x251F1B, 0x3B2E26, 0x524237, 0xDA7756, 0xECE5DC,
-        ),
-        ConsoleThemePreset::SlateDark => (
-            0x0E1F3D, 0x071022, 0x161B26, 0x1E222D, 0x2D3852, 0x3E4659, 0x4CC2FF, 0xECEFF4,
-        ),
-    }
-}
-
 /// Rasterize empty proportional gradient canvas + optional zero-telemetry bottom bar + 3-item `Win+X` menu.
 pub(crate) fn rasterize_desktop_band(
     view: DesktopRenderView,
     ctx: &mut FrameBandContext<'_>,
 ) -> usize {
     let s = view.layout.scale_factor.clamp(1, 2);
-    let (top_rgb, bot_rgb, bar_rgb, menu_bg_rgb, menu_sel_rgb, border_rgb, accent_rgb, fg_rgb) =
-        theme_palette_rgb(view.theme_preset_id);
+    let app = ctx.appearance();
+    let eff_mat = app.effective_material(true, false);
+    let eff_op = app.spec.opacity_permille;
+    let eff_blur = app.spec.blur_radius_step;
+    let tok = theme_tokens_by_id(u16::from(app.theme_preset_id));
 
     draw_desktop_gradient_band(
         ctx.surface,
@@ -84,28 +65,30 @@ pub(crate) fn rasterize_desktop_band(
         ctx.band_y_origin,
         ctx.band_height_px,
         view.layout.canvas_rect,
-        top_rgb,
-        bot_rgb,
+        tok.bg_top,
+        tok.bg_bot,
         ctx.pixel_format,
     );
 
-    let bar_px = encode_pixel(bar_rgb, ctx.pixel_format);
-    let border_px = encode_pixel(border_rgb, ctx.pixel_format);
-    let accent_px = encode_pixel(accent_rgb, ctx.pixel_format);
-    let fg_px = encode_pixel(fg_rgb, ctx.pixel_format);
-    let sel_px = encode_pixel(menu_sel_rgb, ctx.pixel_format);
+    let bar_px = encode_pixel(tok.surface0, ctx.pixel_format);
+    let menu_bg_px = encode_pixel(tok.surface2, ctx.pixel_format);
+    let sel_px = encode_pixel(tok.surface3, ctx.pixel_format);
+    let border_px = encode_pixel(tok.border_blur, ctx.pixel_format);
+    let accent_px = encode_pixel(tok.accent, ctx.pixel_format);
+    let fg_px = encode_pixel(tok.fg_primary, ctx.pixel_format);
 
     if view.bottom_bar_visible && !view.layout.bottom_bar_rect.is_empty() {
-        draw_bottom_bar_band(view, ctx, s, bar_px, border_px, accent_px, fg_px, sel_px);
+        draw_bottom_bar_band(
+            view, ctx, s, bar_px, border_px, accent_px, fg_px, sel_px, eff_mat, eff_op, eff_blur,
+        );
     }
     if view.quick_menu_open && !view.layout.quick_menu_rect.is_empty() {
-        let menu_bg_px = encode_pixel(menu_bg_rgb, ctx.pixel_format);
         draw_quick_menu_band(
-            view, ctx, s, menu_bg_px, sel_px, border_px, accent_px, fg_px,
+            view, ctx, s, menu_bg_px, sel_px, border_px, accent_px, fg_px, eff_mat, eff_op,
+            eff_blur,
         );
     }
     if view.toast_len > 0 {
-        let menu_bg_px = encode_pixel(menu_bg_rgb, ctx.pixel_format);
         let bh = if view.bottom_bar_visible {
             view.layout.bottom_bar_rect.height
         } else {
@@ -151,15 +134,21 @@ fn draw_bottom_bar_band(
     accent_px: u32,
     fg_px: u32,
     sel_px: u32,
+    mat: BackdropMaterial,
+    opacity_permille: u16,
+    blur_step: u8,
 ) {
     let br = view.layout.bottom_bar_rect;
-    fill_rect_band(
+    blend_or_fill_rect_band(
         ctx.surface,
         ctx.fb_stride,
         ctx.band_y_origin,
         ctx.band_height_px,
         br,
         bar_px,
+        mat,
+        opacity_permille,
+        blur_step,
     );
     fill_rect_band(
         ctx.surface,
@@ -275,15 +264,21 @@ fn draw_quick_menu_band(
     border_px: u32,
     accent_px: u32,
     fg_px: u32,
+    mat: BackdropMaterial,
+    opacity_permille: u16,
+    blur_step: u8,
 ) {
     let mr = view.layout.quick_menu_rect;
-    fill_rect_band(
+    blend_or_fill_rect_band(
         ctx.surface,
         ctx.fb_stride,
         ctx.band_y_origin,
         ctx.band_height_px,
         mr,
         menu_bg_px,
+        mat,
+        opacity_permille,
+        blur_step,
     );
     stroke_rect_band(
         ctx.surface,

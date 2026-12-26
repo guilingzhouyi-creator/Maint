@@ -378,7 +378,8 @@ pub const fn ascii_glyph_8x16_ref(b: u8) -> &'static [u8; 16] {
 }
 
 /// Zero-copy static reference to the 16-byte 8x16 bitmap for `cp` (`0` stack copy).
-#[inline]
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn glyph_8x16_ref(cp: u16) -> &'static [u8; 16] {
     if cp >= 0x20 && cp <= 0x7E {

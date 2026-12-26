@@ -8,12 +8,13 @@ use os_abi::constants::{KERN_CAP_RIGHT_ALL, KEY_F1, SVC_PRINCIPAL_HUMAN_CLI, SVC
 use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::pipeline_abi::UserSessionScope;
 use os_console::InteractiveConsole;
+use os_console::completion::ConsoleAccessContext;
 use os_console::completion::schema_complete::{CompletionKind, compute_schema_completion};
 use os_console::parse::idl_codec::parse_idl_command;
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view, register_core_domain_services};
 
 fn build_catalog() -> CatalogProjectionView {
-    let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<72> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut view = CatalogProjectionView::new();
     assert!(
@@ -46,8 +47,7 @@ fn numeric_params_never_show_max_32b_and_renamed_flags_reject_legacy_names() {
     let plan = compute_schema_completion(
         "storage.list ",
         &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
+        ConsoleAccessContext::standalone(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL),
         false,
     );
     assert_eq!(plan.kind, CompletionKind::FlagName);
@@ -96,8 +96,7 @@ fn idl_inspect_name_completes_verbs_dynamically_and_f1_renders_multiline_param_t
     let plan = compute_schema_completion(
         "idl.inspect --name storage.d",
         &cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
+        ConsoleAccessContext::standalone(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL),
         false,
     );
     assert_eq!(plan.kind, CompletionKind::FlagValue);

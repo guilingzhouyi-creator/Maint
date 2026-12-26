@@ -229,7 +229,6 @@ impl DesktopShellApp {
         render::rasterize_desktop_band(
             DesktopRenderView {
                 layout: self.layout,
-                theme_preset_id: self.theme_preset_id,
                 bottom_bar_visible: self.bottom_bar_visible,
                 quick_menu_open: self.quick_menu_open,
                 menu_selected: self.menu_selected,
@@ -307,7 +306,7 @@ impl Ring2AppCore for DesktopShellApp {
             self.metrics.ui_scale_x100 = snap.ui_scale_x100;
             changed = true;
         }
-        if snap.theme_preset_id != self.theme_preset_id && snap.theme_preset_id <= 2 {
+        if snap.theme_preset_id != self.theme_preset_id && snap.theme_preset_id <= 4 {
             self.theme_preset_id = snap.theme_preset_id;
             changed = true;
         }

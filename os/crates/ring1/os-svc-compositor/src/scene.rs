@@ -136,7 +136,8 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
                 return Err(KernelErrorCode::PermissionDenied);
             }
         }
-        // Update existing surface if owned by the same domain.
+        // Update existing surface if owned by the same domain, or allocate a free slot.
+        let mut target = None;
         let mut m = self.occupied_mask;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
@@ -145,23 +146,28 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
                 if self.layers[i].owner_domain_id != desc.owner_domain_id {
                     return Err(KernelErrorCode::OwnerMismatch);
                 }
-                self.layers[i] = desc;
-                if self.owner_pids[i] == 0 {
-                    self.owner_pids[i] = (desc.owner_domain_id as u16).max(1);
-                }
-                self.sync_slot_masks(i, &desc);
-                return Ok(i);
+                target = Some(i);
+                break;
             }
         }
-        let free = (!self.occupied_mask) & (valid_mask_u64(LAYERS) as u8);
-        if free == 0 {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        let i = free.trailing_zeros() as usize;
+        let i = match target {
+            Some(i) => i,
+            None => {
+                let free = (!self.occupied_mask) & (valid_mask_u64(LAYERS) as u8);
+                if free == 0 {
+                    return Err(KernelErrorCode::BackpressureFull);
+                }
+                let i = free.trailing_zeros() as usize;
+                self.window_local_mask &= !(1u8 << i);
+                self.occupied_mask |= 1u8 << i;
+                self.owner_pids[i] = 0;
+                i
+            }
+        };
         self.layers[i] = desc;
-        self.owner_pids[i] = (desc.owner_domain_id as u16).max(1);
-        self.window_local_mask &= !(1u8 << i);
-        self.occupied_mask |= 1u8 << i;
+        if self.owner_pids[i] == 0 {
+            self.owner_pids[i] = (desc.owner_domain_id as u16).max(1);
+        }
         self.sync_slot_masks(i, &desc);
         Ok(i)
     }

@@ -33,7 +33,6 @@ use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlFieldValue, IdlWireReader};
 use os_abi::input_abi::KeyEvent;
-use os_abi::locale_abi::OverlayLocaleCatalog;
 use os_abi::operation_abi::DataFreshness;
 use os_abi::pipeline_abi::UserSessionScope;
 use os_abi::pointer_abi::PointerEvent;
@@ -78,7 +77,7 @@ impl ConsoleApp {
     #[inline(never)]
     fn dispatch_to_ring1(
         &mut self,
-        inv: os_console::console::ParsedIdlInvocation,
+        inv: os_console::parse::command::ParsedIdlInvocation,
         host: &mut Ring2LoopHost<'_>,
     ) {
         if (inv.contract_flags & IDL_CONTRACT_LOCAL_RING2) != 0 {
@@ -176,6 +175,12 @@ impl ConsoleApp {
     }
 
     #[inline(never)]
+    fn sync_appearance_raw(&mut self, aw: u64, am: u64) -> bool {
+        let snap = os_abi::client_mailbox::ClientControlMailbox::decode_appearance_raw(aw, am);
+        self.console.apply_appearance_snapshot(aw, am, snap)
+    }
+
+    #[inline(never)]
     fn apply_viewport_geometry(&mut self, w: u16, h: u16, scale_x100: u16) {
         let title_h = if self.windowed {
             26u16.saturating_mul(self.ui_scale.clamp(1, 2))
@@ -183,7 +188,7 @@ impl ConsoleApp {
             0
         };
         self.console
-            .reconfigure_viewport_geometry_scaled(w, h, title_h, scale_x100);
+            .reconfigure_viewport_geometry(w, h, title_h, scale_x100);
     }
 
     fn dispatch_remote_cancel(&self, host: &mut Ring2LoopHost<'_>) {
@@ -231,13 +236,16 @@ impl Ring2AppCore for ConsoleApp {
         .seal();
         self.console
             .init_in_place_ref(fb_w, fb_h, preset, scope, regions.catalog)?;
+        let (aw, am) = regions.mailbox.read_appearance_raw();
+        let _ = self.sync_appearance_raw(aw, am);
         self.console.set_windowed(self.windowed);
         if self.windowed {
             self.apply_viewport_geometry(fb_w, fb_h, 0);
             self.console.reset_fullscreen_header();
         } else {
+            let ticks = self.console.appearance.status_bar_anim_ticks();
             self.console
-                .start_status_bar_assembly(user_monotonic_ticks());
+                .start_status_bar_assembly_with_duration(user_monotonic_ticks(), ticks);
         }
         Ok(())
     }
@@ -246,18 +254,9 @@ impl Ring2AppCore for ConsoleApp {
         &mut self,
         seq: u32,
         snap: KernelFastStatusSnapshot,
-        locale_bytes: &[u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
+        _locale_bytes: &[u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     ) {
-        if locale_bytes[0] == 0 && locale_bytes[1] == 0 {
-            self.console.update_fast_status_with(
-                seq,
-                snap,
-                &os_abi::locale_abi::EnglishDefaultLocale,
-            );
-        } else {
-            let loc = OverlayLocaleCatalog::from_staged_bytes(locale_bytes);
-            self.console.update_fast_status_with(seq, snap, &loc);
-        }
+        self.console.update_fast_status(seq, snap);
         if snap.ui_scale_x100 != self.last_ui_scale_x100 && self.last_fb_w > 0 && self.last_fb_h > 0
         {
             self.last_ui_scale_x100 = snap.ui_scale_x100;
@@ -309,8 +308,21 @@ impl Ring2AppCore for ConsoleApp {
         events: u32,
         _expose_rect: DirtyRect,
         vp: ClientViewportSnapshot,
-        _host: &mut Ring2LoopHost<'_>,
+        host: &mut Ring2LoopHost<'_>,
     ) {
+        if (events & (MAILBOX_EVENT_CONFIG_SYNC | MAILBOX_EVENT_APPEARANCE_SYNC)) != 0 {
+            let (aw, am) = host
+                .portal_mut()
+                .with_regions(|r| r.mailbox.read_appearance_raw());
+            if self.sync_appearance_raw(aw, am) {
+                self.apply_viewport_geometry(
+                    self.last_fb_w,
+                    self.last_fb_h,
+                    self.last_ui_scale_x100,
+                );
+                self.force_window_repaint = true;
+            }
+        }
         if (events
             & (MAILBOX_EVENT_CONFIG_SYNC
                 | MAILBOX_EVENT_FOCUS_CHANGED

@@ -87,6 +87,18 @@ pub enum ScrollbarVisibility {
     PinnedHistory = 2,
 }
 
+/// Single shared bare-metal newline + archive eviction helper (prevents duplicate closure monomorphizations).
+#[cfg_attr(target_os = "none", inline(never))]
+pub(crate) fn newline_scrolled_parts<const C: usize, const R: usize, const N: usize>(
+    grid: &mut crate::render::terminal_grid::TerminalGridSoA<C, R, N>,
+    scrollback: &mut crate::render::scrollback::ScrollbackRing,
+    cold_history: &mut crate::render::history_archive::ColdHistoryArchive,
+) -> usize {
+    grid.newline_with(PAL_BG, |ev| {
+        scrollback.push_row_with_archive(ev, PAL_BG, Some(cold_history))
+    })
+}
+
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
@@ -133,7 +145,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// Update active session workspace name displayed in the OCap prompt URI (`kern.ns://s{id}/{ws}`).
     pub fn set_active_workspace(&mut self, name: &str) {
-        let trimmed = name.trim();
+        let trimmed = name.trim_ascii();
         let src = if trimmed.is_empty() {
             b"workspace".as_slice()
         } else {
@@ -143,6 +155,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.active_workspace.fill(0);
         self.active_workspace[..n].copy_from_slice(&src[..n]);
         self.active_workspace_len = n as u8;
+        self.paint_pinned_status_bar();
     }
 
     #[must_use]
@@ -319,6 +332,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     /// Advance the live grid by one line, archiving evicted top rows through hot RLE -> cold LZ77.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn newline_scrolled(&mut self) -> usize {
         self.abs_line_counter = self.abs_line_counter.saturating_add(1);
         let Self {
@@ -327,9 +341,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             cold_history,
             ..
         } = self;
-        grid.newline_with(PAL_BG, |ev| {
-            scrollback.push_row_with_archive(ev, PAL_BG, Some(cold_history))
-        })
+        newline_scrolled_parts(grid, scrollback, cold_history)
     }
 
     /// Scroll history viewport by `delta` lines with explicit tick for transient auto-hide.

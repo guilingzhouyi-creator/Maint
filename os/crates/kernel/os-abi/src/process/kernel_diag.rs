@@ -307,7 +307,7 @@ pub fn decode_anomaly_vault(raw: &[u8], out: &mut [AnomalyLogRecord]) -> usize {
         d.last_tick = w[3];
         d.subject_id = w[4];
         d.sample_addr = w[5];
-        *d = d.seal();
+        d.seal_in_place();
         i += 1;
     }
     take

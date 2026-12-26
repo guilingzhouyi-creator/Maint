@@ -32,6 +32,9 @@ impl SysdRuntimeState {
         let exposed = self.compositor.scene_mut().remove_layers_by_pid(pid);
         let (_, surf_pg) = self.partitions.remove_partitions_by_pid(pid);
         let freed = sys_proc_reap_slot(slot_idx, generation);
+        let _ = self
+            .activation
+            .release_and_reap_by_owner(u32::from(pid), freed != u64::MAX);
         if freed != u64::MAX {
             self.session.record_pages_reclaimed(freed);
             let vspace_pg = (freed as u16).saturating_sub(surf_pg.saturating_add(16));

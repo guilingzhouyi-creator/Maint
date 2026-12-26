@@ -1592,7 +1592,14 @@ pub fn proof_seamless_statusbar_and_surface_lease_zero_oob() {
     let vis_row: usize = kani::any();
     kani::assume(vis_row < visible_rows);
 
-    let (y0, y1, ty0) = viewport_row_y_bounds(vis_row, visible_rows, true, 10, fb_h);
+    let (y0, y1, ty0) = viewport_row_y_bounds(
+        vis_row,
+        visible_rows,
+        true,
+        10,
+        fb_h,
+        os_abi::display_scale::ConsoleCellMetrics::SCALE_1X,
+    );
     assert!(y0 <= y1 && y1 <= fb_h);
     if vis_row + 1 == visible_rows {
         assert_eq!(y1, fb_h);

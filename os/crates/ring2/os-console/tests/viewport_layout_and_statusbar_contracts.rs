@@ -72,7 +72,7 @@ fn row_text<const C: usize, const R: usize, const N: usize>(
 }
 
 fn build_projected_catalog() -> CatalogProjectionView {
-    let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<72> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut view = CatalogProjectionView::new();
     assert!(
@@ -226,8 +226,12 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         "Prompt must show principal@session"
     );
     assert!(
-        joined.contains("kern.ns://s1/build-only"),
-        "Prompt must reflect active workspace"
+        !joined.contains("kern.ns://s1/build-only"),
+        "V4: Fullscreen prompt must omit redundant kern.ns:// (anchored in bottom bar)"
+    );
+    assert!(
+        joined.contains("s1/build-only"),
+        "Fullscreen bottom bar must anchor active workspace"
     );
     assert!(joined.contains("T0..T2"), "Prompt must show tier envelope");
 
@@ -260,7 +264,7 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         "Fullscreen bar must render refactored 4-module telemetry, got: {bar_before:?}"
     );
     assert!(
-        bar_before.contains("s1/workspace"),
+        bar_before.contains("s1/build-only"),
         "Fullscreen bar must show compact session/workspace pill, got: {bar_before:?}"
     );
     for forbidden in [

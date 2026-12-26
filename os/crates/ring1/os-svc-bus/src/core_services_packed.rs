@@ -389,14 +389,43 @@ pub(crate) fn register_packed_core_services<const CAP: usize>(
     lzss_decompress(&PACKED_CORE_CATALOG.comp_strings, &mut pool);
     let (mut sp, mut pp) = (0usize, 0usize);
     for op in &PACKED_CORE_CATALOG.ops {
-        let mut name = [0u8; 48];
-        let name_len = copy_ascii_slice(&mut name, take_str(&pool, &mut sp, op.name_len));
-        let mut summary = [0u8; 64];
-        let summary_len = copy_ascii_slice(&mut summary, take_str(&pool, &mut sp, op.summary_len));
-        let hints = take_str(&pool, &mut sp, op.hints_len);
-        let mut params = [IdlParamSpec::empty(); IDL_MAX_PARAMS];
+        let pol = PACKED_CORE_CATALOG.policies[usize::from(op.policy_idx)];
+        let dom = u16::from(op.domain_id);
+        let cap_kind = match dom {
+            DOMAIN_COMPOSITOR => KERN_OBJ_DISPLAY_SURFACE,
+            DOMAIN_GOV | DOMAIN_RESCUE => KERN_OBJ_GOV_ADMIN,
+            DOMAIN_PROCMGR | DOMAIN_USER_PROCMGR | DOMAIN_MEMORY | DOMAIN_SCHED => KERN_OBJ_TCB,
+            DOMAIN_CONSOLE | DOMAIN_IDL_REGISTRY => KERN_OBJ_ENDPOINT,
+            DOMAIN_NS => KERN_OBJ_NAMESPACE,
+            _ => KERN_OBJ_DEVICE,
+        };
         let pcount = usize::from(op.params_len).min(IDL_MAX_PARAMS);
-        for slot in params.iter_mut().take(pcount) {
+        let mut c = IdlOpContract {
+            domain_id: dom,
+            operation_id: u32::from(op.operation_id),
+            contract_version: 1,
+            op_kind: NativeOpKind::from_u8(pol.op_kind_tier >> 4).unwrap_or(NativeOpKind::Read),
+            required_tier: pol.op_kind_tier & 0x0F,
+            contract_flags: pol.contract_flags,
+            effect_mask: IdlEffectMask(u32::from(pol.effect_bits)),
+            required_cap_rights: u32::from(pol.required_rights),
+            required_cap_kind: cap_kind,
+            max_args_bytes: 256,
+            max_reply_bytes: 512,
+            return_schema_id: 1,
+            param_count: pcount as u8,
+            params: [IdlParamSpec::empty(); IDL_MAX_PARAMS],
+            name: [0u8; 48],
+            name_len: 0,
+            summary: [0u8; 64],
+            summary_len: 0,
+            value_hints_pool: [0u8; os_abi::constants::IDL_VALUE_HINTS_POOL_BYTES],
+            schema_sha256: [0; 32],
+        };
+        c.name_len = copy_ascii_slice(&mut c.name, take_str(&pool, &mut sp, op.name_len));
+        c.summary_len = copy_ascii_slice(&mut c.summary, take_str(&pool, &mut sp, op.summary_len));
+        let hints = take_str(&pool, &mut sp, op.hints_len);
+        for slot in c.params.iter_mut().take(pcount) {
             let pd = PACKED_CORE_CATALOG.params[pp];
             pp += 1;
             let bi = usize::from(pd.bounds_idx);
@@ -408,40 +437,7 @@ pub(crate) fn register_packed_core_services<const CAP: usize>(
                 PACKED_CORE_CATALOG.bmax[bi],
             );
         }
-        let value_hints_pool = pack_value_hints(&mut params[..pcount], hints);
-        let pol = PACKED_CORE_CATALOG.policies[usize::from(op.policy_idx)];
-        let dom = u16::from(op.domain_id);
-        let cap_kind = match dom {
-            DOMAIN_COMPOSITOR => KERN_OBJ_DISPLAY_SURFACE,
-            DOMAIN_GOV | DOMAIN_RESCUE => KERN_OBJ_GOV_ADMIN,
-            DOMAIN_PROCMGR | DOMAIN_USER_PROCMGR | DOMAIN_MEMORY | DOMAIN_SCHED => KERN_OBJ_TCB,
-            DOMAIN_CONSOLE | DOMAIN_IDL_REGISTRY => KERN_OBJ_ENDPOINT,
-            DOMAIN_NS => KERN_OBJ_NAMESPACE,
-            _ => KERN_OBJ_DEVICE,
-        };
-        let op_kind = NativeOpKind::from_u8(pol.op_kind_tier >> 4).unwrap_or(NativeOpKind::Read);
-        let mut c = IdlOpContract {
-            domain_id: dom,
-            operation_id: u32::from(op.operation_id),
-            contract_version: 1,
-            op_kind,
-            required_tier: pol.op_kind_tier & 0x0F,
-            contract_flags: pol.contract_flags,
-            effect_mask: IdlEffectMask(u32::from(pol.effect_bits)),
-            required_cap_rights: u32::from(pol.required_rights),
-            required_cap_kind: cap_kind,
-            max_args_bytes: 256,
-            max_reply_bytes: 512,
-            return_schema_id: 1,
-            param_count: pcount as u8,
-            params,
-            name,
-            name_len,
-            summary,
-            summary_len,
-            value_hints_pool,
-            schema_sha256: [0; 32],
-        };
+        c.value_hints_pool = pack_value_hints(&mut c.params[..pcount], hints);
         c.schema_sha256 = c.compute_schema_sha256();
         registry.register_verified_builtin(&c)?;
     }

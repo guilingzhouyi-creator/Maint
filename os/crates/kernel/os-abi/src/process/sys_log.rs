@@ -124,6 +124,12 @@ impl AnomalyLogRecord {
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
+    pub fn seal_in_place(&mut self) {
+        self.magic = ABI_ANOMALY_LOG_MAGIC;
+        self.abi_version = ABI_VERSION;
+        self.crc32c = self.compute_crc();
+    }
+
     #[must_use]
     pub const fn seal(mut self) -> Self {
         self.magic = ABI_ANOMALY_LOG_MAGIC;
@@ -223,7 +229,7 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
         while i < self.anomaly_count {
             if self.anomaly_vault[i].flushed == 0 {
                 self.anomaly_vault[i].flushed = 1;
-                self.anomaly_vault[i] = self.anomaly_vault[i].seal();
+                self.anomaly_vault[i].seal_in_place();
                 count += 1;
             }
             i += 1;
@@ -303,7 +309,7 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
                     self.stats.pending_flush_anomalies =
                         self.stats.pending_flush_anomalies.saturating_add(1);
                 }
-                *rec = rec.seal();
+                rec.seal_in_place();
                 self.stats.deduplicated_anomalies =
                     self.stats.deduplicated_anomalies.saturating_add(1);
                 return;
@@ -333,7 +339,8 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
             victim
         };
         if let Some(idx) = target_idx {
-            self.anomaly_vault[idx] = AnomalyLogRecord {
+            let dst = &mut self.anomaly_vault[idx];
+            *dst = AnomalyLogRecord {
                 subsystem_id,
                 err_code,
                 severity: severity as u8,
@@ -346,8 +353,8 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
                 subject_id,
                 sample_addr: detail_addr,
                 ..AnomalyLogRecord::EMPTY
-            }
-            .seal();
+            };
+            dst.seal_in_place();
             self.stats.pending_flush_anomalies =
                 self.stats.pending_flush_anomalies.saturating_add(1);
         }

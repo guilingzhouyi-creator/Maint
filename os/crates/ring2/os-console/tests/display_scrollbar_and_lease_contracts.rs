@@ -26,7 +26,7 @@ use os_svc_compositor::CompositorEngine;
 const POISON_PX: u32 = 0xDEAD_BEEF;
 
 fn build_catalog() -> CatalogProjectionView {
-    let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<72> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut view = CatalogProjectionView::new();
     assert!(
@@ -86,9 +86,23 @@ fn w1_1280x720_seamless_fullbleed_dock_and_midglyph_band_split() {
     assert_eq!(c.theme.pad_y_px, 10);
 
     // Exact 0 px dead gap check across 1280x720, 1280x800, 1024x768, and 1920x1080 (DirtyRowMask128).
-    let (bar_y0, bar_y1, _) = viewport_row_y_bounds(43, 44, true, 10, 720);
+    let (bar_y0, bar_y1, _) = viewport_row_y_bounds(
+        43,
+        44,
+        true,
+        10,
+        720,
+        os_abi::display_scale::ConsoleCellMetrics::SCALE_1X,
+    );
     assert_eq!((bar_y0, bar_y1), (698, 720));
-    let (gap_y0, gap_y1, _) = viewport_row_y_bounds(42, 44, true, 10, 720);
+    let (gap_y0, gap_y1, _) = viewport_row_y_bounds(
+        42,
+        44,
+        true,
+        10,
+        720,
+        os_abi::display_scale::ConsoleCellMetrics::SCALE_1X,
+    );
     assert_eq!((gap_y0, gap_y1), (682, 698));
     let g800 = TerminalGridSoA::<160, 50, 8000>::for_framebuffer(1280, 800, 16, 10);
     assert_eq!((g800.visible_cols(), g800.visible_rows()), (156, 49));
@@ -347,7 +361,7 @@ fn w3_compositor_surface_lease_exports_l2_occluder_and_clips_zero_leak() {
 #[test]
 fn d4_terminal_grid_fill_span_and_parse_err_lut_contracts() {
     use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_LIST_SEL_BG};
-    use os_console::console::{ConsoleParseError, ConsoleParseErrorKind};
+    use os_console::parse::command::{ConsoleParseError, ConsoleParseErrorKind};
 
     let mut g = TerminalGridSoA::<40, 8, 320>::new(40, 8);
     g.clear_dirty();

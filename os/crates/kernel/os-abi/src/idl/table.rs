@@ -74,7 +74,15 @@ impl IdlCell {
                 if is_ascii_swar(&bytes[..end]) {
                     end
                 } else {
-                    str_from_fixed(bytes, end).chars().count()
+                    let mut n = 0usize;
+                    let mut i = 0usize;
+                    while i < end {
+                        if (bytes[i] & 0xC0) != 0x80 {
+                            n += 1;
+                        }
+                        i += 1;
+                    }
+                    n
                 }
             }
         }
@@ -196,7 +204,12 @@ impl IdlResultTable {
     /// Reset table metadata and decode compact packed columns (`<ASCII_NAME><min_width:1..=31>`).
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn reset_with_packed_columns(&mut self, title: &[u8], spec: &[u8]) {
-        self.reset_with_title_bytes(title);
+        let len = floor_char_boundary(title, self.title.len());
+        self.title[..len].copy_from_slice(&title[..len]);
+        self.title_len = len as u8;
+        self.col_count = 0;
+        self.row_count = 0;
+        self.truncated = false;
         let mut i = 0usize;
         while i < spec.len() {
             let start = i;
@@ -229,12 +242,7 @@ impl IdlResultTable {
 
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn reset_with_title_bytes(&mut self, title: &[u8]) {
-        let len = floor_char_boundary(title, self.title.len());
-        self.title[..len].copy_from_slice(&title[..len]);
-        self.title_len = len as u8;
-        self.col_count = 0;
-        self.row_count = 0;
-        self.truncated = false;
+        self.reset_with_packed_columns(title, b"");
     }
 
     #[inline(always)]
