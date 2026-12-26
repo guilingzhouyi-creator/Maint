@@ -233,36 +233,59 @@ pub fn query_pid_exe_path(pid: u32) -> Option<String> {
 }
 
 fn acquire_nt_process_buf(u64_buf: &mut Vec<u64>) -> Option<usize> {
+    let max_u64s = crate::constants::NT_PROC_MAX_QUERY_BYTES / std::mem::size_of::<u64>();
     let init_u64s = NT_PROC_HIGH_WATER_U64S
         .load(std::sync::atomic::Ordering::Relaxed)
         .clamp(32_768, crate::constants::MAX_SCRATCH_U64_CAPACITY);
     if u64_buf.len() < init_u64s {
+        if u64_buf
+            .try_reserve_exact(init_u64s - u64_buf.len())
+            .is_err()
+        {
+            return None;
+        }
         u64_buf.resize(init_u64s, 0);
     }
     let mut ret_len = 0u32;
-    loop {
-        let cap_bytes = u64_buf.len() * std::mem::size_of::<u64>();
-        // SAFETY: `u64_buf` holds `cap_bytes` writable bytes; `SystemProcessInformation` writes linked records.
+    for _ in 0..=crate::constants::NT_PROC_MAX_RETRIES {
+        let cap_bytes = (u64_buf.len().saturating_mul(std::mem::size_of::<u64>()))
+            .min(crate::constants::NT_PROC_MAX_QUERY_BYTES);
+        let query_len = cap_bytes.min(u32::MAX as usize) as u32;
+        // SAFETY: `u64_buf` holds `query_len` writable bytes; `SystemProcessInformation` writes linked records.
         let status = unsafe {
             NtQuerySystemInformation(
                 SystemProcessInformation,
                 u64_buf.as_mut_ptr().cast(),
-                cap_bytes as u32,
+                query_len,
                 &mut ret_len,
             )
         };
         if status == crate::constants::NT_STATUS_SUCCESS {
             let valid_bytes = if (ret_len as usize) > 0 {
-                (ret_len as usize).min(u64_buf.len() * std::mem::size_of::<u64>())
+                (ret_len as usize).min(cap_bytes)
             } else {
-                u64_buf.len() * std::mem::size_of::<u64>()
+                cap_bytes
             };
             return Some(valid_bytes);
         }
-        if status == crate::constants::NT_STATUS_INFO_LENGTH_MISMATCH
-            && (ret_len as usize) > cap_bytes
-        {
-            let need_u64 = ((ret_len as usize) + 65_536).div_ceil(std::mem::size_of::<u64>());
+        if status == crate::constants::NT_STATUS_INFO_LENGTH_MISMATCH {
+            let reported = ret_len as usize;
+            let grow_bytes = if reported > cap_bytes {
+                reported.saturating_add(reported / 8).saturating_add(16_384)
+            } else {
+                cap_bytes.max(65_536).saturating_mul(2)
+            };
+            if grow_bytes > crate::constants::NT_PROC_MAX_QUERY_BYTES {
+                return None;
+            }
+            let need_u64 = grow_bytes
+                .div_ceil(std::mem::size_of::<u64>())
+                .min(max_u64s);
+            if need_u64 <= u64_buf.len()
+                || u64_buf.try_reserve_exact(need_u64 - u64_buf.len()).is_err()
+            {
+                return None;
+            }
             NT_PROC_HIGH_WATER_U64S.store(
                 need_u64.min(crate::constants::MAX_SCRATCH_U64_CAPACITY),
                 std::sync::atomic::Ordering::Relaxed,
@@ -272,6 +295,7 @@ fn acquire_nt_process_buf(u64_buf: &mut Vec<u64>) -> Option<usize> {
         }
         return None;
     }
+    None
 }
 
 fn compile_ascii_ci_patterns(cfg_names: &[String], exact_fallback: &[&str]) -> (Vec<String>, bool) {
@@ -443,7 +467,9 @@ fn decode_spi_names_compact(
     if !spi.ImageName.Buffer.is_null() && spi.ImageName.Length >= 2 {
         let bptr = spi.ImageName.Buffer as usize;
         let wchar_cnt = (spi.ImageName.Length as usize) / 2;
-        if bptr >= buf_base && bptr + wchar_cnt * 2 <= buf_base + buf_len {
+        if bptr >= buf_base
+            && bptr.saturating_add(wchar_cnt.saturating_mul(2)) <= buf_base.saturating_add(buf_len)
+        {
             // SAFETY: `ImageName.Buffer` points inside live `buf` within checked bounds.
             let slice = unsafe { std::slice::from_raw_parts(spi.ImageName.Buffer, wchar_cnt) };
             let mut raw_buf = [0u8; 64];

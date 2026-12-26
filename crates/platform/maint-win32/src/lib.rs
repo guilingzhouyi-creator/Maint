@@ -96,20 +96,23 @@ pub use job_supervisor::{
     CompanionExecOpts, CompanionWorkerPool, JobAccountingSnapshot, JobObjectConfig, Win32JobGuard,
     exec_companion_command_isolated,
 };
-pub use lock_probe::{LockingProcessInfo, query_locking_processes};
+pub use lock_probe::{
+    LockProbeError, LockingProcessInfo, query_locking_processes, try_query_locking_processes,
+};
 pub use memory_pdh::{
-    CpuHwInfo, DiskRawSample, MemCacheDelta, NtCpuPerfTotals, OsMemoryQuick, PdhSampler,
-    PerfSnapshot, PowerAndIdleStatus, ProcActivity, ProcPerfBaseline, ProcPerfRates, ProcessRowRef,
-    ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason, SystemMemoryListStats,
-    any_process_matches_ci, combine_physical_memory_pages, compute_mem_cache_delta,
-    compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
-    find_matching_process_pids_ci, is_pid_alive_fast, match_process_names_dual_ci,
-    purge_low_priority_standby_list, query_cpu_hardware_info, query_cpu_perf_nt,
+    CpuHwInfo, DiskRawSample, MemCacheDelta, MemoryCompressionStats, NtCpuPerfTotals,
+    OsMemoryQuick, PdhSampler, PerfSnapshot, PowerAndIdleStatus, ProcActivity, ProcPerfBaseline,
+    ProcPerfRates, ProcessRowRef, ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason,
+    SystemMemoryListStats, any_process_matches_ci, check_process_instance_alive,
+    combine_physical_memory_pages, compute_mem_cache_delta, compute_proc_perf_deltas_soa,
+    evaluate_low_priority_standby_rescue, find_matching_process_pids_ci, is_pid_alive_fast,
+    match_process_names_dual_ci, purge_low_priority_standby_list, query_cpu_hardware_info,
+    query_cpu_perf_nt, query_handle_birth_ticks, query_memory_compression_stats,
     query_os_memory_quick, query_pid_exe_path, query_power_and_idle_status,
     query_process_command_line, query_system_memory_lists, query_visible_window_pids,
     read_kuser_interrupt_time_ms, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
-    snapshot_processes_soa, terminate_process_pid, trim_process_working_set,
-    trim_process_working_set_measured,
+    snapshot_processes_soa, terminate_process_instance, terminate_process_pid,
+    trim_process_working_set, trim_process_working_set_measured,
 };
 pub use network_win::{
     ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState, DefaultRouteRow, HttpResponse,

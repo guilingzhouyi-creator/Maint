@@ -2,6 +2,7 @@ pub mod os_cpu;
 pub mod os_cpu_lists;
 pub mod os_cpu_power;
 pub mod pdh_sampler;
+pub mod proc_identity;
 pub mod processes;
 
 pub use os_cpu::{
@@ -15,6 +16,10 @@ pub use os_cpu::{
 pub use pdh_sampler::{
     DiskRawSample, MemCacheDelta, PdhSampler, PerfSnapshot, RawCounterSample,
     compute_mem_cache_delta,
+};
+pub use proc_identity::{
+    MemoryCompressionStats, check_process_instance_alive, query_handle_birth_ticks,
+    query_memory_compression_stats, terminate_process_instance,
 };
 pub use processes::{
     ProcActivity, ProcPerfBaseline, ProcPerfRates, ProcessRowRef, ProcessTableSoA,
