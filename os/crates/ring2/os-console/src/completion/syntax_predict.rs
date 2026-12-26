@@ -15,9 +15,8 @@ pub(crate) use crate::completion::prompt_fmt::{
     format_epoch_tag, principal_label, tier_envelope_label,
 };
 
-use crate::completion::schema_complete::{
-    CompletionPlan, compute_schema_completion_in_session_profile_into,
-};
+use super::ConsoleAccessContext;
+use crate::completion::schema_complete::{CompletionPlan, compute_schema_completion_into};
 use crate::parse::command::{
     next_token_span, parse_ascii_u64, parse_byte_size, parse_duration_secs, scan_forbidden_chars,
 };
@@ -93,19 +92,18 @@ impl PredictionResult {
     }
 }
 
-/// Single-pass zero-alloc capability, session & prod/dev profile semantic syntax highlighter.
-// ALLOW_REASON: highlighter takes explicit 6-quadrant visibility booleans without heap structs.
-#[allow(clippy::too_many_arguments)]
-pub fn highlight_input_line_in_session_profile<const CAP: usize>(
+/// Single-pass zero-alloc semantic syntax highlighter driven by [`ConsoleAccessContext`].
+pub fn highlight_input_line<const CAP: usize>(
     input: &str,
     catalog: &CatalogProjectionView<CAP>,
-    max_tier: u8,
-    held_rights: u32,
-    desktop_alive: bool,
-    is_windowed: bool,
-    dev_profile_active: bool,
+    access: ConsoleAccessContext,
     out: &mut [StyledTokenSpan],
 ) -> usize {
+    let max_tier = access.max_tier;
+    let held_rights = access.held_rights;
+    let desktop_alive = access.desktop_alive;
+    let is_windowed = access.is_windowed;
+    let dev_profile_active = access.dev_profile_active;
     let bytes = input.as_bytes();
     let mut cursor = 0usize;
     let mut count = 0usize;
@@ -157,18 +155,25 @@ pub fn highlight_input_line_in_session_profile<const CAP: usize>(
                 PAL_TOK_COMMAND
             } else {
                 let mut prefix_hit = false;
-                catalog.for_each_scoped(max_tier, held_rights, tok_str, |e| {
-                    if is_entry_visible_in_session_profile(
-                        e,
-                        desktop_alive,
-                        is_windowed,
-                        dev_profile_active,
-                    ) {
+                let pfx = tok_str.as_bytes();
+                for i in 0..catalog.len() {
+                    let Some(e) = catalog.entry(i) else {
+                        break;
+                    };
+                    if e.required_tier <= max_tier
+                        && (held_rights & e.required_cap_rights) == e.required_cap_rights
+                        && is_entry_visible_in_session_profile(
+                            e,
+                            desktop_alive,
+                            is_windowed,
+                            dev_profile_active,
+                        )
+                        && e.name_bytes().starts_with(pfx)
+                    {
                         prefix_hit = true;
-                        return false;
+                        break;
                     }
-                    true
-                });
+                }
                 if prefix_hit {
                     PAL_TOK_TYPE
                 } else {
@@ -254,38 +259,6 @@ pub fn highlight_input_line_in_session_profile<const CAP: usize>(
     count
 }
 
-/// Compatibility wrapper filtering session visibility with `dev_profile_active = true`.
-pub fn highlight_input_line_in_session<const CAP: usize>(
-    input: &str,
-    catalog: &CatalogProjectionView<CAP>,
-    max_tier: u8,
-    held_rights: u32,
-    desktop_alive: bool,
-    out: &mut [StyledTokenSpan],
-) -> usize {
-    highlight_input_line_in_session_profile(
-        input,
-        catalog,
-        max_tier,
-        held_rights,
-        desktop_alive,
-        desktop_alive,
-        true,
-        out,
-    )
-}
-
-/// Standalone console default wrapper around [`highlight_input_line_in_session`].
-pub fn highlight_input_line<const CAP: usize>(
-    input: &str,
-    catalog: &CatalogProjectionView<CAP>,
-    max_tier: u8,
-    held_rights: u32,
-    out: &mut [StyledTokenSpan],
-) -> usize {
-    highlight_input_line_in_session(input, catalog, max_tier, held_rights, false, out)
-}
-
 /// Secret-redacting history guard: returns true if the line contains sensitive keywords/tokens
 /// and must NOT be persisted in plaintext history.
 #[must_use]
@@ -300,19 +273,13 @@ pub fn is_sensitive_history_line(line: &str) -> bool {
         || contains_ascii_ci(b, b"approval-id")
 }
 
-/// Compute zero-blocking inline ghost suffix and ListView candidates (6-quadrant visibility).
-// ALLOW_REASON: predictor forwards explicit 6-quadrant session visibility booleans without heap state.
-#[allow(clippy::too_many_arguments)]
+/// Compute zero-blocking inline ghost suffix and ListView candidates using [`ConsoleAccessContext`].
 #[must_use]
-pub fn compute_predictions_in_session_profile<const CAP: usize, const HIST: usize>(
+pub fn compute_predictions<const CAP: usize, const HIST: usize>(
     input: &str,
     catalog: &CatalogProjectionView<CAP>,
     history: &ConsoleHistory<HIST>,
-    max_tier: u8,
-    held_rights: u32,
-    desktop_alive: bool,
-    is_windowed: bool,
-    dev_profile_active: bool,
+    access: ConsoleAccessContext,
 ) -> PredictionResult {
     let mut res = PredictionResult::empty();
     let in_bytes = input.as_bytes();
@@ -332,82 +299,15 @@ pub fn compute_predictions_in_session_profile<const CAP: usize, const HIST: usiz
             }
         }
     }
-    if in_bytes.contains(&b' ') {
-        let mut plan = CompletionPlan::empty();
-        compute_schema_completion_in_session_profile_into(
-            input,
-            catalog,
-            max_tier,
-            held_rights,
-            false,
-            desktop_alive,
-            is_windowed,
-            dev_profile_active,
-            &mut plan,
-        );
-        if res.ghost_len == 0 && plan.ghost_len > 0 {
-            res.ghost_buf = plan.ghost_buf;
-            res.ghost_len = plan.ghost_len;
-        }
-        res.list_count = plan.list_count;
-        res.list_items = plan.list_items;
-        res.list_lens = plan.list_lens;
-        return res;
+    // 2. Delegate verb & argument prediction to unified schema completion engine (0 duplicate loops).
+    let mut plan = CompletionPlan::empty();
+    compute_schema_completion_into(input, catalog, access, false, &mut plan);
+    if res.ghost_len == 0 && plan.ghost_len > 0 {
+        res.ghost_buf = plan.ghost_buf;
+        res.ghost_len = plan.ghost_len;
     }
-    // 2. Gather capability + session + profile-scoped IDL matches for ListView and fallback ghost.
-    catalog.for_each_scoped(max_tier, held_rights, input, |c| {
-        if !is_entry_visible_in_session_profile(c, desktop_alive, is_windowed, dev_profile_active) {
-            return true;
-        }
-        let nb = c.name_bytes();
-        if res.ghost_len == 0 && nb.len() > in_bytes.len() {
-            let suffix = &nb[in_bytes.len()..];
-            let n = floor_char_boundary(suffix, res.ghost_buf.len());
-            res.ghost_buf[..n].copy_from_slice(&suffix[..n]);
-            res.ghost_len = n as u8;
-        }
-        let idx = usize::from(res.list_count);
-        if idx < 6 {
-            let n = floor_char_boundary(nb, 48);
-            res.list_items[idx][..n].copy_from_slice(&nb[..n]);
-            res.list_lens[idx] = n as u8;
-            res.list_count += 1;
-        }
-        usize::from(res.list_count) < 6
-    });
+    res.list_count = plan.list_count;
+    res.list_items = plan.list_items;
+    res.list_lens = plan.list_lens;
     res
-}
-
-/// Compatibility wrapper filtering session visibility with `dev_profile_active = true`.
-#[must_use]
-pub fn compute_predictions_in_session<const CAP: usize, const HIST: usize>(
-    input: &str,
-    catalog: &CatalogProjectionView<CAP>,
-    history: &ConsoleHistory<HIST>,
-    max_tier: u8,
-    held_rights: u32,
-    desktop_alive: bool,
-) -> PredictionResult {
-    compute_predictions_in_session_profile(
-        input,
-        catalog,
-        history,
-        max_tier,
-        held_rights,
-        desktop_alive,
-        desktop_alive,
-        true,
-    )
-}
-
-/// Standalone console default wrapper around [`compute_predictions_in_session`].
-#[must_use]
-pub fn compute_predictions<const CAP: usize, const HIST: usize>(
-    input: &str,
-    catalog: &CatalogProjectionView<CAP>,
-    history: &ConsoleHistory<HIST>,
-    max_tier: u8,
-    held_rights: u32,
-) -> PredictionResult {
-    compute_predictions_in_session(input, catalog, history, max_tier, held_rights, false)
 }

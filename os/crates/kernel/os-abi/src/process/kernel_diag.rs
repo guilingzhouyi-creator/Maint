@@ -173,6 +173,80 @@ impl<const N: usize> KernelDiagRing<N> {
 pub const DIAG_VAULT_ENTRY_WIRE_BYTES: usize = 48;
 pub const DIAG_VAULT_HDR_BYTES: usize = 12;
 
+/// Write `words` as little-endian bytes starting at `out[off..]`.
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn write_u64_words_le(out: &mut [u8], off: usize, words: &[u64]) {
+    let mut i = 0usize;
+    while i < words.len() {
+        let p = off + i * 8;
+        if p + 8 <= out.len() {
+            let b = words[i].to_le_bytes();
+            let mut k = 0usize;
+            while k < 8 {
+                out[p + k] = b[k];
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Read `words.len()` little-endian `u64` words starting at `raw[off..]`.
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn read_u64_words_le(raw: &[u8], off: usize, words: &mut [u64]) {
+    let mut i = 0usize;
+    while i < words.len() {
+        let p = off + i * 8;
+        if p + 8 <= raw.len() {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&raw[p..p + 8]);
+            words[i] = u64::from_le_bytes(b);
+        }
+        i += 1;
+    }
+}
+
+/// Shared CRC32C-sealed `[magic:4][count:2][0:2][crc32c:4][u64...]` vault encoder (`0` heap).
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn encode_u64_vault_hdr(
+    magic: [u8; 4],
+    count: usize,
+    payload_bytes: usize,
+    out: &mut [u8],
+) -> usize {
+    let end = DIAG_VAULT_HDR_BYTES.saturating_add(payload_bytes);
+    if out.len() < end {
+        return 0;
+    }
+    let cnt = (count as u16).to_le_bytes();
+    let crc = crc32c_abi(&out[DIAG_VAULT_HDR_BYTES..end]).to_le_bytes();
+    let hdr = [
+        magic[0], magic[1], magic[2], magic[3], cnt[0], cnt[1], 0, 0, crc[0], crc[1], crc[2],
+        crc[3],
+    ];
+    let mut k = 0usize;
+    while k < DIAG_VAULT_HDR_BYTES {
+        out[k] = hdr[k];
+        k += 1;
+    }
+    end
+}
+
+/// Shared CRC32C-verified vault header validator returning `Some(entry_count)` (`0` heap).
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn validate_u64_vault_hdr(raw: &[u8], magic: [u8; 4], entry_bytes: usize) -> Option<usize> {
+    if raw.len() < DIAG_VAULT_HDR_BYTES || raw[0..4] != magic {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([raw[4], raw[5]]));
+    let end = DIAG_VAULT_HDR_BYTES.saturating_add(count.saturating_mul(entry_bytes));
+    if end > raw.len() {
+        return None;
+    }
+    let want_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    (crc32c_abi(&raw[DIAG_VAULT_HDR_BYTES..end]) == want_crc).then_some(count)
+}
+
 /// Encode up to 16 sticky anomalies into a CRC32C-sealed compact binary blob (`0` heap).
 #[cfg_attr(target_os = "none", inline(never))]
 pub fn encode_anomaly_vault(anomalies: &[AnomalyLogRecord], out: &mut [u8]) -> usize {
@@ -181,11 +255,10 @@ pub fn encode_anomaly_vault(anomalies: &[AnomalyLogRecord], out: &mut [u8]) -> u
     if out.len() < DIAG_VAULT_HDR_BYTES {
         return 0;
     }
-    out[0..4].copy_from_slice(&DIAG_VAULT_MAGIC);
-    out[4..6].copy_from_slice(&(count as u16).to_le_bytes());
-    out[6..8].copy_from_slice(&0u16.to_le_bytes());
     let mut off = DIAG_VAULT_HDR_BYTES;
-    for rec in anomalies.iter().take(count) {
+    let mut i = 0usize;
+    while i < count {
+        let rec = &anomalies[i];
         let w0 = u64::from(rec.subsystem_id)
             | (u64::from(rec.err_code) << 16)
             | (u64::from(rec.severity) << 32)
@@ -200,62 +273,41 @@ pub fn encode_anomaly_vault(anomalies: &[AnomalyLogRecord], out: &mut [u8]) -> u
             rec.subject_id,
             rec.sample_addr,
         ];
-        for (wi, &word) in words.iter().enumerate() {
-            let p = off + wi * 8;
-            out[p..p + 8].copy_from_slice(&word.to_le_bytes());
-        }
+        write_u64_words_le(out, off, &words);
         off += DIAG_VAULT_ENTRY_WIRE_BYTES;
+        i += 1;
     }
-    let crc = crc32c_abi(&out[DIAG_VAULT_HDR_BYTES..off]);
-    out[8..12].copy_from_slice(&crc.to_le_bytes());
-    off
+    encode_u64_vault_hdr(DIAG_VAULT_MAGIC, count, off - DIAG_VAULT_HDR_BYTES, out)
 }
 
 /// Decode and CRC32C-verify a persisted anomaly vault blob (`0` heap, fail-closed on corruption).
 #[cfg_attr(target_os = "none", inline(never))]
 pub fn decode_anomaly_vault(raw: &[u8], out: &mut [AnomalyLogRecord]) -> usize {
-    if raw.len() < DIAG_VAULT_HDR_BYTES || raw[0..4] != DIAG_VAULT_MAGIC {
+    let Some(count) = validate_u64_vault_hdr(raw, DIAG_VAULT_MAGIC, DIAG_VAULT_ENTRY_WIRE_BYTES)
+    else {
         return 0;
-    }
-    let count = usize::from(u16::from_le_bytes([raw[4], raw[5]]));
-    let end =
-        DIAG_VAULT_HDR_BYTES.saturating_add(count.saturating_mul(DIAG_VAULT_ENTRY_WIRE_BYTES));
-    if end > raw.len() {
-        return 0;
-    }
-    let want_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-    if crc32c_abi(&raw[DIAG_VAULT_HDR_BYTES..end]) != want_crc {
-        return 0;
-    }
+    };
     let take = count.min(out.len());
     let mut i = 0usize;
     while i < take {
         let off = DIAG_VAULT_HDR_BYTES + i * DIAG_VAULT_ENTRY_WIRE_BYTES;
         let mut w = [0u64; 6];
-        let mut wi = 0usize;
-        while wi < 6 {
-            let p = off + wi * 8;
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&raw[p..p + 8]);
-            w[wi] = u64::from_le_bytes(b);
-            wi += 1;
-        }
-        out[i] = AnomalyLogRecord {
-            subsystem_id: (w[0] & 0xFFFF) as u16,
-            err_code: ((w[0] >> 16) & 0xFFFF) as u16,
-            severity: ((w[0] >> 32) & 0xFF) as u8,
-            flushed: 1,
-            hint_code: ((w[0] >> 48) & 0xFFFF) as u16,
-            site_hash: (w[1] & 0xFFFF_FFFF) as u32,
-            repeat_count: (w[1] >> 32) as u32,
-            first_seq: (i + 1) as u32,
-            first_tick: w[2],
-            last_tick: w[3],
-            subject_id: w[4],
-            sample_addr: w[5],
-            ..AnomalyLogRecord::EMPTY
-        }
-        .seal();
+        read_u64_words_le(raw, off, &mut w);
+        let d = &mut out[i];
+        *d = AnomalyLogRecord::EMPTY;
+        d.subsystem_id = (w[0] & 0xFFFF) as u16;
+        d.err_code = ((w[0] >> 16) & 0xFFFF) as u16;
+        d.severity = ((w[0] >> 32) & 0xFF) as u8;
+        d.flushed = 1;
+        d.hint_code = ((w[0] >> 48) & 0xFFFF) as u16;
+        d.site_hash = (w[1] & 0xFFFF_FFFF) as u32;
+        d.repeat_count = (w[1] >> 32) as u32;
+        d.first_seq = (i + 1) as u32;
+        d.first_tick = w[2];
+        d.last_tick = w[3];
+        d.subject_id = w[4];
+        d.sample_addr = w[5];
+        d.seal_in_place();
         i += 1;
     }
     take

@@ -203,19 +203,24 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 break;
             }
             let (mut ic, mut mc) = ([0u8; 48], [0u8; 64]);
-            let (ilen, mlen) = if from_draft {
-                let il = usize::from(self.draft.cand_lens[i]).min(48);
-                let ml = usize::from(self.draft.cand_meta_lens[i]).min(64);
-                ic[..il].copy_from_slice(&self.draft.cand_items[i][..il]);
-                mc[..ml].copy_from_slice(&self.draft.cand_meta[i][..ml]);
-                (il, ml)
+            let (isrc, msrc, il, ml) = if from_draft {
+                (
+                    &self.draft.cand_items[i],
+                    &self.draft.cand_meta[i],
+                    usize::from(self.draft.cand_lens[i]).min(48),
+                    usize::from(self.draft.cand_meta_lens[i]).min(64),
+                )
             } else {
-                let il = usize::from(self.completion_scratch.list_lens[i]).min(48);
-                let ml = usize::from(self.completion_scratch.list_meta_lens[i]).min(64);
-                ic[..il].copy_from_slice(&self.completion_scratch.list_items[i][..il]);
-                mc[..ml].copy_from_slice(&self.completion_scratch.list_meta[i][..ml]);
-                (il, ml)
+                (
+                    &self.completion_scratch.list_items[i],
+                    &self.completion_scratch.list_meta[i],
+                    usize::from(self.completion_scratch.list_lens[i]).min(48),
+                    usize::from(self.completion_scratch.list_meta_lens[i]).min(64),
+                )
             };
+            ic[..il].copy_from_slice(&isrc[..il]);
+            mc[..ml].copy_from_slice(&msrc[..ml]);
+            let (ilen, mlen) = (il, ml);
             self.paint_enriched_candidate_row(
                 base_row + i,
                 kind,

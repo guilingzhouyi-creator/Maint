@@ -51,6 +51,19 @@ impl<const N: usize> KernelWaitsetTable<N> {
         slot < N && slot < 64 && (self.waiting_bitmap & (1u64 << slot)) != 0
     }
 
+    #[inline(never)]
+    fn finish_wake(&mut self, slot: usize, ready: u32) -> WaitWakeOutcome {
+        self.pending_mask[slot] &= !ready;
+        self.armed_mask[slot] = 0;
+        self.deadline_tick[slot] = 0;
+        self.waiting_bitmap &= !(1u64 << slot);
+        let rm = WaitInterestMask(ready);
+        WaitWakeOutcome {
+            reason: WaitWakeReason::from_ready_mask(rm),
+            ready_mask: rm,
+        }
+    }
+
     /// Arm a process slot to wait for `interest` events up to `deadline_tick` (`0` = no deadline).
     ///
     /// If any requested interest bit is already pending, returns `Some(WaitWakeOutcome)`
@@ -67,16 +80,8 @@ impl<const N: usize> KernelWaitsetTable<N> {
         let wanted = interest.sanitized().0;
         let ready = self.pending_mask[slot] & wanted;
         if ready != 0 {
-            self.pending_mask[slot] &= !ready;
-            self.armed_mask[slot] = 0;
-            self.deadline_tick[slot] = 0;
-            self.waiting_bitmap &= !(1u64 << slot);
             self.wake_count = self.wake_count.saturating_add(1);
-            let rm = WaitInterestMask(ready);
-            return Some(WaitWakeOutcome {
-                reason: WaitWakeReason::from_ready_mask(rm),
-                ready_mask: rm,
-            });
+            return Some(self.finish_wake(slot, ready));
         }
         self.armed_mask[slot] = wanted;
         self.deadline_tick[slot] = deadline_tick;
@@ -160,15 +165,7 @@ impl<const N: usize> KernelWaitsetTable<N> {
             WaitInterestMask::ALL.0
         };
         let ready = self.pending_mask[slot] & mask;
-        self.pending_mask[slot] &= !ready;
-        self.armed_mask[slot] = 0;
-        self.deadline_tick[slot] = 0;
-        self.waiting_bitmap &= !(1u64 << slot);
-        let rm = WaitInterestMask(ready);
-        WaitWakeOutcome {
-            reason: WaitWakeReason::from_ready_mask(rm),
-            ready_mask: rm,
-        }
+        self.finish_wake(slot, ready)
     }
 
     /// Clear armed & pending wait state for a torn-down or reset slot.

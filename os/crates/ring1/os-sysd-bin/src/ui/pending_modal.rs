@@ -5,7 +5,7 @@
 //! single Ring 1 `sysd` event pump continues processing upcalls, watchdog ticks, driver faults,
 //! and Ring 2 lifecycle events while a Layer 2 modal is visible.
 
-use os_abi::color_abi::{PAL_BG, dim_pixel_half};
+use os_abi::color_abi::dim_pixel_half;
 use os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_HAS_GOP;
 use os_abi::constants::{KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES, UI_CONSOLE_APPROVAL_HINT};
 use os_abi::display_abi::{DirtyRect, encode_pixel};
@@ -158,21 +158,19 @@ impl PendingT2Modal {
 
 impl os_abi::ports::SystemConfigSourcePort for SysdRuntimeState {
     fn platform_config(&self) -> &os_abi::sys_config::OsSystemConfigBlob {
-        &self.platform_config
+        &self.config.platform
     }
     fn user_settings(&self) -> &os_abi::system_settings::SystemSettingsBlob {
-        &self.settings
+        &self.config.settings
     }
     fn effective_epoch(&self) -> u32 {
-        self.platform_config
-            .config_epoch
-            .saturating_add(u32::from(self.settings.settings_epoch))
+        self.config.effective_epoch()
     }
     fn is_dev_profile_active(&self) -> bool {
-        self.settings.dev_profile_active()
+        self.config.settings.dev_profile_active()
     }
     fn t2_modal_ttl_secs(&self) -> u16 {
-        self.platform_config.t2_modal_ttl_secs
+        self.config.platform.t2_modal_ttl_secs
     }
 }
 
@@ -207,9 +205,16 @@ impl SysdRuntimeState {
         if !caller_still_valid {
             return;
         }
-        let render_ep = self.stream_ring.render_epoch();
-        let mut dyn_view = self.open_mapped_secondary_portal(caller_slot, hdr.portal_user_va);
-        let target = dyn_view.as_mut().unwrap_or(primary_portal);
+        let render_ep = self.render_epoch;
+        let mut dyn_view = None;
+        let Some(target) = self.open_client_portal(
+            primary_portal,
+            caller_slot,
+            hdr.portal_user_va,
+            &mut dyn_view,
+        ) else {
+            return;
+        };
         target.with_regions(|r| {
             r.ipc_reply.reset_header();
             if table_written && r.typed_table.table.col_count > 0 {
@@ -242,6 +247,7 @@ impl SysdRuntimeState {
 
     /// Release Layer 2 modal occlusion, bump focus generation, restore Ring 0 leases, and
     /// atomically broadcast `MAILBOX_EVENT_EXPOSE_DAMAGE` to all occluded underlying partitions.
+    #[inline(never)]
     pub(crate) fn release_t2_modal_layer(
         &mut self,
         portal: &mut Ring1PortalView,
@@ -269,53 +275,75 @@ impl SysdRuntimeState {
                 width: hdr.fb_width as u16,
                 height: hdr.fb_height as u16,
             };
-            self.broadcast_expose_damage_to_all_clients(portal, &hdr, full, 2);
+            self.broadcast_clients_mailbox(
+                portal,
+                hdr,
+                true,
+                true,
+                os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE
+                    | os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
+                Some(full),
+            );
         }
     }
 
-    /// Broadcast `MAILBOX_EVENT_EXPOSE_DAMAGE` to EVERY exposed underlying client partition (Desktop
-    /// Layer 0 + all active Windowed Consoles Layer 1) when an upper layer such as L2 closes.
     #[inline(never)]
-    pub(crate) fn broadcast_expose_damage_to_all_clients(
+    pub(crate) fn broadcast_clients_mailbox(
         &self,
-        primary_portal: &mut Ring1PortalView,
-        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
-        removed_rect: DirtyRect,
-        removed_z: u8,
+        portal: &mut Ring1PortalView,
+        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+        include_desktop: bool,
+        sync_appearance: bool,
+        ev_bits: u32,
+        rect: Option<DirtyRect>,
     ) {
-        let mut exposed = [os_abi::ports::ExposedPartitionDamage::ZERO; 8];
-        let n = os_abi::ports::CompositorPartitionPort::compute_expose_damage_on_removal(
-            &self.partitions,
-            removed_rect,
-            removed_z,
-            &mut exposed,
+        let mut idx = 0usize;
+        let total = self.session.consoles.len() + 1;
+        while idx < total {
+            let slot_opt = if idx == 0 {
+                (include_desktop && self.session.desktop.active)
+                    .then_some(self.session.desktop.slot_idx)
+            } else {
+                let c = self.session.consoles[idx - 1];
+                c.active.then_some(c.slot_idx)
+            };
+            if let Some(slot_idx) = slot_opt {
+                let mut dv = None;
+                if let Some(v) =
+                    self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dv)
+                {
+                    v.with_regions(|r| {
+                        if sync_appearance {
+                            self.publish_appearance_to_mailbox(r.mailbox);
+                        }
+                        r.mailbox.post_event(ev_bits, rect);
+                    });
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    pub(crate) fn broadcast_appearance_to_clients(
+        &self,
+        portal: &mut Ring1PortalView,
+        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+    ) {
+        self.broadcast_clients_mailbox(
+            portal,
+            hdr,
+            false,
+            true,
+            os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
+            None,
         );
-        let mut notified_mask = 0u16;
-        let mut notify = |slot_idx: u16, rect: DirtyRect| {
-            let bit = 1u16.checked_shl(u32::from(slot_idx)).unwrap_or(0);
-            if (notified_mask & bit) != 0 {
-                return;
-            }
-            notified_mask |= bit;
-            let mut dv = self.open_mapped_secondary_portal(slot_idx, hdr.portal_user_va);
-            dv.as_mut().unwrap_or(primary_portal).with_regions(|r| {
-                r.mailbox.post_event(
-                    os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE,
-                    Some(rect),
-                );
-            });
-        };
-        for item in exposed.iter().take(n) {
-            notify(item.slot_idx, item.exposed_rect);
-        }
-        if self.session.desktop.active {
-            notify(self.session.desktop.slot_idx, removed_rect);
-        }
-        for c in &self.session.consoles {
-            if c.active {
-                notify(c.slot_idx, removed_rect);
-            }
-        }
+        self.sync_desktop_and_mirror(
+            portal,
+            hdr,
+            os_abi::client_mailbox::MAILBOX_EVENT_CONFIG_SYNC
+                | os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
+            None,
+        );
     }
     #[inline(never)]
     pub(crate) fn render_t2_modal_overlay(
@@ -340,7 +368,9 @@ impl SysdRuntimeState {
         let ov_rows = (KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES / (stride * 4)).max(8);
         let band_h = (ov_rows as u16).min(fb_h).max(1);
         let veil_px = dim_pixel_half(encode_pixel(
-            self.color_pipeline.client_palette().color(PAL_BG),
+            self.color_pipeline
+                .trusted_palette()
+                .color(os_abi::color_abi::TrustedColorSlot::RecoveryBackdropBg),
             hdr.pixel_format,
         ));
         self.frame_seq = self.frame_seq.saturating_add(1);

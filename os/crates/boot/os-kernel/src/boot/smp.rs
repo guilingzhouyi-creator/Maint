@@ -46,10 +46,7 @@ static AP_TLB_VAL: AtomicU64 = AtomicU64::new(0);
 static AP_STOLEN_PACKED: AtomicU64 = AtomicU64::new(0);
 static RQ_LOCK: AtomicBool = AtomicBool::new(false);
 
-static SMP_P_MASK: AtomicU64 = AtomicU64::new(0);
-static SMP_E_MASK: AtomicU64 = AtomicU64::new(0);
-static SMP_APICS_PACKED: AtomicU64 = AtomicU64::new(0);
-static SMP_TYPES_PACKED: AtomicU64 = AtomicU64::new(0);
+static SMP_TOPO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 struct SmpWorkState {
     /// Donor run-queue slots `(tcb_idx, affinity_mask)` for cross-core affinity-filtered stealing.
     slots: [(u16, u64); 2],
@@ -107,15 +104,14 @@ fn sample_cpu_id_and_type(logical_id: u16, has_hybrid: bool) -> (u32, u8) {
 #[inline(never)]
 fn record_cpu_topo_entry(idx: usize, apic_id: u32, raw_t: u8) {
     let shift = idx * 8;
-    let class_u8: u8 = if raw_t == 0x20 {
-        SMP_E_MASK.fetch_or(1u64 << idx, Ordering::Relaxed);
-        2
+    let (slot, class_u8) = if raw_t == 0x20 {
+        (1usize, 2u8)
     } else {
-        SMP_P_MASK.fetch_or(1u64 << idx, Ordering::Relaxed);
-        u8::from(raw_t == 0x40)
+        (0usize, u8::from(raw_t == 0x40))
     };
-    SMP_APICS_PACKED.fetch_or(u64::from(apic_id & 0xFF) << shift, Ordering::Relaxed);
-    SMP_TYPES_PACKED.fetch_or(u64::from(class_u8) << shift, Ordering::Relaxed);
+    SMP_TOPO[slot].fetch_or(1u64 << idx, Ordering::Relaxed);
+    SMP_TOPO[2].fetch_or(u64::from(apic_id & 0xFF) << shift, Ordering::Relaxed);
+    SMP_TOPO[3].fetch_or(u64::from(class_u8) << shift, Ordering::Relaxed);
 }
 
 #[cold]
@@ -155,11 +151,12 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                     // SAFETY: Protected by `RQ_LOCK` (`Acquire`/`Release`); BSP initialized `SMP_WORK`.
                     let stolen = unsafe {
                         let slots = &mut (*(&raw mut SMP_WORK)).slots;
-                        let mut found = 0u16;
-                        for entry in slots.iter_mut().rev() {
-                            if entry.0 != 0 && (entry.1 & cpu_bit) != 0 {
-                                found = entry.0;
-                                *entry = (0, 0);
+                        let (mut found, mut si) = (0u16, slots.len());
+                        while si > 0 {
+                            si -= 1;
+                            if slots[si].0 != 0 && (slots[si].1 & cpu_bit) != 0 {
+                                found = slots[si].0;
+                                slots[si] = (0, 0);
                                 break;
                             }
                         }
@@ -378,8 +375,9 @@ pub fn store_smp_telemetry(rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetr
     rt.store_word(3, TLB_SHOOTDOWN_HITS.load(Ordering::Relaxed));
     rt.store_word(4, AP_ACTIVE_SCHED_TICKS.load(Ordering::Relaxed));
     rt.store_word(5, AP_ONLINE_MASK.load(Ordering::Relaxed) | 1u64);
-    rt.store_word(7, SMP_P_MASK.load(Ordering::Relaxed));
-    rt.store_word(8, SMP_E_MASK.load(Ordering::Relaxed));
-    rt.store_word(9, SMP_APICS_PACKED.load(Ordering::Relaxed));
-    rt.store_word(10, SMP_TYPES_PACKED.load(Ordering::Relaxed));
+    let mut i = 0usize;
+    while i < 4 {
+        rt.store_word(7 + i, SMP_TOPO[i].load(Ordering::Relaxed));
+        i += 1;
+    }
 }

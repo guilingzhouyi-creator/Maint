@@ -29,7 +29,12 @@ pub enum ConsoleThemePreset {
     SlateDark = 0,
     MidnightBlue = 1,
     HighContrast = 2,
+    ObsidianGlass = 3,
+    ClaudeDark = 4,
 }
+
+/// Highest valid built-in [`ConsoleThemePreset`] ID (`0..=4`).
+pub const CONSOLE_THEME_PRESET_MAX_ID: u8 = 4;
 
 impl ConsoleThemePreset {
     #[must_use]
@@ -38,6 +43,8 @@ impl ConsoleThemePreset {
             0 => Some(Self::SlateDark),
             1 => Some(Self::MidnightBlue),
             2 => Some(Self::HighContrast),
+            3 => Some(Self::ObsidianGlass),
+            4 => Some(Self::ClaudeDark),
             _ => None,
         }
     }
@@ -48,22 +55,33 @@ impl ConsoleThemePreset {
             Self::SlateDark => "slate-dark",
             Self::MidnightBlue => "midnight",
             Self::HighContrast => "high-contrast",
+            Self::ObsidianGlass => "obsidian-glass",
+            Self::ClaudeDark => "claude-dark",
         }
     }
 
     #[must_use]
     pub fn from_name_bytes(name: &[u8]) -> Option<Self> {
-        if name.eq_ignore_ascii_case(b"slate-dark") || name.eq_ignore_ascii_case(b"slate") {
-            Some(Self::SlateDark)
-        } else if name.eq_ignore_ascii_case(b"midnight")
-            || name.eq_ignore_ascii_case(b"midnight-blue")
-        {
-            Some(Self::MidnightBlue)
-        } else if name.eq_ignore_ascii_case(b"high-contrast") || name.eq_ignore_ascii_case(b"hc") {
-            Some(Self::HighContrast)
-        } else {
-            None
+        const TABLE: &[(&[u8], ConsoleThemePreset)] = &[
+            (b"slate-dark", ConsoleThemePreset::SlateDark),
+            (b"slate", ConsoleThemePreset::SlateDark),
+            (b"midnight", ConsoleThemePreset::MidnightBlue),
+            (b"midnight-blue", ConsoleThemePreset::MidnightBlue),
+            (b"high-contrast", ConsoleThemePreset::HighContrast),
+            (b"hc", ConsoleThemePreset::HighContrast),
+            (b"obsidian-glass", ConsoleThemePreset::ObsidianGlass),
+            (b"obsidian", ConsoleThemePreset::ObsidianGlass),
+            (b"claude-dark", ConsoleThemePreset::ClaudeDark),
+            (b"claude", ConsoleThemePreset::ClaudeDark),
+        ];
+        let mut i = 0;
+        while i < TABLE.len() {
+            if name.eq_ignore_ascii_case(TABLE[i].0) {
+                return Some(TABLE[i].1);
+            }
+            i += 1;
         }
+        None
     }
 }
 

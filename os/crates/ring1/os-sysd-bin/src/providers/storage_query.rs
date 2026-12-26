@@ -7,16 +7,17 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCell, IdlResultTable};
-use os_abi::operation_abi::{MountAccessMode, MountLifetime};
+use os_abi::operation_abi::MountAccessMode;
 use os_abi::storage_fs_abi::StorageWatchKind;
 use os_svc_bus::{
     ApprovedActionBinding, HandlerContext, QueryContext, QueryProviderPort, ServiceDispatchOutcome,
     ServiceHandlerPort, T2ActionExecutorPort,
 };
 use os_svc_governance::{ConsumedApprovalPermit, Ring1ApprovalChannel};
-use os_svc_storage::{DiskStorageQueryService, MemoryVolumeTable, StorageGrowthAttributionEntry};
+use os_svc_storage::{DiskStorageQueryService, MemoryVolumeTable};
 use os_user_rt::Ring1PortalView;
 
+use crate::SysdRuntimeState;
 use crate::boot::services::{MsgWriter, fmt_msg_u64, read_arg_u64};
 pub use crate::storage::state::{PendingBlkOp, SysdStorageState};
 
@@ -26,8 +27,7 @@ const DEFAULT_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Authoritative Ring 1 storage & namespace query provider (`provider_idx = 2`).
 pub struct StorageQueryProvider<'a> {
-    pub storage: &'a SysdStorageState,
-    pub volumes: &'a MemoryVolumeTable<8, 16>,
+    pub state: &'a SysdRuntimeState,
 }
 
 impl QueryProviderPort for StorageQueryProvider<'_> {
@@ -41,9 +41,11 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
+        let storage = &self.state.storage;
+        let volumes = &self.state.volumes;
         match ctx.operation_id {
             OP_STORAGE_DISK_LIST => {
-                let devs = self.storage.active_devices();
+                let devs = storage.active_devices();
                 DiskStorageQueryService::query_disk_list_into(devs, out);
                 if devs.is_empty()
                     && let Some(mut w) = out.begin_row()
@@ -53,12 +55,12 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 Ok(true)
             }
             OP_STORAGE_POOL_INSPECT => {
-                let cap = self.storage.capacity_summary();
+                let cap = storage.capacity_summary();
                 DiskStorageQueryService::query_pool_inspect_into(
-                    self.storage.blk_store.gen_epoch(),
-                    self.storage.blk_store.record_count() as u64,
+                    storage.blk_store.gen_epoch(),
+                    storage.blk_store.record_count() as u64,
                     &cap,
-                    self.storage.live_used_bytes(),
+                    storage.live_used_bytes(),
                     out,
                 );
                 Ok(true)
@@ -66,38 +68,21 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
             OP_STORAGE_GROWTH_QUERY => {
                 let window_secs =
                     read_arg_u64(ctx.wire_args, 1)?.unwrap_or(DEFAULT_GROWTH_WINDOW_SECS);
-                let snap_bytes =
-                    u64::from(self.storage.snapshot_count).saturating_mul(ABI_PAGE_BYTES as u64);
-                let entries = [
-                    StorageGrowthAttributionEntry {
-                        owner_domain_id: u32::from(DOMAIN_STORAGE),
-                        purpose_label: "state-cow",
-                        added_bytes: self.storage.live_used_bytes(),
-                        freed_bytes: 0,
-                        retained_ref_bytes: snap_bytes,
-                        attributed: true,
-                    },
-                    StorageGrowthAttributionEntry {
-                        owner_domain_id: u32::from(DOMAIN_STORAGE),
-                        purpose_label: "cache-r1",
-                        added_bytes: self.storage.r1_reclaimable_bytes,
-                        freed_bytes: 0,
-                        retained_ref_bytes: 0,
-                        attributed: true,
-                    },
-                ];
-                DiskStorageQueryService::query_storage_growth_into(&entries, window_secs, out);
+                storage.growth_ledger.query_into_table(
+                    u32::from(DOMAIN_STORAGE),
+                    storage.live_used_bytes(),
+                    u64::from(storage.snapshot_count).saturating_mul(ABI_PAGE_BYTES as u64),
+                    window_secs,
+                    out,
+                );
                 Ok(true)
             }
             OP_STORAGE_CACHE_PLAN => {
                 let older_than = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(DEFAULT_CACHE_TTL_SECS);
                 let limit_bytes =
                     read_arg_u64(ctx.wire_args, 2)?.unwrap_or(DEFAULT_CACHE_BUDGET_BYTES);
-                let reclaimable = self.storage.r1_reclaimable_bytes.min(limit_bytes);
-                out.reset_with_packed_columns(
-                    b"CACHE PLAN (storage.cache.plan)",
-                    b"METRIC\x16VALUE\x16POLICY\x10",
-                );
+                let reclaimable = storage.r1_reclaimable_bytes.min(limit_bytes);
+                out.reset_with_packed_columns(b"CACHE PLAN", b"METRIC\x16VALUE\x16POLICY\x10");
                 crate::providers::telemetry::push_kv_row(
                     out,
                     "ttl_threshold",
@@ -119,7 +104,7 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 crate::providers::telemetry::push_kv_u64(
                     out,
                     "protected_snapshots",
-                    u64::from(self.storage.snapshot_count),
+                    u64::from(storage.snapshot_count),
                     "retained",
                 );
                 Ok(true)
@@ -127,10 +112,10 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
             OP_NS_STAT => {
                 let filter_vol = read_arg_u64(ctx.wire_args, 1)?;
                 out.reset_with_packed_columns(
-                    b"NAMESPACE MOUNTS (ns.mounts.stat)",
+                    b"NAMESPACE MOUNTS",
                     b"MOUNT\x06VOL\x06TARGET\x14MODE\x06LIFETIME\x0aNS_VER\x07",
                 );
-                let ns_ver = u64::from(self.volumes.namespace_version());
+                let ns_ver = u64::from(volumes.namespace_version());
                 fn push_ns(
                     out: &mut IdlResultTable,
                     mid: u64,
@@ -145,19 +130,20 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                     }
                 }
                 let mut count = 0usize;
-                self.volumes.for_each_mount(|m| {
+                volumes.for_each_mount(|m| {
                     if filter_vol.is_some_and(|fv| fv != m.volume_ref.resource_id) {
                         return;
                     }
-                    let mode_s = match m.mode {
-                        MountAccessMode::ReadOnly => "ro",
-                        MountAccessMode::ReadWrite => "rw",
+                    let mode_s = if m.mode == MountAccessMode::ReadWrite {
+                        "rw"
+                    } else {
+                        "ro"
                     };
-                    let life_s = match m.lifetime {
-                        MountLifetime::Task => "task",
-                        MountLifetime::Session => "session",
-                        MountLifetime::Persistent => "persistent",
-                    };
+                    let life_s = crate::providers::telemetry::nth_pipe_key(
+                        "task|session|persistent",
+                        m.lifetime as usize,
+                    )
+                    .unwrap_or("session");
                     let target = if m.target_str().is_empty() {
                         "(hashed)"
                     } else {
@@ -179,7 +165,7 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 }
                 Ok(true)
             }
-            _ => crate::providers::storage_fs::handle_storage_fs_query(self.storage, ctx, out),
+            _ => crate::providers::storage_fs::handle_storage_fs_query(storage, ctx, out),
         }
     }
 }
@@ -279,6 +265,8 @@ impl T2ActionExecutorPort for DiskFormatT2Executor<'_> {
             .with_port(portal, |blk| self.storage.blk_store.format_fresh(blk))
             .ok_or(KernelErrorCode::ResourceNotFound)?;
         fmt_res?;
+        self.storage.blk_handle.media_state =
+            crate::storage::blk_transport::DiskMediaState::Recovered;
         let new_gen = self.volumes.bump_volume_after_format(1).unwrap_or(2);
         let cap = self.storage.blk_handle.total_4k_blocks();
         self.storage.snapshot_count = 0;

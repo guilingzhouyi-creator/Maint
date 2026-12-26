@@ -1,9 +1,8 @@
 //! Ring 1 exclusive Layer 2 T2 human approval modal & 50% L0 dim veil (`os-sysd-bin`, `CR3 #1`).
 
-use os_abi::ascii_fmt::copy_ascii_at;
+use crate::dispatch::reply_fmt::sha256_tagged;
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
-    SurfaceLayerDesc,
 };
 use os_abi::constants::{
     ABI_DOM_RING1_ARGS_V2, ABI_DOM_RING1_NONCE_V2, ABI_DOM_RING1_PROFILE_V2, ABI_DOM_RING1_URI_V2,
@@ -11,7 +10,6 @@ use os_abi::constants::{
     OP_STORAGE_MOUNT, SVC_APPROVAL_DECISION_APPROVE, UI_APPROVAL_CARD_HEIGHT_PX,
     UI_APPROVAL_CARD_WIDTH_PX,
 };
-use os_abi::crypto::{Sha256, sha256_one_block};
 use os_abi::display_abi::DirtyRect;
 use os_abi::native_bus::ApprovalAuthority;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
@@ -29,24 +27,14 @@ use crate::SysdRuntimeState;
 use crate::boot::services::{PowerHaltT2Executor, StorageMountHandler};
 use crate::providers::storage_query::DiskFormatT2Executor;
 
-fn t2_uri_sha256(domain_id: u16, operation_id: u32) -> [u8; 32] {
-    let mut pre = [0u8; 15];
-    pre[0..9].copy_from_slice(ABI_DOM_RING1_URI_V2);
-    pre[9..11].copy_from_slice(&domain_id.to_le_bytes());
-    pre[11..15].copy_from_slice(&operation_id.to_le_bytes());
-    sha256_one_block(&pre)
-}
-
 impl SysdRuntimeState {
     fn derive_hw_nonce(&mut self, lo: u32, hi: u32, tick: u64) -> [u8; 16] {
         self.nonce_counter = self.nonce_counter.saturating_add(1);
-        let mut pre = [0u8; 41];
-        pre[0..17].copy_from_slice(ABI_DOM_RING1_NONCE_V2);
-        pre[17..21].copy_from_slice(&lo.to_le_bytes());
-        pre[21..25].copy_from_slice(&hi.to_le_bytes());
-        pre[25..33].copy_from_slice(&tick.to_le_bytes());
-        pre[33..41].copy_from_slice(&self.nonce_counter.to_le_bytes());
-        let d = sha256_one_block(&pre);
+        let a = (u64::from(lo) | (u64::from(hi) << 32)).to_le_bytes();
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&tick.to_le_bytes());
+        b[8..].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        let d = sha256_tagged(ABI_DOM_RING1_NONCE_V2, &a, &b);
         let mut out = [0u8; 16];
         out.copy_from_slice(&d[..16]);
         out
@@ -64,24 +52,25 @@ impl SysdRuntimeState {
         wire_args: &[u8],
         policy_epoch: u64,
         now_tick: u64,
+        ttl_ticks: u64,
     ) -> Option<DirtyRect> {
         let nonce = self.derive_hw_nonce(hdr.session_entropy_lo, hdr.session_entropy_hi, now_tick);
-        let uri_sha = t2_uri_sha256(domain_id, operation_id);
-        let mut ah = Sha256::new();
-        ah.update(ABI_DOM_RING1_ARGS_V2);
-        ah.update(wire_args);
-        let args_sha = ah.finalize();
-        let mut ppre = [0u8; 25];
-        ppre[0..13].copy_from_slice(ABI_DOM_RING1_PROFILE_V2);
-        ppre[13..21].copy_from_slice(&policy_epoch.to_le_bytes());
-        ppre[21..25].copy_from_slice(&peer.session_id.to_le_bytes());
-        let profile_sha = sha256_one_block(&ppre);
+        let uri_sha = sha256_tagged(
+            ABI_DOM_RING1_URI_V2,
+            &domain_id.to_le_bytes(),
+            &operation_id.to_le_bytes(),
+        );
+        let args_sha = sha256_tagged(ABI_DOM_RING1_ARGS_V2, wire_args, &[]);
+        let profile_sha = sha256_tagged(
+            ABI_DOM_RING1_PROFILE_V2,
+            &policy_epoch.to_le_bytes(),
+            &peer.session_id.to_le_bytes(),
+        );
 
-        let ttl_secs = self.platform_config.t2_modal_ttl_secs;
-        let intent_ttl = if ttl_secs == 0 {
+        let intent_ttl = if ttl_ticks == 0 {
             u64::MAX / 4
         } else {
-            u64::from(ttl_secs).saturating_mul(4_000_000_000)
+            ttl_ticks
         };
         let intent = self
             .approvals
@@ -124,25 +113,16 @@ impl SysdRuntimeState {
             width: UI_APPROVAL_CARD_WIDTH_PX.min(fb_w),
             height: UI_APPROVAL_CARD_HEIGHT_PX.min(fb_h),
         };
-        let l2 = SurfaceLayerDesc {
-            magic: 0,
-            abi_version: 0,
-            z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
-            visible: 1,
-            surface_id: 2,
-            owner_domain_id: u32::from(DOMAIN_GOV),
-            clip_rect: card,
-            shm_va_or_phys: hdr.portal_user_va,
-            width: hdr.fb_width,
-            height: hdr.fb_height,
-            stride_pixels: hdr.fb_stride_pixels,
-            pixel_format: hdr.pixel_format,
-            flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
-            generation: intent.approval_id,
-            reserved0: 0,
-            crc32c: 0,
-        }
-        .seal();
+        let l2 = Self::make_layer_desc(
+            *hdr,
+            2,
+            u32::from(DOMAIN_GOV),
+            CompositorLayerKind::Layer2TrustedApproval,
+            card,
+            (hdr.fb_width, hdr.fb_height),
+            SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
+            intent.approval_id,
+        );
         let _ = self.compositor.scene_mut().upsert_layer(l2);
         self.compositor.record_l2_approval_occlusion();
         Some(card)
@@ -175,10 +155,10 @@ impl SysdRuntimeState {
             modal_tick,
         );
         let mut decided_permit_id = None;
-        let mut reply_buf = [0u8; 128];
-        let reply_len: usize;
+        let mut msg_outcome = None;
         let mut reply_status = 0u16;
         let mut table_written = false;
+        let mut static_notice: &[u8] = b"RING1 T2 DENIED BY HUMAN SUPERVISOR";
         if let Ok(permit) = verified
             && resp.decision == SVC_APPROVAL_DECISION_APPROVE
         {
@@ -236,22 +216,24 @@ impl SysdRuntimeState {
             match exec_res {
                 Ok(ServiceDispatchOutcome::Message { buf, len })
                 | Ok(ServiceDispatchOutcome::CommittedMessage { buf, len }) => {
-                    reply_len = usize::from(len).min(reply_buf.len());
-                    reply_buf[..reply_len].copy_from_slice(&buf[..reply_len]);
+                    msg_outcome = Some((buf, len));
                 }
                 Ok(ServiceDispatchOutcome::TableWritten) => {
                     table_written = true;
-                    reply_len = copy_ascii_at(&mut reply_buf, 0, "RING1 T2 APPROVED AND EXECUTED");
+                    static_notice = b"RING1 T2 APPROVED AND EXECUTED";
                 }
                 Err(err) => {
                     reply_status = err.as_u16();
-                    reply_len = copy_ascii_at(&mut reply_buf, 0, err.default_hint());
+                    static_notice = err.default_hint().as_bytes();
                 }
             }
         } else {
             reply_status = os_abi::error::KernelErrorCode::PermissionDenied.as_u16();
-            reply_len = copy_ascii_at(&mut reply_buf, 0, "RING1 T2 DENIED BY HUMAN SUPERVISOR");
         }
+        let notice: &[u8] = match &msg_outcome {
+            Some((buf, len)) => &buf[..usize::from(*len).min(buf.len())],
+            None => static_notice,
+        };
         self.finalize_t2_reply(
             portal,
             hdr,
@@ -262,7 +244,7 @@ impl SysdRuntimeState {
             req_seq,
             domain_id,
             table_written,
-            &reply_buf[..reply_len],
+            notice,
             decided_permit_id.unwrap_or(0),
         );
         decided_permit_id
@@ -285,6 +267,8 @@ impl SysdRuntimeState {
     ) -> bool {
         let hdr = *portal.header();
         let now_tick = user_monotonic_ticks();
+        let ttl_ticks =
+            u64::from(self.config.platform.t2_modal_ttl_secs).saturating_mul(4_000_000_000);
         let Some(card) = self.stage_t2_approval_intent(
             &hdr,
             peer,
@@ -293,6 +277,7 @@ impl SysdRuntimeState {
             wire_args,
             policy_epoch,
             now_tick,
+            ttl_ticks,
         ) else {
             return false;
         };
@@ -307,14 +292,9 @@ impl SysdRuntimeState {
             true,
             full,
         );
+        self.broadcast_appearance_to_clients(portal, hdr);
         self.publish_compositor_leases(portal, true);
         self.render_t2_modal_overlay(portal, &hdr, domain_id, operation_id, card);
-        let ttl_secs = self.platform_config.t2_modal_ttl_secs;
-        let ttl_ticks = if ttl_secs == 0 {
-            0
-        } else {
-            u64::from(ttl_secs).saturating_mul(4_000_000_000)
-        };
         self.pending_modal.arm(
             caller_slot,
             caller_gen,
@@ -373,16 +353,22 @@ impl SysdRuntimeState {
         if self.pending_modal.deadline_tick != u64::MAX
             && now_tick >= self.pending_modal.deadline_tick
         {
-            let snap = self.pending_modal;
+            let (slot, gen_id, pid, rseq, dom) = (
+                self.pending_modal.caller_slot,
+                self.pending_modal.caller_generation,
+                self.pending_modal.peer.caller_pid,
+                self.pending_modal.req_seq,
+                self.pending_modal.domain_id,
+            );
             self.finalize_t2_reply(
                 portal,
                 hdr,
-                snap.caller_slot,
-                snap.caller_generation,
-                snap.peer.caller_pid,
+                slot,
+                gen_id,
+                pid,
                 os_abi::error::KernelErrorCode::PermissionDenied.as_u16(),
-                snap.req_seq,
-                snap.domain_id,
+                rseq,
+                dom,
                 false,
                 b"RING1 T2 APPROVAL TIMED OUT",
                 0,

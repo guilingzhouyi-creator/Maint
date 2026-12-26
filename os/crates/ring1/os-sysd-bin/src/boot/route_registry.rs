@@ -1,7 +1,7 @@
 //! Declarative Ring 1 route tables, compile-time completeness invariants, and IDL catalog
 //! inspection provider (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, `<= 450` lines).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_hex32_upper};
+use os_abi::ascii_fmt::{copy_ascii_at, write_hex32_upper, write_u64_dec};
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
     DOMAIN_IDL_REGISTRY, DOMAIN_INPUT, DOMAIN_MEMORY, DOMAIN_NS, DOMAIN_PROCMGR, DOMAIN_RESCUE,
@@ -12,17 +12,17 @@ use os_abi::constants::{
     OP_DEVMGR_DRV_LIST, OP_DEVMGR_PROBE, OP_DEVMGR_QUARANTINE, OP_DEVMGR_TREE,
     OP_FW_TELEMETRY_READ, OP_GOV_APPROVAL_DECIDE, OP_GOV_APPROVAL_LIST, OP_GOV_AUDIT_TAIL,
     OP_GOV_DIAG_LOG, OP_GOV_INSPECT, OP_GOV_NOTIFY_DISMISS, OP_GOV_NOTIFY_LIST,
-    OP_GOV_SETTINGS_GET, OP_GOV_SETTINGS_RESET, OP_GOV_SETTINGS_SET, OP_IDL_SCHEMA_INSPECT,
-    OP_IDL_SCHEMA_LIST, OP_INPUT_DEVICE_STAT, OP_NS_STAT, OP_NS_WORKSPACE_ACTIVATE,
-    OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_MONITOR, OP_PROCMGR_MEM_STATS, OP_PROCMGR_PROC_INSPECT,
-    OP_PROCMGR_PROC_TERMINATE, OP_PROCMGR_SCHED_POLICY, OP_PROCMGR_SCHED_STATS,
-    OP_PROCMGR_SESSION_CLOSE_CLIENT, OP_PROCMGR_SESSION_ENTER_DESKTOP,
-    OP_PROCMGR_SESSION_LAUNCH_CONSOLE, OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS,
-    OP_RESCUE_DIAG, OP_STORAGE_CACHE_PLAN, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE,
-    OP_STORAGE_DISK_FORMAT, OP_STORAGE_DISK_LIST, OP_STORAGE_DISK_PARTITIONS,
-    OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST, OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT,
-    OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT, OP_STORAGE_UNMOUNT,
-    OP_STORAGE_WRITE_NEW_VERSION,
+    OP_GOV_SETTINGS_APPEARANCE, OP_GOV_SETTINGS_GET, OP_GOV_SETTINGS_RESET, OP_GOV_SETTINGS_SET,
+    OP_GOV_SETTINGS_UX, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_INPUT_DEVICE_STAT,
+    OP_NS_STAT, OP_NS_WORKSPACE_ACTIVATE, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_MONITOR,
+    OP_PROCMGR_MEM_STATS, OP_PROCMGR_PROC_INSPECT, OP_PROCMGR_PROC_TERMINATE,
+    OP_PROCMGR_SCHED_POLICY, OP_PROCMGR_SCHED_STATS, OP_PROCMGR_SESSION_CLOSE_CLIENT,
+    OP_PROCMGR_SESSION_ENTER_DESKTOP, OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
+    OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS, OP_RESCUE_DIAG,
+    OP_STORAGE_CACHE_PLAN, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_FORMAT,
+    OP_STORAGE_DISK_LIST, OP_STORAGE_DISK_PARTITIONS, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST,
+    OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT, OP_STORAGE_READ, OP_STORAGE_RENAME,
+    OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT, OP_STORAGE_UNMOUNT, OP_STORAGE_WRITE_NEW_VERSION,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTable;
@@ -110,6 +110,8 @@ pub const CORE_HANDLER_ROUTES: &[(u16, u32, u8)] = &[
     (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_BAR, 5),
     (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_CONFIG, 5),
     (DOMAIN_GOV, OP_GOV_SETTINGS_SET, 6),
+    (DOMAIN_GOV, OP_GOV_SETTINGS_APPEARANCE, 6),
+    (DOMAIN_GOV, OP_GOV_SETTINGS_UX, 6),
     (DOMAIN_GOV, OP_GOV_SETTINGS_RESET, 6),
     (DOMAIN_DEVMGR, OP_DEVMGR_BIND, 6),
     (DOMAIN_DEVMGR, OP_DEVMGR_QUARANTINE, 6),
@@ -246,8 +248,7 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         if ctx.operation_id != OP_IDL_SCHEMA_INSPECT {
             return Ok(false);
         }
-        let verb = crate::boot::services::read_arg_str(ctx.wire_args, 1)?
-            .ok_or(KernelErrorCode::InvalidField)?;
+        let verb = crate::boot::services::read_req_str(ctx.wire_args, 1)?;
         let c = self
             .registry
             .lookup_by_name(verb)
@@ -263,11 +264,11 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         );
         let mut sha_buf = [0u8; 32];
         let sp = crate::boot::services::write_hex_bytes(&mut sha_buf, 0, &c.schema_sha256[..12]);
-        let mut w = crate::boot::services::MsgWriter::new();
-        w.s("d").u(u64::from(c.domain_id)).s(":0x");
-        let mut hbuf = [0u8; 8];
-        let hp = write_hex32_upper(&mut hbuf, 0, c.operation_id);
-        w.s(str_from_fixed(&hbuf, hp));
+        let mut rbuf = [0u8; 24];
+        let rp = copy_ascii_at(&mut rbuf, 0, "d");
+        let rp = write_u64_dec(&mut rbuf, rp, u64::from(c.domain_id));
+        let rp = copy_ascii_at(&mut rbuf, rp, ":0x");
+        let rp = write_hex32_upper(&mut rbuf, rp, c.operation_id);
         use crate::providers::telemetry::{push_kv_hex32, push_kv_text_packed, push_kv_u64_packed};
         push_kv_text_packed(
             out,
@@ -275,7 +276,7 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
             "verb|route_id|schema_sha256",
             &[
                 c.name_str(),
-                str_from_fixed(w.bytes(), w.bytes().len()),
+                str_from_fixed(&rbuf, rp),
                 str_from_fixed(&sha_buf, sp),
             ],
         );

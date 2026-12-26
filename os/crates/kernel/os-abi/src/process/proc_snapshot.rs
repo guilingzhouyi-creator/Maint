@@ -345,15 +345,22 @@ impl KernelProcessTableSnapshot {
         odd
     }
 
+    /// Write 8 pre-packed `u64` words directly into snapshot slot `idx` (0 `ProcessSnapshotEntry` staging).
+    #[inline(never)]
+    pub fn write_slot_words(&self, idx: usize, words: &[u64; 8]) {
+        if idx < PROC_SNAPSHOT_MAX_ENTRIES {
+            let mut wi = 0usize;
+            while wi < 8 {
+                self.slots[idx].words[wi].store(words[wi], Ordering::Relaxed);
+                wi += 1;
+            }
+        }
+    }
+
     /// Write one 64-byte process snapshot entry directly into slot `idx` (0 stack staging).
     #[inline(never)]
     pub fn write_slot_entry(&self, idx: usize, entry: &ProcessSnapshotEntry) {
-        if idx < PROC_SNAPSHOT_MAX_ENTRIES {
-            let words = entry.to_words();
-            for (wi, &val) in words.iter().enumerate() {
-                self.slots[idx].words[wi].store(val, Ordering::Relaxed);
-            }
-        }
+        self.write_slot_words(idx, &entry.to_words());
     }
 
     /// Complete a Ring 0 seqlock write transaction, publishing header counters and even `seq`.
@@ -376,40 +383,53 @@ impl KernelProcessTableSnapshot {
         self.seq.store(odd_seq.wrapping_add(1), Ordering::Release);
     }
 
-    /// Zero-syscall bounded seqlock reader usable from hardware-RO Ring 1/Ring 2 pages.
+    /// Zero-syscall bounded seqlock reader directly into `dst` (zero 536 B stack return copy).
     #[must_use]
-    pub fn read_consistent(&self) -> Option<ProcessTableView> {
+    pub fn read_consistent_into(&self, dst: &mut ProcessTableView) -> bool {
         for _ in 0..4 {
             let s0 = self.seq.load(Ordering::Acquire);
             if s0 == 0 || (s0 & 1) != 0 {
                 if s0 == 0 {
-                    return None;
+                    return false;
                 }
                 core::hint::spin_loop();
                 continue;
             }
             let count =
                 (self.entry_count.load(Ordering::Relaxed) as usize).min(PROC_SNAPSHOT_MAX_ENTRIES);
-            let mut out = ProcessTableView {
-                seq: s0,
-                entry_count: count as u8,
-                active_slot: self.active_slot.load(Ordering::Relaxed) as u8,
-                focused_slot: self.focused_slot.load(Ordering::Relaxed) as u8,
-                total_ticks: self.total_ticks.load(Ordering::Relaxed),
-                entries: [ProcessSnapshotEntry::EMPTY; PROC_SNAPSHOT_MAX_ENTRIES],
-            };
-            for idx in 0..count {
+            let active = self.active_slot.load(Ordering::Relaxed) as u8;
+            let focused = self.focused_slot.load(Ordering::Relaxed) as u8;
+            let ticks = self.total_ticks.load(Ordering::Relaxed);
+            let mut tmp = [ProcessSnapshotEntry::EMPTY; PROC_SNAPSHOT_MAX_ENTRIES];
+            let mut idx = 0usize;
+            while idx < count {
                 let mut words = [0u64; 8];
-                for (wi, w) in words.iter_mut().enumerate() {
-                    *w = self.slots[idx].words[wi].load(Ordering::Relaxed);
+                let mut wi = 0usize;
+                while wi < 8 {
+                    words[wi] = self.slots[idx].words[wi].load(Ordering::Relaxed);
+                    wi += 1;
                 }
-                out.entries[idx] = ProcessSnapshotEntry::from_words(words);
+                tmp[idx] = ProcessSnapshotEntry::from_words(words);
+                idx += 1;
             }
             let s1 = self.seq.load(Ordering::Acquire);
             if s0 == s1 {
-                return Some(out);
+                dst.seq = s0;
+                dst.entry_count = count as u8;
+                dst.active_slot = active;
+                dst.focused_slot = focused;
+                dst.total_ticks = ticks;
+                dst.entries = tmp;
+                return true;
             }
         }
-        None
+        false
+    }
+
+    /// Zero-syscall bounded seqlock reader usable from hardware-RO Ring 1/Ring 2 pages.
+    #[must_use]
+    pub fn read_consistent(&self) -> Option<ProcessTableView> {
+        let mut out = ProcessTableView::EMPTY;
+        self.read_consistent_into(&mut out).then_some(out)
     }
 }

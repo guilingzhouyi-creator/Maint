@@ -345,7 +345,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
         ),
         ro(
             "storage.pool.inspect",
-            "Storage pool health & S0",
+            "Storage pool health & layout",
             DOMAIN_STORAGE,
             OP_STORAGE_POOL_INSPECT,
             NativeOpKind::Read,

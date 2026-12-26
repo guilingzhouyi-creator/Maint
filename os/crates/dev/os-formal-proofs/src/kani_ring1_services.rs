@@ -9,7 +9,9 @@ use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlOpContract, IdlParamSpec, IdlPrimitiveType};
 use os_abi::native_bus::{ObjectId, ObjectVersion};
 use os_abi::operation_abi::CatalogEntryState;
-use os_console::console::{ConsoleParseErrorKind, parse_typed_command, scan_forbidden_chars};
+use os_console::parse::command::{
+    ConsoleParseErrorKind, parse_typed_command, scan_forbidden_chars,
+};
 use os_svc_storage::contract::{StoragePurposeCap, StoragePurposeId};
 use os_svc_storage::pool::{
     BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
@@ -223,8 +225,13 @@ fn stub_unused_flag_parser(_raw: &str) -> Option<u64> {
 
 #[kani::proof]
 #[kani::unwind(18)]
-#[kani::stub(os_console::console::parse_duration_secs, stub_unused_flag_parser)]
-#[kani::stub(os_console::console::parse_byte_size, stub_unused_flag_parser)]
+// ALLOW_REASON: This harness isolates shell-metachar and duplicate-flag rejection; duration parser is unreachable.
+#[kani::stub(
+    os_console::parse::command::parse_duration_secs,
+    stub_unused_flag_parser
+)]
+// ALLOW_REASON: This harness isolates shell-metachar and duplicate-flag rejection; byte-size parser is unreachable.
+#[kani::stub(os_console::parse::command::parse_byte_size, stub_unused_flag_parser)]
 fn kani_console_shell_metachar_and_dup_flag_zero_dispatch() {
     const CASES: [&str; 7] = [
         "g.p |", "g.p ;", "g.p &", "g.p `", "g.p >", "g.p <", "g.p $",

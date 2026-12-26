@@ -273,7 +273,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         Some(&mut self.cells[base..(base + vc).min(CELLS)])
     }
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn put_cell(&mut self, vis_row: usize, col: usize, glyph: u16, fg: u8, bg: u8, attr: u8) {
         let new_cell = PackedCell::new(glyph, fg, bg, attr);
         if let Some(slot) = self.row_cells_mut(vis_row).and_then(|r| r.get_mut(col))
@@ -310,6 +310,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
     }
 
     /// Write a UTF-8 string starting at `(vis_row, start_col)`, marking ONLY changed cells dirty.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn write_str_at(
         &mut self,
         vis_row: usize,
@@ -368,6 +369,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
     }
 
     /// Clear `from_col..visible_cols` to spaces using `bg`, marking ONLY changed cells dirty.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn clear_row_tail(&mut self, vis_row: usize, from_col: usize, bg: u8) {
         let is_status = self.is_status_bar_row(vis_row);
         let phys = (usize::from(self.ring_top) + vis_row) % ROWS;

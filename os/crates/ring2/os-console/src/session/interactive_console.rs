@@ -30,9 +30,8 @@ use os_user_procmgr::UserProcessManager;
 
 use crate::completion::draft_drawer::{ActiveDrawer, DraftState};
 use crate::completion::schema_complete::{CompletionKind, CompletionPlan};
-use crate::completion::syntax_predict::{
-    PredictionViewMode, compute_predictions_in_session_profile,
-};
+use crate::completion::syntax_predict::{PredictionViewMode, compute_predictions};
+use crate::render::appearance_bind::ConsoleAppearanceState;
 use crate::render::history_archive::ColdHistoryArchive;
 use crate::render::history_fold::CommandFoldIndex;
 use crate::render::scrollback::ScrollbackRing;
@@ -57,6 +56,7 @@ pub struct InteractiveConsole<
     pub cold_history: ColdHistoryArchive,
     pub fold_index: CommandFoldIndex<64>,
     pub theme: ClientPalette,
+    pub appearance: ConsoleAppearanceState,
     pub history: ConsoleHistory<16>,
     pub stream_consumer: StreamOutputConsumer,
     pub predict_mode: PredictionViewMode,
@@ -96,6 +96,7 @@ pub struct InteractiveConsole<
     pub(crate) prompt_dirty: bool,
     pub(crate) abs_line_counter: u64,
     pub(crate) is_windowed: bool,
+    pub(crate) status_bar_anim: crate::session::status_bar_anim::StatusBarAssemblyAnim,
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
@@ -134,9 +135,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.theme.pad_x_px,
             self.theme.pad_y_px,
         );
-        let vr = self.grid.visible_rows();
-        self.grid
-            .set_reserved_bottom_rows(if vr >= 6 { 2 } else { u8::from(vr >= 4) });
+        self.status_bar_anim.complete_immediately();
+        self.apply_bottom_bar_reservation();
         self.switch_session_ref(scope, catalog)?;
         self.reset_fullscreen_header();
         Ok(())
@@ -335,31 +335,18 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 return ConsoleLoopEvent::NoOp;
             }
             let n = {
-                let desktop_alive = self.last_fast_status.desktop_alive();
-                let is_windowed = self.is_windowed;
-                let dev_profile = self.dev_profile_active();
+                let access = self.access_context();
                 let Self {
                     draft,
                     catalog,
                     history,
                     completion_scratch,
-                    principal_max_tier,
-                    held_rights,
                     ..
                 } = self;
                 let pred = if completion_scratch.kind == CompletionKind::Verb
                     && let Some(cat) = catalog.as_ref()
                 {
-                    compute_predictions_in_session_profile(
-                        draft.as_str(),
-                        cat,
-                        history,
-                        *principal_max_tier,
-                        *held_rights,
-                        desktop_alive,
-                        is_windowed,
-                        dev_profile,
-                    )
+                    compute_predictions(draft.as_str(), cat, history, access)
                 } else {
                     crate::completion::syntax_predict::PredictionResult::empty()
                 };

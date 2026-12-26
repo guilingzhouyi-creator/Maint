@@ -119,32 +119,15 @@ impl DirtyRect {
     }
 
     /// Clip this rectangle cleanly against `(max_w, max_h)` without overflow.
+    #[inline]
     #[must_use]
     pub const fn clip(self, max_w: u16, max_h: u16) -> Self {
-        if self.is_empty() || self.x >= max_w || self.y >= max_h {
-            return Self {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            };
-        }
-        let avail_w = max_w - self.x;
-        let avail_h = max_h - self.y;
-        Self {
-            x: self.x,
-            y: self.y,
-            width: if self.width < avail_w {
-                self.width
-            } else {
-                avail_w
-            },
-            height: if self.height < avail_h {
-                self.height
-            } else {
-                avail_h
-            },
-        }
+        self.intersect(Self {
+            x: 0,
+            y: 0,
+            width: max_w,
+            height: max_h,
+        })
     }
 
     /// Exact intersection of two rectangles (empty if disjoint).
@@ -153,19 +136,18 @@ impl DirtyRect {
     pub const fn intersect(self, other: Self) -> Self {
         let x0 = if self.x > other.x { self.x } else { other.x } as u32;
         let y0 = if self.y > other.y { self.y } else { other.y } as u32;
-        let sr = self.right();
-        let or = other.right();
-        let x1 = if sr < or { sr } else { or };
-        let sb = self.bottom();
-        let ob = other.bottom();
-        let y1 = if sb < ob { sb } else { ob };
+        let x1 = if self.right() < other.right() {
+            self.right()
+        } else {
+            other.right()
+        };
+        let y1 = if self.bottom() < other.bottom() {
+            self.bottom()
+        } else {
+            other.bottom()
+        };
         if x1 <= x0 || y1 <= y0 {
-            return Self {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            };
+            return Self::ZERO;
         }
         Self {
             x: x0 as u16,

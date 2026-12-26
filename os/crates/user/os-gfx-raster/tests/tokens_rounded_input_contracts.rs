@@ -1,0 +1,163 @@
+//! Contracts for P2/P3 `os-gfx-raster` primitives:
+//! - Unified 5-preset `THEME_TOKENS` SSOT & Layer 1/Layer 2 isolation (`verify_token_isolation`)
+//! - `blend_or_fill_rect_band` honoring `BackdropMaterial::Solid` vs `Acrylic`/`LiquidGlass`
+//! - `4x4` integer SDF rounded corners (`0|4|8|12`) + focused/blurred Specular Rim
+//! - `4px` pointer drag deadzone, `150ms` scroll lock cooldown, CJK IME guard, nested border strip
+
+use os_abi::appearance_abi::BackdropMaterial;
+use os_abi::color_abi::{ConsoleThemePreset, PAL_BG, rgb_manhattan_distance};
+use os_abi::constants::UI_PIXEL_FMT_BGRX8888;
+use os_abi::display_abi::{DirtyRect, encode_pixel};
+use os_gfx_raster::{
+    ImeCompositionGuard, POINTER_DRAG_DEADZONE_PX, PointerDeadzoneFilter, SCROLL_LOCK_COOLDOWN_MS,
+    ScrollLockGuard, THEME_TOKENS, apply_rounded_corners_band, blend_or_fill_rect_band,
+    client_palette_by_preset, corner_alpha_q8, draw_specular_rim_band, normalize_corner_radius,
+    strip_nested_border_rect, theme_tokens_by_id, verify_token_isolation,
+};
+
+#[test]
+fn theme_tokens_five_presets_isolated_and_wcag_readable() {
+    assert_eq!(THEME_TOKENS.len(), 5);
+    for id in 0u16..5 {
+        let tok = theme_tokens_by_id(id);
+        let preset_opt = ConsoleThemePreset::from_u16(id);
+        assert!(preset_opt.is_some(), "preset {id} must decode");
+        let Some(preset) = preset_opt else {
+            return;
+        };
+        let trusted = os_gfx_raster::trusted_palette_by_preset(preset);
+        assert!(verify_token_isolation(tok, &trusted.colors));
+        let pal = client_palette_by_preset(preset);
+        assert_eq!(tok.surface1, pal.color(PAL_BG));
+        assert!(
+            rgb_manhattan_distance(tok.fg_primary, tok.surface1) >= 240,
+            "preset {id} fg/bg contrast too low"
+        );
+        assert!(
+            rgb_manhattan_distance(tok.fg_muted, tok.surface1) >= 150,
+            "preset {id} muted/bg contrast too low"
+        );
+    }
+    // Unknown IDs fail-closed to SlateDark (preset 0).
+    assert_eq!(theme_tokens_by_id(99).surface0, THEME_TOKENS[0].surface0);
+}
+
+#[test]
+fn rounded_sdf_corners_specular_rim_and_blend_band_contracts() {
+    assert_eq!(normalize_corner_radius(0), 0);
+    assert_eq!(normalize_corner_radius(4), 4);
+    assert_eq!(normalize_corner_radius(7), 4);
+    assert_eq!(normalize_corner_radius(8), 8);
+    assert_eq!(normalize_corner_radius(12), 12);
+    assert_eq!(normalize_corner_radius(20), 12);
+
+    // Outer corner pixel (0,0) is completely outside; inner corner pixel (r-1,r-1) is inside.
+    for r in [4u8, 8, 12] {
+        assert_eq!(corner_alpha_q8(0, 0, r), 0);
+        assert_eq!(corner_alpha_q8((r - 1) as usize, (r - 1) as usize, r), 255);
+    }
+
+    let w = 64usize;
+    let h = 48usize;
+    let bg = encode_pixel(0x0010_2030, UI_PIXEL_FMT_BGRX8888);
+    let inner = encode_pixel(0x0030_4050, UI_PIXEL_FMT_BGRX8888);
+    let rim = encode_pixel(0x0080_C0FF, UI_PIXEL_FMT_BGRX8888);
+    let rect = DirtyRect {
+        x: 0,
+        y: 0,
+        width: w as u16,
+        height: h as u16,
+    };
+
+    let mut fb_focus = vec![inner; w * h];
+    let mut fb_blur = vec![inner; w * h];
+    draw_specular_rim_band(&mut fb_focus, w, 0, h as u16, rect, 8, 1, rim, true);
+    draw_specular_rim_band(&mut fb_blur, w, 0, h as u16, rect, 8, 1, rim, false);
+    // Focused rim must be visibly brighter than blurred rim at (x=16, y=1).
+    assert_ne!(fb_focus[w + 16], inner);
+    assert_ne!(fb_focus[w + 16], fb_blur[w + 16]);
+    // Inset corners at (x=0, y=1) remain untouched by specular rim.
+    assert_eq!(fb_focus[w], inner);
+
+    apply_rounded_corners_band(&mut fb_focus, w, 0, h as u16, rect, 8, bg);
+    assert_eq!(fb_focus[0], bg);
+    assert_eq!(fb_focus[w - 1], bg);
+    assert_eq!(fb_focus[(h - 1) * w], bg);
+    assert_eq!(fb_focus[h * w - 1], bg);
+
+    // Solid material always overwrites opaquely even if opacity < 1000.
+    let mut fb_solid = vec![bg; w * h];
+    blend_or_fill_rect_band(
+        &mut fb_solid,
+        w,
+        0,
+        h as u16,
+        rect,
+        inner,
+        BackdropMaterial::Solid,
+        700,
+        2,
+    );
+    assert_eq!(fb_solid[w * 10 + 10], inner);
+
+    // Translucent Acrylic blends toward tint over existing surface pixels.
+    let mut fb_glass = vec![bg; w * h];
+    blend_or_fill_rect_band(
+        &mut fb_glass,
+        w,
+        0,
+        h as u16,
+        rect,
+        inner,
+        BackdropMaterial::Acrylic,
+        750,
+        2,
+    );
+    assert_ne!(fb_glass[w * 10 + 10], bg);
+    assert_ne!(fb_glass[w * 10 + 10], inner);
+}
+
+#[test]
+fn input_ux_deadzone_scroll_lock_ime_and_nested_border_contracts() {
+    assert_eq!(POINTER_DRAG_DEADZONE_PX, 4);
+    assert_eq!(SCROLL_LOCK_COOLDOWN_MS, 150);
+
+    let mut dz = PointerDeadzoneFilter::ZERO;
+    dz.on_press(100, 100);
+    assert!(!dz.on_move(103, 102));
+    assert!(!dz.is_dragging());
+    assert!(dz.on_move(104, 100));
+    assert!(dz.is_dragging());
+    assert!(dz.on_release());
+    assert!(!dz.is_dragging());
+
+    let mut sl = ScrollLockGuard::ZERO;
+    assert!(!sl.is_locked(100, 150));
+    sl.record_scroll(1_000);
+    assert!(sl.is_locked(1_149, 150));
+    assert!(!sl.is_locked(1_150, 150));
+    sl.expire_if_elapsed(1_150, 150);
+    assert!(!sl.is_locked(1_150, 150));
+
+    let mut ime = ImeCompositionGuard::ZERO;
+    assert!(!ime.suppresses_shortcuts());
+    ime.begin_or_update(3);
+    assert!(ime.suppresses_shortcuts());
+    assert_eq!(ime.preedit_chars(), 3);
+    ime.commit_or_cancel();
+    assert!(!ime.suppresses_shortcuts());
+
+    let stripped = strip_nested_border_rect(
+        DirtyRect {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 60,
+        },
+        2,
+    );
+    assert_eq!(stripped.x, 12);
+    assert_eq!(stripped.y, 22);
+    assert_eq!(stripped.width, 96);
+    assert_eq!(stripped.height, 56);
+}

@@ -15,6 +15,7 @@ pub mod auth;
 pub mod dispatcher;
 #[cfg(feature = "pkg-txn")]
 pub mod pkg_txn;
+pub mod pkg_txn_static;
 
 pub use auth::{MAX_AUTH_FAILURES, OfflineRescueAuth, compute_challenge_response};
 pub use dispatcher::{RescueBackendPort, RescueHealthSummary, RescueSession};
@@ -22,4 +23,8 @@ pub use dispatcher::{RescueBackendPort, RescueHealthSummary, RescueSession};
 pub use pkg_txn::{
     DiskGrowthAttributionLedger, GrowthSample, ImmutablePkgStore, PkgInstallSpec,
     PkgUninstallReport,
+};
+pub use pkg_txn_static::{
+    FixedLabel32, StaticGrowthSample, StaticPkgSpec, StaticUninstallReport, ZeroAllocGrowthLedger,
+    ZeroAllocPkgStore,
 };

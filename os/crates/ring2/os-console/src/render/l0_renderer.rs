@@ -13,7 +13,7 @@ use os_abi::units::ByteFormatStyle;
 use os_gfx_raster::{
     coalesce_dirty_rects as abi_coalesce, coalesce_dirty_rects_exact as abi_coalesce_exact,
     erase_rect_band, rasterize_packed_grid_band, rasterize_scrollbar_band, slate_dark_palette,
-    viewport_row_y_bounds_scaled,
+    viewport_row_y_bounds,
 };
 use os_user_procmgr::UserProcessManager;
 
@@ -39,7 +39,7 @@ pub fn coalesce_dirty_rects_exact(src: &[DirtyRect], out: &mut [DirtyRect]) -> u
 // ALLOW_REASON: bare-metal band scheduler forwards scalar viewport bounds without heap structs.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
-pub fn next_dirty_band_span_scaled(
+pub fn next_dirty_band_span(
     dirty_rows: DirtyRowMask128,
     visible_rows: usize,
     has_status_bar: bool,
@@ -56,7 +56,7 @@ pub fn next_dirty_band_span_scaled(
     let mut next_y = u16::MAX;
     let mut m = dirty_rows;
     while let Some(r) = m.pop_next() {
-        let (ry0, ry1, _) = viewport_row_y_bounds_scaled(
+        let (ry0, ry1, _) = viewport_row_y_bounds(
             r,
             visible_rows,
             has_status_bar,
@@ -75,32 +75,6 @@ pub fn next_dirty_band_span_scaled(
         }
     }
     (next_y < fb_height).then(|| (next_y, band_h.min(fb_height - next_y)))
-}
-
-// ALLOW_REASON: bare-metal band scheduler forwards scalar viewport bounds without heap structs.
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn next_dirty_band_span(
-    dirty_rows: DirtyRowMask128,
-    visible_rows: usize,
-    has_status_bar: bool,
-    pad_y: u16,
-    after_y: u16,
-    band_h: u16,
-    fb_height: u16,
-    sb_op: ScrollbarDrawOp,
-) -> Option<(u16, u16)> {
-    next_dirty_band_span_scaled(
-        dirty_rows,
-        visible_rows,
-        has_status_bar,
-        pad_y,
-        after_y,
-        band_h,
-        fb_height,
-        sb_op,
-        ConsoleCellMetrics::SCALE_1X,
-    )
 }
 
 /// Band-staged Layer 0 packed-cell grid + optional right-margin scrollbar draw/erase rasterizer.
@@ -147,44 +121,28 @@ pub fn rasterize_l0_packed_band(
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_l0_scrollbar_op(
     op: ScrollbarDrawOp,
-    band_y_origin: u16,
-    band_height_px: u16,
-    fb_width: u16,
-    fb_height: u16,
-    fb_stride: usize,
-    pixel_format: u16,
+    y0: u16,
+    bh: u16,
+    fw: u16,
+    fh: u16,
+    stride: usize,
+    px_fmt: u16,
     theme: ClientPalette,
     pixels: &mut [u32],
 ) -> Option<DirtyRect> {
     match op {
         ScrollbarDrawOp::None => None,
-        ScrollbarDrawOp::Draw(sb) => rasterize_scrollbar_band(
-            sb,
-            band_y_origin,
-            band_height_px,
-            fb_width,
-            fb_height,
-            fb_stride,
-            pixel_format,
-            theme,
-            pixels,
-        ),
-        ScrollbarDrawOp::Erase(rect) => erase_rect_band(
-            rect,
-            band_y_origin,
-            band_height_px,
-            fb_width,
-            fb_height,
-            fb_stride,
-            pixel_format,
-            theme,
-            pixels,
-        ),
+        ScrollbarDrawOp::Draw(sb) => {
+            rasterize_scrollbar_band(sb, y0, bh, fw, fh, stride, px_fmt, theme, pixels)
+        }
+        ScrollbarDrawOp::Erase(rect) => {
+            erase_rect_band(rect, y0, bh, fw, fh, stride, px_fmt, theme, pixels)
+        }
     }
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<COLS, ROWS, CELLS> {
-    /// Compute 32-bit FNV-1a row hash bounded to `row_used_len` + cursor col (skips blank tails).
+    /// Compute 32-bit FNV-1a row hash bounded to `row_used_len` + cursor col (2-cell SWAR pairs).
     #[must_use]
     pub fn compute_row_hash(&self, vis_row: usize) -> u32 {
         if vis_row >= self.visible_rows() {
@@ -193,19 +151,28 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         let mut h = 0x811C_9DC5u32;
         if self.is_breathing_gap_row(vis_row) {
             h = (h ^ PackedCell::SPACE_DEFAULT.0).wrapping_mul(0x0100_0193);
-        } else if self.is_status_bar_row(vis_row) {
-            for &cell in self.status_bar_cells() {
-                h = (h ^ cell.0).wrapping_mul(0x0100_0193);
-            }
         } else {
-            let phys = (usize::from(self.ring_top) + vis_row) % ROWS;
-            let used = usize::from(self.row_used_len[phys]).min(self.visible_cols());
-            let base = phys * COLS;
-            h = (h ^ (used as u32)).wrapping_mul(0x0100_0193);
-            for &cell in &self.cells[base..(base + used).min(CELLS)] {
-                h = (h ^ cell.0).wrapping_mul(0x0100_0193);
+            let cells: &[PackedCell] = if self.is_status_bar_row(vis_row) {
+                self.status_bar_cells()
+            } else {
+                let phys = (usize::from(self.ring_top) + vis_row) % ROWS;
+                let used = usize::from(self.row_used_len[phys]).min(self.visible_cols());
+                h = (h ^ (used as u32)).wrapping_mul(0x0100_0193);
+                let base = phys * COLS;
+                &self.cells[base..(base + used).min(CELLS)]
+            };
+            let (pairs, rem) = cells.as_chunks::<2>();
+            for p in pairs {
+                let folded = p[0].0 ^ p[1].0.rotate_left(13);
+                h = (h ^ folded).wrapping_mul(0x0100_0193);
             }
-            if self.cursor_visible && vis_row == usize::from(self.cursor_row) {
+            if let Some(last) = rem.first() {
+                h = (h ^ last.0).wrapping_mul(0x0100_0193);
+            }
+            if !self.is_status_bar_row(vis_row)
+                && self.cursor_visible
+                && vis_row == usize::from(self.cursor_row)
+            {
                 h = (h ^ (0x8000_0000u32 | u32::from(self.cursor_col))).wrapping_mul(0x0100_0193);
             }
         }
@@ -263,6 +230,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
     }
 
     /// Fill `start_col..end_col` with one `PackedCell`, updating dirty span once.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn fill_span(
         &mut self,
         vis_row: usize,
@@ -349,6 +317,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             cold_history: crate::render::history_archive::ColdHistoryArchive::ZERO,
             fold_index: crate::render::history_fold::CommandFoldIndex::ZERO,
             theme: ClientPalette::ZERO,
+            appearance: crate::render::appearance_bind::ConsoleAppearanceState::ZERO,
             history: ConsoleHistory::new(),
             stream_consumer: StreamOutputConsumer::ZERO,
             predict_mode: PredictionViewMode::Inline,
@@ -388,6 +357,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             prompt_dirty: false,
             abs_line_counter: 0,
             is_windowed: false,
+            status_bar_anim: crate::session::status_bar_anim::StatusBarAssemblyAnim::ZERO,
         }
     };
 

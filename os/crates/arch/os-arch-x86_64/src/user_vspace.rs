@@ -28,8 +28,7 @@ const PORTAL_MAP: [(u8, u8, u8, u8); 7] = [
 #[cold]
 #[inline(never)]
 pub fn map_run(
-    hhdm: u64,
-    pml4: u64,
+    hhdm_pml4: &[u64; 2],
     va: u64,
     phys: u64,
     pages_and_perms: u32,
@@ -38,19 +37,33 @@ pub fn map_run(
     let pages = (pages_and_perms & 0xFFFF) as usize;
     let perms = PagePerms(((pages_and_perms >> 16) & 0xFF) as u8);
     let allow_mmio = (perms.bits() & KERN_PAGE_PERM_DEVICE) != 0;
-    for pg in 0..pages {
-        let off = (pg as u64) * ABI_PAGE_BYTES_U64;
+    let mut pg = 0usize;
+    while pg < pages {
+        let off = (pg as u64) << 12;
         let f = if phys != 0 {
             FrameId(phys + off)
         } else {
             alloc()?
         };
-        map_page_4k_dyn(hhdm, pml4, va + off, f, perms, allow_mmio, alloc)?;
+        map_page_4k_dyn(
+            hhdm_pml4[0],
+            hhdm_pml4[1],
+            va + off,
+            f,
+            perms,
+            allow_mmio,
+            alloc,
+        )?;
+        pg += 1;
     }
     Ok(())
 }
 
 /// Build an isolated lower-half CPL3 PML4 from a pre-verified [`BootImageEntry`].
+///
+/// `child_alloc` supplies frames owned by the spawned process (freed on reap), whereas
+/// `sysd_pt_alloc` supplies permanent intermediate page-table frames inside `sysd_pml4`
+/// (NEVER tracked in the child's ledger, eliminating intermediate PT use-after-free on slot reuse).
 // ALLOW_REASON: bare-metal zero-heap VSpace builder takes explicit HHDM/template/allocator params.
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -63,73 +76,83 @@ pub fn spawn_user_image_vspace(
     priv_pages: usize,
     r1_va: u64,
     e: &BootImageEntry,
-    alloc: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
+    child_alloc: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
+    sysd_pt_alloc: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
 ) -> Result<(u64, u64), KernelErrorCode> {
     if e.ro_pages == 0 || e.rx_pages == 0 || e.stack_pages == 0 || priv_pages < 14 {
         return Err(KernelErrorCode::InvalidField);
     }
-    let pml4 = alloc()?.0;
+    let pml4 = child_alloc()?.0;
     copy_kernel_upper_half_pml4(hhdm, kernel_pml4, pml4)?;
 
+    let dst = [hhdm, pml4];
+    let r1_dst = [hhdm, sysd_pml4];
     let stack_base = e.stack_guard_va.wrapping_add(ABI_PAGE_BYTES_U64);
-    let segs = [
-        (
-            e.ro_vaddr,
-            e.ro_phys,
-            u32::from(e.ro_pages) | (u32::from(RO) << 16),
-        ),
-        (
-            e.rx_vaddr,
-            e.rx_phys,
-            u32::from(e.rx_pages) | (u32::from(RX) << 16),
-        ),
-        (
-            e.rw_vaddr,
-            0u64,
-            u32::from(e.rw_pages) | (u32::from(RW) << 16),
-        ),
-        (
-            stack_base,
-            0u64,
-            u32::from(e.stack_pages) | (u32::from(RW) << 16),
-        ),
-    ];
-    for (va, phys, pp) in segs {
-        map_run(hhdm, pml4, va, phys, pp, alloc)?;
-    }
+    map_run(
+        &dst,
+        e.ro_vaddr,
+        e.ro_phys,
+        u32::from(e.ro_pages) | (u32::from(RO) << 16),
+        child_alloc,
+    )?;
+    map_run(
+        &dst,
+        e.rx_vaddr,
+        e.rx_phys,
+        u32::from(e.rx_pages) | (u32::from(RX) << 16),
+        child_alloc,
+    )?;
+    map_run(
+        &dst,
+        e.rw_vaddr,
+        0,
+        u32::from(e.rw_pages) | (u32::from(RW) << 16),
+        child_alloc,
+    )?;
+    map_run(
+        &dst,
+        stack_base,
+        0,
+        u32::from(e.stack_pages) | (u32::from(RW) << 16),
+        child_alloc,
+    )?;
+
     let surf_pages = (priv_pages - 14) as u32;
-    for (pg0, raw_cnt, r2_p, r1_p) in PORTAL_MAP {
+    let mut pi = 0usize;
+    while pi < PORTAL_MAP.len() {
+        let (pg0, raw_cnt, r2_p, r1_p) = PORTAL_MAP[pi];
         let cnt = if raw_cnt == 0 {
             surf_pages
         } else {
             u32::from(raw_cnt)
         };
-        let off = u64::from(pg0) * ABI_PAGE_BYTES_U64;
+        let off = u64::from(pg0) << 12;
         let phys = if pg0 < 2 {
             domain_a_phys + off
         } else {
             priv_phys + off - 2 * ABI_PAGE_BYTES_U64
         };
-        for &(root, base, p) in &[
-            (pml4, KERN_USER_CONSOLE_SHM_VA, r2_p),
-            (sysd_pml4, r1_va, r1_p),
-        ] {
-            if root != 0 && base != 0 && p != 0 {
-                map_run(
-                    hhdm,
-                    root,
-                    base + off,
-                    phys,
-                    cnt | (u32::from(p) << 16),
-                    alloc,
-                )?;
-            }
+        if r2_p != 0 {
+            map_run(
+                &dst,
+                KERN_USER_CONSOLE_SHM_VA + off,
+                phys,
+                cnt | (u32::from(r2_p) << 16),
+                child_alloc,
+            )?;
         }
+        if sysd_pml4 != 0 && r1_va != 0 && r1_p != 0 {
+            map_run(
+                &r1_dst,
+                r1_va + off,
+                phys,
+                cnt | (u32::from(r1_p) << 16),
+                sysd_pt_alloc,
+            )?;
+        }
+        pi += 1;
     }
-    Ok((
-        pml4,
-        stack_base + u64::from(e.stack_pages) * ABI_PAGE_BYTES_U64 - 16,
-    ))
+    Ok((pml4, stack_base + (u64::from(e.stack_pages) << 12) - 16))
 }
 
 /// Unmap a dynamic Ring 2 client's portal window from `sysd_pml4_phys` prior to Zero-on-Free reclamation.

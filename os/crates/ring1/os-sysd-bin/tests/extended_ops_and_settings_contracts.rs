@@ -216,8 +216,8 @@ fn settings_set_get_reset_and_audit_tail_are_zero_mock() {
         &wbuf[..wlen],
     );
     assert!(ok && rep.receipt_id > 0);
-    assert!(state.settings_dirty_persist);
-    assert_eq!(state.active_theme_id, 1);
+    assert!(state.config.dirty_persist);
+    assert_eq!(state.config.settings.theme_preset_id, 1);
 
     let (ok, tbl, _) = dispatch(&mut state, 3, DOMAIN_GOV, OP_GOV_SETTINGS_GET, &[]);
     assert!(ok);
@@ -244,7 +244,7 @@ fn settings_set_get_reset_and_audit_tail_are_zero_mock() {
 
     let (ok, _, _) = dispatch(&mut state, 4, DOMAIN_GOV, OP_GOV_SETTINGS_RESET, &[]);
     assert!(ok);
-    assert_eq!(state.active_theme_id, 0);
+    assert_eq!(state.config.settings.theme_preset_id, 0);
 
     let (ok, audit_tbl, _) = dispatch(&mut state, 5, DOMAIN_GOV, OP_GOV_AUDIT_TAIL, &[]);
     assert!(ok);
@@ -395,5 +395,5 @@ fn driver_cluster_ops_dev_inspect_input_display_proc_and_sched_policy() {
         )
         .0
     );
-    assert_eq!(state.settings.sched_profile, 1);
+    assert_eq!(state.config.settings.sched_profile, 1);
 }

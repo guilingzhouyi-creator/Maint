@@ -10,7 +10,8 @@ use os_abi::syscall_abi::{
 #[cfg(feature = "ring1-broker")]
 use os_abi::syscall_abi::{
     KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_DRIVER_GRANT_BIND, KERN_SYS_PREAUTH_BATCH_SUBMIT,
-    KERN_SYS_PROC_LIFECYCLE_OP, PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
+    KERN_SYS_PROC_LIFECYCLE_OP, PROC_LIFECYCLE_SUBOP_COMPACT_MEM, PROC_LIFECYCLE_SUBOP_EMIT_LOG,
+    PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
     PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
 
@@ -194,6 +195,36 @@ pub fn sys_proc_set_focus(slot_idx: u64) -> u64 {
         slot_idx,
         0,
         0,
+        0,
+    )
+}
+
+/// Ring 1-only: trigger bounded Ring 0 memory compaction / zero-page folding (`ProcLifecycleOp`).
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_compact_mem(max_pages: u32) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_COMPACT_MEM,
+        u64::from(max_pages),
+        0,
+        0,
+        0,
+    )
+}
+
+/// Ring 1-only: emit one structured `LIFECYCLE_EVT` line on COM1 for AI-Agent triage (`ProcLifecycleOp`).
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_emit_lifecycle_log(packed_meta: u64, arg_a: u64, arg_b: u64) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_EMIT_LOG,
+        packed_meta,
+        arg_a,
+        arg_b,
         0,
     )
 }

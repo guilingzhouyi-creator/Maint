@@ -8,7 +8,7 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::NativeOpKind;
-use os_console::console::{
+use os_console::parse::command::{
     ConsoleHistory, ConsoleParseErrorKind, complete_idl_prefix, escape_control_chars,
     parse_typed_command,
 };
@@ -16,7 +16,7 @@ use os_svc_bus::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 
 fn full_catalog() -> CatalogProjectionView {
-    let reg = IdlSchemaRegistry::<64>::with_builtins()
+    let reg = IdlSchemaRegistry::<72>::with_builtins()
         .ok()
         .unwrap_or_default();
     let mut cat = CatalogProjectionView::new();
@@ -205,7 +205,7 @@ fn dod_hot_cold_soa_sizes_eytzinger_lookup_and_bitsets() {
     };
     use os_abi::native_bus::{FrontendKind, NativePrincipalRole, ObjectId, ObjectVersion};
     use os_abi::uri::CanonicalUri;
-    use os_console::user_iface::{HandleBinding, HandleHotSlot, Ring2Session};
+    use os_console::session::user_iface::{HandleBinding, HandleHotSlot, Ring2Session};
 
     assert!(size_of::<HandleHotSlot>() <= 24);
 

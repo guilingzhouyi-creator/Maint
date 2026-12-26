@@ -17,13 +17,12 @@ use os_abi::locale_abi::{
 };
 use os_abi::utf8::str_from_fixed;
 
+use crate::completion::ConsoleAccessContext;
 use crate::completion::draft_drawer::{ActiveDrawer, escape_display_text};
-use crate::completion::schema_complete::{
-    CompletionKind, compute_schema_completion_in_session_profile_into,
-};
+use crate::completion::schema_complete::{CompletionKind, compute_schema_completion_into};
 use crate::completion::syntax_predict::{
-    PredictionViewMode, StyledTokenSpan, compute_predictions_in_session_profile, format_epoch_tag,
-    highlight_input_line_in_session_profile, principal_label, tier_envelope_label,
+    PredictionViewMode, StyledTokenSpan, compute_predictions, format_epoch_tag,
+    highlight_input_line, principal_label, tier_envelope_label,
 };
 use crate::parse::command::{ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
 use crate::render::table::{ViewportColumnLayout, write_fitted};
@@ -89,33 +88,34 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.clear_row_tail(r, end_c, PAL_BG);
     }
 
-    pub(crate) fn fill_completion_scratch(&mut self, allow_empty_verb: bool) -> bool {
-        let (desktop_alive, is_windowed, dev_profile) = (
+    #[inline]
+    pub(crate) fn access_context(&self) -> ConsoleAccessContext {
+        ConsoleAccessContext::session(
+            self.principal_max_tier,
+            self.held_rights,
             self.last_fast_status.desktop_alive(),
             self.is_windowed,
             self.dev_profile_active(),
-        );
+        )
+    }
+
+    pub(crate) fn fill_completion_scratch(&mut self, allow_empty_verb: bool) -> bool {
+        let access = self.access_context();
         let Self {
             draft,
             catalog,
             completion_scratch,
-            principal_max_tier,
-            held_rights,
             ..
         } = self;
         let Some(cat) = catalog.as_ref() else {
             completion_scratch.reset();
             return false;
         };
-        compute_schema_completion_in_session_profile_into(
+        compute_schema_completion_into(
             draft.as_str(),
             cat,
-            *principal_max_tier,
-            *held_rights,
+            access,
             allow_empty_verb,
-            desktop_alive,
-            is_windowed,
-            dev_profile,
             completion_scratch,
         );
         true
@@ -149,15 +149,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             && self.completion_scratch.kind == CompletionKind::Verb
             && let Some(cat) = self.catalog.as_ref()
         {
-            compute_predictions_in_session_profile(
+            compute_predictions(
                 self.draft.as_str(),
                 cat,
                 &self.history,
-                self.principal_max_tier,
-                self.held_rights,
-                self.last_fast_status.desktop_alive(),
-                self.is_windowed,
-                self.dev_profile_active(),
+                self.access_context(),
             )
         } else {
             crate::completion::syntax_predict::PredictionResult::empty()
@@ -188,23 +184,28 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut wp = copy_ascii_at(&mut who_buf, 0, principal_label(self.principal_kind));
         wp = copy_ascii_at(&mut who_buf, wp, "@s");
         wp = write_u64_dec(&mut who_buf, wp, u64::from(self.active_session_id));
-        let mut ns_buf = [0u8; 56];
-        let mut np = copy_ascii_at(&mut ns_buf, 0, "kern.ns://s");
-        np = write_u64_dec(&mut ns_buf, np, u64::from(self.active_session_id));
-        np = copy_ascii_at(&mut ns_buf, np, "/");
-        np = copy_ascii_at(&mut ns_buf, np, self.active_workspace_str());
+        col = self
+            .grid
+            .write_str_at(r, col, str_from_fixed(&who_buf, wp), PAL_TOK_TYPE, PAL_BG);
+        col = self.grid.write_str_at(r, col, "  ", PAL_FG, PAL_BG);
+        // V4: Fullscreen anchors `s<id>/<workspace>` on the bottom status bar; windowed child
+        // console has no bottom bar so it renders compact `../<workspace>` inline in the prompt.
+        if self.is_windowed {
+            let mut ns_buf = [0u8; 32];
+            let mut np = copy_ascii_at(&mut ns_buf, 0, "../");
+            np = copy_ascii_at(&mut ns_buf, np, self.active_workspace_str());
+            col = self
+                .grid
+                .write_str_at(r, col, str_from_fixed(&ns_buf, np), PAL_PATH_FG, PAL_BG);
+            col = self.grid.write_str_at(r, col, "  ", PAL_FG, PAL_BG);
+        }
         let (tier_s, tier_pal) = tier_envelope_label(self.principal_max_tier);
         let mut ep_buf = [0u8; 24];
         let ep_s = format_epoch_tag(self.policy_epoch, &mut ep_buf);
-        for (txt, pal, sep) in [
-            (str_from_fixed(&who_buf, wp), PAL_TOK_TYPE, "  "),
-            (str_from_fixed(&ns_buf, np), PAL_PATH_FG, "  "),
-            (tier_s, tier_pal, "  "),
-            (ep_s, PAL_CONTEXT_FG, " "),
-        ] {
-            col = self.grid.write_str_at(r, col, txt, pal, PAL_BG);
-            col = self.grid.write_str_at(r, col, sep, PAL_FG, PAL_BG);
-        }
+        col = self.grid.write_str_at(r, col, tier_s, tier_pal, PAL_BG);
+        col = self.grid.write_str_at(r, col, "  ", PAL_FG, PAL_BG);
+        col = self.grid.write_str_at(r, col, ep_s, PAL_CONTEXT_FG, PAL_BG);
+        col = self.grid.write_str_at(r, col, " ", PAL_FG, PAL_BG);
         let chevron_pal = if self.last_cmd_ok {
             PAL_PROMPT_OK
         } else {
@@ -254,7 +255,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let _ = self
             .grid
             .write_str_at(row, start_col, display_str, PAL_FG, PAL_BG);
-        Some(start_col + display_str.chars().count())
+        Some(start_col + crate::render::table::utf8_char_count(display_str))
     }
 
     pub(crate) fn paint_highlighted_input(&mut self, row: usize, start_col: usize) -> usize {
@@ -272,22 +273,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return end_col;
         }
         let mut spans = [StyledTokenSpan::default(); 24];
-        let (desktop_alive, is_windowed, dev_profile) = (
-            self.last_fast_status.desktop_alive(),
-            self.is_windowed,
-            self.dev_profile_active(),
-        );
+        let access = self.access_context();
         let span_n = self.catalog.as_ref().map_or(0, |cat| {
-            highlight_input_line_in_session_profile(
-                raw_input,
-                cat,
-                self.principal_max_tier,
-                self.held_rights,
-                desktop_alive,
-                is_windowed,
-                dev_profile,
-                &mut spans,
-            )
+            highlight_input_line(raw_input, cat, access, &mut spans)
         });
         // Single-pass styled write prevents unchanged tokens from bouncing PAL_TOK -> PAL_FG -> PAL_TOK.
         let mut byte_pos = 0usize;
@@ -356,7 +344,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.user_procmgr
             .for_each_session_job_record(self.active_session_id, |r, st| {
                 nat[1] = nat[1].max(st.len());
-                nat[5] = nat[5].max(r.label_str().chars().count());
+                nat[5] = nat[5].max(crate::render::table::utf8_char_count(r.label_str()));
             });
         let layout = ViewportColumnLayout::compute(
             self.grid.visible_cols(),
@@ -393,9 +381,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             ..
         } = self;
         user_procmgr.for_each_session_job_record(*active_session_id, |r, st| {
-            let vr = grid.newline_with(PAL_BG, |ev| {
-                scrollback.push_row_with_archive(ev, PAL_BG, Some(cold_history))
-            });
+            let vr = crate::render::viewport_scroll::newline_scrolled_parts(
+                grid,
+                scrollback,
+                cold_history,
+            );
             let (mut b1, mut b2, mut b3, mut b4) = ([0u8; 16], [0u8; 16], [0u8; 16], [0u8; 24]);
             let l1 = write_u64_dec(&mut b1, 0, u64::from(r.job_id));
             let l2 = write_u64_dec(&mut b2, 0, u64::from(r.stage_count));

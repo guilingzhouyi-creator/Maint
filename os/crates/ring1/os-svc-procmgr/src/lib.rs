@@ -8,6 +8,7 @@
 pub mod async_sched;
 mod async_sched_types;
 pub mod dag;
+pub mod fractal_tree;
 pub mod loop_engine;
 pub mod manager;
 pub mod reconcile;
@@ -20,6 +21,10 @@ pub mod unit_types;
 
 pub use async_sched::{AsyncSchedStats, AsyncTaskScheduler, AsyncTaskSpec};
 pub use dag::BitDependencyDag;
+pub use fractal_tree::{
+    FRACTAL_MAX_DEPTH, FractalProcNode, FractalProcRole, FractalProcState, FractalProcessTree,
+    TeardownEntry, TeardownPlan,
+};
 pub use loop_engine::{ProcMgrLoop, ProcMgrLoopStats, ProcMgrTickInput};
 pub use manager::{ManagedUnitSpec, ManagedUnitState, ReconcileDirective, SystemProcManager};
 pub use os_abi::circuit_breaker::{CircuitBreakerCell, CircuitBreakerPolicy, CircuitState};

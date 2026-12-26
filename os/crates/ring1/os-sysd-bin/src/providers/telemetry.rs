@@ -1,7 +1,6 @@
 //! Read-only live telemetry query provider (`LiveTelemetryQueryProvider`) for `os-sysd-bin`
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero hardcoded mock strings, `<= 450` lines).
 
-use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::constants::{
     ABI_PAGE_BYTES, DOMAIN_CONSOLE, KERN_BOOT_INFRA_EXTRA_PAGES, KERN_BOOT_PT_POOL_PAGES,
     KERN_DRV_BLK_STACK_PAGES, KERN_KERNEL_STACK_PAGES, KERN_RING1_PRIVATE_PAGES,
@@ -13,10 +12,9 @@ use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlResultTable};
 use os_abi::operation_abi::DataFreshness;
-use os_abi::proc_snapshot::ProcessTableView;
-use os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot;
 use os_svc_bus::{QueryContext, QueryProviderPort};
-use os_svc_compositor::CompositorStatsSnapshot;
+
+use crate::SysdRuntimeState;
 
 pub use crate::boot::route_registry::{
     CORE_CATALOG_ROUTES, CORE_STORAGE_QUERY_ROUTES, CORE_TELEMETRY_ROUTES, IdlCatalogQueryProvider,
@@ -67,7 +65,7 @@ pub(crate) fn push_kv_hex32(t: &mut IdlResultTable, key: &str, val: u32, dom: &s
 }
 
 #[inline(never)]
-fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
+pub(crate) fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
     let kb = keys.as_bytes();
     if *cursor > kb.len() {
         return None;
@@ -78,7 +76,7 @@ fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
         i += 1;
     }
     *cursor = i + 1;
-    core::str::from_utf8(&kb[start..i]).ok()
+    keys.get(start..i)
 }
 
 #[inline(never)]
@@ -94,29 +92,54 @@ pub(crate) fn nth_pipe_key(keys: &str, target_idx: usize) -> Option<&str> {
     None
 }
 
+enum KvSlice<'a> {
+    Text(&'a [&'a str]),
+    Bool(&'a [bool]),
+    U64(&'a [u64], bool),
+    Hex32(&'a [u32]),
+}
+
 #[inline(never)]
+fn push_kv_packed_slice(t: &mut IdlResultTable, dom: &str, keys: &str, vals: KvSlice<'_>) {
+    let len = match vals {
+        KvSlice::Text(s) => s.len(),
+        KvSlice::Bool(s) => s.len(),
+        KvSlice::U64(s, _) => s.len(),
+        KvSlice::Hex32(s) => s.len(),
+    };
+    let mut cur = 0usize;
+    for idx in 0..len {
+        let Some(k) = next_pipe_key(keys, &mut cur) else {
+            break;
+        };
+        let cell = match vals {
+            KvSlice::Text(s) => IdlCell::from_str_trunc(s[idx]),
+            KvSlice::Bool(s) => IdlCell::Bool(s[idx]),
+            KvSlice::U64(s, as_bytes) => {
+                if as_bytes {
+                    IdlCell::Bytes(s[idx])
+                } else {
+                    IdlCell::U64(s[idx])
+                }
+            }
+            KvSlice::Hex32(s) => IdlCell::Hex32(s[idx]),
+        };
+        push_kv_row(t, k, cell, dom);
+    }
+}
+
+pub(crate) fn push_kv_hex32_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[u32]) {
+    push_kv_packed_slice(t, dom, keys, KvSlice::Hex32(vals));
+}
+
 pub(crate) fn push_kv_text_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[&str]) {
-    let mut cur = 0usize;
-    for &v in vals {
-        let Some(k) = next_pipe_key(keys, &mut cur) else {
-            break;
-        };
-        push_kv_text(t, k, v, dom);
-    }
+    push_kv_packed_slice(t, dom, keys, KvSlice::Text(vals));
 }
 
-#[inline(never)]
 pub(crate) fn push_kv_bool_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[bool]) {
-    let mut cur = 0usize;
-    for &v in vals {
-        let Some(k) = next_pipe_key(keys, &mut cur) else {
-            break;
-        };
-        push_kv_bool(t, k, v, dom);
-    }
+    push_kv_packed_slice(t, dom, keys, KvSlice::Bool(vals));
 }
 
-#[inline(never)]
 pub(crate) fn push_kv_u64_packed(
     t: &mut IdlResultTable,
     dom: &str,
@@ -124,18 +147,7 @@ pub(crate) fn push_kv_u64_packed(
     vals: &[u64],
     as_bytes: bool,
 ) {
-    let mut cur = 0usize;
-    for &v in vals {
-        let Some(k) = next_pipe_key(keys, &mut cur) else {
-            break;
-        };
-        let cell = if as_bytes {
-            IdlCell::Bytes(v)
-        } else {
-            IdlCell::U64(v)
-        };
-        push_kv_row(t, k, cell, dom);
-    }
+    push_kv_packed_slice(t, dom, keys, KvSlice::U64(vals, as_bytes));
 }
 
 #[inline(never)]
@@ -151,7 +163,20 @@ pub(crate) fn match_ascii_choice(val: &str, pipe_choices: &str) -> Option<usize>
     None
 }
 
-pub(crate) const DOM_TICK: &str = "ring0.tick";
+#[inline(never)]
+pub(crate) fn read_choice_arg(
+    wire: &[u8],
+    fid: u16,
+    pipe_choices: &str,
+) -> Result<Option<usize>, KernelErrorCode> {
+    match crate::boot::services::read_arg_str(wire, fid)? {
+        Some(s) => match_ascii_choice(s, pipe_choices)
+            .map(Some)
+            .ok_or(KernelErrorCode::InvalidField),
+        None => Ok(None),
+    }
+}
+
 pub(crate) const DOM_PROCMGR: &str = "ring1.procmgr";
 pub(crate) const DOM_DEVMGR: &str = "ring1.devmgr";
 pub(crate) const DOM_MM: &str = "ring0.mm";
@@ -183,19 +208,8 @@ pub(crate) const fn pressure_label(level: u8) -> &'static str {
 /// Read-only query provider projecting single-source Domain A `KernelFastStatusSnapshot`,
 /// `KernelRuntimeTelemetrySnapshot`, process slots, and Ring 1 governance/compositor state.
 pub struct LiveTelemetryQueryProvider<'a> {
+    pub state: &'a SysdRuntimeState,
     pub status: &'a KernelFastStatusSnapshot,
-    pub rt: &'a KernelRuntimeTelemetrySnapshot,
-    pub proc_view: &'a ProcessTableView,
-    pub mem_samples: &'a [os_abi::mem_monitor::KernelMemSample],
-    pub mem_summary: &'a os_abi::mem_monitor::KernelMemMonitorSummary,
-    pub gc_stats: os_abi::ports::RenderBufferGcStats,
-    pub comp: CompositorStatsSnapshot,
-    pub active_theme_id: u16,
-    pub storage_epoch: u64,
-    pub approvals_pending: u64,
-    pub receipts_active: u64,
-    pub upcalls_drained: u64,
-    pub watchdog_state: &'static str,
 }
 
 impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
@@ -210,28 +224,28 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
         out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
         let s = self.status;
+        let st = self.state;
         let pgb = ABI_PAGE_BYTES as u64;
         let freshness = DataFreshness::from_u8(s.freshness).unwrap_or(DataFreshness::Unavailable);
         match ctx.operation_id {
             OP_CONSOLE_STATUS => {
                 reset_kv_table(out, "GATEOS LIVE SYSTEM STATUS (sys.status)");
-                let theme = ConsoleThemePreset::from_u16(self.active_theme_id)
-                    .or_else(|| ConsoleThemePreset::from_u16(s.theme_preset_id))
-                    .unwrap_or(ConsoleThemePreset::SlateDark)
-                    .name();
-                let eff_storage_epoch = self.storage_epoch.max(u64::from(s.storage_epoch));
-                push_kv_u64(out, "kernel_ticks", s.ticks_executed, DOM_TICK);
-                push_kv_u64(
+                let theme = st.config.active_theme_preset().name();
+                let eff_storage_epoch = st
+                    .storage
+                    .blk_store
+                    .gen_epoch()
+                    .max(u64::from(s.storage_epoch));
+                push_kv_u64_packed(
                     out,
-                    "online_cpus",
-                    u64::from(s.online_cpus.max(1)),
                     DOM_SCHED,
-                );
-                push_kv_u64(
-                    out,
-                    "active_processes",
-                    u64::from(s.active_procs),
-                    DOM_PROCMGR,
+                    "kernel_ticks|online_cpus|active_processes",
+                    &[
+                        s.ticks_executed,
+                        u64::from(s.online_cpus.max(1)),
+                        u64::from(s.active_procs),
+                    ],
+                    false,
                 );
                 push_kv_row(
                     out,
@@ -252,11 +266,16 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
                 push_kv_text(
                     out,
                     "mem_pressure",
-                    pressure_label(self.rt.pressure_level),
+                    pressure_label(st.runtime_telem.pressure_level),
                     DOM_MM,
                 );
                 push_kv_u64(out, "storage_epoch", eff_storage_epoch, DOM_STORAGE);
-                push_kv_bool(out, "vtd_enforced", self.rt.vtd_enforced != 0, DOM_TCB);
+                push_kv_bool(
+                    out,
+                    "vtd_enforced",
+                    st.runtime_telem.vtd_enforced != 0,
+                    DOM_TCB,
+                );
                 push_kv_u64(out, "policy_epoch", s.policy_epoch, DOM_GOV);
                 push_kv_u64_packed(
                     out,
@@ -279,16 +298,17 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
             OP_PROCMGR_MEM_STATS => self.handle_mem_stats(ctx, out)?,
             OP_PROCMGR_MEM_MONITOR => self.handle_mem_monitor(ctx, out)?,
             OP_COMPOSITOR_STATS => {
+                let comp = st.compositor.snapshot_stats();
                 reset_kv_table(out, "RENDER COMPOSITOR TELEMETRY");
                 push_kv_u64_packed(
                     out,
                     DOM_COMP,
                     "frames_committed|direct_blit_hits|layer2_occlusions|active_layers",
                     &[
-                        self.comp.frames_committed,
-                        self.comp.direct_blit_hits,
-                        self.comp.approval_occlusions,
-                        u64::from(self.comp.active_layers),
+                        comp.frames_committed,
+                        comp.direct_blit_hits,
+                        comp.approval_occlusions,
+                        u64::from(comp.active_layers),
                     ],
                     false,
                 );
@@ -309,28 +329,29 @@ impl LiveTelemetryQueryProvider<'_> {
     ) -> Result<(), KernelErrorCode> {
         let detail = crate::boot::services::read_arg_bool(ctx.wire_args, 1)?.unwrap_or(false);
         let s = self.status;
+        let rt = &self.state.runtime_telem;
         let pgb = ABI_PAGE_BYTES as u64;
         let shm_elf_bytes = s.mem_committed_pages.saturating_mul(pgb);
         reset_kv_table(out, "MEMORY & PAGE POOL (mem.stats)");
-        push_kv_bytes(out, "commit_boot_and_dyn", shm_elf_bytes, DOM_MM);
         push_kv_bytes(out, "stacks_and_pt_pool", BOOT_INFRA_BYTES, DOM_BOOT_MM);
         push_kv_u64_packed(
             out,
             DOM_MM,
-            "total_boot_committed|total_managed_bytes|pool_total_bytes|pool_used_bytes|pool_free_bytes",
+            "commit_boot_and_dyn|total_boot_committed|total_managed_bytes|pool_total_bytes|pool_used_bytes|pool_free_bytes",
             &[
+                shm_elf_bytes,
                 shm_elf_bytes.saturating_add(BOOT_INFRA_BYTES),
                 s.mem_total_pages.saturating_mul(pgb),
-                u64::from(self.rt.pool_total_pages).saturating_mul(pgb),
-                u64::from(self.rt.pool_used_pages).saturating_mul(pgb),
-                u64::from(self.rt.pool_free_pages).saturating_mul(pgb),
+                u64::from(rt.pool_total_pages).saturating_mul(pgb),
+                u64::from(rt.pool_used_pages).saturating_mul(pgb),
+                u64::from(rt.pool_free_pages).saturating_mul(pgb),
             ],
             true,
         );
         push_kv_text(
             out,
             "mem_pressure",
-            pressure_label(self.rt.pressure_level),
+            pressure_label(rt.pressure_level),
             DOM_MM,
         );
         if detail {
@@ -339,14 +360,14 @@ impl LiveTelemetryQueryProvider<'_> {
                 DOM_MM,
                 "pool_peak_pages|pool_rescue_floor|pool_scrubbed_pages|pool_double_frees|pool_quota_rejects|demand_mapped_pages|demand_resolved|demand_rejected",
                 &[
-                    u64::from(self.rt.pool_peak_pages),
-                    u64::from(self.rt.pool_rescue_floor_pages),
-                    u64::from(self.rt.pool_scrubbed_pages),
-                    u64::from(self.rt.pool_double_frees),
-                    u64::from(self.rt.pool_quota_rejects),
-                    u64::from(self.rt.demand_mapped_pages),
-                    u64::from(self.rt.demand_faults_resolved),
-                    u64::from(self.rt.demand_faults_rejected),
+                    u64::from(rt.pool_peak_pages),
+                    u64::from(rt.pool_rescue_floor_pages),
+                    u64::from(rt.pool_scrubbed_pages),
+                    u64::from(rt.pool_double_frees),
+                    u64::from(rt.pool_quota_rejects),
+                    u64::from(rt.demand_mapped_pages),
+                    u64::from(rt.demand_faults_resolved),
+                    u64::from(rt.demand_faults_rejected),
                 ],
                 false,
             );

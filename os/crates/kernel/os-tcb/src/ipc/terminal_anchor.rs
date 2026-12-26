@@ -98,7 +98,7 @@ impl<const CAP: usize> TerminalLifecycleAnchorTable<CAP> {
         if free == 0 {
             return Err(KernelErrorCode::QuotaExceeded);
         }
-        let slot = free.trailing_zeros() as usize;
+        let slot = (free.trailing_zeros() as usize).min(CAP - 1);
         anchor.active = 1;
         self.active_mask |= 1u32 << slot;
         self.anchors[slot] = anchor;

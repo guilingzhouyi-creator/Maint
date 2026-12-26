@@ -86,33 +86,7 @@ fn vtd_mmio_write(drhd_va: u64, off: usize, val: u64, is_64: bool) {
     }
 }
 
-#[cold]
-fn slpt_ptr(hhdm: u64, table_phys: u64, idx: usize) -> Result<*mut u64, KernelErrorCode> {
-    if idx >= 512 {
-        return Err(KernelErrorCode::InvalidField);
-    }
-    let addr = phys_to_hhdm(hhdm, table_phys)?
-        .checked_add((idx as u64) * 8)
-        .ok_or(KernelErrorCode::InternalCorruption)?;
-    Ok(addr as *mut u64)
-}
-
-#[cold]
-#[inline(never)]
-fn slpt_read_u64(hhdm: u64, table_phys: u64, idx: usize) -> Result<u64, KernelErrorCode> {
-    let ptr = slpt_ptr(hhdm, table_phys, idx)?;
-    // SAFETY: `table_phys` is a validated 4 KiB physical VT-d table frame mapped via HHDM.
-    Ok(unsafe { core::ptr::read_volatile(ptr) })
-}
-
-#[cold]
-#[inline(never)]
-fn slpt_write_u64(hhdm: u64, table_phys: u64, idx: usize, val: u64) -> Result<(), KernelErrorCode> {
-    let ptr = slpt_ptr(hhdm, table_phys, idx)?;
-    // SAFETY: `table_phys` is a validated 4 KiB physical VT-d table frame mapped via HHDM.
-    unsafe { core::ptr::write_volatile(ptr, val) };
-    Ok(())
-}
+use crate::paging::{read_pte as slpt_read_u64, write_pte as slpt_write_u64};
 
 impl VtdHwController {
     /// All-zero `.bss` initializer (`0 B` `.data`); call [`Self::init_from_drhd_in_place`] before use.
@@ -169,12 +143,7 @@ impl VtdHwController {
         }
         let root_frame = alloc_frame()?;
         zero_frame(hhdm_offset, root_frame)?;
-        self.domains = [DomainSlptSlot {
-            domain_id: 0,
-            slpt_root_phys: 0,
-        }; MAX_DOMAINS];
-        self.enabled = false;
-        self.iotlb_flushes = 0;
+        *self = Self::new_zeroed();
         (
             self.hhdm_offset,
             self.drhd_va,
@@ -287,24 +256,6 @@ impl VtdHwController {
     }
 
     #[cold]
-    fn ensure_sl_child(
-        &self,
-        table_phys: u64,
-        idx: usize,
-        alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
-    ) -> Result<u64, KernelErrorCode> {
-        let cur = slpt_read_u64(self.hhdm_offset, table_phys, idx)?;
-        if (cur & (VTD_SL_READ | VTD_SL_WRITE)) != 0 {
-            return Ok(cur & VTD_ADDR_MASK);
-        }
-        let child = alloc_frame()?;
-        zero_frame(self.hhdm_offset, child)?;
-        let entry = (child.0 & VTD_ADDR_MASK) | VTD_SL_READ | VTD_SL_WRITE;
-        slpt_write_u64(self.hhdm_offset, table_phys, idx, entry)?;
-        Ok(child.0 & VTD_ADDR_MASK)
-    }
-
-    #[cold]
     #[inline(never)]
     fn update_domain_4k(
         &mut self,
@@ -320,21 +271,27 @@ impl VtdHwController {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        let mut table = match alloc_frame {
-            Some(ref mut af) => self.find_or_alloc_domain_slpt(domain_id, Some(*af)),
-            None => self.find_or_alloc_domain_slpt(domain_id, None),
-        }?;
+        let mut table = self.find_or_alloc_domain_slpt(
+            domain_id,
+            match alloc_frame {
+                Some(ref mut af) => Some(&mut **af),
+                None => None,
+            },
+        )?;
         let mut sh = if self.aw_is_48 { 39u8 } else { 30u8 };
         while sh >= 21 {
             let idx = ((iova >> sh) & 0x1FF) as usize;
-            table = if let Some(ref mut af) = alloc_frame {
-                self.ensure_sl_child(table, idx, *af)?
+            let cur = slpt_read_u64(self.hhdm_offset, table, idx)?;
+            table = if (cur & (VTD_SL_READ | VTD_SL_WRITE)) != 0 {
+                cur & VTD_ADDR_MASK
+            } else if let Some(ref mut af) = alloc_frame {
+                let child = af()?;
+                zero_frame(self.hhdm_offset, child)?;
+                let entry = (child.0 & VTD_ADDR_MASK) | VTD_SL_READ | VTD_SL_WRITE;
+                slpt_write_u64(self.hhdm_offset, table, idx, entry)?;
+                child.0 & VTD_ADDR_MASK
             } else {
-                let e = slpt_read_u64(self.hhdm_offset, table, idx)?;
-                if (e & VTD_SL_READ) == 0 {
-                    return Err(KernelErrorCode::ResourceNotFound);
-                }
-                e & VTD_ADDR_MASK
+                return Err(KernelErrorCode::ResourceNotFound);
             };
             sh -= 9;
         }

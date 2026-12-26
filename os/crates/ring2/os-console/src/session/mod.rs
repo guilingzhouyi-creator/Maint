@@ -6,5 +6,7 @@ pub mod interactive_console;
 pub mod local_commands;
 pub mod local_pipe;
 pub mod status_bar;
+pub mod status_bar_anim;
 pub mod stream_consumer;
 pub mod user_iface;
+pub mod viewport_layout;

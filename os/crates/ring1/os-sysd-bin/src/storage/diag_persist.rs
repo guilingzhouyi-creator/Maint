@@ -4,47 +4,201 @@
 use os_abi::process::kernel_diag::{
     DIAG_LOG_VAULT_OBJ_ID, decode_anomaly_vault, encode_anomaly_vault,
 };
+use os_abi::process::op_dag::{DIAG_DAG_VAULT_OBJ_ID, OpDagNode, OpDagRing, decode_op_dag_vault};
 use os_abi::process::sys_log::AnomalyLogRecord;
 use os_user_rt::Ring1PortalView;
 
 use crate::storage::state::SysdStorageState;
 
-/// Load surviving persisted anomaly diagnostics from `BLKDRV.ELF` (`0x1002`) at boot.
+/// Compact zero-generic 8-slot FIFO queue for concurrent Ring 0 -> Ring 1 upcalls (`0 B` `.data`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ring8U32 {
+    buf: [u32; 8],
+    head: u8,
+    len: u8,
+}
+
+impl Ring8U32 {
+    pub const ZERO: Self = Self {
+        buf: [0; 8],
+        head: 0,
+        len: 0,
+    };
+
+    pub fn push(&mut self, v: u32) {
+        if self.len >= 8 {
+            self.head = (self.head + 1) & 7;
+            self.len = 7;
+        }
+        self.buf[usize::from((self.head + self.len) & 7)] = v;
+        self.len += 1;
+    }
+
+    pub fn pop(&mut self) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let v = self.buf[usize::from(self.head)];
+        self.head = (self.head + 1) & 7;
+        self.len -= 1;
+        Some(v)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Load surviving persisted anomaly (`0x1002`) & causal DAG (`0x1003`) vaults at boot.
 #[inline(never)]
-pub fn load_persisted_diag_vault(
+pub fn load_persisted_vaults(
     portal: &mut Ring1PortalView,
     storage: &mut SysdStorageState,
-    out: &mut [AnomalyLogRecord],
-) -> usize {
+    out_diag: &mut [AnomalyLogRecord],
+    out_dag: &mut [OpDagNode],
+) -> (u8, u8) {
     let mut raw = [0u8; 1024];
-    let Some(n) = crate::storage::blk_transport::read_blk_object(
+    let dc = crate::storage::blk_transport::read_blk_object(
         portal,
         storage,
         DIAG_LOG_VAULT_OBJ_ID,
         &mut raw,
-    ) else {
-        return 0;
-    };
-    decode_anomaly_vault(&raw[..n], out)
+    )
+    .map_or(0, |n| decode_anomaly_vault(&raw[..n], out_diag)) as u8;
+    let gc = crate::storage::blk_transport::read_blk_object(
+        portal,
+        storage,
+        DIAG_DAG_VAULT_OBJ_ID,
+        &mut raw,
+    )
+    .map_or(0, |n| decode_op_dag_vault(&raw[..n], out_dag)) as u8;
+    (dc, gc)
 }
 
-/// Asynchronously flush sticky deduplicated anomalies to `BLKDRV.ELF` CoW object `0x1002`.
+/// Flush sticky deduplicated anomalies (`0x1002`) and/or causal DAG (`0x1003`) to `BLKDRV.ELF`.
 #[inline(never)]
-pub fn persist_diag_vault(
+pub fn flush_persisted_vaults(
     portal: &mut Ring1PortalView,
     storage: &mut SysdStorageState,
-    anomalies: &[AnomalyLogRecord],
+    anomalies: Option<&[AnomalyLogRecord]>,
+    dag: Option<&OpDagRing<32>>,
+) -> (bool, bool) {
+    let mut raw = [0u8; 1024];
+    let diag_ok = anomalies.is_some_and(|a| {
+        let n = encode_anomaly_vault(a, &mut raw);
+        n > 0
+            && crate::storage::blk_transport::put_blk_object(
+                portal,
+                storage,
+                DIAG_LOG_VAULT_OBJ_ID,
+                &raw[..n],
+            )
+    });
+    let dag_ok = dag.is_some_and(|r| {
+        let n = r.encode_recent_vault(16, &mut raw);
+        n > 0
+            && crate::storage::blk_transport::put_blk_object(
+                portal,
+                storage,
+                DIAG_DAG_VAULT_OBJ_ID,
+                &raw[..n],
+            )
+    });
+    (diag_ok, dag_ok)
+}
+
+#[cfg(feature = "dev-mode")]
+#[inline(never)]
+fn probe_obj(
+    pool: &mut os_svc_storage::BlockPoolStore<16>,
+    blk: &mut crate::storage::blk_transport::IsolatedBlkDrvPort<'_>,
+    second: bool,
+    write: bool,
 ) -> bool {
-    if anomalies.is_empty() {
+    let (id, exp): (u64, &[u8]) = if second {
+        (0x2027, b"GATEOS_Q3_BLKDRV_POST_RESTART_OK")
+    } else {
+        (0x2026, b"GATEOS_Q2_VTD_VIRTIO_PERSIST_V1")
+    };
+    if write && pool.put_durable_object(blk, id, exp).is_err() {
         return false;
     }
-    let mut raw = [0u8; 1024];
-    let n = encode_anomaly_vault(anomalies, &mut raw);
-    n > 0
-        && crate::storage::blk_transport::put_blk_object(
-            portal,
-            storage,
-            DIAG_LOG_VAULT_OBJ_ID,
-            &raw[..n],
-        )
+    let mut rbuf = [0u8; 64];
+    pool.read_verified_object(blk, id, &mut rbuf)
+        .is_ok_and(|n| &rbuf[..n] == exp)
+}
+
+#[cfg(feature = "dev-mode")]
+#[inline(never)]
+fn log_blk_marker(mk: u64) {
+    let _ =
+        os_user_rt::sys_driver_grant_bind(2, os_abi::blkdrv_shm::DRV_GRANT_CMD_LOG_MARKER, mk, 0);
+}
+
+/// Supervise `BLKDRV.ELF`, prove cold-reboot persistence, and verify Ring 0 fault containment.
+#[cfg(feature = "dev-mode")]
+#[cold]
+#[inline(never)]
+pub(crate) fn run_boot_block_persistence_probe(
+    portal: &mut Ring1PortalView,
+    pool: &mut os_svc_storage::BlockPoolStore<16>,
+) {
+    use os_abi::blkdrv_shm::{
+        BLKDRV_MARKER_DRIVER_RESTART, BLKDRV_MARKER_PERSIST_RECOVER, BLKDRV_MARKER_PERSIST_WRITE,
+        BLKDRV_REQ_FAULT_INJECT, DRV_GRANT_CMD_QUERY, MAX_DRIVER_RESTARTS,
+    };
+    use os_abi::console_shm::SYSD_WAKE_DRIVER_FAULT;
+    use os_abi::constants::KERN_DRV_BLK_SHM_VA;
+    use os_abi::upcall_abi::KernelUpcallKind;
+    use os_user_rt::sys_driver_grant_bind;
+
+    use crate::storage::blk_transport::{BOOT_PERSIST_POOL_UUID, IsolatedBlkDrvPort};
+
+    if sys_driver_grant_bind(2, DRV_GRANT_CMD_QUERY, 0, 0) != 1
+        || portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err()
+    {
+        return;
+    }
+    let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
+        return;
+    };
+    pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
+    let mk = if let Ok(rep) = pool.recover_from_disk(&mut blk)
+        && rep.recovered_records >= 1
+        && probe_obj(pool, &mut blk, false, false)
+    {
+        log_blk_marker(BLKDRV_MARKER_PERSIST_RECOVER);
+        let ok = if rep.recovered_records == 1 {
+            blk.submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None) == Ok(SYSD_WAKE_DRIVER_FAULT)
+                && {
+                    let mut saw = false;
+                    while let Some(ev) = portal.poll_upcall_event() {
+                        saw |= ev.validate().is_ok()
+                            && ev.kind == KernelUpcallKind::DomainFault as u16;
+                    }
+                    saw
+                }
+                && IsolatedBlkDrvPort::bind_and_start(portal).is_ok_and(|mut rb| {
+                    pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
+                    rb.restart_count < MAX_DRIVER_RESTARTS
+                        && rb.grant_epoch >= 2
+                        && pool.recover_from_disk(&mut rb).is_ok()
+                        && probe_obj(pool, &mut rb, false, false)
+                        && probe_obj(pool, &mut rb, true, true)
+                })
+        } else {
+            probe_obj(pool, &mut blk, true, false)
+        };
+        if ok { BLKDRV_MARKER_DRIVER_RESTART } else { 0 }
+    } else if pool.format_fresh(&mut blk).is_ok() && probe_obj(pool, &mut blk, false, true) {
+        BLKDRV_MARKER_PERSIST_WRITE
+    } else {
+        0
+    };
+    if mk != 0 {
+        log_blk_marker(mk);
+    }
+    pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
 }

@@ -35,7 +35,7 @@ fn stub_crc32c_update_fast(crc_in: u32, bytes: &[u8]) -> u32 {
 /// 1. 128 B `KernelFastStatus` seqlock preserves all packed telemetry fields losslessly
 ///    and leaves sequence strictly even after publication.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(15)]
 pub fn proof_fast_status_128b_seqlock_roundtrip_and_odd_reject() {
     let policy_epoch: u64 = kani::any();
     let mem_committed: u64 = kani::any();
@@ -270,7 +270,7 @@ pub fn proof_process_slot_controller_eevdf_fair_pick_and_focus_invariant() {
 
     ctrl.record_slot_fault(SLOT_EXPLORER, true);
     assert_eq!(ctrl.hot[SLOT_EXPLORER].state, ProcessSlotState::Quarantined);
-    assert_ne!(ctrl.flush_slot_mask & (1u8 << (SLOT_EXPLORER as u8)), 0);
+    assert_ne!(ctrl.flush_slot_mask & (1u64 << (SLOT_EXPLORER as u32)), 0);
     assert!(!ctrl.set_focused_user_slot(SLOT_EXPLORER));
 }
 

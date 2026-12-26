@@ -23,9 +23,16 @@ env:
 
 jobs:
   miri-os-vopr:
-    name: Miri UB & VOPR DST (os/)
+    name: Miri UB & VOPR DST (os/ ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - core-abi-tcb
+          - ring1-services
+          - ring2-console
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -38,20 +45,34 @@ jobs:
           toolchain: nightly
           components: miri
 
-      - name: Run Miri across os/ bare-metal crates
+      - name: Run Miri across os/ bare-metal crates (${{ matrix.shard }})
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
+          MIRI_SHARD: ${{ matrix.shard }}
         run: |
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test abi_layout_contracts
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test abi_validation_contracts
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test color_stream_operation_contracts
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test compositor_async_theme_contracts
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test device_procmgr_loop_contracts
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test syscall_upcall_pipeline_contracts
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-compositor -p os-svc-procmgr -p os-svc-devmgr -p os-user-procmgr -p os-console --all-targets
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-alloc -p os-drv-display -p os-drv-input
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-arch-x86_64 --test arch_contracts
-          cargo +nightly miri test --manifest-path os/Cargo.toml -p os-tcb -p os-wire-proto -p os-mcp-bridge
+          case "$MIRI_SHARD" in
+            core-abi-tcb)
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test abi_layout_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test abi_validation_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test color_stream_operation_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test compositor_async_theme_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test device_procmgr_loop_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test syscall_upcall_pipeline_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-alloc -p os-drv-display -p os-drv-input
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-arch-x86_64 --test arch_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-tcb -p os-wire-proto -p os-mcp-bridge
+              ;;
+            ring1-services)
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-compositor -p os-svc-procmgr -p os-svc-devmgr -p os-user-procmgr --all-targets
+              ;;
+            ring2-console)
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-console --all-targets
+              ;;
+            *)
+              echo "Unknown Miri shard: $MIRI_SHARD" >&2
+              exit 1
+              ;;
+          esac
 
   kani-os-proofs:
     name: OS Kani Proofs (${{ matrix.shard }})

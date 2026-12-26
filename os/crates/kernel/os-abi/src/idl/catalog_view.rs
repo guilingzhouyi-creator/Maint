@@ -137,12 +137,12 @@ impl CatalogProjectionEntry {
     }
 }
 
-/// Fixed-capacity zero-heap DOD SoA read-only catalog projection (`CAP <= 64`, flat `param_pool`).
+/// Fixed-capacity zero-heap DOD SoA read-only catalog projection (`CAP <= 96`, flat `param_pool`).
 #[derive(Debug, Clone)]
 pub struct CatalogProjectionView<
     const CAP: usize = CONSOLE_CATALOG_CAP,
     const PARAMS: usize = CATALOG_PARAM_POOL_CAP,
-    const HINTS: usize = 2560,
+    const HINTS: usize = 2816,
 > {
     hot_prefix4: [u32; CAP],
     hot_tier: [u8; CAP],
@@ -172,7 +172,7 @@ impl<const CAP: usize, const PARAMS: usize, const HINTS: usize>
 {
     /// All-zero sentinel for `.bss` (`SHT_NOBITS`) slots; populate via `copy_from_ref` or `clear`.
     pub const ZERO: Self = {
-        assert!(CAP > 0 && CAP <= 64);
+        assert!(CAP > 0 && CAP <= 96);
         Self {
             hot_prefix4: [0; CAP],
             hot_tier: [0; CAP],

@@ -36,7 +36,7 @@ use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeader};
 use os_abi::uri::CanonicalUri;
 use os_arch_x86_64::mm::{BuddyFrameAllocator, PerCpuFrameMagazine, PerCpuPcidCache};
 use os_arch_x86_64::{crc32c_gpr, sha256_rfc6962_node_accel};
-use os_console::console::parse_typed_command;
+use os_console::parse::command::parse_typed_command;
 use os_svc_storage::pool::{BlockMediaProfileId, NativeStoragePool, StorageClass};
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, CapSpace, HotCapSlot, NO_CAP};
@@ -1445,9 +1445,9 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     ));
 
     // 16. Ring 2 console::parse_typed_command (CatalogProjectionView-backed typed parser)
-    let idl_reg_16 = os_svc_bus::IdlSchemaRegistry::<64>::with_builtins()
+    let idl_reg_16 = os_svc_bus::IdlSchemaRegistry::<72>::with_builtins()
         .map_err(|e| format!("idl16: {e:?}"))?;
-    let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<64>::new();
+    let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<72>::new();
     let _ = os_svc_bus::project_registry_to_view(
         &idl_reg_16,
         SVC_TIER_MAX,

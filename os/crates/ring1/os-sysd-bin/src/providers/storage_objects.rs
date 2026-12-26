@@ -7,7 +7,7 @@ use os_abi::idl::IdlResultTable;
 use os_abi::storage_fs_abi::{StorageEntryKind, StorageWatchKind};
 use os_svc_bus::{HandlerContext, QueryContext, ServiceDispatchOutcome};
 
-use crate::boot::services::{MsgWriter, read_arg_str, read_arg_u64, write_hex_bytes};
+use crate::boot::services::{MsgWriter, read_arg_u64, read_req_str, write_hex_bytes};
 use crate::providers::telemetry::{
     DOM_STORAGE, push_kv_bytes, push_kv_text_packed, push_kv_u64_packed,
 };
@@ -64,7 +64,7 @@ pub(crate) fn handle_storage_object_mutation(
     match ctx.operation_id {
         OP_STORAGE_RENAME => {
             let entry_id = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(0);
-            let nn = read_arg_str(ctx.wire_args, 2)?.ok_or(KernelErrorCode::InvalidField)?;
+            let nn = read_req_str(ctx.wire_args, 2)?;
             os_svc_storage::validate_entry_name(nn)?;
             let preview = ctx.is_preview();
             if !preview {
@@ -89,9 +89,7 @@ pub(crate) fn handle_storage_object_mutation(
         }
         OP_STORAGE_WRITE_NEW_VERSION => {
             let entry_id = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(0);
-            let payload = read_arg_str(ctx.wire_args, 2)?
-                .ok_or(KernelErrorCode::InvalidField)?
-                .as_bytes();
+            let payload = read_req_str(ctx.wire_args, 2)?.as_bytes();
             let ent = *storage
                 .catalog
                 .stat_entry(entry_id)

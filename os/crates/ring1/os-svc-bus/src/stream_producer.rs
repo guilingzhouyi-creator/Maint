@@ -233,14 +233,9 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
         Ok(seq)
     }
 
-    /// Governance watchdog L1/L2 action: switch to non-blocking backpressure, advance `render_epoch`,
-    /// optionally purge stale backlog, and emit a `STREAM_FLAG_RERENDER_EPOCH` resync token.
-    pub fn force_rerender_resync(
-        &mut self,
-        purge_backlog: bool,
-        origin_domain_id: u16,
-        now_tick: u64,
-    ) -> u32 {
+    /// Advance `render_epoch` and enforce non-blocking backpressure (optionally purging backlog)
+    /// without sealing a legacy text stream chunk when Domain D typed tables carry all replies.
+    pub fn bump_render_epoch(&mut self, purge_backlog: bool) -> u32 {
         self.mode = StreamBackpressureMode::DropOldestWithGapMarker;
         self.render_epoch = self.render_epoch.saturating_add(1);
         if purge_backlog {
@@ -249,6 +244,18 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
                 .saturating_add(self.ring.len() as u32);
             self.ring.clear();
         }
+        self.render_epoch
+    }
+
+    /// Governance watchdog L1/L2 action: switch to non-blocking backpressure, advance `render_epoch`,
+    /// optionally purge stale backlog, and emit a `STREAM_FLAG_RERENDER_EPOCH` resync token.
+    pub fn force_rerender_resync(
+        &mut self,
+        purge_backlog: bool,
+        origin_domain_id: u16,
+        now_tick: u64,
+    ) -> u32 {
+        let ep = self.bump_render_epoch(purge_backlog);
         let _ = self.push_chunk(&StreamEmitSpec {
             stream_id: 0,
             job_id: 0,
@@ -262,7 +269,7 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
             now_tick,
             payload: b"WATCHDOG_RERENDER_RESYNC",
         });
-        self.render_epoch
+        ep
     }
 
     /// Pop the next sealed chunk in FIFO order.

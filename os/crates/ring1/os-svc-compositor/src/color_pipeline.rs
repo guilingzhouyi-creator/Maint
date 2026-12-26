@@ -3,13 +3,16 @@
 
 use os_abi::color_abi::{
     ClientColorResolver, ClientPalette, ColorIsolationContract, ConsoleThemePreset,
-    TrustedColorSlot, TrustedPalette, dim_pixel_half,
+    TrustedColorSlot, TrustedPalette,
 };
 use os_abi::constants::UI_GLYPH_HEIGHT_PX;
 use os_abi::display_abi::DirtyRect;
 use os_abi::display_geom::encode_pixel;
 use os_abi::stream_abi::RenderWatchdogState;
-use os_gfx_raster::{client_palette_by_preset, draw_ascii_clipped, trusted_palette_by_preset};
+use os_gfx_raster::{
+    client_palette_by_preset, dim_scanline_50pct_swar, draw_ascii_clipped,
+    trusted_palette_by_preset,
+};
 
 /// Ring 1 color-isolation & trusted surface pipeline.
 ///
@@ -55,9 +58,9 @@ impl TrustedColorPipeline {
         }
     }
 
+    #[inline(never)]
     pub fn set_preset(&mut self, preset: ConsoleThemePreset) {
         self.preset = preset;
-        self.client = client_palette_by_preset(preset);
         self.trusted = trusted_palette_by_preset(preset);
     }
 
@@ -68,7 +71,7 @@ impl TrustedColorPipeline {
 
     #[must_use]
     pub const fn client_palette(&self) -> ClientPalette {
-        self.client
+        client_palette_by_preset(self.preset)
     }
 
     #[must_use]
@@ -198,9 +201,7 @@ impl TrustedColorPipeline {
 
 #[inline(always)]
 fn dim_row_slice(row: &mut [u32]) {
-    for px in row.iter_mut() {
-        *px = dim_pixel_half(*px);
-    }
+    dim_scanline_50pct_swar(row);
 }
 
 #[inline]

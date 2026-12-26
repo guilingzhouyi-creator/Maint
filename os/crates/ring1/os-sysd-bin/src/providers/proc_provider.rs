@@ -8,15 +8,16 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTable;
-use os_abi::proc_snapshot::{ProcessSnapshotState, ProcessTableView};
-use os_abi::rescue_diag::{RescueDiagClass, RescueDiagnosticRecord, RescueHintCode, RescueLayer};
+use os_abi::proc_snapshot::ProcessSnapshotState;
+use os_abi::rescue_diag::{RescueDiagClass, RescueHintCode, RescueLayer};
 use os_abi::utf8::str_from_fixed;
 use os_svc_bus::{
     HandlerContext, QueryContext, QueryProviderPort, ServiceDispatchOutcome, ServiceHandlerPort,
 };
 
-use crate::boot::services::{MsgWriter, read_arg_str, read_arg_u64};
-use crate::providers::telemetry::{match_ascii_choice, nth_pipe_key};
+use crate::SysdRuntimeState;
+use crate::boot::services::{MsgWriter, read_arg_u64};
+use crate::providers::telemetry::{nth_pipe_key, read_choice_arg};
 
 const PROC_COLS: &[u8] = b"PID\x04NAME\x0eRING\x04REALM\x0aSTATE\x09MEM\x0aTICKS\x08DOMAIN\x0a";
 const RESCUE_COLS: &[u8] = b"SEQ\x04LAYER\x05CLASS\x0cPID\x04ERR\x06STAGE\x06DETAIL\x08HINT\x10";
@@ -24,8 +25,7 @@ const RESCUE_COLS: &[u8] = b"SEQ\x04LAYER\x05CLASS\x0cPID\x04ERR\x06STAGE\x06DET
 /// Read-only query provider projecting live Domain A process table (`proc.list`) and
 /// structured rescue diagnostic ring (`rescue.diag`) with zero fabricated fallback rows.
 pub struct ProcAndRescueQueryProvider<'a> {
-    pub proc_view: &'a ProcessTableView,
-    pub rescue_diags: &'a [RescueDiagnosticRecord],
+    pub state: &'a SysdRuntimeState,
 }
 
 impl QueryProviderPort for ProcAndRescueQueryProvider<'_> {
@@ -53,18 +53,23 @@ impl ProcAndRescueQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
-        let ring_filter = if let Some(s) = read_arg_str(ctx.wire_args, 1)? {
-            Some(parse_ring_filter(s).ok_or(KernelErrorCode::InvalidField)?)
-        } else {
-            None
-        };
-        let state_filter = if let Some(s) = read_arg_str(ctx.wire_args, 2)? {
-            Some(parse_state_filter(s).ok_or(KernelErrorCode::InvalidField)?)
-        } else {
-            None
-        };
-        out.reset_with_packed_columns(b"PROCESS LIST (proc.list)", PROC_COLS);
-        for p in self.proc_view.active_entries() {
+        let ring_filter =
+            read_choice_arg(ctx.wire_args, 1, "0|r0|1|r1|2|r2|driver|dr")?.map(|i| (i / 2) as u8);
+        const STATES: [ProcessSnapshotState; 5] = [
+            ProcessSnapshotState::Running,
+            ProcessSnapshotState::Runnable,
+            ProcessSnapshotState::Blocked,
+            ProcessSnapshotState::Crashed,
+            ProcessSnapshotState::Quarantined,
+        ];
+        let state_filter = read_choice_arg(
+            ctx.wire_args,
+            2,
+            "running|runnable|blocked|crashed|quarantined",
+        )?
+        .map(|i| STATES[i.min(4)]);
+        out.reset_with_packed_columns(b"PROCESS LIST", PROC_COLS);
+        for p in self.state.proc_snapshot.active_entries() {
             if let Some(rf) = ring_filter
                 && p.ring != rf
             {
@@ -96,14 +101,34 @@ impl ProcAndRescueQueryProvider<'_> {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
-        let layer_filter = if let Some(s) = read_arg_str(ctx.wire_args, 1)? {
-            Some(parse_layer_filter(s).ok_or(KernelErrorCode::InvalidField)?)
-        } else {
-            None
-        };
+        const LAYERS: [RescueLayer; 5] = [
+            RescueLayer::Ring0,
+            RescueLayer::Ring1,
+            RescueLayer::Ring2,
+            RescueLayer::Driver,
+            RescueLayer::Boot,
+        ];
+        let layer_filter = read_choice_arg(
+            ctx.wire_args,
+            1,
+            "r0|ring0|r1|ring1|r2|ring2|dr|driver|boot",
+        )?
+        .map(|i| LAYERS[(i / 2).min(4)]);
         let limit = read_arg_u64(ctx.wire_args, 2)?.unwrap_or(8).clamp(1, 8) as usize;
-        out.reset_with_packed_columns(b"RESCUE DIAGNOSTICS (rescue.diag)", RESCUE_COLS);
-        let mut push_diag = |seq, lay, cls, pid, err, stg, det, hint| {
+        out.reset_with_packed_columns(b"RESCUE DIAGNOSTICS", RESCUE_COLS);
+        // ALLOW_REASON: bare-metal 8-column rescue row helper avoids duplicating row writer inline.
+        #[allow(clippy::too_many_arguments)]
+        fn push_diag(
+            out: &mut IdlResultTable,
+            seq: u64,
+            lay: &str,
+            cls: &str,
+            pid: u64,
+            err: u64,
+            stg: u64,
+            det: u64,
+            hint: &str,
+        ) {
             if let Some(mut w) = out.begin_row() {
                 w.u64(seq)
                     .str(lay)
@@ -114,9 +139,10 @@ impl ProcAndRescueQueryProvider<'_> {
                     .u64(det)
                     .str(hint);
             }
-        };
+        }
         let mut pushed = 0usize;
-        for rec in self.rescue_diags {
+        let diag_n = usize::from(self.state.rescue_diag_count).min(self.state.rescue_diags.len());
+        for rec in &self.state.rescue_diags[..diag_n] {
             if pushed >= limit {
                 break;
             }
@@ -130,6 +156,7 @@ impl ProcAndRescueQueryProvider<'_> {
                 continue;
             }
             push_diag(
+                out,
                 u64::from(rec.seq),
                 layer.label(),
                 RescueDiagClass::from_u8(rec.diag_class).label(),
@@ -142,38 +169,9 @@ impl ProcAndRescueQueryProvider<'_> {
             pushed += 1;
         }
         if pushed == 0 {
-            push_diag(0, "R0", "healthy", 0, 0, 0, 0, "no_faults");
+            push_diag(out, 0, "R0", "healthy", 0, 0, 0, 0, "no_faults");
         }
         Ok(true)
-    }
-}
-
-fn parse_ring_filter(s: &str) -> Option<u8> {
-    match match_ascii_choice(s, "0|r0|1|r1|2|r2|driver|dr")? {
-        0 | 1 => Some(0),
-        2 | 3 => Some(1),
-        4 | 5 => Some(2),
-        _ => Some(3),
-    }
-}
-
-fn parse_state_filter(s: &str) -> Option<ProcessSnapshotState> {
-    match match_ascii_choice(s, "running|runnable|blocked|crashed|quarantined")? {
-        0 => Some(ProcessSnapshotState::Running),
-        1 => Some(ProcessSnapshotState::Runnable),
-        2 => Some(ProcessSnapshotState::Blocked),
-        3 => Some(ProcessSnapshotState::Crashed),
-        _ => Some(ProcessSnapshotState::Quarantined),
-    }
-}
-
-fn parse_layer_filter(s: &str) -> Option<RescueLayer> {
-    match match_ascii_choice(s, "r0|ring0|r1|ring1|r2|ring2|dr|driver|boot")? {
-        0 | 1 => Some(RescueLayer::Ring0),
-        2 | 3 => Some(RescueLayer::Ring1),
-        4 | 5 => Some(RescueLayer::Ring2),
-        6 | 7 => Some(RescueLayer::Driver),
-        _ => Some(RescueLayer::Boot),
     }
 }
 

@@ -3,10 +3,12 @@
 //! Decouples binary system configuration, Ring 0 async memory monitoring, partitioned compositor
 //! damage algebra, render buffer GC accounting, and single-writer session lifecycle management.
 
+use crate::appearance_abi::{EffectiveAppearanceSnapshot, SurfaceAppearanceSpec};
 use crate::display_abi::DirtyRect;
 use crate::error::KernelErrorCode;
 use crate::fast_status::SessionModeKind;
 use crate::mem_monitor::KernelMemSample;
+use crate::ports::MemoryPressureLevel;
 use crate::sys_config::OsSystemConfigBlob;
 use crate::system_settings::SystemSettingsBlob;
 
@@ -124,4 +126,36 @@ pub trait HistoryArchivePort {
     fn cold_archived_lines(&self) -> usize;
     fn folded_block_count(&self) -> usize;
     fn toggle_latest_fold(&mut self) -> Option<(u32, bool)>;
+}
+
+/// Standardized Ring 1 -> Ring 2 data-driven surface appearance & capability projection contract.
+pub trait SurfaceAppearancePort {
+    fn compositor_capabilities(&self) -> u32;
+    fn is_policy_locked(&self) -> bool;
+    fn effective_appearance(&self, settings: &SystemSettingsBlob) -> EffectiveAppearanceSnapshot;
+    fn validate_appearance_update(
+        &self,
+        next: SurfaceAppearanceSpec,
+    ) -> Result<SurfaceAppearanceSpec, KernelErrorCode>;
+}
+
+/// Cross-ring memory governance summary snapshot emitted by [`MemoryGovernancePort`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryGovernanceSnapshot {
+    pub total_pages: u32,
+    pub used_pages: u32,
+    pub free_pages: u32,
+    pub quarantined_pages: u32,
+    pub pressure_level: u8,
+    pub conservation_ok: u8,
+    pub victim_slot: u16,
+}
+
+/// Unified Ring 0 / Ring 1 dynamic memory governance, conservation audit, and reclaim port.
+pub trait MemoryGovernancePort {
+    fn governance_snapshot(&self) -> MemoryGovernanceSnapshot;
+    fn current_pressure(&self) -> MemoryPressureLevel;
+    fn verify_page_conservation(&self) -> bool;
+    fn request_compaction_budget(&mut self, max_pages: u32) -> u32;
 }

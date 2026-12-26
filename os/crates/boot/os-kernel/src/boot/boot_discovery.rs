@@ -24,86 +24,122 @@ use os_arch_x86_64::pci::{EcamReadWindow, PciEcamReadPort};
 
 pub const HHDM_MAPPED_PHYS_LIMIT: u64 = BOOT_HHDM_MAPPED_PHYS_LIMIT;
 
-#[cold]
-fn pick_into(dst: &mut u64, base: u64, end: u64, min: u64, need: u64) -> bool {
-    let p = ABI_PAGE_BYTES as u64;
-    let s = (base.max(min).saturating_add(p - 1)) & !(p - 1);
-    if *dst == 0 && end >= s.saturating_add(need) {
-        *dst = s;
-        return true;
-    }
-    false
-}
-
-/// Scan validated UEFI `MemoryMapEntry` entries in one pass to total usable RAM pages, select
-/// a Ring 0 frame range above 16 MiB (fallback 2 MiB), and dynamically pick a `< 1 MiB` AP page.
+/// Validate aligned physical range `[base.max(min) aligned up, end)` has at least `need` bytes.
 #[cold]
 #[inline(never)]
-pub fn scan_usable_mem(boot_info: &KernelBootInfo) -> (u64, u64, u64, u64) {
+fn align_zone(base: u64, end: u64, min: u64, need: u64) -> u64 {
+    let s = os_abi::constants::align_up_page(base.max(min));
+    if end >= s.saturating_add(need) { s } else { 0 }
+}
+
+/// Hardware-probed multi-zone usable physical RAM map discovered from UEFI `MemoryMapEntry`.
+#[derive(Debug, Clone, Copy)]
+pub struct UsableZoneTable {
+    pub count: usize,
+    pub zones: [(u64, u64); os_tcb::mm::MAX_PHYS_ZONES],
+}
+
+impl UsableZoneTable {
+    pub const EMPTY: Self = Self {
+        count: 0,
+        zones: [(0, 0); os_tcb::mm::MAX_PHYS_ZONES],
+    };
+}
+
+/// Scan validated UEFI `MemoryMapEntry` entries in one pass to total usable RAM pages, populate
+/// `out_zones` with up to `MAX_PHYS_ZONES` usable Ring 0 zones above 16 MiB (fallback 2 MiB), and
+/// dynamically pick a `< 1 MiB` AP trampoline page.
+#[cold]
+#[inline(never)]
+pub fn scan_usable_mem(boot_info: &KernelBootInfo, out_zones: &mut UsableZoneTable) -> (u64, u64) {
     let count = (boot_info.mem_map_entries as usize).min(64);
     let ptr = boot_info
         .hhdm_offset
         .wrapping_add(boot_info.mem_map_phys_addr) as *const MemoryMapEntry;
-    let mut slots = [0u64; 4]; // [tramp_pref, tramp_fb, primary_base, fallback_base]
-    let (mut total_pages, mut primary_end, mut fallback_end) = (0u64, 0u64, 0u64);
+    let (mut tramp0, mut tramp1) = (0u64, 0u64);
+    let (mut total_pages, mut fb_start, mut fb_end) = (0u64, 0u64, 0u64);
     let page_bytes = ABI_PAGE_BYTES as u64;
     let min_zone = BOOT_MIN_USABLE_ZONE_PAGES * page_bytes;
-    let mins = [
-        BOOT_AP_TRAMPOLINE_PREF_PHYS,
-        BOOT_AP_TRAMPOLINE_FALLBACK_PHYS,
-        BOOT_PRIMARY_ZONE_MIN_PHYS,
-        BOOT_FALLBACK_ZONE_MIN_PHYS,
-    ];
-    for i in 0..count {
-        // SAFETY: `os-boot-uefi` copied `count <= 64` validated entries into HHDM `mem_map_phys_addr`;
+    let mut i = 0usize;
+    while i < count {
+        // SAFETY: `os-boot-uefi` copied `count <= 64` immutable validated entries into HHDM `mem_map_phys_addr`;
         // `MemoryMapEntry` is `#[repr(C)]` 48 B with `entry_crc32c` at offset 20.
         let (entry, crc) = unsafe {
-            let e = core::ptr::read_volatile(ptr.add(i));
+            let e = &*ptr.add(i);
             let c = crate::ipc::shm_io::crc32c_raw_prefix(
-                core::ptr::from_ref(&e).cast::<u8>(),
+                (e as *const MemoryMapEntry).cast::<u8>(),
                 core::mem::offset_of!(MemoryMapEntry, entry_crc32c),
             );
             (e, c)
         };
+        i += 1;
         if entry.mem_type == KERN_MEM_TYPE_USABLE
             && entry.base_phys != 0
             && entry.len_bytes != 0
             && crc == entry.entry_crc32c
         {
-            total_pages = total_pages.saturating_add(entry.len_bytes / page_bytes);
+            total_pages = total_pages.saturating_add(entry.len_bytes >> 12);
             let Some(raw_end) = entry.base_phys.checked_add(entry.len_bytes) else {
                 continue;
             };
             let aligned_end = raw_end.min(HHDM_MAPPED_PHYS_LIMIT) & !(page_bytes - 1);
-            let low_mem_end = raw_end.min(BOOT_LOW_MEM_TRAMPOLINE_LIMIT) & !(page_bytes - 1);
-            for k in 0..4usize {
-                let (end, need) = if k < 2 {
-                    (low_mem_end, page_bytes)
-                } else {
-                    (aligned_end, min_zone)
-                };
-                if pick_into(&mut slots[k], entry.base_phys, end, mins[k], need) {
-                    if k == 2 {
-                        primary_end = aligned_end;
-                    } else if k == 3 {
-                        fallback_end = aligned_end;
-                    }
+            let low_end = raw_end.min(BOOT_LOW_MEM_TRAMPOLINE_LIMIT) & !(page_bytes - 1);
+            if tramp0 == 0 {
+                tramp0 = align_zone(
+                    entry.base_phys,
+                    low_end,
+                    BOOT_AP_TRAMPOLINE_PREF_PHYS,
+                    page_bytes,
+                );
+            }
+            if tramp1 == 0 {
+                tramp1 = align_zone(
+                    entry.base_phys,
+                    low_end,
+                    BOOT_AP_TRAMPOLINE_FALLBACK_PHYS,
+                    page_bytes,
+                );
+            }
+            let s = align_zone(
+                entry.base_phys,
+                aligned_end,
+                BOOT_PRIMARY_ZONE_MIN_PHYS,
+                min_zone,
+            );
+            if s != 0 && out_zones.count < out_zones.zones.len() {
+                out_zones.zones[out_zones.count] = (s, aligned_end);
+                out_zones.count += 1;
+            }
+            if fb_start == 0 {
+                let fs = align_zone(
+                    entry.base_phys,
+                    aligned_end,
+                    BOOT_FALLBACK_ZONE_MIN_PHYS,
+                    min_zone,
+                );
+                if fs != 0 {
+                    (fb_start, fb_end) = (fs, aligned_end);
                 }
             }
         }
     }
-    let trampoline_phys = if slots[0] != 0 { slots[0] } else { slots[1] };
-    if slots[2] != 0 {
-        (total_pages, slots[2], primary_end, trampoline_phys)
-    } else {
-        (total_pages, slots[3], fallback_end, trampoline_phys)
+    if out_zones.count == 0 && fb_start != 0 {
+        out_zones.zones[0] = (fb_start, fb_end);
+        out_zones.count = 1;
     }
+    (total_pages, if tramp0 != 0 { tramp0 } else { tramp1 })
 }
 
 #[cold]
 #[inline(never)]
-fn ecam_u32(win: &EcamReadWindow, bus: u8, dev: u8, func: u8, off: u16) -> u32 {
-    win.read_u32(bus, dev, func, off).unwrap_or(0)
+fn ecam_bdf_u32(win: &EcamReadWindow, bdf: u16, off: u16) -> u32 {
+    win.read_u32(
+        (bdf >> 8) as u8,
+        ((bdf >> 3) & 0x1F) as u8,
+        (bdf & 7) as u8,
+        off,
+    )
+    .unwrap_or(0)
 }
 
 /// Compact 6-register-only helper (`0` stack args across all 3 call sites) that constructs,
@@ -223,67 +259,63 @@ pub fn discover_platform_and_pcie(
         let mut bus = seg.start_bus;
         loop {
             if bus < 64 && ((active_buses >> bus) & 1) != 0 {
-                for dev in 0u8..32 {
-                    let mut max_fn = 1u8;
-                    for func in 0u8..8 {
-                        if func >= max_fn || dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
-                            break;
-                        }
-                        let id = ecam_u32(&win, bus, dev, func, 0);
-                        let vendor_id = (id & 0xFFFF) as u16;
-                        if vendor_id == PCI_SPEC_VENDOR_INVALID || vendor_id == 0 {
-                            if func == 0 {
-                                break;
-                            }
-                            continue;
-                        }
-                        let device_id = (id >> 16) as u16;
-                        let bdf = (u16::from(bus) << 8) | (u16::from(dev) << 3) | u16::from(func);
-                        let is_vblk = vendor_id == VIRTIO_SPEC_PCI_VENDOR_ID
-                            && (device_id == VIRTIO_SPEC_DEV_BLK_MODERN
-                                || device_id == VIRTIO_SPEC_DEV_BLK_TRANSITIONAL);
-                        if virtio_blk_bdf.is_none() && is_vblk {
-                            virtio_blk_bdf = Some(bdf);
-                        }
-                        if !hw_out.is_null() {
-                            let dflags = if acpi.dmar_present {
-                                SVC_DEV_FLAG_IOMMU_PROTECTED
-                                    | if is_vblk {
-                                        SVC_DEV_FLAG_ACS_ISOLATED
-                                    } else {
-                                        0
-                                    }
-                            } else {
-                                0
-                            };
-                            let irq = (ecam_u32(&win, bus, dev, func, 0x3C) & 0xFF) as u16;
-                            emit_hw_desc(
-                                hw_out,
-                                pack_hw_meta(BUS_KIND_PCIE_ECAM, seg.segment_group, irq, dflags),
-                                u64::from(bdf),
-                                id,
-                                ecam_u32(&win, bus, dev, func, 0x08),
-                                u64::from(ecam_u32(&win, bus, dev, func, 0x10) & !0xF),
-                            );
-                        }
-                        let hdr_raw = ((ecam_u32(&win, bus, dev, func, 0x0C) >> 16) & 0xFF) as u8;
-                        if func == 0 && (hdr_raw & PCI_SPEC_HEADER_MULTIFUNC) != 0 {
-                            max_fn = 8;
-                        }
-                        if (hdr_raw & 0x7F) == PCI_SPEC_HEADER_TYPE_BRIDGE {
-                            let bus_numbers = ecam_u32(&win, bus, dev, func, 0x18);
-                            let sec = ((bus_numbers >> 8) & 0xFF) as u8;
-                            let sub = ((bus_numbers >> 16) & 0xFF) as u8;
-                            let mut b = sec.max(seg.start_bus);
-                            let end = sub.min(seg.end_bus).min(63);
-                            while sec > bus && b <= end {
-                                active_buses |= 1u64 << b;
-                                b += 1;
-                            }
-                        }
-                        dev_count += 1;
-                        pcie_found += 1;
+                let mut df = 0u16;
+                while df < 256 && dev_count < HW_INVENTORY_DEFAULT_MAX_DEVS {
+                    let bdf = (u16::from(bus) << 8) | df;
+                    let func = (df & 7) as u8;
+                    let id = ecam_bdf_u32(&win, bdf, 0);
+                    let vendor_id = (id & 0xFFFF) as u16;
+                    if vendor_id == PCI_SPEC_VENDOR_INVALID || vendor_id == 0 {
+                        df = if func == 0 { (df & !7) + 8 } else { df + 1 };
+                        continue;
                     }
+                    let device_id = (id >> 16) as u16;
+                    let is_vblk = vendor_id == VIRTIO_SPEC_PCI_VENDOR_ID
+                        && (device_id == VIRTIO_SPEC_DEV_BLK_MODERN
+                            || device_id == VIRTIO_SPEC_DEV_BLK_TRANSITIONAL);
+                    if virtio_blk_bdf.is_none() && is_vblk {
+                        virtio_blk_bdf = Some(bdf);
+                    }
+                    if !hw_out.is_null() {
+                        let dflags = if acpi.dmar_present {
+                            SVC_DEV_FLAG_IOMMU_PROTECTED
+                                | if is_vblk {
+                                    SVC_DEV_FLAG_ACS_ISOLATED
+                                } else {
+                                    0
+                                }
+                        } else {
+                            0
+                        };
+                        let irq = (ecam_bdf_u32(&win, bdf, 0x3C) & 0xFF) as u16;
+                        emit_hw_desc(
+                            hw_out,
+                            pack_hw_meta(BUS_KIND_PCIE_ECAM, seg.segment_group, irq, dflags),
+                            u64::from(bdf),
+                            id,
+                            ecam_bdf_u32(&win, bdf, 0x08),
+                            u64::from(ecam_bdf_u32(&win, bdf, 0x10) & !0xF),
+                        );
+                    }
+                    let hdr_raw = ((ecam_bdf_u32(&win, bdf, 0x0C) >> 16) & 0xFF) as u8;
+                    if (hdr_raw & 0x7F) == PCI_SPEC_HEADER_TYPE_BRIDGE {
+                        let bus_numbers = ecam_bdf_u32(&win, bdf, 0x18);
+                        let sec = ((bus_numbers >> 8) & 0xFF) as u8;
+                        let sub = ((bus_numbers >> 16) & 0xFF) as u8;
+                        let mut b = sec.max(seg.start_bus);
+                        let end = sub.min(seg.end_bus).min(63);
+                        while sec > bus && b <= end {
+                            active_buses |= 1u64 << b;
+                            b += 1;
+                        }
+                    }
+                    dev_count += 1;
+                    pcie_found += 1;
+                    df = if func == 0 && (hdr_raw & PCI_SPEC_HEADER_MULTIFUNC) == 0 {
+                        (df & !7) + 8
+                    } else {
+                        df + 1
+                    };
                 }
             }
             if bus == seg.end_bus || bus >= 63 || dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
@@ -310,29 +342,24 @@ pub fn discover_platform_and_pcie(
 /// Extract Modern VirtIO 1.2 PCI BAR physical base + capability offsets (`bar_phys`, `common`,
 /// `notify`, `notify_mult`, `device`) directly via `ecam_u32` (0 intermediate buffer).
 #[cold]
-pub fn find_virtio_blk_caps(
-    ecam: &EcamReadWindow,
-    bus: u8,
-    slot: u8,
-    func: u8,
-) -> Option<(u64, u32, u32, u32, u32)> {
-    let status = (ecam_u32(ecam, bus, slot, func, 0x04) >> 16) as u16;
+pub fn find_virtio_blk_caps(ecam: &EcamReadWindow, bdf: u16) -> Option<(u64, u32, u32, u32, u32)> {
+    let status = (ecam_bdf_u32(ecam, bdf, 0x04) >> 16) as u16;
     if (status & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST) == 0 {
         return None;
     }
-    let mut ptr = (ecam_u32(ecam, bus, slot, func, 0x34) & 0xFC) as u16;
+    let mut ptr = (ecam_bdf_u32(ecam, bdf, 0x34) & 0xFC) as u16;
     let (mut bar_idx, mut c_off, mut n_off, mut n_mult, mut d_off) =
         (0xFFu8, 0u32, 0u32, 0u32, 0u32);
     let (mut mask, mut hops) = (0u8, 0u8);
     while ptr >= 0x40 && ptr <= 0xF0 && hops < 48 {
-        let w0 = ecam_u32(ecam, bus, slot, func, ptr);
+        let w0 = ecam_bdf_u32(ecam, bdf, ptr);
         let cap_id = (w0 & 0xFF) as u8;
         let next = ((w0 >> 8) & 0xFC) as u16;
         let cap_len = ((w0 >> 16) & 0xFF) as u8;
         let cfg_type = (w0 >> 24) as u8;
         if cap_id == os_abi::constants::PCI_SPEC_CAP_ID_VENDOR && cap_len >= 16 {
-            let bar = (ecam_u32(ecam, bus, slot, func, ptr + 4) & 0xFF) as u8;
-            let bar_off = ecam_u32(ecam, bus, slot, func, ptr + 8);
+            let bar = (ecam_bdf_u32(ecam, bdf, ptr + 4) & 0xFF) as u8;
+            let bar_off = ecam_bdf_u32(ecam, bdf, ptr + 8);
             match cfg_type {
                 1 => {
                     bar_idx = bar;
@@ -341,7 +368,7 @@ pub fn find_virtio_blk_caps(
                 }
                 2 if (bar_idx == 0xFF || bar == bar_idx) && cap_len >= 20 && ptr <= 0xEC => {
                     n_off = bar_off;
-                    n_mult = ecam_u32(ecam, bus, slot, func, ptr + 16);
+                    n_mult = ecam_bdf_u32(ecam, bdf, ptr + 16);
                     mask |= 2;
                 }
                 4 if bar_idx == 0xFF || bar == bar_idx => {
@@ -361,12 +388,12 @@ pub fn find_virtio_blk_caps(
         return None;
     }
     let bar_reg = 0x10u16 + u16::from(bar_idx) * 4;
-    let lo = ecam_u32(ecam, bus, slot, func, bar_reg);
+    let lo = ecam_bdf_u32(ecam, bdf, bar_reg);
     if (lo & 1) != 0 {
         return None;
     }
     let hi = if (lo & 0x6) == 0x4 && bar_idx < 5 {
-        ecam_u32(ecam, bus, slot, func, bar_reg + 4)
+        ecam_bdf_u32(ecam, bdf, bar_reg + 4)
     } else {
         0
     };

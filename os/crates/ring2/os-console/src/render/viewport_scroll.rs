@@ -87,6 +87,18 @@ pub enum ScrollbarVisibility {
     PinnedHistory = 2,
 }
 
+/// Single shared bare-metal newline + archive eviction helper (prevents duplicate closure monomorphizations).
+#[cfg_attr(target_os = "none", inline(never))]
+pub(crate) fn newline_scrolled_parts<const C: usize, const R: usize, const N: usize>(
+    grid: &mut crate::render::terminal_grid::TerminalGridSoA<C, R, N>,
+    scrollback: &mut crate::render::scrollback::ScrollbackRing,
+    cold_history: &mut crate::render::history_archive::ColdHistoryArchive,
+) -> usize {
+    grid.newline_with(PAL_BG, |ev| {
+        scrollback.push_row_with_archive(ev, PAL_BG, Some(cold_history))
+    })
+}
+
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
@@ -133,7 +145,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// Update active session workspace name displayed in the OCap prompt URI (`kern.ns://s{id}/{ws}`).
     pub fn set_active_workspace(&mut self, name: &str) {
-        let trimmed = name.trim();
+        let trimmed = name.trim_ascii();
         let src = if trimmed.is_empty() {
             b"workspace".as_slice()
         } else {
@@ -143,6 +155,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.active_workspace.fill(0);
         self.active_workspace[..n].copy_from_slice(&src[..n]);
         self.active_workspace_len = n as u8;
+        self.paint_pinned_status_bar();
     }
 
     #[must_use]
@@ -175,39 +188,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.theme = next;
         self.needs_backdrop_flush = true;
         self.grid.mark_all_dirty();
-    }
-
-    /// Reconfigure viewport dimensions, optional top window-chrome inset, and UI scale override.
-    pub fn reconfigure_viewport_geometry_scaled(
-        &mut self,
-        fb_w: u16,
-        fb_h: u16,
-        extra_top_px: u16,
-        ui_scale_x100: u16,
-    ) {
-        let base = os_gfx_raster::client_palette_by_preset(
-            os_abi::color_abi::ConsoleThemePreset::from_u16(self.theme.preset_id)
-                .unwrap_or(os_abi::color_abi::ConsoleThemePreset::SlateDark),
-        );
-        self.theme.pad_y_px = base.pad_y_px.saturating_add(extra_top_px);
-        let cm = os_abi::display_scale::ConsoleCellMetrics::for_viewport(fb_w, fb_h, ui_scale_x100);
-        self.grid.set_visible_for_framebuffer_scaled(
-            fb_w,
-            fb_h,
-            self.theme.pad_x_px,
-            self.theme.pad_y_px,
-            cm,
-        );
-        let vr = self.grid.visible_rows();
-        self.grid
-            .set_reserved_bottom_rows(if vr >= 6 { 2 } else { u8::from(vr >= 4) });
-        self.needs_backdrop_flush = true;
-        self.grid.mark_all_dirty();
-    }
-
-    /// Reconfigure viewport dimensions and optional top window-chrome inset (resolution-independent).
-    pub fn reconfigure_viewport_geometry(&mut self, fb_w: u16, fb_h: u16, extra_top_px: u16) {
-        self.reconfigure_viewport_geometry_scaled(fb_w, fb_h, extra_top_px, 0);
     }
 
     #[inline(always)]
@@ -352,6 +332,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     /// Advance the live grid by one line, archiving evicted top rows through hot RLE -> cold LZ77.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn newline_scrolled(&mut self) -> usize {
         self.abs_line_counter = self.abs_line_counter.saturating_add(1);
         let Self {
@@ -360,9 +341,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             cold_history,
             ..
         } = self;
-        grid.newline_with(PAL_BG, |ev| {
-            scrollback.push_row_with_archive(ev, PAL_BG, Some(cold_history))
-        })
+        newline_scrolled_parts(grid, scrollback, cold_history)
     }
 
     /// Scroll history viewport by `delta` lines with explicit tick for transient auto-hide.

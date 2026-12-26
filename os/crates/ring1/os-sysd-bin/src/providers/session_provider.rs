@@ -9,16 +9,15 @@ use os_abi::constants::{
     OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::fast_status::SessionModeKind;
 use os_abi::idl::IdlResultTable;
 use os_svc_bus::{
     HandlerContext, QueryContext, QueryProviderPort, ServiceDispatchOutcome, ServiceHandlerPort,
 };
 use os_svc_procmgr::SystemSessionController;
 
-use crate::boot::services::{MsgWriter, read_arg_str, read_arg_u64};
+use crate::boot::services::{MsgWriter, read_arg_u64};
 use crate::providers::telemetry::{
-    match_ascii_choice, push_kv_bool, push_kv_text, push_kv_u64, push_kv_u64_packed,
+    push_kv_bool, push_kv_text, push_kv_u64, push_kv_u64_packed, read_choice_arg,
 };
 
 /// Deferred Ring 1 post-dispatch session lifecycle command executed by `SYSD` main loop
@@ -37,6 +36,7 @@ pub enum PendingSessionAction {
 /// Read-only `session.status` query provider (`provider_idx = 5`).
 pub struct SessionStatusQueryProvider<'a> {
     pub session: &'a SystemSessionController,
+    pub activation: &'a os_svc_procmgr::SessionActivationTable<4, 8, 4>,
 }
 
 impl QueryProviderPort for SessionStatusQueryProvider<'_> {
@@ -53,13 +53,12 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
         if ctx.operation_id != OP_PROCMGR_SESSION_STATUS {
             return Ok(false);
         }
-        crate::providers::telemetry::reset_kv_table(out, "SESSION STATUS (session.status)");
-        let mode_lbl = match self.session.mode_kind() {
-            SessionModeKind::DesktopSession => "desktop_session",
-            SessionModeKind::SystemConsoleOnly => "system_console",
-            SessionModeKind::SelfcheckDirect => "selfcheck_direct",
-            SessionModeKind::Halting => "halting",
-        };
+        crate::providers::telemetry::reset_kv_table(out, "SESSION STATUS");
+        let mode_lbl = crate::providers::telemetry::nth_pipe_key(
+            "desktop_session|system_console|selfcheck_direct|halting",
+            self.session.mode_kind() as usize,
+        )
+        .unwrap_or("desktop_session");
         push_kv_text(out, "session_mode", mode_lbl, "ring1.session");
         push_kv_bool(
             out,
@@ -67,10 +66,11 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
             self.session.desktop_alive(),
             "ring1.session",
         );
+        let (act_insts, act_leases) = self.activation.active_counts();
         push_kv_u64_packed(
             out,
             "ring1.session",
-            "desktop_pid|active_consoles|focused_pid|spawns_total|reaps_total|pages_reclaimed",
+            "desktop_pid|active_consoles|focused_pid|spawns_total|reaps_total|pages_reclaimed|act_insts|act_leases",
             &[
                 u64::from(if self.session.desktop.active {
                     self.session.desktop.pid
@@ -82,6 +82,8 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
                 u64::from(self.session.spawns_total),
                 u64::from(self.session.reaps_total),
                 self.session.pages_reclaimed_total,
+                u64::from(act_insts),
+                u64::from(act_leases),
             ],
             false,
         );
@@ -136,27 +138,24 @@ impl ServiceHandlerPort for SessionAndDesktopHandler<'_> {
     ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode> {
         let preview = (ctx.request_flags & IDL_MSG_FLAG_PREVIEW) != 0;
         let alive = self.session.desktop_alive();
-        if ctx.domain_id == DOMAIN_PROCMGR && ctx.operation_id == OP_PROCMGR_SESSION_ENTER_DESKTOP {
-            if alive {
-                return Err(KernelErrorCode::InvalidRequest);
-            }
-            if !preview {
-                *self.pending = PendingSessionAction::EnterDesktop;
-            }
-            return Ok(Some(msg_ok("entering desktop", !preview)));
-        }
-        if !alive {
-            return Err(KernelErrorCode::InvalidRequest);
-        }
-        match (ctx.domain_id, ctx.operation_id) {
-            (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE) => {
-                let _ = self.session.find_free_console_slot()?;
-                if !preview {
-                    *self.pending = PendingSessionAction::LaunchConsole;
+        let (act, msg) = match (ctx.domain_id, ctx.operation_id) {
+            (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_ENTER_DESKTOP) => {
+                if alive {
+                    return Err(KernelErrorCode::InvalidRequest);
                 }
-                Ok(Some(msg_ok("launching console", !preview)))
+                (PendingSessionAction::EnterDesktop, "entering desktop")
+            }
+            (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE) => {
+                if !alive {
+                    return Err(KernelErrorCode::InvalidRequest);
+                }
+                let _ = self.session.find_free_console_slot()?;
+                (PendingSessionAction::LaunchConsole, "launching console")
             }
             (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_CLOSE_CLIENT) => {
+                if !alive {
+                    return Err(KernelErrorCode::InvalidRequest);
+                }
                 let raw_pid = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(0);
                 let pid = u16::try_from(raw_pid).map_err(|_| KernelErrorCode::InvalidField)?;
                 if pid == 0
@@ -167,56 +166,55 @@ impl ServiceHandlerPort for SessionAndDesktopHandler<'_> {
                 {
                     return Err(KernelErrorCode::ResourceNotFound);
                 }
-                if !preview {
-                    *self.pending = PendingSessionAction::CloseClient(pid);
-                }
-                Ok(Some(msg_ok("closing client", !preview)))
+                (PendingSessionAction::CloseClient(pid), "closing client")
             }
             (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP) => {
-                if !preview {
-                    *self.pending = PendingSessionAction::LeaveDesktop;
+                if !alive {
+                    return Err(KernelErrorCode::InvalidRequest);
                 }
-                Ok(Some(msg_ok("leaving desktop", !preview)))
+                (PendingSessionAction::LeaveDesktop, "leaving desktop")
             }
             (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_BAR) => {
-                let vis_s = read_arg_str(ctx.wire_args, 1)?.ok_or(KernelErrorCode::InvalidField)?;
-                let next_vis = match match_ascii_choice(vis_s, "on|true|show|off|false|hide") {
-                    Some(0..=2) => true,
-                    Some(3..=5) => false,
-                    _ => return Err(KernelErrorCode::InvalidField),
-                };
+                if !alive {
+                    return Err(KernelErrorCode::InvalidRequest);
+                }
+                let next_vis = read_choice_arg(ctx.wire_args, 1, "on|true|show|off|false|hide")?
+                    .ok_or(KernelErrorCode::InvalidField)?
+                    < 3;
                 if !preview {
                     self.session.set_bottom_bar_visible(next_vis)?;
-                    *self.pending = PendingSessionAction::SyncDesktopConfig;
                 }
-                Ok(Some(msg_ok(
+                (
+                    PendingSessionAction::SyncDesktopConfig,
                     if next_vis {
                         "desktop bottom bar: ON"
                     } else {
                         "desktop bottom bar: OFF"
                     },
-                    !preview,
-                )))
+                )
             }
             (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_CONFIG) => {
+                if !alive {
+                    return Err(KernelErrorCode::InvalidRequest);
+                }
                 let ratio = match read_arg_u64(ctx.wire_args, 1)? {
                     Some(v) => Some(u16::try_from(v).map_err(|_| KernelErrorCode::InvalidField)?),
                     None => None,
                 };
-                let mk = match read_arg_str(ctx.wire_args, 2)? {
-                    Some(s) => Some(
-                        match_ascii_choice(s, "super+x|alt+x")
-                            .ok_or(KernelErrorCode::InvalidField)? as u8,
-                    ),
-                    None => None,
-                };
+                let mk = read_choice_arg(ctx.wire_args, 2, "super+x|alt+x")?.map(|i| i as u8);
                 if !preview {
                     self.session.update_desktop_config(ratio, mk)?;
-                    *self.pending = PendingSessionAction::SyncDesktopConfig;
                 }
-                Ok(Some(msg_ok("desktop config updated", !preview)))
+                (
+                    PendingSessionAction::SyncDesktopConfig,
+                    "desktop config updated",
+                )
             }
-            _ => Ok(None),
+            _ => return Ok(None),
+        };
+        if !preview {
+            *self.pending = act;
         }
+        Ok(Some(msg_ok(msg, !preview)))
     }
 }

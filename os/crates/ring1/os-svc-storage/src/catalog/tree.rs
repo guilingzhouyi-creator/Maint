@@ -1,16 +1,11 @@
-//! Zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-`.data` hierarchical collection &
-//! object catalog tree (`CatalogTreeIndex<CAP>`, `CAP <= 128`) with O(1) bitmap allocation,
-//! cursor pagination, iterative tree-size aggregation, and reversible quarantine tombstones.
-
+/// Hierarchical collection & object catalog tree (`CatalogTreeIndex<CAP>`, `CAP <= 128`).
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::{
     STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT, StorageDirEntry, StorageEntryKind,
 };
 
-/// Canonical root collection identifier inside every [`CatalogTreeIndex`].
 pub const CATALOG_ROOT_ENTRY_ID: u64 = 1;
 
-/// Recursive subtree byte & entry count summary returned by [`CatalogTreeIndex::size_tree_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CatalogTreeSizeSummary {
     pub root_id: u64,
@@ -26,13 +21,15 @@ pub struct CatalogTreeSizeSummary {
 /// Validate a single collection/object display name (forbids path traversal, slashes, C0/DEL).
 #[cfg_attr(target_os = "none", inline(never))]
 pub fn validate_entry_name(name: &str) -> Result<(), KernelErrorCode> {
-    if name.is_empty() || name.len() > 43 || name == "." || name == ".." {
+    if name.is_empty()
+        || name.len() > 43
+        || name == "."
+        || name == ".."
+        || name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7F || b == b'/' || b == b'\\' || b == b':')
+    {
         return Err(KernelErrorCode::InvalidUri);
-    }
-    for b in name.bytes() {
-        if b < 0x20 || b == 0x7F || b == b'/' || b == b'\\' || b == b':' {
-            return Err(KernelErrorCode::InvalidUri);
-        }
     }
     Ok(())
 }
@@ -76,12 +73,8 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
 
     /// Initialize an all-zero `.bss` catalog tree with the canonical `/` root collection.
     pub fn init_zeroed(&mut self) {
-        self.used_mask = [1, 0];
-        self.quarantine_mask = [0, 0];
-        self.prev_kind = [0; CAP];
-        self.subtree_logical_bytes = [0; CAP];
-        self.subtree_physical_bytes = [0; CAP];
-        self.entries = [StorageDirEntry::ZERO; CAP];
+        *self = Self::ZERO;
+        self.used_mask[0] = 1;
         let mut root = StorageDirEntry {
             entry_id: CATALOG_ROOT_ENTRY_ID,
             entry_kind: StorageEntryKind::Collection as u8,
@@ -138,13 +131,11 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             .map_or(0, |i| self.subtree_logical_bytes[i])
     }
     /// Lookup a live direct child by `(parent_id, name)`.
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn find_child_id_by_name(&self, parent_id: u64, name: &str) -> Option<u64> {
-        Self::find_slot_matching(self.live_mask(), |i| {
-            let e = &self.entries[i];
-            e.parent_id == parent_id && e.name_str() == name
-        })
-        .map(|i| self.entries[i].entry_id)
+        self.find_live_child_slot(parent_id, name, 0)
+            .map(|i| self.entries[i].entry_id)
     }
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn propagate_ancestors(
@@ -210,8 +201,11 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         None
     }
 
-    #[inline]
-    fn find_slot_matching(mask: [u64; 2], mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn find_slot_matching_dyn(
+        mask: [u64; 2],
+        pred: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<usize> {
         for (word, &bits) in mask.iter().enumerate() {
             let mut m = bits;
             while m != 0 {
@@ -224,6 +218,11 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             }
         }
         None
+    }
+
+    #[inline]
+    fn find_slot_matching(mask: [u64; 2], mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+        Self::find_slot_matching_dyn(mask, &mut pred)
     }
 
     #[inline]
@@ -243,12 +242,17 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
-    fn has_live_sibling_name(&self, parent_id: u64, name: &str, ignore_id: u64) -> bool {
+    fn find_live_child_slot(&self, parent_id: u64, name: &str, ignore_id: u64) -> Option<usize> {
         Self::find_slot_matching(self.live_mask(), |i| {
             let e = &self.entries[i];
             e.entry_id != ignore_id && e.parent_id == parent_id && e.name_str() == name
         })
-        .is_some()
+    }
+
+    #[inline]
+    fn has_live_sibling_name(&self, parent_id: u64, name: &str, ignore_id: u64) -> bool {
+        self.find_live_child_slot(parent_id, name, ignore_id)
+            .is_some()
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
@@ -264,6 +268,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
 
     /// Lookup entry metadata by stable `entry_id`.
     #[must_use]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn stat_entry(&self, entry_id: u64) -> Option<&StorageDirEntry> {
         self.find_slot_by_id(entry_id).map(|i| &self.entries[i])
     }
@@ -356,16 +361,11 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         now_tick: u64,
     ) -> Result<(), KernelErrorCode> {
         let idx = self.find_live_slot(entry_id)?;
-        let (old_lb, old_pb, parent_id) = (
-            self.entries[idx].logical_bytes,
-            self.entries[idx].physical_bytes,
-            self.entries[idx].parent_id,
-        );
         let e = &mut self.entries[idx];
-        e.logical_bytes = logical_bytes;
-        e.physical_bytes = physical_bytes;
+        let (old_lb, old_pb, parent_id) = (e.logical_bytes, e.physical_bytes, e.parent_id);
+        (e.logical_bytes, e.physical_bytes, e.modified_tick) =
+            (logical_bytes, physical_bytes, now_tick);
         e.version = version.max(e.version.saturating_add(1));
-        e.modified_tick = now_tick;
         let (add_l, sub_l) = (
             logical_bytes.saturating_sub(old_lb),
             old_lb.saturating_sub(logical_bytes),
@@ -395,12 +395,12 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             return Err(KernelErrorCode::PermissionDenied);
         }
         let idx = self.find_live_slot(entry_id)?;
-        if self.entries[idx].kind() == StorageEntryKind::Collection
+        let has_child = self.entries[idx].kind() == StorageEntryKind::Collection
             && Self::find_slot_matching(self.live_mask(), |ci| {
                 self.entries[ci].parent_id == entry_id
             })
-            .is_some()
-        {
+            .is_some();
+        if has_child {
             return Err(KernelErrorCode::BackpressureFull);
         }
         let parent_id = self.entries[idx].parent_id;

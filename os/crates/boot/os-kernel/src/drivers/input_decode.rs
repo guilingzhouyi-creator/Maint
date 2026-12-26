@@ -77,7 +77,7 @@ unsafe fn push_key_event(
     focus_generation: u64,
     tick_seq: u64,
 ) -> u64 {
-    let key_event = KeyEvent::new(
+    let event = KeyEvent::new(
         KeyCode((packed_kma & 0xFFFF) as u16),
         KeyAction::Press,
         KeyModifiers(((packed_kma >> 16) & 0xFF) as u8),
@@ -85,8 +85,15 @@ unsafe fn push_key_event(
         focus_generation,
         tick_seq,
     );
-    // SAFETY: `KeyEvent` is `#[repr(C, align(8))]` exact 32 bytes (`[u64; 4]`).
-    u64::from(unsafe { push_spsc_event32(ring_va, cons_va, slots, (&raw const key_event).cast()) })
+    // SAFETY: `KeyEvent` is `#[repr(C, align(8))]` exact 32 bytes matching `[u64; 4]`.
+    u64::from(unsafe {
+        push_spsc_event32(
+            ring_va,
+            cons_va,
+            slots,
+            core::ptr::from_ref(&event).cast::<u64>(),
+        )
+    })
 }
 
 /// Pump COM1 + PS/2 keyboard & AUX mouse wheel events into Domain C1 `InputRing`/`PointerRing`.
@@ -134,7 +141,7 @@ pub unsafe fn pump_shm_input_events(
                 {
                     if let Some(hk) = match_global_hotkey(keycode, modifiers, hotkey_mask) {
                         hotkey_hit = hk;
-                        continue;
+                        break;
                     }
                     let kma = u32::from(keycode)
                         | (u32::from(modifiers) << 16)
@@ -149,7 +156,7 @@ pub unsafe fn pump_shm_input_events(
                 if let Some((kind, buttons, dx, dy, wheel_vertical)) =
                     state.decoder.decode_aux_byte(aux_byte)
                 {
-                    let ptr_event = PointerEvent::new(
+                    let ptr_ev = PointerEvent::new(
                         kind,
                         PTR_FLAG_RELATIVE,
                         PS2_MOUSE_DEFAULT_DEVICE_UID,
@@ -162,13 +169,13 @@ pub unsafe fn pump_shm_input_events(
                         PointerSeatRole::Primary,
                         focus_generation,
                     );
-                    // SAFETY: `PointerEvent` is `#[repr(C, align(8))]` exact 32 bytes; offsets compile-time verified.
+                    // SAFETY: `PointerEvent` is `#[repr(C, align(8))]` exact 32 bytes matching `[u64; 4]`.
                     pushed += u64::from(unsafe {
                         push_spsc_event32(
                             ring_va + PTR_RING_REL_OFF,
                             cons_va + PTR_CONS_REL_OFF,
                             KERN_CONSOLE_SHM_POINTER_SLOTS as u32,
-                            (&raw const ptr_event).cast(),
+                            core::ptr::from_ref(&ptr_ev).cast::<u64>(),
                         )
                     });
                 }

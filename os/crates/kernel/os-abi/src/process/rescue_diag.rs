@@ -267,27 +267,26 @@ impl RescueDiagnosticRecord {
         Self::from_words(w)
     }
 
-    /// Compact zero-copy 32-bit CRC32C over the first 52 payload bytes (zero 64 B stack staging).
+    /// Compact zero-copy 32-bit CRC32C over the first 52 payload bytes (via `to_words` SSOT).
     #[must_use]
     pub const fn compute_crc(&self) -> u32 {
-        let mut h = Crc32cHasher::new();
+        let q = self.to_words();
         let w = [
-            self.seq,
-            (self.layer as u32) | ((self.diag_class as u32) << 8) | ((self.domain_id as u32) << 16),
-            (self.pid as u32) | ((self.asid as u32) << 16),
-            (self.err_code as u32)
-                | ((self.fault_vector as u32) << 16)
-                | ((self.flags as u32) << 24),
-            self.tick as u32,
-            (self.tick >> 32) as u32,
-            self.stage_id,
-            self.detail_code,
-            self.subject_id as u32,
-            (self.subject_id >> 32) as u32,
-            self.fault_addr as u32,
-            (self.fault_addr >> 32) as u32,
-            (self.hint_code as u32) | ((self.reserved0 as u32) << 16),
+            q[0] as u32,
+            (q[0] >> 32) as u32,
+            q[1] as u32,
+            (q[1] >> 32) as u32,
+            q[2] as u32,
+            (q[2] >> 32) as u32,
+            q[3] as u32,
+            (q[3] >> 32) as u32,
+            q[4] as u32,
+            (q[4] >> 32) as u32,
+            q[5] as u32,
+            (q[5] >> 32) as u32,
+            q[6] as u32,
         ];
+        let mut h = Crc32cHasher::new();
         h.write_u32_words(&w);
         h.finish()
     }

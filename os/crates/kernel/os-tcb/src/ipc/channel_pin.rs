@@ -28,36 +28,37 @@ impl SyscallRealmPolicy {
         target_realm: Option<ProcessRealm>,
         is_focus_switch: bool,
     ) -> Result<(), KernelErrorCode> {
+        const DRV_ALLOW: u32 = (1 << (ClosedSyscallOp::ClockRead as u32))
+            | (1 << (ClosedSyscallOp::UserWaitNotify as u32))
+            | (1 << (ClosedSyscallOp::IrqAckWait as u32));
+        const R2_DENY: u32 = (1 << (ClosedSyscallOp::DriverGrantBind as u32))
+            | (1 << (ClosedSyscallOp::DriverDmaControl as u32))
+            | (1 << (ClosedSyscallOp::DeviceInventoryQuery as u32))
+            | (1 << (ClosedSyscallOp::FirmwareQuery as u32))
+            | (1 << (ClosedSyscallOp::ServiceBindChannel as u32))
+            | (1 << (ClosedSyscallOp::IrqAckWait as u32))
+            | (1 << (ClosedSyscallOp::RescueProbe as u32))
+            | (1 << (ClosedSyscallOp::AuditDrain as u32))
+            | (1 << (ClosedSyscallOp::AuditAck as u32));
+        let bit = 1u32 << (op as u32);
         if matches!(caller_realm, ProcessRealm::DriverHost) {
-            return match op {
-                ClosedSyscallOp::ClockRead
-                | ClosedSyscallOp::UserWaitNotify
-                | ClosedSyscallOp::IrqAckWait => Ok(()),
-                _ => Err(KernelErrorCode::PermissionDenied),
+            return if (DRV_ALLOW & bit) != 0 {
+                Ok(())
+            } else {
+                Err(KernelErrorCode::PermissionDenied)
             };
         }
         if !caller_realm.is_ring2_user() {
             return Ok(());
         }
-        match op {
-            ClosedSyscallOp::DriverGrantBind
-            | ClosedSyscallOp::DriverDmaControl
-            | ClosedSyscallOp::DeviceInventoryQuery
-            | ClosedSyscallOp::FirmwareQuery
-            | ClosedSyscallOp::ServiceBindChannel
-            | ClosedSyscallOp::IrqAckWait
-            | ClosedSyscallOp::RescueProbe
-            | ClosedSyscallOp::AuditDrain
-            | ClosedSyscallOp::AuditAck => Err(KernelErrorCode::PermissionDenied),
-            ClosedSyscallOp::InputQueueOp if is_focus_switch => {
-                Err(KernelErrorCode::PermissionDenied)
-            }
-            ClosedSyscallOp::ProcLifecycleOp => match target_realm {
-                Some(r) if r.is_ring2_user() => Ok(()),
-                _ => Err(KernelErrorCode::PermissionDenied),
-            },
-            _ => Ok(()),
+        if (R2_DENY & bit) != 0
+            || (matches!(op, ClosedSyscallOp::InputQueueOp) && is_focus_switch)
+            || (matches!(op, ClosedSyscallOp::ProcLifecycleOp)
+                && !matches!(target_realm, Some(r) if r.is_ring2_user()))
+        {
+            return Err(KernelErrorCode::PermissionDenied);
         }
+        Ok(())
     }
 
     /// Hardware power-halt is strictly restricted to Ring 0 and Ring 1 governance/system daemons.
@@ -111,7 +112,6 @@ pub struct ChannelPinSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PinnedChannelEntry {
-    active: bool,
     channel_id: u32,
     client_pid: u16,
     client_proc_gen: u32,
@@ -128,7 +128,6 @@ struct PinnedChannelEntry {
 impl PinnedChannelEntry {
     const fn empty() -> Self {
         Self {
-            active: false,
             channel_id: 0,
             client_pid: 0,
             client_proc_gen: 0,
@@ -141,6 +140,26 @@ impl PinnedChannelEntry {
             principal_kind: 0,
             focus_generation: 0,
         }
+    }
+
+    #[inline]
+    const fn to_peer(self) -> (u16, AuthenticatedPeer) {
+        (
+            self.service_domain_id,
+            AuthenticatedPeer {
+                caller_pid: self.client_pid,
+                caller_domain_id: self.client_domain_id,
+                caller_realm: self.client_realm as u8,
+                principal_kind: self.principal_kind,
+                session_max_tier: self.session_max_tier,
+                reserved0: 0,
+                caller_proc_gen: self.client_proc_gen,
+                session_id: self.session_id,
+                session_rights_mask: self.session_rights_mask,
+                channel_id: self.channel_id,
+                focus_generation: self.focus_generation,
+            },
+        )
     }
 }
 
@@ -205,7 +224,6 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         self.next_gen = gen_id.saturating_add(1);
         let cid = (gen_id << 8) | ((slot as u32) + 1);
         self.slots[slot] = PinnedChannelEntry {
-            active: true,
             channel_id: cid,
             client_pid: spec.client_pid,
             client_proc_gen: spec.client_proc_gen,
@@ -245,22 +263,7 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         {
             return Err(KernelErrorCode::IdentityMismatch);
         }
-        Ok((
-            e.service_domain_id,
-            AuthenticatedPeer {
-                caller_pid: e.client_pid,
-                caller_domain_id: e.client_domain_id,
-                caller_realm: e.client_realm as u8,
-                principal_kind: e.principal_kind,
-                session_max_tier: e.session_max_tier,
-                reserved0: 0,
-                caller_proc_gen: e.client_proc_gen,
-                session_id: e.session_id,
-                session_rights_mask: e.session_rights_mask,
-                channel_id: e.channel_id,
-                focus_generation: e.focus_generation,
-            },
-        ))
+        Ok(e.to_peer())
     }
 
     /// Authenticate a Ring 2 client call by `(caller_pid, caller_realm)` across multiple concurrent
@@ -274,22 +277,7 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         for i in self.active.iter() {
             let e = &self.slots[i];
             if e.client_pid == caller_pid && e.client_realm == caller_realm {
-                return Ok((
-                    e.service_domain_id,
-                    AuthenticatedPeer {
-                        caller_pid: e.client_pid,
-                        caller_domain_id: e.client_domain_id,
-                        caller_realm: e.client_realm as u8,
-                        principal_kind: e.principal_kind,
-                        session_max_tier: e.session_max_tier,
-                        reserved0: 0,
-                        caller_proc_gen: e.client_proc_gen,
-                        session_id: e.session_id,
-                        session_rights_mask: e.session_rights_mask,
-                        channel_id: e.channel_id,
-                        focus_generation: e.focus_generation,
-                    },
-                ));
+                return Ok(e.to_peer());
             }
         }
         Err(KernelErrorCode::ResourceNotFound)
@@ -302,7 +290,6 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         for i in self.active.iter() {
             if self.slots[i].client_pid == pid && self.slots[i].client_proc_gen == proc_gen {
                 self.active.clear(i);
-                self.slots[i].active = false;
                 self.slots[i].channel_id = 0;
                 revoked += 1;
             }

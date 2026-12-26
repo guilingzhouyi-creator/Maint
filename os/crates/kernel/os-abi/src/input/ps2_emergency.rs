@@ -5,7 +5,7 @@
 
 use crate::constants::{
     KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_HOME,
-    KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LSUPER, KEY_MENU, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_SHIFT,
+    KEY_LCTRL, KEY_LEFT, KEY_LSUPER, KEY_MENU, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_SHIFT,
     KEY_MOD_SUPER, KEY_PGDN, KEY_PGUP, KEY_RALT, KEY_RIGHT, KEY_RSUPER, KEY_TAB, KEY_UP,
 };
 use crate::input_abi::ps2_set1_to_ascii;
@@ -125,16 +125,8 @@ impl Ps2EmergencyDecoder {
         self.aux_idx = 0;
         let b0 = self.aux_buf[0];
         let buttons = b0 & 0x07;
-        let dx = if (b0 & 0x10) != 0 {
-            i16::from(self.aux_buf[1]) - 256
-        } else {
-            i16::from(self.aux_buf[1])
-        };
-        let raw_dy = if (b0 & 0x20) != 0 {
-            i16::from(self.aux_buf[2]) - 256
-        } else {
-            i16::from(self.aux_buf[2])
-        };
+        let dx = i16::from(self.aux_buf[1]) - ((i16::from(b0) & 0x10) << 4);
+        let raw_dy = i16::from(self.aux_buf[2]) - ((i16::from(b0) & 0x20) << 3);
         let dy = raw_dy.saturating_neg();
         let wheel_vertical = if self.aux_has_wheel {
             ps2_aux_decode_wheel(self.aux_buf[3], false).0
@@ -156,10 +148,21 @@ impl Ps2EmergencyDecoder {
         Some((kind, buttons, dx, dy, wheel_vertical))
     }
 
+    /// Reset stuck modifier latch and extended scancode prefix (e.g. after focus change or host-swallowed break code).
+    #[inline]
+    pub fn reset_modifiers(&mut self) {
+        self.e0_prefix = false;
+        self.mods = 0;
+    }
+
     /// Decode one PS/2 Set-1 scancode into `(keycode, modifiers, ascii)`.
     pub fn decode_set1_scancode(&mut self, scancode: u8) -> Option<(u16, u8, u8)> {
         if scancode == 0xE0 {
             self.e0_prefix = true;
+            return None;
+        }
+        if scancode == 0xE1 || scancode == 0xFA || scancode == 0xFE {
+            self.e0_prefix = false;
             return None;
         }
         let extended = self.e0_prefix;
@@ -193,13 +196,7 @@ impl Ps2EmergencyDecoder {
             let mapped = ps2_e0_scancode_to_keycode(code);
             if mapped == KEY_ENTER {
                 (KEY_ENTER, b'\n')
-            } else if mapped == 0
-                || mapped == KEY_LCTRL
-                || mapped == KEY_LALT
-                || mapped == KEY_RALT
-                || mapped == KEY_LSUPER
-                || mapped == KEY_RSUPER
-            {
+            } else if mapped == 0 {
                 return None;
             } else {
                 (mapped, 0u8)

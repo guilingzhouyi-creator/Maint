@@ -8,6 +8,7 @@ use os_abi::constants::{DOMAIN_IDL_REGISTRY, IDL_PARAM_REQUIRED, OP_IDL_SCHEMA_I
 use os_abi::idl::{IdlParamSpec, IdlPrimitiveType, is_entry_visible_in_session_profile};
 use os_abi::utf8::{floor_char_boundary, str_from_fixed};
 
+use super::ConsoleAccessContext;
 use crate::completion::pipe_complete::complete_pipeline_tail_into;
 use crate::parse::command::next_token_span;
 
@@ -199,34 +200,63 @@ pub(crate) fn for_each_pipe_choice(hints: &str, mut f: impl FnMut(&str) -> bool)
     }
 }
 
-/// Analyze `input` and populate `out` in place (6-quadrant session + prod/dev profile filtering).
-// ALLOW_REASON: completion entry forwards explicit 6-quadrant session visibility flags without heap state.
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-pub fn compute_schema_completion_in_session_profile_into<const CAP: usize>(
+#[cfg_attr(target_os = "none", inline(never))]
+fn push_scoped_verbs<const CAP: usize>(
+    catalog: &CatalogProjectionView<CAP>,
+    access: ConsoleAccessContext,
+    prefix: &str,
+    include_summary: bool,
+    plan: &mut CompletionPlan,
+) -> bool {
+    let mut first_has_params = false;
+    let pfx = prefix.as_bytes();
+    for i in 0..catalog.len() {
+        let Some(e) = catalog.entry(i) else {
+            break;
+        };
+        let req_r = e.required_cap_rights;
+        if e.required_tier > access.max_tier || (req_r & access.held_rights) != req_r {
+            continue;
+        }
+        if !is_entry_visible_in_session_profile(
+            e,
+            access.desktop_alive,
+            access.is_windowed,
+            access.dev_profile_active,
+        ) {
+            continue;
+        }
+        if !e.name_bytes().starts_with(pfx) {
+            continue;
+        }
+        if plan.match_count == 0 {
+            first_has_params = e.param_count > 0;
+        }
+        plan.push_candidate(
+            e.name_str(),
+            pfx.len(),
+            if include_summary { e.summary_str() } else { "" },
+        );
+    }
+    first_has_params
+}
+
+/// Analyze `input` and populate `plan` in place using unified [`ConsoleAccessContext`].
+pub fn compute_schema_completion_into<const CAP: usize>(
     input: &str,
     catalog: &CatalogProjectionView<CAP>,
-    max_tier: u8,
-    held_rights: u32,
+    access: ConsoleAccessContext,
     allow_empty_verb: bool,
-    desktop_alive: bool,
-    is_windowed: bool,
-    dev_profile_active: bool,
     plan: &mut CompletionPlan,
 ) {
-    let has_l0_vis = |e: &CatalogProjectionEntry| {
-        is_entry_visible_in_session_profile(e, desktop_alive, is_windowed, dev_profile_active)
-    };
+    let max_tier = access.max_tier;
+    let held_rights = access.held_rights;
     plan.reset();
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         if allow_empty_verb {
             plan.kind = CompletionKind::Verb;
-            catalog.for_each_scoped(max_tier, held_rights, "", |e| {
-                if has_l0_vis(e) {
-                    plan.push_candidate(e.name_str(), 0, "");
-                }
-                true
-            });
+            let _ = push_scoped_verbs(catalog, access, "", false, plan);
         }
         return;
     }
@@ -239,17 +269,7 @@ pub fn compute_schema_completion_in_session_profile_into<const CAP: usize>(
         plan.kind = CompletionKind::Verb;
         plan.replace_start = v_off as u16;
         let prefix = &input[v_off..v_off + v_bytes.len()];
-        let mut unique_has_params = false;
-        catalog.for_each_scoped(max_tier, held_rights, prefix, |e| {
-            if !has_l0_vis(e) {
-                return true;
-            }
-            if plan.match_count == 0 {
-                unique_has_params = e.param_count > 0;
-            }
-            plan.push_candidate(e.name_str(), prefix.len(), "");
-            true
-        });
+        let unique_has_params = push_scoped_verbs(catalog, access, prefix, false, plan);
         plan.unique_append_space = plan.match_count == 1 && unique_has_params;
         return;
     }
@@ -281,7 +301,12 @@ pub fn compute_schema_completion_in_session_profile_into<const CAP: usize>(
     };
     if entry.required_tier > max_tier
         || (held_rights & entry.required_cap_rights) != entry.required_cap_rights
-        || !has_l0_vis(entry)
+        || !is_entry_visible_in_session_profile(
+            entry,
+            access.desktop_alive,
+            access.is_windowed,
+            access.dev_profile_active,
+        )
     {
         return;
     }
@@ -346,12 +371,7 @@ pub fn compute_schema_completion_in_session_profile_into<const CAP: usize>(
             && entry.operation_id == OP_IDL_SCHEMA_INSPECT
             && spec.field_id == 1
         {
-            catalog.for_each_scoped(max_tier, held_rights, active_prefix, |ve| {
-                if has_l0_vis(ve) {
-                    plan.push_candidate(ve.name_str(), active_prefix.len(), ve.summary_str());
-                }
-                true
-            });
+            let _ = push_scoped_verbs(catalog, access, active_prefix, true, plan);
         }
         return;
     }
@@ -383,68 +403,15 @@ pub fn compute_schema_completion_in_session_profile_into<const CAP: usize>(
     }
 }
 
-/// Compatibility wrapper filtering session visibility with `dev_profile_active = true`.
-pub fn compute_schema_completion_in_session_into<const CAP: usize>(
-    input: &str,
-    catalog: &CatalogProjectionView<CAP>,
-    max_tier: u8,
-    held_rights: u32,
-    allow_empty_verb: bool,
-    desktop_alive: bool,
-    plan: &mut CompletionPlan,
-) {
-    compute_schema_completion_in_session_profile_into(
-        input,
-        catalog,
-        max_tier,
-        held_rights,
-        allow_empty_verb,
-        desktop_alive,
-        desktop_alive,
-        true,
-        plan,
-    );
-}
-
-/// Standalone console wrapper around [`compute_schema_completion_in_session_into`].
-pub fn compute_schema_completion_into<const CAP: usize>(
-    input: &str,
-    catalog: &CatalogProjectionView<CAP>,
-    max_tier: u8,
-    held_rights: u32,
-    allow_empty_verb: bool,
-    plan: &mut CompletionPlan,
-) {
-    compute_schema_completion_in_session_profile_into(
-        input,
-        catalog,
-        max_tier,
-        held_rights,
-        allow_empty_verb,
-        false,
-        false,
-        true,
-        plan,
-    );
-}
-
 /// Build a zero-heap 5-state schema-driven completion plan (`Verb`/`FlagName`/`FlagValue`/`PipeStage`/`PipeArg`).
 #[must_use]
 pub fn compute_schema_completion<const CAP: usize>(
     input: &str,
     catalog: &CatalogProjectionView<CAP>,
-    max_tier: u8,
-    held_rights: u32,
+    access: ConsoleAccessContext,
     allow_empty_verb: bool,
 ) -> CompletionPlan {
     let mut plan = CompletionPlan::empty();
-    compute_schema_completion_into(
-        input,
-        catalog,
-        max_tier,
-        held_rights,
-        allow_empty_verb,
-        &mut plan,
-    );
+    compute_schema_completion_into(input, catalog, access, allow_empty_verb, &mut plan);
     plan
 }

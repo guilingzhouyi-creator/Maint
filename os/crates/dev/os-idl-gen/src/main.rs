@@ -18,7 +18,7 @@ use os_abi::native_bus::NativeCapRef;
 use os_svc_bus::{IdlSchemaRegistry, register_core_domain_services};
 
 fn collect_core_contracts() -> Result<Vec<IdlOpContract>, String> {
-    let mut reg = IdlSchemaRegistry::<64>::new();
+    let mut reg = IdlSchemaRegistry::<72>::new();
     register_core_domain_services(&mut reg)
         .map_err(|e| format!("failed to register core contracts: {e:?}"))?;
     let mut out = Vec::with_capacity(reg.count());
@@ -223,7 +223,7 @@ pub fn emit_rust_client(contracts: &[IdlOpContract]) -> String {
 /// Independent golden positive/negative vector cross-validator (H1 #124: generator & verifier
 /// independently assert schema integrity, unknown-effect fail-closed, handle & bounds invariants).
 pub fn verify_golden_vectors() -> Result<usize, String> {
-    let reg = IdlSchemaRegistry::<64>::with_builtins()
+    let reg = IdlSchemaRegistry::<72>::with_builtins()
         .map_err(|e| format!("failed to build core registry: {e:?}"))?;
     let builtins = collect_core_contracts()?;
     let mut checks = 0usize;

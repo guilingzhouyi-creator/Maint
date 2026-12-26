@@ -166,8 +166,7 @@ impl DraftState {
     #[inline]
     #[must_use]
     pub fn cursor_char_col(&self) -> usize {
-        let prefix = str_from_fixed(&self.buf, self.cursor.min(self.len));
-        prefix.chars().count()
+        crate::render::table::utf8_char_count(str_from_fixed(&self.buf, self.cursor.min(self.len)))
     }
 
     /// Scrub active draft bytes, cursor, overflow flag, staged paste, and drawer state.
@@ -308,7 +307,7 @@ impl DraftState {
         while i <= rb.len() {
             if i == rb.len() || rb[i] == b'\n' || rb[i] == b'\r' {
                 if let Ok(part) = core::str::from_utf8(&rb[start..i]) {
-                    let trimmed = part.trim();
+                    let trimmed = part.trim_ascii();
                     if !trimmed.is_empty() {
                         if first.is_empty() {
                             first = trimmed;

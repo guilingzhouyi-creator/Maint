@@ -25,8 +25,8 @@ use os_svc_bus::{
 
 #[test]
 fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
-    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 64);
-    let reg_res = IdlSchemaRegistry::<64>::with_builtins();
+    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 66);
+    let reg_res = IdlSchemaRegistry::<72>::with_builtins();
     assert!(reg_res.is_ok());
     let Ok(reg) = reg_res else {
         return;
@@ -45,7 +45,7 @@ fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
             .map(|c| c.operation_id),
         Some(OP_NS_WORKSPACE_ACTIVATE)
     );
-    let mut view = CatalogProjectionView::<64>::new();
+    let mut view = CatalogProjectionView::<72>::new();
     let attached = 1u32 << DOMAIN_STORAGE;
     let projected = project_registry_to_view(
         &reg,
@@ -505,7 +505,7 @@ fn const_core_contract_sha256s_and_sidecar_profile_match_runtime_validation() {
     const { assert!(CONST_PROFILE.requires_mandatory_semantics) };
     assert_ne!(CONST_PROFILE.semantic_digest, [0u8; 32]);
 
-    let reg = IdlSchemaRegistry::<64>::with_builtins();
+    let reg = IdlSchemaRegistry::<72>::with_builtins();
     assert!(reg.is_ok());
     if let Ok(r) = reg {
         assert_eq!(r.count(), CORE_CONTRACT_SHA256S.len());

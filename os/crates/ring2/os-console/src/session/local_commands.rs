@@ -171,12 +171,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if let Some(IdlFieldValue::Utf8(name)) =
                 Self::read_first_wire_field(&inv.header, &self.wire_scratch[..plen])
             {
-                if let Some(preset) = ConsoleThemePreset::from_name_bytes(name.trim().as_bytes()) {
+                if let Some(preset) =
+                    ConsoleThemePreset::from_name_bytes(name.trim_ascii().as_bytes())
+                {
                     self.set_theme_preset(preset);
                     self.push_status_line(preset.name(), PAL_TOK_PARAM);
                 } else {
                     self.push_status_line(
-                        "Unknown theme (slate-dark | midnight | high-contrast)",
+                        "Unknown theme (slate-dark|midnight|high-contrast|obsidian-glass|claude-dark)",
                         PAL_TOK_ERROR,
                     );
                 }
@@ -283,7 +285,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 len: 1,
             });
         }
-        if self.draft.as_str().trim().is_empty() {
+        if self.draft.as_str().trim_ascii().is_empty() {
             if !preview_only {
                 self.fold_prompt_transient(true);
                 self.draft.clear();
@@ -307,10 +309,28 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             Err(err) => return self.reject_or_keep_missing_value(line, err),
         };
         let raw_source = &line[..parsed_pipe.source_end];
-        let leading_ws = raw_source.len() - raw_source.trim_start().len();
-        let source_line = raw_source.trim();
+        let leading_ws = raw_source.len() - raw_source.trim_ascii_start().len();
+        let source_line = raw_source.trim_ascii();
         if source_line == "exit" && parsed_pipe.stages.is_empty() {
             return self.handle_local_console_exit(now_tick, preview_only);
+        }
+        if !preview_only && source_line.starts_with("console.help ") {
+            match crate::render::help_grouped::parse_help_query(source_line) {
+                Ok(Some(opts)) => {
+                    self.history.record_redacted_head(line);
+                    self.fold_prompt_transient(true);
+                    self.draft.clear();
+                    self.predict_mode = PredictionViewMode::Inline;
+                    self.last_cmd_ok = true;
+                    self.render_grouped_catalog_help(opts.domain, opts.detail, &parsed_pipe.stages);
+                    return ConsoleLoopEvent::Edited;
+                }
+                Err(mut err) => {
+                    err.offset = err.offset.saturating_add(leading_ws);
+                    return self.reject_or_keep_missing_value(line, err);
+                }
+                Ok(None) => {}
+            }
         }
 
         let Some(cat) = self.catalog.as_ref() else {

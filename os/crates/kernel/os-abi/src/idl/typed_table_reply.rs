@@ -108,7 +108,8 @@ impl ConsoleTypedTableReply {
     }
 
     /// Populate bounded UTF-8 single-line notice/error text (clears any previous table rows).
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[cfg_attr(not(target_os = "none"), inline)]
     pub fn set_notice_bytes(&mut self, bytes: &[u8]) {
         let len = floor_char_boundary(bytes, self.notice.len());
         self.notice[..len].copy_from_slice(&bytes[..len]);
@@ -177,6 +178,7 @@ impl ConsoleTypedTableReply {
     }
 
     /// Seal in-place inside Domain D SHM (zero 8 KiB by-value stack copy, 1 single CRC32C).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn seal_in_place(&mut self) {
         self.magic = ABI_TYPED_TABLE_REPLY_MAGIC;
         self.abi_version = ABI_VERSION;
@@ -207,32 +209,23 @@ impl ConsoleTypedTableReply {
 
 #[inline]
 fn hash_cell(h: &mut Crc32cHasher, cell: IdlCell) {
-    match cell {
-        IdlCell::Empty => h.write_bytes(&[0]),
-        IdlCell::U64(v) | IdlCell::Bytes(v) | IdlCell::DurationSecs(v) => {
-            let tag = match cell {
-                IdlCell::U64(_) => 1,
-                IdlCell::Bytes(_) => 3,
-                _ => 4,
-            };
-            let mut b = [tag; 9];
-            b[1..9].copy_from_slice(&v.to_le_bytes());
-            h.write_bytes(&b);
-        }
-        IdlCell::Hex32(v) => {
-            let mut b = [2; 5];
-            b[1..5].copy_from_slice(&v.to_le_bytes());
-            h.write_bytes(&b);
-        }
-        IdlCell::Bool(b) => h.write_bytes(&[5, u8::from(b)]),
-        IdlCell::Status(st) => {
-            let b = st.as_u16().to_le_bytes();
-            h.write_bytes(&[6, b[0], b[1]]);
-        }
-        IdlCell::Text(buf, len) => {
+    let (tag, val, n): (u8, u64, usize) = match cell {
+        IdlCell::Empty => (0, 0, 1),
+        IdlCell::U64(v) => (1, v, 9),
+        IdlCell::Hex32(v) => (2, u64::from(v), 5),
+        IdlCell::Bytes(v) => (3, v, 9),
+        IdlCell::DurationSecs(v) => (4, v, 9),
+        IdlCell::Bool(v) => (5, u64::from(v), 2),
+        IdlCell::Status(st) => (6, u64::from(st.as_u16()), 3),
+        IdlCell::Text(ref buf, len) => {
             let end = usize::from(len).min(buf.len());
             h.write_bytes(&[7, end as u8]);
             h.write_bytes(&buf[..end]);
+            return;
         }
-    }
+    };
+    let mut b = [0u8; 9];
+    b[0] = tag;
+    b[1..9].copy_from_slice(&val.to_le_bytes());
+    h.write_bytes(&b[..n]);
 }

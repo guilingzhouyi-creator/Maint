@@ -212,8 +212,8 @@ pub const KERN_CONSOLE_SHM_STORAGE_WATCH_OFF: usize = 23_680;
 pub const KERN_CONSOLE_SHM_STORAGE_WATCH_SLOTS: usize = 16;
 pub const KERN_CONSOLE_SHM_TYPED_TABLE_OFF: usize = 24_576;
 pub const KERN_CONSOLE_SHM_CATALOG_OFF: usize = 32_768;
-pub const KERN_CONSOLE_SHM_LOCALE_OFF: usize = 57_344;
-pub const KERN_CONSOLE_SHM_LOCALE_BYTES: usize = 8_192;
+pub const KERN_CONSOLE_SHM_LOCALE_OFF: usize = 61_440;
+pub const KERN_CONSOLE_SHM_LOCALE_BYTES: usize = 4_096;
 pub const KERN_CONSOLE_SHM_IDL_BUF_BYTES: u32 = 4_096;
 /// Pages 16+ (`0x10000..`, Domain E: R0 RW | R1 RW | R2 RW) — L0 Pixel Surface.
 pub const KERN_CONSOLE_SHM_SURFACE_OFF: u32 = 65_536;

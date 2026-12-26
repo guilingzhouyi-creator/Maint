@@ -12,6 +12,7 @@ pub mod firmware_abi;
 pub(crate) mod init_proc_abi;
 pub mod kernel_diag;
 pub mod mem_monitor;
+pub mod op_dag;
 pub mod page_grant;
 pub mod proc_snapshot;
 pub mod procmgr_abi;

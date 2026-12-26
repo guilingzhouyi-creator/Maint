@@ -13,7 +13,7 @@ pub(crate) fn bounded_bytes(buf: &[u8], len: u8) -> &[u8] {
     &buf[..n]
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn find_col_ci(
     table: &IdlResultTable,
     active_cols: &[u8],
@@ -51,7 +51,7 @@ fn matches_ord(ord: core::cmp::Ordering, cmp: PipeCmpOp) -> bool {
     }
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn cell_matches(
     cell: &IdlCell,
     cmp: PipeCmpOp,
@@ -75,7 +75,7 @@ pub(crate) fn cell_matches(
     }
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn cmp_cells(a: &IdlCell, b: &IdlCell) -> core::cmp::Ordering {
     if let (Some(x), Some(y)) = (cell_numeric(a), cell_numeric(b)) {
         return x.cmp(&y);
@@ -128,23 +128,30 @@ pub(crate) fn apply_plan_in_place(table: &mut IdlResultTable, plan: &PipeStagePl
         dst += 1;
     }
     let orig_cols = usize::from(table.col_count).min(IDL_MAX_TABLE_COLS);
-    let col_changed = plan.out_cols != orig_cols
-        || plan.col_map[..plan.out_cols]
-            .iter()
-            .enumerate()
-            .any(|(i, &c)| usize::from(c) != i);
+    let mut col_changed = plan.out_cols != orig_cols;
+    let mut ci = 0usize;
+    while !col_changed && ci < plan.out_cols {
+        col_changed = usize::from(plan.col_map[ci]) != ci;
+        ci += 1;
+    }
     if col_changed {
         let mut cols_tmp = [IdlColumnDesc::empty(); IDL_MAX_TABLE_COLS];
-        for (d, &s) in plan.col_map[..plan.out_cols].iter().enumerate() {
-            cols_tmp[d] = table.columns[usize::from(s)];
+        let mut d = 0usize;
+        while d < plan.out_cols {
+            cols_tmp[d] = table.columns[usize::from(plan.col_map[d])];
+            d += 1;
         }
         table.columns[..plan.out_cols].copy_from_slice(&cols_tmp[..plan.out_cols]);
-        for row in table.rows.iter_mut().take(plan.active_len) {
+        let mut r = 0usize;
+        while r < plan.active_len {
             let mut row_tmp = [IdlCell::Empty; IDL_MAX_TABLE_COLS];
-            for (d, &s) in plan.col_map[..plan.out_cols].iter().enumerate() {
-                row_tmp[d] = row[usize::from(s)];
+            let mut d = 0usize;
+            while d < plan.out_cols {
+                row_tmp[d] = table.rows[r][usize::from(plan.col_map[d])];
+                d += 1;
             }
-            row[..plan.out_cols].copy_from_slice(&row_tmp[..plan.out_cols]);
+            table.rows[r][..plan.out_cols].copy_from_slice(&row_tmp[..plan.out_cols]);
+            r += 1;
         }
     }
     table.col_count = plan.out_cols as u8;

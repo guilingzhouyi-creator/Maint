@@ -326,3 +326,87 @@ fn counterexample_5_6_7_8_queue_full_double_release_stale_idle_scope_evict_and_l
     assert_eq!(table.logout_session(1), 0);
     assert_eq!(table.logout_session(2), 1);
 }
+
+#[test]
+fn section_4_3_mark_ready_atomic_precheck_leaves_zero_partial_mutation_on_error() {
+    let key = shared_index_key(1, 0x4343);
+
+    // Case 1: BufferTooSmall (2 waiters queued, out_leases len == 1) -> ZERO state mutation.
+    let mut t1 = SessionActivationTable::<2, 4, 4>::new();
+    let r1 = t1.request_activation(&make_req(1, 1, 0x1, key, 10, ACT_FLAG_ALLOW_SHARED, 10));
+    assert!(matches!(r1, Ok(ActivationOutcome::WaiterQueued { .. })));
+    let Ok(ActivationOutcome::WaiterQueued {
+        instance_slot,
+        instance_gen,
+        ..
+    }) = r1
+    else {
+        return;
+    };
+    assert!(
+        t1.request_activation(&make_req(2, 1, 0x2, key, 20, ACT_FLAG_ALLOW_SHARED, 10))
+            .is_ok()
+    );
+    let mut small_out = [SessionLeaseHandle::default(); 1];
+    assert_eq!(
+        t1.mark_ready(usize::from(instance_slot), instance_gen, 12, &mut small_out),
+        Err(KernelErrorCode::BufferTooSmall)
+    );
+    assert_eq!(
+        t1.instance(usize::from(instance_slot))
+            .map(|i| (i.state, i.active_leases)),
+        Some((SessionInstanceState::Starting, 0))
+    );
+    assert_eq!(t1.principal_lease_count(10), 0);
+    assert_eq!(t1.principal_lease_count(20), 0);
+    // Retrying with sufficient buffer succeeds cleanly and drains both waiters!
+    let mut full_out = [SessionLeaseHandle::default(); 2];
+    assert_eq!(
+        t1.mark_ready(usize::from(instance_slot), instance_gen, 12, &mut full_out),
+        Ok(2)
+    );
+    assert_eq!(t1.principal_lease_count(10), 1);
+    assert_eq!(t1.principal_lease_count(20), 1);
+
+    // Case 2: QuotaExceeded (only 1 free lease slot for 2 waiters) -> ZERO partial leases issued.
+    let mut t2 = SessionActivationTable::<2, 2, 4>::new();
+    let key_b = shared_index_key(1, 0x5555);
+    let rb = t2.request_activation(&make_req(10, 1, 0xA, key_b, 99, ACT_FLAG_ALLOW_SHARED, 10));
+    assert!(matches!(rb, Ok(ActivationOutcome::WaiterQueued { .. })));
+    let Ok(ActivationOutcome::WaiterQueued {
+        instance_slot: sb,
+        instance_gen: gb,
+        ..
+    }) = rb
+    else {
+        return;
+    };
+    let mut ob = [SessionLeaseHandle::default(); 1];
+    assert_eq!(t2.mark_ready(usize::from(sb), gb, 11, &mut ob), Ok(1)); // consumes 1 of 2 leases
+    let ra = t2.request_activation(&make_req(1, 1, 0x1, key, 10, ACT_FLAG_ALLOW_SHARED, 12));
+    assert!(matches!(ra, Ok(ActivationOutcome::WaiterQueued { .. })));
+    let Ok(ActivationOutcome::WaiterQueued {
+        instance_slot: sa,
+        instance_gen: ga,
+        ..
+    }) = ra
+    else {
+        return;
+    };
+    assert!(
+        t2.request_activation(&make_req(2, 1, 0x2, key, 20, ACT_FLAG_ALLOW_SHARED, 12))
+            .is_ok()
+    );
+    let mut oa = [SessionLeaseHandle::default(); 2];
+    assert_eq!(
+        t2.mark_ready(usize::from(sa), ga, 15, &mut oa),
+        Err(KernelErrorCode::QuotaExceeded)
+    );
+    assert_eq!(
+        t2.instance(usize::from(sa))
+            .map(|i| (i.state, i.active_leases)),
+        Some((SessionInstanceState::Starting, 0))
+    );
+    assert_eq!(t2.principal_lease_count(10), 0);
+    assert_eq!(t2.principal_lease_count(20), 0);
+}

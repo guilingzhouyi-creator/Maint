@@ -121,17 +121,6 @@ const TRAMP_TEMPLATE: [u8; 0x130] = {
     buf
 };
 
-#[cold]
-#[inline(never)]
-fn put_le(dst: &mut [u8; 4096], off: usize, mut val: u64, n: usize) {
-    for i in 0..n {
-        if off + i < dst.len() {
-            dst[off + i] = val as u8;
-            val >>= 8;
-        }
-    }
-}
-
 /// Emit a position-linked 16-bit Real -> 32-bit Protected -> 64-bit Long Mode AP trampoline into
 /// `out_page` for physical page `tramp_phys < 1 MiB` and return the SIPI `vector_page` byte.
 #[cold]
@@ -159,38 +148,19 @@ pub fn build_ap_trampoline_page(
     out_page[..TRAMP_TEMPLATE.len()].copy_from_slice(&TRAMP_TEMPLATE);
     let b = tramp_phys as u32;
     let params = u64::from(b + (AP_TRAMP_OFF_PARAMS as u32));
-    const OFFS: [u16; 9] = [
-        0x001A,
-        0x0054,
-        0x0075,
-        0x00A2,
-        AP_TRAMP_OFF_GDTR as u16,
-        AP_TRAMP_OFF_PARAMS as u16,
-        (AP_TRAMP_OFF_PARAMS + 8) as u16,
-        (AP_TRAMP_OFF_PARAMS + 16) as u16,
-        (AP_TRAMP_OFF_PARAMS + 24) as u16,
-    ];
-    const LENS: [u8; 9] = [4, 4, 4, 8, 6, 8, 8, 8, 8];
-    let vals: [u64; 9] = [
-        u64::from(b + 0x0040),
-        params,
-        u64::from(b + 0x0090),
-        params,
-        31 | (u64::from(b + AP_TRAMP_OFF_GDT as u32) << 16),
-        cr3_phys,
-        stack_top,
-        entry_rip,
-        u64::from(cpu_id),
-    ];
-    let mut i = 0usize;
-    while i < 9 {
-        put_le(
-            out_page,
-            usize::from(OFFS[i]),
-            vals[i],
-            usize::from(LENS[i]),
-        );
-        i += 1;
-    }
+    out_page[0x001A..0x001E].copy_from_slice(&(b + 0x0040).to_le_bytes());
+    out_page[0x0054..0x0058].copy_from_slice(&(params as u32).to_le_bytes());
+    out_page[0x0075..0x0079].copy_from_slice(&(b + 0x0090).to_le_bytes());
+    out_page[0x00A2..0x00AA].copy_from_slice(&params.to_le_bytes());
+    out_page[AP_TRAMP_OFF_GDTR..AP_TRAMP_OFF_GDTR + 2].copy_from_slice(&31u16.to_le_bytes());
+    out_page[AP_TRAMP_OFF_GDTR + 2..AP_TRAMP_OFF_GDTR + 6]
+        .copy_from_slice(&(b + AP_TRAMP_OFF_GDT as u32).to_le_bytes());
+    out_page[AP_TRAMP_OFF_PARAMS..AP_TRAMP_OFF_PARAMS + 8].copy_from_slice(&cr3_phys.to_le_bytes());
+    out_page[AP_TRAMP_OFF_PARAMS + 8..AP_TRAMP_OFF_PARAMS + 16]
+        .copy_from_slice(&stack_top.to_le_bytes());
+    out_page[AP_TRAMP_OFF_PARAMS + 16..AP_TRAMP_OFF_PARAMS + 24]
+        .copy_from_slice(&entry_rip.to_le_bytes());
+    out_page[AP_TRAMP_OFF_PARAMS + 24..AP_TRAMP_OFF_PARAMS + 32]
+        .copy_from_slice(&u64::from(cpu_id).to_le_bytes());
     Ok((tramp_phys >> 12) as u8)
 }

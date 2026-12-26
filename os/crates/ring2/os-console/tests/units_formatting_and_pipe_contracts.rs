@@ -12,8 +12,11 @@ use os_abi::pipeline_abi::UserSessionScope;
 use os_abi::stream_abi::StreamOriginBadge;
 use os_abi::units::ByteFormatStyle;
 use os_console::InteractiveConsole;
-use os_console::param_complete::{CompletionKind, CompletionPlan, compute_schema_completion_into};
-use os_console::pipe_parse::parse_plan9_pipeline;
+use os_console::completion::ConsoleAccessContext;
+use os_console::completion::schema_complete::{
+    CompletionKind, CompletionPlan, compute_schema_completion_into,
+};
+use os_console::parse::pipeline::parse_plan9_pipeline;
 use os_svc_bus::{
     IdlSchemaRegistry, Plan9TypedPipeline, project_registry_to_view, register_core_domain_services,
 };
@@ -22,7 +25,7 @@ fn make_console<const C: usize, const R: usize, const N: usize>(
     fb_w: u16,
     fb_h: u16,
 ) -> InteractiveConsole<C, R, N> {
-    let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<72> = IdlSchemaRegistry::new();
     let _ = register_core_domain_services(&mut reg);
     let mut view: CatalogProjectionView = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);
@@ -173,25 +176,12 @@ fn f2_where_unit_literal_filtering_and_human_raw_pipe_rendering() {
     let Some(cat) = c.catalog.as_ref() else {
         return;
     };
-    compute_schema_completion_into(
-        "mem.stats |> h",
-        cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        &mut plan,
-    );
+    let access = ConsoleAccessContext::standalone(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL);
+    compute_schema_completion_into("mem.stats |> h", cat, access, false, &mut plan);
     assert_eq!(plan.kind, CompletionKind::PipeStage);
     assert_eq!(plan.match_count, 1);
     assert_eq!(plan.lcp_str(), "human");
-    compute_schema_completion_into(
-        "mem.stats |> r",
-        cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
-        false,
-        &mut plan,
-    );
+    compute_schema_completion_into("mem.stats |> r", cat, access, false, &mut plan);
     assert_eq!(plan.match_count, 1);
     assert_eq!(plan.lcp_str(), "raw");
 }

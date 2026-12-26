@@ -176,26 +176,12 @@ impl KernelFastStatusSnapshot {
 /// Page 0 (`Domain A`: Ring 0 RW via HHDM, Ring 1 RO, Ring 2 RO) for zero-syscall reads.
 #[repr(C, align(64))]
 pub struct KernelFastStatus {
-    // Cache line 0 (64 B): hot status-bar counters
+    // Cache line 0 (64 B): hot status-bar counters + 6 qwords; Cache line 1 (64 B): 8 qwords.
     seq: AtomicU32,
     flags_and_counts: AtomicU32,
     procs_and_timers: AtomicU32,
     devices_packed: AtomicU32,
-    policy_epoch: AtomicU64,
-    mem_committed_pages: AtomicU64,
-    mem_total_pages: AtomicU64,
-    mem_free_pages: AtomicU64,
-    ipc_switches: AtomicU64,
-    ticks_executed: AtomicU64,
-    // Cache line 1 (64 B): extended live telemetry (single authoritative Domain A source)
-    sched_and_fw: AtomicU64,
-    display_and_theme: AtomicU64,
-    domains_and_seq: AtomicU64,
-    last_req_and_op: AtomicU64,
-    async_completed: AtomicU64,
-    session_state_word: AtomicU64,
-    viewport_scale_word: AtomicU64,
-    reserved_tail: AtomicU64,
+    words: [AtomicU64; 14],
 }
 
 const _: () = {
@@ -212,29 +198,31 @@ impl Default for KernelFastStatus {
 impl KernelFastStatus {
     #[must_use]
     pub const fn new() -> Self {
+        let words = [
+            AtomicU64::new(1),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ];
         Self {
             seq: AtomicU32::new(0),
             flags_and_counts: AtomicU32::new(0),
             procs_and_timers: AtomicU32::new(0),
             devices_packed: AtomicU32::new(0),
-            policy_epoch: AtomicU64::new(1),
-            mem_committed_pages: AtomicU64::new(0),
-            mem_total_pages: AtomicU64::new(0),
-            mem_free_pages: AtomicU64::new(0),
-            ipc_switches: AtomicU64::new(0),
-            ticks_executed: AtomicU64::new(0),
-            sched_and_fw: AtomicU64::new(0),
-            display_and_theme: AtomicU64::new(0),
-            domains_and_seq: AtomicU64::new(0),
-            last_req_and_op: AtomicU64::new(0),
-            async_completed: AtomicU64::new(0),
-            session_state_word: AtomicU64::new(0),
-            viewport_scale_word: AtomicU64::new(0),
-            reserved_tail: AtomicU64::new(0),
+            words,
         }
     }
 
-    /// Ring 0 compact single-writer seqlock publication from pre-packed raw words (zero 128 B stack copy).
     /// Ring 0 compact single-writer seqlock publication from pre-packed raw words (zero 128 B stack copy).
     pub fn publish_raw_words(&self, flags: u32, pt: u32, dv: u32, q: &[u64; 13]) {
         let odd = (self.seq.load(Ordering::Relaxed) & !1u32).wrapping_add(1);
@@ -242,19 +230,11 @@ impl KernelFastStatus {
         self.flags_and_counts.store(flags, Ordering::Relaxed);
         self.procs_and_timers.store(pt, Ordering::Relaxed);
         self.devices_packed.store(dv, Ordering::Relaxed);
-        self.policy_epoch.store(q[0], Ordering::Relaxed);
-        self.mem_committed_pages.store(q[1], Ordering::Relaxed);
-        self.mem_total_pages.store(q[2], Ordering::Relaxed);
-        self.mem_free_pages.store(q[3], Ordering::Relaxed);
-        self.ipc_switches.store(q[4], Ordering::Relaxed);
-        self.ticks_executed.store(q[5], Ordering::Relaxed);
-        self.sched_and_fw.store(q[6], Ordering::Relaxed);
-        self.display_and_theme.store(q[7], Ordering::Relaxed);
-        self.domains_and_seq.store(q[8], Ordering::Relaxed);
-        self.last_req_and_op.store(q[9], Ordering::Relaxed);
-        self.async_completed.store(q[10], Ordering::Relaxed);
-        self.session_state_word.store(q[11], Ordering::Relaxed);
-        self.viewport_scale_word.store(q[12], Ordering::Relaxed);
+        let mut i = 0usize;
+        while i < 13 {
+            self.words[i].store(q[i], Ordering::Relaxed);
+            i += 1;
+        }
         self.seq.store(odd.wrapping_add(1), Ordering::Release);
     }
 
@@ -302,9 +282,8 @@ impl KernelFastStatus {
     /// Update only the 2 atomic session & viewport-scaling words in Domain A (0 stack staging).
     #[inline]
     pub fn publish_session_words(&self, sess_word: u64, scale_word: u64) {
-        self.session_state_word.store(sess_word, Ordering::Relaxed);
-        self.viewport_scale_word
-            .store(scale_word, Ordering::Release);
+        self.words[11].store(sess_word, Ordering::Relaxed);
+        self.words[12].store(scale_word, Ordering::Release);
     }
 
     /// Current monotonic seqlock sequence (even when quiescent, odd during Ring 0 write).
@@ -326,20 +305,21 @@ impl KernelFastStatus {
             let flags = self.flags_and_counts.load(Ordering::Relaxed);
             let pt = self.procs_and_timers.load(Ordering::Relaxed);
             let dv = self.devices_packed.load(Ordering::Relaxed);
-            let sf = self.sched_and_fw.load(Ordering::Relaxed);
-            let dt = self.display_and_theme.load(Ordering::Relaxed);
-            let ds = self.domains_and_seq.load(Ordering::Relaxed);
-            let ro = self.last_req_and_op.load(Ordering::Relaxed);
-            let sess = self.session_state_word.load(Ordering::Relaxed);
-            let scale = self.viewport_scale_word.load(Ordering::Relaxed);
+            let mut w = [0u64; 13];
+            let mut i = 0usize;
+            while i < 13 {
+                w[i] = self.words[i].load(Ordering::Relaxed);
+                i += 1;
+            }
+            let (sf, dt, ds, ro, sess, scale) = (w[6], w[7], w[8], w[9], w[11], w[12]);
             let snap = KernelFastStatusSnapshot {
-                policy_epoch: self.policy_epoch.load(Ordering::Relaxed),
-                mem_committed_pages: self.mem_committed_pages.load(Ordering::Relaxed),
-                mem_total_pages: self.mem_total_pages.load(Ordering::Relaxed),
-                mem_free_pages: self.mem_free_pages.load(Ordering::Relaxed),
-                ipc_switches: self.ipc_switches.load(Ordering::Relaxed),
-                ticks_executed: self.ticks_executed.load(Ordering::Relaxed),
-                async_completed: self.async_completed.load(Ordering::Relaxed),
+                policy_epoch: w[0],
+                mem_committed_pages: w[1],
+                mem_total_pages: w[2],
+                mem_free_pages: w[3],
+                ipc_switches: w[4],
+                ticks_executed: w[5],
+                async_completed: w[10],
                 attached_domains_mask: (ds & 0xFFFF_FFFF) as u32,
                 snapshot_seq: (ds >> 32) as u32,
                 req_seq: (ro & 0xFFFF_FFFF) as u32,

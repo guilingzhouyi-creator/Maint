@@ -9,8 +9,7 @@ use os_abi::console_shm::{
 use os_abi::constants::{IDL_MSG_FLAG_PREVIEW, SVC_RECEIPT_DEFAULT_TTL_TICKS};
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
-use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase, ProcessRealm};
-use os_abi::stream_abi::StreamOriginBadge;
+use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase};
 use os_svc_bus::{
     HandlerContext, IdempotencyScopeKey, LedgerRegisterOutcome, QueryContext,
     ServiceDispatchOutcome, ServiceHandlerPort, WorkspaceManifest,
@@ -47,14 +46,9 @@ impl SysdRuntimeState {
         reply: &mut ConsoleIpcReply,
     ) -> bool {
         reply.reset_header();
-        reply.req_seq = req.req_seq;
-        let render_epoch = self.stream_ring.render_epoch();
-        reply.render_epoch = render_epoch;
+        let render_epoch = self.render_epoch;
         let freshness =
             DataFreshness::from_u8(status.freshness).unwrap_or(DataFreshness::Unavailable);
-        reply.freshness = freshness as u8;
-        reply.origin_badge =
-            StreamOriginBadge::new(req.domain_id, ProcessRealm::GovernanceControl, freshness, 0);
         let policy_epoch = status.policy_epoch.max(1);
 
         // 0. Scoped Ring 2 `Ctrl+C` remote cancellation request (`CancelRequested`, same principal only).
@@ -69,16 +63,15 @@ impl SysdRuntimeState {
             );
         }
 
-        let is_preview =
-            (req.request_flags & (CONSOLE_IPC_FLAG_PREVIEW | IDL_MSG_FLAG_PREVIEW)) != 0;
+        let is_preview = (req.request_flags & CONSOLE_IPC_FLAG_PREVIEW) != 0;
         let (req_tier, wire_len, is_t2) =
             match validate_operation_ir(&self.registry, req, peer, is_preview) {
                 Ok(v) => v,
                 Err(err) => {
                     let label = if err == KernelErrorCode::ToolNotFound {
-                        "op not registered"
+                        "unregistered op"
                     } else {
-                        "IR validation rejected"
+                        "invalid IR"
                     };
                     return fail_reply(
                         reply,
@@ -168,7 +161,7 @@ impl SysdRuntimeState {
                         query_freshness,
                         render_epoch,
                         err,
-                        "query/pipeline rejected",
+                        "query rejected",
                     );
                 }
             }
@@ -229,7 +222,7 @@ impl SysdRuntimeState {
                         DataFreshness::Live,
                         render_epoch,
                         err,
-                        "receipt conflict/full",
+                        "receipt full",
                     );
                 }
             }
@@ -258,10 +251,7 @@ impl SysdRuntimeState {
             .handle(&hctx, &mut typed_table.table),
             Some(1) => WorkspaceActivateHandler {
                 manifests: workspaces,
-                volumes: &self.volumes,
-                registry: &self.registry,
-                approvals: &self.approvals,
-                dev_loop: &self.dev_loop,
+                state: self,
                 status: &status,
             }
             .handle(&hctx, &mut typed_table.table),
@@ -284,26 +274,12 @@ impl SysdRuntimeState {
             .handle(&hctx, &mut typed_table.table),
             Some(6) => {
                 let _ = self.sync_drv_registry_if_needed();
-                let res = ExtendedMutHandler {
-                    settings: &mut self.settings,
-                    settings_dirty_persist: &mut self.settings_dirty_persist,
-                    drv_registry: &mut self.drv_registry,
-                    session: &mut self.session,
-                    pending: &mut self.pending_session_action,
-                    active_theme_id: &mut self.active_theme_id,
+                ExtendedMutHandler {
                     boot_dev_mode: self.boot_dev_mode,
-                    rt: &self.runtime_telem,
-                    async_approvals: &mut self.async_approvals,
-                    pending_notify_dismiss_id: &mut self.pending_notify_dismiss_id,
-                    storage_gen_epoch: self.storage.blk_store.gen_epoch(),
+                    state: self,
                 }
-                .handle(&hctx);
-                if let Some(p) =
-                    os_abi::color_abi::ConsoleThemePreset::from_u16(self.active_theme_id)
-                {
-                    self.color_pipeline.set_preset(p);
-                }
-                res.map(Some)
+                .handle(&hctx)
+                .map(Some)
             }
             _ => Ok(None),
         };
@@ -404,19 +380,15 @@ impl SysdRuntimeState {
                 );
                 true
             }
-            Err(err) => {
-                seal_error_table_reply(
-                    reply,
-                    typed_table,
-                    req.req_seq,
-                    req.domain_id,
-                    DataFreshness::Live,
-                    render_epoch,
-                    err,
-                    "cancel denied/inactive",
-                );
-                false
-            }
+            Err(err) => fail_reply(
+                reply,
+                typed_table,
+                req,
+                DataFreshness::Live,
+                render_epoch,
+                err,
+                "cancel denied",
+            ),
         }
     }
 }

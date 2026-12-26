@@ -154,7 +154,7 @@ fn route_kernel_upcall_dispatches_to_owning_ring1_loops() {
     assert!(state.route_kernel_upcall(&make_ev(1, KernelUpcallKind::ProcExited)));
     assert!(state.route_kernel_upcall(&make_ev(2, KernelUpcallKind::DeviceHotplug)));
     assert!(state.route_kernel_upcall(&make_ev(3, KernelUpcallKind::SecurityViolation)));
-    assert_eq!(state.upcalls_drained, 3);
+    assert_eq!(state.hot.upcalls_drained, 3);
     assert_eq!(state.proc_loop.ticks_executed(), 1);
     assert_eq!(state.dev_loop.ticks_executed(), 1);
     assert_eq!(state.gov_loop.ticks_executed(), 1);

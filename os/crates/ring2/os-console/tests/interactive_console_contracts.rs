@@ -20,8 +20,9 @@ use os_abi::stream_abi::{
     StreamBackpressureMode, StreamChunkHeader, StreamOriginBadge, StreamRenderHeartbeat,
 };
 use os_console::{
-    ConsoleLoopEvent, InteractiveConsole, PredictionViewMode, StreamConsumeOutcome,
-    StyledTokenSpan, format_compact_ns_path, highlight_input_line, is_sensitive_history_line,
+    ConsoleAccessContext, ConsoleLoopEvent, InteractiveConsole, PredictionViewMode,
+    StreamConsumeOutcome, StyledTokenSpan, format_compact_ns_path, highlight_input_line,
+    is_sensitive_history_line,
 };
 use os_svc_bus::{
     IdlSchemaRegistry, Plan9TypedPipeline, QueryContext, QueryProviderPort, QueryProviderRegistry,
@@ -29,7 +30,7 @@ use os_svc_bus::{
 };
 
 fn build_catalog(max_tier: u8, rights: u32) -> CatalogProjectionView {
-    let reg = IdlSchemaRegistry::<64>::with_builtins()
+    let reg = IdlSchemaRegistry::<72>::with_builtins()
         .ok()
         .unwrap_or_default();
     let mut view = CatalogProjectionView::new();
@@ -228,8 +229,7 @@ fn capability_scoped_highlighter_l0_renderer_and_streaming_watchdog_work() {
     let n = highlight_input_line(
         "storage.cache.plan --older-than 30d --limit 256MiB",
         &full_cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
+        ConsoleAccessContext::standalone(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL),
         &mut spans,
     );
     assert_eq!(n, 5);
@@ -243,8 +243,7 @@ fn capability_scoped_highlighter_l0_renderer_and_streaming_watchdog_work() {
     let n_unauth = highlight_input_line(
         "storage.disk.format",
         &full_cat,
-        SVC_TIER_T0_READ_ONLY,
-        KERN_CAP_RIGHT_READ,
+        ConsoleAccessContext::standalone(SVC_TIER_T0_READ_ONLY, KERN_CAP_RIGHT_READ),
         &mut spans,
     );
     assert_eq!(n_unauth, 1);
@@ -364,8 +363,7 @@ fn plan9_typed_pipeline_and_ring2_user_jobs_work_and_reject_single_pipe() {
     let n = highlight_input_line(
         "dev.list |> where domain == ring1.devmgr |> select metric value",
         cat,
-        SVC_TIER_MAX,
-        KERN_CAP_RIGHT_ALL,
+        ConsoleAccessContext::standalone(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL),
         &mut spans,
     );
     assert_eq!(n, 10);

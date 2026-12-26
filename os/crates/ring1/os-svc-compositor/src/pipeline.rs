@@ -92,16 +92,17 @@ pub fn rasterize_approval_card_band(
     if card.is_empty() || y0 >= y1 {
         return None;
     }
-    let bg = encode_pixel(trusted.color(TrustedColorSlot::ApprovalBg), pixel_format);
-    let border = encode_pixel(
-        trusted.color(TrustedColorSlot::ApprovalBorder),
-        pixel_format,
-    );
-    let title_fg = encode_pixel(trusted.color(TrustedColorSlot::ApprovalTitle), pixel_format);
-    let body_fg = encode_pixel(
-        trusted.color(TrustedColorSlot::WatchdogBannerFg),
-        pixel_format,
-    );
+    let slots = [
+        TrustedColorSlot::ApprovalBg,
+        TrustedColorSlot::ApprovalBorder,
+        TrustedColorSlot::ApprovalTitle,
+        TrustedColorSlot::WatchdogBannerFg,
+    ];
+    let mut px = [0u32; 4];
+    for i in 0..4 {
+        px[i] = encode_pixel(trusted.color(slots[i]), pixel_format);
+    }
+    let [bg, border, title_fg, body_fg] = px;
     let x0 = usize::from(card.x);
     let w = usize::from(card.width);
     let h = usize::from(card.height);
@@ -174,16 +175,17 @@ pub fn rasterize_approval_card_overlay(
     if card.is_empty() {
         return 0;
     }
-    let bg = encode_pixel(trusted.color(TrustedColorSlot::ApprovalBg), pixel_format);
-    let border = encode_pixel(
-        trusted.color(TrustedColorSlot::ApprovalBorder),
-        pixel_format,
-    );
-    let title_fg = encode_pixel(trusted.color(TrustedColorSlot::ApprovalTitle), pixel_format);
-    let body_fg = encode_pixel(
-        trusted.color(TrustedColorSlot::WatchdogBannerFg),
-        pixel_format,
-    );
+    let slots = [
+        TrustedColorSlot::ApprovalBg,
+        TrustedColorSlot::ApprovalBorder,
+        TrustedColorSlot::ApprovalTitle,
+        TrustedColorSlot::WatchdogBannerFg,
+    ];
+    let mut px = [0u32; 4];
+    for i in 0..4 {
+        px[i] = encode_pixel(trusted.color(slots[i]), pixel_format);
+    }
+    let [bg, border, title_fg, body_fg] = px;
     let x0 = usize::from(card.x);
     let y0 = usize::from(card.y);
     let w = usize::from(card.width);

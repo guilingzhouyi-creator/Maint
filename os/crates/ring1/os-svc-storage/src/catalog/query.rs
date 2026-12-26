@@ -187,38 +187,43 @@ impl DiskStorageQueryService {
             b"STORAGE POOL (storage.pool.inspect)",
             b"METRIC\x16VALUE\x16DETAIL\x10",
         );
-        let push_u = |t: &mut IdlResultTable, k: &str, v: u64, d: &str| {
-            if let Some(mut w) = t.begin_row() {
-                w.str(k).u64(v).str(d);
+        #[cfg_attr(target_os = "none", inline(never))]
+        fn push_pool_row(out: &mut IdlResultTable, k: &str, v: u64, as_bytes: bool, d: &str) {
+            if let Some(mut w) = out.begin_row() {
+                w.str(k);
+                if as_bytes {
+                    w.bytes(v);
+                } else {
+                    w.u64(v);
+                }
+                w.str(d);
             }
-        };
-        let push_b = |t: &mut IdlResultTable, k: &str, v: u64, d: &str| {
-            if let Some(mut w) = t.begin_row() {
-                w.str(k).bytes(v).str(d);
-            }
-        };
-        push_u(out, "pool_epoch", pool_epoch, "S0-CRC32C");
-        push_u(
+        }
+        push_pool_row(out, "pool_epoch", pool_epoch, false, "S0-CRC32C");
+        push_pool_row(
             out,
             "online_fault_domains",
             u64::from(cap.online_fault_domains),
+            false,
             if cap.degraded { "DEGRADED" } else { "HEALTHY" },
         );
-        push_b(out, "pool_used", used_bytes, "CoW-live");
-        push_b(out, "pool_capacity", total_bytes, "online-disk");
-        push_b(
+        push_pool_row(out, "pool_used", used_bytes, true, "CoW-live");
+        push_pool_row(out, "pool_capacity", total_bytes, true, "online-disk");
+        push_pool_row(
             out,
             "r2_dual_capacity",
             cap.r2_dual_capacity_blocks.saturating_mul(pgb),
+            true,
             "cross-domain",
         );
-        push_b(
+        push_pool_row(
             out,
             "r1_single_capacity",
             cap.r1_single_capacity_blocks.saturating_mul(pgb),
+            true,
             "reclaimable",
         );
-        push_u(out, "live_objects", live_objects, "CoW-CAS");
+        push_pool_row(out, "live_objects", live_objects, false, "CoW-CAS");
     }
 
     /// Zero-stack-copy in-place projection for `storage.growth`.

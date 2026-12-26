@@ -1,6 +1,6 @@
 //! Zero-unsafe Ring 2 console surface rasterizer implementing [`Ring2RenderSurface`] (`#![no_std]`).
 
-use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_LIST_SEL_BG, PAL_OS_BADGE, PAL_TOK_MUTED};
+use os_abi::color_abi::PAL_BG;
 use os_abi::display_abi::{DirtyRect, ScrollbarDrawOp, encode_pixel};
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
@@ -73,17 +73,18 @@ impl Ring2RenderSurface for ConsoleApp {
             ctx.out_rects,
         );
         if self.windowed {
-            let t = &self.console.theme;
-            let bar_px = encode_pixel(t.color(PAL_LIST_SEL_BG), ctx.pixel_format);
+            let app = ctx.appearance();
+            let tok = os_console::theme_tokens_by_id(u16::from(app.theme_preset_id));
+            let bar_px = encode_pixel(tok.surface2, ctx.pixel_format);
             let border_px = encode_pixel(
-                t.color(if self.focused {
-                    PAL_OS_BADGE
+                if self.focused {
+                    tok.border_focus
                 } else {
-                    PAL_TOK_MUTED
-                }),
+                    tok.border_blur
+                },
                 ctx.pixel_format,
             );
-            let fg_px = encode_pixel(t.color(PAL_FG), ctx.pixel_format);
+            let fg_px = encode_pixel(tok.fg_primary, ctx.pixel_format);
             let _ = os_console::draw_window_chrome_band(
                 ctx.surface,
                 ctx.fb_stride,
@@ -97,6 +98,36 @@ impl Ring2RenderSurface for ConsoleApp {
                 border_px,
                 fg_px,
             );
+            let win_rect = DirtyRect {
+                x: 0,
+                y: 0,
+                width: ctx.fb_width,
+                height: ctx.fb_height,
+            };
+            let radius = app.spec.corner_radius_px;
+            os_console::draw_specular_rim_band(
+                ctx.surface,
+                ctx.fb_stride,
+                ctx.band_y_origin,
+                ctx.band_height_px,
+                win_rect,
+                radius,
+                self.ui_scale.clamp(1, 2),
+                border_px,
+                self.focused,
+            );
+            if radius > 0 {
+                let outer_px = encode_pixel(tok.bg_top, ctx.pixel_format);
+                os_console::apply_rounded_corners_band(
+                    ctx.surface,
+                    ctx.fb_stride,
+                    ctx.band_y_origin,
+                    ctx.band_height_px,
+                    win_rect,
+                    radius,
+                    outer_px,
+                );
+            }
         }
         n
     }

@@ -140,10 +140,9 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
                 e.physical_bytes,
                 e.version,
             ];
-            for (wi, &w) in words.iter().enumerate() {
-                rec[wi * 8..wi * 8 + 8].copy_from_slice(&w.to_le_bytes());
-            }
-            rec[40..42].copy_from_slice(&e.purpose_id.to_le_bytes());
+            os_abi::process::kernel_diag::write_u64_words_le(rec, 0, &words);
+            rec[40] = (e.purpose_id & 0xFF) as u8;
+            rec[41] = (e.purpose_id >> 8) as u8;
             rec[42] = e.entry_kind;
             rec[43] = e.flags;
             rec[44] = self.prev_kind[idx];
@@ -158,9 +157,11 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         if out.len() < CATALOG_JOURNAL_HDR_BYTES {
             return Err(KernelErrorCode::BufferTooSmall);
         }
-        out[0..4].copy_from_slice(&CATALOG_JOURNAL_MAGIC.to_le_bytes());
-        out[4..8].copy_from_slice(&self.catalog_epoch.to_le_bytes());
-        out[8..16].copy_from_slice(&self.next_entry_id.to_le_bytes());
+        let hdr_w = [
+            u64::from(CATALOG_JOURNAL_MAGIC) | (u64::from(self.catalog_epoch) << 32),
+            self.next_entry_id,
+        ];
+        os_abi::process::kernel_diag::write_u64_words_le(out, 0, &hdr_w);
         out[16..20].copy_from_slice(&(count as u32).to_le_bytes());
         let crc = crc32c_abi(&out[..20]);
         let payload_crc = crc32c_abi(&out[CATALOG_JOURNAL_HDR_BYTES..off]);
@@ -196,31 +197,29 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         for i in 0..count {
             let off = CATALOG_JOURNAL_HDR_BYTES + i * CATALOG_JOURNAL_REC_BYTES;
             let mut w = [0u64; 5];
-            for (wi, slot) in w.iter_mut().enumerate() {
-                *slot = read_u64_le(raw, off + wi * 8);
-            }
-            let mut e = StorageDirEntry {
-                entry_id: w[0],
-                parent_id: w[1],
-                logical_bytes: w[2],
-                physical_bytes: w[3],
-                version: w[4],
-                purpose_id: read_u16_le(raw, off + 40),
-                entry_kind: raw[off + 42],
-                flags: raw[off + 43],
-                ..StorageDirEntry::ZERO
-            };
-            let prev_kind = raw[off + 44];
+            os_abi::process::kernel_diag::read_u64_words_le(raw, off, &mut w);
             let nlen = usize::from(raw[off + 45]).min(26);
             let name = core::str::from_utf8(&raw[off + 46..off + 46 + nlen])
                 .map_err(|_| KernelErrorCode::InvalidField)?;
+            let e = &mut self.entries[i];
+            *e = StorageDirEntry::ZERO;
+            (
+                e.entry_id,
+                e.parent_id,
+                e.logical_bytes,
+                e.physical_bytes,
+                e.version,
+            ) = (w[0], w[1], w[2], w[3], w[4]);
+            e.purpose_id = read_u16_le(raw, off + 40);
+            e.entry_kind = raw[off + 42];
+            e.flags = raw[off + 43];
             e.set_name(name);
+            let is_q = e.kind() == StorageEntryKind::Quarantined;
             self.used_mask[i >> 6] |= 1u64 << (i & 63);
-            if e.kind() == StorageEntryKind::Quarantined {
+            if is_q {
                 self.quarantine_mask[i >> 6] |= 1u64 << (i & 63);
             }
-            self.prev_kind[i] = prev_kind;
-            self.entries[i] = e;
+            self.prev_kind[i] = raw[off + 44];
         }
         self.catalog_epoch = epoch.max(1);
         self.next_entry_id = next_id.max(2);

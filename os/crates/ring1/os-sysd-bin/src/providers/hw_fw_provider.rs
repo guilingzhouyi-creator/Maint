@@ -10,15 +10,13 @@ use os_abi::constants::{
 };
 use os_abi::device_abi::{DeviceDesc, DriverClassCluster};
 use os_abi::error::KernelErrorCode;
-use os_abi::firmware_abi::{FirmwareNodeDesc, FirmwareNodeKind};
 use os_abi::idl::IdlResultTable;
-use os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot;
 use os_abi::utf8::str_from_fixed;
 use os_svc_bus::{QueryContext, QueryProviderPort};
-use os_svc_devmgr::DriverClusterRegistry;
 
+use crate::SysdRuntimeState;
 use crate::boot::services::{read_arg_bool, read_arg_str};
-use crate::providers::telemetry::match_ascii_choice;
+use crate::providers::telemetry::{nth_pipe_key, read_choice_arg};
 
 const DEV_LIST_COLS: &[u8] = b"UID\x0aBUS\x06ADDR\x0aVID:DID\x0aCLASS\x0aIRQ\x04IOMMU\x09STATE\x0a";
 const DEV_TREE_COLS: &[u8] = b"BUS\x07NODE\x0cPARENT\x0aCLASS\x0aBINDING\x0cISOLATION\x0aEPOCH\x06";
@@ -27,11 +25,7 @@ const FW_LIST_COLS: &[u8] = b"UID\x04SIG\x05KIND\x0eBASE_PHYS\x10AUX\x06FLAGS\x0
 /// Read-only query provider projecting live Ring 0 Domain A `HardwareInventorySnapshot<24>`
 /// and `KernelFirmwareSnapshot<8>` for `dev.list`, `dev.tree`, and `fw.list`.
 pub struct HwAndFirmwareQueryProvider<'a> {
-    pub hw_devices: &'a [DeviceDesc],
-    pub hw_epoch: u32,
-    pub drv_registry: &'a DriverClusterRegistry<24>,
-    pub fw_nodes: &'a [FirmwareNodeDesc],
-    pub runtime_telem: &'a KernelRuntimeTelemetrySnapshot,
+    pub state: &'a SysdRuntimeState,
 }
 
 impl QueryProviderPort for HwAndFirmwareQueryProvider<'_> {
@@ -46,8 +40,8 @@ impl QueryProviderPort for HwAndFirmwareQueryProvider<'_> {
         out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
         match ctx.operation_id {
-            OP_DEVMGR_PROBE => self.handle_dev_list(ctx, out),
-            OP_DEVMGR_TREE => self.handle_dev_tree(ctx, out),
+            OP_DEVMGR_PROBE => self.handle_dev_query(ctx, out, false),
+            OP_DEVMGR_TREE => self.handle_dev_query(ctx, out, true),
             OP_FW_TELEMETRY_READ => self.handle_fw_list(ctx, out),
             _ => Ok(false),
         }
@@ -55,79 +49,71 @@ impl QueryProviderPort for HwAndFirmwareQueryProvider<'_> {
 }
 
 impl HwAndFirmwareQueryProvider<'_> {
-    fn handle_dev_list(
+    fn handle_dev_query(
         &self,
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
+        is_tree: bool,
     ) -> Result<bool, KernelErrorCode> {
         let bus_filter = parse_opt_bus_filter(ctx.wire_args)?;
-        let bound_filter = read_arg_bool(ctx.wire_args, 2)?;
-        out.reset_with_packed_columns(b"HARDWARE INVENTORY (dev.list)", DEV_LIST_COLS);
-        for dev in self.hw_devices {
+        let bound_filter = if is_tree {
+            None
+        } else {
+            read_arg_bool(ctx.wire_args, 2)?
+        };
+        if is_tree {
+            out.reset_with_packed_columns(b"BUS TOPOLOGY", DEV_TREE_COLS);
+        } else {
+            out.reset_with_packed_columns(b"HARDWARE INVENTORY", DEV_LIST_COLS);
+        }
+        let st = self.state;
+        let ep = u64::from(st.hw_topology_epoch.max(st.runtime_telem.hw_topology_epoch));
+        let hw_n = usize::from(st.hw_device_count).min(st.hw_devices.len());
+        for dev in &st.hw_devices[..hw_n] {
             if let Some(bf) = bus_filter
                 && dev.bus_kind != bf
             {
                 continue;
             }
-            let (bound, state_lbl) = self.drv_registry.lookup(dev.device_uid).map_or_else(
-                || (false, DriverClassCluster::classify_device(dev).label()),
-                |ent| (ent.is_bound(), ent.state_label()),
-            );
+            let ent = st.drv_registry.lookup(dev.device_uid);
+            let bound = ent.is_some_and(|e| e.is_bound());
             if let Some(want) = bound_filter
                 && bound != want
             {
                 continue;
             }
             let mut addr_buf = [0u8; 16];
-            let mut vd_buf = [0u8; 16];
+            let mut aux_buf = [0u8; 16];
             let addr = format_dev_addr(dev, &mut addr_buf);
-            let vid_did = format_vid_did(dev.vendor_id, dev.device_id, &mut vd_buf);
-            let iommu = iommu_label(dev.flags, self.runtime_telem.vtd_enforced != 0);
+            let bus = bus_label(dev.bus_kind);
+            let cls = pci_class_label(dev.class_code, dev.subclass);
+            let iommu = iommu_label(dev.flags, st.runtime_telem.vtd_enforced != 0);
             if let Some(mut w) = out.begin_row() {
-                w.hex32(dev.device_uid)
-                    .str(bus_label(dev.bus_kind))
-                    .str(addr)
-                    .str(vid_did)
-                    .str(pci_class_label(dev.class_code, dev.subclass))
-                    .u64(u64::from(dev.irq_hint))
-                    .str(iommu)
-                    .str(state_lbl);
-            }
-        }
-        Ok(true)
-    }
-
-    fn handle_dev_tree(
-        &self,
-        ctx: &QueryContext<'_>,
-        out: &mut IdlResultTable,
-    ) -> Result<bool, KernelErrorCode> {
-        let bus_filter = parse_opt_bus_filter(ctx.wire_args)?;
-        out.reset_with_packed_columns(b"BUS TOPOLOGY (dev.tree)", DEV_TREE_COLS);
-        let ep = u64::from(self.hw_epoch.max(self.runtime_telem.hw_topology_epoch));
-        for dev in self.hw_devices {
-            if let Some(bf) = bus_filter
-                && dev.bus_kind != bf
-            {
-                continue;
-            }
-            let mut node_buf = [0u8; 16];
-            let mut par_buf = [0u8; 16];
-            let node = format_dev_addr(dev, &mut node_buf);
-            let parent = format_parent_bus(dev, &mut par_buf);
-            let binding = self
-                .drv_registry
-                .lookup(dev.device_uid)
-                .map_or("unbound", |ent| ent.driver_label());
-            let iso = iommu_label(dev.flags, self.runtime_telem.vtd_enforced != 0);
-            if let Some(mut w) = out.begin_row() {
-                w.str(bus_label(dev.bus_kind))
-                    .str(node)
-                    .str(parent)
-                    .str(pci_class_label(dev.class_code, dev.subclass))
-                    .str(binding)
-                    .str(iso)
-                    .u64(ep);
+                if is_tree {
+                    let parent = format_parent_bus(dev, &mut aux_buf);
+                    let binding = ent.map_or("unbound", |e| e.driver_label());
+                    w.str(bus)
+                        .str(addr)
+                        .str(parent)
+                        .str(cls)
+                        .str(binding)
+                        .str(iommu)
+                        .u64(ep);
+                } else {
+                    let vid_did = format_vid_did(dev.vendor_id, dev.device_id, &mut aux_buf);
+                    let state_lbl = ent.map_or_else(
+                        || DriverClassCluster::classify_device(dev).label(),
+                        |e| e.state_label(),
+                    );
+                    w.hex32(dev.device_uid)
+                        .str(bus)
+                        .str(addr)
+                        .str(vid_did)
+                        .str(cls)
+                        .u64(u64::from(dev.irq_hint))
+                        .str(iommu)
+                        .str(state_lbl);
+                }
             }
         }
         Ok(true)
@@ -140,8 +126,9 @@ impl HwAndFirmwareQueryProvider<'_> {
     ) -> Result<bool, KernelErrorCode> {
         let sig_filter = read_arg_str(ctx.wire_args, 1)?
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
-        out.reset_with_packed_columns(b"ACPI FIRMWARE (fw.list)", FW_LIST_COLS);
-        for node in self.fw_nodes {
+        out.reset_with_packed_columns(b"ACPI FIRMWARE", FW_LIST_COLS);
+        let fw_n = usize::from(self.state.fw_node_count).min(self.state.fw_nodes.len());
+        for node in &self.state.fw_nodes[..fw_n] {
             let sig = str_from_fixed(&node.acpi_sig, 4);
             if let Some(sf) = sig_filter
                 && !sig.eq_ignore_ascii_case(sf)
@@ -168,57 +155,60 @@ impl HwAndFirmwareQueryProvider<'_> {
     }
 }
 
-#[inline(never)]
 fn parse_opt_bus_filter(wire_args: &[u8]) -> Result<Option<u16>, KernelErrorCode> {
-    let Some(s) = read_arg_str(wire_args, 1)? else {
-        return Ok(None);
-    };
-    if s.is_empty() {
-        return Ok(None);
-    }
-    match match_ascii_choice(s, "all|pcie|pci|acpi|platform|virtio|fw|firmware|usb") {
-        Some(0) => Ok(None),
-        Some(1 | 2) => Ok(Some(BUS_KIND_PCIE_ECAM)),
-        Some(3 | 4) => Ok(Some(BUS_KIND_ACPI_PLATFORM)),
-        Some(5) => Ok(Some(BUS_KIND_VIRTIO_MMIO)),
-        Some(6 | 7) => Ok(Some(BUS_KIND_FIRMWARE_TABLE)),
-        Some(8) => Ok(Some(BUS_KIND_USB_XHCI_HID)),
-        _ => Err(KernelErrorCode::InvalidField),
-    }
+    const MAP: [u16; 9] = [
+        0,
+        BUS_KIND_PCIE_ECAM,
+        BUS_KIND_PCIE_ECAM,
+        BUS_KIND_ACPI_PLATFORM,
+        BUS_KIND_ACPI_PLATFORM,
+        BUS_KIND_VIRTIO_MMIO,
+        BUS_KIND_FIRMWARE_TABLE,
+        BUS_KIND_FIRMWARE_TABLE,
+        BUS_KIND_USB_XHCI_HID,
+    ];
+    Ok(read_choice_arg(
+        wire_args,
+        1,
+        "all|pcie|pci|acpi|platform|virtio|fw|firmware|usb",
+    )?
+    .and_then(|i| MAP.get(i).copied().filter(|&v| v != 0)))
 }
 
-#[cfg_attr(target_os = "none", inline(never))]
-const fn bus_label(bus: u16) -> &'static str {
-    match bus {
-        BUS_KIND_PCIE_ECAM => "pcie",
-        BUS_KIND_ACPI_PLATFORM => "acpi",
-        BUS_KIND_VIRTIO_MMIO => "virtio",
-        BUS_KIND_FIRMWARE_TABLE => "fw",
-        BUS_KIND_USB_XHCI_HID => "usb",
-        _ => "other",
-    }
+fn bus_label(bus: u16) -> &'static str {
+    nth_pipe_key("other|pcie|acpi|virtio|other|fw|usb", usize::from(bus)).unwrap_or("other")
 }
 
-#[cfg_attr(target_os = "none", inline(never))]
-const fn pci_class_label(class: u8, subclass: u8) -> &'static str {
-    match (class, subclass) {
-        (0x01, 0x08) => "nvme",
-        (0x01, _) => "storage",
-        (0x02, _) => "network",
-        (0x03, _) => "display",
-        (0x06, 0x00) => "host_br",
-        (0x06, 0x01) => "isa_br",
-        (0x06, 0x04) => "pci_br",
-        (0x06, _) => "bridge",
-        (0x07, _) => "serial",
-        (0x0C, 0x03) => "usb_ctl",
-        (0x0C, 0x05) => "smbus",
-        (0x0C, _) => "ser_bus",
-        _ => "device",
+fn pci_class_label(class: u8, subclass: u8) -> &'static str {
+    const RULES: [(u8, u8); 12] = [
+        (0x01, 0x08),
+        (0x01, 0xFF),
+        (0x02, 0xFF),
+        (0x03, 0xFF),
+        (0x06, 0x00),
+        (0x06, 0x01),
+        (0x06, 0x04),
+        (0x06, 0xFF),
+        (0x07, 0xFF),
+        (0x0C, 0x03),
+        (0x0C, 0x05),
+        (0x0C, 0xFF),
+    ];
+    let mut i = 0usize;
+    while i < RULES.len() {
+        let (c, s) = RULES[i];
+        if c == class && (s == 0xFF || s == subclass) {
+            return nth_pipe_key(
+                "nvme|storage|network|display|host_br|isa_br|pci_br|bridge|serial|usb_ctl|smbus|ser_bus",
+                i,
+            )
+            .unwrap_or("device");
+        }
+        i += 1;
     }
+    "device"
 }
 
-#[cfg_attr(target_os = "none", inline(never))]
 const fn iommu_label(flags: u16, vtd_enforced: bool) -> &'static str {
     if (flags & SVC_DEV_FLAG_ACS_ISOLATED) != 0 && vtd_enforced {
         "vtd+acs"
@@ -229,7 +219,6 @@ const fn iommu_label(flags: u16, vtd_enforced: bool) -> &'static str {
     }
 }
 
-#[inline(never)]
 fn format_dev_addr<'a>(dev: &DeviceDesc, buf: &'a mut [u8; 16]) -> &'a str {
     let mut p = 0usize;
     if dev.bus_kind == BUS_KIND_PCIE_ECAM {
@@ -282,14 +271,10 @@ fn format_phys_u64(val: u64, buf: &mut [u8; 20]) -> &str {
     str_from_fixed(buf, p)
 }
 
-const fn fw_kind_label(kind: u16) -> &'static str {
-    match kind {
-        k if k == FirmwareNodeKind::SMBIOS_SYS.0 => "madt_apic",
-        k if k == FirmwareNodeKind::UEFI_CAPSULE.0 => "mcfg_ecam",
-        k if k == FirmwareNodeKind::TPM2_TIS.0 => "dmar_vtd",
-        k if k == FirmwareNodeKind::ACPI_THERMAL.0 => "srat_numa",
-        k if k == FirmwareNodeKind::ACPI_POWER.0 => "fadt_power",
-        k if k == FirmwareNodeKind::HPET_TIMER.0 => "hpet_timer",
-        _ => "fw_node",
-    }
+fn fw_kind_label(kind: u16) -> &'static str {
+    nth_pipe_key(
+        "fw_node|srat_numa|fadt_power|madt_apic|dmar_vtd|mcfg_ecam|hpet_timer",
+        usize::from(kind),
+    )
+    .unwrap_or("fw_node")
 }

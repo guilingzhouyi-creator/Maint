@@ -11,7 +11,10 @@
 #![doc(hidden)]
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::color_abi::{ConsoleThemePreset, PAL_BG, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND};
+use os_abi::client_mailbox::{
+    ClientViewportSnapshot, MAILBOX_EVENT_APPEARANCE_SYNC, MAILBOX_EVENT_CONFIG_SYNC,
+    MAILBOX_EVENT_EXPOSE_DAMAGE, MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_WIN_FLAG_FOCUSED,
+};
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::{KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK};
 use os_abi::constants::{
@@ -19,6 +22,7 @@ use os_abi::constants::{
     UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX,
 };
 use os_abi::display_abi::{DirtyRect, encode_pixel};
+use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::IdlCell;
@@ -27,7 +31,10 @@ use os_abi::pipe_stage_abi::PipeStageList;
 use os_abi::pointer_abi::PointerEvent;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::utf8::str_from_fixed;
-use os_gfx_raster::{client_palette_by_preset, draw_ascii_clipped};
+use os_gfx_raster::{
+    apply_rounded_corners_band, blend_or_fill_rect_band, draw_ascii_scaled_band,
+    draw_specular_rim_band, draw_window_chrome_band, theme_tokens_by_id,
+};
 use os_user_rt::app::{
     FrameBandContext, Ring2AppCore, Ring2LoopHost, Ring2RenderSurface, run_ring2_app_loop,
 };
@@ -48,6 +55,8 @@ pub struct ExplorerApp {
     selected: u8,
     dirty: bool,
     needs_backdrop: bool,
+    focused: bool,
+    ui_scale: u16,
     theme_id: u16,
     req_seq: u32,
     list_schema_fp: u64,
@@ -64,6 +73,8 @@ impl ExplorerApp {
         selected: 0,
         dirty: false,
         needs_backdrop: false,
+        focused: false,
+        ui_scale: 0,
         theme_id: 0,
         req_seq: 0,
         list_schema_fp: 0,
@@ -145,6 +156,9 @@ impl Ring2AppCore for ExplorerApp {
         self.req_seq = 1;
         self.fb_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
         self.fb_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;
+        self.ui_scale = DisplayScaleMetrics::new(self.fb_w, self.fb_h).effective_scale_factor();
+        let vp = regions.mailbox.read_viewport();
+        self.focused = vp.win_flags == 0 || (vp.win_flags & MAILBOX_WIN_FLAG_FOCUSED) != 0;
         self.list_schema_fp = regions
             .catalog
             .lookup_by_name("storage.list")
@@ -161,7 +175,33 @@ impl Ring2AppCore for ExplorerApp {
         _locale_bytes: &[u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     ) {
         self.last_snap = snap;
+        if snap.theme_preset_id <= 4 && snap.theme_preset_id != self.theme_id {
+            self.theme_id = snap.theme_preset_id;
+            self.needs_backdrop = true;
+        }
         self.dirty = true;
+    }
+
+    fn on_mailbox_events(
+        &mut self,
+        events: u32,
+        _expose_rect: DirtyRect,
+        vp: ClientViewportSnapshot,
+        _host: &mut Ring2LoopHost<'_>,
+    ) {
+        if (events & MAILBOX_EVENT_FOCUS_CHANGED) != 0 {
+            self.focused = vp.win_flags == 0 || (vp.win_flags & MAILBOX_WIN_FLAG_FOCUSED) != 0;
+            self.dirty = true;
+        }
+        if (events
+            & (MAILBOX_EVENT_APPEARANCE_SYNC
+                | MAILBOX_EVENT_CONFIG_SYNC
+                | MAILBOX_EVENT_EXPOSE_DAMAGE))
+            != 0
+        {
+            self.dirty = true;
+            self.needs_backdrop = true;
+        }
     }
 
     fn on_key_event(&mut self, ev: KeyEvent, _now_tick: u64, host: &mut Ring2LoopHost<'_>) {
@@ -198,9 +238,7 @@ impl Ring2AppCore for ExplorerApp {
 
 impl Ring2RenderSurface for ExplorerApp {
     fn backdrop_color_rgb(&self) -> u32 {
-        let preset =
-            ConsoleThemePreset::from_u16(self.theme_id).unwrap_or(ConsoleThemePreset::SlateDark);
-        client_palette_by_preset(preset).color(PAL_BG)
+        theme_tokens_by_id(self.theme_id).surface0
     }
 
     fn active_theme_preset(&self) -> u16 {
@@ -235,58 +273,127 @@ impl Ring2RenderSurface for ExplorerApp {
     }
 
     fn rasterize_band(&self, ctx: &mut FrameBandContext<'_>) -> usize {
-        let preset =
-            ConsoleThemePreset::from_u16(self.theme_id).unwrap_or(ConsoleThemePreset::SlateDark);
-        let pal = client_palette_by_preset(preset);
-        let bg = encode_pixel(pal.color(PAL_BG), ctx.pixel_format);
-        let fg = encode_pixel(pal.color(PAL_FG), ctx.pixel_format);
-        let accent = encode_pixel(pal.color(PAL_TOK_COMMAND), ctx.pixel_format);
-        let sel_bg = encode_pixel(pal.color(PAL_LIST_SEL_BG), ctx.pixel_format);
-
+        let app = ctx.appearance();
+        let tok = theme_tokens_by_id(u16::from(app.theme_preset_id));
+        let bg = encode_pixel(tok.surface0, ctx.pixel_format);
+        let fg = encode_pixel(tok.fg_primary, ctx.pixel_format);
+        let muted = encode_pixel(tok.fg_muted, ctx.pixel_format);
+        let bar_px = encode_pixel(tok.surface2, ctx.pixel_format);
+        let sel_bg = encode_pixel(tok.surface3, ctx.pixel_format);
+        let border_px = encode_pixel(
+            if self.focused {
+                tok.border_focus
+            } else {
+                tok.border_blur
+            },
+            ctx.pixel_format,
+        );
+        let s = self.ui_scale.clamp(1, 2);
         let stride = ctx.fb_stride;
-        let max_x = usize::from(ctx.fb_width).saturating_sub(16);
-        let band_end = ctx.band_y_origin.saturating_add(ctx.band_height_px);
         let fill_px = stride.saturating_mul(usize::from(ctx.band_height_px));
         if let Some(dst) = ctx.surface.get_mut(..fill_px) {
             dst.fill(bg);
         }
 
-        // Row 0: Header title bar
-        let hdr_y = 12u16;
-        if hdr_y >= ctx.band_y_origin && hdr_y.saturating_add(16) <= band_end {
-            draw_ascii_clipped(
-                ctx.surface,
-                stride,
-                16,
-                usize::from(hdr_y - ctx.band_y_origin),
-                max_x,
-                "GateOS Storage Explorer [EXPLORER.ELF R2]  [r:refresh  Up/Dn:select  q:exit]",
-                accent,
-                bg,
-            );
-        }
+        let title_h = draw_window_chrome_band(
+            ctx.surface,
+            stride,
+            ctx.band_y_origin,
+            ctx.band_height_px,
+            ctx.fb_width,
+            ctx.fb_height,
+            "GateOS Storage Explorer",
+            s,
+            bar_px,
+            border_px,
+            fg,
+        );
+        let win_rect = DirtyRect {
+            x: 0,
+            y: 0,
+            width: ctx.fb_width,
+            height: ctx.fb_height,
+        };
+        draw_specular_rim_band(
+            ctx.surface,
+            stride,
+            ctx.band_y_origin,
+            ctx.band_height_px,
+            win_rect,
+            app.spec.corner_radius_px,
+            s,
+            border_px,
+            self.focused,
+        );
 
-        // Catalog entry rows
+        let pad_x = u16::from(app.spec.padding_lr_px.max(12));
+        let max_x = ctx.fb_width.saturating_sub(pad_x);
+        let hint_y = title_h.saturating_add(8);
+        draw_ascii_scaled_band(
+            ctx.surface,
+            stride,
+            ctx.band_y_origin,
+            ctx.band_height_px,
+            pad_x,
+            hint_y,
+            max_x,
+            "[r:refresh  Up/Dn:select  q:exit]",
+            muted,
+            bg,
+            s,
+        );
+
+        let eff_mat = app.effective_material(true, false);
+        let row_h = ROW_H_PX.saturating_mul(s);
+        let list_y0 = hint_y.saturating_add(20u16.saturating_mul(s));
         for i in 0..usize::from(self.row_count) {
-            let y = 44u16.saturating_add((i as u16).saturating_mul(ROW_H_PX));
-            if y < ctx.band_y_origin || y.saturating_add(16) > band_end {
-                continue;
+            let y = list_y0.saturating_add((i as u16).saturating_mul(row_h));
+            let is_sel = i == usize::from(self.selected);
+            if is_sel {
+                let r_rect = DirtyRect {
+                    x: pad_x.saturating_sub(4),
+                    y: y.saturating_sub(2),
+                    width: max_x.saturating_sub(pad_x).saturating_add(8),
+                    height: row_h,
+                };
+                blend_or_fill_rect_band(
+                    ctx.surface,
+                    stride,
+                    ctx.band_y_origin,
+                    ctx.band_height_px,
+                    r_rect,
+                    sel_bg,
+                    eff_mat,
+                    app.spec.opacity_permille,
+                    app.spec.blur_radius_step,
+                );
             }
-            let row_bg = if i == usize::from(self.selected) {
-                sel_bg
-            } else {
-                bg
-            };
             let text = str_from_fixed(&self.rows[i], usize::from(self.row_lens[i]));
-            draw_ascii_clipped(
+            draw_ascii_scaled_band(
                 ctx.surface,
                 stride,
-                20,
-                usize::from(y - ctx.band_y_origin),
+                ctx.band_y_origin,
+                ctx.band_height_px,
+                pad_x,
+                y,
                 max_x,
                 text,
                 fg,
-                row_bg,
+                if is_sel { sel_bg } else { bg },
+                s,
+            );
+        }
+
+        if app.spec.corner_radius_px > 0 {
+            let outer_px = encode_pixel(tok.bg_top, ctx.pixel_format);
+            apply_rounded_corners_band(
+                ctx.surface,
+                stride,
+                ctx.band_y_origin,
+                ctx.band_height_px,
+                win_rect,
+                app.spec.corner_radius_px,
+                outer_px,
             );
         }
 

@@ -73,9 +73,16 @@ fn f3_palettes_band_cache_glyph_atlas_and_2px_lut_parity() {
         assert_eq!(actual, expected);
     }
 
-    assert_eq!(viewport_pad_x(1280, 156, 16), 16);
+    assert_eq!(viewport_pad_x(1280, 156, 8, 16), 16);
     assert_eq!(
-        viewport_row_y_bounds(43, 44, true, 10, 720),
+        viewport_row_y_bounds(
+            43,
+            44,
+            true,
+            10,
+            720,
+            os_abi::display_scale::ConsoleCellMetrics::SCALE_1X,
+        ),
         (698, 720, 702)
     );
 }

@@ -60,9 +60,8 @@ impl CpuClockInfo {
             if info.tsc_khz == 0 && max_leaf >= 0x15 {
                 let leaf15 = core::arch::x86_64::__cpuid(0x15);
                 if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
-                    let hz = (u64::from(leaf15.ecx).saturating_mul(u64::from(leaf15.ebx)))
-                        / u64::from(leaf15.eax);
-                    let khz = hz / 1000;
+                    let khz = (u64::from(leaf15.ecx).saturating_mul(u64::from(leaf15.ebx)))
+                        / (u64::from(leaf15.eax) * 1000);
                     if khz > 0 && khz <= u64::from(u32::MAX) {
                         info.tsc_khz = khz as u32;
                     }

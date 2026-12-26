@@ -11,11 +11,13 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod global_shim;
+pub mod governed_treasury;
 pub mod page_meta;
 pub mod sharded_core;
 pub mod size_class;
 
 pub use global_shim::OsDomainAllocator;
+pub use governed_treasury::GovernedZoneTreasury;
 pub use page_meta::{
     ArenaTag, BoundedMockTreasury, DomainTreasuryPort, FREE_LIST_EMPTY, SlabPageMeta,
 };

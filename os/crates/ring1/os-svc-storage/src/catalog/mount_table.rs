@@ -9,7 +9,7 @@
 //! - Session termination drains and unmounts every `MountLifetime::Session` entry bound to that session.
 
 use os_abi::constants::ABI_DOM_STORAGE_MOUNT_PLAN_V1;
-use os_abi::crypto::sha256_one_block;
+use os_abi::crypto::Sha256;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::copy_fixed_ascii;
 use os_abi::operation_abi::{MountAccessMode, MountLifetime, ResourceKind, TypedResourceRef};
@@ -196,15 +196,14 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             target_ns_id,
             self.ns_version,
         );
-        let mut preimage = [0u8; 54];
-        preimage[0..24].copy_from_slice(ABI_DOM_STORAGE_MOUNT_PLAN_V1);
-        preimage[24..32].copy_from_slice(&vol_ref.resource_id.to_le_bytes());
-        preimage[32..36].copy_from_slice(&vol_ref.generation.to_le_bytes());
-        preimage[36..44].copy_from_slice(&ns_ref.resource_id.to_le_bytes());
-        preimage[44..48].copy_from_slice(&self.ns_version.to_le_bytes());
-        preimage[48] = mode as u8;
-        preimage[49] = lifetime as u8;
-        preimage[50..54].copy_from_slice(&session_id.to_le_bytes());
+        let mut h = Sha256::new();
+        h.update(ABI_DOM_STORAGE_MOUNT_PLAN_V1);
+        h.update(&vol_ref.resource_id.to_le_bytes());
+        h.update(&vol_ref.generation.to_le_bytes());
+        h.update(&ns_ref.resource_id.to_le_bytes());
+        h.update(&self.ns_version.to_le_bytes());
+        h.update(&[mode as u8, lifetime as u8]);
+        h.update(&session_id.to_le_bytes());
         Ok(MountPlan {
             volume_ref: vol_ref,
             namespace_ref: ns_ref,
@@ -213,7 +212,7 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             lifetime,
             session_id,
             requires_rw_approval: mode == MountAccessMode::ReadWrite,
-            plan_digest: sha256_one_block(&preimage),
+            plan_digest: h.finalize(),
         })
     }
 

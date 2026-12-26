@@ -105,7 +105,9 @@ if [[ "${MODE}" == "gui" ]]; then
             -device virtio-mouse-pci,iommu_platform=on,disable-legacy=on,disable-modern=off
         )
     fi
+    GUI_SERIAL_LOG="${GUI_SERIAL_LOG:-/tmp/nativeos-gui-serial.log}"
     echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}: SYSD.ELF CR3#1 + DESKTOP.ELF/CONSOLE.ELF CR3#2 + BLKDRV.ELF CR3#3) in QEMU (${DISPLAY_OPT})..."
+    echo "[NativeOS] Persistent COM1 serial log: ${GUI_SERIAL_LOG}"
     echo "[NativeOS] Host QEMU keys: Ctrl+Alt+F (toggle fullscreen/windowed) | Ctrl+Alt+G (release mouse)"
     echo "[NativeOS] Desktop shortcut: Win+X or Alt+X (or click [GateOS]) -> Terminal [I] | Exit Desktop [E] | Shut Down [U]"
     exec qemu-system-x86_64 \
@@ -119,7 +121,8 @@ if [[ "${MODE}" == "gui" ]]; then
         "${QEMU_DISK_ARGS[@]}" \
         "${QEMU_INPUT_ARGS[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-        -serial stdio \
+        -chardev "stdio,id=ser0,logfile=${GUI_SERIAL_LOG},logappend=off" \
+        -serial chardev:ser0 \
         -no-reboot
 fi
 
@@ -547,11 +550,23 @@ try:
     mon_cmd("sendkey d", 0.7)
     mon_cmd(f"screendump {ppm_win}.syscon_post", 0.4)
 
-    # 4. Bidirectional roundtrip: System Console -> Desktop (Slot 5) -> System Console -> Desktop (proves 0 #PF!)
+    # 4. Bidirectional roundtrip: System Console -> Desktop (Slot 5) -> System Console -> Desktop
+    #    followed by reopening Windowed Terminal (Slot 3) + idle HLT + commands + DAG query (proves 0 #PF & 0 freeze!)
     send_ser("session.enter-desktop\n", 1.0)
     mon_cmd("sendkey meta_l-x", 0.4)
     mon_cmd("sendkey e", 0.9)
     send_ser("session.enter-desktop\n", 1.0)
+    mon_cmd("sendkey alt-x", 0.4)
+    mon_cmd("sendkey i", 0.9)
+    mon_cmd(f"screendump {ppm_win}.reopen_pre", 0.4)
+    time.sleep(1.5)
+    send_ser("\n\n\n", 0.3)
+    send_ser("sys.status\n", 0.5)
+    send_ser("mem.monitor\n", 0.5)
+    send_ser("proc.list\n", 0.5)
+    send_ser("diag.log --source dag\n", 0.5)
+    mon_cmd(f"screendump {ppm_win}.reopen_post", 0.4)
+    send_ser("exit\n", 0.9)
     mon_cmd("sendkey meta_l-x", 0.4)
     mon_cmd("sendkey u", 0.6)
     mon_cmd("sendkey a", 0.6)
@@ -617,6 +632,14 @@ try:
                 raise SystemExit("FAIL: Mode 7 Layer 2 T2 modal did NOT render in Fullscreen System Console!")
             if d_sp == d_st:
                 raise SystemExit("FAIL: Mode 7 Fullscreen System Console did NOT repaint after T2 Deny!")
+        if b"OS_KERNEL_TRAP_UNHANDLED" in buf or b"RESCUE_EVT" in buf:
+            raise SystemExit("FAIL: Mode 7 encountered unhandled kernel trap or RESCUE_EVT fault during roundtrip!")
+        with open(f"{ppm_win}.reopen_pre", "rb") as fr1, open(f"{ppm_win}.reopen_post", "rb") as fr2:
+            d_rpre, d_rpost = fr1.read(), fr2.read()
+            if d_rpre == d1:
+                raise SystemExit("FAIL: Mode 7 reopened Windowed Terminal after roundtrip did NOT render!")
+            if d_rpost == d_rpre:
+                raise SystemExit("FAIL: Mode 7 reopened Windowed Terminal froze after idle HLT + commands!")
         # Row 0 (y=8, x=10) in standalone System Console must have ZERO Watchdog L2/L3 banner!
         hdr_end = d3.find(b"\n255\n") + 5
         off = hdr_end + (8 * 1920 + 10) * 3

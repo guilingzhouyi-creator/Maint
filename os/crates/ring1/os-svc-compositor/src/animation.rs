@@ -12,49 +12,9 @@
 use os_abi::display_abi::DirtyRect;
 use os_abi::render_partition::{ANIM_Q16_ONE, AnimEasingCurve, AnimIntentKind};
 
+pub use os_abi::display::anim_curve::eval_curve_q16;
+
 use crate::frame_pacer::FramePacer;
-
-/// 17-point exact `ease-out-cubic` lookup table (`1 - (1 - t)^3`, `t = k/16`) in `Q16.16`.
-const CUBIC_OUT_LUT_Q16: [i32; 17] = [
-    0, 11_536, 21_632, 30_384, 37_888, 44_240, 49_536, 53_872, 57_344, 60_048, 62_080, 63_536,
-    64_512, 65_104, 65_408, 65_520, 65_536,
-];
-
-/// 17-point exact `ease-in-out-cubic` lookup table in `Q16.16`.
-const CUBIC_IN_OUT_LUT_Q16: [i32; 17] = [
-    0, 64, 512, 1_728, 4_096, 8_000, 13_824, 21_952, 32_768, 43_584, 51_712, 57_536, 61_440,
-    63_808, 65_024, 65_472, 65_536,
-];
-
-/// 17-point critically-damped Win11-style spring response table (gentle ~3% settle, `Q16.16`).
-const SPRING_DAMPED_LUT_Q16: [i32; 17] = [
-    0, 9_800, 21_500, 33_400, 44_200, 53_100, 59_800, 64_200, 66_600, 67_400, 67_100, 66_400,
-    65_900, 65_650, 65_560, 65_540, 65_536,
-];
-
-/// Evaluate `curve` at normalized progress `t_q16` (`0..=65536`) using zero-FPU integer interpolation.
-#[inline]
-#[must_use]
-pub const fn eval_curve_q16(curve: AnimEasingCurve, t_q16: i32) -> i32 {
-    let clamped = if t_q16 <= 0 {
-        return 0;
-    } else if t_q16 >= ANIM_Q16_ONE {
-        return ANIM_Q16_ONE;
-    } else {
-        t_q16
-    };
-    let lut = match curve {
-        AnimEasingCurve::Linear => return clamped,
-        AnimEasingCurve::EaseOutCubic => &CUBIC_OUT_LUT_Q16,
-        AnimEasingCurve::EaseInOutCubic => &CUBIC_IN_OUT_LUT_Q16,
-        AnimEasingCurve::SpringDamped => &SPRING_DAMPED_LUT_Q16,
-    };
-    let seg = ((clamped as u32) >> 12) as usize;
-    let frac = (clamped & 0x0FFF) as i64;
-    let a = lut[seg] as i64;
-    let b = lut[seg + 1] as i64;
-    (a + (((b - a) * frac) >> 12)) as i32
-}
 
 /// Map opposing intents onto a single logical animation channel so mid-flight reversals retarget cleanly.
 #[inline]
@@ -237,16 +197,21 @@ impl<const N: usize> AnimationScheduler<N> {
             return false;
         }
         let target = intent_target_q16(intent);
-        let existing_idx = self.tracks.iter().position(|t| {
-            t.partition_id == partition_id
+        let mut existing_idx = None;
+        let mut free_idx = None;
+        for (i, t) in self.tracks.iter().enumerate() {
+            if t.partition_id == partition_id
                 && t.channel == channel
                 && t.intent != AnimIntentKind::None
-        });
-        let slot_idx = if let Some(idx) = existing_idx {
-            idx
-        } else if let Some(idx) = self.tracks.iter().position(|t| !t.active) {
-            idx
-        } else {
+            {
+                existing_idx = Some(i);
+                break;
+            }
+            if free_idx.is_none() && !t.active {
+                free_idx = Some(i);
+            }
+        }
+        let Some(slot_idx) = existing_idx.or(free_idx) else {
             return false;
         };
 
@@ -311,13 +276,7 @@ impl<const N: usize> AnimationScheduler<N> {
             if t.intent == AnimIntentKind::TrustedVeilFade {
                 has_veil = true;
             }
-            if !t.damage_rect.is_empty() {
-                damage = if damage.is_empty() {
-                    t.damage_rect
-                } else {
-                    damage.union(t.damage_rect)
-                };
-            }
+            damage = damage.union(t.damage_rect);
         }
         if any {
             self.stats.batches_emitted = self.stats.batches_emitted.saturating_add(1);

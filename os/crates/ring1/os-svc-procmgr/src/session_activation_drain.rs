@@ -153,10 +153,138 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
         Ok(inst.state)
     }
 
+    /// Count live (`Starting` or `Ready`) instances and active leases across the table.
+    #[must_use]
+    pub fn active_counts(&self) -> (u32, u32) {
+        let mut insts = 0u32;
+        for inst in &self.instances {
+            if matches!(
+                inst.state,
+                SessionInstanceState::Starting | SessionInstanceState::Ready
+            ) {
+                insts = insts.saturating_add(1);
+            }
+        }
+        let mut leases = 0u32;
+        for l in &self.leases {
+            if l.active {
+                leases = leases.saturating_add(1);
+            }
+        }
+        (insts, leases)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn clear_slot_leases_waiters(&mut self, idx: usize) {
+        for l in &mut self.leases {
+            if l.active && usize::from(l.instance_slot) == idx {
+                l.active = false;
+            }
+        }
+        for w in &mut self.waiters {
+            if w.active && usize::from(w.instance_slot) == idx {
+                w.active = false;
+            }
+        }
+    }
+
+    /// Release all leases held by `owner_key` and transition any matching instance to `Reaped`/`Quarantined`.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn release_and_reap_by_owner(&mut self, owner_key: u32, teardown_ok: bool) -> u32 {
+        let mut reaped = 0u32;
+        for idx in 0..INSTANCES {
+            let inst = &mut self.instances[idx];
+            if inst.key.isolation_owner_or_group == owner_key
+                && matches!(
+                    inst.state,
+                    SessionInstanceState::Starting
+                        | SessionInstanceState::Ready
+                        | SessionInstanceState::Closing
+                )
+            {
+                inst.active_leases = 0;
+                inst.waiter_count = 0;
+                inst.state = if teardown_ok {
+                    SessionInstanceState::Reaped
+                } else {
+                    SessionInstanceState::Quarantined
+                };
+                self.clear_slot_leases_waiters(idx);
+                reaped = reaped.saturating_add(1);
+            }
+        }
+        reaped
+    }
+
+    /// Register and immediately activate a spawned `UserApplication` client directly into `Ready`
+    /// with one active lease (compact Ring 1 fast-path equivalent to `request_activation` + `mark_ready`).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn activate_spawned_client(
+        &mut self,
+        image_id: u16,
+        pid: u16,
+        instance_gen: u32,
+        session_id: u32,
+        rights_mask: u32,
+        now_tick: u64,
+    ) -> bool {
+        let Some(inst_slot) = self.instances.iter().position(|i| {
+            matches!(
+                i.state,
+                SessionInstanceState::Absent | SessionInstanceState::Reaped
+            )
+        }) else {
+            return false;
+        };
+        let Some(lease_slot) = self.leases.iter().position(|l| !l.active) else {
+            return false;
+        };
+        let Some(next_ig) = self.next_instance_gen.checked_add(1) else {
+            return false;
+        };
+        let Some(next_lg) = self.next_lease_gen.checked_add(1) else {
+            return false;
+        };
+        let ig = self.next_instance_gen;
+        let lg = self.next_lease_gen;
+        self.next_instance_gen = next_ig;
+        self.next_lease_gen = next_lg;
+        let inst = &mut self.instances[inst_slot];
+        inst.state = SessionInstanceState::Ready;
+        inst.key.service_id = u32::from(image_id).max(1);
+        inst.key.image_sha256_prefix = u64::from(image_id);
+        inst.key.session_gen = session_id.max(1);
+        inst.key.workspace_gen = 1;
+        inst.key.scope_hash = u64::from(rights_mask);
+        inst.key.policy_epoch = 1;
+        inst.key.isolation_owner_or_group = u32::from(pid);
+        inst.key.shared = false;
+        inst.instance_gen = ig;
+        inst.idle_gen = 2;
+        inst.idle_deadline_tick = 0;
+        inst.idle_ttl_ticks = 30_000;
+        inst.active_leases = 1;
+        inst.inflight_calls = 0;
+        inst.waiter_count = 0;
+        let lease = &mut self.leases[lease_slot];
+        lease.active = true;
+        lease.lease_gen = lg;
+        lease.instance_slot = inst_slot as u16;
+        lease.instance_gen = ig;
+        lease.dedup.caller_channel_gen = instance_gen.max(1);
+        lease.dedup.req_seq = u32::from(pid).max(1);
+        lease.dedup.canonical_args_hash = u64::from(image_id);
+        lease.principal_id = u32::from(pid).max(1);
+        lease.allowed_ops_mask = u64::from(rights_mask.max(1));
+        lease.expires_tick = now_tick.saturating_add(60_000);
+        true
+    }
+
     /// Explicit session logout: revoke all leases/waiters in `session_gen` and close its instances.
     pub fn logout_session(&mut self, session_gen: u32) -> usize {
         let mut closed = 0usize;
-        for (idx, inst) in self.instances.iter_mut().enumerate() {
+        for idx in 0..INSTANCES {
+            let inst = &mut self.instances[idx];
             if inst.key.session_gen == session_gen
                 && matches!(
                     inst.state,
@@ -167,16 +295,7 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
                 inst.active_leases = 0;
                 inst.waiter_count = 0;
                 closed += 1;
-                for l in &mut self.leases {
-                    if l.active && usize::from(l.instance_slot) == idx {
-                        l.active = false;
-                    }
-                }
-                for w in &mut self.waiters {
-                    if w.active && usize::from(w.instance_slot) == idx {
-                        w.active = false;
-                    }
-                }
+                self.clear_slot_leases_waiters(idx);
             }
         }
         closed

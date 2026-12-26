@@ -17,7 +17,9 @@ pub mod magic;
 pub mod memory;
 pub mod pci_spec;
 pub mod pipeline;
+pub mod slots;
 pub mod telemetry;
+pub mod timing;
 
 /// Strict ABI version (single canonical wire version, no legacy aliases).
 pub const ABI_VERSION: u16 = 2;
@@ -36,4 +38,6 @@ pub use magic::*;
 pub use memory::*;
 pub use pci_spec::*;
 pub use pipeline::*;
+pub use slots::*;
 pub use telemetry::*;
+pub use timing::*;

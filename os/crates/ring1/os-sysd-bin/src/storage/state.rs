@@ -2,12 +2,12 @@
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::block_abi::BlockTransportPort;
-use os_abi::constants::{ABI_PAGE_BYTES, OP_STORAGE_MOUNT, OP_STORAGE_UNMOUNT};
+use os_abi::constants::{ABI_PAGE_BYTES, DOMAIN_STORAGE, OP_STORAGE_MOUNT, OP_STORAGE_UNMOUNT};
 use os_abi::crypto::sha256;
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageEntryKind, StorageWatchKind};
 use os_svc_storage::{
-    BlockMediaProfileId, BlockPoolStore, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, PhysicalDevice,
-    PoolCapacitySummary,
+    BlockMediaProfileId, BlockPoolStore, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex,
+    GrowthPurposeKind, PhysicalDevice, PoolCapacitySummary, StorageGrowthLedger,
 };
 use os_user_rt::Ring1PortalView;
 
@@ -37,6 +37,7 @@ pub struct SysdStorageState {
     pub blk_handle: BlkDrvHandle,
     pub blk_store: BlockPoolStore<16>,
     pub catalog: CatalogTreeIndex<64>,
+    pub growth_ledger: StorageGrowthLedger<8>,
     pub partitions: [PartitionDesc; 8],
     pub partition_count: u8,
     pub partition_scheme: PartitionScheme,
@@ -61,6 +62,7 @@ impl SysdStorageState {
         blk_handle: BlkDrvHandle::ZERO,
         blk_store: BlockPoolStore::ZERO,
         catalog: CatalogTreeIndex::ZERO,
+        growth_ledger: StorageGrowthLedger::ZERO,
         partitions: [PartitionDesc::ZERO; 8],
         partition_count: 0,
         partition_scheme: PartitionScheme::Raw,
@@ -84,6 +86,7 @@ impl SysdStorageState {
         self.ensure_catalog_seeded();
     }
 
+    #[inline(never)]
     pub fn ensure_catalog_seeded(&mut self) {
         if self.catalog.catalog_epoch() == 0 {
             self.catalog.init_zeroed();
@@ -157,9 +160,7 @@ impl SysdStorageState {
         for i in 0..part_cnt {
             let p = self.partitions[i];
             let mut nbuf = [0u8; 24];
-            let mut np = copy_ascii_at(&mut nbuf, 0, "blk0p");
-            np = write_u64_dec(&mut nbuf, np, u64::from(p.index));
-            let pname = os_abi::utf8::str_from_fixed(&nbuf, np);
+            let pname = fmt_prefixed_u64(&mut nbuf, "blk0p", u64::from(p.index));
             let pbytes = p.byte_len(512);
             self.upsert_catalog_obj(vol_dir, pname, 2, pbytes, pbytes, now_tick);
         }
@@ -175,9 +176,7 @@ impl SysdStorageState {
             return;
         };
         let mut nbuf = [0u8; 24];
-        let mut np = copy_ascii_at(&mut nbuf, 0, "snap-");
-        np = write_u64_dec(&mut nbuf, np, u64::from(snap_id));
-        let name = os_abi::utf8::str_from_fixed(&nbuf, np);
+        let name = fmt_prefixed_u64(&mut nbuf, "snap-", u64::from(snap_id));
         if self.catalog.find_child_id_by_name(snap_dir, name).is_none() {
             let _ = self.catalog.create_entry(
                 snap_dir,
@@ -189,17 +188,30 @@ impl SysdStorageState {
                 now_tick,
             );
         }
+        self.growth_ledger.record_io(
+            u32::from(DOMAIN_STORAGE),
+            GrowthPurposeKind::SnapshotCow,
+            snap_bytes,
+            0,
+            snap_bytes,
+        );
     }
 
     /// Stage an object payload in the bounded Ring 1 SHA-256-verified cache; returns slot index.
     pub fn stage_object_payload(&mut self, entry_id: u64, data: &[u8]) -> Option<(u8, [u8; 32])> {
         let len = data.len().min(INLINE_OBJ_MAX_BYTES);
-        let slot = self
-            .obj_cache_ids
-            .iter()
-            .position(|&id| id == entry_id)
-            .or_else(|| self.obj_cache_ids.iter().position(|&id| id == 0))
-            .unwrap_or((entry_id as usize) % INLINE_OBJ_SLOTS);
+        let mut slot = (entry_id as usize) & (INLINE_OBJ_SLOTS - 1);
+        let mut i = 0usize;
+        while i < INLINE_OBJ_SLOTS {
+            if self.obj_cache_ids[i] == entry_id {
+                slot = i;
+                break;
+            }
+            if self.obj_cache_ids[i] == 0 {
+                slot = i;
+            }
+            i += 1;
+        }
         let digest = sha256(&data[..len]);
         self.obj_cache_ids[slot] = entry_id;
         self.obj_cache_lens[slot] = len as u16;
@@ -228,6 +240,7 @@ impl SysdStorageState {
         &self.partitions[..usize::from(self.partition_count).min(self.partitions.len())]
     }
 
+    #[inline(never)]
     pub fn record_watch(
         &mut self,
         kind: StorageWatchKind,
@@ -253,6 +266,7 @@ impl SysdStorageState {
     }
 
     /// Publish any deferred storage change notification into Domain D `StorageWatchRing`.
+    #[inline(never)]
     pub fn flush_pending_watch(&mut self, portal: &mut Ring1PortalView) {
         let Some(kind) = StorageWatchKind::from_u8(self.pending_watch_kind) else {
             return;
@@ -272,6 +286,7 @@ impl SysdStorageState {
         });
     }
 
+    #[inline(never)]
     pub fn sync_online_blk0(&mut self, capacity_blocks: u64, used_bytes: u64, gen_epoch: u64) {
         if capacity_blocks == 0 {
             return;
@@ -322,7 +337,12 @@ impl SysdStorageState {
     pub fn drain_pending_blk_op(&mut self, portal: &mut Ring1PortalView) {
         let op = self.pending_op;
         self.pending_op = PendingBlkOp::None;
-        if !self.blk_handle.attached || matches!(op, PendingBlkOp::None) {
+        if !self.blk_handle.attached
+            || self.blk_handle.media_state
+                != crate::storage::blk_transport::DiskMediaState::Recovered
+            || !self.blk_store.is_formatted()
+            || matches!(op, PendingBlkOp::None)
+        {
             return;
         }
         let mut h = self.blk_handle;
@@ -337,9 +357,6 @@ impl SysdStorageState {
                     false
                 }
                 PendingBlkOp::PersistObject { entry_id, slot_idx } => {
-                    if !self.blk_store.is_formatted() {
-                        return false;
-                    }
                     let idx = usize::from(slot_idx).min(INLINE_OBJ_SLOTS - 1);
                     let len = usize::from(self.obj_cache_lens[idx]).min(INLINE_OBJ_MAX_BYTES);
                     if self.obj_cache_ids[idx] != entry_id || len == 0 {
@@ -351,20 +368,23 @@ impl SysdStorageState {
                         .put_durable_object(blk, obj_id, &self.obj_cache_data[idx][..len])
                         .is_ok();
                     if ok {
+                        self.growth_ledger.record_io(
+                            u32::from(DOMAIN_STORAGE),
+                            GrowthPurposeKind::UserObject,
+                            len as u64,
+                            0,
+                            0,
+                        );
                         self.persist_journal_on_blk(blk);
                     }
                     ok
                 }
                 PendingBlkOp::PersistSnapshot(snap_id) => {
-                    if !self.blk_store.is_formatted() {
-                        return false;
-                    }
                     let mut tag = [0u8; 32];
-                    let mut tp = copy_ascii_at(&mut tag, 0, "COW-SNAP-");
-                    tp = write_u64_dec(&mut tag, tp, u64::from(snap_id));
+                    let s = fmt_prefixed_u64(&mut tag, "COW-SNAP-", u64::from(snap_id));
                     let obj_id = SNAPSHOT_OBJECT_ID_BASE | u64::from(snap_id);
                     self.blk_store
-                        .put_durable_object(blk, obj_id, &tag[..tp])
+                        .put_durable_object(blk, obj_id, s.as_bytes())
                         .is_ok()
                 }
             })
@@ -406,6 +426,13 @@ impl SysdStorageState {
     pub const fn live_used_bytes(&self) -> u64 {
         self.blk_store.live_physical_bytes()
     }
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn fmt_prefixed_u64<'a>(buf: &'a mut [u8], prefix: &str, v: u64) -> &'a str {
+    let p = copy_ascii_at(buf, 0, prefix);
+    let p = write_u64_dec(buf, p, v);
+    os_abi::utf8::str_from_fixed(buf, p)
 }
 
 const fn empty_phys_device() -> PhysicalDevice {

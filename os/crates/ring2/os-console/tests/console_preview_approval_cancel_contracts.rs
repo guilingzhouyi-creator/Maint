@@ -16,7 +16,7 @@ use os_abi::constants::{
 };
 use os_abi::input_abi::{KeyAction, KeyEvent};
 use os_abi::pipeline_abi::UserSessionScope;
-use os_console::console::{ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
+use os_console::parse::command::{ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
 use os_console::{
     ActiveDrawer, ConsoleLoopEvent, InteractiveConsole, PasteOutcome, TerminalGridSoA,
     escape_display_text, is_bidi_override,
@@ -50,7 +50,7 @@ fn thread_alloc_count() -> usize {
 }
 
 fn make_catalog() -> CatalogProjectionView {
-    let mut reg = IdlSchemaRegistry::<64>::new();
+    let mut reg = IdlSchemaRegistry::<72>::new();
     let _ = register_core_domain_services(&mut reg);
     let mut view = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);
