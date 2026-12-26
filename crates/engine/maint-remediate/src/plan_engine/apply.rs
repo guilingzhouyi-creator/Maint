@@ -40,6 +40,8 @@ pub struct RollbackItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub archive_id: String,
+    #[serde(rename = "stateUndo", default, skip_serializing_if = "Option::is_none")]
+    pub state_undo: Option<maint_core::StateUndoEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +195,7 @@ pub fn apply_plan_file(
                             original_path: step.target_path.clone(),
                             quarantined_path: dst.display().to_string(),
                             archive_id: String::new(),
+                            state_undo: None,
                         });
                     }
                     if transfer.is_clean() {
@@ -303,6 +306,7 @@ pub fn apply_plan_file(
                         original_path: step.target_path.clone(),
                         quarantined_path: String::new(),
                         archive_id: receipt.archive_id.clone(),
+                        state_undo: None,
                     });
                     step_results.push(PlanStepOutcome {
                         archive_id: Some(receipt.archive_id),

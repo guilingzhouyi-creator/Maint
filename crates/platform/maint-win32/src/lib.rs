@@ -23,6 +23,7 @@ pub mod refs_clone;
 pub mod reg_helpers;
 pub mod simd_crc32c;
 pub mod simd_utf16;
+pub mod state_undo_win32;
 pub mod storage_safety;
 pub mod sync;
 pub mod sys_info;
@@ -174,6 +175,10 @@ pub use simd_utf16::{
     SimdDispatchMode, active_simd_isa, current_simd_mode, set_global_simd_mode,
     utf16_ascii_lower_to_stack, utf16_decode_with_lower, utf16_ends_with_ascii_lower,
     utf16_eq_ignore_ascii_case, utf16_is_ascii, utf16_push_lower_lossy,
+};
+pub use state_undo_win32::{
+    query_service_start_mode, replay_state_undo_entry, restore_registry_value,
+    restore_service_start_mode, snapshot_registry_value,
 };
 pub use storage_safety::{
     DEFAULT_ALLOWED_NVME_DRIVERS, DEFAULT_ALLOWED_TEMP_DRIVERS, query_drive_driver_safety,
