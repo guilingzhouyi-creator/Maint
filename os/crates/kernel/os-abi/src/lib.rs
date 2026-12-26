@@ -156,6 +156,9 @@ pub use device_abi::{
     DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 pub use display::focus_lease::FocusLeaseTable;
+pub use display::ui_contract::{
+    UiActionIntent, UiActionSource, UiComponentState, UiFreshnessState, UiLayoutEpoch, UiNodeId,
+};
 pub use display_abi::{
     BootFramebufferDesc, DirtyRect, DisplaySurfaceGrant, PackedCell, PackedGridBandParams,
     RasterGridParams, ScrollbarMetrics, SurfaceCommitReq, encode_pixel,

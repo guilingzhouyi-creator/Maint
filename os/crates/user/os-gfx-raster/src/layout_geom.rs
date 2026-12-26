@@ -282,6 +282,55 @@ pub fn compute_shared_edges(x0: i32, x1: i32, weights: &[u32], out_edges: &mut [
     n + 1
 }
 
+/// Position a popover of size `(pop_w, pop_h)` relative to `anchor` strictly inside `viewport`:
+/// prefers opening below `anchor`, flips above on bottom collision, and clamps horizontally
+/// (`RING2_VISUAL_COMPONENTS.md §1`: anchor-first -> flip -> clip).
+#[must_use]
+pub const fn anchor_popover_rect(
+    anchor: DirtyRect,
+    pop_w: u16,
+    pop_h: u16,
+    viewport: DirtyRect,
+) -> DirtyRect {
+    if viewport.is_empty() || pop_w == 0 || pop_h == 0 {
+        return DirtyRect::ZERO;
+    }
+    let w = if pop_w > viewport.width {
+        viewport.width
+    } else {
+        pop_w
+    };
+    let h = if pop_h > viewport.height {
+        viewport.height
+    } else {
+        pop_h
+    };
+    let vp_r = (viewport.x as u32).saturating_add(viewport.width as u32);
+    let vp_b = (viewport.y as u32).saturating_add(viewport.height as u32);
+    let anc_b = (anchor.y as u32).saturating_add(anchor.height as u32);
+    let y = if anc_b.saturating_add(h as u32) <= vp_b {
+        anc_b as u16
+    } else if (anchor.y as u32) >= (viewport.y as u32).saturating_add(h as u32) {
+        anchor.y.saturating_sub(h)
+    } else {
+        vp_b.saturating_sub(h as u32) as u16
+    };
+    let max_x = vp_r.saturating_sub(w as u32) as u16;
+    let x = if anchor.x < viewport.x {
+        viewport.x
+    } else if anchor.x > max_x {
+        max_x
+    } else {
+        anchor.x
+    };
+    DirtyRect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
 /// Stable object identity for restoring focus across layout/list reorders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FocusIdentity {

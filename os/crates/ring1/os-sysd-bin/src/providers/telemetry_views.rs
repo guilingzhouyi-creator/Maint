@@ -6,9 +6,6 @@ use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTable;
-use os_abi::runtime_telemetry::{
-    RT_CPU_FLAG_HYBRID, RT_CPU_FLAG_INVPCID, RT_CPU_FLAG_PCID, RT_CPU_FLAG_SMAP, RT_CPU_FLAG_SMEP,
-};
 use os_abi::utf8::str_from_fixed;
 use os_svc_bus::QueryContext;
 
@@ -46,7 +43,7 @@ fn fmt_signed_pages(delta: i16, buf: &mut [u8; 12]) -> &str {
 
 #[cfg_attr(target_os = "none", inline(never))]
 fn fmt_psi_pct(val_2048: u16, buf: &mut [u8; 10]) -> &str {
-    let tenths = (u64::from(val_2048).saturating_mul(1_000) / 2_048).min(1_000);
+    let tenths = ((u64::from(val_2048) * 1_000) >> 11).min(1_000);
     let mut p = write_u64_dec(buf, 0, tenths / 10);
     if p + 2 < buf.len() {
         buf[p] = b'.';
@@ -213,29 +210,32 @@ impl LiveTelemetryQueryProvider<'_> {
         }
         if (sec_mask & 0x08) != 0 {
             let cf = rt.cpu_sec_flags;
-            const CPU_BITS: [u8; 5] = [
-                RT_CPU_FLAG_PCID,
-                RT_CPU_FLAG_INVPCID,
-                RT_CPU_FLAG_SMEP,
-                RT_CPU_FLAG_SMAP,
-                RT_CPU_FLAG_HYBRID,
-            ];
+            const _: () = {
+                use os_abi::runtime_telemetry::{
+                    RT_CPU_FLAG_HYBRID, RT_CPU_FLAG_INVPCID, RT_CPU_FLAG_PCID, RT_CPU_FLAG_SMAP,
+                    RT_CPU_FLAG_SMEP,
+                };
+                assert!(RT_CPU_FLAG_PCID == 1 << 0);
+                assert!(RT_CPU_FLAG_INVPCID == 1 << 1);
+                assert!(RT_CPU_FLAG_SMEP == 1 << 2);
+                assert!(RT_CPU_FLAG_SMAP == 1 << 3);
+                assert!(RT_CPU_FLAG_HYBRID == 1 << 5);
+            };
             let mut fbuf = [0u8; 32];
             let mut fp = 0usize;
-            let mut bi = 0usize;
-            while bi < 5 {
-                if (cf & CPU_BITS[bi]) != 0 {
+            let mut cur = 0usize;
+            let mut bit = 1u8;
+            while let Some(nm) = crate::providers::telemetry::next_pipe_key(
+                "pcid|invpcid|smep|smap||hybrid",
+                &mut cur,
+            ) {
+                if !nm.is_empty() && (cf & bit) != 0 {
                     if fp > 0 {
                         fp = copy_ascii_at(&mut fbuf, fp, "+");
                     }
-                    let nm = crate::providers::telemetry::nth_pipe_key(
-                        "pcid|invpcid|smep|smap|hybrid",
-                        bi,
-                    )
-                    .unwrap_or("");
                     fp = copy_ascii_at(&mut fbuf, fp, nm);
                 }
-                bi += 1;
+                bit <<= 1;
             }
             let cpu_lbl = if fp == 0 {
                 "base"
@@ -266,7 +266,7 @@ impl LiveTelemetryQueryProvider<'_> {
             .unwrap_or(12)
             .clamp(1, 16) as usize;
         out.reset_with_packed_columns(b"MEMORY MONITOR", MEM_MON_COLS);
-        let pgb = ABI_PAGE_BYTES as u64;
+        const _: () = assert!(ABI_PAGE_BYTES == (1 << 12));
         let ratio = ((self.status.mem_committed_pages << 11) / self.status.mem_total_pages.max(1))
             .min(2_048) as u16;
         let gc_stats = os_abi::ports::RenderBufferGcPort::gc_stats(&self.state.partitions);
@@ -295,7 +295,7 @@ impl LiveTelemetryQueryProvider<'_> {
             if let Some(mut w) = out.begin_row() {
                 w.u64(s.tick)
                     .str(os_abi::mem_monitor::KernelMemEventKind::from_u8(s.event_kind).as_str())
-                    .bytes(u64::from(s.committed_pages).saturating_mul(pgb))
+                    .bytes(u64::from(s.committed_pages) << 12)
                     .str(fmt_signed_pages(s.delta_pages_signed, &mut db))
                     .u64(u64::from(s.surface_buffer_pages))
                     .u64(gc_pg)

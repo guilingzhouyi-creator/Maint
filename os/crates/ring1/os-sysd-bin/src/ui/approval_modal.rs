@@ -171,46 +171,45 @@ impl SysdRuntimeState {
                 caller_realm: ProcessRealm::GovernanceControl,
                 wire_args,
             };
-            let exec_res = if domain_id == DOMAIN_STORAGE && operation_id == OP_STORAGE_MOUNT {
-                let hctx = HandlerContext {
-                    domain_id,
-                    operation_id,
-                    req_seq,
-                    request_flags: 0,
-                    peer,
-                    now_tick: modal_tick,
-                    policy_epoch,
-                    wire_args,
-                };
-                portal.with_regions(|r| {
-                    r.typed_table.table.reset_with_title_bytes(b"");
-                    let mut mh = StorageMountHandler {
-                        volumes: &mut self.volumes,
-                        approvals: &self.approvals,
-                        pending_blk_op: &mut self.storage.pending_op,
-                        approved_rw_override: Some(permit.approval_id),
+            let exec_res = match (domain_id, operation_id) {
+                (DOMAIN_STORAGE, OP_STORAGE_MOUNT) => {
+                    let hctx = HandlerContext {
+                        domain_id,
+                        operation_id,
+                        req_seq,
+                        request_flags: 0,
+                        peer,
+                        now_tick: modal_tick,
+                        policy_epoch,
+                        wire_args,
                     };
-                    mh.handle(&hctx, &mut r.typed_table.table)
-                        .and_then(|o| o.ok_or(os_abi::error::KernelErrorCode::ToolNotFound))
-                })
-            } else if domain_id == DOMAIN_STORAGE && operation_id == OP_STORAGE_DISK_FORMAT {
-                DiskFormatT2Executor {
+                    portal.with_regions(|r| {
+                        r.typed_table.table.reset_with_title_bytes(b"");
+                        let mut mh = StorageMountHandler {
+                            volumes: &mut self.volumes,
+                            approvals: &self.approvals,
+                            pending_blk_op: &mut self.storage.pending_op,
+                            approved_rw_override: Some(permit.approval_id),
+                        };
+                        mh.handle(&hctx, &mut r.typed_table.table)
+                            .and_then(|o| o.ok_or(os_abi::error::KernelErrorCode::ToolNotFound))
+                    })
+                }
+                (DOMAIN_STORAGE, OP_STORAGE_DISK_FORMAT) => DiskFormatT2Executor {
                     storage: &mut self.storage,
                     volumes: &mut self.volumes,
                     portal: Some(portal),
                 }
-                .execute_approved(&binding)
-            } else if domain_id == DOMAIN_CONSOLE && operation_id == OP_CONSOLE_POWER_HALT {
-                PowerHaltT2Executor {
+                .execute_approved(&binding),
+                (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT) => PowerHaltT2Executor {
                     volumes: &mut self.volumes,
                     approvals: &mut self.approvals,
                     on_halt: |aid| {
                         let _ = sys_power_halt_request(aid);
                     },
                 }
-                .execute_approved(&binding)
-            } else {
-                Err(os_abi::error::KernelErrorCode::ToolNotFound)
+                .execute_approved(&binding),
+                _ => Err(os_abi::error::KernelErrorCode::ToolNotFound),
             };
             match exec_res {
                 Ok(ServiceDispatchOutcome::Message { buf, len })
@@ -269,7 +268,7 @@ impl SysdRuntimeState {
         // Conservative upper-bound fallback until runtime TSC frequency calibration is wired.
         const FALLBACK_TSC_TICKS_PER_SEC: u64 = 4_000_000_000;
         let ttl_ticks = u64::from(self.config.platform.t2_modal_ttl_secs)
-            .saturating_mul(FALLBACK_TSC_TICKS_PER_SEC);
+            .wrapping_mul(FALLBACK_TSC_TICKS_PER_SEC);
         let Some(card) = self.stage_t2_approval_intent(
             &hdr,
             peer,

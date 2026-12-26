@@ -22,6 +22,7 @@ pub mod swar_pixel;
 pub mod tokens;
 pub mod viewport;
 pub mod wallpaper;
+pub mod widgets;
 
 pub use chrome::{
     blend_or_fill_rect_band, draw_ascii_scaled_band, draw_desktop_gradient_band,
@@ -49,7 +50,7 @@ pub use input_ux::{
 };
 pub use layout_geom::{
     BreakpointClass, COMMAND_TABLE_MAX_COLS, CaptureCancelReason, ChromeSizeMetrics, FocusIdentity,
-    PointerCaptureFsm, RectI32, WindowEdgeMode, compute_shared_edges,
+    PointerCaptureFsm, RectI32, WindowEdgeMode, anchor_popover_rect, compute_shared_edges,
 };
 pub use palettes::{
     claude_dark_palette, client_palette_by_preset, high_contrast_palette, midnight_blue_palette,
@@ -73,4 +74,9 @@ pub use viewport::{viewport_pad_x, viewport_row_y_bounds};
 pub use wallpaper::{
     WALLPAPER_RIDGE_STOPS, WALLPAPER_SILK_STOPS, WALLPAPER_SKY_STOPS, WALLPAPER_WAVE_STOPS,
     WallpaperVariant, draw_silk_wallpaper_band,
+};
+pub use widgets::{
+    BadgeKind, BadgeSpec, ButtonSpec, FocusRingSpec, ProgressBarSpec, StatusBannerSpec,
+    WidgetBandTarget, compute_progress_fill_px, draw_badge_band, draw_button_band,
+    draw_focus_ring_band, draw_progress_bar_band, draw_status_banner_band,
 };

@@ -128,18 +128,22 @@ fn push_kv_packed_slice(t: &mut IdlResultTable, dom: &str, keys: &str, vals: KvS
     }
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_hex32_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[u32]) {
     push_kv_packed_slice(t, dom, keys, KvSlice::Hex32(vals));
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_text_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[&str]) {
     push_kv_packed_slice(t, dom, keys, KvSlice::Text(vals));
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_bool_packed(t: &mut IdlResultTable, dom: &str, keys: &str, vals: &[bool]) {
     push_kv_packed_slice(t, dom, keys, KvSlice::Bool(vals));
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_u64_packed(
     t: &mut IdlResultTable,
     dom: &str,
@@ -340,6 +344,7 @@ impl LiveTelemetryQueryProvider<'_> {
         let shm_elf_bytes = s.mem_committed_pages.saturating_mul(pgb);
         reset_kv_table(out, "MEMORY & PAGE POOL (mem.stats)");
         push_kv_bytes(out, "stacks_and_pt_pool", BOOT_INFRA_BYTES, DOM_BOOT_MM);
+        const _: () = assert!(ABI_PAGE_BYTES == (1 << 12));
         push_kv_u64_packed(
             out,
             DOM_MM,
@@ -348,9 +353,9 @@ impl LiveTelemetryQueryProvider<'_> {
                 shm_elf_bytes,
                 shm_elf_bytes.saturating_add(BOOT_INFRA_BYTES),
                 s.mem_total_pages.saturating_mul(pgb),
-                u64::from(rt.pool_total_pages).saturating_mul(pgb),
-                u64::from(rt.pool_used_pages).saturating_mul(pgb),
-                u64::from(rt.pool_free_pages).saturating_mul(pgb),
+                u64::from(rt.pool_total_pages) << 12,
+                u64::from(rt.pool_used_pages) << 12,
+                u64::from(rt.pool_free_pages) << 12,
             ],
             true,
         );

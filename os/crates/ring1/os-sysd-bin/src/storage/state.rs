@@ -216,7 +216,6 @@ impl SysdStorageState {
         self.obj_cache_ids[slot] = entry_id;
         self.obj_cache_lens[slot] = len as u16;
         self.obj_cache_sha256[slot] = digest;
-        self.obj_cache_data[slot].fill(0);
         self.obj_cache_data[slot][..len].copy_from_slice(&data[..len]);
         Some((slot as u8, digest))
     }

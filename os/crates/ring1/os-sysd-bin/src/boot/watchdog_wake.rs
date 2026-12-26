@@ -37,14 +37,9 @@ impl SysdRuntimeState {
             }
             self.drain_diag_ring(r.diag_ring);
         });
-        let (_, Some(directive)) = self.sync_focused_client_heartbeat(
-            portal,
-            hdr,
-            slot_idx,
-            pid,
-            generation,
-            Some(now_tick),
-        ) else {
+        let (_, Some(directive)) =
+            self.sync_focused_client_heartbeat(portal, slot_idx, pid, generation, Some(now_tick))
+        else {
             return;
         };
         self.step_client_animations(portal, hdr, slot_idx, now_tick);
@@ -185,7 +180,6 @@ impl SysdRuntimeState {
         };
         self.broadcast_clients_mailbox(
             portal,
-            *hdr,
             true,
             false,
             os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE,
@@ -203,8 +197,7 @@ impl SysdRuntimeState {
     ) {
         let anim_on = self.config.platform.anim_enabled();
         let mut dv = None;
-        let Some(target) = self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dv)
-        else {
+        let Some(target) = self.open_client_portal(portal, slot_idx, &mut dv) else {
             return;
         };
         target.with_regions(|r| {

@@ -144,6 +144,7 @@ impl<'a> Ring2LoopHost<'a> {
                 app.on_fast_status(seq, snap, r.locale_bytes);
                 return seq;
             }
+            app.on_fast_status_degraded(os_abi::display::ui_contract::UiFreshnessState::Contended);
             prev_seq
         });
         self.last_fast_status_seq = next_seq;

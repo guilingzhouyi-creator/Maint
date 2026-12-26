@@ -147,7 +147,7 @@ impl SysdRuntimeState {
         }
         .seal()
     }
-    fn current_layout(
+    pub(crate) fn current_layout(
         &self,
         hdr: ConsoleShmPortalHeader,
     ) -> os_abi::display_scale::DesktopViewportLayout {
@@ -198,9 +198,7 @@ impl SysdRuntimeState {
         let child_pid = self.session.first_active_console().map_or(0, |c| c.pid);
         let dslot = self.session.desktop.slot_idx;
         let mut dyn_view = None;
-        let Some(target) =
-            self.open_client_portal(primary_portal, dslot, hdr.portal_user_va, &mut dyn_view)
-        else {
+        let Some(target) = self.open_client_portal(primary_portal, dslot, &mut dyn_view) else {
             return;
         };
         target.with_regions(|r| {
@@ -237,17 +235,10 @@ impl SysdRuntimeState {
             }
         };
         let lay = self.current_layout(hdr);
-        let rect = if is_desktop {
-            lay.canvas_rect
-        } else if windowed {
+        let rect = if !is_desktop && windowed {
             lay.console_window_rect
         } else {
-            DirtyRect {
-                x: 0,
-                y: 0,
-                width: hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16,
-                height: hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16,
-            }
+            lay.canvas_rect
         };
         let realm = if !is_desktop && windowed {
             ProcessRealm::UserApplication
@@ -297,9 +288,7 @@ impl SysdRuntimeState {
             .read_fast_status()
             .map_or(0, |s| s.attached_domains_mask);
         let mut dv = None;
-        if let Some(view) =
-            self.open_client_portal(primary_portal, slot_idx, hdr.portal_user_va, &mut dv)
-        {
+        if let Some(view) = self.open_client_portal(primary_portal, slot_idx, &mut dv) {
             self.project_catalog_to_portal(view, hdr, domains);
             view.with_regions(|r| {
                 self.publish_appearance_to_mailbox(r.mailbox);
@@ -334,6 +323,7 @@ impl SysdRuntimeState {
         hdr: ConsoleShmPortalHeader,
     ) {
         match core::mem::take(&mut self.pending_session_action) {
+            PendingSessionAction::None => {}
             PendingSessionAction::LaunchConsole => {
                 let _ = self.spawn_client_image(portal, hdr, BOOT_IMAGE_ID_CONSOLE, true);
             }
@@ -343,12 +333,13 @@ impl SysdRuntimeState {
                     self.reap_exited_client(portal, hdr, pid);
                 }
             }
-            PendingSessionAction::LeaveDesktop if self.session.desktop.active => {
-                let (dpid, dslot) = (self.session.desktop.pid, self.session.desktop.slot_idx);
-                let _ = sys_proc_terminate_slot(dslot, 0);
-                self.reap_exited_client(portal, hdr, dpid);
+            PendingSessionAction::LeaveDesktop => {
+                if self.session.desktop.active {
+                    let dpid = self.session.desktop.pid;
+                    let _ = sys_proc_terminate_slot(self.session.desktop.slot_idx, 0);
+                    self.reap_exited_client(portal, hdr, dpid);
+                }
             }
-            PendingSessionAction::None | PendingSessionAction::LeaveDesktop => {}
             PendingSessionAction::EnterDesktop => {
                 if let Some(c) = self.session.first_active_console() {
                     let _ = sys_proc_terminate_slot(c.slot_idx, 0);

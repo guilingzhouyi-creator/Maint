@@ -147,20 +147,13 @@ pub(crate) fn run_boot_block_persistence_probe(
 ) {
     use os_abi::blkdrv_shm::{
         BLKDRV_MARKER_DRIVER_RESTART, BLKDRV_MARKER_PERSIST_RECOVER, BLKDRV_MARKER_PERSIST_WRITE,
-        BLKDRV_REQ_FAULT_INJECT, DRV_GRANT_CMD_QUERY, MAX_DRIVER_RESTARTS,
+        BLKDRV_REQ_FAULT_INJECT, MAX_DRIVER_RESTARTS,
     };
     use os_abi::console_shm::SYSD_WAKE_DRIVER_FAULT;
-    use os_abi::constants::KERN_DRV_BLK_SHM_VA;
     use os_abi::upcall_abi::KernelUpcallKind;
-    use os_user_rt::sys_driver_grant_bind;
 
     use crate::storage::blk_transport::{BOOT_PERSIST_POOL_UUID, IsolatedBlkDrvPort};
 
-    if sys_driver_grant_bind(2, DRV_GRANT_CMD_QUERY, 0, 0) != 1
-        || portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err()
-    {
-        return;
-    }
     let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
         return;
     };

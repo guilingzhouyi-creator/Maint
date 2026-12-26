@@ -217,15 +217,14 @@ impl DesktopShellApp {
                 (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT, self.fp_power_halt)
             }
         };
-        if let Some(tid) = self.next_req_seq.checked_add(1) {
-            self.next_req_seq = tid;
-        } else {
-            if action == QuickMenuAction::LaunchConsole {
-                self.launch_inflight = false;
-            }
-            self.show_local_toast("Session seq exhausted");
+        let Some(tid) = (schema_fingerprint != 0)
+            .then(|| self.next_req_seq.checked_add(1))
+            .flatten()
+        else {
+            self.finish_dispatch_outcome(action, KernelErrorCode::ToolNotFound.as_u16(), false);
             return;
-        }
+        };
+        self.next_req_seq = tid;
         host.flush_dirty_now(self, false);
         let spec = IdlCallSpec {
             domain_id,

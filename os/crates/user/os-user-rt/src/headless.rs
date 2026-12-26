@@ -4,6 +4,7 @@ use os_abi::appearance_abi::EffectiveAppearanceSnapshot;
 use os_abi::client_mailbox::{ClientControlMailbox, ClientViewportSnapshot};
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::constants::KERN_CONSOLE_SHM_LOCALE_BYTES;
+use os_abi::display::ui_contract::UiFreshnessState;
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
@@ -27,6 +28,8 @@ pub trait Ring2AppCore {
         snap: KernelFastStatusSnapshot,
         locale_bytes: &[u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     );
+    /// Optional hook notified when fast-status seqlock read fails consistency (explicit staleness).
+    fn on_fast_status_degraded(&mut self, _state: UiFreshnessState) {}
     fn begin_input_batch(&mut self) {}
     fn end_input_batch(&mut self) {}
     fn on_key_event(&mut self, ev: KeyEvent, now_tick: u64, host: &mut Ring2LoopHost<'_>);
@@ -89,6 +92,9 @@ impl<A: Ring2AppCore> Ring2AppCore for HeadlessApp<A> {
         locale_bytes: &[u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     ) {
         self.0.on_fast_status(seq, snap, locale_bytes);
+    }
+    fn on_fast_status_degraded(&mut self, state: UiFreshnessState) {
+        self.0.on_fast_status_degraded(state);
     }
     fn begin_input_batch(&mut self) {
         self.0.begin_input_batch();

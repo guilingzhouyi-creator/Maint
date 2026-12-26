@@ -195,24 +195,24 @@ impl SysdRuntimeState {
         permit_id: u64,
     ) {
         self.release_t2_modal_layer(primary_portal, hdr);
-        let caller_still_valid = caller_slot == 1
-            || self
+        let caller_still_valid = caller_gen != 0
+            && self
                 .session
                 .find_client_by_pid(caller_pid)
-                .is_some_and(|c| {
-                    c.slot_idx == caller_slot && (caller_gen == 0 || c.generation == caller_gen)
-                });
+                .is_some_and(|c| c.slot_idx == caller_slot && c.generation == caller_gen);
         if !caller_still_valid {
             return;
         }
+        // Schedule Layer 0 Desktop first to restore dimmed backdrop before returning dispatch
+        // focus to a Layer 1 windowed caller (deterministic painter's Z-order).
+        if self.session.desktop.active && caller_slot != self.session.desktop.slot_idx {
+            self.hot.expose_restore_slot = caller_slot;
+            let _ = os_user_rt::sys_proc_set_focus(u64::from(self.session.desktop.slot_idx));
+        }
         let render_ep = self.render_epoch;
         let mut dyn_view = None;
-        let Some(target) = self.open_client_portal(
-            primary_portal,
-            caller_slot,
-            hdr.portal_user_va,
-            &mut dyn_view,
-        ) else {
+        let Some(target) = self.open_client_portal(primary_portal, caller_slot, &mut dyn_view)
+        else {
             return;
         };
         target.with_regions(|r| {
@@ -268,6 +268,7 @@ impl SysdRuntimeState {
             DirtyRect::ZERO,
         );
         self.publish_compositor_leases(portal, false);
+        self.hot.expose_restore_slot = 0;
         if was_modal {
             let full = DirtyRect {
                 x: 0,
@@ -277,7 +278,6 @@ impl SysdRuntimeState {
             };
             self.broadcast_clients_mailbox(
                 portal,
-                hdr,
                 true,
                 true,
                 os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE
@@ -291,7 +291,6 @@ impl SysdRuntimeState {
     pub(crate) fn broadcast_clients_mailbox(
         &self,
         portal: &mut Ring1PortalView,
-        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
         include_desktop: bool,
         sync_appearance: bool,
         ev_bits: u32,
@@ -309,9 +308,7 @@ impl SysdRuntimeState {
             };
             if let Some(slot_idx) = slot_opt {
                 let mut dv = None;
-                if let Some(v) =
-                    self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dv)
-                {
+                if let Some(v) = self.open_client_portal(portal, slot_idx, &mut dv) {
                     v.with_regions(|r| {
                         if sync_appearance {
                             self.publish_appearance_to_mailbox(r.mailbox);
@@ -331,7 +328,6 @@ impl SysdRuntimeState {
     ) {
         self.broadcast_clients_mailbox(
             portal,
-            hdr,
             false,
             true,
             os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
@@ -368,9 +364,7 @@ impl SysdRuntimeState {
         let ov_rows = (KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES / (stride * 4)).max(8);
         let band_h = (ov_rows as u16).min(fb_h).max(1);
         let veil_px = dim_pixel_half(encode_pixel(
-            self.color_pipeline
-                .trusted_palette()
-                .color(os_abi::color_abi::TrustedColorSlot::RecoveryBackdropBg),
+            trusted.color(os_abi::color_abi::TrustedColorSlot::RecoveryBackdropBg),
             hdr.pixel_format,
         ));
         self.frame_seq = self.frame_seq.saturating_add(1);

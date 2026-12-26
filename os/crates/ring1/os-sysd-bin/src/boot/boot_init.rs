@@ -7,8 +7,6 @@ use os_abi::compositor_abi::{
     ConsoleShmPortalHeader,
 };
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
-use os_abi::constants::{UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX};
-use os_abi::display_abi::DirtyRect;
 use os_user_rt::{Ring1PortalView, sys_exit_console, sys_service_bind_channel};
 
 #[cold]
@@ -22,12 +20,7 @@ pub(crate) fn init_sysd_boot(
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     }
     state.seed_boot_theme_id(hdr.theme_preset_id);
-    let l0_rect = DirtyRect {
-        x: 0,
-        y: 0,
-        width: hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16,
-        height: hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16,
-    };
+    let l0_rect = state.current_layout(hdr).canvas_rect;
     let selfcheck_mode =
         cfg!(feature = "dev-mode") && (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
     let desktop_boot = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_DESKTOP_SHELL) != 0;

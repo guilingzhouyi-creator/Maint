@@ -457,3 +457,114 @@ fn proof_pool_bar_conservation_and_swar_blend_equiv() {
     assert_eq!(o0, blend_argb32_scalar(d0, s0, a));
     assert_eq!(o1, blend_argb32_scalar(d1, s1, a));
 }
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_idl_upgrade_monotonic_forbids_rights_and_approval_relaxation() {
+    use os_abi::constants::{IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MAX_PARAMS};
+    use os_abi::error::KernelErrorCode;
+    use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, IdlPrimitiveType};
+    use os_svc_bus::IdlSchemaRegistry;
+
+    let mut old = IdlOpContract::empty();
+    old.contract_version = kani::any::<u16>();
+    old.required_tier = kani::any::<u8>() % 3;
+    old.required_cap_rights = kani::any::<u32>();
+    old.contract_flags = if kani::any::<bool>() {
+        IDL_CONTRACT_REQUIRES_APPROVAL
+    } else {
+        0
+    };
+    old.effect_mask = IdlEffectMask(kani::any::<u32>());
+    old.param_count = 1;
+    old.params[0] = IdlParamSpec {
+        field_id: 1,
+        prim_type: IdlPrimitiveType::U64,
+        ..IdlParamSpec::empty()
+    };
+
+    let mut next = old;
+    next.contract_version = kani::any::<u16>();
+    next.required_tier = kani::any::<u8>() % 3;
+    next.required_cap_rights = kani::any::<u32>();
+    next.contract_flags = if kani::any::<bool>() {
+        IDL_CONTRACT_REQUIRES_APPROVAL
+    } else {
+        0
+    };
+    next.effect_mask = IdlEffectMask(kani::any::<u32>());
+    next.params[0].prim_type = if kani::any::<bool>() {
+        IdlPrimitiveType::U64
+    } else {
+        IdlPrimitiveType::Bool
+    };
+    kani::assume(old.param_count as usize <= IDL_MAX_PARAMS);
+
+    let res = IdlSchemaRegistry::<8>::verify_upgrade_monotonic(&old, &next);
+    if next.contract_version <= old.contract_version {
+        assert_eq!(res, Err(KernelErrorCode::StalePolicyEpoch));
+    } else if next.required_tier < old.required_tier
+        || (next.effect_mask.0 & !old.effect_mask.0) != 0
+        || (old.required_cap_rights & !next.required_cap_rights) != 0
+        || ((old.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0
+            && (next.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) == 0)
+    {
+        assert_eq!(res, Err(KernelErrorCode::PolicyDowngradeDenied));
+    } else if next.params[0].prim_type as u8 != old.params[0].prim_type as u8 {
+        assert_eq!(res, Err(KernelErrorCode::InvalidField));
+    } else {
+        assert!(res.is_ok());
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_shared_edge_split_conservation_and_no_overlap() {
+    use os_abi::display_abi::DirtyRect;
+    use os_gfx_raster::{anchor_popover_rect, compute_shared_edges};
+
+    let (x0, span, w0, w1, w2): (i32, i32, u32, u32, u32) = (
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    kani::assume((0..=512).contains(&x0) && (16..=2048).contains(&span));
+    kani::assume((1..=64).contains(&w0) && (1..=64).contains(&w1) && (1..=64).contains(&w2));
+    let x1 = x0 + span;
+    let mut edges = [0i32; 4];
+    let n = compute_shared_edges(x0, x1, &[w0, w1, w2], &mut edges);
+    assert_eq!(n, 4);
+    assert_eq!(edges[0], x0);
+    assert_eq!(edges[3], x1);
+    assert!(edges[0] <= edges[1] && edges[1] <= edges[2] && edges[2] <= edges[3]);
+    let sum = (edges[1] - edges[0]) + (edges[2] - edges[1]) + (edges[3] - edges[2]);
+    assert_eq!(sum, span);
+
+    let (w, h, ax, ay, pw, ph): (u16, u16, u16, u16, u16, u16) = (
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    kani::assume((16..=2048).contains(&w) && (16..=2048).contains(&h));
+    kani::assume(ax < w && ay < h && (1..=w).contains(&pw) && (1..=h).contains(&ph));
+    let vp = DirtyRect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+    let anchor = DirtyRect {
+        x: ax,
+        y: ay,
+        width: 1,
+        height: 1,
+    };
+    let pop = anchor_popover_rect(anchor, pw, ph, vp);
+    assert!(pop.x.saturating_add(pop.width) <= vp.width);
+    assert!(pop.y.saturating_add(pop.height) <= vp.height);
+}

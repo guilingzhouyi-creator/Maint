@@ -188,13 +188,20 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
         }
     }
 
-    /// Release all leases held by `owner_key` and transition any matching instance to `Reaped`/`Quarantined`.
+    /// Release all leases held by `(owner_key, owner_gen)` (when `owner_gen != 0`, requires matching
+    /// `workspace_gen` so a recycled PID cannot clobber a newer generation's activation slot).
     #[cfg_attr(target_os = "none", inline(never))]
-    pub fn release_and_reap_by_owner(&mut self, owner_key: u32, teardown_ok: bool) -> u32 {
+    pub fn release_and_reap_by_owner_gen(
+        &mut self,
+        owner_key: u32,
+        owner_gen: u32,
+        teardown_ok: bool,
+    ) -> u32 {
         let mut reaped = 0u32;
         for idx in 0..INSTANCES {
             let inst = &mut self.instances[idx];
             if inst.key.isolation_owner_or_group == owner_key
+                && (owner_gen == 0 || inst.key.workspace_gen == owner_gen)
                 && matches!(
                     inst.state,
                     SessionInstanceState::Starting
@@ -214,6 +221,12 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
             }
         }
         reaped
+    }
+
+    /// Release all leases held by `owner_key` and transition any matching instance to `Reaped`/`Quarantined`.
+    #[inline]
+    pub fn release_and_reap_by_owner(&mut self, owner_key: u32, teardown_ok: bool) -> u32 {
+        self.release_and_reap_by_owner_gen(owner_key, 0, teardown_ok)
     }
 
     /// Register and immediately activate a spawned `UserApplication` client directly into `Ready`
@@ -254,7 +267,7 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
         inst.key.service_id = u32::from(image_id).max(1);
         inst.key.image_sha256_prefix = u64::from(image_id);
         inst.key.session_gen = session_id.max(1);
-        inst.key.workspace_gen = 1;
+        inst.key.workspace_gen = instance_gen.max(1);
         inst.key.scope_hash = u64::from(rights_mask);
         inst.key.policy_epoch = 1;
         inst.key.isolation_owner_or_group = u32::from(pid);

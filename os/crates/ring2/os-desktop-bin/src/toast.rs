@@ -59,6 +59,7 @@ impl DesktopShellApp {
         self.focused && self.pointer.visible
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn recompute_layout(&mut self) {
         self.layout = self.metrics.compute_layout(self.bottom_bar_visible);
     }
@@ -73,6 +74,7 @@ impl DesktopShellApp {
         compute_toast_rect(self.metrics.fb_width, self.metrics.fb_height, s, bar_h)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn show_local_toast(&mut self, msg: &str) {
         let n = msg.len().min(self.toast_msg.len());
         self.toast_msg[..n].copy_from_slice(&msg.as_bytes()[..n]);
