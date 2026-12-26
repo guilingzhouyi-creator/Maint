@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 pub use maint_primitives::{
-    FileStamp, GpuPowerState, HybridCpuTopology, LeakTrendPolicy, NtBirthTicks, ProcessInstanceId,
+    FileStamp, GpuPowerState, HANDLE_SCAN_START_GATE, HandleScanConfig, HandleScanCursor,
+    HandleScanEvent, HandleScanHit, HandleScanOutcome, HandleScanRequest, HybridCpuTopology,
+    LeakTrendPolicy, MAX_HANDLE_SCAN_LINE_BYTES, NtBirthTicks, ProcessInstanceId,
     ProcessInstanceState, ProcessPowerState, ProcessTerminateOutcome, RegistryHive,
     RegistryValueSnapshot, ServiceStartMode, SignatureAuditPolicy, SignatureAuditResult,
     SignatureState, StateRestoreStatus, StateUndoEntry, StorageDriverSafety, TrendSample,
     TrendVerdict, arena, bounds, cache_padded, ct_eq_bytes, eytzinger, fnv1a64_bytes, fnv1a64_str,
-    fnv1a64_update, fuse_filter, german_str, governance_port, hash_util, hex_nibble,
+    fnv1a64_update, fuse_filter, german_str, governance_port, handle_scan, hash_util, hex_nibble,
     is_ascii_hex_with_len, is_nonzero_ascii_hex_id, limits, perception, process_id, radix_rules,
     signatures, state_undo, stats, strings,
 };

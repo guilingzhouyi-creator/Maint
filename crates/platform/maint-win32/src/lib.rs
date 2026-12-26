@@ -8,6 +8,8 @@ pub mod event_ring;
 pub mod filesystem_ntfs;
 pub mod fs_watch;
 pub mod git_probe;
+pub mod handle_scan;
+pub mod handle_scan_host;
 pub mod handles;
 pub mod hw_guard;
 pub mod job_supervisor;
@@ -89,6 +91,8 @@ pub use filesystem_ntfs::{
     walk_kernel_tree_with,
 };
 pub use fs_watch::{NativeDirWatcher, NativeWatchPollResult};
+pub use handle_scan::{probe_file_type_index, run_worker_stdio, scan_handles_with_callback};
+pub use handle_scan_host::scan_locking_handles_isolated;
 pub use hw_guard::{
     BackgroundThreadPriorityGuard, NvmeSmartHealthSample, ProcessEcoQosGuard,
     ProcessMemoryPriorityGuard, apply_file_very_low_io_priority, parse_nvme_health_info_log,
@@ -103,6 +107,7 @@ pub use job_supervisor::{
 };
 pub use lock_probe::{
     LockProbeError, LockingProcessInfo, query_locking_processes, try_query_locking_processes,
+    try_query_locking_processes_with_fallback,
 };
 pub use memory_pdh::{
     BasicProcessRosterEntry, CpuHwInfo, DiskRawSample, HostPerceptionSnapshot, MemCacheDelta,

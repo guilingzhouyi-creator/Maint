@@ -21,6 +21,7 @@ pub mod eytzinger;
 pub mod fuse_filter;
 pub mod german_str;
 pub mod governance_port;
+pub mod handle_scan;
 pub mod hash_util;
 pub mod limits;
 pub mod perception;
@@ -50,6 +51,10 @@ pub use german_str::{GERMAN_STR_INLINE_MAX, GermanString16, GermanStringArena};
 pub use governance_port::GovernancePolicyDenial;
 #[cfg(feature = "std")]
 pub use governance_port::GovernancePolicyPort;
+pub use handle_scan::{
+    HANDLE_SCAN_START_GATE, HandleScanConfig, HandleScanCursor, HandleScanEvent, HandleScanHit,
+    HandleScanOutcome, HandleScanRequest, MAX_HANDLE_SCAN_LINE_BYTES,
+};
 pub use hash_util::{
     FNV1A_OFFSET_BASIS, FNV1A_PRIME, ct_eq_bytes, fnv1a64_bytes, fnv1a64_str, fnv1a64_update,
     hex_nibble, is_ascii_hex_with_len, is_nonzero_ascii_hex_id,
