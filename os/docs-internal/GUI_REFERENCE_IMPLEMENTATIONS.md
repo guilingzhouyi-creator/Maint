@@ -1,0 +1,68 @@
+# GateOS 图形、交互与驱动的参考实现
+
+与[六个执行域](RING_DOMAIN_CONTRACTS.md)、[界面规范](GUI_DESIGN_SYSTEM.md)、[复用目录](REFERENCE_IMPLEMENTATIONS.md)合读。以下链接固定到本次核对的上游快照。行号指向抽样机制，不说明整个项目满足 GateOS 的隔离、时限或无堆要求。设计指南是可更新的外链。采用代码、字形、图标或数据前按具体文件核对许可、署名、来源及修改记录。这里没有引入这些资产或依赖。
+
+## 一、从源码提取可验证的行为
+
+| 上游证据 | 取用的思想 | 本地落点和必须重做的边界 | 最小反例 |
+|---|---|---|---|
+| [WinUI Button 资源 L6–20](https://github.com/microsoft/microsoft-ui-xaml/blob/13dc8e5de8031cdc46d6e8506670004d93008b92/controls/dev/CommonStyles/Button_themeresources.xaml#L6-L20) | Accent 和 Subtle 的悬停、按下、禁用分别映射到资源 | [色表](../crates/user/os-gfx-raster/src/palettes.rs)上按角色和状态查表。焦点、禁用、选中可共存，避免引入 XAML 运行时或按钮各自算色 | 按住时切主题、变禁用再松开，动作次数为零 |
+| [WinUI Gallery Acrylic L14–23](https://github.com/microsoft/WinUI-Gallery/blob/8ead97498abe4dceed7d37f32133c6e8bfad8155/WinUIGallery/Samples/Acrylic/AcrylicPage.xaml#L14-L23) | 染色、不透明度与后备色分开声明 | [栅格上下文](../crates/user/os-user-rt/src/app_rt.rs)仅使用自有内容。由合成器裁决可用材质。示例的 0.8 和颜色无产品默认含义 | 高对比、设备失效或背景缺席后第一帧全实色，旧纹理不可见 |
+| [Windows Terminal 命令面板 L42–89](https://github.com/microsoft/terminal/blob/105bb39c99541ebe0e3a52ba4e8815b6d2bac2b9/src/cascadia/TerminalApp/CommandPalette.cpp#L42-L89) | 过滤结果和搜索框按模式分配焦点 | [交互控制台](../crates/ring2/os-console/src/session/interactive_console.rs)保留编辑缓冲、选择及合法操作 ID。局部焦点服从系统租约，不复制标签页或仿真按键 | 过滤后原条目被撤权，回车不能执行相同下标的新条目 |
+| [PowerToys FancyZones L288–305](https://github.com/microsoft/PowerToys/blob/22ea44f880ac3d029b34fdf1a5d8bc9ece492ed4/src/modules/fancyzones/FancyZonesLib/WorkArea.cpp#L288-L305) | 初始化工作区时尝试继承布局，失败用默认值 | [缩放契约](../crates/kernel/os-abi/src/display/display_scale.rs)和[场景](../crates/ring1/os-svc-compositor/src/scene.rs)联用。只继承比例和偏好，不恢复旧句柄、屏幕绝对坐标或权限 | 拔掉副屏再恢复，关闭入口与主内容仍可达 |
+| [Windows KMDF 网卡示例 L68–98](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/general/pcidrv/kmdf/HW/isrdpc.c#L68-L98) | 样例在中断路径禁中断并排入 DPC | [设备发现](../crates/boot/os-kernel/src/boot/boot_discovery.rs)与[驱动](../crates/drivers/os-blkdrv-bin/src/lib.rs)之间仅传有界事件。按设备触发方式决定确认与重使能，设备循环留在 DriverHost | 恢复中断前又有完成，复查队列并保证无丢失、无中断风暴 |
+| [Windows 取消安全队列 L438–445](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/general/cancel/sys/cancel.c#L438-L445)及[取出 L521](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/general/cancel/sys/cancel.c#L521) | 插入与取出通过专用队列协调 | [VirtIO 块队列](../crates/drivers/os-drv-block/src/virtio_blk.rs)按代次、描述符和序列仲裁，取消意图不能证明设备已停止 DMA。禁止照搬内核 IRP 生命周期 | 超时、取消、完成三者乱序，终态只记一次，未确认释放的页零复用 |
+| [Fluent System Icons 目录 L11–13](https://github.com/microsoft/fluentui-system-icons/blob/acc9fdaa5aa29883ff9acf9b5c944c18d2eb7331/README.md#L11-L13) | 同一概念有轮廓、填充两个系列 | [桌面](../crates/ring2/os-desktop-bin/src/render.rs)采用自绘几何、尺寸专用轮廓、文字替代和独立焦点标记 | 单色、缺字或反色时仍看得出活动项 |
+| [Catppuccin 调色表 L3086–3140](https://github.com/catppuccin/palette/blob/07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json#L3086-L3140) | 对照 Overlay2 与 Overlay0 色值 | [颜色隔离](../crates/kernel/os-abi/src/display/color_abi.rs)与逐背景亮度验算分别执行，色名不授予可信语义 | 同一弱提示在画布合格，在面板失效 |
+
+## 二、系统级取舍
+
+- Windows 11 的 [Mica](https://learn.microsoft.com/en-us/windows/apps/design/style/mica)以主题和壁纸形成不透明长驻层。[Acrylic](https://learn.microsoft.com/en-us/windows/apps/design/style/acrylic)提供另一种有透明质感的层次。GateOS 优先用预制的实色层，未来即使有合成器效果，也只给客户端有效效果枚举。避免跨进程背景读取和持续模糊。
+- 参考 [几何](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/geometry)、[排印](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/typography)、[动效](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/motion)和[按窗口宽度分级](https://learn.microsoft.com/en-us/windows/apps/design/layout/screen-sizes-and-breakpoints-for-responsive-design)。保留层级、连续性、相接边直角，重新计算固定字格和低分屏容量。拒绝分发依赖宿主的字体、壁纸或品牌元素。
+- [Windows UI Automation](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-uiautomationoverview)提供跨控件语义，[GNOME 键盘指南](https://developer.gnome.org/hig/guidelines/keyboard.html)要求拖动也有键盘替代。GateOS 的节点读取、聚焦和调用分别鉴权，敏感节点不出域。[W3C 文字对比度](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html)用作验收基线，不能据此宣称全系统合规。
+- [seL4 能力教程](https://docs.sel4.systems/Tutorials/capabilities.html)用于区分对象身份和操作权，不能移用其证明结论。[Linux DRM/KMS](https://docs.kernel.org/gpu/drm-kms.html)按模式、平面、缓冲和原子状态寿命查资料。GateOS 自行验证布局事务、显示完成与缓冲回收，拒绝引入通用内核驱动框架。
+
+## 三、给实现者的交付要求
+
+每次只选一个行为，提交中给出上游锚点、本地复用点、偏离理由、输入上界、反例与目标证据。遇到许可不清或不兼容时独立实现公开行为，保留测试向量的出处。更新快照要复核语义和许可证。先寻找现有 ABI、调色表、布局器、固定队列和测试，避免再造并行主题系统、调度器或输入总线。
+
+## 四、从桌面唤起到显示完成
+
+按[任务索引](README.md)定位职责。[系统源码对照](SYSTEM_REFERENCE_IMPLEMENTATIONS.md)负责调度、能力、服务与设备。[投影契约](RING2_UI_CONTRACTS.md)记录 `2d7d492c` 中实际可用的字段，[部件规范](RING2_VISUAL_COMPONENTS.md)负责交互与文本等价，[设计系统](GUI_DESIGN_SYSTEM.md)负责尺寸、色彩和动效。下表中的改造与故障注入均为验收目标，测试链接给出扩展位置。
+
+微软经典示例和 Windows App SDK 样例展示调用者能观察的行为。WinUI 与 Terminal 是具体组件实现，均不能用来推断 Windows 11 内部 DWM、Explorer 或 Win32k 的实现。ReactOS 是独立实现，plan9port 是用户空间移植。Wayland 链接来自协议镜像，文本输入 v3 属不稳定协议。比较时先分清谁生产事件、谁有权确认、何时可以释放资源。
+
+### 4.1 实例、输入与坐标
+
+| 固定版本与可取机制 | GateOS 落点与边界 | 可否决方案的情形与回归位置 |
+|---|---|---|
+| [App SDK 实例注册与重定向](https://github.com/microsoft/WindowsAppSDK-Samples/blob/a2ad205ac9a4a4e85892e0d3e95d833b4e279a34/Samples/AppLifecycle/Instancing/cpp/cpp-console-unpackaged/CppWinRtConsoleInstancing/main.cpp#L248-L279)将查找实例和递交激活分开 | [桌面](../crates/ring2/os-desktop-bin/src/lib.rs)只申请开窗。按需终端有独立寿命。由服务核验会话、槽代际和资源预算，禁止按文件名去重或在桌面循环同步等待重定向 | 连点两次后第一实例退出，新申请不得继承旧焦点。上限两个窗口，资源不足可提前拒绝。见[桌面回归](../crates/ring2/os-desktop-bin/tests/desktop_shell_contracts.rs) |
+| [ReactOS 键盘焦点](https://github.com/reactos/reactos/blob/c5611d1082c79152b50c086f1f8b0c0545725ac5/win32ss/user/ntuser/focus.c#L1311-L1346)、[指针捕获](https://github.com/reactos/reactos/blob/c5611d1082c79152b50c086f1f8b0c0545725ac5/win32ss/user/ntuser/focus.c#L1453-L1485)和 [SerenityOS 模态阻塞](https://github.com/SerenityOS/serenity/blob/091b027deb78b7944bb64656d0c5141f3c0b6fa2/Userland/Services/WindowServer/WindowManager.cpp#L1948-L1981)分别决定目标 | [场景](../crates/ring1/os-svc-compositor/src/scene.rs)管理可见性，可信审批独占受保护输入。Ring2 仅维护本部件临时按压状态。不要用活动窗口、悬停或捕获推导审批权 | 按下后弹出审批、失焦、撤权，再松开。清捕获且底层动作零次。见[可信层](../crates/ring1/os-svc-compositor/tests/trusted_color_and_approval_contracts.rs) |
+| [Windows 动态 DPI](https://github.com/microsoft/Windows-classic-samples/blob/434f6002bdf9cf9829406c3ff2b33387982d6168/Samples/DynamicDPI/cpp/SampleDesktopWindow.cpp#L441-L462)传递新矩形，[xdg-shell](https://github.com/wayland-mirror/wayland-protocols/blob/18c75ca1ac8eb1aaa5f9ef0bb0ceaf01bf4fec95/stable/xdg-shell/xdg-shell.xml#L560-L584)将配置序号与后续提交关联 | [显示尺度](../crates/kernel/os-abi/src/display/display_scale.rs)与[邮箱](../crates/kernel/os-abi/src/ipc/client_mailbox.rs)共同确定视口。目标为同一代布局、裁剪与命中。当前 `read_viewport` 单次读取 `geom_epoch`，无同代证明。禁止把事件位当配置确认 | 连续缩放期间投递旧坐标。无法确认代际就取消手势并重取视口，不能命中新位置。见[缩放测试](../crates/kernel/os-abi/tests/desktop_scale_and_hotkey_contracts.rs) |
+| [Linux 输入分类](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/input/input.c#L358-L380)区分处理方向，[Wayland text-input 的 done](https://github.com/wayland-mirror/wayland-protocols/blob/18c75ca1ac8eb1aaa5f9ef0bb0ceaf01bf4fec95/unstable/text-input/text-input-unstable-v3.xml#L425-L453)合并预编辑、删除与提交 | [输入驱动](../crates/drivers/os-drv-input/src/lib.rs)传设备事件，[应用循环](../crates/user/os-user-rt/src/app_rt.rs)分队列消费。预留组合文本由会话和焦点代际约束。按键、文本与系统快捷键分别绑定，显式取消抢占后的预编辑 | 组合中切换终端再收到旧提交，不能插入新草稿。滚轮洪峰不得吞掉释放事件。见[指针与滚轮](../crates/drivers/os-drv-input/tests/dual_pointer_and_wheel_contracts.rs) |
+
+### 4.2 文字、部件和辅助技术
+
+| 固定版本与可取机制 | GateOS 落点与边界 | 可否决方案的情形与回归位置 |
+|---|---|---|
+| [Terminal 重排](https://github.com/microsoft/terminal/blob/105bb39c99541ebe0e3a52ba4e8815b6d2bac2b9/src/buffer/out/textBuffer.cpp#L2796-L2839)保存旧光标和位置。[HarfBuzz 簇层级](https://github.com/harfbuzz/harfbuzz/blob/2113970610ea1785499242753ad3c6d34edb6785/src/hb-buffer.cc#L1445-L1472)与[成簇](https://github.com/harfbuzz/harfbuzz/blob/2113970610ea1785499242753ad3c6d34edb6785/src/hb-ot-shape.cc#L616-L645)保留文字关联 | [终端](../crates/ring2/os-console/src/session/interactive_console.rs)保存逻辑行、字节偏移和选择方向。按可用字体和宽度派生可见格。字形簇不能独立决定光标、双向文本或字素边界。复杂整形仅作预留，缺字时保持源文本和可辨替代符 | 缩窄、加宽再复制，软折行不插入换行，组合字符不丢失。超出当前输入能力时显式报告限制。见[滚屏与损伤](../crates/ring2/os-console/tests/cursor_damage_scrollback_band_contracts.rs) |
+| [WinUI ItemsRepeater](https://github.com/microsoft/microsoft-ui-xaml/blob/13dc8e5de8031cdc46d6e8506670004d93008b92/controls/dev/Repeater/ItemsRepeater.cpp#L312-L340)拦截布局重入，[GTK 列表管理](https://github.com/GNOME/gtk/blob/9fae511e7704325280fa6e5a3ad2d48a6bb5ed52/gtk/gtklistitemmanager.c#L1332-L1355)先归还不再需要的项 | [类型表](../crates/ring2/os-console/src/render/table.rs)以稳定行身份绑定可见槽，槽数受窗口与既有缓存限制。布局期间的更新记为下一轮失效。复用前清除旧文本、选中态和动作引用 | 滚动时改变筛选并撤销行权限，旧下标不能执行新行。见[紧凑表](../crates/ring2/os-console/tests/flicker_and_compact_table_contracts.rs) |
+| [WinUI 滚入视野](https://github.com/microsoft/microsoft-ui-xaml/blob/13dc8e5de8031cdc46d6e8506670004d93008b92/controls/dev/ScrollPresenter/ScrollPresenter.cpp#L4402-L4436)和 [GTK 裁剪](https://github.com/GNOME/gtk/blob/9fae511e7704325280fa6e5a3ad2d48a6bb5ed52/gtk/gtksnapshot.c#L1181-L1206)将目标可达与绘制范围分开 | [栅格](../crates/user/os-gfx-raster/src/lib.rs)只绘制父子裁剪交集。键盘导航先求目标矩形与有效视口，做最小位移。滚屏阅读时保持文本锚点，贴底才自动跟随 | 末行被状态栏覆盖、负坐标裁剪、空视口和大比例缩放都要能退出。见[视口测试](../crates/ring2/os-console/tests/viewport_layout_and_statusbar_contracts.rs) |
+| [GTK 可访问状态](https://github.com/GNOME/gtk/blob/9fae511e7704325280fa6e5a3ad2d48a6bb5ed52/gtk/gtkaccessible.c#L339-L372)与 [Windows UIA 断开提供者](https://github.com/microsoft/Windows-classic-samples/blob/434f6002bdf9cf9829406c3ff2b33387982d6168/Samples/UIAutomationCleanShutdown/cpp/UiaCleanShutdownControl/UiaCleanShutdownControl.cpp#L144-L174)展示状态更新和撤销时机 | [应用运行时](../crates/user/os-user-rt/src/app_rt.rs)预留从同一部件状态派生的角色、名称、值、焦点和允许动作。节点按实例与代际失效。公开摘要经过授权裁剪，禁止导出可信面内容或将节点句柄变成能力 | 关闭后重用槽，旧节点查询和调用一律失效。仅键盘和高对比均能辨别原因。见[运行时回归](../crates/user/os-user-rt/tests/ring2_app_runtime_contracts.rs) |
+| [App SDK 通知](https://github.com/microsoft/WindowsAppSDK-Samples/blob/a2ad205ac9a4a4e85892e0d3e95d833b4e279a34/Samples/Notifications/App/CppUnpackagedAppNotifications/CppUnpackagedAppNotifications/Notifications/NotificationManager.cpp#L30-L58)先挂回调再注册，[WinUI InfoBar](https://github.com/microsoft/microsoft-ui-xaml/blob/13dc8e5de8031cdc46d6e8506670004d93008b92/controls/dev/InfoBar/InfoBar.cpp#L88-L120)区分关闭请求与完成 | [桌面提示](../crates/ring2/os-desktop-bin/src/toast.rs)仅保留单条公开消息。绑定订阅生命周期，关闭提示只影响显示。提交、取消、撤销均需独立机器结果 | 通知覆盖、重复与漏读时重新查作业，审批仍由可信通道完成。见[异步审批与通知](../crates/ring1/os-svc-governance/tests/async_approval_and_notify_contracts.rs) |
+
+### 4.3 从脏区到显示设备
+
+| 固定版本与可取机制 | GateOS 落点与边界 | 可否决方案的情形与回归位置 |
+|---|---|---|
+| [ReactOS 开始绘制](https://github.com/reactos/reactos/blob/c5611d1082c79152b50c086f1f8b0c0545725ac5/win32ss/user/ntuser/painting.c#L1443-L1470)与 [Haiku 更新起点](https://github.com/haiku/haiku/blob/a4ffe697f9f4e1951624daafe99ed467644465e7/src/servers/app/Window.cpp#L1886-L1926)揭示绘制期间重新失效和几何变化的冲突 | [帧调度](../crates/ring1/os-svc-compositor/src/frame_pacer.rs)区分本轮领取范围和绘制中新到的损伤。移动需合并新旧边界，失败退回未完成部分。跨域不用全局裁剪锁或同步回调 | 绘制中缩放或暴露，下一轮仍含新损伤，旧位置无残影。见[暴露与回收](../crates/ring1/os-svc-compositor/tests/partition_expose_and_gc_contracts.rs) |
+| [Haiku 可见域扣减](https://github.com/haiku/haiku/blob/a4ffe697f9f4e1951624daafe99ed467644465e7/src/servers/app/Desktop.cpp#L3493-L3534)、[SerenityOS 特殊层](https://github.com/SerenityOS/serenity/blob/091b027deb78b7944bb64656d0c5141f3c0b6fa2/Userland/Services/WindowServer/Compositor.cpp#L1175-L1210)及 [DRM 损伤迭代](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/gpu/drm/drm_damage_helper.c#L225-L258) | [裁剪](../crates/ring1/os-svc-compositor/src/clip.rs)仅扣除证明为不透明的覆盖。可信层单独裁决。矩形容量耗尽、变换不可靠时在授权表面内全量重绘，禁止读取其他窗口底图 | 半透明交叠、碎片化到容量加一、弹层消失时与全绘逐像素一致。见[合成测试](../crates/ring1/os-svc-compositor/tests/compositor_contracts.rs) |
+| [plan9port 短写](https://github.com/9fans/plan9port/blob/5eb5c9fab5b89313c0ccc53e0fe48bddeb9fd33e/src/libdraw/init.c#L364-L381)、[Terminal 帧重试](https://github.com/microsoft/terminal/blob/105bb39c99541ebe0e3a52ba4e8815b6d2bac2b9/src/renderer/base/renderer.cpp#L383-L408)及 [DirectComposition 提交](https://github.com/microsoft/Windows-classic-samples/blob/434f6002bdf9cf9829406c3ff2b33387982d6168/Samples/DirectCompositionEffects/cpp/Application.cpp#L302-L322) | [带状提交](../crates/user/os-user-rt/src/app_rt.rs)记录已出队、已接受与失败范围。重试有预算且先核实所有权。`on_frame_committed` 可早于延迟末带，不能清除全部待确认损伤 | 首带成功末带失败、重复提交或帧内退出。禁止无界重放和虚增可见帧。见[帧调度测试](../crates/ring1/os-svc-compositor/tests/frame_pacer_and_gpu_contracts.rs) |
+| [Windows IDD 取缓冲](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/video/IndirectDisplay/IddSampleDriver/Driver.cpp#L394-L452)、[DRM 等待翻转](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/gpu/drm/drm_atomic_helper.c#L1950-L1973)、[Wayland 呈现](https://github.com/wayland-mirror/wayland-protocols/blob/18c75ca1ac8eb1aaa5f9ef0bb0ceaf01bf4fec95/stable/presentation-time/presentation-time.xml#L223-L245)与[丢弃](https://github.com/wayland-mirror/wayland-protocols/blob/18c75ca1ac8eb1aaa5f9ef0bb0ceaf01bf4fec95/stable/presentation-time/presentation-time.xml#L289-L295) | [显示驱动](../crates/drivers/os-drv-display/src/lib.rs)持有设备完成证据，区分等待、终止、完成与丢弃。只有有时钟来源和对应提交标识的呈现反馈才可统计可见延迟，超时禁止提前复用设备仍持有的页 | 模式切换时旧完成到达、设备拔除或队列满。隔离旧代，恢复后首帧全绘。见[显示测试](../crates/drivers/os-drv-display/tests/display_driver_contracts.rs) |
+
+### 4.4 可复现实验顺序
+
+1. 固定分辨率、缩放、字体、输入序列和主题。常驻桌面从零实例开始，启动独立终端，打开帮助，编辑缺值命令，滚动后缩放，关闭终端。另跑全屏会话，不借用桌面生命周期。S0/S1 保持实色、无标签页，无文件系统或设置入口、图标、预览和占位。
+2. 在同一代场景上用全绘作参照，比较逐像素差异、旧区域清除、裁剪越界、焦点序列和动作次数。分别注入布局重入、输入撤权、旧代消息、空损伤、提交失败和驱动复位。记录每次重绘的原因及最终资源所有者。
+3. 正确性一致后再比较每帧脏像素与实际写入字节、可见槽峰值、每轮排队和处理事件数、输入至提交及提交至呈现的 p50/p95/p99。按设备、冷暖缓存和失败类型分组。缺设备反馈时只报告提交段。单独报告丢弃、超时与重试，不能用幸存帧替代全体样本。
+4. 优先减少无效布局、拷贝和不可见绘制。局部绘制与全绘结果不同就回退全绘。加速器无法确认隔离或复位完成时停用该路径，保持可信层与纯色回退。部件不能自行提升显示权限或创建常驻服务。

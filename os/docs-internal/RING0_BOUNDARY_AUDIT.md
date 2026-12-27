@@ -1,5 +1,7 @@
 # Ring0 Kernel Boundary Audit & Traceability (v4.0)
 
+> **Historical audit only.** This path is retained for release traceability. Package names such as `os-ring1-services`, counts and test results below belong to the v4 snapshot. For current boundaries use the [workspace guide](../AGENTS.md), [workspace manifest](../Cargo.toml), [gate checks](../crates/dev/os-gates/src/checks.rs) and [subsystem contracts](SUBSYSTEM_CONTRACTS.md). See the [index](README.md) for current owners.
+
 This internal record covers the v4.0 Ring0 boundary transformation. Keep experimental
 kernel symbols in the OS workspace. For the later `4030cc32` sample, check the
 [subsystem contracts](SUBSYSTEM_CONTRACTS.md) for teardown ordering, DMA revocation

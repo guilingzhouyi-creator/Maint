@@ -1,8 +1,22 @@
 # GateOS 成熟实现参考目录与禁止重造清单
 
+新选型先核[组件建设表](SYSTEM_COMPONENT_ROADMAP.md)的采用层，再按[固定源码与包清单](UPSTREAM_SOURCE_INDEX.md)查许可和特性。对照算法必须保留本地授权、故障语义和可测的回退路径。
+
+**按 `1209596a` 复用**　先追踪实际调用者。拆分时对比[系统源码](SYSTEM_REFERENCE_IMPLEMENTATIONS.md)中的服务监督、驱动与存储机制，按[接管条件](SERVICE_OWNERSHIP.md)补本地证明。仅借鉴能说明失败归属的部分。Windows 服务状态不能直接替代实例租约，传统 PID 不能替代实例代，历史合成器的提交统计不能替代本机扫描输出。对照版本、平台假设、放弃的兼容行为及本地反例须一起记录。
+
+挂载、写者冻结、根约束和依赖排空先看[Linux 与 FreeBSD 固定源码](STRICT_MOUNT_CONTRACTS.md)。硬件热移除、DMA、队列、NVMe、扩展状态先看[微软与 Linux 固定源码](HARDWARE_OPTIMIZATION.md)。选择时记录参考机制、没有采用的假设、对应本地所有者、故障用例、许可兼容性与代价。源码对照不授权复制或引入整套运行时。
+
+**引导与镜像**　[Linux 与 FreeBSD 装载机制](BOOT_REFERENCE_IMPLEMENTATIONS.md)按固件退出、内存归还、装载段、创建发布和链接归因逐项给出固定源码与验收条件。
+
 **目的**　防止模型或新贡献者从零重写已经成熟的算法、容器、协议和驱动接口。本文是 `os/` 工作区的设计门禁和交接索引。
 
 **强制原则**　先复用本地 SSOT，再参考成熟外部实现，最后才讨论新实现。新实现必须证明复用路径不满足 GateOS 的明确约束，并保留与参考实现的差异、验证和迁移边界。
+
+窗口、排印、图标、输入、驱动取消和显示提交可直接查[固定版本的源码对照](GUI_REFERENCE_IMPLEMENTATIONS.md)，按[执行域](RING_DOMAIN_CONTRACTS.md)确认移植边界。
+
+扩展 API 前按[现有注册、派发和桥接入口](PRODUCTION_API_CONTRACTS.md)检查复用边界。优化时先查[不同提交的证据与反例](PRODUCTION_OPTIMIZATION_PLAN.md)。宿主测试组件仅供隔离测试，不得作为生产提供者或交付证明。
+
+壁纸与图元复用查[背景缓存、增量提交与字形清退](RASTER_REFERENCE_IMPLEMENTATIONS.md)。先确定可再生内容和所有者，再选择缓存粒度。
 
 ## 1. 模型执行规则
 
@@ -53,6 +67,8 @@
 “复制一份再改名”不算复用。若现有模块缺少功能，应优先扩展原模块或登记一个明确的分层新模块，避免两个 SSOT 逐渐漂移。
 
 ## 3. 成熟外部实现参考
+
+选型先查本地复用表。按[系统源码与故障注入](SYSTEM_REFERENCE_IMPLEMENTATIONS.md)和[图形源码与交互回归](GUI_REFERENCE_IMPLEMENTATIONS.md)查固定版本。下列项目名用于扩大候选范围，不能凭项目名认定接口、许可证或性能一致。跨文档顺序见[任务索引](README.md)。
 
 外部实现用于验证算法和接口设计的成熟模式。GateOS 不直接复制与其许可证、平台假设、unsafe 边界或内核模型不相容的代码。
 
@@ -207,7 +223,7 @@ OperationManifest, NativeOperationSpec, PLAN_LIFECYCLE_FSM,
 FanoutCostModel, VerifiedPlan
 
 阅读入口：
-ос/AGENTS.md
+os/AGENTS.md
 os/docs-internal/REFERENCE_IMPLEMENTATIONS.md
 os/docs-internal/SYSTEM_ARCHITECTURE.md
 os/docs-internal/ATG_INTEGRATION.md

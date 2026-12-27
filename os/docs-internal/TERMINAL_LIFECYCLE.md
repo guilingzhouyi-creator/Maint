@@ -6,12 +6,45 @@
 
 本文细化[进程分级](PROCESS_TOPOLOGY.md)中的图形会话。桌面为 `UserSession`，窗口终端为 `UserApplication`，由独立表面和焦点租约赋予交互能力。当前直启控制台仍用 `UserSession`。终端申请的后台服务遵守[服务申请与回收](SERVICE_ACTIVATION.md)，不能继承前台权限。
 
-## 1. 先辨认今天的启动链
+界面从零终端到恢复的任务按[桌面验收](DESKTOP_UX_STANDARD.md)执行。候选窗口底栏与主线行为分别见[版本对照](PRODUCTION_OPTIMIZATION_PLAN.md)。
+
+## `1209596a` 的窗口意图与替换边界
+
+入口按 `os-desktop-bin/src/actions.rs`、`pointer.rs` → `os-sysd-bin/src/providers/session_provider.rs` → `os-svc-procmgr/src/session_mode.rs` → sysd 的 `boot/session_focus.rs`、`session_spawn.rs`、`session_reap.rs` 核查。下文 §1 的旧版样本仅作对照。
+
+任务栏终端按钮产生 `FocusConsole`，快捷菜单启动产生 `LaunchConsole`。两者共用 `OP_PROCMGR_SESSION_LAUNCH_CONSOLE`，字段 1 分别编码 `focus`、`replace`。未给字段时由提供者选择 `Replace`。会话初始化选 `ReplaceInPlace`。容量 `MAX_SESSION_CONSOLES = 2` 只约束表。活动索引无效时规划器扫描首个活动项，不能据此认定用户选中了那个实例。
+
+| 条件，按判定顺序 | `focus` | `replace` 或省略 | `tab` |
+|---|---|---|---|
+| 无桌面 | InvalidRequest | InvalidRequest | InvalidRequest |
+| 正在启动 | Busy | Busy | Busy |
+| 无活动终端 | 申请空位 | 申请空位 | 申请空位 |
+| 有活动项，SingleExclusive | 聚焦 | 聚焦 | 聚焦 |
+| 有活动项，ReplaceInPlace | 聚焦 | 替换 | 替换 |
+| 有活动项，MultiTabMux | 聚焦 | 替换 | 申请空位 |
+
+空位申请失败返回规划器错误。底层 `tab` 在默认策略下可能终止现有终端。当前 GUI 和 Agent 快捷动作禁发该意图，禁止把它用作能力探测。全屏控制台走系统会话，禁止套用窗口替换表。客户端想保留草稿时应明确请求聚焦。对外提示必须区分“切回”和“替换”。
+
+### 从受理到可输入
+
+1. 提供者先做无副作用规划，预览不写 `pending`。正式路径将动作写入单个待办位置。执行时重新规划。桌面 `launch_inflight` 与会话 `launch_in_progress` 分属两端，只覆盖各自的处理期。验证并发来源、同批两个请求、预览后焦点变化和重放，防止覆盖待办或无意替换别的实例。
+2. 替换先记录 `ConsoleReplaceBegin`，对旧槽请求终止和退槽，压力升高时尝试压缩，重发合成租约，以旧槽号作为新建提示。旧进程退出是不可逆边界。创建失败可回到其他活跃终端或桌面，原解释器、草稿和作业不会因此恢复。没有原子换窗或无空窗保证。
+3. `reap_single_slot` 根据内核结果调用 `release_and_reap_by_owner_gen`，失败记录 `ReapFailedQuarantine` 并折算为 0 页。上层忽略终止返回、清会话槽，仍可进入新建分支。释放 0 页无法区分成功与失败。必须另核内核拒绝旧代复用、页和映射隔离、计费留存，不能只验事件名。
+4. 新建返回的低 16 位为 PID，随后 16 位为槽，高 32 位为实例代。通道绑定失败或非桌面窗口登记失败时执行终止、退槽并返回 0，两个清理结果均未检查。登记后还有表面注册。`ConsoleReplaceDone` 可以关联旧 PID、新代与释放页数，不能证明首帧可见。核[追踪范围](TRACE_AND_RECOVERY.md)。
+5. **验收要求**。将请求身份绑定预期旧实例与会话代。重规划目标变化时停止并交调用方重选。仅在有效租约、同代几何、首帧确认、输入焦点各自满足时声明相应状态。注入退槽失败、绑定后满表、首帧前退出、旧焦点迟到和相同 PID 新代，检查有且仅有合法写者，未证释放的资源继续隔离，桌面无终端时仍响应。
+
+### 延迟关闭与实例换代
+
+`1209596a` 的 `OP_PROCMGR_SESSION_CLOSE_CLIENT` 用字段 1 指定 PID。待办 `PendingSessionAction::CloseClient(pid)` 未携带受理时的实例代。`execute_pending_session_action` 执行时按 PID 重新查找，忽略 `sys_proc_terminate_slot` 的返回值并进入回收。`reap_single_slot` 先按 PID 删除图层和分区，随后才将槽号和实例代交给 `sys_proc_reap_slot`。后一步的代次检查无法保护此前的场景变更。这里只确认调用顺序，尚未复现误关新实例。
+
+**准入测试**。受理关闭后暂停派发，让原实例退出，再让新实例复用 PID 或槽，最后投递旧请求和重复退出通知。要求受理时绑定会话、槽与实例代，执行时在终止、撤层和释放资源前分别核对所有者。目标已换代时拒绝过期请求，原代已完成时返回可核对的既有结果。对终止失败或结果未知的情况保留可追踪状态。核对新实例的输入焦点、表面、分区、映射和页账均未改变。
+
+## 1. 按抽样提交辨认启动链
 
 | 证据 | 当前行为 | 迁移时的约束 |
 | --- | --- | --- |
 | [UEFI 预装](../crates/boot/os-boot-uefi/src/uefi_cpl3.rs)与[上下文切换](../crates/boot/os-kernel/src/proc/context_switch.rs) | 初始客户端按模式选 `DESK_LAYOUT` 或 `CON_LAYOUT`。`BootImageCatalog` 尝试登记控制台及可用的桌面模板。初始槽名不能代表当前应用身份 | 分离镜像可用、进程已创建、可交互三个条件。盘点初始槽、页表、scratch、焦点、启动失败回退和自检假设 |
-| [客户端运行时](../crates/user/os-user-rt/src/app_rt.rs)、[控制台入口](../crates/ring2/os-console-bin/src/lib.rs)与[独立浏览器](../crates/ring2/os-explorer-bin/src/lib.rs) | `run_user_console` 使用静态 `ConsoleApp` 和 `run_ring2_app_loop`。共享循环按客户端视口绘制，空闲传入下一 tick 值。[内核分派](../crates/boot/os-kernel/src/proc/context_switch.rs)按调用者解释等待，实际唤醒时刻须另测。`ExplorerApp` 是另一应用 | 复用客户端调度框架。桌面另有驻留状态、事件源和重连逻辑。客户进程各自拥有运行时实例 |
+| [客户端运行时](../crates/user/os-user-rt/src/app_rt.rs)、[控制台入口](../crates/ring2/os-console-bin/src/lib.rs)与[独立浏览器](../crates/ring2/os-explorer-bin/src/lib.rs) | `run_user_console` 使用静态 `ConsoleApp` 和 `run_ring2_app_loop`。共享循环按客户端视口绘制，空闲传入下一 tick 值。[内核分派](../crates/boot/os-kernel/src/proc/context_switch.rs)按调用者解释等待，实际唤醒时刻须另测。`ExplorerApp` 是独立实现，按[当前界面范围](RING2_UI_CONTRACTS.md)不在 Ring2 GUI 发布入口之内 | 复用客户端调度框架。桌面另有驻留状态、事件源和重连逻辑。客户进程各自拥有运行时实例 |
 | [进程契约](../crates/kernel/os-abi/src/process/procmgr_abi.rs)、[Ring1 进程管理](../crates/ring1/os-svc-procmgr/src/lib.rs)与[用户作业后端](../crates/ring2/os-user-procmgr/src/job_types.rs) | 已有 `ProcControlPort`、`ProcExitNotify`、`ProcMgrLoop`。控制台[本地作业路径](../crates/ring2/os-console/src/session/local_commands.rs)传入 `&mut ()`，其回调直接成功 | 分开证明本地作业登记、真实装载、通道建立和最终退出。仅有端口、测试替身或作业号不足以验收生产启动 |
 | [桥接层](../crates/boot/os-kernel/src/ipc/portal_bridge.rs)与[sysd 主循环](../crates/ring1/os-sysd-bin/src/lib.rs) | `sysd` 保留初始客户端 2 的绑定。[会话运行时](../crates/ring1/os-sysd-bin/src/boot/session_runtime.rs)动态建立进程与通道，按 `on_client_exited` 区分窗口退出和桌面退出 | 前者保留桌面并请求重绘，后者级联窗口并尝试启动系统全屏控制台。验证同轮多个退出、回收失败、返回控制台失败和显式注销各自的后果 |
 
