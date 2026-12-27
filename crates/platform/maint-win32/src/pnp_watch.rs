@@ -26,15 +26,9 @@ struct RawCmNotifyFilter {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<RawCmNotifyFilter>() == 416);
 
-// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on callback type (Clippy 1.100 conflict).
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: callback signature matches `PCM_NOTIFY_CALLBACK` in Windows `cfgmgr32.h`.
 type CmNotifyCallback =
     unsafe extern "system" fn(isize, *const c_void, u32, *const c_void, u32) -> u32;
 
-// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: extern declarations match documented `cfgmgr32.dll` PnP notification API ABIs.
 #[link(name = "cfgmgr32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn CM_Register_Notification(
@@ -46,9 +40,8 @@ unsafe extern "system" {
     fn CM_Unregister_Notification(notification: isize) -> u32;
 }
 
-// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on unsafe callback fn (Clippy 1.100 conflict).
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: invoked by Windows PnP manager; accesses only static `DISK_INTERFACE_DIRTY` atomic.
+/// # Safety
+/// Invoked by the Windows PnP manager; accesses only static `DISK_INTERFACE_DIRTY`.
 unsafe extern "system" fn on_disk_interface_change(
     _notify: isize,
     _context: *const c_void,

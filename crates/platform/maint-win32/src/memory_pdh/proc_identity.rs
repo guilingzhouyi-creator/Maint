@@ -29,9 +29,6 @@ impl Drop for ProcessHandleGuard {
 /// `handle` must be a valid open process handle with at least `PROCESS_QUERY_LIMITED_INFORMATION`
 /// rights (or null, in which case `GetProcessTimes` fails and `None` is returned).
 #[must_use]
-// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on unsafe fn (Clippy 1.100 conflict).
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: signature enforces caller-provided valid handle contract documented in `# Safety`.
 pub unsafe fn query_handle_birth_ticks(handle: HANDLE) -> Option<NtBirthTicks> {
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
