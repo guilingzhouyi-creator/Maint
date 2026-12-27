@@ -1,46 +1,12 @@
 use super::otlp_metrics::otlp_resource;
 use super::otlp_types::{OtlpResource, OtlpScope};
+use crate::logs::analytics_ingest::MaintLogRow;
 use maint_core::logging::{LogLevel, parse_utc_datetime};
 use maint_core::redaction::{anomaly_domain, redact_text_cow};
 use maint_core::store::read_tail_lines;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpRawLogRow<'a> {
-    #[serde(borrow, default)]
-    ts: &'a str,
-    #[serde(borrow, default)]
-    level: &'a str,
-    #[serde(default)]
-    sev: Option<u64>,
-    #[serde(borrow, default)]
-    component: &'a str,
-    #[serde(borrow, default)]
-    event: &'a str,
-    #[serde(borrow, default)]
-    op_id: &'a str,
-    #[serde(borrow, default)]
-    message: &'a str,
-    #[serde(borrow, default)]
-    domain: &'a str,
-    #[serde(borrow, default)]
-    sig_id: Option<&'a str>,
-    #[serde(borrow, default)]
-    outcome: Option<&'a str>,
-    #[serde(borrow, default)]
-    parent_op_id: Option<&'a str>,
-    #[serde(borrow, default)]
-    trace_id: Option<&'a str>,
-    #[serde(borrow, default)]
-    span_id: Option<&'a str>,
-    #[serde(default)]
-    duration_ms: Option<f64>,
-    #[serde(borrow, default)]
-    source_scope: &'a str,
-}
 
 #[derive(Serialize)]
 struct OwnedOtlpStringVal {
@@ -158,35 +124,34 @@ fn collect_otlp_log_records(
         if raw.trim().is_empty() {
             continue;
         }
-        let Ok(row) = maint_core::from_json_bytes::<OtlpRawLogRow<'_>>(raw.as_bytes()) else {
+        let Ok(row) = maint_core::from_json_bytes::<MaintLogRow<'_>>(raw.as_bytes()) else {
             continue;
         };
-        let Some(dt) = parse_utc_datetime(row.ts) else {
+        let Some(dt) = parse_utc_datetime(row.ts.unwrap_or("")) else {
             continue;
         };
         if dt < cutoff {
             continue;
         }
-        let lvl_raw = if row.level.is_empty() {
-            "INFO"
-        } else {
-            row.level
-        };
+        let lvl_raw = row.level.filter(|s| !s.is_empty()).unwrap_or("INFO");
         let parsed_lvl = LogLevel::parse_lossy(lvl_raw);
         let sev_num = row
             .sev
             .unwrap_or_else(|| u64::from(parsed_lvl.otel_severity_number()));
-        let clean_msg = redact_text_cow(row.message);
-        let dom = if !row.domain.is_empty() {
-            row.domain
-        } else {
-            anomaly_domain(row.component, clean_msg.as_ref())
-        };
+        let msg_raw = row.message.unwrap_or("");
+        let comp_raw = row.component.unwrap_or("");
+        let event_raw = row.event.unwrap_or("");
+        let op_id_raw = row.op_id.unwrap_or("");
+        let clean_msg = redact_text_cow(msg_raw);
+        let dom = row
+            .domain
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| anomaly_domain(comp_raw, clean_msg.as_ref()));
 
         let mut attrs = vec![
-            owned_attr("maint.component", row.component),
-            owned_attr("maint.event", row.event),
-            owned_attr("maint.op_id", row.op_id),
+            owned_attr("maint.component", comp_raw),
+            owned_attr("maint.event", event_raw),
+            owned_attr("maint.op_id", op_id_raw),
             owned_attr("maint.domain", dom),
         ];
         if let Some(sig) = row.sig_id {
@@ -262,7 +227,7 @@ pub fn build_otlp_traces_json(out_dir: &Path, main_dir: &Path, hours: i64, limit
         if spans.len() >= max_spans || raw.trim().is_empty() {
             continue;
         }
-        let Ok(row) = maint_core::from_json_bytes::<OtlpRawLogRow<'_>>(raw.as_bytes()) else {
+        let Ok(row) = maint_core::from_json_bytes::<MaintLogRow<'_>>(raw.as_bytes()) else {
             continue;
         };
         let (Some(tid), Some(sid)) = (
@@ -275,7 +240,7 @@ pub fn build_otlp_traces_json(out_dir: &Path, main_dir: &Path, hours: i64, limit
         ) else {
             continue;
         };
-        let Some(dt) = parse_utc_datetime(row.ts) else {
+        let Some(dt) = parse_utc_datetime(row.ts.unwrap_or("")) else {
             continue;
         };
         if dt < cutoff {
@@ -284,31 +249,35 @@ pub fn build_otlp_traces_json(out_dir: &Path, main_dir: &Path, hours: i64, limit
         let end_ns = dt.to_unix_nanos().max(0);
         let dur_ns = row
             .duration_ms
-            .filter(|d| d.is_finite() && *d >= 0.0)
-            .map_or(0i128, |ms| (ms * 1_000_000.0).round() as i128);
+            .map_or(0i128, |ms| i128::from(ms).saturating_mul(1_000_000));
         let start_ns = end_ns.saturating_sub(dur_ns);
-        let status_code = if matches!(LogLevel::parse_lossy(row.level), LogLevel::Error) {
+        let lvl_raw = row.level.unwrap_or("");
+        let status_code = if matches!(LogLevel::parse_lossy(lvl_raw), LogLevel::Error) {
             2
         } else {
             0
         };
-        let dom = if !row.domain.is_empty() {
-            row.domain
-        } else {
-            anomaly_domain(row.component, row.message)
-        };
+        let comp_raw = row.component.unwrap_or("");
+        let msg_raw = row.message.unwrap_or("");
+        let event_raw = row.event.unwrap_or("");
+        let op_id_raw = row.op_id.unwrap_or("");
+        let scope_raw = row.source_scope.unwrap_or("");
+        let dom = row
+            .domain
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| anomaly_domain(comp_raw, msg_raw));
         spans.push(OtlpSpan {
             trace_id: tid.to_owned(),
             span_id: sid.to_owned(),
-            name: format!("{dom}.{}", row.event),
+            name: format!("{dom}.{event_raw}"),
             kind: 1,
             start_time_unix_nano: start_ns.to_string(),
             end_time_unix_nano: end_ns.to_string(),
             attributes: [
                 owned_attr("maint.domain", dom),
-                owned_attr("maint.level", row.level),
-                owned_attr("maint.op_id", row.op_id),
-                owned_attr("maint.source_scope", row.source_scope),
+                owned_attr("maint.level", lvl_raw),
+                owned_attr("maint.op_id", op_id_raw),
+                owned_attr("maint.source_scope", scope_raw),
             ],
             status: OtlpSpanStatus { code: status_code },
         });

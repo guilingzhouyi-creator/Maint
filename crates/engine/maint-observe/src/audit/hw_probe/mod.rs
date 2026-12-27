@@ -319,13 +319,15 @@ fn compute_cpu_disk_metrics(
         ((s1.dpc_time - s0.dpc_time).max(0) as f64 / dt_100ns * 100.0).clamp(0.0, 100.0),
         1,
     );
-    let perf_b = (s1.proc_perf_base - s0.proc_perf_base).max(0) as f64;
-    let perf_n = (s1.proc_perf - s0.proc_perf).max(0) as f64;
-    let cur_mhz = if perf_b > 0.0 {
-        ((perf_n / perf_b / 100.0) * f64::from(cpu_hw.max_mhz)) as u32
-    } else {
-        cpu_hw.max_mhz
-    };
+    let cur_mhz = s1.pcw_cur_mhz.unwrap_or_else(|| {
+        let perf_b = (s1.proc_perf_base - s0.proc_perf_base).max(0) as f64;
+        let perf_n = (s1.proc_perf - s0.proc_perf).max(0) as f64;
+        if perf_b > 0.0 {
+            ((perf_n / perf_b / 100.0) * f64::from(cpu_hw.max_mhz)) as u32
+        } else {
+            cpu_hw.max_mhz
+        }
+    });
     let ctx_s =
         ((s1.ctx_switches.max(s0.ctx_switches) - s0.ctx_switches) as f64 / dt_s.max(0.05)) as u64;
 

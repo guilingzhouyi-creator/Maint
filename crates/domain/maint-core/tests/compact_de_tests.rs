@@ -92,3 +92,39 @@ fn compact_de_policy_roundtrip_matches_defaults() {
         orig.hardware_guard.max_scan_threads
     );
 }
+
+#[test]
+fn compact_de_logging_nested_structs_roundtrip_and_attribute_errors() {
+    let raw = br#"{
+        "schema": 4,
+        "componentRotation": { "maxFileBytes": 2048, "keepArchives": 7, "unknown": 1 },
+        "thirdParty": { "enabled": false, "separateDir": "ext" },
+        "winEventLog": { "enabled": true, "minLevel": "WARN" },
+        "lifecycle": { "hotWindowDays": 5, "maxTotalStorageMb": 64 },
+        "distill": { "adjacentDays": 2, "dedupSignatures": false },
+        "domainClassifierOverrides": [{ "pattern": "mytool", "domain": "MY", "scope": "any" }]
+    }"#;
+    let parsed_res = maint_core::from_json_bytes::<LoggingPolicy>(raw);
+    assert!(parsed_res.is_ok(), "unexpected error: {parsed_res:?}");
+    let Ok(p) = parsed_res else { return };
+    assert_eq!(p.component_rotation.max_file_bytes, 2048);
+    assert_eq!(p.component_rotation.keep_archives, 7);
+    assert!(!p.third_party.enabled);
+    assert_eq!(p.third_party.separate_dir, "ext");
+    assert!(p.win_event_log.enabled);
+    assert_eq!(p.win_event_log.min_level, "WARN");
+    assert_eq!(p.lifecycle.hot_window_days, 5);
+    assert_eq!(p.lifecycle.max_total_storage_mb, 64.0);
+    assert_eq!(p.distill.adjacent_days, 2);
+    assert!(!p.distill.dedup_signatures);
+    assert_eq!(p.domain_classifier_overrides.len(), 1);
+    assert_eq!(p.domain_classifier_overrides[0].domain, "MY");
+
+    let bad = br#"{ "lifecycle": { "hotWindowDays": "five" } }"#;
+    let err = maint_core::from_json_bytes::<LoggingPolicy>(bad).err();
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.to_string().contains("hotWindowDays")),
+        "got: {err:?}"
+    );
+}

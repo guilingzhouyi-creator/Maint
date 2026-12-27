@@ -1,7 +1,8 @@
 use super::super::*;
+#[cfg(feature = "parallel-walk")]
+use super::dir_engine::SharedDirHandle;
 use super::dir_engine::{
-    ArenaWalkFrame, DfsScratchGuard, SharedDirHandle, WalkDirScratch, WalkDirShared,
-    visit_dir_into_sink,
+    ArenaWalkFrame, DfsScratchGuard, WalkDirScratch, WalkDirShared, visit_dir_into_sink,
 };
 use super::query_batch::{
     KernelSizeQuery, for_each_nt_dir_entry_with_scratch, resolve_kernel_entry_sizes,
@@ -12,6 +13,7 @@ pub(super) fn root_has_extended_prefix(root: &Path) -> bool {
     root.to_string_lossy().starts_with(NT_EXTENDED_PREFIX)
 }
 
+#[cfg(feature = "parallel-walk")]
 type WalkWorkItem = (
     Box<[u16]>,
     usize,
@@ -58,9 +60,6 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
     bg_priority: bool,
     sink: &S,
 ) {
-    use crossbeam_deque::{Injector, Steal, Worker};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let Ok(meta) = symlink_metadata_long_safe(root) else {
         return;
     };
@@ -122,7 +121,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
     } else {
         workers.clamp(1, 8)
     };
-    if worker_cnt <= 1 {
+    if worker_cnt <= 1 || !cfg!(feature = "parallel-walk") {
         const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
         let _bg = crate::hw_guard::BackgroundThreadPriorityGuard::enter(bg_priority);
         let mut local_state = S::Local::default();
@@ -180,92 +179,99 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
         }
         drop(dfs_guard);
         sink.merge(vec![local_state]);
+        #[cfg(feature = "parallel-walk")]
         return;
     }
 
-    let injector: Injector<WalkWorkItem> = Injector::new();
-    let pending = AtomicUsize::new(1);
-    injector.push((to_extended_wide(root).into_boxed_slice(), 0, None));
+    #[cfg(feature = "parallel-walk")]
+    {
+        use crossbeam_deque::{Injector, Steal, Worker};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let injector: Injector<WalkWorkItem> = Injector::new();
+        let pending = AtomicUsize::new(1);
+        injector.push((to_extended_wide(root).into_boxed_slice(), 0, None));
 
-    let mut local_queues: Vec<Worker<WalkWorkItem>> =
-        (0..worker_cnt).map(|_| Worker::new_lifo()).collect();
-    let stealers: Vec<_> = local_queues.iter().map(Worker::stealer).collect();
+        let mut local_queues: Vec<Worker<WalkWorkItem>> =
+            (0..worker_cnt).map(|_| Worker::new_lifo()).collect();
+        let stealers: Vec<_> = local_queues.iter().map(Worker::stealer).collect();
 
-    let worker_results: Vec<S::Local> = std::thread::scope(|scope| {
-        let handles: Vec<_> = local_queues
-            .drain(..)
-            .enumerate()
-            .map(|(wid, local_q)| {
-                let inj = &injector;
-                let all_stealers = &stealers;
-                let pend = &pending;
-                let shared_ref = &shared_walk;
-                scope.spawn(move || {
-                    let _bg = crate::hw_guard::BackgroundThreadPriorityGuard::enter(bg_priority);
-                    const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
-                    let mut local_state = S::Local::default();
-                    let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
-                    if raw_buf.len() < SCAN_U64S {
-                        raw_buf.resize(SCAN_U64S, 0);
-                    }
-                    let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
-                    let mut scratch = WalkDirScratch {
-                        local_state: &mut local_state,
-                        raw_buf: &mut raw_buf[..SCAN_U64S],
-                        child_wide: &mut child_wide,
-                    };
-                    let mut empty_spins = 0u32;
-
-                    loop {
-                        let task = local_q.pop().or_else(|| {
-                            let peer_cnt = all_stealers.len();
-                            std::iter::repeat_with(|| {
-                                inj.steal_batch_and_pop(&local_q).or_else(|| {
-                                    (1..peer_cnt)
-                                        .map(|off| all_stealers[(wid + off) % peer_cnt].steal())
-                                        .collect()
-                                })
-                            })
-                            .find(|s| !matches!(s, Steal::Retry))
-                            .and_then(Steal::success)
-                        });
-
-                        let Some((dir_wide, depth, rel_open)) = task else {
-                            if pend.load(Ordering::Acquire) == 0 {
-                                break;
-                            }
-                            empty_spins = empty_spins.saturating_add(1);
-                            if empty_spins <= 8 {
-                                std::hint::spin_loop();
-                            } else if empty_spins <= 32 {
-                                std::thread::yield_now();
-                            } else {
-                                std::thread::sleep(std::time::Duration::from_micros(50));
-                            }
-                            continue;
+        let worker_results: Vec<S::Local> = std::thread::scope(|scope| {
+            let handles: Vec<_> = local_queues
+                .drain(..)
+                .enumerate()
+                .map(|(wid, local_q)| {
+                    let inj = &injector;
+                    let all_stealers = &stealers;
+                    let pend = &pending;
+                    let shared_ref = &shared_walk;
+                    scope.spawn(move || {
+                        let _bg =
+                            crate::hw_guard::BackgroundThreadPriorityGuard::enter(bg_priority);
+                        const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
+                        let mut local_state = S::Local::default();
+                        let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
+                        if raw_buf.len() < SCAN_U64S {
+                            raw_buf.resize(SCAN_U64S, 0);
+                        }
+                        let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
+                        let mut scratch = WalkDirScratch {
+                            local_state: &mut local_state,
+                            raw_buf: &mut raw_buf[..SCAN_U64S],
+                            child_wide: &mut child_wide,
                         };
-                        empty_spins = 0;
+                        let mut empty_spins = 0u32;
 
-                        visit_dir_into_sink(
-                            &dir_wide,
-                            rel_open.as_ref(),
-                            depth,
-                            shared_ref,
-                            &mut scratch,
-                            &mut |child_slice, child_depth, rel| {
-                                pend.fetch_add(1, Ordering::AcqRel);
-                                local_q.push((child_slice.into(), child_depth, rel));
-                            },
-                        );
-                        pend.fetch_sub(1, Ordering::Release);
-                    }
-                    local_state
+                        loop {
+                            let task = local_q.pop().or_else(|| {
+                                let peer_cnt = all_stealers.len();
+                                std::iter::repeat_with(|| {
+                                    inj.steal_batch_and_pop(&local_q).or_else(|| {
+                                        (1..peer_cnt)
+                                            .map(|off| all_stealers[(wid + off) % peer_cnt].steal())
+                                            .collect()
+                                    })
+                                })
+                                .find(|s| !matches!(s, Steal::Retry))
+                                .and_then(Steal::success)
+                            });
+
+                            let Some((dir_wide, depth, rel_open)) = task else {
+                                if pend.load(Ordering::Acquire) == 0 {
+                                    break;
+                                }
+                                empty_spins = empty_spins.saturating_add(1);
+                                if empty_spins <= 8 {
+                                    std::hint::spin_loop();
+                                } else if empty_spins <= 32 {
+                                    std::thread::yield_now();
+                                } else {
+                                    std::thread::sleep(std::time::Duration::from_micros(50));
+                                }
+                                continue;
+                            };
+                            empty_spins = 0;
+
+                            visit_dir_into_sink(
+                                &dir_wide,
+                                rel_open.as_ref(),
+                                depth,
+                                shared_ref,
+                                &mut scratch,
+                                &mut |child_slice, child_depth, rel| {
+                                    pend.fetch_add(1, Ordering::AcqRel);
+                                    local_q.push((child_slice.into(), child_depth, rel));
+                                },
+                            );
+                            pend.fetch_sub(1, Ordering::Release);
+                        }
+                        local_state
+                    })
                 })
-            })
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
-    sink.merge(worker_results);
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        sink.merge(worker_results);
+    }
 }
 
 impl maint_core::pal::FileSystemPort for Win32KernelFsPort {

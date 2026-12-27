@@ -170,10 +170,18 @@ fn handle_set_telemetry_digest(
         .config
         .as_ref()
         .ok_or_else(|| MaintError::InvalidConfig("missing `config` object".to_owned()))?;
-    let cur_obs = maint_core::config_plane::global_config_plane_pool()
+    let cur_obs_snap = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
-        .map(|s| (*s.observability).clone())
-        .unwrap_or_default();
+        .ok()
+        .map(|s| s.observability);
+    let default_obs;
+    let cur_obs: &maint_core::config::LoggingPolicy = match cur_obs_snap.as_deref() {
+        Some(p) => p,
+        None => {
+            default_obs = maint_core::config::LoggingPolicy::default();
+            &default_obs
+        }
+    };
     let next: TelemetryDigestCfg =
         merge_typed_component(&cur_obs.telemetry_digest, cfg_val, merge_objects)?;
     next.validate()?;

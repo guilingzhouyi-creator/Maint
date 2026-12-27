@@ -7,6 +7,17 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-12-27
+
+### Added
+- `maint-win32`, `maint-core`, `maint-primitives`, & `maintd-user`: Added opt-in `maintd-user/gzip-logs`, `maint-win32/parallel-walk` (`crossbeam-deque` isolated out of minimal daemons), monotonic `disk_interface_generation` PnP watcher gating, `SystemBasicProcessInformation(252)` fast-path process matching, `query_process_is_frozen` EcoQoS/WS-trim skipping, `query_gpu_power_states` sleeping-dGPU PDH guard, `PcwCpuFreqSampler` direct CPU frequency sampling in `PdhSampler`, and `WindowedShrinkTracker` hysteresis in `ByteBufferPool`.
+
+### Fixed
+- `maint-core`, `maint-bus`, `maint-observe`, `maint-win32`, `maintd-user`, & `maintd-sys`: Eliminated the self-evicting 10s hot-reload storm in `invalidate_aux_config_caches`, added in-memory `last_digest_refresh` freshness gating (`force = false`), fixed `raw_ledger` `runtime-trend.jsonl` volume field names (`systemFreeGb`/`devFreeGb`), cached dynamic Windows TZ keys and `IANA -> Windows TZ` resolutions, stopped `.pending` log leaks when `gzip-logs` is disabled (with automatic legacy shard drain), isolated GeoIP completion wakeup onto an unnamed `geo_done_ev` (`256 KiB` stack), throttled `maintd-sys` `dirty_hit` snapshots to `30s`, and removed the 3rd NT process scan in `sample_pdh_and_proc_window`.
+
+### Performance
+- `maint-primitives`, `maint-core`, `maint-sessions`, `maint-observe`, `maint-remediate`, `maint-ops`, & `maint-cli`: Introduced zero-dependency `compact_de` (`compact_json_struct!` with hoisted error attribution) for 36+ config/rule/logging structs, replaced derived `Deserialize` on all 7 internally-tagged enums with direct map deserializers (eliminating `serde::private::de::content`), collapsed 5-arg generic digest envelopes, unified `OtlpRawLogRow` onto `MaintLogRow`, replaced `json!()` report wrappers with borrowed `#[derive(Serialize)]` DTOs, eliminated 5 deep config clones, merged `%TEMP%` `scoped_dir` scanning into `clean_a1_temp`, bounded head reads (`8–16 KiB`), and added `write_json_atomic_no_sync` for regenerable daemon state snapshots.
+
 ## [5.1.1] - 2026-12-22
 
 ### Fixed

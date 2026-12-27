@@ -9,8 +9,7 @@ use crate::log_retention::invoke_maint_log_retention;
 use crate::reclaim_ledger::write_reclaim_event;
 use ctx::{CleanRunCtx, append_line, self_record_external_clean};
 use declarative::{
-    clean_a10_ipch, clean_a13_rustup_pnpm, clean_a15_scoped_dirs, clean_b4_agent_rules,
-    clean_declarative_rules_for_id,
+    clean_a10_ipch, clean_a13_rustup_pnpm, clean_b4_agent_rules, clean_declarative_rules_for_id,
 };
 use dumps::{clean_a12_dumps_and_logs, clean_recycle_bins};
 use maint_core::config::catalog::{ACCESS_TIER_REVERSIBLE_LOCAL, FILE_CLEAN_ROTATING_LOG};
@@ -101,7 +100,6 @@ pub struct CleanupRuleSpec {
 
 fn clean_user_temp(ctx: &mut CleanRunCtx<'_>) {
     clean_a1_temp(ctx);
-    clean_a15_scoped_dirs(ctx);
 }
 
 fn clean_package_manager_caches(ctx: &mut CleanRunCtx<'_>) {

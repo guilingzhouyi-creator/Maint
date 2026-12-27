@@ -9,7 +9,6 @@ use maint_core::config::{AccessTier, Policy};
 use maint_core::error::Result;
 use maint_core::{Severity, UtcTimestamp};
 use serde::Serialize;
-use serde_json::json;
 use std::path::Path;
 
 pub struct BuiltContextAudit {
@@ -250,30 +249,56 @@ pub fn invoke_context_audit(
         .iter()
         .map(|s| s.server.as_str())
         .collect();
-    let agent_summary_json = serde_json::to_string(&json!({
-        "verdict": verdict,
-        "generatedAt": gen_at,
-        "rulesOk": rules_ok,
-        "contextCacheOk": con02_pass,
-        "constraints": [&con01, &con02, &con03, &con04],
-        "alwaysOnRulesKb": rules_kb,
-        "dupRuntime": dup_rt,
-        "skillsCount": w.skills_count,
-        "frontmatterChars": w.skills_frontmatter_chars,
-        "subagentPresets": w.subagent_presets_count,
-        "cacheHitPct30d": hit_pct,
-        "staleMcpCount": stale_mcp_count,
-        "cliFilterAllSavedPct": cli_flt_all_pct,
-        "cliFilterSavedPct30d": cli_flt_30_pct,
-        "watermark": wm_str,
-        "systemFreeGib": sys.system_free_gb,
-        "devFreeGib": sys.dev_free_gb,
-        "safeReclaimGib": sys.safe_now_gb,
-        "coldSkills": cold_sk_names,
-        "coldSubagents": cold_sb_names,
-        "coldMcpServers": cold_mc_names,
-        "recommendations": rep.recommendations,
-    }))?;
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ContextAgentSummary<'a> {
+        verdict: &'a str,
+        generated_at: &'a str,
+        rules_ok: bool,
+        context_cache_ok: bool,
+        constraints: [&'a ContextConstraint; 4],
+        always_on_rules_kb: f64,
+        dup_runtime: usize,
+        skills_count: usize,
+        frontmatter_chars: usize,
+        subagent_presets: usize,
+        cache_hit_pct30d: f64,
+        stale_mcp_count: usize,
+        cli_filter_all_saved_pct: f64,
+        cli_filter_saved_pct30d: f64,
+        watermark: Option<&'a str>,
+        system_free_gib: Option<f64>,
+        dev_free_gib: Option<f64>,
+        safe_reclaim_gib: Option<f64>,
+        cold_skills: Vec<&'a str>,
+        cold_subagents: Vec<&'a str>,
+        cold_mcp_servers: Vec<&'a str>,
+        recommendations: &'a [String],
+    }
+    let agent_summary_json = serde_json::to_string(&ContextAgentSummary {
+        verdict: &verdict,
+        generated_at: &gen_at,
+        rules_ok,
+        context_cache_ok: con02_pass,
+        constraints: [&con01, &con02, &con03, &con04],
+        always_on_rules_kb: rules_kb,
+        dup_runtime: dup_rt,
+        skills_count: w.skills_count,
+        frontmatter_chars: w.skills_frontmatter_chars,
+        subagent_presets: w.subagent_presets_count,
+        cache_hit_pct30d: hit_pct,
+        stale_mcp_count,
+        cli_filter_all_saved_pct: cli_flt_all_pct,
+        cli_filter_saved_pct30d: cli_flt_30_pct,
+        watermark: wm_str,
+        system_free_gib: sys.system_free_gb,
+        dev_free_gib: sys.dev_free_gb,
+        safe_reclaim_gib: sys.safe_now_gb,
+        cold_skills: cold_sk_names,
+        cold_subagents: cold_sb_names,
+        cold_mcp_servers: cold_mc_names,
+        recommendations: &rep.recommendations,
+    })?;
 
     Ok(BuiltContextAudit {
         verdict,
