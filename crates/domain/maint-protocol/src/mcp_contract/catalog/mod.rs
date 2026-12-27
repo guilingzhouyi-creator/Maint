@@ -119,7 +119,6 @@ pub const MCP_TOOL_CATALOG: [McpToolCatalogEntry; 6] = [
             "config.doctor",
             "config.set",
             "config.patch",
-            "config.migrate",
             "config.reset_overlay",
             "net.get",
             "net.list_presets",

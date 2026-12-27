@@ -266,14 +266,6 @@ pub(super) fn build_ops_cmd(
                 domain: a.opt_str("domain"),
             },
         }),
-        ("config", Some("migrate")) => Ok(Cmd::Config {
-            action: ConfigCmd::Migrate {
-                target: a.opt_str("target"),
-                domain: a.opt_str("domain"),
-                from_version: a.opt_str("from-version"),
-                to_version: a.opt_str("to-version"),
-            },
-        }),
         ("config", Some("schema")) => Ok(Cmd::Config {
             action: ConfigCmd::Schema {
                 target: a.opt_str("target"),

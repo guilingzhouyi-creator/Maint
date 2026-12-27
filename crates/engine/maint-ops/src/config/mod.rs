@@ -1,7 +1,6 @@
 mod dto;
 mod host_leaks;
 mod infra;
-mod migrate;
 mod ops;
 mod ops_extra;
 mod targets;
@@ -17,7 +16,6 @@ pub use infra::{
     commit_high_il_file_ops, commit_high_il_file_ops_with_out, invalidate_target_cache,
     record_config_mutation_event, signal_daemons_reload_json, write_config_backup_in_out_dir,
 };
-pub use migrate::config_migrate_v4_to_v5;
 pub use ops::{
     ConfigPatchReq, compute_top_level_diff, config_domains, config_get, config_inventory,
     config_patch_or_set, config_set,

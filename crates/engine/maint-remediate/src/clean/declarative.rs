@@ -28,7 +28,7 @@ pub(super) fn clean_declarative_rules_for_id(
             && r.action_tier == ACCESS_TIER_REVERSIBLE_LOCAL
             && (r.id.eq_ignore_ascii_case(cat) || r.zone_id.eq_ignore_ascii_case(cat))
     }) {
-        if !maint_core::should_activate_rule_detect(rule, env, &|p| p.exists()) {
+        if !maint_core::should_activate_rule_detect(rule, env, |p| p.exists()) {
             continue;
         }
         let locked = rule.lock_procs.iter().any(|lp| {

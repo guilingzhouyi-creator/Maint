@@ -118,6 +118,11 @@ pub const DISALLOWED_SHELL_EXECUTABLES: &[&str] = &[
 ];
 
 pub const LOOPBACK_IPV4: &str = "127.0.0.1";
+pub const DEFAULT_CONFIG_FILENAME: &str = "config.json";
+pub const DEFAULT_RELEASE_ZIP_NAME: &str = "maint-release.zip";
+pub const DEFAULT_PAUSE_REASON: &str = "manual-pause";
+pub const LABEL_UNKNOWN_LOWER: &str = "unknown";
+pub const LABEL_UNKNOWN_UPPER: &str = "UNKNOWN";
 pub const LOCALHOST_BYPASS_DEFAULT: &str = "localhost,127.0.0.1";
 pub const DEFAULT_HTTP_USER_AGENT: &str = "Maint/1.0";
 

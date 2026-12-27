@@ -153,26 +153,6 @@ pub(super) struct ConfigSchemaSummaryReply<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct MigratedFileEntry {
-    pub(super) path: String,
-    pub(super) changes: Vec<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ConfigMigrateReply {
-    pub(super) ok: bool,
-    pub(super) action: &'static str,
-    pub(super) config_dir: String,
-    pub(super) dry_run: bool,
-    pub(super) persisted: bool,
-    pub(super) used_uac: bool,
-    pub(super) migrated_count: usize,
-    pub(super) migrated_files: Vec<MigratedFileEntry>,
-    pub(super) backups: Vec<String>,
-}
-
-#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ConfigSplitLocalReply {
     pub(super) ok: bool,

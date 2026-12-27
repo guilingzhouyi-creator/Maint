@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{
-    config_diff, config_domains, config_get, config_inventory, config_migrate_v4_to_v5,
-    config_patch_or_set, config_reset_overlay, config_schema_summary, config_set, config_validate,
+    config_diff, config_domains, config_get, config_inventory, config_patch_or_set,
+    config_reset_overlay, config_schema_summary, config_set, config_validate,
 };
 use crate::governance_gate::{OpsMutationGateReq, authorize_ops_mutation_req};
 use maint_core::AccessTier;
@@ -229,10 +229,6 @@ pub(super) fn handle_config_control_action(
                 dry_run,
                 approve,
             })?;
-            Ok(attach_hot_reload(main_dir, res))
-        }
-        "migrate" => {
-            let res = config_migrate_v4_to_v5(main_dir, Some(out_dir), None, dry_run, approve)?;
             Ok(attach_hot_reload(main_dir, res))
         }
         "reset_overlay" => {

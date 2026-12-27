@@ -145,10 +145,10 @@ pub fn glob_match_relpath_ci(pattern: &str, text: &str) -> bool {
 
 /// Evaluate `detectPaths` prerequisites: empty means always active; otherwise at least one resolved anchor must exist.
 #[must_use]
-pub fn should_activate_rule_detect(
+pub fn should_activate_rule_detect<F: Fn(&Path) -> bool>(
     rule: &RegisteredRuleSpec,
     env: &HostPathEnv,
-    exists_fn: &dyn Fn(&Path) -> bool,
+    exists_fn: F,
 ) -> bool {
     if rule.detect_paths.is_empty() {
         return true;

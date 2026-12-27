@@ -11,13 +11,17 @@ mod telemetry;
 
 pub(super) use prompts::get_mcp_prompt;
 
+use maint_protocol::strings::{
+    MIME_APPLICATION_JSON, MIME_APPLICATION_NDJSON, MIME_APPLICATION_SCHEMA_JSON,
+};
+
 pub(super) fn json_compact<T: Serialize>(
     label: &str,
     value: &T,
 ) -> std::result::Result<(String, String), (i64, String)> {
     let txt = serde_json::to_string(value)
         .map_err(|e| (-32603, format!("serialize {label} error: {e}")))?;
-    Ok(("application/json".to_owned(), txt))
+    Ok((MIME_APPLICATION_JSON.to_owned(), txt))
 }
 
 pub(super) fn read_mcp_resource_bounded(
@@ -45,7 +49,7 @@ pub(super) fn read_mcp_resource_bounded(
             MaintError::InvalidConfig(format!("Resource `{}` is not valid UTF-8", path.display()))
         });
     }
-    if mime == "application/json" || mime == "application/schema+json" {
+    if mime == MIME_APPLICATION_JSON || mime == MIME_APPLICATION_SCHEMA_JSON {
         return Err(MaintError::InvalidConfig(format!(
             "JSON resource `{}` exceeds 2 MiB MCP guard ({} bytes); query via `maint_telemetry` with section/limit filters instead",
             path.display(),
@@ -59,7 +63,7 @@ pub(super) fn read_mcp_resource_bounded(
     let slice = std::str::from_utf8(&body[..cut]).map_err(|_| {
         MaintError::InvalidConfig(format!("Resource `{}` is not valid UTF-8", path.display()))
     })?;
-    if mime == "application/x-ndjson" {
+    if mime == MIME_APPLICATION_NDJSON {
         let last_nl = slice.rfind('\n').unwrap_or(0);
         return Ok(slice[..last_nl].to_owned());
     }
@@ -245,13 +249,13 @@ pub(super) fn read_mcp_resource(
         }
         "maint://reports/audit-latest" => {
             let p = OutPaths::new(out_dir).audit_latest_json();
-            let txt = read_mcp_resource_bounded(&p, "application/json").map_err(|e| {
+            let txt = read_mcp_resource_bounded(&p, MIME_APPLICATION_JSON).map_err(|e| {
                 (
                     -32002,
                     format!("audit-latest missing ({}): {e}", p.display()),
                 )
             })?;
-            Ok(("application/json".to_owned(), txt))
+            Ok((MIME_APPLICATION_JSON.to_owned(), txt))
         }
         other
             if other == "maint://reports/audit-history"
@@ -286,13 +290,13 @@ pub(super) fn read_mcp_resource(
         }
         "maint://reports/autogc-latest" => {
             let p = OutPaths::new(out_dir).autogc_latest_json();
-            let txt = read_mcp_resource_bounded(&p, "application/json").map_err(|e| {
+            let txt = read_mcp_resource_bounded(&p, MIME_APPLICATION_JSON).map_err(|e| {
                 (
                     -32002,
                     format!("autogc-latest missing ({}): {e}", p.display()),
                 )
             })?;
-            Ok(("application/json".to_owned(), txt))
+            Ok((MIME_APPLICATION_JSON.to_owned(), txt))
         }
         other
             if other == "maint://reports/memory-file-cache"

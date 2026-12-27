@@ -7,6 +7,20 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-12-27
+
+### Removed
+- `maint-ops`, `maint-cli`, & `maint-protocol`: Removed the legacy `config_migrate_v4_to_v5` migrator, CLI command `maint config migrate`, MCP action `config.migrate`, and Operation IR entry `0x042C` (breaking change; runtime and CLI are now strictly v5+ only).
+- `maint-dev`: Removed the legacy `v4_to_v5_renamed_metric` string-concat rename bridge from `bench_baseline.rs`.
+
+### Changed
+- `maint-protocol`, `maint-core`, `maint-bus`, & `maint-ops`: Centralized wire MIME, extension, fallback, and default constants (`MIME_OPENMETRICS_UTF8`, `MIME_TEXT_EVENT_STREAM_UTF8`, `MIME_APPLICATION_SCHEMA_JSON`, `MIME_APPLICATION_NDJSON`, `MIME_TEXT_PLAIN`, `MIME_YAML`, `DEFAULT_CONFIG_FILENAME`, `DEFAULT_RELEASE_ZIP_NAME`, `DEFAULT_PAUSE_REASON`, `LABEL_UNKNOWN_{LOWER,UPPER}`) and replaced remaining inline `json!()` envelopes in `maint-bus/src/runtime_worker.rs`, `maint-bus/src/mcp_http/prompts.rs`, and `maint-ops/src/mcp/resources/telemetry.rs` with borrowed `Serialize` DTOs.
+- `maint-primitives` & `maint-dev`: Added pure `#![no_std]` robust statistics (`MAD`, `IQR`, trimmed mean, linear quantiles, normalized robust CV) in `maint-primitives/src/stats/robust.rs`, upgraded `benches/baseline.json` to schema `4` with additive envelope controls (zero ceiling relaxation), fixed `explicit_warn` noise-floor bypass via a 3-conjunction guard, and added hard subprocess timeouts, adaptive sampling, and advisory `hostFactor`.
+- `.github/workflows/`: Cached `kani-verifier` binaries in `formal-and-dst.yml` and added step-level `timeout-minutes` in `bench.yml` and `ci.yml`.
+
+### Performance
+- `maint-observe`, `maint-core`, `maint-governance-core`, & `maint-bus`: Monomorphized hot-path trait/closure parameters in `evaluator_kernel::record_file_hits`, `rules::should_activate_rule_detect`, and `KernelGovernancePdp::authorize_numeric` (`+ ?Sized` preserving `&dyn` compatibility), and removed the duplicate `poll_accept_all()` call per worker tick in `maint-bus/src/runtime_worker.rs`.
+
 ## [5.2.0] - 2026-12-27
 
 ### Added

@@ -154,7 +154,7 @@ pub fn scan_audit_findings_by_zone_in(
         if !full_scan && r.zone_id == ZONE_CACHES_BLINDSPOT && !r.lock_procs.is_empty() {
             return false;
         }
-        if !maint_core::should_activate_rule_detect(r, &env, &|p| p.exists()) {
+        if !maint_core::should_activate_rule_detect(r, &env, |p| p.exists()) {
             return false;
         }
         if let Some(ref ori) = r.origin

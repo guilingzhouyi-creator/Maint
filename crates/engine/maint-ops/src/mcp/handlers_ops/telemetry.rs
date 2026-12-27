@@ -256,7 +256,7 @@ fn handle_digest_report(
             "openmetrics" => maint_core::to_json_value(DigestSectionReply {
                 ok: true,
                 schema_version: None,
-                content_type: Some("application/openmetrics-text; version=1.0.0; charset=utf-8"),
+                content_type: Some(maint_protocol::strings::MIME_OPENMETRICS_UTF8),
                 generated_at_utc: Some(d.generated_at_utc.as_str()),
                 window: Some(&d.window),
                 kpis: None,
@@ -271,7 +271,7 @@ fn handle_digest_report(
             "otlp" => maint_core::to_json_value(DigestSectionReply {
                 ok: true,
                 schema_version: None,
-                content_type: Some("application/json"),
+                content_type: Some(maint_protocol::strings::MIME_APPLICATION_JSON),
                 generated_at_utc: Some(d.generated_at_utc.as_str()),
                 window: Some(&d.window),
                 kpis: None,

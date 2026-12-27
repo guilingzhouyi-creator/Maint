@@ -114,10 +114,13 @@ fn dispatch_tool_call_inner(
                 let a: AuditArgs = parse_typed_args(args)?;
                 if a.cached_only.unwrap_or(false) {
                     let p = OutPaths::new(out_dir).audit_latest_json();
-                    let raw = resources::read_mcp_resource_bounded(&p, "application/json")
-                        .map_err(|e| {
-                            DispatchErr::Tool(ToolRpcErr::new(map_error_envelope(e.into())))
-                        })?;
+                    let raw = resources::read_mcp_resource_bounded(
+                        &p,
+                        maint_protocol::strings::MIME_APPLICATION_JSON,
+                    )
+                    .map_err(|e| {
+                        DispatchErr::Tool(ToolRpcErr::new(map_error_envelope(e.into())))
+                    })?;
                     return maint_core::from_json_bytes::<Value>(raw.as_bytes()).map_err(|e| {
                         DispatchErr::Tool(ToolRpcErr::new(map_error_envelope(e.into())))
                     });

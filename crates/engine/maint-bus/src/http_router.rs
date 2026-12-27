@@ -84,7 +84,7 @@ pub(crate) fn handle_http_conn(
         write_http_response(
             &mut stream,
             "204 No Content",
-            "text/plain",
+            maint_protocol::strings::MIME_TEXT_PLAIN,
             b"",
             cors_origin,
         );

@@ -5,8 +5,8 @@ use maint_core::config::{Policy, merge_json_overlay};
 use maint_core::config_plane::compute_json_patch_diff;
 use maint_ops::config::{
     ConfigPatchReq, ConfigTargetKind, config_domains, config_get, config_inventory,
-    config_migrate_v4_to_v5, config_patch_or_set, config_reset_overlay, config_schema_summary,
-    config_set, config_split_local, load_base_json, load_overlay_json, resolve_target_and_domain,
+    config_patch_or_set, config_reset_overlay, config_schema_summary, config_set,
+    config_split_local, load_base_json, load_overlay_json, resolve_target_and_domain,
     resolve_target_paths_with_out, validate_merged_target,
 };
 use maint_ops::config_doctor::config_doctor;
@@ -46,19 +46,6 @@ struct ConfigDiffReply<P> {
     ok: bool,
     action: &'static str,
     targets: Vec<ConfigDiffItem<P>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfigMigrateReply<'a> {
-    ok: bool,
-    action: &'static str,
-    from_version: &'a str,
-    to_version: &'a str,
-    targets: Vec<&'static str>,
-    dry_run: bool,
-    persisted: bool,
-    migration: Value,
 }
 
 /// Parse `--json-value` strictly as a valid JSON literal/object/array (never fall back to `Value::String`).
@@ -142,44 +129,6 @@ fn run_config_diff(
         ok: true,
         action: "diff",
         targets: entries,
-    })?)
-}
-
-struct ConfigMigrateCliReq<'a> {
-    main_dir: &'a Path,
-    out_dir: &'a Path,
-    target_opt: Option<&'a str>,
-    domain_opt: Option<&'a str>,
-    from_version: Option<&'a str>,
-    to_version: Option<&'a str>,
-    dry_run: bool,
-    approve: bool,
-}
-
-fn run_config_migrate(req: ConfigMigrateCliReq<'_>) -> anyhow::Result<Value> {
-    let targets = select_targets(req.target_opt, req.domain_opt)?;
-    let mig = config_migrate_v4_to_v5(
-        req.main_dir,
-        Some(req.out_dir),
-        None,
-        req.dry_run,
-        req.approve,
-    )?;
-    Ok(maint_core::to_json_value(ConfigMigrateReply {
-        ok: mig.get("ok").and_then(Value::as_bool).unwrap_or(true),
-        action: "migrate",
-        from_version: req.from_version.unwrap_or("4"),
-        to_version: req.to_version.unwrap_or("5"),
-        targets: targets.iter().map(|t| t.id()).collect(),
-        dry_run: mig
-            .get("dryRun")
-            .and_then(Value::as_bool)
-            .unwrap_or(req.dry_run || !req.approve),
-        persisted: mig
-            .get("persisted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        migration: mig,
     })?)
 }
 
@@ -288,31 +237,6 @@ pub(super) fn dispatch_config_cmd(
         }
         ConfigCmd::Diff { target, domain } => {
             run_config_diff(main_dir, out_dir, target.as_deref(), domain.as_deref())?
-        }
-        ConfigCmd::Migrate {
-            target,
-            domain,
-            from_version,
-            to_version,
-        } => {
-            let rep = run_config_migrate(ConfigMigrateCliReq {
-                main_dir,
-                out_dir,
-                target_opt: target.as_deref(),
-                domain_opt: domain.as_deref(),
-                from_version: from_version.as_deref(),
-                to_version: to_version.as_deref(),
-                dry_run: g_dry,
-                approve: g_approve,
-            })?;
-            if rep
-                .get("persisted")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                signal_daemons_reload(&pol);
-            }
-            rep
         }
         ConfigCmd::Schema { target, domain } => {
             config_schema_summary(main_dir, target.as_deref(), domain.as_deref())?

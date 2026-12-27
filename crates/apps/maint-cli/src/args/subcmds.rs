@@ -281,12 +281,6 @@ pub(crate) enum ConfigCmd {
         target: Option<String>,
         domain: Option<String>,
     },
-    Migrate {
-        target: Option<String>,
-        domain: Option<String>,
-        from_version: Option<String>,
-        to_version: Option<String>,
-    },
     Schema {
         target: Option<String>,
         domain: Option<String>,

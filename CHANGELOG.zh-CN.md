@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-12-27
+
+### Removed
+- `maint-ops`、`maint-cli` 与 `maint-protocol`：彻底移除遗留 `config_migrate_v4_to_v5` 迁移器、`maint config migrate` CLI 子命令、MCP `config.migrate` 动作及 Operation IR `0x042C`（破坏性变更；运行时与 CLI 严格收敛为 v5+）。
+- `maint-dev`：移除 `bench_baseline.rs` 中遗留的 `v4_to_v5_renamed_metric` 字符串拼接重命名桥。
+
+### Changed
+- `maint-protocol`、`maint-core`、`maint-bus` 与 `maint-ops`：集中收口线协议 MIME、扩展名、回退与默认常量（`MIME_OPENMETRICS_UTF8`、`MIME_TEXT_EVENT_STREAM_UTF8`、`MIME_APPLICATION_SCHEMA_JSON`、`MIME_APPLICATION_NDJSON`、`MIME_TEXT_PLAIN`、`MIME_YAML`、`DEFAULT_CONFIG_FILENAME`、`DEFAULT_RELEASE_ZIP_NAME`、`DEFAULT_PAUSE_REASON`、`LABEL_UNKNOWN_{LOWER,UPPER}`），并将 `maint-bus/src/runtime_worker.rs`、`maint-bus/src/mcp_http/prompts.rs`、`maint-ops/src/mcp/resources/telemetry.rs` 剩余 `json!()` 替换为借用 `Serialize` DTO。
+- `maint-primitives` 与 `maint-dev`：在 `maint-primitives/src/stats/robust.rs` 新增纯 `#![no_std]` 稳健统计原语（`MAD`、`IQR`、截尾均值、分位数、归一化稳健 CV），将 `benches/baseline.json` 升至 Schema `4`（零放宽硬上限），通过三条件合取守卫修复 `explicit_warn` 噪声底线绕过缺陷，并新增子进程硬超时、两阶段自适应采样与 `hostFactor` 锚点诊断。
+- `.github/workflows/`：在 `formal-and-dst.yml` 中缓存 `kani-verifier` 二进制目录，并在 `bench.yml` 与 `ci.yml` 中补齐分步 `timeout-minutes`。
+
+### Performance
+- `maint-observe`、`maint-core`、`maint-governance-core` 与 `maint-bus`：对 `evaluator_kernel::record_file_hits`、`rules::should_activate_rule_detect` 与 `KernelGovernancePdp::authorize_numeric`（保留 `+ ?Sized` 兼容 `&dyn`）进行热路径单态化，并移除 `maint-bus/src/runtime_worker.rs` 主循环内重复的 `poll_accept_all()` 调用。
+
 ## [5.2.0] - 2026-12-27
 
 ### Added

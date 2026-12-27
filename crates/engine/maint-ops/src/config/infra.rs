@@ -36,7 +36,7 @@ pub fn write_config_backup_in_out_dir(out_dir: &Path, src_file: &Path) -> Option
     let stem = src_file
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("config.json");
+        .unwrap_or(maint_core::config::catalog::DEFAULT_CONFIG_FILENAME);
     let stamp = new_op_id("cfgbak");
     let dest = bdir.join(format!("{stem}.{stamp}.bak"));
     write_atomic_utf8(&dest, &raw).ok()?;
@@ -249,7 +249,7 @@ pub fn commit_high_il_file_ops_with_out(
         let leaf = dst
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("config.json");
+            .unwrap_or(maint_core::config::catalog::DEFAULT_CONFIG_FILENAME);
         let staged = stage_dir.join(format!("{idx}_{leaf}"));
         write_atomic_utf8(&staged, content)?;
         sync_pairs.push(crate::uac_worker::SyncPair {

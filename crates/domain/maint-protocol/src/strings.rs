@@ -13,6 +13,17 @@ pub use maint_core::strings::{EMPTY_JSON_OBJECT, OUTCOME_ALLOW, OUTCOME_DENY};
 pub const URI_MCP_PROTOCOL_CATALOG: &str = "maint://protocol/catalog";
 pub const URI_TELEMETRY_PUSH_STREAM: &str = "maint://telemetry/push-stream";
 pub const MIME_APPLICATION_JSON: &str = "application/json";
+pub const MIME_APPLICATION_SCHEMA_JSON: &str = "application/schema+json";
+pub const MIME_APPLICATION_NDJSON: &str = "application/x-ndjson";
+pub const MIME_TEXT_PLAIN: &str = "text/plain";
+pub const MIME_TEXT_EVENT_STREAM: &str = "text/event-stream";
+pub const MIME_TEXT_EVENT_STREAM_UTF8: &str = "text/event-stream; charset=utf-8";
+pub const MIME_OPENMETRICS_UTF8: &str =
+    "application/openmetrics-text; version=1.0.0; charset=utf-8";
+pub const MIME_YAML: &str = "application/yaml";
+pub const MIME_OPENMETRICS_PREFIX: &str = "application/openmetrics-text";
+pub const EXT_JSON: &str = ".json";
+pub const EXT_JSONL: &str = ".jsonl";
 pub const MCP_CURSOR_OFFSET_PREFIX: &str = "off:";
 pub const TRUNCATE_REASON_CEILING: &str = "payload_ceiling";
 pub const TRUNCATE_REASON_SUMMARY: &str = "payload_ceiling_summary";

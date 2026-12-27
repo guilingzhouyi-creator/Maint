@@ -75,18 +75,7 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["maint", "config", "validate", "--target", "policy"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "config", "diff", "--target", "policy"]).is_ok());
-        assert!(
-            Cli::try_parse_from([
-                "maint",
-                "config",
-                "migrate",
-                "--from-version",
-                "4",
-                "--to-version",
-                "5"
-            ])
-            .is_ok()
-        );
+        assert!(Cli::try_parse_from(["maint", "config", "migrate"]).is_err());
         assert!(
             Cli::try_parse_from([
                 "maint",

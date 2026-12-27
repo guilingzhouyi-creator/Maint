@@ -195,13 +195,18 @@ impl KernelGovernancePdp {
     /// Zero-heap-allocation numeric fast path enforcing the exact Kleene lattice, tier, approval,
     /// CAS ETag hash, agent subprocess denial, blast-radius ceiling, safelist, target URI check,
     /// and fail-closed numeric audit ledger as [`Self::authorize`].
-    pub fn authorize_numeric(
-        policy: &dyn KernelPolicyPort,
-        ledger: &mut dyn NumericLedgerPort,
-        clock: &dyn MonotonicClockPort,
+    pub fn authorize_numeric<P, L, C>(
+        policy: &P,
+        ledger: &mut L,
+        clock: &C,
         req: &NumericKernelRequest<'_>,
         meta: &NumericOcapMeta,
-    ) -> Result<NumericKernelPermit, GovernanceErrorCode> {
+    ) -> Result<NumericKernelPermit, GovernanceErrorCode>
+    where
+        P: KernelPolicyPort + ?Sized,
+        L: NumericLedgerPort + ?Sized,
+        C: MonotonicClockPort + ?Sized,
+    {
         let now = clock.now_epoch_secs();
         let mut effect = PolicyEffect::Allow;
         let mut first_code: Option<GovernanceErrorCode> = None;
