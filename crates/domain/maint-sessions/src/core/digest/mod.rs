@@ -127,10 +127,13 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
     }
     let tmp_path = out_gz.with_extension("tmp");
     let write_res: Result<()> = (|| {
+        let mut raw = maint_core::global_io_buffer_pool().acquire();
+        raw.clear();
+        serde_json::to_writer(&mut *raw, digest)?;
         let f = File::create(&tmp_path)?;
         let bw = std::io::BufWriter::with_capacity(8192, f);
         let mut gz = GzEncoder::new(bw, Compression::new(4));
-        serde_json::to_writer(&mut gz, digest)?;
+        std::io::Write::write_all(&mut gz, &raw)?;
         let mut bw = gz.finish()?;
         std::io::Write::flush(&mut bw)?;
         Ok(())

@@ -161,7 +161,7 @@ impl HostAnchorTable {
 }
 
 /// Declarative OS-neutral path anchor resolved against a pure [`super::HostPathEnv`] snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PathOriginSpec {
     Anchor {
@@ -192,7 +192,7 @@ pub enum PathOriginSpec {
 }
 
 /// Declarative rule evaluation / cleanup matcher primitive.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RuleMatcherSpec {
     #[default]

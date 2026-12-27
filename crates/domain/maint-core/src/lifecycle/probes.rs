@@ -15,7 +15,7 @@ pub enum ProbePhaseRole {
     Liveness,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProbeTargetKind {
     ListenSocket {
@@ -45,6 +45,56 @@ pub enum ProbeTargetKind {
         working_dir: String,
         expected_codes: Vec<i32>,
     },
+}
+
+impl crate::config::compact_de::FromJsonVal for ProbeTargetKind {
+    fn from_json_val(val: serde_json::Value) -> std::result::Result<Self, String> {
+        use crate::config::compact_de::{expect_obj_map, take_req_field};
+        let mut map = expect_obj_map(val)?;
+        let kind: String = take_req_field(&mut map, "kind")?;
+        match kind.as_str() {
+            "listen_socket" => Ok(Self::ListenSocket {
+                port: take_req_field(&mut map, "port")?,
+            }),
+            "tcp_connect" => Ok(Self::TcpConnect {
+                host: take_req_field(&mut map, "host")?,
+                port: take_req_field(&mut map, "port")?,
+                timeout_ms: take_req_field(&mut map, "timeout_ms")?,
+            }),
+            "process_alive" => Ok(Self::ProcessAlive {
+                image: take_req_field(&mut map, "image")?,
+            }),
+            "http_json" => Ok(Self::HttpJson {
+                url: take_req_field(&mut map, "url")?,
+                method: take_req_field(&mut map, "method")?,
+                bearer_token_env: take_req_field(&mut map, "bearer_token_env")?,
+                env_file: take_req_field(&mut map, "env_file")?,
+                expected_status: take_req_field(&mut map, "expected_status")?,
+                json_equals: take_req_field(&mut map, "json_equals")?,
+                timeout_ms: take_req_field(&mut map, "timeout_ms")?,
+                allow_non_loopback: take_req_field(&mut map, "allow_non_loopback")?,
+            }),
+            "command_exit" => Ok(Self::CommandExit {
+                command: take_req_field(&mut map, "command")?,
+                arguments: take_req_field(&mut map, "arguments")?,
+                working_dir: take_req_field(&mut map, "working_dir")?,
+                expected_codes: take_req_field(&mut map, "expected_codes")?,
+            }),
+            other => Err(format!("unknown ProbeTargetKind `{other}`")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProbeTargetKind {
+    fn deserialize<D: serde::de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        crate::config::compact_de::deserialize_obj_with(deserializer, |map| {
+            <Self as crate::config::compact_de::FromJsonVal>::from_json_val(
+                serde_json::Value::Object(map),
+            )
+        })
+    }
 }
 
 impl Default for ProbeTargetKind {

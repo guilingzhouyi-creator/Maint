@@ -1,6 +1,7 @@
 mod catalog_merge;
 mod env_planner;
 mod types;
+mod types_de;
 mod validate_eval;
 mod walk_planner;
 

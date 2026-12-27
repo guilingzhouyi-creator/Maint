@@ -87,292 +87,133 @@ impl AutoGcCfg {
     pub(crate) fn from_json_map(
         map: serde_json::Map<String, serde_json::Value>,
     ) -> std::result::Result<Self, String> {
-        use crate::config::compact_de::assign_field;
+        use crate::config::compact_de::{assign_field, field_err};
         let mut out = Self::default();
         for (k, v) in map {
-            match k.as_str() {
-                "auto_safe_tier1" => assign_field("auto_safe_tier1", &mut out.auto_safe_tier1, v)?,
-                "tier1_max_item_gb" => {
-                    assign_field("tier1_max_item_gb", &mut out.tier1_max_item_gb, v)?
+            let r = match k.as_str() {
+                "auto_safe_tier1" => assign_field(&mut out.auto_safe_tier1, v),
+                "tier1_max_item_gb" => assign_field(&mut out.tier1_max_item_gb, v),
+                "tier1_max_item_unbounded" => assign_field(&mut out.tier1_max_item_unbounded, v),
+                "auto_prune_dev_drive_below_gb" => {
+                    assign_field(&mut out.auto_prune_dev_drive_below_gb, v)
                 }
-                "tier1_max_item_unbounded" => assign_field(
-                    "tier1_max_item_unbounded",
-                    &mut out.tier1_max_item_unbounded,
-                    v,
-                )?,
-                "auto_prune_dev_drive_below_gb" => assign_field(
-                    "auto_prune_dev_drive_below_gb",
-                    &mut out.auto_prune_dev_drive_below_gb,
-                    v,
-                )?,
-                "governor_auto_trigger" => {
-                    assign_field("governor_auto_trigger", &mut out.governor_auto_trigger, v)?
+                "governor_auto_trigger" => assign_field(&mut out.governor_auto_trigger, v),
+                "governor_dev_yellow_cooldown_hours" => {
+                    assign_field(&mut out.governor_dev_yellow_cooldown_hours, v)
                 }
-                "governor_dev_yellow_cooldown_hours" => assign_field(
-                    "governor_dev_yellow_cooldown_hours",
-                    &mut out.governor_dev_yellow_cooldown_hours,
-                    v,
-                )?,
-                "governor_system_low_cooldown_hours" => assign_field(
-                    "governor_system_low_cooldown_hours",
-                    &mut out.governor_system_low_cooldown_hours,
-                    v,
-                )?,
-                "governor_busy_backoff_minutes" => assign_field(
-                    "governor_busy_backoff_minutes",
-                    &mut out.governor_busy_backoff_minutes,
-                    v,
-                )?,
-                "watermark_mode" => assign_field("watermark_mode", &mut out.watermark_mode, v)?,
-                "watermark_yellow_gb" => {
-                    assign_field("watermark_yellow_gb", &mut out.watermark_yellow_gb, v)?
+                "governor_system_low_cooldown_hours" => {
+                    assign_field(&mut out.governor_system_low_cooldown_hours, v)
                 }
-                "watermark_red_gb" => {
-                    assign_field("watermark_red_gb", &mut out.watermark_red_gb, v)?
+                "governor_busy_backoff_minutes" => {
+                    assign_field(&mut out.governor_busy_backoff_minutes, v)
                 }
-                "watermark_yellow_pct" => {
-                    assign_field("watermark_yellow_pct", &mut out.watermark_yellow_pct, v)?
+                "watermark_mode" => assign_field(&mut out.watermark_mode, v),
+                "watermark_yellow_gb" => assign_field(&mut out.watermark_yellow_gb, v),
+                "watermark_red_gb" => assign_field(&mut out.watermark_red_gb, v),
+                "watermark_yellow_pct" => assign_field(&mut out.watermark_yellow_pct, v),
+                "watermark_red_pct" => assign_field(&mut out.watermark_red_pct, v),
+                "sccache_cap_green_gb" => assign_field(&mut out.sccache_cap_green_gb, v),
+                "sccache_cap_yellow_gb" => assign_field(&mut out.sccache_cap_yellow_gb, v),
+                "sccache_cap_red_gb" => assign_field(&mut out.sccache_cap_red_gb, v),
+                "sccache_min_file_age_hours" => {
+                    assign_field(&mut out.sccache_min_file_age_hours, v)
                 }
-                "watermark_red_pct" => {
-                    assign_field("watermark_red_pct", &mut out.watermark_red_pct, v)?
+                "gradle_keep_versions" => assign_field(&mut out.gradle_keep_versions, v),
+                "openviking_min_files" => assign_field(&mut out.openviking_min_files, v),
+                "boot_quiet_minutes" => assign_field(&mut out.boot_quiet_minutes, v),
+                "cargo_cap_green_mb" => assign_field(&mut out.cargo_cap_green_mb, v),
+                "cargo_cap_yellow_mb" => assign_field(&mut out.cargo_cap_yellow_mb, v),
+                "cargo_cap_red_mb" => assign_field(&mut out.cargo_cap_red_mb, v),
+                "cargo_sweep_days_green" => assign_field(&mut out.cargo_sweep_days_green, v),
+                "cargo_sweep_days_pressure" => assign_field(&mut out.cargo_sweep_days_pressure, v),
+                "cargo_bucket_min_report_mb" => {
+                    assign_field(&mut out.cargo_bucket_min_report_mb, v)
                 }
-                "sccache_cap_green_gb" => {
-                    assign_field("sccache_cap_green_gb", &mut out.sccache_cap_green_gb, v)?
+                "cargo_incremental_window_hours" => {
+                    assign_field(&mut out.cargo_incremental_window_hours, v)
                 }
-                "sccache_cap_yellow_gb" => {
-                    assign_field("sccache_cap_yellow_gb", &mut out.sccache_cap_yellow_gb, v)?
+                "cargo_incremental_keep_sessions" => {
+                    assign_field(&mut out.cargo_incremental_keep_sessions, v)
                 }
-                "sccache_cap_red_gb" => {
-                    assign_field("sccache_cap_red_gb", &mut out.sccache_cap_red_gb, v)?
+                "dormant_min_age_days" => assign_field(&mut out.dormant_min_age_days, v),
+                "dormant_tool_min_mb" => assign_field(&mut out.dormant_tool_min_mb, v),
+                "dormant_artifact_min_mb" => assign_field(&mut out.dormant_artifact_min_mb, v),
+                "dormant_skip_extra" => assign_field(&mut out.dormant_skip_extra, v),
+                "sqlite_vacuum_min_freelist_pct" => {
+                    assign_field(&mut out.sqlite_vacuum_min_freelist_pct, v)
                 }
-                "sccache_min_file_age_hours" => assign_field(
-                    "sccache_min_file_age_hours",
-                    &mut out.sccache_min_file_age_hours,
-                    v,
-                )?,
-                "gradle_keep_versions" => {
-                    assign_field("gradle_keep_versions", &mut out.gradle_keep_versions, v)?
+                "sqlite_vacuum_min_wal_mb" => assign_field(&mut out.sqlite_vacuum_min_wal_mb, v),
+                "lzx_blocked_substrings_extra" => {
+                    assign_field(&mut out.lzx_blocked_substrings_extra, v)
                 }
-                "openviking_min_files" => {
-                    assign_field("openviking_min_files", &mut out.openviking_min_files, v)?
+                "watched_data_drives" => assign_field(&mut out.watched_data_drives, v),
+                "data_drive_yellow_gb" => assign_field(&mut out.data_drive_yellow_gb, v),
+                "data_drive_red_gb" => assign_field(&mut out.data_drive_red_gb, v),
+                "wof_algorithm" => assign_field(&mut out.wof_algorithm, v),
+                "wof_entropy_skip_threshold" => {
+                    assign_field(&mut out.wof_entropy_skip_threshold, v)
                 }
-                "boot_quiet_minutes" => {
-                    assign_field("boot_quiet_minutes", &mut out.boot_quiet_minutes, v)?
+                "wof_skip_extensions_extra" => assign_field(&mut out.wof_skip_extensions_extra, v),
+                "compact_vhdx_native" => assign_field(&mut out.compact_vhdx_native, v),
+                "auto_clean_dormant_artifacts" => {
+                    assign_field(&mut out.auto_clean_dormant_artifacts, v)
                 }
-                "cargo_cap_green_mb" => {
-                    assign_field("cargo_cap_green_mb", &mut out.cargo_cap_green_mb, v)?
+                "auto_dedup_refs_clone" => assign_field(&mut out.auto_dedup_refs_clone, v),
+                "auto_dedup_ntfs_hardlink" => assign_field(&mut out.auto_dedup_ntfs_hardlink, v),
+                "immutable_dedup_roots" => assign_field(&mut out.immutable_dedup_roots, v),
+                "auto_sparse_punch_cold" => assign_field(&mut out.auto_sparse_punch_cold, v),
+                "sparse_punch_min_mb" => assign_field(&mut out.sparse_punch_min_mb, v),
+                "sparse_punch_extensions" => assign_field(&mut out.sparse_punch_extensions, v),
+                "wof_cold_compress_roots" => assign_field(&mut out.wof_cold_compress_roots, v),
+                "wof_cold_min_age_days" => assign_field(&mut out.wof_cold_min_age_days, v),
+                "wof_min_savings_pct" => assign_field(&mut out.wof_min_savings_pct, v),
+                "blindspot_vendor_safelist_replace" => {
+                    assign_field(&mut out.blindspot_vendor_safelist_replace, v)
                 }
-                "cargo_cap_yellow_mb" => {
-                    assign_field("cargo_cap_yellow_mb", &mut out.cargo_cap_yellow_mb, v)?
+                "blindspot_container_dirs" => assign_field(&mut out.blindspot_container_dirs, v),
+                "atomic_cache_leaf_dirs" => assign_field(&mut out.atomic_cache_leaf_dirs, v),
+                "cargo_pruner_mode" => assign_field(&mut out.cargo_pruner_mode, v),
+                "prune_in_repo_targets" => assign_field(&mut out.prune_in_repo_targets, v),
+                "preserve_cargo_binaries" => assign_field(&mut out.preserve_cargo_binaries, v),
+                "gc_protected_roots" => assign_field(&mut out.gc_protected_roots, v),
+                "dormant_subcache_independent_age" => {
+                    assign_field(&mut out.dormant_subcache_independent_age, v)
                 }
-                "cargo_cap_red_mb" => {
-                    assign_field("cargo_cap_red_mb", &mut out.cargo_cap_red_mb, v)?
+                "dormant_include_nested_artifacts" => {
+                    assign_field(&mut out.dormant_include_nested_artifacts, v)
                 }
-                "cargo_sweep_days_green" => {
-                    assign_field("cargo_sweep_days_green", &mut out.cargo_sweep_days_green, v)?
+                "report_protected_dev_artifacts" => {
+                    assign_field(&mut out.report_protected_dev_artifacts, v)
                 }
-                "cargo_sweep_days_pressure" => assign_field(
-                    "cargo_sweep_days_pressure",
-                    &mut out.cargo_sweep_days_pressure,
-                    v,
-                )?,
-                "cargo_bucket_min_report_mb" => assign_field(
-                    "cargo_bucket_min_report_mb",
-                    &mut out.cargo_bucket_min_report_mb,
-                    v,
-                )?,
-                "cargo_incremental_window_hours" => assign_field(
-                    "cargo_incremental_window_hours",
-                    &mut out.cargo_incremental_window_hours,
-                    v,
-                )?,
-                "cargo_incremental_keep_sessions" => assign_field(
-                    "cargo_incremental_keep_sessions",
-                    &mut out.cargo_incremental_keep_sessions,
-                    v,
-                )?,
-                "dormant_min_age_days" => {
-                    assign_field("dormant_min_age_days", &mut out.dormant_min_age_days, v)?
+                "git_gc" => assign_field(&mut out.git_gc, v),
+                "extra_cargo_target_parents" => {
+                    assign_field(&mut out.extra_cargo_target_parents, v)
                 }
-                "dormant_tool_min_mb" => {
-                    assign_field("dormant_tool_min_mb", &mut out.dormant_tool_min_mb, v)?
+                "isolated_target_prefixes" => assign_field(&mut out.isolated_target_prefixes, v),
+                "isolated_target_min_idle_hours" => {
+                    assign_field(&mut out.isolated_target_min_idle_hours, v)
                 }
-                "dormant_artifact_min_mb" => assign_field(
-                    "dormant_artifact_min_mb",
-                    &mut out.dormant_artifact_min_mb,
-                    v,
-                )?,
-                "dormant_skip_extra" => {
-                    assign_field("dormant_skip_extra", &mut out.dormant_skip_extra, v)?
+                "isolated_target_empty_idle_hours" => {
+                    assign_field(&mut out.isolated_target_empty_idle_hours, v)
                 }
-                "sqlite_vacuum_min_freelist_pct" => assign_field(
-                    "sqlite_vacuum_min_freelist_pct",
-                    &mut out.sqlite_vacuum_min_freelist_pct,
-                    v,
-                )?,
-                "sqlite_vacuum_min_wal_mb" => assign_field(
-                    "sqlite_vacuum_min_wal_mb",
-                    &mut out.sqlite_vacuum_min_wal_mb,
-                    v,
-                )?,
-                "lzx_blocked_substrings_extra" => assign_field(
-                    "lzx_blocked_substrings_extra",
-                    &mut out.lzx_blocked_substrings_extra,
-                    v,
-                )?,
-                "watched_data_drives" => {
-                    assign_field("watched_data_drives", &mut out.watched_data_drives, v)?
+                "isolated_target_min_report_mb" => {
+                    assign_field(&mut out.isolated_target_min_report_mb, v)
                 }
-                "data_drive_yellow_gb" => {
-                    assign_field("data_drive_yellow_gb", &mut out.data_drive_yellow_gb, v)?
+                "isolated_target_total_warn_mb" => {
+                    assign_field(&mut out.isolated_target_total_warn_mb, v)
                 }
-                "data_drive_red_gb" => {
-                    assign_field("data_drive_red_gb", &mut out.data_drive_red_gb, v)?
+                "safe_auto_clean_isolated_targets" => {
+                    assign_field(&mut out.safe_auto_clean_isolated_targets, v)
                 }
-                "wof_algorithm" => assign_field("wof_algorithm", &mut out.wof_algorithm, v)?,
-                "wof_entropy_skip_threshold" => assign_field(
-                    "wof_entropy_skip_threshold",
-                    &mut out.wof_entropy_skip_threshold,
-                    v,
-                )?,
-                "wof_skip_extensions_extra" => assign_field(
-                    "wof_skip_extensions_extra",
-                    &mut out.wof_skip_extensions_extra,
-                    v,
-                )?,
-                "compact_vhdx_native" => {
-                    assign_field("compact_vhdx_native", &mut out.compact_vhdx_native, v)?
+                "project_discovery_max_depth" => {
+                    assign_field(&mut out.project_discovery_max_depth, v)
                 }
-                "auto_clean_dormant_artifacts" => assign_field(
-                    "auto_clean_dormant_artifacts",
-                    &mut out.auto_clean_dormant_artifacts,
-                    v,
-                )?,
-                "auto_dedup_refs_clone" => {
-                    assign_field("auto_dedup_refs_clone", &mut out.auto_dedup_refs_clone, v)?
-                }
-                "auto_dedup_ntfs_hardlink" => assign_field(
-                    "auto_dedup_ntfs_hardlink",
-                    &mut out.auto_dedup_ntfs_hardlink,
-                    v,
-                )?,
-                "immutable_dedup_roots" => {
-                    assign_field("immutable_dedup_roots", &mut out.immutable_dedup_roots, v)?
-                }
-                "auto_sparse_punch_cold" => {
-                    assign_field("auto_sparse_punch_cold", &mut out.auto_sparse_punch_cold, v)?
-                }
-                "sparse_punch_min_mb" => {
-                    assign_field("sparse_punch_min_mb", &mut out.sparse_punch_min_mb, v)?
-                }
-                "sparse_punch_extensions" => assign_field(
-                    "sparse_punch_extensions",
-                    &mut out.sparse_punch_extensions,
-                    v,
-                )?,
-                "wof_cold_compress_roots" => assign_field(
-                    "wof_cold_compress_roots",
-                    &mut out.wof_cold_compress_roots,
-                    v,
-                )?,
-                "wof_cold_min_age_days" => {
-                    assign_field("wof_cold_min_age_days", &mut out.wof_cold_min_age_days, v)?
-                }
-                "wof_min_savings_pct" => {
-                    assign_field("wof_min_savings_pct", &mut out.wof_min_savings_pct, v)?
-                }
-                "blindspot_vendor_safelist_replace" => assign_field(
-                    "blindspot_vendor_safelist_replace",
-                    &mut out.blindspot_vendor_safelist_replace,
-                    v,
-                )?,
-                "blindspot_container_dirs" => assign_field(
-                    "blindspot_container_dirs",
-                    &mut out.blindspot_container_dirs,
-                    v,
-                )?,
-                "atomic_cache_leaf_dirs" => {
-                    assign_field("atomic_cache_leaf_dirs", &mut out.atomic_cache_leaf_dirs, v)?
-                }
-                "cargo_pruner_mode" => {
-                    assign_field("cargo_pruner_mode", &mut out.cargo_pruner_mode, v)?
-                }
-                "prune_in_repo_targets" => {
-                    assign_field("prune_in_repo_targets", &mut out.prune_in_repo_targets, v)?
-                }
-                "preserve_cargo_binaries" => assign_field(
-                    "preserve_cargo_binaries",
-                    &mut out.preserve_cargo_binaries,
-                    v,
-                )?,
-                "gc_protected_roots" => {
-                    assign_field("gc_protected_roots", &mut out.gc_protected_roots, v)?
-                }
-                "dormant_subcache_independent_age" => assign_field(
-                    "dormant_subcache_independent_age",
-                    &mut out.dormant_subcache_independent_age,
-                    v,
-                )?,
-                "dormant_include_nested_artifacts" => assign_field(
-                    "dormant_include_nested_artifacts",
-                    &mut out.dormant_include_nested_artifacts,
-                    v,
-                )?,
-                "report_protected_dev_artifacts" => assign_field(
-                    "report_protected_dev_artifacts",
-                    &mut out.report_protected_dev_artifacts,
-                    v,
-                )?,
-                "git_gc" => assign_field("git_gc", &mut out.git_gc, v)?,
-                "extra_cargo_target_parents" => assign_field(
-                    "extra_cargo_target_parents",
-                    &mut out.extra_cargo_target_parents,
-                    v,
-                )?,
-                "isolated_target_prefixes" => assign_field(
-                    "isolated_target_prefixes",
-                    &mut out.isolated_target_prefixes,
-                    v,
-                )?,
-                "isolated_target_min_idle_hours" => assign_field(
-                    "isolated_target_min_idle_hours",
-                    &mut out.isolated_target_min_idle_hours,
-                    v,
-                )?,
-                "isolated_target_empty_idle_hours" => assign_field(
-                    "isolated_target_empty_idle_hours",
-                    &mut out.isolated_target_empty_idle_hours,
-                    v,
-                )?,
-                "isolated_target_min_report_mb" => assign_field(
-                    "isolated_target_min_report_mb",
-                    &mut out.isolated_target_min_report_mb,
-                    v,
-                )?,
-                "isolated_target_total_warn_mb" => assign_field(
-                    "isolated_target_total_warn_mb",
-                    &mut out.isolated_target_total_warn_mb,
-                    v,
-                )?,
-                "safe_auto_clean_isolated_targets" => assign_field(
-                    "safe_auto_clean_isolated_targets",
-                    &mut out.safe_auto_clean_isolated_targets,
-                    v,
-                )?,
-                "project_discovery_max_depth" => assign_field(
-                    "project_discovery_max_depth",
-                    &mut out.project_discovery_max_depth,
-                    v,
-                )?,
-                "cold_asset_max_depth" => {
-                    assign_field("cold_asset_max_depth", &mut out.cold_asset_max_depth, v)?
-                }
-                "hotspot_drilldown_depth" => assign_field(
-                    "hotspot_drilldown_depth",
-                    &mut out.hotspot_drilldown_depth,
-                    v,
-                )?,
-                _ => {}
+                "cold_asset_max_depth" => assign_field(&mut out.cold_asset_max_depth, v),
+                "hotspot_drilldown_depth" => assign_field(&mut out.hotspot_drilldown_depth, v),
+                _ => Ok(()),
+            };
+            if let Err(msg) = r {
+                return Err(field_err(&k, msg));
             }
         }
         Ok(out)

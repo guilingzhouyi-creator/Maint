@@ -65,14 +65,13 @@ pub fn build_log_health_snapshot(out_dir: Option<&Path>, main_dir: &Path) -> Log
             continue;
         };
         for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_file() {
-                if let Ok(md) = ent.metadata() {
-                    total_bytes = total_bytes.saturating_add(md.len());
-                }
-                if p.extension().is_some_and(|e| e == "pending") {
-                    pending_files += 1;
-                }
+            let Ok(md) = ent.metadata() else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(md.len());
+            if ent.path().extension().is_some_and(|e| e == "pending") {
+                pending_files += 1;
             }
         }
     }
@@ -84,13 +83,12 @@ pub fn build_log_health_snapshot(out_dir: Option<&Path>, main_dir: &Path) -> Log
         let tp_dir = log_dir.join(sep);
         if let Ok(rd) = std::fs::read_dir(&tp_dir) {
             for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() {
-                    third_party_files += 1;
-                    if let Ok(md) = ent.metadata() {
-                        third_party_bytes = third_party_bytes.saturating_add(md.len());
-                    }
+                let Ok(md) = ent.metadata() else { continue };
+                if !md.is_file() {
+                    continue;
                 }
+                third_party_files += 1;
+                third_party_bytes = third_party_bytes.saturating_add(md.len());
             }
         }
     }
@@ -181,20 +179,20 @@ pub fn get_maint_log_analytics(
             continue;
         };
         for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_file() {
+            let Ok(md) = e.metadata() else { continue };
+            if !md.is_file() {
                 continue;
             }
+            let p = e.path();
             let Some(nm) = p.file_name().map(|s| s.to_string_lossy()) else {
                 continue;
             };
             if !maint_core::logging::matches_rotated_archive_name(&nm, j_base, &j_ext, false) {
                 continue;
             }
-            let mt = e
-                .metadata()
+            let mt = md
+                .modified()
                 .ok()
-                .and_then(|m| m.modified().ok())
                 .map(UtcTimestamp::from)
                 .unwrap_or_else(UtcTimestamp::now);
             if !opts.op_id.is_empty() || !opts.trace_id.is_empty() || mt >= cutoff_utc {

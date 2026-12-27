@@ -97,120 +97,67 @@ impl Policy {
     fn from_json_map(
         map: serde_json::Map<String, serde_json::Value>,
     ) -> std::result::Result<Self, String> {
-        use crate::config::compact_de::{assign_field, assign_serde_field};
+        use crate::config::compact_de::{assign_field, assign_serde_field, field_err};
         let mut out = Self::default();
         for (k, v) in map {
-            match k.as_str() {
-                "version" => assign_field("version", &mut out.version, v)?,
-                "manual_path" => assign_field("manual_path", &mut out.manual_path, v)?,
-                "archive_path" => assign_field("archive_path", &mut out.archive_path, v)?,
-                "output_dir" => assign_field("output_dir", &mut out.output_dir, v)?,
-                "system_drive" => assign_field("system_drive", &mut out.system_drive, v)?,
-                "dev_drive_root" => assign_field("dev_drive_root", &mut out.dev_drive_root, v)?,
-                "thresholds" => assign_field("thresholds", &mut out.thresholds, v)?,
-                "agent_storage_governance" => assign_serde_field(
-                    "agent_storage_governance",
-                    &mut out.agent_storage_governance,
-                    v,
-                )?,
-                "session_governance" => {
-                    assign_field("session_governance", &mut out.session_governance, v)?
+            let r = match k.as_str() {
+                "version" => assign_field(&mut out.version, v),
+                "manual_path" => assign_field(&mut out.manual_path, v),
+                "archive_path" => assign_field(&mut out.archive_path, v),
+                "output_dir" => assign_field(&mut out.output_dir, v),
+                "system_drive" => assign_field(&mut out.system_drive, v),
+                "dev_drive_root" => assign_field(&mut out.dev_drive_root, v),
+                "thresholds" => assign_field(&mut out.thresholds, v),
+                "agent_storage_governance" => {
+                    assign_serde_field(&mut out.agent_storage_governance, v)
                 }
-                "context_governance" => {
-                    assign_field("context_governance", &mut out.context_governance, v)?
+                "session_governance" => assign_field(&mut out.session_governance, v),
+                "context_governance" => assign_field(&mut out.context_governance, v),
+                "temp_exclude_regex" => assign_field(&mut out.temp_exclude_regex, v),
+                "exclude_dir_regex" => assign_field(&mut out.exclude_dir_regex, v),
+                "code_roots" => assign_field(&mut out.code_roots, v),
+                "build_artifact_names" => assign_field(&mut out.build_artifact_names, v),
+                "protected_prefixes" => assign_field(&mut out.protected_prefixes, v),
+                "workspace_aliases" => assign_serde_field(&mut out.workspace_aliases, v),
+                "extra_workspace_roots" => assign_field(&mut out.extra_workspace_roots, v),
+                "inference_governance" => assign_field(&mut out.inference_governance, v),
+                "wsl_governor" => assign_field(&mut out.wsl_governor, v),
+                "runtime_monitoring" => assign_field(&mut out.runtime_monitoring, v),
+                "autogc" => assign_field(&mut out.autogc, v),
+                "scan_zones" => assign_serde_field(&mut out.scan_zones, v),
+                "system_tuning" => assign_serde_field(&mut out.system_tuning, v),
+                "daemon_schedule" => assign_field(&mut out.daemon_schedule, v),
+                "deploy_pipeline" => assign_field(&mut out.deploy_pipeline, v),
+                "hot_reload" => assign_serde_field(&mut out.hot_reload, v),
+                "tasks_catalog" => assign_serde_field(&mut out.tasks_catalog, v),
+                "companion_supervisors" => assign_field(&mut out.companion_supervisors, v),
+                "runtime_pools" => assign_serde_field(&mut out.runtime_pools, v),
+                "hardware_guard" => assign_field(&mut out.hardware_guard, v),
+                "signature_audit" => assign_serde_field(&mut out.signature_audit, v),
+                "memory_bridge" => assign_serde_field(&mut out.memory_bridge, v),
+                "agent_adapters" => assign_field(&mut out.agent_adapters, v),
+                "custom_measures" => assign_field(&mut out.custom_measures, v),
+                "custom_project_markers" => assign_serde_field(&mut out.custom_project_markers, v),
+                "custom_ledger_category_rules" => {
+                    assign_serde_field(&mut out.custom_ledger_category_rules, v)
                 }
-                "temp_exclude_regex" => {
-                    assign_field("temp_exclude_regex", &mut out.temp_exclude_regex, v)?
+                "blindspot_vendor_safelist_extra" => {
+                    assign_field(&mut out.blindspot_vendor_safelist_extra, v)
                 }
-                "exclude_dir_regex" => {
-                    assign_field("exclude_dir_regex", &mut out.exclude_dir_regex, v)?
-                }
-                "code_roots" => assign_field("code_roots", &mut out.code_roots, v)?,
-                "build_artifact_names" => {
-                    assign_field("build_artifact_names", &mut out.build_artifact_names, v)?
-                }
-                "protected_prefixes" => {
-                    assign_field("protected_prefixes", &mut out.protected_prefixes, v)?
-                }
-                "workspace_aliases" => {
-                    assign_serde_field("workspace_aliases", &mut out.workspace_aliases, v)?
-                }
-                "extra_workspace_roots" => {
-                    assign_field("extra_workspace_roots", &mut out.extra_workspace_roots, v)?
-                }
-                "inference_governance" => {
-                    assign_field("inference_governance", &mut out.inference_governance, v)?
-                }
-                "wsl_governor" => assign_field("wsl_governor", &mut out.wsl_governor, v)?,
-                "runtime_monitoring" => {
-                    assign_field("runtime_monitoring", &mut out.runtime_monitoring, v)?
-                }
-                "autogc" => assign_field("autogc", &mut out.autogc, v)?,
-                "scan_zones" => assign_serde_field("scan_zones", &mut out.scan_zones, v)?,
-                "system_tuning" => assign_serde_field("system_tuning", &mut out.system_tuning, v)?,
-                "daemon_schedule" => assign_field("daemon_schedule", &mut out.daemon_schedule, v)?,
-                "deploy_pipeline" => assign_field("deploy_pipeline", &mut out.deploy_pipeline, v)?,
-                "hot_reload" => assign_serde_field("hot_reload", &mut out.hot_reload, v)?,
-                "tasks_catalog" => assign_serde_field("tasks_catalog", &mut out.tasks_catalog, v)?,
-                "companion_supervisors" => {
-                    assign_field("companion_supervisors", &mut out.companion_supervisors, v)?
-                }
-                "runtime_pools" => assign_serde_field("runtime_pools", &mut out.runtime_pools, v)?,
-                "hardware_guard" => assign_field("hardware_guard", &mut out.hardware_guard, v)?,
-                "signature_audit" => {
-                    assign_serde_field("signature_audit", &mut out.signature_audit, v)?
-                }
-                "memory_bridge" => assign_serde_field("memory_bridge", &mut out.memory_bridge, v)?,
-                "agent_adapters" => assign_field("agent_adapters", &mut out.agent_adapters, v)?,
-                "custom_measures" => assign_field("custom_measures", &mut out.custom_measures, v)?,
-                "custom_project_markers" => assign_serde_field(
-                    "custom_project_markers",
-                    &mut out.custom_project_markers,
-                    v,
-                )?,
-                "custom_ledger_category_rules" => assign_serde_field(
-                    "custom_ledger_category_rules",
-                    &mut out.custom_ledger_category_rules,
-                    v,
-                )?,
-                "blindspot_vendor_safelist_extra" => assign_field(
-                    "blindspot_vendor_safelist_extra",
-                    &mut out.blindspot_vendor_safelist_extra,
-                    v,
-                )?,
-                "dev_drive_skip_dirs_extra" => assign_field(
-                    "dev_drive_skip_dirs_extra",
-                    &mut out.dev_drive_skip_dirs_extra,
-                    v,
-                )?,
-                "release_leak_substrings" => assign_field(
-                    "release_leak_substrings",
-                    &mut out.release_leak_substrings,
-                    v,
-                )?,
-                "registered_zones" => {
-                    assign_serde_field("registered_zones", &mut out.registered_zones, v)?
-                }
-                "registered_rules" => {
-                    assign_field("registered_rules", &mut out.registered_rules, v)?
-                }
-                "registered_autogc_paths" => assign_field(
-                    "registered_autogc_paths",
-                    &mut out.registered_autogc_paths,
-                    v,
-                )?,
-                "mcp" => assign_serde_field("mcp", &mut out.mcp, v)?,
-                "wsl_clean" => assign_serde_field("wsl_clean", &mut out.wsl_clean, v)?,
-                "clean_behavior" => {
-                    assign_serde_field("clean_behavior", &mut out.clean_behavior, v)?
-                }
-                "governance_runtime" => {
-                    assign_serde_field("governance_runtime", &mut out.governance_runtime, v)?
-                }
-                "process_families" => {
-                    assign_field("process_families", &mut out.process_families, v)?
-                }
-                _ => {}
+                "dev_drive_skip_dirs_extra" => assign_field(&mut out.dev_drive_skip_dirs_extra, v),
+                "release_leak_substrings" => assign_field(&mut out.release_leak_substrings, v),
+                "registered_zones" => assign_serde_field(&mut out.registered_zones, v),
+                "registered_rules" => assign_field(&mut out.registered_rules, v),
+                "registered_autogc_paths" => assign_field(&mut out.registered_autogc_paths, v),
+                "mcp" => assign_serde_field(&mut out.mcp, v),
+                "wsl_clean" => assign_serde_field(&mut out.wsl_clean, v),
+                "clean_behavior" => assign_serde_field(&mut out.clean_behavior, v),
+                "governance_runtime" => assign_serde_field(&mut out.governance_runtime, v),
+                "process_families" => assign_field(&mut out.process_families, v),
+                _ => Ok(()),
+            };
+            if let Err(msg) = r {
+                return Err(field_err(&k, msg));
             }
         }
         Ok(out)

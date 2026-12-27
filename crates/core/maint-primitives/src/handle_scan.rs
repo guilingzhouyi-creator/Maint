@@ -112,7 +112,7 @@ pub struct HandleScanHit {
 }
 
 /// Worker -> host JSONL event stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum HandleScanEvent {
     /// Emitted strictly BEFORE blocking `OpenProcess` / `DuplicateHandle` / `NtQueryObject`.
@@ -126,6 +126,63 @@ pub enum HandleScanEvent {
     },
     /// Terminal event emitted when enumeration completes or hits `max_entries`.
     Done { truncated: bool },
+}
+
+impl<'de> Deserialize<'de> for HandleScanEvent {
+    fn deserialize<D: serde::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = HandleScanEvent;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("HandleScanEvent object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut ev: Option<alloc::string::String> = None;
+                let mut pid: Option<u32> = None;
+                let mut handle: Option<u64> = None;
+                let mut path_index: Option<usize> = None;
+                let mut truncated: Option<bool> = None;
+                while let Some(k) = map.next_key::<alloc::string::String>()? {
+                    match k.as_str() {
+                        "ev" => ev = Some(map.next_value()?),
+                        "pid" => pid = Some(map.next_value()?),
+                        "handle" => handle = Some(map.next_value()?),
+                        "pathIndex" => path_index = Some(map.next_value()?),
+                        "truncated" => truncated = Some(map.next_value()?),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match ev
+                    .as_deref()
+                    .ok_or_else(|| serde::de::Error::missing_field("ev"))?
+                {
+                    "progress" => Ok(HandleScanEvent::Progress {
+                        pid: pid.ok_or_else(|| serde::de::Error::missing_field("pid"))?,
+                        handle: handle.ok_or_else(|| serde::de::Error::missing_field("handle"))?,
+                    }),
+                    "hit" => Ok(HandleScanEvent::Hit {
+                        pid: pid.ok_or_else(|| serde::de::Error::missing_field("pid"))?,
+                        handle: handle.ok_or_else(|| serde::de::Error::missing_field("handle"))?,
+                        path_index: path_index
+                            .ok_or_else(|| serde::de::Error::missing_field("pathIndex"))?,
+                    }),
+                    "done" => Ok(HandleScanEvent::Done {
+                        truncated: truncated
+                            .ok_or_else(|| serde::de::Error::missing_field("truncated"))?,
+                    }),
+                    other => Err(serde::de::Error::custom(alloc::format!(
+                        "unknown HandleScanEvent `{other}`"
+                    ))),
+                }
+            }
+        }
+        deserializer.deserialize_map(Vis)
+    }
 }
 
 /// Aggregated result returned by the Job-isolated handle scan host supervisor.

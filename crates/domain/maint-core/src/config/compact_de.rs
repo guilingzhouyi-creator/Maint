@@ -123,6 +123,32 @@ impl<T: FromJsonVal> FromJsonVal for Vec<T> {
     }
 }
 
+impl FromJsonVal for Value {
+    #[inline]
+    fn from_json_val(val: Value) -> Result<Self, String> {
+        Ok(val)
+    }
+}
+
+impl FromJsonVal for maint_primitives::OptF32 {
+    fn from_json_val(val: Value) -> Result<Self, String> {
+        match val {
+            Value::Null => Ok(Self::NONE),
+            Value::Number(n) => n
+                .as_f64()
+                .map(|v| Self::from_f32(v as f32))
+                .ok_or_else(|| type_err("number")),
+            _ => Err(type_err("number or null")),
+        }
+    }
+}
+
+impl<T: FromJsonVal> FromJsonVal for Box<T> {
+    fn from_json_val(val: Value) -> Result<Self, String> {
+        T::from_json_val(val).map(Box::new)
+    }
+}
+
 impl<T: FromJsonVal> FromJsonVal for BTreeMap<String, T> {
     fn from_json_val(val: Value) -> Result<Self, String> {
         let Value::Object(map) = val else {
@@ -136,22 +162,23 @@ impl<T: FromJsonVal> FromJsonVal for BTreeMap<String, T> {
     }
 }
 
-/// Assign a field from a [`Value`] using [`FromJsonVal`], attributing errors to `field`.
+#[cold]
 #[inline(never)]
-pub fn assign_field<T: FromJsonVal>(field: &str, slot: &mut T, val: Value) -> Result<(), String> {
-    *slot = T::from_json_val(val).map_err(|msg| format!("field `{field}`: {msg}"))?;
+pub fn field_err(field: &str, msg: String) -> String {
+    format!("field `{field}`: {msg}")
+}
+
+/// Assign a field from a [`Value`] using [`FromJsonVal`], attributing errors in caller loop.
+#[inline(never)]
+pub fn assign_field<T: FromJsonVal>(slot: &mut T, val: Value) -> Result<(), String> {
+    *slot = T::from_json_val(val)?;
     Ok(())
 }
 
 /// Assign a field from a [`Value`] via the shared `SliceRead` [`crate::json_val::from_json_value`] bridge.
 #[inline(never)]
-pub fn assign_serde_field<T: DeserializeOwned>(
-    field: &str,
-    slot: &mut T,
-    val: Value,
-) -> Result<(), String> {
-    *slot =
-        crate::json_val::from_json_value(val).map_err(|err| format!("field `{field}`: {err}"))?;
+pub fn assign_serde_field<T: DeserializeOwned>(slot: &mut T, val: Value) -> Result<(), String> {
+    *slot = crate::json_val::from_json_value(val).map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -160,6 +187,32 @@ pub fn expect_obj_map(val: Value) -> Result<Map<String, Value>, String> {
     match val {
         Value::Object(map) => Ok(map),
         _ => Err(type_err("JSON object")),
+    }
+}
+
+/// Remove a field from a JSON object map by key and parse it with [`FromJsonVal`].
+#[inline(never)]
+pub fn take_opt_field<T: FromJsonVal>(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>, String> {
+    match map.remove(key) {
+        Some(v) => T::from_json_val(v)
+            .map(Some)
+            .map_err(|msg| field_err(key, msg)),
+        None => Ok(None),
+    }
+}
+
+/// Remove a required field from a JSON object map by key and parse it with [`FromJsonVal`].
+#[inline(never)]
+pub fn take_req_field<T: FromJsonVal>(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<T, String> {
+    match map.remove(key) {
+        Some(v) => T::from_json_val(v).map_err(|msg| field_err(key, msg)),
+        None => Err(field_err(key, type_err("required field"))),
     }
 }
 
@@ -177,7 +230,7 @@ where
 }
 
 /// Implement [`FromJsonVal`] and [`serde::Deserialize`] for a `Default` JSON-object struct using
-/// the shared non-generic `assign_field` / `assign_serde_field` extractors.
+/// the shared non-generic `assign_field` / `assign_serde_field` extractors with hoisted error attribution.
 #[macro_export]
 macro_rules! compact_json_struct {
     (
@@ -193,10 +246,13 @@ macro_rules! compact_json_struct {
                 let map = $crate::config::compact_de::expect_obj_map(val)?;
                 let mut out = <Self as Default>::default();
                 for (k, v) in map {
-                    match k.as_str() {
-                        $( $key => $crate::config::compact_de::assign_field($key, &mut out.$field, v)?, )*
-                        $( $( $skey => $crate::config::compact_de::assign_serde_field($skey, &mut out.$sfield, v)?, )* )?
-                        _ => {}
+                    let r = match k.as_str() {
+                        $( $key => $crate::config::compact_de::assign_field(&mut out.$field, v), )*
+                        $( $( $skey => $crate::config::compact_de::assign_serde_field(&mut out.$sfield, v), )* )?
+                        _ => Ok(()),
+                    };
+                    if let Err(msg) = r {
+                        return Err($crate::config::compact_de::field_err(&k, msg));
                     }
                 }
                 Ok(out)

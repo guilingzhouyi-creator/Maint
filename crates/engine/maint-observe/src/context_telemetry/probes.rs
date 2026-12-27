@@ -97,9 +97,13 @@ fn is_yaml_key_line(ln: &str) -> bool {
 }
 
 pub(super) fn extract_frontmatter_desc_len(skill_md: &Path) -> usize {
-    let Ok(raw) = std::fs::read_to_string(skill_md) else {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(skill_md) else {
         return 0;
     };
+    let mut buf = [0u8; 8192];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let raw = String::from_utf8_lossy(&buf[..n]);
     let rest = if let Some(s) = raw.strip_prefix("---\r\n") {
         s
     } else if let Some(s) = raw.strip_prefix("---\n") {

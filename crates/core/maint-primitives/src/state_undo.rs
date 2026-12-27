@@ -35,7 +35,7 @@ impl RegistryHive {
 }
 
 /// Snapshot of a single Windows registry value prior to mutation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RegistryValueSnapshot {
     /// Subkey or value did not exist prior to mutation (undo deletes it if present).
@@ -44,6 +44,103 @@ pub enum RegistryValueSnapshot {
     ExpandSz(String),
     Dword(u32),
     Qword(u64),
+}
+
+impl<'de> Deserialize<'de> for RegistryValueSnapshot {
+    fn deserialize<D: serde::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DataVal(Option<String>, Option<u64>);
+        impl<'de> Deserialize<'de> for DataVal {
+            fn deserialize<D2: serde::de::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct AnyVis;
+                impl<'de> serde::de::Visitor<'de> for AnyVis {
+                    type Value = DataVal;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("registry value data")
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(DataVal(Some(v.to_owned()), None))
+                    }
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        v: String,
+                    ) -> Result<Self::Value, E> {
+                        Ok(DataVal(Some(v), None))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                        Ok(DataVal(None, Some(v)))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                        Ok(DataVal(None, u64::try_from(v).ok()))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(DataVal(None, None))
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(DataVal(None, None))
+                    }
+                }
+                d.deserialize_any(AnyVis)
+            }
+        }
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = RegistryValueSnapshot;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("RegistryValueSnapshot object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut ty: Option<String> = None;
+                let mut s_val: Option<String> = None;
+                let mut u_val: Option<u64> = None;
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "type" => ty = Some(map.next_value()?),
+                        "data" => {
+                            let DataVal(sv, uv) = map.next_value()?;
+                            if sv.is_some() {
+                                s_val = sv;
+                            }
+                            if uv.is_some() {
+                                u_val = uv;
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match ty
+                    .as_deref()
+                    .ok_or_else(|| serde::de::Error::missing_field("type"))?
+                {
+                    "absent" => Ok(RegistryValueSnapshot::Absent),
+                    "sz" => Ok(RegistryValueSnapshot::Sz(
+                        s_val.ok_or_else(|| serde::de::Error::missing_field("data"))?,
+                    )),
+                    "expand_sz" => Ok(RegistryValueSnapshot::ExpandSz(
+                        s_val.ok_or_else(|| serde::de::Error::missing_field("data"))?,
+                    )),
+                    "dword" => {
+                        let n = u_val.ok_or_else(|| serde::de::Error::missing_field("data"))?;
+                        Ok(RegistryValueSnapshot::Dword(
+                            u32::try_from(n)
+                                .map_err(|_| serde::de::Error::custom("dword range"))?,
+                        ))
+                    }
+                    "qword" => Ok(RegistryValueSnapshot::Qword(
+                        u_val.ok_or_else(|| serde::de::Error::missing_field("data"))?,
+                    )),
+                    other => Err(serde::de::Error::custom(format!(
+                        "unknown RegistryValueSnapshot `{other}`"
+                    ))),
+                }
+            }
+        }
+        deserializer.deserialize_map(Vis)
+    }
 }
 
 /// Windows service startup mode captured before mutation.
@@ -70,7 +167,7 @@ impl ServiceStartMode {
 }
 
 /// Typed, validated reversible state-undo record attached to remediation rollback receipts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StateUndoEntry {
     Registry {
@@ -83,6 +180,67 @@ pub enum StateUndoEntry {
         service_name: String,
         old_mode: ServiceStartMode,
     },
+}
+
+impl<'de> Deserialize<'de> for StateUndoEntry {
+    fn deserialize<D: serde::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = StateUndoEntry;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("StateUndoEntry object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kind: Option<String> = None;
+                let mut hive: Option<RegistryHive> = None;
+                let mut subkey: Option<String> = None;
+                let mut value_name: Option<String> = None;
+                let mut old_value: Option<RegistryValueSnapshot> = None;
+                let mut service_name: Option<String> = None;
+                let mut old_mode: Option<ServiceStartMode> = None;
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "kind" => kind = Some(map.next_value()?),
+                        "hive" => hive = Some(map.next_value()?),
+                        "subkey" => subkey = Some(map.next_value()?),
+                        "value_name" => value_name = Some(map.next_value()?),
+                        "old_value" => old_value = Some(map.next_value()?),
+                        "service_name" => service_name = Some(map.next_value()?),
+                        "old_mode" => old_mode = Some(map.next_value()?),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match kind
+                    .as_deref()
+                    .ok_or_else(|| serde::de::Error::missing_field("kind"))?
+                {
+                    "registry" => Ok(StateUndoEntry::Registry {
+                        hive: hive.ok_or_else(|| serde::de::Error::missing_field("hive"))?,
+                        subkey: subkey.ok_or_else(|| serde::de::Error::missing_field("subkey"))?,
+                        value_name: value_name
+                            .ok_or_else(|| serde::de::Error::missing_field("value_name"))?,
+                        old_value: old_value
+                            .ok_or_else(|| serde::de::Error::missing_field("old_value"))?,
+                    }),
+                    "service_start" => Ok(StateUndoEntry::ServiceStart {
+                        service_name: service_name
+                            .ok_or_else(|| serde::de::Error::missing_field("service_name"))?,
+                        old_mode: old_mode
+                            .ok_or_else(|| serde::de::Error::missing_field("old_mode"))?,
+                    }),
+                    other => Err(serde::de::Error::custom(format!(
+                        "unknown StateUndoEntry `{other}`"
+                    ))),
+                }
+            }
+        }
+        deserializer.deserialize_map(Vis)
+    }
 }
 
 /// Outcome of replaying a single [`StateUndoEntry`] idempotently.
