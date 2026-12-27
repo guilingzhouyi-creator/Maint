@@ -174,7 +174,7 @@ pub(super) fn stage_docs_configs_and_ledger(
     let source_git_commit = manifest_val
         .get("gitCommit")
         .and_then(Value::as_str)
-        .unwrap_or("unknown")
+        .unwrap_or(maint_core::config::catalog::LABEL_UNKNOWN_LOWER)
         .to_owned();
     let raw_dossier_md = src_dossier_md
         .as_ref()

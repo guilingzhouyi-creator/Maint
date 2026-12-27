@@ -123,7 +123,7 @@ fn stage_rollback_ledger_update(
     let src_commit = restored_mv
         .get("gitCommit")
         .and_then(Value::as_str)
-        .unwrap_or("unknown")
+        .unwrap_or(maint_core::config::catalog::LABEL_UNKNOWN_LOWER)
         .to_owned();
     let entry = DeploymentLedgerEntry {
         schema: 1,

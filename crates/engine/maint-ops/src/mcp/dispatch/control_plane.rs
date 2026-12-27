@@ -62,8 +62,7 @@ pub(super) fn dispatch_control_plane(
     if let Some(sub) = action.strip_prefix("config.") {
         let doctor_fix =
             sub == "doctor" && args.get("fix").and_then(Value::as_bool).unwrap_or(false);
-        if !ctx.expose_mutations
-            && (matches!(sub, "set" | "patch" | "migrate" | "reset_overlay") || doctor_fix)
+        if !ctx.expose_mutations && (matches!(sub, "set" | "patch" | "reset_overlay") || doctor_fix)
         {
             return Err(DispatchErr::Protocol(
                 -32601,

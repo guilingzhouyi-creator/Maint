@@ -72,7 +72,7 @@ pub(crate) fn handle_logs_stream(
         .unwrap_or(0);
     let wants_json = accept_header.is_some_and(|a| {
         let l = a.to_ascii_lowercase();
-        l.contains("application/json") && !l.contains("ndjson")
+        l.contains(maint_protocol::strings::MIME_APPLICATION_JSON) && !l.contains("ndjson")
     }) && parse_query_param(target, "format").as_deref() != Some("ndjson");
     let opts = maint_observe::logs::LogFilterOpts {
         hours,
@@ -179,7 +179,7 @@ pub(crate) fn handle_audit_history_stream(
         .unwrap_or(0);
     let wants_json = accept_header.is_some_and(|a| {
         let l = a.to_ascii_lowercase();
-        l.contains("application/json") && !l.contains("ndjson")
+        l.contains(maint_protocol::strings::MIME_APPLICATION_JSON) && !l.contains("ndjson")
     }) && parse_query_param(target, "format").as_deref() != Some("ndjson");
     let hist_p = OutPaths::new(&shared.out_dir).history_metrics();
     let all_rows = if hist_p.is_file() {

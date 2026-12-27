@@ -175,13 +175,15 @@ pub(crate) fn handle_mcp_route(
         .as_deref()
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let wants_sse = accept_low.contains("text/event-stream");
-    let force_sse = wants_sse && !accept_low.contains("application/json");
+    let wants_sse = accept_low.contains(maint_protocol::strings::MIME_TEXT_EVENT_STREAM);
+    let force_sse =
+        wants_sse && !accept_low.contains(maint_protocol::strings::MIME_APPLICATION_JSON);
     let req_op_id = maint_core::new_op_id("mcp");
     let negotiated_ver = SUPPORTED_MCP_VERSIONS[0];
     let sse_writer = if wants_sse {
         let mut hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n{MCP_HEADER_PROTOCOL_VERSION}: {negotiated_ver}\r\nX-Trace-Id: {http_trace_id}\r\nX-Op-Id: {http_op_id}\r\nConnection: close\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n{MCP_HEADER_PROTOCOL_VERSION}: {negotiated_ver}\r\nX-Trace-Id: {http_trace_id}\r\nX-Op-Id: {http_op_id}\r\nConnection: close\r\n",
+            maint_protocol::strings::MIME_TEXT_EVENT_STREAM_UTF8,
         );
         push_cors_headers(&mut hdr, cors_origin);
         hdr.push_str("\r\n");

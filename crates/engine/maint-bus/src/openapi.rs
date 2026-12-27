@@ -38,13 +38,18 @@ const fn typed_param<'a>(
     }
 }
 
+use maint_protocol::strings::{
+    MIME_APPLICATION_JSON, MIME_APPLICATION_NDJSON, MIME_OPENMETRICS_PREFIX,
+    MIME_TEXT_EVENT_STREAM, MIME_TEXT_PLAIN, MIME_YAML,
+};
+
 fn openapi_schema_type(content_type: &str) -> &'static str {
     let ct = content_type.trim().to_ascii_lowercase();
-    if ct.starts_with("application/openmetrics-text")
-        || ct.starts_with("application/yaml")
-        || ct.starts_with("text/event-stream")
-        || ct.starts_with("application/x-ndjson")
-        || ct.starts_with("text/plain")
+    if ct.starts_with(MIME_OPENMETRICS_PREFIX)
+        || ct.starts_with(MIME_YAML)
+        || ct.starts_with(MIME_TEXT_EVENT_STREAM)
+        || ct.starts_with(MIME_APPLICATION_NDJSON)
+        || ct.starts_with(MIME_TEXT_PLAIN)
     {
         "string"
     } else {
@@ -56,7 +61,7 @@ fn json_ref_content(
     ref_path: &'static str,
 ) -> BTreeMap<&'static str, MediaContent<SchemaKind<'static>>> {
     BTreeMap::from([(
-        "application/json",
+        MIME_APPLICATION_JSON,
         MediaContent {
             schema: SchemaKind::Ref(SchemaRef { ref_path }),
         },
@@ -72,7 +77,7 @@ fn error_401_response() -> SimpleResponse {
 
 fn mcp_post_op(summary: &str) -> GenericOp<'_> {
     let req_content = BTreeMap::from([(
-        "application/json",
+        MIME_APPLICATION_JSON,
         MediaContent {
             schema: SchemaRef {
                 ref_path: "#/components/schemas/McpJsonRpcRequest",

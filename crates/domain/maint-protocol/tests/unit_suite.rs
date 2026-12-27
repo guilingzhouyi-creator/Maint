@@ -254,7 +254,7 @@ mod operation_ir {
         );
         assert_eq!(
             lookup_cli_operation("config", Some("migrate")).map(|o| o.id),
-            Some("control.config.migrate")
+            Some("control.config")
         );
     }
 }

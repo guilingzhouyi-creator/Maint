@@ -233,11 +233,11 @@ impl HostRuleEvaluator {
     }
 }
 
-fn record_file_hits(
+fn record_file_hits<F: Fn(&Path) -> bool>(
     ev: &mut ProbeEvaluation,
     hits: Vec<(PathBuf, u64, u64, u64)>,
     now: maint_core::UtcTimestamp,
-    is_protected: &dyn Fn(&Path) -> bool,
+    is_protected: F,
 ) {
     for (p, lb, pb, write_ft) in hits {
         if is_protected(&p) {

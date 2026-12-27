@@ -19,6 +19,8 @@ use maint_observe::telemetry_digest::{
     build_telemetry_asyncapi_3_1_with, build_telemetry_digest_report, filter_curves_by_domain,
     render_openmetrics_1_0,
 };
+#[cfg(feature = "telemetry-digest")]
+use serde::Serialize;
 
 pub(super) fn read_memory_file_cache_resource(
     uri: &str,
@@ -136,9 +138,13 @@ pub(super) fn read_telemetry_resource(
             }
             let p = OutPaths::new(out_dir).telemetry_digest_latest_json();
             if p.is_file() {
-                let txt = read_mcp_resource_bounded(&p, "application/json")
-                    .map_err(|e| (-32002, e.to_string()))?;
-                Ok(("application/json".to_owned(), txt))
+                let txt =
+                    read_mcp_resource_bounded(&p, maint_protocol::strings::MIME_APPLICATION_JSON)
+                        .map_err(|e| (-32002, e.to_string()))?;
+                Ok((
+                    maint_protocol::strings::MIME_APPLICATION_JSON.to_owned(),
+                    txt,
+                ))
             } else {
                 let built = build_telemetry_digest_report(
                     out_dir,
@@ -196,27 +202,35 @@ pub(super) fn read_telemetry_resource(
                     }
                 };
             let curves = filter_curves_by_domain(&digest.curves, domain_filter.as_deref());
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct CurvesResourceReply<'a, W: Serialize, K: Serialize, S: Serialize> {
+                ok: bool,
+                schema_version: &'a str,
+                generated_at_utc: &'a str,
+                window: &'a W,
+                domain_filter: Option<&'a str>,
+                kpis: &'a K,
+                series: &'a S,
+            }
             json_compact(
                 "curves",
-                &json!({
-                    "ok": true,
-                    "schemaVersion": digest.schema_version,
-                    "generatedAtUtc": digest.generated_at_utc,
-                    "window": digest.window,
-                    "domainFilter": domain_filter,
-                    "kpis": digest.kpis,
-                    "series": curves,
-                }),
+                &CurvesResourceReply {
+                    ok: true,
+                    schema_version: &digest.schema_version,
+                    generated_at_utc: &digest.generated_at_utc,
+                    window: &digest.window,
+                    domain_filter: domain_filter.as_deref(),
+                    kpis: &digest.kpis,
+                    series: &curves,
+                },
             )
         }
         "maint://telemetry/openmetrics" => {
             let p = OutPaths::new(out_dir).telemetry_openmetrics_prom();
             let txt = if p.is_file() {
-                read_mcp_resource_bounded(
-                    &p,
-                    "application/openmetrics-text; version=1.0.0; charset=utf-8",
-                )
-                .map_err(|e| (-32002, e.to_string()))?
+                read_mcp_resource_bounded(&p, maint_protocol::strings::MIME_OPENMETRICS_UTF8)
+                    .map_err(|e| (-32002, e.to_string()))?
             } else {
                 let built = build_telemetry_digest_report(
                     out_dir,
@@ -229,16 +243,20 @@ pub(super) fn read_telemetry_resource(
                 render_openmetrics_1_0(&built.digest)
             };
             Ok((
-                "application/openmetrics-text; version=1.0.0; charset=utf-8".to_owned(),
+                maint_protocol::strings::MIME_OPENMETRICS_UTF8.to_owned(),
                 txt,
             ))
         }
         "maint://telemetry/otlp-metrics" => {
             let p = OutPaths::new(out_dir).telemetry_otlp_latest_json();
             if p.is_file() {
-                let txt = read_mcp_resource_bounded(&p, "application/json")
-                    .map_err(|e| (-32002, e.to_string()))?;
-                Ok(("application/json".to_owned(), txt))
+                let txt =
+                    read_mcp_resource_bounded(&p, maint_protocol::strings::MIME_APPLICATION_JSON)
+                        .map_err(|e| (-32002, e.to_string()))?;
+                Ok((
+                    maint_protocol::strings::MIME_APPLICATION_JSON.to_owned(),
+                    txt,
+                ))
             } else {
                 let built = build_telemetry_digest_report(
                     out_dir,

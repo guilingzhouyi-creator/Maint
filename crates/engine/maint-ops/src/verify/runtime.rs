@@ -95,7 +95,7 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
         && mcp_lines[0]
             .pointer("/result/supportedVersions/0")
             .and_then(Value::as_str)
-            == Some("2026-07-28")
+            == Some(maint_protocol::SUPPORTED_MCP_VERSIONS[0])
         && mcp_lines[0]
             .pointer("/result/_meta/io.modelcontextprotocol~1serverInfo/name")
             .and_then(Value::as_str)

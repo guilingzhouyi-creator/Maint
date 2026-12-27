@@ -99,17 +99,6 @@ pub(super) const CMD_CONFIG: CmdSpec = CmdSpec {
             subcommands: &[],
         },
         CmdSpec {
-            name: "migrate",
-            about: "Migrate v4 configuration schemas and overlays to v5 (dry-run unless --approve)",
-            args: &[
-                ArgSpec::val("target", "TARGET", "Optional configuration target filter"),
-                ArgSpec::val("domain", "DOMAIN", "Optional logical domain filter"),
-                ArgSpec::val("from-version", "VERSION", "Source schema version tag"),
-                ArgSpec::val("to-version", "VERSION", "Target schema version tag"),
-            ],
-            subcommands: &[],
-        },
-        CmdSpec {
             name: "schema",
             about: "Emit JSON Schema and safety guards for consolidated configuration targets",
             args: &[

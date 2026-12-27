@@ -166,7 +166,7 @@ pub(super) fn prepare_release_source_dir(
     let zip_name = zip_asset
         .get("name")
         .and_then(Value::as_str)
-        .unwrap_or("maint-release.zip");
+        .unwrap_or(maint_core::config::catalog::DEFAULT_RELEASE_ZIP_NAME);
     let zip_url = zip_asset
         .get("browser_download_url")
         .and_then(Value::as_str)

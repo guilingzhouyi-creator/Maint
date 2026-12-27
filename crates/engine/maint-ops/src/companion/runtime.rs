@@ -375,7 +375,9 @@ pub fn execute_companion_report(
             policy,
             &id,
             ttl_sec,
-            reason.as_deref().unwrap_or("manual-pause"),
+            reason
+                .as_deref()
+                .unwrap_or(maint_core::config::catalog::DEFAULT_PAUSE_REASON),
             dry_run || !approve,
         ),
         CompanionOp::Resume { id } => {

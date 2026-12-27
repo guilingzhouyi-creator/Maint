@@ -16,7 +16,10 @@ use maint_observe::telemetry_digest::{
     DigestWindowQuery, MaintTelemetryDigestV1, build_open_bus_discovery_json,
     read_push_stream_since,
 };
-use maint_protocol::strings::ERROR_CODE_MCP_NOT_FOUND;
+use maint_protocol::strings::{
+    ERROR_CODE_MCP_NOT_FOUND, MIME_APPLICATION_JSON, MIME_APPLICATION_NDJSON,
+    MIME_APPLICATION_SCHEMA_JSON, MIME_OPENMETRICS_UTF8, MIME_YAML,
+};
 use maint_protocol::{build_mcp_protocol_catalog_payload, parse_maint_resource_uri};
 
 use crate::PushRuntimeState;
@@ -51,7 +54,7 @@ pub(super) fn read_resource(
 
     match parsed.base {
         "maint://protocol/catalog" => Ok((
-            "application/json",
+            MIME_APPLICATION_JSON,
             to_compact_json(&build_mcp_protocol_catalog_payload("open_bus_t0", false))?,
         )),
         "maint://telemetry/discovery" | "maint://telemetry/endpoints" => {
@@ -62,7 +65,7 @@ pub(super) fn read_resource(
                 ));
             }
             Ok((
-                "application/json",
+                MIME_APPLICATION_JSON,
                 build_open_bus_discovery_json(main_dir, out_dir, cfg, live_ep, live_pipe),
             ))
         }
@@ -83,7 +86,7 @@ pub(super) fn read_resource(
                 ..Default::default()
             };
             let d = read_digest_cached_or_err(shared, &q, uri)?;
-            Ok(("application/json", to_compact_json(d.as_ref())?))
+            Ok((MIME_APPLICATION_JSON, to_compact_json(d.as_ref())?))
         }
         "maint://telemetry/series" => {
             if !cfg.enabled {
@@ -109,7 +112,7 @@ pub(super) fn read_resource(
                 series: &'a S,
             }
             Ok((
-                "application/json",
+                MIME_APPLICATION_JSON,
                 to_compact_json(&TelemetrySeriesResource {
                     ok: true,
                     schema_version: &d.schema_version,
@@ -128,7 +131,7 @@ pub(super) fn read_resource(
             let d = read_digest_cached_or_err(shared, &DigestWindowQuery::default(), uri)?;
             let push_stats = push_telemetry_snapshot();
             Ok((
-                "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                MIME_OPENMETRICS_UTF8,
                 render_openmetrics_1_0_with_push_stats(&d, &push_stats),
             ))
         }
@@ -141,7 +144,7 @@ pub(super) fn read_resource(
             }
             let d = read_digest_cached_or_err(shared, &DigestWindowQuery::default(), uri)?;
             Ok((
-                "application/json",
+                MIME_APPLICATION_JSON,
                 to_compact_json(&build_otlp_metrics_json(&d))?,
             ))
         }
@@ -171,7 +174,7 @@ pub(super) fn read_resource(
                     ndjson.push('\n');
                 }
             }
-            Ok(("application/x-ndjson", ndjson))
+            Ok((MIME_APPLICATION_NDJSON, ndjson))
         }
         "maint://telemetry/schema" => {
             if !cfg.enabled || !cfg.schema_discovery_enabled {
@@ -181,7 +184,7 @@ pub(super) fn read_resource(
                 ));
             }
             Ok((
-                "application/schema+json",
+                MIME_APPLICATION_SCHEMA_JSON,
                 TELEMETRY_JSON_SCHEMA_2020_12_STR.to_owned(),
             ))
         }
@@ -192,10 +195,10 @@ pub(super) fn read_resource(
                     "schema_discovery_disabled".to_owned(),
                 ));
             }
-            Ok(("application/yaml", build_telemetry_asyncapi_3_1()))
+            Ok((MIME_YAML, build_telemetry_asyncapi_3_1()))
         }
         "maint://runtime/daemons" => Ok((
-            "application/json",
+            MIME_APPLICATION_JSON,
             to_compact_json(
                 &maint_core::platform_ports()
                     .daemon_control
@@ -203,7 +206,7 @@ pub(super) fn read_resource(
             )?,
         )),
         "maint://config/capabilities" => Ok((
-            "application/json",
+            MIME_APPLICATION_JSON,
             to_compact_json(&build_capabilities_payload(&CapabilitiesInput {
                 main_dir,
                 out_dir,
@@ -214,11 +217,11 @@ pub(super) fn read_resource(
             }))?,
         )),
         "maint://config/domains" => Ok((
-            "application/json",
+            MIME_APPLICATION_JSON,
             to_compact_json(&build_config_domains_payload(main_dir, out_dir))?,
         )),
         "maint://logs/health" => Ok((
-            "application/json",
+            MIME_APPLICATION_JSON,
             to_compact_json(&maint_observe::logs::build_log_health_snapshot(
                 Some(out_dir),
                 main_dir,
@@ -246,7 +249,7 @@ pub(super) fn read_resource(
             let ledger = CachedJsonSessionProvider;
             let (payload, _) = query_telemetry_report(main_dir, out_dir, &req, None, &ledger)
                 .map_err(|e| (-32000, redact_text_cow(&e.to_string()).into_owned()))?;
-            Ok(("application/json", to_compact_json(&payload)?))
+            Ok((MIME_APPLICATION_JSON, to_compact_json(&payload)?))
         }
         "maint://reports/audit-latest" => {
             let p = OutPaths::new(out_dir).audit_latest_json();
@@ -256,7 +259,7 @@ pub(super) fn read_resource(
                     redact_text_cow(&e.to_string()).into_owned(),
                 )
             })?;
-            Ok(("application/json", raw))
+            Ok((MIME_APPLICATION_JSON, raw))
         }
         "maint://telemetry/otlp-logs" => {
             if !cfg.enabled {
@@ -266,7 +269,7 @@ pub(super) fn read_resource(
                 ));
             }
             Ok((
-                "application/json",
+                MIME_APPLICATION_JSON,
                 to_compact_json(&build_otlp_logs_json(out_dir, main_dir, 24, 100))?,
             ))
         }

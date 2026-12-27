@@ -154,7 +154,7 @@ pub fn run_manual_snapshot(
     let regime = audit_val
         .pointer("/baseline/memory/cacheRegime")
         .and_then(Value::as_str)
-        .unwrap_or("UNKNOWN");
+        .unwrap_or(maint_core::config::catalog::LABEL_UNKNOWN_UPPER);
     let used_gb = audit_val
         .pointer("/baseline/memory/usedGb")
         .and_then(Value::as_f64)

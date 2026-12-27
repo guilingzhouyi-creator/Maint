@@ -283,14 +283,24 @@ pub(crate) fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicB
                         if let Some(first_ev) = missed.first()
                             && first_ev.maintseq > sess.last_seq + 1
                         {
-                            let overrun_line = serde_json::json!({
-                                "specversion": "1.0",
-                                "type": "dev.maint.telemetry.overrun.v1",
-                                "expectedNextSeq": sess.last_seq + 1,
-                                "actualSeq": first_ev.maintseq,
-                                "ts": now_iso_utc(),
+                            #[derive(serde::Serialize)]
+                            #[serde(rename_all = "camelCase")]
+                            struct OverrunEvent {
+                                specversion: &'static str,
+                                #[serde(rename = "type")]
+                                event_type: &'static str,
+                                expected_next_seq: u64,
+                                actual_seq: u64,
+                                ts: String,
+                            }
+                            let overrun_line = serde_json::to_string(&OverrunEvent {
+                                specversion: "1.0",
+                                event_type: "dev.maint.telemetry.overrun.v1",
+                                expected_next_seq: sess.last_seq + 1,
+                                actual_seq: first_ev.maintseq,
+                                ts: now_iso_utc(),
                             })
-                            .to_string();
+                            .unwrap_or_default();
                             let _ = ps.try_push_to_client(cid, &overrun_line);
                         }
                         for ev in missed {
@@ -308,17 +318,6 @@ pub(crate) fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicB
             if let Ok(mut wake_gen) = shared.push_wake.0.lock() {
                 *wake_gen = wake_gen.wrapping_add(1);
                 shared.push_wake.1.notify_all();
-            }
-        } else if let Some(ref mut ps) = pipe_srv {
-            for cid in ps.poll_accept_all() {
-                let latest = shared.latest_seq.load(Ordering::Relaxed);
-                pipe_sessions.insert(
-                    cid,
-                    PipeClientSession {
-                        filter_types: Vec::new(),
-                        last_seq: latest,
-                    },
-                );
             }
         }
         let has_sse = shared.active_sse_clients.load(Ordering::Relaxed) > 0;

@@ -280,8 +280,8 @@ fn offline_pal_matchers_evaluate_aged_newest_and_versioned_dirs() {
     };
     let mut env = HostPathEnv::default();
     env.set_anchor(SemanticAnchor::UserHome, PathBuf::from(r"Z:\Users\dev"));
-    assert!(!should_activate_rule_detect(&gated_rule, &env, &|_| false));
-    assert!(should_activate_rule_detect(&gated_rule, &env, &|p| {
+    assert!(!should_activate_rule_detect(&gated_rule, &env, |_| false));
+    assert!(should_activate_rule_detect(&gated_rule, &env, |p| {
         p.ends_with("cfg.json")
     }));
 }
