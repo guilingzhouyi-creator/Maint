@@ -87,7 +87,7 @@ pub struct NetworkLogRotationCfg {
     pub keep_files: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DohGuardPolicyCfg {
     pub browser_registry_keys: Vec<String>,
@@ -191,7 +191,7 @@ impl DohGuardPolicyCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SupervisorPolicyCfg {
     pub bridge_exe_candidates: Vec<String>,

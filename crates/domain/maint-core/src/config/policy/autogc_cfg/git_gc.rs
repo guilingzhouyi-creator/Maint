@@ -31,7 +31,7 @@ pub(super) fn validate_safe_root_list(field: &str, roots: &[String]) -> Result<(
 }
 
 /// Opt-in configuration for single-pass `.git` repository bloat probes and safe maintenance.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct GitGcCfg {
     pub enabled: bool,

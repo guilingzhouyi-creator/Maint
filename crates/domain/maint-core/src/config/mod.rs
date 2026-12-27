@@ -1,5 +1,8 @@
 pub mod catalog;
 pub mod catalog_overrides;
+pub mod compact_de;
+mod compact_de_extra;
+mod compact_de_impls;
 pub mod governance_cfg;
 pub mod logging_cfg;
 pub mod network_cfg;

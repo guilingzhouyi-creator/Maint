@@ -7,7 +7,7 @@ pub use probe_isolation::{
 use super::*;
 
 /// Declarative dependency-coupled companion service supervisor managed by `maintd-user` and `maint companion`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompanionSupervisorSpec {
     pub id: String,

@@ -25,7 +25,7 @@ impl Default for LocaleTriplet {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct NetworkProfileCfg {
     pub enabled: bool,
@@ -75,6 +75,154 @@ pub struct NetworkProfileCfg {
     pub doh_policy: DohGuardPolicyCfg,
     pub supervisor_policy: SupervisorPolicyCfg,
     pub https_probe: HttpsProbeCfg,
+}
+
+impl NetworkProfileCfg {
+    pub(crate) fn from_json_map(
+        map: serde_json::Map<String, serde_json::Value>,
+    ) -> std::result::Result<Self, String> {
+        use crate::config::compact_de::{assign_field, assign_serde_field};
+        let mut out = Self::default();
+        for (k, v) in map {
+            match k.as_str() {
+                "enabled" => assign_field("enabled", &mut out.enabled, v)?,
+                "preset" => assign_field("preset", &mut out.preset, v)?,
+                "managed_by_user" => assign_field("managed_by_user", &mut out.managed_by_user, v)?,
+                "doh_guard_standalone" => {
+                    assign_field("doh_guard_standalone", &mut out.doh_guard_standalone, v)?
+                }
+                "auto_detect_proxy" => {
+                    assign_field("auto_detect_proxy", &mut out.auto_detect_proxy, v)?
+                }
+                "proxy_env_cascade" => {
+                    assign_field("proxy_env_cascade", &mut out.proxy_env_cascade, v)?
+                }
+                "timezone_cascade" => {
+                    assign_field("timezone_cascade", &mut out.timezone_cascade, v)?
+                }
+                "toolchain_tz_override" => {
+                    assign_field("toolchain_tz_override", &mut out.toolchain_tz_override, v)?
+                }
+                "dynamic_locale_from_exit" => assign_field(
+                    "dynamic_locale_from_exit",
+                    &mut out.dynamic_locale_from_exit,
+                    v,
+                )?,
+                "tz_switch_stabilize_sec" => assign_field(
+                    "tz_switch_stabilize_sec",
+                    &mut out.tz_switch_stabilize_sec,
+                    v,
+                )?,
+                "tz_switch_min_confirm_hits" => assign_field(
+                    "tz_switch_min_confirm_hits",
+                    &mut out.tz_switch_min_confirm_hits,
+                    v,
+                )?,
+                "tz_confirm_interval_sec" => assign_field(
+                    "tz_confirm_interval_sec",
+                    &mut out.tz_confirm_interval_sec,
+                    v,
+                )?,
+                "tz_flap_max_switches" => {
+                    assign_field("tz_flap_max_switches", &mut out.tz_flap_max_switches, v)?
+                }
+                "tz_flap_window_sec" => {
+                    assign_field("tz_flap_window_sec", &mut out.tz_flap_window_sec, v)?
+                }
+                "tz_flap_cooldown_sec" => {
+                    assign_field("tz_flap_cooldown_sec", &mut out.tz_flap_cooldown_sec, v)?
+                }
+                "proxy_root" => assign_field("proxy_root", &mut out.proxy_root, v)?,
+                "upstream_role" => assign_field("upstream_role", &mut out.upstream_role, v)?,
+                "bridge_role" => assign_field("bridge_role", &mut out.bridge_role, v)?,
+                "upstream_process_names" => {
+                    assign_field("upstream_process_names", &mut out.upstream_process_names, v)?
+                }
+                "bridge_process_names" => {
+                    assign_field("bridge_process_names", &mut out.bridge_process_names, v)?
+                }
+                "supervisor_mutex" => {
+                    assign_field("supervisor_mutex", &mut out.supervisor_mutex, v)?
+                }
+                "user_daemon_mutex" => {
+                    assign_field("user_daemon_mutex", &mut out.user_daemon_mutex, v)?
+                }
+                "tz_mutex" => assign_field("tz_mutex", &mut out.tz_mutex, v)?,
+                "user_wake_event" => assign_field("user_wake_event", &mut out.user_wake_event, v)?,
+                "user_stop_event" => assign_field("user_stop_event", &mut out.user_stop_event, v)?,
+                "sys_wake_event" => assign_field("sys_wake_event", &mut out.sys_wake_event, v)?,
+                "sys_stop_event" => assign_field("sys_stop_event", &mut out.sys_stop_event, v)?,
+                "sys_tz_sync_event" => {
+                    assign_field("sys_tz_sync_event", &mut out.sys_tz_sync_event, v)?
+                }
+                "supervisor_task_name" => {
+                    assign_field("supervisor_task_name", &mut out.supervisor_task_name, v)?
+                }
+                "wsl_proxy_script" => {
+                    assign_field("wsl_proxy_script", &mut out.wsl_proxy_script, v)?
+                }
+                "fallback_iana_tz" => {
+                    assign_field("fallback_iana_tz", &mut out.fallback_iana_tz, v)?
+                }
+                "geoip_endpoints" => assign_field("geoip_endpoints", &mut out.geoip_endpoints, v)?,
+                "geoip_timeout_ms" => {
+                    assign_field("geoip_timeout_ms", &mut out.geoip_timeout_ms, v)?
+                }
+                "probe_timeout_ms" => {
+                    assign_field("probe_timeout_ms", &mut out.probe_timeout_ms, v)?
+                }
+                "enable_location_service_for_tz" => assign_field(
+                    "enable_location_service_for_tz",
+                    &mut out.enable_location_service_for_tz,
+                    v,
+                )?,
+                "extra_tun_adapter_keywords" => assign_field(
+                    "extra_tun_adapter_keywords",
+                    &mut out.extra_tun_adapter_keywords,
+                    v,
+                )?,
+                "adapter_exclude_keywords" => assign_field(
+                    "adapter_exclude_keywords",
+                    &mut out.adapter_exclude_keywords,
+                    v,
+                )?,
+                "route_probe_ipv4" => {
+                    assign_field("route_probe_ipv4", &mut out.route_probe_ipv4, v)?
+                }
+                "cascade_node_options" => {
+                    assign_field("cascade_node_options", &mut out.cascade_node_options, v)?
+                }
+                "cascade_curlrc_files" => {
+                    assign_field("cascade_curlrc_files", &mut out.cascade_curlrc_files, v)?
+                }
+                "locale_up" => assign_serde_field("locale_up", &mut out.locale_up, v)?,
+                "locale_down" => assign_serde_field("locale_down", &mut out.locale_down, v)?,
+                "doh_defaults" => assign_serde_field("doh_defaults", &mut out.doh_defaults, v)?,
+                "http_client" => assign_serde_field("http_client", &mut out.http_client, v)?,
+                "doh_policy" => assign_field("doh_policy", &mut out.doh_policy, v)?,
+                "supervisor_policy" => {
+                    assign_field("supervisor_policy", &mut out.supervisor_policy, v)?
+                }
+                "https_probe" => assign_serde_field("https_probe", &mut out.https_probe, v)?,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl crate::config::compact_de::FromJsonVal for NetworkProfileCfg {
+    fn from_json_val(val: serde_json::Value) -> std::result::Result<Self, String> {
+        Self::from_json_map(crate::config::compact_de::expect_obj_map(val)?)
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkProfileCfg {
+    fn deserialize<D: serde::de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        crate::config::compact_de::deserialize_obj_with(deserializer, Self::from_json_map)
+    }
 }
 
 impl Default for NetworkProfileCfg {

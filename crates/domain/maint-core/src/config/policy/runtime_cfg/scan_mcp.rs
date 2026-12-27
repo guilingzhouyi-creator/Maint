@@ -91,7 +91,7 @@ impl Default for MemoryBridgeCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct AgentAdapterSpec {
     pub id: String,
@@ -122,7 +122,7 @@ pub struct AgentAdapterSpec {
     pub reclaim_rules: Vec<crate::config::session_cfg::SessionReclaimRuleSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct CustomCommandMeasureSpec {
     pub id: String,

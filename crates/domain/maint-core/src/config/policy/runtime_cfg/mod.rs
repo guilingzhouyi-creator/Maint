@@ -15,7 +15,7 @@ pub use scan_mcp::{
 use super::network_profile_cfg::non_empty_trimmed;
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct DaemonScheduleCfg {
     pub governor_interval_sec: u64,

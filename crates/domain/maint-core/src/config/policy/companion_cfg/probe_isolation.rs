@@ -1,7 +1,7 @@
 use super::*;
 
 /// Declarative HTTP + JSON semantic keep-alive probe attached to a [`CompanionSupervisorSpec`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompanionLivenessProbeSpec {
     pub id: String,
@@ -186,7 +186,7 @@ impl AppLogRetentionCfg {
 }
 
 /// Opt-in declarative source/config hot-reload watcher hosted inside `maintd-user`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompanionWatchReloadCfg {
     pub enabled: bool,

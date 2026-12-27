@@ -1,7 +1,7 @@
 use crate::error::{MaintError, Result};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct SessionAutoLifecycleCfg {
     pub enabled: bool,

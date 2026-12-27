@@ -27,11 +27,31 @@ impl<'de> Deserialize<'de> for OptToolArgsOwned {
             }
             fn visit_map<M: de::MapAccess<'de>>(
                 self,
-                map: M,
+                mut map: M,
             ) -> Result<OptToolArgsOwned, M::Error> {
-                Ok(OptToolArgsOwned(Some(ToolArgsOwned::deserialize(
-                    de::value::MapAccessDeserializer::new(map),
-                )?)))
+                let mut out = ToolArgsOwned::default();
+                while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "Path" => out.path = map.next_value()?,
+                        "AbsolutePath" => out.abs_path = map.next_value()?,
+                        "TypeName" => out.type_name = map.next_value()?,
+                        "ServerName" => out.server_name = map.next_value()?,
+                        "ToolName" => out.tool_name = map.next_value()?,
+                        "Arguments" => out.arguments = map.next_value()?,
+                        "CommandLine" => out.command_line = map.next_value()?,
+                        "queries" => out.queries = map.next_value()?,
+                        "edits" => out.edits = map.next_value()?,
+                        "commands" => out.commands = map.next_value()?,
+                        "paths" => out.paths = map.next_value()?,
+                        "outlines" => out.outlines = map.next_value()?,
+                        "slices" => out.slices = map.next_value()?,
+                        "lineRanges" => out.line_ranges = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(OptToolArgsOwned(Some(out)))
             }
             fn visit_none<E: de::Error>(self) -> Result<OptToolArgsOwned, E> {
                 Ok(OptToolArgsOwned(None))
@@ -54,22 +74,14 @@ impl<'de> Deserialize<'de> for OptToolArgsOwned {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Default)]
 struct ToolArgsOwned {
-    #[serde(rename = "Path")]
     path: Option<String>,
-    #[serde(rename = "AbsolutePath")]
     abs_path: Option<String>,
-    #[serde(rename = "TypeName")]
     type_name: Option<String>,
-    #[serde(rename = "ServerName")]
     server_name: Option<String>,
-    #[serde(rename = "ToolName")]
     tool_name: Option<String>,
-    #[serde(rename = "Arguments")]
     arguments: Option<ArgumentsHint>,
-    #[serde(rename = "CommandLine")]
     command_line: Option<String>,
     queries: Option<SeqCount>,
     edits: Option<SeqCount>,
@@ -77,7 +89,6 @@ struct ToolArgsOwned {
     paths: Option<SeqCount>,
     outlines: Option<SeqCount>,
     slices: Option<SeqCount>,
-    #[serde(rename = "lineRanges")]
     line_ranges: Option<SeqCount>,
 }
 

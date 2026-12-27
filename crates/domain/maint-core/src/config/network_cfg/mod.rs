@@ -144,7 +144,7 @@ pub struct ClientPortBinding {
     pub alt_query: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct PortsConfig {
     pub schema: u32,

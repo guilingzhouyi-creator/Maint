@@ -1,12 +1,12 @@
 use super::types::{
     HostAnchorTable, PathOriginSpec, RuleMatcherSpec, SemanticAnchor, ZONE_CACHES_BLINDSPOT,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Unified declarative probe + safe remediation rule specification.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(default)]
 pub struct RegisteredRuleSpec {
     pub id: String,

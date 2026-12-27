@@ -267,7 +267,7 @@ pub enum RuleMatcherSpec {
 }
 
 /// Declarative user/agent-registered AutoGC path rule evaluated alongside built-in DevDrive/toolchain scanners.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(default)]
 pub struct AutoGcPathRuleSpec {
     pub id: String,

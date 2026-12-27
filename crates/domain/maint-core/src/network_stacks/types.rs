@@ -91,7 +91,7 @@ pub enum ProfileTargetKind {
     PbProfile,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct NetworkStackSpec {
     pub id: String,
