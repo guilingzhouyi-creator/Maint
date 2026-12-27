@@ -109,7 +109,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     /// Render a zero-write `[DRAFT]` preview diff for an operator-triggered `Ctrl+P` invocation.
-    #[cfg_attr(target_os = "none", inline(never))]
     pub fn render_preview_diff_notice(&mut self, verb: &str, mode_label: &str) {
         let mut b = [0u8; 96];
         let mut p = copy_ascii_at(&mut b, 0, "[DRAFT] ~ ");
@@ -164,9 +163,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                                 usize::from(lay.width_px),
                                 b'-',
                             );
+                            if lay.used_sub_pixel_text_only {
+                                p = copy_ascii_at(&mut b, p, " (<1px used)");
+                            }
                             (str_from_fixed(&b, p), PAL_TOK_COMMAND)
                         }
-                        Err(_) => ("POOL BAR omitted", PAL_TOK_ERROR),
+                        Err(_) => ("POOL BAR omitted (mismatch)", PAL_TOK_ERROR),
                     };
                 self.push_status_line(msg, fg);
             }

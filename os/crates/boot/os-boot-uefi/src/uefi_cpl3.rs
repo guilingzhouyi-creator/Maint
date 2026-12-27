@@ -436,6 +436,7 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
 // ALLOW_REASON: zero-heap UEFI boot staging passes scalar descriptors directly to avoid code duplication.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+// SAFETY: Caller passes valid pre-ExitBootServices `bs` pointer and verified `Elf64ParsedImage`.
 unsafe fn stage_template_image(
     bs: *mut EfiBootServices,
     image_id: u16,
