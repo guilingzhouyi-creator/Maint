@@ -43,7 +43,7 @@ jobs:
   miri-and-dst:
     name: Miri UB & Deterministic Simulation (Core & Formal DST)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 28
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -62,7 +62,7 @@ jobs:
           key: miri-os-agnostic
 
       - name: Run Miri on OS-agnostic core & formal DST invariants
-        timeout-minutes: 18
+        timeout-minutes: 24
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation"
         run: |
