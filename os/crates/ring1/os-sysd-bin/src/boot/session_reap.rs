@@ -6,6 +6,7 @@ use os_abi::client_mailbox::{
 };
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::display_abi::DirtyRect;
+use os_abi::error::KernelErrorCode;
 use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
 use os_abi::ports::LogSeverity;
 use os_svc_procmgr::SessionExitDirective;
@@ -18,12 +19,37 @@ use crate::SysdRuntimeState;
 impl SysdRuntimeState {
     #[cold]
     #[inline(never)]
-    pub(crate) fn terminate_and_reap_console_slot(&mut self, cidx: usize, exit_code: u16) -> u64 {
+    pub(crate) fn terminate_and_reap_console_slot(
+        &mut self,
+        cidx: usize,
+        exit_code: u16,
+    ) -> Option<u64> {
         let c = self.session.consoles[cidx];
         let _ = sys_proc_terminate_slot(c.slot_idx, exit_code);
-        let (_, freed) = self.reap_single_slot(c.slot_idx, c.pid, c.generation);
-        self.session.clear_console_slot(cidx);
-        freed
+        match self.reap_single_slot(c.slot_idx, c.pid, c.generation) {
+            Ok((_, freed)) => {
+                self.session.clear_console_slot(cidx);
+                Some(freed)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Record a `ReapFailedQuarantine` diagnostic across all 3 structured lifecycle sinks.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn emit_reap_quarantine_fault(&mut self, slot_idx: u16, pid: u16, generation: u32) {
+        self.emit_lifecycle_event(
+            crate::storage::lifecycle_log::pack_lifecycle_evt(
+                OpDagKind::ProcReap,
+                OpDagEdge::Faulted,
+                LogSeverity::Error,
+                LifecycleFailureReason::ReapFailedQuarantine as u16,
+            ),
+            (u32::from(slot_idx) << 16) | u32::from(pid),
+            u64::from(generation),
+            user_monotonic_ticks(),
+        );
     }
 
     #[cold]
@@ -33,45 +59,32 @@ impl SysdRuntimeState {
         slot_idx: u16,
         pid: u16,
         generation: u32,
-    ) -> (Option<DirtyRect>, u64) {
+    ) -> Result<(Option<DirtyRect>, u64), KernelErrorCode> {
+        let freed = sys_proc_reap_slot(slot_idx, generation);
+        let ok = freed != u64::MAX;
+        let _ = self
+            .activation
+            .release_and_reap_by_owner_gen(u32::from(pid), generation, ok);
+        if !ok {
+            self.emit_reap_quarantine_fault(slot_idx, pid, generation);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
         if slot_idx < 16 {
             self.mapped_secondary_slots_mask &= !(1u16 << slot_idx);
         }
         self.watchdog.remove_client(slot_idx);
         let exposed = self.compositor.scene_mut().remove_layers_by_pid(pid);
         let (_, surf_pg) = self.partitions.remove_partitions_by_pid(pid);
-        let freed = sys_proc_reap_slot(slot_idx, generation);
-        let _ = self.activation.release_and_reap_by_owner_gen(
-            u32::from(pid),
-            generation,
-            freed != u64::MAX,
+        self.session.record_pages_reclaimed(freed);
+        let vspace_pg = (freed as u16).saturating_sub(surf_pg.saturating_add(16));
+        os_abi::ports::RenderBufferGcPort::record_surface_reclaim(
+            &mut self.partitions,
+            slot_idx,
+            surf_pg,
+            16,
+            vspace_pg,
         );
-        let reclaimed_pg = if freed != u64::MAX {
-            self.session.record_pages_reclaimed(freed);
-            let vspace_pg = (freed as u16).saturating_sub(surf_pg.saturating_add(16));
-            os_abi::ports::RenderBufferGcPort::record_surface_reclaim(
-                &mut self.partitions,
-                slot_idx,
-                surf_pg,
-                16,
-                vspace_pg,
-            );
-            freed
-        } else {
-            self.emit_lifecycle_event(
-                crate::storage::lifecycle_log::pack_lifecycle_evt(
-                    OpDagKind::ProcReap,
-                    OpDagEdge::Faulted,
-                    LogSeverity::Error,
-                    LifecycleFailureReason::ReapFailedQuarantine as u16,
-                ),
-                (u32::from(slot_idx) << 16) | u32::from(pid),
-                u64::from(generation),
-                user_monotonic_ticks(),
-            );
-            0
-        };
-        (exposed, reclaimed_pg)
+        Ok((exposed, freed))
     }
 
     /// Authoritative full GC when any Ring 2 process exits, faults, or hits Watchdog L3.
@@ -80,7 +93,7 @@ impl SysdRuntimeState {
     pub(crate) fn reap_exited_client(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         exited_pid: u16,
     ) {
         self.release_t2_modal_layer(portal, hdr);
@@ -94,7 +107,9 @@ impl SysdRuntimeState {
                 desktop_pid,
             } => {
                 self.sync_session_mirror(portal);
-                let (exposed, freed) = self.reap_single_slot(slot_idx, pid, generation);
+                let (exposed, freed) = self
+                    .reap_single_slot(slot_idx, pid, generation)
+                    .unwrap_or((None, 0));
                 let _ = self.emit_trace_packed(
                     crate::storage::trace_sink::trace_meta(
                         os_abi::trace_log::TraceEventKind::ProcReap,
@@ -164,7 +179,7 @@ impl SysdRuntimeState {
     fn respawn_system_console(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
     ) {
         self.publish_compositor_leases(portal, false);
         let _ = self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_CONSOLE, false, 0);

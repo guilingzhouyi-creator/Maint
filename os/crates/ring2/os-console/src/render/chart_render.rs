@@ -151,18 +151,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 find_kv_u64(table, b"pool_used_bytes"),
                 find_kv_u64(table, b"pool_free_bytes"),
             ) {
+                let avail_w = self.grid.visible_cols.saturating_sub(24).min(40);
                 let mut b = [0u8; 72];
-                let (msg, fg) = match PoolBarLayout::compute(t, u, f, 40) {
-                    Ok(lay) => {
-                        let mut p = copy_ascii_at(&mut b, 0, "POOL ");
-                        p = write_bar_ascii(&mut b, p, usize::from(lay.used_edge_px), 40, b'-');
-                        if lay.used_sub_pixel_text_only {
-                            p = copy_ascii_at(&mut b, p, " (<1px used)");
+                let (msg, fg) =
+                    match PoolBarLayout::compute(t, u, f, if avail_w < 8 { 0 } else { avail_w }) {
+                        Ok(lay) => {
+                            let mut p = copy_ascii_at(&mut b, 0, "POOL ");
+                            p = write_bar_ascii(
+                                &mut b,
+                                p,
+                                usize::from(lay.used_edge_px),
+                                usize::from(lay.width_px),
+                                b'-',
+                            );
+                            (str_from_fixed(&b, p), PAL_TOK_COMMAND)
                         }
-                        (str_from_fixed(&b, p), PAL_TOK_COMMAND)
-                    }
-                    Err(_) => ("POOL BAR omitted (mismatch)", PAL_TOK_ERROR),
-                };
+                        Err(_) => ("POOL BAR omitted", PAL_TOK_ERROR),
+                    };
                 self.push_status_line(msg, fg);
             }
             return;
@@ -196,9 +201,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                     max_b = max_b.max(b);
                 }
             }
-            let _ = self
+            if !self
                 .proc_sel_guard
-                .apply_snapshot(self.active_req_seq, &live_pids[..live_n]);
+                .apply_snapshot(self.active_req_seq, &live_pids[..live_n])
+            {
+                return;
+            }
             if max_b == 0 {
                 return;
             }

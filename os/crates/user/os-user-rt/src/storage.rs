@@ -25,6 +25,7 @@ pub struct StorageListQuery {
     pub cursor: u32,
     pub limit: u16,
     pub purpose_filter: u16,
+    pub expected_epoch: u32,
 }
 
 impl StorageListQuery {
@@ -33,6 +34,7 @@ impl StorageListQuery {
         cursor: 0,
         limit: 16,
         purpose_filter: 0,
+        expected_epoch: 0,
     };
 }
 
@@ -102,6 +104,9 @@ pub fn list_entries_page<R>(
     w.write_scalar(3, IdlPrimitiveType::U16, u64::from(q.limit.clamp(1, 24)))?;
     if q.purpose_filter != 0 {
         w.write_scalar(4, IdlPrimitiveType::U16, u64::from(q.purpose_filter))?;
+    }
+    if q.expected_epoch != 0 {
+        w.write_scalar(6, IdlPrimitiveType::U32, u64::from(q.expected_epoch))?;
     }
     let len = w.bytes_written();
     let spec = IdlCallSpec {

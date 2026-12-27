@@ -146,7 +146,12 @@ fn flush_sysd_tlb_now(sysd_pml4: u64, pcid_enabled: bool) {
 
 #[cold]
 #[inline(never)]
-fn cleanup_ledger(lc: &mut ProcLifecycleState, sysd_pml4: u64, slot_idx: usize) -> usize {
+fn reclaim_slot_alias_and_ledger(
+    st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
+    lc: &mut ProcLifecycleState,
+    slot_idx: usize,
+) -> usize {
+    let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
     let hhdm = mem_domain::hhdm_offset();
     let ledger = &mut lc.ledgers[slot_idx];
     unmap_ring1_client_portal(
@@ -155,6 +160,8 @@ fn cleanup_ledger(lc: &mut ProcLifecycleState, sysd_pml4: u64, slot_idx: usize) 
         ledger.ring1_portal_va,
         usize::from(ledger.ring1_portal_pages),
     );
+    st.flush_slot_mask |= 1u64 << (SLOT_SYSD as u32);
+    flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
     let acc = HhdmLedgerAccess(hhdm);
     ledger.drain_all_chained(&acc, mem_domain::free_and_scrub_frame_for)
 }
@@ -209,6 +216,9 @@ fn spawn_from_image(
         Ok(f)
     };
     let mut sysd_pt_alloc = crate::drivers::vtd_blk::alloc_kernel_frame;
+    let pid = lc.next_pid.max(DYNAMIC_USER_PID_BASE);
+    lc.next_pid = pid.wrapping_add(1).max(DYNAMIC_USER_PID_BASE);
+    let priv_hhdm_va = hhdm.wrapping_add(priv_base.0);
     let Some((pml4, stack_top, instance_gen)) = spawn_user_image_vspace(
         hhdm,
         st.kernel_pml4_phys,
@@ -226,13 +236,11 @@ fn spawn_from_image(
         st.exit_latch
             .arm_slot_generation(slot_idx)
             .map(|g| (p, s, g))
-    }) else {
-        let _ = cleanup_ledger(lc, sysd_pml4, slot_idx);
+    })
+    .filter(|_| console_bridge::register_client_portal(pid, priv_hhdm_va)) else {
+        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
         return u64::MAX;
     };
-    let pid = lc.next_pid.max(DYNAMIC_USER_PID_BASE);
-    lc.next_pid = pid.wrapping_add(1).max(DYNAMIC_USER_PID_BASE);
-    let priv_hhdm_va = hhdm.wrapping_add(priv_base.0);
     let client_va = priv_hhdm_va.wrapping_sub(CLIENT_PORTAL_PRIV_BASE_OFFSET);
     let win_rect = DirtyRect {
         x: frame.r10 as u16,
@@ -283,7 +291,6 @@ fn spawn_from_image(
     write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
     st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
-    let _ = console_bridge::register_client_portal(pid, priv_hhdm_va);
     demand_paging::register_user_scratch_vma(slot_idx, dom);
     mem_domain::track_slot_lifecycle(
         slot_idx,
@@ -338,11 +345,8 @@ pub fn handle_proc_lifecycle_op(
                 return u64::MAX;
             };
             crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, reaped_pid);
-            let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
-            let freed = cleanup_ledger(lc, sysd_pml4, slot_idx);
+            let freed = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
             mem_domain::track_slot_lifecycle(slot_idx, 0, 0);
-            st.flush_slot_mask |= 1u64 << (SLOT_SYSD as u32);
-            flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
             console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Reap);
             (freed as u64, Some(os_abi::op_dag::OpDagKind::ProcReap))
         }

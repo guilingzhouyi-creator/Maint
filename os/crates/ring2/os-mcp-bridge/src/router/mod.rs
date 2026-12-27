@@ -172,15 +172,13 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
             METHOD_TOOLS_LIST => {
                 self.session.require_ready()?;
                 let params = parse_tools_list_params(req.params.as_ref())?;
-                let (mut all, view_epoch) = self.snapshot_tools_and_epoch()?;
+                let (all, view_epoch) = self.snapshot_tools_and_epoch()?;
                 let offset = parse_bound_cursor(
                     params.cursor.as_deref(),
                     self.session_badge,
                     view_epoch,
                     't',
                 )?;
-                all.extend(tool_call::reserved_tools());
-                all.sort_by(|a, b| a.0.cmp(&b.0));
                 paginate_tools(&all, offset, self.session_badge, view_epoch)
             }
             METHOD_TOOLS_CALL => {
@@ -256,13 +254,21 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
             )),
         }
     }
-    /// Capture a single immutable snapshot of dynamic registry tools and compute the
-    /// matching cursor `view_epoch` (fail-closed on strict schema serialization failure).
+    /// Capture a single immutable snapshot of ALL visible tools (dynamic + reserved),
+    /// reject duplicate/colliding names fail-closed, and compute the matching cursor `view_epoch`.
     fn snapshot_tools_and_epoch(
         &self,
     ) -> Result<(Vec<(String, crate::ToolSpec)>, u64), ProtoError> {
         let mut raw = self.registry.list_tools_all();
-        raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        raw.extend(tool_call::reserved_tools());
+        raw.sort_by(|a, b| a.0.cmp(&b.0));
+        for pair in raw.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(ProtoError::Kernel(
+                    os_abi::error::KernelErrorCode::ProviderConflict,
+                ));
+            }
+        }
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let feed = |state: &mut u64, bytes: &[u8]| {
             *state ^= bytes.len() as u64;

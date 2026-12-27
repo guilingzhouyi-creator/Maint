@@ -14,11 +14,10 @@ impl SysdRuntimeState {
     /// - Tier 2 (`lvl == 2`, High): compaction + advisory `MAILBOX_EVENT_MEM_TRIM` to Ring 2 clients.
     /// - Tier 3 (`lvl >= 3`, Critical): critical compaction + orphan sweep + leak victim reap + log.
     #[cold]
-    #[inline(never)]
     pub fn handle_memory_pressure(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         lvl: u8,
         now_tick: u64,
     ) {

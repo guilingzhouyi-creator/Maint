@@ -328,12 +328,13 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         }
     }
 
-    /// Orderly unmount matching an exact namespace target ID for `session_id`, returning `volume_id`.
+    /// Orderly unmount matching an exact namespace target ID for `session_id`, returning
+    /// `(volume_id, was_read_write)`.
     pub fn unmount_by_target(
         &mut self,
         target_ns_id: u64,
         session_id: u32,
-    ) -> Result<u64, KernelErrorCode> {
+    ) -> Result<(u64, bool), KernelErrorCode> {
         let Some(m) = self
             .mounts
             .iter_mut()
@@ -349,9 +350,10 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             return Err(KernelErrorCode::BackpressureFull);
         }
         let vol_id = m.volume_ref.resource_id;
+        let was_rw = m.mode == MountAccessMode::ReadWrite;
         *m = ActiveMount::empty();
         self.ns_version = self.ns_version.saturating_add(1);
-        Ok(vol_id)
+        Ok((vol_id, was_rw))
     }
 
     /// Zero-copy visitor over active mounts (`ns.mounts.stat`).

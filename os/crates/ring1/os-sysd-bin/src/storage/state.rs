@@ -46,6 +46,8 @@ pub struct SysdStorageState {
     pub snapshot_count: u32,
     pub r1_reclaimable_bytes: u64,
     pub pending_op: PendingBlkOp,
+    pub last_flush_err: u16,
+    pub pending_flush_failed: bool,
     pub pending_watch_kind: u8,
     pub pending_watch_vol: u16,
     pub pending_watch_parent: u64,
@@ -71,6 +73,8 @@ impl SysdStorageState {
         snapshot_count: 0,
         r1_reclaimable_bytes: 0,
         pending_op: PendingBlkOp::None,
+        last_flush_err: 0,
+        pending_flush_failed: false,
         pending_watch_kind: 0,
         pending_watch_vol: 0,
         pending_watch_parent: 0,
@@ -345,6 +349,17 @@ impl SysdStorageState {
         self.sync_online_blk0(cap, live, ep);
     }
 
+    /// Record the outcome of an explicit block flush so Ring 1 propagates failures instead of swallowing them.
+    pub fn record_flush_result(&mut self, res: Result<(), os_abi::error::KernelErrorCode>) {
+        match res {
+            Ok(()) => self.last_flush_err = 0,
+            Err(e) => {
+                self.last_flush_err = e.as_u16().max(1);
+                self.pending_flush_failed = true;
+            }
+        }
+    }
+
     /// Execute any deferred real `BLKDRV.ELF` sector flush or durable CoW object/journal write.
     #[inline(never)]
     pub fn drain_pending_blk_op(&mut self, portal: &mut Ring1PortalView) {
@@ -359,27 +374,30 @@ impl SysdStorageState {
             return;
         }
         let mut h = self.blk_handle;
+        let mut flush_res = Err(os_abi::error::KernelErrorCode::InvalidTransfer);
         let sync_needed = h
             .with_port(portal, |blk| match op {
                 PendingBlkOp::None => false,
                 PendingBlkOp::FlushBlk0 | PendingBlkOp::PersistCatalogJournal => {
                     self.persist_journal_on_blk(blk);
                     if matches!(op, PendingBlkOp::FlushBlk0) {
-                        let _ = blk.flush();
+                        flush_res = blk.flush();
                     }
                     false
                 }
                 PendingBlkOp::PersistObject { entry_id, slot_idx } => {
                     let idx = usize::from(slot_idx).min(INLINE_OBJ_SLOTS - 1);
                     let len = usize::from(self.obj_cache_lens[idx]).min(INLINE_OBJ_MAX_BYTES);
-                    if self.obj_cache_ids[idx] != entry_id || len == 0 {
-                        return false;
-                    }
-                    let obj_id = USER_OBJECT_ID_BASE | (entry_id & 0xFFFF_FFFF);
-                    let ok = self
-                        .blk_store
-                        .put_durable_object(blk, obj_id, &self.obj_cache_data[idx][..len])
-                        .is_ok();
+                    let ok = self.obj_cache_ids[idx] == entry_id
+                        && len != 0
+                        && self
+                            .blk_store
+                            .put_durable_object(
+                                blk,
+                                USER_OBJECT_ID_BASE | (entry_id & 0xFFFF_FFFF),
+                                &self.obj_cache_data[idx][..len],
+                            )
+                            .is_ok();
                     if ok {
                         self.growth_ledger.record_io(
                             u32::from(DOMAIN_STORAGE),
@@ -395,14 +413,20 @@ impl SysdStorageState {
                 PendingBlkOp::PersistSnapshot(snap_id) => {
                     let mut tag = [0u8; 32];
                     let s = fmt_prefixed_u64(&mut tag, "COW-SNAP-", u64::from(snap_id));
-                    let obj_id = SNAPSHOT_OBJECT_ID_BASE | u64::from(snap_id);
                     self.blk_store
-                        .put_durable_object(blk, obj_id, s.as_bytes())
+                        .put_durable_object(
+                            blk,
+                            SNAPSHOT_OBJECT_ID_BASE | u64::from(snap_id),
+                            s.as_bytes(),
+                        )
                         .is_ok()
                 }
             })
             .unwrap_or(false);
         self.blk_handle = h;
+        if matches!(op, PendingBlkOp::FlushBlk0) {
+            self.record_flush_result(flush_res);
+        }
         if sync_needed {
             self.sync_blk0_from_live();
         }

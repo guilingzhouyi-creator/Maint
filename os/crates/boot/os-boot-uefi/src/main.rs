@@ -28,7 +28,6 @@ mod uefi_runtime {
 
     use os_abi::arch_port::PagePerms;
     use os_abi::boot::{BootRingTable, MemoryMapEntry};
-    use os_abi::boot_handoff::normalize_memory_map;
     use os_abi::boot_image_catalog::BootImageCatalog;
     use os_abi::boot_info::{FirmwareAttest, KernelBootInfo};
     use os_abi::compositor_abi::InitUserProcessDesc;
@@ -40,8 +39,8 @@ mod uefi_runtime {
 
     use super::uefi_cpl3::{map_parsed_elf_segments, stage_multi_cpl3_bundle};
     use super::uefi_fs::{
-        EfiSystemTable, alloc_zeroed_pages, fetch_memmap_and_exit_boot_services, find_acpi20_rsdp,
-        load_kernel_elf_from_esp, read_boot_mode_cfg,
+        EfiBootServices, EfiSystemTable, alloc_zeroed_pages, fetch_memmap_and_exit_boot_services,
+        find_acpi20_rsdp, load_kernel_elf_from_esp, read_boot_mode_cfg,
     };
     use super::uefi_gop::{acquire_uefi_gop, map_framebuffer_wc, stage_and_map_cpl3_selftest};
     use super::uefi_trampoline::{PhysPoolFrameSink, switch_cr3_and_jump_higher_half};
@@ -118,28 +117,30 @@ mod uefi_runtime {
 
         // 2. Allocate compact physical page-table pool (`KERN_BOOT_PT_POOL_PAGES = 64` = 256 KiB),
         //    stack, boot_info page, scratch memmap, and trampoline.
+        #[inline(never)]
+        // SAFETY: Caller supplies valid `bs` before `ExitBootServices`.
+        unsafe fn alloc_or_fail(
+            serial: &Uart16550,
+            bs: *mut EfiBootServices,
+            pages: usize,
+            exec: bool,
+        ) -> u64 {
+            // SAFETY: Pre-ExitBootServices page allocation.
+            match unsafe { alloc_zeroed_pages(bs, pages, exec) } {
+                Ok(p) => p,
+                Err(_) => fail_tag(serial, KERN_TAG_BOOT_ERR_ALLOC, KERN_EXIT_CODE_ALLOC_FAIL),
+            }
+        }
         // SAFETY: All allocations occur cleanly before `ExitBootServices`.
-        let Ok(pt_pool_phys) = (unsafe { alloc_zeroed_pages(bs, KERN_BOOT_PT_POOL_PAGES, false) })
-        else {
-            fail_tag(&serial, KERN_TAG_BOOT_ERR_ALLOC, KERN_EXIT_CODE_ALLOC_FAIL);
-        };
+        let pt_pool_phys = unsafe { alloc_or_fail(&serial, bs, KERN_BOOT_PT_POOL_PAGES, false) };
         // SAFETY: Allocate higher-half kernel stack pages.
-        let Ok(stack_phys) = (unsafe { alloc_zeroed_pages(bs, KERN_KERNEL_STACK_PAGES, false) })
-        else {
-            fail_tag(&serial, KERN_TAG_BOOT_ERR_ALLOC, KERN_EXIT_CODE_ALLOC_FAIL);
-        };
+        let stack_phys = unsafe { alloc_or_fail(&serial, bs, KERN_KERNEL_STACK_PAGES, false) };
         // SAFETY: Allocate 1 page holding `KernelBootInfo` + `FirmwareAttest`.
-        let Ok(boot_info_phys) = (unsafe { alloc_zeroed_pages(bs, 1, false) }) else {
-            fail_tag(&serial, KERN_TAG_BOOT_ERR_ALLOC, KERN_EXIT_CODE_ALLOC_FAIL);
-        };
+        let boot_info_phys = unsafe { alloc_or_fail(&serial, bs, 1, false) };
         // SAFETY: Allocate 4 pages for UEFI `GetMemoryMap` scratch buffer.
-        let Ok(mm_scratch_phys) = (unsafe { alloc_zeroed_pages(bs, 4, false) }) else {
-            fail_tag(&serial, KERN_TAG_BOOT_ERR_ALLOC, KERN_EXIT_CODE_ALLOC_FAIL);
-        };
+        let mm_scratch_phys = unsafe { alloc_or_fail(&serial, bs, 4, false) };
         // SAFETY: Allocate 1 executable `EFI_LOADER_CODE` page for CR3 switch trampoline.
-        let Ok(tramp_phys) = (unsafe { alloc_zeroed_pages(bs, 1, true) }) else {
-            fail_tag(&serial, KERN_TAG_BOOT_ERR_ALLOC, KERN_EXIT_CODE_ALLOC_FAIL);
-        };
+        let tramp_phys = unsafe { alloc_or_fail(&serial, bs, 1, true) };
 
         // 3. Copy ELF `PT_LOAD` segments into dedicated 4 KiB frames and build strict W^X PML4.
         let mut sink = PhysPoolFrameSink::new(pt_pool_phys, KERN_BOOT_PT_POOL_PAGES);
@@ -251,21 +252,21 @@ mod uefi_runtime {
             reserved0: 0,
             entry_crc32c: 0,
             reserved1: [0; 24],
-        }; 64];
-        // SAFETY: Final BootServices call using pre-allocated 16 KiB `mm_scratch_phys`.
-        let Ok(raw_count) = (unsafe {
+        }; 192];
+        let mut norm_mm = raw_mm;
+        // SAFETY: Pre-validates raw + normalized memory map before final `ExitBootServices`.
+        let Ok(norm_count) = (unsafe {
             fetch_memmap_and_exit_boot_services(
                 image_handle,
                 bs,
                 mm_scratch_phys,
                 4 * ABI_PAGE_BYTES,
                 &mut raw_mm,
+                &mut norm_mm,
             )
         }) else {
             fail_tag(&serial, KERN_TAG_BOOT_ERR_EXIT, KERN_EXIT_CODE_EXIT_BS_FAIL);
         };
-        let mut norm_mm = raw_mm;
-        let norm_count = normalize_memory_map(&raw_mm[..raw_count], &mut norm_mm).unwrap_or(1);
 
         // 5. Seal `FirmwareAttest` & `KernelBootInfo` inside `boot_info_phys`.
         let policy_sha = sha256(KERN_UEFI_DEFAULT_POLICY_LABEL);

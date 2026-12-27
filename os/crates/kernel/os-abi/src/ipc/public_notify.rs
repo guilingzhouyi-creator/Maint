@@ -24,6 +24,7 @@ pub enum PublicNotificationKind {
     JobCompleted = 2,
     StoragePersisted = 3,
     DeviceEvent = 4,
+    StorageError = 5,
 }
 
 impl PublicNotificationKind {
@@ -34,6 +35,7 @@ impl PublicNotificationKind {
             2 => Self::JobCompleted,
             3 => Self::StoragePersisted,
             4 => Self::DeviceEvent,
+            5 => Self::StorageError,
             _ => Self::Info,
         }
     }
@@ -46,6 +48,7 @@ impl PublicNotificationKind {
             Self::JobCompleted => "job-done",
             Self::StoragePersisted => "persisted",
             Self::DeviceEvent => "device",
+            Self::StorageError => "storage-err",
         }
     }
 }

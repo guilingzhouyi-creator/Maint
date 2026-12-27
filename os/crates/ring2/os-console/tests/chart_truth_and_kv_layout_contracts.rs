@@ -78,7 +78,14 @@ fn proc_list_commit_bars_selection_guard_and_compositor_stats_truth() {
     assert!(tiny.sub_pixel_text_only);
 
     let mut sel = ProcSelectionGuard::ZERO;
+    assert!(!sel.actionable());
+    sel.select(5, 0);
+    assert!(
+        !sel.actionable(),
+        "gen=0 view-only selection must not be actionable"
+    );
     sel.select(5, 10);
+    assert!(sel.actionable());
     assert!(sel.apply_snapshot(2, &[(5, 10), (6, 1)]));
     assert_eq!(sel.selected_pid, 5);
     // Out-of-order stale reply dropped without changing selection.
@@ -87,6 +94,7 @@ fn proc_list_commit_bars_selection_guard_and_compositor_stats_truth() {
     // Same PID respawned with new generation clears stale selection.
     assert!(sel.apply_snapshot(3, &[(5, 11)]));
     assert_eq!(sel.selected_pid, 0);
+    assert!(!sel.actionable());
 
     let mut st = CompositorStatsTruth {
         epoch: 1,

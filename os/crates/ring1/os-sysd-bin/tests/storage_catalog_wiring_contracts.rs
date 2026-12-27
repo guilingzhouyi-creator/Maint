@@ -184,12 +184,17 @@ fn s2_storage_list_pagination_and_stat_with_tree_aggregation() {
     assert_eq!(tt.table.rows[1][2], IdlCell::text("volumes"));
     assert_eq!(tt.table.rows[2][2], IdlCell::text("snapshots"));
 
-    // Cursor pagination: offset=1, limit=1 returns strictly `volumes`.
-    let mut wire = [0u8; 48];
+    // Cursor pagination: offset=1, limit=1 with matching expected-epoch returns strictly `volumes`.
+    let ep = state.storage.catalog.catalog_epoch();
+    let mut wire = [0u8; 64];
     let mut w = IdlWireWriter::new(&mut wire);
     assert!(w.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
     assert!(w.write_scalar(2, IdlPrimitiveType::U32, 1).is_ok());
     assert!(w.write_scalar(3, IdlPrimitiveType::U16, 1).is_ok());
+    assert!(
+        w.write_scalar(6, IdlPrimitiveType::U32, u64::from(ep))
+            .is_ok()
+    );
     let len = w.bytes_written();
     let req_page = build_req(&state, 2, OP_STORAGE_LIST, 0, &wire[..len]);
     assert!(state.dispatch_request(

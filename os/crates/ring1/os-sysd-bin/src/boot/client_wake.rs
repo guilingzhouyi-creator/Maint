@@ -3,9 +3,10 @@
 
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::{CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW};
-use os_abi::constants::DOMAIN_GOV;
+use os_abi::constants::{DOMAIN_GOV, DOMAIN_STORAGE};
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness};
+use os_abi::ports::{EventLogSinkPort, LogSeverity};
 use os_abi::stream_abi::STREAM_FLAG_RERENDER_EPOCH;
 use os_user_rt::Ring1PortalView;
 
@@ -19,9 +20,9 @@ impl SysdRuntimeState {
     pub(crate) fn handle_client_idl_wake(
         &mut self,
         primary_portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
-        peer: AuthenticatedPeer,
-        status: KernelFastStatusSnapshot,
+        hdr: &ConsoleShmPortalHeader,
+        peer: &AuthenticatedPeer,
+        status: &KernelFastStatusSnapshot,
         now_tick: u64,
         selfcheck_mode: bool,
         selfcheck_watchdog_injected: &mut bool,
@@ -31,12 +32,13 @@ impl SysdRuntimeState {
         };
         let (caller_slot, caller_gen) = (c.slot_idx, c.generation);
         let mut dyn_view = None;
-        let Some(req) = self
-            .open_client_portal(primary_portal, caller_slot, &mut dyn_view)
-            .map(|p| p.with_regions(|r| *r.ipc_req))
+        let Some(target) = self.open_client_portal(primary_portal, caller_slot, &mut dyn_view)
         else {
             return;
         };
+        let req = target.with_regions(|r| *r.ipc_req);
+
+        // Classify request kind and intercept T2 / RW-mount modal approval flows before dispatch.
         let is_cancel = (req.request_flags & CONSOLE_IPC_FLAG_CANCEL_JOB) != 0;
         let is_preview = !is_cancel && (req.request_flags & CONSOLE_IPC_FLAG_PREVIEW) != 0;
         let wire_len = usize::from(req.wire_len).min(req.wire_args.len());
@@ -51,8 +53,13 @@ impl SysdRuntimeState {
         if !is_cancel
             && !is_preview
             && (is_t2 || rw_modal)
-            && crate::dispatch::reply_fmt::validate_operation_ir(&self.registry, &req, peer, true)
-                .is_ok()
+            && crate::dispatch::reply_fmt::validate_operation_ir_ref(
+                &self.registry,
+                &req,
+                peer,
+                true,
+            )
+            .is_ok()
         {
             if !self.begin_t2_approval_modal(
                 primary_portal,
@@ -82,24 +89,32 @@ impl SysdRuntimeState {
             }
             return;
         }
+
+        // Refresh Domain A telemetry snapshots and dispatch request into caller's isolated portal.
         #[cfg(feature = "dev-mode")]
         let inject_rr = selfcheck_mode && !*selfcheck_watchdog_injected;
         #[cfg(not(feature = "dev-mode"))]
         let inject_rr = false;
         #[cfg(not(feature = "dev-mode"))]
         let _ = (selfcheck_mode, selfcheck_watchdog_injected);
-        if inject_rr {
+        let next_ep = if inject_rr {
             #[cfg(feature = "dev-mode")]
             {
                 *selfcheck_watchdog_injected = true;
             }
-            let next_ep = self.bump_render_epoch();
-            primary_portal.with_regions(|r| r.heartbeat.request_rerender_epoch(next_ep));
-        }
-        primary_portal.with_regions(|r| self.refresh_domain_a_snapshots(&r));
+            self.bump_render_epoch()
+        } else {
+            0
+        };
+        primary_portal.with_regions(|r| {
+            if inject_rr {
+                r.heartbeat.request_rerender_epoch(next_ep);
+            }
+            self.refresh_domain_a_snapshots(&r);
+        });
         let target = dyn_view.as_mut().unwrap_or(primary_portal);
         target.with_regions(|r| {
-            let _ = self.dispatch_request(
+            let _ = self.dispatch_request_ref(
                 &req,
                 peer,
                 status,
@@ -113,10 +128,29 @@ impl SysdRuntimeState {
                 r.typed_table.seal_in_place();
             }
         });
+
+        // Drain deferred block I/O, propagate flush errors, persist settings, and publish notices.
         self.storage.drain_pending_blk_op(primary_portal);
+        let flush_err = if core::mem::take(&mut self.storage.pending_flush_failed) {
+            let e = self.storage.last_flush_err;
+            EventLogSinkPort::record_event(
+                &mut self.sys_log,
+                LogSeverity::Error,
+                DOMAIN_STORAGE,
+                e,
+                os_abi::constants::OP_STORAGE_UNMOUNT,
+                u64::from(peer.caller_pid),
+                u64::from(e),
+                now_tick,
+            );
+            e
+        } else {
+            0
+        };
         self.storage.flush_pending_watch(primary_portal);
+
         let target_ep = self.config.settings.settings_epoch;
-        let persisted_ok = if self.config.take_dirty_persist() {
+        let persisted_ok = self.config.take_dirty_persist() && {
             let ok = crate::storage::blk_transport::persist_system_settings(
                 primary_portal,
                 &mut self.storage,
@@ -128,27 +162,37 @@ impl SysdRuntimeState {
                 self.config.mark_persist_failed();
             }
             ok
-        } else {
-            false
         };
+
         let dismiss_id = self.pending_notify_dismiss_id.take();
         let pending_async = self.async_approvals.pending_count();
+        let notice = if flush_err != 0 {
+            Some((
+                os_abi::public_notify::PublicNotificationKind::StorageError,
+                DOMAIN_STORAGE,
+                u64::from(flush_err),
+                b"storage flush failed".as_slice(),
+            ))
+        } else if persisted_ok {
+            Some((
+                os_abi::public_notify::PublicNotificationKind::StoragePersisted,
+                DOMAIN_GOV,
+                u64::from(target_ep),
+                b"settings persisted".as_slice(),
+            ))
+        } else {
+            None
+        };
         primary_portal.with_regions(|r| {
-            if persisted_ok {
-                let _ = r.public_notify.publish(
-                    os_abi::public_notify::PublicNotificationKind::StoragePersisted,
-                    DOMAIN_GOV,
-                    u64::from(self.config.settings.settings_epoch),
-                    b"settings persisted",
-                    now_tick,
-                    0,
-                );
+            if let Some((kind, dom, rid, msg)) = notice {
+                let _ = r.public_notify.publish(kind, dom, rid, msg, now_tick, 0);
             }
             if let Some(did) = dismiss_id {
                 let _ = r.public_notify.dismiss(did);
             }
             r.public_notify.set_pending_async_approvals(pending_async);
         });
+
         self.execute_pending_session_action(primary_portal, hdr);
     }
 

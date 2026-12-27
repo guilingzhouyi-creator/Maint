@@ -33,7 +33,6 @@ impl QueryProviderPort for HwAndFirmwareQueryProvider<'_> {
         DOMAIN_DEVMGR
     }
 
-    #[cfg_attr(target_os = "none", inline(never))]
     fn query(
         &self,
         ctx: &QueryContext<'_>,
@@ -247,10 +246,10 @@ fn format_parent_bus<'a>(dev: &DeviceDesc, buf: &'a mut [u8; 16]) -> &'a str {
 }
 
 fn format_vid_did(vid: u16, did: u16, buf: &mut [u8; 16]) -> &str {
-    let p = crate::boot::services::write_hex_bytes(buf, 0, &vid.to_be_bytes());
-    let p = copy_ascii_at(buf, p, ":");
-    let p = crate::boot::services::write_hex_bytes(buf, p, &did.to_be_bytes());
-    str_from_fixed(buf, p)
+    let _ = write_hex32_upper(buf, 0, (u32::from(vid) << 16) | u32::from(did));
+    buf.copy_within(4..8, 5);
+    buf[4] = b':';
+    str_from_fixed(buf, 9)
 }
 
 fn format_phys_u64(val: u64, buf: &mut [u8; 20]) -> &str {

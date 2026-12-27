@@ -385,30 +385,38 @@ fn proof_client_mailbox_seqlock_even_epoch_and_checked_read() {
 #[kani::proof]
 #[kani::unwind(12)]
 fn proof_storage_list_pagination_budget_and_zero_limit() {
-    use os_abi::storage_fs_abi::StorageDirEntry;
+    use os_abi::storage_fs_abi::{
+        STORAGE_CURSOR_FLAG_INCLUDE_SELF, STORAGE_CURSOR_FLAG_SELF_DELIVERED, StorageDirEntry,
+    };
     use os_svc_storage::{CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex};
 
     let mut cat = CatalogTreeIndex::<8>::default();
     cat.seed_default_hierarchy(1);
     let (limit, cursor, include_self): (u16, u32, bool) = (kani::any(), kani::any(), kani::any());
-    kani::assume(limit <= 4 && cursor <= 3);
-    let emit_self = include_self && cursor == 0 && limit > 0;
-    let child_limit = if emit_self {
-        limit.saturating_sub(1)
-    } else {
-        limit
-    };
+    kani::assume(limit <= 4 && cursor <= 5);
     let mut page = [StorageDirEntry::ZERO; 4];
-    let (n, cur) = cat.list_children_page(
+    let (n, cur) = cat.list_projection_page(
         CATALOG_ROOT_ENTRY_ID,
         cursor,
-        child_limit,
+        limit,
         None,
+        include_self,
         false,
         &mut page,
     );
-    assert!(n + usize::from(emit_self) <= usize::from(limit));
-    if child_limit == 0 {
+    assert!(n <= usize::from(limit));
+    assert_eq!(cur.snapshot_epoch, cat.catalog_epoch());
+    assert_eq!(cur.next_cursor, cursor + (n as u32));
+    assert_eq!(
+        (cur.flags & STORAGE_CURSOR_FLAG_INCLUDE_SELF) != 0,
+        include_self
+    );
+    let expect_self = include_self && cursor == 0 && limit > 0;
+    assert_eq!(
+        (cur.flags & STORAGE_CURSOR_FLAG_SELF_DELIVERED) != 0,
+        expect_self
+    );
+    if limit == 0 {
         assert_eq!(n, 0);
         assert_eq!(cur.next_cursor, cursor);
     }
@@ -603,6 +611,7 @@ fn proof_console_launch_plan_mutex_and_focus_invariants() {
         _ => ConsoleLaunchMode::NewTab,
     };
 
+    let mm = sess.mux_mode_enum();
     let plan = sess.plan_console_launch(req_mode);
     if !desktop_alive {
         assert_eq!(
@@ -611,28 +620,30 @@ fn proof_console_launch_plan_mutex_and_focus_invariants() {
         );
     } else if inflight {
         assert_eq!(plan, ConsoleLaunchPlan::Reject(KernelErrorCode::Busy));
+    } else if req_mode == ConsoleLaunchMode::NewTab && mm != TerminalSessionMuxMode::MultiTabMux {
+        assert_eq!(
+            plan,
+            ConsoleLaunchPlan::Reject(KernelErrorCode::InvalidRequest)
+        );
     } else if !has_console {
         assert!(matches!(
             plan,
             ConsoleLaunchPlan::SpawnFresh { target_idx: 0 }
         ));
+    } else if mm == TerminalSessionMuxMode::MultiTabMux && req_mode == ConsoleLaunchMode::NewTab {
+        assert!(matches!(
+            plan,
+            ConsoleLaunchPlan::SpawnFresh { target_idx: 1 }
+        ));
+    } else if req_mode == ConsoleLaunchMode::FocusOrLaunch
+        || mm == TerminalSessionMuxMode::SingleExclusive
+    {
+        assert!(matches!(plan, ConsoleLaunchPlan::FocusExisting(c) if c.pid == 16));
     } else {
-        let mm = sess.mux_mode_enum();
-        if mm == TerminalSessionMuxMode::MultiTabMux && req_mode == ConsoleLaunchMode::NewTab {
-            assert!(matches!(
-                plan,
-                ConsoleLaunchPlan::SpawnFresh { target_idx: 1 }
-            ));
-        } else if req_mode == ConsoleLaunchMode::FocusOrLaunch
-            || mm == TerminalSessionMuxMode::SingleExclusive
-        {
-            assert!(matches!(plan, ConsoleLaunchPlan::FocusExisting(c) if c.pid == 16));
-        } else {
-            assert!(matches!(
-                plan,
-                ConsoleLaunchPlan::ReplaceExisting { old, target_idx: 0 } if old.pid == 16
-            ));
-        }
+        assert!(matches!(
+            plan,
+            ConsoleLaunchPlan::ReplaceExisting { old, target_idx: 0 } if old.pid == 16
+        ));
     }
     // Single-window default ReplaceInPlace invariant: clearing the old slot and spawning
     // replacement always preserves `active_console_count() <= 1`.

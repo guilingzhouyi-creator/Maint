@@ -4,7 +4,14 @@
 Zero external dependencies (Python 3 stdlib only). Decodes:
 - Legacy `LIFECYCLE_EVT` (bit 63 == 0)
 - `TRACE_V2` lossless 3x64-bit `LIFECYCLE_EVT` frames (bit 63 == 1, exact mirror of `os-abi::trace_log`)
-- `RESCUE_EVT`, `RESCUE_PT`, `DAG`, and `OS_KERNEL_TRAP_UNHANDLED` lines.
+- `RESCUE_EVT`, `RESCUE_PT`, `DAG`, `OS_BOOT_UEFI_H0_OK` boot boundaries, and `OS_KERNEL_TRAP_UNHANDLED` lines.
+
+Causal honesty guarantees:
+- Tracks `boot_epoch` per `OS_BOOT_UEFI_H0_OK` boundary and 20-bit `wrap_epoch` per boot.
+- Keys causal graph nodes by `(boot_epoch, wrap_epoch, seq)` — never guesses parents across boots,
+  never falls back to arbitrary open spans on missing `parent_seq`, and explicitly records
+  `uncertain_edges` + `CAUSAL_UNCERTAINTY` anomalies on cross-boot collisions, wrap conflicts,
+  duplicate sequence numbers, or unresolved parent links.
 
 Usage:
   python3 os/scripts/trace_replay.py <serial.log> [--json] [--diagnose-hang] [--strict]
@@ -21,6 +28,8 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 TRACE_V2_MARKER_BIT = 1 << 63
+SEQ_WRAP_HIGH = 0xF0000
+SEQ_WRAP_LOW = 0x10000
 
 RINGS = {0: "R0", 1: "R1", 2: "R2", 3: "DR"}
 SEVS = {0: "TRC", 1: "DBG", 2: "INF", 3: "WRN", 4: "ERR", 5: "CRT", 6: "FTL"}
@@ -56,12 +65,14 @@ RE_LIFECYCLE = re.compile(
 RE_RESCUE_EVT = re.compile(r"RESCUE_EVT\b.*")
 RE_RESCUE_PT = re.compile(r"RESCUE_PT\b.*")
 RE_TRAP = re.compile(r"OS_KERNEL_TRAP_UNHANDLED\b.*")
-RE_DAG = re.compile(r"\bDAG\b.*")
+RE_BOOT_BOUNDARY = re.compile(r"OS_BOOT_UEFI_H0_OK\b")
 
 
 @dataclass
 class DecodedEvent:
     line_no: int
+    boot_epoch: int
+    wrap_epoch: int
     format: str
     ring: str
     severity: str
@@ -77,7 +88,15 @@ class DecodedEvent:
     raw: str
 
 
-def decode_lifecycle(line_no: int, w0: int, w1: int, w2: int, raw: str) -> DecodedEvent:
+def decode_lifecycle(
+    line_no: int,
+    boot_epoch: int,
+    wrap_epoch: int,
+    w0: int,
+    w1: int,
+    w2: int,
+    raw: str,
+) -> DecodedEvent:
     if (w0 & TRACE_V2_MARKER_BIT) != 0:
         meta = (w0 >> 40) & 0x7FFFFF
         seq = (w0 >> 20) & 0xFFFFF
@@ -94,6 +113,8 @@ def decode_lifecycle(line_no: int, w0: int, w1: int, w2: int, raw: str) -> Decod
         arg1 = w2 & 0xFFFFFFFF
         return DecodedEvent(
             line_no=line_no,
+            boot_epoch=boot_epoch,
+            wrap_epoch=wrap_epoch,
             format="trace_v2",
             ring=RINGS.get(ring_u8, f"R{ring_u8}"),
             severity=SEVS.get(sev_u8, f"S{sev_u8}"),
@@ -108,7 +129,6 @@ def decode_lifecycle(line_no: int, w0: int, w1: int, w2: int, raw: str) -> Decod
             arg1=arg1,
             raw=raw.strip(),
         )
-    # Legacy LIFECYCLE_EVT layout: reason(16) | ring(8) | slot(8) | pid(16) | parent_pid(16)
     reason = w0 & 0xFFFF
     ring_u8 = (w0 >> 16) & 0xFF
     slot = (w0 >> 24) & 0xFF
@@ -116,6 +136,8 @@ def decode_lifecycle(line_no: int, w0: int, w1: int, w2: int, raw: str) -> Decod
     parent_pid = (w0 >> 48) & 0xFFFF
     return DecodedEvent(
         line_no=line_no,
+        boot_epoch=boot_epoch,
+        wrap_epoch=wrap_epoch,
         format="legacy_lifecycle",
         ring=RINGS.get(ring_u8, f"R{ring_u8}"),
         severity="WRN" if reason != 0 else "INF",
@@ -132,29 +154,54 @@ def decode_lifecycle(line_no: int, w0: int, w1: int, w2: int, raw: str) -> Decod
     )
 
 
+def _fmt_key(k: tuple[int, int, int]) -> str:
+    return f"b{k[0]}:w{k[1]}:s{k[2]}"
+
+
 def analyze_log(text: str) -> dict[str, Any]:
     events: list[DecodedEvent] = []
     anomalies: list[dict[str, Any]] = []
+    uncertain_edges: list[dict[str, Any]] = []
     focus_timeline: list[dict[str, Any]] = []
     reclaim_ledger: list[dict[str, Any]] = []
-    children_by_parent: dict[int, list[int]] = defaultdict(list)
+    children_by_parent: dict[str, list[str]] = defaultdict(list)
 
-    open_replaces: dict[int, DecodedEvent] = {}
+    boot_epoch = 0
+    seen_boot_boundary = False
+    wrap_epoch = 0
+    last_v2_seq: int | None = None
+    seen_keys: set[tuple[int, int, int]] = set()
+    seqs_in_prior_boots: set[int] = set()
+    seqs_in_current_boot: set[int] = set()
+
+    open_replaces: dict[tuple[int, int, int], DecodedEvent] = {}
     open_modals: list[DecodedEvent] = []
     consecutive_denies = 0
     total_reclaimed_pages = 0
 
+    def resolve_parent_key(cur_boot: int, cur_wrap: int, cur_seq: int, pseq: int) -> tuple[int, int, int] | None:
+        if (cur_boot, cur_wrap, pseq) in seen_keys:
+            return (cur_boot, cur_wrap, pseq)
+        # Allow a child immediately after 20-bit seq wrap (e.g. 1048575 -> 0 -> 1) to reference
+        # a high-range parent from the immediately preceding wrap_epoch within the SAME boot.
+        if cur_wrap > 0 and pseq >= SEQ_WRAP_HIGH and cur_seq < SEQ_WRAP_LOW:
+            prev_k = (cur_boot, cur_wrap - 1, pseq)
+            if prev_k in seen_keys:
+                return prev_k
+        return None
+
     for idx, line in enumerate(text.splitlines(), start=1):
-        if RE_TRAP.search(line):
-            anomalies.append(
-                {
-                    "class": "KERNEL_FAULT_OR_WATCHDOG",
-                    "line": idx,
-                    "detail": line.strip(),
-                }
-            )
+        if RE_BOOT_BOUNDARY.search(line):
+            if seen_boot_boundary or events:
+                seqs_in_prior_boots.update(seqs_in_current_boot)
+                seqs_in_current_boot.clear()
+                boot_epoch += 1
+                wrap_epoch = 0
+                last_v2_seq = None
+                consecutive_denies = 0
+            seen_boot_boundary = True
             continue
-        if RE_RESCUE_EVT.search(line):
+        if RE_TRAP.search(line) or RE_RESCUE_EVT.search(line):
             anomalies.append(
                 {
                     "class": "KERNEL_FAULT_OR_WATCHDOG",
@@ -169,15 +216,93 @@ def analyze_log(text: str) -> dict[str, Any]:
         w0 = int(m.group(1), 16)
         w1 = int(m.group(2), 16)
         w2 = int(m.group(3), 16)
-        ev = decode_lifecycle(idx, w0, w1, w2, line)
+        is_v2 = (w0 & TRACE_V2_MARKER_BIT) != 0
+        if is_v2:
+            raw_seq = (w0 >> 20) & 0xFFFFF
+            if last_v2_seq is not None and raw_seq < last_v2_seq:
+                if last_v2_seq >= SEQ_WRAP_HIGH and raw_seq < SEQ_WRAP_LOW:
+                    wrap_epoch += 1
+                else:
+                    uncertain_edges.append(
+                        {
+                            "line": idx,
+                            "boot_epoch": boot_epoch,
+                            "wrap_epoch": wrap_epoch,
+                            "seq": raw_seq,
+                            "parent_seq": w0 & 0xFFFFF,
+                            "reason": "NON_MONOTONIC_SEQ",
+                        }
+                    )
+                    anomalies.append(
+                        {
+                            "class": "CAUSAL_UNCERTAINTY",
+                            "line": idx,
+                            "detail": f"Non-monotonic TRACE_V2 seq={raw_seq} after prev={last_v2_seq} in boot={boot_epoch}",
+                        }
+                    )
+            last_v2_seq = raw_seq
+
+        ev = decode_lifecycle(idx, boot_epoch, wrap_epoch, w0, w1, w2, line)
         events.append(ev)
 
         if ev.format == "trace_v2":
+            ev_key = (ev.boot_epoch, ev.wrap_epoch, ev.seq)
+            if ev_key in seen_keys:
+                uncertain_edges.append(
+                    {
+                        "line": idx,
+                        "boot_epoch": ev.boot_epoch,
+                        "wrap_epoch": ev.wrap_epoch,
+                        "seq": ev.seq,
+                        "parent_seq": ev.parent_seq,
+                        "reason": "DUPLICATE_SEQ",
+                    }
+                )
+                anomalies.append(
+                    {
+                        "class": "CAUSAL_UNCERTAINTY",
+                        "line": idx,
+                        "detail": f"Duplicate TRACE_V2 key {_fmt_key(ev_key)}",
+                    }
+                )
+            seen_keys.add(ev_key)
+            seqs_in_current_boot.add(ev.seq)
+
+            resolved_parent: tuple[int, int, int] | None = None
             if ev.parent_seq != 0:
-                children_by_parent[ev.parent_seq].append(ev.seq)
+                resolved_parent = resolve_parent_key(
+                    ev.boot_epoch, ev.wrap_epoch, ev.seq, ev.parent_seq
+                )
+                if resolved_parent is not None:
+                    children_by_parent[_fmt_key(resolved_parent)].append(_fmt_key(ev_key))
+                else:
+                    reason = (
+                        "CROSS_BOOT_PARENT_COLLISION"
+                        if ev.parent_seq in seqs_in_prior_boots
+                        else "MISSING_PARENT_SEQ"
+                    )
+                    uncertain_edges.append(
+                        {
+                            "line": idx,
+                            "boot_epoch": ev.boot_epoch,
+                            "wrap_epoch": ev.wrap_epoch,
+                            "seq": ev.seq,
+                            "parent_seq": ev.parent_seq,
+                            "reason": reason,
+                        }
+                    )
+                    anomalies.append(
+                        {
+                            "class": "CAUSAL_UNCERTAINTY",
+                            "line": idx,
+                            "detail": f"{reason}: {_fmt_key(ev_key)} references unresolved parent_seq={ev.parent_seq}",
+                        }
+                    )
+
             if ev.kind in ("ConsoleFocusSwitch", "HotkeyToggleMenu", "HotkeyFocusCycle", "MenuStateSync"):
                 focus_timeline.append(
                     {
+                        "boot_epoch": ev.boot_epoch,
                         "seq": ev.seq,
                         "kind": ev.kind,
                         "slot": ev.slot,
@@ -186,17 +311,38 @@ def analyze_log(text: str) -> dict[str, Any]:
                     }
                 )
             if ev.kind == "ConsoleReplaceBegin":
-                open_replaces[ev.seq] = ev
+                open_replaces[ev_key] = ev
             elif ev.kind == "ConsoleReplaceDone":
-                # arg0 = freed_pages, arg1 = old_pid; parent_seq in arg_hi (already decoded in parent_seq or match latest)
-                matched_pseq = ev.parent_seq if ev.parent_seq in open_replaces else (
-                    next(iter(open_replaces.keys()), None)
-                )
-                if matched_pseq is not None:
-                    open_replaces.pop(matched_pseq, None)
+                # Only close an open replace when parent_seq explicitly resolves in the same boot.
+                p_ref = resolved_parent
+                if p_ref is None and ev.arg1 != 0:
+                    # `ConsoleReplaceDone` may encode begin seq in `parent_seq` or `w2_hi` (`arg0`/`arg1`)
+                    # only when explicit `parent_seq` is present; never guess an arbitrary open span.
+                    pass
+                if p_ref is not None and p_ref in open_replaces:
+                    open_replaces.pop(p_ref, None)
+                else:
+                    uncertain_edges.append(
+                        {
+                            "line": idx,
+                            "boot_epoch": ev.boot_epoch,
+                            "wrap_epoch": ev.wrap_epoch,
+                            "seq": ev.seq,
+                            "parent_seq": ev.parent_seq,
+                            "reason": "UNRESOLVED_REPLACE_PARENT",
+                        }
+                    )
+                    anomalies.append(
+                        {
+                            "class": "CAUSAL_UNCERTAINTY",
+                            "line": idx,
+                            "detail": f"ConsoleReplaceDone {_fmt_key(ev_key)} lacks resolved ConsoleReplaceBegin parent",
+                        }
+                    )
                 total_reclaimed_pages += ev.arg0
                 reclaim_ledger.append(
                     {
+                        "boot_epoch": ev.boot_epoch,
                         "seq": ev.seq,
                         "kind": ev.kind,
                         "old_pid": ev.arg1,
@@ -209,13 +355,14 @@ def analyze_log(text: str) -> dict[str, Any]:
                         {
                             "class": "MISSING_MEMORY_RECLAIM",
                             "line": idx,
-                            "detail": f"ConsoleReplaceDone seq={ev.seq} reported 0 freed pages",
+                            "detail": f"ConsoleReplaceDone {_fmt_key(ev_key)} reported 0 freed pages",
                         }
                     )
             elif ev.kind == "ProcReap":
                 total_reclaimed_pages += ev.arg0
                 reclaim_ledger.append(
                     {
+                        "boot_epoch": ev.boot_epoch,
                         "seq": ev.seq,
                         "kind": ev.kind,
                         "pid": ev.pid,
@@ -229,8 +376,8 @@ def analyze_log(text: str) -> dict[str, Any]:
                     open_modals.pop()
             elif ev.kind in ("ConsoleLaunchDenied", "IdlCallReject"):
                 consecutive_denies += 1
-                if ev.parent_seq in open_replaces:
-                    open_replaces.pop(ev.parent_seq, None)
+                if resolved_parent is not None and resolved_parent in open_replaces:
+                    open_replaces.pop(resolved_parent, None)
                 if consecutive_denies >= 3:
                     anomalies.append(
                         {
@@ -250,7 +397,6 @@ def analyze_log(text: str) -> dict[str, Any]:
             if ev.kind not in ("ConsoleLaunchDenied", "IdlCallReject"):
                 consecutive_denies = 0
         else:
-            # Legacy lifecycle error codes: WatchdogL3=3, ReapFailedQuarantine=7, CircuitTripped=8
             if ev.code in (3, 7, 8):
                 anomalies.append(
                     {
@@ -260,12 +406,12 @@ def analyze_log(text: str) -> dict[str, Any]:
                     }
                 )
 
-    for seq, ev in open_replaces.items():
+    for ev_key, ev in open_replaces.items():
         anomalies.append(
             {
                 "class": "UNPAIRED_CONSOLE_REPLACE",
                 "line": ev.line_no,
-                "detail": f"ConsoleReplaceBegin seq={seq} slot={ev.slot} pid={ev.pid} never completed",
+                "detail": f"ConsoleReplaceBegin {_fmt_key(ev_key)} slot={ev.slot} pid={ev.pid} never completed",
             }
         )
     for ev in open_modals:
@@ -273,19 +419,22 @@ def analyze_log(text: str) -> dict[str, Any]:
             {
                 "class": "UNPAIRED_T2_MODAL",
                 "line": ev.line_no,
-                "detail": f"T2ModalOpen seq={ev.seq} never closed",
+                "detail": f"T2ModalOpen boot={ev.boot_epoch} seq={ev.seq} never closed",
             }
         )
 
     return {
+        "boot_epochs": boot_epoch + 1,
         "total_events": len(events),
         "trace_v2_events": sum(1 for e in events if e.format == "trace_v2"),
         "legacy_events": sum(1 for e in events if e.format == "legacy_lifecycle"),
         "total_reclaimed_pages": total_reclaimed_pages,
         "focus_transitions": len(focus_timeline),
+        "uncertain_edge_count": len(uncertain_edges),
+        "uncertain_edges": uncertain_edges,
         "anomaly_count": len(anomalies),
         "anomalies": anomalies,
-        "causal_children": {str(k): v for k, v in children_by_parent.items()},
+        "causal_children": dict(children_by_parent),
         "focus_timeline": focus_timeline,
         "reclaim_ledger": reclaim_ledger,
         "events": [asdict(e) for e in events],
@@ -311,16 +460,17 @@ def main(argv: list[str]) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(
-            f"[trace_replay] events={report['total_events']} "
+            f"[trace_replay] boots={report['boot_epochs']} events={report['total_events']} "
             f"(trace_v2={report['trace_v2_events']}, legacy={report['legacy_events']}) "
             f"focus_transitions={report['focus_transitions']} "
             f"reclaimed_pages={report['total_reclaimed_pages']} "
+            f"uncertain_edges={report['uncertain_edge_count']} "
             f"anomalies={report['anomaly_count']}"
         )
         if args.diagnose_hang or report["anomaly_count"] > 0:
             for e in report["events"]:
                 print(
-                    f"  L{e['line_no']:04d} [{e['ring']}/{e['severity']}] "
+                    f"  L{e['line_no']:04d} b{e['boot_epoch']}:w{e['wrap_epoch']} [{e['ring']}/{e['severity']}] "
                     f"seq={e['seq']} pseq={e['parent_seq']} {e['kind']} "
                     f"slot={e['slot']} pid={e['pid']} code={e['code']} "
                     f"gen={e['gen_id']} arg0={e['arg0']} arg1={e['arg1']}"

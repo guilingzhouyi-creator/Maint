@@ -375,13 +375,20 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                     let target = target_str.ok_or(KernelErrorCode::InvalidField)?;
                     let target_hash =
                         u64::from(os_abi::codec::crc32c_abi(target.as_bytes())).max(1);
-                    let vol_id = self
+                    let (vol_id, was_rw) = self
                         .volumes
                         .unmount_by_target(target_hash, ctx.peer.session_id.max(1))?;
-                    *self.pending_blk_op = crate::providers::storage_query::PendingBlkOp::FlushBlk0;
+                    if was_rw {
+                        *self.pending_blk_op =
+                            crate::providers::storage_query::PendingBlkOp::FlushBlk0;
+                    }
                     w.ss("storage.unmount OK: ", target)
                         .su(" (vol=", vol_id)
-                        .s(" flushed)");
+                        .s(if was_rw {
+                            " flush queued)"
+                        } else {
+                            " ro detached)"
+                        });
                 }
                 Ok(Some(w.outcome(false)))
             }

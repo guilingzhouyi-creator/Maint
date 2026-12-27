@@ -137,6 +137,7 @@ const P_STOR_LIST: &[ParamDef] = &[
     param_spec(3, "limit", T::U16, BND, 1, 24),
     param_spec(4, "purpose", T::U16, 0, 0, u16::MAX as u64),
     param_spec(5, "include-self", T::Bool, 0, 0, 1),
+    param_spec(6, "expected-epoch", T::U32, BND, 1, u32::MAX as u64),
 ];
 const P_STOR_STAT: &[ParamDef] = &[
     param_spec(1, "entry-id", T::U64, BND, 1, u64::MAX),
@@ -244,7 +245,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             P_STOR_LIST,
         )
         .with_hints(
-            "\x01\x1FParent collection ID\x02\x1FCursor\x03\x1FLimit\x04\x1FPurpose\x05true|false\x1FSelf",
+            "\x01\x1FParent collection ID\x02\x1FCursor\x03\x1FLimit\x04\x1FPurpose\x05true|false\x1FSelf\x06\x1FEpoch",
         ),
         ro(
             "storage.stat",
