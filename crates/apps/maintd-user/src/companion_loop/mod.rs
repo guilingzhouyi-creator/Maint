@@ -103,18 +103,31 @@ pub fn tick_companions(
             slot.readiness_probes = ProbePipelineState::default();
             *state_changed = true;
         }
-        if consume_circuit_reset_flag(ctx.out_dir, &spec.id) {
-            slot.managed.circuit.reset();
-            slot.managed.last_error = None;
-            slot.managed.phase = LifecyclePhase::Pending;
-            emit_companion_log(
-                ctx,
-                spec,
-                LogLevel::Info,
-                "companion_circuit_reset",
-                &format!("companion={} circuit_breaker manually reset", spec.id),
-            );
-            *state_changed = true;
+        let check_reset_due = !spec.enabled
+            || slot.managed.circuit.state != CircuitStateKind::Closed
+            || slot.managed.in_flight
+            || (!slot.last_paused && slot.managed.phase != LifecyclePhase::Stopped)
+            || slot.last_reset_poll_at.is_none_or(|t| {
+                now.saturating_duration_since(t)
+                    >= Duration::from_secs(
+                        maint_core::config::catalog::DEFAULT_COMPANION_INACTIVE_RESET_POLL_SEC,
+                    )
+            });
+        if check_reset_due {
+            slot.last_reset_poll_at = Some(now);
+            if consume_circuit_reset_flag(ctx.out_dir, &spec.id) {
+                slot.managed.circuit.reset();
+                slot.managed.last_error = None;
+                slot.managed.phase = LifecyclePhase::Pending;
+                emit_companion_log(
+                    ctx,
+                    spec,
+                    LogLevel::Info,
+                    "companion_circuit_reset",
+                    &format!("companion={} circuit_breaker manually reset", spec.id),
+                );
+                *state_changed = true;
+            }
         }
 
         handle_completed_worker(slot, spec, ctx, spec_fp, now, now_sec, state_changed);

@@ -361,8 +361,16 @@ jobs:
             "``````text`n$(Get-Content -LiteralPath $sumsFile -Raw)`n``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
 
-      - name: Alert single tracking issue on release failure
-        if: failure() && startsWith(github.ref, 'refs/tags/v')
+  alert-release-failure:
+    name: Alert single tracking issue on release failure
+    needs: package-windows-x64
+    if: failure() && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or comment on release tracking issue
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           TAG_NAME: ${{ github.ref_name }}

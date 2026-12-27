@@ -1,7 +1,7 @@
 //! Non-overlapping WinHTTP explicit-proxy HTTPS health probe state machine.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -202,6 +202,134 @@ pub struct Batch {
     pub handle: JoinHandle<Vec<Sample>>,
 }
 
+struct ProbeWorkerJob {
+    cfg: HttpsProbeCfg,
+    timeout_ms: u64,
+    user_agent: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct ProbeWorkerState {
+    pending: Option<ProbeWorkerJob>,
+    in_flight: bool,
+    completed: Option<(Arc<AtomicBool>, Vec<Sample>)>,
+    stop: bool,
+}
+
+#[doc(hidden)]
+pub struct ProbeWorkerHandle {
+    shared: Arc<(Mutex<ProbeWorkerState>, Condvar)>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ProbeWorkerHandle {
+    fn spawn() -> std::io::Result<Self> {
+        let shared = Arc::new((Mutex::new(ProbeWorkerState::default()), Condvar::new()));
+        let bg = Arc::clone(&shared);
+        let join = thread::Builder::new()
+            .name("https-probe".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (lock, cv) = &*bg;
+                loop {
+                    let job = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending.is_none() && !st.stop {
+                            st = match cv.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        st.in_flight = true;
+                        st.pending.take()
+                    };
+                    let Some(job) = job else {
+                        continue;
+                    };
+                    let mut samples = Vec::with_capacity(job.cfg.targets.len());
+                    for target in &job.cfg.targets {
+                        if job.cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let start = Instant::now();
+                        let result = crate::network_win::probe_https_headers_with_cfg(
+                            &job.cfg.proxy,
+                            &target.url,
+                            job.timeout_ms,
+                            &job.user_agent,
+                        );
+                        samples.push(Sample::from_result(start.elapsed().as_millis(), result));
+                    }
+                    if let Ok(mut st) = lock.lock() {
+                        st.in_flight = false;
+                        if !st.stop {
+                            st.completed = Some((job.cancelled, samples));
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            shared,
+            join: Some(join),
+        })
+    }
+
+    fn is_busy(&self) -> bool {
+        let Ok(st) = self.shared.0.lock() else {
+            return false;
+        };
+        st.in_flight || st.pending.is_some()
+    }
+
+    fn submit(&self, job: ProbeWorkerJob) {
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.pending = Some(job);
+            self.shared.1.notify_one();
+        }
+    }
+
+    fn cancel_current(&self) {
+        if let Ok(mut st) = self.shared.0.lock() {
+            if let Some(ref p) = st.pending {
+                p.cancelled.store(true, Ordering::Release);
+            }
+            if let Some((ref c, _)) = st.completed {
+                c.store(true, Ordering::Release);
+            }
+            st.completed = None;
+        }
+    }
+
+    fn take_completed(&self) -> Option<Vec<Sample>> {
+        let (cancelled, samples) = self.shared.0.lock().ok()?.completed.take()?;
+        (!cancelled.load(Ordering::Acquire)).then_some(samples)
+    }
+
+    #[doc(hidden)]
+    pub fn thread_id(&self) -> Option<thread::ThreadId> {
+        self.join.as_ref().map(|j| j.thread().id())
+    }
+
+    fn shutdown(&mut self) {
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.stop = true;
+            if let Some(ref p) = st.pending {
+                p.cancelled.store(true, Ordering::Release);
+            }
+            self.shared.1.notify_one();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct HttpsProbeRuntime {
     #[doc(hidden)]
@@ -214,6 +342,10 @@ pub struct HttpsProbeRuntime {
     pub next_sample: Option<Instant>,
     #[doc(hidden)]
     pub batch: Option<Batch>,
+    #[doc(hidden)]
+    pub worker: Option<ProbeWorkerHandle>,
+    #[doc(hidden)]
+    pub current_cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl HttpsProbeRuntime {
@@ -256,6 +388,12 @@ impl HttpsProbeRuntime {
             if let Some(batch) = &self.batch {
                 batch.cancelled.store(true, Ordering::Release);
             }
+            if let Some(ref cancel) = self.current_cancelled {
+                cancel.store(true, Ordering::Release);
+            }
+            if let Some(ref worker) = self.worker {
+                worker.cancel_current();
+            }
             self.next_sample = cfg.map(|cfg| {
                 if resumed {
                     now + Duration::from_secs(cfg.interval_secs)
@@ -276,9 +414,14 @@ impl HttpsProbeRuntime {
         let mut changed = config_changed;
         if let (Some(samples), Some(cfg)) = (self.take_samples(), cfg) {
             for (state, sample) in self.targets.iter_mut().zip(samples) {
+                let was_first = state.last_sample.is_none();
+                let err_changed = state.last_sample.as_ref().and_then(|s| s.error) != sample.error;
                 let transitions = state.record(sample, cfg);
+                let has_transition = transitions.iter().any(Option::is_some);
                 on_sample(transitions, state);
-                changed = true;
+                if was_first || has_transition || err_changed {
+                    changed = true;
+                }
             }
         }
         if self.next_sample.is_none_or(|next| now < next) {
@@ -286,10 +429,26 @@ impl HttpsProbeRuntime {
         }
         if let Some(cfg) = cfg {
             self.next_sample = Some(now + Duration::from_secs(cfg.interval_secs));
-            if self.batch.is_some() {
+            if self.batch.is_some() || self.worker.as_ref().is_some_and(ProbeWorkerHandle::is_busy)
+            {
                 return changed;
             }
-            let worker_cfg = cfg.clone();
+            if self.worker.is_none() {
+                match ProbeWorkerHandle::spawn() {
+                    Ok(worker) => self.worker = Some(worker),
+                    Err(_) => {
+                        for state in &mut self.targets {
+                            let sample = Sample::from_result(
+                                0,
+                                Err(MaintError::InvalidConfig("probe thread unavailable".into())),
+                            );
+                            let transitions = state.record(sample, cfg);
+                            on_sample(transitions, state);
+                        }
+                        return true;
+                    }
+                }
+            }
             let timeout_ms = probe_timeout_ms.max(500);
             let ua = if user_agent.trim().is_empty() {
                 maint_core::config::catalog::DEFAULT_HTTPS_PROBE_UA.to_owned()
@@ -297,57 +456,33 @@ impl HttpsProbeRuntime {
                 user_agent.trim().to_owned()
             };
             let cancelled = Arc::new(AtomicBool::new(false));
-            let worker_cancelled = Arc::clone(&cancelled);
-            let handle = thread::Builder::new()
-                .name("https-probe".into())
-                .stack_size(256 * 1024)
-                .spawn(move || {
-                    let mut samples = Vec::with_capacity(worker_cfg.targets.len());
-                    for target in &worker_cfg.targets {
-                        if worker_cancelled.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let start = Instant::now();
-                        let result = crate::network_win::probe_https_headers_with_cfg(
-                            &worker_cfg.proxy,
-                            &target.url,
-                            timeout_ms,
-                            &ua,
-                        );
-                        samples.push(Sample::from_result(start.elapsed().as_millis(), result));
-                    }
-                    samples
+            self.current_cancelled = Some(Arc::clone(&cancelled));
+            if let Some(ref worker) = self.worker {
+                worker.submit(ProbeWorkerJob {
+                    cfg: cfg.clone(),
+                    timeout_ms,
+                    user_agent: ua,
+                    cancelled,
                 });
-            match handle {
-                Ok(handle) => self.batch = Some(Batch { cancelled, handle }),
-                Err(_) => {
-                    for state in &mut self.targets {
-                        let sample = Sample::from_result(
-                            0,
-                            Err(MaintError::InvalidConfig("probe thread unavailable".into())),
-                        );
-                        let transitions = state.record(sample, cfg);
-                        on_sample(transitions, state);
-                    }
-                    changed = true;
-                }
             }
         }
         changed
     }
 
     fn take_samples(&mut self) -> Option<Vec<Sample>> {
-        if !self.batch.as_ref()?.handle.is_finished() {
-            return None;
+        if let Some(ref batch) = self.batch
+            && batch.handle.is_finished()
+            && let Some(batch) = self.batch.take()
+            && let Ok(samples) = batch.handle.join()
+        {
+            return (!batch.cancelled.load(Ordering::Acquire)).then_some(samples);
         }
-        let batch = self.batch.take()?;
-        let samples = batch.handle.join().ok()?;
-        (!batch.cancelled.load(Ordering::Acquire)).then_some(samples)
+        self.worker.as_ref()?.take_completed()
     }
 
     #[must_use]
     pub fn clamp_wait(&self, existing_ms: u32) -> u32 {
-        if self.batch.is_some() {
+        if self.batch.is_some() || self.worker.as_ref().is_some_and(ProbeWorkerHandle::is_busy) {
             return existing_ms.min(1000);
         }
         self.next_sample.map_or(existing_ms, |deadline| {
@@ -361,6 +496,12 @@ impl HttpsProbeRuntime {
     pub fn shutdown(&mut self) {
         if let Some(batch) = self.batch.take() {
             batch.cancelled.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.current_cancelled.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(mut worker) = self.worker.take() {
+            worker.shutdown();
         }
     }
 }

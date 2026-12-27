@@ -217,6 +217,7 @@ pub fn run_daemon() {
         last_reload_err: None,
         last_cfg_poll: Instant::now(),
         last_aux_poll: Instant::now(),
+        has_dir_watch: dir_watch.is_some(),
     };
 
     write_sys_state_snapshot(

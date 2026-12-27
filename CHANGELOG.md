@@ -7,6 +7,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.3.1] - 2026-12-27
+
+### Fixed
+- `maint-win32`, `maintd-user`, & `maintd-sys`: Prevented steady-state `https_probe` samples without transitions from forcing `daemon-user-state.json` rewrites every `60s` or resetting `steady_polls` back to `3s`, wired `ReadDirectoryChangesW` `has_dir_watch`/`has_ext_dir_watch` gating into `check_hot_reload` and `policy_reload` (`180s` fallback heartbeat), and gated `consume_circuit_reset_flag` on paused/stopped companion slots (`60s` fallback).
+- `maint-data`: Added optional backward-compatible `lastSampleAt` idempotency tracking in `BootSnapshotRow` so replayed identical boot samples never increment `bootSamplesCount` or trigger redundant NTFS `fsync` writes (fixes `boot_snapshot_envelope_merge` CI spikes).
+- `.github/workflows/release.yml`: Split failure alerting into a dedicated minimal-privilege `alert-release-failure` job (`permissions: { issues: write }`).
+
+### Performance
+- `maint-win32` & `maintd-user`: Reused a single lazy `256 KiB` `"https-probe"` worker thread instead of spawning/destroying an OS thread every `60s`, and added a lightweight cached-endpoint TCP probe fast-path in `tick_proxy_and_tz` to skip `GetExtendedTcpTable` and `snapshot_processes_soa()` during steady-state connectivity.
+
 ## [5.3.0] - 2026-12-27
 
 ### Removed

@@ -58,7 +58,30 @@ mod boot_snapshots {
         });
         assert!(save_boot_snapshot_entry(&p, Some(&early_sparse), 10, 30).is_ok());
         let r2 = save_boot_snapshot_entry(&p, Some(&spike_frame), 10, 30);
-        assert!(r2.is_ok_and(|res| res.rows == 1));
+        assert!(r2.is_ok_and(|res| res.changed && res.rows == 1));
+        let bytes_after_merge = std::fs::read(&p).ok();
+        let replay_later = save_boot_snapshot_entry(&p, Some(&spike_frame), 10, 30);
+        assert!(replay_later.is_ok_and(|res| !res.changed && res.rows == 1));
+        let replay_earlier = save_boot_snapshot_entry(&p, Some(&early_sparse), 10, 30);
+        assert!(replay_earlier.is_ok_and(|res| !res.changed && res.rows == 1));
+        assert_eq!(std::fs::read(&p).ok(), bytes_after_merge);
+        let parsed_line: Option<serde_json::Value> = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| s.lines().next().and_then(|l| serde_json::from_str(l).ok()));
+        assert_eq!(
+            parsed_line
+                .as_ref()
+                .and_then(|v| v.get("bootSamplesCount"))
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            parsed_line
+                .as_ref()
+                .and_then(|v| v.get("lastSampleAt"))
+                .and_then(serde_json::Value::as_str),
+            Some("2026-12-01T01:08:00Z")
+        );
     }
 }
 

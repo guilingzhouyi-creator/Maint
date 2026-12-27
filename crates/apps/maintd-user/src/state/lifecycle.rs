@@ -25,10 +25,14 @@ impl DaemonRuntimeState {
             self.reload_requested = true;
             explicit_reload = false;
         }
+        let fallback_iv = maint_core::config::catalog::DEFAULT_DIR_WATCH_FALLBACK_POLL_SEC;
+        let default_aux_iv = maint_core::config::catalog::DEFAULT_USER_AUX_POLL_INTERVAL_SEC;
         let reload_iv = self.policy.hot_reload.resolved_check_interval_sec();
+        let eff = |watched: bool, iv: u64| if watched { iv.max(fallback_iv) } else { iv };
+        let eff_cfg_iv = eff(self.has_dir_watch, reload_iv);
         if !explicit_reload
             && (!self.policy.hot_reload.enabled
-                || self.last_cfg_poll.elapsed().as_secs() < reload_iv)
+                || self.last_cfg_poll.elapsed().as_secs() < eff_cfg_iv)
         {
             return;
         }
@@ -41,16 +45,22 @@ impl DaemonRuntimeState {
         } else {
             global_config_plane_pool().snapshot_for(&self.main_dir)
         };
-        let cur_aux_sig = if explicit_reload
-            || self.last_aux_poll.elapsed().as_secs()
-                >= maint_core::config::catalog::DEFAULT_USER_AUX_POLL_INTERVAL_SEC
+        let eff_aux_iv = eff(self.has_dir_watch, default_aux_iv);
+        let cur_aux_sig = if explicit_reload || self.last_aux_poll.elapsed().as_secs() >= eff_aux_iv
         {
             self.last_aux_poll = Instant::now();
             maint_core::aux_configs_sig(&self.main_dir)
         } else {
             self.aux_sig
         };
-        let cur_ext_sig = third_party_extensions_sig(&self.out_dir);
+        let eff_ext_iv = eff(self.has_ext_dir_watch, default_aux_iv);
+        let cur_ext_sig = if explicit_reload || self.last_ext_poll.elapsed().as_secs() >= eff_ext_iv
+        {
+            self.last_ext_poll = Instant::now();
+            third_party_extensions_sig(&self.out_dir)
+        } else {
+            self.third_party_sig
+        };
         let Ok(snap) = snap_res else {
             return;
         };
@@ -126,6 +136,7 @@ impl DaemonRuntimeState {
         }
         if self.generations.network != prev_net_gen || explicit_reload {
             self.ports_generation = self.generations.network.max(self.ports_generation);
+            self.last_full_proxy_scan = None;
         }
         (self.upstream_port, self.bridge_port) = if self.network.is_ports_configured() {
             self.network.ports.resolve_proxy_ports(

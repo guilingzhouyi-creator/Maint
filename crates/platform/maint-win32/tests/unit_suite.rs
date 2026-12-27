@@ -1578,6 +1578,59 @@ mod network_win_https_probe {
         assert_eq!(alarm_count, 0);
         runtime.shutdown();
     }
+
+    #[test]
+    fn worker_thread_is_reused_and_identical_steady_state_sample_keeps_changed_false() {
+        let replay_cfg = HttpsProbeCfg {
+            enabled: true,
+            proxy: "http://127.0.0.1:1".into(),
+            interval_secs: 60,
+            failure_threshold: 3,
+            recovery_threshold: 2,
+            slow_threshold_ms: None,
+            targets: vec![maint_core::config::HttpsProbeTarget {
+                id: "loopback-dead".into(),
+                url: "https://example.invalid/".into(),
+            }],
+        };
+        let mut rt = HttpsProbeRuntime::default();
+        assert!(rt.tick_with_http_policy(Some(&replay_cfg), 1, false, 500, "test", |_, _| {}));
+        let first_tid = rt.worker.as_ref().and_then(ProbeWorkerHandle::thread_id);
+        assert!(first_tid.is_some());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut first_sample_changed = false;
+        while Instant::now() < deadline {
+            if rt.tick_with_http_policy(Some(&replay_cfg), 1, false, 500, "test", |_, _| {}) {
+                first_sample_changed = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(first_sample_changed);
+        rt.next_sample = Some(Instant::now());
+        assert!(!rt.tick_with_http_policy(Some(&replay_cfg), 1, false, 500, "test", |_, _| {}));
+        assert_eq!(
+            rt.worker.as_ref().and_then(ProbeWorkerHandle::thread_id),
+            first_tid
+        );
+        let deadline2 = Instant::now() + std::time::Duration::from_secs(5);
+        let mut completed_second = false;
+        while Instant::now() < deadline2 {
+            let changed =
+                rt.tick_with_http_policy(Some(&replay_cfg), 1, false, 500, "test", |_, _| {});
+            assert!(
+                !changed,
+                "identical steady-state error sample must not mark state changed"
+            );
+            if rt.targets[0].consecutive_failures >= 2 {
+                completed_second = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(completed_second);
+        rt.shutdown();
+    }
 }
 
 mod network_win_probe_tables {

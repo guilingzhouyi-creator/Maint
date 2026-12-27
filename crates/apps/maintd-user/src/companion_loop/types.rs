@@ -67,6 +67,7 @@ pub struct CompanionSlot {
     pub last_probe_at: Option<Instant>,
     pub last_pending_down: bool,
     pub last_paused: bool,
+    pub last_reset_poll_at: Option<Instant>,
     pub liveness: HashMap<String, CompanionLivenessSlot>,
     pub watch: CompanionWatchSlot,
 }
@@ -87,6 +88,7 @@ impl Default for CompanionSlot {
             last_probe_at: None,
             last_pending_down: false,
             last_paused: false,
+            last_reset_poll_at: None,
             liveness: HashMap::new(),
             watch: CompanionWatchSlot::default(),
         }

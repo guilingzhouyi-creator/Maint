@@ -32,6 +32,7 @@ pub(crate) struct SysPolicyState {
     pub last_reload_err: Option<String>,
     pub last_cfg_poll: Instant,
     pub last_aux_poll: Instant,
+    pub has_dir_watch: bool,
 }
 
 pub(crate) fn poll_and_reload_policy(
@@ -44,8 +45,13 @@ pub(crate) fn poll_and_reload_policy(
     state_changed: &mut bool,
 ) {
     let reload_iv = cfg.policy.hot_reload.resolved_check_interval_sec();
+    let eff_cfg_iv = if cfg.has_dir_watch {
+        reload_iv.max(maint_core::config::catalog::DEFAULT_DIR_WATCH_FALLBACK_POLL_SEC)
+    } else {
+        reload_iv
+    };
     if !explicit_reload
-        && (!cfg.policy.hot_reload.enabled || cfg.last_cfg_poll.elapsed().as_secs() < reload_iv)
+        && (!cfg.policy.hot_reload.enabled || cfg.last_cfg_poll.elapsed().as_secs() < eff_cfg_iv)
     {
         return;
     }
@@ -55,10 +61,12 @@ pub(crate) fn poll_and_reload_policy(
     } else {
         global_config_plane_pool().snapshot_for(&cfg.main_dir)
     };
-    let cur_aux_sig = if explicit_reload
-        || cfg.last_aux_poll.elapsed().as_secs()
-            >= maint_core::config::catalog::DEFAULT_USER_AUX_POLL_INTERVAL_SEC
-    {
+    let eff_aux_iv = if cfg.has_dir_watch {
+        maint_core::config::catalog::DEFAULT_DIR_WATCH_FALLBACK_POLL_SEC
+    } else {
+        maint_core::config::catalog::DEFAULT_USER_AUX_POLL_INTERVAL_SEC
+    };
+    let cur_aux_sig = if explicit_reload || cfg.last_aux_poll.elapsed().as_secs() >= eff_aux_iv {
         cfg.last_aux_poll = Instant::now();
         maint_core::aux_configs_sig(&cfg.main_dir)
     } else {
