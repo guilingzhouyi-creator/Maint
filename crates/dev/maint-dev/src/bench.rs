@@ -2,8 +2,11 @@ pub use crate::bench_baseline::{
     BaselineCheckReport, BenchGateOpts, check_baseline_contract, format_bench_table,
 };
 use crate::bench_baseline::{
-    BaselineDoc, BenchAccumulator, BenchGateReport, BenchRecord, measure_cmd_median_ms,
-    measure_cmd_median_ms_with_env, resolve_cargo_toml_near, resolve_default_baseline, round2,
+    BaselineDoc, BenchAccumulator, BenchGateReport, BenchRecord, resolve_cargo_toml_near,
+    resolve_default_baseline, round2,
+};
+use crate::bench_stats::{
+    AdaptiveSampleOpts, compute_host_factor, detect_runner_class, measure_cmd_adaptive,
 };
 use crate::hidden_command;
 use maint_core::sync::write_atomic_utf8;
@@ -13,6 +16,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 /// Verify `benches/baseline.json` gradient invariants and block any SLA ceiling relaxation against `base_ref`.
 pub fn run_check_baseline_gate(
@@ -111,10 +115,17 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
     let bin_dir = exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing binary parent directory"))?;
-    let mut acc = BenchAccumulator::new(
+    let runner_class = detect_runner_class(opts.runner_class.as_deref());
+    let cmd_timeout = Duration::from_secs(base.tolerance.cmd_timeout_sec.clamp(5, 300));
+    let adaptive_max = base.tolerance.adaptive_max_samples.max(opts.iterations);
+    let mut host_factor: Option<f64> = None;
+
+    let mut acc = BenchAccumulator::with_mad_multipliers(
         opts.strict_baseline,
         opts.strict_drift,
         base.tolerance.p95_ratio_warn,
+        base.tolerance.mad_multiplier_drift,
+        base.tolerance.mad_multiplier_warn,
     );
     let mut mutated_baseline = false;
 
@@ -154,6 +165,11 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
             reg_pct: base.tolerance.binary_regression_pct,
             min_delta: base.tolerance.binary_min_delta_bytes,
             p95: None,
+            mad: None,
+            ref_mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
         });
         if apply_record_or_ratchet(
             spec,
@@ -194,6 +210,10 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
         struct MicroSample {
             p50: f64,
             p95: Option<f64>,
+            mad: Option<f64>,
+            iqr: Option<f64>,
+            cv_pct: Option<f64>,
+            samples: Option<usize>,
             allocs: Option<f64>,
             alloc_bytes: Option<f64>,
             peak_live: Option<f64>,
@@ -218,6 +238,13 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     MicroSample {
                         p50,
                         p95: v.get("p95Us").and_then(Value::as_f64),
+                        mad: v.get("madUs").and_then(Value::as_f64),
+                        iqr: v.get("iqrUs").and_then(Value::as_f64),
+                        cv_pct: v.get("cvPct").and_then(Value::as_f64),
+                        samples: v
+                            .get("samples")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| usize::try_from(n).ok()),
                         allocs: v.get("allocsPerIter").and_then(Value::as_f64),
                         alloc_bytes: v.get("allocBytesPerIter").and_then(Value::as_f64),
                         peak_live: v.get("peakLiveBytes").and_then(Value::as_f64),
@@ -241,6 +268,22 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 unregistered.join(", ")
             );
         }
+        let anchor_pairs: Vec<(f64, f64)> = base
+            .anchor_metrics
+            .iter()
+            .filter_map(|name| {
+                let s = micro_stats.get(name.as_str())?;
+                let b = base
+                    .microbenchmarks
+                    .get(name.as_str())
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("baselineUs"))
+                    .and_then(Value::as_f64)?;
+                Some((s.p50, b))
+            })
+            .collect();
+        host_factor = compute_host_factor(&anchor_pairs);
+
         let m_keys: Vec<String> = base.microbenchmarks.keys().cloned().collect();
         for m_name in m_keys {
             let Some(sample) = micro_stats.get(&m_name) else {
@@ -260,6 +303,7 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
             let warn_val = spec.get("warnUs").and_then(Value::as_f64);
+            let ref_mad = spec.get("refMadUs").and_then(Value::as_f64);
             let max_val = spec
                 .get("maxUs")
                 .and_then(Value::as_f64)
@@ -276,6 +320,11 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 reg_pct: base.tolerance.micro_regression_pct,
                 min_delta: base.tolerance.micro_min_delta_us,
                 p95: cur_p95,
+                mad: sample.mad,
+                ref_mad,
+                iqr: sample.iqr,
+                cv_pct: sample.cv_pct,
+                samples: sample.samples,
             });
             // Schema v3 Dimension 2 & 1B: First-Pass Hard FAIL Allocation, Peak-Live, Net-Leak & Throughput Gates.
             if let (Some(cur_a), Some(max_a)) = (
@@ -520,12 +569,43 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
         };
 
         let s_keys: Vec<String> = base.sandbox_cli.keys().cloned().collect();
+        let sbx_env = [
+            ("USERPROFILE", sbx_profile_s.as_str()),
+            ("LOCALAPPDATA", sbx_localapp_s.as_str()),
+            ("APPDATA", sbx_roaming_s.as_str()),
+            ("TEMP", sbx_temp_s.as_str()),
+            ("TMP", sbx_temp_s.as_str()),
+        ];
         for c_name in s_keys {
-            let cur_ms = match c_name.as_str() {
-                "cli_help" => {
-                    measure_cmd_median_ms(&exe, &["--help"], None, &[0], opts.iterations, None)?
-                }
-                "cli_capabilities_jsonl" => measure_cmd_median_ms(
+            let border_ms = base
+                .sandbox_cli
+                .get(&c_name)
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("baselineMs"))
+                .and_then(Value::as_f64)
+                .map(|b| b * (1.0 + base.tolerance.cli_drift_pct / 100.0));
+            let measure_sbx = |target_exe: &Path,
+                               cmd_args: &[&str],
+                               stdin_p: Option<&str>,
+                               exits: &[i32],
+                               before: Option<&dyn Fn()>,
+                               envs: &[(&str, &str)]| {
+                measure_cmd_adaptive(&AdaptiveSampleOpts {
+                    exe: target_exe,
+                    args: cmd_args,
+                    stdin_payload: stdin_p,
+                    allowed_exits: exits,
+                    base_runs: opts.iterations,
+                    max_runs: adaptive_max,
+                    borderline_threshold_ms: border_ms,
+                    before_each: before,
+                    envs,
+                    timeout: cmd_timeout,
+                })
+            };
+            let summary = match c_name.as_str() {
+                "cli_help" => measure_sbx(&exe, &["--help"], None, &[0], None, &[])?,
+                "cli_capabilities_jsonl" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -538,26 +618,26 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0],
-                    opts.iterations,
                     None,
+                    &[],
                 )?,
-                "cli_schema_audit" => measure_cmd_median_ms(
+                "cli_schema_audit" => measure_sbx(
                     &exe,
                     &["--format", "json", "schema", "audit"],
                     None,
                     &[0],
-                    opts.iterations,
                     None,
+                    &[],
                 )?,
-                "mcp_serve_init_list" => measure_cmd_median_ms(
+                "mcp_serve_init_list" => measure_sbx(
                     &exe,
                     &["--home", &sbx_home_s, "--out-dir", &sbx_out_s, "mcp-serve"],
                     Some(mcp_payload),
                     &[0],
-                    opts.iterations,
                     None,
+                    &[],
                 )?,
-                "sandbox_init_discover" => measure_cmd_median_ms(
+                "sandbox_init_discover" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -571,10 +651,10 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0],
-                    opts.iterations,
                     Some(&clean_init_dir),
+                    &[],
                 )?,
-                "sandbox_audit_quick" => measure_cmd_median_ms_with_env(
+                "sandbox_audit_quick" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -590,17 +670,10 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0, 10],
-                    opts.iterations,
                     None,
-                    &[
-                        ("USERPROFILE", &sbx_profile_s),
-                        ("LOCALAPPDATA", &sbx_localapp_s),
-                        ("APPDATA", &sbx_roaming_s),
-                        ("TEMP", &sbx_temp_s),
-                        ("TMP", &sbx_temp_s),
-                    ],
+                    &sbx_env,
                 )?,
-                "sandbox_plan_clean" => measure_cmd_median_ms_with_env(
+                "sandbox_plan_clean" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -615,17 +688,10 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0],
-                    opts.iterations,
                     None,
-                    &[
-                        ("USERPROFILE", &sbx_profile_s),
-                        ("LOCALAPPDATA", &sbx_localapp_s),
-                        ("APPDATA", &sbx_roaming_s),
-                        ("TEMP", &sbx_temp_s),
-                        ("TMP", &sbx_temp_s),
-                    ],
+                    &sbx_env,
                 )?,
-                "sandbox_memory_file_cache_3072_report" => measure_cmd_median_ms(
+                "sandbox_memory_file_cache_3072_report" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -640,10 +706,10 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0],
-                    opts.iterations,
                     None,
+                    &[],
                 )?,
-                "cli_audit_stream_ndjson" => measure_cmd_median_ms_with_env(
+                "cli_audit_stream_ndjson" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -660,17 +726,10 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0, 10],
-                    opts.iterations,
                     None,
-                    &[
-                        ("USERPROFILE", &sbx_profile_s),
-                        ("LOCALAPPDATA", &sbx_localapp_s),
-                        ("APPDATA", &sbx_roaming_s),
-                        ("TEMP", &sbx_temp_s),
-                        ("TMP", &sbx_temp_s),
-                    ],
+                    &sbx_env,
                 )?,
-                "cli_config_doctor" => measure_cmd_median_ms(
+                "cli_config_doctor" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -684,10 +743,10 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0],
-                    opts.iterations,
                     None,
+                    &[],
                 )?,
-                "cli_report_digest" => measure_cmd_median_ms(
+                "cli_report_digest" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -703,18 +762,18 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0],
-                    opts.iterations,
                     None,
+                    &[],
                 )?,
-                "mcp_serve_tool_roundtrip" => measure_cmd_median_ms(
+                "mcp_serve_tool_roundtrip" => measure_sbx(
                     &exe,
                     &["--home", &sbx_home_s, "--out-dir", &sbx_out_s, "mcp-serve"],
                     Some(mcp_roundtrip_payload),
                     &[0],
-                    opts.iterations,
                     None,
+                    &[],
                 )?,
-                "cli_config_domains" => measure_cmd_median_ms(
+                "cli_config_domains" => measure_sbx(
                     &exe,
                     &[
                         "--home",
@@ -728,8 +787,8 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     ],
                     None,
                     &[0],
-                    opts.iterations,
                     None,
+                    &[],
                 )?,
                 "daemon_user_help_startup" => {
                     if !user_daemon_exe.is_file() {
@@ -738,17 +797,11 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                             user_daemon_exe.display()
                         );
                     }
-                    measure_cmd_median_ms(
-                        &user_daemon_exe,
-                        &["--help"],
-                        None,
-                        &[0],
-                        opts.iterations,
-                        None,
-                    )?
+                    measure_sbx(&user_daemon_exe, &["--help"], None, &[0], None, &[])?
                 }
                 other => anyhow::bail!("unknown sandboxCli metric in baseline.json: {other}"),
             };
+            let cur_ms = summary.median;
             let Some(spec) = base
                 .sandbox_cli
                 .get_mut(&c_name)
@@ -761,6 +814,7 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
             let warn_val = spec.get("warnMs").and_then(Value::as_f64);
+            let ref_mad = spec.get("refMadMs").and_then(Value::as_f64);
             let max_val = spec
                 .get("maxMs")
                 .and_then(Value::as_f64)
@@ -776,7 +830,12 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 drift_pct: base.tolerance.cli_drift_pct,
                 reg_pct: base.tolerance.cli_regression_pct,
                 min_delta: base.tolerance.cli_min_delta_ms,
-                p95: None,
+                p95: Some(summary.p95),
+                mad: Some(summary.mad),
+                ref_mad,
+                iqr: Some(summary.iqr),
+                cv_pct: Some(summary.robust_cv_pct),
+                samples: Some(summary.samples),
             });
             if apply_record_or_ratchet(
                 spec,
@@ -815,9 +874,29 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
             let l_keys: Vec<String> = base.live_host_read_only.keys().cloned().collect();
             let live_runs = opts.iterations.min(3);
             for l_name in l_keys {
-                let cur_ms = match l_name.as_str() {
-                    "live_audit_network" => measure_cmd_median_ms(
-                        &exe,
+                let border_ms = base
+                    .live_host_read_only
+                    .get(&l_name)
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("baselineMs"))
+                    .and_then(Value::as_f64)
+                    .map(|b| b * (1.0 + base.tolerance.cli_drift_pct / 100.0));
+                let measure_live = |cmd_args: &[&str], exits: &[i32]| {
+                    measure_cmd_adaptive(&AdaptiveSampleOpts {
+                        exe: &exe,
+                        args: cmd_args,
+                        stdin_payload: None,
+                        allowed_exits: exits,
+                        base_runs: live_runs,
+                        max_runs: adaptive_max.min(7),
+                        borderline_threshold_ms: border_ms,
+                        before_each: None,
+                        envs: &[],
+                        timeout: cmd_timeout,
+                    })
+                };
+                let summary = match l_name.as_str() {
+                    "live_audit_network" => measure_live(
                         &[
                             "--home",
                             &lh_s,
@@ -829,13 +908,9 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                             "--no-wsl",
                             "--agent-summary",
                         ],
-                        None,
                         &[0, 10],
-                        live_runs,
-                        None,
                     )?,
-                    "live_audit_context" => measure_cmd_median_ms(
-                        &exe,
+                    "live_audit_context" => measure_live(
                         &[
                             "--home",
                             &lh_s,
@@ -847,13 +922,9 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                             "--no-wsl",
                             "--agent-summary",
                         ],
-                        None,
                         &[0, 10],
-                        live_runs,
-                        None,
                     )?,
-                    "live_audit_security" => measure_cmd_median_ms(
-                        &exe,
+                    "live_audit_security" => measure_live(
                         &[
                             "--home",
                             &lh_s,
@@ -865,13 +936,9 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                             "--no-wsl",
                             "--agent-summary",
                         ],
-                        None,
                         &[0, 10],
-                        live_runs,
-                        None,
                     )?,
-                    "live_audit_quick_interleaved" => measure_cmd_median_ms(
-                        &exe,
+                    "live_audit_quick_interleaved" => measure_live(
                         &[
                             "--home",
                             &lh_s,
@@ -883,13 +950,9 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                             "--no-wsl",
                             "--agent-summary",
                         ],
-                        None,
                         &[0, 10],
-                        live_runs,
-                        None,
                     )?,
-                    "live_storage_reclaim_interleaved_dry" => measure_cmd_median_ms(
-                        &exe,
+                    "live_storage_reclaim_interleaved_dry" => measure_live(
                         &[
                             "--home",
                             &lh_s,
@@ -900,13 +963,9 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                             "--interleaved",
                             "--skip-context-audit",
                         ],
-                        None,
                         &[0],
-                        live_runs,
-                        None,
                     )?,
-                    "live_governor_dry" => measure_cmd_median_ms(
-                        &exe,
+                    "live_governor_dry" => measure_live(
                         &[
                             "--home",
                             &lh_s,
@@ -917,13 +976,9 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                             "--dry-run",
                             "--skip-wsl",
                         ],
-                        None,
                         &[0],
-                        live_runs,
-                        None,
                     )?,
-                    "live_context_summary" => measure_cmd_median_ms(
-                        &exe,
+                    "live_context_summary" => measure_live(
                         &[
                             "--home",
                             &lh_s,
@@ -932,15 +987,13 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                             "context",
                             "--agent-summary",
                         ],
-                        None,
                         &[0],
-                        live_runs,
-                        None,
                     )?,
                     other => {
                         anyhow::bail!("unknown liveHostReadOnly metric in baseline.json: {other}")
                     }
                 };
+                let cur_ms = summary.median;
                 let Some(spec) = base
                     .live_host_read_only
                     .get_mut(&l_name)
@@ -953,6 +1006,7 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
                 let warn_val = spec.get("warnMs").and_then(Value::as_f64);
+                let ref_mad = spec.get("refMadMs").and_then(Value::as_f64);
                 let max_val = spec
                     .get("maxMs")
                     .and_then(Value::as_f64)
@@ -968,7 +1022,12 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     drift_pct: base.tolerance.cli_drift_pct,
                     reg_pct: base.tolerance.cli_regression_pct,
                     min_delta: base.tolerance.cli_min_delta_ms,
-                    p95: None,
+                    p95: Some(summary.p95),
+                    mad: Some(summary.mad),
+                    ref_mad,
+                    iqr: Some(summary.iqr),
+                    cv_pct: Some(summary.robust_cv_pct),
+                    samples: Some(summary.samples),
                 });
                 if apply_record_or_ratchet(
                     spec,
@@ -1006,9 +1065,11 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
     };
     let rep = BenchGateReport {
         ok: acc.fail_count == 0 || opts.record,
-        schema: 1,
+        schema: 2,
         generated_utc: maint_core::now_iso_utc(),
         mode: mode_str.to_owned(),
+        runner_class,
+        host_factor,
         fail_count: acc.fail_count,
         warn_count: acc.warn_count,
         drift_count: acc.drift_count,
@@ -1025,9 +1086,13 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
         let mut md = Vec::new();
         md.push(format!("## `Maint` Benchmark Report ({mode_str})"));
         md.push(String::new());
+        let host_factor_s = rep
+            .host_factor
+            .map_or_else(|| "n/a".to_owned(), |f| format!("{f:.3}x"));
         md.push(format!(
-            "- Generated UTC: {} | Metrics: {} | Failures: {} | Warnings: {} | Drift: {} | Optimized: {} | Tail Jitter: {}",
+            "- Generated UTC: {} | Runner: `{}` | Host Factor: `{host_factor_s}` | Metrics: {} | Failures: {} | Warnings: {} | Drift: {} | Optimized: {} | Tail Jitter: {}",
             rep.generated_utc,
+            rep.runner_class,
             rep.results.len(),
             rep.fail_count,
             rep.warn_count,

@@ -437,7 +437,7 @@ fn run_bench_cmd(
 ) -> anyhow::Result<i32> {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         println!(
-            "USAGE: maint-dev bench [--record|--ratchet|--check-baseline] [--base <REF>] [--exe-path <PATH>] [--baseline <PATH>] [--sandbox-only] [--binaries-only] [--include-live-host-readonly] [--skip-micro] [--strict-baseline] [--strict-drift] [--iterations <N>] [--out-json <PATH>] [--out-md <PATH>]"
+            "USAGE: maint-dev bench [--record|--ratchet|--check-baseline] [--base <REF>] [--exe-path <PATH>] [--baseline <PATH>] [--sandbox-only] [--binaries-only] [--include-live-host-readonly] [--skip-micro] [--strict-baseline] [--strict-drift] [--iterations <N>] [--runner-class <CLASS>] [--out-json <PATH>] [--out-md <PATH>]"
         );
         return Ok(0);
     }
@@ -454,6 +454,7 @@ fn run_bench_cmd(
     let mut strict_baseline = false;
     let mut strict_drift = false;
     let mut iterations = 5usize;
+    let mut runner_class: Option<String> = None;
     let mut out_json: Option<PathBuf> = None;
     let mut out_md: Option<PathBuf> = None;
     let mut i = 0;
@@ -473,6 +474,9 @@ fn run_bench_cmd(
             "--strict-drift" => strict_drift = true,
             "--iterations" => {
                 iterations = take_val(args, &mut i, "--iterations")?.parse::<usize>()?;
+            }
+            "--runner-class" => {
+                runner_class = Some(take_val(args, &mut i, "--runner-class")?);
             }
             "--out-json" => out_json = Some(PathBuf::from(take_val(args, &mut i, "--out-json")?)),
             "--out-md" => out_md = Some(PathBuf::from(take_val(args, &mut i, "--out-md")?)),
@@ -513,6 +517,7 @@ fn run_bench_cmd(
         strict_baseline,
         strict_drift,
         iterations,
+        runner_class,
         out_json,
         out_md,
     })?;

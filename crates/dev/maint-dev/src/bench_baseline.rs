@@ -1,10 +1,8 @@
-use crate::hidden_command;
+use crate::bench_stats::run_timed_cmd_once;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Instant;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -13,6 +11,12 @@ pub struct BaselineDoc {
     #[serde(rename = "updatedAtUtc")]
     pub updated_at_utc: String,
     pub tolerance: ToleranceSpec,
+    #[serde(
+        rename = "anchorMetrics",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub anchor_metrics: Vec<String>,
     pub binaries: serde_json::Map<String, Value>,
     pub microbenchmarks: serde_json::Map<String, Value>,
     #[serde(rename = "sandboxCli")]
@@ -42,9 +46,10 @@ pub struct BaselineDoc {
 impl Default for BaselineDoc {
     fn default() -> Self {
         Self {
-            schema: 3,
+            schema: 4,
             updated_at_utc: String::new(),
             tolerance: ToleranceSpec::default(),
+            anchor_metrics: Vec::new(),
             binaries: serde_json::Map::new(),
             microbenchmarks: serde_json::Map::new(),
             sandbox_cli: serde_json::Map::new(),
@@ -79,6 +84,39 @@ pub struct ToleranceSpec {
     pub binary_min_delta_bytes: f64,
     #[serde(rename = "p95RatioWarn")]
     pub p95_ratio_warn: f64,
+    #[serde(rename = "madMultiplierDrift", default = "default_mad_mult_drift")]
+    pub mad_multiplier_drift: f64,
+    #[serde(rename = "madMultiplierWarn", default = "default_mad_mult_warn")]
+    pub mad_multiplier_warn: f64,
+    #[serde(
+        rename = "adaptiveMaxSamples",
+        default = "default_adaptive_max_samples"
+    )]
+    pub adaptive_max_samples: usize,
+    #[serde(rename = "cmdTimeoutSec", default = "default_cmd_timeout_sec")]
+    pub cmd_timeout_sec: u64,
+    #[serde(rename = "runnerClass", default = "default_runner_class")]
+    pub runner_class: String,
+}
+
+const fn default_mad_mult_drift() -> f64 {
+    2.5
+}
+
+const fn default_mad_mult_warn() -> f64 {
+    3.5
+}
+
+const fn default_adaptive_max_samples() -> usize {
+    11
+}
+
+const fn default_cmd_timeout_sec() -> u64 {
+    60
+}
+
+fn default_runner_class() -> String {
+    "local_ref".to_owned()
 }
 
 impl Default for ToleranceSpec {
@@ -94,6 +132,11 @@ impl Default for ToleranceSpec {
             binary_regression_pct: 12.0,
             binary_min_delta_bytes: 262_144.0,
             p95_ratio_warn: 3.0,
+            mad_multiplier_drift: default_mad_mult_drift(),
+            mad_multiplier_warn: default_mad_mult_warn(),
+            adaptive_max_samples: default_adaptive_max_samples(),
+            cmd_timeout_sec: default_cmd_timeout_sec(),
+            runner_class: default_runner_class(),
         }
     }
 }
@@ -115,6 +158,14 @@ pub struct BenchMetricRow {
     pub headroom_pct: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p95: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mad: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iqr: Option<f64>,
+    #[serde(rename = "cvPct", skip_serializing_if = "Option::is_none")]
+    pub cv_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples: Option<usize>,
     pub tier: String,
     pub status: String,
 }
@@ -126,6 +177,10 @@ pub struct BenchGateReport {
     #[serde(rename = "generatedUtc")]
     pub generated_utc: String,
     pub mode: String,
+    #[serde(rename = "runnerClass")]
+    pub runner_class: String,
+    #[serde(rename = "hostFactor", skip_serializing_if = "Option::is_none")]
+    pub host_factor: Option<f64>,
     #[serde(rename = "failCount")]
     pub fail_count: usize,
     #[serde(rename = "warnCount")]
@@ -167,6 +222,7 @@ pub struct BenchGateOpts {
     pub strict_baseline: bool,
     pub strict_drift: bool,
     pub iterations: usize,
+    pub runner_class: Option<String>,
     pub out_json: Option<PathBuf>,
     pub out_md: Option<PathBuf>,
 }
@@ -214,48 +270,12 @@ pub fn measure_cmd_median_ms_with_env(
     before_each: Option<&dyn Fn()>,
     envs: &[(&str, &str)],
 ) -> anyhow::Result<f64> {
+    let timeout = Duration::from_secs(default_cmd_timeout_sec());
     let run_once = || -> anyhow::Result<f64> {
         if let Some(cb) = before_each {
             cb();
         }
-        let start = Instant::now();
-        let status_code = if let Some(sin_txt) = stdin_payload {
-            let mut cmd = hidden_command(exe);
-            for (k, v) in envs {
-                cmd.env(k, v);
-            }
-            let mut child = cmd
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            if let Some(mut sin) = child.stdin.take() {
-                let _ = sin.write_all(sin_txt.as_bytes());
-            }
-            child.wait()?.code().unwrap_or(-1)
-        } else {
-            let mut cmd = hidden_command(exe);
-            for (k, v) in envs {
-                cmd.env(k, v);
-            }
-            cmd.args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?
-                .code()
-                .unwrap_or(-1)
-        };
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        if !allowed_exits.contains(&status_code) {
-            anyhow::bail!(
-                "benchmark command {} {:?} exited code={status_code}",
-                exe.display(),
-                args
-            );
-        }
-        Ok(elapsed_ms)
+        run_timed_cmd_once(exe, args, stdin_payload, allowed_exits, envs, timeout)
     };
 
     // 1 warmup
@@ -306,6 +326,8 @@ pub struct BenchAccumulator {
     pub strict_baseline: bool,
     pub strict_drift: bool,
     pub p95_ratio_warn: f64,
+    pub mad_multiplier_drift: f64,
+    pub mad_multiplier_warn: f64,
 }
 
 pub struct BenchRecord<'a> {
@@ -320,6 +342,11 @@ pub struct BenchRecord<'a> {
     pub reg_pct: f64,
     pub min_delta: f64,
     pub p95: Option<f64>,
+    pub mad: Option<f64>,
+    pub ref_mad: Option<f64>,
+    pub iqr: Option<f64>,
+    pub cv_pct: Option<f64>,
+    pub samples: Option<usize>,
 }
 
 /// Compute scale-aware effective noise floor so small benchmarks catch real regressions
@@ -342,6 +369,22 @@ pub fn effective_noise_floor(layer: &str, base_val: f64, configured_min_delta: f
 
 impl BenchAccumulator {
     pub fn new(strict_baseline: bool, strict_drift: bool, p95_ratio_warn: f64) -> Self {
+        Self::with_mad_multipliers(
+            strict_baseline,
+            strict_drift,
+            p95_ratio_warn,
+            default_mad_mult_drift(),
+            default_mad_mult_warn(),
+        )
+    }
+
+    pub fn with_mad_multipliers(
+        strict_baseline: bool,
+        strict_drift: bool,
+        p95_ratio_warn: f64,
+        mad_multiplier_drift: f64,
+        mad_multiplier_warn: f64,
+    ) -> Self {
         Self {
             rows: Vec::new(),
             fail_count: 0,
@@ -357,12 +400,24 @@ impl BenchAccumulator {
             } else {
                 3.0
             },
+            mad_multiplier_drift: if mad_multiplier_drift.is_finite() && mad_multiplier_drift >= 1.0
+            {
+                mad_multiplier_drift
+            } else {
+                default_mad_mult_drift()
+            },
+            mad_multiplier_warn: if mad_multiplier_warn.is_finite() && mad_multiplier_warn >= 1.0 {
+                mad_multiplier_warn
+            } else {
+                default_mad_mult_warn()
+            },
         }
     }
 
     pub fn record_metric(&mut self, rec: BenchRecord<'_>) {
+        let abs_delta = rec.current - rec.base_val;
         let delta_pct = if rec.base_val > 0.0 {
-            ((rec.current - rec.base_val) / rec.base_val) * 100.0
+            (abs_delta / rec.base_val) * 100.0
         } else {
             0.0
         };
@@ -382,13 +437,25 @@ impl BenchAccumulator {
             warn_limit.min(eff_floor)
         };
 
+        // 3-conjunction noise-resistant guard for non-hard WARN/DRIFT classification:
+        // prevents tiny sub-5us metrics or noisy shared CI runners from false-warning
+        // when `explicit_warn` sits inside the absolute noise floor or MAD band.
+        // Hard `max_sla` is NEVER bypassed by this guard.
+        let eff_mad = rec.mad.unwrap_or(0.0).max(rec.ref_mad.unwrap_or(0.0));
+        let warn_mad_ok = eff_mad <= 0.0 || abs_delta > eff_mad * self.mad_multiplier_warn;
+        let drift_mad_ok = eff_mad <= 0.0 || abs_delta > eff_mad * self.mad_multiplier_drift;
+        let warn_exceeds_noise = rec.base_val <= 0.0
+            || (abs_delta > eff_floor && delta_pct > rec.reg_pct && warn_mad_ok);
+        let drift_exceeds_noise =
+            rec.base_val <= 0.0 || (abs_delta > eff_floor * 0.6 && drift_mad_ok);
+
         let is_optimized =
             rec.base_val > 0.0 && delta_pct <= -15.0 && (rec.base_val - rec.current) >= eff_floor;
 
         let (tier, status) = if rec.current > rec.max_sla {
             self.fail_count += 1;
             ("FAIL", "FAIL")
-        } else if rec.current > warn_limit {
+        } else if rec.current > warn_limit && warn_exceeds_noise {
             if self.strict_baseline {
                 self.fail_count += 1;
                 ("FAIL", "FAIL")
@@ -396,7 +463,7 @@ impl BenchAccumulator {
                 self.warn_count += 1;
                 ("WARN", "WARN")
             }
-        } else if rec.current > drift_limit {
+        } else if rec.current > drift_limit && drift_exceeds_noise {
             self.drift_count += 1;
             if self.strict_drift {
                 self.fail_count += 1;
@@ -439,6 +506,10 @@ impl BenchAccumulator {
             delta_pct: round1(delta_pct),
             headroom_pct: round1(headroom_pct),
             p95: rec.p95.map(round2),
+            mad: rec.mad.map(round2),
+            iqr: rec.iqr.map(round2),
+            cv_pct: rec.cv_pct.map(round1),
+            samples: rec.samples,
             tier: tier.to_owned(),
             status: status.to_owned(),
         });
@@ -477,6 +548,10 @@ impl BenchAccumulator {
                 -100.0
             },
             p95: None,
+            mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
             tier: tier.to_owned(),
             status: status.to_owned(),
         });
@@ -513,6 +588,10 @@ impl BenchAccumulator {
                 0.0
             },
             p95: None,
+            mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
             tier: tier.to_owned(),
             status: status.to_owned(),
         });
@@ -637,6 +716,27 @@ pub fn validate_local_baseline(doc: &BaselineDoc, violations: &mut Vec<String>) 
         violations.push(format!(
             "tolerance.p95RatioWarn ({}) must be finite and >= 1.5",
             t.p95_ratio_warn
+        ));
+    }
+    if !(t.mad_multiplier_drift.is_finite()
+        && t.mad_multiplier_drift >= 1.0
+        && t.mad_multiplier_drift <= t.mad_multiplier_warn)
+    {
+        violations.push(format!(
+            "tolerance.madMultiplierDrift ({}) must be in [1.0, madMultiplierWarn={}]",
+            t.mad_multiplier_drift, t.mad_multiplier_warn
+        ));
+    }
+    if !(3..=51).contains(&t.adaptive_max_samples) {
+        violations.push(format!(
+            "tolerance.adaptiveMaxSamples ({}) must be in 3..=51",
+            t.adaptive_max_samples
+        ));
+    }
+    if !(5..=300).contains(&t.cmd_timeout_sec) {
+        violations.push(format!(
+            "tolerance.cmdTimeoutSec ({}) must be in 5..=300",
+            t.cmd_timeout_sec
         ));
     }
 
@@ -774,7 +874,7 @@ fn load_base_baseline_from_git(
     base_ref: &str,
     rel_baseline: &str,
 ) -> anyhow::Result<BaselineDoc> {
-    let rev_out = hidden_command(maint_core::config::catalog::EXE_GIT)
+    let rev_out = crate::hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["rev-parse", "--verify", "--quiet", base_ref])
         .output()?;
@@ -782,7 +882,7 @@ fn load_base_baseline_from_git(
         anyhow::bail!("base git ref `{base_ref}` could not be verified");
     }
     let spec = format!("{base_ref}:{rel_baseline}");
-    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
+    let out = crate::hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["show", &spec])
         .output()?;
@@ -794,28 +894,6 @@ fn load_base_baseline_from_git(
     }
     let parsed: BaselineDoc = serde_json::from_slice(&out.stdout)?;
     Ok(parsed)
-}
-
-fn v4_to_v5_renamed_metric(old_name: &str) -> Option<&'static str> {
-    let old_report_build = ["mem", "cache_3072_report_build"].concat();
-    let old_sandbox_report = ["sandbox_mem", "cache_3072_report"].concat();
-    if old_name == "gc_analytics_512_events" {
-        Some("storage_reclaim_analytics_512_events")
-    } else if old_name == "live_autogc_interleaved_dry" {
-        Some("live_storage_reclaim_interleaved_dry")
-    } else if old_name == "mded05_edge_cache_lookup" {
-        Some("dedup_edge_cache_lookup")
-    } else if old_name == "mded06_merge_50k_records" {
-        Some("dedup_merge_50k_records")
-    } else if old_name == old_report_build {
-        Some("memory_file_cache_3072_report_build")
-    } else if old_name == old_sandbox_report {
-        Some("sandbox_memory_file_cache_3072_report")
-    } else if old_name == "mfr1_zero_copy_scan_4k_frames" {
-        Some("binary_frame_v1_zero_copy_scan_4k_frames")
-    } else {
-        None
-    }
 }
 
 /// Validate `benches/baseline.json` gradient invariants and fail on any SLA relaxation vs `base_ref`.
@@ -876,6 +954,11 @@ pub fn check_baseline_contract(
                 prev.tolerance.p95_ratio_warn,
                 cur.tolerance.p95_ratio_warn,
             ),
+            (
+                "madMultiplierWarn",
+                prev.tolerance.mad_multiplier_warn,
+                cur.tolerance.mad_multiplier_warn,
+            ),
         ];
         for (field, old_v, new_v) in tol_checks {
             if new_v > old_v + 1e-9 {
@@ -891,10 +974,7 @@ pub fn check_baseline_contract(
             let prev_map = layer_map(&prev, lk.name);
             let cur_map = layer_map(&cur, lk.name);
             for (metric, prev_val) in prev_map {
-                let Some(cur_val) = cur_map
-                    .get(metric)
-                    .or_else(|| v4_to_v5_renamed_metric(metric).and_then(|n| cur_map.get(n)))
-                else {
+                let Some(cur_val) = cur_map.get(metric) else {
                     violations.push(format!(
                         "{}.{}: metric was removed vs `{ref_name}`",
                         lk.name, metric

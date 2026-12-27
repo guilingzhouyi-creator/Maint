@@ -346,13 +346,15 @@ jobs:
             gh release edit $highestPub --latest=true
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          $relJson = gh release view $env:TAG_NAME --json tagName,isDraft,isLatest,assets | ConvertFrom-Json
+          $relJson = gh release view $env:TAG_NAME --json tagName,isDraft,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $isTagLatest = ($highestPub -eq $env:TAG_NAME)
           if ($relJson.isDraft -or $relJson.assets.Count -lt 5) {
             throw "Release verification failed: isDraft=$($relJson.isDraft) assets=$($relJson.assets.Count)"
           }
           if (Test-Path env:GITHUB_STEP_SUMMARY) {
             "### Published Release $($env:TAG_NAME)`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            "- Assets verified: $($relJson.assets.Count) (``draft=false``, ``latest=$($relJson.isLatest)``, highest=``$highestPub``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "- Assets verified: $($relJson.assets.Count) (``draft=false``, ``latest=$isTagLatest``, highest=``$highestPub``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             "- Immutable tags: do **not** delete or force-move ``$($env:TAG_NAME)``; ship fixes via a new patch tag." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             "" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             "#### SHA-256 Checksums" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

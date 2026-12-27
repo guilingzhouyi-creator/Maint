@@ -133,7 +133,13 @@ pub struct BenchResult {
     pub samples: usize,
     pub batch_size: usize,
     pub min_us: f64,
+    pub q1_us: f64,
     pub p50_us: f64,
+    pub q3_us: f64,
+    pub iqr_us: f64,
+    pub mad_us: f64,
+    pub trimmed_mean_us: f64,
+    pub cv_pct: f64,
     pub mean_us: f64,
     pub p95_us: f64,
     pub p99_us: f64,
@@ -273,6 +279,24 @@ impl BenchRunner {
         let sum: f64 = timings_us.iter().sum();
         let mean_us = sum / (n as f64);
         let p50_us = percentile_sorted(&timings_us, 0.50);
+        let q1_us = percentile_sorted(&timings_us, 0.25);
+        let q3_us = percentile_sorted(&timings_us, 0.75);
+        let iqr_us = (q3_us - q1_us).max(0.0);
+        let mut devs: Vec<f64> = timings_us.iter().map(|v| (v - p50_us).abs()).collect();
+        devs.sort_by(f64::total_cmp);
+        let mad_us = percentile_sorted(&devs, 0.50);
+        let trim = if n >= 5 { n / 10 } else { 0 };
+        let trimmed = &timings_us[trim..n.saturating_sub(trim).max(trim + 1).min(n)];
+        let trimmed_mean_us = if trimmed.is_empty() {
+            p50_us
+        } else {
+            trimmed.iter().sum::<f64>() / (trimmed.len() as f64)
+        };
+        let cv_pct = if p50_us > 0.0 && mad_us.is_finite() {
+            ((1.4826 * mad_us) / p50_us) * 100.0
+        } else {
+            0.0
+        };
         let p95_us = percentile_sorted(&timings_us, 0.95);
         let p99_us = percentile_sorted(&timings_us, 0.99);
         let ops_per_sec = if p50_us > 0.0 {
@@ -294,7 +318,13 @@ impl BenchRunner {
             samples: n,
             batch_size: eff_batch,
             min_us,
+            q1_us,
             p50_us,
+            q3_us,
+            iqr_us,
+            mad_us,
+            trimmed_mean_us,
+            cv_pct,
             mean_us,
             p95_us,
             p99_us,
@@ -322,7 +352,13 @@ impl BenchRunner {
                 "samples": r.samples,
                 "batchSize": r.batch_size,
                 "minUs": round2(r.min_us),
+                "q1Us": round2(r.q1_us),
                 "p50Us": round2(r.p50_us),
+                "q3Us": round2(r.q3_us),
+                "iqrUs": round2(r.iqr_us),
+                "madUs": round2(r.mad_us),
+                "trimmedMeanUs": round2(r.trimmed_mean_us),
+                "cvPct": round2(r.cv_pct),
                 "meanUs": round2(r.mean_us),
                 "p95Us": round2(r.p95_us),
                 "p99Us": round2(r.p99_us),

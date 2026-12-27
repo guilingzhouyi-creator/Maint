@@ -195,7 +195,7 @@ jobs:
     name: Format, Multi-Feature Clippy & Tests
     needs: static-community-gates
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 32
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -253,6 +253,7 @@ jobs:
           Write-Output 'pwsh AST check passed across all workflows'
 
       - name: Run full multi-profile zero-panic Clippy gate
+        timeout-minutes: 10
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p maint-primitives --no-default-features --all-targets -- -D warnings
@@ -271,6 +272,7 @@ jobs:
           cargo clippy -p maintd-sys --features mimalloc-alloc --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests across feature profiles
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -317,6 +319,7 @@ jobs:
           Invoke-CargoTest 'maint-sessions (sqlite-sessions)' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-sessions', '--features', 'sqlite-sessions')
 
       - name: Generate LLVM source coverage summary & enforce baseline floor
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

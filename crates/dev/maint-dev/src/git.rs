@@ -1683,6 +1683,7 @@ pub fn run_git_preflight(
             strict_baseline: false,
             strict_drift: false,
             iterations: 1,
+            runner_class: None,
             out_json: None,
             out_md: None,
         });

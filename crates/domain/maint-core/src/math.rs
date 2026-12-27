@@ -1,4 +1,7 @@
 use crate::utc_time::UtcTimestamp;
+pub use maint_primitives::stats::{
+    MAD_TO_SIGMA, RobustSummary, percentile_sorted, summarize_sorted,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::VecDeque;
 

@@ -657,6 +657,7 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             strict_baseline: false,
             strict_drift: false,
             iterations: 3,
+            runner_class: None,
             out_json: None,
             out_md: None,
         })?;
