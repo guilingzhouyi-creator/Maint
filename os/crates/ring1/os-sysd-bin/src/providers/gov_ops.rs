@@ -62,7 +62,6 @@ pub struct GovAsyncDiagQueryProvider<'a> {
 }
 
 impl GovAsyncDiagQueryProvider<'_> {
-    #[inline(never)]
     pub fn query(
         &self,
         ctx: &QueryContext<'_>,

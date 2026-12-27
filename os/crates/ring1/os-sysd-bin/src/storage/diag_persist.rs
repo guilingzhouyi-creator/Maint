@@ -102,6 +102,7 @@ pub fn flush_persisted_vaults(
 }
 
 #[cfg(feature = "dev-mode")]
+#[cold]
 #[inline(never)]
 fn probe_obj(
     pool: &mut os_svc_storage::BlockPoolStore<16>,
@@ -119,7 +120,7 @@ fn probe_obj(
     }
     let mut rbuf = [0u8; 64];
     pool.read_verified_object(blk, id, &mut rbuf)
-        .is_ok_and(|n| &rbuf[..n] == exp)
+        .is_ok_and(|n| n == exp.len() && &rbuf[..n] == exp)
 }
 
 #[cfg(feature = "dev-mode")]
@@ -150,38 +151,40 @@ pub(crate) fn run_boot_block_persistence_probe(
         return;
     };
     pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
-    let mk = if let Ok(rep) = pool.recover_from_disk(&mut blk)
+    let mut mk = 0u64;
+    if let Ok(rep) = pool.recover_from_disk(&mut blk)
         && rep.recovered_records >= 1
         && probe_obj(pool, &mut blk, false, false)
     {
         log_blk_marker(BLKDRV_MARKER_PERSIST_RECOVER);
         let ok = if rep.recovered_records == 1 {
-            blk.submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None) == Ok(SYSD_WAKE_DRIVER_FAULT)
-                && {
-                    let mut saw = false;
-                    while let Some(ev) = portal.poll_upcall_event() {
-                        saw |= ev.validate().is_ok()
-                            && ev.kind == KernelUpcallKind::DomainFault as u16;
-                    }
-                    saw
+            let mut saw = blk.submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None)
+                == Ok(SYSD_WAKE_DRIVER_FAULT);
+            if saw {
+                saw = false;
+                while let Some(ev) = portal.poll_upcall_event() {
+                    saw |= ev.kind == KernelUpcallKind::DomainFault as u16;
                 }
-                && IsolatedBlkDrvPort::bind_and_start(portal).is_ok_and(|mut rb| {
-                    pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
-                    rb.restart_count < MAX_DRIVER_RESTARTS
-                        && rb.grant_epoch >= 2
-                        && pool.recover_from_disk(&mut rb).is_ok()
-                        && probe_obj(pool, &mut rb, false, false)
-                        && probe_obj(pool, &mut rb, true, true)
-                })
+            }
+            if saw && let Ok(mut rb) = IsolatedBlkDrvPort::bind_and_start(portal) {
+                pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
+                rb.restart_count < MAX_DRIVER_RESTARTS
+                    && rb.grant_epoch >= 2
+                    && pool.recover_from_disk(&mut rb).is_ok()
+                    && probe_obj(pool, &mut rb, false, false)
+                    && probe_obj(pool, &mut rb, true, true)
+            } else {
+                false
+            }
         } else {
             probe_obj(pool, &mut blk, true, false)
         };
-        if ok { BLKDRV_MARKER_DRIVER_RESTART } else { 0 }
+        if ok {
+            mk = BLKDRV_MARKER_DRIVER_RESTART;
+        }
     } else if pool.format_fresh(&mut blk).is_ok() && probe_obj(pool, &mut blk, false, true) {
-        BLKDRV_MARKER_PERSIST_WRITE
-    } else {
-        0
-    };
+        mk = BLKDRV_MARKER_PERSIST_WRITE;
+    }
     if mk != 0 {
         log_blk_marker(mk);
     }

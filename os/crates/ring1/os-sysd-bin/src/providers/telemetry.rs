@@ -174,7 +174,6 @@ pub(crate) fn push_kv_bytes_packed(t: &mut IdlResultTable, doms: u64, keys: &str
     push_kv_packed_slice(t, doms, keys, KvSlice::U64(vals, true));
 }
 
-#[inline(never)]
 pub(crate) fn match_ascii_choice(val: &str, pipe_choices: &str) -> Option<usize> {
     let mut cur = 0usize;
     let mut idx = 0usize;
@@ -364,7 +363,6 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
 }
 
 impl LiveTelemetryQueryProvider<'_> {
-    #[inline(never)]
     fn handle_mem_stats(
         &self,
         ctx: &QueryContext<'_>,

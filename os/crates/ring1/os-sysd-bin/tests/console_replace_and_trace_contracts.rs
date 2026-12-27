@@ -4,7 +4,7 @@
 use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply};
 use os_abi::constants::{
     DOMAIN_GOV, DOMAIN_PROCMGR, KERN_CAP_RIGHT_ALL, OP_GOV_DIAG_LOG,
-    OP_PROCMGR_SESSION_LAUNCH_CONSOLE, SVC_TIER_MAX,
+    OP_PROCMGR_SESSION_CLOSE_CLIENT, OP_PROCMGR_SESSION_LAUNCH_CONSOLE, SVC_TIER_MAX,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
@@ -105,6 +105,41 @@ fn session_launch_console_accepts_replace_focus_tab_and_rejects_invalid_mode() {
         os_sysd_bin::providers::session_provider::PendingSessionAction::LaunchConsole(
             ConsoleLaunchMode::FocusOrLaunch
         )
+    );
+
+    // --mode tab under default ReplaceInPlace MUST fail closed with InvalidRequest.
+    let (wire_tab, len_tab) = encode_str_arg(1, "tab");
+    let req_tab = make_req(
+        &state,
+        30,
+        DOMAIN_PROCMGR,
+        OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
+        &wire_tab[..len_tab],
+    );
+    assert!(!state.dispatch_request(&req_tab, peer(), telem, 12, &[], &mut tt, &mut reply));
+    assert_eq!(reply.status, KernelErrorCode::InvalidRequest.as_u16());
+
+    // session.close-client captures structured (slot_idx, pid, generation) triple.
+    let _ = state.session.record_console_spawned(0, 3, 16, 7, true);
+    let mut cbuf = [0u8; 64];
+    let mut cw = IdlWireWriter::new(&mut cbuf);
+    let _ = cw.write_scalar(1, IdlPrimitiveType::U16, 16);
+    let clen = cw.bytes_written();
+    let req_close = make_req(
+        &state,
+        31,
+        DOMAIN_PROCMGR,
+        OP_PROCMGR_SESSION_CLOSE_CLIENT,
+        &cbuf[..clen],
+    );
+    assert!(state.dispatch_request(&req_close, peer(), telem, 13, &[], &mut tt, &mut reply));
+    assert_eq!(
+        state.pending_session_action,
+        os_sysd_bin::providers::session_provider::PendingSessionAction::CloseClient {
+            slot_idx: 3,
+            pid: 16,
+            generation: 7,
+        }
     );
 
     // Invalid mode -> fail-closed InvalidField

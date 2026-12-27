@@ -17,7 +17,7 @@ impl ConsoleApp {
     #[inline(never)]
     pub(crate) fn dispatch_to_ring1(
         &mut self,
-        inv: os_console::parse::command::ParsedIdlInvocation,
+        inv: &os_console::parse::command::ParsedIdlInvocation,
         host: &mut Ring2LoopHost<'_>,
     ) {
         if (inv.contract_flags & IDL_CONTRACT_LOCAL_RING2) != 0 {

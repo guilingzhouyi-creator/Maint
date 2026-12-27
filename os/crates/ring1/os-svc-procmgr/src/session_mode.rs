@@ -231,6 +231,9 @@ impl SystemSessionController {
             return ConsoleLaunchPlan::Reject(KernelErrorCode::Busy);
         }
         let mm = self.mux_mode_enum();
+        if req_mode == ConsoleLaunchMode::NewTab && mm != TerminalSessionMuxMode::MultiTabMux {
+            return ConsoleLaunchPlan::Reject(KernelErrorCode::InvalidRequest);
+        }
         let active = self.active_console_with_idx();
         let want_focus = req_mode == ConsoleLaunchMode::FocusOrLaunch
             || mm == TerminalSessionMuxMode::SingleExclusive;

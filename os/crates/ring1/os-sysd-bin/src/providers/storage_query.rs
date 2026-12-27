@@ -173,7 +173,6 @@ impl ServiceHandlerPort for StorageSnapshotHandler<'_> {
         DOMAIN_STORAGE
     }
 
-    #[inline(never)]
     fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,

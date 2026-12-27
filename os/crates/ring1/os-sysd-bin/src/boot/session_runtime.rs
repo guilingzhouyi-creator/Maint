@@ -36,7 +36,7 @@ impl SysdRuntimeState {
     pub(crate) fn project_catalog_to_portal(
         &self,
         target_portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         domains_mask: u32,
     ) {
         target_portal.with_regions(|r| {
@@ -62,7 +62,7 @@ impl SysdRuntimeState {
     pub(crate) fn register_client_surface(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         sid: u32,
         slot_idx: u16,
         pid: u16,
@@ -117,7 +117,7 @@ impl SysdRuntimeState {
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn make_layer_desc(
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         surface_id: u32,
         owner_domain_id: u32,
         z: CompositorLayerKind,
@@ -150,7 +150,7 @@ impl SysdRuntimeState {
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn current_layout(
         &self,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
     ) -> os_abi::display_scale::DesktopViewportLayout {
         let fb_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
         let fb_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;

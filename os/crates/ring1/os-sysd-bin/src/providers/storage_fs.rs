@@ -8,20 +8,20 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTable;
-use os_abi::storage_fs_abi::{StorageDirEntry, StorageEntryKind, StorageWatchKind};
+use os_abi::storage_fs_abi::{
+    STORAGE_CURSOR_FLAG_SELF_DELIVERED, StorageDirEntry, StorageEntryKind, StorageWatchKind,
+};
 use os_svc_bus::{HandlerContext, QueryContext, ServiceDispatchOutcome, ServiceHandlerPort};
 use os_svc_storage::CATALOG_ROOT_ENTRY_ID;
 
 use crate::boot::services::{
-    MsgWriter, fmt_msg_u64, read_arg_bool_or, read_arg_limit, read_arg_str, read_arg_u64_or,
-    read_req_str,
+    MsgWriter, fmt_msg_u64, read_arg_bool_or, read_arg_str, read_arg_u64_or, read_req_str,
 };
 use crate::providers::storage_objects::{
     handle_storage_object_mutation, handle_storage_object_read,
 };
 use crate::storage::state::{PendingBlkOp, SysdStorageState};
 
-#[inline(never)]
 fn push_catalog_row(
     out: &mut IdlResultTable,
     id: u64,
@@ -52,7 +52,7 @@ pub(crate) fn handle_storage_fs_query(
                 b"DISK PARTITIONS",
                 b"PART\x06SCHEME\x08START_LBA\x0bSIZE\x16NAME\x12",
             );
-            #[cfg_attr(target_os = "none", inline(never))]
+            #[inline(never)]
             fn push_part(
                 out: &mut IdlResultTable,
                 idx: u64,
@@ -66,15 +66,13 @@ pub(crate) fn handle_storage_fs_query(
                 }
             }
             let parts = storage.active_partitions();
-            let scheme_lbl = storage.partition_scheme.label();
             if parts.is_empty() {
-                let total_b = storage.blk_handle.total_sectors.saturating_mul(512);
                 push_part(
                     out,
                     0,
-                    scheme_lbl,
+                    storage.partition_scheme.label(),
                     0,
-                    total_b,
+                    storage.blk_handle.total_sectors.saturating_mul(512),
                     if storage.blk_handle.attached {
                         "raw-pool"
                     } else {
@@ -83,18 +81,14 @@ pub(crate) fn handle_storage_fs_query(
                 );
             } else {
                 for p in parts {
-                    let name = if p.name_str().is_empty() {
-                        "unnamed"
-                    } else {
-                        p.name_str()
-                    };
+                    let ns = p.name_str();
                     push_part(
                         out,
                         u64::from(p.index),
                         p.scheme_kind().label(),
                         p.start_lba,
                         p.byte_len(512),
-                        name,
+                        if ns.is_empty() { "unnamed" } else { ns },
                     );
                 }
             }
@@ -102,46 +96,43 @@ pub(crate) fn handle_storage_fs_query(
         }
         OP_STORAGE_LIST => {
             let parent_id = read_arg_id_or_root(ctx.wire_args)?;
-            let cursor = read_arg_u64_or(ctx.wire_args, 2, 0)?.min(u64::from(u32::MAX)) as u32;
-            let limit = read_arg_limit(ctx.wire_args, 3, 16, 24)? as u16;
-            let purpose = read_arg_u64_or(ctx.wire_args, 4, 0)?.min(u64::from(u16::MAX)) as u16;
+            let cursor = read_arg_u64_or(ctx.wire_args, 2, 0)? as u32;
+            let limit = read_arg_u64_or(ctx.wire_args, 3, 16)?.clamp(1, 24) as u16;
+            let purpose = read_arg_u64_or(ctx.wire_args, 4, 0)? as u16;
             let include_self = read_arg_bool_or(ctx.wire_args, 5, false)?;
-            let emit_self = include_self && cursor == 0 && limit > 0;
+            let exp_ep = read_arg_u64_or(ctx.wire_args, 6, 0)? as u32;
+            let cur_epoch = storage.catalog.catalog_epoch();
+            if (cursor > 0 || exp_ep != 0) && exp_ep != cur_epoch {
+                return Err(KernelErrorCode::StalePolicyEpoch);
+            }
             let mut page = [StorageDirEntry::ZERO; 24];
-            let child_limit = if emit_self {
-                limit.saturating_sub(1)
-            } else {
-                limit
-            };
-            let pf = if purpose == 0 { None } else { Some(purpose) };
-            let (n, cur) = storage.catalog.list_children_page(
+            let pf = (purpose != 0).then_some(purpose);
+            let (n, cur) = storage.catalog.list_projection_page(
                 parent_id,
                 cursor,
-                child_limit,
+                limit,
                 pf,
+                include_self,
                 false,
                 &mut page,
             );
-            let parent_entry = storage.catalog.stat_entry(parent_id);
             let mut tw = MsgWriter::new();
             tw.su("STORAGE CATALOG [id=", parent_id)
-                .ss(" name=", parent_entry.map_or("/", |e| e.name_str()))
+                .su(" ep=", u64::from(cur.snapshot_epoch))
+                .su(" next=", u64::from(cur.next_cursor))
                 .su(" entries=", u64::from(cur.total_rows))
                 .s("]");
             out.reset_with_packed_columns(tw.bytes(), b"ID\x05KIND\x0bNAME\x14LOGICAL\x0eVER\x05");
-            if emit_self && let Some(pe) = parent_entry {
-                let sz = if pe.kind() == StorageEntryKind::Collection {
-                    storage.catalog.subtree_logical_bytes(pe.entry_id)
-                } else {
-                    pe.logical_bytes
-                };
-                push_catalog_row(out, pe.entry_id, "self", pe.name_str(), sz, pe.version);
-            }
-            for e in page.iter().take(n) {
+            let self_row = (cur.flags & STORAGE_CURSOR_FLAG_SELF_DELIVERED) != 0;
+            for (idx, e) in page[..n].iter().enumerate() {
                 push_catalog_row(
                     out,
                     e.entry_id,
-                    e.kind().label(),
+                    if idx == 0 && self_row {
+                        "self"
+                    } else {
+                        e.kind().label()
+                    },
                     e.name_str(),
                     e.logical_bytes,
                     e.version,

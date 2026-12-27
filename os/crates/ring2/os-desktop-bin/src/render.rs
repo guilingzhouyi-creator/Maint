@@ -94,7 +94,7 @@ fn icon_ctx(
     sz: u16,
     kind: OpticalIconKind,
     active: bool,
-    p: DesktopPx,
+    p: &DesktopPx,
 ) {
     draw_optical_icon_band(
         ctx.surface,
@@ -112,7 +112,7 @@ fn icon_ctx(
 }
 
 #[cfg_attr(target_os = "none", inline(never))]
-fn blend_ctx(ctx: &mut FrameBandContext<'_>, r: DirtyRect, px: u32, p: DesktopPx) {
+fn blend_ctx(ctx: &mut FrameBandContext<'_>, r: DirtyRect, px: u32, p: &DesktopPx) {
     if p.alpha_q8 == 255 {
         fill_ctx(ctx, r, px);
         return;
@@ -186,10 +186,10 @@ pub(crate) fn rasterize_desktop_band(
     };
 
     if view.bottom_bar_visible && !view.layout.bottom_bar_rect.is_empty() {
-        draw_bottom_bar_band(view, ctx, s, p);
+        draw_bottom_bar_band(view, ctx, s, &p);
     }
     if view.quick_menu_open && !view.layout.quick_menu_rect.is_empty() {
-        draw_quick_menu_band(view, ctx, s, p);
+        draw_quick_menu_band(view, ctx, s, &p);
     }
     if view.toast_len > 0 {
         let bh = if view.bottom_bar_visible {
@@ -236,12 +236,11 @@ pub(crate) fn rasterize_desktop_band(
     1
 }
 
-#[cfg_attr(target_os = "none", inline(never))]
 fn draw_bottom_bar_band(
     view: &DesktopShellApp,
     ctx: &mut FrameBandContext<'_>,
     s: u16,
-    p: DesktopPx,
+    p: &DesktopPx,
 ) {
     let br = view.layout.bottom_bar_rect;
     blend_ctx(ctx, br, p.bar, p);
@@ -255,7 +254,7 @@ fn draw_bottom_bar_band(
         },
         p.border,
     );
-    let zones = compute_bottom_bar_zones(view.layout, view.active_console_count);
+    let zones = compute_bottom_bar_zones(&view.layout, view.active_console_count);
     let badge_rect = zones.badge_rect;
     let badge_bg = if view.quick_menu_open { p.sel } else { p.bar };
     fill_ctx(ctx, badge_rect, badge_bg);
@@ -337,12 +336,11 @@ fn draw_bottom_bar_band(
     }
 }
 
-#[cfg_attr(target_os = "none", inline(never))]
 fn draw_quick_menu_band(
     view: &DesktopShellApp,
     ctx: &mut FrameBandContext<'_>,
     s: u16,
-    p: DesktopPx,
+    p: &DesktopPx,
 ) {
     let mr = view.layout.quick_menu_rect;
     blend_ctx(ctx, mr, p.menu, p);

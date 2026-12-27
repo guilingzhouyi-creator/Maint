@@ -5,8 +5,8 @@ use os_abi::compositor_abi::InitUserProcessDesc;
 use os_abi::constants::ABI_INIT_USER_MAGIC;
 use os_abi::operation_abi::ProcessRealm;
 use os_tcb::sched::{
-    ProcessSlotController, ProcessSlotState, SLOT_CONSOLE, SLOT_EXPLORER, SLOT_SYSD,
-    is_user_workload_realm, validate_cpl3_caller_realm,
+    ProcessSlotController, ProcessSlotState, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_EXPLORER,
+    SLOT_INPUTDRV, SLOT_SYSD, is_user_workload_realm, validate_cpl3_caller_realm,
 };
 
 fn desc(pml4: u64, pid: u8, domain_id: u32, realm: ProcessRealm) -> InitUserProcessDesc {
@@ -122,4 +122,18 @@ fn no_user_runnable_returns_none_and_background_user_app_runs_without_focus() {
         ProcessSlotState::Runnable,
     ));
     assert_eq!(ctrl.exit_latch.slot_generation(SLOT_EXPLORER), 2);
+}
+
+#[test]
+fn find_free_user_slot_never_allocates_reserved_driver_or_sysd_slots_even_with_hint() {
+    let ctrl = ProcessSlotController::<8>::new_zero();
+    for forbidden in [SLOT_SYSD, SLOT_BLKDRV, SLOT_INPUTDRV, 8, 99] {
+        let got = ctrl.find_free_user_slot(forbidden);
+        assert_eq!(
+            got,
+            Some(SLOT_CONSOLE),
+            "hint={forbidden} must skip reserved/out-of-bounds slots and return first eligible user slot"
+        );
+    }
+    assert_eq!(ctrl.find_free_user_slot(SLOT_EXPLORER), Some(SLOT_EXPLORER));
 }

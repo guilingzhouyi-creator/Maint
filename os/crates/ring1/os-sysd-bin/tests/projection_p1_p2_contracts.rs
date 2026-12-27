@@ -317,17 +317,17 @@ fn per_source_freshness_degrades_to_unavailable_or_stale_and_storage_list_has_ze
     );
     assert_ne!(tt.flags & REPLY_FLAG_HAS_MORE_PAGES, 0);
     let mut out_zero = [os_abi::storage_fs_abi::StorageDirEntry::ZERO; 4];
-    let (w0, cur0) = state
-        .storage
-        .catalog
-        .list_children_page(1, 0, 0, None, false, &mut out_zero);
+    let (w0, cur0) =
+        state
+            .storage
+            .catalog
+            .list_projection_page(1, 0, 0, None, false, false, &mut out_zero);
     assert_eq!(w0, 0);
     assert_eq!(cur0.next_cursor, 0, "limit=0 must not advance cursor");
     assert_eq!(cur0.has_more, 1);
 
-    // 6. #230 equivalence matrix: full page (limit=24, include_self=true) MUST match sequential
-    //    continuation where page 0 requests `include_self=true, cursor=0` and subsequent pages
-    //    explicitly switch to `include_self=false, cursor=delivered_children`.
+    // 6. Snapshot-bound projection pagination matrix:
+    //    `include_self in {false, true} x limit in {1, 2, 3, 16, 24}` (10 cases) MUST match full page.
     let extract_ids = |t: &os_abi::idl::IdlResultTable| -> Vec<u64> {
         (0..usize::from(t.row_count))
             .filter_map(|r| match t.row_slice(r)?.first()? {
@@ -336,71 +336,167 @@ fn per_source_freshness_degrades_to_unavailable_or_stale_and_storage_list_has_ze
             })
             .collect()
     };
-    let mut full_b = [0u8; 48];
-    let mut fw = IdlWireWriter::new(&mut full_b);
-    assert!(fw.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
-    assert!(fw.write_scalar(3, IdlPrimitiveType::U16, 24).is_ok());
-    assert!(fw.write_scalar(5, IdlPrimitiveType::Bool, 1).is_ok());
-    let fl = fw.bytes_written();
-    let full_req = req_for(
-        &state,
-        15,
-        DOMAIN_STORAGE,
-        OP_STORAGE_LIST,
-        0,
-        &full_b[..fl],
-    );
-    assert!(state.dispatch_request(
-        &full_req,
-        peer(),
-        live_telem(),
-        26,
-        &[],
-        &mut tt,
-        &mut reply
-    ));
-    let full_ids = extract_ids(&tt.table);
-    assert!(full_ids.len() >= 3);
-
-    let mut paged_ids = Vec::new();
-    let mut child_cursor = 0u32;
-    for step in 0u32..16 {
-        let seq = 16 + step;
-        let inc_self = step == 0;
-        let mut pb = [0u8; 64];
-        let mut w = IdlWireWriter::new(&mut pb);
-        assert!(w.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
+    let cur_epoch = state.storage.catalog.catalog_epoch();
+    let mut seq = 15u32;
+    for inc_self in [false, true] {
+        let mut full_b = [0u8; 48];
+        let mut fw = IdlWireWriter::new(&mut full_b);
+        assert!(fw.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
+        assert!(fw.write_scalar(3, IdlPrimitiveType::U16, 24).is_ok());
         assert!(
-            w.write_scalar(2, IdlPrimitiveType::U32, u64::from(child_cursor))
+            fw.write_scalar(5, IdlPrimitiveType::Bool, u64::from(inc_self))
                 .is_ok()
         );
-        assert!(w.write_scalar(3, IdlPrimitiveType::U16, 1).is_ok());
-        assert!(
-            w.write_scalar(5, IdlPrimitiveType::Bool, u64::from(inc_self))
-                .is_ok()
+        let fl = fw.bytes_written();
+        let full_req = req_for(
+            &state,
+            seq,
+            DOMAIN_STORAGE,
+            OP_STORAGE_LIST,
+            0,
+            &full_b[..fl],
         );
-        let pl = w.bytes_written();
-        let req = req_for(&state, seq, DOMAIN_STORAGE, OP_STORAGE_LIST, 0, &pb[..pl]);
+        seq += 1;
         assert!(state.dispatch_request(
-            &req,
+            &full_req,
             peer(),
             live_telem(),
-            u64::from(27 + step),
+            26,
             &[],
             &mut tt,
             &mut reply
         ));
-        let rows = extract_ids(&tt.table);
-        if !inc_self {
-            child_cursor += rows.len() as u32;
-        }
-        paged_ids.extend(rows);
-        if (tt.flags & REPLY_FLAG_HAS_MORE_PAGES) == 0 {
-            break;
+        let full_ids = extract_ids(&tt.table);
+        assert!(full_ids.len() >= 3);
+
+        for limit in [1u16, 2, 3, 16, 24] {
+            let mut paged_ids = Vec::new();
+            let mut cursor = 0u32;
+            for _step in 0u32..16 {
+                let mut pb = [0u8; 96];
+                let mut w = IdlWireWriter::new(&mut pb);
+                assert!(w.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
+                assert!(
+                    w.write_scalar(2, IdlPrimitiveType::U32, u64::from(cursor))
+                        .is_ok()
+                );
+                assert!(
+                    w.write_scalar(3, IdlPrimitiveType::U16, u64::from(limit))
+                        .is_ok()
+                );
+                assert!(
+                    w.write_scalar(5, IdlPrimitiveType::Bool, u64::from(inc_self))
+                        .is_ok()
+                );
+                if cursor > 0 {
+                    assert!(
+                        w.write_scalar(6, IdlPrimitiveType::U32, u64::from(cur_epoch))
+                            .is_ok()
+                    );
+                }
+                let pl = w.bytes_written();
+                let req = req_for(&state, seq, DOMAIN_STORAGE, OP_STORAGE_LIST, 0, &pb[..pl]);
+                seq += 1;
+                assert!(state.dispatch_request(
+                    &req,
+                    peer(),
+                    live_telem(),
+                    u64::from(seq),
+                    &[],
+                    &mut tt,
+                    &mut reply
+                ));
+                let rows = extract_ids(&tt.table);
+                assert!(rows.len() <= usize::from(limit));
+                cursor += rows.len() as u32;
+                paged_ids.extend(rows);
+                if (tt.flags & REPLY_FLAG_HAS_MORE_PAGES) == 0 {
+                    break;
+                }
+            }
+            assert_eq!(
+                paged_ids, full_ids,
+                "include_self={inc_self} limit={limit} must match full page"
+            );
         }
     }
+
+    // 7. Zero-compat fail-closed continuation: cursor > 0 without expected-epoch MUST fail with StalePolicyEpoch.
+    let mut no_ep = [0u8; 48];
+    let mut nw = IdlWireWriter::new(&mut no_ep);
+    assert!(nw.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
+    assert!(nw.write_scalar(2, IdlPrimitiveType::U32, 1).is_ok());
+    assert!(nw.write_scalar(3, IdlPrimitiveType::U16, 1).is_ok());
+    let nlen = nw.bytes_written();
+    let req_no_ep = req_for(
+        &state,
+        seq,
+        DOMAIN_STORAGE,
+        OP_STORAGE_LIST,
+        0,
+        &no_ep[..nlen],
+    );
+    seq += 1;
+    assert!(!state.dispatch_request(
+        &req_no_ep,
+        peer(),
+        live_telem(),
+        u64::from(seq),
+        &[],
+        &mut tt,
+        &mut reply
+    ));
     assert_eq!(
-        paged_ids, full_ids,
-        "sequential self-then-children pagination must match full page order & multiplicity"
+        reply.status,
+        os_abi::error::KernelErrorCode::StalePolicyEpoch.as_u16()
+    );
+
+    // 8. Mutating catalog advances catalog_epoch -> stale expected-epoch continuation fails with StalePolicyEpoch.
+    assert!(
+        state
+            .storage
+            .catalog
+            .create_entry(
+                1,
+                "ep_bump",
+                os_abi::storage_fs_abi::StorageEntryKind::Collection,
+                1,
+                0,
+                0,
+                99
+            )
+            .is_ok()
+    );
+    assert_ne!(state.storage.catalog.catalog_epoch(), cur_epoch);
+    let mut stale_ep = [0u8; 64];
+    let mut sw = IdlWireWriter::new(&mut stale_ep);
+    assert!(sw.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
+    assert!(sw.write_scalar(2, IdlPrimitiveType::U32, 1).is_ok());
+    assert!(sw.write_scalar(3, IdlPrimitiveType::U16, 1).is_ok());
+    assert!(
+        sw.write_scalar(6, IdlPrimitiveType::U32, u64::from(cur_epoch))
+            .is_ok()
+    );
+    let slen = sw.bytes_written();
+    let req_stale = req_for(
+        &state,
+        seq,
+        DOMAIN_STORAGE,
+        OP_STORAGE_LIST,
+        0,
+        &stale_ep[..slen],
+    );
+    assert!(!state.dispatch_request(
+        &req_stale,
+        peer(),
+        live_telem(),
+        u64::from(seq + 1),
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert_eq!(
+        reply.status,
+        os_abi::error::KernelErrorCode::StalePolicyEpoch.as_u16()
     );
 }

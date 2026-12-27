@@ -32,6 +32,7 @@ pub fn run_all_gates(os_root: &Path) -> Vec<GateViolation> {
     crate::telemetry_gates::check_dev_prod_isolation_strict(os_root, &mut out);
     crate::arch_kani::check_arch_submodule_unsafe_budgets(os_root, &mut out);
     crate::arch_kani::check_kani_unwind_and_shards(os_root, &mut out);
+    crate::compat_sunset::check_os_compat_sunset_gate(os_root, &mut out);
     out
 }
 

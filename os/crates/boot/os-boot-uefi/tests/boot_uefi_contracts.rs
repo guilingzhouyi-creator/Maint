@@ -102,3 +102,102 @@ fn elf64_loader_enforces_higher_half_and_strict_wx() {
         Err(KernelErrorCode::PermissionDenied)
     );
 }
+
+#[test]
+fn uefi_memmap_template_and_bootmode_cfg_fail_closed() {
+    use os_abi::boot::MemoryMapEntry;
+    use os_abi::boot_handoff::ElfSegmentDesc;
+    use os_boot_uefi::{
+        Elf64ParsedImage, parse_bootmode_cfg_strict, parse_efi_memmap_raw,
+        validate_template_segments,
+    };
+
+    // 1. Memory map: 64 entries OK, 65th fails closed (QuotaExceeded), tail residue fails closed.
+    let mut raw64 = vec![0u8; 64 * 48];
+    for i in 0..64usize {
+        let off = i * 48;
+        raw64[off..off + 4].copy_from_slice(&7u32.to_le_bytes()); // USABLE
+        raw64[off + 8..off + 16].copy_from_slice(&(((i as u64) + 1) * 0x10_0000).to_le_bytes());
+        raw64[off + 24..off + 32].copy_from_slice(&4u64.to_le_bytes());
+    }
+    let mut out = [MemoryMapEntry {
+        base_phys: 0,
+        len_bytes: 0,
+        mem_type: 0,
+        flags: 0,
+        reserved0: 0,
+        entry_crc32c: 0,
+        reserved1: [0; 24],
+    }; 64];
+    assert_eq!(parse_efi_memmap_raw(&raw64, 48, &mut out), Ok(64));
+
+    let mut raw65 = raw64.clone();
+    raw65.extend_from_slice(&[0u8; 48]);
+    let off64 = 64 * 48;
+    raw65[off64..off64 + 4].copy_from_slice(&7u32.to_le_bytes());
+    raw65[off64 + 8..off64 + 16].copy_from_slice(&(65u64 * 0x10_0000).to_le_bytes());
+    raw65[off64 + 24..off64 + 32].copy_from_slice(&4u64.to_le_bytes());
+    assert_eq!(
+        parse_efi_memmap_raw(&raw65, 48, &mut out),
+        Err(KernelErrorCode::QuotaExceeded)
+    );
+    assert_eq!(
+        parse_efi_memmap_raw(&raw64[..raw64.len() - 4], 48, &mut out),
+        Err(KernelErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        parse_efi_memmap_raw(&raw64[..40], 32, &mut out),
+        Err(KernelErrorCode::InvalidLength)
+    );
+
+    // 2. Template segment validation: reject duplicate RX and non-zero RW file_len.
+    let seg_rx = ElfSegmentDesc {
+        vaddr: 0x0040_0000,
+        mem_len: 4096,
+        file_len: 2048,
+        flags: ELF_PF_R | ELF_PF_X,
+    };
+    let seg_rw_bss = ElfSegmentDesc {
+        vaddr: 0x0041_0000,
+        mem_len: 4096,
+        file_len: 0,
+        flags: ELF_PF_R | ELF_PF_W,
+    };
+    let mut img = Elf64ParsedImage {
+        entry_vaddr: 0x0040_0000,
+        load_segments: [seg_rx; 8],
+        file_offsets: [0; 8],
+        load_count: 2,
+    };
+    img.load_segments[1] = seg_rw_bss;
+    assert_eq!(validate_template_segments(&img), Ok(()));
+    img.load_segments[1].file_len = 16; // non-zero .data forbidden
+    assert_eq!(
+        validate_template_segments(&img),
+        Err(KernelErrorCode::InvalidField)
+    );
+    img.load_segments[1] = seg_rx; // duplicate RX forbidden
+    assert_eq!(
+        validate_template_segments(&img),
+        Err(KernelErrorCode::InvalidField)
+    );
+
+    // 3. BOOTMODE.CFG strict token parsing (zero substring authorization).
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"DESKTOP 1920x1080 DEV\n"),
+        (2 | 0x80, 1920, 1080)
+    );
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"DESKTOP 1920x1080 PROD\n"),
+        (2, 1920, 1080)
+    );
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"INTERACTIVE DEV"),
+        (1 | 0x80, 0, 0)
+    );
+    // Substring / unknown / conflicting tokens MUST converge to dev_mode = false.
+    assert_eq!(parse_bootmode_cfg_strict(b"DESKTOP DEV PROD"), (2, 0, 0));
+    assert_eq!(parse_bootmode_cfg_strict(b"DESKTOP NOTPROD"), (2, 0, 0));
+    assert_eq!(parse_bootmode_cfg_strict(b"DESKTOP DEVISH"), (2, 0, 0));
+    assert_eq!(parse_bootmode_cfg_strict(b"UNKNOWN DEV"), (0, 0, 0));
+}

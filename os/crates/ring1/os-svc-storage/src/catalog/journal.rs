@@ -4,6 +4,7 @@
 use os_abi::codec::{crc32c_abi, read_u16_le, read_u32_le, read_u64_le};
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::{
+    STORAGE_CURSOR_FLAG_INCLUDE_SELF, STORAGE_CURSOR_FLAG_SELF_DELIVERED,
     STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT, StorageDirEntry, StorageEntryKind, StoragePageCursor,
 };
 
@@ -14,50 +15,73 @@ pub const CATALOG_JOURNAL_HDR_BYTES: usize = 24;
 pub const CATALOG_JOURNAL_REC_BYTES: usize = 72;
 
 impl<const CAP: usize> CatalogTreeIndex<CAP> {
-    /// Cursor-paginated child listing for Ring 2 virtual-scroll file/directory views.
-    pub fn list_children_page(
+    /// Unified snapshot-bound projection pagination over `[self (optional), child_0, ..., child_{N-1}]`.
+    // ALLOW_REASON: zero-heap `#![no_std]` projection query passes scalar filters directly without heap structs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_projection_page(
         &self,
         parent_id: u64,
         cursor: u32,
         limit: u16,
         purpose_filter: Option<u16>,
+        include_self: bool,
         include_quarantined: bool,
         out: &mut [StorageDirEntry],
     ) -> (usize, StoragePageCursor) {
         let max_take = usize::from(limit).min(out.len());
         let (mut total, mut written) = (0u32, 0usize);
-        for idx in 0..CAP {
-            if !self.is_used(idx) || (!include_quarantined && self.is_quarantined_slot(idx)) {
+        let mut self_delivered = false;
+        let pf_val = purpose_filter.unwrap_or(0);
+        // Pass 0 emits optional `self` at projection index 0; Pass 1 emits matching children.
+        for pass in 0u8..2u8 {
+            if pass == 0 && !include_self {
                 continue;
             }
-            let e = &self.entries[idx];
-            if e.parent_id != parent_id
-                || purpose_filter.is_some_and(|pf| pf != 0 && e.purpose_id != pf)
-            {
-                continue;
-            }
-            if total >= cursor && written < max_take {
-                let mut item = *e;
-                if item.kind() == StorageEntryKind::Collection {
-                    item.logical_bytes = self.subtree_logical_bytes[idx];
-                    item.physical_bytes = self.subtree_physical_bytes[idx];
+            for idx in 0..CAP {
+                if !self.is_used(idx) || (!include_quarantined && self.is_quarantined_slot(idx)) {
+                    continue;
                 }
-                out[written] = item;
-                written += 1;
+                let e = &self.entries[idx];
+                let matched = if pass == 0 {
+                    e.entry_id == parent_id
+                } else {
+                    e.parent_id == parent_id && (pf_val == 0 || e.purpose_id == pf_val)
+                };
+                if !matched {
+                    continue;
+                }
+                if total >= cursor && written < max_take {
+                    let mut item = *e;
+                    if item.kind() == StorageEntryKind::Collection {
+                        item.logical_bytes = self.subtree_logical_bytes[idx];
+                        item.physical_bytes = self.subtree_physical_bytes[idx];
+                    }
+                    out[written] = item;
+                    if pass == 0 && written == 0 {
+                        self_delivered = true;
+                    }
+                    written += 1;
+                }
+                total = total.saturating_add(1);
+                if pass == 0 {
+                    break;
+                }
             }
-            total = total.saturating_add(1);
         }
         let next_cursor = cursor.saturating_add(written as u32);
+        let flags = (u8::from(include_self) * STORAGE_CURSOR_FLAG_INCLUDE_SELF)
+            | (u8::from(self_delivered) * STORAGE_CURSOR_FLAG_SELF_DELIVERED);
         (
             written,
             StoragePageCursor {
                 parent_id,
+                snapshot_epoch: self.catalog_epoch(),
                 offset: cursor,
                 total_rows: total,
                 next_cursor,
                 limit: max_take as u16,
                 has_more: u8::from(next_cursor < total),
-                reserved0: 0,
+                flags,
             },
         )
     }

@@ -33,7 +33,6 @@ impl QueryProviderPort for ProcAndRescueQueryProvider<'_> {
         DOMAIN_PROCMGR
     }
 
-    #[cfg_attr(target_os = "none", inline(never))]
     fn query(
         &self,
         ctx: &QueryContext<'_>,
@@ -228,7 +227,6 @@ impl ServiceHandlerPort for FocusSwitchHandler<'_> {
         DOMAIN_COMPOSITOR
     }
 
-    #[inline(never)]
     fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,

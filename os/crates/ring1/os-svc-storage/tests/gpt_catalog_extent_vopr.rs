@@ -254,22 +254,37 @@ fn s1_catalog_tree_crud_pagination_tree_size_and_quarantine_restore() {
 
     // Cursor pagination over root children (4 children: system, volumes, snapshots, projects).
     let mut page = [StorageDirEntry::ZERO; 2];
-    let (n1, c1) = tree.list_children_page(CATALOG_ROOT_ENTRY_ID, 0, 2, None, false, &mut page);
+    let ep = tree.catalog_epoch();
+    let (n1, c1) =
+        tree.list_projection_page(CATALOG_ROOT_ENTRY_ID, 0, 2, None, false, false, &mut page);
     assert_eq!(
-        (n1, c1.total_rows, c1.next_cursor, c1.has_more),
-        (2, 4, 2, 1)
+        (
+            n1,
+            c1.snapshot_epoch,
+            c1.total_rows,
+            c1.next_cursor,
+            c1.has_more
+        ),
+        (2, ep, 4, 2, 1)
     );
-    let (n2, c2) = tree.list_children_page(
+    let (n2, c2) = tree.list_projection_page(
         CATALOG_ROOT_ENTRY_ID,
         c1.next_cursor,
         2,
         None,
         false,
+        false,
         &mut page,
     );
     assert_eq!(
-        (n2, c2.total_rows, c2.next_cursor, c2.has_more),
-        (2, 4, 4, 0)
+        (
+            n2,
+            c2.snapshot_epoch,
+            c2.total_rows,
+            c2.next_cursor,
+            c2.has_more
+        ),
+        (2, ep, 4, 4, 0)
     );
 
     // Non-empty collection cannot be quarantined until children are deleted/quarantined.

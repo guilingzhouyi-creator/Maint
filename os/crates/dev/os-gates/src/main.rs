@@ -38,7 +38,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use os_gates::checks;
+use os_gates::{checks, compat_sunset};
 
 fn locate_os_root() -> Result<PathBuf, String> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -50,11 +50,8 @@ fn locate_os_root() -> Result<PathBuf, String> {
 }
 
 fn main() -> ExitCode {
-    let mode = env::args().nth(1).unwrap_or_else(|| "check-all".to_owned());
-    if mode != "check-all" {
-        eprintln!("usage: os-gates [check-all]");
-        return ExitCode::from(2);
-    }
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mode = args.first().map(String::as_str).unwrap_or("check-all");
     let os_root = match locate_os_root() {
         Ok(p) => p,
         Err(err) => {
@@ -62,9 +59,39 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if mode == "compat-sunset" {
+        let as_json = args.iter().any(|a| a == "--json");
+        let report = compat_sunset::evaluate_os_compat_sunset(&os_root);
+        if as_json {
+            println!("{}", compat_sunset::render_compat_sunset_json(&report));
+        } else if report.passed() {
+            println!(
+                "os-gates compat-sunset: PASS (0 violations across {} prod files, {} sunset rules)",
+                report.counters.files_scanned,
+                compat_sunset::OS_PROTOCOL_SUNSET_SCHEDULE.len()
+            );
+        } else {
+            for v in &report.violations {
+                eprintln!("[{}] {}:{} — {}", v.code, v.file, v.line, v.message);
+            }
+            eprintln!(
+                "os-gates compat-sunset: FAIL ({} violation(s))",
+                report.violations.len()
+            );
+        }
+        return if report.passed() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+    if mode != "check-all" {
+        eprintln!("usage: os-gates [check-all | compat-sunset [--json]]");
+        return ExitCode::from(2);
+    }
     let violations = checks::run_all_gates(&os_root);
     if violations.is_empty() {
-        println!("os-gates: PASS (0 violations across all 31 boundary gates)");
+        println!("os-gates: PASS (0 violations across all 32 boundary gates)");
         ExitCode::SUCCESS
     } else {
         for v in &violations {

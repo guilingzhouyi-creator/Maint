@@ -7,12 +7,10 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use os_abi::boot::MemoryMapEntry;
-use os_abi::boot_handoff::{UefiExitBootServicesMachine, UefiExitState};
-use os_abi::constants::{
-    ABI_PAGE_BYTES, KERN_MEM_TYPE_ACPI_RECLAIM, KERN_MEM_TYPE_FW_RESERVED, KERN_MEM_TYPE_MMIO,
-    KERN_MEM_TYPE_RESERVED, KERN_MEM_TYPE_USABLE,
-};
+use os_abi::boot_handoff::{UefiExitBootServicesMachine, UefiExitState, normalize_memory_map};
+use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::error::KernelErrorCode;
+use os_boot_uefi::{parse_bootmode_cfg_strict, parse_efi_memmap_raw};
 
 use super::uefi_proto::{
     ACPI_20_TABLE_GUID, EFI_ALLOCATE_ANY_PAGES, EFI_FILE_MODE_READ, EFI_LOADER_CODE,
@@ -297,19 +295,8 @@ pub unsafe fn load_kernel_elf_from_esp(
     unsafe { read_esp_file(image_handle, bs, &PATH_UTF16, max_pages) }
 }
 
-fn parse_u16_bytes(b: &[u8]) -> u16 {
-    let mut v = 0u16;
-    for &c in b {
-        if !c.is_ascii_digit() {
-            break;
-        }
-        v = v.saturating_mul(10).saturating_add(u16::from(c - b'0'));
-    }
-    v
-}
-
-/// Read optional `\EFI\OS\BOOTMODE.CFG`: returns `(mode, req_w, req_h)` where `mode` is
-/// `0 = SELFCHECK`, `1 = INTERACTIVE`, `2 = DESKTOP`, and optional `" 1920x1080"` specifies GOP target.
+/// Read optional `\EFI\OS\BOOTMODE.CFG`: returns `(mode_flags, req_w, req_h)` using strict
+/// whitespace-delimited token matching (zero substring authorization).
 ///
 /// # Safety
 /// `image_handle` and `bs` must be valid UEFI handles/tables before `ExitBootServices`.
@@ -328,39 +315,25 @@ pub unsafe fn read_boot_mode_cfg(
     let parsed = validate_uefi_ptr::<u8>(phys as *mut c_void).map_or((0, 0, 0), |p| {
         // SAFETY: `read_esp_file` populated `len` readable bytes at `phys`.
         let data = unsafe { core::slice::from_raw_parts(p.as_ptr(), len) };
-        let mode = if data.starts_with(b"DESKTOP") {
-            2
-        } else if data.starts_with(b"INTERACTIVE") || data.starts_with(b"DIRECT_CONSOLE") {
-            1
-        } else {
-            0
-        };
-        let (mut rw, mut rh) = (0u16, 0u16);
-        if let Some(sp) = data.iter().position(|&b| b == b' ')
-            && let Some(xp) = data[sp + 1..].iter().position(|&b| b == b'x' || b == b'X')
-        {
-            rw = parse_u16_bytes(&data[sp + 1..sp + 1 + xp]);
-            rh = parse_u16_bytes(&data[sp + 2 + xp..]);
-        }
-        let is_prod = data.windows(4).any(|w| w == b"PROD");
-        (mode | if is_prod { 0 } else { 0x80 }, rw, rh)
+        parse_bootmode_cfg_strict(data)
     });
     // SAFETY: Release temporary 1-page config buffer cleanly before continuing boot.
     unsafe { free_pages(bs, phys, 1) };
     parsed
 }
 
-/// Convert UEFI memory map into `MemoryMapEntry` and complete `ExitBootServices` MapKey retry.
+/// Convert and normalize UEFI memory map BEFORE completing `ExitBootServices` MapKey retry.
 ///
 /// # Safety
 /// Must be called once as the final UEFI BootServices action; `scratch_phys` must hold `scratch_len`
-/// writable bytes and `out_entries` receives up to its capacity of parsed entries.
+/// writable bytes and `raw_entries` / `norm_entries` receive parsed/normalized records.
 pub unsafe fn fetch_memmap_and_exit_boot_services(
     image_handle: *mut c_void,
     bs: *mut EfiBootServices,
     scratch_phys: u64,
     scratch_len: usize,
-    out_entries: &mut [MemoryMapEntry],
+    raw_entries: &mut [MemoryMapEntry],
+    norm_entries: &mut [MemoryMapEntry],
 ) -> Result<usize, KernelErrorCode> {
     let bs_nn =
         validate_uefi_ptr::<EfiBootServices>(bs.cast()).ok_or(KernelErrorCode::InvalidField)?;
@@ -385,59 +358,20 @@ pub unsafe fn fetch_memmap_and_exit_boot_services(
             return Err(KernelErrorCode::InternalCorruption);
         }
         exit_sm.record_memory_map(map_key as u64)?;
-        let count = parse_efi_memmap(scratch_phys, map_size, desc_size, out_entries);
+        // SAFETY: `GetMemoryMap` wrote `map_size <= scratch_len` valid bytes into `scratch_nn`.
+        let raw_slice =
+            unsafe { core::slice::from_raw_parts(scratch_nn.as_ptr(), map_size.min(scratch_len)) };
+        let raw_count = parse_efi_memmap_raw(raw_slice, desc_size, raw_entries)?;
+        let norm_count = normalize_memory_map(&raw_entries[..raw_count], norm_entries)?;
         let st_exit = (bs_ref.exit_boot_services)(image_handle, map_key);
         if st_exit == EFI_SUCCESS {
             let _ = exit_sm.try_exit_boot_services(map_key as u64, map_key as u64);
             if exit_sm.state() == UefiExitState::ExitedToKernel {
-                return Ok(count);
+                return Ok(norm_count);
             }
             return Err(KernelErrorCode::InternalCorruption);
         }
         let _ = exit_sm.try_exit_boot_services(map_key as u64, (map_key as u64).wrapping_add(1));
     }
     Err(KernelErrorCode::InvalidGeneration)
-}
-
-fn parse_efi_memmap(
-    scratch_phys: u64,
-    map_size: usize,
-    desc_size: usize,
-    out: &mut [MemoryMapEntry],
-) -> usize {
-    let mut written = 0usize;
-    let mut off = 0usize;
-    while off.saturating_add(desc_size) <= map_size && written < out.len() {
-        // SAFETY: `off + size_of::<EfiMemoryDescriptor>() <= map_size` inside `GetMemoryMap` buffer.
-        let d = unsafe {
-            core::ptr::read_unaligned(
-                (scratch_phys as *const u8).add(off) as *const EfiMemoryDescriptor
-            )
-        };
-        let len = d.num_pages.saturating_mul(PAGE_BYTES as u64);
-        if len > 0 {
-            let mem_type = match d.mem_type {
-                7 => KERN_MEM_TYPE_USABLE,
-                9 => KERN_MEM_TYPE_ACPI_RECLAIM,
-                11 | 12 => KERN_MEM_TYPE_MMIO,
-                1..=6 => KERN_MEM_TYPE_FW_RESERVED,
-                _ => KERN_MEM_TYPE_RESERVED,
-            };
-            let mut entry = MemoryMapEntry {
-                base_phys: d.phys_start,
-                len_bytes: len,
-                mem_type,
-                flags: 0,
-                reserved0: 0,
-                entry_crc32c: 0,
-                reserved1: [0; 24],
-            };
-            let raw = entry.to_le_bytes();
-            entry.entry_crc32c = os_abi::codec::read_u32_le(&raw, 20);
-            out[written] = entry;
-            written += 1;
-        }
-        off = off.saturating_add(desc_size);
-    }
-    written
 }
