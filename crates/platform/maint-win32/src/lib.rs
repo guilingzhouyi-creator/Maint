@@ -186,7 +186,7 @@ pub use pe_audit::{
     self_test_marker_needle, verify_pe_execution_level, verify_prod_pe_hygiene,
     verify_stripped_pe32_plus,
 };
-pub use pnp_watch::{DiskInterfaceWatcher, take_disk_interface_dirty};
+pub use pnp_watch::{DiskInterfaceWatcher, disk_interface_generation, take_disk_interface_dirty};
 pub use refs_clone::{RefsCloneOutcome, clone_file_extents_refs};
 pub use reg_helpers::{
     OrphanAuditSummary, OrphanSystemEntry, apply_memory_mgmt_and_hiberboot_tuning,

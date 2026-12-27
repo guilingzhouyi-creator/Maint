@@ -88,7 +88,7 @@ pub const DEFAULT_MAX_IDLE_UNLOAD_SEC: f64 = 600.0;
 pub const DEFAULT_TREND_MAX_ROWS: usize = 3072;
 pub const DEFAULT_TREND_MIN_INTERVAL_SEC: f64 = 240.0;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct ThresholdsCfg {
     pub system_volume_free_healthy_gib: f64,

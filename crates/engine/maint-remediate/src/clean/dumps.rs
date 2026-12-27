@@ -203,11 +203,13 @@ pub(super) fn clean_a12_dumps_and_logs(ctx: &mut CleanRunCtx<'_>) {
         for ent in entries.flatten() {
             let p = ent.path();
             let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if nm.to_ascii_lowercase().starts_with("thumbcache_") && p.is_file() {
-                let mt = ent
-                    .metadata()
+            if nm.to_ascii_lowercase().starts_with("thumbcache_")
+                && let Ok(md) = ent.metadata()
+                && md.is_file()
+            {
+                let mt = md
+                    .modified()
                     .ok()
-                    .and_then(|m| m.modified().ok())
                     .map(UtcTimestamp::from)
                     .unwrap_or_else(UtcTimestamp::now);
                 if mt < cut_7d && !is_file_locked(&p) {
@@ -227,16 +229,16 @@ pub(super) fn clean_a12_dumps_and_logs(ctx: &mut CleanRunCtx<'_>) {
                 for ent in entries.flatten() {
                     let p = ent.path();
                     let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if p.is_file()
-                        && ad
-                            .temp_prefixes
-                            .iter()
-                            .any(|pfx| !pfx.is_empty() && nm.starts_with(pfx.as_str()))
+                    if ad
+                        .temp_prefixes
+                        .iter()
+                        .any(|pfx| !pfx.is_empty() && nm.starts_with(pfx.as_str()))
+                        && let Ok(md) = ent.metadata()
+                        && md.is_file()
                     {
-                        let mt = ent
-                            .metadata()
+                        let mt = md
+                            .modified()
                             .ok()
-                            .and_then(|m| m.modified().ok())
                             .map(UtcTimestamp::from)
                             .unwrap_or_else(UtcTimestamp::now);
                         if mt < cut30 {

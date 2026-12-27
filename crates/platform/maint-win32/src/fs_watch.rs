@@ -276,6 +276,7 @@ impl NativeDirWatcher {
             let igns = ignore_dirs.clone();
             if let Ok(h) = std::thread::Builder::new()
                 .name(format!("maint-fswatch-{idx}"))
+                .stack_size(256 * 1024)
                 .spawn(move || watch_dir_thread(tgt, exts, igns, sh))
             {
                 threads.push(h);

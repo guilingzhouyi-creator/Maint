@@ -20,8 +20,17 @@ fn dir_has_pyinstaller_spec(dir: &Path) -> bool {
     })
 }
 
+fn read_head_utf8(path: &Path, cap: usize) -> Option<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; cap];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn parse_cargo_manifest_info(mf: &Path, fallback: &str) -> (String, bool) {
-    let Ok(raw) = fs::read_to_string(mf) else {
+    let Some(raw) = read_head_utf8(mf, 16 * 1024) else {
         return (fallback.to_owned(), false);
     };
     let is_ws = raw.contains("[workspace]");
@@ -140,9 +149,8 @@ pub(super) fn collect_discovered_projects(
             continue;
         }
         if spec.ecosystem == "node" {
-            let is_ws = fs::read_to_string(&mf_path)
-                .map(|s| s.contains("\"workspaces\""))
-                .unwrap_or(false);
+            let is_ws =
+                read_head_utf8(&mf_path, 16 * 1024).is_some_and(|s| s.contains("\"workspaces\""));
             if !is_ws {
                 non_ws_node_roots.push(parent.to_path_buf());
             }

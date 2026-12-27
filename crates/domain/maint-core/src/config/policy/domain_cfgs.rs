@@ -50,7 +50,7 @@ pub struct PluginProbeSpec {
     pub rule_files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct ContextGovCfg {
     pub enabled: Option<bool>,
@@ -78,7 +78,7 @@ pub struct ContextGovCfg {
     pub cold_mcp_max_calls_30d: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct InferenceGovCfg {
     pub enabled: Option<bool>,
@@ -108,7 +108,7 @@ impl InferenceGovCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct WslGovCfg {
     pub distro: String,
@@ -170,7 +170,7 @@ pub struct OrphanPruneRuleSpec {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct RuntimeMonCfg {
     pub leak_track_min_priv_mb: f64,

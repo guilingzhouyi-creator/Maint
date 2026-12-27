@@ -41,7 +41,7 @@ use tz_proxy_tick::tick_proxy_and_tz;
 pub(crate) fn trim_user_daemon_idle_memory(st: &mut DaemonRuntimeState) {
     let _ = maint_observe::shrink_idle_caches();
     let _ = maint_remediate::shrink_idle_caches();
-    let _ = maint_core::pool::shrink_idle_caches_aggressive();
+    let _ = maint_core::pool::shrink_idle_caches();
     #[cfg(feature = "telemetry-digest")]
     let _ = st.push_bus.shrink_idle_caches();
     let _ = maint_win32::drop_idle_dfs_scratch();
@@ -182,8 +182,12 @@ pub fn run_daemon() {
             trim_user_daemon_idle_memory(&mut st);
         }
         let _keep_eco_qos = &st.eco_qos;
-        let mut extra_handles = [0isize; 2];
+        let mut extra_handles = [0isize; 3];
         let mut extra_len = 0usize;
+        if let Some(ref ev) = st.geo_done_ev {
+            extra_handles[extra_len] = ev.raw_handle();
+            extra_len += 1;
+        }
         let main_watch_idx = main_cfg_watch.as_ref().map(|w| {
             let idx = 5 + extra_len;
             extra_handles[extra_len] = w.raw_handle();

@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 const DEFAULT_AGENT_CATALOG_JSON: &str = include_str!("../../../assets/agent_catalog.default.json");
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct SessionGovernanceCfg {
     pub adapter_discovery_mode: String,

@@ -189,10 +189,6 @@ fn sample_full_or_quick_parallel(
     let nvml_present = sys_dir
         .join(maint_win32::constants::DLL_SYSTEM32_NVML)
         .is_file();
-    let sampler = PdhSampler::open_system_monitor_with_opts(true, is_full || !nvml_present).ok();
-    let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
-    let window_start = Instant::now();
-
     let all_gpus_sleeping = if skip_sleeping_dgpu_probes {
         let states = query_gpu_power_states();
         !states.is_empty()
@@ -202,6 +198,13 @@ fn sample_full_or_quick_parallel(
     } else {
         false
     };
+    let sampler = PdhSampler::open_system_monitor_with_opts(
+        true,
+        (is_full || !nvml_present) && !all_gpus_sleeping,
+    )
+    .ok();
+    let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
+    let window_start = Instant::now();
     let (procs_soa, cpu_hw, adapters_v, phys_disks, nv, mem_lists, compression) =
         std::thread::scope(|scope| {
             let h_procs = scope.spawn(snapshot_processes_soa);

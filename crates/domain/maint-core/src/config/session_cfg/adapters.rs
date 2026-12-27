@@ -173,7 +173,7 @@ impl Default for ArchiveVaultCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct GatewayInteropProfileCfg {
     pub id: String,

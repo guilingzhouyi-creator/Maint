@@ -58,7 +58,7 @@ impl Default for OtlpEndpointSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DigestPushCfg {
     pub enabled: bool,

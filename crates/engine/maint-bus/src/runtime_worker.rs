@@ -50,7 +50,7 @@ impl PushBusRuntime {
             .name("maint-digest-bg".to_owned())
             .stack_size(512 * 1024)
             .spawn(move || {
-                Self::refresh_digest_shared(&shared, &cfg, true, reason);
+                Self::refresh_digest_shared(&shared, &cfg, false, reason);
                 shared
                     .digest_refresh_in_flight
                     .store(false, Ordering::Release);
@@ -64,12 +64,19 @@ impl PushBusRuntime {
     }
 
     fn is_digest_fresh(shared: &PushRuntimeState, cfg: &TelemetryDigestCfg) -> bool {
+        let min_interval = cfg.refresh_interval_sec.max(60);
+        if let Ok(guard) = shared.last_digest_refresh.lock()
+            && let Some(last) = *guard
+            && last.elapsed().as_secs() < min_interval
+        {
+            return true;
+        }
         let json_p = OutPaths::new(&shared.out_dir).telemetry_digest_latest_json();
         json_p
             .metadata()
             .and_then(|m| m.modified())
             .and_then(|t| t.elapsed().map_err(std::io::Error::other))
-            .is_ok_and(|age| age.as_secs() < cfg.refresh_interval_sec.max(60))
+            .is_ok_and(|age| age.as_secs() < min_interval)
     }
 
     fn refresh_digest_shared(
@@ -80,6 +87,9 @@ impl PushBusRuntime {
     ) {
         if !cfg.enabled || (!force && Self::is_digest_fresh(shared, cfg)) {
             return;
+        }
+        if let Ok(mut guard) = shared.last_digest_refresh.lock() {
+            *guard = Some(std::time::Instant::now());
         }
         if let Ok(built) = build_telemetry_digest_report(
             &shared.out_dir,

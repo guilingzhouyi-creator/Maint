@@ -25,14 +25,7 @@ pub(super) struct DigestArtifactsOut {
 #[cfg(feature = "telemetry-digest")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct DigestSectionReply<
-    'a,
-    W: Serialize,
-    K: Serialize,
-    C: Serialize,
-    D: Serialize,
-    I: Serialize,
-> {
+pub(super) struct DigestSectionReply<'a> {
     pub(super) ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) schema_version: Option<&'a str>,
@@ -41,15 +34,15 @@ pub(super) struct DigestSectionReply<
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) generated_at_utc: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) window: Option<W>,
+    pub(super) window: Option<&'a maint_observe::telemetry_digest::ResolvedDigestWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) kpis: Option<K>,
+    pub(super) kpis: Option<&'a maint_observe::telemetry_digest::DigestKpis>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) curves: Option<C>,
+    pub(super) curves: Option<&'a [maint_observe::telemetry_digest::QuantitativeCurve]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) domains: Option<D>,
+    pub(super) domains: Option<&'a maint_observe::telemetry_digest::DigestDomains>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) insights: Option<I>,
+    pub(super) insights: Option<&'a [maint_observe::telemetry_digest::DigestInsightItem]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) openmetrics: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

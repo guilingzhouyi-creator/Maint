@@ -379,7 +379,6 @@ pub fn aux_configs_sig(main_dir: &Path) -> u128 {
 }
 
 pub fn invalidate_aux_config_caches(main_dir: &Path) {
-    crate::config_plane::global_config_plane_pool().invalidate(main_dir);
     global_logging_policy_cache().invalidate(main_dir);
     global_agent_catalog_cache().invalidate(main_dir);
 }

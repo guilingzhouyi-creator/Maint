@@ -89,10 +89,18 @@ fn handle_digest_report(
 ) -> std::result::Result<Value, DispatchErr> {
     #[cfg(feature = "telemetry-digest")]
     {
-        let obs = maint_core::config_plane::global_config_plane_pool()
+        let obs_snap = maint_core::config_plane::global_config_plane_pool()
             .snapshot_for(main_dir)
-            .map(|s| (*s.observability).clone())
-            .unwrap_or_default();
+            .ok()
+            .map(|s| s.observability);
+        let default_obs;
+        let obs: &maint_core::config::LoggingPolicy = match obs_snap.as_deref() {
+            Some(p) => p,
+            None => {
+                default_obs = maint_core::config::LoggingPolicy::default();
+                &default_obs
+            }
+        };
         if !obs.telemetry_digest.enabled {
             return Ok(maint_core::to_json_value(DigestDisabledReply {
                 ok: true,
@@ -192,9 +200,9 @@ fn handle_digest_report(
                 generated_at_utc: Some(d.generated_at_utc.as_str()),
                 window: Some(&d.window),
                 kpis: Some(&d.kpis),
-                curves: None::<()>,
-                domains: None::<()>,
-                insights: None::<()>,
+                curves: None,
+                domains: None,
+                insights: None,
                 openmetrics: None,
                 otlp: None,
                 schema: None,
@@ -206,10 +214,10 @@ fn handle_digest_report(
                 content_type: None,
                 generated_at_utc: Some(d.generated_at_utc.as_str()),
                 window: Some(&d.window),
-                kpis: None::<()>,
+                kpis: None,
                 curves: Some(&d.curves),
-                domains: None::<()>,
-                insights: None::<()>,
+                domains: None,
+                insights: None,
                 openmetrics: None,
                 otlp: None,
                 schema: None,
@@ -221,10 +229,10 @@ fn handle_digest_report(
                 content_type: None,
                 generated_at_utc: Some(d.generated_at_utc.as_str()),
                 window: Some(&d.window),
-                kpis: None::<()>,
-                curves: None::<()>,
+                kpis: None,
+                curves: None,
                 domains: Some(&d.domains),
-                insights: None::<()>,
+                insights: None,
                 openmetrics: None,
                 otlp: None,
                 schema: None,
@@ -236,9 +244,9 @@ fn handle_digest_report(
                 content_type: None,
                 generated_at_utc: Some(d.generated_at_utc.as_str()),
                 window: Some(&d.window),
-                kpis: None::<()>,
-                curves: None::<()>,
-                domains: None::<()>,
+                kpis: None,
+                curves: None,
+                domains: None,
                 insights: Some(&d.insights),
                 openmetrics: None,
                 otlp: None,
@@ -251,10 +259,10 @@ fn handle_digest_report(
                 content_type: Some("application/openmetrics-text; version=1.0.0; charset=utf-8"),
                 generated_at_utc: Some(d.generated_at_utc.as_str()),
                 window: Some(&d.window),
-                kpis: None::<()>,
-                curves: None::<()>,
-                domains: None::<()>,
-                insights: None::<()>,
+                kpis: None,
+                curves: None,
+                domains: None,
+                insights: None,
                 openmetrics: Some(render_openmetrics_1_0(&d)),
                 otlp: None,
                 schema: None,
@@ -266,10 +274,10 @@ fn handle_digest_report(
                 content_type: Some("application/json"),
                 generated_at_utc: Some(d.generated_at_utc.as_str()),
                 window: Some(&d.window),
-                kpis: None::<()>,
-                curves: None::<()>,
-                domains: None::<()>,
-                insights: None::<()>,
+                kpis: None,
+                curves: None,
+                domains: None,
+                insights: None,
                 openmetrics: None,
                 otlp: Some(build_otlp_metrics_json(&d)),
                 schema: None,
@@ -280,11 +288,11 @@ fn handle_digest_report(
                 schema_version: None,
                 content_type: None,
                 generated_at_utc: None,
-                window: None::<()>,
-                kpis: None::<()>,
-                curves: None::<()>,
-                domains: None::<()>,
-                insights: None::<()>,
+                window: None,
+                kpis: None,
+                curves: None,
+                domains: None,
+                insights: None,
                 openmetrics: None,
                 otlp: None,
                 schema: Some(maint_observe::telemetry_digest::telemetry_json_schema_2020_12_raw()),
@@ -305,7 +313,7 @@ fn handle_digest_report(
                 window: Some(&d.window),
                 kpis: Some(&d.kpis),
                 curves: Some(&d.curves),
-                domains: None::<()>,
+                domains: None,
                 insights: Some(&d.insights),
                 openmetrics: None,
                 otlp: None,

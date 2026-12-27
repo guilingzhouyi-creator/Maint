@@ -5,7 +5,7 @@ use crate::error::{MaintError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DependencyKind {
     CompanionHealthy { id: String },
@@ -14,6 +14,48 @@ pub enum DependencyKind {
     TcpPortOpen { host: String, port: u16 },
     ProcessRunning { image: String },
     HttpEndpointOk { url: String },
+}
+
+impl crate::config::compact_de::FromJsonVal for DependencyKind {
+    fn from_json_val(val: serde_json::Value) -> std::result::Result<Self, String> {
+        use crate::config::compact_de::{expect_obj_map, take_req_field};
+        let mut map = expect_obj_map(val)?;
+        let kind: String = take_req_field(&mut map, "kind")?;
+        match kind.as_str() {
+            "companion_healthy" => Ok(Self::CompanionHealthy {
+                id: take_req_field(&mut map, "id")?,
+            }),
+            "task_healthy" => Ok(Self::TaskHealthy {
+                id: take_req_field(&mut map, "id")?,
+            }),
+            "network_stack_ready" => Ok(Self::NetworkStackReady {
+                id: take_req_field(&mut map, "id")?,
+            }),
+            "tcp_port_open" => Ok(Self::TcpPortOpen {
+                host: take_req_field(&mut map, "host")?,
+                port: take_req_field(&mut map, "port")?,
+            }),
+            "process_running" => Ok(Self::ProcessRunning {
+                image: take_req_field(&mut map, "image")?,
+            }),
+            "http_endpoint_ok" => Ok(Self::HttpEndpointOk {
+                url: take_req_field(&mut map, "url")?,
+            }),
+            other => Err(format!("unknown DependencyKind `{other}`")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DependencyKind {
+    fn deserialize<D: serde::de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        crate::config::compact_de::deserialize_obj_with(deserializer, |map| {
+            <Self as crate::config::compact_de::FromJsonVal>::from_json_val(
+                serde_json::Value::Object(map),
+            )
+        })
+    }
 }
 
 impl DependencyKind {

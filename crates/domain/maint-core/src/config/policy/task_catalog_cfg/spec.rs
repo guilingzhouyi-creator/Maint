@@ -150,7 +150,7 @@ pub enum TaskPathBinding {
 }
 
 /// Declarative template for a windowless Scheduled Task managed by `maint tasks`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct ScheduledTaskTemplateSpec {
     pub id: String,

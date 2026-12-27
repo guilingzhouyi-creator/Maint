@@ -306,15 +306,7 @@ pub fn discover_active_proxy_runtime_with_overrides(
         c.resolve_proxy_ports(&net_cfg.upstream_role, &net_cfg.bridge_role)
     });
 
-    let tcp_rows = query_tcp_listener_rows();
-    let listening_ports: HashSet<u16> = tcp_rows
-        .iter()
-        .filter(|r| r.state == crate::constants::TCP_STATE_LISTEN && r.local_port > 0)
-        .map(|r| r.local_port)
-        .collect();
-
     if cfg_up > 0
-        && listening_ports.contains(&cfg_up)
         && let Some(kind) =
             probe_proxy_port_protocol(maint_core::config::catalog::LOOPBACK_IPV4, cfg_up, probe_ms)
     {
@@ -330,6 +322,14 @@ pub fn discover_active_proxy_runtime_with_overrides(
             tunnel_adapter: None,
         };
     }
+
+    let tcp_rows = query_tcp_listener_rows();
+    let listening_ports: HashSet<u16> = tcp_rows
+        .iter()
+        .filter(|r| r.state == crate::constants::TCP_STATE_LISTEN && r.local_port > 0)
+        .map(|r| r.local_port)
+        .collect();
+    let _ = &listening_ports;
 
     if !net_cfg.auto_detect_proxy {
         return ActiveProxyRuntime {

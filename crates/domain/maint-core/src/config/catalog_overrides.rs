@@ -91,7 +91,7 @@ pub struct CleanCatalogOverrideCfg {
 ///
 /// Replaces static baseline files (`agent-catalog.json`, `governance-matrix.json`, `elevation-registry.json`)
 /// in `<MAINT_HOME>\config\` so clean installs ship zero large static catalog duplicates.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct CatalogOverridesDoc {
     pub schema: u32,

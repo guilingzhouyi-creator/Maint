@@ -83,27 +83,20 @@ pub(super) struct MemcacheValSection<'a> {
 #[cfg(feature = "telemetry-digest")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct DigestSectionEnvelope<
-    'a,
-    W: Serialize,
-    K: Serialize,
-    C: Serialize,
-    D: Serialize,
-    I: Serialize,
-> {
+pub(super) struct DigestSectionEnvelope<'a> {
     pub(super) ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) generated_at_utc: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) window: Option<W>,
+    pub(super) window: Option<&'a crate::telemetry_digest::ResolvedDigestWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) kpis: Option<K>,
+    pub(super) kpis: Option<&'a crate::telemetry_digest::DigestKpis>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) curves: Option<C>,
+    pub(super) curves: Option<Vec<crate::telemetry_digest::QuantitativeCurve>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) domains: Option<D>,
+    pub(super) domains: Option<&'a crate::telemetry_digest::DigestDomains>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) insights: Option<I>,
+    pub(super) insights: Option<&'a [crate::telemetry_digest::DigestInsightItem]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) openmetrics: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

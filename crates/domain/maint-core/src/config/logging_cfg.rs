@@ -223,7 +223,7 @@ impl Default for WinEventLogCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct LoggingPolicy {
     pub schema: u32,

@@ -1,6 +1,6 @@
 use super::super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct DeployPipelineCfg {
     pub uac_timeout_sec: u32,
@@ -290,7 +290,7 @@ pub const DEFAULT_ALLOWED_NVME_PROTOCOL_DRIVERS: &[&str] = &["stornvme"];
 pub const DEFAULT_ALLOWED_STORAGE_TEMP_DRIVERS: &[&str] =
     &["stornvme", "storahci", "atapi", "usbstor", "uaspstor"];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct HardwareGuardCfg {
     pub enabled: bool,

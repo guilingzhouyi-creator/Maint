@@ -27,6 +27,10 @@ pub struct UsnDirtyTracker {
     sticky_dirty_set: FastHashSet<String>,
     noise_substrings: Vec<String>,
     ring: crate::event_ring::LockFreeRing<crate::event_ring::KernelEventSample, 64>,
+    _pnp_watcher: Option<crate::pnp_watch::DiskInterfaceWatcher>,
+    pnp_gen: u64,
+    cached_vols: Vec<crate::filesystem_ntfs::VolumeSpaceInfo>,
+    cached_vols_at: Option<std::time::Instant>,
 }
 
 impl Default for UsnDirtyTracker {
@@ -50,6 +54,10 @@ impl UsnDirtyTracker {
                 .map(|s| (*s).to_owned())
                 .collect(),
             ring: crate::event_ring::LockFreeRing::new(),
+            _pnp_watcher: crate::pnp_watch::DiskInterfaceWatcher::register(),
+            pnp_gen: crate::pnp_watch::disk_interface_generation(),
+            cached_vols: Vec::new(),
+            cached_vols_at: None,
         }
     }
 
@@ -162,10 +170,23 @@ impl UsnDirtyTracker {
     }
 
     pub fn collect_with_delta(&mut self, sys_drive: &str) -> (UsnTelemetryBatch, bool) {
-        let all_vols = crate::filesystem_ntfs::query_fixed_volumes();
-        self.ensure_refs_watchers(&all_vols);
+        const VOL_REFRESH_TTL_SEC: u64 = 300;
+        let cur_pnp = crate::pnp_watch::disk_interface_generation();
+        let need_vols = self.cached_vols.is_empty()
+            || cur_pnp != self.pnp_gen
+            || self
+                .cached_vols_at
+                .is_none_or(|t| t.elapsed().as_secs() >= VOL_REFRESH_TTL_SEC);
+        if need_vols {
+            let fresh = crate::filesystem_ntfs::query_fixed_volumes();
+            self.ensure_refs_watchers(&fresh);
+            self.cached_vols = fresh;
+            self.cached_vols_at = Some(std::time::Instant::now());
+            self.pnp_gen = cur_pnp;
+        }
         let fixed_ntfs: Vec<String> = {
-            let mut list: Vec<String> = all_vols
+            let mut list: Vec<String> = self
+                .cached_vols
                 .iter()
                 .filter(|v| v.fs.eq_ignore_ascii_case("ntfs"))
                 .map(|v| v.drive.clone())

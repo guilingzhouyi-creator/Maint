@@ -134,11 +134,6 @@ pub(super) fn sample_pdh_and_proc_window(policy: &Policy) -> Result<PdhWindowSam
         .is_some_and(|sec| sec < maint_core::config::catalog::DEFAULT_GOVERNOR_WAKE_GUARD_SEC);
     let perf_pre = snapshot_proc_perf_baseline();
     let os_mem = query_os_memory_quick()?;
-    let hw_eval = maint_observe::compute_guard::evaluate_hardware_guard(
-        &policy.hardware_guard,
-        false,
-        os_mem.commit_pct >= maint_core::config::catalog::DEFAULT_GOVERNOR_COMMIT_GUARD_PCT,
-    );
     if t0.is_some() {
         let target = std::time::Duration::from_millis(
             maint_core::config::catalog::DEFAULT_PDH_FAST_SAMPLE_WINDOW_MS,
@@ -151,7 +146,27 @@ pub(super) fn sample_pdh_and_proc_window(policy: &Policy) -> Result<PdhWindowSam
     let logical_cores = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(1);
-    let procs_soa = snapshot_processes_soa();
+    let procs_soa = {
+        static GOV_SOA: std::sync::OnceLock<std::sync::Mutex<maint_win32::ProcessTableSoA>> =
+            std::sync::OnceLock::new();
+        let mtx = GOV_SOA.get_or_init(|| {
+            std::sync::Mutex::new(maint_win32::ProcessTableSoA::with_capacity(384))
+        });
+        if let Ok(mut guard) = mtx.lock() {
+            guard.refresh_from_kernel();
+            guard.clone()
+        } else {
+            snapshot_processes_soa()
+        }
+    };
+    let active_build = maint_observe::compute_guard::is_active_build_workload_soa(&procs_soa);
+    let hw_eval = maint_observe::compute_guard::evaluate_hardware_guard_with_build(
+        &policy.hardware_guard,
+        false,
+        os_mem.commit_pct >= maint_core::config::catalog::DEFAULT_GOVERNOR_COMMIT_GUARD_PCT,
+        maint_observe::compute_guard::HardwareGuardMode::FullThermal,
+        Some(active_build),
+    );
     let t1 = sampler.as_ref().and_then(|smp| smp.collect().ok());
     if let (Some(smp), Ok(mut g)) = (sampler, sampler_mtx.lock())
         && g.is_none()

@@ -273,7 +273,9 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         Cmd::Tasks { action } => dispatch_tasks_cmd(
             action,
             main_dir,
-            policy_opt.as_deref().cloned().unwrap_or_default(),
+            policy_opt
+                .map(std::sync::Arc::unwrap_or_clone)
+                .unwrap_or_default(),
             out_fmt,
             g_dry,
             g_approve,
@@ -305,7 +307,9 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             scan_backend,
             main_dir,
             out_dir: &out_dir,
-            pol: policy_opt.as_deref().cloned().unwrap_or_default(),
+            pol: policy_opt
+                .map(std::sync::Arc::unwrap_or_clone)
+                .unwrap_or_default(),
             out_fmt,
             g_stream,
             g_dry,

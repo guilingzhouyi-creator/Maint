@@ -78,7 +78,7 @@ impl Drop for DevInfoGuard {
     }
 }
 
-type DriveServiceCache = RwLock<Option<(Instant, BTreeMap<u32, String>)>>;
+type DriveServiceCache = RwLock<Option<(Instant, u64, BTreeMap<u32, String>)>>;
 static DRIVE_SERVICE_CACHE: OnceLock<DriveServiceCache> = OnceLock::new();
 
 fn wide_nul_to_string(buf: &[u16]) -> String {
@@ -243,20 +243,22 @@ fn enumerate_drive_controller_services() -> BTreeMap<u32, String> {
     map
 }
 
-/// Resolve the parent PnP controller service name for `\\.\PhysicalDrive{drive_idx}` (60 s TTL cache).
+/// Resolve the parent PnP controller service name for `\\.\PhysicalDrive{drive_idx}` (PnP-generation gated TTL cache).
 #[must_use]
 pub fn query_physical_drive_controller_service(drive_idx: u32) -> Option<String> {
     let cache = DRIVE_SERVICE_CACHE.get_or_init(|| RwLock::new(None));
+    let cur_gen = crate::pnp_watch::disk_interface_generation();
     if let Ok(guard) = cache.read()
-        && let Some((ts, ref map)) = *guard
-        && ts.elapsed() <= DRIVER_CACHE_TTL
+        && let Some((ts, cached_gen, ref map)) = *guard
+        && cached_gen == cur_gen
+        && ts.elapsed() <= DRIVER_CACHE_TTL.saturating_mul(5)
     {
         return map.get(&drive_idx).cloned();
     }
     let fresh = enumerate_drive_controller_services();
     let hit = fresh.get(&drive_idx).cloned();
     if let Ok(mut guard) = cache.write() {
-        *guard = Some((Instant::now(), fresh));
+        *guard = Some((Instant::now(), cur_gen, fresh));
     }
     hit
 }

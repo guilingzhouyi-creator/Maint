@@ -126,6 +126,7 @@ pub struct DaemonRuntimeState {
     pub has_dir_watch: bool,
     pub geo_in_flight: Arc<AtomicBool>,
     pub geo_result_slot: Arc<std::sync::Mutex<Option<Option<maint_core::ExitInfo>>>>,
+    pub geo_done_ev: Option<Arc<maint_win32::sync::NamedEvent>>,
     pub wake_ev_name: String,
     pub companion_slots: HashMap<String, CompanionSlot>,
     pub pending_companion_down: bool,
@@ -401,6 +402,9 @@ impl DaemonRuntimeState {
             has_dir_watch: false,
             geo_in_flight: Arc::new(AtomicBool::new(false)),
             geo_result_slot: Arc::new(std::sync::Mutex::new(None)),
+            geo_done_ev: maint_win32::sync::NamedEvent::create_auto_reset_unnamed()
+                .ok()
+                .map(Arc::new),
             wake_ev_name,
             companion_slots: HashMap::new(),
             pending_companion_down: false,

@@ -1874,9 +1874,16 @@ mod logging {
         let flushed = flush_pending_rotated_archives(&logs_dir);
         assert!(flushed >= 1);
         assert!(!seed_pending.exists());
+        #[cfg(feature = "gzip-logs")]
         assert!(
             logs_dir
                 .join("maintenance.20261208T010203Z.jsonl.gz")
+                .is_file()
+        );
+        #[cfg(not(feature = "gzip-logs"))]
+        assert!(
+            logs_dir
+                .join("maintenance.20261208T010203Z.jsonl")
                 .is_file()
         );
     }
@@ -2447,10 +2454,16 @@ mod pool {
         let s2 = global_policy_pool().force_reload(td.path());
         let g2 = s2.as_ref().map_or(0, |s| s.generation);
         assert!(g2 > g1);
+        let cp1 = maint_core::config_plane::global_config_plane_pool().snapshot_for(td.path());
+        let cpg1 = cp1.as_ref().map_or(0, |s| s.generations.core);
+        assert!(cpg1 >= 1);
         invalidate_aux_config_caches(td.path());
         let s3 = global_policy_pool().snapshot_for(td.path());
         assert_eq!(s3.as_ref().map_or(0, |s| s.generation), g2);
+        let cp2 = maint_core::config_plane::global_config_plane_pool().snapshot_for(td.path());
+        assert_eq!(cp2.as_ref().map_or(0, |s| s.generations.core), cpg1);
         global_policy_pool().invalidate(td.path());
+        maint_core::config_plane::global_config_plane_pool().invalidate(td.path());
     }
 }
 

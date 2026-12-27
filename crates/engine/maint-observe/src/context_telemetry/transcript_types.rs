@@ -128,9 +128,25 @@ impl<'de> Deserialize<'de> for ArgumentsHint {
                         .unwrap_or_default(),
                 ))
             }
-            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<ArgumentsHint, M::Error> {
-                let hint =
-                    BatchToolArgsHint::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            fn visit_map<M: de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<ArgumentsHint, M::Error> {
+                let mut hint = BatchToolArgsHint::default();
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "queries" => hint.queries = map.next_value()?,
+                        "edits" => hint.edits = map.next_value()?,
+                        "commands" => hint.commands = map.next_value()?,
+                        "paths" => hint.paths = map.next_value()?,
+                        "outlines" => hint.outlines = map.next_value()?,
+                        "slices" => hint.slices = map.next_value()?,
+                        "lineRanges" => hint.line_ranges = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
                 Ok(ArgumentsHint(hint))
             }
             fn visit_none<E: de::Error>(self) -> Result<ArgumentsHint, E> {
@@ -148,22 +164,14 @@ impl<'de> Deserialize<'de> for ArgumentsHint {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+#[derive(Default)]
 pub(super) struct ToolArgsRef<'a> {
-    #[serde(borrow, rename = "Path")]
     pub(super) path: Option<Cow<'a, str>>,
-    #[serde(borrow, rename = "AbsolutePath")]
     pub(super) abs_path: Option<Cow<'a, str>>,
-    #[serde(borrow, rename = "TypeName")]
     pub(super) type_name: Option<Cow<'a, str>>,
-    #[serde(borrow, rename = "ServerName")]
     pub(super) server_name: Option<Cow<'a, str>>,
-    #[serde(borrow, rename = "ToolName")]
     pub(super) tool_name: Option<Cow<'a, str>>,
-    #[serde(rename = "Arguments")]
     pub(super) arguments: Option<ArgumentsHint>,
-    #[serde(borrow, rename = "CommandLine")]
     pub(super) command_line: Option<Cow<'a, str>>,
     pub(super) queries: Option<SeqCount>,
     pub(super) edits: Option<SeqCount>,
@@ -171,7 +179,6 @@ pub(super) struct ToolArgsRef<'a> {
     pub(super) paths: Option<SeqCount>,
     pub(super) outlines: Option<SeqCount>,
     pub(super) slices: Option<SeqCount>,
-    #[serde(rename = "lineRanges")]
     pub(super) line_ranges: Option<SeqCount>,
 }
 
@@ -212,9 +219,30 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptToolArgs<'a> {
             }
             fn visit_map<M: de::MapAccess<'de>>(
                 self,
-                map: M,
+                mut map: M,
             ) -> Result<OptToolArgs<'de>, M::Error> {
-                let inner = ToolArgsRef::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                let mut inner = ToolArgsRef::default();
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "Path" => inner.path = map.next_value()?,
+                        "AbsolutePath" => inner.abs_path = map.next_value()?,
+                        "TypeName" => inner.type_name = map.next_value()?,
+                        "ServerName" => inner.server_name = map.next_value()?,
+                        "ToolName" => inner.tool_name = map.next_value()?,
+                        "Arguments" => inner.arguments = map.next_value()?,
+                        "CommandLine" => inner.command_line = map.next_value()?,
+                        "queries" => inner.queries = map.next_value()?,
+                        "edits" => inner.edits = map.next_value()?,
+                        "commands" => inner.commands = map.next_value()?,
+                        "paths" => inner.paths = map.next_value()?,
+                        "outlines" => inner.outlines = map.next_value()?,
+                        "slices" => inner.slices = map.next_value()?,
+                        "lineRanges" => inner.line_ranges = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
                 Ok(OptToolArgs(Some(inner)))
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<OptToolArgs<'de>, E> {

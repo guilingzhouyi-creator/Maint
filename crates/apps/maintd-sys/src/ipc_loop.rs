@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicU32;
 use std::time::Instant;
 
 const USN_MICRO_POLL_SEC: u64 = maint_core::config::catalog::DEFAULT_SYS_USN_MICRO_POLL_SEC;
+const DIRTY_SNAP_MIN_INTERVAL_SEC: u64 = 30;
 
 pub(crate) struct SysLoopRuntime<'a> {
     pub cfg: SysPolicyState,
@@ -171,7 +172,7 @@ pub(crate) fn run_event_loop(
                 last_usn_micro = Instant::now();
                 if state_changed
                     || last_snap.elapsed().as_secs() >= rt.wd.snap_interval_sec
-                    || dirty_hit
+                    || (dirty_hit && last_snap.elapsed().as_secs() >= DIRTY_SNAP_MIN_INTERVAL_SEC)
                 {
                     emit_sys_snap(
                         rt,
@@ -264,7 +265,8 @@ pub(crate) fn run_event_loop(
                         last_usn_micro = Instant::now();
                         if state_changed
                             || last_snap.elapsed().as_secs() >= rt.wd.snap_interval_sec
-                            || dirty_hit
+                            || (dirty_hit
+                                && last_snap.elapsed().as_secs() >= DIRTY_SNAP_MIN_INTERVAL_SEC)
                         {
                             emit_sys_snap(
                                 rt,

@@ -117,6 +117,9 @@ pub fn govern_idle_eco_qos(env: &GovRuntimeEnv<'_>, state: &mut GovernorState) -
         if act.cpu_pct >= 0.2 || act.io_mb_sec >= 0.05 || act.faults_per_sec >= 25.0 {
             continue;
         }
+        if maint_win32::query_process_is_frozen(pid) == Some(true) {
+            continue;
+        }
         if !dry_run && set_process_eco_qos_and_mem_priority(pid, true) {
             state.eco_throttled_pids.push(state_key);
             throttled_count += 1;
