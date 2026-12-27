@@ -32,6 +32,7 @@ pub struct BootSnapshotSaveResult {
 struct BootSnapshotRow {
     boot_time_utc: String,
     captured_at: Option<String>,
+    last_sample_at: Option<String>,
     uptime_hours: Option<f64>,
     core_boot_priv_gb: Option<f64>,
     early_app_priv_gb: Option<f64>,
@@ -75,6 +76,7 @@ impl Serialize for BootSnapshotRow {
             };
         }
         ser_opt!("capturedAt", self.captured_at);
+        ser_opt!("lastSampleAt", self.last_sample_at);
         ser_opt!("uptimeHours", self.uptime_hours);
         ser_opt!("coreBootPrivGb", self.core_boot_priv_gb);
         ser_opt!("earlyAppPrivGb", self.early_app_priv_gb);
@@ -131,6 +133,7 @@ impl<'de> Deserialize<'de> for BootSnapshotRow {
                             }
                         }
                         "capturedAt" => row.captured_at = map.next_value()?,
+                        "lastSampleAt" => row.last_sample_at = map.next_value()?,
                         "uptimeHours" => row.uptime_hours = map.next_value()?,
                         "coreBootPrivGb" => row.core_boot_priv_gb = map.next_value()?,
                         "earlyAppPrivGb" => row.early_app_priv_gb = map.next_value()?,
@@ -186,11 +189,7 @@ fn format_boot_iso(raw: &str) -> String {
 }
 
 fn max_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
+    a.into_iter().chain(b).reduce(f64::max)
 }
 
 fn merge_boot_snapshot_rows(
@@ -241,9 +240,21 @@ fn merge_boot_snapshot_rows(
     }
     let c1 = existing.boot_samples_count.unwrap_or(1);
     let c2 = incoming.boot_samples_count.unwrap_or(1);
-    let same_sample = existing.captured_at.is_some()
-        && existing.captured_at == incoming.captured_at
-        && existing.uptime_hours == incoming.uptime_hours;
+    let incoming_cap = incoming.captured_at.as_deref();
+    let existing_last = existing
+        .last_sample_at
+        .as_deref()
+        .or(existing.captured_at.as_deref());
+    let incoming_last = incoming.last_sample_at.as_deref().or(incoming_cap);
+    let same_sample = incoming_cap.is_some()
+        && ((existing.captured_at.as_deref() == incoming_cap
+            && existing.uptime_hours == incoming.uptime_hours)
+            || existing.last_sample_at.as_deref() == incoming_cap);
+    let latest_sample_at = existing_last
+        .into_iter()
+        .chain(incoming_last)
+        .max()
+        .map(str::to_owned);
 
     let (mut base, other) = if new_up < cur_up {
         (incoming, existing)
@@ -316,6 +327,9 @@ fn merge_boot_snapshot_rows(
     } else {
         c1.saturating_add(c2)
     };
+    if latest_sample_at.is_some() && latest_sample_at.as_deref() != base.captured_at.as_deref() {
+        base.last_sample_at = latest_sample_at;
+    }
     base.boot_samples_count = Some(next_count.min(BOOT_SNAPSHOT_MAX_SAMPLES));
     base
 }

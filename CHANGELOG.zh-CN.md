@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [5.3.1] - 2026-12-27
+
+### Fixed
+- `maint-win32`、`maintd-user` 与 `maintd-sys`：修复 `https_probe` 稳态无跃迁样本强制绕过 `300s` 快照节流并清零 `steady_polls`（退化为 `3s` 脉冲）的问题；正式接通 `ReadDirectoryChangesW` 的 `has_dir_watch`/`has_ext_dir_watch`（`180s` 兜底轮询）以消除稳态 `10s` 元数据扫盘；对 `paused`/`stopped` 且熔断闭合的伴生槽位按 `60s` 兜底节流 `consume_circuit_reset_flag`。
+- `maint-data`：在 `BootSnapshotRow` 新增向后兼容的可选字段 `lastSampleAt`，确保同一样本重复合并时不递增 `bootSamplesCount`、不触发冗余 NTFS `fsync`（根治 `boot_snapshot_envelope_merge` CI 尖峰）。
+- `.github/workflows/release.yml`：将失败告警拆分为独立最小权限 job `alert-release-failure`（`permissions: { issues: write }`）。
+
+### Performance
+- `maint-win32` 与 `maintd-user`：以单一懒启动 `256 KiB` 常驻 `"https-probe"` 工作线程替代每 `60s` 新建/销毁 OS 线程，并在 `tick_proxy_and_tz` 增加稳态已缓存 `(host, port)` 单次 TCP 快路径，跳过稳态下的 `GetExtendedTcpTable` 与 `snapshot_processes_soa()`。
+
 ## [5.3.0] - 2026-12-27
 
 ### Removed

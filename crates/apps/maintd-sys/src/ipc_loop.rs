@@ -121,6 +121,7 @@ pub(crate) fn run_event_loop(
     while !stop_requested() {
         let mut state_changed = false;
         let explicit_reload = std::mem::take(&mut reload_requested);
+        rt.cfg.has_dir_watch = dir_watch.is_some();
         poll_and_reload_policy(
             &mut rt.cfg,
             &mut rt.wd,

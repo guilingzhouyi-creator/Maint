@@ -10,6 +10,7 @@ pub mod governor_tick;
 pub mod state;
 #[doc(hidden)]
 pub mod task_watch;
+mod tz_proxy_geo;
 #[doc(hidden)]
 pub mod tz_proxy_tick;
 
@@ -115,6 +116,7 @@ pub fn run_daemon() {
     let mut ext_cfg_watch =
         DirChangeWatcher::start(&maint_core::OutPaths::new(&st.out_dir).config_dir());
     st.has_dir_watch = main_cfg_watch.is_some();
+    st.has_ext_dir_watch = ext_cfg_watch.is_some();
     maint_win32::os_env::enable_daemon_async_logging_with(&st.observability);
     let mut prev_session_lc_in_flight = false;
     while !stop_requested() {
@@ -232,6 +234,7 @@ pub fn run_daemon() {
                     && !w.rearm()
                 {
                     ext_cfg_watch = None;
+                    st.has_ext_dir_watch = false;
                 }
                 st.reload_requested = true;
             }
