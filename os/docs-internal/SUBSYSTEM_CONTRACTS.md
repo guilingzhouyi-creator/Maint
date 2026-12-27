@@ -1,5 +1,11 @@
 # GateOS 子系统交接、失效与回收规范
 
+§2 的职责与失效边界配合[逐域源码对照](SYSTEM_REFERENCE_IMPLEMENTATIONS.md)实施。跨输入、合成与呈现的生产者和消费者见[图形链路](GUI_REFERENCE_IMPLEMENTATIONS.md)。测试链接指向复核位置，新增反例需另行验证。
+
+`1209596a` 的[服务接管](SERVICE_OWNERSHIP.md)和[追踪恢复](TRACE_AND_RECOVERY.md)规定跨域写者、撤回与失联语义。每个域交付正常、拒绝、中断、重启四条可复查路径。装配与故障所有者见[组件边界](MODULE_BOUNDARIES.md)。对涉及卷的操作，按[严格挂载](STRICT_MOUNT_CONTRACTS.md)追到每个写端。对涉及设备的操作，按[硬件准入](HARDWARE_OPTIMIZATION.md)追到失效确认和页面归还。跨级失败由最后持有资源的一方确认回收，上游不得只清本地句柄。
+
+历史样本 `2d7d492c` 见[六域契约](RING_DOMAIN_CONTRACTS.md)，补入时间源、审批边界、帧计数和显示恢复实验。面向用户的状态映射见[界面设计](GUI_DESIGN_SYSTEM.md)。对后续候选先核[生产优化计划](PRODUCTION_OPTIMIZATION_PLAN.md)的差异，再按[生产 API 契约](PRODUCTION_API_CONTRACTS.md)核对声明、效果与回执。
+
 2026-12-25 · 抽样提交 `4030cc32` · [总体架构](SYSTEM_ARCHITECTURE.md) · [进程与事件循环](PROCESS_TOPOLOGY.md) · [成熟实现](REFERENCE_IMPLEMENTATIONS.md)
 
 本次沿桌面激活、退出、审批、缺页、块设备和配置保存跟踪真实调用。**源码**表示存在调用路径，**库**表示仅确认可独立使用的逻辑，**实验**表示在宿主执行过指定反例。其余要求均为设计和验收条件。样本不推算系统完成率。开发特性、QEMU、生产镜像和目标硬件分列取证。

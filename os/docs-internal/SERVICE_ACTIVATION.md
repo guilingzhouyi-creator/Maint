@@ -2,9 +2,15 @@
 
 契约与抽样 · 2026-12-25 · 源码对照 `4030cc32`。先按[进程分级](PROCESS_TOPOLOGY.md)决定运行位置。本文的申请、续租、释放等名称表示协议语义，不代表已有命令、系统调用或可部署的加载器。首版只交付可撤销的会话内服务，跨注销常驻另行评审。
 
-**已有库与接线边界**　[SessionActivationTable](../crates/ring1/os-svc-procmgr/src/session_activation.rs) 默认可容纳 8 个实例、16 份租约、8 个等待者，三个容量分别对整张表生效。[类型定义](../crates/ring1/os-svc-procmgr/src/session_activation_types.rs)和[排空逻辑](../crates/ring1/os-svc-procmgr/src/session_activation_drain.rs)已有请求去重、共享作用域、等待取消、空闲代次、权限缩窄、注销和回收结果处理。抽查 Ring1 生产代码未见 `sysd` 持有该表或调用 `request_activation`。现有[窗口装载](../crates/ring1/os-sysd-bin/src/boot/session_runtime.rs)带表面、焦点和邮箱，不能作为通用无头服务的验收证据。
+**`1209596a` 的现状**　`boot/session_spawn.rs` 已处理 `activate_spawned_client` 返回值，绑定或登记失败会尝试撤销。`boot/session_reap.rs` 按 PID 和实例代核销。必须分别验证已登记但未出首帧、清理系统调用失败、旧代迟到、旧租约重复释放。窗口快捷路径见[终端生命周期](TERMINAL_LIFECYCLE.md)，三个服务镜像见[状态所有权](SERVICE_OWNERSHIP.md)。两条路径都不能证明通用业务申请已接通。以下按提交保留沿革。
 
-**接线顺序**　先解决第 4.3 节的交付缺口。再由受信入口从当前通道和清单构建键，核完整镜像身份、主体与实际授权。`image_sha256_prefix`、`scope_hash` 与 `canonical_args_hash` 只做筛选，命中后核等价性。不同通道可能有相同的本地代次和请求号，须证明 `caller_channel_gen` 全局唯一或按可信通道身份分区。随后只接一项无输入、无表面的受限服务，回归撤权、注销和回收失败后再开放共享。
+**`4030cc32` 的库与接线边界**　[SessionActivationTable](../crates/ring1/os-svc-procmgr/src/session_activation.rs) 默认可容纳 8 个实例、16 份租约、8 个等待者，三个容量分别对整张表生效。[类型定义](../crates/ring1/os-svc-procmgr/src/session_activation_types.rs)和[排空逻辑](../crates/ring1/os-svc-procmgr/src/session_activation_drain.rs)已有请求去重、共享作用域、等待取消、空闲代次、权限缩窄、注销和回收结果处理。抽查 Ring1 生产代码未见 `sysd` 持有该表或调用 `request_activation`。现有[窗口装载](../crates/ring1/os-sysd-bin/src/boot/session_runtime.rs)带表面、焦点和邮箱，不能作为通用无头服务的验收证据。
+
+**`cc2bc61c` 接线**　[窗口装载](../crates/ring1/os-sysd-bin/src/boot/session_runtime.rs)对非桌面窗口调用 `activate_spawned_client`，用镜像、PID、实例代、会话、权限与时钟登记 Ready 和一份租约。该调用丢弃返回结果。`boot/session_reap.rs` 用 `release_and_reap_by_owner` 接收内核退槽是否成功。注入实例或租约先满、退槽失败及 PID 复用，核进程、可见表面、有效租约和统计能否共同回退。该路径不覆盖无头业务、多个等待者及首帧就绪。对照[组件装配](MODULE_BOUNDARIES.md)。
+
+**历史候选**　`0a479b7d` 在 `sysd` 持有 `SessionActivationTable<4, 8, 4>`，会话提供者读取计数。容量是该实例实际配置，区别于上段库默认参数。生产请求、就绪和退出仍须从调用者验证，见[版本对照](PRODUCTION_OPTIMIZATION_PLAN.md)。
+
+**接线顺序**　先按目标版本验证第 4.3 节的容量事务。再由受信入口从当前通道和清单构建键，核完整镜像身份、主体与实际授权。`image_sha256_prefix`、`scope_hash` 与 `canonical_args_hash` 只做筛选，命中后核等价性。不同通道可能有相同的本地代次和请求号，须证明 `caller_channel_gen` 全局唯一或按可信通道身份分区。随后只接一项无输入、无表面的受限服务，回归撤权、注销和回收失败后再开放共享。
 
 ## 1. 申请的对象决定谁执行
 
@@ -85,6 +91,8 @@
 
 ### 4.3 等待者转租约的容量事务
 
+`0a479b7d` 在 `mark_ready` 修改状态前核对匹配等待数、输出长度和空闲租约数。候选的 `section_4_3_mark_ready_atomic_precheck_leaves_zero_partial_mutation_on_error` 宿主回归通过。下表仅记录旧版行为。后续再核代次耗尽、等待中撤权、进程失败和真实通道交付。
+
 `4030cc32` 宿主独立实验。复用[现有夹具](../crates/ring1/os-svc-procmgr/tests/session_activation_contracts.rs)的 `shared_index_key(1, 0xCAFE)`，在新 `SessionActivationTable::<2, L, 2>` 中用 `i = 1, 2` 分别提交 `make_req(i, i, i as u64, key, 10*i, ACT_FLAG_ALLOW_SHARED, 10)`。确认槽 0 具有两个等待者，用其 `instance_gen` 在 tick 12 调用 `mark_ready`。输出切片初始化为默认句柄。每行独立重建表。
 
 | 租约槽 L | 输出长度 | 返回 | 活跃租约 | 非默认输出 | 主体 10 / 20 持有 | 剩余等待 |
@@ -96,7 +104,7 @@
 
 四次均为 `Ready`。输出不足时计入了没有写回句柄的租约，租约槽不足时有等待者消失且无逐项错误。这里只观察到库行为，未验证生产用户受影响。
 
-建议首版用**整批预检**。单一写者冻结本代等待集合，重验取消、过期、权限和预算，预留有效人数所需的租约槽、交付槽及终态记录。容量不足返回明确的可重试错误，保持 Starting、原等待、计费和输出不变。截止到达则逐项失败并排空。成功时一次发布，保证 `返回数量 = 新增有效租约数 = 写入的唯一句柄数`，且每个句柄可按原请求身份取回。若合格人数永久超过表容量，应在排队时拒绝超额申请。
+整批交付采用**先预检再发布**。单一写者冻结本代等待集合，重验取消、过期、权限和预算，预留有效人数所需的租约槽、交付槽及终态记录。容量不足返回明确的可重试错误，保持 Starting、原等待、计费和输出不变。截止到达则逐项失败并排空。成功时一次发布，保证 `返回数量 = 新增有效租约数 = 写入的唯一句柄数`，且每个句柄可按原请求身份取回。若合格人数永久超过表容量，应在排队时拒绝超额申请。
 
 回归在上述夹具增加四行和非空表、异代取消、重试、交付后断线。逐请求检查 `原等待数 = 仍等待 + 已交付或可取回 + 有明确终态的失败或取消`。恢复只重取原引用，不重复计费。禁止仅把返回值裁剪到切片长度。
 
