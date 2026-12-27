@@ -140,7 +140,7 @@ impl<const N: usize> AnimationScheduler<N> {
         let mut n = 0u8;
         for t in &self.tracks {
             if t.active {
-                n = n.saturating_add(1);
+                n = n.wrapping_add(1);
             }
         }
         n
@@ -216,10 +216,10 @@ impl<const N: usize> AnimationScheduler<N> {
         };
 
         let cur = if let Some(idx) = existing_idx {
-            self.stats.tracks_retargeted = self.stats.tracks_retargeted.saturating_add(1);
+            self.stats.tracks_retargeted = self.stats.tracks_retargeted.wrapping_add(1);
             self.tracks[idx].current_q16
         } else {
-            ANIM_Q16_ONE.saturating_sub(target)
+            ANIM_Q16_ONE - target
         };
         let immediate = !anim_enabled || duration_ticks == 0 || cur == target;
         self.tracks[slot_idx] = AnimationTrack {
@@ -235,9 +235,9 @@ impl<const N: usize> AnimationScheduler<N> {
             current_q16: if immediate { target } else { cur },
             damage_rect,
         };
-        self.stats.tracks_submitted = self.stats.tracks_submitted.saturating_add(1);
+        self.stats.tracks_submitted = self.stats.tracks_submitted.wrapping_add(1);
         if immediate {
-            self.stats.tracks_completed = self.stats.tracks_completed.saturating_add(1);
+            self.stats.tracks_completed = self.stats.tracks_completed.wrapping_add(1);
         }
         true
     }
@@ -261,16 +261,16 @@ impl<const N: usize> AnimationScheduler<N> {
             if elapsed >= t.duration_ticks {
                 t.current_q16 = t.to_q16;
                 t.active = false;
-                self.stats.tracks_completed = self.stats.tracks_completed.saturating_add(1);
+                self.stats.tracks_completed = self.stats.tracks_completed.wrapping_add(1);
             } else {
                 let shift = (64 - t.duration_ticks.leading_zeros()).saturating_sub(47);
-                let num = (elapsed >> shift).saturating_mul(ANIM_Q16_ONE as u64);
+                let num = (elapsed >> shift) << 16;
                 let den = (t.duration_ticks >> shift).max(1);
                 let t_q16 = (num / den).min(ANIM_Q16_ONE as u64) as i32;
                 let eased = eval_curve_q16(t.curve, t_q16) as i64;
                 let delta = (t.to_q16 as i64) - (t.from_q16 as i64);
                 t.current_q16 = ((t.from_q16 as i64) + ((delta * eased) >> 16)) as i32;
-                still_active = still_active.saturating_add(1);
+                still_active = still_active.wrapping_add(1);
                 active_mask |= 1u32 << u32::from(t.channel & 31);
             }
             if t.intent == AnimIntentKind::TrustedVeilFade {
@@ -279,7 +279,7 @@ impl<const N: usize> AnimationScheduler<N> {
             damage = damage.union(t.damage_rect);
         }
         if any {
-            self.stats.batches_emitted = self.stats.batches_emitted.saturating_add(1);
+            self.stats.batches_emitted = self.stats.batches_emitted.wrapping_add(1);
             pacer.mark_surface_dirty(now_tick, has_veil);
         }
         AnimBatchFrame {

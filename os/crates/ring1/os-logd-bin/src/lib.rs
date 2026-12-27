@@ -9,14 +9,24 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+use os_abi::codec::write_bytes;
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
 use os_abi::constants::SYSLOG_NORMAL_TTL_TICKS;
-use os_abi::op_dag::{OpDagEdge, OpDagKind, OpDagRing};
+use os_abi::daemon_portal::{
+    DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_LOGD,
+    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
+    LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER,
+    LOGD_OP_RECORD_OP_DAG, LOGD_OP_RECORD_TRACE_V2,
+};
+use os_abi::error::KernelErrorCode;
+use os_abi::op_dag::{DIAG_DAG_VAULT_OBJ_ID, OpDagEdge, OpDagKind, OpDagRing};
 use os_abi::ports::{EventLogSinkPort, LogSeverity};
-use os_abi::process::kernel_diag::encode_anomaly_vault;
+use os_abi::process::kernel_diag::{DIAG_LOG_VAULT_OBJ_ID, encode_anomaly_vault};
 use os_abi::process::sys_log::DualTierSystemLog;
 use os_abi::trace_log::{TraceEventKind, TraceRecord, TraceRing, TraceRingBuffer};
-use os_user_rt::{StaticBssSlot, sys_exit_console, sys_wait_notify, user_monotonic_ticks};
+use os_user_rt::{
+    DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_wait_notify, user_monotonic_ticks,
+};
 
 /// Compact 32-byte zero-heap health snapshot exported by [`LogDaemonService`].
 #[repr(C)]
@@ -31,6 +41,38 @@ pub struct LogDaemonDigest {
 }
 
 const _: () = assert!(core::mem::size_of::<LogDaemonDigest>() == 32);
+
+impl LogDaemonDigest {
+    /// Encode this 32-byte digest into canonical little-endian bytes (zero `unsafe`).
+    #[must_use]
+    pub const fn to_le_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let _ = write_bytes(&mut out, 0, &self.trace_total.to_le_bytes());
+        let _ = write_bytes(&mut out, 4, &self.dag_total.to_le_bytes());
+        let _ = write_bytes(&mut out, 8, &self.anomaly_count.to_le_bytes());
+        let _ = write_bytes(&mut out, 12, &self.pending_flush_anomalies.to_le_bytes());
+        let _ = write_bytes(&mut out, 16, &self.normal_evicted.to_le_bytes());
+        let _ = write_bytes(&mut out, 24, &self.service_ticks.to_le_bytes());
+        out
+    }
+
+    /// Decode a canonical 32-byte digest from `DaemonReplyFrame::digest`.
+    #[must_use]
+    pub const fn from_le_bytes(b: &[u8; 32]) -> Self {
+        Self {
+            trace_total: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            dag_total: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            anomaly_count: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            pending_flush_anomalies: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            normal_evicted: u64::from_le_bytes([
+                b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23],
+            ]),
+            service_ticks: u64::from_le_bytes([
+                b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31],
+            ]),
+        }
+    }
+}
 
 /// Fixed-capacity zero-heap mapping from `(origin_id, boot_gen, src_seq)` to local `LOGD` seq.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +159,10 @@ pub struct LogDaemonService {
     pub sys_log: DualTierSystemLog<64, 32>,
     source_seq_map: SourceSeqMap<64>,
     pub unresolved_parent_edges: u32,
+    pub active_write_gen: u32,
+    pub frozen: bool,
+    pub last_req_seq: u32,
+    pub rejected_stale_gen: u32,
     pub service_ticks: u64,
 }
 
@@ -128,6 +174,10 @@ impl LogDaemonService {
         sys_log: DualTierSystemLog::new_zero(),
         source_seq_map: SourceSeqMap::ZERO,
         unresolved_parent_edges: 0,
+        active_write_gen: 0,
+        frozen: false,
+        last_req_seq: 0,
+        rejected_stale_gen: 0,
         service_ticks: 0,
     };
 
@@ -267,17 +317,214 @@ impl LogDaemonService {
             service_ticks: self.service_ticks,
         }
     }
+
+    #[inline]
+    const fn state_flags(&self) -> u8 {
+        (if self.active_write_gen != 0 && !self.frozen {
+            DAEMON_STATE_ACTIVE
+        } else {
+            0
+        }) | (if self.frozen { DAEMON_STATE_FROZEN } else { 0 })
+    }
+
+    fn require_active_gen(
+        &mut self,
+        write_gen: u32,
+        allow_frozen: bool,
+    ) -> Result<(), KernelErrorCode> {
+        if self.active_write_gen == 0 || write_gen != self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        if !allow_frozen && self.frozen {
+            return Err(KernelErrorCode::Suspended);
+        }
+        Ok(())
+    }
+
+    /// Execute one CRC32C-validated `DaemonCallFrame` against `LogDaemonService`, returning a
+    /// CRC32C-sealed `DaemonReplyFrame` and populating `payload` when applicable.
+    pub fn handle_portal_call(
+        &mut self,
+        call: &DaemonCallFrame,
+        payload: &mut [u8],
+        now_tick: u64,
+    ) -> DaemonReplyFrame {
+        let mut rep = DaemonReplyFrame {
+            service_kind: DAEMON_SERVICE_LOGD,
+            resp_seq: call.req_seq,
+            write_gen: self.active_write_gen,
+            ..DaemonReplyFrame::empty()
+        };
+        if let Err(err) = call.validate(DAEMON_SERVICE_LOGD) {
+            rep.status = err.as_u16();
+            rep.state_flags = self.state_flags();
+            return rep.seal();
+        }
+        let res: Result<(), KernelErrorCode> = match call.op_code {
+            DAEMON_OP_PING => {
+                let d = self.health_digest();
+                rep.results = [
+                    u64::from(d.trace_total),
+                    u64::from(d.dag_total),
+                    u64::from(d.anomaly_count),
+                    u64::from(self.rejected_stale_gen),
+                ];
+                Ok(())
+            }
+            DAEMON_OP_ACTIVATE_GEN => {
+                if call.write_gen == 0 || call.write_gen <= self.active_write_gen {
+                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+                    Err(KernelErrorCode::InvalidGeneration)
+                } else {
+                    self.active_write_gen = call.write_gen;
+                    self.frozen = false;
+                    self.last_req_seq = call.req_seq;
+                    rep.write_gen = self.active_write_gen;
+                    Ok(())
+                }
+            }
+            DAEMON_OP_FREEZE_AND_DRAIN => {
+                if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
+                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+                    Err(KernelErrorCode::InvalidGeneration)
+                } else {
+                    self.frozen = true;
+                    self.step_tick(now_tick);
+                    Ok(())
+                }
+            }
+            LOGD_OP_RECORD_TRACE_V2 => {
+                self.require_active_gen(call.write_gen, false)
+                    .and_then(|()| {
+                        let origin_id = (call.args[0] & 0xFFFF) as u16;
+                        let boot_gen = (call.args[0] >> 32) as u32;
+                        let words = [call.args[1], call.args[2], call.args[3]];
+                        let Some(local_seq) =
+                            self.ingest_trace_v2_from_source(origin_id, boot_gen, words, now_tick)
+                        else {
+                            return Err(KernelErrorCode::InvalidField);
+                        };
+                        self.last_req_seq = call.req_seq;
+                        rep.results = [
+                            u64::from(local_seq),
+                            u64::from(self.trace_ring.total_recorded()),
+                            u64::from(self.unresolved_parent_edges),
+                            u64::from(self.rejected_stale_gen),
+                        ];
+                        Ok(())
+                    })
+            }
+            LOGD_OP_RECORD_OP_DAG => self.require_active_gen(call.write_gen, false).map(|()| {
+                let a0 = call.args[0];
+                let ring = (a0 & 0xFF) as u8;
+                let kind = OpDagKind::from_u8(((a0 >> 8) & 0xFF) as u8);
+                let edge = OpDagEdge::from_u8(((a0 >> 16) & 0xFF) as u8);
+                let pid = ((a0 >> 24) & 0xFFFF) as u16;
+                let err_code = ((a0 >> 40) & 0xFFFF) as u16;
+                self.record_dag(
+                    ring,
+                    kind,
+                    edge,
+                    pid,
+                    call.args[1] as u32,
+                    err_code,
+                    now_tick,
+                );
+                self.last_req_seq = call.req_seq;
+                rep.results[0] = u64::from(self.op_dag.total_recorded());
+            }),
+            LOGD_OP_RECORD_DUAL_TIER => self.require_active_gen(call.write_gen, false).map(|()| {
+                let a0 = call.args[0];
+                let sev = LogSeverity::from_u8((a0 & 0xFF) as u8);
+                let subsystem = ((a0 >> 16) & 0xFFFF) as u16;
+                let err_code = ((a0 >> 32) & 0xFFFF) as u16;
+                self.record_event(
+                    sev,
+                    subsystem,
+                    err_code,
+                    call.args[1] as u32,
+                    call.args[2],
+                    call.args[3],
+                    now_tick,
+                );
+                self.last_req_seq = call.req_seq;
+                rep.results[0] = self.sys_log.anomalies().len() as u64;
+            }),
+            LOGD_OP_ENCODE_VAULTS => self
+                .require_active_gen(call.write_gen, true)
+                .and_then(|()| {
+                    let vault_id = call.args[0];
+                    let written = if vault_id == DIAG_LOG_VAULT_OBJ_ID {
+                        self.encode_anomaly_vault(payload)
+                    } else if vault_id == DIAG_DAG_VAULT_OBJ_ID {
+                        let max_n = (call.args[1] as usize).clamp(1, 32);
+                        self.encode_dag_vault(max_n, payload)
+                    } else {
+                        return Err(KernelErrorCode::InvalidField);
+                    };
+                    rep.payload_len = written as u32;
+                    rep.results[0] = written as u64;
+                    Ok(())
+                }),
+            LOGD_OP_QUERY_DIGEST_AND_TAIL => {
+                if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
+                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+                    Err(KernelErrorCode::InvalidGeneration)
+                } else {
+                    let max_recs = (call.args[0] as usize).clamp(1, 16);
+                    let mut emitted = 0usize;
+                    let mut off = 0usize;
+                    while emitted < max_recs && off + 24 <= payload.len() {
+                        let Some(rec) = self.trace_ring.get_recent(max_recs, emitted) else {
+                            break;
+                        };
+                        let [w0, w1, w2] = rec.pack_v2_words();
+                        let _ = write_bytes(payload, off, &w0.to_le_bytes());
+                        let _ = write_bytes(payload, off + 8, &w1.to_le_bytes());
+                        let _ = write_bytes(payload, off + 16, &w2.to_le_bytes());
+                        off += 24;
+                        emitted += 1;
+                    }
+                    let d = self.health_digest();
+                    rep.payload_len = off as u32;
+                    rep.results = [
+                        emitted as u64,
+                        u64::from(d.trace_total),
+                        u64::from(d.dag_total),
+                        u64::from(self.rejected_stale_gen),
+                    ];
+                    Ok(())
+                }
+            }
+            _ => Err(KernelErrorCode::Unsupported),
+        };
+        if let Err(err) = res {
+            rep.status = err.as_u16();
+        }
+        rep.write_gen = self.active_write_gen;
+        rep.state_flags = self.state_flags();
+        rep.digest = self.health_digest().to_le_bytes();
+        rep.seal()
+    }
 }
 
 static LOGD_STATE: StaticBssSlot<LogDaemonService> = StaticBssSlot::new(LogDaemonService::ZERO);
 
 /// Safe entry point executed by `_start(portal_va)` inside isolated Ring 1 CPL3 `LOGD.ELF`.
-pub fn run_logd(_portal_va: u64) -> ! {
+pub fn run_logd(portal_va: u64) -> ! {
+    let Ok(mut portal) = DaemonPortalServerView::from_user_va(portal_va) else {
+        sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
+    };
     let _ = LOGD_STATE.with_exclusive(|svc| {
         loop {
-            let _ = sys_wait_notify(1);
             let now = user_monotonic_ticks();
+            portal.with_regions(|r| {
+                let call = *r.call;
+                *r.reply = svc.handle_portal_call(&call, r.payload, now);
+            });
             svc.step_tick(now);
+            let _ = sys_wait_notify(0);
         }
     });
     sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);

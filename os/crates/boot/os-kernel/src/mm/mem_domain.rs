@@ -248,6 +248,7 @@ pub fn live_used_pages() -> u64 {
 /// Store live page-pool telemetry into `KernelRuntimeTelemetry` words `11..15`, and when
 /// `mem_event_kind != u8::MAX` publish one lock-free sample into Domain B `KernelMemMonitorRing`.
 /// `packed_meta = surf_pages | (demand_mapped << 16) | (mem_event_kind << 32)`.
+#[inline(never)]
 pub fn store_pool_telemetry(
     rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry,
     facts: &crate::ipc::shm_io::BridgeInitFacts,

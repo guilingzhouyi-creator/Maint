@@ -197,6 +197,74 @@ fn ipc_leases_pinning_realm_policy_and_terminal_anchor_teardown() {
         SyscallRealmPolicy::authorize_power_halt(ProcessRealm::DriverHost),
         Err(KernelErrorCode::PermissionDenied)
     );
+    // Isolated SystemDaemon (LOGD/STORAGED/COMPD) enforces strict least privilege:
+    // denied ProcLifecycleOp, ServiceBindChannel, InputQueueOp, DriverDmaControl, and PowerHalt.
+    for forbidden in [
+        ClosedSyscallOp::ProcLifecycleOp,
+        ClosedSyscallOp::ServiceBindChannel,
+        ClosedSyscallOp::InputQueueOp,
+        ClosedSyscallOp::DriverDmaControl,
+        ClosedSyscallOp::IrqAckWait,
+        ClosedSyscallOp::AuditDrain,
+        ClosedSyscallOp::RescueProbe,
+        ClosedSyscallOp::IdlChannelCall,
+        ClosedSyscallOp::SurfaceCommitOp,
+    ] {
+        assert_eq!(
+            SyscallRealmPolicy::authorize_syscall(
+                ProcessRealm::SystemDaemon,
+                forbidden,
+                None,
+                true
+            ),
+            Err(KernelErrorCode::PermissionDenied)
+        );
+    }
+    assert_eq!(
+        SyscallRealmPolicy::authorize_power_halt(ProcessRealm::SystemDaemon),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+    assert_eq!(
+        SyscallRealmPolicy::authorize_syscall(
+            ProcessRealm::SystemDaemon,
+            ClosedSyscallOp::UserWaitNotify,
+            None,
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(os_abi::constants::DOMAIN_LOGD),
+            ClosedSyscallOp::DriverGrantBind,
+        ),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+    assert_eq!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(os_abi::constants::DOMAIN_STORAGE),
+            ClosedSyscallOp::DriverGrantBind,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(os_abi::constants::DOMAIN_LOGD),
+            ClosedSyscallOp::SurfaceCommitOp,
+        ),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+    assert_eq!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(os_abi::constants::DOMAIN_COMPOSITOR),
+            ClosedSyscallOp::SurfaceCommitOp,
+        ),
+        Ok(())
+    );
     assert!(
         SyscallRealmPolicy::emit_violation_upcall(
             &mut upcalls,

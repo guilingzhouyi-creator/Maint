@@ -282,7 +282,7 @@ impl KernelMemMonitorRing {
             return (0, Some(KernelMemMonitorSummary::default()));
         }
         let available = (sample_seq as usize).min(MEM_MONITOR_RING_SLOTS);
-        let first_seq = sample_seq.saturating_sub((available as u64).saturating_sub(1));
+        let first_seq = sample_seq.wrapping_sub((available - 1) as u64);
         let (mut count, mut prev_committed, mut peak) = (0usize, 0u32, 0u32);
         let (mut ewma_s, mut ewma_l, mut spawns, mut reaps) = (0u16, 0u16, 0u16, 0u16);
         let mut last_total = 0u32;
@@ -316,9 +316,9 @@ impl KernelMemMonitorRing {
             }
             let ev_kind = ((w[3] >> 32) & 0xFF) as u8;
             if ev_kind == KernelMemEventKind::Spawn as u8 {
-                spawns = spawns.saturating_add(1);
+                spawns = spawns.wrapping_add(1);
             } else if ev_kind == KernelMemEventKind::Reap as u8 {
-                reaps = reaps.saturating_add(1);
+                reaps = reaps.wrapping_add(1);
             }
             prev_committed = committed;
             let sample = KernelMemSample {
@@ -369,7 +369,7 @@ impl KernelMemMonitorRing {
             return 0;
         }
         let available = (sample_seq as usize).min(MEM_MONITOR_RING_SLOTS);
-        let first_seq = sample_seq.saturating_sub((available as u64).saturating_sub(1));
+        let first_seq = sample_seq.wrapping_sub((available - 1) as u64);
         let keep_from = available.saturating_sub(out.len());
         let (mut prev, mut peak, mut ewma_s, mut ewma_l) = (0u32, 0u32, 0u16, 0u16);
         let (mut count, mut out_len) = (0usize, 0usize);

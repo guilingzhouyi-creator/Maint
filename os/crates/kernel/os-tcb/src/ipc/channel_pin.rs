@@ -31,6 +31,9 @@ impl SyscallRealmPolicy {
         const DRV_ALLOW: u32 = (1 << (ClosedSyscallOp::ClockRead as u32))
             | (1 << (ClosedSyscallOp::UserWaitNotify as u32))
             | (1 << (ClosedSyscallOp::IrqAckWait as u32));
+        const DAEMON_ALLOW: u32 = (1 << (ClosedSyscallOp::ClockRead as u32))
+            | (1 << (ClosedSyscallOp::UserWaitNotify as u32))
+            | (1 << (ClosedSyscallOp::DriverGrantBind as u32));
         const R2_DENY: u32 = (1 << (ClosedSyscallOp::DriverGrantBind as u32))
             | (1 << (ClosedSyscallOp::DriverDmaControl as u32))
             | (1 << (ClosedSyscallOp::DeviceInventoryQuery as u32))
@@ -40,34 +43,63 @@ impl SyscallRealmPolicy {
             | (1 << (ClosedSyscallOp::RescueProbe as u32))
             | (1 << (ClosedSyscallOp::AuditDrain as u32))
             | (1 << (ClosedSyscallOp::AuditAck as u32));
+        const ALLOW_TABLE: [u32; 6] = [
+            u32::MAX,     // KernelCore
+            u32::MAX,     // GovernanceControl
+            DAEMON_ALLOW, // SystemDaemon
+            DRV_ALLOW,    // DriverHost
+            !R2_DENY,     // UserSession
+            !R2_DENY,     // UserApplication
+        ];
         let bit = 1u32 << (op as u32);
-        if matches!(caller_realm, ProcessRealm::DriverHost) {
-            return if (DRV_ALLOW & bit) != 0 {
-                Ok(())
-            } else {
-                Err(KernelErrorCode::PermissionDenied)
-            };
+        if (ALLOW_TABLE[caller_realm as usize] & bit) == 0 {
+            return Err(KernelErrorCode::PermissionDenied);
         }
-        if !caller_realm.is_ring2_user() {
-            return Ok(());
-        }
-        if (R2_DENY & bit) != 0
-            || (matches!(op, ClosedSyscallOp::InputQueueOp) && is_focus_switch)
-            || (matches!(op, ClosedSyscallOp::ProcLifecycleOp)
-                && !matches!(target_realm, Some(r) if r.is_ring2_user()))
+        if caller_realm.is_ring2_user()
+            && ((matches!(op, ClosedSyscallOp::InputQueueOp) && is_focus_switch)
+                || (matches!(op, ClosedSyscallOp::ProcLifecycleOp)
+                    && !matches!(target_realm, Some(r) if r.is_ring2_user())))
         {
             return Err(KernelErrorCode::PermissionDenied);
         }
         Ok(())
     }
 
-    /// Hardware power-halt is strictly restricted to Ring 0 and Ring 1 governance/system daemons.
+    /// Enforce domain-scoped least privilege for isolated Ring 1 `SystemDaemon` syscalls:
+    /// - `DriverGrantBind` is strictly limited to `DOMAIN_STORAGE`.
+    /// - `SurfaceCommitOp` is strictly limited to `DOMAIN_COMPOSITOR`.
+    pub const fn authorize_daemon_domain_op(
+        caller_realm: ProcessRealm,
+        caller_domain_id: u32,
+        op: ClosedSyscallOp,
+    ) -> Result<(), KernelErrorCode> {
+        if !matches!(caller_realm, ProcessRealm::SystemDaemon) {
+            return Ok(());
+        }
+        match op {
+            ClosedSyscallOp::DriverGrantBind
+                if caller_domain_id == os_abi::constants::DOMAIN_STORAGE as u32 =>
+            {
+                Ok(())
+            }
+            ClosedSyscallOp::SurfaceCommitOp
+                if caller_domain_id == os_abi::constants::DOMAIN_COMPOSITOR as u32 =>
+            {
+                Ok(())
+            }
+            ClosedSyscallOp::DriverGrantBind | ClosedSyscallOp::SurfaceCommitOp => {
+                Err(KernelErrorCode::PermissionDenied)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Hardware power-halt is strictly restricted to Ring 0 and Ring 1 `GovernanceControl` (`sysd`).
     pub const fn authorize_power_halt(caller_realm: ProcessRealm) -> Result<(), KernelErrorCode> {
         match caller_realm {
-            ProcessRealm::KernelCore
-            | ProcessRealm::GovernanceControl
-            | ProcessRealm::SystemDaemon => Ok(()),
-            ProcessRealm::DriverHost
+            ProcessRealm::KernelCore | ProcessRealm::GovernanceControl => Ok(()),
+            ProcessRealm::SystemDaemon
+            | ProcessRealm::DriverHost
             | ProcessRealm::UserSession
             | ProcessRealm::UserApplication => Err(KernelErrorCode::PermissionDenied),
         }
@@ -221,7 +253,7 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
             return Err(KernelErrorCode::QuotaExceeded);
         };
         let gen_id = self.next_gen.max(1);
-        self.next_gen = gen_id.saturating_add(1);
+        self.next_gen = gen_id + 1;
         let cid = (gen_id << 8) | ((slot as u32) + 1);
         self.slots[slot] = PinnedChannelEntry {
             channel_id: cid,

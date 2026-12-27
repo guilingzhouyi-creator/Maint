@@ -67,7 +67,7 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
         .unwrap_or("desktop_session");
         push_kv_text_packed(
             out,
-            dom_pack(&[DOM_SESSION, DOM_DESKTOP]),
+            const { dom_pack(&[DOM_SESSION, DOM_DESKTOP]) },
             "session_mode|quick_menu_key",
             &[
                 mode_lbl,
@@ -80,7 +80,7 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
         );
         push_kv_bool_packed(
             out,
-            dom_pack(&[DOM_SESSION, DOM_DESKTOP]),
+            const { dom_pack(&[DOM_SESSION, DOM_DESKTOP]) },
             "desktop_alive|bottom_bar_visible",
             &[
                 self.session.desktop_alive(),
@@ -90,7 +90,7 @@ impl QueryProviderPort for SessionStatusQueryProvider<'_> {
         let (act_insts, act_leases) = self.activation.active_counts();
         push_kv_u64_packed(
             out,
-            dom_pack(&[DOM_DESKTOP, DOM_SESSION]),
+            const { dom_pack(&[DOM_DESKTOP, DOM_SESSION]) },
             "canvas_ratio_permille|desktop_pid|active_consoles|focused_pid|spawns_total|reaps_total|pages_reclaimed|act_insts|act_leases",
             &[
                 u64::from(self.session.config.canvas_ratio_permille),

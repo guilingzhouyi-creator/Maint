@@ -80,7 +80,7 @@ impl<const N: usize> KernelWaitsetTable<N> {
         let wanted = interest.sanitized().0;
         let ready = self.pending_mask[slot] & wanted;
         if ready != 0 {
-            self.wake_count = self.wake_count.saturating_add(1);
+            self.wake_count = self.wake_count.wrapping_add(1);
             return Some(self.finish_wake(slot, ready));
         }
         self.armed_mask[slot] = wanted;
@@ -102,7 +102,7 @@ impl<const N: usize> KernelWaitsetTable<N> {
         let bit = 1u64 << slot;
         if (self.waiting_bitmap & bit) != 0 && (self.armed_mask[slot] & bits) != 0 {
             self.waiting_bitmap &= !bit;
-            self.wake_count = self.wake_count.saturating_add(1);
+            self.wake_count = self.wake_count.wrapping_add(1);
             true
         } else {
             false
@@ -126,7 +126,7 @@ impl<const N: usize> KernelWaitsetTable<N> {
                 let bit = 1u64 << slot;
                 self.waiting_bitmap &= !bit;
                 woken |= bit;
-                self.wake_count = self.wake_count.saturating_add(1);
+                self.wake_count = self.wake_count.wrapping_add(1);
             }
         }
         woken
@@ -147,7 +147,7 @@ impl<const N: usize> KernelWaitsetTable<N> {
                     let bit = 1u64 << slot;
                     self.waiting_bitmap &= !bit;
                     woken |= bit;
-                    self.wake_count = self.wake_count.saturating_add(1);
+                    self.wake_count = self.wake_count.wrapping_add(1);
                 }
             }
         }

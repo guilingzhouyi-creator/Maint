@@ -5,11 +5,12 @@
 use os_abi::async_abi::{WaitInterestMask, WaitWakeReason};
 use os_abi::console_shm::{
     KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP, KERN_WAIT_FLAG_COMMIT_DIRTY,
-    SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_WATCHDOG_TICK,
+    SYSD_WAKE_DAEMON_FAULT, SYSD_WAKE_DAEMON_REPLY, SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_IDL_REQUEST,
+    SYSD_WAKE_RING2_EXITED, SYSD_WAKE_WATCHDOG_TICK,
 };
 use os_abi::constants::{KERN_TAG_KERNEL_WATCHDOG_RERENDER_OK, KERN_TAG_SYSD_HALT_AUTHORIZED};
 use os_abi::operation_abi::ProcessRealm;
-use os_abi::syscall_abi::ClosedSyscallOp;
+use os_abi::syscall_abi::{ClosedSyscallOp, PROC_LIFECYCLE_SUBOP_STEP_DAEMON};
 use os_arch_x86_64::cpu::PerCpuArea;
 use os_arch_x86_64::trap::TrapFrame;
 use os_tcb::ipc::SyscallRealmPolicy;
@@ -49,8 +50,8 @@ fn wait_and_account(
     );
     if hlt_ticks > 0 {
         let prev = st.timer_irq_count;
-        st.timer_irq_count = prev.saturating_add(hlt_ticks);
-        st.idle_hlt_cycles = st.idle_hlt_cycles.saturating_add(1);
+        st.timer_irq_count = prev.wrapping_add(hlt_ticks);
+        st.idle_hlt_cycles = st.idle_hlt_cycles.wrapping_add(1);
         if sample_mem && (prev >> 4) != (st.timer_irq_count >> 4) {
             console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Periodic);
         }
@@ -84,8 +85,9 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             return true;
         }
         let active = st.active_slot;
-        if st.is_user_workload_slot(active) {
-            maybe_log_watchdog_rerender(st);
+        let is_usr = caller_realm.is_ring2_user();
+        let is_daemon = caller_realm == ProcessRealm::SystemDaemon;
+        if is_usr || is_daemon {
             let tick = st.timer_irq_count;
             let _ = st.latch_slot_exit_flag(
                 active,
@@ -95,13 +97,28 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 frame.rdi as i32,
                 tick,
             );
-            console_bridge::record_proc_exited(caller_domain, caller_pid, frame.rdi as u32);
-            crate::proc::cpl3_table::release_user_slot_ephemeral(st, active, caller_pid);
+            console_bridge::push_domain_upcall(
+                if is_usr {
+                    os_abi::upcall_abi::KernelUpcallKind::ProcExited
+                } else {
+                    os_abi::upcall_abi::KernelUpcallKind::DomainFault
+                },
+                caller_domain,
+                caller_pid,
+                frame.rdi as u32,
+            );
+            let wake = if is_usr {
+                maybe_log_watchdog_rerender(st);
+                crate::proc::cpl3_table::release_user_slot_ephemeral(st, active, caller_pid);
+                SYSD_WAKE_RING2_EXITED
+            } else {
+                SYSD_WAKE_DAEMON_FAULT
+            };
             if let Some(slot) = st.hot.get_mut(active) {
                 slot.state = ProcessSlotState::Empty;
             }
-            st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_RING2_EXITED, percpu);
-        } else if st.is_driver_slot(active) {
+            st.switch_to_slot(frame, SLOT_SYSD, wake, percpu);
+        } else if caller_realm == ProcessRealm::DriverHost {
             crash_driver_slot(st, active, 0);
             waitset::clear_slot(active);
             st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_DRIVER_FAULT, percpu);
@@ -118,7 +135,9 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         return true;
     };
     let is_focus_switch = matches!(cop, ClosedSyscallOp::InputQueueOp);
-    if SyscallRealmPolicy::authorize_syscall(caller_realm, cop, None, is_focus_switch).is_err() {
+    if SyscallRealmPolicy::authorize_syscall(caller_realm, cop, None, is_focus_switch).is_err()
+        || SyscallRealmPolicy::authorize_daemon_domain_op(caller_realm, caller_domain, cop).is_err()
+    {
         reject_escalation(st, frame, percpu);
         return true;
     }
@@ -149,7 +168,21 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         }
         ClosedSyscallOp::DriverGrantBind => handle_driver_grant_bind(st, frame, percpu),
         ClosedSyscallOp::ProcLifecycleOp => {
-            frame.rax = crate::proc::proc_lifecycle::handle_proc_lifecycle_op(st, frame);
+            if frame.rdi == PROC_LIFECYCLE_SUBOP_STEP_DAEMON {
+                let target_slot = (frame.rsi & 0xFFFF) as usize;
+                let expected_gen = (frame.rsi >> 16) as u32;
+                if st.is_system_daemon_slot(target_slot)
+                    && st.hot[target_slot].state == ProcessSlotState::Runnable
+                    && st.exit_latch.slot_generation(target_slot) == expected_gen
+                {
+                    frame.rax = 0;
+                    st.switch_to_slot(frame, target_slot, WAKE_KEEP_RAX, percpu);
+                } else {
+                    frame.rax = u64::MAX;
+                }
+            } else {
+                frame.rax = crate::proc::proc_lifecycle::handle_proc_lifecycle_op(st, frame);
+            }
         }
         ClosedSyscallOp::ServiceBindChannel => {
             frame.rax = console_bridge::handle_service_bind_channel(
@@ -162,7 +195,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         }
         ClosedSyscallOp::IdlChannelCall => {
             let active = st.active_slot;
-            if st.is_user_workload_slot(active) {
+            if caller_realm.is_ring2_user() {
                 st.last_user_slot = active;
                 let rc = console_bridge::prepare_idl_handoff(
                     frame.rdi as u16,
@@ -200,7 +233,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 };
                 if let Some(target) = target {
                     waitset::clear_slot(target);
-                    st.voluntary_yields = st.voluntary_yields.saturating_add(1);
+                    st.voluntary_yields = st.voluntary_yields.wrapping_add(1);
                     st.switch_to_slot(frame, target, WAKE_KEEP_RAX, percpu);
                 } else {
                     const SYSD_WAIT: WaitInterestMask = WaitInterestMask::INPUT
@@ -211,11 +244,19 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                     frame.rax = if frame.rdi == 0 { pushed } else { 0 };
                 }
             }
-            s if st.is_driver_slot(s) => {
+            _ if matches!(
+                caller_realm,
+                ProcessRealm::DriverHost | ProcessRealm::SystemDaemon
+            ) =>
+            {
+                let is_drv = caller_realm == ProcessRealm::DriverHost;
                 frame.rax = 0;
-                let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::DRIVER_IRQ);
-                st.voluntary_yields = st.voluntary_yields.saturating_add(1);
-                st.switch_to_slot(frame, SLOT_SYSD, 0, percpu);
+                if is_drv {
+                    let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::DRIVER_IRQ);
+                }
+                st.voluntary_yields = st.voluntary_yields.wrapping_add(1);
+                let wake = if is_drv { 0 } else { SYSD_WAKE_DAEMON_REPLY };
+                st.switch_to_slot(frame, SLOT_SYSD, wake, percpu);
             }
             active => {
                 if (frame.rdi & KERN_WAIT_FLAG_COMMIT_DIRTY) != 0 {

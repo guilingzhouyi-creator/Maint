@@ -230,11 +230,12 @@ impl SysdStorageState {
             }
             i += 1;
         }
-        let digest = sha256(&data[..len]);
+        let src = data.get(..len).unwrap_or(&[]);
+        let digest = sha256(src);
         self.obj_cache_ids[slot] = entry_id;
         self.obj_cache_lens[slot] = len as u16;
         self.obj_cache_sha256[slot] = digest;
-        self.obj_cache_data[slot][..len].copy_from_slice(&data[..len]);
+        os_abi::codec::write_bytes(&mut self.obj_cache_data[slot], 0, src);
         Some((slot as u8, digest))
     }
 
@@ -243,7 +244,7 @@ impl SysdStorageState {
     pub fn read_verified_object_payload(&self, entry_id: u64) -> Option<(&[u8], [u8; 32])> {
         let slot = self.obj_cache_ids.iter().position(|&id| id == entry_id)?;
         let len = usize::from(self.obj_cache_lens[slot]).min(INLINE_OBJ_MAX_BYTES);
-        let bytes = &self.obj_cache_data[slot][..len];
+        let bytes = self.obj_cache_data[slot].get(..len).unwrap_or(&[]);
         let actual = sha256(bytes);
         if os_abi::crypto::ct_eq(&actual, &self.obj_cache_sha256[slot]) {
             Some((bytes, actual))
@@ -321,11 +322,7 @@ impl SysdStorageState {
         if self.device_count == 0 {
             self.device_count = 1;
         }
-        self.project_online_blk0_into_catalog(
-            capacity_blocks.saturating_mul(ABI_PAGE_BYTES as u64),
-            used_bytes,
-            gen_epoch.max(1),
-        );
+        self.project_online_blk0_into_catalog(capacity_blocks << 12, used_bytes, gen_epoch.max(1));
     }
 
     fn persist_journal_on_blk(
@@ -335,9 +332,11 @@ impl SysdStorageState {
         if self.blk_store.is_formatted() {
             let mut jbuf = [0u8; ABI_PAGE_BYTES];
             if let Ok(jn) = self.catalog.serialize_journal(&mut jbuf) {
-                let _ = self
-                    .blk_store
-                    .put_durable_object(blk, CATALOG_JOURNAL_OBJ_ID, &jbuf[..jn]);
+                let _ = self.blk_store.put_durable_object(
+                    blk,
+                    CATALOG_JOURNAL_OBJ_ID,
+                    jbuf.get(..jn).unwrap_or(&[]),
+                );
             }
         }
     }
@@ -395,7 +394,7 @@ impl SysdStorageState {
                             .put_durable_object(
                                 blk,
                                 USER_OBJECT_ID_BASE | (entry_id & 0xFFFF_FFFF),
-                                &self.obj_cache_data[idx][..len],
+                                self.obj_cache_data[idx].get(..len).unwrap_or(&[]),
                             )
                             .is_ok();
                     if ok {
@@ -444,8 +443,8 @@ impl SysdStorageState {
         let mut degraded = false;
         for d in self.active_devices() {
             if d.online {
-                total = total.saturating_add(d.capacity_blocks);
-                domains = domains.saturating_add(1);
+                total = total.wrapping_add(d.capacity_blocks);
+                domains = domains.wrapping_add(1);
             } else {
                 degraded = true;
             }

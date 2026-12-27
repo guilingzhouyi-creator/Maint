@@ -276,7 +276,7 @@ impl<const CAP: usize, const PARAMS: usize, const HINTS: usize>
         let mut entry = CatalogProjectionEntry::from_contract(c, entry_state);
         let pcount = usize::from(c.param_count).min(IDL_MAX_PARAMS);
         let pbase = usize::from(self.params_used);
-        if pbase.saturating_add(pcount) > self.param_pool.len() {
+        if pbase + pcount > self.param_pool.len() {
             return Err(KernelErrorCode::QuotaExceeded);
         }
         let hbase = usize::from(self.hints_used);
@@ -288,11 +288,9 @@ impl<const CAP: usize, const PARAMS: usize, const HINTS: usize>
                 p.hints_off = 0;
                 p.hints_len = 0;
             } else {
-                let dst = hbase.saturating_add(hrel);
-                if hrel <= usize::from(u8::MAX)
-                    && dst.saturating_add(h.len()) <= self.hints_pool.len()
-                {
-                    self.hints_pool[dst..dst + h.len()].copy_from_slice(h);
+                let dst = hbase + hrel;
+                if hrel <= usize::from(u8::MAX) && dst + h.len() <= self.hints_pool.len() {
+                    crate::codec::write_bytes(&mut self.hints_pool, dst, h);
                     p.hints_off = hrel as u8;
                     p.hints_len = h.len() as u8;
                     hrel += h.len();
@@ -301,7 +299,9 @@ impl<const CAP: usize, const PARAMS: usize, const HINTS: usize>
                     p.hints_len = 0;
                 }
             }
-            self.param_pool[pbase + i] = p;
+            if let Some(slot) = self.param_pool.get_mut(pbase + i) {
+                *slot = p;
+            }
         }
         entry.param_base = pbase as u16;
         entry.param_count = pcount as u8;

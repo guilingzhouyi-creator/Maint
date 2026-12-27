@@ -3,7 +3,6 @@
 //! Exports live non-hardcoded `IdlResultTable` views for `disk.list`, `storage.pool.inspect`,
 //! and 72-hour storage growth attribution (`storage.growth`).
 
-use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 
 use crate::pool::asymmetric_pool::NativeStoragePool;
@@ -154,7 +153,6 @@ impl DiskStorageQueryService {
 
     /// Zero-stack-copy in-place projection for live disks (`disk.list`) with typed byte capacities.
     pub fn query_disk_list_into(devices: &[PhysicalDevice], out: &mut IdlResultTable) {
-        let pgb = ABI_PAGE_BYTES as u64;
         out.reset_with_packed_columns(
             b"STORAGE DISKS & MEDIA (disk.list)",
             b"DISK\x06MEDIA\x0aALLOC_USED\x0eCAPACITY\x10GEN\x05STATE\x08",
@@ -166,8 +164,8 @@ impl DiskStorageQueryService {
             };
             w.u64(u64::from(dev.device_id))
                 .str(Self::media_label(dev.kind))
-                .bytes(dev.used_blocks.saturating_mul(pgb))
-                .bytes(dev.capacity_blocks.saturating_mul(pgb))
+                .bytes(dev.used_blocks << 12)
+                .bytes(dev.capacity_blocks << 12)
                 .u64(dev.gen_epoch)
                 .str(state);
         }
@@ -181,8 +179,7 @@ impl DiskStorageQueryService {
         used_bytes: u64,
         out: &mut IdlResultTable,
     ) {
-        let pgb = ABI_PAGE_BYTES as u64;
-        let total_bytes = cap.total_online_blocks.saturating_mul(pgb);
+        let total_bytes = cap.total_online_blocks << 12;
         out.reset_with_packed_columns(
             b"STORAGE POOL (storage.pool.inspect)",
             b"METRIC\x16VALUE\x16DETAIL\x10",
@@ -212,14 +209,14 @@ impl DiskStorageQueryService {
         push_pool_row(
             out,
             "r2_dual_capacity",
-            cap.r2_dual_capacity_blocks.saturating_mul(pgb),
+            cap.r2_dual_capacity_blocks << 12,
             true,
             "cross-domain",
         );
         push_pool_row(
             out,
             "r1_single_capacity",
-            cap.r1_single_capacity_blocks.saturating_mul(pgb),
+            cap.r1_single_capacity_blocks << 12,
             true,
             "reclaimable",
         );

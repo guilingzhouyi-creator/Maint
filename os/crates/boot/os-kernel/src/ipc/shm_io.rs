@@ -183,7 +183,7 @@ pub fn blit_dirty_batch_from_shm(
                     strips[si],
                 )
             } {
-                Ok(px) => total_px = total_px.saturating_add(px as u64),
+                Ok(px) => total_px = total_px.wrapping_add(px as u64),
                 Err(_) => {
                     err = true;
                     break;
@@ -243,27 +243,22 @@ pub fn push_shm_upcall_event(
             (*hdr.add(2)).fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let mut sealed = KernelUpcallEvent {
-            magic: os_abi::constants::ABI_UPCALL_EVENT_MAGIC,
-            abi_version: os_abi::constants::ABI_VERSION,
-            seq,
-            kind,
-            severity: 3,
-            target_domain_id: u32::from(DOMAIN_GOV),
-            source_domain_id,
-            subject_id,
-            detail_code,
-            tick,
-            ..KernelUpcallEvent::empty()
-        };
-        sealed.crc32c = crc32c_raw_prefix(
-            core::ptr::from_ref(&sealed).cast::<u8>(),
+        let dst = ((base + SHM_UPCALL_RING_SLOTS_OFF) as *mut KernelUpcallEvent)
+            .add((head & (cap - 1)) as usize);
+        core::ptr::write_bytes(dst, 0, 1);
+        (*dst).magic = os_abi::constants::ABI_UPCALL_EVENT_MAGIC;
+        (*dst).abi_version = os_abi::constants::ABI_VERSION;
+        (*dst).seq = seq;
+        (*dst).kind = kind;
+        (*dst).severity = 3;
+        (*dst).target_domain_id = u32::from(DOMAIN_GOV);
+        (*dst).source_domain_id = source_domain_id;
+        (*dst).subject_id = subject_id;
+        (*dst).detail_code = detail_code;
+        (*dst).tick = tick;
+        (*dst).crc32c = crc32c_raw_prefix(
+            dst.cast::<u8>(),
             core::mem::offset_of!(KernelUpcallEvent, crc32c),
-        );
-        core::ptr::write(
-            ((base + SHM_UPCALL_RING_SLOTS_OFF) as *mut KernelUpcallEvent)
-                .add((head & (cap - 1)) as usize),
-            sealed,
         );
         (*hdr).store(head.wrapping_add(1), Ordering::Release);
         true

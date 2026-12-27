@@ -236,7 +236,7 @@ impl ServiceHandlerPort for FocusSwitchHandler<'_> {
             return Ok(None);
         }
         let raw_slot = read_arg_u64_or(ctx.wire_args, 1, u64::MAX)?;
-        if raw_slot != u64::MAX && !(1..=7).contains(&raw_slot) {
+        if raw_slot != u64::MAX && !matches!(raw_slot, 1..=7) {
             return Err(KernelErrorCode::InvalidField);
         }
         let mut w = MsgWriter::new();
@@ -252,7 +252,7 @@ impl ServiceHandlerPort for FocusSwitchHandler<'_> {
             w.u(raw_slot);
         }
         if !preview {
-            *self.focus_gen = self.focus_gen.saturating_add(1).max(1);
+            *self.focus_gen = self.focus_gen.wrapping_add(1).max(1);
             let new_gen = *self.focus_gen;
             let _ = os_user_rt::sys_input_focus_switch(new_gen, raw_slot);
             w.s(" gen=").u(new_gen);

@@ -9,7 +9,8 @@ use os_svc_bus::{HandlerContext, QueryContext, ServiceDispatchOutcome};
 
 use crate::boot::services::{MsgWriter, read_arg_u64_or, read_req_str, write_hex_bytes};
 use crate::providers::telemetry::{
-    DOM_STORAGE, dom1, push_kv_bytes, push_kv_text_packed, push_kv_u64_packed, reset_kv_table,
+    DOM_STORAGE, dom1, push_kv_bytes_packed, push_kv_text_packed, push_kv_u64_packed,
+    reset_kv_table,
 };
 use crate::storage::state::{PendingBlkOp, SysdStorageState};
 
@@ -39,7 +40,7 @@ pub(crate) fn handle_storage_object_read(
         "entry_id|version",
         &[e.entry_id, e.version],
     );
-    push_kv_bytes(out, DOM_STORAGE, "bytes", bytes.len() as u64);
+    push_kv_bytes_packed(out, dom1(DOM_STORAGE), "bytes", &[bytes.len() as u64]);
     push_kv_text_packed(
         out,
         dom1(DOM_STORAGE),
@@ -115,7 +116,7 @@ pub(crate) fn handle_storage_object_mutation(
                 entry_id,
                 payload.len() as u64,
                 phys,
-                ent.version.saturating_add(1),
+                ent.version.wrapping_add(1),
                 ctx.now_tick,
             )?;
             storage.pending_op = PendingBlkOp::PersistObject {

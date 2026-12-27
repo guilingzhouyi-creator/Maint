@@ -135,6 +135,9 @@ pub struct SysdRuntimeState {
     pub pending_hotkeys: storage::diag_persist::Ring8U32,
     pub mapped_secondary_slots_mask: u16,
     pub boot_dev_mode: bool,
+    pub logd_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
+    pub logd_req_seq: u32,
+    pub logd_digest: [u32; 4],
 }
 
 impl Default for SysdRuntimeState {
@@ -231,6 +234,12 @@ impl SysdRuntimeState {
             pending_hotkeys: storage::diag_persist::Ring8U32::ZERO,
             mapped_secondary_slots_mask: 0,
             boot_dev_mode: true,
+            logd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_for(
+                os_svc_procmgr::CutoverServiceKind::Logd,
+                1,
+            ),
+            logd_req_seq: 0,
+            logd_digest: [0; 4],
         }
     }
 }

@@ -71,7 +71,7 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 storage.growth_ledger.query_into_table(
                     u32::from(DOMAIN_STORAGE),
                     storage.live_used_bytes(),
-                    u64::from(storage.snapshot_count).saturating_mul(ABI_PAGE_BYTES as u64),
+                    u64::from(storage.snapshot_count) << 12,
                     window_secs,
                     out,
                 );
@@ -82,23 +82,31 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 let limit_bytes = read_arg_u64_or(ctx.wire_args, 2, DEFAULT_CACHE_BUDGET_BYTES)?;
                 let reclaimable = storage.r1_reclaimable_bytes.min(limit_bytes);
                 out.reset_with_packed_columns(b"CACHE PLAN", b"METRIC\x16VALUE\x16POLICY\x10");
-                let rows = [
-                    (
-                        "ttl_threshold",
-                        IdlCell::DurationSecs(older_than),
-                        "r1-only",
-                    ),
-                    ("reclaim_budget", IdlCell::Bytes(limit_bytes), "bounded"),
-                    ("reclaimable_est", IdlCell::Bytes(reclaimable), "preview-0w"),
-                    (
-                        "protected_snapshots",
-                        IdlCell::U64(u64::from(storage.snapshot_count)),
-                        "retained",
-                    ),
-                ];
-                for (k, v, pol) in rows {
-                    crate::providers::telemetry::push_kv_row(out, k, v, pol);
-                }
+                let r = crate::providers::telemetry::push_kv_row;
+                r(
+                    out,
+                    "ttl_threshold",
+                    IdlCell::DurationSecs(older_than),
+                    "r1-only",
+                );
+                r(
+                    out,
+                    "reclaim_budget",
+                    IdlCell::Bytes(limit_bytes),
+                    "bounded",
+                );
+                r(
+                    out,
+                    "reclaimable_est",
+                    IdlCell::Bytes(reclaimable),
+                    "preview-0w",
+                );
+                r(
+                    out,
+                    "protected_snapshots",
+                    IdlCell::U64(u64::from(storage.snapshot_count)),
+                    "retained",
+                );
                 Ok(true)
             }
             OP_NS_STAT => {
@@ -181,7 +189,7 @@ impl ServiceHandlerPort for StorageSnapshotHandler<'_> {
         if ctx.operation_id != OP_STORAGE_SNAPSHOT {
             return Ok(None);
         }
-        let next_snap = self.storage.snapshot_count.saturating_add(1);
+        let next_snap = self.storage.snapshot_count.wrapping_add(1);
         if ctx.is_preview() {
             let mut w = MsgWriter::new();
             w.s("storage.object.snapshot PREVIEW: next=")

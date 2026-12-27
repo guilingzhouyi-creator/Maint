@@ -194,7 +194,7 @@ impl<const MAX_ZONES: usize, const MAX_DOMAINS: usize> DynamicZonePool<MAX_ZONES
 
     #[inline]
     pub fn record_quarantine(&mut self) {
-        self.quarantined_pages = self.quarantined_pages.saturating_add(1);
+        self.quarantined_pages = self.quarantined_pages.wrapping_add(1);
     }
 
     /// Allocate `count` physically contiguous 4 KiB frames charged against `domain_id`.
@@ -211,7 +211,7 @@ impl<const MAX_ZONES: usize, const MAX_DOMAINS: usize> DynamicZonePool<MAX_ZONES
         let is_rescue = domain_id == ZONE_RESCUE_DOMAIN_ID;
         let free = self.free_pages();
         if free < need || (!is_rescue && (free - need) < self.rescue_reserve_pages) {
-            self.quota_rejects = self.quota_rejects.saturating_add(1);
+            self.quota_rejects = self.quota_rejects.wrapping_add(1);
             return Err(KernelErrorCode::QuotaExceeded);
         }
         let dom_slot = if is_rescue {
@@ -222,7 +222,7 @@ impl<const MAX_ZONES: usize, const MAX_DOMAINS: usize> DynamicZonePool<MAX_ZONES
                 return Err(KernelErrorCode::CapTableFull);
             }
             if self.dom_used[idx].saturating_add(need) > self.dom_quota[idx] {
-                self.quota_rejects = self.quota_rejects.saturating_add(1);
+                self.quota_rejects = self.quota_rejects.wrapping_add(1);
                 return Err(KernelErrorCode::QuotaExceeded);
             }
             idx
@@ -299,7 +299,7 @@ impl<const MAX_ZONES: usize, const MAX_DOMAINS: usize> DynamicZonePool<MAX_ZONES
                     let (w, b) = ((p >> 6) as usize, p & 63);
                     let bits = bm.word_load(zidx, w);
                     if ((bits >> b) & 1) == 0 {
-                        self.double_free_rejects = self.double_free_rejects.saturating_add(1);
+                        self.double_free_rejects = self.double_free_rejects.wrapping_add(1);
                         return false;
                     }
                     bm.word_store(zidx, w, bits & !(1u64 << b));

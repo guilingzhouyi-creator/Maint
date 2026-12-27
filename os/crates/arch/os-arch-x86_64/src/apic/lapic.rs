@@ -278,22 +278,22 @@ impl LocalApic {
                         return;
                     }
                     let icr_lo_ptr = (virt_base + 0x300) as *mut u32;
-                    for _ in 0..65_536u32 {
-                        if (core::ptr::read_volatile(icr_lo_ptr) & LAPIC_ICR_DELIVERY_STATUS) == 0 {
-                            break;
+                    for step in 0..2u8 {
+                        for _ in 0..65_536u32 {
+                            if (core::ptr::read_volatile(icr_lo_ptr) & LAPIC_ICR_DELIVERY_STATUS)
+                                == 0
+                            {
+                                break;
+                            }
+                            core::hint::spin_loop();
                         }
-                        core::hint::spin_loop();
-                    }
-                    core::ptr::write_volatile(
-                        (virt_base + 0x310) as *mut u32,
-                        target_apic_id << 24,
-                    );
-                    core::ptr::write_volatile(icr_lo_ptr, icr_lo);
-                    for _ in 0..65_536u32 {
-                        if (core::ptr::read_volatile(icr_lo_ptr) & LAPIC_ICR_DELIVERY_STATUS) == 0 {
-                            break;
+                        if step == 0 {
+                            core::ptr::write_volatile(
+                                (virt_base + 0x310) as *mut u32,
+                                target_apic_id << 24,
+                            );
+                            core::ptr::write_volatile(icr_lo_ptr, icr_lo);
                         }
-                        core::hint::spin_loop();
                     }
                 }
             }

@@ -45,7 +45,9 @@ pub const KERN_BOOT_FLAG_HAS_ACPI_SUMMARY: u64 = 1 << 11;
 pub const KERN_BOOT_FLAG_HAS_INPUTDRV: u64 = 1 << 12;
 /// Indicates boot entered Developer Mode (`DEV` in `BOOTMODE.CFG`; enables diag replay & dev opt-in).
 pub const KERN_BOOT_FLAG_DEV_MODE: u64 = 1 << 13;
-pub const KERN_BOOT_FLAG_ALL: u64 = 0x3FFF;
+/// Indicates a verified read-only external boot image catalog (`GEX2`) is referenced in `reserved3_tail`.
+pub const KERN_BOOT_FLAG_HAS_EXT_CATALOG: u64 = 1 << 14;
+pub const KERN_BOOT_FLAG_ALL: u64 = 0x7FFF;
 
 pub const KERN_FW_ATTEST_FLAG_ALL: u32 = 0x7;
 pub const KERN_HW_CAP_IOMMU: u32 = 1 << 0;
@@ -148,6 +150,32 @@ pub const KERN_DRV_GPU_STACK_TOP_VA: u64 =
     KERN_DRV_GPU_STACK_BASE_VA + (KERN_DRV_GPU_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
 /// Dedicated 4 KiB SHM portal mapped ONLY into Ring 0/1 and `GPUDRV.ELF` (unmapped in Ring 2).
 pub const KERN_DRV_GPU_SHM_VA: u64 = 0x0000_0080_00F0_0000;
+
+/// Lower-half isolated Ring 1 `SystemDaemon` virtual address window (`[0x80_00A0_0000, 0x80_00E0_0000)`).
+pub const KERN_DAEMON_MIN_BASE_VA: u64 = 0x0000_0080_00A0_0000;
+pub const KERN_DAEMON_MAX_END_VA: u64 = 0x0000_0080_00E0_0000;
+/// Lower-half isolated Ring 1 storage daemon layout (`\EFI\OS\STORAGED.ELF`).
+pub const KERN_DAEMON_STORAGED_BASE_VA: u64 = 0x0000_0080_00A0_0000;
+pub const KERN_DAEMON_STORAGED_MAX_IMAGE_BYTES: usize = 128 * 1024;
+pub const KERN_DAEMON_STORAGED_STACK_GUARD_VA: u64 = 0x0000_0080_00A8_0000;
+pub const KERN_DAEMON_STORAGED_STACK_PAGES: usize = 8;
+/// Lower-half isolated Ring 1 telemetry/log daemon layout (`\EFI\OS\LOGD.ELF`).
+pub const KERN_DAEMON_LOGD_BASE_VA: u64 = 0x0000_0080_00B0_0000;
+pub const KERN_DAEMON_LOGD_MAX_IMAGE_BYTES: usize = 128 * 1024;
+pub const KERN_DAEMON_LOGD_STACK_GUARD_VA: u64 = 0x0000_0080_00B8_0000;
+pub const KERN_DAEMON_LOGD_STACK_PAGES: usize = 8;
+/// Lower-half isolated Ring 1 compositor daemon layout (`\EFI\OS\COMPD.ELF`).
+pub const KERN_DAEMON_COMPD_BASE_VA: u64 = 0x0000_0080_00C0_0000;
+pub const KERN_DAEMON_COMPD_MAX_IMAGE_BYTES: usize = 128 * 1024;
+pub const KERN_DAEMON_COMPD_STACK_GUARD_VA: u64 = 0x0000_0080_00C8_0000;
+pub const KERN_DAEMON_COMPD_STACK_PAGES: usize = 8;
+/// Headless 4-page (16 KiB) `DaemonServicePortal` VA inside each isolated `SystemDaemon` PML4.
+pub const KERN_DAEMON_PORTAL_VA: u64 = 0x0000_0080_0100_0000;
+pub const KERN_DAEMON_PORTAL_PAGES: usize = 4;
+pub const KERN_DAEMON_PORTAL_CALL_OFF: usize = ABI_PAGE_BYTES;
+pub const KERN_DAEMON_PORTAL_REPLY_OFF: usize = 2 * ABI_PAGE_BYTES;
+pub const KERN_DAEMON_PORTAL_PAYLOAD_OFF: usize = 3 * ABI_PAGE_BYTES;
+pub const KERN_DAEMON_PORTAL_PAYLOAD_BYTES: usize = ABI_PAGE_BYTES;
 
 /// Lower-half user virtual layout for the resident Ring 2 Desktop Shell (`\EFI\OS\DESKTOP.ELF`).
 pub const KERN_USER_DESKTOP_BASE_VA: u64 = 0x0000_0080_0040_0000;

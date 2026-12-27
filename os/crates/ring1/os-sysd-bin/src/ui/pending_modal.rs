@@ -128,7 +128,7 @@ impl PendingT2Modal {
         ttl_ticks: u64,
     ) {
         let len = wire_args.len().min(self.wire_args.len());
-        self.wire_args[..len].copy_from_slice(&wire_args[..len]);
+        os_abi::codec::write_bytes(&mut self.wire_args, 0, &wire_args[..len]);
         self.active = true;
         self.caller_slot = caller_slot;
         self.caller_generation = caller_generation;
@@ -277,7 +277,7 @@ impl SysdRuntimeState {
         let was_modal = self.pending_modal.active || self.partitions.is_trusted_modal_exclusive();
         self.overlay.dismiss();
         self.pending_modal.clear();
-        self.focus_gen = self.focus_gen.saturating_add(1);
+        self.focus_gen = self.focus_gen.wrapping_add(1);
         let _ = os_user_rt::sys_input_focus_bump(self.focus_gen);
         let _ = self
             .compositor
@@ -388,11 +388,11 @@ impl SysdRuntimeState {
             trusted.color(os_abi::color_abi::TrustedColorSlot::RecoveryBackdropBg),
             hdr.pixel_format,
         ));
-        self.frame_seq = self.frame_seq.saturating_add(1);
+        self.frame_seq = self.frame_seq.wrapping_add(1);
         let mut y = 0u16;
         while y < fb_h {
             let cur_h = band_h.min(fb_h - y);
-            let fill_len = usize::from(cur_h).saturating_mul(stride);
+            let fill_len = usize::from(cur_h) * stride;
             let rect = [DirtyRect {
                 x: 0,
                 y,
@@ -421,7 +421,7 @@ impl SysdRuntimeState {
                 batch.stage_band_rects(&rect, y, seq)
             });
             let _ = sys_trusted_overlay_commit_batch(n, seq);
-            y = y.saturating_add(cur_h);
+            y = y.wrapping_add(cur_h);
         }
     }
 }

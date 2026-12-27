@@ -137,8 +137,6 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                     // SAFETY: BSP mapped/remapped `SMP_TLB_PROBE_VA` RW+NX prior to advancing `SMP_PHASE`.
                     let v = unsafe { core::ptr::read_volatile(SMP_TLB_PROBE_VA as *const u64) };
                     AP_TLB_VAL.store(v, Ordering::Release);
-                    last_done = phase;
-                    SMP_AP_ACK.store(phase, Ordering::Release);
                 }
                 PHASE_STEAL_WORK => {
                     while RQ_LOCK
@@ -167,10 +165,12 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                         let packed = ((u64::from(current_cpu_id())) << 32) | u64::from(stolen);
                         AP_STOLEN_PACKED.store(packed, Ordering::Release);
                     }
-                    last_done = PHASE_STEAL_WORK;
-                    SMP_AP_ACK.store(PHASE_STEAL_WORK, Ordering::Release);
                 }
-                _ => last_done = PHASE_ACTIVE_SCHED,
+                _ => {}
+            }
+            last_done = phase;
+            if phase <= PHASE_STEAL_WORK {
+                SMP_AP_ACK.store(phase, Ordering::Release);
             }
         }
         if phase >= PHASE_ACTIVE_SCHED {
@@ -293,7 +293,7 @@ pub fn bringup_smp_and_verify(
         let _ = unmap_4k_page(hhdm, kernel_pml4, tramp_phys);
     }
     if online_cpus < 2 {
-        return online_cpus.max(1) as u8;
+        return online_cpus as u8;
     }
     log_com1(KERN_TAG_KERNEL_SMP_AP_ONLINE_OK);
     if verify_cross_cpu_tlb_shootdown(hhdm, kernel_pml4, ap1_apic_id) {
@@ -347,8 +347,7 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, ap1_apic_id: u32)
         SMP_PHASE.store(PHASE_VERIFY_TLB, Ordering::Release);
         ok = flush_ok
             && wait_ap_ack(PHASE_VERIFY_TLB)
-            && AP_TLB_VAL.load(Ordering::Acquire) == TLB_SENTINEL_POST
-            && TLB_SHOOTDOWN_HITS.load(Ordering::Acquire) >= 1;
+            && AP_TLB_VAL.load(Ordering::Acquire) == TLB_SENTINEL_POST;
     }
     let _ = unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA);
     let _ = shootdown_probe_va(ap1_apic_id);

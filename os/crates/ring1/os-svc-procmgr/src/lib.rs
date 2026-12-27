@@ -17,6 +17,7 @@ mod session_activation_drain;
 mod session_activation_types;
 pub mod session_config;
 pub mod session_mode;
+pub mod single_writer_cutover;
 pub mod unit_types;
 
 pub use async_sched::{AsyncSchedStats, AsyncTaskScheduler, AsyncTaskSpec};
@@ -36,4 +37,9 @@ pub use session_activation::{
 pub use session_mode::{
     ConsoleLaunchPlan, DesktopShellConfig, LiveClientSlot, MAX_SESSION_CONSOLES,
     SessionExitDirective, SystemSessionController,
+};
+pub use single_writer_cutover::{
+    CutoverServiceKind, CutoverState, REVOKE_BIT_CAP, REVOKE_BIT_CHANNEL, REVOKE_BIT_DEVICE,
+    REVOKE_BIT_MAPPING, REVOKE_MASK_COMPD, REVOKE_MASK_LOGD, REVOKE_MASK_STORAGED,
+    SingleWriterCutoverFsm,
 };

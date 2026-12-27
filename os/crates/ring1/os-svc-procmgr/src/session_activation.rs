@@ -159,9 +159,9 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
             .checked_add(1)
             .ok_or(KernelErrorCode::CapRetired)?;
         let inst = &mut self.instances[inst_slot];
-        inst.active_leases = inst.active_leases.saturating_add(1);
+        inst.active_leases = inst.active_leases.wrapping_add(1);
         inst.idle_deadline_tick = 0;
-        inst.idle_gen = inst.idle_gen.saturating_add(1);
+        inst.idle_gen = inst.idle_gen.wrapping_add(1);
         self.leases[lease_slot] = SessionLeaseRecord {
             active: true,
             lease_gen,

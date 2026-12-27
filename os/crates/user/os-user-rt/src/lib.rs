@@ -53,11 +53,13 @@ pub mod selftest {
 /// Ring 1-only governance broker portal & syscalls (strictly gated behind `feature = "ring1-broker"`).
 #[cfg(feature = "ring1-broker")]
 pub mod broker {
-    pub use crate::portal::{Ring1PortalRegions, Ring1PortalView};
+    pub use crate::portal::{
+        DaemonClientRegions, DaemonPortalClientView, Ring1PortalRegions, Ring1PortalView,
+    };
     pub use crate::syscall::{
         sys_driver_dma_control, sys_driver_grant_bind, sys_input_focus_bump,
         sys_power_halt_request, sys_preauth_batch_submit, sys_proc_compact_mem, sys_proc_reap_slot,
-        sys_proc_set_focus, sys_proc_spawn_image, sys_proc_terminate_slot,
+        sys_proc_set_focus, sys_proc_spawn_image, sys_proc_step_daemon, sys_proc_terminate_slot,
         sys_service_bind_channel, sys_trusted_overlay_commit_batch,
     };
 }
@@ -71,8 +73,12 @@ pub use idl_client::{
     IDL_CLIENT_MAX_WIRE_ARGS, IdlCallSpec, cancel_ring1_job, invoke_ring1_idl, try_invoke_ring1_idl,
 };
 #[cfg(feature = "ring1-broker")]
-pub use portal::{Ring1PortalRegions, Ring1PortalView};
-pub use portal::{Ring2PortalRegions, Ring2PortalView};
+pub use portal::{
+    DaemonClientRegions, DaemonPortalClientView, Ring1PortalRegions, Ring1PortalView,
+};
+pub use portal::{
+    DaemonPortalServerView, DaemonServerRegions, Ring2PortalRegions, Ring2PortalView,
+};
 pub use syscall::{
     pack_dirty_rect_arg, sys_clock_read, sys_exit_console, sys_idl_channel_call,
     sys_surface_commit_batch, sys_wait_notify, user_monotonic_ticks,
@@ -82,5 +88,6 @@ pub use syscall::{
     sys_driver_dma_control, sys_driver_grant_bind, sys_input_focus_bump, sys_input_focus_switch,
     sys_power_halt_request, sys_preauth_batch_submit, sys_proc_compact_mem,
     sys_proc_emit_lifecycle_log, sys_proc_reap_slot, sys_proc_set_focus, sys_proc_spawn_image,
-    sys_proc_terminate_slot, sys_service_bind_channel, sys_trusted_overlay_commit_batch,
+    sys_proc_step_daemon, sys_proc_terminate_slot, sys_service_bind_channel,
+    sys_trusted_overlay_commit_batch,
 };

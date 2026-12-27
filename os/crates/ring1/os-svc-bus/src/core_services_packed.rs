@@ -12,7 +12,7 @@ use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec};
 use os_abi::native_bus::NativeOpKind;
 
 use crate::core_services::{CORE_DOMAIN_CONTRACT_COUNT, CORE_DOMAIN_SERVICES};
-use crate::core_services_storage::{ParamDef, pack_value_hints};
+use crate::core_services_storage::{ParamDef, pack_value_hints_into};
 use crate::idl_registry::IdlSchemaRegistry;
 
 const MAX_UNIQUE_BOUNDS: usize = 48;
@@ -375,20 +375,14 @@ fn lzss_decompress(src: &[u8], dst: &mut [u8]) {
 
 #[cfg_attr(target_os = "none", inline(never))]
 fn copy_ascii_slice(dst: &mut [u8], s: &str) -> u8 {
-    let b = s.as_bytes();
-    let n = b.len().min(dst.len());
-    copy_bytes_trunc(dst, b);
-    n as u8
-}
-
-#[cfg_attr(target_os = "none", inline(never))]
-fn copy_bytes_trunc(dst: &mut [u8], src: &[u8]) {
+    let src = s.as_bytes();
     let n = dst.len().min(src.len());
     let mut i = 0usize;
     while i < n {
         dst[i] = src[i];
         i += 1;
     }
+    n as u8
 }
 
 #[inline(never)]
@@ -399,7 +393,9 @@ pub(crate) fn register_packed_core_services<const CAP: usize>(
     lzss_decompress(&PACKED_CORE_CATALOG.comp_strings, &mut pool);
     let (mut sp, mut pp) = (0usize, 0usize);
     for op in &PACKED_CORE_CATALOG.ops {
-        let pol = PACKED_CORE_CATALOG.policies[usize::from(op.policy_idx)];
+        let Some(&pol) = PACKED_CORE_CATALOG.policies.get(usize::from(op.policy_idx)) else {
+            continue;
+        };
         let dom = u16::from(op.domain_id);
         let cap_kind = match dom {
             DOMAIN_COMPOSITOR => KERN_OBJ_DISPLAY_SURFACE,
@@ -436,18 +432,22 @@ pub(crate) fn register_packed_core_services<const CAP: usize>(
         c.summary_len = copy_ascii_slice(&mut c.summary, take_str(&pool, &mut sp, op.summary_len));
         let hints = take_str(&pool, &mut sp, op.hints_len);
         for slot in c.params.iter_mut().take(pcount) {
-            let pd = PACKED_CORE_CATALOG.params[pp];
+            let Some(&pd) = PACKED_CORE_CATALOG.params.get(pp) else {
+                break;
+            };
             pp += 1;
             let bi = usize::from(pd.bounds_idx);
+            let bmin = PACKED_CORE_CATALOG.bmin.get(bi).copied().unwrap_or(0);
+            let bmax = PACKED_CORE_CATALOG.bmax.get(bi).copied().unwrap_or(0);
             *slot = ParamDef::spec_from_raw(
                 take_str(&pool, &mut sp, pd.name_len),
                 pd.prim_type,
                 pd.field_and_flags,
-                PACKED_CORE_CATALOG.bmin[bi],
-                PACKED_CORE_CATALOG.bmax[bi],
+                bmin,
+                bmax,
             );
         }
-        c.value_hints_pool = pack_value_hints(&mut c.params[..pcount], hints);
+        pack_value_hints_into(&mut c.params[..pcount], &mut c.value_hints_pool, hints);
         c.schema_sha256 = c.compute_schema_sha256();
         registry.register_verified_builtin(&c)?;
     }

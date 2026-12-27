@@ -337,6 +337,7 @@ pub fn lookup_leaf_pte_hhdm(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> u64
 
 /// Unmap a single present 4 KiB page without touching unrelated tables.
 #[cold]
+#[inline(never)]
 pub fn unmap_page_4k(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<(), KernelErrorCode> {
     let pt_phys = walk_pt_phys(hhdm_offset, pml4_phys, vaddr)?;
     let idx = pt_index(vaddr);

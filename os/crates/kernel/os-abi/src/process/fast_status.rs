@@ -223,19 +223,40 @@ impl KernelFastStatus {
         }
     }
 
-    /// Ring 0 compact single-writer seqlock publication from pre-packed raw words (zero 128 B stack copy).
-    pub fn publish_raw_words(&self, flags: u32, pt: u32, dv: u32, q: &[u64; 13]) {
+    /// Begin a single-writer seqlock update for header words (`flags`, `pt`, `dv`), returning odd seq.
+    #[inline]
+    pub fn begin_raw_publish(&self, flags: u32, pt: u32, dv: u32) -> u32 {
         let odd = (self.seq.load(Ordering::Relaxed) & !1u32).wrapping_add(1);
         self.seq.store(odd, Ordering::Release);
         self.flags_and_counts.store(flags, Ordering::Relaxed);
         self.procs_and_timers.store(pt, Ordering::Relaxed);
         self.devices_packed.store(dv, Ordering::Relaxed);
+        odd
+    }
+
+    /// Store one raw 64-bit fast-status payload word directly (`idx < 13`, zero stack staging).
+    #[inline(always)]
+    pub fn store_word(&self, idx: usize, val: u64) {
+        if idx < 13 {
+            self.words[idx].store(val, Ordering::Relaxed);
+        }
+    }
+
+    /// Finish a single-writer seqlock update, advancing `seq` to the even committed generation.
+    #[inline(always)]
+    pub fn finish_raw_publish(&self, odd: u32) {
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Ring 0 compact single-writer seqlock publication from pre-packed raw words (zero 128 B stack copy).
+    pub fn publish_raw_words(&self, flags: u32, pt: u32, dv: u32, q: &[u64; 13]) {
+        let odd = self.begin_raw_publish(flags, pt, dv);
         let mut i = 0usize;
         while i < 13 {
             self.words[i].store(q[i], Ordering::Relaxed);
             i += 1;
         }
-        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+        self.finish_raw_publish(odd);
     }
 
     /// Ring 0 single-writer seqlock publication (odd while writing, even when consistent).

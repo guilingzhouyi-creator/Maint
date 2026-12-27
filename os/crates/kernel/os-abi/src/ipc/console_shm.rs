@@ -28,6 +28,8 @@ pub const SYSD_WAKE_RING2_EXITED: u64 = 2;
 pub const SYSD_WAKE_RING2_FAULTED: u64 = 3;
 pub const SYSD_WAKE_WATCHDOG_TICK: u64 = 4;
 pub const SYSD_WAKE_DRIVER_FAULT: u64 = 5;
+pub const SYSD_WAKE_DAEMON_FAULT: u64 = 6;
+pub const SYSD_WAKE_DAEMON_REPLY: u64 = 7;
 
 /// Strongly-typed Ring 2 -> Ring 1 request frame written at `KERN_CONSOLE_SHM_IDL_REQ_OFF`.
 #[repr(C, align(64))]

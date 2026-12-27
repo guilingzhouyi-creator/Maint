@@ -136,30 +136,28 @@ pub(crate) fn apply_plan_in_place(table: &mut IdlResultTable, plan: &PipeStagePl
     }
     if col_changed {
         let mut cols_tmp = [IdlColumnDesc::empty(); IDL_MAX_TABLE_COLS];
-        let mut d = 0usize;
-        while d < plan.out_cols {
-            cols_tmp[d] = table.columns[usize::from(plan.col_map[d])];
-            d += 1;
+        for (dst_c, &src_c) in cols_tmp
+            .iter_mut()
+            .zip(plan.col_map.iter())
+            .take(plan.out_cols)
+        {
+            if let Some(&col) = table.columns.get(usize::from(src_c)) {
+                *dst_c = col;
+            }
         }
-        d = 0;
-        while d < plan.out_cols {
-            table.columns[d] = cols_tmp[d];
-            d += 1;
-        }
-        let mut r = 0usize;
-        while r < plan.active_len {
+        table.columns = cols_tmp;
+        for row in table.rows.iter_mut().take(plan.active_len) {
             let mut row_tmp = [IdlCell::Empty; IDL_MAX_TABLE_COLS];
-            let mut c = 0usize;
-            while c < plan.out_cols {
-                row_tmp[c] = table.rows[r][usize::from(plan.col_map[c])];
-                c += 1;
+            for (dst_c, &src_c) in row_tmp
+                .iter_mut()
+                .zip(plan.col_map.iter())
+                .take(plan.out_cols)
+            {
+                if let Some(&cell) = row.get(usize::from(src_c)) {
+                    *dst_c = cell;
+                }
             }
-            c = 0;
-            while c < plan.out_cols {
-                table.rows[r][c] = row_tmp[c];
-                c += 1;
-            }
-            r += 1;
+            *row = row_tmp;
         }
     }
     table.col_count = plan.out_cols as u8;

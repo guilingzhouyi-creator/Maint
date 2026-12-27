@@ -65,7 +65,7 @@ fn decode_utf16le_name(raw: &[u8], out: &mut [u8; 32]) -> u8 {
         if unit == 0 {
             break;
         }
-        out[pos] = if (0x20..=0x7E).contains(&unit) {
+        out[pos] = if matches!(unit, 0x20..=0x7E) {
             unit as u8
         } else {
             b'?'
@@ -147,12 +147,12 @@ pub fn probe_partition_table<B: BlockTransportPort>(
         return Err(KernelErrorCode::InvalidMagic);
     }
     let header_size = read_u32_le(&sec, 12) as usize;
-    if !(GPT_MIN_HEADER_SIZE..=SECTOR_BYTES).contains(&header_size) {
+    if !matches!(header_size, GPT_MIN_HEADER_SIZE..=SECTOR_BYTES) {
         return Err(KernelErrorCode::InvalidLength);
     }
     let stored_hdr_crc = read_u32_le(&sec, 16);
-    sec[16..20].fill(0);
-    if crc32_ieee(&sec[..header_size]) != stored_hdr_crc {
+    (sec[16], sec[17], sec[18], sec[19]) = (0, 0, 0, 0);
+    if crc32_ieee(sec.get(..header_size).unwrap_or(&[])) != stored_hdr_crc {
         return Err(KernelErrorCode::InvalidCrc);
     }
     let my_lba = read_u64_le(&sec, 24);
@@ -169,7 +169,7 @@ pub fn probe_partition_table<B: BlockTransportPort>(
         || entries_lba < 2
         || num_entries == 0
         || num_entries > GPT_MAX_ENTRIES
-        || !(128..=SECTOR_BYTES).contains(&entry_size)
+        || !matches!(entry_size, 128..=SECTOR_BYTES)
         || !SECTOR_BYTES.is_multiple_of(entry_size)
     {
         return Err(KernelErrorCode::InvalidField);
@@ -196,7 +196,7 @@ pub fn probe_partition_table<B: BlockTransportPort>(
     for s in 0..array_sectors {
         transport.read_sectors(entries_lba + s, &mut sec)?;
         let take_bytes = remaining_bytes.min(SECTOR_BYTES);
-        running_crc = crc32_ieee_update(running_crc, &sec[..take_bytes]);
+        running_crc = crc32_ieee_update(running_crc, sec.get(..take_bytes).unwrap_or(&[]));
         remaining_bytes -= take_bytes;
 
         for slot in 0..entries_per_sec {
@@ -204,7 +204,9 @@ pub fn probe_partition_table<B: BlockTransportPort>(
                 break;
             }
             let off = slot * entry_size;
-            let raw = &sec[off..off + 128];
+            let Some(raw) = sec.get(off..off + 128) else {
+                break;
+            };
             let cur_idx = entry_idx;
             entry_idx += 1;
             if os_abi::is_all_zero(&raw[0..16]) {

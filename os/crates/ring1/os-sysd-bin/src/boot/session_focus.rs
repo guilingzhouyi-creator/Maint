@@ -54,7 +54,7 @@ impl SysdRuntimeState {
             r.mailbox.update_window_state(
                 lay.canvas_rect,
                 wflags,
-                lay.scale_factor.saturating_mul(100),
+                lay.scale_factor * 100,
                 child_pid,
             );
             if event_bits != 0 {

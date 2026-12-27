@@ -7,7 +7,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::constants::KERN_CONSOLE_SHM_POINTER_SLOTS;
 #[cfg(feature = "ring1-broker")]
-use os_abi::constants::KERN_CONSOLE_SHM_UPCALL_SLOTS;
+use os_abi::constants::{
+    KERN_CONSOLE_SHM_UPCALL_SLOTS, KERN_RING1_CLIENT_PORTAL_BASE_VA,
+    KERN_RING1_CLIENT_PORTAL_STRIDE,
+};
+use os_abi::daemon_portal::{DaemonCallFrame, DaemonReplyFrame};
 #[cfg(feature = "ring1-broker")]
 use os_abi::device_abi::{BusKind, DeviceDesc};
 use os_abi::display_abi::DirtyRect;
@@ -28,8 +32,10 @@ use os_abi::storage_fs_abi::StorageWatchEvent;
 use os_abi::upcall_abi::KernelUpcallEvent;
 
 #[cfg(feature = "ring1-broker")]
-use crate::portal::Ring1PortalRegions;
-use crate::portal::{PortalInner, PortalMode, ProjectedPortal, Ring2PortalRegions};
+use crate::portal::{DaemonClientRegions, Ring1PortalRegions};
+use crate::portal::{
+    DaemonServerRegions, PortalInner, PortalMode, ProjectedPortal, Ring2PortalRegions,
+};
 
 /// Validated Ring 1 (`SYSD.ELF`, `CR3 #1`) zero-copy SHM portal handle.
 #[cfg(feature = "ring1-broker")]
@@ -226,6 +232,83 @@ impl Ring2PortalView {
         out: &mut [StorageWatchEvent],
     ) -> (usize, u32) {
         self.with_regions(|r| r.storage_watch.drain_since(last_seq, out))
+    }
+}
+
+/// Validated isolated `SystemDaemon` (`LOGD`/`STORAGED`/`COMPD`) 4-page headless portal handle.
+pub struct DaemonPortalServerView {
+    inner: PortalInner,
+}
+
+impl DaemonPortalServerView {
+    pub fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
+        Ok(Self {
+            inner: PortalInner::from_daemon_va(portal_va)?,
+        })
+    }
+
+    #[inline(always)]
+    pub fn with_regions<R>(&mut self, f: impl FnOnce(DaemonServerRegions<'_>) -> R) -> R {
+        if let ProjectedPortal::DaemonServer(r) = self.inner.project(PortalMode::DaemonServer) {
+            return f(r);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
+        self.with_regions(|r| r.fast_status.read_consistent())
+    }
+
+    pub fn read_call(&mut self) -> DaemonCallFrame {
+        self.with_regions(|r| *r.call)
+    }
+
+    pub fn write_reply(&mut self, reply: DaemonReplyFrame) {
+        self.with_regions(|r| *r.reply = reply);
+    }
+}
+
+/// Ring 1 `SYSD` client handle targeting a dynamically spawned `SystemDaemon`'s 4-page portal alias.
+#[cfg(feature = "ring1-broker")]
+pub struct DaemonPortalClientView {
+    inner: PortalInner,
+}
+
+#[cfg(feature = "ring1-broker")]
+impl DaemonPortalClientView {
+    pub fn from_va(alias_va: u64) -> Result<Self, KernelErrorCode> {
+        Ok(Self {
+            inner: PortalInner::from_daemon_va(alias_va)?,
+        })
+    }
+
+    pub fn from_slot_idx(slot_idx: usize) -> Result<Self, KernelErrorCode> {
+        if slot_idx == 0 || slot_idx >= 16 {
+            return Err(KernelErrorCode::SlotNotFound);
+        }
+        let va = KERN_RING1_CLIENT_PORTAL_BASE_VA
+            .wrapping_add((slot_idx as u64).wrapping_mul(KERN_RING1_CLIENT_PORTAL_STRIDE));
+        Self::from_va(va)
+    }
+
+    #[inline(always)]
+    pub fn with_regions<R>(&mut self, f: impl FnOnce(DaemonClientRegions<'_>) -> R) -> R {
+        if let ProjectedPortal::DaemonClient(r) = self.inner.project(PortalMode::DaemonClient) {
+            return f(r);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn write_call(&mut self, call: DaemonCallFrame) {
+        self.with_regions(|r| *r.call = call);
+    }
+
+    pub fn read_reply(&mut self) -> DaemonReplyFrame {
+        self.with_regions(|r| *r.reply)
     }
 }
 

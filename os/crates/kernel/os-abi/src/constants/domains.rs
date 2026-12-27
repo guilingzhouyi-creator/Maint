@@ -19,6 +19,7 @@ pub const DOMAIN_COMPOSITOR: u16 = 15;
 pub const DOMAIN_USER_PROCMGR: u16 = 16;
 pub const DOMAIN_MEMORY: u16 = 17;
 pub const DOMAIN_SCHED: u16 = 18;
+pub const DOMAIN_LOGD: u16 = 19;
 
 /// Canonical typed native operation IDs (`u32`, clustered by domain high byte).
 pub const OP_VFS_READ: u32 = 0x0101;

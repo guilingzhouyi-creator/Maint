@@ -37,8 +37,8 @@ pub fn reset_all() {
     let ptr = &raw mut WAITSET;
     WAITSET_TICK.store(0, Ordering::Release);
     HLT_IRQ_TICKS.store(0, Ordering::Release);
-    // SAFETY: Single-BSP Ring 0 initialization/teardown with interrupts masked.
-    unsafe { *ptr = KernelWaitsetTable::new() };
+    // SAFETY: Single-BSP Ring 0 initialization/teardown with interrupts masked (`WAITSET` is zero-init).
+    unsafe { core::ptr::write_bytes(ptr, 0, 1) };
 }
 
 /// Signal `events` to a single CPL3 slot.
@@ -69,7 +69,7 @@ pub fn clear_slot(slot: usize) {
 #[inline]
 pub fn on_timer_tick(pushed_input: u64) -> u64 {
     let ptr = &raw mut WAITSET;
-    let now = WAITSET_TICK.load(Ordering::Relaxed).saturating_add(1);
+    let now = WAITSET_TICK.load(Ordering::Relaxed).wrapping_add(1);
     WAITSET_TICK.store(now, Ordering::Release);
     // SAFETY: Single-BSP Ring 0 IDT interrupt gate (`IF=0`).
     unsafe {
@@ -85,7 +85,7 @@ pub fn on_timer_tick(pushed_input: u64) -> u64 {
 fn poll_and_signal(slot: usize, focused_slot: usize, pushed: &mut u64) {
     let delta = console_bridge::pump_input_events();
     if delta > 0 {
-        *pushed = pushed.saturating_add(delta);
+        *pushed = pushed.wrapping_add(delta);
         let _ = signal_slot(slot, WaitInterestMask::INPUT);
         if focused_slot != slot {
             let _ = signal_slot(focused_slot, WaitInterestMask::INPUT);
@@ -112,7 +112,7 @@ pub fn wait_until_event_or_deadline(
     let ptr = &raw mut WAITSET;
     let now = WAITSET_TICK.load(Ordering::Acquire);
     let deadline = if deadline_delta_ticks > 0 {
-        now.saturating_add(deadline_delta_ticks)
+        now.wrapping_add(deadline_delta_ticks)
     } else {
         0
     };
@@ -135,10 +135,8 @@ pub fn wait_until_event_or_deadline(
         unsafe { halt_until_irq() };
         let irq_delta = HLT_IRQ_TICKS.swap(0, Ordering::Acquire);
         if irq_delta > 0 {
-            hlt_ticks = hlt_ticks.saturating_add(irq_delta);
-            let next_tick = WAITSET_TICK
-                .load(Ordering::Relaxed)
-                .saturating_add(irq_delta);
+            hlt_ticks = hlt_ticks.wrapping_add(irq_delta);
+            let next_tick = WAITSET_TICK.load(Ordering::Relaxed).wrapping_add(irq_delta);
             WAITSET_TICK.store(next_tick, Ordering::Release);
             // SAFETY: Single-BSP Ring 0 (`IF=0` immediately after `halt_until_irq()`).
             unsafe {

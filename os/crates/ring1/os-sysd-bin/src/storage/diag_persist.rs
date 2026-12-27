@@ -66,14 +66,18 @@ pub fn load_persisted_vaults(
         DIAG_LOG_VAULT_OBJ_ID,
         &mut raw,
     )
-    .map_or(0, |n| decode_anomaly_vault(&raw[..n], out_diag)) as u8;
+    .map_or(0, |n| {
+        decode_anomaly_vault(raw.get(..n).unwrap_or(&[]), out_diag)
+    }) as u8;
     let gc = crate::storage::blk_transport::read_blk_object(
         portal,
         storage,
         DIAG_DAG_VAULT_OBJ_ID,
         &mut raw,
     )
-    .map_or(0, |n| decode_op_dag_vault(&raw[..n], out_dag)) as u8;
+    .map_or(0, |n| {
+        decode_op_dag_vault(raw.get(..n).unwrap_or(&[]), out_dag)
+    }) as u8;
     (dc, gc)
 }
 
@@ -92,11 +96,11 @@ pub fn flush_persisted_vaults(
     };
     let diag_ok = anomalies.is_some_and(|a| {
         let n = encode_anomaly_vault(a, &mut raw);
-        flush_one(DIAG_LOG_VAULT_OBJ_ID, &raw[..n])
+        flush_one(DIAG_LOG_VAULT_OBJ_ID, raw.get(..n).unwrap_or(&[]))
     });
     let dag_ok = dag.is_some_and(|r| {
         let n = r.encode_recent_vault(16, &mut raw);
-        flush_one(DIAG_DAG_VAULT_OBJ_ID, &raw[..n])
+        flush_one(DIAG_DAG_VAULT_OBJ_ID, raw.get(..n).unwrap_or(&[]))
     });
     (diag_ok, dag_ok)
 }
@@ -120,11 +124,11 @@ fn probe_obj(
     }
     let mut rbuf = [0u8; 64];
     pool.read_verified_object(blk, id, &mut rbuf)
-        .is_ok_and(|n| n == exp.len() && &rbuf[..n] == exp)
+        .is_ok_and(|n| n == exp.len() && rbuf.get(..n) == Some(exp))
 }
 
 #[cfg(feature = "dev-mode")]
-#[inline(never)]
+#[inline]
 fn log_blk_marker(mk: u64) {
     let _ =
         os_user_rt::sys_driver_grant_bind(2, os_abi::blkdrv_shm::DRV_GRANT_CMD_LOG_MARKER, mk, 0);

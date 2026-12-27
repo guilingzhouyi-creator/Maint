@@ -11,8 +11,8 @@ use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase};
 use os_svc_bus::{
-    HandlerContext, IdempotencyScopeKey, LedgerRegisterOutcome, QueryContext,
-    ServiceDispatchOutcome, ServiceHandlerPort, WorkspaceManifest,
+    HandlerContext, IdempotencyScopeKey, QueryContext, ServiceDispatchOutcome, ServiceHandlerPort,
+    WorkspaceManifest,
 };
 
 use crate::SysdRuntimeState;
@@ -141,7 +141,7 @@ impl SysdRuntimeState {
                     );
                 }
             };
-        let wire_args = &req.wire_args[..wire_len];
+        let wire_args = req.wire_args.get(..wire_len).unwrap_or(&[]);
         if is_preview && is_t2 {
             let verb = self
                 .registry
@@ -233,7 +233,7 @@ impl SysdRuntimeState {
                 operation_id: req.operation_id,
                 idempotency_key: ikey,
             };
-            match self.receipts.register_or_dedup(
+            match self.receipts.register_or_dedup_id(
                 scope_key,
                 req.req_seq,
                 digest,
@@ -241,21 +241,21 @@ impl SysdRuntimeState {
                 now_tick,
                 SVC_RECEIPT_DEFAULT_TTL_TICKS,
             ) {
-                Ok(LedgerRegisterOutcome::Created(rec)) => {
+                Ok((rid, false)) => {
                     let _ = self.receipts.transition(
-                        rec.receipt_id,
+                        rid,
                         PlanLifecyclePhase::Running,
                         0,
                         0,
                         0,
                         now_tick,
                     );
-                    active_receipt_id = Some(rec.receipt_id);
-                    reply.receipt_id = rec.receipt_id;
+                    active_receipt_id = Some(rid);
+                    reply.receipt_id = rid;
                 }
-                Ok(LedgerRegisterOutcome::ReplayedExisting(rec)) => {
+                Ok((rid, true)) => {
                     let mut w = MsgWriter::new();
-                    w.s("REPLAYED RECEIPT id=").u(rec.receipt_id);
+                    w.s("REPLAYED RECEIPT id=").u(rid);
                     return seal_req_ok(
                         reply,
                         typed_table,
@@ -264,7 +264,7 @@ impl SysdRuntimeState {
                         render_epoch,
                         0,
                         Some(w.bytes()),
-                        rec.receipt_id,
+                        rid,
                     );
                 }
                 Err(err) => {
@@ -393,6 +393,8 @@ impl SysdRuntimeState {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn handle_cancel_job_request(
         &mut self,
         req: &ConsoleIpcRequest,

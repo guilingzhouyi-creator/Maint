@@ -1,0 +1,288 @@
+//! Headless 4-page (16 KiB) Ring 1 `SYSD` <-> isolated `SystemDaemon` (`LOGD` / `STORAGED` / `COMPD`)
+//! shared-memory RPC portal ABI (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//!
+//! Layout inside both the daemon's isolated PML4 (`KERN_DAEMON_PORTAL_VA`) and `sysd`'s per-slot
+//! alias (`KERN_RING1_CLIENT_PORTAL_BASE_VA + slot * STRIDE`):
+//! - Page 0 (`+0x0000`, `R1:RO | Daemon:RO`): Domain A read-only kernel snapshot alias.
+//! - Page 1 (`+0x1000`, `R1:RW | Daemon:RO`): `DaemonCallFrame` (128 B, `sysd -> daemon`).
+//! - Page 2 (`+0x2000`, `R1:RO | Daemon:RW`): `DaemonReplyFrame` (128 B, `daemon -> sysd`).
+//! - Page 3 (`+0x3000`, `R1:RW | Daemon:RW`): 4 KiB bulk payload/vault/tail exchange buffer.
+
+use crate::codec::{Crc32cHasher, write_bytes};
+use crate::constants::{ABI_VERSION, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE};
+use crate::error::KernelErrorCode;
+
+/// Magic identifying `DaemonCallFrame` and `DaemonReplyFrame` (`"GDM1"`).
+pub const ABI_DAEMON_PORTAL_MAGIC: u32 = u32::from_le_bytes(*b"GDM1");
+
+/// Canonical isolated Ring 1 service daemon kinds.
+pub const DAEMON_SERVICE_LOGD: u8 = 1;
+pub const DAEMON_SERVICE_STORAGED: u8 = 2;
+pub const DAEMON_SERVICE_COMPD: u8 = 3;
+
+/// Common single-writer cutover & liveness opcodes shared by all Ring 1 daemons.
+pub const DAEMON_OP_PING: u16 = 0x0001;
+pub const DAEMON_OP_ACTIVATE_GEN: u16 = 0x0002;
+pub const DAEMON_OP_FREEZE_AND_DRAIN: u16 = 0x0003;
+
+/// Typed `LOGD.ELF` service opcodes (`service_kind == DAEMON_SERVICE_LOGD`).
+pub const LOGD_OP_RECORD_TRACE_V2: u16 = 0x0101;
+pub const LOGD_OP_RECORD_OP_DAG: u16 = 0x0102;
+pub const LOGD_OP_RECORD_DUAL_TIER: u16 = 0x0103;
+pub const LOGD_OP_ENCODE_VAULTS: u16 = 0x0104;
+pub const LOGD_OP_QUERY_DIGEST_AND_TAIL: u16 = 0x0105;
+
+/// Reply status flag indicating the daemon is active and accepting its bound `write_gen`.
+pub const DAEMON_STATE_ACTIVE: u8 = 1 << 0;
+/// Reply status flag indicating the daemon has frozen intake for cutover/drain.
+pub const DAEMON_STATE_FROZEN: u8 = 1 << 1;
+
+const RO: u8 = KERN_PAGE_PERM_READ;
+const RW: u8 = KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE;
+
+/// Compact 4-page headless portal permission table: `(page_idx, daemon_perms, sysd_perms)`.
+pub const DAEMON_PORTAL_PAGE_PERMS: [(u8, u8, u8); 4] =
+    [(0, RO, RO), (1, RO, RW), (2, RW, RO), (3, RW, RW)];
+
+/// 128-byte `sysd -> daemon` RPC request frame in Page 1 (`R1:RW | Daemon:RO`).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonCallFrame {
+    pub magic: u32,
+    pub abi_version: u16,
+    pub service_kind: u8,
+    pub flags: u8,
+    pub req_seq: u32,
+    pub write_gen: u32,
+    pub op_code: u16,
+    pub caller_domain: u16,
+    pub payload_len: u32,
+    pub args: [u64; 8],
+    pub reserved0: [u64; 4],
+    pub crc32c: u32,
+    pub reserved1: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<DaemonCallFrame>() == 128);
+    assert!(core::mem::align_of::<DaemonCallFrame>() == 64);
+    assert!(core::mem::offset_of!(DaemonCallFrame, crc32c) == 120);
+};
+
+impl Default for DaemonCallFrame {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+#[inline(never)]
+fn crc_daemon_frame(hdr: [u32; 6], w1: &[u64], bytes: &[u8], w2: &[u64]) -> u32 {
+    let mut h = Crc32cHasher::new();
+    h.write_u32_words(&hdr);
+    for &w in w1 {
+        h.write_u64(w);
+    }
+    if !bytes.is_empty() {
+        h.write_bytes(bytes);
+    }
+    for &w in w2 {
+        h.write_u64(w);
+    }
+    h.finish()
+}
+
+impl DaemonCallFrame {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            magic: ABI_DAEMON_PORTAL_MAGIC,
+            abi_version: ABI_VERSION,
+            service_kind: 0,
+            flags: 0,
+            req_seq: 0,
+            write_gen: 0,
+            op_code: 0,
+            caller_domain: 0,
+            payload_len: 0,
+            args: [0; 8],
+            reserved0: [0; 4],
+            crc32c: 0,
+            reserved1: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn compute_crc(&self) -> u32 {
+        crc_daemon_frame(
+            [
+                self.magic,
+                u32::from(self.abi_version)
+                    | (u32::from(self.service_kind) << 16)
+                    | (u32::from(self.flags) << 24),
+                self.req_seq,
+                self.write_gen,
+                u32::from(self.op_code) | (u32::from(self.caller_domain) << 16),
+                self.payload_len,
+            ],
+            &self.args,
+            &[],
+            &self.reserved0,
+        )
+    }
+
+    pub fn seal_in_place(&mut self) {
+        self.magic = ABI_DAEMON_PORTAL_MAGIC;
+        self.abi_version = ABI_VERSION;
+        self.reserved0 = [0; 4];
+        self.reserved1 = 0;
+        self.crc32c = self.compute_crc();
+    }
+
+    #[must_use]
+    pub fn seal(mut self) -> Self {
+        self.seal_in_place();
+        self
+    }
+
+    pub fn validate(&self, expected_service: u8) -> Result<(), KernelErrorCode> {
+        if self.magic != ABI_DAEMON_PORTAL_MAGIC {
+            return Err(KernelErrorCode::InvalidMagic);
+        }
+        if self.abi_version != ABI_VERSION {
+            return Err(KernelErrorCode::UnsupportedVersion);
+        }
+        if self.service_kind != expected_service
+            || self.payload_len as usize > crate::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if (self.reserved0[0] | self.reserved0[1] | self.reserved0[2] | self.reserved0[3]) != 0
+            || self.reserved1 != 0
+        {
+            return Err(KernelErrorCode::ReservedNonZero);
+        }
+        if self.compute_crc() != self.crc32c {
+            return Err(KernelErrorCode::InvalidCrc);
+        }
+        Ok(())
+    }
+}
+
+/// 128-byte `daemon -> sysd` RPC completion & digest frame in Page 2 (`R1:RO | Daemon:RW`).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonReplyFrame {
+    pub magic: u32,
+    pub abi_version: u16,
+    pub service_kind: u8,
+    pub state_flags: u8,
+    pub resp_seq: u32,
+    pub write_gen: u32,
+    pub status: u16,
+    pub reserved0: u16,
+    pub payload_len: u32,
+    pub results: [u64; 4],
+    pub digest: [u8; 32],
+    pub reserved1: [u64; 4],
+    pub crc32c: u32,
+    pub reserved2: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<DaemonReplyFrame>() == 128);
+    assert!(core::mem::align_of::<DaemonReplyFrame>() == 64);
+    assert!(core::mem::offset_of!(DaemonReplyFrame, crc32c) == 120);
+};
+
+impl Default for DaemonReplyFrame {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl DaemonReplyFrame {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            magic: ABI_DAEMON_PORTAL_MAGIC,
+            abi_version: ABI_VERSION,
+            service_kind: 0,
+            state_flags: 0,
+            resp_seq: 0,
+            write_gen: 0,
+            status: 0,
+            reserved0: 0,
+            payload_len: 0,
+            results: [0; 4],
+            digest: [0; 32],
+            reserved1: [0; 4],
+            crc32c: 0,
+            reserved2: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn compute_crc(&self) -> u32 {
+        crc_daemon_frame(
+            [
+                self.magic,
+                u32::from(self.abi_version)
+                    | (u32::from(self.service_kind) << 16)
+                    | (u32::from(self.state_flags) << 24),
+                self.resp_seq,
+                self.write_gen,
+                u32::from(self.status) | (u32::from(self.reserved0) << 16),
+                self.payload_len,
+            ],
+            &self.results,
+            &self.digest,
+            &self.reserved1,
+        )
+    }
+
+    pub fn seal_in_place(&mut self) {
+        self.magic = ABI_DAEMON_PORTAL_MAGIC;
+        self.abi_version = ABI_VERSION;
+        self.reserved0 = 0;
+        self.reserved1 = [0; 4];
+        self.reserved2 = 0;
+        self.crc32c = self.compute_crc();
+    }
+
+    #[must_use]
+    pub fn seal(mut self) -> Self {
+        self.seal_in_place();
+        self
+    }
+
+    pub fn validate(&self, expected_service: u8) -> Result<(), KernelErrorCode> {
+        if self.magic != ABI_DAEMON_PORTAL_MAGIC {
+            return Err(KernelErrorCode::InvalidMagic);
+        }
+        if self.abi_version != ABI_VERSION {
+            return Err(KernelErrorCode::UnsupportedVersion);
+        }
+        if self.service_kind != expected_service
+            || self.payload_len as usize > crate::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.reserved0 != 0
+            || (self.reserved1[0] | self.reserved1[1] | self.reserved1[2] | self.reserved1[3]) != 0
+            || self.reserved2 != 0
+        {
+            return Err(KernelErrorCode::ReservedNonZero);
+        }
+        if self.compute_crc() != self.crc32c {
+            return Err(KernelErrorCode::InvalidCrc);
+        }
+        Ok(())
+    }
+
+    /// Encode a compact summary digest into a caller buffer for readback verification.
+    pub fn write_digest_prefix(&self, dst: &mut [u8]) -> usize {
+        let n = dst.len().min(32);
+        let _ = write_bytes(dst, 0, &self.digest[..n]);
+        n
+    }
+}

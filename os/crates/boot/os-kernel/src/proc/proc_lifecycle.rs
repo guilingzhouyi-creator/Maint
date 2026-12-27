@@ -3,22 +3,22 @@
 #![cfg(target_os = "none")]
 
 use os_abi::arch_port::FrameId;
+use os_abi::boot::MemoryMapEntry;
 use os_abi::boot_image_catalog::{
-    ABI_BOOT_IMAGE_CATALOG_MAGIC, BOOT_IMAGE_CATALOG_CAP, BOOT_IMAGE_ID_DESKTOP, BootImageCatalog,
+    ABI_EXT_CATALOG_MAGIC, BootImageEntry, EXT_CATALOG_PROTO_V1, ExternalBootCatalogHeader,
 };
+use os_abi::boot_info::KernelBootInfo;
 use os_abi::client_mailbox::{
     ClientControlMailbox, MAILBOX_WIN_FLAG_FOCUSED, MAILBOX_WIN_FLAG_WINDOWED,
 };
 use os_abi::constants::{
-    ABI_PAGE_BYTES, ABI_VERSION, CLIENT_PORTAL_PRIV_BASE_OFFSET, CLIENT_PORTAL_PRIV_HEADER_PAGES,
+    ABI_PAGE_BYTES, CLIENT_PORTAL_PRIV_BASE_OFFSET, CLIENT_PORTAL_PRIV_HEADER_PAGES,
     DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES, DOMAIN_CONSOLE, DYNAMIC_USER_PID_BASE,
-    KERN_BOOT_FLAG_DESKTOP_SESSION, KERN_BOOT_FLAG_HAS_IMAGE_CATALOG,
-    KERN_BOOT_INFO_IMAGE_CATALOG_OFF, KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF,
-    KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_RING1_CLIENT_PORTAL_BASE_VA,
-    KERN_RING1_CLIENT_PORTAL_STRIDE, KERN_USER_CONSOLE_SHM_VA, MEM_COMPACT_MAX_CALL_PAGES,
-    RING1_CLIENT_PORTAL_ALIAS_PAGES,
+    KERN_BOOT_FLAG_DESKTOP_SESSION, KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF,
+    KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_DAEMON_PORTAL_PAGES, KERN_DAEMON_PORTAL_VA,
+    KERN_RING1_CLIENT_PORTAL_BASE_VA, KERN_RING1_CLIENT_PORTAL_STRIDE, KERN_USER_CONSOLE_SHM_VA,
+    MEM_COMPACT_MAX_CALL_PAGES, RING1_CLIENT_PORTAL_ALIAS_PAGES,
 };
-use os_abi::display_abi::DirtyRect;
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::syscall_abi::{
@@ -37,6 +37,7 @@ use crate::mm::{demand_paging, mem_domain};
 use crate::proc::cpl3_table::{Cpl3ProcessTable, MAX_CPL3_SLOTS, write_initial_user_frame};
 
 const INLINE_LEDGER_CAP: usize = 64;
+const _: () = assert!(KERN_DAEMON_PORTAL_VA == KERN_USER_CONSOLE_SHM_VA);
 
 struct HhdmLedgerAccess(u64);
 
@@ -63,35 +64,133 @@ impl LedgerOverflowAccess for HhdmLedgerAccess {
 }
 
 pub(crate) struct ProcLifecycleState {
-    pub(crate) catalog_valid: bool,
     pub(crate) desktop_boot_session: bool,
     pub(crate) next_pid: u16,
-    pub(crate) catalog: BootImageCatalog,
+    pub(crate) ext_catalog_count: u16,
+    pub(crate) ext_catalog_va: u64,
     pub(crate) ledgers: [ProcessPageLedger<INLINE_LEDGER_CAP>; MAX_CPL3_SLOTS],
 }
 
-/// Read and validate `BootImageCatalog` from `boot_info_ptr + KERN_BOOT_INFO_IMAGE_CATALOG_OFF`.
+/// Validate and bind the single canonical external read-only `GEX2` boot image catalog
+/// after verifying `[ext_phys, ext_phys + max_pages * 4096)` lies exclusively in reserved RAM.
 #[cold]
-pub fn init_boot_image_catalog(boot_info_ptr: u64, boot_flags: u64) {
+#[inline(never)]
+pub fn init_boot_image_catalog(
+    boot_info: &KernelBootInfo,
+    mmap: *const MemoryMapEntry,
+    mmap_count: usize,
+) {
     let lc = crate::proc::context_switch::proc_lifecycle_mut();
     lc.next_pid = DYNAMIC_USER_PID_BASE;
-    lc.desktop_boot_session = (boot_flags & KERN_BOOT_FLAG_DESKTOP_SESSION) != 0;
-    if (boot_flags & KERN_BOOT_FLAG_HAS_IMAGE_CATALOG) == 0 || boot_info_ptr == 0 {
+    lc.desktop_boot_session = (boot_info.boot_flags & KERN_BOOT_FLAG_DESKTOP_SESSION) != 0;
+    let Some((ext_phys, max_pages, pv, fl)) = boot_info.ext_catalog_desc() else {
+        return;
+    };
+    let region_bytes = usize::from(max_pages) << 12;
+    let Some(ext_end) = ext_phys.checked_add(region_bytes as u64) else {
+        return;
+    };
+    if pv != 1
+        || fl != 0
+        || ext_phys == 0
+        || (ext_phys & 0xFFF) != 0
+        || max_pages == 0
+        || max_pages > 4
+        || ext_end > crate::boot::boot_discovery::HHDM_MAPPED_PHYS_LIMIT
+    {
         return;
     }
-    // SAFETY: Bootloader wrote a 336 B `BootImageCatalog` at `boot_info + 3712` within the 4 KiB page.
-    let cat = unsafe {
-        core::ptr::read_unaligned(
-            boot_info_ptr.wrapping_add(KERN_BOOT_INFO_IMAGE_CATALOG_OFF) as *const BootImageCatalog
-        )
-    };
-    if cat.magic == ABI_BOOT_IMAGE_CATALOG_MAGIC
-        && cat.abi_version == ABI_VERSION
-        && usize::from(cat.entry_count) <= BOOT_IMAGE_CATALOG_CAP
-    {
-        lc.catalog = cat;
-        lc.catalog_valid = true;
+    let mut ext_ok = 0u8;
+    let mut i = 0usize;
+    while i < mmap_count {
+        // SAFETY: `mmap` points to `mmap_count <= 127` immutable HHDM `MemoryMapEntry` descriptors.
+        let e = unsafe { &*mmap.add(i) };
+        i += 1;
+        let Some(end) = e.base_phys.checked_add(e.len_bytes) else {
+            continue;
+        };
+        if e.len_bytes != 0 && e.base_phys < ext_end && end > ext_phys {
+            // SAFETY: Validated `MemoryMapEntry` (`entry_crc32c` @ 20).
+            let crc = unsafe {
+                crate::ipc::shm_io::crc32c_raw_prefix(
+                    (e as *const MemoryMapEntry).cast::<u8>(),
+                    core::mem::offset_of!(MemoryMapEntry, entry_crc32c),
+                )
+            };
+            let is_res = crc == e.entry_crc32c
+                && (e.mem_type == os_abi::constants::KERN_MEM_TYPE_RESERVED
+                    || e.mem_type == os_abi::constants::KERN_MEM_TYPE_FW_RESERVED)
+                && e.base_phys <= ext_phys
+                && end >= ext_end;
+            ext_ok |= if is_res { 1 } else { 2 };
+        }
     }
+    if ext_ok != 1 {
+        return;
+    }
+    let va = boot_info.hhdm_offset.wrapping_add(ext_phys);
+    // SAFETY: `ext_phys` was verified 4 KiB-aligned inside `RESERVED`/`FW_RESERVED` memory and mapped in HHDM.
+    let hdr = unsafe { &*(va as *const ExternalBootCatalogHeader) };
+    let active = 64usize + usize::from(hdr.entry_count) * 80usize;
+    let total = hdr.total_bytes as usize;
+    if hdr.magic == ABI_EXT_CATALOG_MAGIC
+        && hdr.protocol_ver == EXT_CATALOG_PROTO_V1
+        && hdr.header_bytes == 64
+        && hdr.entry_stride == 80
+        && hdr.max_pages == u16::from(max_pages)
+        && (u32::from(hdr.reserved0) | hdr.reserved1) == 0
+        && (hdr.reserved2[0] | hdr.reserved2[1]) == 0
+        && hdr.required_caps_mask == 0
+        && total >= active
+        && total <= region_bytes
+    {
+        // SAFETY: `total >= 64` and `total <= region_bytes` within verified immutable HHDM page.
+        let (head, tail) = unsafe {
+            (
+                core::slice::from_raw_parts(va as *const u8, 40),
+                core::slice::from_raw_parts((va + 44) as *const u8, total - 44),
+            )
+        };
+        if !os_abi::codec::crc32c_update(os_abi::codec::crc32c_update(!0u32, head), tail)
+            == hdr.header_and_entries_crc32c
+        {
+            let mut seen = 0u64;
+            let n = usize::from(hdr.entry_count);
+            let base = va.wrapping_add(64) as *const BootImageEntry;
+            let mut j = 0usize;
+            while j < n {
+                // SAFETY: `active <= total <= region_bytes` covers `n` aligned `BootImageEntry`s.
+                let ent = unsafe { &*base.add(j) };
+                let bit = 1u64 << (ent.image_id & 63);
+                if !ent.is_valid_entry() || ent.image_id >= 64 || (seen & bit) != 0 {
+                    return;
+                }
+                seen |= bit;
+                j += 1;
+            }
+            lc.ext_catalog_va = va;
+            lc.ext_catalog_count = hdr.entry_count;
+        }
+    }
+}
+
+#[cold]
+fn lookup_catalog_entry(lc: &ProcLifecycleState, image_id: u16) -> Option<&'static BootImageEntry> {
+    if lc.ext_catalog_va == 0 {
+        return None;
+    }
+    let n = usize::from(lc.ext_catalog_count);
+    let base = lc.ext_catalog_va.wrapping_add(64) as *const BootImageEntry;
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: Verified immutable external catalog holds `n` contiguous 8-byte aligned `BootImageEntry`s.
+        let ent = unsafe { &*base.add(i) };
+        if ent.image_id == image_id {
+            return Some(ent);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[inline]
@@ -167,22 +266,28 @@ fn reclaim_slot_alias_and_ledger(
 }
 
 #[cold]
+#[inline(never)]
 fn spawn_from_image(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     lc: &mut ProcLifecycleState,
     frame: &TrapFrame,
 ) -> u64 {
-    if !lc.catalog_valid {
+    if lc.ext_catalog_va == 0 {
         return u64::MAX;
     }
     let image_id = frame.rsi as u16;
-    let Some(realm) = ProcessRealm::from_u8((frame.rsi >> 16) as u8).filter(|r| r.is_ring2_user())
+    let Some(realm) = ProcessRealm::from_u8((frame.rsi >> 16) as u8)
+        .filter(|r| r.is_ring2_user() || *r == ProcessRealm::SystemDaemon)
     else {
         return u64::MAX;
     };
-    let Some(&entry) = lc.catalog.find(image_id) else {
+    let Some(entry) = lookup_catalog_entry(lc, image_id) else {
         return u64::MAX;
     };
+    let is_daemon = realm == ProcessRealm::SystemDaemon;
+    if (entry.default_realm == ProcessRealm::SystemDaemon as u8) != is_daemon {
+        return u64::MAX;
+    }
     let Some(slot_idx) = st.find_free_user_slot(((frame.rdx >> 16) & 0xFFFF) as usize) else {
         return u64::MAX;
     };
@@ -192,9 +297,16 @@ fn spawn_from_image(
     if hhdm == 0 || domain_a_phys == 0 {
         return u64::MAX;
     }
-    let priv_pages = CLIENT_PORTAL_PRIV_HEADER_PAGES
-        .saturating_add((surf_bytes as usize).div_ceil(ABI_PAGE_BYTES).max(1));
-    let dom = entry.domain_id.max(DOMAIN_CONSOLE);
+    let priv_pages = if is_daemon {
+        KERN_DAEMON_PORTAL_PAGES - 1
+    } else {
+        CLIENT_PORTAL_PRIV_HEADER_PAGES + (surf_bytes as usize).div_ceil(ABI_PAGE_BYTES).max(1)
+    };
+    let dom = if entry.domain_id != 0 {
+        entry.domain_id
+    } else {
+        DOMAIN_CONSOLE
+    };
     let Ok(priv_base) = mem_domain::alloc_contiguous_zeroed_frames_for(dom, priv_pages) else {
         return u64::MAX;
     };
@@ -204,7 +316,11 @@ fn spawn_from_image(
     let ledger = &mut lc.ledgers[slot_idx];
     ledger.domain_id = dom;
     ledger.ring1_portal_va = r1_va;
-    ledger.ring1_portal_pages = RING1_CLIENT_PORTAL_ALIAS_PAGES;
+    ledger.ring1_portal_pages = if is_daemon {
+        KERN_DAEMON_PORTAL_PAGES as u16
+    } else {
+        RING1_CLIENT_PORTAL_ALIAS_PAGES
+    };
     ledger.set_contiguous_range(priv_base.0, priv_pages as u16);
     let mut child_alloc = || -> Result<FrameId, os_abi::error::KernelErrorCode> {
         let f = mem_domain::alloc_zeroed_frame_for(dom)?;
@@ -227,7 +343,7 @@ fn spawn_from_image(
         priv_base.0,
         priv_pages,
         r1_va,
-        &entry,
+        entry,
         &mut child_alloc,
         &mut sysd_pt_alloc,
     )
@@ -237,67 +353,69 @@ fn spawn_from_image(
             .arm_slot_generation(slot_idx)
             .map(|g| (p, s, g))
     })
-    .filter(|_| console_bridge::register_client_portal(pid, priv_hhdm_va)) else {
+    .filter(|_| is_daemon || console_bridge::register_client_portal(pid, priv_hhdm_va)) else {
         let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
         return u64::MAX;
     };
-    let client_va = priv_hhdm_va.wrapping_sub(CLIENT_PORTAL_PRIV_BASE_OFFSET);
-    let win_rect = DirtyRect {
-        x: frame.r10 as u16,
-        y: (frame.r10 >> 16) as u16,
-        width: (frame.r10 >> 32) as u16,
-        height: (frame.r10 >> 48) as u16,
-    };
-    let wflags = MAILBOX_WIN_FLAG_FOCUSED
-        | if realm == ProcessRealm::UserApplication {
-            MAILBOX_WIN_FLAG_WINDOWED
-        } else {
-            0
-        };
-    // SAFETY: `priv_base` is a freshly allocated contiguous zeroed private portal (`>= 15` pages) under HHDM.
-    unsafe {
-        let hb = &*(client_va.wrapping_add(KERN_CONSOLE_SHM_HEARTBEAT_OFF as u64)
-            as *const StreamRenderHeartbeat);
-        hb.render_epoch
-            .store(1, core::sync::atomic::Ordering::Release);
-        hb.watchdog_requested_epoch
-            .store(1, core::sync::atomic::Ordering::Release);
-        (&*(client_va.wrapping_add(KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF as u64)
-            as *const ClientControlMailbox))
-            .init_viewport(pid, instance_gen, win_rect, wflags, 0);
+    if !is_daemon {
+        let client_va = priv_hhdm_va.wrapping_sub(CLIENT_PORTAL_PRIV_BASE_OFFSET);
+        let wflags = MAILBOX_WIN_FLAG_FOCUSED
+            | if realm == ProcessRealm::UserApplication {
+                MAILBOX_WIN_FLAG_WINDOWED
+            } else {
+                0
+            };
+        // SAFETY: `priv_base` is a freshly allocated contiguous zeroed private portal (`>= 15` pages) under HHDM.
+        unsafe {
+            let hb = &*(client_va.wrapping_add(KERN_CONSOLE_SHM_HEARTBEAT_OFF as u64)
+                as *const StreamRenderHeartbeat);
+            hb.render_epoch
+                .store(1, core::sync::atomic::Ordering::Release);
+            hb.watchdog_requested_epoch
+                .store(1, core::sync::atomic::Ordering::Release);
+            (&*(client_va.wrapping_add(KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF as u64)
+                as *const ClientControlMailbox))
+                .init_viewport_raw(pid, instance_gen, frame.r10, u32::from(wflags));
+        }
     }
-    let h = &mut st.hot[slot_idx];
-    *h = ProcessSlotHot::EMPTY;
-    (h.root_table_phys, h.domain_id, h.asid, h.pid) =
-        (pml4, u32::from(dom), (slot_idx as u16) + 1, pid);
-    (h.state, h.sched_class, h.quantum_ticks, h.realm) =
-        (ProcessSlotState::Runnable, 1, 2, realm as u8);
+    st.hot[slot_idx] = ProcessSlotHot {
+        root_table_phys: pml4,
+        vtime_ticks: 0,
+        slice_ticks: 0,
+        domain_id: u32::from(dom),
+        asid: (slot_idx as u16) + 1,
+        pid,
+        state: ProcessSlotState::Runnable,
+        sched_class: u8::from(!is_daemon),
+        quantum_ticks: 2,
+        realm: realm as u8,
+    };
     let c = &mut st.cold[slot_idx];
     *c = ProcessSlotCold::EMPTY;
     (c.entry_vaddr, c.stack_top_vaddr, c.shm_portal_vaddr) =
         (entry.entry_vaddr, stack_top, KERN_USER_CONSOLE_SHM_VA);
-    (c.committed_pages, c.quota_pages) = (
-        lc.ledgers[slot_idx].len() as u32,
-        DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES,
-    );
-    st.set_slot_label(
-        slot_idx,
-        if image_id == BOOT_IMAGE_ID_DESKTOP {
-            b"DESKTOP.ELF"
-        } else {
-            b"CONSOLE.ELF"
-        },
-    );
+    let committed = lc.ledgers[slot_idx].len() as u32;
+    (c.committed_pages, c.quota_pages) = (committed, DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES);
+    let lbl: &[u8] = match image_id {
+        2 => b"DESKTOP.ELF",
+        5 => b"STORAGED.ELF",
+        6 => b"LOGD.ELF",
+        7 => b"COMPD.ELF",
+        _ => b"CONSOLE.ELF",
+    };
+    st.set_slot_label(slot_idx, lbl);
     write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
     st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
-    demand_paging::register_user_scratch_vma(slot_idx, dom);
+    if !is_daemon {
+        demand_paging::register_user_scratch_vma(slot_idx, dom);
+        let _ = st.set_window_focus_slot(slot_idx);
+    }
     mem_domain::track_slot_lifecycle(
         slot_idx,
         u64::from(pid) | (u64::from(realm as u8) << 16) | (u64::from(instance_gen) << 32),
-        lc.ledgers[slot_idx].len() as u32,
+        committed,
     );
-    let _ = st.set_window_focus_slot(slot_idx);
     console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Spawn);
     u64::from(pid) | ((slot_idx as u64) << 16) | (u64::from(instance_gen) << 32)
 }
@@ -320,18 +438,18 @@ pub fn handle_proc_lifecycle_op(
             if slot_idx == SLOT_SYSD || slot_idx >= MAX_CPL3_SLOTS {
                 return u64::MAX;
             }
-            let pid = st.hot[slot_idx].pid;
+            let h = st.hot[slot_idx];
+            let pid = h.pid;
             if frame.rdi == PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT {
-                if pid == 0 && st.hot[slot_idx].root_table_phys == 0 {
+                if pid == 0 && h.root_table_phys == 0 {
                     return u64::MAX;
                 }
                 crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, pid);
-                let dom_id = st.hot[slot_idx].domain_id;
                 let tick = st.timer_irq_count;
                 let _ = st.latch_slot_exit_flag(
                     slot_idx,
                     pid,
-                    dom_id,
+                    h.domain_id,
                     (frame.rsi >> 16) as u16,
                     0,
                     tick,

@@ -23,7 +23,7 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::acpi::BootAcpiSummary;
 use os_arch_x86_64::iommu::VtdHwController;
-use os_arch_x86_64::paging::{map_page_4k_dyn, unmap_page_4k};
+use os_arch_x86_64::paging::unmap_page_4k;
 use os_arch_x86_64::pci::EcamReadWindow;
 
 use crate::boot::arch_bringup::log_com1;
@@ -36,7 +36,6 @@ use crate::mm::mem_domain::{
 const VTD_BLK_DOMAIN_ID: u16 = 1;
 const MAX_BAR_MAP_PAGES: usize = 16;
 const IOVA_QUEUE_PAGE: u64 = 0x0000_0000_1000_0000;
-const IOVA_DATA_PAGE: u64 = 0x0000_0000_1000_1000;
 
 struct VtdBlkAuthorityState {
     bound: bool,
@@ -151,7 +150,7 @@ pub fn init_vtd_blk_authority(
     let max_off = common_off
         .max(notify_off)
         .max(device_off)
-        .saturating_add(0x1000) as usize;
+        .wrapping_add(0x1000) as usize;
     let bar_pages = max_off.div_ceil(4096).clamp(1, MAX_BAR_MAP_PAGES);
 
     if st
@@ -193,15 +192,13 @@ pub fn map_4k_with_alloc(
     va: u64,
     frame: FrameId,
     perms: PagePerms,
-    allow_mmio: bool,
+    _allow_mmio: bool,
 ) -> Result<(), KernelErrorCode> {
-    map_page_4k_dyn(
-        hhdm,
-        pml4,
+    os_arch_x86_64::user_vspace::map_run(
+        &[hhdm, pml4],
         va,
-        frame,
-        perms,
-        allow_mmio,
+        frame.0,
+        1u32 | (u32::from(perms.bits()) << 16),
         &mut alloc_kernel_frame,
     )
 }
@@ -261,23 +258,30 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
         free_dma_frames(&mut st.dma);
         return Err(KernelErrorCode::InvalidField);
     }
-    vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, IOVA_QUEUE_PAGE, st.dma[0].0)?;
-    vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, IOVA_DATA_PAGE, st.dma[1].0)?;
+    for i in 0..2usize {
+        vtd_map_4k_rw(
+            &mut st.vtd,
+            VTD_BLK_DOMAIN_ID,
+            IOVA_QUEUE_PAGE + ((i as u64) << 12),
+            st.dma[i].0,
+        )?;
+    }
 
     let bar_pp = (st.bar_pages as u32)
         | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_DEVICE) << 16);
     let dma_pp = 2u32 | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE) << 16);
     let blk_dst = [st.hhdm, st.blkdrv_pml4];
+    let (bar_va, dma_va) = (KERN_DRV_BLK_BAR_VA, KERN_DRV_BLK_DMA_VA);
     os_arch_x86_64::user_vspace::map_run(
         &blk_dst,
-        KERN_DRV_BLK_BAR_VA,
+        bar_va,
         st.bar_phys,
         bar_pp,
         &mut alloc_kernel_frame,
     )?;
     os_arch_x86_64::user_vspace::map_run(
         &blk_dst,
-        KERN_DRV_BLK_DMA_VA,
+        dma_va,
         base_phys.0,
         dma_pp,
         &mut alloc_kernel_frame,
@@ -287,9 +291,9 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
     set_pci_cmd(st, cmd_bits, 0)?;
 
     if st.grant_epoch > 0 {
-        st.restart_count = st.restart_count.saturating_add(1);
+        st.restart_count = st.restart_count.wrapping_add(1);
     }
-    st.grant_epoch = st.grant_epoch.saturating_add(1);
+    st.grant_epoch = st.grant_epoch.wrapping_add(1);
     st.bound = true;
 
     // SAFETY: `blkdrv_shm_hhdm` is a validated 8 KiB HHDM WB-RAM alias owned by Ring 0 during grant setup.
@@ -301,13 +305,13 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
         (*portal).state = BLKDRV_STATE_UNBOUND;
         (*portal).grant_epoch = st.grant_epoch;
         (*portal).restart_count = st.restart_count;
-        (*portal).bar_user_va = KERN_DRV_BLK_BAR_VA;
+        (*portal).bar_user_va = bar_va;
         (*portal).bar_len_bytes = (st.bar_pages * 4096) as u32;
         (*portal).common_off = st.common_off;
         (*portal).notify_off = st.notify_off;
         (*portal).notify_mult = st.notify_mult;
         (*portal).device_off = st.device_off;
-        (*portal).dma_user_va = KERN_DRV_BLK_DMA_VA;
+        (*portal).dma_user_va = dma_va;
         (*portal).dma_iova_base = IOVA_QUEUE_PAGE;
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -328,13 +332,13 @@ pub fn quiesce_and_revoke_driver_grant() {
     if !st.vtd_ready || !st.bound {
         return;
     }
-    let revoke_ok = set_pci_cmd(st, 0, PCI_SPEC_CMD_BUS_MASTER).is_ok()
-        & st.vtd
-            .unmap_domain_4k(VTD_BLK_DOMAIN_ID, IOVA_QUEUE_PAGE)
-            .is_ok()
-        & st.vtd
-            .unmap_domain_4k(VTD_BLK_DOMAIN_ID, IOVA_DATA_PAGE)
+    let mut revoke_ok = set_pci_cmd(st, 0, PCI_SPEC_CMD_BUS_MASTER).is_ok();
+    for i in 0..2u64 {
+        revoke_ok &= st
+            .vtd
+            .unmap_domain_4k(VTD_BLK_DOMAIN_ID, IOVA_QUEUE_PAGE + (i << 12))
             .is_ok();
+    }
     os_arch_x86_64::user_vspace::unmap_ring1_client_portal(
         st.hhdm,
         st.blkdrv_pml4,

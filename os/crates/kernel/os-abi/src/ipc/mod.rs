@@ -7,6 +7,7 @@ pub mod bus_payload;
 pub mod bus_reply;
 pub mod client_mailbox;
 pub mod console_shm;
+pub mod daemon_portal;
 pub mod descriptors;
 pub mod fast_ipc;
 pub mod lease;

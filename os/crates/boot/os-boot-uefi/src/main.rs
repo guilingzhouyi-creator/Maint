@@ -28,7 +28,6 @@ mod uefi_runtime {
 
     use os_abi::arch_port::PagePerms;
     use os_abi::boot::{BootRingTable, MemoryMapEntry};
-    use os_abi::boot_image_catalog::BootImageCatalog;
     use os_abi::boot_info::{FirmwareAttest, KernelBootInfo};
     use os_abi::compositor_abi::InitUserProcessDesc;
     use os_abi::constants::*;
@@ -225,7 +224,7 @@ mod uefi_runtime {
         let init_sysd_desc = multi_cpl3.sysd;
         let init_console_desc = multi_cpl3.console;
         let init_blkdrv_desc = multi_cpl3.blkdrv;
-        let image_catalog = multi_cpl3.image_catalog;
+        let ext_catalog_phys = multi_cpl3.ext_catalog_phys;
         let desktop_active = multi_cpl3.desktop_active;
         if audit_page_tables_strict(
             &sink,
@@ -303,9 +302,6 @@ mod uefi_runtime {
         if desktop_active {
             boot_flags |= KERN_BOOT_FLAG_DESKTOP_SESSION;
         }
-        if image_catalog.is_some() {
-            boot_flags |= KERN_BOOT_FLAG_HAS_IMAGE_CATALOG;
-        }
         if gop_fb.is_some() {
             boot_flags |= KERN_BOOT_FLAG_HAS_FRAMEBUFFER;
         }
@@ -328,7 +324,7 @@ mod uefi_runtime {
         if dev_boot_mode {
             boot_flags |= os_abi::constants::KERN_BOOT_FLAG_DEV_MODE;
         }
-        let boot_info = KernelBootInfo {
+        let mut boot_info = KernelBootInfo {
             magic: ABI_BOOT_MAGIC,
             abi_version: ABI_VERSION,
             arch_id: KERN_ARCH_X86_64,
@@ -363,8 +359,16 @@ mod uefi_runtime {
             reserved3_tail: [0; 12],
             header_crc32c: 0,
             reserved4: 0,
+        };
+        if ext_catalog_phys != 0 {
+            boot_info.set_ext_catalog_desc(
+                ext_catalog_phys,
+                1,
+                os_abi::boot_image_catalog::EXT_CATALOG_PROTO_V1 as u8,
+                0,
+            );
         }
-        .seal_const();
+        let boot_info = boot_info.seal_const();
         // SAFETY: `boot_info_phys` and `mm_scratch_phys` are exclusive pages after `ExitBootServices`.
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -390,12 +394,6 @@ mod uefi_runtime {
                 core::ptr::write(
                     (boot_info_phys + KERN_BOOT_INFO_BLKDRV_OFF) as *mut InitUserProcessDesc,
                     d,
-                );
-            }
-            if let Some(c) = image_catalog {
-                core::ptr::write(
-                    (boot_info_phys + KERN_BOOT_INFO_IMAGE_CATALOG_OFF) as *mut BootImageCatalog,
-                    c,
                 );
             }
             if let Some(a) = acpi_summary {

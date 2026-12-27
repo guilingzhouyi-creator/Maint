@@ -167,7 +167,7 @@ impl RenderLivenessWatchdog {
 
         if !stalled_loop && !stalled_stream {
             if self.state != RenderWatchdogState::Healthy {
-                self.stats.recoveries_completed = self.stats.recoveries_completed.saturating_add(1);
+                self.stats.recoveries_completed = self.stats.recoveries_completed.wrapping_add(1);
             }
             self.state = RenderWatchdogState::Healthy;
             self.consecutive_l2 = 0;
@@ -192,9 +192,9 @@ impl RenderLivenessWatchdog {
         let base_ep = hb.requested_rerender_epoch().max(cur_epoch);
         let (state, action, target_render_epoch, flag) =
             if stall_ticks >= cfg.l3_stall_ticks || self.consecutive_l2 >= cfg.max_consecutive_l2 {
-                let next_ep = base_ep.saturating_add(1);
+                let next_ep = base_ep.wrapping_add(1);
                 hb.request_rerender_epoch(next_ep);
-                self.stats.l3_terminal_restarts = self.stats.l3_terminal_restarts.saturating_add(1);
+                self.stats.l3_terminal_restarts = self.stats.l3_terminal_restarts.wrapping_add(1);
                 (
                     RenderWatchdogState::L3RestartRequired,
                     RenderWatchdogAction::RestartTerminalAndRerender,
@@ -202,10 +202,10 @@ impl RenderLivenessWatchdog {
                     3u16,
                 )
             } else if stall_ticks >= cfg.l2_stall_ticks {
-                let next_ep = base_ep.saturating_add(1);
+                let next_ep = base_ep.wrapping_add(1);
                 hb.request_rerender_epoch(next_ep);
-                self.consecutive_l2 = self.consecutive_l2.saturating_add(1);
-                self.stats.l2_forced_rerenders = self.stats.l2_forced_rerenders.saturating_add(1);
+                self.consecutive_l2 = self.consecutive_l2.wrapping_add(1);
+                self.stats.l2_forced_rerenders = self.stats.l2_forced_rerenders.wrapping_add(1);
                 (
                     RenderWatchdogState::L2RerenderForced,
                     RenderWatchdogAction::ForceFullRerender,
@@ -213,7 +213,7 @@ impl RenderLivenessWatchdog {
                     2u16,
                 )
             } else {
-                self.stats.l1_throttles = self.stats.l1_throttles.saturating_add(1);
+                self.stats.l1_throttles = self.stats.l1_throttles.wrapping_add(1);
                 (
                     RenderWatchdogState::L1Throttled,
                     RenderWatchdogAction::ThrottleAndResync,
@@ -257,6 +257,6 @@ impl RenderLivenessWatchdog {
         self.last_progress_tick = now_tick;
         hb.pulse_loop(now_tick, 0);
         hb.stall_flags.store(0, Ordering::Release);
-        self.stats.recoveries_completed = self.stats.recoveries_completed.saturating_add(1);
+        self.stats.recoveries_completed = self.stats.recoveries_completed.wrapping_add(1);
     }
 }

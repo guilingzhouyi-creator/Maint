@@ -147,6 +147,27 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
         None
     }
 
+    /// Compact zero-copy registration returning `(receipt_id, is_replayed)` without copying 112 B `ExecutionReceipt`.
+    pub fn register_or_dedup_id(
+        &mut self,
+        key: IdempotencyScopeKey,
+        req_seq: u32,
+        plan_digest: [u8; 32],
+        initial_phase: PlanLifecyclePhase,
+        now_tick: u64,
+        dedup_window_ticks: u64,
+    ) -> Result<(u64, bool), KernelErrorCode> {
+        let (idx, replayed) = self.register_or_dedup_slot(
+            key,
+            req_seq,
+            plan_digest,
+            initial_phase,
+            now_tick,
+            dedup_window_ticks,
+        )?;
+        Ok((self.entries[idx].receipt_id, replayed))
+    }
+
     /// Atomically register or deduplicate a canonical plan intent.
     ///
     /// Rejects conflicting `plan_digest` under the same `(principal, domain, op, idempotency_key)`.
@@ -159,6 +180,31 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
         now_tick: u64,
         dedup_window_ticks: u64,
     ) -> Result<LedgerRegisterOutcome, KernelErrorCode> {
+        let (idx, replayed) = self.register_or_dedup_slot(
+            key,
+            req_seq,
+            plan_digest,
+            initial_phase,
+            now_tick,
+            dedup_window_ticks,
+        )?;
+        let rec = self.entries[idx];
+        Ok(if replayed {
+            LedgerRegisterOutcome::ReplayedExisting(rec)
+        } else {
+            LedgerRegisterOutcome::Created(rec)
+        })
+    }
+
+    fn register_or_dedup_slot(
+        &mut self,
+        key: IdempotencyScopeKey,
+        req_seq: u32,
+        plan_digest: [u8; 32],
+        initial_phase: PlanLifecyclePhase,
+        now_tick: u64,
+        dedup_window_ticks: u64,
+    ) -> Result<(usize, bool), KernelErrorCode> {
         if key.principal_id == 0
             || key.domain_id == 0
             || key.operation_id == 0
@@ -167,12 +213,12 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
             return Err(KernelErrorCode::InvalidField);
         }
         if let Some(idx) = self.find_by_key(key) {
-            let ex = self.entries[idx];
+            let ex = &self.entries[idx];
             if now_tick <= ex.dedup_expires_tick {
                 if ex.plan_digest != plan_digest {
                     return Err(KernelErrorCode::InvalidRequest);
                 }
-                return Ok(LedgerRegisterOutcome::ReplayedExisting(ex));
+                return Ok((idx, true));
             }
             // Expired dedup window: recycle slot only if terminal.
             if !PLAN_LIFECYCLE_FSM.is_terminal(ex.phase as u8) {
@@ -187,7 +233,7 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
         }
         let slot = free_bits.trailing_zeros() as usize;
         let rid = self.next_receipt_id;
-        self.next_receipt_id = self.next_receipt_id.saturating_add(1);
+        self.next_receipt_id = self.next_receipt_id.wrapping_add(1);
         let rec = ExecutionReceipt {
             receipt_id: rid,
             key,
@@ -203,7 +249,7 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
         };
         self.entries[slot] = rec;
         self.occupied_mask |= 1u64 << slot;
-        Ok(LedgerRegisterOutcome::Created(rec))
+        Ok((slot, false))
     }
 
     /// Advance a receipt's phase strictly through `PLAN_LIFECYCLE_FSM`.

@@ -66,12 +66,12 @@ pub const fn ps2_aux_decode_wheel(byte3: u8, has_5btn_ext: bool) -> (i16, i16, u
         (wv, wh, side_btns)
     } else {
         let z = (byte3 as i8) as i16;
-        (z.saturating_neg(), 0, 0)
+        (-z, 0, 0)
     }
 }
 
 /// Compact Set-1 non-printable / control keys (`(scancode, keycode, ascii)`).
-const SPECIAL_KEYS: [(u8, u16, u8); 6] = [
+static SPECIAL_KEYS: [(u8, u16, u8); 6] = [
     (0x01, KEY_ESC, 0),
     (0x0E, KEY_BACKSPACE, 0),
     (0x0F, KEY_TAB, b'\t'),
@@ -127,7 +127,7 @@ impl Ps2EmergencyDecoder {
         let buttons = b0 & 0x07;
         let dx = i16::from(self.aux_buf[1]) - ((i16::from(b0) & 0x10) << 4);
         let raw_dy = i16::from(self.aux_buf[2]) - ((i16::from(b0) & 0x20) << 3);
-        let dy = raw_dy.saturating_neg();
+        let dy = -raw_dy;
         let wheel_vertical = if self.aux_has_wheel {
             ps2_aux_decode_wheel(self.aux_buf[3], false).0
         } else {

@@ -140,10 +140,12 @@ pub(crate) fn sha256_tagged(tag: &[u8], a: &[u8], b: &[u8]) -> [u8; 32] {
 }
 
 pub fn compute_op_plan_digest(req: &ConsoleIpcRequest, wire_args: &[u8]) -> [u8; 32] {
-    let mut hdr = [0u8; 14];
-    hdr[0..2].copy_from_slice(&req.domain_id.to_le_bytes());
-    hdr[2..6].copy_from_slice(&req.operation_id.to_le_bytes());
-    hdr[6..14].copy_from_slice(&req.schema_fingerprint.to_le_bytes());
+    let d = req.domain_id.to_le_bytes();
+    let o = req.operation_id.to_le_bytes();
+    let f = req.schema_fingerprint.to_le_bytes();
+    let hdr = [
+        d[0], d[1], o[0], o[1], o[2], o[3], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+    ];
     sha256_tagged(ABI_DOM_RING1_OP_IR_V1, &hdr, wire_args)
 }
 
@@ -185,7 +187,8 @@ pub(crate) fn validate_operation_ir_ref<const CAP: usize>(
         crc32c: 0,
     }
     .seal();
-    let contract = registry.validate_wire_call(&hdr, &req.wire_args[..wire_len], &[])?;
+    let contract =
+        registry.validate_wire_call(&hdr, req.wire_args.get(..wire_len).unwrap_or(&[]), &[])?;
     let Some(_realm) = ProcessRealm::from_u8(peer.caller_realm) else {
         return Err(KernelErrorCode::PermissionDenied);
     };

@@ -50,6 +50,7 @@ pub(crate) fn init_sysd_boot(
         hdr.session_rights_mask,
         u16::from(hdr.session_max_tier),
     );
+    let _ = state.try_cutover_logd_boot();
     if selfcheck_mode {
         #[cfg(feature = "dev-mode")]
         storage::blk_transport::run_boot_block_persistence_probe(

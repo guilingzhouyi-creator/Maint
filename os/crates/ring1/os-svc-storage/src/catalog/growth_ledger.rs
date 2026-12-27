@@ -124,15 +124,14 @@ impl<const N: usize> StorageGrowthLedger<N> {
         freed_bytes: u64,
         retained_ref_bytes: u64,
     ) {
-        self.total_events = self.total_events.saturating_add(1);
+        self.total_events = self.total_events.wrapping_add(1);
         let code = purpose as u8;
         let mut free_idx = N;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.active && slot.owner_domain_id == owner_domain_id && slot.purpose_code == code {
-                slot.added_bytes = slot.added_bytes.saturating_add(added_bytes);
-                slot.freed_bytes = slot.freed_bytes.saturating_add(freed_bytes);
-                slot.retained_ref_bytes =
-                    slot.retained_ref_bytes.saturating_add(retained_ref_bytes);
+                slot.added_bytes = slot.added_bytes.wrapping_add(added_bytes);
+                slot.freed_bytes = slot.freed_bytes.wrapping_add(freed_bytes);
+                slot.retained_ref_bytes = slot.retained_ref_bytes.wrapping_add(retained_ref_bytes);
                 return;
             }
             if !slot.active && free_idx == N {
@@ -149,8 +148,8 @@ impl<const N: usize> StorageGrowthLedger<N> {
             s.freed_bytes = freed_bytes;
             s.retained_ref_bytes = retained_ref_bytes;
         } else {
-            self.overflow_added_bytes = self.overflow_added_bytes.saturating_add(added_bytes);
-            self.overflow_freed_bytes = self.overflow_freed_bytes.saturating_add(freed_bytes);
+            self.overflow_added_bytes = self.overflow_added_bytes.wrapping_add(added_bytes);
+            self.overflow_freed_bytes = self.overflow_freed_bytes.wrapping_add(freed_bytes);
         }
     }
 

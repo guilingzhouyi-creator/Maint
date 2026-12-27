@@ -48,7 +48,7 @@ impl SysdRuntimeState {
                 req.domain_id,
                 req.operation_id,
                 req.schema_fingerprint,
-                &req.wire_args[..wire_len],
+                req.wire_args.get(..wire_len).unwrap_or(&[]),
             );
         if !is_cancel
             && !is_preview
@@ -70,7 +70,7 @@ impl SysdRuntimeState {
                 req.operation_id,
                 req.req_seq,
                 req.schema_fingerprint,
-                &req.wire_args[..wire_len],
+                req.wire_args.get(..wire_len).unwrap_or(&[]),
                 status.policy_epoch.max(1),
             ) {
                 let ep = self.render_epoch;

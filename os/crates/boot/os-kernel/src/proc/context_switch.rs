@@ -144,28 +144,25 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
         st.boost_interactive_slot(fslot);
     }
     let _ = waitset::on_timer_tick(pushed);
-    st.timer_irq_count = st.timer_irq_count.saturating_add(1);
+    st.timer_irq_count = st.timer_irq_count.wrapping_add(1);
     let sample_mem = (st.timer_irq_count & os_abi::constants::MEM_MONITOR_SAMPLE_TICK_MASK) == 0;
     let active = st.active_slot;
     if st.is_user_workload_slot(active)
         && let Some(h) = st.hot.get_mut(active)
         && h.sched_class != 0
     {
-        h.vtime_ticks = h.vtime_ticks.saturating_add(1);
-        h.slice_ticks = h.slice_ticks.saturating_add(1);
+        h.vtime_ticks = h.vtime_ticks.wrapping_add(1);
+        h.slice_ticks = h.slice_ticks.wrapping_add(1);
         if h.slice_ticks >= u32::from(h.quantum_ticks.max(1)) {
             if !st.logged_timer_preempt_ok {
                 st.logged_timer_preempt_ok = true;
                 log_com1(KERN_TAG_KERNEL_TIMER_PREEMPT_OK);
             }
-            st.preempt_switches = st.preempt_switches.saturating_add(1);
-            let next = st.pick_next_eevdf_user_slot(active);
-            let wake = if next.is_some() {
-                WAKE_KEEP_RAX
-            } else {
-                SYSD_WAKE_WATCHDOG_TICK
-            };
-            st.switch_to_slot(frame, next.unwrap_or(SLOT_SYSD), wake, percpu);
+            st.preempt_switches = st.preempt_switches.wrapping_add(1);
+            let (tgt, wake) = st
+                .pick_next_eevdf_user_slot(active)
+                .map_or((SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK), |s| (s, WAKE_KEEP_RAX));
+            st.switch_to_slot(frame, tgt, wake, percpu);
         }
     }
     if sample_mem {

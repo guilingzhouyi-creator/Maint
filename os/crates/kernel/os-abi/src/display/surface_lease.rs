@@ -390,12 +390,12 @@ impl SurfaceLeaseSyncSlot {
             (self.lease_count.load(Ordering::Acquire) as usize).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
         let modal = self.trusted_modal_active.load(Ordering::Acquire) != 0;
         let mut i = 0usize;
+        while i < count {
+            out[i] = self.leases[i];
+            i += 1;
+        }
         while i < SURFACE_LEASE_SYNC_MAX_SLOTS {
-            out[i] = if i < count {
-                self.leases[i]
-            } else {
-                SurfaceLease::EMPTY
-            };
+            out[i] = SurfaceLease::EMPTY;
             i += 1;
         }
         (ep, count, modal)

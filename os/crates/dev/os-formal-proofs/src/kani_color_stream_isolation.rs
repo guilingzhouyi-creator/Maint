@@ -835,11 +835,35 @@ pub fn proof_syscall_realm_policy_blocks_ring2_escalation_and_halt() {
             SyscallRealmPolicy::authorize_power_halt(realm),
             Err(KernelErrorCode::PermissionDenied)
         );
-    } else if matches!(
-        realm,
-        ProcessRealm::GovernanceControl | ProcessRealm::SystemDaemon
-    ) {
+    } else if matches!(realm, ProcessRealm::GovernanceControl) {
         assert_eq!(SyscallRealmPolicy::authorize_power_halt(realm), Ok(()));
+    } else if matches!(realm, ProcessRealm::SystemDaemon) {
+        assert_eq!(
+            SyscallRealmPolicy::authorize_power_halt(realm),
+            Err(KernelErrorCode::PermissionDenied)
+        );
+        assert_eq!(
+            SyscallRealmPolicy::authorize_syscall(
+                realm,
+                ClosedSyscallOp::ProcLifecycleOp,
+                None,
+                false
+            ),
+            Err(KernelErrorCode::PermissionDenied)
+        );
+        assert_eq!(
+            SyscallRealmPolicy::authorize_syscall(
+                realm,
+                ClosedSyscallOp::ServiceBindChannel,
+                None,
+                false
+            ),
+            Err(KernelErrorCode::PermissionDenied)
+        );
+        assert_eq!(
+            SyscallRealmPolicy::authorize_syscall(realm, ClosedSyscallOp::InputQueueOp, None, true),
+            Err(KernelErrorCode::PermissionDenied)
+        );
     }
 }
 

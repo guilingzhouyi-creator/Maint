@@ -148,16 +148,24 @@ impl SysdRuntimeState {
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn compute_display_layout(
+        m: os_abi::display_scale::DisplayScaleMetrics,
+        bottom_bar_visible: bool,
+    ) -> os_abi::display_scale::DesktopViewportLayout {
+        m.compute_layout(bottom_bar_visible)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn current_layout(
         &self,
         hdr: &ConsoleShmPortalHeader,
     ) -> os_abi::display_scale::DesktopViewportLayout {
         let fb_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
         let fb_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;
-        self.session
-            .config
-            .scale_metrics(fb_w, fb_h)
-            .compute_layout(self.session.config.bottom_bar_visible)
+        Self::compute_display_layout(
+            self.session.config.scale_metrics(fb_w, fb_h),
+            self.session.config.bottom_bar_visible,
+        )
     }
 
     #[cfg_attr(target_os = "none", inline(never))]

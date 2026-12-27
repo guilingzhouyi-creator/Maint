@@ -60,7 +60,7 @@ impl CpuClockInfo {
             if info.tsc_khz == 0 && max_leaf >= 0x15 {
                 let leaf15 = core::arch::x86_64::__cpuid(0x15);
                 if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
-                    let khz = (u64::from(leaf15.ecx).saturating_mul(u64::from(leaf15.ebx)))
+                    let khz = (u64::from(leaf15.ecx) * u64::from(leaf15.ebx))
                         / (u64::from(leaf15.eax) * 1000);
                     if khz > 0 && khz <= u64::from(u32::MAX) {
                         info.tsc_khz = khz as u32;
@@ -71,7 +71,7 @@ impl CpuClockInfo {
                 let leaf16 = core::arch::x86_64::__cpuid(0x16);
                 let base_mhz = leaf16.eax & 0xFFFF;
                 if base_mhz != 0 {
-                    info.tsc_khz = base_mhz.saturating_mul(1000);
+                    info.tsc_khz = base_mhz * 1000;
                 }
             }
         }
@@ -100,7 +100,7 @@ impl CpuClockInfo {
         } else {
             DEFAULT_FALLBACK_APIC_BUS_KHZ
         };
-        let raw_tsc = (eff_tsc_khz as u64).saturating_mul(ms as u64);
+        let raw_tsc = (eff_tsc_khz as u64) * (ms as u64);
         let tsc_delta = if raw_tsc < 500_000 {
             500_000
         } else if raw_tsc > 200_000_000 {
@@ -108,7 +108,7 @@ impl CpuClockInfo {
         } else {
             raw_tsc
         };
-        let raw_apic = (eff_apic_khz as u64).saturating_mul(ms as u64) / LAPIC_TIMER_DIVISOR_16;
+        let raw_apic = ((eff_apic_khz as u64) * (ms as u64)) / LAPIC_TIMER_DIVISOR_16;
         let lapic_periodic_init = if raw_apic < 10_000 {
             10_000
         } else if raw_apic > 100_000_000 {

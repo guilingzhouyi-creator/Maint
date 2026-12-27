@@ -114,7 +114,7 @@ impl<const N: usize> ClientWatchdogTable<N> {
         };
         let dir = s.wd.poll_heartbeat_with_cfg(&cfg, hb, now_tick);
         if dir.action == RenderWatchdogAction::RestartTerminalAndRerender {
-            s.l3_strikes = s.l3_strikes.saturating_add(1);
+            s.l3_strikes = s.l3_strikes.wrapping_add(1);
             if s.l3_strikes >= WATCHDOG_CB_MAX_STRIKES {
                 s.cooldown_until_tick = now_tick.saturating_add(WATCHDOG_CB_COOLDOWN_TICKS);
             }

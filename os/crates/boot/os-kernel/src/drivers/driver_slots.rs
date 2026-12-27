@@ -25,9 +25,8 @@ static mut DRIVER_REG: DriverSlotRegistry<4> = DriverSlotRegistry::new();
 #[cold]
 pub fn register_boot_drivers(table: &Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
     let ptr = &raw mut DRIVER_REG;
-    // SAFETY: Single-BSP Ring 0 boot initialization prior to entering CPL3.
+    // SAFETY: Single-BSP Ring 0 boot initialization prior to entering CPL3 (`.bss` starts zeroed).
     let registry = unsafe { &mut *ptr };
-    registry.clear_all();
     for (slot_idx, &slot) in table.hot.iter().enumerate() {
         if slot.root_table_phys == 0 || slot.realm != ProcessRealm::DriverHost as u8 {
             continue;
@@ -109,6 +108,9 @@ pub fn handle_driver_grant_bind(
         return;
     };
     let is_blk = desc.kind == DriverSlotKind::Block;
+    if !is_blk && percpu.active_realm == ProcessRealm::SystemDaemon as u8 {
+        return;
+    }
     let pml4 = slot.root_table_phys;
     let state = slot.state;
     match cmd {

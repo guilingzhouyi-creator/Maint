@@ -89,11 +89,11 @@ impl FramePacer {
     #[inline]
     pub fn mark_surface_dirty(&mut self, now_tick: u64, is_trusted_overlay: bool) {
         if self.pending_commits > 0 {
-            self.coalesced_commits = self.coalesced_commits.saturating_add(1);
+            self.coalesced_commits = self.coalesced_commits.wrapping_add(1);
         } else {
             self.next_deadline_tick = now_tick.saturating_add(self.frame_period_ticks);
         }
-        self.pending_commits = self.pending_commits.saturating_add(1);
+        self.pending_commits = self.pending_commits.wrapping_add(1);
         if is_trusted_overlay {
             self.urgent_overlay = true;
         }
@@ -113,10 +113,10 @@ impl FramePacer {
         let missed = !self.urgent_overlay
             && now_tick.saturating_sub(self.next_deadline_tick) >= self.frame_period_ticks;
         if missed {
-            self.deadline_misses = self.deadline_misses.saturating_add(1);
+            self.deadline_misses = self.deadline_misses.wrapping_add(1);
         }
-        self.frame_seq = self.frame_seq.saturating_add(1);
-        self.pace_decisions = self.pace_decisions.saturating_add(1);
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.pace_decisions = self.pace_decisions.wrapping_add(1);
         self.next_deadline_tick = now_tick.saturating_add(self.frame_period_ticks);
         FramePaceDecision::PresentNow {
             frame_seq: self.frame_seq,
