@@ -34,6 +34,13 @@ pub(super) fn clean_a1_temp(ctx: &mut CleanRunCtx<'_>) {
             if is_dir && nm.starts_with("proc-macro-srv") {
                 continue;
             }
+            if is_dir && nm.starts_with("scoped_dir") {
+                let p = ent.path();
+                if !is_dir_locked(&p) {
+                    ctx.remove_safe("os.user_temp", &p, false);
+                }
+                continue;
+            }
             if excl_rx.as_ref().is_some_and(|r| r.is_match(nm)) {
                 continue;
             }

@@ -9,16 +9,24 @@ pub fn build_extensions_topology_payload(main_dir: &Path, out_dir: &Path) -> Val
     let snap_opt = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
         .ok();
+    let ext_doc = maint_core::third_party::load_third_party_extensions(out_dir);
     let mut eff_pol = snap_opt
         .as_ref()
-        .map(|s| (*s.policy).clone())
+        .map(|s| s.policy.clone())
         .unwrap_or_default();
     let admin_stacks = snap_opt
         .as_ref()
         .map(|s| s.network.stacks.clone())
         .unwrap_or_default();
-    let ext_doc = maint_core::third_party::load_third_party_extensions(out_dir);
-    let _ = maint_core::third_party::merge_user_extensions_into_policy(&mut eff_pol, &ext_doc);
+    if !ext_doc.third_party_companions.is_empty()
+        || !ext_doc.third_party_tasks.is_empty()
+        || !ext_doc.network_stacks.is_empty()
+    {
+        let _ = maint_core::third_party::merge_user_extensions_into_policy(
+            std::sync::Arc::make_mut(&mut eff_pol),
+            &ext_doc,
+        );
+    }
     let (merged_stacks, merge_warnings) =
         maint_core::merge_network_stacks(&admin_stacks, &ext_doc.network_stacks);
     let dag = maint_core::third_party::build_extension_topology(&eff_pol, &merged_stacks).ok();

@@ -11,15 +11,18 @@ use std::collections::BTreeMap;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct MaintLogRow<'a> {
+pub(crate) struct MaintLogRow<'a> {
     pub ts: Option<&'a str>,
     pub level: Option<&'a str>,
+    pub sev: Option<u64>,
     pub domain: Option<&'a str>,
     pub component: Option<&'a str>,
     pub event: Option<&'a str>,
     pub message: Option<&'a str>,
     #[serde(rename = "traceId")]
     pub trace_id: Option<&'a str>,
+    #[serde(rename = "spanId")]
+    pub span_id: Option<&'a str>,
     #[serde(rename = "sigId")]
     pub sig_id: Option<&'a str>,
     #[serde(rename = "hintCmd")]

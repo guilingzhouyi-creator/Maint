@@ -35,7 +35,7 @@ impl ExternalReadOnlySourceSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DomainClassifierRuleSpec {
     pub pattern: String,
@@ -47,7 +47,7 @@ pub struct DomainClassifierRuleSpec {
     pub hint_cmd: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct DistillCfg {
     pub enabled: bool,
@@ -98,7 +98,7 @@ impl Default for DistillCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct LifecycleCfg {
     #[serde(rename = "hotWindowDays")]
@@ -146,7 +146,7 @@ impl Default for LifecycleCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct ComponentRotationCfg {
     #[serde(rename = "maxFileBytes")]
@@ -171,7 +171,7 @@ impl Default for ComponentRotationCfg {
 }
 
 /// Separate logging configuration for hosted third-party apps, companions, and optional user tasks.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct ThirdPartyLogCfg {
     pub enabled: bool,
@@ -203,7 +203,7 @@ impl Default for ThirdPartyLogCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(default)]
 pub struct WinEventLogCfg {
     pub enabled: bool,

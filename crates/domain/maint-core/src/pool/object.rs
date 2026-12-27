@@ -198,6 +198,7 @@ pub fn global_u16_scratch_pool() -> &'static U16ScratchPool {
 
 pub struct ByteBufferPool {
     slots: Mutex<Vec<Vec<u8>>>,
+    shrink_tracker: Mutex<maint_primitives::WindowedShrinkTracker>,
     buf_capacity: usize,
     max_slots: AtomicUsize,
     hits: AtomicU64,
@@ -242,6 +243,16 @@ impl Drop for PooledByteBuf<'_> {
                     && g.len() < max_s
                 {
                     g.push(v);
+                    let cur_len = g.len();
+                    if let Ok(mut tr) = self.pool.shrink_tracker.try_lock()
+                        && let Some(target) = tr.observe(cur_len, max_s)
+                    {
+                        let keep = target.max(1);
+                        if g.len() > keep {
+                            g.truncate(keep);
+                            g.shrink_to_fit();
+                        }
+                    }
                     return;
                 }
             }
@@ -255,6 +266,7 @@ impl ByteBufferPool {
     pub fn new(buf_capacity: usize, max_slots: usize) -> Self {
         Self {
             slots: Mutex::new(Vec::new()),
+            shrink_tracker: Mutex::new(maint_primitives::WindowedShrinkTracker::new(32, 1)),
             buf_capacity: buf_capacity.max(4096),
             max_slots: AtomicUsize::new(max_slots.max(1)),
             hits: AtomicU64::new(0),

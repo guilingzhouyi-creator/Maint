@@ -82,10 +82,18 @@ fn handle_logs(
     out_dir: &Path,
     req: &LogsReq<'_>,
 ) -> CompanionReport {
-    let log_cfg = maint_core::config_plane::global_config_plane_pool()
+    let log_cfg_snap = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
-        .map(|s| (*s.observability).clone())
-        .unwrap_or_default();
+        .ok()
+        .map(|s| s.observability);
+    let default_log_cfg;
+    let log_cfg: &maint_core::config::LoggingPolicy = match log_cfg_snap.as_deref() {
+        Some(p) => p,
+        None => {
+            default_log_cfg = maint_core::config::LoggingPolicy::default();
+            &default_log_cfg
+        }
+    };
     let op_paths = OutPaths::new(out_dir);
     let selected = select_specs(specs, req.id);
     let prune_report = req.prune_app_logs.then(|| {

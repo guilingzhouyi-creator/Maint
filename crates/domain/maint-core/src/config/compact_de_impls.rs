@@ -366,16 +366,16 @@ compact_json_struct!(LoggingPolicy {
     "lockWaitMs" => lock_wait_ms,
     "customSecretPrefixes" => custom_secret_prefixes,
     "trendMaxRows" => trend_max_rows,
-    "trendMinIntervalSec" => trend_min_interval_sec;
-    serde:
+    "trendMinIntervalSec" => trend_min_interval_sec,
     "componentRotation" => component_rotation,
     "thirdParty" => third_party,
     "winEventLog" => win_event_log,
     "domainClassifierOverrides" => domain_classifier_overrides,
+    "distill" => distill,
+    "lifecycle" => lifecycle;
+    serde:
     "appLogRetention" => app_log_retention,
     "telemetryDigest" => telemetry_digest,
-    "distill" => distill,
-    "lifecycle" => lifecycle,
 });
 
 compact_json_struct!(ScheduledTaskTemplateSpec {

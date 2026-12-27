@@ -4,7 +4,7 @@ use super::aggregator::compute_telemetry_digest;
 use super::types::{BuiltTelemetryDigest, DigestWindowQuery, MaintTelemetryDigestV1};
 use maint_core::error::Result;
 use maint_core::{FastHashMap, OutPaths, UtcTimestamp};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -122,44 +122,75 @@ pub fn build_telemetry_digest_report_arc(
 /// Compact token-efficient JSON payload for `--agent-summary` and MCP digest summaries.
 #[must_use]
 pub fn format_digest_agent_summary(d: &MaintTelemetryDigestV1) -> Value {
-    let curves_compact: Vec<Value> = d
+    use serde::Serialize;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CompactCurve<'a> {
+        id: &'a str,
+        metric_kind: &'a str,
+        unit: &'a str,
+        points: usize,
+        latest: Option<f64>,
+        mean: Option<f64>,
+        total: Option<f64>,
+        delta_pct: Option<f64>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CompactWindow<'a> {
+        kind: &'a str,
+        label: &'a str,
+        from_utc: &'a str,
+        to_utc: &'a str,
+        bucket_kind: &'a str,
+        buckets: usize,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DigestAgentSummary<'a> {
+        ok: bool,
+        schema_version: &'a str,
+        generated_at_utc: &'a str,
+        window: CompactWindow<'a>,
+        kpis: &'a super::types::DigestKpis,
+        by_volume_gib: &'a std::collections::BTreeMap<String, f64>,
+        curves: Vec<CompactCurve<'a>>,
+        volume_forecasts: &'a [super::types::DigestVolumeForecast],
+        insights: &'a [super::types::DigestInsightItem],
+        artifacts: &'a super::types::DigestArtifactRefs,
+    }
+    let curves_compact: Vec<CompactCurve<'_>> = d
         .curves
         .iter()
-        .map(|c| {
-            json!({
-                "id": c.id,
-                "metricKind": c.metric_kind,
-                "unit": c.unit,
-                "points": c.points.len(),
-                "latest": c.stats.latest,
-                "mean": c.stats.mean,
-                "total": c.stats.total,
-                "deltaPct": c.stats.delta_pct_vs_prev,
-            })
+        .map(|c| CompactCurve {
+            id: &c.id,
+            metric_kind: &c.metric_kind,
+            unit: &c.unit,
+            points: c.points.len(),
+            latest: c.stats.latest,
+            mean: c.stats.mean,
+            total: c.stats.total,
+            delta_pct: c.stats.delta_pct_vs_prev,
         })
         .collect();
-    json!({
-        "ok": true,
-        "schemaVersion": d.schema_version,
-        "generatedAtUtc": d.generated_at_utc,
-        "window": {
-            "kind": d.window.kind,
-            "label": d.window.label,
-            "fromUtc": d.window.from_utc,
-            "toUtc": d.window.to_utc,
-            "bucketKind": d.window.bucket_kind,
-            "buckets": d.window.bucket_keys.len(),
+    let payload = DigestAgentSummary {
+        ok: true,
+        schema_version: &d.schema_version,
+        generated_at_utc: &d.generated_at_utc,
+        window: CompactWindow {
+            kind: &d.window.kind,
+            label: &d.window.label,
+            from_utc: &d.window.from_utc,
+            to_utc: &d.window.to_utc,
+            bucket_kind: &d.window.bucket_kind,
+            buckets: d.window.bucket_keys.len(),
         },
-        "kpis": d.kpis,
-        "byVolumeGib": d.domains.storage_reclaim.by_volume_gib,
-        "curves": curves_compact,
-        "volumeForecasts": d.domains.storage_reclaim.volume_forecasts,
-        "insights": d.insights,
-        "artifacts": {
-            "json": d.artifacts.json,
-            "openmetrics": d.artifacts.openmetrics,
-            "otlpJson": d.artifacts.otlp_json,
-            "historyJsonl": d.artifacts.history_jsonl,
-        }
-    })
+        kpis: &d.kpis,
+        by_volume_gib: &d.domains.storage_reclaim.by_volume_gib,
+        curves: curves_compact,
+        volume_forecasts: &d.domains.storage_reclaim.volume_forecasts,
+        insights: &d.insights,
+        artifacts: &d.artifacts,
+    };
+    maint_core::to_json_value(payload).unwrap_or(Value::Null)
 }

@@ -56,6 +56,7 @@ pub struct PerfSnapshot {
     pub dpc_time: i64,
     pub proc_perf: i64,
     pub proc_perf_base: i64,
+    pub pcw_cur_mhz: Option<u32>,
     pub proc_queue_len: i64,
     pub ctx_switches: i64,
     pub gpu_dedicated_bytes: i64,
@@ -237,6 +238,7 @@ pub struct PdhSampler {
     counters: Vec<(PdhCounterKey, PDH_HCOUNTER, bool)>,
     native_cpu: bool,
     native_disks: Vec<(u32, crate::os_env::OwnedWinHandle)>,
+    pcw_freq: Option<std::sync::Mutex<crate::pcw_clock::PcwCpuFreqSampler>>,
 }
 
 // SAFETY: `PDH_HQUERY`/`PDH_HCOUNTER` handles are valid across threads when access is strictly
@@ -278,6 +280,11 @@ impl PdhSampler {
         };
         let native_disks = !native_disks_vec.is_empty();
 
+        let pcw_freq = if include_cpu_and_disk {
+            crate::pcw_clock::PcwCpuFreqSampler::open().map(std::sync::Mutex::new)
+        } else {
+            None
+        };
         let mut paths: Vec<(PdhCounterKey, &'static str, bool)> = Vec::with_capacity(
             BASE_COUNTERS.len()
                 + 1
@@ -294,7 +301,12 @@ impl PdhSampler {
             if !native_cpu {
                 paths.extend_from_slice(CPU_CORE_COUNTERS);
             }
-            paths.extend_from_slice(CPU_PERF_COUNTERS);
+            for item in CPU_PERF_COUNTERS {
+                if item.0 == PdhCounterKey::CpuPerf && pcw_freq.is_some() {
+                    continue;
+                }
+                paths.push(*item);
+            }
             if !native_disks {
                 paths.extend_from_slice(DISK_COUNTERS);
             }
@@ -319,6 +331,7 @@ impl PdhSampler {
             counters,
             native_cpu,
             native_disks: native_disks_vec,
+            pcw_freq,
         })
     }
 
@@ -344,6 +357,11 @@ impl PdhSampler {
         }
         if !self.native_disks.is_empty() {
             query_cached_disks_ioctl_into(&self.native_disks, &mut snap.disks);
+        }
+        if let Some(ref mtx) = self.pcw_freq
+            && let Ok(mut pcw) = mtx.lock()
+        {
+            snap.pcw_cur_mhz = pcw.sample_total_mhz();
         }
         let mut scratch = maint_core::global_aligned_u64_pool().acquire();
         for &(key, ch, is_arr) in &self.counters {

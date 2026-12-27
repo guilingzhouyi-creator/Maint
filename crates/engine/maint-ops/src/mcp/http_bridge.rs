@@ -100,11 +100,10 @@ where
 {
     #[cfg(feature = "telemetry-digest")]
     {
-        let base_obs = maint_core::config_plane::global_config_plane_pool()
+        let mut cfg = maint_core::config_plane::global_config_plane_pool()
             .snapshot_for(main_dir)
-            .map(|s| (*s.observability).clone())
+            .map(|s| s.observability.telemetry_digest.clone())
             .unwrap_or_default();
-        let mut cfg = base_obs.telemetry_digest;
         cfg.enabled = true;
         cfg.push.enabled = true;
         cfg.push.sse_enabled = true;

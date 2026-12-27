@@ -43,12 +43,12 @@ pub fn collect_updated_resource_notifications(
         let _ = (main_dir, out_dir);
         return Vec::new();
     }
-    let obs = maint_core::config_plane::global_config_plane_pool()
+    let telemetry_notify_allowed = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
-        .map(|s| (*s.observability).clone())
-        .unwrap_or_default();
-    let telemetry_notify_allowed =
-        obs.telemetry_digest.enabled && obs.telemetry_digest.push.mcp_subscribe_enabled;
+        .is_ok_and(|s| {
+            s.observability.telemetry_digest.enabled
+                && s.observability.telemetry_digest.push.mcp_subscribe_enabled
+        });
     let mut notify_uris: BTreeSet<String> = BTreeSet::new();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "tools/call" {
