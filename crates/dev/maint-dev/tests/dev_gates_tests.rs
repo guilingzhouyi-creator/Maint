@@ -20,6 +20,11 @@ mod bench_baseline_tests {
             reg_pct: 35.0,
             min_delta: 25.0,
             p95: Some(66.0),
+            mad: None,
+            ref_mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
         });
         acc.record_metric(BenchRecord {
             layer: "Micro",
@@ -33,6 +38,11 @@ mod bench_baseline_tests {
             reg_pct: 35.0,
             min_delta: 25.0,
             p95: Some(120.0),
+            mad: None,
+            ref_mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
         });
         acc.record_metric(BenchRecord {
             layer: "Micro",
@@ -46,6 +56,11 @@ mod bench_baseline_tests {
             reg_pct: 35.0,
             min_delta: 25.0,
             p95: Some(135.0),
+            mad: None,
+            ref_mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
         });
         acc.record_metric(BenchRecord {
             layer: "Micro",
@@ -59,6 +74,11 @@ mod bench_baseline_tests {
             reg_pct: 35.0,
             min_delta: 25.0,
             p95: Some(520.0),
+            mad: None,
+            ref_mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
         });
         acc.record_metric(BenchRecord {
             layer: "Micro",
@@ -72,6 +92,11 @@ mod bench_baseline_tests {
             reg_pct: 35.0,
             min_delta: 25.0,
             p95: Some(330.0),
+            mad: None,
+            ref_mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
         });
 
         assert_eq!(acc.rows[0].tier, "OPTIMIZED");
@@ -109,9 +134,117 @@ mod bench_baseline_tests {
             reg_pct: 35.0,
             min_delta: 25.0,
             p95: None,
+            mad: None,
+            ref_mad: None,
+            iqr: None,
+            cv_pct: None,
+            samples: None,
         });
         assert_eq!(acc.rows[0].tier, "WARN");
         assert_eq!(acc.warn_count, 1);
+    }
+
+    #[test]
+    fn explicit_warn_respects_noise_floor_and_mad_guard_without_bypassing_max_sla() {
+        let mut acc = BenchAccumulator::with_mad_multipliers(false, false, 3.0, 2.5, 3.5);
+        // Tiny sub-5us metric (redact_text_mixed_4_lines shape): explicit_warn is +0.81us,
+        // so +0.90us noise must NOT trigger WARN when abs_delta <= effective_noise_floor (1.5us).
+        acc.record_metric(BenchRecord {
+            layer: "Micro",
+            metric: "redact_tiny",
+            unit: "us",
+            current: 3.22,
+            base_val: 2.32,
+            explicit_warn: Some(3.13),
+            max_sla: 30.0,
+            drift_pct: 20.0,
+            reg_pct: 35.0,
+            min_delta: 25.0,
+            p95: Some(3.5),
+            mad: Some(0.4),
+            ref_mad: None,
+            iqr: Some(0.6),
+            cv_pct: Some(18.0),
+            samples: Some(11),
+        });
+        // Noisy CI run: exceeds explicit warn and abs_delta, but within 3.5 * MAD band -> DRIFT/NOMINAL, not WARN.
+        acc.record_metric(BenchRecord {
+            layer: "SandboxCLI",
+            metric: "noisy_cli",
+            unit: "ms",
+            current: 140.0,
+            base_val: 100.0,
+            explicit_warn: Some(130.0),
+            max_sla: 300.0,
+            drift_pct: 18.0,
+            reg_pct: 30.0,
+            min_delta: 15.0,
+            p95: Some(180.0),
+            mad: Some(20.0),
+            ref_mad: None,
+            iqr: Some(30.0),
+            cv_pct: Some(21.2),
+            samples: Some(11),
+        });
+        // Hard max_sla is NEVER bypassed even with huge MAD.
+        acc.record_metric(BenchRecord {
+            layer: "SandboxCLI",
+            metric: "hard_fail_cli",
+            unit: "ms",
+            current: 310.0,
+            base_val: 100.0,
+            explicit_warn: Some(130.0),
+            max_sla: 300.0,
+            drift_pct: 18.0,
+            reg_pct: 30.0,
+            min_delta: 15.0,
+            p95: Some(350.0),
+            mad: Some(100.0),
+            ref_mad: None,
+            iqr: Some(150.0),
+            cv_pct: Some(47.8),
+            samples: Some(11),
+        });
+
+        assert_eq!(acc.rows[0].tier, "NOMINAL");
+        assert_eq!(acc.rows[1].tier, "NOMINAL");
+        assert_eq!(acc.rows[2].tier, "FAIL");
+        assert_eq!(acc.warn_count, 0);
+        assert_eq!(acc.fail_count, 1);
+    }
+
+    #[test]
+    fn host_factor_and_runner_class_behave_deterministically() {
+        let factor = maint_dev::bench_stats::compute_host_factor(&[
+            (200.0, 100.0),
+            (150.0, 100.0),
+            (1000.0, 100.0),
+        ]);
+        assert_eq!(factor, Some(2.0));
+        assert_eq!(
+            maint_dev::bench_stats::detect_runner_class(Some("ci_shared")),
+            "ci_shared"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_timed_cmd_once_kills_stalled_subprocess_at_timeout() {
+        use std::path::Path;
+        use std::time::Duration;
+        let res = maint_dev::bench_stats::run_timed_cmd_once(
+            Path::new("cmd.exe"),
+            &["/C", "ping -n 10 127.0.0.1 >nul"],
+            None,
+            &[0],
+            &[],
+            Duration::from_millis(250),
+        );
+        assert!(res.is_err(), "stalled command must time out");
+        if let Err(err) = res {
+            let msg = err.to_string();
+            assert!(msg.contains("timed out"), "unexpected error: {msg}");
+        }
     }
 
     #[test]

@@ -62,6 +62,7 @@ jobs:
           key: miri-os-agnostic
 
       - name: Run Miri on OS-agnostic core & formal DST invariants
+        timeout-minutes: 18
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation"
         run: |
@@ -108,12 +109,25 @@ jobs:
         with:
           key: kani-proofs-${{ matrix.shard }}
 
+      - name: Cache Kani verifier binaries
+        id: kani-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-verifier-${{ runner.os }}-v1
+
       - name: Install kani-verifier
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
 
       - name: Verify symbolic proofs (${{ matrix.shard }})
+        timeout-minutes: 15
         env:
           RUSTFLAGS: '--cfg sha2_backend="soft"'
         run: |
