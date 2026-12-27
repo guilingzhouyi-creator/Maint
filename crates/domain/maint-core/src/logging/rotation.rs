@@ -99,6 +99,26 @@ pub(super) fn compress_pending_shard_best_effort(pending: &Path) -> Result<Optio
         .and_then(|s| s.to_str())
         .and_then(|s| s.strip_suffix(".pending"))
         .and_then(|s| pending.parent().map(|p| p.join(s)));
+    #[cfg(not(feature = "gzip-logs"))]
+    {
+        let Some(stem_path) = target_stem else {
+            return Ok(None);
+        };
+        let mut dest = stem_path.clone();
+        if dest.exists() {
+            let stamp = utc_compact_iso_stamp();
+            dest = PathBuf::from(format!("{}.{stamp}", stem_path.display()));
+        }
+        return match std::fs::rename(pending, &dest) {
+            Ok(()) => Ok(Some((dest, 0))),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(MaintError::IoPath {
+                path: pending.to_path_buf(),
+                source,
+            }),
+        };
+    }
+    #[cfg(feature = "gzip-logs")]
     match compress_file_to_gz_dest(pending, target_stem.as_deref(), true) {
         Ok(res) => Ok(res),
         Err(err) => {
@@ -152,16 +172,19 @@ pub fn rotate_log_file_defer_compress(
 
     let stamp = utc_compact_iso_stamp();
 
-    let mut dest = dir.join(format!("{stem}.{stamp}{ext}.pending"));
-    let mut suffix = 1usize;
+    let suffix = if cfg!(feature = "gzip-logs") {
+        ".pending"
+    } else {
+        ""
+    };
+    let mut dest = dir.join(format!("{stem}.{stamp}{ext}{suffix}"));
+    let mut n = 1usize;
     while dest.exists()
-        || dir
-            .join(format!("{stem}.{stamp}-{suffix}{ext}.gz"))
-            .exists()
-        || (suffix == 1 && dir.join(format!("{stem}.{stamp}{ext}.gz")).exists())
+        || dir.join(format!("{stem}.{stamp}-{n}{ext}.gz")).exists()
+        || (n == 1 && dir.join(format!("{stem}.{stamp}{ext}.gz")).exists())
     {
-        dest = dir.join(format!("{stem}.{stamp}-{suffix}{ext}.pending"));
-        suffix += 1;
+        dest = dir.join(format!("{stem}.{stamp}-{n}{ext}{suffix}"));
+        n += 1;
     }
     if std::fs::rename(path, &dest).is_err() {
         return Ok(None);

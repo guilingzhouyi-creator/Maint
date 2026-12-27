@@ -247,6 +247,7 @@ pub use sync::{
     sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_parts_hex_into,
     sha256_reader_raw, starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
     sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, write_json_atomic,
+    write_json_atomic_no_sync,
 };
 pub use third_party::effective_policy_with_user_extensions;
 pub use third_party::{

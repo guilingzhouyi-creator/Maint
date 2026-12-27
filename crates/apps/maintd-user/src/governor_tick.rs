@@ -119,7 +119,6 @@ pub fn tick_background_workers(
             st.next_gov_at + step
         };
         st.wall_next_gov_at = UtcTimestamp::now() + TimeDelta::seconds(st.active_gov_iv_sec as i64);
-        super::trim_user_daemon_idle_memory(st);
         *state_changed = true;
     }
 

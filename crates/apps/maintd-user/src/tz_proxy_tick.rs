@@ -321,9 +321,10 @@ fn tick_active_tz_cascade(
     }
     let in_flight = std::sync::Arc::clone(&st.geo_in_flight);
     let slot = std::sync::Arc::clone(&st.geo_result_slot);
-    let wake_name = st.wake_ev_name.clone();
+    let geo_done_ev = st.geo_done_ev.clone();
     if std::thread::Builder::new()
         .name("maint-geoip-bg".to_owned())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let refs: Vec<&str> = geoip_endpoints.iter().map(String::as_str).collect();
             let res = probe_exit_geoip(transport, &host, probe_port, &refs, timeout_ms);
@@ -331,7 +332,9 @@ fn tick_active_tz_cascade(
                 *guard = Some(res);
             }
             in_flight.store(false, std::sync::atomic::Ordering::Release);
-            let _ = maint_win32::sync::NamedEvent::signal_existing(&wake_name);
+            if let Some(ev) = geo_done_ev {
+                let _ = ev.signal();
+            }
         })
         .is_err()
     {

@@ -70,9 +70,9 @@ pub fn read_prev_daemon_meta(state_path: &Path) -> PrevDaemonStateMeta {
     read_json_no_bom(state_path).unwrap_or_default()
 }
 
-/// Serialize a typed daemon state snapshot atomically without intermediate `serde_json::Value` trees.
+/// Serialize a typed daemon state snapshot atomically without `fsync` or intermediate `serde_json::Value` trees.
 pub fn write_daemon_state_json<T: Serialize>(path: &Path, snap: &T) {
-    let _ = maint_core::write_json_atomic(path, snap);
+    let _ = maint_core::write_json_atomic_no_sync(path, snap);
 }
 
 /// Signal both `maintd-user` and `maintd-sys` hot-reload named events (`(user_ok, sys_ok)`).

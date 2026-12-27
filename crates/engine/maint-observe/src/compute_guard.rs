@@ -149,6 +149,19 @@ pub fn evaluate_hardware_guard_with_mode(
     is_emergency_red: bool,
     mode: HardwareGuardMode,
 ) -> HardwareGuardEval {
+    evaluate_hardware_guard_with_build(cfg, force_ignore, is_emergency_red, mode, None)
+}
+
+/// Variant of [`evaluate_hardware_guard_with_mode`] accepting a pre-computed `active_build` flag
+/// so callers that already hold a process snapshot skip a redundant `NtQuerySystemInformation(5)`.
+#[must_use]
+pub fn evaluate_hardware_guard_with_build(
+    cfg: &HardwareGuardCfg,
+    force_ignore: bool,
+    is_emergency_red: bool,
+    mode: HardwareGuardMode,
+    active_build_override: Option<bool>,
+) -> HardwareGuardEval {
     set_global_simd_mode(&cfg.simd_mode);
     let pwr = query_power_and_idle_status();
     let nvme_max_c = if cfg.enabled
@@ -161,7 +174,9 @@ pub fn evaluate_hardware_guard_with_mode(
     } else {
         None
     };
-    let active_build = if cfg.enabled
+    let active_build = if let Some(known) = active_build_override {
+        cfg.enabled && !force_ignore && cfg.defer_autogc_on_active_build && known
+    } else if cfg.enabled
         && !force_ignore
         && cfg.defer_autogc_on_active_build
         && mode == HardwareGuardMode::FullThermal

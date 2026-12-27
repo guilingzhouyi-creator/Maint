@@ -173,16 +173,26 @@ pub fn write_atomic_utf8_no_sync(path: &Path, content: &str) -> Result<()> {
 /// Atomic pretty-printed JSON write (trailing LF) without `serde_json::PrettyFormatter` monomorphization bloat.
 pub fn write_json_atomic<T: serde::Serialize + ?Sized>(path: &Path, val: &T) -> Result<()> {
     let compact = serde_json::to_string(val)?;
-    write_pretty_json_str_atomic(path, &compact)
+    write_pretty_json_str_atomic(path, &compact, true)
+}
+
+/// Atomic pretty-printed JSON write (trailing LF) without `fsync`, for regenerable runtime snapshots.
+pub fn write_json_atomic_no_sync<T: serde::Serialize + ?Sized>(path: &Path, val: &T) -> Result<()> {
+    let compact = serde_json::to_string(val)?;
+    write_pretty_json_str_atomic(path, &compact, false)
 }
 
 #[inline(never)]
-fn write_pretty_json_str_atomic(path: &Path, compact: &str) -> Result<()> {
+fn write_pretty_json_str_atomic(path: &Path, compact: &str, durable_sync: bool) -> Result<()> {
     let mut pretty = crate::json_val::pretty_indent_json(compact);
     if !pretty.ends_with('\n') {
         pretty.push('\n');
     }
-    write_atomic_bytes(path, pretty.as_bytes())
+    if durable_sync {
+        write_atomic_bytes(path, pretty.as_bytes())
+    } else {
+        write_atomic_bytes_no_sync(path, pretty.as_bytes())
+    }
 }
 
 /// Best-effort cleanup of stale sync staging artifacts in `dir`.

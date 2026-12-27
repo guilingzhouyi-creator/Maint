@@ -182,7 +182,7 @@ pub fn reconcile_toolchain_tz_conflicts(ctx: TzConflictReconcileCtx<'_>) {
         Some(&baseline_path),
         Some(&wsl_file),
     );
-    let exp_win = resolve_iana_to_windows_tz(expected_exit_iana);
+    let exp_win = rep.expected_win_tz.clone();
     let action_conflicts = evaluate_tz_conflicts_for_mode(&TzConflictInput {
         expected_exit_iana: Some(expected_exit_iana),
         expected_win_tz: exp_win.as_deref(),

@@ -270,6 +270,22 @@ impl NamedEvent {
         Ok(Self { handle: h })
     }
 
+    /// Create an unnamed process-local auto-reset event for internal thread-to-loop wakeups.
+    pub fn create_auto_reset_unnamed() -> Result<Self> {
+        // SAFETY: creates an unnamed auto-reset non-signaled Win32 event handle.
+        let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            // SAFETY: immediate error code after CreateEventW.
+            let code = unsafe { GetLastError() };
+            return Err(MaintError::Win32 {
+                api: "CreateEventW",
+                code,
+                detail: "unnamed".to_owned(),
+            });
+        }
+        Ok(Self { handle: h })
+    }
+
     /// Best-effort signal an existing named event owned by another process (e.g., nudge DoH or governor).
     pub fn signal_existing(name: &str) -> bool {
         let wide = to_wide_null(name);
@@ -344,6 +360,11 @@ impl NamedEvent {
     pub fn signal(&self) -> bool {
         // SAFETY: self.handle is valid while `&self` is alive.
         unsafe { SetEvent(self.handle) != 0 }
+    }
+
+    #[must_use]
+    pub fn raw_handle(&self) -> isize {
+        self.handle as isize
     }
 }
 

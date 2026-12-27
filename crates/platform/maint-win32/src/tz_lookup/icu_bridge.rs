@@ -78,6 +78,39 @@ fn enable_time_zone_privilege() -> bool {
     ok != 0 && unsafe { GetLastError() } == 0
 }
 
+fn local_dynamic_tz_keys() -> &'static [String] {
+    use windows_sys::Win32::System::Time::EnumDynamicTimeZoneInformation;
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut out = Vec::with_capacity(160);
+        let mut idx = 0u32;
+        while idx <= 1024 {
+            let mut dtzi = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            // SAFETY: passes initialized zeroed struct to `EnumDynamicTimeZoneInformation`.
+            let rc = unsafe { EnumDynamicTimeZoneInformation(idx, &mut dtzi) };
+            if rc != 0 {
+                break;
+            }
+            let end = dtzi
+                .TimeZoneKeyName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dtzi.TimeZoneKeyName.len());
+            out.push(String::from_utf16_lossy(&dtzi.TimeZoneKeyName[..end]));
+            idx = idx.saturating_add(1);
+        }
+        out
+    })
+}
+
+fn has_dynamic_tz_key(target: &str) -> bool {
+    let needle = target.trim();
+    !needle.is_empty()
+        && local_dynamic_tz_keys()
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(needle))
+}
+
 #[doc(hidden)]
 pub fn find_dynamic_tz_by_key(target: &str) -> Option<DYNAMIC_TIME_ZONE_INFORMATION> {
     use windows_sys::Win32::System::Time::EnumDynamicTimeZoneInformation;
@@ -219,7 +252,7 @@ fn icu_iana_to_windows_tz(iana: &str) -> Option<String> {
         .trim_end_matches('\0')
         .trim()
         .to_owned();
-    (!candidate.is_empty() && find_dynamic_tz_by_key(&candidate).is_some()).then_some(candidate)
+    (!candidate.is_empty() && has_dynamic_tz_key(&candidate)).then_some(candidate)
 }
 
 fn icu_windows_tz_to_iana(win_tz: &str) -> Option<String> {
@@ -258,13 +291,32 @@ fn icu_windows_tz_to_iana(win_tz: &str) -> Option<String> {
 /// Resolve an arbitrary IANA TimeZone identifier to an active Windows TimeZone ID.
 ///
 /// Uses Windows native `icu.dll` (`ucal_getWindowsTimeZoneID`, ~400+ zones) first and validates
-/// against the local machine's dynamic registry table, falling back cleanly to the static CLDR list.
+/// against the cached local machine dynamic registry table, falling back cleanly to the static CLDR list.
 #[must_use]
 pub fn resolve_iana_to_windows_tz(iana: &str) -> Option<String> {
-    if let Some(icu_hit) = icu_iana_to_windows_tz(iana) {
-        return Some(icu_hit);
+    let clean = iana.trim();
+    if clean.is_empty() {
+        return None;
     }
-    iana_to_windows_tz(iana).map(str::to_owned)
+    static IANA_CACHE: std::sync::OnceLock<
+        std::sync::RwLock<maint_core::FastHashMap<String, Option<String>>>,
+    > = std::sync::OnceLock::new();
+    let cache =
+        IANA_CACHE.get_or_init(|| std::sync::RwLock::new(maint_core::FastHashMap::default()));
+    let key = clean.to_ascii_lowercase();
+    if let Ok(r) = cache.read()
+        && let Some(hit) = r.get(&key)
+    {
+        return hit.clone();
+    }
+    let resolved =
+        icu_iana_to_windows_tz(clean).or_else(|| iana_to_windows_tz(clean).map(str::to_owned));
+    if let Ok(mut w) = cache.write()
+        && w.len() < 512
+    {
+        w.insert(key, resolved.clone());
+    }
+    resolved
 }
 
 /// Reverse-map a Windows TimeZone ID (e.g. `"China Standard Time"`) back to its canonical IANA ID.
