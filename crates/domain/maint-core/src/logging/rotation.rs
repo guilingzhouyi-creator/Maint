@@ -1,8 +1,8 @@
 #[cfg(feature = "gzip-logs")]
+use super::LOG_COMPRESSION_ERRORS;
+#[cfg(feature = "gzip-logs")]
 use super::format_utc_compact_iso;
-use super::{
-    LOG_COMPRESSION_ERRORS, LOG_ROTATIONS, matches_rotated_archive_name, utc_compact_iso_stamp,
-};
+use super::{LOG_ROTATIONS, matches_rotated_archive_name, utc_compact_iso_stamp};
 use crate::error::{MaintError, Result};
 #[cfg(feature = "gzip-logs")]
 use crate::utc_time::UtcTimestamp;
@@ -109,14 +109,14 @@ pub(super) fn compress_pending_shard_best_effort(pending: &Path) -> Result<Optio
             let stamp = utc_compact_iso_stamp();
             dest = PathBuf::from(format!("{}.{stamp}", stem_path.display()));
         }
-        return match std::fs::rename(pending, &dest) {
+        match std::fs::rename(pending, &dest) {
             Ok(()) => Ok(Some((dest, 0))),
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(MaintError::IoPath {
                 path: pending.to_path_buf(),
                 source,
             }),
-        };
+        }
     }
     #[cfg(feature = "gzip-logs")]
     match compress_file_to_gz_dest(pending, target_stem.as_deref(), true) {
