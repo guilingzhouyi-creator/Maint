@@ -408,6 +408,9 @@ pub(super) fn reclaim_idle_working_sets(
         if *streak < min_streak {
             continue;
         }
+        if maint_win32::query_process_is_frozen(c.pid) == Some(true) {
+            continue;
+        }
         if let Some(delta_mb) = trim_process_working_set_measured(c.pid) {
             state
                 .ws_trim_cooldowns

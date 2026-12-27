@@ -8,10 +8,11 @@ use crate::nt_constants::{
     CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CR_SUCCESS_U32, GUID_DEVINTERFACE_DISK,
 };
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::core::GUID;
 
 static DISK_INTERFACE_DIRTY: AtomicBool = AtomicBool::new(false);
+static DISK_INTERFACE_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
 struct RawCmNotifyFilter {
@@ -53,8 +54,16 @@ unsafe extern "system" fn on_disk_interface_change(
         || action == CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL
     {
         DISK_INTERFACE_DIRTY.store(true, Ordering::Release);
+        DISK_INTERFACE_GEN.fetch_add(1, Ordering::Release);
     }
     0
+}
+
+/// Read the monotonic PnP disk-interface arrival/removal generation without clearing flags.
+#[inline]
+#[must_use]
+pub fn disk_interface_generation() -> u64 {
+    DISK_INTERFACE_GEN.load(Ordering::Acquire)
 }
 
 /// Consume and clear the global PnP disk-interface dirty flag.

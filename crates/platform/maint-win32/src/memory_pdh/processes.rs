@@ -396,11 +396,25 @@ pub fn match_process_names_dual_ci(
 }
 
 /// Zero-heap-per-process NT `SystemProcessInformation` matcher returning PIDs whose executable matches `cfg_names` (or `exact_fallback`).
+/// Uses lightweight `SystemBasicProcessInformation(252)` when available, falling back to full `SystemProcessInformation(5)`.
 #[must_use]
 pub fn find_matching_process_pids_ci(cfg_names: &[String], exact_fallback: &[&str]) -> Vec<u32> {
     let (pats, exact_only) = compile_ascii_ci_patterns(cfg_names, exact_fallback);
     if pats.is_empty() {
         return Vec::new();
+    }
+    if let Some(roster) = super::basic_roster::query_basic_process_roster() {
+        let mut low = String::with_capacity(64);
+        let mut pids = Vec::new();
+        for entry in roster {
+            low.clear();
+            low.push_str(&entry.name);
+            low.make_ascii_lowercase();
+            if exe_matches_ci(&low, &pats, exact_only) {
+                pids.push(entry.pid);
+            }
+        }
+        return pids;
     }
     let mut pids = Vec::new();
     for_each_nt_process_exe_lower(|pid, low_str| {

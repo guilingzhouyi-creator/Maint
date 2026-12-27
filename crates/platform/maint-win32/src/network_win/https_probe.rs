@@ -300,6 +300,7 @@ impl HttpsProbeRuntime {
             let worker_cancelled = Arc::clone(&cancelled);
             let handle = thread::Builder::new()
                 .name("https-probe".into())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     let mut samples = Vec::with_capacity(worker_cfg.targets.len());
                     for target in &worker_cfg.targets {
