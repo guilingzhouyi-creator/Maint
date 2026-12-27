@@ -210,8 +210,17 @@ pub const fn is_link_or_cloud_dehydrated(attrs: u32, reparse_tag: u32) -> bool {
 /// `NtQuerySystemInformation` / `NtSetSystemInformation` class & command constants (`System Informer / phnt`).
 pub const SYSTEM_FILECACHE_INFORMATION_CLASS: i32 = 21;
 pub const SYSTEM_MEMORY_LIST_INFORMATION_CLASS: i32 = 80;
+pub const SYSTEM_STORE_INFORMATION_CLASS: i32 = 109;
+pub const SYSTEM_STORE_INFORMATION_VERSION: u32 = 1;
+/// `STORE_INFORMATION_CLASS::MemCompressionInfoRequest`; readable with standard user rights.
+pub const MEM_COMPRESSION_INFO_REQUEST: u32 = 22;
+/// `SYSTEM_STORE_COMPRESSION_INFORMATION_VERSION_V1` accepted by Windows 10/11.
+pub const STORE_COMPRESSION_INFORMATION_VERSION: u32 = 3;
 pub const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION_CLASS: i32 = 130;
 pub const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: i32 = 5;
+/// Hard ceiling and retry limit for variable-length `NtQuerySystemInformation(SystemProcessInformation)` loops.
+pub const NT_PROC_MAX_QUERY_BYTES: usize = 64 * 1024 * 1024;
+pub const NT_PROC_MAX_RETRIES: usize = 4;
 pub const OBJ_CASE_INSENSITIVE_U32: u32 = 0x0000_0040;
 pub const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE_U32: u32 = 0x0000_0040;
 pub const FILE_DISPOSITION_UNSUPPORTED_ERRS: [u32; 3] = [1, 50, 87];

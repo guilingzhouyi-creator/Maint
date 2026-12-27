@@ -1,9 +1,11 @@
 mod deploy_pools;
+mod perception_cfg;
 mod scan_mcp;
 
 pub use deploy_pools::{
     DeployPipelineCfg, HardwareGuardCfg, HotReloadCfg, LedgerCategoryRuleSpec, RuntimePoolsCfg,
 };
+pub use perception_cfg::SignatureAuditCfg;
 pub use scan_mcp::{
     AgentAdapterSpec, CustomCommandMeasureSpec, CustomProjectMarkerSpec,
     DEFAULT_USN_NOISE_SUBSTRINGS, McpProfileCfg, MemoryBridgeCfg, PeerNodeSpec, ScanZoneCfg,

@@ -6,18 +6,20 @@ use maint_core::UtcTimestamp;
 use maint_core::config::Policy;
 use maint_core::math::round_n;
 use maint_win32::memory_pdh::{
-    CpuHwInfo, MemCacheDelta, OsMemoryQuick, PdhSampler, PerfSnapshot, ProcessTableSoA,
-    SystemMemoryListStats, compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick,
-    query_system_memory_lists, snapshot_processes_soa,
+    CpuHwInfo, MemCacheDelta, MemoryCompressionStats, OsMemoryQuick, PdhSampler, PerfSnapshot,
+    ProcessTableSoA, SystemMemoryListStats, compute_mem_cache_delta, query_cpu_hardware_info,
+    query_hybrid_cpu_topology, query_memory_compression_stats, query_os_memory_quick,
+    query_qpc_uses_invariant_tsc, query_system_memory_lists, query_windows_build,
+    snapshot_processes_soa,
 };
 use maint_win32::nvml::NvidiaTelemetry;
-use maint_win32::query_video_adapters_fast;
 use maint_win32::sys_info::{
     query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage, query_sysmain_state,
 };
 use maint_win32::wmi_storage::{
     PhysicalDiskHealth, VideoAdapterStatus, query_physical_disks_health,
 };
+use maint_win32::{query_gpu_power_states, query_video_adapters_fast};
 use std::time::{Duration, Instant};
 
 pub(in crate::audit) use memory_payload::build_memory_telemetry_value;
@@ -43,6 +45,11 @@ pub(super) struct HardwareSample {
     pub hiberboot: u32,
     pub sysmain: String,
     pub mc_delta: MemCacheDelta,
+    pub os_build: Option<u32>,
+    pub qpc_invariant_tsc: Option<bool>,
+    pub hybrid_cpu: maint_core::HybridCpuTopology,
+    pub compression: Option<MemoryCompressionStats>,
+    pub dgpu_sleep_skipped: bool,
 }
 
 /// CPU, DPC/interrupt, context-switch, and disk latency summary computed from PDH deltas.
@@ -69,6 +76,11 @@ struct RawProbeBundle {
     phys_disks: Vec<PhysicalDiskHealth>,
     nv: Option<NvidiaTelemetry>,
     mem_lists: Option<SystemMemoryListStats>,
+    os_build: Option<u32>,
+    qpc_invariant_tsc: Option<bool>,
+    hybrid_cpu: maint_core::HybridCpuTopology,
+    compression: Option<MemoryCompressionStats>,
+    dgpu_sleep_skipped: bool,
 }
 
 pub(super) fn collect_hardware_telemetry(
@@ -91,12 +103,18 @@ pub(super) fn collect_hardware_telemetry(
             phys_disks: Vec::new(),
             nv: None,
             mem_lists: None,
+            os_build: None,
+            qpc_invariant_tsc: None,
+            hybrid_cpu: maint_core::HybridCpuTopology::default(),
+            compression: None,
+            dgpu_sleep_skipped: false,
         }
     } else {
         sample_full_or_quick_parallel(
             scope == AuditScope::Full,
             policy.thresholds.resolved_gpu_temp_warn_celsius().max(1.0) as u32,
             policy.thresholds.resolved_vram_warn_percent(),
+            policy.hardware_guard.skip_sleeping_dgpu_probes,
         )
     };
 
@@ -148,6 +166,11 @@ pub(super) fn collect_hardware_telemetry(
         hiberboot,
         sysmain,
         mc_delta,
+        os_build: probe.os_build,
+        qpc_invariant_tsc: probe.qpc_invariant_tsc,
+        hybrid_cpu: probe.hybrid_cpu,
+        compression: probe.compression,
+        dgpu_sleep_skipped: probe.dgpu_sleep_skipped,
     })
 }
 
@@ -155,6 +178,7 @@ fn sample_full_or_quick_parallel(
     is_full: bool,
     nvml_warn_temp_c: u32,
     nvml_warn_vram_pct: f64,
+    skip_sleeping_dgpu_probes: bool,
 ) -> RawProbeBundle {
     let sample_ms = if is_full {
         maint_core::config::catalog::DEFAULT_PDH_SAMPLE_WINDOW_MS
@@ -169,27 +193,46 @@ fn sample_full_or_quick_parallel(
     let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
     let window_start = Instant::now();
 
-    let (procs_soa, cpu_hw, adapters_v, phys_disks, nv, mem_lists) = std::thread::scope(|scope| {
-        let h_procs = scope.spawn(snapshot_processes_soa);
-        let h_cpu = scope.spawn(query_cpu_hardware_info);
-        let h_vid = scope.spawn(query_video_adapters_fast);
-        let h_disk = scope.spawn(query_physical_disks_health);
-        let h_nv = scope.spawn(move || {
-            maint_win32::nvml::query_nvidia_nvml_with_thresholds(
-                nvml_warn_temp_c,
-                nvml_warn_vram_pct,
+    let all_gpus_sleeping = if skip_sleeping_dgpu_probes {
+        let states = query_gpu_power_states();
+        !states.is_empty()
+            && states
+                .iter()
+                .all(|(_, st)| *st == maint_core::GpuPowerState::LowPowerSleep)
+    } else {
+        false
+    };
+    let (procs_soa, cpu_hw, adapters_v, phys_disks, nv, mem_lists, compression) =
+        std::thread::scope(|scope| {
+            let h_procs = scope.spawn(snapshot_processes_soa);
+            let h_cpu = scope.spawn(query_cpu_hardware_info);
+            let h_vid = scope.spawn(query_video_adapters_fast);
+            let h_disk = scope.spawn(query_physical_disks_health);
+            let h_nv = scope.spawn(move || {
+                if all_gpus_sleeping {
+                    None
+                } else {
+                    maint_win32::nvml::query_nvidia_nvml_with_thresholds(
+                        nvml_warn_temp_c,
+                        nvml_warn_vram_pct,
+                    )
+                }
+            });
+            let h_lists = scope.spawn(query_system_memory_lists);
+            let h_comp = scope.spawn(query_memory_compression_stats);
+            (
+                h_procs.join().unwrap_or_default(),
+                h_cpu.join().unwrap_or_default(),
+                h_vid.join().unwrap_or_default(),
+                h_disk.join().unwrap_or_default(),
+                h_nv.join().unwrap_or(None),
+                h_lists.join().unwrap_or(None),
+                h_comp.join().unwrap_or(None),
             )
         });
-        let h_lists = scope.spawn(query_system_memory_lists);
-        (
-            h_procs.join().unwrap_or_default(),
-            h_cpu.join().unwrap_or_default(),
-            h_vid.join().unwrap_or_default(),
-            h_disk.join().unwrap_or_default(),
-            h_nv.join().unwrap_or(None),
-            h_lists.join().unwrap_or(None),
-        )
-    });
+    let os_build = query_windows_build();
+    let qpc_invariant_tsc = query_qpc_uses_invariant_tsc();
+    let hybrid_cpu = query_hybrid_cpu_topology();
 
     if t0.is_some() {
         let target = Duration::from_millis(sample_ms);
@@ -208,6 +251,11 @@ fn sample_full_or_quick_parallel(
         phys_disks,
         nv,
         mem_lists,
+        os_build,
+        qpc_invariant_tsc,
+        hybrid_cpu,
+        compression,
+        dgpu_sleep_skipped: all_gpus_sleeping,
     }
 }
 

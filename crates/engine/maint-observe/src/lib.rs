@@ -29,6 +29,7 @@ pub mod probe_engine;
 #[cfg(all(windows, feature = "full-scanners"))]
 pub mod scan_zones;
 pub mod session_lifecycle;
+pub mod signature_cache;
 pub mod storage_reclaim;
 #[cfg(feature = "telemetry-digest")]
 pub mod telemetry_digest;

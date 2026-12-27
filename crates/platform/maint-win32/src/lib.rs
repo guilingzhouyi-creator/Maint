@@ -1,6 +1,16 @@
+//! Windows platform boundary crate (`maint-win32`).
+//!
+//! Standardized public API surface grouped by governance capability:
+//! - **Perception & Topology**: [`memory_pdh`], [`win11_perception_ext`], [`pcw_clock`],
+//!   [`disk_counters_24h2`], [`pnp_watch`], [`storage_safety`], [`hw_guard`].
+//! - **Recovery & Integrity**: [`state_undo_win32`], [`signatures`], [`lock_probe`],
+//!   [`handle_scan`], [`handle_scan_host`].
+//! - **Constants (SSOT)**: [`constants`], [`nt_constants`].
+
 pub mod companion;
 pub mod constants;
 pub mod daemon_rt;
+pub mod disk_counters_24h2;
 pub mod doh;
 #[cfg(feature = "win32-admin-com")]
 pub mod dxgi_gpu;
@@ -8,21 +18,29 @@ pub mod event_ring;
 pub mod filesystem_ntfs;
 pub mod fs_watch;
 pub mod git_probe;
+pub mod handle_scan;
+pub mod handle_scan_host;
 pub mod handles;
 pub mod hw_guard;
 pub mod job_supervisor;
 pub mod lock_probe;
 pub mod memory_pdh;
 pub mod network_win;
+pub mod nt_constants;
 pub mod ntfs_dedup;
 pub mod nvml;
 pub mod os_env;
 pub mod pal_ports;
+pub mod pcw_clock;
 pub mod pe_audit;
+pub mod pnp_watch;
 pub mod refs_clone;
 pub mod reg_helpers;
+pub mod signatures;
 pub mod simd_crc32c;
 pub mod simd_utf16;
+pub mod state_undo_win32;
+pub mod storage_safety;
 pub mod sync;
 pub mod sys_info;
 pub mod sys_store_audit;
@@ -36,6 +54,7 @@ pub mod tasks {
 pub mod tz_lookup;
 pub mod usn_journal;
 pub mod vhd_compact;
+pub mod win11_perception_ext;
 pub mod win_event_log;
 #[cfg(feature = "win32-admin-com")]
 pub mod wmi_storage;
@@ -53,6 +72,9 @@ pub use daemon_rt::{
     PrevDaemonStateMeta, ResidentDaemonsSnapshot, build_daemon_status_payload,
     canonical_daemon_bin_name, create_named_event_or_exit, discover_resident_daemons,
     read_prev_daemon_meta, trigger_daemon_reload_and_verify, write_daemon_state_json,
+};
+pub use disk_counters_24h2::{
+    process_disk_counters_24h2_supported, query_process_disk_counters_24h2,
 };
 pub use doh::{
     DohApplyOpts, DohGuardReport, DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
@@ -86,30 +108,41 @@ pub use filesystem_ntfs::{
     walk_kernel_tree_with,
 };
 pub use fs_watch::{NativeDirWatcher, NativeWatchPollResult};
+pub use handle_scan::{probe_file_type_index, run_worker_stdio, scan_handles_with_callback};
+pub use handle_scan_host::scan_locking_handles_isolated;
 pub use hw_guard::{
     BackgroundThreadPriorityGuard, NvmeSmartHealthSample, ProcessEcoQosGuard,
     ProcessMemoryPriorityGuard, apply_file_very_low_io_priority, parse_nvme_health_info_log,
-    probe_nvme_smart_ioctl_by_drive, query_max_nvme_temp_c_cached,
-    set_process_eco_qos_and_mem_priority, update_win32_scan_hints, win32_scan_hints,
+    probe_nvme_smart_ioctl_by_drive, probe_nvme_smart_ioctl_by_drive_with_allowlist,
+    probe_nvme_temp_ioctl_with_allowlist, query_max_nvme_temp_c_cached,
+    query_max_nvme_temp_c_cached_with_allowlist, set_process_eco_qos_and_mem_priority,
+    update_win32_scan_hints, win32_scan_hints,
 };
 pub use job_supervisor::{
     CompanionExecOpts, CompanionWorkerPool, JobAccountingSnapshot, JobObjectConfig, Win32JobGuard,
     exec_companion_command_isolated,
 };
-pub use lock_probe::{LockingProcessInfo, query_locking_processes};
+pub use lock_probe::{
+    LockProbeError, LockingProcessInfo, query_locking_processes, try_query_locking_processes,
+    try_query_locking_processes_with_fallback,
+};
 pub use memory_pdh::{
-    CpuHwInfo, DiskRawSample, MemCacheDelta, NtCpuPerfTotals, OsMemoryQuick, PdhSampler,
-    PerfSnapshot, PowerAndIdleStatus, ProcActivity, ProcPerfBaseline, ProcPerfRates, ProcessRowRef,
+    BasicProcessRosterEntry, CpuHwInfo, DiskRawSample, HostPerceptionSnapshot, MemCacheDelta,
+    MemoryCompressionStats, NtCpuPerfTotals, OsMemoryQuick, PdhSampler, PerfSnapshot,
+    PowerAndIdleStatus, ProcActivity, ProcPerfBaseline, ProcPerfRates, ProcessRowRef,
     ProcessTableSoA, StandbyRescueDecision, StandbyRescueSkipReason, SystemMemoryListStats,
-    any_process_matches_ci, combine_physical_memory_pages, compute_mem_cache_delta,
-    compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
+    any_process_matches_ci, check_process_instance_alive, combine_physical_memory_pages,
+    compute_mem_cache_delta, compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
     find_matching_process_pids_ci, is_pid_alive_fast, match_process_names_dual_ci,
-    purge_low_priority_standby_list, query_cpu_hardware_info, query_cpu_perf_nt,
-    query_os_memory_quick, query_pid_exe_path, query_power_and_idle_status,
-    query_process_command_line, query_system_memory_lists, query_visible_window_pids,
-    read_kuser_interrupt_time_ms, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
-    snapshot_processes_soa, terminate_process_pid, trim_process_working_set,
-    trim_process_working_set_measured,
+    purge_low_priority_standby_list, query_basic_process_roster, query_cpu_hardware_info,
+    query_cpu_perf_nt, query_handle_birth_ticks, query_host_perception_snapshot,
+    query_hybrid_cpu_topology, query_memory_compression_stats, query_os_memory_quick,
+    query_pid_exe_path, query_power_and_idle_status, query_process_command_line,
+    query_process_image_path_no_handle, query_process_is_frozen, query_process_power_state,
+    query_qpc_uses_invariant_tsc, query_system_memory_lists, query_visible_window_pids,
+    query_windows_build, read_kuser_interrupt_time_ms, snapshot_proc_perf_baseline,
+    snapshot_process_io_bytes, snapshot_processes_soa, terminate_process_instance,
+    terminate_process_pid, trim_process_working_set, trim_process_working_set_measured,
 };
 pub use network_win::{
     ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState, DefaultRouteRow, HttpResponse,
@@ -147,11 +180,13 @@ pub use os_env::{
     write_third_party_component_log_file_only,
 };
 pub use pal_ports::{WIN32_KERNEL_PROBE_PORT, Win32KernelProbePort, init_win32_pal_ports};
+pub use pcw_clock::PcwCpuFreqSampler;
 pub use pe_audit::{
     PeAuditInfo, inspect_pe_bytes, inspect_prod_pe_markers, read_pe_file_version,
     self_test_marker_needle, verify_pe_execution_level, verify_prod_pe_hygiene,
     verify_stripped_pe32_plus,
 };
+pub use pnp_watch::{DiskInterfaceWatcher, take_disk_interface_dirty};
 pub use refs_clone::{RefsCloneOutcome, clone_file_extents_refs};
 pub use reg_helpers::{
     OrphanAuditSummary, OrphanSystemEntry, apply_memory_mgmt_and_hiberboot_tuning,
@@ -161,10 +196,19 @@ pub use reg_helpers::{
 };
 #[cfg(feature = "win32-tasks")]
 pub use reg_helpers::{scan_orphan_registry_tasks_and_path, scan_task_script_orphans};
+pub use signatures::verify_file_signature_offline;
 pub use simd_utf16::{
     SimdDispatchMode, active_simd_isa, current_simd_mode, set_global_simd_mode,
     utf16_ascii_lower_to_stack, utf16_decode_with_lower, utf16_ends_with_ascii_lower,
     utf16_eq_ignore_ascii_case, utf16_is_ascii, utf16_push_lower_lossy,
+};
+pub use state_undo_win32::{
+    query_service_start_mode, replay_state_undo_entry, restore_registry_value,
+    restore_service_start_mode, snapshot_registry_value,
+};
+pub use storage_safety::{
+    DEFAULT_ALLOWED_NVME_DRIVERS, DEFAULT_ALLOWED_TEMP_DRIVERS, query_drive_driver_safety,
+    query_gpu_power_states, query_physical_drive_controller_service,
 };
 pub use sync::{
     DirChangeWatcher, NamedEvent, NamedMutex, TelemetryPipeListener, Win32LockPort,
@@ -218,6 +262,10 @@ pub use usn_journal::{
     query_ntfs_usn_head, stat_mft_parent_dirs_batch,
 };
 pub use vhd_compact::{VhdCompactResult, compact_vhdx_native};
+pub use win11_perception_ext::{
+    VolumeTopologyCache, is_exclusive_fullscreen_active, is_racy_file_stamp,
+    query_process_sequence_number,
+};
 #[cfg(feature = "win32-admin-com")]
 pub use wmi_storage::{
     MmAgentStatus, PhysicalDiskHealth, VideoAdapterStatus, VolumeDevDriveInfo,

@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
-use super::apply::RollbackReceipt;
+use super::apply::{RollbackItem, RollbackReceipt};
 use super::builder::quarantine_root;
 
 #[derive(Deserialize)]
@@ -34,6 +34,8 @@ struct RollbackItemResult {
     verified_sha256: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     restored_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 impl RollbackItemResult {
@@ -46,6 +48,7 @@ impl RollbackItemResult {
             files_restored: None,
             verified_sha256: None,
             restored_paths: None,
+            error: None,
         }
     }
 }
@@ -80,7 +83,69 @@ fn is_path_within_dir(candidate: &Path, root: &Path) -> bool {
     cand_norm.starts_with(&prefix)
 }
 
-/// Restore quarantined items from a plan's `rollback.json` receipt.
+fn is_state_undo_item(item: &RollbackItem) -> bool {
+    matches!(item.item_kind.as_str(), "registry_state" | "service_state")
+}
+
+fn rollback_state_item(item: &RollbackItem, dry_run: bool) -> (RollbackItemResult, bool) {
+    let Some(entry) = item.state_undo.as_ref() else {
+        return (
+            RollbackItemResult::status(item.step_id.clone(), "MISSING_STATE_UNDO"),
+            false,
+        );
+    };
+    if let Err(msg) = entry.validate() {
+        return (
+            RollbackItemResult {
+                error: Some(msg.to_owned()),
+                ..RollbackItemResult::status(item.step_id.clone(), "INVALID_STATE_UNDO")
+            },
+            false,
+        );
+    }
+    if dry_run {
+        return (
+            RollbackItemResult {
+                target: Some(entry.target_key().1),
+                ..RollbackItemResult::status(item.step_id.clone(), "DRYRUN_RESTORE_STATE")
+            },
+            true,
+        );
+    }
+    match maint_win32::replay_state_undo_entry(entry) {
+        Ok(maint_core::StateRestoreStatus::Restored) => (
+            RollbackItemResult {
+                target: Some(entry.target_key().1),
+                ..RollbackItemResult::status(item.step_id.clone(), "RESTORED_STATE")
+            },
+            false,
+        ),
+        Ok(maint_core::StateRestoreStatus::AlreadyRestored) => (
+            RollbackItemResult {
+                target: Some(entry.target_key().1),
+                ..RollbackItemResult::status(item.step_id.clone(), "ALREADY_RESTORED_STATE")
+            },
+            false,
+        ),
+        Ok(maint_core::StateRestoreStatus::AbsentSkipped) => (
+            RollbackItemResult {
+                target: Some(entry.target_key().1),
+                ..RollbackItemResult::status(item.step_id.clone(), "ABSENT_STATE_SKIPPED")
+            },
+            false,
+        ),
+        Err(e) => (
+            RollbackItemResult {
+                target: Some(entry.target_key().1),
+                error: Some(e.to_string()),
+                ..RollbackItemResult::status(item.step_id.clone(), "FAILED_STATE_UNDO")
+            },
+            true,
+        ),
+    }
+}
+
+/// Restore quarantined, archived, and reversible state-undo items from `rollback.json`.
 pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Result<Value> {
     let raw = fs::read_to_string(plan_path).map_err(|source| MaintError::IoPath {
         path: plan_path.to_path_buf(),
@@ -112,23 +177,6 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
         .policy)
         .clone();
     policy.require_mutation_safelist()?;
-    if !dry_run {
-        let _receipt = crate::authorize_remediate_and_consume(
-            None,
-            &policy,
-            Some(out_dir),
-            &maint_governance::GovernanceRequest {
-                op_id: plan_id,
-                action_name: "plan.rollback",
-                required_tier: maint_core::AccessTier::ReversibleLocal,
-                dry_run: false,
-                approve: true,
-                target_paths: &[],
-                requires_safelist: true,
-                requires_delete_tree_guard: false,
-            },
-        )?;
-    }
 
     let q_root = quarantine_root(out_dir, plan_id);
     let receipt_path = q_root.join(FILE_ROLLBACK_JSON);
@@ -145,11 +193,67 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
     let rec_raw = fs::read_to_string(&receipt_path)?;
     let receipt: RollbackReceipt =
         maint_core::from_json_bytes(maint_core::strip_utf8_bom(&rec_raw).as_bytes())?;
+
+    let needs_elevated = receipt.items.iter().any(|it| {
+        it.item_kind == "service_state"
+            || it
+                .state_undo
+                .as_ref()
+                .is_some_and(|e| e.requires_elevation())
+    });
+    if !dry_run {
+        let required_tier = if needs_elevated {
+            maint_core::AccessTier::ElevatedSystem
+        } else {
+            maint_core::AccessTier::ReversibleLocal
+        };
+        let _receipt = crate::authorize_remediate_and_consume(
+            None,
+            &policy,
+            Some(out_dir),
+            &maint_governance::GovernanceRequest {
+                op_id: plan_id,
+                action_name: "plan.rollback",
+                required_tier,
+                dry_run: false,
+                approve: true,
+                target_paths: &[],
+                requires_safelist: true,
+                requires_delete_tree_guard: false,
+            },
+        )?;
+    }
+
     let mut results = Vec::new();
     let mut restored_cnt = 0usize;
     let mut remaining = Vec::new();
 
-    for item in receipt.items {
+    // Replay reversible state-undo entries in reverse (newest mutation undone first).
+    for item in receipt
+        .items
+        .iter()
+        .rev()
+        .filter(|it| is_state_undo_item(it))
+    {
+        let (res, keep) = rollback_state_item(item, dry_run);
+        if matches!(
+            res.status,
+            "RESTORED_STATE" | "ALREADY_RESTORED_STATE" | "ABSENT_STATE_SKIPPED"
+        ) {
+            restored_cnt += 1;
+        }
+        results.push(res);
+        if keep {
+            remaining.push(item.clone());
+        }
+    }
+    remaining.reverse();
+
+    for item in receipt
+        .items
+        .into_iter()
+        .filter(|it| !is_state_undo_item(it))
+    {
         if item.item_kind == "sealed_archive" {
             if item.archive_id.is_empty() {
                 results.push(RollbackItemResult::status(

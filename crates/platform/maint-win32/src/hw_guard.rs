@@ -301,9 +301,27 @@ pub fn parse_nvme_health_info_log(buf: &[u8]) -> Option<NvmeSmartHealthSample> {
     })
 }
 
-/// Query NVMe SMART Health Log (`0x02`) directly over `\\.\PhysicalDrive{drive_idx}` without WMI overhead.
+/// Query NVMe SMART Health Log (`0x02`) directly over `\\.\PhysicalDrive{drive_idx}` without WMI overhead,
+/// guarded by the neutral Windows inbox controller allowlist (prevents Intel RST VMD `iaStorVD` BSOD 0x139/hang).
 #[must_use]
 pub fn probe_nvme_smart_ioctl_by_drive(drive_idx: u32) -> Option<NvmeSmartHealthSample> {
+    probe_nvme_smart_ioctl_by_drive_with_allowlist(
+        drive_idx,
+        crate::storage_safety::DEFAULT_ALLOWED_NVME_DRIVERS,
+    )
+}
+
+/// Config-driven variant of [`probe_nvme_smart_ioctl_by_drive`] enforcing `allowed_drivers`.
+#[must_use]
+pub fn probe_nvme_smart_ioctl_by_drive_with_allowlist(
+    drive_idx: u32,
+    allowed_drivers: &[&str],
+) -> Option<NvmeSmartHealthSample> {
+    if crate::storage_safety::query_drive_driver_safety(drive_idx, allowed_drivers)
+        != maint_primitives::StorageDriverSafety::Allowed
+    {
+        return None;
+    }
     #[repr(C)]
     struct NvmeLogQuery {
         query_prefix: [u32; 2], // PropertyId, QueryType matching STORAGE_PROPERTY_QUERY up to AdditionalParameters
@@ -392,9 +410,15 @@ pub fn probe_nvme_smart_ioctl_by_drive(drive_idx: u32) -> Option<NvmeSmartHealth
 }
 
 /// Primary sub-millisecond NVMe/disk thermal probe using `IOCTL_STORAGE_QUERY_PROPERTY`
-/// (`StorageDeviceTemperatureProperty = 49`) over `\\.\PhysicalDrive0..7` (no WMI overhead).
+/// (`StorageDeviceTemperatureProperty = 49`) over safe inbox-driver disks (no WMI overhead).
 #[must_use]
 pub fn probe_nvme_temp_ioctl() -> Option<i64> {
+    probe_nvme_temp_ioctl_with_allowlist(crate::storage_safety::DEFAULT_ALLOWED_TEMP_DRIVERS)
+}
+
+/// Config-driven variant of [`probe_nvme_temp_ioctl`] enforcing `allowed_drivers`.
+#[must_use]
+pub fn probe_nvme_temp_ioctl_with_allowlist(allowed_drivers: &[&str]) -> Option<i64> {
     #[repr(C)]
     struct StoragePropertyQueryTempRaw {
         property_id: u32,
@@ -433,6 +457,12 @@ pub fn probe_nvme_temp_ioctl() -> Option<i64> {
             continue;
         }
         consecutive_absent = 0;
+        if crate::storage_safety::query_drive_driver_safety(idx, allowed_drivers)
+            != maint_primitives::StorageDriverSafety::Allowed
+        {
+            crate::handles::close_raw_handle(h);
+            continue;
+        }
         let mut buf = [0u8; 512];
         let mut ret = 0u32;
         // SAFETY: valid query & output byte buffer matching `STORAGE_TEMPERATURE_DATA_DESCRIPTOR`.
@@ -468,9 +498,22 @@ pub fn probe_nvme_temp_ioctl() -> Option<i64> {
 }
 
 /// Query maximum physical disk temperature (Celsius) with a bounded TTL cache:
-/// tries native `IOCTL_STORAGE_QUERY_PROPERTY` first (<1 ms) and falls back to WMI only when IOCTL yields `None`.
+/// tries native `IOCTL_STORAGE_QUERY_PROPERTY` first (<1 ms) guarded by the neutral inbox driver allowlist
+/// and falls back to WMI only when IOCTL yields `None`.
 #[must_use]
 pub fn query_max_nvme_temp_c_cached(ttl_sec: f64) -> Option<i64> {
+    query_max_nvme_temp_c_cached_with_allowlist(
+        ttl_sec,
+        crate::storage_safety::DEFAULT_ALLOWED_TEMP_DRIVERS,
+    )
+}
+
+/// Config-driven variant of [`query_max_nvme_temp_c_cached`] enforcing `allowed_drivers`.
+#[must_use]
+pub fn query_max_nvme_temp_c_cached_with_allowlist(
+    ttl_sec: f64,
+    allowed_drivers: &[&str],
+) -> Option<i64> {
     let cache = NVME_TEMP_CACHE.get_or_init(|| RwLock::new(None));
     let ttl = Duration::from_secs_f64(ttl_sec.clamp(0.0, 300.0));
     if ttl > Duration::ZERO
@@ -490,12 +533,12 @@ pub fn query_max_nvme_temp_c_cached(ttl_sec: f64) -> Option<i64> {
         return val;
     }
     #[cfg(feature = "win32-admin-com")]
-    let max_t = probe_nvme_temp_ioctl().or_else(|| {
+    let max_t = probe_nvme_temp_ioctl_with_allowlist(allowed_drivers).or_else(|| {
         let disks = query_physical_disks_health();
         disks.iter().filter_map(|d| d.temperature_c).max()
     });
     #[cfg(not(feature = "win32-admin-com"))]
-    let max_t = probe_nvme_temp_ioctl();
+    let max_t = probe_nvme_temp_ioctl_with_allowlist(allowed_drivers);
     if let Ok(mut guard) = cache.write() {
         *guard = Some((Instant::now(), max_t));
     }

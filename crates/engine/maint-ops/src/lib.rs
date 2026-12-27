@@ -11,6 +11,7 @@ pub mod config_doctor;
 #[cfg(windows)]
 pub mod deploy;
 pub mod governance_gate;
+pub mod handle_scan_entry;
 pub mod manual;
 pub mod mcp;
 pub mod net_stacks;

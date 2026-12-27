@@ -22,8 +22,11 @@ use protocol::{
 };
 
 pub fn run_cli_entrypoint() -> i32 {
-    maint_ops::services::init_host_runtime();
     let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("--internal-handle-scan") {
+        return maint_ops::handle_scan_entry::run_internal_handle_scan_stdio();
+    }
+    maint_ops::services::init_host_runtime();
     let pre_wants_json = args_want_json(&raw_args);
     let pre_wants_stream = args_want_stream(&raw_args);
     let cli = Box::new(match Cli::try_parse_from(&raw_args) {
