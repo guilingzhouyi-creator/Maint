@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-12-27
+
+### Added
+- `maint-win32`、`maint-core`、`maint-primitives` 与 `maintd-user`：新增可选 `maintd-user/gzip-logs`、`maint-win32/parallel-walk` 特性门控（将 `crossbeam-deque` 隔离出精简守护进程）、单调 `disk_interface_generation` PnP 脏标记门控、`SystemBasicProcessInformation(252)` 轻量进程匹配快路径、`query_process_is_frozen` 冻结进程跳过、`query_gpu_power_states` 休眠 dGPU 跳过、`PcwCpuFreqSampler` 直读 CPU 有效频率接入 `PdhSampler` 及 `ByteBufferPool` 接入 `WindowedShrinkTracker`。
+
+### Fixed
+- `maint-core`、`maint-bus`、`maint-observe`、`maint-win32`、`maintd-user` 与 `maintd-sys`：彻底修复 `invalidate_aux_config_caches` 的 10s 热重载自我驱逐死循环、为异步摘要刷新补齐内存态 `last_digest_refresh` 限频（`force = false`）、修复 `raw_ledger` 对 `runtime-trend.jsonl` 的 `systemFreeGb`/`devFreeGb` 字段名错配、缓存动态 Windows TZ 键与 `IANA -> Windows TZ` 映射、修复无 `gzip-logs` 时 `.pending` 分片泄漏（并自动排空历史 `.pending`）、将 GeoIP 完成唤醒拆至匿名 `geo_done_ev`（256 KiB 栈）、对 `maintd-sys` 的 `dirty_hit` 快照 30s 节流，并消除 `sample_pdh_and_proc_window` 第 3 次 NT 进程扫描。
+
+### Performance
+- `maint-primitives`、`maint-core`、`maint-sessions`、`maint-observe`、`maint-remediate`、`maint-ops` 与 `maint-cli`：引入零依赖 `compact_de`（`compact_json_struct!` 错误归因外提）覆盖 36+ 配置/规则/日志结构体，手写直解 7 个内部标签枚举（清除 `serde::private::de::content`），折叠 5 元泛型摘要信封，将 `OtlpRawLogRow` 并入 `MaintLogRow`，以借用 `#[derive(Serialize)]` DTO 替代报告 `json!()` 宏，清除 5 处整配置深拷贝，将 `scoped_dir` 合并进 `clean_a1_temp` 单遍扫描，改为 8–16 KiB 有界头读取，并新增 `write_json_atomic_no_sync` 用于可重建守护状态快照。
+
 ## [5.1.1] - 2026-12-22
 
 ### Fixed

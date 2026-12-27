@@ -13,7 +13,8 @@ bench = false
 workspace = true
 
 [features]
-default = ["win32-admin-com", "win32-tasks", "win32-firewall"]
+default = ["win32-admin-com", "win32-tasks", "win32-firewall", "parallel-walk"]
+parallel-walk = ["dep:crossbeam-deque"]
 mimalloc-purge = ["dep:mimalloc"]
 win32-admin-com = [
     "dep:windows",
@@ -40,7 +41,7 @@ win32-firewall = [
 [dependencies]
 maint-primitives = { workspace = true, features = ["std"] }
 maint-core.workspace = true
-crossbeam-deque.workspace = true
+crossbeam-deque = { workspace = true, optional = true }
 libloading.workspace = true
 mimalloc = { workspace = true, optional = true }
 serde.workspace = true

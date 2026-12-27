@@ -5,7 +5,6 @@ use maint_core::rules::{eval_versioned_subdirs, resolve_origin_path};
 use maint_core::{FastHashSet, HostPathEnv, RegisteredRuleSpec, RuleMatcherSpec};
 use maint_observe::clean_catalog::discover_rustup_tmp_roots_with_env;
 use maint_win32::os_env::run_command_bounded;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
@@ -152,19 +151,4 @@ pub(super) fn clean_b4_agent_rules(ctx: &mut CleanRunCtx<'_>) {
         ctx.dry_run,
         "storage.workspace_caches",
     );
-}
-
-pub(super) fn clean_a15_scoped_dirs(ctx: &mut CleanRunCtx<'_>) {
-    if let Ok(entries) = fs::read_dir(ctx.temp_dir) {
-        for ent in entries.flatten() {
-            let name_os = ent.file_name();
-            let nm = name_os.to_str().unwrap_or("");
-            if nm.starts_with("scoped_dir") && ent.file_type().is_ok_and(|t| t.is_dir()) {
-                let p = ent.path();
-                if !is_dir_locked(&p) {
-                    ctx.remove_safe("os.user_temp", &p, false);
-                }
-            }
-        }
-    }
 }
