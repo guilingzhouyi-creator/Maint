@@ -3,8 +3,9 @@
 use os_abi::boot_handoff::{ELF_PF_W, ELF_PF_X, ElfSegmentDesc, validate_elf_wx_segments};
 use os_abi::codec::{read_u16_le, read_u32_le, read_u64_le};
 use os_abi::constants::{
-    ABI_PAGE_BYTES_U64, KERN_DRV_BLK_BASE_VA, KERN_DRV_BLK_STACK_GUARD_VA, KERN_HIGHER_HALF_MIN,
-    KERN_RING1_SYSD_BASE_VA, KERN_USER_CONSOLE_BASE_VA, USER_LOWER_HALF_MAX,
+    ABI_PAGE_BYTES_U64, KERN_DAEMON_MAX_END_VA, KERN_DAEMON_MIN_BASE_VA, KERN_DRV_BLK_BASE_VA,
+    KERN_DRV_BLK_STACK_GUARD_VA, KERN_HIGHER_HALF_MIN, KERN_RING1_SYSD_BASE_VA,
+    KERN_USER_CONSOLE_BASE_VA, USER_LOWER_HALF_MAX,
 };
 use os_abi::error::KernelErrorCode;
 
@@ -42,6 +43,12 @@ pub fn parse_and_validate_user_elf64(raw: &[u8]) -> Result<Elf64ParsedImage, Ker
 /// Parse raw isolated CPL3 block driver ELF64 bytes (`\EFI\OS\BLKDRV.ELF`) with strict W^X bounds.
 pub fn parse_and_validate_blkdrv_elf64(raw: &[u8]) -> Result<Elf64ParsedImage, KernelErrorCode> {
     parse_and_validate_elf64_range(raw, KERN_DRV_BLK_BASE_VA, KERN_DRV_BLK_STACK_GUARD_VA)
+}
+
+/// Parse raw isolated Ring 1 `SystemDaemon` ELF64 bytes (`STORAGED`/`LOGD`/`COMPD`) enforcing
+/// the dedicated `[KERN_DAEMON_MIN_BASE_VA, KERN_DAEMON_MAX_END_VA)` virtual window.
+pub fn parse_and_validate_daemon_elf64(raw: &[u8]) -> Result<Elf64ParsedImage, KernelErrorCode> {
+    parse_and_validate_elf64_range(raw, KERN_DAEMON_MIN_BASE_VA, KERN_DAEMON_MAX_END_VA)
 }
 
 #[inline(never)]

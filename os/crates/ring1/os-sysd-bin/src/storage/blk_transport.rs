@@ -153,7 +153,7 @@ impl<'a> IsolatedBlkDrvPort<'a> {
             return Err(KernelErrorCode::InvalidLength);
         }
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq = self.next_seq.wrapping_add(1);
         let epoch = self.grant_epoch;
         self.portal.with_regions(|r| {
             let Some((hdr, data)) = r.blkdrv_shm else {
@@ -163,7 +163,7 @@ impl<'a> IsolatedBlkDrvPort<'a> {
                 if src.len() > data.len() {
                     return Err(KernelErrorCode::InvalidLength);
                 }
-                data[..src.len()].copy_from_slice(src);
+                os_abi::codec::write_bytes(data, 0, src);
             }
             hdr.req_op = op;
             hdr.req_lba = lba;
@@ -194,7 +194,9 @@ impl<'a> IsolatedBlkDrvPort<'a> {
                 if dst.len() > data.len() {
                     return Err(KernelErrorCode::InvalidLength);
                 }
-                dst.copy_from_slice(&data[..dst.len()]);
+                if let Some(src_slice) = data.get(..dst.len()) {
+                    os_abi::codec::write_bytes(dst, 0, src_slice);
+                }
             }
             Ok(0)
         })
@@ -266,8 +268,9 @@ pub fn probe_and_seed_online_volumes(
                 &mut blk,
                 crate::storage::state::CATALOG_JOURNAL_OBJ_ID,
                 &mut jbuf,
-            ) {
-                let _ = storage.catalog.deserialize_journal(&jbuf[..jn]);
+            ) && let Some(s) = jbuf.get(..jn)
+            {
+                let _ = storage.catalog.deserialize_journal(s);
             }
             (Some(rep), DiskMediaState::Recovered)
         }
@@ -287,7 +290,7 @@ pub fn probe_and_seed_online_volumes(
         }
         Err(_) => (None, DiskMediaState::CorruptOrIoError),
     };
-    let sb_gen = report.map_or(0u32, |rep| (rep.recovered_records as u32).saturating_add(1));
+    let sb_gen = report.map_or(0u32, |rep| (rep.recovered_records as u32).wrapping_add(1));
     storage.blk_handle = BlkDrvHandle {
         attached: true,
         media_state,
@@ -374,7 +377,7 @@ pub fn load_system_settings(
         os_abi::system_settings::SYSTEM_SETTINGS_OBJ_ID,
         &mut raw,
     )?;
-    os_abi::system_settings::SystemSettingsBlob::decode_bytes(&raw[..n]).ok()
+    os_abi::system_settings::SystemSettingsBlob::decode_bytes(raw.get(..n)?).ok()
 }
 pub fn persist_system_settings(
     portal: &mut Ring1PortalView,

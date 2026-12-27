@@ -23,7 +23,7 @@ pub fn write_com1_u64(key: &[u8], mut val: u64, hex_nibbles: u8) {
         let min_n = usize::from(hex_nibbles).min(16);
         while n < min_n {
             let d = (val & 0xF) as u8;
-            digits[15 - n] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
+            digits[15 - (n & 15)] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
             val >>= 4;
             n += 1;
         }
@@ -38,7 +38,9 @@ pub fn write_com1_u64(key: &[u8], mut val: u64, hex_nibbles: u8) {
             }
         }
     }
-    write_com1_bytes(&digits[16 - n.min(16)..]);
+    if let Some(s) = digits.get(16usize.saturating_sub(n)..) {
+        write_com1_bytes(s);
+    }
 }
 
 #[cold]
@@ -93,6 +95,7 @@ pub const fn pack_r0_diag(sub: u16, err: u16, pid: u16, slot: u8, sev: u8) -> u6
 /// Build, commit, and emit a structured CPL3 fault diagnostic (driver crash or Ring 2 exception),
 /// plus a deterministic `RESCUE_PT` X-Ray line (`cr3 pte`) on `#PF` for AI-agent triage.
 #[cold]
+#[inline(never)]
 pub fn publish_cpl3_fault_diag(
     is_driver: bool,
     percpu: &os_arch_x86_64::cpu::PerCpuArea,
@@ -257,16 +260,6 @@ pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
 }
 
 #[inline(always)]
-pub fn record_proc_exited(dom: u32, pid: u16, reason: u32) {
-    crate::ipc::portal_bridge::push_domain_upcall(
-        os_abi::upcall_abi::KernelUpcallKind::ProcExited,
-        dom,
-        pid,
-        reason,
-    );
-}
-
-#[inline(always)]
 pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
     crate::ipc::portal_bridge::push_domain_upcall(
         os_abi::upcall_abi::KernelUpcallKind::SecurityViolation,
@@ -282,8 +275,8 @@ pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
 #[cold]
 #[inline(always)]
 pub(crate) fn pin_client_channel_and_anchor(
-    channels: &mut os_tcb::ipc::PinnedChannelTable<8>,
-    anchors: &mut os_tcb::ipc::TerminalLifecycleAnchorTable<8>,
+    channels: &mut os_tcb::ipc::PinnedChannelTable<16>,
+    anchors: &mut os_tcb::ipc::TerminalLifecycleAnchorTable<16>,
     hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
     focus_generation: u64,
     broker_realm: os_abi::operation_abi::ProcessRealm,

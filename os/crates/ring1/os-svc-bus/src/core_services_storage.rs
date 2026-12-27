@@ -29,11 +29,11 @@ pub(crate) const P_DEV_OPT: &[ParamDef] = &[param_spec(1, "device-id", T::U16, B
 pub(crate) const P_JOB_CANCEL: &[ParamDef] =
     &[param_spec(1, "job-id", T::U64, REQ | BND, 1, u64::MAX)];
 
-pub(crate) const fn pack_value_hints(
+pub(crate) const fn pack_value_hints_into(
     params: &mut [IdlParamSpec],
+    pool: &mut [u8; IDL_VALUE_HINTS_POOL_BYTES],
     packed: &str,
-) -> [u8; IDL_VALUE_HINTS_POOL_BYTES] {
-    let mut pool = [0u8; IDL_VALUE_HINTS_POOL_BYTES];
+) {
     let raw = packed.as_bytes();
     let mut pos = 0usize;
     let mut off = 0usize;
@@ -65,6 +65,14 @@ pub(crate) const fn pack_value_hints(
             }
         }
     }
+}
+
+pub(crate) const fn pack_value_hints(
+    params: &mut [IdlParamSpec],
+    packed: &str,
+) -> [u8; IDL_VALUE_HINTS_POOL_BYTES] {
+    let mut pool = [0u8; IDL_VALUE_HINTS_POOL_BYTES];
+    pack_value_hints_into(params, &mut pool, packed);
     pool
 }
 

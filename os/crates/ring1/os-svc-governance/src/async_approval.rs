@@ -141,7 +141,7 @@ impl<const N: usize> PendingAsyncApprovalQueue<N> {
         let mut n = 0u16;
         for e in &self.entries {
             if e.state == AsyncApprovalState::Pending {
-                n = n.saturating_add(1);
+                n = n.wrapping_add(1);
             }
         }
         n
@@ -188,7 +188,7 @@ impl<const N: usize> PendingAsyncApprovalQueue<N> {
             })
             .ok_or(KernelErrorCode::ApprovalQueueFull)?;
 
-        self.next_id = self.next_id.saturating_add(1).max(1);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
         let mut buf = [0u8; 40];
         let slen = summary.len().min(buf.len());
@@ -214,7 +214,7 @@ impl<const N: usize> PendingAsyncApprovalQueue<N> {
             summary_len: slen as u8,
             summary: buf,
         };
-        self.enqueued_total = self.enqueued_total.saturating_add(1);
+        self.enqueued_total = self.enqueued_total.wrapping_add(1);
         Ok(id)
     }
 
@@ -246,14 +246,14 @@ impl<const N: usize> PendingAsyncApprovalQueue<N> {
             if policy_drifted || obj_drifted {
                 entry.state = AsyncApprovalState::StaleConflict;
                 entry.decided_tick = now_tick;
-                self.stale_rejected_total = self.stale_rejected_total.saturating_add(1);
+                self.stale_rejected_total = self.stale_rejected_total.wrapping_add(1);
                 return Err(KernelErrorCode::ApprovalConflict);
             }
             entry.state = AsyncApprovalState::Approved;
-            self.approved_total = self.approved_total.saturating_add(1);
+            self.approved_total = self.approved_total.wrapping_add(1);
         } else {
             entry.state = AsyncApprovalState::Denied;
-            self.denied_total = self.denied_total.saturating_add(1);
+            self.denied_total = self.denied_total.wrapping_add(1);
         }
         entry.decided_tick = now_tick;
         Ok(AsyncApprovalDecision {

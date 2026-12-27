@@ -10,7 +10,9 @@
 use core::ops::{Deref, DerefMut};
 
 use os_abi::compositor_abi::InitUserProcessDesc;
-use os_abi::console_shm::{SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_RING2_FAULTED};
+use os_abi::console_shm::{
+    SYSD_WAKE_DAEMON_FAULT, SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_RING2_FAULTED,
+};
 use os_abi::constants::{
     KERN_TAG_KERNEL_DRIVER_FAULT_CONTAINED, KERN_TAG_KERNEL_RING2_ESCALATION_BLOCKED,
     KERN_TAG_KERNEL_RING2_FAULT_RECOVERED, KERN_USER_RFLAGS_IRQ_ENABLED,
@@ -150,7 +152,8 @@ impl<const N: usize> Cpl3ProcessTable<N> {
 #[cold]
 #[inline(never)]
 pub fn write_initial_user_frame(dst: &mut TrapFrame, meta: &ProcessSlotCold) {
-    *dst = TrapFrame::ZERO;
+    // SAFETY: `TrapFrame` is `#[repr(C)]` plain integer registers; all-zeros matches `TrapFrame::ZERO`.
+    unsafe { core::ptr::write_bytes(dst, 0, 1) };
     dst.rdi = meta.shm_portal_vaddr;
     dst.vector = TRAP_VECTOR_SYSCALL_SWITCH;
     dst.rip = meta.entry_vaddr;
@@ -239,26 +242,36 @@ pub(crate) fn contain_cpl3_fault_inner(
         0
     };
     let fault_cr2 = cr2;
-    st.cold[active].fault_count = st.cold[active].fault_count.saturating_add(1);
-    let is_drv = st.is_driver_slot(active) && percpu.active_realm == ProcessRealm::DriverHost as u8;
-    let is_usr = st.is_user_workload_slot(active)
-        && os_tcb::sched::is_user_workload_realm(percpu.active_realm);
-    if !is_drv && !is_usr {
+    st.cold[active].fault_count = st.cold[active].fault_count.wrapping_add(1);
+    let realm = percpu.active_realm;
+    let is_drv = realm == ProcessRealm::DriverHost as u8;
+    let is_daemon = realm == ProcessRealm::SystemDaemon as u8;
+    let is_usr = os_tcb::sched::is_user_workload_realm(realm);
+    if !is_drv && !is_daemon && !is_usr {
         return false;
     }
-    crate::ipc::rescue_io::publish_cpl3_fault_diag(is_drv, percpu, active, frame, fault_cr2);
-    let (wake, tag) = if is_drv {
-        crate::drivers::driver_slots::crash_driver_slot(st, active, frame.vector as u32);
+    crate::ipc::rescue_io::publish_cpl3_fault_diag(
+        is_drv || is_daemon,
+        percpu,
+        active,
+        frame,
+        fault_cr2,
+    );
+    let (wake, tag) = if is_drv || is_daemon {
+        let w = if is_drv {
+            crate::drivers::driver_slots::crash_driver_slot(st, active, frame.vector as u32);
+            SYSD_WAKE_DRIVER_FAULT
+        } else {
+            st.record_slot_fault(active, true);
+            SYSD_WAKE_DAEMON_FAULT
+        };
         crate::proc::waitset::clear_slot(active);
         crate::ipc::portal_bridge::record_driver_fault(
             percpu.active_domain_id,
             percpu.active_pid,
             frame.vector as u32,
         );
-        (
-            SYSD_WAKE_DRIVER_FAULT,
-            KERN_TAG_KERNEL_DRIVER_FAULT_CONTAINED,
-        )
+        (w, KERN_TAG_KERNEL_DRIVER_FAULT_CONTAINED)
     } else {
         release_user_slot_ephemeral(st, active, percpu.active_pid);
         st.reset_slot_frame(active, ProcessSlotState::Runnable);

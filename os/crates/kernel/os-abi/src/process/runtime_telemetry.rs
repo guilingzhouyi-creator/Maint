@@ -204,11 +204,11 @@ impl KernelRuntimeTelemetry {
         odd
     }
 
+    #[cold]
     #[inline(never)]
     pub fn store_words(&self, start: usize, vals: &[u64]) {
-        let n = vals.len().min(31usize.saturating_sub(start));
         let mut i = 0usize;
-        while i < n {
+        while i < vals.len() && start + i < 31 {
             self.words[start + i].store(vals[i], Ordering::Relaxed);
             i += 1;
         }

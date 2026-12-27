@@ -168,7 +168,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
                 .saturating_add(add_phys)
                 .saturating_sub(sub_phys);
             if bump_ver {
-                self.entries[p_idx].version = self.entries[p_idx].version.saturating_add(1);
+                self.entries[p_idx].version = self.entries[p_idx].version.wrapping_add(1);
             }
             cur = self.entries[p_idx].parent_id;
         }
@@ -331,7 +331,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         }
         let slot = self.alloc_slot().ok_or(KernelErrorCode::QuotaExceeded)?;
         let eid = self.next_entry_id;
-        self.next_entry_id = self.next_entry_id.saturating_add(1);
+        self.next_entry_id = self.next_entry_id.wrapping_add(1);
         let mut entry = StorageDirEntry {
             entry_id: eid,
             parent_id,
@@ -354,7 +354,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         self.subtree_logical_bytes[slot] = logical_bytes;
         self.subtree_physical_bytes[slot] = physical_bytes;
         self.propagate_ancestors(parent_id, logical_bytes, 0, physical_bytes, 0, true);
-        self.catalog_epoch = self.catalog_epoch.saturating_add(1);
+        self.catalog_epoch = self.catalog_epoch.wrapping_add(1);
         Ok(eid)
     }
 
@@ -375,8 +375,8 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         }
         self.entries[idx].set_name(new_name);
         self.entries[idx].modified_tick = now_tick;
-        self.entries[idx].version = self.entries[idx].version.saturating_add(1);
-        self.catalog_epoch = self.catalog_epoch.saturating_add(1);
+        self.entries[idx].version = self.entries[idx].version.wrapping_add(1);
+        self.catalog_epoch = self.catalog_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -394,7 +394,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         let (old_lb, old_pb, parent_id) = (e.logical_bytes, e.physical_bytes, e.parent_id);
         (e.logical_bytes, e.physical_bytes, e.modified_tick) =
             (logical_bytes, physical_bytes, now_tick);
-        e.version = version.max(e.version.saturating_add(1));
+        e.version = version.max(e.version.wrapping_add(1));
         let (add_l, sub_l) = (
             logical_bytes.saturating_sub(old_lb),
             old_lb.saturating_sub(logical_bytes),
@@ -410,7 +410,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             .saturating_add(add_p)
             .saturating_sub(sub_p);
         self.propagate_ancestors(parent_id, add_l, sub_l, add_p, sub_p, true);
-        self.catalog_epoch = self.catalog_epoch.saturating_add(1);
+        self.catalog_epoch = self.catalog_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -441,7 +441,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         self.entries[idx].modified_tick = now_tick;
         self.quarantine_mask[idx >> 6] |= 1u64 << (idx & 63);
         self.propagate_ancestors(parent_id, 0, slb, 0, spb, true);
-        self.catalog_epoch = self.catalog_epoch.saturating_add(1);
+        self.catalog_epoch = self.catalog_epoch.wrapping_add(1);
         Ok(entry_id)
     }
 
@@ -470,7 +470,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             self.subtree_physical_bytes[idx],
         );
         self.propagate_ancestors(parent_id, slb, 0, spb, 0, true);
-        self.catalog_epoch = self.catalog_epoch.saturating_add(1);
+        self.catalog_epoch = self.catalog_epoch.wrapping_add(1);
         Ok(())
     }
 }

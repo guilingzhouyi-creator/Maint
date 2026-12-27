@@ -6,10 +6,10 @@ use crate::codec::{
     write_bytes,
 };
 use crate::constants::{
-    ABI_BOOT_MAGIC, ABI_FW_ATTEST_MAGIC, ABI_PAGE_SHIFT_1G, ABI_PAGE_SHIFT_2M, ABI_PAGE_SHIFT_4K,
-    ABI_PAGE_SHIFT_64K, ABI_VERSION, KERN_ARCH_AARCH64, KERN_ARCH_RISCV64, KERN_ARCH_X86_64,
-    KERN_BOOT_FLAG_ALL, KERN_BOOT_FLAG_STRICT_ABI, KERN_BOOT_FLAG_ZERO_PTY,
-    KERN_FW_ATTEST_FLAG_ALL, KERN_HW_CAP_ALL,
+    ABI_BOOT_MAGIC, ABI_FW_ATTEST_MAGIC, ABI_PAGE_BYTES_U64, ABI_PAGE_SHIFT_1G, ABI_PAGE_SHIFT_2M,
+    ABI_PAGE_SHIFT_4K, ABI_PAGE_SHIFT_64K, ABI_VERSION, KERN_ARCH_AARCH64, KERN_ARCH_RISCV64,
+    KERN_ARCH_X86_64, KERN_BOOT_FLAG_ALL, KERN_BOOT_FLAG_HAS_EXT_CATALOG,
+    KERN_BOOT_FLAG_STRICT_ABI, KERN_BOOT_FLAG_ZERO_PTY, KERN_FW_ATTEST_FLAG_ALL, KERN_HW_CAP_ALL,
 };
 use crate::error::KernelErrorCode;
 pub use crate::topology::HwTopologyDesc;
@@ -339,6 +339,48 @@ impl KernelBootInfo {
         h.finish()
     }
 
+    /// Encode external read-only boot catalog physical address + metadata into `reserved3_tail`
+    /// (`[0..8]=phys`, `[8]=max_pages`, `[9]=protocol_ver`, `[10..12]=flags`) and set
+    /// `KERN_BOOT_FLAG_HAS_EXT_CATALOG` without growing `KernelBootInfo` (`192 B`).
+    pub const fn set_ext_catalog_desc(
+        &mut self,
+        phys: u64,
+        max_pages: u8,
+        protocol_ver: u8,
+        flags: u16,
+    ) {
+        let p = phys.to_le_bytes();
+        let f = flags.to_le_bytes();
+        self.reserved3_tail = [
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+            p[4],
+            p[5],
+            p[6],
+            p[7],
+            max_pages,
+            protocol_ver,
+            f[0],
+            f[1],
+        ];
+        self.boot_flags |= KERN_BOOT_FLAG_HAS_EXT_CATALOG;
+    }
+
+    /// Decode `(ext_catalog_phys, max_pages, protocol_ver, flags)` when `HAS_EXT_CATALOG` is set.
+    #[inline]
+    #[must_use]
+    pub const fn ext_catalog_desc(&self) -> Option<(u64, u8, u8, u16)> {
+        if (self.boot_flags & KERN_BOOT_FLAG_HAS_EXT_CATALOG) == 0 {
+            return None;
+        }
+        let t = self.reserved3_tail;
+        let phys = u64::from_le_bytes([t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]]);
+        let flags = u16::from_le_bytes([t[10], t[11]]);
+        Some((phys, t[8], t[9], flags))
+    }
+
     #[cold]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_BOOT_MAGIC {
@@ -370,12 +412,25 @@ impl KernelBootInfo {
         {
             return Err(KernelErrorCode::InvalidPolicy);
         }
-        if self.reserved0 != 0
-            || self.reserved1 != 0
-            || self.reserved2 != 0
-            || self.reserved3_tail.iter().any(|b| *b != 0)
-            || self.reserved4 != 0
+        if self.reserved0 != 0 || self.reserved1 != 0 || self.reserved2 != 0 || self.reserved4 != 0
         {
+            return Err(KernelErrorCode::ReservedNonZero);
+        }
+        if let Some((ext_phys, max_pages, proto_ver, ext_flags)) = self.ext_catalog_desc() {
+            if ext_phys == 0
+                || !ext_phys.is_multiple_of(ABI_PAGE_BYTES_U64)
+                || max_pages == 0
+                || usize::from(max_pages) > crate::boot_image_catalog::EXT_CATALOG_MAX_PAGES
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if proto_ver != crate::boot_image_catalog::EXT_CATALOG_PROTO_V1 as u8 {
+                return Err(KernelErrorCode::UnsupportedVersion);
+            }
+            if ext_flags != 0 {
+                return Err(KernelErrorCode::UnknownFlag);
+            }
+        } else if self.reserved3_tail.iter().any(|b| *b != 0) {
             return Err(KernelErrorCode::ReservedNonZero);
         }
         if (self.boot_flags & crate::constants::KERN_BOOT_FLAG_HAS_FRAMEBUFFER) != 0

@@ -175,26 +175,19 @@ pub(crate) unsafe fn build_isolated_cpl3_desc<S: PageFrameSink>(
         ctx.kernel_entry_vaddr,
         KERN_KERNEL_STACK_GUARD_VA,
     )?;
-    if lookup_leaf_pte(sink, pml4_phys, layout.stack_guard_va)?.is_some() {
-        return Err(KernelErrorCode::PermissionDenied);
-    }
-    if !layout.map_ring1_private
-        && (lookup_leaf_pte(sink, pml4_phys, KERN_RING1_PRIVATE_VA)?.is_some()
-            || lookup_leaf_pte(sink, pml4_phys, KERN_RING1_SYSD_BASE_VA)?.is_some())
-    {
-        return Err(KernelErrorCode::PermissionDenied);
-    }
-    if !layout.map_blkdrv_shm
-        && (lookup_leaf_pte(sink, pml4_phys, KERN_DRV_BLK_SHM_VA)?.is_some()
-            || lookup_leaf_pte(sink, pml4_phys, KERN_DRV_BLK_BASE_VA)?.is_some())
-    {
-        return Err(KernelErrorCode::PermissionDenied);
-    }
-    if !layout.map_console_shm
-        && (lookup_leaf_pte(sink, pml4_phys, KERN_USER_CONSOLE_SHM_VA)?.is_some()
-            || lookup_leaf_pte(sink, pml4_phys, KERN_USER_CONSOLE_BASE_VA)?.is_some())
-    {
-        return Err(KernelErrorCode::PermissionDenied);
+    let forbidden = [
+        (true, layout.stack_guard_va),
+        (!layout.map_ring1_private, KERN_RING1_PRIVATE_VA),
+        (!layout.map_ring1_private, KERN_RING1_SYSD_BASE_VA),
+        (!layout.map_blkdrv_shm, KERN_DRV_BLK_SHM_VA),
+        (!layout.map_blkdrv_shm, KERN_DRV_BLK_BASE_VA),
+        (!layout.map_console_shm, KERN_USER_CONSOLE_SHM_VA),
+        (!layout.map_console_shm, KERN_USER_CONSOLE_BASE_VA),
+    ];
+    for &(must_unmap, va) in &forbidden {
+        if must_unmap && lookup_leaf_pte(sink, pml4_phys, va)?.is_some() {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
     }
     if layout.map_console_shm {
         let is_ring1 = layout.realm == ProcessRealm::GovernanceControl;

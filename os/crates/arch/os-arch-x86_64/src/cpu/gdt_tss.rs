@@ -102,7 +102,32 @@ pub const GDT_DESC_KERNEL_DS: u64 = 0x00CF_9200_0000_FFFF;
 pub const GDT_DESC_USER_DS: u64 = 0x00CF_F200_0000_FFFF;
 pub const GDT_DESC_USER_CS: u64 = 0x00AF_FA00_0000_FFFF;
 
+static GDT_STATIC_HEAD: [u64; 5] = [
+    0,
+    GDT_DESC_KERNEL_CS,
+    GDT_DESC_KERNEL_DS,
+    GDT_DESC_USER_DS,
+    GDT_DESC_USER_CS,
+];
+
 impl GdtTable {
+    /// Initialize a GDT in place from `.rodata` descriptor prefix + 64-bit TSS linear address.
+    #[cold]
+    pub fn init_for_tss_addr(&mut self, tss_addr: u64) {
+        let mut i = 0usize;
+        while i < 5 {
+            self.entries[i] = GDT_STATIC_HEAD[i];
+            i += 1;
+        }
+        let tss_limit = (core::mem::size_of::<Tss64>() - 1) as u64;
+        self.entries[5] = (tss_limit & 0xFFFF)
+            | ((tss_addr & 0x00FF_FFFF) << 16)
+            | (0x89u64 << 40)
+            | (((tss_limit >> 16) & 0x0F) << 48)
+            | (((tss_addr >> 24) & 0xFF) << 56);
+        self.entries[6] = tss_addr >> 32;
+    }
+
     /// Build a canonical 64-bit GDT embedding a known TSS linear address at compile time.
     #[must_use]
     pub const fn build_for_tss_addr(tss_addr: u64) -> Self {

@@ -92,10 +92,11 @@ impl ProcessSlotCold {
 #[inline]
 #[must_use]
 pub const fn realm_to_ring(realm: u8) -> u8 {
-    match ProcessRealm::from_u8(realm) {
-        Some(ProcessRealm::GovernanceControl | ProcessRealm::SystemDaemon) => 1,
-        Some(ProcessRealm::DriverHost) => 3,
-        _ => 2,
+    const LUT: [u8; 6] = [2, 1, 1, 3, 2, 2];
+    if (realm as usize) < 6 {
+        LUT[realm as usize]
+    } else {
+        2
     }
 }
 
@@ -136,15 +137,20 @@ pub const fn validate_cpl3_caller_realm(raw_realm: u8) -> Option<ProcessRealm> {
     }
 }
 
-/// True iff `realm` represents a non-kernel, non-driver user/service workload slot
-/// (`UserSession`, `UserApplication`, or `SystemDaemon`).
+/// True iff `realm` represents a Ring 2 interactive user workload slot (`UserSession` or `UserApplication`).
 #[inline]
 #[must_use]
 pub const fn is_user_workload_realm(raw_realm: u8) -> bool {
-    const USER_WORKLOAD_REALM_MASK: u8 = (1u8 << (ProcessRealm::SystemDaemon as u8))
-        | (1u8 << (ProcessRealm::UserSession as u8))
-        | (1u8 << (ProcessRealm::UserApplication as u8));
+    const USER_WORKLOAD_REALM_MASK: u8 =
+        (1u8 << (ProcessRealm::UserSession as u8)) | (1u8 << (ProcessRealm::UserApplication as u8));
     raw_realm < 8 && (USER_WORKLOAD_REALM_MASK & (1u8 << raw_realm)) != 0
+}
+
+/// True iff `realm` represents an isolated headless Ring 1 `SystemDaemon` (`LOGD`/`STORAGED`/`COMPD`).
+#[inline]
+#[must_use]
+pub const fn is_system_daemon_realm(raw_realm: u8) -> bool {
+    raw_realm == ProcessRealm::SystemDaemon as u8
 }
 
 /// Per-slot authoritative `ProcExitNotify` latch preventing slot reuse before supervisor ack
@@ -313,6 +319,8 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     }
 
     /// Stamp a human/diagnostic process label (`"DESKTOP.ELF"`, `"CONSOLE.ELF"`) into cold metadata.
+    #[cold]
+    #[inline(never)]
     pub fn set_slot_label(&mut self, slot_idx: usize, label: &[u8]) {
         if let Some(cold) = self.cold.get_mut(slot_idx) {
             cold.name = [0; 24];

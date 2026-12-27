@@ -62,10 +62,10 @@ impl PersistedLogRecord {
             u64::from(self.byte_len) | (u64::from(self.prev_crc32c) << 32),
         ];
         os_abi::process::kernel_diag::write_u64_words_le(&mut out, 0, &hdr_words);
-        out[48..80].copy_from_slice(&self.content_sha256);
-        out[80..92].copy_from_slice(&self.reserved0);
+        os_abi::codec::write_bytes(&mut out, 48, &self.content_sha256);
+        os_abi::codec::write_bytes(&mut out, 80, &self.reserved0);
         let crc = crc32c_abi(&out[..92]).to_le_bytes();
-        out[92..96].copy_from_slice(&crc);
+        os_abi::codec::write_bytes(&mut out, 92, &crc);
         out
     }
 
@@ -266,7 +266,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
 
         // 2. Seal & write hash-chained CommitLog record + FLUSH barrier.
         let digest = sha256(payload);
-        let next_epoch = self.gen_epoch.saturating_add(1);
+        let next_epoch = self.gen_epoch.wrapping_add(1);
         let slot_idx = self.log_count;
         let mut sealed = PersistedLogRecord {
             magic: COMMIT_LOG_REC_MAGIC,
@@ -296,8 +296,8 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         self.log_count += 1;
         self.gen_epoch = next_epoch;
         self.last_log_crc = sealed.crc32c;
-        self.live_physical_bytes = self.live_physical_bytes.saturating_add(padded_len as u64);
-        self.next_data_lba = data_lba.saturating_add(sectors_needed);
+        self.live_physical_bytes = self.live_physical_bytes.wrapping_add(padded_len as u64);
+        self.next_data_lba = data_lba.wrapping_add(sectors_needed);
 
         let mut prefix = [0u8; 16];
         os_abi::codec::write_bytes(&mut prefix, 0, &digest[..16]);
@@ -352,8 +352,8 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
             self.last_log_crc = rec.crc32c;
             self.live_physical_bytes = self
                 .live_physical_bytes
-                .saturating_add(sectors * (BLOCK_POOL_SECTOR_BYTES as u64));
-            let end_lba = rec.data_lba.saturating_add(sectors);
+                .wrapping_add(sectors * (BLOCK_POOL_SECTOR_BYTES as u64));
+            let end_lba = rec.data_lba.wrapping_add(sectors);
             if end_lba > self.next_data_lba {
                 self.next_data_lba = end_lba;
             }
@@ -393,7 +393,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         if !ct_eq(&actual, &rec.content_sha256) {
             return Err(KernelErrorCode::InvalidCrc);
         }
-        dst[..byte_len].copy_from_slice(&buf[..byte_len]);
+        os_abi::codec::write_bytes(dst, 0, &buf[..byte_len]);
         Ok(byte_len)
     }
 }

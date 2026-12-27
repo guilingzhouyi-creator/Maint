@@ -247,7 +247,10 @@ fn format_parent_bus<'a>(dev: &DeviceDesc, buf: &'a mut [u8; 16]) -> &'a str {
 
 fn format_vid_did(vid: u16, did: u16, buf: &mut [u8; 16]) -> &str {
     let _ = write_hex32_upper(buf, 0, (u32::from(vid) << 16) | u32::from(did));
-    buf.copy_within(4..8, 5);
+    buf[8] = buf[7];
+    buf[7] = buf[6];
+    buf[6] = buf[5];
+    buf[5] = buf[4];
     buf[4] = b':';
     str_from_fixed(buf, 9)
 }

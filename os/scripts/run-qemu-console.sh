@@ -29,9 +29,12 @@ EXPLORER_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-explorer-bi
 BLKDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-blkdrv-bin"
 INPUTDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-inputdrv-bin"
 GPUDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-gpudrv-bin"
+LOGD_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-logd-bin"
+STORAGED_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-storaged-bin"
+COMPD_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-compd-bin"
 
-if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${DESKTOP_ELF}" || ! -f "${EXPLORER_ELF}" || ! -f "${BLKDRV_ELF}" || ! -f "${INPUTDRV_ELF}" || ! -f "${GPUDRV_ELF}" ]]; then
-    echo "ERROR: Build all 9 release-baremetal artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-desktop-bin, os-explorer-bin, os-blkdrv-bin, os-inputdrv-bin, os-gpudrv-bin)." >&2
+if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${DESKTOP_ELF}" || ! -f "${EXPLORER_ELF}" || ! -f "${BLKDRV_ELF}" || ! -f "${INPUTDRV_ELF}" || ! -f "${GPUDRV_ELF}" || ! -f "${LOGD_ELF}" || ! -f "${STORAGED_ELF}" || ! -f "${COMPD_ELF}" ]]; then
+    echo "ERROR: Build all 12 release-baremetal artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-desktop-bin, os-explorer-bin, os-blkdrv-bin, os-inputdrv-bin, os-gpudrv-bin, os-logd-bin, os-storaged-bin, os-compd-bin)." >&2
     exit 1
 fi
 
@@ -40,6 +43,7 @@ stage_esp() {
     local boot_mode="$2"
     local include_blkdrv="${3:-no}"
     local target_res="${4:-}"
+    local include_daemons="${5:-no}"
     rm -rf "${esp_dir}"
     mkdir -p "${esp_dir}/EFI/BOOT" "${esp_dir}/EFI/OS"
     cp "${BOOT_EFI}" "${esp_dir}/EFI/BOOT/BOOTX64.EFI"
@@ -55,6 +59,11 @@ stage_esp() {
     fi
     if [[ -f "${EXPLORER_ELF}" ]]; then
         cp "${EXPLORER_ELF}" "${esp_dir}/EFI/OS/EXPLORER.ELF"
+    fi
+    if [[ "${include_daemons}" == "yes" ]]; then
+        cp "${LOGD_ELF}" "${esp_dir}/EFI/OS/LOGD.ELF"
+        cp "${STORAGED_ELF}" "${esp_dir}/EFI/OS/STORAGED.ELF"
+        cp "${COMPD_ELF}" "${esp_dir}/EFI/OS/COMPD.ELF"
     fi
     if [[ "${boot_mode}" == "INTERACTIVE" || "${boot_mode}" == "DESKTOP" ]]; then
         local prof="${OS_BOOT_PROFILE:-DEV}"
@@ -670,3 +679,73 @@ finally:
 PY
 python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M7}" --diagnose-hang --strict
 echo "[PASS] Mode 7 (Win11 Desktop Shell + Win+X 3-Item Menu + On-Demand Console GC + 2nd-Terminal Atomic Replace + TRACE_V2 Replay + T2 Halt exit=33)"
+
+# Mode 8: External Read-Only Boot Image Catalog (GEX2 >4 entries) + Isolated LOGD.ELF 5-Step Single-Writer Cutover
+ESP_M8="/tmp/nativeos-esp-ci-m8"
+LOG_M8="/tmp/nativeos-ci-m8.log"
+stage_esp "${ESP_M8}" "SELFCHECK" "no" "" "yes"
+set +e
+timeout 30 qemu-system-x86_64 \
+    -machine q35 -cpu max -m 256M -vga std -display none \
+    -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+    -drive format=raw,file="fat:rw:${ESP_M8}" \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -serial file:"${LOG_M8}" \
+    -no-reboot
+RC8=$?
+set -e
+echo "=== MODE 8 GEX2 + LOGD CUTOVER SERIAL LOG (rc=${RC8}) ==="
+cat "${LOG_M8}"
+if [[ "${RC8}" -ne 33 ]]; then
+    echo "FAIL: Mode 8 expected exit 33, got ${RC8}" >&2
+    exit 1
+fi
+for marker in \
+    "OS_BOOT_UEFI_H0_OK" \
+    "OS_KERNEL_DUAL_CPL3_LAUNCH" \
+    "OS_USER_CONSOLE_SELFCHECK_OK" \
+    "OS_KERNEL_LOOP_OK"; do
+    if ! grep -q "${marker}" "${LOG_M8}"; then
+        echo "FAIL: Mode 8 missing marker ${marker}" >&2
+        exit 1
+    fi
+done
+if grep -qE "OS_KERNEL_TRAP_UNHANDLED|RESCUE_EVT" "${LOG_M8}"; then
+    echo "FAIL: Mode 8 encountered unhandled kernel trap or RESCUE_EVT" >&2
+    exit 1
+fi
+python3 - "${SCRIPT_DIR}" "${LOG_M8}" <<'PY'
+import sys
+script_dir, log_path = sys.argv[1:3]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+    report = trace_replay.analyze_log(f.read())
+
+if report["anomaly_count"] != 0:
+    raise SystemExit(f"FAIL: Mode 8 trace_replay reported {report['anomaly_count']} anomalies: {report['anomalies']}")
+
+cutover_evts = [
+    e for e in report["events"]
+    if e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == 0xD006
+]
+if not cutover_evts:
+    raise SystemExit("FAIL: Mode 8 missing TRACE_V2 LOGD cutover completion event (code=0xD006)")
+
+ev = cutover_evts[0]
+new_gen = (ev["arg0"] >> 16) & 0xFFFF
+r1 = ev["arg0"] & 0xFFFF
+slot = (ev["arg1"] >> 16) & 0xFFFF
+r3 = ev["arg1"] & 0xFFFF
+if new_gen != 2 or r1 < 1 or r3 < 1 or slot < 1:
+    raise SystemExit(
+        f"FAIL: Mode 8 invalid LOGD cutover payload: new_gen={new_gen} r1={r1} slot={slot} r3={r3} ev={ev}"
+    )
+print(
+    f"[MODE 8 VERIFIED] GEX2 >4 templates staged + isolated LOGD.ELF 5-step cutover "
+    f"(slot={slot}, pid={ev['pid']}, new_gen={new_gen}, written={r1}, tail_digest_count={r3})"
+)
+PY
+python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M8}" --diagnose-hang --strict
+echo "[PASS] Mode 8 (GEX2 External RO Boot Catalog >4 Entries + Isolated LOGD.ELF 5-Step Single-Writer Cutover exit=33)"

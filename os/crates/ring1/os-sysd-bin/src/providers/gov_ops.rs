@@ -143,58 +143,76 @@ impl GovAsyncDiagQueryProvider<'_> {
             _ => st.trace_ring.recent_count(16),
         };
         out.reset_with_packed_columns(title.as_bytes(), DIAG_COLS);
-        for i in 0..total {
-            let (ru, tag, sub, err, site, cnt, det) = match src {
-                0 | 1 => {
-                    let s = if src == 1 {
-                        &st.persisted_diags[..p_cnt]
+        let logd_extra = usize::from(src == 4 && !st.logd_cutover.can_old_writer_commit());
+        for raw_i in 0..(total + logd_extra) {
+            let (ru, tag, sub, err, site, cnt, det) = if logd_extra != 0 && raw_i == 0 {
+                (
+                    1u8,
+                    sev_label(if st.logd_cutover.is_active_new_writer() {
+                        2
                     } else {
-                        st.sys_log.anomalies()
-                    };
-                    let Some(a) = s.get(i) else {
-                        continue;
-                    };
-                    (
-                        (a.subject_id >> 24) as u8,
-                        sev_label(a.severity),
-                        u64::from(a.subsystem_id),
-                        u64::from(a.err_code),
-                        a.site_hash,
-                        u64::from(a.repeat_count),
-                        a.sample_addr as u32,
-                    )
-                }
-                2 | 3 => {
-                    let Some(n) = (if src == 3 {
-                        st.persisted_dag.get(i)
-                    } else {
-                        st.op_dag.get_recent(total, i)
-                    }) else {
-                        continue;
-                    };
-                    (
-                        n.ring(),
-                        dag_edge_label(n.state_edge),
-                        u64::from(n.ring_and_kind & 0x0F),
-                        u64::from(n.err_code),
-                        n.op_or_vec,
-                        u64::from(n.pid),
-                        n.arg_a as u32,
-                    )
-                }
-                _ => {
-                    let Some(tr) = st.trace_ring.get_recent(total, i) else {
-                        continue;
-                    };
-                    (
-                        tr.ring() as u8,
-                        sev_label(tr.sev_u8()),
-                        u64::from(tr.kind() as u8),
-                        u64::from(tr.code()),
-                        (tr.seq << 16) | (tr.parent_seq & 0xFFFF),
-                        u64::from(tr.pid()),
-                        tr.arg0,
-                    )
+                        3
+                    }),
+                    u64::from(os_abi::constants::DOMAIN_LOGD),
+                    u64::from(st.logd_cutover.state as u8),
+                    (st.logd_cutover.new_write_gen << 16) | (st.logd_digest[0] & 0xFFFF),
+                    u64::from(st.logd_digest[1]),
+                    (st.logd_cutover.dropped_records << 16) | (st.logd_digest[3] & 0xFFFF),
+                )
+            } else {
+                let i = raw_i - logd_extra;
+                match src {
+                    0 | 1 => {
+                        let s = if src == 1 {
+                            st.persisted_diags.get(..p_cnt).unwrap_or(&[])
+                        } else {
+                            st.sys_log.anomalies()
+                        };
+                        let Some(a) = s.get(i) else {
+                            continue;
+                        };
+                        (
+                            (a.subject_id >> 24) as u8,
+                            sev_label(a.severity),
+                            u64::from(a.subsystem_id),
+                            u64::from(a.err_code),
+                            a.site_hash,
+                            u64::from(a.repeat_count),
+                            a.sample_addr as u32,
+                        )
+                    }
+                    2 | 3 => {
+                        let Some(n) = (if src == 3 {
+                            st.persisted_dag.get(i)
+                        } else {
+                            st.op_dag.get_recent(total, i)
+                        }) else {
+                            continue;
+                        };
+                        (
+                            n.ring(),
+                            dag_edge_label(n.state_edge),
+                            u64::from(n.ring_and_kind & 0x0F),
+                            u64::from(n.err_code),
+                            n.op_or_vec,
+                            u64::from(n.pid),
+                            n.arg_a as u32,
+                        )
+                    }
+                    _ => {
+                        let Some(tr) = st.trace_ring.get_recent(total, i) else {
+                            continue;
+                        };
+                        (
+                            tr.ring() as u8,
+                            sev_label(tr.sev_u8()),
+                            u64::from(tr.kind() as u8),
+                            u64::from(tr.code()),
+                            (tr.seq << 16) | (tr.parent_seq & 0xFFFF),
+                            u64::from(tr.pid()),
+                            tr.arg0,
+                        )
+                    }
                 }
             };
             push_diag_row(

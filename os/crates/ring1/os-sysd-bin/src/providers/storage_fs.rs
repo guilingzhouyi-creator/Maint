@@ -72,7 +72,7 @@ pub(crate) fn handle_storage_fs_query(
                     0,
                     storage.partition_scheme.label(),
                     0,
-                    storage.blk_handle.total_sectors.saturating_mul(512),
+                    storage.blk_handle.total_sectors << 9,
                     if storage.blk_handle.attached {
                         "raw-pool"
                     } else {

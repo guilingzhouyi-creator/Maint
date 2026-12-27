@@ -12,7 +12,8 @@ use os_abi::syscall_abi::{
     KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_DRIVER_GRANT_BIND, KERN_SYS_PREAUTH_BATCH_SUBMIT,
     KERN_SYS_PROC_LIFECYCLE_OP, PROC_LIFECYCLE_SUBOP_COMPACT_MEM, PROC_LIFECYCLE_SUBOP_EMIT_LOG,
     PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
-    PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
+    PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_STEP_DAEMON,
+    PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
 
 /// Pack a `DirtyRect` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
@@ -225,6 +226,23 @@ pub fn sys_proc_emit_lifecycle_log(packed_meta: u64, arg_a: u64, arg_b: u64) -> 
         packed_meta,
         arg_a,
         arg_b,
+        0,
+    )
+}
+
+/// Ring 1-only: synchronously step an isolated `SystemDaemon` slot (`LOGD`/`STORAGED`/`COMPD`)
+/// to process a staged `DaemonCallFrame`. Returns `SYSD_WAKE_DAEMON_REPLY` (`7`) on clean reply,
+/// `SYSD_WAKE_DAEMON_FAULT` (`6`) on daemon fault/exit, or `u64::MAX` on invalid slot/gen.
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_step_daemon(slot_idx: u16, expected_gen: u32) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_STEP_DAEMON,
+        u64::from(slot_idx) | (u64::from(expected_gen) << 16),
+        0,
+        0,
         0,
     )
 }

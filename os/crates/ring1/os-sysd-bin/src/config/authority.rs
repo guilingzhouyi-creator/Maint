@@ -91,7 +91,7 @@ impl SysdConfigAuthority {
         next: &SystemSettingsBlob,
         persist: bool,
     ) -> &SystemSettingsBlob {
-        let ep = self.settings.settings_epoch.saturating_add(1).max(1);
+        let ep = self.settings.settings_epoch.wrapping_add(1).max(1);
         self.settings = *next;
         self.settings.settings_epoch = ep;
         self.settings.seal_in_place();
@@ -159,7 +159,7 @@ impl SysdConfigAuthority {
     pub const fn effective_epoch(&self) -> u32 {
         self.platform
             .config_epoch
-            .saturating_add(self.settings.settings_epoch as u32)
+            .wrapping_add(self.settings.settings_epoch as u32)
     }
 
     /// One-way zero-copy publication of authoritative appearance & theme to Domain C2 Mailbox.

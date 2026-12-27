@@ -265,7 +265,7 @@ impl ExtendedMutHandler<'_> {
                 1 | 2 => return Err(KernelErrorCode::InvalidField),
                 3 => u64::from(if raw >= 3 { (raw - 3) | 4 } else { raw }),
                 4 => u64::from(PAD[(raw as usize).min(2)]),
-                _ => u64::from(raw.saturating_sub(lo)),
+                _ => u64::from(raw.wrapping_sub(lo)),
             };
             w = (w & !(mask << shift)) | ((val & mask) << shift);
         }

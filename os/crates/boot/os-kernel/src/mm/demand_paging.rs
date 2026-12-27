@@ -120,11 +120,11 @@ fn reclaim_slot_impl(
     max_pages: usize,
     only_zero: bool,
 ) -> usize {
-    if slot >= MAX_CPL3_SLOTS {
+    let Some(h) = st.hot.get(slot) else {
         return 0;
-    }
+    };
     let hhdm = mem_domain::hhdm_offset();
-    let pml4_phys = st.hot[slot].root_table_phys;
+    let pml4_phys = h.root_table_phys;
     if only_zero && (hhdm == 0 || pml4_phys == 0) {
         return 0;
     }
@@ -147,7 +147,9 @@ fn reclaim_slot_impl(
         })
     };
     if freed > 0 {
-        st.cold[slot].committed_pages = st.cold[slot].committed_pages.saturating_sub(freed as u32);
+        if let Some(c) = st.cold.get_mut(slot) {
+            c.committed_pages = c.committed_pages.saturating_sub(freed as u32);
+        }
         if only_zero {
             st.flush_slot_mask |= 1u64 << (slot as u32);
         }

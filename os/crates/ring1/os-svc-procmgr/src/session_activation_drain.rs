@@ -54,7 +54,7 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
         let new_exp = now_tick.saturating_add(extra_ttl_ticks);
         l.expires_tick = new_exp;
         self.instances[inst_slot].idle_deadline_tick = 0;
-        self.instances[inst_slot].idle_gen = self.instances[inst_slot].idle_gen.saturating_add(1);
+        self.instances[inst_slot].idle_gen = self.instances[inst_slot].idle_gen.wrapping_add(1);
         Ok(new_exp)
     }
 
@@ -65,7 +65,7 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
             && inst.inflight_calls == 0
             && inst.waiter_count == 0
         {
-            inst.idle_gen = inst.idle_gen.saturating_add(1);
+            inst.idle_gen = inst.idle_gen.wrapping_add(1);
             inst.idle_deadline_tick = now_tick.saturating_add(inst.idle_ttl_ticks);
         }
     }
@@ -162,13 +162,13 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
                 inst.state,
                 SessionInstanceState::Starting | SessionInstanceState::Ready
             ) {
-                insts = insts.saturating_add(1);
+                insts = insts.wrapping_add(1);
             }
         }
         let mut leases = 0u32;
         for l in &self.leases {
             if l.active {
-                leases = leases.saturating_add(1);
+                leases = leases.wrapping_add(1);
             }
         }
         (insts, leases)
@@ -217,7 +217,7 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
                     SessionInstanceState::Quarantined
                 };
                 self.clear_slot_leases_waiters(idx);
-                reaped = reaped.saturating_add(1);
+                reaped = reaped.wrapping_add(1);
             }
         }
         reaped

@@ -54,36 +54,6 @@ pub(crate) fn push_kv_row(t: &mut IdlResultTable, key: &str, val: IdlCell, dom: 
 }
 
 #[inline(never)]
-pub(crate) fn push_kv_row_tag(t: &mut IdlResultTable, dom: u8, key: &str, val: IdlCell) {
-    push_kv_row(t, key, val, dom_tag_str(dom));
-}
-
-#[inline(never)]
-pub(crate) fn push_kv_u64(t: &mut IdlResultTable, dom: u8, key: &str, val: u64) {
-    push_kv_row_tag(t, dom, key, IdlCell::U64(val));
-}
-
-#[inline(never)]
-pub(crate) fn push_kv_bytes(t: &mut IdlResultTable, dom: u8, key: &str, val: u64) {
-    push_kv_row_tag(t, dom, key, IdlCell::Bytes(val));
-}
-
-#[inline(never)]
-pub(crate) fn push_kv_text(t: &mut IdlResultTable, dom: u8, key: &str, val: &str) {
-    push_kv_row_tag(t, dom, key, IdlCell::from_str_trunc(val));
-}
-
-#[inline(never)]
-pub(crate) fn push_kv_bool(t: &mut IdlResultTable, dom: u8, key: &str, val: bool) {
-    push_kv_row_tag(t, dom, key, IdlCell::Bool(val));
-}
-
-#[inline(never)]
-pub(crate) fn push_kv_hex32(t: &mut IdlResultTable, dom: u8, key: &str, val: u32) {
-    push_kv_row_tag(t, dom, key, IdlCell::Hex32(val));
-}
-
-#[inline(never)]
 pub(crate) fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
     let kb = keys.as_bytes();
     if *cursor > kb.len() {
@@ -150,26 +120,31 @@ fn push_kv_packed_slice(t: &mut IdlResultTable, doms: u64, keys: &str, vals: KvS
             }
             KvSlice::Hex32(s) => IdlCell::Hex32(s[idx]),
         };
-        push_kv_row_tag(t, last_dom, k, cell);
+        push_kv_row(t, k, cell, dom_tag_str(last_dom));
     }
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_hex32_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[u32]) {
     push_kv_packed_slice(t, doms, keys, KvSlice::Hex32(vals));
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_text_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[&str]) {
     push_kv_packed_slice(t, doms, keys, KvSlice::Text(vals));
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_bool_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[bool]) {
     push_kv_packed_slice(t, doms, keys, KvSlice::Bool(vals));
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_u64_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[u64]) {
     push_kv_packed_slice(t, doms, keys, KvSlice::U64(vals, false));
 }
 
+#[inline(never)]
 pub(crate) fn push_kv_bytes_packed(t: &mut IdlResultTable, doms: u64, keys: &str, vals: &[u64]) {
     push_kv_packed_slice(t, doms, keys, KvSlice::U64(vals, true));
 }
@@ -262,7 +237,6 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
     ) -> Result<bool, KernelErrorCode> {
         let s = self.status;
         let st = self.state;
-        let pgb = ABI_PAGE_BYTES as u64;
         let freshness = DataFreshness::from_u8(s.freshness).unwrap_or(DataFreshness::Unavailable);
         match ctx.operation_id {
             OP_CONSOLE_STATUS => {
@@ -275,16 +249,18 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
                     .max(u64::from(s.storage_epoch));
                 push_kv_u64_packed(
                     out,
-                    dom_pack(&[
-                        DOM_SCHED,
-                        DOM_SCHED,
-                        DOM_SCHED,
-                        DOM_STORAGE,
-                        DOM_GOV,
-                        DOM_DISP,
-                        DOM_DISP,
-                        DOM_BRIDGE,
-                    ]),
+                    const {
+                        dom_pack(&[
+                            DOM_SCHED,
+                            DOM_SCHED,
+                            DOM_SCHED,
+                            DOM_STORAGE,
+                            DOM_GOV,
+                            DOM_DISP,
+                            DOM_DISP,
+                            DOM_BRIDGE,
+                        ])
+                    },
                     "kernel_ticks|online_cpus|active_processes|storage_epoch|policy_epoch|fb_resolution_w|fb_resolution_h|req_seq|snapshot_seq",
                     &[
                         s.ticks_executed,
@@ -298,31 +274,31 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
                         u64::from(s.snapshot_seq),
                     ],
                 );
-                push_kv_row_tag(
+                push_kv_row(
                     out,
-                    DOM_DEVMGR,
                     "devices_online",
                     if s.provider_ready_flags == 0 && s.devices_online == 0 {
                         IdlCell::from_str_trunc("unavailable")
                     } else {
                         IdlCell::U64(u64::from(s.devices_online))
                     },
+                    dom_tag_str(DOM_DEVMGR),
                 );
-                push_kv_bytes(
+                push_kv_bytes_packed(
                     out,
-                    DOM_MM,
+                    dom1(DOM_MM),
                     "mem_committed",
-                    s.mem_committed_pages.saturating_mul(pgb),
+                    &[s.mem_committed_pages << 12],
                 );
-                push_kv_bool(
+                push_kv_bool_packed(
                     out,
-                    DOM_TCB,
+                    dom1(DOM_TCB),
                     "vtd_enforced",
-                    st.runtime_telem.vtd_enforced != 0,
+                    &[st.runtime_telem.vtd_enforced != 0],
                 );
                 push_kv_text_packed(
                     out,
-                    dom_pack(&[DOM_MM, DOM_CONSOLE, DOM_BRIDGE]),
+                    const { dom_pack(&[DOM_MM, DOM_CONSOLE, DOM_BRIDGE]) },
                     "mem_pressure|console_theme|freshness",
                     &[
                         pressure_label(st.runtime_telem.pressure_level),
@@ -371,28 +347,27 @@ impl LiveTelemetryQueryProvider<'_> {
         let detail = crate::boot::services::read_arg_bool_or(ctx.wire_args, 1, false)?;
         let s = self.status;
         let rt = &self.state.runtime_telem;
-        let pgb = ABI_PAGE_BYTES as u64;
-        let shm_elf_bytes = s.mem_committed_pages.saturating_mul(pgb);
+        let shm_elf_bytes = s.mem_committed_pages << 12;
         reset_kv_table(out, "MEMORY & PAGE POOL (mem.stats)");
         push_kv_bytes_packed(
             out,
-            dom_pack(&[DOM_BOOT_MM, DOM_MM]),
+            const { dom_pack(&[DOM_BOOT_MM, DOM_MM]) },
             "stacks_and_pt_pool|commit_boot_and_dyn|total_boot_committed|total_managed_bytes|pool_total_bytes|pool_used_bytes|pool_free_bytes",
             &[
                 BOOT_INFRA_BYTES,
                 shm_elf_bytes,
-                shm_elf_bytes.saturating_add(BOOT_INFRA_BYTES),
-                s.mem_total_pages.saturating_mul(pgb),
+                shm_elf_bytes.wrapping_add(BOOT_INFRA_BYTES),
+                s.mem_total_pages << 12,
                 u64::from(rt.pool_total_pages) << 12,
                 u64::from(rt.pool_used_pages) << 12,
                 u64::from(rt.pool_free_pages) << 12,
             ],
         );
-        push_kv_text(
+        push_kv_text_packed(
             out,
-            DOM_MM,
+            dom1(DOM_MM),
             "mem_pressure",
-            pressure_label(rt.pressure_level),
+            &[pressure_label(rt.pressure_level)],
         );
         if detail {
             push_kv_u64_packed(

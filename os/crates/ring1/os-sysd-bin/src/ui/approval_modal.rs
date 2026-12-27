@@ -29,14 +29,12 @@ use crate::providers::storage_query::DiskFormatT2Executor;
 
 impl SysdRuntimeState {
     fn derive_hw_nonce(&mut self, lo: u32, hi: u32, tick: u64) -> [u8; 16] {
-        self.nonce_counter = self.nonce_counter.saturating_add(1);
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
         let a = (u64::from(lo) | (u64::from(hi) << 32)).to_le_bytes();
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&tick.to_le_bytes());
-        b[8..].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        let b = os_abi::codec::pack_u64_pair(tick, self.nonce_counter);
         let d = sha256_tagged(ABI_DOM_RING1_NONCE_V2, &a, &b);
         let mut out = [0u8; 16];
-        out.copy_from_slice(&d[..16]);
+        os_abi::codec::write_bytes(&mut out, 0, &d[..16]);
         out
     }
 
@@ -88,7 +86,7 @@ impl SysdRuntimeState {
             })
             .ok()?;
 
-        let prompt = ApprovalPromptView::try_from_spec(ApprovalPromptSpec {
+        let prompt = ApprovalPromptView::from_spec(ApprovalPromptSpec {
             approval_id: intent.approval_id,
             policy_epoch,
             session_badge: u64::from(peer.session_id.max(1)),
@@ -98,10 +96,9 @@ impl SysdRuntimeState {
             bound_args_sha256: args_sha,
             bound_profile_sha256: profile_sha,
             nonce,
-        })
-        .ok()?;
+        });
 
-        self.focus_gen = self.focus_gen.saturating_add(1);
+        self.focus_gen = self.focus_gen.wrapping_add(1);
         let _ = sys_input_focus_bump(self.focus_gen);
         self.overlay.open(prompt, self.focus_gen, now_tick).ok()?;
 
@@ -145,7 +142,7 @@ impl SysdRuntimeState {
             snap.peer,
         );
         let wlen = usize::from(snap.wire_len).min(snap.wire_args.len());
-        let wire_args = &snap.wire_args[..wlen];
+        let wire_args = snap.wire_args.get(..wlen).unwrap_or(&[]);
         let verified = self.approvals.verify_and_consume(
             resp,
             domain_id,

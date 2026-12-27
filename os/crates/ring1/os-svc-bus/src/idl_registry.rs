@@ -172,7 +172,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
             contract.required_cap_rights,
         );
         self.slots[free] = Some(*contract);
-        self.registry_epoch = self.registry_epoch.saturating_add(1);
+        self.registry_epoch = self.registry_epoch.wrapping_add(1);
         Ok(free)
     }
 

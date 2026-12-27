@@ -21,7 +21,7 @@ use crate::drivers::input_decode::InputDecoderState;
 pub use crate::ipc::input_pump::{handle_input_focus_bump, pump_input_events};
 pub use crate::ipc::rescue_io::{
     pack_r0_diag, read_and_validate_portal_header, record_driver_fault, record_kernel_diag,
-    record_proc_exited, record_security_violation,
+    record_security_violation,
 };
 pub use crate::ipc::shm_io::BridgeInitFacts;
 use crate::ipc::shm_io::{
@@ -29,7 +29,7 @@ use crate::ipc::shm_io::{
     publish_fast_status, push_shm_upcall_event,
 };
 
-const MAX_BRIDGE_CLIENTS: usize = 8;
+const MAX_BRIDGE_CLIENTS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct ClientPortalBinding {
@@ -103,7 +103,7 @@ pub unsafe fn init_bridge() -> bool {
         (s.upcall_seq, s.focus_generation, s.next_proc_gen) = (1, 1, 1);
         s.stats.input_transport_flags = os_abi::constants::INPUT_TRANSPORT_FLAG_PS2_TIER0
             | os_abi::constants::INPUT_TRANSPORT_FLAG_COM1_SERIAL;
-        (*p).decoder.init_ps2_mouse();
+        s.decoder.init_ps2_mouse();
         BRIDGE_READY.store(true, Ordering::Release);
         publish_bridge_status(
             s,
@@ -217,7 +217,7 @@ pub fn handle_preauth_batch_submit(
         st.stats.async_completed_count = st
             .stats
             .async_completed_count
-            .saturating_add(u64::from(sqe_count));
+            .wrapping_add(u64::from(sqe_count));
         u64::from(sqe_count)
     })
 }
@@ -234,7 +234,7 @@ pub fn handle_service_bind_channel(
         return u64::MAX;
     };
     let pg = st.next_proc_gen;
-    st.next_proc_gen = pg.saturating_add(1).max(1);
+    st.next_proc_gen = pg.wrapping_add(1).max(1);
     crate::ipc::rescue_io::pin_client_channel_and_anchor(
         &mut st.channels,
         &mut st.anchors,
@@ -261,7 +261,7 @@ pub(crate) fn push_domain_upcall(
         return;
     };
     let seq = st.upcall_seq;
-    st.upcall_seq = st.upcall_seq.saturating_add(1);
+    st.upcall_seq = st.upcall_seq.wrapping_add(1);
     if push_shm_upcall_event(
         st.facts.portal_hhdm_va,
         seq,
@@ -271,10 +271,10 @@ pub(crate) fn push_domain_upcall(
         detail_code,
         st.stats.tick_seq,
     ) {
-        st.stats.upcalls_published = st.stats.upcalls_published.saturating_add(1);
+        st.stats.upcalls_published = st.stats.upcalls_published.wrapping_add(1);
     }
     if kind == KernelUpcallKind::SecurityViolation {
-        st.stats.security_violations = st.stats.security_violations.saturating_add(1);
+        st.stats.security_violations = st.stats.security_violations.wrapping_add(1);
     }
 }
 
@@ -337,8 +337,8 @@ pub fn prepare_idl_handoff(
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
-    st.stats.ipc_switch_count = st.stats.ipc_switch_count.saturating_add(1);
-    st.stats.snapshot_seq = st.stats.snapshot_seq.saturating_add(1);
+    st.stats.ipc_switch_count = st.stats.ipc_switch_count.wrapping_add(1);
+    st.stats.snapshot_seq = st.stats.snapshot_seq.wrapping_add(1);
 
     let peer = if st.channels.active_count() > 0 {
         let Ok((_, p)) = st

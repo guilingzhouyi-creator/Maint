@@ -167,8 +167,8 @@ pub(crate) struct MsgWriter {
 }
 
 impl MsgWriter {
-    #[inline]
-    pub(crate) const fn new() -> Self {
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn new() -> Self {
         Self {
             buf: [0u8; 128],
             pos: 0,
@@ -205,7 +205,7 @@ impl MsgWriter {
 
     #[inline]
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.buf[..self.pos]
+        self.buf.get(..self.pos).unwrap_or(&[])
     }
 
     #[cfg_attr(target_os = "none", inline(never))]

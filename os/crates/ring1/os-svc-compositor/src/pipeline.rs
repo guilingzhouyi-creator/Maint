@@ -84,9 +84,9 @@ pub fn rasterize_approval_card_band(
     summary_line: &str,
 ) -> Option<DirtyRect> {
     let band_y0 = usize::from(band_y_origin);
-    let band_y1 = band_y0.saturating_add(usize::from(band_height_px));
+    let band_y1 = band_y0 + usize::from(band_height_px);
     let card_y0 = usize::from(card.y);
-    let card_y1 = card_y0.saturating_add(usize::from(card.height));
+    let card_y1 = card_y0 + usize::from(card.height);
     let y0 = card_y0.max(band_y0);
     let y1 = card_y1.min(band_y1);
     if card.is_empty() || y0 >= y1 {
@@ -139,7 +139,7 @@ pub fn rasterize_approval_card_band(
     ];
     let max_x = x0 + w.saturating_sub(pad_x);
     for (ly, text, fg) in lines {
-        if ly.saturating_add(gh) <= y0 || ly >= y1 {
+        if ly + gh <= y0 || ly >= y1 {
             continue;
         }
         os_gfx_raster::draw_ascii_clipped_band(

@@ -14,7 +14,7 @@ const RO: u8 = KERN_PAGE_PERM_READ;
 const RX: u8 = KERN_PAGE_PERM_READ | KERN_PAGE_PERM_EXEC;
 const RW: u8 = KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE;
 
-/// Compact `(start_pg, count_or_0_for_surf, r2_perms_or_0, r1_perms)` portal layout table.
+/// Compact `(start_pg, count_or_0_for_surf, r2_perms_or_0, r1_perms)` portal layout tables.
 const PORTAL_MAP: [(u8, u8, u8, u8); 7] = [
     (0, 1, RO, RO),
     (1, 1, 0, RW),
@@ -23,6 +23,12 @@ const PORTAL_MAP: [(u8, u8, u8, u8); 7] = [
     (4, 1, RW, RO),
     (5, 11, RO, RW),
     (16, 0, RW, 0),
+];
+const DAEMON_MAP: [(u8, u8, u8, u8); 4] = [
+    (0, 1, RO, RO),
+    (1, 1, RO, RW),
+    (2, 1, RW, RO),
+    (3, 1, RW, RW),
 ];
 
 #[cold]
@@ -64,8 +70,9 @@ pub fn map_run(
 /// `child_alloc` supplies frames owned by the spawned process (freed on reap), whereas
 /// `sysd_pt_alloc` supplies permanent intermediate page-table frames inside `sysd_pml4`
 /// (NEVER tracked in the child's ledger, eliminating intermediate PT use-after-free on slot reuse).
-// ALLOW_REASON: bare-metal zero-heap VSpace builder takes explicit HHDM/template/allocator params.
 #[cold]
+#[inline(never)]
+// ALLOW_REASON: bare-metal zero-heap VSpace builder takes explicit HHDM/template/allocator params.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_user_image_vspace(
     hhdm: u64,
@@ -79,7 +86,8 @@ pub fn spawn_user_image_vspace(
     child_alloc: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
     sysd_pt_alloc: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
 ) -> Result<(u64, u64), KernelErrorCode> {
-    if e.ro_pages == 0 || e.rx_pages == 0 || e.stack_pages == 0 || priv_pages < 14 {
+    let is_daemon = priv_pages == 3;
+    if e.ro_pages == 0 || e.rx_pages == 0 || e.stack_pages == 0 || (!is_daemon && priv_pages < 14) {
         return Err(KernelErrorCode::InvalidField);
     }
     let pml4 = child_alloc()?.0;
@@ -117,20 +125,25 @@ pub fn spawn_user_image_vspace(
         child_alloc,
     )?;
 
-    let surf_pages = (priv_pages - 14) as u32;
+    let (table, dom_a_pgs): (&[(u8, u8, u8, u8)], u8) = if is_daemon {
+        (&DAEMON_MAP, 1)
+    } else {
+        (&PORTAL_MAP, 2)
+    };
+    let surf_pages = priv_pages.saturating_sub(14) as u32;
     let mut pi = 0usize;
-    while pi < PORTAL_MAP.len() {
-        let (pg0, raw_cnt, r2_p, r1_p) = PORTAL_MAP[pi];
+    while pi < table.len() {
+        let (pg0, raw_cnt, r2_p, r1_p) = table[pi];
         let cnt = if raw_cnt == 0 {
             surf_pages
         } else {
             u32::from(raw_cnt)
         };
         let off = u64::from(pg0) << 12;
-        let phys = if pg0 < 2 {
+        let phys = if pg0 < dom_a_pgs {
             domain_a_phys + off
         } else {
-            priv_phys + off - 2 * ABI_PAGE_BYTES_U64
+            priv_phys + off - (u64::from(dom_a_pgs) << 12)
         };
         if r2_p != 0 {
             map_run(

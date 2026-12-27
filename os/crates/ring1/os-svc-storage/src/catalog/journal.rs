@@ -62,13 +62,13 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
                     }
                     written += 1;
                 }
-                total = total.saturating_add(1);
+                total = total.wrapping_add(1);
                 if pass == 0 {
                     break;
                 }
             }
         }
-        let next_cursor = cursor.saturating_add(written as u32);
+        let next_cursor = cursor.wrapping_add(written as u32);
         let flags = (u8::from(include_self) * STORAGE_CURSOR_FLAG_INCLUDE_SELF)
             | (u8::from(self_delivered) * STORAGE_CURSOR_FLAG_SELF_DELIVERED);
         (
@@ -106,25 +106,24 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
                 continue;
             };
             let e = &self.entries[c_idx];
-            summary.total_entries = summary.total_entries.saturating_add(1);
+            summary.total_entries = summary.total_entries.wrapping_add(1);
             if self.is_quarantined_slot(c_idx) {
-                summary.quarantined_count = summary.quarantined_count.saturating_add(1);
+                summary.quarantined_count = summary.quarantined_count.wrapping_add(1);
                 continue;
             }
-            summary.logical_bytes = summary.logical_bytes.saturating_add(e.logical_bytes);
+            summary.logical_bytes = summary.logical_bytes.wrapping_add(e.logical_bytes);
             if (e.flags & STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT) != 0
                 || e.kind() == StorageEntryKind::Snapshot
             {
-                summary.shared_snapshot_bytes = summary
-                    .shared_snapshot_bytes
-                    .saturating_add(e.physical_bytes);
+                summary.shared_snapshot_bytes =
+                    summary.shared_snapshot_bytes.wrapping_add(e.physical_bytes);
             } else {
                 summary.exclusive_physical_bytes = summary
                     .exclusive_physical_bytes
-                    .saturating_add(e.physical_bytes);
+                    .wrapping_add(e.physical_bytes);
             }
             if e.kind() == StorageEntryKind::Collection {
-                summary.collection_count = summary.collection_count.saturating_add(1);
+                summary.collection_count = summary.collection_count.wrapping_add(1);
                 for ci in 0..CAP {
                     if self.is_used(ci)
                         && self.entries[ci].parent_id == cur_id
@@ -137,7 +136,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
                     }
                 }
             } else {
-                summary.object_count = summary.object_count.saturating_add(1);
+                summary.object_count = summary.object_count.wrapping_add(1);
             }
         }
         Ok(summary)
@@ -152,11 +151,10 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             if !self.is_used(idx) {
                 continue;
             }
-            if off + CATALOG_JOURNAL_REC_BYTES > out.len() {
+            let Some(rec) = out.get_mut(off..off + CATALOG_JOURNAL_REC_BYTES) else {
                 return Err(KernelErrorCode::BufferTooSmall);
-            }
+            };
             let e = &self.entries[idx];
-            let rec = &mut out[off..off + CATALOG_JOURNAL_REC_BYTES];
             let words = [
                 e.entry_id,
                 e.parent_id,
@@ -165,16 +163,20 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
                 e.version,
             ];
             os_abi::process::kernel_diag::write_u64_words_le(rec, 0, &words);
-            rec[40] = (e.purpose_id & 0xFF) as u8;
-            rec[41] = (e.purpose_id >> 8) as u8;
-            rec[42] = e.entry_kind;
-            rec[43] = e.flags;
-            rec[44] = self.prev_kind[idx];
             let nb = e.name_str().as_bytes();
             let nlen = nb.len().min(26);
-            rec[45] = nlen as u8;
-            rec[46..72].fill(0);
-            rec[46..46 + nlen].copy_from_slice(&nb[..nlen]);
+            let meta = [
+                (e.purpose_id & 0xFF) as u8,
+                (e.purpose_id >> 8) as u8,
+                e.entry_kind,
+                e.flags,
+                self.prev_kind[idx],
+                nlen as u8,
+            ];
+            os_abi::codec::write_bytes(rec, 40, &meta);
+            let zeros = [0u8; 26];
+            os_abi::codec::write_bytes(rec, 46, &zeros);
+            os_abi::codec::write_bytes(rec, 46, &nb[..nlen]);
             off += CATALOG_JOURNAL_REC_BYTES;
             count += 1;
         }
@@ -186,11 +188,11 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             self.next_entry_id,
         ];
         os_abi::process::kernel_diag::write_u64_words_le(out, 0, &hdr_w);
-        out[16..20].copy_from_slice(&(count as u32).to_le_bytes());
+        os_abi::codec::write_bytes(out, 16, &(count as u32).to_le_bytes());
         let crc = crc32c_abi(&out[..20]);
         let payload_crc = crc32c_abi(&out[CATALOG_JOURNAL_HDR_BYTES..off]);
         let combined = crc ^ payload_crc.rotate_left(7);
-        out[20..24].copy_from_slice(&combined.to_le_bytes());
+        os_abi::codec::write_bytes(out, 20, &combined.to_le_bytes());
         Ok(off)
     }
 
@@ -220,10 +222,13 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         self.init_zeroed();
         for i in 0..count {
             let off = CATALOG_JOURNAL_HDR_BYTES + i * CATALOG_JOURNAL_REC_BYTES;
+            let Some(rec) = raw.get(off..off + CATALOG_JOURNAL_REC_BYTES) else {
+                return Err(KernelErrorCode::InvalidLength);
+            };
             let mut w = [0u64; 5];
-            os_abi::process::kernel_diag::read_u64_words_le(raw, off, &mut w);
-            let nlen = usize::from(raw[off + 45]).min(26);
-            let name = core::str::from_utf8(&raw[off + 46..off + 46 + nlen])
+            os_abi::process::kernel_diag::read_u64_words_le(rec, 0, &mut w);
+            let nlen = usize::from(rec[45]).min(26);
+            let name = core::str::from_utf8(rec.get(46..46 + nlen).unwrap_or(&[]))
                 .map_err(|_| KernelErrorCode::InvalidField)?;
             let e = &mut self.entries[i];
             *e = StorageDirEntry::ZERO;
@@ -234,16 +239,16 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
                 e.physical_bytes,
                 e.version,
             ) = (w[0], w[1], w[2], w[3], w[4]);
-            e.purpose_id = read_u16_le(raw, off + 40);
-            e.entry_kind = raw[off + 42];
-            e.flags = raw[off + 43];
+            e.purpose_id = read_u16_le(rec, 40);
+            e.entry_kind = rec[42];
+            e.flags = rec[43];
             e.set_name(name);
             let is_q = e.kind() == StorageEntryKind::Quarantined;
             self.used_mask[i >> 6] |= 1u64 << (i & 63);
             if is_q {
                 self.quarantine_mask[i >> 6] |= 1u64 << (i & 63);
             }
-            self.prev_kind[i] = raw[off + 44];
+            self.prev_kind[i] = rec[44];
         }
         self.catalog_epoch = epoch.max(1);
         self.next_entry_id = next_id.max(2);

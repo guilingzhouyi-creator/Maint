@@ -143,14 +143,27 @@ impl VtdHwController {
         }
         let root_frame = alloc_frame()?;
         zero_frame(hhdm_offset, root_frame)?;
-        *self = Self::new_zeroed();
+        self.domains.fill(DomainSlptSlot {
+            domain_id: 0,
+            slpt_root_phys: 0,
+        });
         (
             self.hhdm_offset,
             self.drhd_va,
             self.iotlb_reg_off,
             self.aw_is_48,
             self.root_table_phys,
-        ) = (hhdm_offset, drhd_va, iotlb_reg_off, aw_is_48, root_frame.0);
+            self.enabled,
+            self.iotlb_flushes,
+        ) = (
+            hhdm_offset,
+            drhd_va,
+            iotlb_reg_off,
+            aw_is_48,
+            root_frame.0,
+            false,
+            0,
+        );
         Ok(())
     }
 
@@ -369,10 +382,11 @@ impl VtdHwController {
     }
 
     #[cold]
+    #[inline(never)]
     fn issue_iotlb_inv(&mut self, cmd: u64) -> Result<(), KernelErrorCode> {
         vtd_mmio_write(self.drhd_va, self.iotlb_reg_off, cmd, true);
         self.wait_reg64_clear(self.iotlb_reg_off, VTD_IOTLB_IVT)?;
-        self.iotlb_flushes = self.iotlb_flushes.saturating_add(1);
+        self.iotlb_flushes = self.iotlb_flushes.wrapping_add(1);
         Ok(())
     }
 

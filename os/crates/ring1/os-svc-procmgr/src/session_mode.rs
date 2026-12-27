@@ -273,7 +273,7 @@ impl SystemSessionController {
     pub fn clear_console_slot(&mut self, idx: usize) {
         if idx < MAX_SESSION_CONSOLES && self.consoles[idx].active {
             self.consoles[idx] = LiveClientSlot::EMPTY;
-            self.reaps_total = self.reaps_total.saturating_add(1);
+            self.reaps_total = self.reaps_total.wrapping_add(1);
         }
     }
 
@@ -283,7 +283,7 @@ impl SystemSessionController {
         let mut out = TerminalTabMuxState::ZERO;
         out.mode = self.mux_mode;
         out.active_idx = self.active_console_idx;
-        out.mux_epoch = self.spawns_total.saturating_add(self.reaps_total).max(1);
+        out.mux_epoch = self.spawns_total.wrapping_add(self.reaps_total).max(1);
         let mut i = 0usize;
         while i < MAX_SESSION_CONSOLES {
             let c = self.consoles[i];
@@ -406,7 +406,7 @@ impl SystemSessionController {
         windowed: bool,
     ) -> u32 {
         let sid = self.next_surface_id.max(2);
-        self.next_surface_id = sid.saturating_add(1);
+        self.next_surface_id = sid.wrapping_add(1);
         if idx < MAX_SESSION_CONSOLES {
             self.consoles[idx] = LiveClientSlot {
                 active: true,
@@ -421,14 +421,14 @@ impl SystemSessionController {
         }
         self.quick_menu_open = false;
         self.focused_pid = pid;
-        self.spawns_total = self.spawns_total.saturating_add(1);
+        self.spawns_total = self.spawns_total.wrapping_add(1);
         sid
     }
 
     /// Record a freshly spawned Desktop Shell instance and enter `DesktopSession`.
     pub fn record_desktop_spawned(&mut self, slot_idx: u16, pid: u16, generation: u32) -> u32 {
         let sid = self.next_surface_id.max(2);
-        self.next_surface_id = sid.saturating_add(1);
+        self.next_surface_id = sid.wrapping_add(1);
         self.mode = SessionModeKind::DesktopSession as u8;
         self.desktop = LiveClientSlot {
             active: true,
@@ -441,7 +441,7 @@ impl SystemSessionController {
         };
         self.quick_menu_open = false;
         self.focused_pid = pid;
-        self.spawns_total = self.spawns_total.saturating_add(1);
+        self.spawns_total = self.spawns_total.wrapping_add(1);
         sid
     }
 
@@ -495,7 +495,7 @@ impl SystemSessionController {
             }
             self.mode = SessionModeKind::SystemConsoleOnly as u8;
             self.focused_pid = 0;
-            self.reaps_total = self.reaps_total.saturating_add(1 + n as u32);
+            self.reaps_total = self.reaps_total.wrapping_add(1 + n as u32);
             return SessionExitDirective::CascadeDesktopToSystemConsole {
                 desktop_slot: d.slot_idx,
                 desktop_pid: d.pid,
@@ -508,7 +508,7 @@ impl SystemSessionController {
             if c.active && c.pid == pid {
                 let dead = *c;
                 *c = LiveClientSlot::EMPTY;
-                self.reaps_total = self.reaps_total.saturating_add(1);
+                self.reaps_total = self.reaps_total.wrapping_add(1);
                 if self.mode_kind() == SessionModeKind::SelfcheckDirect {
                     self.focused_pid = 0;
                     return SessionExitDirective::SelfcheckComplete {
@@ -539,7 +539,7 @@ impl SystemSessionController {
     }
 
     pub fn record_pages_reclaimed(&mut self, pages: u64) {
-        self.pages_reclaimed_total = self.pages_reclaimed_total.saturating_add(pages);
+        self.pages_reclaimed_total = self.pages_reclaimed_total.wrapping_add(pages);
     }
 }
 

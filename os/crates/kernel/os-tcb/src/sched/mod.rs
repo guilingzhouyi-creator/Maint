@@ -43,7 +43,8 @@ pub use process_controller::{
     default_slot_label, realm_to_ring,
 };
 pub use process_lifecycle::{
-    EMPTY_PROC_EXIT_NOTIFY, SlotExitLatch, is_user_workload_realm, validate_cpl3_caller_realm,
+    EMPTY_PROC_EXIT_NOTIFY, SlotExitLatch, is_system_daemon_realm, is_user_workload_realm,
+    validate_cpl3_caller_realm,
 };
 pub use runqueue::{MAX_PRIORITY, NO_TCB, PerCpuRunQueue, RefillEntry, RefillQueue};
 pub use thread_arena::{ColdTcbMeta, HotTcbState, ThreadArena};

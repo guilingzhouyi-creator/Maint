@@ -23,9 +23,8 @@ use crate::SysdRuntimeState;
 use crate::boot::services::{read_arg_limit, read_req_u64};
 use crate::providers::telemetry::{
     DOM_COMP, DOM_DEVMGR, DOM_DISP, DOM_GOV, DOM_PROCMGR, DOM_R0_INPUT, DOM_R1_INPUT, DOM_SCHED,
-    dom1, push_kv_bool, push_kv_bool_packed, push_kv_bytes, push_kv_hex32, push_kv_hex32_packed,
-    push_kv_text, push_kv_text_packed, push_kv_u64, push_kv_u64_packed, read_choice_arg,
-    reset_kv_table,
+    dom1, push_kv_bool_packed, push_kv_bytes_packed, push_kv_hex32_packed, push_kv_text_packed,
+    push_kv_u64_packed, read_choice_arg, reset_kv_table,
 };
 
 const DRV_COLS: &[u8] = b"UID\x0aCLUSTER\x0cDRIVER\x0cTIER\x08POLICY\x0aSTATE\x0bEPOCH\x06";
@@ -284,7 +283,12 @@ impl ExtendedQueryProvider<'_> {
                 dev.bar0_phys,
             ],
         );
-        push_kv_bytes(out, DOM_DEVMGR, "bar0_len", u64::from(dev.bar0_len));
+        push_kv_bytes_packed(
+            out,
+            dom1(DOM_DEVMGR),
+            "bar0_len",
+            &[u64::from(dev.bar0_len)],
+        );
         if let Some(ent) = self.state.drv_registry.lookup(uid) {
             push_kv_text_packed(
                 out,
@@ -298,7 +302,12 @@ impl ExtendedQueryProvider<'_> {
                     ent.state_label(),
                 ],
             );
-            push_kv_u64(out, DOM_DEVMGR, "grant_epoch", u64::from(ent.grant_epoch));
+            push_kv_u64_packed(
+                out,
+                dom1(DOM_DEVMGR),
+                "grant_epoch",
+                &[u64::from(ent.grant_epoch)],
+            );
         }
         Ok(())
     }
@@ -329,11 +338,11 @@ impl ExtendedQueryProvider<'_> {
                 (f & INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE) != 0,
             ],
         );
-        push_kv_text(
+        push_kv_text_packed(
             out,
-            DOM_GOV,
+            dom1(DOM_GOV),
             "quick_menu_hotkey",
-            hotkey_mask_label(st.config.settings.hotkey_enable_mask),
+            &[hotkey_mask_label(st.config.settings.hotkey_enable_mask)],
         );
         Ok(())
     }
@@ -350,7 +359,7 @@ impl ExtendedQueryProvider<'_> {
             window_h_permille: s.window_h_permille,
             ui_scale_x100: s.ui_scale_x100,
         };
-        let layout = m.compute_layout(s.bottom_bar_visible());
+        let layout = SysdRuntimeState::compute_display_layout(m, s.bottom_bar_visible());
         reset_kv_table(out, "DISPLAY & SCALE");
         push_kv_u64_packed(
             out,
@@ -359,7 +368,7 @@ impl ExtendedQueryProvider<'_> {
             &[
                 u64::from(self.status.fb_width),
                 u64::from(self.status.fb_height),
-                u64::from(m.effective_scale_factor()),
+                u64::from(layout.scale_factor),
                 u64::from(s.canvas_ratio_permille),
                 u64::from(layout.bottom_bar_rect.height),
                 u64::from(layout.work_area_rect.width),
@@ -370,12 +379,17 @@ impl ExtendedQueryProvider<'_> {
                 comp.direct_blit_hits,
             ],
         );
-        push_kv_bool(out, DOM_COMP, "bottom_bar_visible", s.bottom_bar_visible());
-        push_kv_hex32(
+        push_kv_bool_packed(
             out,
-            DOM_COMP,
+            dom1(DOM_COMP),
+            "bottom_bar_visible",
+            &[s.bottom_bar_visible()],
+        );
+        push_kv_hex32_packed(
+            out,
+            dom1(DOM_COMP),
             "comp_caps",
-            os_abi::ports::SurfaceAppearancePort::compositor_capabilities(&st.partitions),
+            &[os_abi::ports::SurfaceAppearancePort::compositor_capabilities(&st.partitions)],
         );
         Ok(())
     }
@@ -405,7 +419,12 @@ impl ExtendedQueryProvider<'_> {
                 p.state_enum().label(),
             ],
         );
-        push_kv_bytes(out, DOM_PROCMGR, "mem_committed", p.committed_bytes());
+        push_kv_bytes_packed(
+            out,
+            dom1(DOM_PROCMGR),
+            "mem_committed",
+            &[p.committed_bytes()],
+        );
         push_kv_u64_packed(
             out,
             dom1(DOM_SCHED),
@@ -419,11 +438,11 @@ impl ExtendedQueryProvider<'_> {
                 u64::from((p.reserved0 >> 8) & 0xFF),
             ],
         );
-        push_kv_bool(
+        push_kv_bool_packed(
             out,
-            DOM_PROCMGR,
+            dom1(DOM_PROCMGR),
             "is_focused",
-            self.state.session.focused_pid == p.pid,
+            &[self.state.session.focused_pid == p.pid],
         );
         Ok(())
     }

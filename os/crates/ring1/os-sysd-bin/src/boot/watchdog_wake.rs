@@ -36,7 +36,7 @@ impl SysdRuntimeState {
         };
         portal.with_regions(|r| {
             if selfcheck_mode && selfcheck_watchdog_injected {
-                let next = r.heartbeat.requested_rerender_epoch().saturating_add(1);
+                let next = r.heartbeat.requested_rerender_epoch().wrapping_add(1);
                 r.heartbeat.request_rerender_epoch(next);
             }
             self.drain_diag_ring(r.diag_ring);
@@ -156,7 +156,7 @@ impl SysdRuntimeState {
         if (hdr.boot_mode_flags & os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_HAS_GOP) == 0 {
             return;
         }
-        let next_seq = self.frame_seq.saturating_add(1);
+        let next_seq = self.frame_seq.wrapping_add(1);
         let n = portal.with_regions(|r| {
             let Some((batch, dst)) = r.trusted_overlay else {
                 return 0;
@@ -228,7 +228,7 @@ impl SysdRuntimeState {
                     slot_idx as u8,
                     kind,
                     curve,
-                    u64::from(dur_ms).saturating_mul(1_000_000),
+                    u64::from(dur_ms) * 1_000_000,
                     now_tick,
                     full,
                     anim_on,

@@ -198,12 +198,44 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         );
         let mut h = Sha256::new();
         h.update(ABI_DOM_STORAGE_MOUNT_PLAN_V1);
-        h.update(&vol_ref.resource_id.to_le_bytes());
-        h.update(&vol_ref.generation.to_le_bytes());
-        h.update(&ns_ref.resource_id.to_le_bytes());
-        h.update(&self.ns_version.to_le_bytes());
-        h.update(&[mode as u8, lifetime as u8]);
-        h.update(&session_id.to_le_bytes());
+        let a = vol_ref.resource_id.to_le_bytes();
+        let b = vol_ref.generation.to_le_bytes();
+        let c = ns_ref.resource_id.to_le_bytes();
+        let d = self.ns_version.to_le_bytes();
+        let e = session_id.to_le_bytes();
+        let raw = [
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4],
+            a[5],
+            a[6],
+            a[7],
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+            c[5],
+            c[6],
+            c[7],
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+            mode as u8,
+            lifetime as u8,
+            e[0],
+            e[1],
+            e[2],
+            e[3],
+        ];
+        h.update(&raw);
         Ok(MountPlan {
             volume_ref: vol_ref,
             namespace_ref: ns_ref,
@@ -251,8 +283,8 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             return Err(KernelErrorCode::QuotaExceeded);
         };
         let mid = self.next_mount_id;
-        self.next_mount_id = self.next_mount_id.saturating_add(1);
-        self.ns_version = self.ns_version.saturating_add(1);
+        self.next_mount_id = self.next_mount_id.wrapping_add(1);
+        self.ns_version = self.ns_version.wrapping_add(1);
         self.mounts[free] = ActiveMount {
             occupied: true,
             mount_id: mid,

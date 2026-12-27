@@ -51,7 +51,6 @@ pub const fn pack_r0_dag_meta(
 /// Emit a 4-level read-only page-table X-Ray (`PML4E -> PDPTE -> PDE -> PTE`) and the last
 /// causal DAG flight-recorder nodes to COM1 on fatal trap.
 #[cold]
-#[inline(never)]
 pub fn dump_crash_xray_and_dag(frame: &os_arch_x86_64::trap::TrapFrame, cr2: u64) {
     emit_hex_list(
         os_abi::constants::KERN_TAG_KERNEL_TRAP_UNHANDLED,

@@ -186,7 +186,7 @@ mod baremetal_entry {
             );
         }
         let _ = efer_hi;
-        ((cr0 & X86_CR0_WP) != 0) && ((u64::from(efer_lo) & X86_EFER_NXE) != 0)
+        ((cr0 as u32 & X86_CR0_WP as u32) != 0) && ((efer_lo & X86_EFER_NXE as u32) != 0)
     }
 
     #[cold]
@@ -263,7 +263,7 @@ mod baremetal_entry {
         let (boot_info, features) = verify_boot_and_cpu(boot_info_ptr);
 
         let boot_va = boot_info_ptr as u64;
-        static EMPTY_ACPI: BootAcpiSummary = BootAcpiSummary::empty();
+        let empty_acpi = BootAcpiSummary::empty();
         // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
         let acpi: &BootAcpiSummary = if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_ACPI_SUMMARY)
             != 0
@@ -272,7 +272,7 @@ mod baremetal_entry {
                 &*(boot_va.wrapping_add(KERN_BOOT_INFO_ACPI_SUMMARY_OFF) as *const BootAcpiSummary)
             }
         } else {
-            &EMPTY_ACPI
+            &empty_acpi
         };
         let lapic_phys =
             if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {
@@ -303,18 +303,19 @@ mod baremetal_entry {
             init_desc_opt.map(|d| boot_info.hhdm_offset.wrapping_add(d.shm_portal_phys));
 
         // Populate real hardware & firmware inventories directly into Domain A Page 0 (`+0 B` RAM).
-        let hw_ptr = portal_hhdm_opt.map_or(core::ptr::null_mut(), |p_va| {
-            p_va.wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_OFF as u64)
-                as *mut os_abi::hw_inventory_snapshot::HardwareInventorySnapshot<
-                    { os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS },
-                >
-        });
-        let fw_ptr = portal_hhdm_opt.map_or(core::ptr::null_mut(), |p_va| {
-            p_va.wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF as u64)
-                as *mut os_abi::firmware_abi::KernelFirmwareSnapshot<
-                    { os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES },
-                >
-        });
+        let (hw_ptr, fw_ptr) = match portal_hhdm_opt {
+            Some(p_va) => (
+                p_va.wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_OFF as u64)
+                    as *mut os_abi::hw_inventory_snapshot::HardwareInventorySnapshot<
+                        { os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS },
+                    >,
+                p_va.wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF as u64)
+                    as *mut os_abi::firmware_abi::KernelFirmwareSnapshot<
+                        { os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES },
+                    >,
+            ),
+            None => (core::ptr::null_mut(), core::ptr::null_mut()),
+        };
         let (verified_devs, online_devs, pcie_found, virtio_blk_bdf, hw_topology_epoch) =
             crate::boot::boot_discovery::discover_platform_and_pcie(
                 boot_info.hhdm_offset,
@@ -346,15 +347,15 @@ mod baremetal_entry {
             let sysd_desc = read_opt_user_desc(
                 boot_info.boot_flags,
                 KERN_BOOT_FLAG_HAS_SYSD,
-                (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_SYSD_OFF),
+                boot_va.wrapping_add(KERN_BOOT_INFO_SYSD_OFF),
             );
             let blkdrv_desc = read_opt_user_desc(
                 boot_info.boot_flags,
                 KERN_BOOT_FLAG_HAS_BLKDRV,
-                (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_BLKDRV_OFF),
+                boot_va.wrapping_add(KERN_BOOT_INFO_BLKDRV_OFF),
             );
             let dual_active = sysd_desc.is_some();
-            let mut b = 0u32;
+            let mut b = init_desc.image_bytes;
             if let Some(d) = sysd_desc {
                 b += d.image_bytes;
             }
@@ -364,10 +365,8 @@ mod baremetal_entry {
             let blk_shm_hhdm = blkdrv_desc.map_or(0u64, |d| {
                 boot_info.hhdm_offset.wrapping_add(d.shm_portal_phys)
             });
-            let committed_pages = (u64::from(init_desc.shm_total_bytes)
-                + u64::from(init_desc.image_bytes)
-                + u64::from(b))
-            .div_ceil(ABI_PAGE_BYTES as u64);
+            let committed_pages = (u64::from(init_desc.shm_total_bytes) + u64::from(b))
+                .div_ceil(ABI_PAGE_BYTES as u64);
             let disks_online = crate::drivers::vtd_blk::init_vtd_blk_authority(
                 boot_info.hhdm_offset,
                 blkdrv_desc.map_or(0, |d| d.page_table_root_phys),
@@ -375,7 +374,7 @@ mod baremetal_entry {
                 acpi,
                 virtio_blk_bdf,
             );
-            let fb = features.bits();
+            let fb = features.bits() as u32;
             let cpu_sec_flags =
                 (((fb >> 1) & 0x3) | ((fb >> 7) & 0xC) | ((fb >> 10) & 0x10) | ((fb >> 18) & 0x20))
                     as u8;
@@ -389,7 +388,7 @@ mod baremetal_entry {
                 (f.ticks_executed, f.active_procs, f.active_timers) = (boot_ticks, live_procs, 1);
                 (f.devices_discovered, f.devices_online, f.fw_nodes_verified) = (
                     verified_devs,
-                    online_devs.saturating_add(disks_online),
+                    online_devs.wrapping_add(disks_online),
                     acpi.tables_verified,
                 );
                 (f.disks_online, f.pcie_devices_found, f.online_cpus) =
@@ -403,10 +402,6 @@ mod baremetal_entry {
             if !bridge_ok {
                 qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
             }
-            crate::proc::proc_lifecycle::init_boot_image_catalog(
-                boot_info_ptr as u64,
-                boot_info.boot_flags,
-            );
             log_if(dual_active, 5);
             log_if(true, 6);
             log_if(

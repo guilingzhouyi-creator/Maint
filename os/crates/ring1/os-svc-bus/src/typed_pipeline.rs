@@ -285,7 +285,7 @@ impl Plan9TypedPipeline {
         }
         let mut is_count_agg = false;
 
-        for st in &self.stages[..usize::from(self.stage_count)] {
+        for st in self.stages.iter().take(usize::from(self.stage_count)) {
             match st {
                 PipeStageSpec::Empty => return Err(KernelErrorCode::InvalidField),
                 PipeStageSpec::FilterWhere {
@@ -297,19 +297,19 @@ impl Plan9TypedPipeline {
                     val_u64,
                 } => {
                     let cname = bounded_bytes(col, *col_len);
-                    let cidx = find_col_ci(input, &col_map[..out_cols], cname)
+                    let cidx = find_col_ci(input, col_map.get(..out_cols).unwrap_or(&[]), cname)
                         .ok_or(KernelErrorCode::InvalidField)?;
                     let vbytes = bounded_bytes(val_text, *val_len);
                     let mut write = 0usize;
                     let mut k = 0usize;
                     while k < active_len {
                         let row_idx = order[k];
-                        if cell_matches(
-                            &input.rows[usize::from(row_idx)][cidx],
-                            *cmp,
-                            vbytes,
-                            *val_u64,
-                        ) {
+                        if input
+                            .rows
+                            .get(usize::from(row_idx))
+                            .and_then(|r| r.get(cidx))
+                            .is_some_and(|cell| cell_matches(cell, *cmp, vbytes, *val_u64))
+                        {
                             order[write] = row_idx;
                             write += 1;
                         }
@@ -323,7 +323,7 @@ impl Plan9TypedPipeline {
                     descending,
                 } => {
                     let cname = bounded_bytes(col, *col_len);
-                    let cidx = find_col_ci(input, &col_map[..out_cols], cname)
+                    let cidx = find_col_ci(input, col_map.get(..out_cols).unwrap_or(&[]), cname)
                         .ok_or(KernelErrorCode::InvalidField)?;
                     let mut i = 1usize;
                     while i < active_len {
@@ -362,8 +362,9 @@ impl Plan9TypedPipeline {
                     let mut i = 0usize;
                     while i < n {
                         let cname = bounded_bytes(&cols[i], col_lens[i]);
-                        let cidx = find_col_ci(input, &col_map[..out_cols], cname)
-                            .ok_or(KernelErrorCode::InvalidField)?;
+                        let cidx =
+                            find_col_ci(input, col_map.get(..out_cols).unwrap_or(&[]), cname)
+                                .ok_or(KernelErrorCode::InvalidField)?;
                         next_map[i] = cidx as u8;
                         i += 1;
                     }

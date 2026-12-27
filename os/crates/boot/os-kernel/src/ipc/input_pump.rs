@@ -24,7 +24,7 @@ pub fn pump_input_events() -> u64 {
     let Some(st) = crate::ipc::portal_bridge::bridge_mut() else {
         return u64::MAX;
     };
-    st.stats.tick_seq = st.stats.tick_seq.saturating_add(1);
+    st.stats.tick_seq = st.stats.tick_seq.wrapping_add(1);
     let sync = lease_sync_slot(st.facts.portal_hhdm_va);
     let hk_mask = sync.global_hotkey_mask.load(Ordering::Acquire);
     let focused_pid = (sync.session_pids.load(Ordering::Acquire) & 0xFFFF) as u16;
@@ -49,16 +49,16 @@ pub fn pump_input_events() -> u64 {
         )
     };
     st.stats.input_transport_flags |= seen_transports;
-    st.stats.input_events_total = st.stats.input_events_total.saturating_add(pushed as u32);
+    st.stats.input_events_total = st.stats.input_events_total.wrapping_add(pushed as u32);
     if hotkey_hit != 0 {
-        st.stats.hotkey_hits = st.stats.hotkey_hits.saturating_add(1);
+        st.stats.hotkey_hits = st.stats.hotkey_hits.wrapping_add(1);
         push_domain_upcall(
             KernelUpcallKind::GlobalHotkey,
             u32::from(os_abi::constants::DOMAIN_INPUT),
             focused_pid,
             hotkey_hit,
         );
-        return pushed.saturating_add(1);
+        return pushed.wrapping_add(1);
     }
     pushed
 }

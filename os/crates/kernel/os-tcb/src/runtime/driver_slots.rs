@@ -168,9 +168,9 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
                 e.state = DriverSlotState::Quarantined;
                 return Err(KernelErrorCode::Suspended);
             }
-            e.restart_count = e.restart_count.saturating_add(1);
+            e.restart_count += 1;
         }
-        e.grant_epoch = e.grant_epoch.saturating_add(1).max(1);
+        e.grant_epoch = e.grant_epoch.wrapping_add(1).max(1);
         e.state = DriverSlotState::Bound;
         Ok(e.grant_epoch)
     }
@@ -189,7 +189,7 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
         else {
             return Err(KernelErrorCode::SlotNotFound);
         };
-        e.total_faults = e.total_faults.saturating_add(1);
+        e.total_faults = e.total_faults.wrapping_add(1);
         e.last_fault_vector = fault_vector;
         e.state = if e.restart_count >= e.max_restarts {
             DriverSlotState::Quarantined

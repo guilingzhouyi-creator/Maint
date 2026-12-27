@@ -38,9 +38,7 @@ struct AlignedStack<const N: usize>([u8; N]);
 const _: () = assert!(core::mem::offset_of!(PerCpuArea, cpu_id) == 32);
 
 struct CpuStaticStorage {
-    ist1_df: [AlignedStack<KERN_KSTACK_IST_BYTES>; MAX_SMP_CPUS],
-    ist2_nmi: [AlignedStack<KERN_KSTACK_IST_BYTES>; MAX_SMP_CPUS],
-    ist3_mc: [AlignedStack<KERN_KSTACK_IST_BYTES>; MAX_SMP_CPUS],
+    ist_stacks: [[AlignedStack<KERN_KSTACK_IST_BYTES>; MAX_SMP_CPUS]; 3],
     syscall_kstacks: [AlignedStack<KERN_KSTACK_SYSCALL_BYTES>; MAX_SMP_CPUS],
     tss: [MaybeUninit<Tss64>; MAX_SMP_CPUS],
     gdt: [MaybeUninit<GdtTable>; MAX_SMP_CPUS],
@@ -48,9 +46,7 @@ struct CpuStaticStorage {
 }
 
 static mut CPU_HW: CpuStaticStorage = CpuStaticStorage {
-    ist1_df: [const { AlignedStack([0; KERN_KSTACK_IST_BYTES]) }; MAX_SMP_CPUS],
-    ist2_nmi: [const { AlignedStack([0; KERN_KSTACK_IST_BYTES]) }; MAX_SMP_CPUS],
-    ist3_mc: [const { AlignedStack([0; KERN_KSTACK_IST_BYTES]) }; MAX_SMP_CPUS],
+    ist_stacks: [const { [const { AlignedStack([0; KERN_KSTACK_IST_BYTES]) }; MAX_SMP_CPUS] }; 3],
     syscall_kstacks: [const { AlignedStack([0; KERN_KSTACK_SYSCALL_BYTES]) }; MAX_SMP_CPUS],
     tss: [const { MaybeUninit::zeroed() }; MAX_SMP_CPUS],
     gdt: [const { MaybeUninit::zeroed() }; MAX_SMP_CPUS],
@@ -155,9 +151,8 @@ pub unsafe fn init_cpu_local_hardware(cpu_id: usize, cr3_phys: u64, features: Cp
     let rsp0 = cpu_kstack_top(cpu_id);
     let off = ((cpu_id + 1) as u64) * (KERN_KSTACK_IST_BYTES as u64);
     let hw_base = &raw const CPU_HW as u64;
-    let ist1 = hw_base + (core::mem::offset_of!(CpuStaticStorage, ist1_df) as u64) + off;
-    let ist2 = hw_base + (core::mem::offset_of!(CpuStaticStorage, ist2_nmi) as u64) + off;
-    let ist3 = hw_base + (core::mem::offset_of!(CpuStaticStorage, ist3_mc) as u64) + off;
+    let ist_base = hw_base + (core::mem::offset_of!(CpuStaticStorage, ist_stacks) as u64) + off;
+    let ist_stride = (MAX_SMP_CPUS * KERN_KSTACK_IST_BYTES) as u64;
     // SAFETY: `cpu_id` owns its disjoint per-CPU TSS, GDT, stacks, and `PerCpuArea` slot in `.bss`.
     unsafe {
         let hw = &raw mut CPU_HW;
@@ -165,11 +160,14 @@ pub unsafe fn init_cpu_local_hardware(cpu_id: usize, cr3_phys: u64, features: Cp
             .cast::<Tss64>()
             .add(cpu_id);
         (*tss).iomap_base = 104;
-        let _ = (*tss).configure_stacks(rsp0, ist1, ist2, ist3);
-        let gdt = (*core::ptr::addr_of_mut!((*hw).gdt)
-            .cast::<MaybeUninit<GdtTable>>()
-            .add(cpu_id))
-        .write(GdtTable::build_for_tss_addr(tss as u64));
+        (*tss).rsp[0] = rsp0;
+        (*tss).ist[0] = ist_base;
+        (*tss).ist[1] = ist_base + ist_stride;
+        (*tss).ist[2] = ist_base + ist_stride * 2;
+        let gdt = &mut *core::ptr::addr_of_mut!((*hw).gdt)
+            .cast::<GdtTable>()
+            .add(cpu_id);
+        gdt.init_for_tss_addr(tss as u64);
         gdt.load_gdt_and_tss();
         let _ = enable_cpu_security_and_pat(features);
         let percpu_ptr = core::ptr::addr_of_mut!((*hw).percpu)
@@ -209,6 +207,8 @@ pub unsafe fn init_ap_cpu_hardware(cpu_id: usize, features: CpuFeatures) -> bool
     true
 }
 
+#[cold]
+#[inline(never)]
 pub fn read_cr3_phys() -> u64 {
     let cr3: u64;
     // SAFETY: Reading `CR3` at CPL0 has no side effects.
@@ -357,7 +357,8 @@ pub unsafe fn launch_multi_cpl3(
             0
         };
         write_cr3_with_pcid(sysd_desc.page_table_root_phys, init_pcid, false);
-        if let Some(lapic) = boot_lapic() {
+        let lapic_opt = boot_lapic();
+        if let Some(lapic) = lapic_opt {
             let timer_state = &mut *(&raw mut BOOT_TIMER);
             timer_state.timer_armed = true;
             if !timer_state.use_tsc_deadline
@@ -382,7 +383,7 @@ pub unsafe fn launch_multi_cpl3(
             sysd_desc.shm_portal_vaddr,
         );
         (*(&raw mut BOOT_TIMER)).timer_armed = false;
-        if let Some(lapic) = boot_lapic() {
+        if let Some(lapic) = lapic_opt {
             let _ = lapic.configure_timer(LapicTimerConfig::Disarmed);
         }
         multi_cpl3::finish_multi_cpl3(percpu);

@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+// ── Public Domain Submodules ────────────────────────────────────────────────
 pub mod codec;
 pub mod constants;
 pub mod display;
@@ -25,7 +26,8 @@ pub mod process;
 pub mod storage;
 pub mod sync;
 
-// Layered submodule aliases exposed at crate root for concise downstream paths.
+// ── Layered Submodule Aliases ───────────────────────────────────────────────
+// Exposed at crate root for concise downstream paths across Ring 0/1/2/driver crates.
 pub use codec::{
     ascii_fmt, audit, crc32c, crypto, error, locale_abi, name_index, policy, policy_desc, tlv,
     units, uri, utf8,
@@ -45,8 +47,8 @@ pub use input::{input_abi, pointer_abi, ps2_emergency};
 pub(crate) use ipc::plan_fsm;
 pub use ipc::{
     async_abi, batch_ipc, bus_frame, bus_payload, bus_reply, client_mailbox, console_shm,
-    descriptors, fast_ipc, lease, native_bus, operation_abi, pipe_stage_abi, pipeline_abi,
-    public_notify, service_channel, upcall_abi,
+    daemon_portal, descriptors, fast_ipc, lease, native_bus, operation_abi, pipe_stage_abi,
+    pipeline_abi, public_notify, service_channel, upcall_abi,
 };
 pub(crate) use process::init_proc_abi;
 pub use process::{
@@ -60,6 +62,9 @@ pub use sync::{
     bitset_pool, circuit_breaker, fixed_ring, lockfree, mpsc_ring, shared_epoch, shm_ring,
     shm_slot, shm_spsc, slot_mask, state_machine,
 };
+
+// ── Core ABI Type & Constant Re-exports ─────────────────────────────────────
+// Hardware acceleration, addressing, async queues, and block/boot handoff contracts.
 
 pub use accel_grant::{AccelQueueGrant, TimelineFence};
 pub use addressing::{DiagFrame, GlobalObjectRef};
@@ -96,6 +101,8 @@ pub use block_abi::{
     BLK_DMA_SUBOP_READ_SECTORS, BLK_DMA_SUBOP_WRITE_SECTORS, BlockGeometry, BlockTransportPort,
     DmaRegionPort, IO_REQUEST_FSM, IoRequestPhase, MmioWidth, MmioWindowPort, SliceDmaRegion,
 };
+// Boot handoff, external read-only boot image catalog (`GEX2`), and wire bus frames.
+
 pub use boot::{BootCNodeDesc, BootRingTable, MemoryMapEntry};
 pub use boot_handoff::{
     BOOT_NULL_PAGE_BYTES, ELF_PF_R, ELF_PF_W, ELF_PF_X, ElfSegmentDesc,
@@ -103,9 +110,12 @@ pub use boot_handoff::{
     validate_acpi_sdt_table, validate_boot_info_with_memmap, validate_elf_wx_segments,
 };
 pub use boot_image_catalog::{
-    ABI_BOOT_IMAGE_CATALOG_MAGIC, BOOT_IMAGE_CATALOG_CAP, BOOT_IMAGE_ID_CONSOLE,
-    BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV, BootImageCatalog,
-    BootImageEntry,
+    ABI_BOOT_IMAGE_CATALOG_MAGIC, ABI_EXT_CATALOG_MAGIC, BOOT_IMAGE_CATALOG_CAP,
+    BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_EXPLORER,
+    BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV, BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED,
+    BootImageCatalog, BootImageEntry, EXT_CATALOG_ENTRY_STRIDE, EXT_CATALOG_HEADER_BYTES,
+    EXT_CATALOG_MAX_PAGES, EXT_CATALOG_PAGE_CAP, EXT_CATALOG_PROTO_V1,
+    EXT_CATALOG_SUPPORTED_REQ_CAPS, ExternalBootCatalogHeader,
 };
 pub use boot_info::{FirmwareAttest, HwTopologyDesc, KernelBootInfo};
 pub use bus_frame::{BusFrameHeader, OperationManifest, Ring0ClientPort};
@@ -151,11 +161,19 @@ pub use console_shm::{
     KERN_USER_EXIT_SYSCALL_OP, KERN_WAIT_FLAG_COMMIT_DIRTY, SHM_INPUT_RING_CONS_TAIL_OFF,
     SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF, SHM_UPCALL_RING_BYTES,
     SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_DROPPED_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
-    SHM_UPCALL_RING_SLOTS_OFF, SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_IDLE_TICK,
-    SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
+    SHM_UPCALL_RING_SLOTS_OFF, SYSD_WAKE_DAEMON_FAULT, SYSD_WAKE_DAEMON_REPLY,
+    SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_IDLE_TICK, SYSD_WAKE_RING2_EXITED,
+    SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
 };
 pub use constants::*;
 pub use crypto::{Sha256, ct_eq, domain_hash, hex_nibble, is_entropy_healthy, sha256};
+pub use daemon_portal::{
+    ABI_DAEMON_PORTAL_MAGIC, DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING,
+    DAEMON_PORTAL_PAGE_PERMS, DAEMON_SERVICE_COMPD, DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED,
+    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
+    LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER,
+    LOGD_OP_RECORD_OP_DAG, LOGD_OP_RECORD_TRACE_V2,
+};
 pub use device_abi::{
     BusEnumeratorPort, BusKind, DeviceAdmissionPort, DeviceDesc, DeviceLifecycleState,
     DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,

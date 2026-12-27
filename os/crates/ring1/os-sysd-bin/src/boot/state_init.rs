@@ -89,6 +89,9 @@ impl SysdRuntimeState {
         pending_hotkeys: crate::storage::diag_persist::Ring8U32::ZERO,
         mapped_secondary_slots_mask: 0,
         boot_dev_mode: false,
+        logd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
+        logd_req_seq: 0,
+        logd_digest: [0; 4],
     };
 
     /// Record a Ring 1 causal DAG node and mark the vault dirty for async flush.
@@ -119,7 +122,7 @@ impl SysdRuntimeState {
         if ev.validate().is_err() {
             return false;
         }
-        self.hot.upcalls_drained = self.hot.upcalls_drained.saturating_add(1);
+        self.hot.upcalls_drained = self.hot.upcalls_drained.wrapping_add(1);
         use os_abi::upcall_abi::KernelUpcallKind as K;
         match K::from_u16(ev.kind) {
             Some(K::GlobalHotkey) => self.pending_hotkeys.push(ev.detail_code),
@@ -206,6 +209,9 @@ impl SysdRuntimeState {
         self.render_epoch = 1;
         self.focus_gen = 1;
         self.nonce_counter = 1;
+        self.logd_cutover.service_kind = os_svc_procmgr::CutoverServiceKind::Logd as u8;
+        self.logd_cutover.required_revoke_mask = os_svc_procmgr::REVOKE_MASK_LOGD;
+        self.logd_cutover.old_write_gen = 1;
         self.config.init_defaults();
         self.frame_pacer =
             os_svc_compositor::FramePacer::new(os_abi::constants::FRAME_PACER_60HZ_US);
@@ -219,7 +225,7 @@ impl SysdRuntimeState {
 
     #[inline]
     pub(crate) fn bump_render_epoch(&mut self) -> u32 {
-        self.render_epoch = self.render_epoch.saturating_add(1).max(1);
+        self.render_epoch = self.render_epoch.wrapping_add(1).max(1);
         self.render_epoch
     }
 

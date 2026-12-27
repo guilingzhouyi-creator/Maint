@@ -270,7 +270,7 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         let rp = copy_ascii_at(&mut rbuf, rp, ":0x");
         let rp = write_hex32_upper(&mut rbuf, rp, c.operation_id);
         use crate::providers::telemetry::{
-            DOM_GOV, DOM_IDL, dom1, push_kv_hex32, push_kv_row, push_kv_text_packed,
+            DOM_GOV, DOM_IDL, dom1, push_kv_hex32_packed, push_kv_row, push_kv_text_packed,
             push_kv_u64_packed,
         };
         push_kv_text_packed(
@@ -289,7 +289,7 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
             "tier|contract_version",
             &[u64::from(c.required_tier), u64::from(c.contract_version)],
         );
-        push_kv_hex32(out, DOM_GOV, "effect_mask", c.effect_mask.bits());
+        push_kv_hex32_packed(out, dom1(DOM_GOV), "effect_mask", &[c.effect_mask.bits()]);
         for ps in c.active_params() {
             let mut pk = [0u8; 32];
             let kp = copy_ascii_at(&mut pk, 0, "--");

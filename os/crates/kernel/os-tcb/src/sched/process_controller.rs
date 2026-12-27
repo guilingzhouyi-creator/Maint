@@ -20,7 +20,7 @@ pub use super::process_lifecycle::{
     SLOT_CONSOLE, SLOT_DESKTOP, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD, default_slot_label,
     realm_to_ring,
 };
-use super::process_lifecycle::{SlotExitLatch, is_user_workload_realm};
+use super::process_lifecycle::{SlotExitLatch, is_system_daemon_realm, is_user_workload_realm};
 
 /// Arch-neutral zero-heap CPL3 process-slot controller (`new_zero()` safe for `.bss`).
 #[derive(Debug, Clone)]
@@ -125,6 +125,14 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             .is_some_and(|slot| slot.realm == ProcessRealm::DriverHost as u8)
     }
 
+    #[inline]
+    #[must_use]
+    pub fn is_system_daemon_slot(&self, slot_idx: usize) -> bool {
+        self.hot
+            .get(slot_idx)
+            .is_some_and(|slot| slot.root_table_phys != 0 && is_system_daemon_realm(slot.realm))
+    }
+
     /// Install a validated `InitUserProcessDesc` into `slot_idx`.
     pub fn install_slot(
         &mut self,
@@ -217,7 +225,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     pub fn boost_interactive_slot(&mut self, slot_idx: usize) {
         if self.is_workload_runnable(slot_idx) {
             self.hot[slot_idx].vtime_ticks = self.hot[slot_idx].vtime_ticks.saturating_sub(2);
-            self.sched_wakeup_boosts = self.sched_wakeup_boosts.saturating_add(1);
+            self.sched_wakeup_boosts = self.sched_wakeup_boosts.wrapping_add(1);
         }
     }
 
@@ -265,7 +273,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     pub fn record_switch_to(&mut self, next_slot: usize) -> bool {
         if self.active_slot < SLOTS {
             self.hot[self.active_slot].vtime_ticks =
-                self.hot[self.active_slot].vtime_ticks.saturating_add(1);
+                self.hot[self.active_slot].vtime_ticks.wrapping_add(1);
         }
         self.active_slot = next_slot;
         if next_slot < SLOTS {
@@ -282,7 +290,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         if slot_idx >= SLOTS || self.hot[slot_idx].root_table_phys == 0 {
             return;
         }
-        self.cold[slot_idx].fault_count = self.cold[slot_idx].fault_count.saturating_add(1);
+        self.cold[slot_idx].fault_count = self.cold[slot_idx].fault_count.wrapping_add(1);
         self.hot[slot_idx].state = if quarantine {
             ProcessSlotState::Quarantined
         } else {

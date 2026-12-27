@@ -12,19 +12,6 @@ const FLAG_INITIALIZED: u64 = 1u64 << 63;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuFeatures(u64);
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[cold]
-#[inline(never)]
-fn map_cpuid_bits(reg: u32, pairs: &[(u8, u8)]) -> u64 {
-    let mut out = 0u64;
-    for &(shift, dst_bit) in pairs {
-        if (reg & (1u32 << shift)) != 0 {
-            out |= 1u64 << dst_bit;
-        }
-    }
-    out
-}
-
 impl CpuFeatures {
     pub const SSE42_CRC32C: u64 = 1 << 0;
     pub const PCID: u64 = 1 << 1;
@@ -89,78 +76,70 @@ impl CpuFeatures {
 
     #[cold]
     fn detect_uncached() -> Self {
+        const ALL_BITS: [(u8, u8, u8); 30] = [
+            // (leaf_tag: 0=leaf1.ecx, 1=leaf1.edx, 2=leaf6.eax, 3=leaf7.ebx, 4=leaf7.ecx, 5=leaf7.edx, 6=d1.eax, 7=ext7.edx)
+            (0, 1, 12),
+            (0, 17, 1),
+            (0, 19, 15),
+            (0, 20, 0),
+            (0, 21, 27),
+            (0, 22, 19),
+            (0, 23, 18),
+            (0, 24, 28),
+            (0, 26, 6),
+            (0, 30, 3),
+            (1, 16, 29),
+            (2, 19, 24),
+            (2, 23, 25),
+            (3, 0, 8),
+            (3, 3, 16),
+            (3, 7, 9),
+            (3, 8, 17),
+            (3, 10, 2),
+            (3, 18, 4),
+            (3, 20, 10),
+            (3, 23, 20),
+            (3, 24, 21),
+            (3, 29, 5),
+            (4, 2, 30),
+            (4, 5, 14),
+            (4, 22, 22),
+            (5, 15, 23),
+            (6, 0, 7),
+            (6, 1, 26),
+            (7, 8, 11),
+        ];
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
-            let mut bits = 0u64;
-            let leaf0 = core::arch::x86_64::__cpuid(0);
-            let max_leaf = leaf0.eax;
+            let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+            let mut regs = [0u32; 8];
             let mut osxsave = false;
             if max_leaf >= 1 {
-                let leaf1 = core::arch::x86_64::__cpuid(1);
-                bits |= map_cpuid_bits(
-                    leaf1.ecx,
-                    &[
-                        (1, 12),
-                        (17, 1),
-                        (19, 15),
-                        (20, 0),
-                        (21, 27),
-                        (22, 19),
-                        (23, 18),
-                        (24, 28),
-                        (26, 6),
-                        (30, 3),
-                    ],
-                );
-                if (leaf1.edx & (1 << 16)) != 0 {
-                    bits |= Self::PAT;
-                }
-                osxsave = (leaf1.ecx & (1 << 27)) != 0;
+                let l1 = core::arch::x86_64::__cpuid(1);
+                (regs[0], regs[1]) = (l1.ecx, l1.edx);
+                osxsave = (l1.ecx & (1 << 27)) != 0;
             }
             if max_leaf >= 6 {
-                let leaf6 = core::arch::x86_64::__cpuid(6);
-                bits |= map_cpuid_bits(leaf6.eax, &[(19, 24), (23, 25)]);
+                regs[2] = core::arch::x86_64::__cpuid(6).eax;
             }
             if max_leaf >= 7 {
-                let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
-                bits |= map_cpuid_bits(
-                    leaf7.ebx,
-                    &[
-                        (0, 8),
-                        (3, 16),
-                        (7, 9),
-                        (8, 17),
-                        (10, 2),
-                        (18, 4),
-                        (20, 10),
-                        (23, 20),
-                        (24, 21),
-                        (29, 5),
-                    ],
-                );
-                if osxsave && (leaf7.ebx & (1 << 5)) != 0 {
-                    bits |= Self::AVX2;
-                }
-                bits |= map_cpuid_bits(leaf7.ecx, &[(2, 30), (5, 14), (22, 22)]);
-                if (leaf7.edx & (1 << 15)) != 0 {
-                    bits |= Self::HYBRID;
+                let l7 = core::arch::x86_64::__cpuid_count(7, 0);
+                (regs[3], regs[4], regs[5]) = (l7.ebx, l7.ecx, l7.edx);
+            }
+            if max_leaf >= 0x0D && (regs[0] & (1 << 26)) != 0 {
+                regs[6] = core::arch::x86_64::__cpuid_count(0x0D, 1).eax;
+            }
+            if core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007 {
+                regs[7] = core::arch::x86_64::__cpuid(0x8000_0007).edx;
+            }
+            let mut bits = 0u64;
+            for &(ri, sh, dst) in &ALL_BITS {
+                if (regs[(ri & 7) as usize] & (1u32 << sh)) != 0 {
+                    bits |= 1u64 << dst;
                 }
             }
-            if max_leaf >= 0x0D && (bits & Self::XSAVE) != 0 {
-                let leaf_d1 = core::arch::x86_64::__cpuid_count(0x0D, 1);
-                if (leaf_d1.eax & (1 << 0)) != 0 {
-                    bits |= Self::XSAVEOPT;
-                }
-                if (leaf_d1.eax & (1 << 1)) != 0 {
-                    bits |= Self::XSAVEC;
-                }
-            }
-            let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
-            if max_ext >= 0x8000_0007 {
-                let ext7 = core::arch::x86_64::__cpuid(0x8000_0007);
-                if (ext7.edx & (1 << 8)) != 0 {
-                    bits |= Self::INVARIANT_TSC;
-                }
+            if osxsave && (regs[3] & (1 << 5)) != 0 {
+                bits |= Self::AVX2;
             }
             Self(bits)
         }

@@ -272,7 +272,7 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
             reserved: [0; 22],
         };
         self.normal_head = (slot + 1) % NORM;
-        self.stats.total_normal_logged = self.stats.total_normal_logged.saturating_add(1);
+        self.stats.total_normal_logged = self.stats.total_normal_logged.wrapping_add(1);
     }
 
     // ALLOW_REASON: zero-heap bare-metal log helper passes scalar event fields directly.
@@ -288,8 +288,8 @@ impl<const NORM: usize, const ANOM: usize> DualTierSystemLog<NORM, ANOM> {
         detail_addr: u64,
         now_tick: u64,
     ) {
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.stats.total_anomalies_logged = self.stats.total_anomalies_logged.saturating_add(1);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.stats.total_anomalies_logged = self.stats.total_anomalies_logged.wrapping_add(1);
         // Deduplicate storms matching `(subsystem_id, err_code, site_hash)` in place!
         let mut i = 0usize;
         while i < self.anomaly_count {

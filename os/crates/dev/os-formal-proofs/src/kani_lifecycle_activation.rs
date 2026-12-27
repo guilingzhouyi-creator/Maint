@@ -517,3 +517,69 @@ fn proof_typed_table_workspace_flag_independent_of_notice_text() {
     let should_apply = rep.status == 0 && (rep.flags & REPLY_FLAG_ACTION_COMMITTED) != 0;
     assert_eq!(should_apply, status == 0 && committed);
 }
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_single_writer_cutover_never_split_brains() {
+    use os_svc_procmgr::{CutoverServiceKind, CutoverState, SingleWriterCutoverFsm};
+
+    let svc = match kani::any::<u8>() % 3 {
+        0 => CutoverServiceKind::Logd,
+        1 => CutoverServiceKind::Storaged,
+        _ => CutoverServiceKind::Compd,
+    };
+    let old_gen: u32 = kani::any();
+    let new_gen: u32 = kani::any();
+    kani::assume(old_gen >= 1 && old_gen < u32::MAX);
+    let mut fsm = SingleWriterCutoverFsm::new_for(svc, old_gen);
+    assert!(!(fsm.can_old_writer_commit() && fsm.can_new_writer_commit()));
+
+    if new_gen <= old_gen {
+        assert!(
+            fsm.begin_preflight(svc, 4, 100, 1, old_gen, new_gen)
+                .is_err()
+        );
+        assert!(fsm.can_old_writer_commit() && !fsm.can_new_writer_commit());
+        return;
+    }
+    assert!(
+        fsm.begin_preflight(svc, 4, 100, 1, old_gen, new_gen)
+            .is_ok()
+    );
+    let unknown: u32 = kani::any();
+    if unknown != 0 {
+        assert!(fsm.freeze_old_writer(1, 1, 0, unknown).is_err());
+        assert!(!fsm.can_new_writer_commit());
+        return;
+    }
+    assert!(fsm.freeze_old_writer(1, 1, 0, 0).is_ok());
+    assert!(!fsm.can_old_writer_commit() && !fsm.can_new_writer_commit());
+    assert!(fsm.begin_revoke().is_ok());
+
+    let bits: u8 = kani::any();
+    let all_revoked = fsm.confirm_revoke_bits(bits).unwrap_or(false);
+    if !all_revoked {
+        assert!(fsm.begin_publish().is_err());
+        assert!(fsm.abort_before_revoke().is_err());
+        assert!(!fsm.can_old_writer_commit() && !fsm.can_new_writer_commit());
+        return;
+    }
+    assert_eq!(fsm.begin_publish(), Ok(new_gen));
+    assert!(!fsm.can_old_writer_commit() && fsm.can_new_writer_commit());
+    assert!(fsm.validate_write_gen(old_gen).is_err());
+    assert!(fsm.validate_write_gen(new_gen).is_ok());
+
+    let fault_after_publish: bool = kani::any();
+    if fault_after_publish {
+        assert_eq!(fsm.record_fault(), CutoverState::ForwardRecovery);
+        assert!(fsm.abort_before_revoke().is_err());
+        assert!(!fsm.can_old_writer_commit() && !fsm.can_new_writer_commit());
+        assert!(fsm.validate_write_gen(old_gen).is_err());
+    } else {
+        assert!(fsm.record_live_op_verified(new_gen, 2).is_ok());
+        assert!(fsm.record_readback_verified(new_gen).is_ok());
+        assert_eq!(fsm.commit_active(), Ok(new_gen));
+        assert!(!fsm.can_old_writer_commit() && fsm.can_new_writer_commit());
+        assert!(fsm.validate_write_gen(old_gen).is_err());
+    }
+}
