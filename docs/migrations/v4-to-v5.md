@@ -2,16 +2,16 @@
 
 > [English](v4-to-v5.md) · [简体中文](v4-to-v5.zh-CN.md) · [Docs Hub](../README.md) · [Config Architecture](../config-driven-architecture.md) · [Telemetry & MCP Contract](../agent-telemetry-contract.md)
 >
-> Last Verified: 2026-12-19 (`v5.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 
-> `Maint v5.0.0` replaces legacy shorthand, runtime dual-read shims, stateful MCP session tracking, and compiled-in vendor defaults with canonical neutral contracts and the one-shot `maint config migrate` CLI.
+> `Maint v5.0.0` replaced legacy shorthand, runtime dual-read shims, stateful MCP session tracking, and compiled-in vendor defaults with canonical neutral contracts. **`maint config migrate` / `config.migrate` / `0x042C` was subsequently removed in `v5.3.0`**; use the vocabulary map below for manual upgrades (or check out `v5.2.0` if you need one-shot automated conversion).
 
 ---
 
 ## 1. Zero Runtime Dual-Read Policy & One-Shot Migration CLI
 
 - **No runtime fallback parsing**: `v5.0.0` rejects legacy `v4.x` threshold keys (`m1_*`, `a1_*`, `r_healthy_gb`), `mcp.exposure_profile` aliases (`minimal`/`all`), `lkg_generations`, `.docs-contract.json`, and `logging-policy.json` shadow keys at load time.
-- **Offline one-shot converter**: Run `maint config migrate` to preview or rewrite existing `<MAINT_HOME>/config/` files with automatic backups in `<out_dir>/backups/config/`.
+- **Historical converter (`v5.0.0 – v5.2.0` only)**: `maint config migrate` was removed in `v5.3.0` (breaking removal). To convert legacy `v4.x` files automatically, run the `v5.2.0` release binary once before upgrading to `v5.3.1`:
 
 ```powershell
 # Preview v4 -> v5 configuration rewrites without mutating disk (default dry-run)

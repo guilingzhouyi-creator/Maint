@@ -2,7 +2,7 @@
 
 > [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-19（`v5.0.0`）
+> 最后验证：2026-12-27（`v5.3.1`）
 >
 > **Maint** 无需重编译即可在便携笔记本、CI Runner、单盘虚拟机与 ReFS Dev Drive 工作站之间迁移运行。本文说明其 8 目标 Draft 2020-12 配置平面、中立内建默认、可选外部预设包、声明式网络栈、25 项数据集管控与可复用纯 Rust 原语。
 
@@ -41,7 +41,7 @@
 ### 核心泛化约定
 
 - **零厂商绑定的中立核心（`Policy::default()`、`NetworkConfig::default()`、`KNOWN_PROXY_STACK_SPECS = &[]`）**：默认不包含私有盘符、第三方 IDE/代理/AI 厂商名称，且保持 `network.profile.enabled = false`。可选预设包见 [`examples/presets/`](../examples/presets/neutral.json)。
-- **运行时零双读**：`v5.0.0` 移除全部运行时回退别名；旧 `v4.x` 配置可使用一次性离线命令 `maint config migrate` 转换（详见 [`migrations/v4-to-v5.zh-CN.md`](migrations/v4-to-v5.zh-CN.md)），并自动备份至 `<out_dir>/backups/config/`。
+- **运行时零双读**：`v5.0.0` 移除全部运行时回退别名，`v5.3.0` 进一步移除 `maint config migrate` CLI/MCP/IR（`0x042C`）旧版迁移器（手工字段对照见 [`migrations/v4-to-v5.zh-CN.md`](migrations/v4-to-v5.zh-CN.md)）。
 - **升级零覆盖**：`maint deploy` 更新二进制时绝不覆写已有的 `*.local.json` 覆盖层，并在 `config_plane::contract` 前置校验与 `SnapshotRingStore` 快照外保留 30 分钟回滚保护隔离窗（`QUARANTINE_ROLLBACK_PROTECT_SECS = 1800`）。
 - **25 项数据集 SSOT 与防误删路径守卫（`DATASET_CATALOG` + `PathPrefixTrie`）**：`maint-data` 统一纳管 **25** 项持久化数据集（含 `*.sqlite*` WAL/SHM、`governance.profile`、`config.docs_contract`、滚存日志、缓存、`plans/`、`backups/`、`.deploy-backup/` 与 `.maintpack` 金库），使用 CRC32C `binary_frame_v1` 帧、`AtomicJsonStore` 与最老优先 FIFO 预算淘汰（`<= 80%` `quarantine_max_total_mb`）。
 
@@ -103,7 +103,7 @@ flowchart LR
 用户与 Agent 均可通过覆盖层安全扩展规则、任务、伴生服务与网络栈：
 
 - **动态 Zone、规则与自定义度量（`maint zones`、`maint_storage_policy`、`maint_extensions`）**：向 `policy.local.json` 注册 `RecognitionZoneSpec`、`AutoGcPathRuleSpec`、`agent_adapters` 与只读 `custom_measures`；静态拦截 `cmd`/`powershell`/`pwsh` 与非 `SELECT` SQL。
-- **8 目标 / 8 逻辑域统一配置平面（`maint config` / `maint gov` / `maint_control_plane`）**：Draft 2020-12 Schema 查询（`config schema`）、`config validate`、RFC 6902 `config diff`、RFC 6901 JSON Pointer `config {get,set,patch,reset-overlay,split-local}`、离线 `config migrate`、以及 `governance_runtime` 配额与 `maint gov <presets|inspect|plan-apply|apply|rollback>` 热切换与回滚。
+- **8 目标 / 8 逻辑域统一配置平面（`maint config` / `maint gov` / `maint_control_plane`）**：Draft 2020-12 Schema 查询（`config schema`）、`config validate`、RFC 6902 `config diff`、RFC 6901 JSON Pointer `config {get,set,patch,reset-overlay,split-local}`（`config migrate` 已于 `v5.3.0` 移除）、以及 `governance_runtime` 配额与 `maint gov <presets|inspect|plan-apply|apply|rollback>` 热切换与回滚（`ReadDirectoryChangesW` 就绪时兜底轮询收敛至 `DEFAULT_DIR_WATCH_FALLBACK_POLL_SEC = 180`）。
 - **可选 `.git` 仓、过期工作树、隔离构建目录与 WSL 回收覆盖**：`autogc.git_gc.enabled`（默认 `false`）免子进程执行 `NtQueryDirectoryFileEx` `.git` 体检（严禁 `--prune=now` 或删除 LFS 对象）；可选开启 `detect_merged_stale_worktrees`（强制 `--approve` 且禁用 `--force`）、`worktree_parent_roots` 空壳目录扫描（`safe_auto_clean_orphan_empty_dirs`）及 `extra_cargo_target_parents` 隔离 `target-*` 扫描（`isolated_target_*` 阈值、Cargo 标记护栏、`safe_auto_clean_isolated_targets` 默认 `false`）；支持配置多层下钻深度，`wsl_governor` 与 `runtime_monitoring` 默认保持关闭按需开启。
 - **计划任务与伴生服务生命周期（`lifecycle` + Win32 Job 运行时）**：`ManagedResourceSpec` 统一抽象 `ScheduledTaskTemplateSpec` 与 `CompanionSupervisorSpec`，提供 `depends_on` DAG 拓扑检查（`maint companion topology`）、多阶段探针、统一 `CircuitBreaker`、事件驱动 `NativeDirWatcher`、TTL 暂停标记、Win32 Job Object 容器、预编译环境变量缓存与 `EXT` 隔离日志。
 - **四级无损 AI 会话金库与无头开放总线**：通过配置驱动的 `agent_adapters` 与 `catalog-overrides.local.json` 治理 L1 WAL 安全 WOF 压缩、L2 `QuarantineClean`、L3 `sessions-catalog.sqlite*` FTS5 + `sessions-ir.jsonl` + `STRICT, WITHOUT ROWID` `ledger_daily_strict_rollups` 及 L4 FastCDC + 流式 `flate2`/`zlib-rs` `MAINTPK3` 金库；`telemetryDigest`（`maintd-user.exe` 剥离 `md-reports`）与 `LoggingPolicy` v4 经 `maint-bus` 支撑无头 CloudEvents 1.0.2、OpenMetrics 1.0、OTLP 1.x、SSE 与命名管道输出。

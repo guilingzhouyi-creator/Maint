@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [文档中心](../README.zh-CN.md) · [AI Agent 指南](../../AGENTS.md) · [贡献审查](../contributors.zh-CN.md)
 >
-> 最后验证：2026-12-22（`v5.1.1`）
+> 最后验证：2026-12-27（`v5.3.1`）
 
 覆盖全部 21 个宿主 crate（`os/` 独立维护）的单表导航。直接链接真源路径与关键符号，避免在文档中复制易漂移的实现细节。
 
@@ -10,9 +10,9 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `primitives` | `crates/core/maint-primitives/src/`（`SpscRingCursor`、`BinaryFuse8`、`EytzingerIndex`、`DdSketch`、`GovernancePolicyPort`） | `#![no_std]`、`#![forbid(unsafe_code)]`、`x86_64-unknown-none` | `cargo test -p maint-primitives` | [`interface-contract-standard.zh-CN.md`](../interface-contract-standard.zh-CN.md) |
 | `core-policy` | `crates/domain/maint-core/src/`（`Policy`、`PathPrefixTrie`、`PlatformPorts`、`catalog::limits`） | 零 OS `cfg`、中立默认值、零硬编码本机路径 | `cargo test -p maint-core` | [`config-driven-architecture.zh-CN.md`](../config-driven-architecture.zh-CN.md) |
-| `data-storage` | `crates/core/maint-data-core/`、`crates/domain/maint-data/`（`MFR1`、`MAINT_COL1`、`DATASET_CATALOG`、`LkgRingStore`） | 原子落盘失败闭锁、FIFO 隔离回滚保护 | `cargo test -p maint-data` | [`config-driven-architecture.zh-CN.md`](../config-driven-architecture.zh-CN.md) |
+| `data-storage` | `crates/core/maint-data-core/`、`crates/domain/maint-data/`（`binary_frame_v1`、`MAINT_COL1`、`DATASET_CATALOG`、`SnapshotRingStore`、`lastSampleAt`） | 原子落盘失败闭锁、`boot_snapshots` 幂等回放、FIFO 隔离回滚保护 | `cargo test -p maint-data` | [`config-driven-architecture.zh-CN.md`](../config-driven-architecture.zh-CN.md) |
 | `governance-ocap` | `crates/core/maint-governance-core/`、`crates/domain/maint-governance/`（`KernelGovernancePdp`、`KernelPermit`、`SecurityGovernanceProfile`） | 线性持证消费、防降级、SHA-256 账本链 | `cargo test -p maint-governance` | [`agent-guide.zh-CN.md`](../agent-guide.zh-CN.md) |
-| `protocol-mcp` | `crates/domain/maint-protocol/`（`mcp_contract`、`OPERATION_REGISTRY`、`open_bus_contract`） | 无状态 MCP `2026-07-28`、载荷零重复 | `cargo test -p maint-protocol` | [`agent-telemetry-contract.zh-CN.md`](../agent-telemetry-contract.zh-CN.md) |
+| `protocol-mcp` | `crates/domain/maint-protocol/`（`strings`、`mcp_contract`、`OPERATION_REGISTRY`、`open_bus_contract`） | 无状态 MCP `2026-07-28`、常量集中管理、载荷零重复 | `cargo test -p maint-protocol` | [`agent-telemetry-contract.zh-CN.md`](../agent-telemetry-contract.zh-CN.md) |
 | `platform-ports` | `crates/platform/maint-win32/`、`crates/platform/maint-posix/`（`hidden_command_os`、`clear_inherited_git_repo_env`） | 原始 Win32/NT FFI 严格隔离；`maint-posix` 零 `unsafe` | `cargo test -p maint-win32` | [`win32-kernel-internals.zh-CN.md`](../win32-kernel-internals.zh-CN.md) |
 | `sessions-vault` | `crates/domain/maint-sessions/`（唯一 `rusqlite` 拥有者、`.maintpack`、FTS5 用量账本） | 可选 `sqlite-sessions`、脱敏零泄露 | `cargo test -p maint-sessions --all-features` | [`config-driven-architecture.zh-CN.md`](../config-driven-architecture.zh-CN.md) |
 | `observe-bus` | `crates/engine/maint-observe/`、`crates/engine/maint-bus/`（`CONSTRAINT_SPECS`、`/healthz`、`/readyz`、`/mcp`、SSE） | `maint-observe` 纯只读、零 UI/SVG 渲染、`ssot_drift` 1:1 | `cargo test -p maint-observe -p maint-bus` | [`agent-telemetry-contract.zh-CN.md`](../agent-telemetry-contract.zh-CN.md) |

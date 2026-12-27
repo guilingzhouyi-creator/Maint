@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-19（`v5.0.0`）
+> 最后验证：2026-12-27（`v5.3.1`）
 >
 > **`Maint`** 的全部平台相关系统调用与完整性级别边界严格收敛于 `crates/platform/maint-win32`，保持核心业务、数据与治理模块纯净解耦，并直连 NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk、`icu.dll`、IP Helper 与 AVX2/SSE4.2/SSE2 内联指令。
 
@@ -17,7 +17,7 @@
 | **`maint.exe uac-batch`** | **提权管理态**（单次 UAC） | 白名单提权批处理 | 仅执行静态校验通过的 `UacPlan`（`sys_ops.rs`、`fs_ops.rs`），伴随影子暂存与回滚回执 |
 
 - **彻底消除控制台弹窗**：所有后台子进程一律通过 `maint_win32::os_env::hidden_command()`（`CREATE_NO_WINDOW = 0x0800_0000`）启动，计划任务统一设置 `<Hidden>true</Hidden>`。
-- **低空转退避与即时唤醒**：`maintd-sys` 将常态辅助配置探测（`aux_configs_sig`）节流至 `30s`、无活跃代理时空闲休眠延长至 `>= 60s`，而显式配置修改经 `daemon_rt::signal_daemons_reload` 通过 `NamedEvent` 瞬时唤醒双守护。
+- **低空转退避与即时唤醒**：`maintd-user` 与 `maintd-sys` 正式接通 `ReadDirectoryChangesW` 的 `has_dir_watch` / `has_ext_dir_watch` 标志（`180s` 兜底轮询，`DEFAULT_DIR_WATCH_FALLBACK_POLL_SEC`），对暂停/停止且熔断闭合的伴生槽位按 `60s` 节流 `consume_circuit_reset_flag`，以单一懒启动 `256 KiB` `"https-probe"` 工作线程替代每 `60s` 线程重建（仅状态跃迁置脏），并在 `tick_proxy_and_tz` 增加稳态 `(host, port)` TCP 快路径（网络热重载时失效）。显式配置修改经 `daemon_rt::signal_daemons_reload` 通过 `NamedEvent` 瞬时唤醒双守护。
 - **原生 LFH 内存调优与零拷贝持久化**：`maintd-user` 与 `maintd-sys` 启用 Windows 原生 LFH 并搭配周期性 `HeapCompact`/`SetProcessWorkingSetSizeEx` 收缩与常驻工作线程复用；`RollingStore` 与 `boot-snapshots.jsonl` 通过 `compact_tail_slice` + 向量化 `write_atomic_slices` 原地紧缩（消除 350 KB 拷贝缓冲），隐藏 Win32 消息泵同步拦截 `WM_QUERYENDSESSION`、`WM_ENDSESSION` 与 `PBT_APMSUSPEND`/`PBT_APMRESUMEAUTOMATIC` 原子落盘。
 
 ---

@@ -2,7 +2,7 @@
 
 > [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md)
 >
-> Last Verified: 2026-12-19 (`v5.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 >
 > Legacy aliases, dual-read fallbacks, undocumented lint suppressions, eager hot-path regexes, test/profiling leaks in production code, oversized modules, and crate boundary leaks accumulate asymmetric complexity over time. **`Maint`** enforces a fail-closed, monotonically ratcheted **`v5.0.0-strict-governance`** gate via `crates/dev/maint-dev/src/compat/mod.rs` (`scanners.rs`, `repo_hygiene.rs`, `module_size_gate.rs`), `.ast-grep/rules/`, `maint-dev compat`, `maint-dev review`, `cargo test`, `.githooks`, and CI (`trusted-gate-overlay.yml` runs standalone `compat gate` with fail-closed exit status).
 
@@ -41,7 +41,7 @@
 ## 3. Mandatory 4-Step Cleanup Protocol
 
 1. **Remove Runtime Shims**: Avoid dual-read JSON/SQLite fallbacks in internal schemas; update canonical structs and overlays directly.
-2. **Adopt Canonical Contracts**: Align CLI flags, `.mcp.json*` server names (`"maint"`), catalog IDs (`session.*`, `gateway.*`), `SecurityGovernanceProfile` (`schemaVersion = 5`), `maint.control.gov.*.v5`, strictly stateless `MCP 2026-07-28`, Draft 2020-12 `8`-target config schemas (use `maint config migrate` for one-shot v4 -> v5 upgrades), and binary profiles (`maint` / `maintd-user` / `maintd-sys`) directly to canonical `v5.x` contracts.
+2. **Adopt Canonical Contracts**: Align CLI flags, `.mcp.json*` server names (`"maint"`), catalog IDs (`session.*`, `gateway.*`), `SecurityGovernanceProfile` (`schemaVersion = 5`), `maint.control.gov.*.v5`, strictly stateless `MCP 2026-07-28`, Draft 2020-12 `8`-target config schemas (`maint config migrate` was removed in `v5.3.0`), and binary profiles (`maint` / `maintd-user` / `maintd-sys`) directly to canonical `v5.x` contracts.
 3. **Verify Parity Across Layers**: Run `ssot_drift`, `cargo test --workspace`, `maint-dev bench --sandbox-only`, and `maint docs-verify`.
 4. **Delete & Ratchet**: Remove retired bridges physically and confirm `maint-dev compat gate --format json` reports `ok: true` with zero violations.
 
