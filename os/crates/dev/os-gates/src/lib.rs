@@ -4,6 +4,7 @@
 
 pub mod arch_kani;
 pub mod checks;
+pub mod compat_sunset;
 pub mod density;
 pub mod driver_hygiene;
 pub mod isolation_dod;

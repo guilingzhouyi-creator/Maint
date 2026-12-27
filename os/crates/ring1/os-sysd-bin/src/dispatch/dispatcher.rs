@@ -62,12 +62,36 @@ impl SysdRuntimeState {
     /// (1 CRC32C pass covering structured tables or single-line notices/errors; zero stack fallback).
     // ALLOW_REASON: bare-metal Ring 1 dispatcher borrows disjoint SHM reply slots without heap wrappers.
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
+    #[inline]
     pub fn dispatch_request(
         &mut self,
         req: &ConsoleIpcRequest,
         peer: AuthenticatedPeer,
         status: KernelFastStatusSnapshot,
+        now_tick: u64,
+        workspaces: &[WorkspaceManifest<'_>],
+        typed_table: &mut ConsoleTypedTableReply,
+        reply: &mut ConsoleIpcReply,
+    ) -> bool {
+        self.dispatch_request_ref(
+            req,
+            &peer,
+            &status,
+            now_tick,
+            workspaces,
+            typed_table,
+            reply,
+        )
+    }
+
+    // ALLOW_REASON: bare-metal Ring 1 dispatcher avoids copying 176 B peer/status across call boundary.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(crate) fn dispatch_request_ref(
+        &mut self,
+        req: &ConsoleIpcRequest,
+        peer: &AuthenticatedPeer,
+        status: &KernelFastStatusSnapshot,
         now_tick: u64,
         workspaces: &[WorkspaceManifest<'_>],
         typed_table: &mut ConsoleTypedTableReply,
@@ -93,7 +117,12 @@ impl SysdRuntimeState {
 
         let is_preview = (req.request_flags & CONSOLE_IPC_FLAG_PREVIEW) != 0;
         let (req_tier, wire_len, is_t2) =
-            match validate_operation_ir(&self.registry, req, peer, is_preview) {
+            match crate::dispatch::reply_fmt::validate_operation_ir_ref(
+                &self.registry,
+                req,
+                peer,
+                is_preview,
+            ) {
                 Ok(v) => v,
                 Err(err) => {
                     let label = if err == KernelErrorCode::ToolNotFound {
@@ -133,7 +162,7 @@ impl SysdRuntimeState {
         if let Some(pidx) = self.query_routes.resolve(req.domain_id, req.operation_id) {
             let qctx = QueryContext {
                 operation_id: req.operation_id,
-                peer,
+                peer: *peer,
                 now_tick,
                 policy_epoch,
                 wire_args,
@@ -142,8 +171,7 @@ impl SysdRuntimeState {
             let query_freshness = self
                 .source_freshness
                 .effective_for_domain(req.domain_id, freshness);
-            let raw_out =
-                self.dispatch_query_provider(pidx, &status, &qctx, &mut typed_table.table);
+            let raw_out = self.dispatch_query_provider(pidx, status, &qctx, &mut typed_table.table);
             let outcome = match raw_out {
                 Ok(true) => {
                     if !req.pipe_stages.is_empty() {
@@ -259,7 +287,7 @@ impl SysdRuntimeState {
             operation_id: req.operation_id,
             req_seq: req.req_seq,
             request_flags: if is_preview { IDL_MSG_FLAG_PREVIEW } else { 0 },
-            peer,
+            peer: *peer,
             now_tick,
             policy_epoch,
             wire_args,
@@ -277,7 +305,7 @@ impl SysdRuntimeState {
             Some(1) => WorkspaceActivateHandler {
                 manifests: workspaces,
                 state: self,
-                status: &status,
+                status,
             }
             .handle(&hctx, &mut typed_table.table),
             Some(2) => StorageSnapshotHandler {
@@ -368,7 +396,7 @@ impl SysdRuntimeState {
     pub(crate) fn handle_cancel_job_request(
         &mut self,
         req: &ConsoleIpcRequest,
-        peer: AuthenticatedPeer,
+        peer: &AuthenticatedPeer,
         render_epoch: u32,
         now_tick: u64,
         typed_table: &mut ConsoleTypedTableReply,

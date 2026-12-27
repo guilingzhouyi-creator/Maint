@@ -157,7 +157,7 @@ impl Ring2AppCore for ConsoleApp {
                 if needs_pre_modal_flush {
                     host.flush_dirty_now(self, false);
                 }
-                self.dispatch_to_ring1(inv, host);
+                self.dispatch_to_ring1(&inv, host);
                 self.console.begin_input_batch();
             }
             ConsoleLoopEvent::CancelDispatched => {
@@ -253,7 +253,7 @@ impl Ring2AppCore for ConsoleApp {
         for &b in b"sys.status\n" {
             let tick = user_monotonic_ticks();
             if let ConsoleLoopEvent::IdlDispatched(inv) = self.console.feed_serial_byte(b, tick) {
-                self.dispatch_to_ring1(inv, host);
+                self.dispatch_to_ring1(&inv, host);
             }
         }
         host.flush_dirty_now(self, false);

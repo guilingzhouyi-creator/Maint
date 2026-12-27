@@ -20,7 +20,7 @@ impl SysdRuntimeState {
     pub(crate) fn spawn_client_image_with_hint(
         &mut self,
         primary_portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         image_id: u16,
         windowed: bool,
         preferred_slot: u16,
@@ -82,7 +82,9 @@ impl SysdRuntimeState {
                 ))
         {
             let _ = sys_proc_terminate_slot(slot_idx, 1);
-            let _ = sys_proc_reap_slot(slot_idx, instance_gen);
+            if sys_proc_reap_slot(slot_idx, instance_gen) == u64::MAX {
+                self.emit_reap_quarantine_fault(slot_idx, pid, instance_gen);
+            }
             return 0;
         }
 
@@ -142,13 +144,14 @@ impl SysdRuntimeState {
     pub(crate) fn execute_launch_console(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         mode: ConsoleLaunchMode,
     ) {
         let plan = self.session.plan_console_launch(mode);
         self.session.launch_in_progress = true;
         self.session.quick_menu_open = false;
-        let (mut ok, mut err_code, mut pseq) = (true, 0u16, 0u32);
+        let (mut mode, mut err_code) = (0u8, 0u16);
+        let mut pseq = 0u32;
         let (mut t_meta, mut t_pc, mut t_a, mut t_b) = (0u32, 0u32, 0u64, 0u64);
         let mut focus_target: Option<(u16, u16, Option<os_abi::display_abi::DirtyRect>)> = None;
 
@@ -166,6 +169,7 @@ impl SysdRuntimeState {
                 );
                 t_pc = trace_pid_code(old.pid, 0);
                 t_b = u64::from(old.generation);
+                mode = 1;
             }
             ConsoleLaunchPlan::ReplaceExisting { old, target_idx } => {
                 pseq = self.emit_trace_packed(
@@ -178,43 +182,47 @@ impl SysdRuntimeState {
                     u64::from(target_idx as u32),
                     u64::from(old.generation),
                 );
-                let freed = self.terminate_and_reap_console_slot(target_idx, 10);
-                if self.runtime_telem.pressure_level >= 1 {
-                    let _ = sys_proc_compact_mem(MEM_COMPACT_ELEVATED_BUDGET_PAGES);
-                }
-                self.publish_compositor_leases(portal, false);
-                let spawned = self.spawn_client_image_with_hint(
-                    portal,
-                    hdr,
-                    BOOT_IMAGE_ID_CONSOLE,
-                    true,
-                    old.slot_idx,
-                );
-                ok = spawned != 0;
-                if ok {
-                    t_meta = trace_meta(
-                        TraceEventKind::ConsoleReplaceDone,
-                        LogSeverity::Info,
-                        ((spawned >> 16) & 0xFF) as u8,
+                if let Some(freed) = self.terminate_and_reap_console_slot(target_idx, 10) {
+                    if self.runtime_telem.pressure_level >= 1 {
+                        let _ = sys_proc_compact_mem(MEM_COMPACT_ELEVATED_BUDGET_PAGES);
+                    }
+                    self.publish_compositor_leases(portal, false);
+                    let spawned = self.spawn_client_image_with_hint(
+                        portal,
+                        hdr,
+                        BOOT_IMAGE_ID_CONSOLE,
+                        true,
+                        old.slot_idx,
                     );
-                    t_pc = trace_pid_code(spawned as u16, 0);
-                    t_a = trace_u64_pair(freed as u32, u32::from(old.pid));
-                    t_b = trace_u64_pair(pseq, (spawned >> 32) as u32);
+                    if spawned != 0 {
+                        mode = 1;
+                        t_meta = trace_meta(
+                            TraceEventKind::ConsoleReplaceDone,
+                            LogSeverity::Info,
+                            ((spawned >> 16) & 0xFF) as u8,
+                        );
+                        t_pc = trace_pid_code(spawned as u16, 0);
+                        t_a = trace_u64_pair(freed as u32, u32::from(old.pid));
+                        t_b = trace_u64_pair(pseq, (spawned >> 32) as u32);
+                    } else {
+                        err_code = 1;
+                    }
                 } else {
-                    err_code = 1;
+                    err_code = os_abi::error::KernelErrorCode::InvalidGeneration.as_u16();
                 }
             }
             ConsoleLaunchPlan::SpawnFresh { .. } => {
-                ok = self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_CONSOLE, true, 0)
-                    != 0;
-                err_code = 2;
+                if self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_CONSOLE, true, 0)
+                    != 0
+                {
+                    mode = 1;
+                } else {
+                    err_code = 2;
+                }
             }
-            ConsoleLaunchPlan::Reject(err) => {
-                ok = false;
-                err_code = err.as_u16();
-            }
+            ConsoleLaunchPlan::Reject(err) => err_code = err.as_u16(),
         }
-        if !ok {
+        if mode == 0 {
             let fb = self
                 .session
                 .active_console()

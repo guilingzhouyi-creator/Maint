@@ -176,6 +176,14 @@ impl ProcSelectionGuard {
         self.selected_gen = instance_gen;
     }
 
+    /// True iff selection carries a verified non-zero `(pid, instance_gen)` pair
+    /// (blocks view-only `gen == 0` snapshots from being escalated into mutating targets).
+    #[inline]
+    #[must_use]
+    pub const fn actionable(&self) -> bool {
+        self.selected_pid != 0 && self.selected_gen != 0
+    }
+
     /// Accept a snapshot batch iff `req_seq >= latest_req_seq`.
     /// Clears selection when the selected `(pid, instance_gen)` is absent or respawned.
     pub fn apply_snapshot(&mut self, req_seq: u32, live_entries: &[(u16, u32)]) -> bool {

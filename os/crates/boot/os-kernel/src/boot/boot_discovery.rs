@@ -52,7 +52,7 @@ impl UsableZoneTable {
 #[cold]
 #[inline(never)]
 pub fn scan_usable_mem(boot_info: &KernelBootInfo, out_zones: &mut UsableZoneTable) -> (u64, u64) {
-    let count = (boot_info.mem_map_entries as usize).min(64);
+    let count = (boot_info.mem_map_entries as usize).min(127);
     let ptr = boot_info
         .hhdm_offset
         .wrapping_add(boot_info.mem_map_phys_addr) as *const MemoryMapEntry;

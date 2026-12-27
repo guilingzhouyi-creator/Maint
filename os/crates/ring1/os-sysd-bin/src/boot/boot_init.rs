@@ -14,7 +14,7 @@ use os_user_rt::{Ring1PortalView, sys_exit_console, sys_service_bind_channel};
 pub(crate) fn init_sysd_boot(
     portal: &mut Ring1PortalView,
     state: &mut SysdRuntimeState,
-    hdr: ConsoleShmPortalHeader,
+    hdr: &ConsoleShmPortalHeader,
 ) -> (bool, bool) {
     if state.init_default().is_err() {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);

@@ -19,7 +19,7 @@ impl SysdRuntimeState {
     pub(crate) fn sync_desktop_and_mirror(
         &self,
         primary_portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         event_bits: u32,
         expose: Option<DirtyRect>,
     ) {
@@ -31,7 +31,7 @@ impl SysdRuntimeState {
     pub(crate) fn sync_desktop_mailbox(
         &self,
         primary_portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         event_bits: u32,
         expose: Option<DirtyRect>,
     ) {
@@ -70,7 +70,7 @@ impl SysdRuntimeState {
     pub(crate) fn apply_single_focus(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         slot_idx: u16,
         pid: u16,
         desktop_ev: u32,
@@ -98,19 +98,26 @@ impl SysdRuntimeState {
     }
 
     #[cold]
-    #[inline(never)]
     pub(crate) fn execute_pending_session_action(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
     ) {
         match core::mem::take(&mut self.pending_session_action) {
             PendingSessionAction::None => {}
             PendingSessionAction::LaunchConsole(mode) => {
                 self.execute_launch_console(portal, hdr, mode);
             }
-            PendingSessionAction::CloseClient(pid) => {
-                if let Some(c) = self.session.find_client_by_pid(pid) {
+            PendingSessionAction::CloseClient {
+                slot_idx,
+                pid,
+                generation,
+            } => {
+                if let Some(c) = self.session.find_client_by_pid(pid)
+                    && c.slot_idx == slot_idx
+                    && c.generation == generation
+                    && !c.is_desktop
+                {
                     let _ = sys_proc_terminate_slot(c.slot_idx, 0);
                     self.reap_exited_client(portal, hdr, pid);
                 }
@@ -123,8 +130,10 @@ impl SysdRuntimeState {
                 }
             }
             PendingSessionAction::EnterDesktop => {
-                if let Some((idx, _)) = self.session.active_console_with_idx() {
-                    let _ = self.terminate_and_reap_console_slot(idx, 0);
+                if let Some((idx, _)) = self.session.active_console_with_idx()
+                    && self.terminate_and_reap_console_slot(idx, 0).is_none()
+                {
+                    return;
                 }
                 let _ =
                     self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_DESKTOP, false, 0);
@@ -136,11 +145,10 @@ impl SysdRuntimeState {
     }
 
     #[cold]
-    #[inline(never)]
     pub(crate) fn handle_global_hotkey(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         hotkey_id: u32,
     ) {
         if !self.session.desktop_alive() {

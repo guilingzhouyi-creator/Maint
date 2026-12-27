@@ -334,7 +334,53 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
     };
     assert!(state.dispatch_request(&ureq, peer, telem, 40, &[], &mut typed, &mut reply));
     assert_eq!(state.volumes.active_mount_count(), 1);
+    // RO unmount MUST perform zero disk flush and honestly report `ro detached)`.
+    assert_eq!(state.storage.pending_op, PendingBlkOp::None);
+    assert!(typed.notice_str().contains("ro detached)"));
+    assert!(!typed.notice_str().contains("flushed)"));
+
+    // RW mount -> RW unmount MUST queue FlushBlk0 and honestly report `flush queued)`.
+    let rw_ns_id = u64::from(os_abi::codec::crc32c_abi(b"/rw_honest")).max(1);
+    let rw_plan = state.volumes.preview_mount(
+        "blk0-pool",
+        rw_ns_id,
+        os_abi::operation_abi::MountAccessMode::ReadWrite,
+        os_abi::operation_abi::MountLifetime::Session,
+        peer.session_id.max(1),
+        DOMAIN_STORAGE,
+    );
+    assert!(rw_plan.is_ok());
+    if let Ok(plan) = rw_plan {
+        assert!(state.volumes.commit_mount(&plan, true).is_ok());
+    }
+    let mut rw_ubuf = [0u8; 256];
+    let mut rw_uw = IdlWireWriter::new(&mut rw_ubuf);
+    assert!(
+        rw_uw
+            .write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"/rw_honest")
+            .is_ok()
+    );
+    let rw_ureq = ConsoleIpcRequest {
+        req_seq: 110,
+        domain_id: DOMAIN_STORAGE,
+        operation_id: OP_STORAGE_UNMOUNT,
+        schema_fingerprint: umount_fp,
+        wire_len: rw_uw.bytes_written() as u16,
+        wire_args: rw_ubuf,
+        ..ConsoleIpcRequest::empty()
+    };
+    assert!(state.dispatch_request(&rw_ureq, peer, telem, 40, &[], &mut typed, &mut reply));
     assert_eq!(state.storage.pending_op, PendingBlkOp::FlushBlk0);
+    assert!(typed.notice_str().contains("flush queued)"));
+    assert!(!typed.notice_str().contains("flushed)"));
+    state
+        .storage
+        .record_flush_result(Err(os_abi::error::KernelErrorCode::InvalidTransfer));
+    assert!(state.storage.pending_flush_failed);
+    assert_eq!(
+        state.storage.last_flush_err,
+        os_abi::error::KernelErrorCode::InvalidTransfer.as_u16()
+    );
 
     // `ns.mounts.stat` lists the sole remaining `/beta` mount accurately.
     let ns_fp = state

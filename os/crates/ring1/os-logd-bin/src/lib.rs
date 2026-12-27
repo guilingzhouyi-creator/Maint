@@ -32,11 +32,91 @@ pub struct LogDaemonDigest {
 
 const _: () = assert!(core::mem::size_of::<LogDaemonDigest>() == 32);
 
+/// Fixed-capacity zero-heap mapping from `(origin_id, boot_gen, src_seq)` to local `LOGD` seq.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceSeqSlot {
+    origin_id: u16,
+    boot_gen: u32,
+    src_seq: u32,
+    local_seq: u32,
+}
+
+impl SourceSeqSlot {
+    const EMPTY: Self = Self {
+        origin_id: 0,
+        boot_gen: 0,
+        src_seq: 0,
+        local_seq: 0,
+    };
+}
+
+/// Zero-heap ring map isolating remote `TRACE_V2` sequence namespaces by `(origin_id, boot_gen)`.
+pub struct SourceSeqMap<const CAP: usize = 64> {
+    slots: [SourceSeqSlot; CAP],
+    cursor: usize,
+}
+
+impl<const CAP: usize> SourceSeqMap<CAP> {
+    pub const ZERO: Self = Self {
+        slots: [SourceSeqSlot::EMPTY; CAP],
+        cursor: 0,
+    };
+
+    #[must_use]
+    pub fn lookup(&self, origin_id: u16, boot_gen: u32, src_seq: u32) -> Option<u32> {
+        if src_seq == 0 {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < CAP {
+            let s = self.slots[i];
+            if s.local_seq != 0
+                && s.origin_id == origin_id
+                && s.boot_gen == boot_gen
+                && s.src_seq == src_seq
+            {
+                return Some(s.local_seq);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn insert(&mut self, origin_id: u16, boot_gen: u32, src_seq: u32, local_seq: u32) {
+        if CAP == 0 || src_seq == 0 || local_seq == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < CAP {
+            let s = &mut self.slots[i];
+            if s.local_seq != 0
+                && s.origin_id == origin_id
+                && s.boot_gen == boot_gen
+                && s.src_seq == src_seq
+            {
+                s.local_seq = local_seq;
+                return;
+            }
+            i += 1;
+        }
+        let idx = self.cursor % CAP;
+        self.slots[idx] = SourceSeqSlot {
+            origin_id,
+            boot_gen,
+            src_seq,
+            local_seq,
+        };
+        self.cursor = (idx + 1) % CAP;
+    }
+}
+
 /// Zero-`.data`, zero-heap Ring 1 Unified Causal Log & Trace Daemon state hosted in `.bss`.
 pub struct LogDaemonService {
     pub trace_ring: TraceRingBuffer<64>,
     pub op_dag: OpDagRing<32>,
     pub sys_log: DualTierSystemLog<64, 32>,
+    source_seq_map: SourceSeqMap<64>,
+    pub unresolved_parent_edges: u32,
     pub service_ticks: u64,
 }
 
@@ -46,6 +126,8 @@ impl LogDaemonService {
         trace_ring: TraceRingBuffer::ZERO,
         op_dag: OpDagRing::new_zero(),
         sys_log: DualTierSystemLog::new_zero(),
+        source_seq_map: SourceSeqMap::ZERO,
+        unresolved_parent_edges: 0,
         service_ticks: 0,
     };
 
@@ -72,19 +154,42 @@ impl LogDaemonService {
             .record_raw_v2(meta, pid_and_code, gen_id, arg0, arg1, parent_seq, now_tick)
     }
 
-    /// Decode and ingest an external 3x`u64` `TRACE_V2` wire frame; returns `None` for legacy frames.
-    pub fn ingest_trace_v2_words(&mut self, words: [u64; 3], now_tick: u64) -> Option<u32> {
+    /// Decode and ingest an external 3x`u64` `TRACE_V2` wire frame scoped to `(origin_id, boot_gen)`.
+    ///
+    /// Remaps `parent_seq` strictly within the same `(origin_id, boot_gen)` namespace so remote
+    /// sequence numbers never alias unrelated local records; unresolved parents record `0` and
+    /// increment `unresolved_parent_edges`. Returns `None` for non-`TRACE_V2` frames.
+    pub fn ingest_trace_v2_from_source(
+        &mut self,
+        origin_id: u16,
+        boot_gen: u32,
+        words: [u64; 3],
+        now_tick: u64,
+    ) -> Option<u32> {
         let rec = TraceRecord::unpack_v2_words(words)?;
-        let (seq, _) = self.trace_ring.record_raw_v2(
+        let mapped_parent = if rec.parent_seq == 0 {
+            0
+        } else if let Some(local_parent) =
+            self.source_seq_map
+                .lookup(origin_id, boot_gen, rec.parent_seq)
+        {
+            local_parent
+        } else {
+            self.unresolved_parent_edges = self.unresolved_parent_edges.saturating_add(1);
+            0
+        };
+        let (local_seq, _) = self.trace_ring.record_raw_v2(
             rec.meta,
             rec.pid_and_code,
             rec.gen_id,
             rec.arg0,
             rec.arg1,
-            rec.parent_seq,
+            mapped_parent,
             now_tick,
         );
-        Some(seq)
+        self.source_seq_map
+            .insert(origin_id, boot_gen, rec.seq, local_seq);
+        Some(local_seq)
     }
 
     /// Record a Ring 1 causal OpDAG node.

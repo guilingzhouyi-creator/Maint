@@ -150,11 +150,21 @@ pub fn compute_op_plan_digest(req: &ConsoleIpcRequest, wire_args: &[u8]) -> [u8;
 /// Unified 6-layer Ring 1 `Operation IR` pre-dispatch validation (L1..L5):
 /// decode bounds -> strict `IdlSchemaRegistry::validate_wire_call` (fingerprint, types, bounds,
 /// required/unknown/duplicate fields) -> capability/tier/rights/realm -> approval gate -> args quota.
-#[inline(never)]
+#[inline]
 pub fn validate_operation_ir<const CAP: usize>(
     registry: &IdlSchemaRegistry<CAP>,
     req: &ConsoleIpcRequest,
     peer: AuthenticatedPeer,
+    is_preview: bool,
+) -> Result<(u8, usize, bool), KernelErrorCode> {
+    validate_operation_ir_ref(registry, req, &peer, is_preview)
+}
+
+#[inline(never)]
+pub(crate) fn validate_operation_ir_ref<const CAP: usize>(
+    registry: &IdlSchemaRegistry<CAP>,
+    req: &ConsoleIpcRequest,
+    peer: &AuthenticatedPeer,
     is_preview: bool,
 ) -> Result<(u8, usize, bool), KernelErrorCode> {
     let wire_len = usize::from(req.wire_len);

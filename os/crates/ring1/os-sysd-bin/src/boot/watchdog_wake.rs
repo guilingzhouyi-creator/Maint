@@ -18,7 +18,7 @@ impl SysdRuntimeState {
     pub(crate) fn handle_watchdog_tick_wake(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         now_tick: u64,
         selfcheck_mode: bool,
         selfcheck_watchdog_injected: bool,
@@ -138,11 +138,11 @@ impl SysdRuntimeState {
                 now_tick,
             );
             if paint_banner {
-                self.paint_watchdog_banner(portal, &hdr, directive.state);
+                self.paint_watchdog_banner(portal, hdr, directive.state);
             }
         }
         if should_clear_banner {
-            self.clear_watchdog_banner(portal, &hdr);
+            self.clear_watchdog_banner(portal, hdr);
         }
     }
 
@@ -156,22 +156,27 @@ impl SysdRuntimeState {
         if (hdr.boot_mode_flags & os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_HAS_GOP) == 0 {
             return;
         }
-        let banner = portal.with_regions(|r| {
-            let Some((_, dst)) = r.trusted_overlay else {
-                return os_abi::display_abi::DirtyRect::ZERO;
+        let next_seq = self.frame_seq.saturating_add(1);
+        let n = portal.with_regions(|r| {
+            let Some((batch, dst)) = r.trusted_overlay else {
+                return 0;
             };
-            self.color_pipeline.rasterize_watchdog_banner(
+            let banner = self.color_pipeline.rasterize_watchdog_banner(
                 dst,
                 hdr.fb_stride_pixels as usize,
                 hdr.fb_width as u16,
                 hdr.pixel_format,
                 state,
-            )
+            );
+            if banner.is_empty() {
+                0
+            } else {
+                batch.stage_band_rects(&[banner], 0, next_seq)
+            }
         });
-        if !banner.is_empty() {
-            self.frame_seq = self.frame_seq.saturating_add(1);
-            let n = portal.stage_trusted_overlay_band_rects(&[banner], 0, self.frame_seq);
-            let _ = os_user_rt::sys_trusted_overlay_commit_batch(n, self.frame_seq);
+        if n > 0 {
+            self.frame_seq = next_seq;
+            let _ = os_user_rt::sys_trusted_overlay_commit_batch(n, next_seq);
             self.hot.watchdog_banner_visible = true;
         }
     }
@@ -202,7 +207,7 @@ impl SysdRuntimeState {
     pub(crate) fn step_client_animations(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: ConsoleShmPortalHeader,
+        hdr: &ConsoleShmPortalHeader,
         slot_idx: u16,
         now_tick: u64,
     ) {

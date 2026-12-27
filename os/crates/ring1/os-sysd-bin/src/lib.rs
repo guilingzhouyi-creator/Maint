@@ -251,7 +251,7 @@ pub fn run_sysd(portal_va: u64) -> ! {
     let hdr = *portal.header();
     let _ = SYSD_STATE.with_exclusive(|state| {
         state.init_zeroed_runtime();
-        run_sysd_loop(&mut portal, state, hdr);
+        run_sysd_loop(&mut portal, state, &hdr);
     });
     sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
 }
@@ -260,7 +260,7 @@ pub fn run_sysd(portal_va: u64) -> ! {
 fn run_sysd_loop(
     portal: &mut Ring1PortalView,
     state: &mut SysdRuntimeState,
-    hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+    hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
 ) -> ! {
     let (selfcheck_raw, _desktop_boot) = boot::boot_init::init_sysd_boot(portal, state, hdr);
     let selfcheck_mode = cfg!(feature = "dev-mode") && selfcheck_raw;
@@ -348,10 +348,10 @@ fn run_sysd_loop(
             let status = portal
                 .read_fast_status()
                 .unwrap_or(os_abi::fast_status::KernelFastStatusSnapshot::EMPTY);
+            let peer = portal.with_regions(|r| *r.peer);
             let (active_slot, active_pid, active_gen, _) = state
                 .focused_watchdog_client()
                 .unwrap_or((1, RING2_CONSOLE_CLIENT_PID, 1, false));
-            let peer = portal.with_regions(|r| *r.peer);
             let (l0_frames, _) = state.sync_focused_client_heartbeat(
                 portal,
                 active_slot,
@@ -365,8 +365,8 @@ fn run_sysd_loop(
             state.handle_client_idl_wake(
                 portal,
                 hdr,
-                peer,
-                status,
+                &peer,
+                &status,
                 now_tick,
                 selfcheck_mode,
                 &mut selfcheck_watchdog_injected,

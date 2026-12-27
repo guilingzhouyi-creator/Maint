@@ -34,6 +34,12 @@ fn replace_in_place_mode_enforces_single_window_mutex_and_slot_reuse() {
         ConsoleLaunchPlan::FocusExisting(c) if c.pid == 16 && c.slot_idx == 3 && c.generation == 1
     ));
 
+    // Non-MultiTabMux modes MUST reject NewTab fail-closed instead of destroying existing console.
+    assert_eq!(
+        sess.plan_console_launch(ConsoleLaunchMode::NewTab),
+        ConsoleLaunchPlan::Reject(KernelErrorCode::InvalidRequest)
+    );
+
     // Explicit Replace plans atomic terminate+reap+reuse on target_idx 0.
     let plan_replace = sess.plan_console_launch(ConsoleLaunchMode::Replace);
     assert!(matches!(
@@ -83,12 +89,16 @@ fn single_exclusive_and_multi_tab_modes_and_offline_desktop_rejection() {
     sess.init_boot(true, false, 1, 2);
     let _ = sess.record_console_spawned(0, 3, 16, 1, true);
 
-    // SingleExclusive mode focuses existing terminal even on Replace request.
+    // SingleExclusive mode focuses existing terminal on Replace and rejects NewTab.
     sess.mux_mode = TerminalSessionMuxMode::SingleExclusive as u8;
     assert!(matches!(
         sess.plan_console_launch(ConsoleLaunchMode::Replace),
         ConsoleLaunchPlan::FocusExisting(c) if c.pid == 16
     ));
+    assert_eq!(
+        sess.plan_console_launch(ConsoleLaunchMode::NewTab),
+        ConsoleLaunchPlan::Reject(KernelErrorCode::InvalidRequest)
+    );
 
     // MultiTabMux reserves spawning into free console slot 1 on NewTab until quota full.
     sess.mux_mode = TerminalSessionMuxMode::MultiTabMux as u8;

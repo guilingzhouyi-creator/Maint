@@ -326,7 +326,11 @@ impl ExtendedMutHandler<'_> {
             return Err(KernelErrorCode::PermissionDenied);
         }
         if !preview {
-            self.state.pending_session_action = PendingSessionAction::CloseClient(pid);
+            self.state.pending_session_action = PendingSessionAction::CloseClient {
+                slot_idx: client.slot_idx,
+                pid: client.pid,
+                generation: client.generation,
+            };
         }
         Ok(msg_out("terminating client", !preview))
     }
@@ -345,10 +349,10 @@ impl ExtendedMutHandler<'_> {
             self.commit_settings(&next, false, persist);
         }
         let mut w = MsgWriter::new();
-        w.s("sched.policy=")
-            .s(sched_profile_label(next_p))
-            .s(" boosts=")
-            .u(u64::from(self.state.runtime_telem.sched_wakeup_boosts));
+        w.ss("sched.policy=", sched_profile_label(next_p)).su(
+            " boosts=",
+            u64::from(self.state.runtime_telem.sched_wakeup_boosts),
+        );
         Ok(w.outcome(!preview))
     }
 }

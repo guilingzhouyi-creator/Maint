@@ -111,7 +111,7 @@ impl SysdRuntimeState {
     /// Handle a single Ring 2 client instance exit/fault without wiping unrelated session mounts or receipts.
     pub fn on_ring2_instance_terminated(&mut self, portal: &mut os_user_rt::Ring1PortalView) {
         let hdr = *portal.header();
-        self.release_t2_modal_layer(portal, hdr);
+        self.release_t2_modal_layer(portal, &hdr);
     }
 
     /// Route one validated Ring 0 `KernelUpcallEvent` to the owning Ring 1 supervisor loop.

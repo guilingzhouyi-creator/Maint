@@ -392,3 +392,17 @@ fn tools_list_fails_closed_when_schema_serialization_errors() {
         "tools/list MUST fail closed on non-finite input_schema instead of hashing empty string"
     );
 }
+
+#[test]
+fn tools_list_fails_closed_on_duplicate_or_reserved_tool_name_collision() {
+    let dup_tools = vec![
+        make_tool("dup", "first", "string"),
+        make_tool("dup", "second", "string"),
+    ];
+    let (mut bridge, _) = ready_bridge_with_mutable_catalog(dup_tools);
+    let resp = list_page(&mut bridge, 302, None);
+    assert!(
+        rpc_err_code(&resp).is_some(),
+        "tools/list MUST fail closed when duplicate tool names exist in merged snapshot"
+    );
+}

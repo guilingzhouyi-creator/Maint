@@ -142,18 +142,26 @@ impl StorageDirEntry {
     }
 }
 
-/// Cursor metadata returned alongside cursor-paginated `storage.list` responses.
+/// Cursor flag indicating `include_self = true` was requested on the projection.
+pub const STORAGE_CURSOR_FLAG_INCLUDE_SELF: u8 = 1 << 0;
+/// Cursor flag indicating row 0 of this page contains the parent entry itself (`self`).
+pub const STORAGE_CURSOR_FLAG_SELF_DELIVERED: u8 = 1 << 1;
+
+/// Snapshot-bound cursor metadata returned alongside cursor-paginated `storage.list` responses.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StoragePageCursor {
     pub parent_id: u64,
+    pub snapshot_epoch: u32,
     pub offset: u32,
     pub total_rows: u32,
     pub next_cursor: u32,
     pub limit: u16,
     pub has_more: u8,
-    pub reserved0: u8,
+    pub flags: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<StoragePageCursor>() == 32);
 
 /// Detected block-device partition table scheme (`PartitionDesc::scheme`).
 #[repr(u8)]

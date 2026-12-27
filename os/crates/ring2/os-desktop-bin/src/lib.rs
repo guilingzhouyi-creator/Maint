@@ -36,6 +36,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::input_abi::KeyEvent;
 use os_abi::pointer_abi::PointerEvent;
+use os_abi::{UiActionIntent, UiLayoutEpoch};
 use os_user_rt::app::{FrameBandContext, Ring2AppCore, Ring2LoopHost, run_ring2_app_loop};
 use os_user_rt::mem::StaticBssSlot;
 use os_user_rt::portal::Ring2PortalRegions;
@@ -60,6 +61,8 @@ pub struct DesktopShellApp {
     pub(crate) active_console_count: u8,
     pub(crate) launch_inflight: bool,
     pub(crate) pointer: DesktopPointerState,
+    pub(crate) layout_epoch: UiLayoutEpoch,
+    pub(crate) pending_intent: UiActionIntent,
     pending_click_action: QuickMenuAction,
     pub(crate) needs_backdrop_flush: bool,
     pub(crate) dirty_rect: DirtyRect,
@@ -86,6 +89,8 @@ impl DesktopShellApp {
         active_console_count: 0,
         launch_inflight: false,
         pointer: DesktopPointerState::ZERO,
+        layout_epoch: UiLayoutEpoch::ZERO,
+        pending_intent: UiActionIntent::ZERO,
         pending_click_action: QuickMenuAction::None,
         needs_backdrop_flush: false,
         dirty_rect: DirtyRect::ZERO,
@@ -99,7 +104,7 @@ impl DesktopShellApp {
         toast_msg: [0u8; 32],
     };
 
-    #[cfg_attr(target_os = "none", inline(never))]
+    #[inline(never)]
     fn dirty_menu_and_bar(&mut self) {
         self.union_dirty(self.layout.quick_menu_rect);
         if self.bottom_bar_visible {
@@ -107,10 +112,18 @@ impl DesktopShellApp {
         }
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn close_menu_dirty(&mut self) {
+        self.quick_menu_open = false;
+        self.dirty_menu_and_bar();
+    }
+
     /// Toggle the 3-item `Win+X` quick-link menu and mark affected screen rects dirty.
     pub fn toggle_quick_menu(&mut self) {
         self.pointer
             .cancel_capture(os_gfx_raster::CaptureCancelReason::LayoutChanged);
+        self.pending_intent = UiActionIntent::ZERO;
+        self.layout_epoch = self.layout_epoch.next();
         self.quick_menu_open = !self.quick_menu_open;
         if self.quick_menu_open {
             self.menu_selected = 0;
@@ -131,14 +144,11 @@ impl DesktopShellApp {
                 self.union_dirty(self.layout.quick_menu_rect);
                 QuickMenuAction::None
             }
-            MenuKeyEffect::Activate(idx) => self.activate_menu_item(idx),
+            MenuKeyEffect::Activate(idx) => {
+                self.close_menu_dirty();
+                menu_idx_to_action(idx)
+            }
         }
-    }
-
-    fn activate_menu_item(&mut self, idx: u8) -> QuickMenuAction {
-        self.quick_menu_open = false;
-        self.dirty_menu_and_bar();
-        menu_idx_to_action(idx)
     }
 
     /// Process one pointer event (software cursor motion, menu hover, and capture-safe click).
@@ -146,6 +156,7 @@ impl DesktopShellApp {
         if !self.focused {
             self.pointer
                 .cancel_capture(os_gfx_raster::CaptureCancelReason::FocusLost);
+            self.pending_intent = UiActionIntent::ZERO;
             return QuickMenuAction::None;
         }
         let scale = self.metrics.pointer_scale_px();
@@ -155,12 +166,14 @@ impl DesktopShellApp {
             | (u8::from(!self.launch_inflight) << 3);
         let (old_r, new_r, hover, toggle, action) = self.pointer.step_pointer_fsm(
             ev,
-            self.layout,
+            &self.layout,
             self.metrics.fb_width,
             self.metrics.fb_height,
             scale,
             self.active_console_count,
             ptr_flags,
+            self.layout_epoch,
+            &mut self.pending_intent,
         );
         self.union_dirty(old_r);
         self.union_dirty(new_r);
@@ -180,8 +193,7 @@ impl DesktopShellApp {
                     QuickMenuAction::LeaveDesktop | QuickMenuAction::PowerHalt
                 ))
         {
-            self.quick_menu_open = false;
-            self.dirty_menu_and_bar();
+            self.close_menu_dirty();
         }
         action
     }

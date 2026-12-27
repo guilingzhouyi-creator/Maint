@@ -287,7 +287,8 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         })
     }
 
-    /// Find a free non-SYSD CPL3 slot for dynamic process instantiation (honoring `hint` if empty).
+    /// Find a free non-SYSD, non-driver CPL3 slot for dynamic process instantiation
+    /// (honoring `hint` only when it refers to an eligible empty user slot).
     #[must_use]
     pub fn find_free_user_slot(&self, hint: usize) -> Option<usize> {
         let mut try_idx = 0usize;
@@ -295,8 +296,9 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             let slot_idx = if try_idx == 0 { hint } else { try_idx };
             try_idx += 1;
             if slot_idx == SLOT_SYSD
+                || slot_idx == SLOT_BLKDRV
+                || slot_idx == SLOT_INPUTDRV
                 || slot_idx >= SLOTS
-                || (try_idx > 1 && (slot_idx == SLOT_BLKDRV || slot_idx == SLOT_INPUTDRV))
             {
                 continue;
             }

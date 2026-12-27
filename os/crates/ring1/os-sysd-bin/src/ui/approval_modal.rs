@@ -46,7 +46,7 @@ impl SysdRuntimeState {
     fn stage_t2_approval_intent(
         &mut self,
         hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
-        peer: AuthenticatedPeer,
+        peer: &AuthenticatedPeer,
         domain_id: u16,
         operation_id: u32,
         wire_args: &[u8],
@@ -75,7 +75,7 @@ impl SysdRuntimeState {
         let intent = self
             .approvals
             .stage_t2_plan(StageApprovalSpec {
-                peer,
+                peer: *peer,
                 domain_id,
                 operation_id,
                 policy_epoch,
@@ -114,7 +114,7 @@ impl SysdRuntimeState {
             height: UI_APPROVAL_CARD_HEIGHT_PX.min(fb_h),
         };
         let l2 = Self::make_layer_desc(
-            *hdr,
+            hdr,
             2,
             u32::from(DOMAIN_GOV),
             CompositorLayerKind::Layer2TrustedApproval,
@@ -132,7 +132,7 @@ impl SysdRuntimeState {
     fn commit_t2_modal_decision(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
         snap: &crate::ui::pending_modal::PendingT2Modal,
         resp: &os_abi::bus_payload::ElicitationRespondPayload,
         modal_tick: u64,
@@ -255,7 +255,7 @@ impl SysdRuntimeState {
         portal: &mut Ring1PortalView,
         caller_slot: u16,
         caller_gen: u32,
-        peer: AuthenticatedPeer,
+        peer: &AuthenticatedPeer,
         domain_id: u16,
         operation_id: u32,
         req_seq: u32,
@@ -292,10 +292,10 @@ impl SysdRuntimeState {
             true,
             full,
         );
-        self.broadcast_appearance_to_clients(portal, hdr);
+        self.broadcast_appearance_to_clients(portal, &hdr);
         self.publish_compositor_leases(portal, true);
         self.render_t2_modal_overlay(portal, &hdr, domain_id, operation_id, card);
-        self.pending_modal.arm(
+        self.pending_modal.arm_ref(
             caller_slot,
             caller_gen,
             peer,
@@ -315,7 +315,7 @@ impl SysdRuntimeState {
     pub(crate) fn step_pending_t2_modal(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
         now_tick: u64,
     ) -> bool {
         if !self.pending_modal.active {

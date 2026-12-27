@@ -215,7 +215,8 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
         &mut tt,
         &mut reply,
     ));
-    assert!(tt.table.title_str().contains("[id=1 name=/ entries=3]"));
+    assert!(tt.table.title_str().contains("[id=1 ep="));
+    assert!(tt.table.title_str().contains("entries=4]"));
     assert!(tt.table.row_count >= 4);
     assert_eq!(tt.table.row_slice(0).map(|r| r[0]), Some(IdlCell::U64(1)));
     assert!(state.storage.catalog.subtree_logical_bytes(1) > 4096);

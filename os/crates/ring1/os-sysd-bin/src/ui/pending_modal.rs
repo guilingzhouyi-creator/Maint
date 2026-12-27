@@ -80,7 +80,7 @@ impl PendingT2Modal {
     /// When `ttl_ticks == 0`, `deadline_tick = u64::MAX` (no silent auto-dismiss).
     // ALLOW_REASON: zero-alloc scalar staging keeps Ring 1 stack frame flat without extra wrappers.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "none", inline(never))]
+    #[inline]
     pub fn arm(
         &mut self,
         caller_slot: u16,
@@ -95,12 +95,44 @@ impl PendingT2Modal {
         now_tick: u64,
         ttl_ticks: u64,
     ) {
+        self.arm_ref(
+            caller_slot,
+            caller_generation,
+            &peer,
+            domain_id,
+            operation_id,
+            req_seq,
+            schema_fingerprint,
+            wire_args,
+            policy_epoch,
+            now_tick,
+            ttl_ticks,
+        );
+    }
+
+    // ALLOW_REASON: zero-alloc scalar staging avoids copying 48 B peer across call boundary.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn arm_ref(
+        &mut self,
+        caller_slot: u16,
+        caller_generation: u32,
+        peer: &AuthenticatedPeer,
+        domain_id: u16,
+        operation_id: u32,
+        req_seq: u32,
+        schema_fingerprint: u64,
+        wire_args: &[u8],
+        policy_epoch: u64,
+        now_tick: u64,
+        ttl_ticks: u64,
+    ) {
         let len = wire_args.len().min(self.wire_args.len());
         self.wire_args[..len].copy_from_slice(&wire_args[..len]);
         self.active = true;
         self.caller_slot = caller_slot;
         self.caller_generation = caller_generation;
-        self.peer = peer;
+        self.peer = *peer;
         self.domain_id = domain_id;
         self.operation_id = operation_id;
         self.req_seq = req_seq;
@@ -183,7 +215,7 @@ impl SysdRuntimeState {
     pub(crate) fn finalize_t2_reply(
         &mut self,
         primary_portal: &mut Ring1PortalView,
-        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
         caller_slot: u16,
         caller_gen: u32,
         caller_pid: u16,
@@ -240,7 +272,7 @@ impl SysdRuntimeState {
     pub(crate) fn release_t2_modal_layer(
         &mut self,
         portal: &mut Ring1PortalView,
-        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
     ) {
         let was_modal = self.pending_modal.active || self.partitions.is_trusted_modal_exclusive();
         self.overlay.dismiss();
@@ -313,7 +345,7 @@ impl SysdRuntimeState {
     pub(crate) fn broadcast_appearance_to_clients(
         &self,
         portal: &mut Ring1PortalView,
-        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
     ) {
         self.broadcast_clients_mailbox(
             portal,
@@ -361,31 +393,34 @@ impl SysdRuntimeState {
         while y < fb_h {
             let cur_h = band_h.min(fb_h - y);
             let fill_len = usize::from(cur_h).saturating_mul(stride);
-            portal.with_regions(|r| {
-                let Some((_, dst)) = r.trusted_overlay else {
-                    return;
-                };
-                let lim = fill_len.min(dst.len());
-                dst[..lim].fill(veil_px);
-                let _ = rasterize_approval_card_band(
-                    dst,
-                    stride,
-                    card,
-                    y,
-                    cur_h,
-                    hdr.pixel_format,
-                    trusted,
-                    summary,
-                );
-            });
             let rect = [DirtyRect {
                 x: 0,
                 y,
                 width: fb_w,
                 height: cur_h,
             }];
-            let n = portal.stage_trusted_overlay_band_rects(&rect, y, self.frame_seq);
-            let _ = sys_trusted_overlay_commit_batch(n, self.frame_seq);
+            let seq = self.frame_seq;
+            let n = portal.with_regions(|r| {
+                let batch = if let Some((b, dst)) = r.trusted_overlay {
+                    let lim = fill_len.min(dst.len());
+                    dst[..lim].fill(veil_px);
+                    let _ = rasterize_approval_card_band(
+                        dst,
+                        stride,
+                        card,
+                        y,
+                        cur_h,
+                        hdr.pixel_format,
+                        trusted,
+                        summary,
+                    );
+                    b
+                } else {
+                    r.dirty_batch
+                };
+                batch.stage_band_rects(&rect, y, seq)
+            });
+            let _ = sys_trusted_overlay_commit_batch(n, seq);
             y = y.saturating_add(cur_h);
         }
     }

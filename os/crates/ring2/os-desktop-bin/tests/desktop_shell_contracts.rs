@@ -296,3 +296,64 @@ fn desktop_wire_args_match_idl_wire_writer_and_split_replace_vs_focus() {
     assert!(wire_args_for_action(QuickMenuAction::LeaveDesktop).is_empty());
     assert!(wire_args_for_action(QuickMenuAction::PowerHalt).is_empty());
 }
+
+#[test]
+fn desktop_pointer_release_rejected_when_layout_epoch_changes_mid_click() {
+    use os_abi::constants::KERN_CONSOLE_SHM_LOCALE_BYTES;
+    use os_abi::fast_status::KernelFastStatusSnapshot;
+    use os_abi::pointer_abi::{PTR_BTN_LEFT, PointerEvent, PointerEventKind, PointerSeatRole};
+    use os_user_rt::app::Ring2AppCore;
+
+    let mut app = DesktopShellApp::new_for_resolution(1280, 720);
+    let ep0 = app.layout_epoch();
+    assert!(ep0.0 >= 1);
+
+    // Open quick menu and press on menu item 0 (Terminal).
+    app.toggle_quick_menu();
+    let mr = app.layout().quick_menu_rect;
+    let px = ((u32::from(mr.x) + 16) * 32_768 / 1280) as i16;
+    let py = ((u32::from(mr.y) + 16) * 32_768 / 720) as i16;
+    let press = PointerEvent::new(
+        PointerEventKind::Button,
+        0,
+        1,
+        PTR_BTN_LEFT,
+        0,
+        px,
+        py,
+        0,
+        0,
+        PointerSeatRole::Primary,
+        1,
+    );
+    assert_eq!(app.handle_pointer_event(press), QuickMenuAction::None);
+
+    // Simulate layout mutation (canvas ratio change) between press and release.
+    let snap = KernelFastStatusSnapshot {
+        session_mode: 1,
+        canvas_ratio_permille: 850,
+        ..KernelFastStatusSnapshot::EMPTY
+    };
+    let locale = [0u8; KERN_CONSOLE_SHM_LOCALE_BYTES];
+    app.on_fast_status(1, snap, &locale);
+    assert!(app.layout_epoch().0 > ep0.0 + 1);
+
+    let release = PointerEvent::new(
+        PointerEventKind::Button,
+        0,
+        1,
+        0,
+        0,
+        px,
+        py,
+        0,
+        0,
+        PointerSeatRole::Primary,
+        2,
+    );
+    assert_eq!(
+        app.handle_pointer_event(release),
+        QuickMenuAction::None,
+        "stale UiActionIntent across layout_epoch change MUST be cancelled on release"
+    );
+}

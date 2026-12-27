@@ -29,7 +29,11 @@ pub enum PendingSessionAction {
     #[default]
     None,
     LaunchConsole(ConsoleLaunchMode),
-    CloseClient(u16),
+    CloseClient {
+        slot_idx: u16,
+        pid: u16,
+        generation: u32,
+    },
     LeaveDesktop,
     EnterDesktop,
     SyncDesktopConfig,
@@ -160,15 +164,21 @@ impl ServiceHandlerPort for SessionAndDesktopHandler<'_> {
                 }
                 let raw_pid = read_arg_u64_or(ctx.wire_args, 1, 0)?;
                 let pid = u16::try_from(raw_pid).map_err(|_| KernelErrorCode::InvalidField)?;
-                if pid == 0
-                    || self
-                        .session
-                        .find_client_by_pid(pid)
-                        .is_none_or(|c| c.is_desktop)
-                {
+                let Some(client) = self
+                    .session
+                    .find_client_by_pid(pid)
+                    .filter(|c| pid != 0 && !c.is_desktop)
+                else {
                     return Err(KernelErrorCode::ResourceNotFound);
-                }
-                (PendingSessionAction::CloseClient(pid), "closing client")
+                };
+                (
+                    PendingSessionAction::CloseClient {
+                        slot_idx: client.slot_idx,
+                        pid: client.pid,
+                        generation: client.generation,
+                    },
+                    "closing client",
+                )
             }
             (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP) => {
                 if !alive {

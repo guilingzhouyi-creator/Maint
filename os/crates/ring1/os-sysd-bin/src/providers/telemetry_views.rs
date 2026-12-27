@@ -59,7 +59,6 @@ fn fmt_psi_pct(val_2048: u16, buf: &mut [u8; 10]) -> &str {
 }
 
 impl LiveTelemetryQueryProvider<'_> {
-    #[inline(never)]
     pub(crate) fn handle_sched_stats(
         &self,
         ctx: &QueryContext<'_>,
@@ -152,7 +151,6 @@ impl LiveTelemetryQueryProvider<'_> {
         Ok(())
     }
 
-    #[inline(never)]
     pub(crate) fn handle_gov_inspect(
         &self,
         ctx: &QueryContext<'_>,
@@ -256,7 +254,6 @@ impl LiveTelemetryQueryProvider<'_> {
         Ok(())
     }
 
-    #[inline(never)]
     pub(crate) fn handle_mem_monitor(
         &self,
         ctx: &QueryContext<'_>,

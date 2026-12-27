@@ -9,6 +9,7 @@ use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::DesktopViewportLayout;
 use os_abi::input_abi::{KeyAction, KeyEvent};
 use os_abi::pointer_abi::{PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent};
+use os_abi::{UiActionIntent, UiActionSource, UiLayoutEpoch, UiNodeId};
 use os_gfx_raster::{BreakpointClass, CaptureCancelReason, PointerCaptureFsm};
 
 use crate::{QUICK_MENU_ITEM_COUNT, QuickMenuAction};
@@ -27,7 +28,6 @@ const CURSOR_FILL: [u16; 14] = [
 
 // ALLOW_REASON: zero-heap bare-metal band rasterizer passes explicit surface bounds and pixels.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn draw_pointer_cursor_band(
     cursor_x: u16,
     cursor_y: u16,
@@ -82,7 +82,7 @@ pub(crate) fn draw_pointer_cursor_band(
 
 /// Shared hit-test target identifier (`1`=badge, `2`=terminal pill, `10+i`=quick menu item).
 pub(crate) fn hit_test_desktop_target(
-    layout: DesktopViewportLayout,
+    layout: &DesktopViewportLayout,
     quick_menu_open: bool,
     bottom_bar_visible: bool,
     active_console_count: u8,
@@ -115,7 +115,7 @@ pub(crate) struct BottomBarHitZones {
 
 #[must_use]
 pub(crate) fn compute_bottom_bar_zones(
-    layout: DesktopViewportLayout,
+    layout: &DesktopViewportLayout,
     active_console_count: u8,
 ) -> BottomBarHitZones {
     let s = layout.scale_factor.clamp(1, 2);
@@ -173,7 +173,7 @@ pub(crate) fn rect_contains(r: DirtyRect, px: u16, py: u16) -> bool {
 
 /// Hit-test `(px, py)` against the 3-item `Win+X` menu; returns `Some(0 | 1 | 2)`.
 #[must_use]
-pub(crate) fn hit_test_menu_item(layout: DesktopViewportLayout, px: u16, py: u16) -> Option<u8> {
+pub(crate) fn hit_test_menu_item(layout: &DesktopViewportLayout, px: u16, py: u16) -> Option<u8> {
     let mr = layout.quick_menu_rect;
     if !rect_contains(mr, px, py) {
         return None;
@@ -244,17 +244,19 @@ impl DesktopPointerState {
         }
         let max_x = fb_w.saturating_sub(1);
         let max_y = fb_h.saturating_sub(1);
-        if (ev.flags & PTR_FLAG_RELATIVE) != 0 {
-            let nx = i32::from(self.x).saturating_add(i32::from(ev.dx));
-            let ny = i32::from(self.y).saturating_add(i32::from(ev.dy));
-            self.x = nx.clamp(0, i32::from(max_x)) as u16;
-            self.y = ny.clamp(0, i32::from(max_y)) as u16;
-        } else {
-            let ax = u32::from(ev.dx.max(0) as u16);
-            let ay = u32::from(ev.dy.max(0) as u16);
-            self.x = ((ax.saturating_mul(u32::from(fb_w))) / 32_768).min(u32::from(max_x)) as u16;
-            self.y = ((ay.saturating_mul(u32::from(fb_h))) / 32_768).min(u32::from(max_y)) as u16;
-        }
+        let step_coord = |cur: u16, d: i16, dim: u16, hi: u16, rel: bool| -> u16 {
+            if rel {
+                i32::from(cur)
+                    .saturating_add(i32::from(d))
+                    .clamp(0, i32::from(hi)) as u16
+            } else {
+                ((u32::from(d.max(0) as u16).saturating_mul(u32::from(dim))) >> 15)
+                    .min(u32::from(hi)) as u16
+            }
+        };
+        let rel = (ev.flags & PTR_FLAG_RELATIVE) != 0;
+        self.x = step_coord(self.x, ev.dx, fb_w, max_x, rel);
+        self.y = step_coord(self.y, ev.dy, fb_h, max_y, rel);
         let left_now = (ev.buttons & PTR_BTN_LEFT) != 0;
         let left_prev = (self.prev_buttons & PTR_BTN_LEFT) != 0;
         self.prev_buttons = ev.buttons;
@@ -267,12 +269,14 @@ impl DesktopPointerState {
     pub fn step_pointer_fsm(
         &mut self,
         ev: PointerEvent,
-        layout: DesktopViewportLayout,
+        layout: &DesktopViewportLayout,
         fb_w: u16,
         fb_h: u16,
         scale: u16,
         active_console_count: u8,
         flags: u8,
+        layout_epoch: UiLayoutEpoch,
+        pending_intent: &mut UiActionIntent,
     ) -> (DirtyRect, DirtyRect, Option<u8>, bool, QuickMenuAction) {
         let quick_menu_open = (flags & 1) != 0;
         let bottom_bar_visible = (flags & 2) != 0;
@@ -290,30 +294,40 @@ impl DesktopPointerState {
             self.y,
         );
         let hover = hit.and_then(|t| (t >= 10).then_some((t - 10) as u8));
+        let (mut toggle, mut act) = (false, QuickMenuAction::None);
         if pressed_edge {
+            *pending_intent = UiActionIntent::ZERO;
             if let Some(tid) = hit {
-                let _ = self
+                if self
                     .capture
-                    .on_press(tid, false, session_active, target_enabled);
-                return (old_r, new_r, hover, false, QuickMenuAction::None);
+                    .on_press(tid, false, session_active, target_enabled)
+                {
+                    *pending_intent = UiActionIntent::new(
+                        UiNodeId(tid),
+                        layout_epoch,
+                        tid as u16,
+                        UiActionSource::Pointer,
+                        0,
+                    );
+                }
+            } else {
+                toggle = quick_menu_open;
             }
-            return (old_r, new_r, hover, quick_menu_open, QuickMenuAction::None);
+        } else if released_edge {
+            let intent = core::mem::replace(pending_intent, UiActionIntent::ZERO);
+            let tid = self
+                .capture
+                .on_release(hit)
+                .filter(|_| intent.matches_layout(layout_epoch))
+                .unwrap_or(0);
+            toggle = tid == 1;
+            act = match tid {
+                2 => QuickMenuAction::FocusConsole,
+                10..=12 => menu_idx_to_action((tid - 10) as u8),
+                _ => QuickMenuAction::None,
+            };
         }
-        if !released_edge {
-            return (old_r, new_r, hover, false, QuickMenuAction::None);
-        }
-        match self.capture.on_release(hit) {
-            Some(1) => (old_r, new_r, hover, true, QuickMenuAction::None),
-            Some(2) => (old_r, new_r, hover, false, QuickMenuAction::FocusConsole),
-            Some(t) if t >= 10 => (
-                old_r,
-                new_r,
-                hover,
-                false,
-                menu_idx_to_action((t - 10) as u8),
-            ),
-            _ => (old_r, new_r, hover, false, QuickMenuAction::None),
-        }
+        (old_r, new_r, hover, toggle, act)
     }
 }
 
