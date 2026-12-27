@@ -125,7 +125,8 @@ pub(super) fn collect_external_anomalies(
                     #[serde(borrow)]
                     message: Option<Cow<'a, str>>,
                 }
-                if let Ok(je) = serde_json::from_str::<ExtMsg<'_>>(el.trim_start())
+                if let Ok(je) =
+                    maint_core::from_json_bytes::<ExtMsg<'_>>(el.trim_start().as_bytes())
                     && let Some(m) = je.message
                 {
                     sample_raw = m.into_owned();

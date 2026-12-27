@@ -290,7 +290,8 @@ impl<W: Write> StreamSink for NdjsonWriterSink<W> {
             && json_bytes_need_dom_redaction(raw_json);
         if !need_dom
             && let Ok(raw_str) = std::str::from_utf8(raw_json)
-            && let Ok(raw_val) = serde_json::from_str::<&serde_json::value::RawValue>(raw_str)
+            && let Ok(raw_val) =
+                crate::from_json_bytes::<&serde_json::value::RawValue>(raw_str.as_bytes())
         {
             let seq = self.next_seq();
             let mut ts_buf = [0u8; 20];

@@ -20,7 +20,7 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
     );
     let cap_ok = cap.as_ref().is_ok_and(|(c, txt)| {
         *c == 0
-            && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+            && maint_core::from_json_bytes::<Value>(txt.trim().as_bytes()).is_ok_and(|v| {
                 v.get("ok").and_then(Value::as_bool) == Some(true)
                     && v.get("version")
                         .and_then(Value::as_str)
@@ -39,7 +39,7 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
     let sch = run_cmd_capture(&maint_exe, &["--format", "json", "schema", "audit"]);
     let sch_ok = sch.as_ref().is_ok_and(|(c, txt)| {
         *c == 0
-            && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+            && maint_core::from_json_bytes::<Value>(txt.trim().as_bytes()).is_ok_and(|v| {
                 v.get("commands")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
@@ -51,7 +51,7 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
         let nv = run_cmd_capture(&maint_exe, &["--home", &home_str, "net-verify"]);
         let nv_ok = nv.as_ref().is_ok_and(|(c, txt)| {
             *c == 0
-                && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+                && maint_core::from_json_bytes::<Value>(txt.trim().as_bytes()).is_ok_and(|v| {
                     v.get("ok").and_then(Value::as_bool) == Some(true)
                         && v.get("failedCount").and_then(Value::as_u64) == Some(0)
                 })
@@ -62,7 +62,7 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
     let dv = run_cmd_capture(&maint_exe, &["--home", &home_str, "docs-verify"]);
     let dv_ok = dv.as_ref().is_ok_and(|(c, txt)| {
         *c == 0
-            && serde_json::from_str::<Value>(txt.trim())
+            && maint_core::from_json_bytes::<Value>(txt.trim().as_bytes())
                 .is_ok_and(|v| v.get("failedCount").and_then(Value::as_u64) == Some(0))
     });
     check(dv_ok, "maint docs-verify failed".to_owned());
@@ -83,7 +83,7 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
         .map(|(_, txt)| {
             txt.lines()
                 .filter(|l| !l.trim().is_empty())
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|l| maint_core::from_json_bytes::<Value>(l.as_bytes()).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -197,7 +197,7 @@ fn verify_sandbox(
     );
     let gov_ok = gov.as_ref().is_ok_and(|(c, txt)| {
         *c == 0
-            && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+            && maint_core::from_json_bytes::<Value>(txt.trim().as_bytes()).is_ok_and(|v| {
                 v.get("dryRun").and_then(Value::as_bool) == Some(true)
                     && !v
                         .get("cacheRegime")
@@ -222,7 +222,7 @@ fn verify_sandbox(
     );
     let ag_ok = ag.as_ref().is_ok_and(|(c, txt)| {
         *c == 0
-            && serde_json::from_str::<Value>(txt.trim()).is_ok_and(|v| {
+            && maint_core::from_json_bytes::<Value>(txt.trim().as_bytes()).is_ok_and(|v| {
                 v.get("mode").and_then(Value::as_str) == Some("DRY_RUN")
                     && v.get("watermark").is_some()
             })
@@ -265,7 +265,7 @@ fn verify_sandbox(
     );
     let ap_ok = ap.as_ref().is_ok_and(|(c, txt)| {
         *c == 0
-            && serde_json::from_str::<Value>(txt.trim())
+            && maint_core::from_json_bytes::<Value>(txt.trim().as_bytes())
                 .is_ok_and(|v| v.get("dryRun").and_then(Value::as_bool) == Some(true))
     });
     check(ap_ok, "maint apply --dry-run failed".to_owned());
@@ -336,7 +336,7 @@ fn verify_daemons(
     let expect_sys = opts.expect_network_proxy || pol_net_enabled;
     let dmn_val = dmn.as_ref().ok().and_then(|(c, txt)| {
         (*c == 0)
-            .then(|| serde_json::from_str::<Value>(txt.trim()).ok())
+            .then(|| maint_core::from_json_bytes::<Value>(txt.trim().as_bytes()).ok())
             .flatten()
     });
     let dmn_ok = dmn_val.as_ref().is_some_and(|v| {

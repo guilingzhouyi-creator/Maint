@@ -158,7 +158,7 @@ fn collect_otlp_log_records(
         if raw.trim().is_empty() {
             continue;
         }
-        let Ok(row) = serde_json::from_str::<OtlpRawLogRow<'_>>(&raw) else {
+        let Ok(row) = maint_core::from_json_bytes::<OtlpRawLogRow<'_>>(raw.as_bytes()) else {
             continue;
         };
         let Some(dt) = parse_utc_datetime(row.ts) else {
@@ -262,7 +262,7 @@ pub fn build_otlp_traces_json(out_dir: &Path, main_dir: &Path, hours: i64, limit
         if spans.len() >= max_spans || raw.trim().is_empty() {
             continue;
         }
-        let Ok(row) = serde_json::from_str::<OtlpRawLogRow<'_>>(&raw) else {
+        let Ok(row) = maint_core::from_json_bytes::<OtlpRawLogRow<'_>>(raw.as_bytes()) else {
             continue;
         };
         let (Some(tid), Some(sid)) = (

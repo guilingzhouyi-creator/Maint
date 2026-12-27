@@ -233,7 +233,7 @@ pub fn run_releases_list(main_dir: &Path, out_dir: &Path) -> anyhow::Result<Valu
     let audit_rows: Vec<Value> =
         maint_core::read_tail_lines(&out_dir.join(catalog::REL_DEPLOY_AUDIT_LOG), 16)
             .into_iter()
-            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .filter_map(|l| maint_core::from_json_bytes::<Value>(l.trim().as_bytes()).ok())
             .collect();
 
     let mut workspace_dossiers = Vec::new();

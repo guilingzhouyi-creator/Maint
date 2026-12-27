@@ -83,13 +83,13 @@ pub fn anomaly_signature(line: &str) -> String {
     }
     let trimmed = line.trim_start();
     if trimmed.starts_with('{') {
-        if let Ok(head) = serde_json::from_str::<SigJsonHead<'_>>(trimmed) {
+        if let Ok(head) = crate::from_json_bytes::<SigJsonHead<'_>>(trimmed.as_bytes()) {
             if let Some(msg) = head.message {
                 let cp = head.component.filter(|s| !s.is_empty()).unwrap_or("log");
                 let ev = head.event.filter(|s| !s.is_empty()).unwrap_or("evt");
                 return event_signature(cp, ev, msg);
             }
-        } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+        } else if let Ok(Value::Object(map)) = crate::from_json_bytes::<Value>(trimmed.as_bytes())
             && let Some(msg_val) = map.get("message")
         {
             let cp = map

@@ -181,7 +181,7 @@ pub(super) fn load_thread_items_batch(
                     ent.steps += 1;
                     let obj: CodexThreadItemJson<'_> = ijson
                         .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok())
+                        .and_then(|s| maint_core::from_json_bytes(s.as_bytes()).ok())
                         .unwrap_or_default();
                     let ts_iso = UtcTimestamp::from_timestamp_millis(cts_ms)
                         .map(UtcTimestamp::to_rfc3339)
@@ -307,7 +307,7 @@ pub(super) fn scan_codex_jsonl_turns(
         {
             return;
         }
-        let Ok(rec) = serde_json::from_str::<CodexLine<'_>>(t) else {
+        let Ok(rec) = maint_core::from_json_bytes::<CodexLine<'_>>(t.as_bytes()) else {
             return;
         };
         let rt = rec.rtype.as_deref().unwrap_or("");

@@ -136,7 +136,7 @@ pub fn validate_json_watch_files(files: &[PathBuf]) -> std::result::Result<usize
     for path in files {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("open {} failed: {e}", path.display()))?;
-        serde_json::from_str::<Value>(maint_core::strip_utf8_bom(&raw))
+        maint_core::from_json_bytes::<Value>(raw.as_bytes())
             .map_err(|e| format!("invalid JSON {}: {e}", path.display()))?;
         checked += 1;
     }

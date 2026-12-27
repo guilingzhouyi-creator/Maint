@@ -88,7 +88,7 @@ pub fn handle_pipe_inbound_command(
     shared_dirs: Option<(&Path, &Path)>,
     latest_seq: u64,
 ) -> Vec<String> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_line) else {
+    let Ok(val) = maint_core::from_json_bytes::<serde_json::Value>(raw_line.as_bytes()) else {
         return vec![pipe_error_frame(
             "E_INVALID_JSON",
             "invalid pipe control JSON",

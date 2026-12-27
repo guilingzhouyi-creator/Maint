@@ -137,7 +137,7 @@ pub(super) fn extract_desktop_session_digest(
                 return;
             }
             steps_n += 1;
-            let Ok(rec) = serde_json::from_str::<DesktopLine<'_>>(t) else {
+            let Ok(rec) = maint_core::from_json_bytes::<DesktopLine<'_>>(t.as_bytes()) else {
                 return;
             };
             if let Some(c) = rec.cwd.as_deref().filter(|s| !s.is_empty()) {
