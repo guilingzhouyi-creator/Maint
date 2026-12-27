@@ -4,7 +4,12 @@
 //! scheduling, GPU/accelerator submission, dual-backend render presentation, scan-resistant block
 //! caching, storage purpose enforcement, page-table inspection, and dual-tier system logging.
 
+pub mod driver_host_port;
 pub mod sys_ports;
+pub use driver_host_port::{
+    DRIVER_HOST_KIND_BLOCK, DRIVER_HOST_KIND_GPU, DRIVER_HOST_KIND_INPUT, DriverHealthDigest,
+    DriverHostPort, DriverHostState,
+};
 pub use sys_ports::{
     CompositorPartitionPort, ExposedPartitionDamage, HistoryArchivePort, MemMonitorSourcePort,
     MemoryGovernancePort, MemoryGovernanceSnapshot, RenderBufferGcPort, RenderBufferGcStats,

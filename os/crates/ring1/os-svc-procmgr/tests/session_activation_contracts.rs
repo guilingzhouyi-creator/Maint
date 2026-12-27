@@ -410,3 +410,18 @@ fn section_4_3_mark_ready_atomic_precheck_leaves_zero_partial_mutation_on_error(
     assert_eq!(t2.principal_lease_count(10), 0);
     assert_eq!(t2.principal_lease_count(20), 0);
 }
+
+#[test]
+fn generation_pinned_reap_prevents_reused_pid_clobber() {
+    let mut table = SessionActivationTable::<4, 8, 4>::new();
+    assert!(table.activate_spawned_client(2, 42, 7, 1, 0xFF, 100));
+    assert_eq!(table.active_counts(), (1, 1));
+
+    // Stale generation reap for same PID MUST NOT reap the newer gen=7 instance.
+    assert_eq!(table.release_and_reap_by_owner_gen(42, 6, true), 0);
+    assert_eq!(table.active_counts(), (1, 1));
+
+    // Matching (pid=42, gen=7) reap frees both instance and lease cleanly.
+    assert_eq!(table.release_and_reap_by_owner_gen(42, 7, true), 1);
+    assert_eq!(table.active_counts(), (0, 0));
+}

@@ -80,10 +80,7 @@ pub fn escape_display_text(input: &str, out: &mut [u8]) -> usize {
 
 #[inline]
 const fn prev_char_boundary(bytes: &[u8], pos: usize) -> usize {
-    if pos == 0 {
-        return 0;
-    }
-    let mut i = pos - 1;
+    let mut i = pos.saturating_sub(1);
     while i > 0 && (bytes[i] & 0xC0) == 0x80 {
         i -= 1;
     }
@@ -92,10 +89,7 @@ const fn prev_char_boundary(bytes: &[u8], pos: usize) -> usize {
 
 #[inline]
 const fn next_char_boundary(bytes: &[u8], len: usize, pos: usize) -> usize {
-    if pos >= len {
-        return len;
-    }
-    let mut i = pos + 1;
+    let mut i = if pos < len { pos + 1 } else { len };
     while i < len && (bytes[i] & 0xC0) == 0x80 {
         i += 1;
     }
@@ -170,6 +164,7 @@ impl DraftState {
     }
 
     /// Scrub active draft bytes, cursor, overflow flag, staged paste, and drawer state.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn clear(&mut self) {
         self.buf[..self.len.min(MAX_CONSOLE_LINE_BYTES)].fill(0);
         self.len = 0;
@@ -187,6 +182,7 @@ impl DraftState {
     }
 
     /// Replace the entire draft with UTF-8 string `s`, marking `overflowed` if `s.len() > 256`.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn set_text(&mut self, s: &str) -> bool {
         let b = s.as_bytes();
         if b.len() > MAX_CONSOLE_LINE_BYTES {
@@ -202,6 +198,7 @@ impl DraftState {
 
     /// Insert one Unicode scalar at `self.cursor` (UTF-8 boundary safe).
     /// Exceeding `256 B` invalidates the whole draft (`overflowed = true`) instead of truncating.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn insert_scalar(&mut self, scalar: u32) -> bool {
         let Some(ch) = char::from_u32(scalar) else {
             return false;
@@ -348,6 +345,7 @@ impl DraftState {
     }
 
     /// Replace active token slice `start..self.len` with `token` (optionally appending `' '`).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn replace_token(&mut self, start: usize, token: &str, append_space: bool) -> bool {
         let base = start.min(self.len);
         let tb = token.as_bytes();
@@ -368,6 +366,7 @@ impl DraftState {
     }
 
     /// Populate `ActiveDrawer::CandidateList` from a 4-state [`CompletionPlan`].
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn open_completion_plan(&mut self, plan: &CompletionPlan) {
         if plan.list_count == 0 {
             self.drawer = ActiveDrawer::None;
@@ -403,15 +402,11 @@ impl DraftState {
         } = self.drawer
             && count > 0
         {
-            if up {
-                *selected = if *selected == 0 {
-                    count - 1
-                } else {
-                    *selected - 1
-                };
+            *selected = if up {
+                selected.checked_sub(1).unwrap_or(count - 1)
             } else {
-                *selected = (*selected + 1) % count;
-            }
+                (*selected + 1) % count
+            };
             return true;
         }
         false
@@ -427,9 +422,7 @@ impl DraftState {
             self.drawer = ActiveDrawer::None;
             return false;
         }
-        let n = usize::from(self.cand_lens[idx])
-            .min(48)
-            .min(MAX_CONSOLE_LINE_BYTES);
+        let n = usize::from(self.cand_lens[idx]).min(48);
         let start = usize::from(self.cand_replace_start).min(self.len);
         if start == 0
             && self.cand_kind == CompletionKind::Verb
@@ -441,8 +434,7 @@ impl DraftState {
         }
         let mut tok_copy = [0u8; 48];
         tok_copy[..n].copy_from_slice(&self.cand_items[idx][..n]);
-        let tok = str_from_fixed(&tok_copy, n);
-        let ok = self.replace_token(start, tok, self.cand_append_space);
+        let ok = self.replace_token(start, str_from_fixed(&tok_copy, n), self.cand_append_space);
         self.drawer = ActiveDrawer::None;
         ok
     }

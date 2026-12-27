@@ -3,6 +3,11 @@
 //!
 //! Organized into 11 layered domain submodules (`codec`, `constants`, `display`, `driver`, `idl`,
 //! `input`, `ipc`, `ports`, `process`, `storage`, `sync`) with flat module aliases re-exported at root.
+//!
+//! Design invariants:
+//! - Zero heap allocation, zero `unsafe`, zero OS-specific `cfg`.
+//! - Every wire/SHM descriptor carries explicit `#[repr(C)]` layout locks and CRC32C/version verification.
+//! - Shared across Ring 0 (`os-kernel`/`os-tcb`), Ring 1 (`os-sysd-bin`/daemons), drivers, and Ring 2 clients.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -47,8 +52,8 @@ pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, fast_status,
     firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant, proc_snapshot, procmgr_abi,
-    pt_xray, rescue_diag, rescue_port, runtime_telemetry, sys_config, sys_log, syscall_abi,
-    system_settings, thread_abi, topology,
+    pt_xray, rescue_diag, rescue_port, runtime_telemetry, session_mux, sys_config, sys_log,
+    syscall_abi, system_settings, thread_abi, topology, trace_log,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -156,6 +161,9 @@ pub use device_abi::{
     DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 pub use display::focus_lease::FocusLeaseTable;
+pub use display::ui_contract::{
+    UiActionIntent, UiActionSource, UiComponentState, UiFreshnessState, UiLayoutEpoch, UiNodeId,
+};
 pub use display_abi::{
     BootFramebufferDesc, DirtyRect, DisplaySurfaceGrant, PackedCell, PackedGridBandParams,
     RasterGridParams, ScrollbarMetrics, SurfaceCommitReq, encode_pixel,

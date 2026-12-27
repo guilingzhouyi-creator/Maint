@@ -207,6 +207,7 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
     }
 
     /// Advance a receipt's phase strictly through `PLAN_LIFECYCLE_FSM`.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn transition(
         &mut self,
         receipt_id: u64,

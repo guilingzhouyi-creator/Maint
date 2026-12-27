@@ -206,3 +206,100 @@ fn plan9_typed_pipeline_filters_sorts_projects_limits_and_plumbs() {
         Some(KernelErrorCode::InvalidRequest)
     );
 }
+
+#[test]
+fn upgrade_monotonic_blocks_rights_relaxation_approval_strip_and_param_type_drift() {
+    use os_abi::constants::IDL_CONTRACT_REQUIRES_APPROVAL;
+    use os_abi::idl::IdlPrimitiveType;
+
+    let mut base = make_dynamic_contract(
+        7,
+        0x7001,
+        1,
+        SVC_TIER_T1_REVERSIBLE,
+        IDL_EFFECT_MUTATE_PERSISTENT,
+        "ext.mutate",
+    );
+    base.contract_flags = IDL_CONTRACT_REQUIRES_APPROVAL;
+    base.required_cap_rights = 0b11;
+    let mut p0 = IdlParamSpec::empty();
+    p0.field_id = 1;
+    p0.prim_type = IdlPrimitiveType::U64;
+    let (pn, pnl) = copy_fixed_ascii::<16>("limit");
+    p0.name = pn;
+    p0.name_len = pnl;
+    base.params[0] = p0;
+    base.param_count = 1;
+
+    // 1. Valid monotonic upgrade (higher version, same rights/approval/param type).
+    let mut ok_v2 = base;
+    ok_v2.contract_version = 2;
+    assert_eq!(
+        IdlSchemaRegistry::<8>::verify_upgrade_monotonic(&base, &ok_v2),
+        Ok(())
+    );
+
+    // 2. Relaxing required_cap_rights MUST be denied.
+    let mut drop_rights = ok_v2;
+    drop_rights.required_cap_rights = 0b01;
+    assert_eq!(
+        IdlSchemaRegistry::<8>::verify_upgrade_monotonic(&base, &drop_rights),
+        Err(KernelErrorCode::PolicyDowngradeDenied)
+    );
+
+    // 3. Stripping IDL_CONTRACT_REQUIRES_APPROVAL MUST be denied.
+    let mut drop_approval = ok_v2;
+    drop_approval.contract_flags = 0;
+    assert_eq!(
+        IdlSchemaRegistry::<8>::verify_upgrade_monotonic(&base, &drop_approval),
+        Err(KernelErrorCode::PolicyDowngradeDenied)
+    );
+
+    // 4. Changing wire prim_type on existing field_id=1 MUST be denied.
+    let mut drift_type = ok_v2;
+    drift_type.params[0].prim_type = IdlPrimitiveType::Bool;
+    assert_eq!(
+        IdlSchemaRegistry::<8>::verify_upgrade_monotonic(&base, &drift_type),
+        Err(KernelErrorCode::InvalidField)
+    );
+}
+
+#[test]
+fn t0_undelegated_agent_scope_exposes_read_verbs_and_hides_gui_and_t2_actions() {
+    let reg = match IdlSchemaRegistry::<128>::with_builtins() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("with_builtins failed: {e:?}");
+            std::process::exit(101);
+        }
+    };
+    let mut visible = vec![IdlOpContract::empty(); 128];
+    assert_eq!(reg.discover_scoped(0, 0, "", &mut visible), 0);
+    let n = reg.discover_scoped(0, os_abi::constants::KERN_CAP_RIGHT_READ, "", &mut visible);
+    let names: Vec<&str> = visible[..n].iter().map(|c| c.name_str()).collect();
+    for expected in [
+        "proc.list",
+        "sys.status",
+        "mem.stats",
+        "compositor.stats",
+        "storage.list",
+        "settings.get",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "T0 read-only verb `{expected}` must remain discoverable"
+        );
+    }
+    for forbidden in [
+        "session.launch-console",
+        "session.leave-desktop",
+        "power.halt",
+        "files.open",
+        "settings.open",
+    ] {
+        assert!(
+            !names.contains(&forbidden),
+            "undelegated T0 agent must NEVER see `{forbidden}`"
+        );
+    }
+}

@@ -88,6 +88,7 @@ pub fn blend_argb32_row_swar(dst: &mut [u32], src: &[u32], alpha_q8: u8) {
 }
 
 /// Blend a uniform solid color over `dst` in-place using 2-pixel 64-bit SWAR (for tint/fade masks).
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn blend_argb32_row_solid_swar(dst: &mut [u32], color: u32, alpha_q8: u8) {
     let n = dst.len();
     if alpha_q8 == 0 || n == 0 {
@@ -113,7 +114,7 @@ pub fn blend_argb32_row_solid_swar(dst: &mut [u32], color: u32, alpha_q8: u8) {
 }
 
 /// Apply 7-stop nonlinear scroll fade (`stop_idx = 0..=7`) toward `bg` using 64-bit SWAR.
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn fade_scanline_7stop_swar(row: &mut [u32], bg: u32, stop_idx: u8) {
     let alpha = SCROLL_FADE_7STOP_Q8[usize::from(stop_idx.min(7))];
     blend_argb32_row_solid_swar(row, bg, alpha);
@@ -137,6 +138,7 @@ pub fn dim_scanline_50pct_swar(row: &mut [u32]) {
 
 /// Pure-integer O(W) sliding-window horizontal box blur (`window = 2^k` where `k = radius_shift.clamp(1, 4)`).
 /// Zero floating point, zero integer division (exact `>> k` shift), bounded per-channel accumulators.
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn box_blur_horizontal_u32(src: &[u32], dst: &mut [u32], radius_shift: u8) {
     let n = src.len().min(dst.len());
     if n == 0 {
@@ -149,24 +151,19 @@ pub fn box_blur_horizontal_u32(src: &[u32], dst: &mut [u32], radius_shift: u8) {
     let k = u32::from(radius_shift.min(4));
     let win = 1usize << k; // 2, 4, 8, or 16 pixels
     let half = win >> 1;
-    let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-    // Seed initial window centered at x = 0 with clamped edges.
+    // SWAR packed RB (`0x00RR_00BB`, max 16*255 = 4080 < 65536 per lane -> zero carry collision) + G.
+    let (mut srb, mut sg) = (0u32, 0u32);
     for j in 0..win {
-        let idx = j.saturating_sub(half).min(n - 1);
-        let p = src[idx];
-        sr += (p >> 16) & 0xFF;
+        let p = src[j.saturating_sub(half).min(n - 1)];
+        srb += p & 0x00FF_00FF;
         sg += (p >> 8) & 0xFF;
-        sb += p & 0xFF;
     }
     for (x, out) in dst[..n].iter_mut().enumerate() {
-        *out = ((sr >> k) << 16) | ((sg >> k) << 8) | (sb >> k);
-        let out_idx = x.saturating_sub(half);
-        let in_idx = (x + win - half).min(n - 1);
-        let po = src[out_idx];
-        let pi = src[in_idx];
-        sr = sr + ((pi >> 16) & 0xFF) - ((po >> 16) & 0xFF);
+        *out = (((srb >> k) & 0x00FF_00FF) | ((sg >> k) << 8)) & 0x00FF_FFFF;
+        let po = src[x.saturating_sub(half)];
+        let pi = src[(x + win - half).min(n - 1)];
+        srb = srb + (pi & 0x00FF_00FF) - (po & 0x00FF_00FF);
         sg = sg + ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
-        sb = sb + (pi & 0xFF) - (po & 0xFF);
     }
 }
 

@@ -15,6 +15,10 @@ use os_abi::fast_status::{
     SESSION_FLAG_QUICK_MENU_OPEN, SessionModeKind,
 };
 use os_abi::ports::SessionLifecyclePort;
+use os_abi::session_mux::{
+    ConsoleLaunchMode, TERMINAL_TAB_FLAG_ACTIVE, TERMINAL_TAB_FLAG_ALIVE,
+    TERMINAL_TAB_FLAG_WINDOWED, TerminalSessionMuxMode, TerminalTabDescriptor, TerminalTabMuxState,
+};
 
 pub use crate::session_config::DesktopShellConfig;
 
@@ -80,10 +84,29 @@ pub enum SessionExitDirective {
     },
 }
 
+/// Authoritative Ring 1 decision for a windowed terminal launch request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleLaunchPlan {
+    /// Focus an already-running windowed terminal without spawning or reclaiming.
+    FocusExisting(LiveClientSlot),
+    /// Atomically terminate + reclaim `old` and seamlessly replace it in `target_idx`.
+    ReplaceExisting {
+        old: LiveClientSlot,
+        target_idx: usize,
+    },
+    /// No replacement needed: spawn a fresh terminal in free `target_idx`.
+    SpawnFresh { target_idx: usize },
+    /// Fail-closed rejection (desktop offline, re-entrant launch mutex, or tab quota full).
+    Reject(KernelErrorCode),
+}
+
 /// Authoritative Ring 1 session supervision controller (all-zero `.bss` safe via `ZERO`).
 #[derive(Debug, Clone)]
 pub struct SystemSessionController {
     pub mode: u8,
+    pub mux_mode: u8,
+    pub active_console_idx: u8,
+    pub launch_in_progress: bool,
     pub quick_menu_open: bool,
     pub config: DesktopShellConfig,
     pub desktop: LiveClientSlot,
@@ -104,6 +127,9 @@ impl Default for SystemSessionController {
 impl SystemSessionController {
     pub const ZERO: Self = Self {
         mode: 0,
+        mux_mode: TerminalSessionMuxMode::ReplaceInPlace as u8,
+        active_console_idx: 0,
+        launch_in_progress: false,
         quick_menu_open: false,
         config: DesktopShellConfig::ZERO,
         desktop: LiveClientSlot::EMPTY,
@@ -124,6 +150,9 @@ impl SystemSessionController {
         init_pid: u16,
     ) {
         self.config = DesktopShellConfig::DEFAULT;
+        self.mux_mode = TerminalSessionMuxMode::ReplaceInPlace as u8;
+        self.active_console_idx = 0;
+        self.launch_in_progress = false;
         self.quick_menu_open = false;
         self.desktop = LiveClientSlot::EMPTY;
         self.consoles = [LiveClientSlot::EMPTY; MAX_SESSION_CONSOLES];
@@ -174,14 +203,125 @@ impl SystemSessionController {
     pub fn first_active_console(&self) -> Option<LiveClientSlot> {
         self.consoles.iter().copied().find(|c| c.active)
     }
+
+    /// Return the currently focused/active console slot, falling back to the first active slot.
+    #[must_use]
+    pub fn active_console(&self) -> Option<LiveClientSlot> {
+        self.active_console_with_idx().map(|(_, c)| c)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn mux_mode_enum(&self) -> TerminalSessionMuxMode {
+        match TerminalSessionMuxMode::from_u8(self.mux_mode) {
+            Some(m) => m,
+            None => TerminalSessionMuxMode::ReplaceInPlace,
+        }
+    }
+
+    /// Pure Ring 1 state machine arbitrating single-window mutex, atomic replace, focus-or-launch,
+    /// and future `MultiTabMux` slot allocation with zero side effects.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub fn plan_console_launch(&self, req_mode: ConsoleLaunchMode) -> ConsoleLaunchPlan {
+        if !self.desktop_alive() {
+            return ConsoleLaunchPlan::Reject(KernelErrorCode::InvalidRequest);
+        }
+        if self.launch_in_progress {
+            return ConsoleLaunchPlan::Reject(KernelErrorCode::Busy);
+        }
+        let mm = self.mux_mode_enum();
+        let active = self.active_console_with_idx();
+        let want_focus = req_mode == ConsoleLaunchMode::FocusOrLaunch
+            || mm == TerminalSessionMuxMode::SingleExclusive;
+        let want_new_tab =
+            mm == TerminalSessionMuxMode::MultiTabMux && req_mode == ConsoleLaunchMode::NewTab;
+        if let Some((target_idx, old)) = active
+            && !want_new_tab
+        {
+            return if want_focus {
+                ConsoleLaunchPlan::FocusExisting(old)
+            } else {
+                ConsoleLaunchPlan::ReplaceExisting { old, target_idx }
+            };
+        }
+        match self.find_free_console_slot() {
+            Ok(target_idx) => ConsoleLaunchPlan::SpawnFresh { target_idx },
+            Err(e) => ConsoleLaunchPlan::Reject(e),
+        }
+    }
+
+    pub fn active_console_with_idx(&self) -> Option<(usize, LiveClientSlot)> {
+        let idx = usize::from(self.active_console_idx);
+        if idx < MAX_SESSION_CONSOLES && self.consoles[idx].active {
+            return Some((idx, self.consoles[idx]));
+        }
+        let mut i = 0usize;
+        while i < MAX_SESSION_CONSOLES {
+            if self.consoles[i].active {
+                return Some((i, self.consoles[i]));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Clear a console table slot immediately after synchronous terminate + reap during replace.
+    pub fn clear_console_slot(&mut self, idx: usize) {
+        if idx < MAX_SESSION_CONSOLES && self.consoles[idx].active {
+            self.consoles[idx] = LiveClientSlot::EMPTY;
+            self.reaps_total = self.reaps_total.saturating_add(1);
+        }
+    }
+
+    /// Export Ring 1 authoritative tab-multiplexer snapshot for future multi-tab UI consumption.
+    #[must_use]
+    pub fn export_tab_mux_state(&self) -> TerminalTabMuxState<4> {
+        let mut out = TerminalTabMuxState::ZERO;
+        out.mode = self.mux_mode;
+        out.active_idx = self.active_console_idx;
+        out.mux_epoch = self.spawns_total.saturating_add(self.reaps_total).max(1);
+        let mut i = 0usize;
+        while i < MAX_SESSION_CONSOLES {
+            let c = self.consoles[i];
+            if c.active {
+                let mut desc = TerminalTabDescriptor::EMPTY;
+                desc.tab_id = (i as u16) + 1;
+                desc.owner_pid = c.pid;
+                desc.slot_idx = c.slot_idx;
+                desc.instance_gen = c.generation;
+                desc.surface_id = c.surface_id;
+                desc.flags = TERMINAL_TAB_FLAG_ALIVE
+                    | if c.is_windowed {
+                        TERMINAL_TAB_FLAG_WINDOWED
+                    } else {
+                        0
+                    }
+                    | if c.pid == self.focused_pid {
+                        TERMINAL_TAB_FLAG_ACTIVE
+                    } else {
+                        0
+                    };
+                desc.set_title("terminal");
+                let _ = out.set_tab(i, desc);
+            }
+            i += 1;
+        }
+        out
+    }
     pub fn find_client_by_pid(&self, pid: u16) -> Option<LiveClientSlot> {
         if self.desktop.active && self.desktop.pid == pid {
             return Some(self.desktop);
         }
-        self.consoles
-            .iter()
-            .copied()
-            .find(|c| c.active && c.pid == pid)
+        let mut i = 0usize;
+        while i < MAX_SESSION_CONSOLES {
+            let c = self.consoles[i];
+            if c.active && c.pid == pid {
+                return Some(c);
+            }
+            i += 1;
+        }
+        None
     }
     #[must_use]
     pub fn parent_pid_of(&self, pid: u16) -> u16 {
@@ -274,6 +414,7 @@ impl SystemSessionController {
                 generation,
                 surface_id: sid,
             };
+            self.active_console_idx = idx as u8;
         }
         self.quick_menu_open = false;
         self.focused_pid = pid;

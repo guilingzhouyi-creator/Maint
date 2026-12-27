@@ -7,7 +7,6 @@ use os_abi::color_abi::{
     PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR, PAL_TOK_NUMBER, PAL_TOK_PARAM,
     PAL_TOK_STRING, PAL_TOK_TYPE,
 };
-use os_abi::idl::is_entry_visible_in_session_profile;
 use os_abi::utf8::{contains_ascii_ci, floor_char_boundary, str_from_fixed};
 
 pub use crate::completion::prompt_fmt::{format_compact_ns_path, format_compact_ns_path_fixed};
@@ -99,11 +98,6 @@ pub fn highlight_input_line<const CAP: usize>(
     access: ConsoleAccessContext,
     out: &mut [StyledTokenSpan],
 ) -> usize {
-    let max_tier = access.max_tier;
-    let held_rights = access.held_rights;
-    let desktop_alive = access.desktop_alive;
-    let is_windowed = access.is_windowed;
-    let dev_profile_active = access.dev_profile_active;
     let bytes = input.as_bytes();
     let mut cursor = 0usize;
     let mut count = 0usize;
@@ -139,17 +133,10 @@ pub fn highlight_input_line<const CAP: usize>(
         } else if scan_forbidden_chars(tok_str).is_err() {
             PAL_TOK_ERROR
         } else if count == 0 {
-            if tok == b"exit" && is_windowed {
+            if tok == b"exit" && access.is_windowed {
                 PAL_TOK_COMMAND
             } else if let Some(c) = catalog.lookup_by_name(tok_str)
-                && c.required_tier <= max_tier
-                && (held_rights & c.required_cap_rights) == c.required_cap_rights
-                && is_entry_visible_in_session_profile(
-                    c,
-                    desktop_alive,
-                    is_windowed,
-                    dev_profile_active,
-                )
+                && access.allows_entry(c)
             {
                 active_contract = Some(c);
                 PAL_TOK_COMMAND
@@ -160,16 +147,7 @@ pub fn highlight_input_line<const CAP: usize>(
                     let Some(e) = catalog.entry(i) else {
                         break;
                     };
-                    if e.required_tier <= max_tier
-                        && (held_rights & e.required_cap_rights) == e.required_cap_rights
-                        && is_entry_visible_in_session_profile(
-                            e,
-                            desktop_alive,
-                            is_windowed,
-                            dev_profile_active,
-                        )
-                        && e.name_bytes().starts_with(pfx)
-                    {
+                    if access.allows_entry(e) && e.name_bytes().starts_with(pfx) {
                         prefix_hit = true;
                         break;
                     }
@@ -261,16 +239,45 @@ pub fn highlight_input_line<const CAP: usize>(
 
 /// Secret-redacting history guard: returns true if the line contains sensitive keywords/tokens
 /// and must NOT be persisted in plaintext history.
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub fn is_sensitive_history_line(line: &str) -> bool {
     let b = line.as_bytes();
-    contains_ascii_ci(b, b"secret")
-        || contains_ascii_ci(b, b"password")
-        || contains_ascii_ci(b, b"token")
-        || contains_ascii_ci(b, b"apikey")
-        || contains_ascii_ci(b, b"bearer")
-        || contains_ascii_ci(b, b"nonce")
-        || contains_ascii_ci(b, b"approval-id")
+    let mut hit = false;
+    crate::completion::schema_complete::for_each_pipe_choice(
+        "secret|password|token|apikey|bearer|nonce|approval-id",
+        |k| {
+            if contains_ascii_ci(b, k.as_bytes()) {
+                hit = true;
+                return false;
+            }
+            true
+        },
+    );
+    hit
+}
+
+/// Zero-copy most-recent history ghost suffix for `input` (avoids re-running schema completion).
+#[cfg_attr(target_os = "none", inline(never))]
+#[must_use]
+pub fn history_ghost_suffix<'a, const HIST: usize>(
+    input: &str,
+    history: &'a ConsoleHistory<HIST>,
+) -> &'a str {
+    let in_b = input.as_bytes();
+    if in_b.is_empty() {
+        return "";
+    }
+    for i in (0..history.len()).rev() {
+        if let Some(entry) = history.get(i)
+            && entry.len() > in_b.len()
+            && entry.as_bytes().starts_with(in_b)
+            && let Some(suf) = entry.get(in_b.len()..)
+        {
+            return suf;
+        }
+    }
+    ""
 }
 
 /// Compute zero-blocking inline ghost suffix and ListView candidates using [`ConsoleAccessContext`].

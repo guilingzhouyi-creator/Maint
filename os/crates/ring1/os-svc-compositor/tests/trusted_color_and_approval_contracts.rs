@@ -128,3 +128,29 @@ fn ring1_approval_overlay_blocks_zero_nonce_stale_focus_and_raw_enter() {
         ApprovalKeyOutcome::Decided(_)
     ));
 }
+
+#[test]
+fn t2_modal_dark_and_high_contrast_specs_match_trusted_palettes_1_to_1() {
+    use os_abi::color_abi::ConsoleThemePreset;
+    use os_gfx_raster::{
+        T2_MODAL_DARK_SPEC, T2_MODAL_HIGH_CONTRAST_SPEC, trusted_palette_by_preset,
+    };
+
+    const {
+        assert!(!T2_MODAL_DARK_SPEC.enter_confirm_allowed);
+        assert!(!T2_MODAL_HIGH_CONTRAST_SPEC.enter_confirm_allowed);
+    }
+    for (preset, spec) in [
+        (ConsoleThemePreset::SlateDark, T2_MODAL_DARK_SPEC),
+        (
+            ConsoleThemePreset::HighContrast,
+            T2_MODAL_HIGH_CONTRAST_SPEC,
+        ),
+    ] {
+        let tp = trusted_palette_by_preset(preset);
+        assert_eq!(spec.bg_rgb, tp.colors[0]);
+        assert_eq!(spec.border_rgb, tp.colors[1]);
+        assert_eq!(spec.title_rgb, tp.colors[2]);
+        assert_eq!(spec.stamp_rgb, tp.colors[3]);
+    }
+}

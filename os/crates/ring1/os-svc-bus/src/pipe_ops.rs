@@ -141,16 +141,24 @@ pub(crate) fn apply_plan_in_place(table: &mut IdlResultTable, plan: &PipeStagePl
             cols_tmp[d] = table.columns[usize::from(plan.col_map[d])];
             d += 1;
         }
-        table.columns[..plan.out_cols].copy_from_slice(&cols_tmp[..plan.out_cols]);
+        d = 0;
+        while d < plan.out_cols {
+            table.columns[d] = cols_tmp[d];
+            d += 1;
+        }
         let mut r = 0usize;
         while r < plan.active_len {
             let mut row_tmp = [IdlCell::Empty; IDL_MAX_TABLE_COLS];
-            let mut d = 0usize;
-            while d < plan.out_cols {
-                row_tmp[d] = table.rows[r][usize::from(plan.col_map[d])];
-                d += 1;
+            let mut c = 0usize;
+            while c < plan.out_cols {
+                row_tmp[c] = table.rows[r][usize::from(plan.col_map[c])];
+                c += 1;
             }
-            table.rows[r][..plan.out_cols].copy_from_slice(&row_tmp[..plan.out_cols]);
+            c = 0;
+            while c < plan.out_cols {
+                table.rows[r][c] = row_tmp[c];
+                c += 1;
+            }
             r += 1;
         }
     }

@@ -4,3 +4,4 @@ pub mod blk_transport;
 pub mod diag_persist;
 pub mod lifecycle_log;
 pub mod state;
+pub mod trace_sink;

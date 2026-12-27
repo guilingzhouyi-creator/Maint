@@ -160,8 +160,11 @@ impl DisplayScaleMetrics {
     pub const fn compute_layout(self, bar_visible: bool) -> DesktopViewportLayout {
         let n = self.normalized();
         let scale = n.effective_scale_factor();
-        let cw = (((n.fb_width as u32) * (n.canvas_ratio_permille as u32)) / 1000) as u16;
-        let ch = (((n.fb_height as u32) * (n.canvas_ratio_permille as u32)) / 1000) as u16;
+        const fn pm(v: u16, r: u16) -> u16 {
+            (((v as u32) * (r as u32)) / 1000) as u16
+        }
+        let cw = pm(n.fb_width, n.canvas_ratio_permille);
+        let ch = pm(n.fb_height, n.canvas_ratio_permille);
         let cx = n.fb_width.saturating_sub(cw) / 2;
         let cy = n.fb_height.saturating_sub(ch) / 2;
         let canvas_rect = DirtyRect {
@@ -184,12 +187,7 @@ impl DisplayScaleMetrics {
                 height: bar_h,
             }
         } else {
-            DirtyRect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            }
+            DirtyRect::ZERO
         };
 
         let work_h = ch.saturating_sub(bar_h);
@@ -200,16 +198,14 @@ impl DisplayScaleMetrics {
             height: work_h,
         };
 
-        let mut win_w = (((cw as u32) * (n.window_w_permille as u32)) / 1000) as u16;
-        let mut win_h = (((work_h as u32) * (n.window_h_permille as u32)) / 1000) as u16;
-        let min_win_w = min_u16(320u16.saturating_mul(scale), cw);
-        let min_win_h = min_u16(200u16.saturating_mul(scale), work_h);
-        if win_w < min_win_w {
-            win_w = min_win_w;
-        }
-        if win_h < min_win_h {
-            win_h = min_win_h;
-        }
+        let win_w = max_u16(
+            pm(cw, n.window_w_permille),
+            min_u16(320u16.saturating_mul(scale), cw),
+        );
+        let win_h = max_u16(
+            pm(work_h, n.window_h_permille),
+            min_u16(200u16.saturating_mul(scale), work_h),
+        );
         let console_window_rect = DirtyRect {
             x: cx.saturating_add(cw.saturating_sub(win_w) / 2),
             y: cy.saturating_add(work_h.saturating_sub(win_h) / 2),

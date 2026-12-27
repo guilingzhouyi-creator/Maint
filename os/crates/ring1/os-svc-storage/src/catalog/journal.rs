@@ -24,7 +24,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         include_quarantined: bool,
         out: &mut [StorageDirEntry],
     ) -> (usize, StoragePageCursor) {
-        let max_take = usize::from(limit.max(1)).min(out.len());
+        let max_take = usize::from(limit).min(out.len());
         let (mut total, mut written) = (0u32, 0usize);
         for idx in 0..CAP {
             if !self.is_used(idx) || (!include_quarantined && self.is_quarantined_slot(idx)) {

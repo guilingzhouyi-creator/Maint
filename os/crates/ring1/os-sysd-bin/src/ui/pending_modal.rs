@@ -80,6 +80,7 @@ impl PendingT2Modal {
     /// When `ttl_ticks == 0`, `deadline_tick = u64::MAX` (no silent auto-dismiss).
     // ALLOW_REASON: zero-alloc scalar staging keeps Ring 1 stack frame flat without extra wrappers.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn arm(
         &mut self,
         caller_slot: u16,
@@ -134,11 +135,15 @@ impl PendingT2Modal {
         if !self.active {
             return PendingModalOutcome::Inactive;
         }
+        if self.deadline_tick != u64::MAX && now_tick >= self.deadline_tick {
+            overlay.dismiss();
+            self.active = false;
+            return PendingModalOutcome::TimedOut;
+        }
         for &key in keys {
-            let tick = now_tick.max(self.last_tick.saturating_add(10));
-            self.last_tick = tick;
+            self.last_tick = self.last_tick.max(now_tick);
             if let ApprovalKeyOutcome::Decided(resp) =
-                overlay.handle_key_event(key, tick, ApprovalAuthority::HumanSupervisor)
+                overlay.handle_key_event(key, now_tick, ApprovalAuthority::HumanSupervisor)
             {
                 self.active = false;
                 return PendingModalOutcome::Decided {
@@ -146,11 +151,6 @@ impl PendingT2Modal {
                     decision: resp.decision,
                 };
             }
-        }
-        if self.deadline_tick != u64::MAX && now_tick >= self.deadline_tick {
-            overlay.dismiss();
-            self.active = false;
-            return PendingModalOutcome::TimedOut;
         }
         PendingModalOutcome::StillWaiting
     }
@@ -195,52 +195,41 @@ impl SysdRuntimeState {
         permit_id: u64,
     ) {
         self.release_t2_modal_layer(primary_portal, hdr);
-        let caller_still_valid = caller_slot == 1
-            || self
+        let caller_still_valid = caller_gen != 0
+            && self
                 .session
                 .find_client_by_pid(caller_pid)
-                .is_some_and(|c| {
-                    c.slot_idx == caller_slot && (caller_gen == 0 || c.generation == caller_gen)
-                });
+                .is_some_and(|c| c.slot_idx == caller_slot && c.generation == caller_gen);
         if !caller_still_valid {
             return;
         }
+        // Schedule Layer 0 Desktop first to restore dimmed backdrop before returning dispatch
+        // focus to a Layer 1 windowed caller (deterministic painter's Z-order).
+        if self.session.desktop.active && caller_slot != self.session.desktop.slot_idx {
+            self.hot.expose_restore_slot = caller_slot;
+            let _ = os_user_rt::sys_proc_set_focus(u64::from(self.session.desktop.slot_idx));
+        }
         let render_ep = self.render_epoch;
         let mut dyn_view = None;
-        let Some(target) = self.open_client_portal(
-            primary_portal,
-            caller_slot,
-            hdr.portal_user_va,
-            &mut dyn_view,
-        ) else {
+        let Some(target) = self.open_client_portal(primary_portal, caller_slot, &mut dyn_view)
+        else {
             return;
         };
         target.with_regions(|r| {
             r.ipc_reply.reset_header();
-            if table_written && r.typed_table.table.col_count > 0 {
-                crate::dispatch::dispatcher::seal_typed_table_reply(
-                    r.ipc_reply,
-                    r.typed_table,
-                    req_seq,
-                    domain_id,
-                    os_abi::operation_abi::DataFreshness::Live,
-                    render_ep,
-                    0,
-                    permit_id,
-                );
-            } else {
-                crate::dispatch::dispatcher::seal_notice_table_reply(
-                    r.ipc_reply,
-                    r.typed_table,
-                    status,
-                    req_seq,
-                    domain_id,
-                    os_abi::operation_abi::DataFreshness::Live,
-                    render_ep,
-                    notice,
-                    permit_id,
-                );
-            }
+            let as_tbl = table_written && r.typed_table.table.col_count > 0;
+            crate::dispatch::reply_fmt::seal_reply_common(
+                r.ipc_reply,
+                r.typed_table,
+                if as_tbl { 0 } else { status },
+                req_seq,
+                domain_id,
+                os_abi::operation_abi::DataFreshness::Live,
+                render_ep,
+                0,
+                (!as_tbl).then_some(notice),
+                permit_id,
+            );
             r.ipc_reply.approval_applied = 1;
         });
     }
@@ -268,6 +257,7 @@ impl SysdRuntimeState {
             DirtyRect::ZERO,
         );
         self.publish_compositor_leases(portal, false);
+        self.hot.expose_restore_slot = 0;
         if was_modal {
             let full = DirtyRect {
                 x: 0,
@@ -277,7 +267,6 @@ impl SysdRuntimeState {
             };
             self.broadcast_clients_mailbox(
                 portal,
-                hdr,
                 true,
                 true,
                 os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE
@@ -291,7 +280,6 @@ impl SysdRuntimeState {
     pub(crate) fn broadcast_clients_mailbox(
         &self,
         portal: &mut Ring1PortalView,
-        hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
         include_desktop: bool,
         sync_appearance: bool,
         ev_bits: u32,
@@ -309,9 +297,7 @@ impl SysdRuntimeState {
             };
             if let Some(slot_idx) = slot_opt {
                 let mut dv = None;
-                if let Some(v) =
-                    self.open_client_portal(portal, slot_idx, hdr.portal_user_va, &mut dv)
-                {
+                if let Some(v) = self.open_client_portal(portal, slot_idx, &mut dv) {
                     v.with_regions(|r| {
                         if sync_appearance {
                             self.publish_appearance_to_mailbox(r.mailbox);
@@ -331,7 +317,6 @@ impl SysdRuntimeState {
     ) {
         self.broadcast_clients_mailbox(
             portal,
-            hdr,
             false,
             true,
             os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
@@ -368,9 +353,7 @@ impl SysdRuntimeState {
         let ov_rows = (KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES / (stride * 4)).max(8);
         let band_h = (ov_rows as u16).min(fb_h).max(1);
         let veil_px = dim_pixel_half(encode_pixel(
-            self.color_pipeline
-                .trusted_palette()
-                .color(os_abi::color_abi::TrustedColorSlot::RecoveryBackdropBg),
+            trusted.color(os_abi::color_abi::TrustedColorSlot::RecoveryBackdropBg),
             hdr.pixel_format,
         ));
         self.frame_seq = self.frame_seq.saturating_add(1);

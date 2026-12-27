@@ -760,6 +760,24 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
             16_384u64,
             true,
         ),
+        (
+            "os-storaged-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-storaged-bin",
+            49_152u64,
+            true,
+        ),
+        (
+            "os-logd-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-logd-bin",
+            32_768u64,
+            true,
+        ),
+        (
+            "os-compd-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-compd-bin",
+            32_768u64,
+            true,
+        ),
     ];
     defs.into_iter()
         .map(|(name, rel_path, max_bytes, is_elf)| {

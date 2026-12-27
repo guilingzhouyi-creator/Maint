@@ -1,7 +1,6 @@
 //! Local Ring 2 console built-ins, serial-to-KeyEvent projection, freshness-tagged rendering,
 //! and default streaming chunk ingestion for [`InteractiveConsole`].
 
-use os_abi::ascii_fmt::copy_ascii_at;
 use os_abi::color_abi::{
     ConsoleThemePreset, PAL_TOK_COMMAND, PAL_TOK_ERROR, PAL_TOK_MUTED, PAL_TOK_PARAM,
     PAL_TOK_STRING,
@@ -41,6 +40,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.feed_key_event(ev, now_tick)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn finish_active_job(&mut self, exit_code: i32) {
         self.fold_index
             .finish_latest(self.abs_line_counter, exit_code);
@@ -137,7 +137,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     #[inline(never)]
-    fn read_first_wire_field<'a>(
+    pub fn read_first_wire_field<'a>(
         hdr: &os_abi::idl::IdlMessageHeader,
         wire: &'a [u8],
     ) -> Option<IdlFieldValue<'a>> {
@@ -159,18 +159,31 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         now_tick: u64,
     ) -> bool {
         let op_id = inv.header.operation_id;
+        if matches!(op_id, OP_CONSOLE_HELP | OP_IDL_SCHEMA_LIST) {
+            let stages = self.take_active_pipe_stages().unwrap_or_default();
+            self.render_projected_catalog_help_filtered(&stages);
+            return true;
+        }
+        if !matches!(
+            op_id,
+            OP_CONSOLE_CLEAR | OP_CONSOLE_THEME | OP_USER_JOBS_LIST | OP_USER_JOB_CANCEL
+        ) {
+            return false;
+        }
+        self.active_pipe_stages = crate::render::viewport_scroll::BssOption::None;
         if op_id == OP_CONSOLE_CLEAR {
-            self.active_pipe_stages = crate::render::viewport_scroll::BssOption::None;
             self.finish_active_job(0);
             self.reset_fullscreen_header();
             return true;
         }
+        if op_id == OP_USER_JOBS_LIST {
+            self.handle_local_jobs_list();
+            return true;
+        }
+        let plen = inv.payload_len.min(self.wire_scratch.len());
+        let first_field = Self::read_first_wire_field(&inv.header, &self.wire_scratch[..plen]);
         if op_id == OP_CONSOLE_THEME {
-            self.active_pipe_stages = crate::render::viewport_scroll::BssOption::None;
-            let plen = inv.payload_len.min(self.wire_scratch.len());
-            if let Some(IdlFieldValue::Utf8(name)) =
-                Self::read_first_wire_field(&inv.header, &self.wire_scratch[..plen])
-            {
+            if let Some(IdlFieldValue::Utf8(name)) = first_field {
                 if let Some(preset) =
                     ConsoleThemePreset::from_name_bytes(name.trim_ascii().as_bytes())
                 {
@@ -187,47 +200,33 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.advance_to_new_prompt();
             return true;
         }
-        if op_id == OP_USER_JOBS_LIST {
-            self.handle_local_jobs_list();
-            return true;
-        }
-        if op_id == OP_USER_JOB_CANCEL {
-            self.active_pipe_stages = crate::render::viewport_scroll::BssOption::None;
-            let plen = inv.payload_len.min(self.wire_scratch.len());
-            let jid_opt = match Self::read_first_wire_field(&inv.header, &self.wire_scratch[..plen])
-            {
-                Some(IdlFieldValue::U64(jid)) => Some(jid),
-                _ => None,
-            };
-            let ok = jid_opt.is_some_and(|jid| {
-                self.user_procmgr
-                    .cancel_job(self.active_session_id, jid as u32, &mut (), now_tick)
-                    .is_ok()
-            });
-            let (msg, col, code) = if ok {
-                ("RING 2 USER JOB CANCELLED", PAL_TOK_PARAM, 0)
-            } else {
-                ("ERR: job not found or already inactive", PAL_TOK_ERROR, -1)
-            };
-            self.push_status_line(msg, col);
-            self.finish_active_job(code);
-            self.advance_to_new_prompt();
-            return true;
-        }
-        if matches!(op_id, OP_CONSOLE_HELP | OP_IDL_SCHEMA_LIST) {
-            let stages = self.take_active_pipe_stages().unwrap_or_default();
-            self.render_projected_catalog_help_filtered(&stages);
-            return true;
-        }
-        false
+        let ok = matches!(first_field, Some(IdlFieldValue::U64(jid)) if self
+            .user_procmgr
+            .cancel_job(self.active_session_id, jid as u32, &mut (), now_tick)
+            .is_ok());
+        let (msg, col, code) = if ok {
+            ("RING 2 USER JOB CANCELLED", PAL_TOK_PARAM, 0)
+        } else {
+            ("ERR: job not found or already inactive", PAL_TOK_ERROR, -1)
+        };
+        self.push_status_line(msg, col);
+        self.finish_active_job(code);
+        self.advance_to_new_prompt();
+        true
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn fold_and_reset_draft(&mut self, ok: bool) {
+        self.fold_prompt_transient(ok);
+        self.draft.clear();
+        self.draft.drawer = ActiveDrawer::None;
+        self.predict_mode = PredictionViewMode::Inline;
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
     fn handle_local_console_exit(&mut self, now_tick: u64, preview_only: bool) -> ConsoleLoopEvent {
         if self.last_fast_status.session_mode != 0 && !self.last_fast_status.desktop_alive() {
-            self.fold_prompt_transient(true);
-            self.draft.clear();
-            self.draft.drawer = ActiveDrawer::None;
-            self.predict_mode = PredictionViewMode::Inline;
+            self.fold_and_reset_draft(true);
             self.push_status_line(
                 "Standalone system console active: use session.enter-desktop or power.halt",
                 PAL_TOK_PARAM,
@@ -246,13 +245,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             .user_procmgr
             .interrupt_foreground(self.active_session_id, &mut (), now_tick);
         self.finish_active_job(0);
-        self.fold_prompt_transient(true);
-        self.draft.clear();
-        self.predict_mode = PredictionViewMode::Inline;
+        self.fold_and_reset_draft(true);
         self.push_status_line("Closing console session...", PAL_TOK_PARAM);
         ConsoleLoopEvent::ExitRequested
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn navigate_history(&mut self, up: bool) -> ConsoleLoopEvent {
         let len = self.history.len();
         if len == 0 {
@@ -287,9 +285,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
         if self.draft.as_str().trim_ascii().is_empty() {
             if !preview_only {
-                self.fold_prompt_transient(true);
-                self.draft.clear();
-                self.predict_mode = PredictionViewMode::Inline;
+                self.fold_and_reset_draft(true);
                 self.advance_to_new_prompt();
                 return ConsoleLoopEvent::Edited;
             }
@@ -318,9 +314,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             match crate::render::help_grouped::parse_help_query(source_line) {
                 Ok(Some(opts)) => {
                     self.history.record_redacted_head(line);
-                    self.fold_prompt_transient(true);
-                    self.draft.clear();
-                    self.predict_mode = PredictionViewMode::Inline;
+                    self.fold_and_reset_draft(true);
                     self.last_cmd_ok = true;
                     self.render_grouped_catalog_help(opts.domain, opts.detail, &parsed_pipe.stages);
                     return ConsoleLoopEvent::Edited;
@@ -349,23 +343,41 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
         self.active_req_seq = self.active_req_seq.saturating_add(1).max(1);
         inv.req_seq = self.active_req_seq;
+        self.last_verb.fill(0);
+        self.last_verb_len =
+            copy_bytes_at(&mut self.last_verb, 0, inv.verb_name_str().as_bytes()) as u8;
         if preview_only {
             inv.header.flags |= IDL_MSG_FLAG_PREVIEW;
             inv.header = inv.header.seal();
-            if (inv.contract_flags & os_abi::constants::IDL_CONTRACT_LOCAL_RING2) != 0 {
+            let is_local = (inv.contract_flags & os_abi::constants::IDL_CONTRACT_LOCAL_RING2) != 0;
+            if is_local {
                 let mut pbuf = [0u8; 96];
-                let mut pp = copy_ascii_at(&mut pbuf, 0, "LOCAL PREVIEW (0 Ring 1 IPC): ");
-                pp = copy_ascii_at(&mut pbuf, pp, inv.verb_name_str());
+                let mut pp = os_abi::ascii_fmt::copy_ascii_at(
+                    &mut pbuf,
+                    0,
+                    "LOCAL PREVIEW (0 Ring 1 IPC): ",
+                );
+                pp = os_abi::ascii_fmt::copy_ascii_at(&mut pbuf, pp, inv.verb_name_str());
                 self.push_status_line(str_from_fixed(&pbuf, pp), PAL_TOK_PARAM);
+            }
+            self.render_preview_diff_notice(
+                inv.verb_name_str(),
+                if is_local {
+                    "local-preview(0-ipc)"
+                } else {
+                    "preview(0-writes)"
+                },
+            );
+            if is_local {
                 self.draft.drawer = ActiveDrawer::None;
                 self.advance_to_new_prompt();
-                return ConsoleLoopEvent::IdlDispatched(inv);
+            } else {
+                self.draft.drawer = ActiveDrawer::PreviewConfirm {
+                    req_seq: inv.req_seq,
+                };
+                self.stream_consumer.bind_request(inv.req_seq);
+                self.redraw_active_prompt();
             }
-            self.draft.drawer = ActiveDrawer::PreviewConfirm {
-                req_seq: inv.req_seq,
-            };
-            self.stream_consumer.bind_request(inv.req_seq);
-            self.redraw_active_prompt();
             return ConsoleLoopEvent::IdlDispatched(inv);
         }
 
@@ -416,14 +428,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             crate::render::viewport_scroll::BssOption::Some(parsed_pipe.stages)
         };
 
-        self.fold_prompt_transient(true);
-        self.draft.clear();
-        self.predict_mode = PredictionViewMode::Inline;
+        self.fold_and_reset_draft(true);
         self.last_cmd_ok = true;
 
-        if self.try_handle_local_builtin(&inv, now_tick) {
-            return ConsoleLoopEvent::IdlDispatched(inv);
-        }
+        let _ = self.try_handle_local_builtin(&inv, now_tick);
         ConsoleLoopEvent::IdlDispatched(inv)
     }
 }

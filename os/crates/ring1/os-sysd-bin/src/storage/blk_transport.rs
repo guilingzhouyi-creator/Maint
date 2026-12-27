@@ -98,6 +98,11 @@ pub struct IsolatedBlkDrvPort<'a> {
 impl<'a> IsolatedBlkDrvPort<'a> {
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn bind_and_start(portal: &'a mut Ring1PortalView) -> Result<Self, KernelErrorCode> {
+        if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1
+            || portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err()
+        {
+            return Err(KernelErrorCode::ResourceNotFound);
+        }
         let epoch = sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_BIND, 0, 0);
         if epoch == 0 || epoch == u64::MAX {
             return Err(KernelErrorCode::PermissionDenied);
@@ -142,6 +147,11 @@ impl<'a> IsolatedBlkDrvPort<'a> {
         write_src: Option<&[u8]>,
         read_dst: Option<&mut [u8]>,
     ) -> Result<u64, KernelErrorCode> {
+        if (op == BLKDRV_REQ_READ || op == BLKDRV_REQ_WRITE)
+            && (len == 0 || !len.is_multiple_of(BLK_SECTOR_BYTES) || len > ABI_PAGE_BYTES)
+        {
+            return Err(KernelErrorCode::InvalidLength);
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let epoch = self.grant_epoch;
@@ -166,7 +176,11 @@ impl<'a> IsolatedBlkDrvPort<'a> {
 
         let wake = sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_STEP, 0, 0);
         if wake != 0 {
-            return Ok(wake);
+            #[cfg(feature = "dev-mode")]
+            if op == os_abi::blkdrv_shm::BLKDRV_REQ_FAULT_INJECT {
+                return Ok(wake);
+            }
+            return Err(KernelErrorCode::InternalCorruption);
         }
         fence(Ordering::Acquire);
         self.portal.with_regions(|r| {
@@ -198,16 +212,8 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
     }
 
     fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> Result<(), KernelErrorCode> {
-        if dst.is_empty()
-            || !dst.len().is_multiple_of(BLK_SECTOR_BYTES)
-            || dst.len() > ABI_PAGE_BYTES
-        {
-            return Err(KernelErrorCode::InvalidLength);
-        }
-        let w = self.submit_cmd(BLKDRV_REQ_READ, lba, dst.len(), None, Some(dst))?;
-        (w == 0)
-            .then_some(())
-            .ok_or(KernelErrorCode::InternalCorruption)
+        self.submit_cmd(BLKDRV_REQ_READ, lba, dst.len(), None, Some(dst))
+            .map(|_| ())
     }
 
     fn write_sectors(
@@ -216,15 +222,7 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
         src: &[u8],
         flush_fua: bool,
     ) -> Result<(), KernelErrorCode> {
-        if src.is_empty()
-            || !src.len().is_multiple_of(BLK_SECTOR_BYTES)
-            || src.len() > ABI_PAGE_BYTES
-        {
-            return Err(KernelErrorCode::InvalidLength);
-        }
-        if self.submit_cmd(BLKDRV_REQ_WRITE, lba, src.len(), Some(src), None)? != 0 {
-            return Err(KernelErrorCode::InternalCorruption);
-        }
+        self.submit_cmd(BLKDRV_REQ_WRITE, lba, src.len(), Some(src), None)?;
         if flush_fua {
             self.flush()?;
         }
@@ -235,10 +233,8 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
         if !self.supports_flush {
             return Ok(());
         }
-        let w = self.submit_cmd(BLKDRV_REQ_FLUSH, 0, 0, None, None)?;
-        (w == 0)
-            .then_some(())
-            .ok_or(KernelErrorCode::InternalCorruption)
+        self.submit_cmd(BLKDRV_REQ_FLUSH, 0, 0, None, None)
+            .map(|_| ())
     }
 
     fn quiesce_and_reset(&mut self) -> Result<(), KernelErrorCode> {
@@ -256,11 +252,6 @@ pub fn probe_and_seed_online_volumes(
     volumes: &mut MemoryVolumeTable<8, 16>,
     storage: &mut SysdStorageState,
 ) -> Option<BlockRecoveryReport> {
-    if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1
-        || portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err()
-    {
-        return None;
-    }
     let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
         return None;
     };

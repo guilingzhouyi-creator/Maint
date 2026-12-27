@@ -16,7 +16,7 @@ use os_svc_bus::{
 };
 
 use crate::SysdRuntimeState;
-use crate::boot::services::{MsgWriter, read_arg_u64};
+use crate::boot::services::{MsgWriter, read_arg_limit, read_arg_u64_or};
 use crate::providers::telemetry::{nth_pipe_key, read_choice_arg};
 
 const PROC_COLS: &[u8] = b"PID\x04NAME\x0eRING\x04REALM\x0aSTATE\x09MEM\x0aTICKS\x08DOMAIN\x0a";
@@ -114,10 +114,11 @@ impl ProcAndRescueQueryProvider<'_> {
             "r0|ring0|r1|ring1|r2|ring2|dr|driver|boot",
         )?
         .map(|i| LAYERS[(i / 2).min(4)]);
-        let limit = read_arg_u64(ctx.wire_args, 2)?.unwrap_or(8).clamp(1, 8) as usize;
+        let limit = read_arg_limit(ctx.wire_args, 2, 8, 8)?;
         out.reset_with_packed_columns(b"RESCUE DIAGNOSTICS", RESCUE_COLS);
         // ALLOW_REASON: bare-metal 8-column rescue row helper avoids duplicating row writer inline.
         #[allow(clippy::too_many_arguments)]
+        #[cfg_attr(target_os = "none", inline(never))]
         fn push_diag(
             out: &mut IdlResultTable,
             seq: u64,
@@ -158,13 +159,21 @@ impl ProcAndRescueQueryProvider<'_> {
             push_diag(
                 out,
                 u64::from(rec.seq),
-                layer.label(),
-                RescueDiagClass::from_u8(rec.diag_class).label(),
+                nth_pipe_key("R0|R1|R2|DR|BOOT", layer as usize).unwrap_or("R0"),
+                nth_pipe_key(
+                    "none|cpu_fault|cap_denied|dma_fault|watchdog|storage_io|driver_crash|protocol|quota|boot_check",
+                    RescueDiagClass::from_u8(rec.diag_class) as usize,
+                )
+                .unwrap_or("none"),
                 u64::from(rec.pid),
                 u64::from(rec.err_code),
                 u64::from(rec.stage_id),
                 u64::from(rec.detail_code),
-                RescueHintCode::from_u16(rec.hint_code).label(),
+                nth_pipe_key(
+                    "inspect_health|check_cap_rights|inspect_fault_addr|restart_driver|check_mount|verify_auth|raise_quota|switch_slot",
+                    RescueHintCode::from_u16(rec.hint_code) as usize,
+                )
+                .unwrap_or("inspect_health"),
             );
             pushed += 1;
         }
@@ -228,7 +237,7 @@ impl ServiceHandlerPort for FocusSwitchHandler<'_> {
         if ctx.operation_id != OP_COMPOSITOR_FOCUS_SWITCH {
             return Ok(None);
         }
-        let raw_slot = read_arg_u64(ctx.wire_args, 1)?.unwrap_or(u64::MAX);
+        let raw_slot = read_arg_u64_or(ctx.wire_args, 1, u64::MAX)?;
         if raw_slot != u64::MAX && !(1..=7).contains(&raw_slot) {
             return Err(KernelErrorCode::InvalidField);
         }

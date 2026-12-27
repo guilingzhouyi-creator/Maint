@@ -71,6 +71,9 @@ const STRICT_ZERO_HEAP_RING1_CRATES: &[&str] = &[
     "os-svc-rescue",
     "os-svc-storage",
     "os-sysd-bin",
+    "os-storaged-bin",
+    "os-logd-bin",
+    "os-compd-bin",
 ];
 
 /// Opt-in host-only `alloc-bridge` / `pkg-txn` adapter files excluded from bare-metal zero-heap scan.
@@ -128,6 +131,9 @@ const FORBIDDEN_DUAL_COMPAT_TOKENS: &[(&str, &str)] = &[
 const BAREMETAL_ELF_BUILD_SCRIPTS: &[&str] = &[
     "crates/boot/os-kernel/build.rs",
     "crates/ring1/os-sysd-bin/build.rs",
+    "crates/ring1/os-storaged-bin/build.rs",
+    "crates/ring1/os-logd-bin/build.rs",
+    "crates/ring1/os-compd-bin/build.rs",
     "crates/ring2/os-console-bin/build.rs",
     "crates/ring2/os-desktop-bin/build.rs",
     "crates/ring2/os-explorer-bin/build.rs",

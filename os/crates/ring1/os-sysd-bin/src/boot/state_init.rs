@@ -49,6 +49,7 @@ impl SysdRuntimeState {
         persisted_diags: [os_abi::process::sys_log::AnomalyLogRecord::EMPTY; 16],
         persisted_diag_count: 0,
         op_dag: os_abi::process::op_dag::OpDagRing::new_zero(),
+        trace_ring: os_abi::trace_log::TraceRingBuffer::ZERO,
         persisted_dag: [os_abi::process::op_dag::OpDagNode::EMPTY; 16],
         persisted_dag_count: 0,
         op_dag_dirty: false,
@@ -74,11 +75,9 @@ impl SysdRuntimeState {
         mem_samples: [os_abi::mem_monitor::KernelMemSample::ZERO;
             os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
         mem_sample_count: 0,
-        mem_summary: os_abi::mem_monitor::KernelMemMonitorSummary::ZERO,
         fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc::empty();
             os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
         fw_node_count: 0,
-        fw_acpi_flags: 0,
         rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
         rescue_diag_count: 0,
         source_freshness: SourceFreshnessTracker::ZERO,
@@ -121,32 +120,24 @@ impl SysdRuntimeState {
             return false;
         }
         self.hot.upcalls_drained = self.hot.upcalls_drained.saturating_add(1);
-        match os_abi::upcall_abi::KernelUpcallKind::from_u16(ev.kind) {
-            Some(os_abi::upcall_abi::KernelUpcallKind::ProcExited) => {
-                self.pending_exited_pids.push(ev.subject_id);
+        use os_abi::upcall_abi::KernelUpcallKind as K;
+        match K::from_u16(ev.kind) {
+            Some(K::GlobalHotkey) => self.pending_hotkeys.push(ev.detail_code),
+            Some(k @ (K::ProcExited | K::MemoryPressure | K::DomainFault | K::WatchdogAlert)) => {
+                if k == K::ProcExited {
+                    self.pending_exited_pids.push(ev.subject_id);
+                } else if k == K::MemoryPressure {
+                    self.hot.pending_mem_pressure = self
+                        .hot
+                        .pending_mem_pressure
+                        .max((ev.detail_code as u8).max(1));
+                }
                 self.proc_loop.record_watchdog_tick();
             }
-            Some(os_abi::upcall_abi::KernelUpcallKind::GlobalHotkey) => {
-                self.pending_hotkeys.push(ev.detail_code);
+            Some(K::DeviceHotplug | K::DeviceUnplug | K::IrqTriggered) => {
+                self.dev_loop.record_watchdog_tick();
             }
-            Some(os_abi::upcall_abi::KernelUpcallKind::MemoryPressure) => {
-                let lvl = (ev.detail_code as u8).max(1);
-                self.hot.pending_mem_pressure = self.hot.pending_mem_pressure.max(lvl);
-                self.proc_loop.record_watchdog_tick();
-            }
-            Some(
-                os_abi::upcall_abi::KernelUpcallKind::DomainFault
-                | os_abi::upcall_abi::KernelUpcallKind::WatchdogAlert,
-            ) => self.proc_loop.record_watchdog_tick(),
-            Some(
-                os_abi::upcall_abi::KernelUpcallKind::DeviceHotplug
-                | os_abi::upcall_abi::KernelUpcallKind::DeviceUnplug
-                | os_abi::upcall_abi::KernelUpcallKind::IrqTriggered,
-            ) => self.dev_loop.record_watchdog_tick(),
-            Some(
-                os_abi::upcall_abi::KernelUpcallKind::SecurityViolation
-                | os_abi::upcall_abi::KernelUpcallKind::CapRevoked,
-            ) => {
+            Some(K::SecurityViolation | K::CapRevoked) => {
                 self.gov_loop.record_watchdog_tick();
             }
             _ => {}
@@ -185,20 +176,15 @@ impl SysdRuntimeState {
             false
         };
         self.source_freshness.hw_inventory.record(hw_ok);
-        let fw_ok = if let Ok((fn_cnt, flags)) = r.fw_snapshot.read_consistent(&mut self.fw_nodes) {
+        let fw_ok = if let Ok((fn_cnt, _)) = r.fw_snapshot.read_consistent(&mut self.fw_nodes) {
             self.fw_node_count = fn_cnt as u8;
-            self.fw_acpi_flags = flags;
             true
         } else {
             false
         };
         self.source_freshness.fw_snapshot.record(fw_ok);
         self.rescue_diag_count = r.rescue_diag.snapshot_latest(&mut self.rescue_diags) as u8;
-        let (mcnt, msum) = r.mem_monitor.read_recent_and_summary(&mut self.mem_samples);
-        self.mem_sample_count = mcnt as u8;
-        if let Some(ms) = msum {
-            self.mem_summary = ms;
-        }
+        self.mem_sample_count = r.mem_monitor.read_recent_into(&mut self.mem_samples) as u8;
         self.drain_diag_ring(r.diag_ring);
         let (ncnt, _) = r.public_notify.snapshot_active(&mut self.notify_snapshot);
         self.notify_snapshot_count = ncnt as u8;

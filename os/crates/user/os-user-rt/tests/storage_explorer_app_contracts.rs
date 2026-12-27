@@ -320,9 +320,43 @@ fn storage_explorer_app_observes_watch_ring_and_renders_via_ring2_host() {
     assert_eq!(app.events_seen, 2);
     assert_eq!(app.last_entry_id, 5);
     assert_eq!(app.selected_row, 1);
-    assert_eq!(app.committed_frames, 1);
+    // C0 honest deferred-commit invariant: final band is staged pending commit, so
+    // `on_frame_committed` must NOT have fired yet before `commit_pending_dirty_for()`.
+    assert_eq!(app.committed_frames, 0);
+    assert!(host.pending_dirty() > 0);
+    assert!(host.commit_pending_dirty_for(&mut app, 26));
+    assert_eq!(host.pending_dirty(), 0);
+    assert_eq!(
+        app.committed_frames, 1,
+        "deferred commit acknowledgement MUST fire on_frame_committed exactly once"
+    );
     let px0 = host.portal_mut().with_regions(|r| r.surface[0]);
     assert_eq!(px0, 0x001E_3A5F);
+}
+
+#[test]
+fn idl_client_rejects_oversize_payload_without_silent_truncation() {
+    use os_abi::error::KernelErrorCode;
+    use os_abi::pipe_stage_abi::PipeStageList;
+    use os_user_rt::{IDL_CLIENT_MAX_WIRE_ARGS, IdlCallSpec, try_invoke_ring1_idl};
+
+    let (mut shm, _hdr) = build_mock_portal_shm(64, 64);
+    let base_va = shm[0].0.as_mut_ptr() as u64;
+    let Ok(mut portal) = Ring2PortalView::from_user_va(base_va) else {
+        return;
+    };
+    let oversized = vec![0xAAu8; IDL_CLIENT_MAX_WIRE_ARGS + 1];
+    let spec = IdlCallSpec {
+        domain_id: 1,
+        operation_id: 1,
+        req_seq: 9,
+        request_flags: 0,
+        schema_fingerprint: 0,
+        pipe_stages: PipeStageList::new(),
+        wire_args: &oversized,
+    };
+    let res = try_invoke_ring1_idl(&mut portal, &spec, |_, _, _| ());
+    assert_eq!(res, Err(KernelErrorCode::InvalidLength));
 }
 
 #[test]

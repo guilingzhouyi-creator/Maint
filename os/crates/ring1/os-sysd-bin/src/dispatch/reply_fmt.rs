@@ -197,7 +197,7 @@ pub fn validate_operation_ir<const CAP: usize>(
 // ALLOW_REASON: bare-metal scalar reply sealer avoids duplicate inline code across Ring 1 call sites.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn seal_reply_common(
+pub(crate) fn seal_reply_common(
     reply: &mut ConsoleIpcReply,
     dst: &mut ConsoleTypedTableReply,
     status: u16,
@@ -330,13 +330,10 @@ pub fn seal_error_table_reply(
     label: &str,
 ) {
     let mut w = MsgWriter::new();
-    w.s("ERR(")
-        .u(u64::from(err.as_u16()))
-        .s(":")
-        .s(err.name())
-        .s("): ")
-        .s(label);
-    seal_notice_table_reply(
+    w.su("ERR(", u64::from(err.as_u16()))
+        .ss(":", err.name())
+        .ss("): ", label);
+    seal_reply_common(
         reply,
         dst,
         err.as_u16(),
@@ -344,7 +341,8 @@ pub fn seal_error_table_reply(
         domain_id,
         freshness,
         render_epoch,
-        w.bytes(),
+        0,
+        Some(w.bytes()),
         reply.receipt_id,
     );
 }
@@ -372,7 +370,7 @@ pub fn seal_t2_preview_reply(
 ) {
     let mut w = MsgWriter::new();
     w.s(verb).s(" PREVIEW (0 writes; L2 [A] approval)");
-    seal_notice_table_reply(
+    seal_reply_common(
         reply,
         dst,
         0,
@@ -380,7 +378,8 @@ pub fn seal_t2_preview_reply(
         domain_id,
         DataFreshness::Live,
         render_epoch,
-        w.bytes(),
+        0,
+        Some(w.bytes()),
         0,
     );
 }

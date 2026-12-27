@@ -26,14 +26,19 @@ pub use completion::syntax_predict::{
     format_compact_ns_path, highlight_input_line, is_sensitive_history_line,
 };
 pub use os_gfx_raster::{
-    ThemeTokenRecord, apply_rounded_corners_band, blend_or_fill_rect_band, draw_specular_rim_band,
-    draw_window_chrome_band, theme_tokens_by_id,
+    ChromeSizeMetrics, OpticalIconKind, ThemeTokenRecord, WindowEdgeMode,
+    apply_rounded_corners_band, blend_argb32_row_solid_swar, blend_or_fill_rect_band,
+    draw_optical_icon_band, draw_specular_rim_band, draw_window_chrome_band, theme_tokens_by_id,
 };
 pub use parse::pipeline::{ParsedPlan9Line, parse_plan9_pipeline};
+pub use render::chart_truth::{
+    CompositorStatsTruth, PoolBarError, PoolBarLayout, ProcBarMetric, ProcCommitBar,
+    ProcSelectionGuard,
+};
 pub use render::cmd_palette::{CommandPaletteEntry, CommandPaletteState, render_palette_to_grid};
 pub use render::dag_lane::{
     DAG_LANE_MAX_DEPTH, DAG_LANE_MAX_EDGES, DAG_LANE_MAX_NODES, DagLaneEdge, DagLaneGraph,
-    DagLaneNode, render_dag_lanes_to_grid,
+    DagLaneNode, DagSourceKind, render_dag_lanes_to_grid,
 };
 pub use render::draft_diff::{
     DraftDiffEntry, DraftDiffKind, DraftDiffPreview, render_draft_diff_to_grid,

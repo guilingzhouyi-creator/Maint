@@ -17,6 +17,9 @@ members = [
     "crates/ring1/os-svc-compositor",
     "crates/ring1/os-svc-rescue",
     "crates/ring1/os-sysd-bin",
+    "crates/ring1/os-storaged-bin",
+    "crates/ring1/os-logd-bin",
+    "crates/ring1/os-compd-bin",
     "crates/drivers/os-drv-core",
     "crates/drivers/os-drv-block",
     "crates/drivers/os-blkdrv-bin",
@@ -148,6 +151,15 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.os-sysd-bin]
+opt-level = "z"
+
+[profile.release.package.os-storaged-bin]
+opt-level = "z"
+
+[profile.release.package.os-logd-bin]
+opt-level = "z"
+
+[profile.release.package.os-compd-bin]
 opt-level = "z"
 
 [profile.release.package.os-blkdrv-bin]

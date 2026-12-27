@@ -214,7 +214,7 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             P_DIAG_LOG,
         )
         .with_hints(
-            "\x01anomaly|all\x1FSev\x02all|R0|R1|R2|DRV\x1FRing\x03live|persisted|dag|dag-persisted\x1FSrc",
+            "\x01anomaly|all\x1FSev\x02all|R0|R1|R2|DRV\x1FRing\x03live|persisted|dag|dag-persisted|trace\x1FSrc",
         ),
     ],
 };

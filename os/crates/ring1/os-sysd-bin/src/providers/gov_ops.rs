@@ -29,10 +29,6 @@ fn ring_label_u8(r: u8) -> &'static str {
     nth_pipe_key("R0|R1|R2|DRV|SYS", usize::from(r & 0x0F).min(4)).unwrap_or("SYS")
 }
 
-fn ring_label(subj: u64) -> &'static str {
-    ring_label_u8((subj >> 24) as u8)
-}
-
 // ALLOW_REASON: zero-heap bare-metal diag table helper passes scalar columns directly.
 #[allow(clippy::too_many_arguments)]
 fn push_diag_row(
@@ -126,73 +122,92 @@ impl GovAsyncDiagQueryProvider<'_> {
         out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
         let st = self.state;
-        let src_arg = read_arg_str(ctx.wire_args, 3)?;
+        let src = crate::providers::telemetry::read_choice_arg(
+            ctx.wire_args,
+            3,
+            "live|persisted|dag|dag-persisted|trace",
+        )?
+        .unwrap_or(0);
         let ring_filter = read_arg_str(ctx.wire_args, 2)?;
-        if src_arg.is_some_and(|s| s == "dag" || s == "dag-persisted") {
-            let is_p = src_arg == Some("dag-persisted");
-            let d_cnt = usize::from(st.persisted_dag_count).min(st.persisted_dag.len());
-            let total = if is_p {
-                d_cnt
-            } else {
-                st.op_dag.recent_count(16)
-            };
-            out.reset_with_packed_columns(
-                if is_p {
-                    b"OP DAG PERSISTED"
-                } else {
-                    b"OP DAG LIVE"
-                },
-                DIAG_COLS,
-            );
-            let mut i = 0usize;
-            while i < total {
-                if let Some(n) = if is_p {
-                    st.persisted_dag.get(i)
-                } else {
-                    st.op_dag.get_recent(total, i)
-                } {
-                    push_diag_row(
-                        out,
-                        ring_filter,
-                        ring_label_u8(n.ring()),
+        let title = nth_pipe_key(
+            "DIAG LIVE|DIAG PERSISTED|OP DAG LIVE|OP DAG PERSISTED|DIAG TRACE",
+            src.min(4),
+        )
+        .unwrap_or("DIAG LIVE");
+        let p_cnt = usize::from(st.persisted_diag_count).min(st.persisted_diags.len());
+        let d_cnt = usize::from(st.persisted_dag_count).min(st.persisted_dag.len());
+        let total = match src {
+            0 => st.sys_log.anomalies().len(),
+            1 => p_cnt,
+            2 => st.op_dag.recent_count(16),
+            3 => d_cnt,
+            _ => st.trace_ring.recent_count(16),
+        };
+        out.reset_with_packed_columns(title.as_bytes(), DIAG_COLS);
+        for i in 0..total {
+            let (ru, tag, sub, err, site, cnt, det) = match src {
+                0 | 1 => {
+                    let s = if src == 1 {
+                        &st.persisted_diags[..p_cnt]
+                    } else {
+                        st.sys_log.anomalies()
+                    };
+                    let Some(a) = s.get(i) else {
+                        continue;
+                    };
+                    (
+                        (a.subject_id >> 24) as u8,
+                        sev_label(a.severity),
+                        u64::from(a.subsystem_id),
+                        u64::from(a.err_code),
+                        a.site_hash,
+                        u64::from(a.repeat_count),
+                        a.sample_addr as u32,
+                    )
+                }
+                2 | 3 => {
+                    let Some(n) = (if src == 3 {
+                        st.persisted_dag.get(i)
+                    } else {
+                        st.op_dag.get_recent(total, i)
+                    }) else {
+                        continue;
+                    };
+                    (
+                        n.ring(),
                         dag_edge_label(n.state_edge),
                         u64::from(n.ring_and_kind & 0x0F),
                         u64::from(n.err_code),
                         n.op_or_vec,
                         u64::from(n.pid),
                         n.arg_a as u32,
-                    );
+                    )
                 }
-                i += 1;
-            }
-            return Ok(());
-        }
-        let persisted = src_arg.is_some_and(|s| s == "persisted");
-        out.reset_with_packed_columns(
-            if persisted {
-                b"DIAG PERSISTED"
-            } else {
-                b"DIAG LIVE"
-            },
-            DIAG_COLS,
-        );
-        let p_cnt = usize::from(st.persisted_diag_count).min(st.persisted_diags.len());
-        let slice = if persisted {
-            &st.persisted_diags[..p_cnt]
-        } else {
-            st.sys_log.anomalies()
-        };
-        for a in slice {
+                _ => {
+                    let Some(tr) = st.trace_ring.get_recent(total, i) else {
+                        continue;
+                    };
+                    (
+                        tr.ring() as u8,
+                        sev_label(tr.sev_u8()),
+                        u64::from(tr.kind() as u8),
+                        u64::from(tr.code()),
+                        (tr.seq << 16) | (tr.parent_seq & 0xFFFF),
+                        u64::from(tr.pid()),
+                        tr.arg0,
+                    )
+                }
+            };
             push_diag_row(
                 out,
                 ring_filter,
-                ring_label(a.subject_id),
-                sev_label(a.severity),
-                u64::from(a.subsystem_id),
-                u64::from(a.err_code),
-                a.site_hash,
-                u64::from(a.repeat_count),
-                a.sample_addr as u32,
+                ring_label_u8(ru),
+                tag,
+                sub,
+                err,
+                site,
+                cnt,
+                det,
             );
         }
         Ok(())

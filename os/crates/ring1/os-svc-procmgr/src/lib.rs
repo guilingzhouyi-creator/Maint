@@ -34,6 +34,6 @@ pub use session_activation::{
     SessionInstanceRecord, SessionInstanceState, SessionLeaseHandle, SessionLeaseRecord,
 };
 pub use session_mode::{
-    DesktopShellConfig, LiveClientSlot, MAX_SESSION_CONSOLES, SessionExitDirective,
-    SystemSessionController,
+    ConsoleLaunchPlan, DesktopShellConfig, LiveClientSlot, MAX_SESSION_CONSOLES,
+    SessionExitDirective, SystemSessionController,
 };

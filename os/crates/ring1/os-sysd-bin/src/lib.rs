@@ -50,7 +50,8 @@ pub struct SysdHotLoopState {
     pub watchdog_ticks_total: u64,
     pub pending_mem_pressure: u8,
     pub watchdog_banner_visible: bool,
-    pub _reserved: [u8; 22],
+    pub expose_restore_slot: u16,
+    pub _reserved: [u8; 20],
 }
 
 const _: () = {
@@ -67,7 +68,8 @@ impl SysdHotLoopState {
         watchdog_ticks_total: 0,
         pending_mem_pressure: 0,
         watchdog_banner_visible: false,
-        _reserved: [0u8; 22],
+        expose_restore_slot: 0,
+        _reserved: [0u8; 20],
     };
 }
 
@@ -93,6 +95,7 @@ pub struct SysdRuntimeState {
     pub persisted_diags: [os_abi::process::sys_log::AnomalyLogRecord; 16],
     pub persisted_diag_count: u8,
     pub op_dag: os_abi::process::op_dag::OpDagRing<32>,
+    pub trace_ring: os_abi::trace_log::TraceRingBuffer<64>,
     pub persisted_dag: [os_abi::process::op_dag::OpDagNode; 16],
     pub persisted_dag_count: u8,
     pub op_dag_dirty: bool,
@@ -118,11 +121,9 @@ pub struct SysdRuntimeState {
     pub mem_samples:
         [os_abi::mem_monitor::KernelMemSample; os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
     pub mem_sample_count: u8,
-    pub mem_summary: os_abi::mem_monitor::KernelMemMonitorSummary,
     pub fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc;
         os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
     pub fw_node_count: u8,
-    pub fw_acpi_flags: u32,
     pub rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord; 8],
     pub rescue_diag_count: u8,
     pub source_freshness: boot::state_init::SourceFreshnessTracker,
@@ -190,6 +191,7 @@ impl SysdRuntimeState {
             persisted_diags: [os_abi::process::sys_log::AnomalyLogRecord::EMPTY; 16],
             persisted_diag_count: 0,
             op_dag: os_abi::process::op_dag::OpDagRing::new_zero(),
+            trace_ring: os_abi::trace_log::TraceRingBuffer::ZERO,
             persisted_dag: [os_abi::process::op_dag::OpDagNode::EMPTY; 16],
             persisted_dag_count: 0,
             op_dag_dirty: false,
@@ -215,11 +217,9 @@ impl SysdRuntimeState {
             mem_samples: [os_abi::mem_monitor::KernelMemSample::ZERO;
                 os_abi::mem_monitor::MEM_MONITOR_RING_SLOTS],
             mem_sample_count: 0,
-            mem_summary: os_abi::mem_monitor::KernelMemMonitorSummary::ZERO,
             fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc::empty();
                 os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
             fw_node_count: 0,
-            fw_acpi_flags: 0,
             rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
             rescue_diag_count: 0,
             source_freshness: boot::state_init::SourceFreshnessTracker::ZERO,
@@ -301,7 +301,7 @@ fn run_sysd_loop(
             while let Some(exited_raw) = state.pending_exited_pids.pop() {
                 let exited_pid = exited_raw as u16;
                 if !modal_was_active && selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
-                    state.on_ring2_instance_terminated(portal);
+                    state.release_t2_modal_layer(portal, hdr);
                     state.teardown_explicit_session_logout(hdr.session_id.max(1), now_tick);
                     sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
                 }
@@ -316,7 +316,7 @@ fn run_sysd_loop(
             if !modal_was_active
                 && (wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED)
             {
-                state.on_ring2_instance_terminated(portal);
+                state.release_t2_modal_layer(portal, hdr);
                 continue;
             }
         }
@@ -325,6 +325,11 @@ fn run_sysd_loop(
             let _ = state.step_pending_t2_modal(portal, hdr, now_tick);
         }
         if wake == SYSD_WAKE_WATCHDOG_TICK {
+            if state.hot.expose_restore_slot != 0 {
+                let restore = core::mem::take(&mut state.hot.expose_restore_slot);
+                let _ = os_user_rt::sys_proc_set_focus(u64::from(restore));
+                continue;
+            }
             state.hot.watchdog_ticks_total = state.hot.watchdog_ticks_total.wrapping_add(1);
             state.handle_watchdog_tick_wake(
                 portal,
@@ -349,7 +354,6 @@ fn run_sysd_loop(
             let peer = portal.with_regions(|r| *r.peer);
             let (l0_frames, _) = state.sync_focused_client_heartbeat(
                 portal,
-                hdr,
                 active_slot,
                 active_pid,
                 active_gen,

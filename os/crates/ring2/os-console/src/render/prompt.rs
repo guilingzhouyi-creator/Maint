@@ -4,7 +4,7 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::color_abi::{
     PAL_BG, PAL_CONTEXT_FG, PAL_FG, PAL_GHOST_PREDICT, PAL_OS_BADGE, PAL_PATH_FG, PAL_PROMPT_ERR,
-    PAL_PROMPT_OK, PAL_TOK_ERROR, PAL_TOK_TYPE,
+    PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_ERROR, PAL_TOK_NUMBER, PAL_TOK_STRING, PAL_TOK_TYPE,
 };
 use os_abi::constants::{
     UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE, UI_CONSOLE_HEADER_LINE,
@@ -21,8 +21,8 @@ use crate::completion::ConsoleAccessContext;
 use crate::completion::draft_drawer::{ActiveDrawer, escape_display_text};
 use crate::completion::schema_complete::{CompletionKind, compute_schema_completion_into};
 use crate::completion::syntax_predict::{
-    PredictionViewMode, StyledTokenSpan, compute_predictions, format_epoch_tag,
-    highlight_input_line, principal_label, tier_envelope_label,
+    PredictionViewMode, StyledTokenSpan, format_epoch_tag, highlight_input_line,
+    history_ghost_suffix, principal_label, tier_envelope_label,
 };
 use crate::parse::command::{ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
 use crate::render::table::{ViewportColumnLayout, write_fitted};
@@ -31,9 +31,8 @@ use crate::session::interactive_console::InteractiveConsole;
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
-    /// Paint pure frameless header (`GateOS Native Console 0.1.0`), pinned status bar, and prompt.
-    pub fn reset_fullscreen_header(&mut self) {
-        self.grid.clear_all(PAL_BG);
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn reset_scroll_and_drawer_state(&mut self) {
         self.scrollback.clear();
         self.cold_history.clear();
         self.fold_index.clear();
@@ -44,6 +43,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.drawer_upward = false;
         self.drawer_overlay_start = 0;
         self.drawer_overlay_rows = 0;
+    }
+
+    /// Paint pure frameless header (`GateOS Native Console 0.1.0`), pinned status bar, and prompt.
+    pub fn reset_fullscreen_header(&mut self) {
+        self.grid.clear_all(PAL_BG);
+        self.reset_scroll_and_drawer_state();
         let _ = self
             .grid
             .write_str_at(0, 0, UI_CONSOLE_HEADER_LINE, PAL_FG, PAL_BG);
@@ -54,12 +59,22 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.redraw_active_prompt();
     }
 
+    /// Push a public remote-cancel rejection/unconfirmed notice onto the console grid.
+    pub fn report_cancel_unconfirmed(&mut self) {
+        self.push_status_line(
+            "[cancel] request rejected or unconfirmed",
+            os_abi::color_abi::PAL_TOK_ERROR,
+        );
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn push_status_line(&mut self, text: &str, fg: u8) {
         let row = self.newline_scrolled();
         let end_c = self.grid.write_str_at(row, 0, text, fg, PAL_BG);
         self.grid.clear_row_tail(row, end_c, PAL_BG);
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn advance_to_new_prompt(&mut self) {
         self.prompt_row = self.newline_scrolled();
         self.prompt_dirty = false;
@@ -68,6 +83,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// 0ms transient prompt folding: replaces multi-segment prompt on `prompt_row` with `❯ <cmd>`
     /// and hides the active cursor so intermediate flushes before Ring 1 IPC leave ZERO ghost `|`.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn fold_prompt_transient(&mut self, ok: bool) {
         self.prompt_dirty = false;
         self.grid.cursor_visible = false;
@@ -121,6 +137,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         true
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn refresh_candidate_drawer(&mut self) {
         if self.predict_mode == PredictionViewMode::ListView
             && self.draft.len > 0
@@ -137,6 +154,30 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
+    pub(crate) fn resolve_ghost_suffix<'a>(
+        draft: &crate::completion::draft_drawer::DraftState,
+        history: &'a crate::session::history::ConsoleHistory<16>,
+        scratch: &'a crate::completion::schema_complete::CompletionPlan,
+    ) -> &'a str {
+        if scratch.kind == CompletionKind::Verb {
+            let hg = history_ghost_suffix(draft.as_str(), history);
+            if !hg.is_empty() {
+                return hg;
+            }
+        }
+        scratch.ghost_suffix()
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn write_prompt_seg(&mut self, r: usize, col: usize, s: &str, fg: u8, gap: usize) -> usize {
+        let end = self.grid.write_str_at(r, col, s, fg, PAL_BG);
+        if gap > 0 {
+            self.grid.fill_span(r, end, end + gap, 0x20, PAL_FG, PAL_BG);
+        }
+        end + gap
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn redraw_active_prompt(&mut self) {
         let vr = self.grid.scroll_rows();
         if !self.draft.overflowed && self.draft.len > 0 {
@@ -144,22 +185,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         } else {
             self.completion_scratch.reset();
         }
-        let hist_pred = if !self.draft.overflowed
-            && self.draft.len > 0
-            && self.completion_scratch.kind == CompletionKind::Verb
-            && let Some(cat) = self.catalog.as_ref()
-        {
-            compute_predictions(
-                self.draft.as_str(),
-                cat,
-                &self.history,
-                self.access_context(),
-            )
-        } else {
-            crate::completion::syntax_predict::PredictionResult::empty()
-        };
         // Reserve viewport rows below `prompt_row` so drawers never clip at the bottom edge.
-        let need_rows = if self.draft.overflowed {
+        let need_rows = if self.cmd_palette.open {
+            self.cmd_palette_needed_rows()
+        } else if self.draft.overflowed {
             1
         } else {
             match self.draft.drawer {
@@ -179,33 +208,22 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid
             .put_cell(r, 0, UI_CONSOLE_GLYPH_OS_BADGE, PAL_OS_BADGE, PAL_BG, 0);
         self.grid.put_cell(r, 1, 0x20, PAL_FG, PAL_BG, 0);
-        let mut col = 2usize;
         let mut who_buf = [0u8; 24];
         let mut wp = copy_ascii_at(&mut who_buf, 0, principal_label(self.principal_kind));
         wp = copy_ascii_at(&mut who_buf, wp, "@s");
         wp = write_u64_dec(&mut who_buf, wp, u64::from(self.active_session_id));
-        col = self
-            .grid
-            .write_str_at(r, col, str_from_fixed(&who_buf, wp), PAL_TOK_TYPE, PAL_BG);
-        col = self.grid.write_str_at(r, col, "  ", PAL_FG, PAL_BG);
-        // V4: Fullscreen anchors `s<id>/<workspace>` on the bottom status bar; windowed child
-        // console has no bottom bar so it renders compact `../<workspace>` inline in the prompt.
+        let mut col = self.write_prompt_seg(r, 2, str_from_fixed(&who_buf, wp), PAL_TOK_TYPE, 2);
         if self.is_windowed {
             let mut ns_buf = [0u8; 32];
             let mut np = copy_ascii_at(&mut ns_buf, 0, "../");
             np = copy_ascii_at(&mut ns_buf, np, self.active_workspace_str());
-            col = self
-                .grid
-                .write_str_at(r, col, str_from_fixed(&ns_buf, np), PAL_PATH_FG, PAL_BG);
-            col = self.grid.write_str_at(r, col, "  ", PAL_FG, PAL_BG);
+            col = self.write_prompt_seg(r, col, str_from_fixed(&ns_buf, np), PAL_PATH_FG, 2);
         }
         let (tier_s, tier_pal) = tier_envelope_label(self.principal_max_tier);
         let mut ep_buf = [0u8; 24];
         let ep_s = format_epoch_tag(self.policy_epoch, &mut ep_buf);
-        col = self.grid.write_str_at(r, col, tier_s, tier_pal, PAL_BG);
-        col = self.grid.write_str_at(r, col, "  ", PAL_FG, PAL_BG);
-        col = self.grid.write_str_at(r, col, ep_s, PAL_CONTEXT_FG, PAL_BG);
-        col = self.grid.write_str_at(r, col, " ", PAL_FG, PAL_BG);
+        col = self.write_prompt_seg(r, col, tier_s, tier_pal, 2);
+        col = self.write_prompt_seg(r, col, ep_s, PAL_CONTEXT_FG, 1);
         let chevron_pal = if self.last_cmd_ok {
             PAL_PROMPT_OK
         } else {
@@ -218,15 +236,16 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let end_col = self.paint_highlighted_input(r, col);
         let mut tail_col = end_col;
         if !self.draft.overflowed && self.draft.len > 0 && self.draft.cursor == self.draft.len {
-            let ghost = if !hist_pred.ghost_suffix().is_empty() {
-                hist_pred.ghost_suffix()
-            } else {
-                self.completion_scratch.ghost_suffix()
-            };
+            let Self {
+                draft,
+                history,
+                completion_scratch,
+                grid,
+                ..
+            } = self;
+            let ghost = Self::resolve_ghost_suffix(draft, history, completion_scratch);
             if !ghost.is_empty() {
-                tail_col = self
-                    .grid
-                    .write_str_at(r, end_col, ghost, PAL_GHOST_PREDICT, PAL_BG);
+                tail_col = grid.write_str_at(r, end_col, ghost, PAL_GHOST_PREDICT, PAL_BG);
             }
         }
         self.grid.clear_row_tail(r, tail_col, PAL_BG);
@@ -258,6 +277,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         Some(start_col + crate::render::table::utf8_char_count(display_str))
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn paint_highlighted_input(&mut self, row: usize, start_col: usize) -> usize {
         let n = self.draft.len;
         if n == 0 {
@@ -304,6 +324,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         col
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn render_parse_err(&mut self, err: ConsoleParseError) {
         self.render_parse_err_with(err, &EnglishDefaultLocale);
     }
@@ -353,68 +374,48 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             &nat,
             0b10_0000,
         );
-        self.push_status_line(
-            "RING 2 USER JOBS (os-user-procmgr)",
-            os_abi::color_abi::PAL_TOK_COMMAND,
-        );
+        self.push_status_line("RING 2 USER JOBS (os-user-procmgr)", PAL_TOK_COMMAND);
         let hdr_row = self.newline_scrolled();
-        for (i, label) in ["JOB_ID", "STATE", "STAGES", "EXIT", "RECEIPT", "COMMAND"]
-            .iter()
-            .enumerate()
-        {
+        crate::render::table::write_pipe_headers(
+            &mut self.grid,
+            hdr_row,
+            &layout,
+            "JOB_ID|STATE|STAGES|EXIT|RECEIPT|COMMAND",
+        );
+        let (procmgr, grid, sb, cold, sid) = (
+            &self.user_procmgr,
+            &mut self.grid,
+            &mut self.scrollback,
+            &mut self.cold_history,
+            self.active_session_id,
+        );
+        procmgr.for_each_session_job_record(sid, |r, st| {
+            let vr = crate::render::viewport_scroll::newline_scrolled_parts(grid, sb, cold);
+            let (st0, wd0) = (&layout.starts, &layout.widths);
+            let mut w_num = |ci: usize, v: u64, fg: u8, dash: bool| {
+                let mut buf = [0u8; 24];
+                let s = if dash && v == 0 {
+                    "-"
+                } else {
+                    let n = write_u64_dec(&mut buf, 0, v);
+                    str_from_fixed(&buf, n)
+                };
+                write_fitted(grid, vr, st0[ci], wd0[ci], s, fg, PAL_BG);
+            };
+            w_num(0, u64::from(r.job_id), PAL_TOK_NUMBER, false);
+            w_num(2, u64::from(r.stage_count), PAL_TOK_NUMBER, false);
+            w_num(3, r.exit_code.unsigned_abs() as u64, PAL_TOK_NUMBER, false);
+            w_num(4, r.receipt_id, PAL_TOK_TYPE, true);
+            write_fitted(grid, vr, st0[1], wd0[1], st, PAL_TOK_STRING, PAL_BG);
             write_fitted(
-                &mut self.grid,
-                hdr_row,
-                layout.starts[i],
-                layout.widths[i],
-                label,
-                PAL_TOK_TYPE,
+                grid,
+                vr,
+                st0[5],
+                wd0[5],
+                r.label_str(),
+                PAL_TOK_STRING,
                 PAL_BG,
             );
-        }
-        let Self {
-            user_procmgr,
-            grid,
-            scrollback,
-            cold_history,
-            active_session_id,
-            ..
-        } = self;
-        user_procmgr.for_each_session_job_record(*active_session_id, |r, st| {
-            let vr = crate::render::viewport_scroll::newline_scrolled_parts(
-                grid,
-                scrollback,
-                cold_history,
-            );
-            let (mut b1, mut b2, mut b3, mut b4) = ([0u8; 16], [0u8; 16], [0u8; 16], [0u8; 24]);
-            let l1 = write_u64_dec(&mut b1, 0, u64::from(r.job_id));
-            let l2 = write_u64_dec(&mut b2, 0, u64::from(r.stage_count));
-            let l3 = write_u64_dec(&mut b3, 0, r.exit_code.unsigned_abs() as u64);
-            let rec_s = if r.receipt_id > 0 {
-                let l4 = write_u64_dec(&mut b4, 0, r.receipt_id);
-                str_from_fixed(&b4, l4)
-            } else {
-                "-"
-            };
-            let cols = [
-                (str_from_fixed(&b1, l1), os_abi::color_abi::PAL_TOK_NUMBER),
-                (st, os_abi::color_abi::PAL_TOK_STRING),
-                (str_from_fixed(&b2, l2), os_abi::color_abi::PAL_TOK_NUMBER),
-                (str_from_fixed(&b3, l3), os_abi::color_abi::PAL_TOK_NUMBER),
-                (rec_s, os_abi::color_abi::PAL_TOK_TYPE),
-                (r.label_str(), os_abi::color_abi::PAL_TOK_STRING),
-            ];
-            for (ci, (txt, fg)) in cols.iter().enumerate() {
-                write_fitted(
-                    grid,
-                    vr,
-                    layout.starts[ci],
-                    layout.widths[ci],
-                    txt,
-                    *fg,
-                    PAL_BG,
-                );
-            }
         });
         self.advance_to_new_prompt();
     }

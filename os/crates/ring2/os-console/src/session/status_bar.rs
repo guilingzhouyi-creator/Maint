@@ -2,7 +2,7 @@
 //! assembly reveal animation (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, 0 FPU).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::color_abi::{PAL_FG, PAL_LIST_SEL_BG, PAL_PATH_FG, PAL_TOK_COMMAND, PAL_TOK_MUTED};
+use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_PATH_FG, PAL_TOK_COMMAND, PAL_TOK_MUTED};
 use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::display::render_partition::ANIM_Q16_ONE;
 use os_abi::locale_abi::{EnglishDefaultLocale, LocaleCatalogPort};
@@ -10,7 +10,8 @@ use os_abi::utf8::str_from_fixed;
 
 use crate::session::interactive_console::InteractiveConsole;
 
-#[inline]
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(target_os = "none", inline(never))]
 fn reveal_len(full_len: usize, progress_q16: i32) -> usize {
     if progress_q16 <= 0 {
         0
@@ -37,22 +38,10 @@ fn write_labeled_revealed<const C: usize, const R: usize, const N: usize>(
         return col;
     }
     let lbl_shown = shown.min(label.len());
-    col = grid.write_str_at(
-        row,
-        col,
-        &label[..lbl_shown],
-        PAL_TOK_MUTED,
-        PAL_LIST_SEL_BG,
-    );
+    col = grid.write_str_at(row, col, &label[..lbl_shown], PAL_TOK_MUTED, PAL_BG);
     let rem = shown.saturating_sub(lbl_shown);
     if rem > 0 {
-        col = grid.write_str_at(
-            row,
-            col,
-            str_from_fixed(val_buf, rem),
-            PAL_FG,
-            PAL_LIST_SEL_BG,
-        );
+        col = grid.write_str_at(row, col, str_from_fixed(val_buf, rem), PAL_FG, PAL_BG);
     }
     col
 }
@@ -101,12 +90,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         );
 
         // Modules 1..3: PROCS / CPU / DSK
-        let mods: [(&str, u64, bool); 3] = [
-            (" PROCS ", u64::from(snap.active_procs), true),
-            (" CPU ", u64::from(snap.online_cpus.max(1)), true),
-            (" DSK ", u64::from(snap.disks_online), snap.disks_online > 0),
-        ];
-        for (i, &(lbl, val, enabled)) in mods.iter().enumerate() {
+        for i in 0..3usize {
+            let (lbl, val, enabled) = match i {
+                0 => (" PROCS ", u64::from(snap.active_procs), true),
+                1 => (" CPU ", u64::from(snap.online_cpus.max(1)), true),
+                _ => (" DSK ", u64::from(snap.disks_online), snap.disks_online > 0),
+            };
             if !enabled {
                 continue;
             }
@@ -118,7 +107,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if col > 0 && col + 2 < vc {
                 col = self
                     .grid
-                    .write_str_at(bar_row, col, " |", PAL_TOK_MUTED, PAL_LIST_SEL_BG);
+                    .write_str_at(bar_row, col, " |", PAL_TOK_MUTED, PAL_BG);
             }
             col = write_labeled_revealed(&mut self.grid, bar_row, col, lbl, &buf, n, prog);
         }
@@ -133,7 +122,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 col,
                 str_from_fixed(&buf, s),
                 PAL_TOK_COMMAND,
-                PAL_LIST_SEL_BG,
+                PAL_BG,
             );
         }
 
@@ -146,15 +135,15 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if ws_shown > 0 && vc > col + ws_shown + 1 {
             let start_c = vc - ws_shown;
             self.grid
-                .fill_span(bar_row, col, start_c, 0x20, PAL_FG, PAL_LIST_SEL_BG);
+                .fill_span(bar_row, col, start_c, 0x20, PAL_FG, PAL_BG);
             col = self.grid.write_str_at(
                 bar_row,
                 start_c,
                 str_from_fixed(&buf, ws_shown),
                 PAL_PATH_FG,
-                PAL_LIST_SEL_BG,
+                PAL_BG,
             );
         }
-        self.grid.clear_row_tail(bar_row, col, PAL_LIST_SEL_BG);
+        self.grid.clear_row_tail(bar_row, col, PAL_BG);
     }
 }

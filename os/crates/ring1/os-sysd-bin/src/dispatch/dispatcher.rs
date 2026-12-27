@@ -29,6 +29,34 @@ use crate::providers::session_provider::SessionAndDesktopHandler;
 use crate::providers::storage_fs::StorageFsHandler;
 use crate::providers::storage_query::StorageSnapshotHandler;
 
+// ALLOW_REASON: zero-heap bare-metal reply sealer avoids intermediate struct copies on hot path.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn seal_req_ok(
+    reply: &mut ConsoleIpcReply,
+    typed_table: &mut ConsoleTypedTableReply,
+    req: &ConsoleIpcRequest,
+    freshness: DataFreshness,
+    render_epoch: u32,
+    flags: u32,
+    notice: Option<&[u8]>,
+    receipt_id: u64,
+) -> bool {
+    crate::dispatch::reply_fmt::seal_reply_common(
+        reply,
+        typed_table,
+        0,
+        req.req_seq,
+        req.domain_id,
+        freshness,
+        render_epoch,
+        flags,
+        notice,
+        receipt_id,
+    );
+    true
+}
+
 impl SysdRuntimeState {
     /// Execute a T0/T1 request and seal the single authoritative Domain D [`ConsoleTypedTableReply`]
     /// (1 CRC32C pass covering structured tables or single-line notices/errors; zero stack fallback).
@@ -140,17 +168,16 @@ impl SysdRuntimeState {
                     } else {
                         0
                     };
-                    seal_typed_table_reply(
+                    return seal_req_ok(
                         reply,
                         typed_table,
-                        req.req_seq,
-                        req.domain_id,
+                        req,
                         query_freshness,
                         render_epoch,
                         tflags,
+                        None,
                         0,
                     );
-                    return true;
                 }
                 Ok(false) => {}
                 Err(err) => {
@@ -201,18 +228,16 @@ impl SysdRuntimeState {
                 Ok(LedgerRegisterOutcome::ReplayedExisting(rec)) => {
                     let mut w = MsgWriter::new();
                     w.s("REPLAYED RECEIPT id=").u(rec.receipt_id);
-                    seal_notice_table_reply(
+                    return seal_req_ok(
                         reply,
                         typed_table,
-                        0,
-                        req.req_seq,
-                        req.domain_id,
+                        req,
                         DataFreshness::Live,
                         render_epoch,
-                        w.bytes(),
+                        0,
+                        Some(w.bytes()),
                         rec.receipt_id,
                     );
-                    return true;
                 }
                 Err(err) => {
                     return fail_reply(
@@ -295,19 +320,16 @@ impl SysdRuntimeState {
                 .transition(rid, ph, 0, ok_n, err_u16, now_tick);
         }
         match dispatch_res {
-            Ok(ServiceDispatchOutcome::TableWritten) => {
-                seal_typed_table_reply(
-                    reply,
-                    typed_table,
-                    req.req_seq,
-                    req.domain_id,
-                    freshness,
-                    render_epoch,
-                    0,
-                    receipt_id,
-                );
-                true
-            }
+            Ok(ServiceDispatchOutcome::TableWritten) => seal_req_ok(
+                reply,
+                typed_table,
+                req,
+                freshness,
+                render_epoch,
+                0,
+                None,
+                receipt_id,
+            ),
             Ok(ServiceDispatchOutcome::Message { buf, len })
             | Ok(ServiceDispatchOutcome::CommittedMessage { buf, len }) => {
                 let nflags = if matches!(
@@ -320,19 +342,16 @@ impl SysdRuntimeState {
                 };
                 self.storage
                     .record_mount_watch(req.operation_id, is_preview);
-                seal_notice_table_reply_flagged(
+                seal_req_ok(
                     reply,
                     typed_table,
-                    0,
-                    req.req_seq,
-                    req.domain_id,
+                    req,
                     DataFreshness::Live,
                     render_epoch,
                     nflags,
-                    &buf[..usize::from(len).min(buf.len())],
+                    Some(&buf[..usize::from(len).min(buf.len())]),
                     receipt_id,
-                );
-                true
+                )
             }
             Err(err) => fail_reply(
                 reply,
@@ -366,20 +385,16 @@ impl SysdRuntimeState {
             .receipts
             .request_cancel_for_principal(peer.session_id, target_rid, now_tick)
         {
-            Ok(_) => {
-                seal_notice_table_reply(
-                    reply,
-                    typed_table,
-                    0,
-                    req.req_seq,
-                    req.domain_id,
-                    DataFreshness::Live,
-                    render_epoch,
-                    b"CANCEL_REQUESTED",
-                    target_rid,
-                );
-                true
-            }
+            Ok(_) => seal_req_ok(
+                reply,
+                typed_table,
+                req,
+                DataFreshness::Live,
+                render_epoch,
+                0,
+                Some(b"CANCEL_REQUESTED"),
+                target_rid,
+            ),
             Err(err) => fail_reply(
                 reply,
                 typed_table,

@@ -1,7 +1,7 @@
 //! Zero-unsafe Ring 2 console surface rasterizer implementing [`Ring2RenderSurface`] (`#![no_std]`).
 
 use os_abi::color_abi::PAL_BG;
-use os_abi::display_abi::{DirtyRect, ScrollbarDrawOp, encode_pixel};
+use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
 
@@ -30,24 +30,15 @@ impl Ring2RenderSurface for ConsoleApp {
         self.last_fb_h = fb_height;
         if force_full {
             self.console.grid.mark_all_dirty();
-            let sb = self.console.compute_scrollbar_metrics(fb_width, fb_height);
-            self.frame_sb = sb;
-            self.frame_sb_op = if sb.visible {
-                ScrollbarDrawOp::Draw(sb)
-            } else {
-                ScrollbarDrawOp::None
-            };
-            return true;
-        }
-        let _ = self.console.grid.prune_unchanged_dirty_rows();
-        if let Some((_, _, sb, sb_op)) = self.console.dirty_pixel_bounds(fb_width, fb_height, false)
-        {
-            self.frame_sb = sb;
-            self.frame_sb_op = sb_op;
-            true
         } else {
-            self.console.grid.has_dirty_rows()
+            let _ = self.console.grid.prune_unchanged_dirty_rows();
         }
+        let (sb, sb_op) = self
+            .console
+            .scrollbar_draw_op(fb_width, fb_height, force_full);
+        self.frame_sb = sb;
+        self.frame_sb_op = sb_op;
+        force_full || self.console.grid.has_dirty_rows() || sb_op.rect().is_some()
     }
 
     fn next_dirty_band(&self, after_y: u16, band_h: u16, fb_height: u16) -> Option<(u16, u16)> {
@@ -98,35 +89,27 @@ impl Ring2RenderSurface for ConsoleApp {
                 border_px,
                 fg_px,
             );
-            let win_rect = DirtyRect {
-                x: 0,
-                y: 0,
-                width: ctx.fb_width,
-                height: ctx.fb_height,
-            };
-            let radius = app.spec.corner_radius_px;
-            os_console::draw_specular_rim_band(
-                ctx.surface,
-                ctx.fb_stride,
-                ctx.band_y_origin,
-                ctx.band_height_px,
-                win_rect,
-                radius,
-                self.ui_scale.clamp(1, 2),
-                border_px,
-                self.focused,
-            );
-            if radius > 0 {
-                let outer_px = encode_pixel(tok.bg_top, ctx.pixel_format);
-                os_console::apply_rounded_corners_band(
-                    ctx.surface,
-                    ctx.fb_stride,
-                    ctx.band_y_origin,
-                    ctx.band_height_px,
-                    win_rect,
-                    radius,
-                    outer_px,
-                );
+            // C0 / GUI_DESIGN_SYSTEM §2: keep outer window rectangular (radius=0) and paint
+            // focused/unfocused 1px top specular rim using shared SWAR row blender.
+            let bpx = usize::from(self.ui_scale.clamp(1, 2));
+            let rim_y = bpx;
+            let b0 = usize::from(ctx.band_y_origin);
+            let b1 = b0.saturating_add(usize::from(ctx.band_height_px));
+            if rim_y >= b0 && rim_y < b1 && rim_y < usize::from(ctx.fb_height) {
+                let x0 = bpx.min(ctx.fb_stride);
+                let x1 = usize::from(ctx.fb_width)
+                    .saturating_sub(bpx)
+                    .min(ctx.fb_stride);
+                if x0 < x1 {
+                    let off = (rim_y - b0).saturating_mul(ctx.fb_stride);
+                    if let Some(row) = ctx.surface.get_mut(off + x0..off + x1) {
+                        os_console::blend_argb32_row_solid_swar(
+                            row,
+                            border_px,
+                            if self.focused { 72 } else { 26 },
+                        );
+                    }
+                }
             }
         }
         n

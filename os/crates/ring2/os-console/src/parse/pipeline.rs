@@ -102,24 +102,20 @@ const FORMAT_STYLES: &[(&[u8], ByteFormatStyle)] = &[
     (b"dual", ByteFormatStyle::DualIec),
 ];
 
-#[inline(never)]
 pub(crate) fn match_ci_list(tok: &[u8], table: &[&[u8]]) -> Option<usize> {
     table
         .iter()
         .position(|entry| tok.eq_ignore_ascii_case(entry))
 }
 
-#[inline(never)]
 pub(crate) fn is_valid_pipe_stage(tok: &[u8]) -> bool {
     match_ci_list(tok, STAGE_OPS).is_some()
 }
 
-#[inline(never)]
 pub(crate) fn parse_pipe_cmp_op(tok: &[u8]) -> Option<PipeCmpOp> {
     CMP_OPS.iter().find(|&&(k, _)| tok == k).map(|&(_, op)| op)
 }
 
-#[inline(never)]
 fn match_style_ci(tok: &[u8], table: &[(&[u8], ByteFormatStyle)]) -> Option<ByteFormatStyle> {
     table
         .iter()
@@ -127,7 +123,6 @@ fn match_style_ci(tok: &[u8], table: &[(&[u8], ByteFormatStyle)]) -> Option<Byte
         .map(|&(_, st)| st)
 }
 
-#[inline(never)]
 fn mk_err(kind: ConsoleParseErrorKind, offset: usize, len: usize) -> ConsoleParseError {
     ConsoleParseError { kind, offset, len }
 }

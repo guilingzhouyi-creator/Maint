@@ -33,7 +33,11 @@ pub struct FramePacer {
     frame_seq: u64,
     pending_commits: u32,
     urgent_overlay: bool,
+    pace_decisions: u64,
+    frames_submitted: u64,
+    frames_flush_acked: u64,
     frames_presented: u64,
+    buffers_released: u64,
     coalesced_commits: u64,
     deadline_misses: u64,
     occluded_pixels_saved: u64,
@@ -47,7 +51,11 @@ impl FramePacer {
         frame_seq: 0,
         pending_commits: 0,
         urgent_overlay: false,
+        pace_decisions: 0,
+        frames_submitted: 0,
+        frames_flush_acked: 0,
         frames_presented: 0,
+        buffers_released: 0,
         coalesced_commits: 0,
         deadline_misses: 0,
         occluded_pixels_saved: 0,
@@ -66,7 +74,11 @@ impl FramePacer {
             frame_seq: 0,
             pending_commits: 0,
             urgent_overlay: false,
+            pace_decisions: 0,
+            frames_submitted: 0,
+            frames_flush_acked: 0,
             frames_presented: 0,
+            buffers_released: 0,
             coalesced_commits: 0,
             deadline_misses: 0,
             occluded_pixels_saved: 0,
@@ -104,9 +116,7 @@ impl FramePacer {
             self.deadline_misses = self.deadline_misses.saturating_add(1);
         }
         self.frame_seq = self.frame_seq.saturating_add(1);
-        self.frames_presented = self.frames_presented.saturating_add(1);
-        self.pending_commits = 0;
-        self.urgent_overlay = false;
+        self.pace_decisions = self.pace_decisions.saturating_add(1);
         self.next_deadline_tick = now_tick.saturating_add(self.frame_period_ticks);
         FramePaceDecision::PresentNow {
             frame_seq: self.frame_seq,
@@ -188,14 +198,55 @@ impl FramePacer {
             return Ok(0);
         }
         let px = backend.present_dirty_rects(band_y_origin, stride_px, pixels, &visible[..n])?;
+        self.frames_submitted = self.frames_submitted.saturating_add(1);
         backend.flush_frame(frame_seq)?;
+        self.frames_flush_acked = self.frames_flush_acked.saturating_add(1);
+        self.frames_presented = self.frames_presented.saturating_add(1);
+        self.pending_commits = 0;
+        self.urgent_overlay = false;
         Ok(px)
+    }
+
+    /// Record explicit scanout buffer release confirmation from the presentation backend.
+    #[inline(always)]
+    pub fn record_buffer_released(&mut self) {
+        self.buffers_released = self.buffers_released.saturating_add(1);
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn pending_commits(&self) -> u32 {
+        self.pending_commits
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn pace_decisions(&self) -> u64 {
+        self.pace_decisions
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn frames_submitted(&self) -> u64 {
+        self.frames_submitted
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn frames_flush_acked(&self) -> u64 {
+        self.frames_flush_acked
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn frames_presented(&self) -> u64 {
         self.frames_presented
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn buffers_released(&self) -> u64 {
+        self.buffers_released
     }
 
     #[inline(always)]
