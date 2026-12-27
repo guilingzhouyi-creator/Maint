@@ -583,3 +583,144 @@ fn proof_single_writer_cutover_never_split_brains() {
         assert!(fsm.validate_write_gen(old_gen).is_err());
     }
 }
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_blkdrv_single_owner_transfer_no_split_brain() {
+    use os_abi::constants::{DOMAIN_COMPOSITOR, DOMAIN_LOGD, DOMAIN_STORAGE};
+    use os_abi::syscall_abi::ClosedSyscallOp;
+    use os_svc_procmgr::{
+        CutoverServiceKind, CutoverState, REVOKE_BIT_MAPPING, REVOKE_MASK_STORAGED,
+        SingleWriterCutoverFsm,
+    };
+    use os_tcb::ipc::SyscallRealmPolicy;
+
+    // 1. Only DOMAIN_STORAGE SystemDaemon (plus GovernanceControl) may invoke DriverGrantBind.
+    assert!(
+        SyscallRealmPolicy::authorize_syscall(
+            ProcessRealm::SystemDaemon,
+            ClosedSyscallOp::DriverGrantBind,
+            None,
+            false,
+        )
+        .is_ok()
+    );
+    assert!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(DOMAIN_STORAGE),
+            ClosedSyscallOp::DriverGrantBind,
+        )
+        .is_ok()
+    );
+    assert!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(DOMAIN_LOGD),
+            ClosedSyscallOp::DriverGrantBind,
+        )
+        .is_err()
+    );
+    assert!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(DOMAIN_COMPOSITOR),
+            ClosedSyscallOp::DriverGrantBind,
+        )
+        .is_err()
+    );
+    assert!(
+        SyscallRealmPolicy::authorize_syscall(
+            ProcessRealm::UserSession,
+            ClosedSyscallOp::DriverGrantBind,
+            None,
+            false,
+        )
+        .is_err()
+    );
+
+    // 2. Model Ring 0 physical BLKDRV owner slot + generation alongside SingleWriterCutoverFsm.
+    let target_slot: u16 = kani::any();
+    let target_gen: u32 = kani::any();
+    kani::assume((4..16).contains(&target_slot));
+    kani::assume(target_gen >= 1 && target_gen < u32::MAX);
+
+    let mut owner_slot: u16 = 0; // SLOT_SYSD
+    let mut owner_gen: u32 = 0;
+    let is_owner = |cur_s: u16, cur_g: u32, caller_s: u16, caller_g: u32| -> bool {
+        if cur_s == u16::MAX {
+            false
+        } else if cur_s == 0 {
+            caller_s == 0
+        } else {
+            cur_s == caller_s && cur_g == caller_g
+        }
+    };
+
+    let mut fsm = SingleWriterCutoverFsm::new_for(CutoverServiceKind::Storaged, 1);
+    assert!(is_owner(owner_slot, owner_gen, 0, 0));
+    assert!(!is_owner(owner_slot, owner_gen, target_slot, target_gen));
+
+    assert!(
+        fsm.begin_preflight(
+            CutoverServiceKind::Storaged,
+            target_slot,
+            100,
+            target_gen,
+            1,
+            2
+        )
+        .is_ok()
+    );
+    assert!(fsm.freeze_old_writer(1, 1, 0, 0).is_ok());
+    assert!(fsm.begin_revoke().is_ok());
+
+    // Without REVOKE_BIT_MAPPING (Ring 0 unmap + owner transfer), publish MUST fail.
+    let partial_bits = REVOKE_MASK_STORAGED & !REVOKE_BIT_MAPPING;
+    assert_eq!(fsm.confirm_revoke_bits(partial_bits), Ok(false));
+    assert!(fsm.begin_publish().is_err());
+
+    // Atomic Ring 0 DRV_GRANT_CMD_TRANSFER_OWNER transfers owner_slot from 0 -> target_slot.
+    let map_ok: bool = kani::any();
+    if !map_ok {
+        // Fail-closed: unmap already occurred, owner becomes invalid (u16::MAX), never returns to SYSD.
+        owner_slot = u16::MAX;
+        owner_gen = 0;
+        assert!(!is_owner(owner_slot, owner_gen, 0, 0));
+        assert!(!is_owner(owner_slot, owner_gen, target_slot, target_gen));
+        assert_eq!(fsm.record_fault(), CutoverState::ForwardRecovery);
+        assert!(fsm.abort_before_revoke().is_err());
+        return;
+    }
+    owner_slot = target_slot;
+    owner_gen = target_gen;
+    assert_eq!(fsm.confirm_revoke_bits(REVOKE_MASK_STORAGED), Ok(true));
+    assert_eq!(fsm.begin_publish(), Ok(2));
+
+    // At most one owner: old SYSD is rejected; wrong generation is rejected; only target owns BLKDRV.
+    assert!(!is_owner(owner_slot, owner_gen, 0, 0));
+    assert!(is_owner(owner_slot, owner_gen, target_slot, target_gen));
+    assert!(!is_owner(
+        owner_slot,
+        owner_gen,
+        target_slot,
+        target_gen.wrapping_add(1)
+    ));
+    let other_slot: u16 = kani::any();
+    kani::assume(other_slot != target_slot);
+    assert!(!is_owner(owner_slot, owner_gen, other_slot, target_gen));
+
+    // Post-cutover STORAGED crash/exit/reap revokes owner to u16::MAX (ForwardRecovery, never SYSD!).
+    let crashed: bool = kani::any();
+    if crashed {
+        owner_slot = u16::MAX;
+        owner_gen = 0;
+        assert_eq!(fsm.record_fault(), CutoverState::ForwardRecovery);
+        assert!(!is_owner(owner_slot, owner_gen, 0, 0));
+        assert!(!is_owner(owner_slot, owner_gen, target_slot, target_gen));
+        assert!(!fsm.can_old_writer_commit() && !fsm.can_new_writer_commit());
+    } else {
+        assert_eq!(fsm.complete_publish(2, 5), Ok(2));
+        assert!(!fsm.can_old_writer_commit() && fsm.can_new_writer_commit());
+    }
+}

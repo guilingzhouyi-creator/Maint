@@ -32,6 +32,18 @@ pub const LOGD_OP_RECORD_DUAL_TIER: u16 = 0x0103;
 pub const LOGD_OP_ENCODE_VAULTS: u16 = 0x0104;
 pub const LOGD_OP_QUERY_DIGEST_AND_TAIL: u16 = 0x0105;
 
+/// Typed `STORAGED.ELF` service opcodes (`service_kind == DAEMON_SERVICE_STORAGED`).
+pub const STORAGED_OP_ATTACH_RECOVER: u16 = 0x0201;
+pub const STORAGED_OP_QUERY_DIGEST: u16 = 0x0202;
+pub const STORAGED_OP_MOUNT_PREVIEW: u16 = 0x0203;
+pub const STORAGED_OP_MOUNT_COMMIT: u16 = 0x0204;
+pub const STORAGED_OP_UNMOUNT: u16 = 0x0205;
+pub const STORAGED_OP_LIST_PROJECTION: u16 = 0x0206;
+pub const STORAGED_OP_CREATE_ENTRY: u16 = 0x0207;
+pub const STORAGED_OP_FLUSH_SYNC: u16 = 0x0208;
+pub const STORAGED_OP_PERSIST_JOURNAL: u16 = 0x0209;
+pub const STORAGED_OP_STAT_MEDIA: u16 = 0x020A;
+
 /// Reply status flag indicating the daemon is active and accepting its bound `write_gen`.
 pub const DAEMON_STATE_ACTIVE: u8 = 1 << 0;
 /// Reply status flag indicating the daemon has frozen intake for cutover/drain.
@@ -165,6 +177,33 @@ impl DaemonCallFrame {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
+    }
+
+    /// Snapshot `self.payload_len` bytes from the shared Page 3 buffer into a private caller buffer
+    /// BEFORE semantic parsing and verify optional payload CRC32C (`expected_crc != 0`) so concurrent
+    /// peer mutation of Page 3 can never trigger TOCTOU (`SYSTEM_IMPLEMENTATION_DELTA.md §3`).
+    pub fn copy_stable_payload(
+        &self,
+        shared_page3: &[u8],
+        dst: &mut [u8],
+        expected_payload_crc: u32,
+    ) -> Result<usize, KernelErrorCode> {
+        let len = self.payload_len as usize;
+        if len > crate::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES
+            || len > shared_page3.len()
+            || len > dst.len()
+        {
+            return Err(KernelErrorCode::InvalidLength);
+        }
+        if len > 0 {
+            dst[..len].copy_from_slice(&shared_page3[..len]);
+            if expected_payload_crc != 0
+                && crate::codec::crc32c_abi(&dst[..len]) != expected_payload_crc
+            {
+                return Err(KernelErrorCode::InvalidCrc);
+            }
+        }
+        Ok(len)
     }
 }
 

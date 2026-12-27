@@ -325,22 +325,6 @@ impl SysdStorageState {
         self.project_online_blk0_into_catalog(capacity_blocks << 12, used_bytes, gen_epoch.max(1));
     }
 
-    fn persist_journal_on_blk(
-        &mut self,
-        blk: &mut crate::storage::blk_transport::IsolatedBlkDrvPort<'_>,
-    ) {
-        if self.blk_store.is_formatted() {
-            let mut jbuf = [0u8; ABI_PAGE_BYTES];
-            if let Ok(jn) = self.catalog.serialize_journal(&mut jbuf) {
-                let _ = self.blk_store.put_durable_object(
-                    blk,
-                    CATALOG_JOURNAL_OBJ_ID,
-                    jbuf.get(..jn).unwrap_or(&[]),
-                );
-            }
-        }
-    }
-
     fn sync_blk0_from_live(&mut self) {
         let cap = self.blk_handle.total_4k_blocks();
         let live = self.live_used_bytes();
@@ -376,12 +360,9 @@ impl SysdStorageState {
         let mut flush_res = Err(os_abi::error::KernelErrorCode::InvalidTransfer);
         let sync_needed = h
             .with_port(portal, |blk| match op {
-                PendingBlkOp::None => false,
-                PendingBlkOp::FlushBlk0 | PendingBlkOp::PersistCatalogJournal => {
-                    self.persist_journal_on_blk(blk);
-                    if matches!(op, PendingBlkOp::FlushBlk0) {
-                        flush_res = blk.flush();
-                    }
+                PendingBlkOp::None | PendingBlkOp::PersistCatalogJournal => false,
+                PendingBlkOp::FlushBlk0 => {
+                    flush_res = blk.flush();
                     false
                 }
                 PendingBlkOp::PersistObject { entry_id, slot_idx } => {
@@ -405,7 +386,6 @@ impl SysdStorageState {
                             0,
                             0,
                         );
-                        self.persist_journal_on_blk(blk);
                     }
                     ok
                 }

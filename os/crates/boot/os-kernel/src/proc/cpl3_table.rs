@@ -25,7 +25,7 @@ use os_tcb::sched::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
 };
 
-pub use os_tcb::sched::{SLOT_BLKDRV, SLOT_CONSOLE, SLOT_INPUTDRV, SLOT_SYSD};
+pub use os_tcb::sched::{SLOT_BLKDRV, SLOT_CONSOLE, SLOT_SYSD};
 
 pub const MAX_CPL3_SLOTS: usize = MAX_PROCESS_SLOTS;
 pub const WAKE_KEEP_RAX: u64 = u64::MAX;
@@ -262,6 +262,7 @@ pub(crate) fn contain_cpl3_fault_inner(
             crate::drivers::driver_slots::crash_driver_slot(st, active, frame.vector as u32);
             SYSD_WAKE_DRIVER_FAULT
         } else {
+            crate::drivers::vtd_blk::revoke_blk_owner_slot(active, st.hot[active].root_table_phys);
             st.record_slot_fault(active, true);
             SYSD_WAKE_DAEMON_FAULT
         };

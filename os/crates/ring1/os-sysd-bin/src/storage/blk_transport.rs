@@ -12,7 +12,7 @@ use os_abi::constants::{
     ABI_PAGE_BYTES, BLK_SECTOR_BYTES, BLK_SECTOR_BYTES_U64, KERN_DRV_BLK_SHM_VA,
 };
 use os_abi::error::KernelErrorCode;
-use os_svc_storage::{BlockRecoveryReport, MemoryVolumeTable, probe_partition_table};
+use os_svc_storage::{BlockRecoveryReport, MemoryVolumeTable};
 use os_user_rt::{Ring1PortalView, sys_driver_grant_bind};
 
 use crate::storage::state::SysdStorageState;
@@ -257,27 +257,13 @@ pub fn probe_and_seed_online_volumes(
     let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
         return None;
     };
-    if let Ok((scheme, count)) = probe_partition_table(&mut blk, &mut storage.partitions) {
-        storage.partition_scheme = scheme;
-        storage.partition_count = count as u8;
-    }
     let (report, media_state) = match storage.blk_store.recover_from_disk(&mut blk) {
-        Ok(rep) => {
-            let mut jbuf = [0u8; 4096];
-            if let Ok(jn) = storage.blk_store.read_verified_object(
-                &mut blk,
-                crate::storage::state::CATALOG_JOURNAL_OBJ_ID,
-                &mut jbuf,
-            ) && let Some(s) = jbuf.get(..jn)
-            {
-                let _ = storage.catalog.deserialize_journal(s);
-            }
-            (Some(rep), DiskMediaState::Recovered)
-        }
+        Ok(rep) => (Some(rep), DiskMediaState::Recovered),
         Err(KernelErrorCode::OwnerMismatch) => (None, DiskMediaState::ForeignPool),
-        Err(KernelErrorCode::InvalidMagic) => {
+        Err(KernelErrorCode::InvalidMagic | KernelErrorCode::InternalCorruption) => {
             let mut buf = [0u8; BLK_SECTOR_BYTES];
-            let blank = (0..2u64)
+            let blank = [0u64, 1, 8]
+                .into_iter()
                 .all(|lba| blk.read_sectors(lba, &mut buf).is_ok() && os_abi::is_all_zero(&buf));
             (
                 None,

@@ -2,6 +2,8 @@
 
 use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP};
 use os_abi::display_abi::DirtyRect;
+#[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
+use os_abi::syscall_abi::KERN_SYS_DRIVER_GRANT_BIND;
 use os_abi::syscall_abi::{
     KERN_SYS_CLOCK_READ, KERN_SYS_IDL_CHANNEL_CALL, KERN_SYS_INPUT_QUEUE_OP,
     KERN_SYS_SERVICE_BIND_CHANNEL, KERN_SYS_SURFACE_COMMIT_OP, KERN_SYS_USER_WAIT_NOTIFY,
@@ -9,8 +11,8 @@ use os_abi::syscall_abi::{
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::syscall_abi::{
-    KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_DRIVER_GRANT_BIND, KERN_SYS_PREAUTH_BATCH_SUBMIT,
-    KERN_SYS_PROC_LIFECYCLE_OP, PROC_LIFECYCLE_SUBOP_COMPACT_MEM, PROC_LIFECYCLE_SUBOP_EMIT_LOG,
+    KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_PREAUTH_BATCH_SUBMIT, KERN_SYS_PROC_LIFECYCLE_OP,
+    PROC_LIFECYCLE_SUBOP_COMPACT_MEM, PROC_LIFECYCLE_SUBOP_EMIT_LOG,
     PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
     PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_STEP_DAEMON,
     PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
@@ -296,12 +298,28 @@ pub fn sys_driver_dma_control(subop: u64, lba: u64, shm_off: u64, byte_len: u64)
     )
 }
 
-/// Ring 1-only broker syscall: bind, step, revoke, or log isolated CPL3 drivers (`19 = DriverGrantBind`).
-#[cfg(feature = "ring1-broker")]
+/// Ring 1 broker / isolated storage daemon syscall: bind, step, revoke, or log isolated CPL3 drivers (`19 = DriverGrantBind`).
+#[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
 #[inline]
 #[must_use]
 pub fn sys_driver_grant_bind(slot: u64, cmd: u64, arg2: u64, arg3: u64) -> u64 {
     raw_syscall5(KERN_SYS_DRIVER_GRANT_BIND, slot, cmd, arg2, arg3, 0)
+}
+
+/// Ring 1-only governance broker syscall: atomically quiesce `SLOT_BLKDRV`, unmap `KERN_DRV_BLK_SHM_VA`
+/// from `SYSD`, and transfer exclusive ownership to isolated `STORAGED.ELF` `(target_slot, target_gen)`.
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_driver_transfer_blk_owner(target_slot: u16, target_gen: u32) -> u64 {
+    raw_syscall5(
+        KERN_SYS_DRIVER_GRANT_BIND,
+        2,
+        os_abi::blkdrv_shm::DRV_GRANT_CMD_TRANSFER_OWNER,
+        u64::from(target_slot) | (u64::from(target_gen) << 16),
+        0,
+        0,
+    )
 }
 
 /// Attempt hardware power-halt via Ring 0 (strictly authorized ONLY for Ring 1; Ring 2 gets `PermissionDenied`).

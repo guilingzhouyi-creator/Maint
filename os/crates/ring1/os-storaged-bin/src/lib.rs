@@ -1,26 +1,40 @@
 //! Isolated Ring 1 CPL3 Storage, CoW Catalog & Volume Daemon (`os-storaged-bin`, `\EFI\OS\STORAGED.ELF`).
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `0` heap, `0 B` ELF `.data`:
-//! - Owns `BlockPoolStore<16>`, `MemoryVolumeTable<8, 16>`, `StorageGrowthLedger<8>`, and
-//!   `CatalogTreeIndex<64>` inside a dedicated `.bss` [`StaticBssSlot`].
-//! - Zero dependency on compositor, desktop shell, or console UI crates.
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `0` heap, `0 B` ELF `.data`.
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+pub mod blk_port;
+mod rpc;
+
+use os_abi::block_abi::BlockTransportPort;
+use os_abi::codec::{read_u16_le, read_u32_le, read_u64_le, write_bytes};
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
-use os_abi::constants::DOMAIN_STORAGE;
+use os_abi::constants::{BLK_SECTOR_BYTES, DOMAIN_STORAGE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
+use os_abi::daemon_portal::{
+    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
+    STORAGED_OP_ATTACH_RECOVER,
+};
 use os_abi::error::KernelErrorCode;
-use os_abi::storage_fs_abi::StorageEntryKind;
+use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageEntryKind};
 use os_svc_storage::{
     BlockPoolStore, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, GrowthPurposeKind, MemoryVolumeTable,
-    StorageGrowthLedger, validate_entry_name,
+    StorageGrowthLedger, probe_partition_table, validate_entry_name,
 };
-use os_user_rt::{StaticBssSlot, sys_exit_console, sys_wait_notify, user_monotonic_ticks};
+use os_user_rt::{
+    DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_wait_notify, user_monotonic_ticks,
+};
+
+pub use blk_port::{DiskMediaState, StoragedBlkHandle, StoragedBlkPort};
 
 /// Default pool UUID for isolated `STORAGED.ELF` cold-start initialization.
-pub const STORAGED_DEFAULT_POOL_UUID: u64 = 0x4741_5445_4F53_5344;
+pub const STORAGED_DEFAULT_POOL_UUID: u64 = 0x4741_5445_4F53_5132;
+/// Reserved CoW object ID for the CRC32C-sealed `< 4 KiB` catalog journal.
+pub const STORAGED_CATALOG_JOURNAL_OBJ_ID: u64 = 0x4341_544C_0000_0001;
+/// Base CoW object ID for user catalog objects (`USER_OBJ_ID_BASE | entry_id`).
+pub const STORAGED_USER_OBJ_ID_BASE: u64 = 0x4F42_4A31_0000_0000;
 
 /// Compact 32-byte zero-heap health snapshot exported by [`StorageDaemonService`].
 #[repr(C)]
@@ -36,34 +50,182 @@ pub struct StorageDaemonDigest {
 
 const _: () = assert!(core::mem::size_of::<StorageDaemonDigest>() == 32);
 
+impl StorageDaemonDigest {
+    #[must_use]
+    pub const fn to_le_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let p0 = self.pool_epoch.to_le_bytes();
+        let p1 = self.live_physical_bytes.to_le_bytes();
+        let p2 = self.catalog_epoch.to_le_bytes();
+        let p3 = self.catalog_live_entries.to_le_bytes();
+        let p4 = self.active_mounts.to_le_bytes();
+        let p5 = self.service_ticks.to_le_bytes();
+        let mut i = 0usize;
+        while i < 8 {
+            out[i] = p0[i];
+            out[8 + i] = p1[i];
+            out[24 + i] = p5[i];
+            i += 1;
+        }
+        out[16] = p2[0];
+        out[17] = p2[1];
+        out[18] = p2[2];
+        out[19] = p2[3];
+        out[20] = p3[0];
+        out[21] = p3[1];
+        out[22] = p4[0];
+        out[23] = p4[1];
+        out
+    }
+
+    #[must_use]
+    pub const fn from_le_bytes(b: &[u8; 32]) -> Self {
+        Self {
+            pool_epoch: read_u64_le(b, 0),
+            live_physical_bytes: read_u64_le(b, 8),
+            catalog_epoch: read_u32_le(b, 16),
+            catalog_live_entries: read_u16_le(b, 20),
+            active_mounts: read_u16_le(b, 22),
+            service_ticks: read_u64_le(b, 24),
+        }
+    }
+}
+
 /// Zero-`.data`, zero-heap Ring 1 Storage Daemon state hosted in `SHT_NOBITS` `.bss`.
 pub struct StorageDaemonService {
+    pub blk_handle: StoragedBlkHandle,
     pub blk_store: BlockPoolStore<16>,
     pub volumes: MemoryVolumeTable<8, 16>,
     pub catalog: CatalogTreeIndex<64>,
     pub growth_ledger: StorageGrowthLedger<8>,
+    pub partitions: [PartitionDesc; 8],
+    pub partition_count: u8,
+    pub partition_scheme: PartitionScheme,
+    pub active_write_gen: u32,
+    pub frozen: bool,
+    pub last_req_seq: u32,
+    pub rejected_stale_gen: u32,
+    pub last_flush_err: u16,
     pub service_ticks: u64,
     pub initialized: bool,
+    pub(crate) io_scratch: [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
 }
 
 impl StorageDaemonService {
     /// All-zero sentinel guaranteeing `0 B` ELF `.data` (`SHT_NOBITS` `.bss`).
     pub const ZERO: Self = Self {
+        blk_handle: StoragedBlkHandle::ZERO,
         blk_store: BlockPoolStore::ZERO,
         volumes: MemoryVolumeTable::ZERO,
         catalog: CatalogTreeIndex::ZERO,
         growth_ledger: StorageGrowthLedger::ZERO,
+        partitions: [PartitionDesc::ZERO; 8],
+        partition_count: 0,
+        partition_scheme: PartitionScheme::Raw,
+        active_write_gen: 0,
+        frozen: false,
+        last_req_seq: 0,
+        rejected_stale_gen: 0,
+        last_flush_err: 0,
         service_ticks: 0,
         initialized: false,
+        io_scratch: [0; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
     };
 
     /// Initialize an all-zero `.bss` storage daemon in-place and seed the hierarchical catalog root.
     pub fn init_zeroed(&mut self, pool_uuid: u64) {
+        self.blk_handle = StoragedBlkHandle::ZERO;
         self.blk_store.init_zeroed(pool_uuid);
         self.volumes.init_zeroed();
         self.catalog.init_zeroed();
         self.catalog.seed_default_hierarchy(1);
         self.initialized = true;
+    }
+
+    pub(crate) fn ensure_init(&mut self) {
+        if !self.initialized {
+            self.init_zeroed(STORAGED_DEFAULT_POOL_UUID);
+        }
+    }
+
+    pub(crate) fn require_active_gen(
+        &mut self,
+        call_gen: u32,
+        allow_frozen: bool,
+    ) -> Result<(), KernelErrorCode> {
+        if self.active_write_gen == 0 || call_gen != self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        if self.frozen && !allow_frozen {
+            return Err(KernelErrorCode::BackpressureFull);
+        }
+        Ok(())
+    }
+
+    /// Recover existing CoW media or classify it without EVER implicitly formatting non-blank media.
+    pub fn attach_and_recover_media<B: BlockTransportPort>(
+        &mut self,
+        blk: &mut B,
+        pool_uuid: u64,
+        allow_format_blank: bool,
+    ) -> Result<(DiskMediaState, u64, u64), KernelErrorCode> {
+        self.ensure_init();
+        let uuid = if pool_uuid == 0 {
+            STORAGED_DEFAULT_POOL_UUID
+        } else {
+            pool_uuid
+        };
+        self.blk_store.init_zeroed(uuid);
+        if let Ok((scheme, count)) = probe_partition_table(blk, &mut self.partitions) {
+            self.partition_scheme = scheme;
+            self.partition_count = count as u8;
+        }
+        let geom = blk.geometry();
+        let mut recovered_records = 0u64;
+        let media_state = match self.blk_store.recover_from_disk(blk) {
+            Ok(rep) => {
+                recovered_records = rep.recovered_records as u64;
+                if let Ok(jn) = self.blk_store.read_verified_object(
+                    blk,
+                    STORAGED_CATALOG_JOURNAL_OBJ_ID,
+                    &mut self.io_scratch,
+                ) && let Some(s) = self.io_scratch.get(..jn)
+                {
+                    let _ = self.catalog.deserialize_journal(s);
+                }
+                DiskMediaState::Recovered
+            }
+            Err(KernelErrorCode::OwnerMismatch) => DiskMediaState::ForeignPool,
+            Err(KernelErrorCode::InvalidMagic | KernelErrorCode::InternalCorruption) => {
+                let mut buf = [0u8; BLK_SECTOR_BYTES];
+                let blank = [0u64, 1, 8].into_iter().all(|lba| {
+                    blk.read_sectors(lba, &mut buf).is_ok() && os_abi::is_all_zero(&buf)
+                });
+                if blank {
+                    if allow_format_blank {
+                        self.blk_store.format_fresh(blk)?;
+                        DiskMediaState::Recovered
+                    } else {
+                        DiskMediaState::BlankUninitialized
+                    }
+                } else {
+                    DiskMediaState::CorruptOrIoError
+                }
+            }
+            Err(_) => DiskMediaState::CorruptOrIoError,
+        };
+        self.blk_handle.media_state = media_state;
+        self.blk_handle.total_sectors = geom.total_sectors;
+        self.blk_handle.supports_flush = geom.supports_flush;
+        let sb_gen = (recovered_records as u32).wrapping_add(1).max(1);
+        if self.volumes.find_volume_by_id(1).is_none() {
+            let _ = self
+                .volumes
+                .register_volume(1, sb_gen, "blk0", false, false);
+            let _ = self.volumes.bind_volume_device(1, 1);
+        }
+        Ok((media_state, self.blk_store.gen_epoch(), recovered_records))
     }
 
     /// Create a validated collection or object entry under `parent_id` and record storage growth.
@@ -107,6 +269,18 @@ impl StorageDaemonService {
         self.service_ticks = self.service_ticks.saturating_add(1);
     }
 
+    #[must_use]
+    pub const fn state_flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.active_write_gen != 0 {
+            f |= DAEMON_STATE_ACTIVE;
+        }
+        if self.frozen {
+            f |= DAEMON_STATE_FROZEN;
+        }
+        f
+    }
+
     /// Export a fixed 32-byte health & telemetry digest.
     #[must_use]
     pub fn health_digest(&self) -> StorageDaemonDigest {
@@ -119,20 +293,64 @@ impl StorageDaemonService {
             service_ticks: self.service_ticks,
         }
     }
+
+    /// Process one validated `DaemonCallFrame` on `STORAGED`'s isolated 16 KiB `GDM1` portal.
+    pub fn handle_portal_call<B: BlockTransportPort>(
+        &mut self,
+        call: &DaemonCallFrame,
+        payload: &mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+        blk: Option<&mut B>,
+        now_tick: u64,
+    ) -> DaemonReplyFrame {
+        rpc::dispatch_portal_call(self, call, payload, blk, now_tick)
+    }
 }
 
 static STORAGED_STATE: StaticBssSlot<StorageDaemonService> =
     StaticBssSlot::new(StorageDaemonService::ZERO);
+static PORTAL_STAGE: StaticBssSlot<[u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]> =
+    StaticBssSlot::new([0; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
 
 /// Safe entry point executed by `_start(portal_va)` inside isolated Ring 1 CPL3 `STORAGED.ELF`.
-pub fn run_storaged(_portal_va: u64) -> ! {
+pub fn run_storaged(portal_va: u64) -> ! {
+    let Ok(mut portal) = DaemonPortalServerView::from_user_va(portal_va) else {
+        sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
+    };
     let _ = STORAGED_STATE.with_exclusive(|svc| {
-        svc.init_zeroed(STORAGED_DEFAULT_POOL_UUID);
-        loop {
-            let _ = sys_wait_notify(1);
-            let now = user_monotonic_ticks();
-            svc.step_tick(now);
-        }
+        let _ = PORTAL_STAGE.with_exclusive(|stage| {
+            svc.init_zeroed(STORAGED_DEFAULT_POOL_UUID);
+            loop {
+                let now = user_monotonic_ticks();
+                let call = portal.read_call();
+                if call.op_code == STORAGED_OP_ATTACH_RECOVER && !svc.blk_handle.attached {
+                    let _ = svc.blk_handle.bind_and_start(&mut portal);
+                }
+                let req_len = (call.payload_len as usize).min(stage.len());
+                if req_len > 0 {
+                    portal.with_regions(|r| {
+                        let _ = write_bytes(stage, 0, &r.payload[..req_len]);
+                    });
+                }
+                let mut h = svc.blk_handle;
+                let rep = if let Some(rep) = h.with_port(&mut portal, |blk| {
+                    svc.handle_portal_call(&call, stage, Some(blk), now)
+                }) {
+                    rep
+                } else {
+                    svc.handle_portal_call::<StoragedBlkPort<'_>>(&call, stage, None, now)
+                };
+                svc.blk_handle.next_seq = h.next_seq;
+                let rep_len = (rep.payload_len as usize).min(stage.len());
+                portal.with_regions(|r| {
+                    if rep_len > 0 {
+                        let _ = write_bytes(r.payload, 0, &stage[..rep_len]);
+                    }
+                    *r.reply = rep;
+                });
+                svc.step_tick(now);
+                let _ = sys_wait_notify(0);
+            }
+        });
     });
     sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
 }

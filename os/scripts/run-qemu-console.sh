@@ -702,6 +702,7 @@ if [[ "${RC8}" -ne 33 ]]; then
 fi
 for marker in \
     "OS_BOOT_UEFI_H0_OK" \
+    "OS_KERNEL_GEX2_N=05" \
     "OS_KERNEL_DUAL_CPL3_LAUNCH" \
     "OS_USER_CONSOLE_SELFCHECK_OK" \
     "OS_KERNEL_LOOP_OK"; do
@@ -749,3 +750,113 @@ print(
 PY
 python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M8}" --diagnose-hang --strict
 echo "[PASS] Mode 8 (GEX2 External RO Boot Catalog >4 Entries + Isolated LOGD.ELF 5-Step Single-Writer Cutover exit=33)"
+
+# Mode 9: Physical BLKDRV Ownership Transfer + Isolated STORAGED.ELF 5-Step Single-Writer Cutover + Cold-Reboot Persistence
+ESP_M9="/tmp/nativeos-esp-ci-m9"
+DISK_M9="/tmp/nativeos-ci-m9-disk.img"
+LOG_M9_1="/tmp/nativeos-ci-m9-boot1.log"
+LOG_M9_2="/tmp/nativeos-ci-m9-boot2.log"
+rm -f "${DISK_M9}" "${LOG_M9_1}" "${LOG_M9_2}"
+truncate -s 16M "${DISK_M9}"
+
+run_storaged_cutover_boot() {
+    local boot_idx="$1"
+    local log_file="$2"
+    local expected_media="$3"
+    local expected_code="$4"
+    stage_esp "${ESP_M9}" "SELFCHECK" "yes" "" "yes"
+    set +e
+    timeout 35 qemu-system-x86_64 \
+        -machine q35 -cpu max -m 256M -vga std -display none \
+        -device intel-iommu,caching-mode=on,intremap=off \
+        -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+        -drive format=raw,file="fat:rw:${ESP_M9}" \
+        -drive if=none,id=d0,format=raw,file="${DISK_M9}" \
+        -device virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -serial file:"${log_file}" \
+        -no-reboot
+    local rc=$?
+    set -e
+    echo "=== MODE 9 STORAGED CUTOVER BOOT #${boot_idx} SERIAL LOG (rc=${rc}) ==="
+    cat "${log_file}"
+    if [[ "${rc}" -ne 33 ]]; then
+        echo "FAIL: Mode 9 Boot #${boot_idx} expected exit 33, got ${rc}" >&2
+        exit 1
+    fi
+    for marker in \
+        "OS_BOOT_UEFI_H0_OK" \
+        "OS_BOOT_UEFI_BLKDRV_LOADED" \
+        "OS_KERNEL_GEX2_N=05" \
+        "OS_KERNEL_VTD_DENY_OK" \
+        "OS_KERNEL_VTD_DMA_ENFORCED_OK" \
+        "OS_KERNEL_BLKDRV_BOUND_OK" \
+        "OS_USER_CONSOLE_SELFCHECK_OK" \
+        "OS_KERNEL_LOOP_OK"; do
+        if ! grep -q "${marker}" "${log_file}"; then
+            echo "FAIL: Mode 9 Boot #${boot_idx} missing marker ${marker}" >&2
+            exit 1
+        fi
+    done
+    if grep -qE "OS_KERNEL_TRAP_UNHANDLED|RESCUE_EVT" "${log_file}"; then
+        echo "FAIL: Mode 9 Boot #${boot_idx} encountered unhandled kernel trap or RESCUE_EVT" >&2
+        exit 1
+    fi
+    python3 - "${SCRIPT_DIR}" "${log_file}" "${boot_idx}" "${expected_media}" "${expected_code}" <<'PY'
+import sys
+script_dir, log_path, boot_idx, exp_media_s, exp_code_s = sys.argv[1:6]
+exp_media = int(exp_media_s)
+exp_code = int(exp_code_s, 16)
+sys.path.insert(0, script_dir)
+import trace_replay
+
+with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+    report = trace_replay.analyze_log(f.read())
+
+if report["anomaly_count"] != 0:
+    raise SystemExit(f"FAIL: Mode 9 Boot #{boot_idx} trace_replay reported {report['anomaly_count']} anomalies: {report['anomalies']}")
+
+def find_v2(code):
+    return [
+        e for e in report["events"]
+        if e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == code
+    ]
+
+if not find_v2(0xD006):
+    raise SystemExit(f"FAIL: Mode 9 Boot #{boot_idx} missing LOGD cutover event 0xD006")
+
+sd_evts = find_v2(0xD007)
+if not sd_evts:
+    raise SystemExit(f"FAIL: Mode 9 Boot #{boot_idx} missing STORAGED cutover event 0xD007")
+ev = sd_evts[0]
+new_gen = (ev["arg0"] >> 16) & 0xFFFF
+media_state = ev["arg0"] & 0xFFFF
+slot = (ev["arg1"] >> 16) & 0xFFFF
+rejected_stale = ev["arg1"] & 0xFFFF
+if new_gen != 2 or media_state != exp_media or slot < 1 or rejected_stale < 1:
+    raise SystemExit(
+        f"FAIL: Mode 9 Boot #{boot_idx} invalid STORAGED 0xD007 payload: "
+        f"new_gen={new_gen} media_state={media_state} (exp {exp_media}) slot={slot} rejected_stale={rejected_stale}"
+    )
+
+chk_evts = find_v2(exp_code)
+if not chk_evts:
+    raise SystemExit(f"FAIL: Mode 9 Boot #{boot_idx} missing STORAGED verification event 0x{exp_code:04X}")
+cev = chk_evts[0]
+if ((cev["arg0"] >> 16) & 0xFFFF) != 2 or (cev["arg1"] & 0xFFFF) != 0x7F:
+    raise SystemExit(
+        f"FAIL: Mode 9 Boot #{boot_idx} invalid 0x{exp_code:04X} payload (mask=0x{cev['arg1'] & 0xFFFF:02X}, exp=0x7F): {cev}"
+    )
+
+print(
+    f"[MODE 9 BOOT #{boot_idx} VERIFIED] physical BLKDRV transfer + old-writer revoke + "
+    f"STORAGED.ELF cutover (slot={slot}, pid={ev['pid']}, new_gen={new_gen}, "
+    f"media_state={media_state}, stale_rejected={rejected_stale}, check=0x{exp_code:04X})"
+)
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${log_file}" --diagnose-hang --strict
+}
+
+run_storaged_cutover_boot 1 "${LOG_M9_1}" 2 "0xD008"
+run_storaged_cutover_boot 2 "${LOG_M9_2}" 1 "0xD009"
+echo "[PASS] Mode 9 (Physical BLKDRV Transfer + Isolated STORAGED.ELF 5-Step Cutover + Cold-Reboot Persistence + RO Exact-Path Guard exit=33)"

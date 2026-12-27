@@ -21,7 +21,7 @@ use crate::drivers::driver_slots::{crash_driver_slot, handle_driver_grant_bind};
 use crate::ipc::portal_bridge as console_bridge;
 use crate::proc::context_switch::proc_table_ptr;
 use crate::proc::cpl3_table::{
-    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_SYSD, WAKE_KEEP_RAX, exit_to_kernel_start,
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_SYSD, WAKE_KEEP_RAX, exit_to_kernel_start,
     reject_escalation,
 };
 use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
@@ -112,6 +112,10 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 crate::proc::cpl3_table::release_user_slot_ephemeral(st, active, caller_pid);
                 SYSD_WAKE_RING2_EXITED
             } else {
+                crate::drivers::vtd_blk::revoke_blk_owner_slot(
+                    active,
+                    st.hot[active].root_table_phys,
+                );
                 SYSD_WAKE_DAEMON_FAULT
             };
             if let Some(slot) = st.hot.get_mut(active) {
@@ -251,12 +255,22 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             {
                 let is_drv = caller_realm == ProcessRealm::DriverHost;
                 frame.rax = 0;
-                if is_drv {
-                    let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::DRIVER_IRQ);
-                }
                 st.voluntary_yields = st.voluntary_yields.wrapping_add(1);
+                let target = if is_drv && st.active_slot == SLOT_BLKDRV {
+                    let owner = crate::drivers::vtd_blk::blk_owner_slot();
+                    if owner < MAX_CPL3_SLOTS && st.hot[owner].state == ProcessSlotState::Runnable {
+                        owner
+                    } else {
+                        SLOT_SYSD
+                    }
+                } else {
+                    SLOT_SYSD
+                };
+                if is_drv {
+                    let _ = waitset::signal_slot(target, WaitInterestMask::DRIVER_IRQ);
+                }
                 let wake = if is_drv { 0 } else { SYSD_WAKE_DAEMON_REPLY };
-                st.switch_to_slot(frame, SLOT_SYSD, wake, percpu);
+                st.switch_to_slot(frame, target, wake, percpu);
             }
             active => {
                 if (frame.rdi & KERN_WAIT_FLAG_COMMIT_DIRTY) != 0 {

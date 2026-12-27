@@ -92,6 +92,11 @@ impl SysdRuntimeState {
         logd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
         logd_req_seq: 0,
         logd_digest: [0; 4],
+        local_trace_writer_locked: false,
+        logd_forward_failures: 0,
+        storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
+        storaged_req_seq: 0,
+        storaged_digest: [0; 4],
     };
 
     /// Record a Ring 1 causal DAG node and mark the vault dirty for async flush.
@@ -212,6 +217,9 @@ impl SysdRuntimeState {
         self.logd_cutover.service_kind = os_svc_procmgr::CutoverServiceKind::Logd as u8;
         self.logd_cutover.required_revoke_mask = os_svc_procmgr::REVOKE_MASK_LOGD;
         self.logd_cutover.old_write_gen = 1;
+        self.storaged_cutover.service_kind = os_svc_procmgr::CutoverServiceKind::Storaged as u8;
+        self.storaged_cutover.required_revoke_mask = os_svc_procmgr::REVOKE_MASK_STORAGED;
+        self.storaged_cutover.old_write_gen = 1;
         self.config.init_defaults();
         self.frame_pacer =
             os_svc_compositor::FramePacer::new(os_abi::constants::FRAME_PACER_60HZ_US);

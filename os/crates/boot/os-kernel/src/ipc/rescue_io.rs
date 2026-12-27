@@ -108,13 +108,7 @@ pub fn publish_cpl3_fault_diag(
         return;
     }
     struct FaultProf {
-        w0_hi: u64,
-        w1_hi: u64,
-        layer_cls: u32,
-        err: u16,
-        hint: u16,
-        flags: u8,
-        stage: u8,
+        meta: u64, // layer | cls<<8 | stage<<16 | flags<<24 | err<<32 | hint<<48
         s_layer: &'static str,
         s_cls: &'static str,
         s_hint: &'static str,
@@ -130,15 +124,14 @@ pub fn publish_cpl3_fault_diag(
         s_cls: &'static str,
         s_hint: &'static str,
     ) -> FaultProf {
-        let (l, c, e, h) = (layer as u8, cls as u8, err.as_u16(), hint as u16);
+        let meta = (layer as u64)
+            | ((cls as u64) << 8)
+            | ((stage as u64) << 16)
+            | ((flags as u64) << 24)
+            | ((err.as_u16() as u64) << 32)
+            | ((hint as u64) << 48);
         FaultProf {
-            w0_hi: ((l as u64) << 32) | ((c as u64) << 40),
-            w1_hi: ((e as u64) << 32) | ((flags as u64) << 56),
-            layer_cls: (l as u32) | ((c as u32) << 8),
-            err: e,
-            hint: h,
-            flags,
-            stage,
+            meta,
             s_layer,
             s_cls,
             s_hint,
@@ -169,6 +162,12 @@ pub fn publish_cpl3_fault_diag(
         ),
     ];
     let prof = &PROFILES[usize::from(!is_driver)];
+    let m = prof.meta;
+    let layer_cls = (m & 0xFFFF) as u32;
+    let stage = ((m >> 16) & 0xFF) as u8;
+    let flags = ((m >> 24) & 0xFF) as u8;
+    let err = ((m >> 32) & 0xFFFF) as u16;
+    let hint = (m >> 48) as u16;
     let (dom, pid, asid) = (
         percpu.active_domain_id as u16,
         percpu.active_pid,
@@ -188,54 +187,53 @@ pub fn publish_cpl3_fault_diag(
         let ring = &*(diag_va as *const RescueDiagnosticRing);
         seq = ring.next_sequence();
         let mut words = [
-            u64::from(seq) | prof.w0_hi | (u64::from(dom) << 48),
-            u64::from(pid) | (u64::from(asid) << 16) | prof.w1_hi | (u64::from(vec) << 48),
+            u64::from(seq) | (u64::from(layer_cls) << 32) | (u64::from(dom) << 48),
+            u64::from(pid)
+                | (u64::from(asid) << 16)
+                | (u64::from(err) << 32)
+                | (u64::from(vec) << 48)
+                | (u64::from(flags) << 56),
             0,
-            u64::from(prof.stage) | (u64::from(detail) << 32),
+            u64::from(stage) | (u64::from(detail) << 32),
             slot_idx as u64,
             fault_addr,
-            u64::from(prof.hint),
+            u64::from(hint),
             0,
         ];
         let crc = crate::ipc::shm_io::crc32c_raw_prefix(words.as_ptr().cast::<u8>(), 52);
         words[6] |= u64::from(crc) << 32;
-        ring.commit_presealed_words(seq, prof.err, prof.layer_cls, 0, &words);
+        ring.commit_presealed_words(seq, err, layer_cls, 0, &words);
     }
-    const KEYS: [&[u8]; 11] = [
-        b"RESCUE_EVT seq=",
-        b" dom=",
-        b" pid=",
-        b" asid=",
-        b" err=",
-        b" stage=",
-        b" vec=",
-        b" subj=0x",
-        b" addr=0x",
-        b" detail=",
-        b" flags=0x",
-    ];
-    const WIDTHS: [u8; 11] = [0, 0, 0, 0, 0, 0, 0, 8, 16, 0, 8];
+    const KEYS_PACKED: &[u8] = b"RESCUE_EVT seq=\0 dom=\0 pid=\0 asid=\0 err=\0 stage=\0 vec=\0 subj=0x\0 addr=0x\0 detail=\0 flags=0x\0";
+    // 2-bit width code per field (0->0, 1->8, 2->16): fields 7,10 = 8, field 8 = 16.
+    const WIDTH_BITS: u32 = (1 << (7 * 2)) | (2 << (8 * 2)) | (1 << (10 * 2));
     let vals: [u64; 11] = [
         u64::from(seq),
         u64::from(dom),
         u64::from(pid),
         u64::from(asid),
-        u64::from(prof.err),
-        u64::from(prof.stage),
+        u64::from(err),
+        u64::from(stage),
         u64::from(vec),
         u64::from(slot_idx as u32),
         fault_addr,
         u64::from(detail),
-        u64::from(prof.flags),
+        u64::from(flags),
     ];
-    let mut p = 0usize;
+    let (mut p, mut off) = (0usize, 0usize);
     while p < 11 {
         if p == 1 {
             log_com1(prof.s_layer);
         } else if p == 4 {
             log_com1(prof.s_cls);
         }
-        write_com1_u64(KEYS[p], vals[p], WIDTHS[p]);
+        let start = off;
+        while off < KEYS_PACKED.len() && KEYS_PACKED[off] != 0 {
+            off += 1;
+        }
+        let wcode = (WIDTH_BITS >> (p * 2)) & 3;
+        write_com1_u64(&KEYS_PACKED[start..off], vals[p], (wcode as u8) << 3);
+        off += 1;
         p += 1;
     }
     log_com1(prof.s_hint);

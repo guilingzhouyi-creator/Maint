@@ -57,15 +57,6 @@ pub fn publish_fast_status(
     hdr: &ConsoleShmPortalHeader,
     dyn_vals: &FastStatusDyn,
 ) {
-    let total_committed = live_committed_pages(facts);
-    let (fb_w, fb_h) = facts
-        .fb_desc
-        .map_or((0u16, 0u16), |d| (d.width as u16, d.height as u16));
-    let freshness = if facts.multi_cpl3_active {
-        DataFreshness::Live as u8
-    } else {
-        DataFreshness::BootSnapshot as u8
-    };
     let blocked_mask = crate::proc::waitset::waiting_bitmap();
     let base = facts.portal_hhdm_va;
     let rt_va = base.wrapping_add(KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF as u64);
@@ -85,66 +76,8 @@ pub fn publish_fast_status(
         rt,
     )
     .unwrap_or((u64::from(facts.active_procs), 0));
-    let [active_procs, runnable_rt, runnable_fair, waiters_pending] = [
-        (counts & 0xFF) as u16,
-        ((counts >> 8) & 0xFF) as u16,
-        ((counts >> 16) & 0xFF) as u16,
-        ((counts >> 24) & 0xFF) as u16,
-    ];
-    let slots_quar = ((counts >> 32) & 0xFF) as u8;
-    let (vtd_enforced, blk_grant_epoch, vtd_restarts) = crate::drivers::vtd_blk::telemetry();
-
-    let fast_va = base.wrapping_add(KERN_CONSOLE_SHM_FAST_STATUS_OFF as u64);
-    let sync_va = base.wrapping_add(KERN_CONSOLE_SHM_SURFACE_LEASES_OFF as u64);
-    // SAFETY: Domain A Page 0 (`128..256`) holds `KernelFastStatus`, Domain B Page 1 (`6144..6400`) holds `SurfaceLeaseSyncSlot`.
-    let (fast, sync_slot) = unsafe {
-        (
-            &*(fast_va as *const KernelFastStatus),
-            &*(sync_va as *const SurfaceLeaseSyncSlot),
-        )
-    };
-    let sess_lo = sync_slot.session_state_lo.load(Ordering::Acquire);
-    let sess_pids = sync_slot.session_pids.load(Ordering::Acquire);
-    let sc_lo = sync_slot.viewport_scale_lo.load(Ordering::Acquire);
-    let sc_hi = sync_slot.viewport_scale_hi.load(Ordering::Acquire);
-    let flags = ((u32::from(freshness) & 0x07) << 1)
-        | ((u32::from(facts.multi_cpl3_active) & 0x0F) << 4)
-        | (u32::from(facts.online_cpus) << 8)
-        | (u32::from(facts.disks_online as u8) << 16)
-        | (u32::from(blk_grant_epoch.min(255) as u8) << 24);
-    let pt_w = u32::from(active_procs)
-        | (u32::from(facts.active_timers.wrapping_add(waiters_pending)) << 16);
-    let dv_w = u32::from(facts.devices_discovered) | (u32::from(facts.devices_online) << 16);
-    let odd = fast.begin_raw_publish(flags, pt_w, dv_w);
-    fast.store_word(0, facts.policy_epoch);
-    fast.store_word(1, total_committed);
-    fast.store_word(2, facts.mem_total_pages);
-    fast.store_word(3, facts.mem_total_pages.saturating_sub(total_committed));
-    fast.store_word(4, dyn_vals.ipc_switch_count);
-    fast.store_word(5, dyn_vals.tick_seq);
-    fast.store_word(
-        6,
-        u64::from(facts.fw_nodes_verified)
-            | (u64::from(runnable_rt) << 16)
-            | (u64::from(runnable_fair) << 32)
-            | (u64::from(waiters_pending) << 48),
-    );
-    fast.store_word(
-        7,
-        u64::from(fb_w) | (u64::from(fb_h) << 16) | (u64::from(hdr.theme_preset_id) << 32),
-    );
-    fast.store_word(
-        8,
-        u64::from(dyn_vals.attached_domains_mask) | (u64::from(dyn_vals.snapshot_seq) << 32),
-    );
-    fast.store_word(
-        9,
-        u64::from(dyn_vals.req_seq) | (u64::from(dyn_vals.op_id) << 32),
-    );
-    fast.store_word(10, dyn_vals.async_completed_count);
-    fast.store_word(11, u64::from(sess_lo) | (u64::from(sess_pids) << 32));
-    fast.store_word(12, u64::from(sc_lo) | (u64::from(sc_hi) << 32));
-    fast.finish_raw_publish(odd);
+    let (vtd_enforced, drv_reg, drv_bound, drv_quar, blk_grant_epoch, vtd_restarts) =
+        crate::drivers::vtd_blk::telemetry();
 
     crate::boot::smp::store_smp_telemetry(rt);
     rt.store_word(6, blocked_mask);
@@ -157,11 +90,10 @@ pub fn publish_fast_status(
             | (u64::from(demand_mapped as u16) << 16)
             | (u64::from(dyn_vals.mem_event_kind) << 32),
     );
-    let (drv_reg, drv_bound, drv_quar, slot_restarts) = crate::drivers::driver_slots::telemetry();
     let d = dyn_vals;
     let f = facts;
-    let w17 = u64::from(waiters_pending as u8)
-        | (u64::from(slots_quar) << 8)
+    let w17 = ((counts >> 24) & 0xFF)
+        | (((counts >> 32) & 0xFF) << 8)
         | (u64::from(drv_reg) << 16)
         | (u64::from(drv_bound) << 24)
         | (u64::from(drv_quar) << 32)
@@ -189,7 +121,7 @@ pub fn publish_fast_status(
     );
     rt.store_word(
         20,
-        u64::from(slot_restarts.max(vtd_restarts)) | (u64::from(blk_grant_epoch) << 32),
+        u64::from(vtd_restarts) | (u64::from(blk_grant_epoch) << 32),
     );
     rt.store_word(
         21,
@@ -198,4 +130,68 @@ pub fn publish_fast_status(
             | (u64::from(d.input_transport_flags) << 48),
     );
     rt.finish_publish(rt_odd, slot_meta);
+
+    let total_committed = live_committed_pages(f);
+    let (fb_w, fb_h) = f
+        .fb_desc
+        .map_or((0u16, 0u16), |desc| (desc.width as u16, desc.height as u16));
+    let freshness = if f.multi_cpl3_active {
+        DataFreshness::Live as u8
+    } else {
+        DataFreshness::BootSnapshot as u8
+    };
+    let [active_procs, runnable_rt, runnable_fair, waiters_pending] = [
+        (counts & 0xFF) as u16,
+        ((counts >> 8) & 0xFF) as u16,
+        ((counts >> 16) & 0xFF) as u16,
+        ((counts >> 24) & 0xFF) as u16,
+    ];
+    let fast_va = base.wrapping_add(KERN_CONSOLE_SHM_FAST_STATUS_OFF as u64);
+    let sync_va = base.wrapping_add(KERN_CONSOLE_SHM_SURFACE_LEASES_OFF as u64);
+    // SAFETY: Domain A Page 0 (`128..256`) holds `KernelFastStatus`, Domain B Page 1 (`6144..6400`) holds `SurfaceLeaseSyncSlot`.
+    let (fast, sync_slot) = unsafe {
+        (
+            &*(fast_va as *const KernelFastStatus),
+            &*(sync_va as *const SurfaceLeaseSyncSlot),
+        )
+    };
+    let sess_lo = sync_slot.session_state_lo.load(Ordering::Acquire);
+    let sess_pids = sync_slot.session_pids.load(Ordering::Acquire);
+    let sc_lo = sync_slot.viewport_scale_lo.load(Ordering::Acquire);
+    let sc_hi = sync_slot.viewport_scale_hi.load(Ordering::Acquire);
+    let flags = ((u32::from(freshness) & 0x07) << 1)
+        | ((u32::from(f.multi_cpl3_active) & 0x0F) << 4)
+        | (u32::from(f.online_cpus) << 8)
+        | (u32::from(f.disks_online as u8) << 16)
+        | (u32::from(blk_grant_epoch.min(255) as u8) << 24);
+    let pt_w =
+        u32::from(active_procs) | (u32::from(f.active_timers.wrapping_add(waiters_pending)) << 16);
+    let dv_w = u32::from(f.devices_discovered) | (u32::from(f.devices_online) << 16);
+    let odd = fast.begin_raw_publish(flags, pt_w, dv_w);
+    fast.store_word(0, f.policy_epoch);
+    fast.store_word(1, total_committed);
+    fast.store_word(2, f.mem_total_pages);
+    fast.store_word(3, f.mem_total_pages.saturating_sub(total_committed));
+    fast.store_word(4, d.ipc_switch_count);
+    fast.store_word(5, d.tick_seq);
+    fast.store_word(
+        6,
+        u64::from(f.fw_nodes_verified)
+            | (u64::from(runnable_rt) << 16)
+            | (u64::from(runnable_fair) << 32)
+            | (u64::from(waiters_pending) << 48),
+    );
+    fast.store_word(
+        7,
+        u64::from(fb_w) | (u64::from(fb_h) << 16) | (u64::from(hdr.theme_preset_id) << 32),
+    );
+    fast.store_word(
+        8,
+        u64::from(d.attached_domains_mask) | (u64::from(d.snapshot_seq) << 32),
+    );
+    fast.store_word(9, u64::from(d.req_seq) | (u64::from(d.op_id) << 32));
+    fast.store_word(10, d.async_completed_count);
+    fast.store_word(11, u64::from(sess_lo) | (u64::from(sess_pids) << 32));
+    fast.store_word(12, u64::from(sc_lo) | (u64::from(sc_hi) << 32));
+    fast.finish_raw_publish(odd);
 }
