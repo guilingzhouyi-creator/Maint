@@ -251,11 +251,24 @@ pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFindi
         }
 
         if is_added && !trimmed.starts_with("//") {
+            let is_unsafe_decl_exempt = trimmed.starts_with("unsafe trait")
+                || trimmed.starts_with("unsafe extern ")
+                || (trimmed.starts_with("type ") && trimmed.contains("= unsafe extern "))
+                || (trimmed.starts_with("pub type ") && trimmed.contains("= unsafe extern "));
+            let is_unsafe_fn_with_doc = (trimmed.starts_with("unsafe fn ")
+                || trimmed.starts_with("pub unsafe fn ")
+                || trimmed.starts_with("pub(crate) unsafe fn ")
+                || trimmed.starts_with("pub(super) unsafe fn ")
+                || trimmed.starts_with("unsafe extern \"system\" fn ")
+                || trimmed.starts_with("unsafe extern \"C\" fn "))
+                && prev_context
+                    .iter()
+                    .any(|l| l.contains("# Safety") || l.contains("SAFETY:"));
             if contains_word_unsafe(trimmed) {
                 added_unsafe = added_unsafe.saturating_add(1);
                 let has_safety = trimmed.contains("SAFETY:")
                     || prev_context.iter().any(|l| l.contains("SAFETY:"));
-                if !has_safety && !trimmed.starts_with("unsafe trait") {
+                if !has_safety && !is_unsafe_decl_exempt && !is_unsafe_fn_with_doc {
                     findings.push(ReviewFinding {
                         rule_id: "REV001_UNSAFE_SAFETY".to_owned(),
                         level: "error".to_owned(),
@@ -296,7 +309,7 @@ pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFindi
             }
         }
 
-        if prev_context.len() >= 3 {
+        if prev_context.len() >= 6 {
             prev_context.pop_front();
         }
         prev_context.push_back(content.to_owned());
@@ -819,6 +832,23 @@ index 1111111..2222222 100644\n\
         assert_eq!(u, 1);
         assert_eq!(a, 1);
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn scan_unified_diff_exempts_extern_and_documented_unsafe_fn() {
+        let diff = "\
++++ b/crates/platform/maint-win32/src/demo.rs\n\
+@@ -1,0 +2,8 @@\n\
++#[link(name = \"kernel32.dll\", kind = \"raw-dylib\", modifiers = \"+verbatim\")]\n\
++unsafe extern \"system\" {\n\
++    fn CloseHandle(h: *mut core::ffi::c_void) -> i32;\n\
++}\n\
++type CbFn = unsafe extern \"system\" fn(u32) -> i32;\n\
++/// # Safety\n\
++/// `h` must be valid.\n\
++pub unsafe fn close_checked(h: *mut core::ffi::c_void) {}\n";
+        let (_u, _a, findings) = scan_unified_diff_text(diff);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
     }
 
     #[test]
