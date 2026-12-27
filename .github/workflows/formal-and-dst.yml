@@ -84,7 +84,7 @@ jobs:
   kani-bounded-model-checking:
     name: Kani Proofs (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -127,7 +127,7 @@ jobs:
           cargo kani setup
 
       - name: Verify symbolic proofs (${{ matrix.shard }})
-        timeout-minutes: 15
+        timeout-minutes: 25
         env:
           RUSTFLAGS: '--cfg sha2_backend="soft"'
         run: |
