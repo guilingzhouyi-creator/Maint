@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Maximum tags allowed per single `git push` so GitHub Actions tag-push webhooks are never throttled (`>3` skips CI).
-pub(crate) const MAX_TAGS_PER_PUSH: usize = 1;
+#[doc(hidden)]
+pub const MAX_TAGS_PER_PUSH: usize = 1;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,7 +134,8 @@ fn tool_is_available(bin_name: &str, version_arg: &[&str]) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn is_forbidden_tracked_relpath(rel: &str) -> bool {
+#[doc(hidden)]
+pub fn is_forbidden_tracked_relpath(rel: &str) -> bool {
     let low = rel.trim().replace('\\', "/").to_ascii_lowercase();
     low.ends_with(".exe")
         || low.ends_with(".pdb")
@@ -145,7 +147,8 @@ fn is_forbidden_tracked_relpath(rel: &str) -> bool {
 
 use crate::git_util::is_safe_git_ref_name;
 
-fn parse_workspace_package_version(cargo_toml: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_workspace_package_version(cargo_toml: &str) -> Option<String> {
     let mut in_ws_pkg = false;
     for line in cargo_toml.lines() {
         let tr = line.trim();
@@ -287,17 +290,19 @@ fn compute_worktree_status_hash(repo_root: &Path) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct StampExpect<'a> {
-    cur_head: &'a str,
-    cur_status_hash: &'a str,
-    now_epoch_sec: i64,
-    max_age_sec: u64,
-    require_full: bool,
-    require_tests: bool,
-    require_release_size: bool,
+#[doc(hidden)]
+pub struct StampExpect<'a> {
+    pub cur_head: &'a str,
+    pub cur_status_hash: &'a str,
+    pub now_epoch_sec: i64,
+    pub max_age_sec: u64,
+    pub require_full: bool,
+    pub require_tests: bool,
+    pub require_release_size: bool,
 }
 
-fn validate_preflight_stamp_doc(
+#[doc(hidden)]
+pub fn validate_preflight_stamp_doc(
     stamp: &PreflightStampV1,
     exp: &StampExpect<'_>,
 ) -> std::result::Result<i64, String> {
@@ -1799,7 +1804,11 @@ pub fn run_git_preflight(
     })
 }
 
-fn select_tags_to_push(explicit_tag: Option<&str>, latest_local_tag: Option<&str>) -> Vec<String> {
+#[doc(hidden)]
+pub fn select_tags_to_push(
+    explicit_tag: Option<&str>,
+    latest_local_tag: Option<&str>,
+) -> Vec<String> {
     if let Some(t) = explicit_tag.map(str::trim).filter(|s| !s.is_empty()) {
         return vec![t.to_owned()];
     }
@@ -1964,7 +1973,8 @@ fn extract_rustsec_ids(raw: &str) -> std::collections::BTreeSet<String> {
     out
 }
 
-fn check_advisory_ignore_parity(repo_root: &Path) -> GitGateCheck {
+#[doc(hidden)]
+pub fn check_advisory_ignore_parity(repo_root: &Path) -> GitGateCheck {
     let sw = Instant::now();
     let files = [
         ("deny.toml", repo_root.join("deny.toml")),
@@ -2010,7 +2020,8 @@ fn check_advisory_ignore_parity(repo_root: &Path) -> GitGateCheck {
     }
 }
 
-fn check_repo_lf_line_endings(repo_root: &Path) -> GitGateCheck {
+#[doc(hidden)]
+pub fn check_repo_lf_line_endings(repo_root: &Path) -> GitGateCheck {
     let sw = Instant::now();
     let mut stack = vec![repo_root.to_path_buf()];
     let mut bad = Vec::new();
@@ -2071,148 +2082,5 @@ fn check_repo_lf_line_endings(repo_root: &Path) -> GitGateCheck {
         } else {
             format!("CRLF found in LF-enforced files: {}", bad.join(", "))
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn forbidden_tracked_paths_and_ref_names_validate_cleanly() {
-        assert!(is_forbidden_tracked_relpath("target/release/maint.exe"));
-        assert!(is_forbidden_tracked_relpath("crates/bin/test.pdb"));
-        assert!(is_forbidden_tracked_relpath("config/policy.local.json"));
-        assert!(!is_forbidden_tracked_relpath("src/ops_git.rs"));
-        assert!(!is_forbidden_tracked_relpath("config/policy.json"));
-
-        assert!(is_safe_git_ref_name("main"));
-        assert!(is_safe_git_ref_name("v0.14.4"));
-        assert!(!is_safe_git_ref_name("--force"));
-        assert!(!is_safe_git_ref_name("refs/tags/*"));
-        assert!(!is_safe_git_ref_name("a..b"));
-    }
-
-    #[test]
-    fn single_tag_selector_respects_github_webhook_cap() {
-        assert_eq!(MAX_TAGS_PER_PUSH, 1);
-        assert_eq!(
-            select_tags_to_push(Some("v0.14.4"), Some("v0.14.3")),
-            vec!["v0.14.4".to_owned()]
-        );
-        assert_eq!(
-            select_tags_to_push(None, Some("v0.14.4")),
-            vec!["v0.14.4".to_owned()]
-        );
-        assert!(select_tags_to_push(None, None).is_empty());
-    }
-
-    #[test]
-    fn parse_workspace_package_version_reads_workspace_table() {
-        let raw = "[workspace]\nmembers = [\"a\"]\n\n[workspace.package]\nversion = \"0.14.4\"\nedition = \"2021\"\n";
-        assert_eq!(
-            parse_workspace_package_version(raw).as_deref(),
-            Some("0.14.4")
-        );
-    }
-
-    #[test]
-    fn validate_preflight_stamp_doc_enforces_head_dirty_mode_and_ttl() {
-        let stamp = PreflightStampV1 {
-            schema: 1,
-            head_oid: "abc123".to_owned(),
-            status_hash: "clean".to_owned(),
-            mode: "full".to_owned(),
-            skip_tests: false,
-            check_release_size: false,
-            created_epoch_sec: 1000,
-            ok: true,
-        };
-        let ok_exp = StampExpect {
-            cur_head: "abc123",
-            cur_status_hash: "clean",
-            now_epoch_sec: 1100,
-            max_age_sec: 900,
-            require_full: true,
-            require_tests: true,
-            require_release_size: false,
-        };
-        assert!(validate_preflight_stamp_doc(&stamp, &ok_exp).is_ok());
-        assert!(
-            validate_preflight_stamp_doc(
-                &stamp,
-                &StampExpect {
-                    cur_head: "other",
-                    ..ok_exp
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            validate_preflight_stamp_doc(
-                &stamp,
-                &StampExpect {
-                    cur_status_hash: "dirty",
-                    ..ok_exp
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            validate_preflight_stamp_doc(
-                &stamp,
-                &StampExpect {
-                    now_epoch_sec: 2000,
-                    ..ok_exp
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            validate_preflight_stamp_doc(
-                &stamp,
-                &StampExpect {
-                    require_release_size: true,
-                    ..ok_exp
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn advisory_parity_and_lf_checks_enforce_unified_configs() {
-        let Ok(sb) = tempfile::tempdir() else {
-            return;
-        };
-        let r = sb.path();
-        assert!(std::fs::create_dir_all(r.join(".cargo")).is_ok());
-        assert!(std::fs::create_dir_all(r.join(".githooks")).is_ok());
-        assert!(std::fs::create_dir_all(r.join("crates")).is_ok());
-        assert!(std::fs::write(r.join("deny.toml"), "ignore = [\"RUSTSEC-2026-0543\"]\n").is_ok());
-        assert!(
-            std::fs::write(
-                r.join(".cargo/audit.toml"),
-                "ignore = [\"RUSTSEC-2026-0543\"]\n"
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(r.join("osv-scanner.toml"), "id = \"RUSTSEC-2026-0543\"\n").is_ok());
-        assert!(std::fs::write(r.join("crates/ok.rs"), "pub fn ok() {}\n").is_ok());
-        assert!(std::fs::write(r.join(".githooks/pre-commit"), "#!/bin/sh\n").is_ok());
-
-        let adv_ok = check_advisory_ignore_parity(r);
-        assert!(adv_ok.ok, "{}", adv_ok.detail);
-        let lf_ok = check_repo_lf_line_endings(r);
-        assert!(lf_ok.ok, "{}", lf_ok.detail);
-
-        // Drift in osv-scanner.toml and CRLF in .rs must both fail closed.
-        assert!(std::fs::write(r.join("osv-scanner.toml"), "id = \"RUSTSEC-2099-0001\"\n").is_ok());
-        assert!(!check_advisory_ignore_parity(r).ok);
-
-        assert!(std::fs::write(r.join("crates/bad.rs"), "pub fn bad() {}\r\n").is_ok());
-        let lf_bad = check_repo_lf_line_endings(r);
-        assert!(!lf_bad.ok);
-        assert!(lf_bad.detail.contains("bad.rs"));
     }
 }

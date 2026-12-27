@@ -128,7 +128,8 @@ pub(super) struct ScanAccum<'a> {
     pub documented_suppressions: &'a mut Vec<AllowSuppressionEntry>,
 }
 
-pub(super) fn collect_repo_scan_files(
+#[doc(hidden)]
+pub fn collect_repo_scan_files(
     repo_root: &Path,
     filter_paths: Option<&BTreeSet<String>>,
 ) -> Vec<PathBuf> {
@@ -201,7 +202,8 @@ pub(super) fn collect_repo_scan_files(
     out
 }
 
-pub(super) fn normalize_rel_path(repo_root: &Path, file: &Path) -> String {
+#[doc(hidden)]
+pub fn normalize_rel_path(repo_root: &Path, file: &Path) -> String {
     file.strip_prefix(repo_root)
         .unwrap_or(file)
         .to_string_lossy()
