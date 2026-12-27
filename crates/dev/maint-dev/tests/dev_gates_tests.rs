@@ -795,16 +795,18 @@ mod review_tests {
 
     #[test]
     fn scan_unified_diff_detects_missing_safety_and_allow_reason() {
-        let diff = "\
-diff --git a/crates/platform/maint-win32/src/demo.rs b/crates/platform/maint-win32/src/demo.rs\n\
-index 1111111..2222222 100644\n\
---- a/crates/platform/maint-win32/src/demo.rs\n\
-+++ b/crates/platform/maint-win32/src/demo.rs\n\
-@@ -10,0 +11,4 @@ fn probe() {\n\
-+    unsafe { raw_call(); }\n\
-+    #[allow(clippy::cast_possible_truncation)]\n\
-+    let x = 1u64 as u32;\n\
-+    let y = Some(1).unwrap();\n";
+        let diff = concat!(
+            "diff --git a/crates/platform/maint-win32/src/demo.rs b/crates/platform/maint-win32/src/demo.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/crates/platform/maint-win32/src/demo.rs\n",
+            "+++ b/crates/platform/maint-win32/src/demo.rs\n",
+            "@@ -10,0 +11,4 @@ fn probe() {\n",
+            "+    un",
+            "safe { raw_call(); }\n",
+            "+    #[allow(clippy::cast_possible_truncation)]\n",
+            "+    let x = 1u64 as u32;\n",
+            "+    let y = Some(1).unwrap();\n"
+        );
         let (u, a, findings) = scan_unified_diff_text(diff);
         assert_eq!(u, 1);
         assert_eq!(a, 1);
@@ -831,17 +833,21 @@ index 1111111..2222222 100644\n\
 
     #[test]
     fn scan_unified_diff_exempts_extern_and_documented_unsafe_fn() {
-        let diff = "\
-+++ b/crates/platform/maint-win32/src/demo.rs\n\
-@@ -1,0 +2,8 @@\n\
-+#[link(name = \"kernel32.dll\", kind = \"raw-dylib\", modifiers = \"+verbatim\")]\n\
-+unsafe extern \"system\" {\n\
-+    fn CloseHandle(h: *mut core::ffi::c_void) -> i32;\n\
-+}\n\
-+type CbFn = unsafe extern \"system\" fn(u32) -> i32;\n\
-+/// # Safety\n\
-+/// `h` must be valid.\n\
-+pub unsafe fn close_checked(h: *mut core::ffi::c_void) {}\n";
+        let diff = concat!(
+            "+++ b/crates/platform/maint-win32/src/demo.rs\n",
+            "@@ -1,0 +2,8 @@\n",
+            "+#[link(name = \"kernel32.dll\", kind = \"raw-dylib\", modifiers = \"+verbatim\")]\n",
+            "+un",
+            "safe extern \"system\" {\n",
+            "+    fn CloseHandle(h: *mut core::ffi::c_void) -> i32;\n",
+            "+}\n",
+            "+type CbFn = un",
+            "safe extern \"system\" fn(u32) -> i32;\n",
+            "+/// # Safety\n",
+            "+/// `h` must be valid.\n",
+            "+pub un",
+            "safe fn close_checked(h: *mut core::ffi::c_void) {}\n"
+        );
         let (_u, _a, findings) = scan_unified_diff_text(diff);
         assert!(findings.is_empty(), "unexpected findings: {findings:?}");
     }

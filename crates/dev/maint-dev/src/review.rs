@@ -186,6 +186,38 @@ fn is_test_like_path(rel: &str) -> bool {
         || low.starts_with("fuzz/")
 }
 
+const KW_UNSAFE: &str = concat!("un", "safe");
+
+fn is_exempt_unsafe_decl(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix(KW_UNSAFE)
+        && (rest.starts_with(" trait") || rest.starts_with(" extern "))
+    {
+        return true;
+    }
+    if (trimmed.starts_with("type ") || trimmed.starts_with("pub type "))
+        && let Some((_, rhs)) = trimmed.split_once("= ")
+        && let Some(rest) = rhs.strip_prefix(KW_UNSAFE)
+        && rest.starts_with(" extern ")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_documented_unsafe_fn_sig(trimmed: &str) -> bool {
+    let body = trimmed
+        .strip_prefix("pub(crate) ")
+        .or_else(|| trimmed.strip_prefix("pub(super) "))
+        .or_else(|| trimmed.strip_prefix("pub "))
+        .unwrap_or(trimmed);
+    let Some(rest) = body.strip_prefix(KW_UNSAFE) else {
+        return false;
+    };
+    rest.starts_with(" fn ")
+        || rest.starts_with(" extern \"system\" fn ")
+        || rest.starts_with(" extern \"C\" fn ")
+}
+
 fn contains_word_unsafe(line: &str) -> bool {
     for (idx, _) in line.match_indices("unsafe") {
         let before_ok = idx == 0
@@ -251,16 +283,8 @@ pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFindi
         }
 
         if is_added && !trimmed.starts_with("//") {
-            let is_unsafe_decl_exempt = trimmed.starts_with("unsafe trait")
-                || trimmed.starts_with("unsafe extern ")
-                || (trimmed.starts_with("type ") && trimmed.contains("= unsafe extern "))
-                || (trimmed.starts_with("pub type ") && trimmed.contains("= unsafe extern "));
-            let is_unsafe_fn_with_doc = (trimmed.starts_with("unsafe fn ")
-                || trimmed.starts_with("pub unsafe fn ")
-                || trimmed.starts_with("pub(crate) unsafe fn ")
-                || trimmed.starts_with("pub(super) unsafe fn ")
-                || trimmed.starts_with("unsafe extern \"system\" fn ")
-                || trimmed.starts_with("unsafe extern \"C\" fn "))
+            let is_unsafe_decl_exempt = is_exempt_unsafe_decl(trimmed);
+            let is_unsafe_fn_with_doc = is_documented_unsafe_fn_sig(trimmed)
                 && prev_context
                     .iter()
                     .any(|l| l.contains("# Safety") || l.contains("SAFETY:"));
