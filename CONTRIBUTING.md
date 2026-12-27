@@ -2,7 +2,7 @@
 
 > [English](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md) · [AI Agent Guide](AGENTS.md) · [Docs Hub](docs/README.md) · [Security](SECURITY.md)
 >
-> Last Verified: 2026-12-18 (`v4.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 
 Thank you for contributing to **`Maint`**. Because this project operates as a dual-privilege Windows maintenance kernel, storage governor, and AI agent telemetry backend, every change is held to strict reliability, safety, and zero-regression standards.
 

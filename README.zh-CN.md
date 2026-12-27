@@ -13,7 +13,7 @@
 
 **[文档中心](docs/README.zh-CN.md)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[v4→v5 迁移指南](docs/migrations/v4-to-v5.zh-CN.md)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.zh-CN.md)** &nbsp;·&nbsp; **[Agent 导读](docs/agent-guide.zh-CN.md)** &nbsp;·&nbsp; **[安全策略](SECURITY.zh-CN.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
-<sub>最后验证：2026-12-19（`v5.0.0`）· 最新发布：[`v5.0.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v5.0.0) · [下载 `maint-v5.0.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.0.0/maint-v5.0.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.0.0/SHA256SUMS-v5.0.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.0.0/maint-v5.0.0-sbom.cdx.json)</sub>
+<sub>最后验证：2026-12-27（`v5.3.1`）· 最新发布：[`v5.3.1`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v5.3.1) · [下载 `maint-v5.3.1-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/maint-v5.3.1-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/SHA256SUMS-v5.3.1.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/maint-v5.3.1-sbom.cdx.json)</sub>
 
 </div>
 
@@ -70,9 +70,9 @@
 
 **1 · 下载与解压**
 
-前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v5.0.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.0.0/maint-v5.0.0-win64.zip) 与 [`SHA256SUMS-v5.0.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.0.0/SHA256SUMS-v5.0.0.txt)，解压到独立目录（例如 `C:\Maintenance`）。
+前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v5.3.1-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/maint-v5.3.1-win64.zip) 与 [`SHA256SUMS-v5.3.1.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/SHA256SUMS-v5.3.1.txt)，解压到独立目录（例如 `C:\Maintenance`）。
 
-<sub>可选校验：`gh attestation verify maint-v5.0.0-win64.zip -R guilingzhouyi-creator/Maint`。所有本机个性化配置统一保存在 `<MAINT_HOME>\config\*.local.json`，后续升级不会覆盖你的本地设置。从 `v4.x` 升级请参阅 [`docs/migrations/v4-to-v5.zh-CN.md`](docs/migrations/v4-to-v5.zh-CN.md) 或运行 `maint config migrate`。</sub>
+<sub>可选校验：`gh attestation verify maint-v5.3.1-win64.zip -R guilingzhouyi-creator/Maint`。所有本机个性化配置统一保存在 `<MAINT_HOME>\config\*.local.json`，后续升级不会覆盖你的本地设置。从 `v4.x` 升级请参阅 [`docs/migrations/v4-to-v5.zh-CN.md`](docs/migrations/v4-to-v5.zh-CN.md)（`maint config migrate` 已于 `v5.3.0` 移除）。</sub>
 
 **2 · 体检本机状态（纯只读，不会修改任何文件）**
 
@@ -147,7 +147,7 @@ cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --featur
 # 校验治理契约、回归基准并热部署到主目录
 .\target\release-dev\maint-dev.exe git install-hooks --approve
 .\target\release-dev\maint-dev.exe compat gate --format json
-.\target\release\maint.exe deploy --source-bin-dir dist\maint-v5.0.0-win64\bin --home C:\Maintenance --approve
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-v5.3.1-win64\bin --target C:\Maintenance --approve
 ```
 
 </details>
@@ -192,7 +192,7 @@ flowchart LR
 
 ## 工程可靠性与深入文档
 
-Maint 采用**纯 Rust** 从头构建，生产路径严格禁止内部崩溃（零 Panic）、不搞静默后台联网，并通过了自动化性能基准守卫（剥离体积 `9.22 / 4.14 / 2.29 MB`；参考宿主机实测 CLI 冷启动约 `23 ms`、MCP 冷启动约 `29 ms`）与形式化验证测试。
+Maint 采用**纯 Rust** 从头构建，生产路径严格禁止内部崩溃（零 Panic）、不搞静默后台联网，并通过了自动化性能基准守卫（`v5.3.1` 实测剥离体积 `9.30 / 3.73 / 1.89 MB`；`baseline.json` 基线 `9.22 / 4.14 / 2.29 MB`；参考宿主机实测 CLI 冷启动约 `23 ms`、MCP 冷启动约 `29 ms`）与形式化验证测试。
 
 > **本机性能参考声明**：文档与 [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md) 中列出的延迟与吞吐数字均采自维护者单台参考开发机，仅作量级参考与本仓库防退化基准对比；不同用户机器因 CPU 架构、NVMe/Dev Drive 存储、系统负载、温控及电源计划差异，实测结果存在合理波动属正常现象。
 
@@ -208,6 +208,6 @@ Maint 采用**纯 Rust** 从头构建，生产路径严格禁止内部崩溃（�
 | [`docs/interface-contract-standard.zh-CN.md`](docs/interface-contract-standard.zh-CN.md) | 贡献者 | **模块分层边界、平台抽象与通信契约**（[English](docs/interface-contract-standard.md)） |
 | [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | 集成开发者 | **CLI 参数全表、无状态 MCP `2026-07-28` 与 22 项合规约束**（[English](docs/agent-telemetry-contract.md)） |
 | [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md) · [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md) | 维护者 | **兼容性守卫与 112 项六维性能基准**（[Compat](docs/compat-policy.md) · [Benchmark](docs/benchmarking.md)） |
-| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | 维护者 | **架构演进编年史（`v0.1.0 – v5.0.0`）**（[English](docs/evolution-and-architecture.md)） |
+| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | 维护者 | **架构演进编年史（`v0.1.0 – v5.3.1`）**（[English](docs/evolution-and-architecture.md)） |
 | [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) · [`CHANGELOG.md`](CHANGELOG.md) | 所有人 | **中英双语发版日志与变更记录** |
 | [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) · [`SECURITY.zh-CN.md`](SECURITY.zh-CN.md) · [`SUPPORT.zh-CN.md`](SUPPORT.zh-CN.md) · [`CODE_OF_CONDUCT.zh-CN.md`](CODE_OF_CONDUCT.zh-CN.md) | 社区 | **贡献规范、安全边界、支持渠道与行为准则**（[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Support](SUPPORT.md)） |

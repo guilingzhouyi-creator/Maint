@@ -2,7 +2,7 @@
 
 > [English](commit-and-release-standard.md) · [简体中文](commit-and-release-standard.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md) · [AI Agent 总纲](../AGENTS.md)
 >
-> 最后验证：2026-12-19（`v5.0.0`）
+> 最后验证：2026-12-27（`v5.3.1`）
 
 `Maint` 对本地提交、本地主干 `main` 压缩合入、远端 Pull Request 与注解发布标签（`vX.Y.Z`）执行**同一套单一权威规范**。本地钩子（`.githooks/`）与 CI（`.github/workflows/`）共同调用 `maint-dev`（`crates/dev/maint-dev/src/commit_spec/`），杜绝本地与远端规则漂移。
 
@@ -113,7 +113,7 @@ maint-dev release verify-live --tag vX.Y.Z --format json
 
 - `.github/workflows/auto-release-tag.yml` 校验 `main` 上必检工作流（`CI`、`Benchmarks`、`CodeQL SAST`、`Security & Repo Hygiene`）终态全绿（`cancelled` 不算绿灯）。
 - 纯 `docs`/`test`/`ci`/`chore` 及纯 `os/` 提交范围自动跳过，避免无变更发版。
-- `release.yml` 内置 Highest-SemVer `--latest` 护栏、发布说明非空与未替换模板字段校验，以及单 Issue 失败告警。
+- `release.yml` 内置 Highest-SemVer `--latest` 护栏、发布说明非空与未替换模板字段校验，并通过独立最小权限 `alert-release-failure` job（`permissions: { issues: write }`）承载单 Issue 失败告警。
 
 ### 注解标签正文标准布局
 

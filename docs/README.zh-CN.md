@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [项目主页 README](../README.zh-CN.md) · [更新日志](../CHANGELOG.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-19（`v5.0.0`）
+> 最后验证：2026-12-27（`v5.3.1`）
 >
 > **Maint** 全量技术文档导航：涵盖 Windows 10/11 x64 产品定位、OCap 线性持证与声明式治理预设（`maint gov` / `SecurityGovernanceProfile` / `GovernanceRuntimeCfg`）、8 目标 Draft 2020-12 配置平面、25 项磁盘数据集管控、普通/高权限分离架构、配置驱动中立设计、Win32/NT 内核原语、无状态 MCP（`2026-07-28`）协议契约与历代版本档案。
 
@@ -33,9 +33,9 @@
 
 ```text
 Maint/
-├── README.{md,zh-CN.md}                         # 项目概览、快速开始、同类对比与 v5.0.0 基准
+├── README.{md,zh-CN.md}                         # 项目概览、快速开始、同类对比与 v5.3.1 基准
 ├── AGENTS.md                                    # AI Agent 根目录总纲、21 Crate 分域与工程红线
-├── CHANGELOG.{md,zh-CN.md}                      # 中英双语完整发版日志（v0.1.0 .. v5.0.0）
+├── CHANGELOG.{md,zh-CN.md}                      # 中英双语完整发版日志（v0.1.0 .. v5.3.1）
 ├── CONTRIBUTING.{md,zh-CN.md}                   # 零 Panic、Rustdoc、架构隔离与 SemVer 规范
 ├── justfile · clippy.toml · rustfmt.toml        # 统一任务入口与严格工具链门禁
 ├── deny.toml · cliff.toml · .editorconfig       # 供应链置信度、变更日志与换行卫生配置
@@ -49,14 +49,14 @@ Maint/
     ├── interface-contract-standard.{md,zh-CN.md} # 分层 DAG、PAL 启动契约、ServiceEnvelope 与 Operation IR
     ├── agent-telemetry-contract.{md,zh-CN.md}   # 退出码、CLI / 无状态 MCP (2026-07-28) 六聚类契约与 22 项约束
     ├── config-driven-architecture.{md,zh-CN.md} # 中立默认、8 目标 Draft 2020-12、25 项数据集与泛型池
-    ├── evolution-and-architecture.{md,zh-CN.md} # 架构演进编年史（v0.1.0 -> v5.0.0）
+    ├── evolution-and-architecture.{md,zh-CN.md} # 架构演进编年史（v0.1.0 -> v5.3.1）
     ├── win32-kernel-internals.{md,zh-CN.md}     # 分权守护进程、NT/MFT/USN、WOF、VHDX、icu.dll 与 SIMD
     ├── compat-policy.{md,zh-CN.md}              # v5.0.0-strict-governance 兼容、模块体积与隔离门禁
     ├── commit-and-release-standard.{md,zh-CN.md} # 统一 CS001-CS012 提交、双轨合入路由与打标发布规范
     ├── contributors.{md,zh-CN.md}              # Harm-First 停审红线、Co-authored-by 与审查深度分级
     ├── lessons.{md,zh-CN.md}                   # 历史合入复盘台账（3 次复现升格门禁规则）
     ├── subsystems/README.{md,zh-CN.md}         # 21 宿主 crate 子系统速查索引表（Agent 与审查者导航）
-    ├── benchmarking.{md,zh-CN.md}               # 112 项六维 Schema v3 本机参考基线与防退化 SLA 门禁
+    ├── benchmarking.{md,zh-CN.md}               # 112 项六维 Schema v4 本机参考基线与稳健 SLA 门禁
     ├── migrations/v4-to-v5.{md,zh-CN.md}        # v4.x -> v5.0.0 完整词汇、MCP 与配置迁移对照表
     └── releases/                                # 各版本不可变发版清单与基准档案（v0.x .. v4.x）
 ```

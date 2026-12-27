@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 >
-> Last Verified: 2026-12-19 (`v5.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 >
 > All Windows-specific syscalls and integrity-level boundaries in **`Maint`** live inside `crates/platform/maint-win32`, keeping core business, data, and governance crates cleanly decoupled while binding directly to NT Native APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, `icu.dll`, IP Helper, and AVX2/SSE4.2/SSE2 intrinsics.
 
@@ -17,7 +17,7 @@
 | **`maint.exe uac-batch`** | **Elevated** (single UAC) | Allowlisted batch runner | Static-validated `UacPlan` execution (`sys_ops.rs`, `fs_ops.rs`) writing into shadow staging with rollback receipts |
 
 - **Zero console flashes**: Background processes spawn strictly through `maint_win32::os_env::hidden_command()` (`CREATE_NO_WINDOW = 0x0800_0000`) with `<Hidden>true</Hidden>` COM XML tasks.
-- **Throttled idle & instant signal wakeups**: `maintd-sys` throttles routine auxiliary config checks (`aux_configs_sig`) to `30s` and sleeps `>= 60s` when inactive, while `daemon_rt::signal_daemons_reload` wakes both daemons immediately via `NamedEvent` on explicit reload/config mutations.
+- **Throttled idle & instant signal wakeups**: Both `maintd-user` and `maintd-sys` wire `ReadDirectoryChangesW` `has_dir_watch` / `has_ext_dir_watch` flags to `180s` fallback polling (`DEFAULT_DIR_WATCH_FALLBACK_POLL_SEC`), gate `consume_circuit_reset_flag` on paused/stopped companion slots (`60s` fallback), reuse a single lazy `256 KiB` `"https-probe"` worker thread (transition-only `changed` flag), and run a steady-state cached-endpoint `tcp_connect_probe` fast-path in `tick_proxy_and_tz` (invalidated on network reload). `daemon_rt::signal_daemons_reload` wakes both daemons immediately via `NamedEvent` on explicit reload/config mutations.
 - **Windows native LFH & zero-copy persistence**: `maintd-user` and `maintd-sys` run on Windows Low Fragmentation Heap with periodic `HeapCompact` / `SetProcessWorkingSetSizeEx` shrinking and reusable worker threads; `RollingStore` and `boot-snapshots.jsonl` compact atomically via `compact_tail_slice` + vectored `write_atomic_slices` (eliminating 350 KB copy buffers), while hidden Win32 window loops capture `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `PBT_APMSUSPEND`/`PBT_APMRESUMEAUTOMATIC`.
 
 ---

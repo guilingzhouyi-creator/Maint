@@ -2,7 +2,7 @@
 
 > [English](SECURITY.md) · [简体中文](SECURITY.zh-CN.md) · [Docs Hub](docs/README.md) · [Contributing](CONTRIBUTING.md)
 >
-> Last Verified: 2026-12-18 (`v4.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 
 ## Architectural Trust Boundaries
 

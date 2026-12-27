@@ -2,7 +2,7 @@
 
 > [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [文档中心](README.zh-CN.md) · [根目录 `AGENTS.md`](../AGENTS.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-19（`v5.0.0`）
+> 最后验证：2026-12-27（`v5.3.1`）
 >
 > 帮助首次接入 **`Maint`** 的 AI Coding Agent 与无状态 MCP（`2026-07-28`）客户端快速摸清：**产品定位、21 Crate 依赖 DAG、安全只读探测路径，以及必须遵循的工程红线**。
 
@@ -54,7 +54,7 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 - **100% 纯只读审计（`22` 项层级化约束）、`storage_reclaim`、`memory_file_cache` 与无头 DTO（零写盘/零 HTTP/零 Markdown）**：`crates/engine/maint-observe/src/`。
 - **解耦开放总线 HTTP/1.1、WHATWG SSE、`outbound_push.rs`、`/.well-known/*`、OpenAPI 3.1 与无状态 `/mcp`**：`crates/engine/maint-bus/src/`。
 - **持证可逆变更执行器（`reclaim_ledger.rs`、`autogc`、`clean`、`dedup`、`governor`、`plan_engine`、`wsl_clean`）**：`crates/engine/maint-remediate/src/`。
-- **强类型服务门面（`services/`）、8 目标 `config`（含 `migrate`）、`net_stacks`、`uac_worker`、`deploy`/`verify-prod`、`mcp/`**：`crates/engine/maint-ops/src/`。
+- **强类型服务门面（`services/`）、8 目标 `config`（`migrate` 已于 `v5.3.0` 移除）、`net_stacks`、`uac_worker`、`deploy`/`verify-prod`、`mcp/`**：`crates/engine/maint-ops/src/`。
 - **瘦 CLI 前端（`maint.exe`，`parser/`、`args/`、`formatters/` 英文 Markdown 格式化器，仅依赖 `maint-core`/`maint-protocol`/`maint-ops`）**：`crates/apps/maint-cli/src/`。
 - **守护进程与非生产验证工具**：`crates/apps/{maintd-user,maintd-sys}/src/`、`crates/dev/{maint-dev,maint-testkit,maint-prof,maint-formal-proofs}/`。
 
@@ -67,7 +67,7 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 1. 先调 `maint --home <MAINT_HOME> capabilities --format json`（或读 MCP `maint://config/capabilities`）摸清磁盘、Dev Drive、GPU、当前网络预设与 AI 存储。
 2. 跑一次轻量体检：`maint --home <MAINT_HOME> audit --scope quick --no-wsl --agent-summary`（或按需查 `network` / `security` / `context`）。
 3. 查历史趋势与日志用 `maint report <memory-file-cache|storage-reclaim|logs|digest>`、`maint digest` 或 MCP `maint_telemetry`，避免无谓重扫硬盘。
-4. 查改全部 **8 个 Draft 2020-12 配置目标**（`policy`、`network`、`logging_policy`、`catalog_overrides`、`third_party_extensions`、`governance_profile`、`docs_contract`、`integrations`，映射 8 个逻辑域）走 `maint config <domains|inventory|get|schema|validate|diff|doctor|set|patch|reset-overlay|split-local|migrate>` 或 MCP `maint_control_plane`（受保护前缀始终锁定，配置备份统一落入 `<out_dir>/backups/config`）。
+4. 查改全部 **8 个 Draft 2020-12 配置目标**（`policy`、`network`、`logging_policy`、`catalog_overrides`、`third_party_extensions`、`governance_profile`、`docs_contract`、`integrations`，映射 8 个逻辑域）走 `maint config <domains|inventory|get|schema|validate|diff|doctor|set|patch|reset-overlay|split-local>` 或 MCP `maint_control_plane`（受保护前缀始终锁定，配置备份统一落入 `<out_dir>/backups/config`）。
 
 ### Step B — 严守网络中立与分权边界
 
@@ -89,7 +89,7 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 - **向 `maint-observe` 写入落盘、HTTP 或 Markdown/SVG 代码**：`maint-observe` 严格纯只读无头化；Markdown 格式化收口在 `maint-cli/src/formatters/`，出站推送收口在 `maint-bus/src/outbound_push.rs`，台账写入收口在 `maint-remediate/src/reclaim_ledger.rs`。
 - **突破 `ModuleSizeGate` 或无理由抑制 Lint**：受管模块化目录严守单文件 `<= 450` 行与零无条件 `#[allow(dead_code)]`，所有受控抑制必须紧邻 `// ALLOW_REASON:` 注释。
 - **拉起脚本解释器跳板或绕过 `GovernancePermit`**：`DISALLOWED_SHELL_EXECUTABLES` 静态拦截脚本解释器（`cmd`/`powershell`/`pwsh`/`python*`/`node*` 等），全部写路径须经线性 `GovernancePermit` 验权并落盘 `governance-decisions.jsonl`。
-- **新增兼容别名、双读回退或遗留缩略名称**：`v5.0.0-strict-governance` 已把 `max_serde_aliases`、`max_cli_aliases` 与 `max_dual_read_fallbacks` 全锁为 `0`，并强制执行 `PROTOCOL_SUNSET_SCHEDULE`（升级配置请用 `maint config migrate`，详见 [v4 到 v5 迁移指南](migrations/v4-to-v5.zh-CN.md)）。请跑 `maint-dev compat gate` 核验。
+- **新增兼容别名、双读回退或遗留缩略名称**：`v5.0.0-strict-governance` 已把 `max_serde_aliases`、`max_cli_aliases` 与 `max_dual_read_fallbacks` 全锁为 `0`，并强制执行 `PROTOCOL_SUNSET_SCHEDULE`（`maint config migrate` 已于 `v5.3.0` 移除，详见 [v4 到 v5 迁移指南](migrations/v4-to-v5.zh-CN.md)）。请跑 `maint-dev compat gate` 核验。
 - **使用 `.unwrap()` / `.expect()` / `panic!()`**：全工作区编译红线直接 `deny`，且 `16` 个非开发 Crate 强制启用 `#![forbid(unsafe_code)]`。
 - **硬编码个人路径或放宽基线 SLA**：本机特定配置写进 `*.local.json` 或 [`examples/presets/`](../examples/presets/neutral.json)；遇到慢路径必须优化代码而不是调大 `benches/baseline.json` 阈值；修改规则时务必同步 `CONSTRAINT_SPECS` 与 `GovernanceMatrix::default_baseline()`（由 `ssot_drift` 把关）。
 
@@ -104,4 +104,4 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 | 分权守护进程、MFT FRN、USN、WOF、VHDX 与 SIMD 实现细节？ | [`win32-kernel-internals.zh-CN.md`](win32-kernel-internals.zh-CN.md) |
 | CLI 全参数、退出码、开放总线、无状态 MCP `2026-07-28` 与 `22` 项约束清单？ | [`agent-telemetry-contract.zh-CN.md`](agent-telemetry-contract.zh-CN.md) |
 | `v5.0.0-strict-governance` 兼容与隔离门禁规则？ | [`compat-policy.zh-CN.md`](compat-policy.zh-CN.md) |
-| 112 项六维 Schema v3 基准门禁与 `v0.1.0 -> v5.0.0` 架构演进历程？ | [`benchmarking.zh-CN.md`](benchmarking.zh-CN.md) · [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) |
+| 112 项六维 Schema v4 基准门禁与 `v0.1.0 -> v5.3.1` 架构演进历程？ | [`benchmarking.zh-CN.md`](benchmarking.zh-CN.md) · [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) |

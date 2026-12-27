@@ -2,7 +2,7 @@
 
 > [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Docs Hub](README.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-19 (`v5.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 >
 > Practical playbook for coding agents and stateless MCP (`2026-07-28`) clients working inside **`Maint`**: binary boundaries, accurate 21-crate DAG, safe read-only discovery, and OCap-guarded remediation.
 
@@ -54,7 +54,7 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 - **Pure read-only audits (`22` canonical hierarchical constraints), `storage_reclaim`, `memory_file_cache`, headless DTOs (zero writes/HTTP/MD)**: `crates/engine/maint-observe/src/`.
 - **Decoupled loopback Open Bus HTTP/1.1, WHATWG SSE, `outbound_push.rs`, `/.well-known/*`, OpenAPI 3.1 & stateless `/mcp`**: `crates/engine/maint-bus/src/`.
 - **Permit-gated reversible remediation (`reclaim_ledger.rs`, `autogc`, `clean`, `dedup`, `governor`, `plan_engine`, `wsl_clean`)**: `crates/engine/maint-remediate/src/`.
-- **Typed service facade (`services/`), 8-target `config` (`migrate`), `net_stacks`, `uac_worker`, `deploy`, `verify-prod`, `mcp/`**: `crates/engine/maint-ops/src/`.
+- **Typed service facade (`services/`), 8-target `config` (`migrate` removed in `v5.3.0`), `net_stacks`, `uac_worker`, `deploy`, `verify-prod`, `mcp/`**: `crates/engine/maint-ops/src/`.
 - **Thin CLI frontend (`maint.exe`, `parser/`, `args/`, `formatters/` English Markdown tables, depends only on `maint-core`/`maint-protocol`/`maint-ops`)**: `crates/apps/maint-cli/src/`.
 - **Daemons & non-prod verification/dev tooling**: `crates/apps/{maintd-user,maintd-sys}/src/`, `crates/dev/{maint-dev,maint-testkit,maint-prof,maint-formal-proofs}/`.
 
@@ -67,7 +67,7 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 1. Inspect capabilities first: `maint --home <MAINT_HOME> capabilities --format json` (or read MCP `maint://config/capabilities`).
 2. Run a sub-second quick audit: `maint --home <MAINT_HOME> audit --scope quick --no-wsl --agent-summary` (or focused `network` / `security` / `context`).
 3. Query `memory_file_cache`, `storage_reclaim`, `logs` (`--scope core|third_party`), or telemetry digests via `maint report <memory-file-cache|storage-reclaim|logs|digest>`, `maint digest`, or MCP `maint_telemetry` without re-walking disks.
-4. Read, validate, diff, or patch any of the **8 Draft 2020-12 configuration targets** (`policy`, `network`, `logging_policy`, `catalog_overrides`, `third_party_extensions`, `governance_profile`, `docs_contract`, `integrations`) across 8 logical domains via `maint config <domains|inventory|get|schema|validate|diff|doctor|set|patch|reset-overlay|split-local|migrate>` or MCP `maint_control_plane` (protected prefixes stay locked; `.bak` snapshots stay isolated in `<out_dir>/backups/config`).
+4. Read, validate, diff, or patch any of the **8 Draft 2020-12 configuration targets** (`policy`, `network`, `logging_policy`, `catalog_overrides`, `third_party_extensions`, `governance_profile`, `docs_contract`, `integrations`) across 8 logical domains via `maint config <domains|inventory|get|schema|validate|diff|doctor|set|patch|reset-overlay|split-local>` or MCP `maint_control_plane` (protected prefixes stay locked; `.bak` snapshots stay isolated in `<out_dir>/backups/config`).
 
 ### Step B — Respect Network Neutrality & Split-Privilege Boundaries
 
@@ -89,7 +89,7 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 - **Adding writes, HTTP calls, or Markdown/SVG rendering to `maint-observe`**: `maint-observe` is strictly pure read-only DTO computation; Markdown lives in `maint-cli/src/formatters/`, outbound push in `maint-bus/src/outbound_push.rs`, and ledger writes in `maint-remediate/src/reclaim_ledger.rs`.
 - **Exceeding `ModuleSizeGate` or suppressing lints without rationale**: Governed modular trees enforce `<= 450` lines/file and zero unconditional `#[allow(dead_code)]`; any allowed suppression requires `// ALLOW_REASON:`.
 - **Spawning shell interpreters or bypassing `GovernancePermit`**: `DISALLOWED_SHELL_EXECUTABLES` blocks shells/scripting trampolines (`cmd`, `powershell`, `pwsh`, `python*`, `node*`, etc.) and every mutating path consumes a linear `GovernancePermit` logged to `governance-decisions.jsonl`.
-- **Adding aliases, fallback reads, or legacy shorthand names**: `v5.0.0-strict-governance` sets `max_serde_aliases = 0`, `max_cli_aliases = 0`, and `max_dual_read_fallbacks = 0` and enforces `PROTOCOL_SUNSET_SCHEDULE` (use `maint config migrate` and see [v4-to-v5 migration guide](migrations/v4-to-v5.md)). Run `maint-dev compat gate` to verify.
+- **Adding aliases, fallback reads, or legacy shorthand names**: `v5.0.0-strict-governance` sets `max_serde_aliases = 0`, `max_cli_aliases = 0`, and `max_dual_read_fallbacks = 0` and enforces `PROTOCOL_SUNSET_SCHEDULE` (`maint config migrate` was removed in `v5.3.0`; see [v4-to-v5 migration guide](migrations/v4-to-v5.md)). Run `maint-dev compat gate` to verify.
 - **Using `.unwrap()`, `.expect()`, or `panic!()`**: Denied workspace-wide by Clippy/Rust lints; `16` of `17` non-dev crates also enforce `#![forbid(unsafe_code)]`.
 - **Hardcoding personal paths or weakening SLAs**: Put host specifics in `*.local.json` or [`examples/presets/`](../examples/presets/neutral.json); optimize hot paths rather than raising `benches/baseline.json` limits; keep `CONSTRAINT_SPECS` 1:1 with `GovernanceMatrix::default_baseline()` (`ssot_drift`).
 
@@ -104,4 +104,4 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 | How do split-privilege daemons, MFT FRN, USN, WOF, VHDX, and SIMD work? | [`win32-kernel-internals.md`](win32-kernel-internals.md) |
 | What are exact CLI flags, exit codes, stateless MCP `2026-07-28`, and 22 constraints? | [`agent-telemetry-contract.md`](agent-telemetry-contract.md) |
 | What does `v5.0.0-strict-governance` enforce in `CompatGate`? | [`compat-policy.md`](compat-policy.md) |
-| How are 112-metric 6D Schema v3 benchmarks and `v0.1.0 -> v5.0.0` milestones verified? | [`benchmarking.md`](benchmarking.md) · [`evolution-and-architecture.md`](evolution-and-architecture.md) |
+| How are 112-metric 6D Schema v4 benchmarks and `v0.1.0 -> v5.3.1` milestones verified? | [`benchmarking.md`](benchmarking.md) · [`evolution-and-architecture.md`](evolution-and-architecture.md) |

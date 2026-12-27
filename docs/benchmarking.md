@@ -2,9 +2,9 @@
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 >
-> Last Verified: 2026-12-19 (`v5.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 >
-> **`Maint`** enforces a **112-metric**, 6-dimensional benchmark and gradient SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json) (Schema `3`). All verification gates run via standalone **`maint-dev.exe`** (`crates/dev/maint-dev`) against stripped production `maint.exe`.
+> **`Maint`** enforces a **112-metric**, 6-dimensional benchmark and gradient SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json) (Schema `4`, adding pure `#![no_std]` `robust.rs` `MAD`/`IQR`/trimmed-mean/CV stats, 3-conjunction noise-floor guards, adaptive sampling, and `hostFactor` / `runnerClass` scaling). All verification gates run via standalone **`maint-dev.exe`** (`crates/dev/maint-dev`) against stripped production `maint.exe`.
 >
 > **Local Reference vs Cross-Machine Variance Notice**: Latency, throughput, and memory figures recorded in `benches/baseline.json` represent **single-host reference measurements** from the maintainer's workstation for user orientation and relative regression tracking. Actual numbers vary naturally across user machines due to CPU architecture, NVMe/Dev Drive hardware, filter drivers, background load, thermal state, and power plan. Hardware-independent structural bounds (stripped binary caps, compression ratios, `handleDelta == 0`, peak heap ceilings) remain strict invariants; record a host-local reference baseline with `maint-dev bench --record`.
 
@@ -33,9 +33,10 @@
 
 ---
 
-## 2. Current `v5.0.0` Gradient Summary (`benches/baseline.json`)
+## 2. Current `v5.3.1` Gradient Summary (`benches/baseline.json`)
 
-Recorded at `2026-12-19T10:30:00Z` with stripped PE32+ artifacts (`LTO = fat`, `opt-level = "z"`, Schema `3`, `112` metrics across 6 dimensions, with 7 shorthand benchmark keys renamed without relaxing any ceiling):
+- **Schema `4`** (`2026-12-26T00:00:00Z`, `runnerClass: local_ref`, zero ceiling relaxation vs `v5.0.0`, `112` metrics across 6 dimensions, stripped PE32+ `LTO = fat`, `opt-level = "z"`).
+- **`v5.3.1` measured highlights**: stripped binaries **`9.30 / 3.73 / 1.89 MB`** (`maintd-sys.exe` `-17.8% OPTIMIZED`, `maintd-user.exe` `-10.0% NOMINAL`); `boot_snapshot_envelope_merge` on Azure `windows-latest` dropped **`4,684.6 us -> 226.1 us` (`-95.2% OPTIMIZED`)** via optional `lastSampleAt` idempotency.
 
 | Scope Class | Meaning | Examples |
 | :--- | :--- | :--- |

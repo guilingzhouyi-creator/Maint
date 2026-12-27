@@ -2,7 +2,7 @@
 
 > [English](SUPPORT.md) · [简体中文](SUPPORT.zh-CN.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 >
-> Last Verified: 2026-12-18 (`v4.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 
 Use the channel below that matches your issue so maintainers and contributors can triage quickly.
 
@@ -10,15 +10,15 @@ Use the channel below that matches your issue so maintainers and contributors ca
 | :--- | :--- | :--- |
 | **Questions, Architecture & Tuning** | **GitHub Discussions** (`Architecture & Win32 Q&A` / `Benchmarks & Ideas`) | `maint.exe --version`, `maint.exe capabilities` summary, redacted `policy.local.json` snippet |
 | **Bugs & Win32 / Probe Failures** | **GitHub Issues** (`Bug Report` template) | Exact command, exit code, `MaintErrorEnvelope` JSON, Windows build, Integrity Level (`Medium`/`High`) |
-| **Performance or Binary Size Regressions** | **GitHub Issues** (`Performance Regression` template) | `maint-dev.exe bench --sandbox-only` diff vs `benches/baseline.json` (112-metric Schema v3) |
-| **Feature Proposals & New Adapters** | **GitHub Issues** (`Feature Request` template) | Target crate, `CON-*` parity impact, neutral default behavior, dry-run/rollback design |
+| **Performance or Binary Size Regressions** | **GitHub Issues** (`Performance Regression` template) | `maint-dev.exe bench --sandbox-only` diff vs `benches/baseline.json` (112-metric Schema v4) |
+| **Feature Proposals & New Adapters** | **GitHub Issues** (`Feature Request` template) | Target crate, canonical rule ID parity impact, neutral default behavior, dry-run/rollback design |
 | **Security Vulnerabilities & Guard Bypasses** | **GitHub Security Advisories** *(private — never open public issues)* | See [`SECURITY.md`](SECURITY.md) |
 
 ## Self-Diagnosis Commands Before Asking
 
 ```powershell
 # 1. Verify release provenance and deployed production integrity
-gh attestation verify maint-v4.0.0-win64.zip -R guilingzhouyi-creator/Maint
+gh attestation verify maint-v5.3.1-win64.zip -R guilingzhouyi-creator/Maint
 .\maint.exe verify-prod --home <MAINT_HOME>
 
 # 2. Gather redacted machine-readable diagnostics

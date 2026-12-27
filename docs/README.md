@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [Project Root](../README.md) · [Changelog](../CHANGELOG.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-19 (`v5.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 >
 > Unified map for **Maint**: a Pure-Rust Windows 10/11 x64 workstation governance kernel, 8-target Draft 2020-12 config plane (`maint config` + `maint gov` + `SecurityGovernanceProfile`), OCap-verified remediation & 25-dataset data engine, silent split-privilege daemon suite, hosted companion & network stack orchestrator, and stateless MCP (`2026-07-28`) control plane.
 
@@ -33,9 +33,9 @@
 
 ```text
 Maint/
-├── README.{md,zh-CN.md}                        # Product overview, quick start, comparison & v5.0.0 benchmarks
+├── README.{md,zh-CN.md}                        # Product overview, quick start, comparison & v5.3.1 benchmarks
 ├── AGENTS.md                                   # Root agent guide, 21-crate map & non-negotiable invariants
-├── CHANGELOG.{md,zh-CN.md}                     # Bilingual release notes (v0.1.0 .. v5.0.0)
+├── CHANGELOG.{md,zh-CN.md}                     # Bilingual release notes (v0.1.0 .. v5.3.1)
 ├── CONTRIBUTING.{md,zh-CN.md}                  # Zero-panic, Rustdoc, isolation & SemVer workflows
 ├── justfile · clippy.toml · rustfmt.toml       # Unified task runner & strict toolchain gates
 ├── deny.toml · cliff.toml · .editorconfig      # Supply-chain confidence, changelog & LF hygiene
@@ -49,14 +49,14 @@ Maint/
     ├── interface-contract-standard.{md,zh-CN.md} # Layered DAG, PAL bootstrap, ServiceEnvelope & Operation IR
     ├── agent-telemetry-contract.{md,zh-CN.md}  # Exit codes, CLI / stateless MCP (2026-07-28) & 22 constraints
     ├── config-driven-architecture.{md,zh-CN.md} # Neutral defaults, 8-target Draft 2020-12, 25 datasets & pools
-    ├── evolution-and-architecture.{md,zh-CN.md} # Architecture chronicle (v0.1.0 -> v5.0.0)
+    ├── evolution-and-architecture.{md,zh-CN.md} # Architecture chronicle (v0.1.0 -> v5.3.1)
     ├── win32-kernel-internals.{md,zh-CN.md}    # Split-privilege daemons, NT/MFT/USN, WOF, VHDX, icu.dll & SIMD
     ├── compat-policy.{md,zh-CN.md}             # v5.0.0-strict-governance Compat, ModuleSize & Isolation Gate
     ├── commit-and-release-standard.{md,zh-CN.md} # Unified CS001-CS012 commit, dual-track routing & release tags
     ├── contributors.{md,zh-CN.md}              # Harm-First stop gate, Co-authored-by & review depth tiers
     ├── lessons.{md,zh-CN.md}                   # Post-merge lessons ledger (3x recurrence -> gate promotion)
     ├── subsystems/README.{md,zh-CN.md}         # Single-table 21-crate subsystem fast map for agents & reviewers
-    ├── benchmarking.{md,zh-CN.md}              # 112-metric 6D Schema v3 reference baseline & regression SLA suite
+    ├── benchmarking.{md,zh-CN.md}              # 112-metric 6D Schema v4 reference baseline & robust SLA suite
     ├── migrations/v4-to-v5.{md,zh-CN.md}       # Complete v4.x -> v5.0.0 vocabulary, MCP & config migration map
     └── releases/                               # Immutable SemVer release manifests & dossiers (v0.x .. v4.x)
 ```

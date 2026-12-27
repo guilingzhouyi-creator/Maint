@@ -2,7 +2,7 @@
 
 > [English](commit-and-release-standard.md) · [简体中文](commit-and-release-standard.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md) · [AI Agent Guide](../AGENTS.md)
 >
-> Last Verified: 2026-12-19 (`v5.0.0`)
+> Last Verified: 2026-12-27 (`v5.3.1`)
 
 `Maint` enforces **one unified specification** across local commits, local `main` squash integrations, Pull Requests, and annotated release tags (`vX.Y.Z`).
 Local hooks (`.githooks/`) and CI (`.github/workflows/`) both delegate to `maint-dev` (`commit_spec/`) to prevent drift.
@@ -117,7 +117,7 @@ maint-dev release verify-live --tag vX.Y.Z --format json
 
 - `.github/workflows/auto-release-tag.yml` verifies all required `main` workflows (`CI`, `Benchmarks`, `CodeQL SAST`, `Security & Repo Hygiene`) finished green (`cancelled` never counts as green).
 - Pure `docs`/`test`/`ci`/`chore` and `os/`-only commit ranges skip release evaluation without cutting unreviewed tags.
-- `release.yml` enforces a Highest-SemVer `--latest` guard, non-empty release notes free of template tokens, and single-issue failure alerting.
+- `release.yml` enforces a Highest-SemVer `--latest` guard, non-empty release notes free of template tokens, and failure alerting via the dedicated minimal-privilege `alert-release-failure` job (`permissions: { issues: write }`).
 
 ### Annotated Tag Message Format
 
