@@ -219,7 +219,7 @@ pub fn invoke_maint_log_distill(
                 let mut op_id_val = String::new();
                 let trimmed = ln.trim_start();
                 let parsed_json = if trimmed.starts_with('{') {
-                    serde_json::from_str::<DistillLogLine<'_>>(trimmed).ok()
+                    maint_core::from_json_bytes::<DistillLogLine<'_>>(trimmed.as_bytes()).ok()
                 } else {
                     None
                 };

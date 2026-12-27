@@ -143,17 +143,3 @@ pub fn run_hotspot_timings(
         "pass `--input <cargo-timings.ndjson>` or inspect `target/cargo-timings/cargo-timing.html`"
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_cargo_timing_info_ndjson() {
-        let ndjson = r#"{"reason":"timing-info","package_id":"path+file:///D:/src/Maint/crates/engine/maint-observe#3.20.0","target":{"name":"maint_observe"},"mode":"build","duration":4.25,"rmeta_time":1.5}"#;
-        let rep = parse_cargo_timings_ndjson(ndjson, 5);
-        assert_eq!(rep.unit_count, 1);
-        assert_eq!(rep.slowest_units[0].target_name, "maint_observe");
-        assert_eq!(rep.slowest_units[0].duration_sec, 4.25);
-    }
-}

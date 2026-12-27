@@ -376,7 +376,7 @@ pub(super) fn parse_agy_summaries_with_spec(
             let cid_s = cid.to_ascii_lowercase();
             let mut uris = Vec::new();
             if let Some(wr) = w_raw.filter(|s| !s.trim().is_empty()) {
-                if let Ok(arr) = serde_json::from_str::<Vec<String>>(&wr) {
+                if let Ok(arr) = maint_core::from_json_bytes::<Vec<String>>(wr.as_bytes()) {
                     for xs in &arr {
                         let dec = decode_uri_or_path(xs);
                         if !dec.is_empty() {

@@ -106,14 +106,15 @@ pub struct ReleaseReport {
     pub deploy: Option<DeployReport>,
 }
 
-struct ReleaseFileGuard {
+#[doc(hidden)]
+pub struct ReleaseFileGuard {
     backups: Vec<(PathBuf, Vec<u8>)>,
     created: Vec<PathBuf>,
     armed: bool,
 }
 
 impl ReleaseFileGuard {
-    fn capture(paths: &[&Path]) -> anyhow::Result<Self> {
+    pub fn capture(paths: &[&Path]) -> anyhow::Result<Self> {
         let mut backups = Vec::new();
         for p in paths {
             if p.is_file() {
@@ -157,7 +158,8 @@ impl Drop for ReleaseFileGuard {
     }
 }
 
-fn resolve_bump_intent(opts: &ReleaseOpts, rec: RecommendedBump) -> anyhow::Result<BumpIntent> {
+#[doc(hidden)]
+pub fn resolve_bump_intent(opts: &ReleaseOpts, rec: RecommendedBump) -> anyhow::Result<BumpIntent> {
     let bump_flags =
         usize::from(opts.bump_patch) + usize::from(opts.bump_minor) + usize::from(opts.bump_major);
     if bump_flags > 1 {
@@ -924,103 +926,4 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         git_tagged,
         deploy,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn default_opts() -> ReleaseOpts {
-        ReleaseOpts {
-            bump_patch: false,
-            bump_minor: false,
-            bump_major: false,
-            set_major: None,
-            set_minor: None,
-            set_version: None,
-            keep_version: false,
-            confirm_major: false,
-            follow_commits: false,
-            allow_empty_changelog: false,
-            reuse_prebuilt_bins: false,
-            skip_checks: true,
-            run_bench: false,
-            dist_dir: None,
-            deploy_target: None,
-            git_commit: false,
-            git_tag: false,
-            dry_run: true,
-        }
-    }
-
-    #[test]
-    fn resolve_bump_intent_enforces_exclusivity_and_defaults_to_auto_patch() {
-        assert_eq!(
-            resolve_bump_intent(&default_opts(), RecommendedBump::Minor).ok(),
-            Some(BumpIntent::AutoPatch)
-        );
-        let mut follow = default_opts();
-        follow.follow_commits = true;
-        assert_eq!(
-            resolve_bump_intent(&follow, RecommendedBump::Minor).ok(),
-            Some(BumpIntent::ExplicitMinor {
-                set_minor: None,
-                keep_patch: false
-            })
-        );
-        follow.bump_patch = true;
-        assert!(resolve_bump_intent(&follow, RecommendedBump::Patch).is_err());
-
-        let mut bad = default_opts();
-        bad.bump_minor = true;
-        bad.set_minor = Some(5);
-        assert!(resolve_bump_intent(&bad, RecommendedBump::Patch).is_err());
-
-        let mut major_unconfirmed = default_opts();
-        major_unconfirmed.bump_major = true;
-        let intent = resolve_bump_intent(&major_unconfirmed, RecommendedBump::Major);
-        assert!(intent.is_ok());
-        if let Ok(i) = intent {
-            assert!(compute_next_version(SemVer3::new(0, 2, 1), i).is_err());
-        }
-    }
-
-    #[test]
-    fn release_file_guard_restores_modified_files_on_drop() {
-        let Ok(td) = tempfile::tempdir() else {
-            return;
-        };
-        let p = td.path().join("Cargo.toml");
-        assert!(fs::write(&p, "original\n").is_ok());
-        {
-            let Ok(_guard) = ReleaseFileGuard::capture(&[&p]) else {
-                return;
-            };
-            assert!(fs::write(&p, "corrupted\n").is_ok());
-        }
-        assert_eq!(fs::read_to_string(&p).ok().as_deref(), Some("original\n"));
-    }
-
-    #[test]
-    fn reuse_prebuilt_bins_rejects_version_bump() {
-        let Ok(td) = tempfile::tempdir() else {
-            return;
-        };
-        assert!(
-            fs::write(
-                td.path().join("Cargo.toml"),
-                "[workspace.package]\nversion = \"0.14.4\"\n"
-            )
-            .is_ok()
-        );
-        assert!(fs::write(td.path().join("CHANGELOG.md"), "## [Unreleased]\n").is_ok());
-        let opts = ReleaseOpts {
-            reuse_prebuilt_bins: true,
-            ..default_opts()
-        };
-        let intent = resolve_bump_intent(&opts, RecommendedBump::Patch);
-        assert!(intent.is_ok());
-        // Cannot reuse binaries built for 0.14.4 when bumping to 0.14.5.
-        assert!(opts.reuse_prebuilt_bins && !opts.keep_version);
-    }
 }

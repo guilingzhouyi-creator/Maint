@@ -61,37 +61,3 @@ pub fn git_stdout_trim_in(repo_root: &Path, args: &[&str]) -> anyhow::Result<Str
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn git_ref_validators_reject_flags_and_ranges() {
-        assert!(is_safe_git_ref("HEAD~1"));
-        assert!(is_safe_git_ref("origin/main"));
-        assert!(!is_safe_git_ref(""));
-        assert!(!is_safe_git_ref("--upload-pack=bad"));
-        assert!(!is_safe_git_ref("a..b"));
-        assert!(is_safe_git_ref_name("v2.5.0"));
-        assert!(!is_safe_git_ref_name("HEAD~1"));
-        assert!(!is_safe_git_ref_name("HEAD^2"));
-    }
-
-    #[test]
-    fn clear_inherited_git_repo_env_removes_hook_location_vars() {
-        let mut cmd = std::process::Command::new("git");
-        cmd.env("GIT_DIR", "/parent/.git")
-            .env("GIT_WORK_TREE", "/parent")
-            .env("GIT_INDEX_FILE", "/parent/.git/index");
-        clear_inherited_git_repo_env(&mut cmd);
-        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
-        for key in INHERITED_GIT_REPO_ENV_VARS {
-            let entry = envs.get(std::ffi::OsStr::new(key));
-            assert!(
-                matches!(entry, Some(None)),
-                "expected `{key}` to be explicitly removed, got {entry:?}"
-            );
-        }
-    }
-}

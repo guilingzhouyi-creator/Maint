@@ -186,6 +186,38 @@ fn is_test_like_path(rel: &str) -> bool {
         || low.starts_with("fuzz/")
 }
 
+const KW_UNSAFE: &str = concat!("un", "safe");
+
+fn is_exempt_unsafe_decl(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix(KW_UNSAFE)
+        && (rest.starts_with(" trait") || rest.starts_with(" extern "))
+    {
+        return true;
+    }
+    if (trimmed.starts_with("type ") || trimmed.starts_with("pub type "))
+        && let Some((_, rhs)) = trimmed.split_once("= ")
+        && let Some(rest) = rhs.strip_prefix(KW_UNSAFE)
+        && rest.starts_with(" extern ")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_documented_unsafe_fn_sig(trimmed: &str) -> bool {
+    let body = trimmed
+        .strip_prefix("pub(crate) ")
+        .or_else(|| trimmed.strip_prefix("pub(super) "))
+        .or_else(|| trimmed.strip_prefix("pub "))
+        .unwrap_or(trimmed);
+    let Some(rest) = body.strip_prefix(KW_UNSAFE) else {
+        return false;
+    };
+    rest.starts_with(" fn ")
+        || rest.starts_with(" extern \"system\" fn ")
+        || rest.starts_with(" extern \"C\" fn ")
+}
+
 fn contains_word_unsafe(line: &str) -> bool {
     for (idx, _) in line.match_indices("unsafe") {
         let before_ok = idx == 0
@@ -251,11 +283,16 @@ pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFindi
         }
 
         if is_added && !trimmed.starts_with("//") {
+            let is_unsafe_decl_exempt = is_exempt_unsafe_decl(trimmed);
+            let is_unsafe_fn_with_doc = is_documented_unsafe_fn_sig(trimmed)
+                && prev_context
+                    .iter()
+                    .any(|l| l.contains("# Safety") || l.contains("SAFETY:"));
             if contains_word_unsafe(trimmed) {
                 added_unsafe = added_unsafe.saturating_add(1);
                 let has_safety = trimmed.contains("SAFETY:")
                     || prev_context.iter().any(|l| l.contains("SAFETY:"));
-                if !has_safety && !trimmed.starts_with("unsafe trait") {
+                if !has_safety && !is_unsafe_decl_exempt && !is_unsafe_fn_with_doc {
                     findings.push(ReviewFinding {
                         rule_id: "REV001_UNSAFE_SAFETY".to_owned(),
                         level: "error".to_owned(),
@@ -296,7 +333,7 @@ pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFindi
             }
         }
 
-        if prev_context.len() >= 3 {
+        if prev_context.len() >= 6 {
             prev_context.pop_front();
         }
         prev_context.push_back(content.to_owned());
@@ -779,94 +816,4 @@ pub fn render_review_markdown(rep: &ReviewReport) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scan_unified_diff_detects_missing_safety_and_allow_reason() {
-        let diff = "\
-diff --git a/crates/platform/maint-win32/src/demo.rs b/crates/platform/maint-win32/src/demo.rs\n\
-index 1111111..2222222 100644\n\
---- a/crates/platform/maint-win32/src/demo.rs\n\
-+++ b/crates/platform/maint-win32/src/demo.rs\n\
-@@ -10,0 +11,4 @@ fn probe() {\n\
-+    unsafe { raw_call(); }\n\
-+    #[allow(clippy::cast_possible_truncation)]\n\
-+    let x = 1u64 as u32;\n\
-+    let y = Some(1).unwrap();\n";
-        let (u, a, findings) = scan_unified_diff_text(diff);
-        assert_eq!(u, 1);
-        assert_eq!(a, 1);
-        assert!(findings.iter().any(|f| f.rule_id == "REV001_UNSAFE_SAFETY"));
-        assert!(findings.iter().any(|f| f.rule_id == "REV002_ALLOW_REASON"));
-        assert!(findings.iter().any(|f| f.rule_id == "REV003_PANIC_API"));
-    }
-
-    #[test]
-    fn scan_unified_diff_accepts_adjacent_safety_and_allow_reason() {
-        let diff = "\
-+++ b/crates/platform/maint-win32/src/demo.rs\n\
-@@ -1,0 +2,4 @@ fn probe() {\n\
-+    // SAFETY: pointer validated non-null above.\n\
-+    unsafe { raw_call(); }\n\
-+    // ALLOW_REASON: intentional truncation for low 32-bit mask.\n\
-+    #[allow(clippy::cast_possible_truncation)]\n\
-+    let x = 1u64 as u32;\n";
-        let (u, a, findings) = scan_unified_diff_text(diff);
-        assert_eq!(u, 1);
-        assert_eq!(a, 1);
-        assert!(findings.is_empty());
-    }
-
-    #[test]
-    fn render_review_outputs_and_helpers_cover_sarif_markdown_and_stats() {
-        assert!(is_safe_git_ref("origin/main"));
-        assert!(!is_safe_git_ref("--exec=bad"));
-        let rep = ReviewReport {
-            ok: false,
-            generated_utc: "2026-12-12T00:00:00Z".to_owned(),
-            repo_root: r"C:\Work\Maint".to_owned(),
-            base_ref: "origin/main".to_owned(),
-            staged: false,
-            duration_ms: 42,
-            files_changed: 2,
-            insertions: 10,
-            deletions: 3,
-            churn_lines: 13,
-            size_label: "size/XS".to_owned(),
-            touched_crates: vec!["maint-dev".to_owned()],
-            added_unsafe: 1,
-            added_allows: 1,
-            security_boundary_hit: true,
-            ssot_touched: true,
-            gate_touched: false,
-            compat_violations: 0,
-            baseline_violations: 0,
-            ast_ok: true,
-            mutants_ok: Some(true),
-            coverage_lines_pct: Some(53.2),
-            bilingual_warnings: vec!["Updated README.md without README.zh-CN.md".to_owned()],
-            notes: vec!["Verify ssot_drift".to_owned()],
-            findings: vec![ReviewFinding {
-                rule_id: "REV001_UNSAFE_SAFETY".to_owned(),
-                level: "error".to_owned(),
-                file: "crates/platform/maint-win32/src/demo.rs".to_owned(),
-                line: 12,
-                message: "Missing SAFETY comment".to_owned(),
-            }],
-            harm_signals: Vec::new(),
-        };
-        let sarif = render_review_sarif(&rep);
-        assert_eq!(sarif["version"], "2.1.0");
-        assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
-        let md = render_review_markdown(&rep);
-        assert!(md.contains("Verdict: **FAIL**"));
-        assert!(md.contains("LLVM Line Coverage: **53.20%**"));
-        assert!(md.contains("Bilingual Warnings"));
-        assert!(md.contains("Governance Notes"));
-        assert!(md.contains("REV001_UNSAFE_SAFETY"));
-    }
 }

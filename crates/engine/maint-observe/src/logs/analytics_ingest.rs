@@ -101,7 +101,7 @@ impl<'a> LogIngestAcc<'a> {
         if ln.trim().is_empty() {
             return;
         }
-        let Ok(row) = serde_json::from_str::<MaintLogRow<'_>>(ln) else {
+        let Ok(row) = maint_core::from_json_bytes::<MaintLogRow<'_>>(ln.as_bytes()) else {
             return;
         };
         let oid = row.op_id.unwrap_or("");

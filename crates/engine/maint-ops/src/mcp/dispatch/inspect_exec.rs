@@ -192,7 +192,7 @@ pub(super) fn exec_context(
         a.force_refresh.unwrap_or(false),
     )?;
     let _ = crate::persist::persist_context_audit(out_dir, &built);
-    serde_json::from_str::<Value>(&built.agent_summary_json)
+    maint_core::from_json_bytes::<Value>(built.agent_summary_json.as_bytes())
         .map_err(|e| DispatchErr::Tool(ToolRpcErr::new(map_error_envelope(e.into()))))
 }
 

@@ -130,7 +130,8 @@ pub(super) fn ingest_ledger_and_vol_snapshots(
         if trimmed.is_empty() {
             return;
         }
-        let Ok(e) = serde_json::from_str::<RawReclaimLedgerLine<'_>>(trimmed) else {
+        let Ok(e) = maint_core::from_json_bytes::<RawReclaimLedgerLine<'_>>(trimmed.as_bytes())
+        else {
             return;
         };
         if e.ts.is_empty() {
@@ -348,7 +349,7 @@ pub(super) fn ingest_ledger_and_vol_snapshots(
             if !ln.contains("systemFreeGib") && !ln.contains("devFreeGib") {
                 return;
             }
-            if let Ok(row) = serde_json::from_str::<VolSnapLine<'_>>(ln)
+            if let Ok(row) = maint_core::from_json_bytes::<VolSnapLine<'_>>(ln.as_bytes())
                 && !row.ts.is_empty()
                 && (row.system_free_gib.is_some() || row.dev_free_gib.is_some())
             {

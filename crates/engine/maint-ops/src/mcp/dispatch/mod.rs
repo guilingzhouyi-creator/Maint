@@ -118,7 +118,7 @@ fn dispatch_tool_call_inner(
                         .map_err(|e| {
                             DispatchErr::Tool(ToolRpcErr::new(map_error_envelope(e.into())))
                         })?;
-                    return serde_json::from_str::<Value>(&raw).map_err(|e| {
+                    return maint_core::from_json_bytes::<Value>(raw.as_bytes()).map_err(|e| {
                         DispatchErr::Tool(ToolRpcErr::new(map_error_envelope(e.into())))
                     });
                 }
@@ -155,9 +155,9 @@ fn dispatch_tool_call_inner(
                     let _ =
                         crate::persist::persist_audit_run_result(main_dir, out_dir, &res, false);
                     let _ = exec_ctx.emit_progress(1, 1, "completed host audit");
-                    serde_json::from_str::<Value>(&res.agent_summary_json).map_err(|e| {
-                        DispatchErr::Tool(ToolRpcErr::new(map_error_envelope(e.into())))
-                    })
+                    maint_core::from_json_bytes::<Value>(res.agent_summary_json.as_bytes()).map_err(
+                        |e| DispatchErr::Tool(ToolRpcErr::new(map_error_envelope(e.into()))),
+                    )
                 }
                 #[cfg(not(windows))]
                 {

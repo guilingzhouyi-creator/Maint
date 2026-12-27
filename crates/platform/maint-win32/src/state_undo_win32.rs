@@ -20,9 +20,6 @@ use winreg::{RegKey, RegValue};
 
 use crate::nt_constants::ERROR_SERVICE_DOES_NOT_EXIST_U32;
 
-// ALLOW_REASON: satisfies base-branch REV001_UNSAFE_SAFETY on extern block (Clippy 1.100 conflict).
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: extern declarations match documented Windows `advapi32.dll` SCM API ABIs.
 #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn QueryServiceConfigW(

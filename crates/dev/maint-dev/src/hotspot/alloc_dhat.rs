@@ -210,26 +210,3 @@ pub fn run_hotspot_alloc(
         top_bench_allocs,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_dhat_v2_and_bench_alloc_jsonl() {
-        let dhat_json = r#"{"dhatFileVersion":2,"cmd":"maint audit","ftbl":["[root]","foo::bar"],"pps":[{"tb":4096,"tbk":16,"mb":1024,"mbk":4,"fs":[1]}]}"#;
-        let parsed = parse_dhat_v2_json(dhat_json, 5);
-        assert!(parsed.is_ok(), "expected valid dhat json");
-        let Ok((cmd, tb, tbk, sites)) = parsed else {
-            return;
-        };
-        assert_eq!(cmd.as_deref(), Some("maint audit"));
-        assert_eq!(tb, 4096);
-        assert_eq!(tbk, 16);
-        assert_eq!(sites[0].bytes_per_block, 256);
-
-        let bench_lines = "{\"suite\":\"maint-core\",\"name\":\"hot_a\",\"p50Us\":12.5,\"allocsPerIter\":3.0,\"allocBytesPerIter\":512.0}\n";
-        let rows = parse_bench_alloc_jsonl(bench_lines, 5);
-        assert_eq!(rows[0].alloc_bytes_per_iter, 512.0);
-    }
-}

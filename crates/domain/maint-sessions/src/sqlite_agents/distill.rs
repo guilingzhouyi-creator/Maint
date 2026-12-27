@@ -144,7 +144,7 @@ pub(super) fn distill_sqlite_session_row(
         for (mid, mdata) in miter.flatten() {
             if let Some(mo) = mdata
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<SqliteMsgRole<'_>>(s).ok())
+                .and_then(|s| maint_core::from_json_bytes::<SqliteMsgRole<'_>>(s.as_bytes()).ok())
             {
                 msg_roles.insert(mid, mo.role.as_deref().unwrap_or("").to_owned());
             }
@@ -158,7 +158,7 @@ pub(super) fn distill_sqlite_session_row(
         for (mid, pdata) in piter.flatten() {
             let Some(po) = pdata
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<SqlitePartData<'_>>(s).ok())
+                .and_then(|s| maint_core::from_json_bytes::<SqlitePartData<'_>>(s.as_bytes()).ok())
             else {
                 continue;
             };

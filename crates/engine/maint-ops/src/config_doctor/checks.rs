@@ -153,7 +153,7 @@ pub(super) fn check_and_fix_redundant_overlays(
         merge_json_overlay(&mut eff_base, base_val);
         let prev_ov =
             if let Some((_, staged)) = pending.writes.iter().rev().find(|(p, _)| p == &local_p) {
-                serde_json::from_str::<Value>(staged)?
+                maint_core::from_json_bytes::<Value>(staged.as_bytes())?
             } else {
                 load_overlay_json(&local_p)?
             };

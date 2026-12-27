@@ -198,7 +198,7 @@ pub(super) fn parse_codex_subagent_source(
     }
     if let Some(src) = source_raw.map(str::trim).filter(|s| !s.is_empty()) {
         if src.starts_with('{') {
-            if let Ok(v) = serde_json::from_str::<CodexSourceField<'_>>(src)
+            if let Ok(v) = maint_core::from_json_bytes::<CodexSourceField<'_>>(src.as_bytes())
                 && let Some(sa) = v.subagent
             {
                 is_sub = true;

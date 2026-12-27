@@ -90,7 +90,7 @@ pub fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
             if let Some(overlay) = maint_core::config::read_optional_overlay(local_src)? {
                 maint_core::config::merge_json_overlay(&mut root, overlay);
             }
-            serde_json::from_value::<Policy>(root)?
+            maint_core::from_json_value::<Policy>(root)?
         } else {
             Policy::default()
         };
@@ -365,7 +365,9 @@ pub fn launch_uac_batch_with_worker(
         });
     }
     let raw = fs::read_to_string(&done_path)?;
-    Ok(serde_json::from_str::<UacDoneReport>(&raw)?)
+    Ok(maint_core::from_json_bytes::<UacDoneReport>(
+        raw.as_bytes(),
+    )?)
 }
 
 /// Launch single-UAC `maint.exe uac-worker` cleanly via `ShellExecuteExW(runas)`.

@@ -320,7 +320,8 @@ pub fn normalize_subsection_key(heading: &str) -> String {
     }
 }
 
-fn validate_changelog_doc_inner(
+#[doc(hidden)]
+pub fn validate_changelog_doc_inner(
     changelog_text: &str,
     is_zh: bool,
     expected_latest: Option<SemVer3>,
@@ -543,61 +544,4 @@ pub fn format_jargon_violations(text: &str) -> Vec<String> {
         .into_iter()
         .map(|v| format!("L{}:{}", v.line, v.matched))
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lint_changelogs_and_jargon_work_cleanly() {
-        let good = "# Changelog\n\n## [Unreleased]\n\n## [0.2.2] - 2026-12-01\n\n### Added\n- Great feature\n\n## [0.2.1] - 2026-12-01\n\n### Changed\n- Kernel refactor\n";
-        let rep = lint_changelog_text(good, Some(SemVer3::new(0, 2, 2)));
-        assert!(rep.ok, "unexpected lint errors: {:?}", rep.errors);
-
-        let dup_hdr = "# Changelog\n\n## [Unreleased]\n\n## [0.2.2] - 2026-12-01\n\n### Added\n- A\n\n### Added\n- B\n";
-        let dup_rep = lint_changelog_text(dup_hdr, Some(SemVer3::new(0, 2, 2)));
-        assert!(!dup_rep.ok);
-        assert!(
-            dup_rep
-                .errors
-                .iter()
-                .any(|e| e.contains("duplicate category heading"))
-        );
-
-        let zh_good = "# 更新日志（Changelog）\n\n## [Unreleased]\n\n## [0.2.2] - 2026-12-01\n\n### 新增能力（Added）\n- A\n\n## [0.2.1] - 2026-12-01\n\n### 架构与变更（Changed）\n- B\n";
-        let bi_ok = lint_bilingual_changelogs(good, zh_good, Some(SemVer3::new(0, 2, 2)));
-        assert!(bi_ok.ok, "unexpected bilingual errors: {:?}", bi_ok.errors);
-        assert_eq!(bi_ok.zh_ok, Some(true));
-
-        let zh_missing = "# 更新日志（Changelog）\n\n## [Unreleased]\n\n## [0.2.2] - 2026-12-01\n\n### 新增能力（Added）\n- A\n";
-        let bi_miss = lint_bilingual_changelogs(good, zh_missing, Some(SemVer3::new(0, 2, 2)));
-        assert!(!bi_miss.ok);
-        assert_eq!(bi_miss.zh_missing_versions, vec!["0.2.1".to_owned()]);
-
-        let bad_placeholder = "# Changelog\n\n## [Unreleased]\n\n## [0.2.1] - 2026-12-01\n\n- Automated release package `v0.2.1`.\n";
-        let bad_rep = lint_changelog_text(bad_placeholder, None);
-        assert!(!bad_rep.ok);
-        assert!(
-            bad_rep
-                .errors
-                .iter()
-                .any(|e| e.contains(RELEASE_PLACEHOLDER_MARKER))
-        );
-
-        let bad_jargon = "# Changelog\n\n## [Unreleased]\n\n### Added\n- Phase 3 cleanup\n\n## [0.2.1] - 2026-12-01\n\n### Changed\n- Stage 12 work\n";
-        let bad_jargon_rep = lint_changelog_text(bad_jargon, None);
-        assert!(!bad_jargon_rep.ok);
-        assert!(bad_jargon_rep.errors.iter().any(|e| e.contains("Phase 3")));
-        assert!(bad_jargon_rep.errors.iter().any(|e| e.contains("Stage 12")));
-
-        let zh_bad_jargon = "# 更新日志（Changelog）\n\n## [Unreleased]\n\n## [0.2.1] - 2026-12-01\n\n### 架构与变更（Changed）\n- 零外挂第一阶段收敛\n";
-        let zh_jargon_rep = validate_changelog_doc_inner(zh_bad_jargon, true, None);
-        assert!(!zh_jargon_rep.ok);
-        assert!(zh_jargon_rep.errors.iter().any(|e| e.contains("零外挂")));
-        assert!(zh_jargon_rep.errors.iter().any(|e| e.contains("第一阶段")));
-
-        let sec = extract_version_section(good, SemVer3::new(0, 2, 2));
-        assert!(sec.is_some_and(|s| s.contains("### Added") && !s.contains("[0.2.1]")));
-    }
 }

@@ -284,30 +284,3 @@ pub fn run_hotspot_cpu(opts: &CpuHotspotOpts) -> anyhow::Result<CpuHotspotReport
     }
     anyhow::bail!("pass one of `--trace <file>`, `--wperf <file>`, or `--samply <profile.json.gz>`")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_chrome_trace_and_wperf_json() {
-        let trace = r#"{"traceEvents":[{"name":"audit.run","cat":"analytics","ph":"X","ts":10,"dur":1200,"pid":1,"tid":1},{"name":"audit.run","cat":"analytics","ph":"X","ts":20,"dur":800,"pid":1,"tid":1}]}"#;
-        let parsed_trace = parse_chrome_trace_json(trace, 5);
-        assert!(parsed_trace.is_ok(), "expected valid chrome trace");
-        let Ok((total, rows)) = parsed_trace else {
-            return;
-        };
-        assert_eq!(total, 2);
-        assert_eq!(rows[0].total_us, 2000);
-        assert_eq!(rows[0].count, 2);
-
-        let wperf = r#"{"samples":[{"symbol":"hot::scan","module":"maint.exe","samples":42}]}"#;
-        let parsed_wperf = parse_wperf_report_json(wperf, 5);
-        assert!(parsed_wperf.is_ok(), "expected valid wperf json");
-        let Ok((wt, wrows)) = parsed_wperf else {
-            return;
-        };
-        assert_eq!(wt, 42);
-        assert_eq!(wrows[0].name, "hot::scan");
-    }
-}

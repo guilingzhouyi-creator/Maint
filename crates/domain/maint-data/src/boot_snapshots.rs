@@ -378,7 +378,7 @@ pub fn save_boot_snapshot_entry(
                 raw_count += 1;
                 raw_buf.extend_from_slice(bl.as_bytes());
                 raw_buf.push(b'\n');
-                if let Ok(bo) = serde_json::from_str::<BootSnapshotRow>(bl) {
+                if let Ok(bo) = maint_core::from_json_bytes::<BootSnapshotRow>(bl.as_bytes()) {
                     insert_row(bo);
                 }
             });

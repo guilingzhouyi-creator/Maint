@@ -54,7 +54,7 @@ impl<'de> Deserialize<'de> for SeqCount {
                 Ok(SeqCount(n))
             }
             fn visit_str<E: de::Error>(self, s: &str) -> Result<SeqCount, E> {
-                if let Ok(sc) = serde_json::from_str::<SeqCount>(s) {
+                if let Ok(sc) = maint_core::from_json_bytes::<SeqCount>(s.as_bytes()) {
                     Ok(sc)
                 } else {
                     Ok(SeqCount(0))
@@ -124,7 +124,8 @@ impl<'de> Deserialize<'de> for ArgumentsHint {
             }
             fn visit_str<E: de::Error>(self, s: &str) -> Result<ArgumentsHint, E> {
                 Ok(ArgumentsHint(
-                    serde_json::from_str::<BatchToolArgsHint>(s).unwrap_or_default(),
+                    maint_core::from_json_bytes::<BatchToolArgsHint>(s.as_bytes())
+                        .unwrap_or_default(),
                 ))
             }
             fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<ArgumentsHint, M::Error> {
@@ -367,11 +368,12 @@ impl<'de: 'a, 'a> Deserialize<'de> for ToolCallsField<'a> {
                 if s.is_empty() || s == "[]" {
                     return Ok(ToolCallsField(Vec::new()));
                 }
-                let parsed: Vec<ToolCallRef<'_>> = serde_json::from_str::<Vec<ToolCallRefOwned>>(s)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(ToolCallRef::from)
-                    .collect();
+                let parsed: Vec<ToolCallRef<'_>> =
+                    maint_core::from_json_bytes::<Vec<ToolCallRefOwned>>(s.as_bytes())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(ToolCallRef::from)
+                        .collect();
                 Ok(ToolCallsField(parsed))
             }
             fn visit_none<E: de::Error>(self) -> Result<ToolCallsField<'de>, E> {

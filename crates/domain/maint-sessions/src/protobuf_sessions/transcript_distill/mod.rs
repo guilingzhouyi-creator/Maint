@@ -174,7 +174,8 @@ pub(super) fn distill_antigravity_transcript(
                 continue;
             }
             lines_cnt += 1;
-            let Ok(rec) = serde_json::from_str::<AgTranscriptLine<'_>>(t_ln) else {
+            let Ok(rec) = maint_core::from_json_bytes::<AgTranscriptLine<'_>>(t_ln.as_bytes())
+            else {
                 continue;
             };
             let rt = rec.rec_type.as_deref().unwrap_or("");

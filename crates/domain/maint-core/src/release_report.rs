@@ -40,12 +40,13 @@ pub fn parse_deployment_ledger(raw_jsonl: &str) -> Result<Vec<DeploymentLedgerEn
         if trimmed.is_empty() {
             continue;
         }
-        let ent = serde_json::from_str::<DeploymentLedgerEntry>(trimmed).map_err(|e| {
-            MaintError::InvalidConfig(format!(
-                "invalid deployment ledger JSON at line {}: {e}",
-                idx + 1
-            ))
-        })?;
+        let ent =
+            crate::from_json_bytes::<DeploymentLedgerEntry>(trimmed.as_bytes()).map_err(|e| {
+                MaintError::InvalidConfig(format!(
+                    "invalid deployment ledger JSON at line {}: {e}",
+                    idx + 1
+                ))
+            })?;
         entries.push(ent);
     }
     Ok(entries)
