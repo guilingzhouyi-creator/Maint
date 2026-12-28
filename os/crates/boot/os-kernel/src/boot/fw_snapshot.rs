@@ -86,7 +86,7 @@ pub fn populate_firmware_snapshot(
             &mut flags,
             pk(RT_ACPI_FLAG_DMAR, 3, FirmwareNodeKind::TPM2_TIS),
             u32::from_le_bytes(*b"DMAR"),
-            acpi.dmar_unit0_base,
+            acpi.dmar_unit0_base(),
             u64::from(acpi.dmar_unit_count),
         );
     }

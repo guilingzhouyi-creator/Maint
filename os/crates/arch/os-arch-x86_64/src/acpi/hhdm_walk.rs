@@ -252,6 +252,19 @@ pub unsafe fn discover_acpi_tables_hhdm(
     discover_acpi_tables(&reader, rsdp_phys)
 }
 
+/// Compact multi-DRHD descriptor carried inside [`BootAcpiSummary`] (`16 B` each, up to 4 units).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BootDmarUnit {
+    pub register_base_phys: u64,
+    pub segment: u16,
+    pub flags: u8,
+    pub reserved: u8,
+}
+
+/// Maximum compact DRHD units carried in [`BootAcpiSummary`].
+pub const BOOT_ACPI_MAX_DRHD: usize = 4;
+
 /// Minimal Ring 0 boot ACPI summary (`<= 256 B`, handed off from `os-boot-uefi` at `boot_info + 1536`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,9 +279,13 @@ pub struct BootAcpiSummary {
     pub mcfg_count: u8,
     pub dmar_present: bool,
     pub dmar_unit_count: u8,
-    pub dmar_unit0_base: u64,
+    pub dmar_units: [BootDmarUnit; BOOT_ACPI_MAX_DRHD],
     pub srat_present: bool,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<BootAcpiSummary>() <= 256);
+};
 
 impl BootAcpiSummary {
     #[must_use]
@@ -289,9 +306,42 @@ impl BootAcpiSummary {
             mcfg_count: 0,
             dmar_present: false,
             dmar_unit_count: 0,
-            dmar_unit0_base: 0,
+            dmar_units: [BootDmarUnit {
+                register_base_phys: 0,
+                segment: 0,
+                flags: 0,
+                reserved: 0,
+            }; BOOT_ACPI_MAX_DRHD],
             srat_present: false,
         }
+    }
+
+    /// Physical MMIO register base of DRHD unit 0 (`0` if no DMAR unit is present).
+    #[must_use]
+    pub const fn dmar_unit0_base(&self) -> u64 {
+        self.dmar_units[0].register_base_phys
+    }
+
+    /// Resolve the owning DRHD MMIO register base for PCI `segment`: prefers a segment-matching
+    /// `INCLUDE_PCI_ALL` (`flags & 1 != 0`) unit, then any segment-matching unit, else unit 0.
+    /// Returns `0` when no DMAR unit is available.
+    #[must_use]
+    pub const fn resolve_dmar_base_for_segment(&self, segment: u16) -> u64 {
+        let mut base = 0u64;
+        let mut i = 0usize;
+        while i < BOOT_ACPI_MAX_DRHD && i < self.dmar_unit_count as usize {
+            let u = self.dmar_units[i];
+            if u.register_base_phys != 0 {
+                if u.segment == segment && (u.flags & 1) != 0 {
+                    return u.register_base_phys;
+                }
+                if base == 0 || u.segment == segment {
+                    base = u.register_base_phys;
+                }
+            }
+            i += 1;
+        }
+        base
     }
 }
 
@@ -351,7 +401,6 @@ fn parse_boot_sdt_inplace(report: &mut BootAcpiSummary, raw: &[u8]) {
     } else if sig == *ACPI_SIG_DMAR && raw.len() >= ACPI_SDT_HEADER_BYTES + 12 {
         let mut off = ACPI_SDT_HEADER_BYTES + 12;
         let mut units = 0u8;
-        let mut unit0_base = 0u64;
         while off + 4 <= raw.len() {
             let rlen = usize::from(read_u16_le(raw, off + 2));
             if rlen < 4 || off + rlen > raw.len() {
@@ -362,8 +411,13 @@ fn parse_boot_sdt_inplace(report: &mut BootAcpiSummary, raw: &[u8]) {
                 if base == 0 || !base.is_multiple_of(4096) {
                     return;
                 }
-                if units == 0 {
-                    unit0_base = base;
+                if (units as usize) < BOOT_ACPI_MAX_DRHD {
+                    report.dmar_units[units as usize] = BootDmarUnit {
+                        register_base_phys: base,
+                        segment: read_u16_le(raw, off + 6),
+                        flags: raw[off + 4],
+                        reserved: 0,
+                    };
                 }
                 units += 1;
             }
@@ -371,7 +425,6 @@ fn parse_boot_sdt_inplace(report: &mut BootAcpiSummary, raw: &[u8]) {
         }
         report.dmar_present = true;
         report.dmar_unit_count = units;
-        report.dmar_unit0_base = unit0_base;
         true
     } else if sig == *ACPI_SIG_SRAT {
         report.srat_present = true;

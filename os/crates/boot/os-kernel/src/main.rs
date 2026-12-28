@@ -263,7 +263,7 @@ mod baremetal_entry {
         let (boot_info, features) = verify_boot_and_cpu(boot_info_ptr);
 
         let boot_va = boot_info_ptr as u64;
-        let empty_acpi = BootAcpiSummary::empty();
+        static EMPTY_ACPI: BootAcpiSummary = BootAcpiSummary::empty();
         // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
         let acpi: &BootAcpiSummary = if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_ACPI_SUMMARY)
             != 0
@@ -272,7 +272,7 @@ mod baremetal_entry {
                 &*(boot_va.wrapping_add(KERN_BOOT_INFO_ACPI_SUMMARY_OFF) as *const BootAcpiSummary)
             }
         } else {
-            &empty_acpi
+            &EMPTY_ACPI
         };
         let lapic_phys =
             if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {
@@ -365,8 +365,8 @@ mod baremetal_entry {
             let blk_shm_hhdm = blkdrv_desc.map_or(0u64, |d| {
                 boot_info.hhdm_offset.wrapping_add(d.shm_portal_phys)
             });
-            let committed_pages = (u64::from(init_desc.shm_total_bytes) + u64::from(b))
-                .div_ceil(ABI_PAGE_BYTES as u64);
+            let committed_pages =
+                (u64::from(init_desc.shm_total_bytes) + u64::from(b) + 4095) >> 12;
             let disks_online = crate::drivers::vtd_blk::init_vtd_blk_authority(
                 boot_info.hhdm_offset,
                 blkdrv_desc.map_or(0, |d| d.page_table_root_phys),

@@ -757,6 +757,74 @@ pub fn proof_cancel_never_overrides_applied_or_unknown_receipt() {
     }
 }
 
+// 10d. NVMe doorbell stride, SQE encoder, and IsolatedBlockDomain geometry update preserve
+//      alignment, exact little-endian fields, and strict IOVA/LBA authorization bounds.
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_nvme_doorbell_sqe_and_domain_geometry() {
+    use os_abi::arch_port::IommuDomainId;
+    use os_abi::device_abi::DriverClassId;
+    use os_drv_block::nvme_spec::{
+        NVME_MIN_DMA_BYTES, NVME_REG_DBL_BASE, encode_nvme_sqe, nvme_doorbell_off,
+    };
+    use os_drv_block::{DriverBlockIoReq, IsolatedBlockDomain};
+
+    let qid: u16 = kani::any();
+    let dstrd: u8 = kani::any();
+    let opcode: u8 = kani::any();
+    let cid: u16 = kani::any();
+    let nsid: u32 = kani::any();
+    let prp1: u64 = kani::any();
+    let cdw10: u32 = kani::any();
+    let cdw11: u32 = kani::any();
+    let cdw12: u32 = kani::any();
+    kani::assume(qid <= 16 && dstrd <= 4);
+
+    let sq_db = nvme_doorbell_off(qid, false, dstrd);
+    let cq_db = nvme_doorbell_off(qid, true, dstrd);
+    assert!(sq_db >= NVME_REG_DBL_BASE);
+    assert_eq!(cq_db, sq_db + (4usize << dstrd));
+
+    let sqe = encode_nvme_sqe(opcode, cid, nsid, prp1, cdw10, cdw11, cdw12);
+    assert_eq!(sqe[0], opcode);
+    assert_eq!(u16::from_le_bytes([sqe[2], sqe[3]]), cid);
+    assert_eq!(u32::from_le_bytes([sqe[4], sqe[5], sqe[6], sqe[7]]), nsid);
+    assert_eq!(
+        u64::from_le_bytes([
+            sqe[24], sqe[25], sqe[26], sqe[27], sqe[28], sqe[29], sqe[30], sqe[31],
+        ]),
+        prp1
+    );
+
+    let sectors: u64 = kani::any();
+    let lba: u64 = kani::any();
+    kani::assume(sectors >= 2 && sectors <= 64);
+    let Ok(mut dom) =
+        IsolatedBlockDomain::<4>::new(DriverClassId::BLOCK, 1, IommuDomainId(1), 512, 1)
+    else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(
+        dom.grant_dma_window(0x1000_0000, NVME_MIN_DMA_BYTES as u64, true),
+        Ok(())
+    );
+    assert_eq!(dom.update_geometry(512, sectors), Ok(()));
+    let req = DriverBlockIoReq {
+        lba,
+        block_count: 1,
+        dma_iova: 0x1000_4000,
+        len_bytes: 512,
+        is_write: true,
+        fua_flush: false,
+    };
+    if lba < sectors {
+        assert!(dom.submit_block_io(&req).is_ok());
+    } else {
+        assert!(dom.submit_block_io(&req).is_err());
+    }
+}
+
 // 11. KernelJobQuotaTree blocks child quota escalation, Ring 2 -> Ring 1 spawn, and depth > 4.
 #[kani::proof]
 #[kani::unwind(10)]

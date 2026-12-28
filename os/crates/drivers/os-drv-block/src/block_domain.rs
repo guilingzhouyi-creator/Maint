@@ -86,6 +86,20 @@ impl<const MAX_WINS: usize> IsolatedBlockDomain<MAX_WINS> {
         self.device_uid
     }
 
+    /// Update hardware block geometry once controller probe (e.g. NVMe Identify Namespace) completes.
+    pub fn update_geometry(
+        &mut self,
+        block_size: u32,
+        total_blocks: u64,
+    ) -> Result<(), KernelErrorCode> {
+        if block_size < 512 || !block_size.is_power_of_two() || total_blocks == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        self.block_size = block_size;
+        self.total_blocks = total_blocks;
+        Ok(())
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn iommu_domain(&self) -> IommuDomainId {

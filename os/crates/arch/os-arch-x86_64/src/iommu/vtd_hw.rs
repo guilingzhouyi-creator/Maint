@@ -143,10 +143,10 @@ impl VtdHwController {
         }
         let root_frame = alloc_frame()?;
         zero_frame(hhdm_offset, root_frame)?;
-        self.domains.fill(DomainSlptSlot {
+        self.domains = [DomainSlptSlot {
             domain_id: 0,
             slpt_root_phys: 0,
-        });
+        }; MAX_DOMAINS];
         (
             self.hhdm_offset,
             self.drhd_va,
