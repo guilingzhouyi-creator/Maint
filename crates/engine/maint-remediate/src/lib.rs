@@ -7,6 +7,10 @@
 pub mod autogc;
 #[cfg(all(windows, feature = "full-scanners"))]
 pub mod clean;
+#[cfg(feature = "full-scanners")]
+pub mod cleanup_catalog;
+#[cfg(all(not(windows), feature = "full-scanners"))]
+pub use cleanup_catalog as clean;
 #[cfg(feature = "dedup")]
 pub mod dedup;
 #[cfg(windows)]

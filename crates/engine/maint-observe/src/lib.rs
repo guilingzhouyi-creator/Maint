@@ -6,16 +6,21 @@
 pub mod adapters;
 #[cfg(all(windows, feature = "full-scanners"))]
 pub mod audit;
+#[cfg(all(not(windows), feature = "full-scanners"))]
+#[path = "audit/portable.rs"]
+pub mod audit;
 #[cfg(all(windows, feature = "full-scanners"))]
 pub mod audit_findings;
 #[cfg(all(windows, feature = "full-scanners"))]
 pub mod autogc_scan;
-#[cfg(all(windows, feature = "full-scanners"))]
+#[cfg(feature = "full-scanners")]
 pub mod clean_catalog;
 #[cfg(windows)]
 pub mod compute_guard;
 #[cfg(feature = "sqlite-sessions")]
 pub mod context_telemetry;
+#[cfg(feature = "full-scanners")]
+pub mod dirty_zones;
 #[cfg(windows)]
 pub mod discovery;
 pub mod facade;
@@ -28,6 +33,8 @@ pub mod pool;
 pub mod probe_engine;
 #[cfg(all(windows, feature = "full-scanners"))]
 pub mod scan_zones;
+#[cfg(all(not(windows), feature = "full-scanners"))]
+pub use dirty_zones as scan_zones;
 pub mod session_lifecycle;
 pub mod signature_cache;
 pub mod storage_reclaim;

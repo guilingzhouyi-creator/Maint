@@ -8,7 +8,8 @@ mod stage_docs;
 mod stage_overlays;
 mod uac_exec;
 
-pub use exec::{resolve_repo_root, run_deploy};
+pub use crate::repo_root::resolve_repo_root;
+pub use exec::run_deploy;
 pub use releases::{run_releases_list, run_releases_show};
 pub use rollback::run_deploy_rollback;
 pub use stage::verify_clean_prod_binary_surface;

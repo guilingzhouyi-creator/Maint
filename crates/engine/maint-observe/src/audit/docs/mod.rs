@@ -3,6 +3,7 @@ mod checks;
 use maint_core::FastHashSet;
 use maint_core::config::{DocsContractCfg, NetworkConfig};
 use maint_core::error::Result;
+#[cfg(windows)]
 use maint_win32::filesystem_ntfs::{
     DirVisitSink, KernelDirScanOpts, KernelEntryRef, walk_kernel_tree_with,
 };
@@ -80,7 +81,7 @@ pub fn verify_docs_contract_with_jargon(
         }
     }
 
-    let targets = collect_doc_targets(setup_dir, main_dir);
+    let targets = collect_doc_targets(setup_dir, main_dir)?;
     if targets.is_empty() && contract.is_none() {
         return Ok(DocsVerifyReport {
             schema: 2,
@@ -125,11 +126,11 @@ pub fn verify_docs_contract_with_jargon(
     })
 }
 
-fn collect_doc_targets(
-    setup_dir: &Path,
-    main_dir: Option<&Path>,
-) -> Vec<(bool, PathBuf, PathBuf, String)> {
-    let mut targets: Vec<(bool, PathBuf, PathBuf, String)> = Vec::new();
+const MAX_DOC_DEPTH: usize = 4;
+type DocTarget = (bool, PathBuf, PathBuf, String);
+
+fn collect_doc_targets(setup_dir: &Path, main_dir: Option<&Path>) -> Result<Vec<DocTarget>> {
+    let mut targets: Vec<DocTarget> = Vec::new();
     for (idx, root) in [Some(setup_dir), main_dir].into_iter().enumerate() {
         let Some(root_dir) = root else { continue };
         let is_setup = idx == 0;
@@ -153,49 +154,86 @@ fn collect_doc_targets(
         }
         let docs_dir = root_dir.join(maint_core::config::catalog::DIR_DOCS);
         if docs_dir.is_dir() {
-            struct MdCollectSink {
-                out: std::sync::Mutex<Vec<PathBuf>>,
+            for p in markdown_files(&docs_dir)? {
+                let rel = p
+                    .strip_prefix(root_dir)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                targets.push((is_setup, root_dir.to_path_buf(), p, rel));
             }
-            impl DirVisitSink for MdCollectSink {
-                type Local = Vec<PathBuf>;
-                fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-                    let p = entry.full_path();
-                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
-                        local.push(p);
-                    }
-                }
-                fn merge(&self, locals: Vec<Self::Local>) {
-                    if let Ok(mut g) = self.out.lock() {
-                        for batch in locals {
-                            g.extend(batch);
-                        }
-                    }
-                }
+        }
+    }
+    Ok(targets)
+}
+
+#[cfg(windows)]
+fn markdown_files(docs_dir: &Path) -> Result<Vec<PathBuf>> {
+    if docs_dir.symlink_metadata()?.file_type().is_symlink() {
+        return Err(std::io::Error::other("documentation root is a symbolic link").into());
+    }
+    struct MdCollectSink {
+        out: std::sync::Mutex<Vec<PathBuf>>,
+    }
+    impl DirVisitSink for MdCollectSink {
+        type Local = Vec<PathBuf>;
+        fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+            let p = entry.full_path();
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                local.push(p);
             }
-            let sink = MdCollectSink {
-                out: std::sync::Mutex::new(Vec::new()),
-            };
-            walk_kernel_tree_with(
-                &docs_dir,
-                KernelDirScanOpts {
-                    max_depth: Some(4),
-                    ..Default::default()
-                },
-                1,
-                false,
-                &sink,
-            );
-            if let Ok(files) = sink.out.into_inner() {
-                for p in files {
-                    let rel = p
-                        .strip_prefix(root_dir)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    targets.push((is_setup, root_dir.to_path_buf(), p, rel));
+        }
+        fn merge(&self, locals: Vec<Self::Local>) {
+            if let Ok(mut g) = self.out.lock() {
+                for batch in locals {
+                    g.extend(batch);
                 }
             }
         }
     }
-    targets
+    let sink = MdCollectSink {
+        out: std::sync::Mutex::new(Vec::new()),
+    };
+    walk_kernel_tree_with(
+        docs_dir,
+        KernelDirScanOpts {
+            max_depth: Some(MAX_DOC_DEPTH),
+            ..Default::default()
+        },
+        1,
+        false,
+        &sink,
+    );
+    Ok(sink
+        .out
+        .into_inner()
+        .map_err(|_| std::io::Error::other("document scan lock poisoned"))?)
+}
+
+#[cfg(not(windows))]
+fn markdown_files(docs_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    if docs_dir.symlink_metadata()?.is_symlink() {
+        return Err(std::io::Error::other("documentation root is a symbolic link").into());
+    }
+    let mut pending = vec![(docs_dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() && depth < MAX_DOC_DEPTH {
+                pending.push((entry.path(), depth + 1));
+            } else if kind.is_file() {
+                let file_name = entry.file_name();
+                if Path::new(&file_name)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                {
+                    files.push(entry.path());
+                }
+            }
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
 }

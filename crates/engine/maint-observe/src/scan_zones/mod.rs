@@ -12,11 +12,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub use crate::dirty_zones::{ZONE_BIT_CACHES_BLINDSPOT, build_usn_dirty_zone_mask};
 pub use interleaved::{select_interleaved_zones, select_interleaved_zones_with_dirty};
-pub use selector::{
-    DynamicZoneSignals, ZONE_BIT_CACHES_BLINDSPOT, build_usn_dirty_zone_mask,
-    select_dynamic_zones_with_dirty_prefixes_and_volumes,
-};
+pub use selector::{DynamicZoneSignals, select_dynamic_zones_with_dirty_prefixes_and_volumes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ScanZone {

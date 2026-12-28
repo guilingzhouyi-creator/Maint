@@ -88,7 +88,18 @@ pub fn should_skip_repo_scan_dir(name: &str) -> bool {
 /// Platform-neutral hidden subprocess command routed through [`maint_core::ProcessSpawnPort`].
 #[must_use]
 pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let program = program.as_ref();
+    #[cfg(unix)]
+    let program = {
+        use maint_core::config::catalog::{EXE_GIT, EXE_RUSTC};
+        match program.to_str() {
+            Some(tool @ (EXE_GIT | EXE_RUSTC)) => {
+                std::ffi::OsStr::new(tool.trim_end_matches(".exe"))
+            }
+            _ => program,
+        }
+    };
     maint_core::platform_ports()
         .process_spawn
-        .command_hidden(program.as_ref())
+        .command_hidden(program)
 }

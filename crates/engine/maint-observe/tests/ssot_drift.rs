@@ -160,10 +160,6 @@ fn ssot_access_tier_thresholds_logging_and_catalog_constants_stay_aligned() {
         lp.resolved_uncompressed_log_warn_days(),
         catalog::DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS
     );
-    assert_eq!(
-        maint_win32::constants::MAX_HARDLINK_TRACK_IDS,
-        catalog::DEFAULT_MAX_HARDLINK_TRACK_IDS
-    );
     let _tasks = TasksCatalogCfg::default();
     assert!(!catalog::TASK_RUNTIME_GOVERNOR.is_empty());
     assert!(!catalog::EXE_REG.is_empty());
@@ -230,12 +226,19 @@ fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
     pol.registered_zones
         .push(maint_core::rules::RecognitionZoneSpec {
             id: ZONE_AI_AGENTS.to_owned(),
-            usn_watch_prefixes: vec![r"\.agent-store".to_owned()],
+            usn_watch_prefixes: vec!["   ".to_owned(), r" /.agent-store ".to_owned()],
             ..Default::default()
         });
     let os_mask = build_usn_dirty_zone_mask(&[r"C:\Windows\Temp\foo".to_owned()], &pol);
     let dev_mask = build_usn_dirty_zone_mask(&[r"R:\.bun\install\cache\foo".to_owned()], &pol);
     let ag_mask = build_usn_dirty_zone_mask(&[r"C:\Users\u\.agent-store\tmp".to_owned()], &pol);
+    let combined_mask = build_usn_dirty_zone_mask(
+        &[
+            r"C:\Users\u\unrelated".to_owned(),
+            r"C:\Users\u\.AGENT-STORE\cache".to_owned(),
+        ],
+        &pol,
+    );
     let blind_mask = build_usn_dirty_zone_mask(
         &["c:/users/u/appdata/local/app_cache/d3dscache".to_owned()],
         &pol,
@@ -243,6 +246,7 @@ fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
     assert_eq!(os_mask, 1);
     assert_eq!(dev_mask, 2);
     assert_eq!(ag_mask, 4);
+    assert_eq!(combined_mask, 4);
     assert_eq!(blind_mask, 8);
 }
 
@@ -297,4 +301,38 @@ fn safe_clean_categories_ssot_stays_consistent_with_clean_catalog() {
         safe_ids, declarative_safe_ids,
         "default_safe_clean_categories drifted from cleanable reversible_local rules"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn ssot_ntfs_hardlink_limit_matches_catalog() {
+    use maint_core::config::catalog;
+    assert_eq!(
+        maint_win32::constants::MAX_HARDLINK_TRACK_IDS,
+        catalog::DEFAULT_MAX_HARDLINK_TRACK_IDS
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_doc_scan_obeys_depth_and_does_not_follow_links()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir()?;
+    let docs = root.path().join("docs");
+    let nested = docs.join("a/b/c/d");
+    fs::create_dir_all(nested.join("e"))?;
+    fs::write(nested.join("visible.MD"), "# Visible")?;
+    fs::write(nested.join("e/hidden.md"), "# Too deep")?;
+    fs::write(root.path().join("outside.md"), "# Outside")?;
+    symlink(root.path().join("outside.md"), docs.join("linked.md"))?;
+    symlink(root.path(), docs.join("cycle"))?;
+    let report = maint_observe::audit::verify_docs_contract(root.path(), None)?;
+    assert_eq!(report.checked_files, 1);
+    assert!(report.checks.iter().any(|c| c.file.ends_with("visible.MD")));
+    let redirected = tempfile::tempdir()?;
+    symlink(&docs, redirected.path().join("docs"))?;
+    assert!(maint_observe::audit::verify_docs_contract(redirected.path(), None).is_err());
+    Ok(())
 }

@@ -22,8 +22,9 @@ fn escape_rc_str(s: &str) -> String {
 
 fn find_tool(candidates: &[&str], fixed_fallbacks: &[&str]) -> Option<PathBuf> {
     if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
-            for name in candidates {
+        let dirs: Vec<PathBuf> = env::split_paths(&paths).collect();
+        for name in candidates {
+            for dir in &dirs {
                 let cand = dir.join(name);
                 if cand.is_file() {
                     return Some(cand);
@@ -41,22 +42,24 @@ fn find_tool(candidates: &[&str], fixed_fallbacks: &[&str]) -> Option<PathBuf> {
 }
 
 fn try_compile_gnu(out_dir: &Path) -> bool {
+    let candidates = [
+        "x86_64-w64-mingw32-windres.exe",
+        "windres.exe",
+        "x86_64-w64-mingw32-windres",
+        "windres",
+    ];
     let mut fallbacks: Vec<String> = Vec::new();
     if let Ok(prefix) = env::var("MINGW_PREFIX") {
         let p = PathBuf::from(prefix).join("bin");
-        fallbacks.push(
-            p.join("x86_64-w64-mingw32-windres.exe")
-                .display()
-                .to_string(),
+        fallbacks.extend(
+            candidates
+                .iter()
+                .map(|name| p.join(name).display().to_string()),
         );
-        fallbacks.push(p.join("windres.exe").display().to_string());
     }
     fallbacks.push(r"C:\Program Files\mingw64\bin\windres.exe".to_owned());
     let fallback_refs: Vec<&str> = fallbacks.iter().map(String::as_str).collect();
-    let Some(windres) = find_tool(
-        &["x86_64-w64-mingw32-windres.exe", "windres.exe"],
-        &fallback_refs,
-    ) else {
+    let Some(windres) = find_tool(&candidates, &fallback_refs) else {
         return false;
     };
     let target_flag = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {

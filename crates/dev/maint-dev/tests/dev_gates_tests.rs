@@ -1034,3 +1034,35 @@ mod review_tests {
         assert!(md.contains("REV001_UNSAFE_SAFETY"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn portable_dev_gate_accepts_baseline_and_rejects_native_operations() -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use std::process::Command;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_maint-dev"))
+            .current_dir(&root)
+            .args(args)
+            .output()
+    };
+    let check = invoke(&["bench", "--check-baseline", "--format", "json"])?;
+    ensure!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout)?;
+    ensure!(report["ok"] == true, "baseline check failed: {report}");
+    for args in [
+        &["bench", "--sandbox-only"][..],
+        &["release", "--dry-run", "--keep-version"],
+    ] {
+        let denied = invoke(args)?;
+        ensure!(!denied.status.success(), "{args:?} unexpectedly succeeded");
+        let reason = String::from_utf8_lossy(&denied.stderr);
+        ensure!(reason.contains("require Windows"), "{args:?}: {reason}");
+    }
+    Ok(())
+}

@@ -13,10 +13,9 @@ use maint_core::AccessTier;
 use maint_core::config::catalog;
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::sync::read_json_no_bom;
-use maint_core::{MaintError, TempStageDir, find_repo_root_near};
+use maint_core::{TempStageDir, find_repo_root_near};
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
 
 /// Native single-bundle zero-test, zero-debug deployer replacing `deploy-prod.ps1`.
 pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
@@ -216,21 +215,4 @@ pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         plan,
         deploy_warnings,
     })
-}
-
-pub fn resolve_repo_root() -> anyhow::Result<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir()
-        && let Some(r) = find_repo_root_near(&cwd)
-    {
-        return Ok(r);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(r) = find_repo_root_near(&exe)
-    {
-        return Ok(r);
-    }
-    Err(
-        MaintError::InvalidConfig("cannot locate workspace Cargo.toml repository root".to_owned())
-            .into(),
-    )
 }

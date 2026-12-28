@@ -2,6 +2,7 @@ pub mod deploy {
     use super::super::uac_worker::{UacDoneReport, UacPlan};
     use super::super::unsupported_err;
     use super::super::verify::VerifyProdReport;
+    pub use crate::repo_root::resolve_repo_root;
     use maint_core::sync::{read_json_no_bom, read_utf8_no_bom};
     use maint_core::{HomePaths, SemVer3, parse_deployment_ledger};
     use serde::Serialize;

@@ -7,6 +7,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- The governance ledger rejects updates that change the session, principal or action of a live idempotency key. Rejected writes preserve the original receipt, session quotas and FIFO order.
+- MCP stdio and HTTP version errors now include the redacted requested version alongside the supported versions, bounded to 64 UTF-8 bytes (`...` suffix when truncated) and omitting blank values.
+- Windows documentation verification rejects symlinked `docs/` roots to match Unix behavior, and `winres_embed.rs` prioritizes tool candidate order over `PATH` directory order.
+
+### Changed
+- Added borrowed replay and write APIs (`lookup_ref`, `record_for_session_ref`, `record_ref`) for callers that retain their buffers. MCP dispatch reads the version without copying unrelated metadata.
+- Linux developers can run the portable review, compatibility and catalog checks. Native Windows benchmark execution and release operations remain platform-specific.
+- Optimized Unix markdown directory scans to avoid duplicate `PathBuf` allocations, hoisted `usn_watch_prefixes` normalization out of the dirty-zone matching loop, and removed the stale `clean.rs` entry from `.githooks/pre-commit`.
+
 ## [5.3.1] - 2026-12-27
 
 ### Fixed

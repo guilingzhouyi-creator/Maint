@@ -138,6 +138,14 @@ jobs:
           cargo test --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memcache-report
           cargo test --locked -p maint-ops -p maint-cli
 
+      - name: Check portable developer gates and catalog parity on Linux
+        run: |
+          cargo tree --locked -p maint-dev --edges normal | (! grep -E -q '(^| )(maint-win32|windows|windows-sys|winreg) ')
+          cargo clippy --locked -p maint-dev --features mimalloc-alloc --all-targets -- -D warnings
+          cargo test --locked -p maint-dev --test dev_gates_tests
+          cargo test --locked -p maint-observe --test ssot_drift
+          cargo test --locked -p maint-remediate --test ssot_remediate_drift
+
   msrv-and-feature-powerset:
     name: MSRV 1.89 & Feature Powerset Matrix
     needs: static-community-gates

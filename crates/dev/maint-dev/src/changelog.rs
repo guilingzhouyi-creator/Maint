@@ -19,6 +19,7 @@ use crate::version_bump::read_workspace_version;
 use maint_core::SemVer3;
 use maint_core::error::MaintError;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
+#[cfg(windows)]
 use maint_ops::deploy::detect_target_toolchain;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -390,7 +391,16 @@ pub fn run_changelog_report(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         })
-        .unwrap_or_else(|| detect_target_toolchain().to_owned());
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                detect_target_toolchain().to_owned()
+            }
+            #[cfg(not(windows))]
+            {
+                "unknown".to_owned()
+            }
+        });
 
     let dossier = ReleaseDossier {
         schema: 1,

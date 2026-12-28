@@ -222,9 +222,171 @@ fn stateless_protocol_headers_capabilities_and_error_codes_enforced() {
         dispatch_mcp_jsonrpc_with_ctx(&bad_ver_req, &mut backend, &mut ctx, "2026-12-19T00:00:00Z")
             .unwrap_or(Value::Null);
     assert_eq!(
+        bad_ver_resp.pointer("/error/data/requested"),
+        bad_ver_req.pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+    );
+    assert_eq!(
         bad_ver_resp.pointer("/error/code").and_then(Value::as_i64),
         Some(-32022)
     );
+}
+
+#[test]
+fn unsupported_version_error_truncates_utf8_and_redacts_requested() {
+    use maint_protocol::mcp_contract::rpc_error::build_mcp_validation_err;
+    let mut backend = StatelessTestBackend::new();
+    let mut ctx = ExecutionContext::enter(
+        None,
+        Some("t-ver-cap"),
+        None,
+        ExposurePolicy::default(),
+        None,
+    );
+    let ts = "2026-12-19T00:00:00Z";
+
+    let exact_64 = "v".repeat(64);
+    let exact_resp = dispatch_mcp_jsonrpc_with_ctx(
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "ping",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": exact_64 } }
+        }),
+        &mut backend,
+        &mut ctx,
+        ts,
+    )
+    .unwrap_or(Value::Null);
+    assert_eq!(
+        exact_resp
+            .pointer("/error/data/requested")
+            .and_then(Value::as_str),
+        Some(exact_64.as_str())
+    );
+
+    let long_ascii = "x".repeat(120);
+    let expected_ascii = format!("{}...", "x".repeat(64));
+    let long_resp = dispatch_mcp_jsonrpc_with_ctx(
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "ping",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": long_ascii } }
+        }),
+        &mut backend,
+        &mut ctx,
+        ts,
+    )
+    .unwrap_or(Value::Null);
+    assert_eq!(
+        long_resp
+            .pointer("/error/data/requested")
+            .and_then(Value::as_str),
+        Some(expected_ascii.as_str())
+    );
+    assert!(
+        long_resp
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.contains(&expected_ascii) && !m.contains(&long_ascii))
+    );
+
+    let long_cjk = "版".repeat(30);
+    let expected_cjk = format!("{}...", "版".repeat(21));
+    let cjk_resp = dispatch_mcp_jsonrpc_with_ctx(
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "ping",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": long_cjk } }
+        }),
+        &mut backend,
+        &mut ctx,
+        ts,
+    )
+    .unwrap_or(Value::Null);
+    assert_eq!(
+        cjk_resp
+            .pointer("/error/data/requested")
+            .and_then(Value::as_str),
+        Some(expected_cjk.as_str())
+    );
+
+    let secret_ver = format!("Bearer {} {}", "sk-test-token-123456", "p".repeat(80));
+    let secret_resp = dispatch_mcp_jsonrpc_with_ctx(
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "ping",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": secret_ver } }
+        }),
+        &mut backend,
+        &mut ctx,
+        ts,
+    )
+    .unwrap_or(Value::Null);
+    let reflected = secret_resp
+        .pointer("/error/data/requested")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(!reflected.contains("sk-test-token-123456"));
+    assert!(reflected.len() <= 67);
+
+    let blank = build_mcp_validation_err(json!(5), -32022, "bad ver", &ctx, Some("   "));
+    assert!(blank.pointer("/error/data/requested").is_none());
+}
+
+#[test]
+fn version_probe_preserves_metadata_normalization() {
+    use maint_protocol::mcp_contract::stateless::mcp_request_protocol_version;
+    for (value, expected) in [
+        (Value::Null, None),
+        (json!(42), None),
+        (json!({}), None),
+        (json!("   "), None),
+        (json!("  unsupported  "), Some("unsupported")),
+        (
+            json!(SUPPORTED_MCP_VERSIONS[0]),
+            Some(SUPPORTED_MCP_VERSIONS[0]),
+        ),
+    ] {
+        let req = json!({"params": {"_meta": {"io.modelcontextprotocol/protocolVersion": value}}});
+        assert_eq!(mcp_request_protocol_version(&req), expected);
+        assert_eq!(
+            extract_mcp_request_meta(&req).protocol_version.as_deref(),
+            expected
+        );
+    }
+    for req in [
+        json!({}),
+        json!({"params": []}),
+        json!({"params":{"_meta": false}}),
+    ] {
+        assert_eq!(mcp_request_protocol_version(&req), None);
+    }
+}
+
+#[test]
+fn version_checks_precede_tool_dispatch_and_preserve_client_metadata() {
+    let mut backend = StatelessTestBackend::new();
+    let mut ctx =
+        ExecutionContext::enter(None, Some("t-meta"), None, ExposurePolicy::default(), None);
+    let version = SUPPORTED_MCP_VERSIONS[0];
+    let mut req = json!({"jsonrpc":"2.0","id":"meta","method":"tools/call","params":{
+        "name": "inspect",
+        "requestState": "opaque",
+        "inputResponses":{"prompt":{"value":"ok"}},
+        "_meta":{
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientInfo": {"name":"test","version":"1"},
+            "io.modelcontextprotocol/clientCapabilities":{"sampling":{}},
+            "io.modelcontextprotocol/extensions":["example/test"],
+            "headers":{"mcpProtocolVersion":"mismatch"}
+        }
+    }});
+    let ts = "2026-12-19T00:00:00Z";
+    let denied =
+        dispatch_mcp_jsonrpc_with_ctx(&req, &mut backend, &mut ctx, ts).unwrap_or(Value::Null);
+    assert_eq!(denied.pointer("/error/code"), Some(&json!(-32020)));
+    assert!(denied.pointer("/error/data/requested").is_none());
+    assert!(backend.last_meta.is_none());
+
+    req["params"]["_meta"]["headers"]["mcpProtocolVersion"] = json!(version);
+    let ok = dispatch_mcp_jsonrpc_with_ctx(&req, &mut backend, &mut ctx, ts).unwrap_or(Value::Null);
+    assert!(ok.get("result").is_some());
+    assert_eq!(backend.last_meta, Some(extract_mcp_request_meta(&req)));
 }
 
 #[test]

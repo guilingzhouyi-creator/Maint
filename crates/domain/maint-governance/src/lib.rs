@@ -31,8 +31,9 @@ pub use ledger_io::{
 pub use maint_governance_core::{
     AccessTier, CompiledGovernancePolicy, GovernanceCompileViolation, GovernanceErrorCode,
     GovernancePolicyCompiler, GovernancePresetId, IdempotencyLedger, IdempotencyLookup,
-    KernelConsumedReceipt, SecurityGovernanceProfile, Severity, check_anti_downgrade,
-    check_anti_downgrade_compiled, compute_profile_fingerprint, scoped_idempotency_key,
+    IdempotencyLookupRef, KernelConsumedReceipt, SecurityGovernanceProfile, Severity,
+    check_anti_downgrade, check_anti_downgrade_compiled, compute_profile_fingerprint,
+    scoped_idempotency_key,
 };
 pub use merkle::{
     FlatMerkleTree, Hash32, IncrementalMerkleAcc, MerkleInclusionProof, MerkleProofStep,

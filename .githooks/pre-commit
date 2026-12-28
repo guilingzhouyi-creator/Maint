@@ -12,6 +12,12 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 cd "$REPO_ROOT"
 
+# The hook runs the host tool, even when Cargo cross-compiles for Windows.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) MAINT_DEV_NAME=maint-dev.exe ;;
+    *) MAINT_DEV_NAME=maint-dev ;;
+esac
+
 STAGED="$(git diff --cached --name-only --diff-filter=ACM || true)"
 if [ -z "$STAGED" ]; then
     exit 0
@@ -94,12 +100,12 @@ fi
 
 MD_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.md$' || true)"
 if [ -n "$MD_FILES" ]; then
-    if [ -x "$TARGET_DIR/release-dev/maint-dev.exe" ]; then
-        "$TARGET_DIR/release-dev/maint-dev.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
-    elif [ -x "$TARGET_DIR/release/maint.exe" ]; then
+    if [ -x "$TARGET_DIR/release-dev/$MAINT_DEV_NAME" ]; then
+        "$TARGET_DIR/release-dev/$MAINT_DEV_NAME" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
+    elif [ "$MAINT_DEV_NAME" = maint-dev.exe ] && [ -x "$TARGET_DIR/release/maint.exe" ]; then
         "$TARGET_DIR/release/maint.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
-    elif [ -x "$TARGET_DIR/debug/maint-dev.exe" ]; then
-        "$TARGET_DIR/debug/maint-dev.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
+    elif [ -x "$TARGET_DIR/debug/$MAINT_DEV_NAME" ]; then
+        "$TARGET_DIR/debug/$MAINT_DEV_NAME" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
     fi
 fi
 
@@ -174,16 +180,16 @@ if [ -n "$OS_BASELINE_STAGED" ]; then
 fi
 if [ -n "$CODE_OR_POLICY" ] || [ -n "$BASELINE_STAGED" ]; then
     MAINT_DEV_BIN=""
-    if [ -x "$TARGET_DIR/release-dev/maint-dev.exe" ]; then
-        MAINT_DEV_BIN="$TARGET_DIR/release-dev/maint-dev.exe"
-    elif [ -x "$TARGET_DIR/debug/maint-dev.exe" ]; then
-        MAINT_DEV_BIN="$TARGET_DIR/debug/maint-dev.exe"
+    if [ -x "$TARGET_DIR/release-dev/$MAINT_DEV_NAME" ]; then
+        MAINT_DEV_BIN="$TARGET_DIR/release-dev/$MAINT_DEV_NAME"
+    elif [ -x "$TARGET_DIR/debug/$MAINT_DEV_NAME" ]; then
+        MAINT_DEV_BIN="$TARGET_DIR/debug/$MAINT_DEV_NAME"
     elif [ "${MAINT_HOOK_AUTOBUILD:-1}" = "1" ]; then
-        echo "pre-commit: building maint-dev.exe for incremental compat/baseline gate..." >&2
+        echo "pre-commit: building $MAINT_DEV_NAME for incremental compat/baseline gate..." >&2
         cargo build --locked -p maint-dev --bin maint-dev
-        MAINT_DEV_BIN="$TARGET_DIR/debug/maint-dev.exe"
+        MAINT_DEV_BIN="$TARGET_DIR/debug/$MAINT_DEV_NAME"
     else
-        echo "pre-commit: maint-dev.exe missing and MAINT_HOOK_AUTOBUILD=0; run 'just build-dev' first." >&2
+        echo "pre-commit: $MAINT_DEV_NAME missing and MAINT_HOOK_AUTOBUILD=0; run 'just build-dev' first." >&2
         exit 1
     fi
 
@@ -196,7 +202,7 @@ if [ -n "$CODE_OR_POLICY" ] || [ -n "$BASELINE_STAGED" ]; then
 fi
 
 # 7. Fast SSOT drift & config-pointer contract check when rules, schemas, clean catalog, or policy pointers are staged
-SSOT_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(crates/engine/maint-observe/src/audit/rules\.rs$|crates/engine/maint-observe/src/clean_catalog/|crates/engine/maint-observe/tests/ssot_drift\.rs$|crates/engine/maint-remediate/src/clean\.rs$|crates/engine/maint-remediate/tests/ssot_remediate_drift\.rs$|crates/core/maint-primitives/|crates/domain/maint-core/src/config/|crates/domain/maint-data/|crates/domain/maint-governance/|crates/engine/maint-ops/src/config\.rs$|crates/dev/maint-dev/src/compat/)' || true)"
+SSOT_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(crates/engine/maint-observe/src/audit/rules\.rs$|crates/engine/maint-observe/src/clean_catalog/|crates/engine/maint-observe/tests/ssot_drift\.rs$|crates/engine/maint-remediate/src/clean/|crates/engine/maint-remediate/src/cleanup_catalog\.rs$|crates/engine/maint-remediate/tests/ssot_remediate_drift\.rs$|crates/core/maint-primitives/|crates/domain/maint-core/src/config/|crates/domain/maint-data/|crates/domain/maint-governance/|crates/engine/maint-ops/src/config\.rs$|crates/dev/maint-dev/src/compat/)' || true)"
 if [ -n "$SSOT_TOUCHED" ]; then
     cargo test -p maint-observe --test ssot_drift --quiet
     cargo test -p maint-remediate --test ssot_remediate_drift --quiet

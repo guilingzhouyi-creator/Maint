@@ -10,6 +10,7 @@ use std::path::PathBuf;
 #[must_use]
 pub fn build_host_path_env(policy: &Policy) -> HostPathEnv {
     let mut env = HostPathEnv::from_platform_ports(policy.resolved_dev_drive());
+    #[cfg(windows)]
     for (k, v) in crate::discovery::probe_tool_cache_paths() {
         env.tool_cache_paths.insert(k, v);
     }

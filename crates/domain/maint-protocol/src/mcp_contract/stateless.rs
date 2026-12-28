@@ -2,6 +2,7 @@
 //! client capability checks, async task helpers, and tamper-evident HMAC-SHA256 MRTR `requestState`.
 
 use super::SUPPORTED_MCP_VERSIONS;
+use super::rpc_error::sanitize_requested_mcp_version;
 use crate::strings::{
     ERROR_CODE_MCP_HEADER_MISMATCH, ERROR_CODE_MCP_MISSING_CAPABILITY,
     ERROR_CODE_MCP_UNSUPPORTED_VERSION, MCP_HEADER_METHOD, MCP_HEADER_NAME,
@@ -51,6 +52,21 @@ impl McpResultType {
     }
 }
 
+/// Borrow only the declared protocol version for transport and dispatch checks.
+/// This deliberately leaves capabilities, client info and input responses untouched.
+#[must_use]
+pub fn mcp_request_protocol_version(req: &Value) -> Option<&str> {
+    let meta = req.get("params")?.get("_meta")?.as_object()?;
+    protocol_version_from_meta(meta)
+}
+
+fn protocol_version_from_meta(meta: &serde_json::Map<String, Value>) -> Option<&str> {
+    meta.get(MCP_META_PROTOCOL_VERSION)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Extract self-describing protocol version, client info, capabilities, extensions from
 /// `params._meta["io.modelcontextprotocol/*"]`, plus MRTR `params.{requestState,inputResponses}`.
 #[must_use]
@@ -77,12 +93,7 @@ pub fn extract_mcp_request_meta(req: &Value) -> McpRequestMeta {
             ..Default::default()
         };
     };
-    let protocol_version = meta
-        .get(MCP_META_PROTOCOL_VERSION)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let protocol_version = protocol_version_from_meta(meta).map(str::to_owned);
     let client_info = meta.get(MCP_META_CLIENT_INFO).cloned();
     let capabilities = meta
         .get(MCP_META_CLIENT_CAPABILITIES)
@@ -128,10 +139,11 @@ pub fn validate_mcp_protocol_version(version: &str) -> std::result::Result<(), (
     if SUPPORTED_MCP_VERSIONS.contains(&trimmed) {
         Ok(())
     } else {
+        let displayed = sanitize_requested_mcp_version(trimmed).unwrap_or_default();
         Err((
             ERROR_CODE_MCP_UNSUPPORTED_VERSION,
             format!(
-                "unsupported MCP protocol version `{trimmed}` (supported: {})",
+                "unsupported MCP protocol version `{displayed}` (supported: {})",
                 SUPPORTED_MCP_VERSIONS.join(", ")
             ),
         ))
