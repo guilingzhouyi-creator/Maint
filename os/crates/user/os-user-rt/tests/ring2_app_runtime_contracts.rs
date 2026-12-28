@@ -380,16 +380,20 @@ fn surface_lease_sync_slot_excludes_ring1_l2_modal_pixels_from_ring2_blits() {
     };
     let mut l0_lease = SurfaceLease {
         surface_id: 1,
+        owner_gen: 1,
         owner_pid: 2,
+        z_tier: 0,
         occluder_count: 0,
         active: 1,
+        sub_order: 0,
+        reserved0: 0,
         clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: 1280,
             height: 720,
         },
-        occluders: [DirtyRect::default(); 4],
+        occluders: [DirtyRect::default(); os_abi::compositor_abi::SURFACE_LEASE_MAX_OCCLUDERS],
     };
     assert!(l0_lease.push_occluder(modal_card));
     let ep = slot.publish_leases(&[l0_lease], true);

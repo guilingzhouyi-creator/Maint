@@ -135,6 +135,7 @@ pub(crate) fn read_req_str(wire: &[u8], fid: u16) -> Result<&str, KernelErrorCod
     read_arg_str(wire, fid)?.ok_or(KernelErrorCode::InvalidField)
 }
 
+#[inline(never)]
 pub(crate) fn read_arg_bool(wire: &[u8], fid: u16) -> Result<Option<bool>, KernelErrorCode> {
     Ok(match find_wire_field(wire, fid)? {
         Some(IdlFieldValue::Bool(b)) => Some(b),

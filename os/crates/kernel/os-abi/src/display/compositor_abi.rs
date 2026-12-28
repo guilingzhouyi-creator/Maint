@@ -11,29 +11,99 @@ use crate::error::KernelErrorCode;
 pub use crate::init_proc_abi::{
     INIT_USER_FLAG_ALL, INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK, InitUserProcessDesc,
 };
+use crate::operation_abi::ProcessRealm;
 pub use crate::surface_lease::{
     SURFACE_LEASE_FLAG_ACTIVE, SURFACE_LEASE_FLAG_FOCUSED, SURFACE_LEASE_FLAG_WINDOW_LOCAL,
     SURFACE_LEASE_MAX_OCCLUDERS, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease, SurfaceLeaseSyncSlot,
     SurfaceLeaseTable, clip_rect_against_lease,
 };
 
-/// Compositor Z-layer hierarchy enforcing trusted approval non-occlusion.
+/// Strict 9-level monotonic compositor Z-order tier hierarchy (`0..=8`).
+/// System tiers (`3..=5`) strictly outrank all ordinary Ring 2 GUI apps (`1..=2`);
+/// `TrustedApprovalModal (7)` and `TrustedLockRescue (8)` are exclusive to `GovernanceControl`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CompositorLayerKind {
-    Layer0ClientFullscreen = 0,
-    Layer1FloatingPopover = 1,
-    Layer2TrustedApproval = 2,
+pub enum CompositorZTier {
+    DesktopBackdrop = 0,
+    AppNormalWindow = 1,
+    AppTransientPopover = 2,
+    SystemBarDock = 3,
+    SystemOverlayNotification = 4,
+    SystemPopup = 5,
+    SystemCursorPlane = 6,
+    TrustedApprovalModal = 7,
+    TrustedLockRescue = 8,
 }
 
-impl CompositorLayerKind {
+impl CompositorZTier {
     #[must_use]
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
-            0 => Some(Self::Layer0ClientFullscreen),
-            1 => Some(Self::Layer1FloatingPopover),
-            2 => Some(Self::Layer2TrustedApproval),
+            0 => Some(Self::DesktopBackdrop),
+            1 => Some(Self::AppNormalWindow),
+            2 => Some(Self::AppTransientPopover),
+            3 => Some(Self::SystemBarDock),
+            4 => Some(Self::SystemOverlayNotification),
+            5 => Some(Self::SystemPopup),
+            6 => Some(Self::SystemCursorPlane),
+            7 => Some(Self::TrustedApprovalModal),
+            8 => Some(Self::TrustedLockRescue),
             _ => None,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_app_tier(self) -> bool {
+        matches!(self, Self::AppNormalWindow | Self::AppTransientPopover)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_system_shell_tier(self) -> bool {
+        matches!(
+            self,
+            Self::SystemBarDock | Self::SystemOverlayNotification | Self::SystemPopup
+        )
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_system_or_higher(self) -> bool {
+        (self as u8) >= (Self::SystemBarDock as u8)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_trusted_tcb_tier(self) -> bool {
+        matches!(self, Self::TrustedApprovalModal | Self::TrustedLockRescue)
+    }
+
+    /// Strict least-privilege realm ownership check for compositor layer admission.
+    #[inline]
+    #[must_use]
+    pub const fn can_realm_own(self, realm: ProcessRealm, has_trusted_cap: bool) -> bool {
+        let rbit = 1u8 << (realm as u8);
+        const GOV: u64 = 1 << (ProcessRealm::GovernanceControl as u8);
+        const DAEMON: u64 = 1 << (ProcessRealm::SystemDaemon as u8);
+        const SESSION: u64 = 1 << (ProcessRealm::UserSession as u8);
+        const APP: u64 = 1 << (ProcessRealm::UserApplication as u8);
+        // 7-bit realm mask per tier packed into one u64 (9 * 7 = 63 bits, zero .rodata/bounds).
+        const PACKED_MASKS: u64 = (GOV | DAEMON | SESSION)
+            | ((GOV | DAEMON | SESSION | APP) << 7)
+            | ((GOV | DAEMON | SESSION | APP) << 14)
+            | ((GOV | DAEMON | SESSION) << 21)
+            | ((GOV | DAEMON | SESSION) << 28)
+            | ((GOV | DAEMON | SESSION) << 35)
+            | ((GOV | DAEMON) << 42)
+            | (GOV << 49)
+            | (GOV << 56);
+        let mask = ((PACKED_MASKS >> ((self as u8) * 7)) & 0x7F) as u8;
+        let allowed = (mask & rbit) != 0;
+        if self.is_trusted_tcb_tier() {
+            allowed && has_trusted_cap
+        } else {
+            allowed
         }
     }
 }
@@ -76,7 +146,9 @@ pub struct SurfaceLayerDesc {
     pub pixel_format: u16,
     pub flags: u16,
     pub generation: u64,
-    pub reserved0: u32,
+    pub sub_order: u8,
+    pub owner_realm: u8,
+    pub reserved0: u16,
     pub crc32c: u32,
 }
 
@@ -107,7 +179,9 @@ impl SurfaceLayerDesc {
             (self.pixel_format as u32) | ((self.flags as u32) << 16),
             self.generation as u32,
             (self.generation >> 32) as u32,
-            self.reserved0,
+            (self.sub_order as u32)
+                | ((self.owner_realm as u32) << 8)
+                | ((self.reserved0 as u32) << 16),
         ];
         h.write_u32_words(&w);
         h.finish()
@@ -128,9 +202,6 @@ impl SurfaceLayerDesc {
         if self.abi_version != ABI_VERSION {
             return Err(KernelErrorCode::UnsupportedVersion);
         }
-        if CompositorLayerKind::from_u8(self.z_layer).is_none() || self.visible > 1 {
-            return Err(KernelErrorCode::InvalidField);
-        }
         if (self.flags & !SURFACE_LAYER_FLAG_ALL) != 0 {
             return Err(KernelErrorCode::UnknownFlag);
         }
@@ -143,7 +214,9 @@ impl SurfaceLayerDesc {
         ) {
             return Err(KernelErrorCode::Unsupported);
         }
-        if self.surface_id == 0
+        if self.z_layer > CompositorZTier::TrustedLockRescue as u8
+            || self.visible > 1
+            || self.surface_id == 0
             || self.owner_domain_id == 0
             || self.width == 0
             || self.height == 0

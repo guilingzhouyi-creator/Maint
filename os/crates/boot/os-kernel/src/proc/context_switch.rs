@@ -171,6 +171,7 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
 }
 
 /// Publish installed Ring 0 + CPL3 slots into Domain A `KernelProcessTableSnapshot` and `rt[0..3]`.
+#[inline(never)]
 pub fn publish_process_table_snapshot(
     tick_seq: u64,
     blocked_mask: u64,

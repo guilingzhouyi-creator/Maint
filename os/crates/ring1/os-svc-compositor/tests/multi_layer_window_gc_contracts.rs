@@ -2,7 +2,7 @@
 //! subtraction, `WINDOW_LOCAL` flags, and `remove_layers_by_pid` exposed-damage zero-ghosting.
 
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    CompositorZTier, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SURFACE_LEASE_FLAG_WINDOW_LOCAL, SurfaceLayerDesc,
     SurfaceLease,
 };
@@ -14,7 +14,7 @@ use os_svc_compositor::LayerScene;
 fn make_layer(
     id: u32,
     dom: u32,
-    z: CompositorLayerKind,
+    z: CompositorZTier,
     rect: DirtyRect,
     flags: u16,
 ) -> SurfaceLayerDesc {
@@ -33,6 +33,8 @@ fn make_layer(
         pixel_format: UI_PIXEL_FMT_BGRX8888,
         flags,
         generation: 1,
+        sub_order: 0,
+        owner_realm: 0,
         reserved0: 0,
         crc32c: 0,
     }
@@ -47,14 +49,14 @@ fn desktop_layer0_occluded_by_windowed_console_layer1_and_exposed_on_close() {
     let desk = make_layer(
         1,
         u32::from(DOMAIN_CONSOLE),
-        CompositorLayerKind::Layer0ClientFullscreen,
+        CompositorZTier::DesktopBackdrop,
         lay.canvas_rect,
         SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     );
     let con = make_layer(
         2,
         u32::from(DOMAIN_CONSOLE),
-        CompositorLayerKind::Layer1FloatingPopover,
+        CompositorZTier::AppNormalWindow,
         lay.console_window_rect,
         0,
     );
@@ -89,7 +91,7 @@ fn desktop_layer0_occluded_by_windowed_console_layer1_and_exposed_on_close() {
     let modal = make_layer(
         99,
         u32::from(DOMAIN_GOV),
-        CompositorLayerKind::Layer2TrustedApproval,
+        CompositorZTier::TrustedApprovalModal,
         modal_rect,
         SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
     );

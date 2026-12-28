@@ -3,7 +3,7 @@
 
 use os_abi::codec::write_bytes;
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SURFACE_LEASE_SYNC_MAX_SLOTS,
+    CompositorZTier, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SURFACE_LEASE_SYNC_MAX_SLOTS,
     SurfaceLayerDesc, SurfaceLease,
 };
 use os_abi::constants::{DOMAIN_CONSOLE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES, UI_PIXEL_FMT_BGRX8888};
@@ -122,9 +122,9 @@ pub(crate) fn dispatch_portal_call(
                 let surf_pages = (call.args[1] >> 48) as u16;
                 let rect = unpack_rect(call.args[2]);
                 let z = if is_windowed {
-                    CompositorLayerKind::Layer1FloatingPopover
+                    CompositorZTier::AppNormalWindow
                 } else {
-                    CompositorLayerKind::Layer0ClientFullscreen
+                    CompositorZTier::DesktopBackdrop
                 };
                 let layer = SurfaceLayerDesc {
                     magic: 0,
@@ -141,6 +141,8 @@ pub(crate) fn dispatch_portal_call(
                     pixel_format: UI_PIXEL_FMT_BGRX8888,
                     flags: u16::from(!is_windowed) * SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
                     generation: u64::from(svc.active_write_gen),
+                    sub_order: 0,
+                    owner_realm: 0,
                     reserved0: 0,
                     crc32c: 0,
                 }

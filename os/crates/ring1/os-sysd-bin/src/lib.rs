@@ -16,7 +16,6 @@ pub use dispatch::dispatcher::DEFAULT_BOOT_WORKSPACES;
 pub use providers::{storage_query as storage_handlers, telemetry as query_providers};
 
 use os_abi::color_abi::ConsoleThemePreset;
-use os_abi::compositor_abi::{SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease};
 use os_abi::console_shm::{
     KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK, SYSD_WAKE_IDL_REQUEST,
     SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
@@ -83,8 +82,8 @@ pub struct SysdRuntimeState {
     pub proc_loop: ProcMgrLoop,
     pub dev_loop: DevMgrLoop,
     pub gov_loop: GovAuditLoop,
-    pub compositor: CompositorEngine<8>,
-    pub partitions: os_svc_compositor::CompositorPartitionTable<8>,
+    pub compositor: CompositorEngine<12>,
+    pub partitions: os_svc_compositor::CompositorPartitionTable<12>,
     pub animator: os_svc_compositor::AnimationScheduler<16>,
     pub frame_pacer: os_svc_compositor::FramePacer,
     pub color_pipeline: TrustedColorPipeline,
@@ -165,15 +164,18 @@ impl SysdRuntimeState {
         portal: &mut Ring1PortalView,
         modal_active: bool,
     ) {
-        let mut buf = [SurfaceLease::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS];
-        let n = self.compositor.export_surface_leases(&mut buf);
-        for lease in buf.iter_mut().take(n) {
-            if lease.owner_pid == DOMAIN_CONSOLE {
-                lease.owner_pid = RING2_CONSOLE_CLIENT_PID;
-            }
-        }
         portal.with_regions(|r| {
-            let _ = r.surface_leases.publish_leases(&buf[..n], modal_active);
+            let n = self
+                .compositor
+                .export_surface_leases(&mut r.surface_leases.leases);
+            let mut i = 0usize;
+            while i < n {
+                if r.surface_leases.leases[i].owner_pid == DOMAIN_CONSOLE {
+                    r.surface_leases.leases[i].owner_pid = RING2_CONSOLE_CLIENT_PID;
+                }
+                i += 1;
+            }
+            let _ = r.surface_leases.commit_published_leases(n, modal_active);
         });
     }
 

@@ -1979,9 +1979,13 @@ pub fn proof_seamless_statusbar_and_surface_lease_zero_oob() {
     };
     let lease = SurfaceLease {
         surface_id: 1,
+        owner_gen: 1,
         owner_pid: 2,
+        z_tier: 0,
         occluder_count: 1,
         active: 1,
+        sub_order: 0,
+        reserved0: 0,
         clip_rect: DirtyRect {
             x: 0,
             y: 0,
@@ -1990,6 +1994,7 @@ pub fn proof_seamless_statusbar_and_surface_lease_zero_oob() {
         },
         occluders: [
             occ,
+            DirtyRect::default(),
             DirtyRect::default(),
             DirtyRect::default(),
             DirtyRect::default(),

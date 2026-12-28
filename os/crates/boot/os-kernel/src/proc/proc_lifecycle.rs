@@ -310,7 +310,7 @@ fn spawn_from_image(
     } else {
         PortalPrivSpec::gui_client(priv_pages)
     };
-    let Ok((pml4, stack_top)) = spawn_user_image_vspace(
+    let spawned = spawn_user_image_vspace(
         hhdm,
         st.kernel_pml4_phys,
         sysd_pml4,
@@ -321,18 +321,19 @@ fn spawn_from_image(
         entry,
         &mut child_alloc,
         &mut sysd_pt_alloc,
-    ) else {
+    )
+    .ok()
+    .and_then(|(pml4, stack_top)| {
+        let instance_gen = st.exit_latch.arm_slot_generation(slot_idx)?;
+        if !is_daemon && !console_bridge::register_client_portal(pid, priv_hhdm_va) {
+            return None;
+        }
+        Some((pml4, stack_top, instance_gen))
+    });
+    let Some((pml4, stack_top, instance_gen)) = spawned else {
         let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
         return u64::MAX;
     };
-    let Some(instance_gen) = st.exit_latch.arm_slot_generation(slot_idx) else {
-        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
-        return u64::MAX;
-    };
-    if !is_daemon && !console_bridge::register_client_portal(pid, priv_hhdm_va) {
-        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
-        return u64::MAX;
-    }
     if !is_daemon {
         let client_va = priv_hhdm_va.wrapping_sub(CLIENT_PORTAL_PRIV_BASE_OFFSET);
         let wflags = MAILBOX_WIN_FLAG_FOCUSED

@@ -9,9 +9,10 @@
 
 use os_abi::async_abi::{AsyncEventKind, AsyncPriorityClass, AsyncSqe};
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CompositorLayerKind,
+    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CompositorZTier,
     ConsoleShmPortalHeader, INIT_USER_FLAG_INTERACTIVE, InitUserProcessDesc,
-    SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
+    SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SURFACE_LEASE_MAX_OCCLUDERS,
+    SurfaceLayerDesc, SurfaceLease, clip_rect_against_lease,
 };
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_IDL_BUF_BYTES, KERN_CONSOLE_SHM_IDL_REP_OFF,
@@ -268,7 +269,7 @@ pub fn proof_compositor_layer2_rejects_unprivileged_and_clips_all_client_damage(
     let base = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
-        z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
+        z_layer: CompositorZTier::TrustedApprovalModal as u8,
         visible: 1,
         surface_id: 2,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
@@ -280,6 +281,8 @@ pub fn proof_compositor_layer2_rejects_unprivileged_and_clips_all_client_damage(
         pixel_format: UI_PIXEL_FMT_BGRX8888,
         flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
         generation: 1,
+        sub_order: 0,
+        owner_realm: 0,
         reserved0: 0,
         crc32c: 0,
     }
@@ -311,6 +314,206 @@ pub fn proof_compositor_layer2_rejects_unprivileged_and_clips_all_client_damage(
         assert!(intersect_rect(out[i], occ).is_empty());
         i += 1;
     }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+// ALLOW_REASON: O(1) deterministic CRC32C stubs isolate M5-A 9-tier Z-order gradient, realm least-privilege, and zero-app-occlusion proofs.
+#[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub isolates M5-A 9-tier Z-order gradient, realm least-privilege, and zero-app-occlusion proofs.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
+pub fn proof_z_tier_strict_hierarchy_and_zero_app_occlusion() {
+    use os_abi::operation_abi::ProcessRealm;
+
+    // 1. Strict realm least-privilege: UserApplication can NEVER own system (>= 3) or trusted (>= 7) tiers.
+    let raw_tier: u8 = kani::any();
+    kani::assume(raw_tier <= 8);
+    let Some(tier) = CompositorZTier::from_u8(raw_tier) else {
+        assert!(false);
+        return;
+    };
+    if tier.is_system_or_higher() {
+        assert!(!tier.can_realm_own(ProcessRealm::UserApplication, true));
+    }
+    if tier.is_trusted_tcb_tier() {
+        assert!(!tier.can_realm_own(ProcessRealm::UserSession, true));
+        assert!(!tier.can_realm_own(ProcessRealm::SystemDaemon, true));
+        assert!(tier.can_realm_own(ProcessRealm::GovernanceControl, true));
+        assert!(!tier.can_realm_own(ProcessRealm::GovernanceControl, false));
+    }
+
+    // 2. Scene with AppNormalWindow (Tier 1), SystemBarDock (Tier 3), and SystemPopup (Tier 5):
+    // SystemPopup & SystemBarDock are NEVER occluded by AppNormalWindow, and AppNormalWindow is
+    // strictly clipped against both SystemPopup and SystemBarDock on any overlapping coordinate.
+    let mut scene: LayerScene<6> = LayerScene::new();
+    let app_rect = DirtyRect {
+        x: 128,
+        y: 75,
+        width: 1024,
+        height: 533,
+    };
+    let bar_rect = DirtyRect {
+        x: 0,
+        y: 684,
+        width: 1280,
+        height: 36,
+    };
+    let popup_rect = DirtyRect {
+        x: 10,
+        y: 546,
+        width: 240,
+        height: 128,
+    };
+    let mk = |sid: u32, z: CompositorZTier, r: DirtyRect, realm: ProcessRealm| {
+        SurfaceLayerDesc {
+            magic: 0,
+            abi_version: 0,
+            z_layer: z as u8,
+            visible: 1,
+            surface_id: sid,
+            owner_domain_id: u32::from(DOMAIN_CONSOLE),
+            clip_rect: r,
+            shm_va_or_phys: KERN_USER_CONSOLE_SHM_VA,
+            width: u32::from(r.width),
+            height: u32::from(r.height),
+            stride_pixels: u32::from(r.width),
+            pixel_format: UI_PIXEL_FMT_BGRX8888,
+            flags: 0,
+            generation: 1,
+            sub_order: 0,
+            owner_realm: realm as u8,
+            reserved0: 0,
+            crc32c: 0,
+        }
+        .seal()
+    };
+    // Escalation attempt by UserApplication to claim SystemPopup MUST fail closed.
+    assert_eq!(
+        scene.upsert_layer(mk(
+            99,
+            CompositorZTier::SystemPopup,
+            popup_rect,
+            ProcessRealm::UserApplication
+        )),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+    assert!(
+        scene
+            .upsert_layer_for_pid_gen(
+                mk(
+                    1,
+                    CompositorZTier::AppNormalWindow,
+                    app_rect,
+                    ProcessRealm::UserApplication
+                ),
+                16,
+                2,
+                true
+            )
+            .is_ok()
+    );
+    assert!(
+        scene
+            .upsert_layer_for_pid_gen(
+                mk(
+                    2,
+                    CompositorZTier::SystemBarDock,
+                    bar_rect,
+                    ProcessRealm::UserSession
+                ),
+                2,
+                1,
+                false
+            )
+            .is_ok()
+    );
+    assert!(
+        scene
+            .upsert_layer_for_pid_gen(
+                mk(
+                    3,
+                    CompositorZTier::SystemPopup,
+                    popup_rect,
+                    ProcessRealm::UserSession
+                ),
+                2,
+                1,
+                false
+            )
+            .is_ok()
+    );
+
+    let mut leases = [SurfaceLease::EMPTY; 4];
+    let n = scene.export_surface_leases(&mut leases);
+    assert_eq!(n, 3);
+    let mut app_lease = SurfaceLease::EMPTY;
+    let mut popup_lease = SurfaceLease::EMPTY;
+    let mut bar_lease = SurfaceLease::EMPTY;
+    let mut k = 0usize;
+    while k < n {
+        if leases[k].surface_id == 1 {
+            app_lease = leases[k];
+        } else if leases[k].surface_id == 2 {
+            bar_lease = leases[k];
+        } else if leases[k].surface_id == 3 {
+            popup_lease = leases[k];
+        }
+        k += 1;
+    }
+    assert_eq!(popup_lease.occluder_count, 0);
+    assert_eq!(bar_lease.occluder_count, 0);
+    assert!(app_lease.occluder_count >= 1);
+
+    // Every visible strip of AppNormalWindow MUST be strictly disjoint from SystemPopup!
+    let mut strips = [DirtyRect::ZERO; 8];
+    let sn = clip_rect_against_lease(&app_lease, 1280, 720, app_rect, &mut strips);
+    let mut si = 0usize;
+    while si < sn {
+        assert!(intersect_rect(strips[si], popup_rect).is_empty());
+        si += 1;
+    }
+
+    // Any symbolic point inside the overlap `(128..250, 546..608)` MUST hit SystemPopup (Tier 5).
+    let px: u16 = kani::any();
+    let py: u16 = kani::any();
+    kani::assume((128..250).contains(&px) && (546..608).contains(&py));
+    let Some(hit) = scene.hit_test_topmost(px, py) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(hit.z_tier, CompositorZTier::SystemPopup);
+    assert_eq!(hit.surface_id, 3);
+    assert_eq!(hit.owner_pid, 2);
+
+    // Conservative overflow: pushing > SURFACE_LEASE_MAX_OCCLUDERS never drops an intersecting rect.
+    let mut ov_lease = app_lease;
+    ov_lease.occluder_count = 0;
+    let mut oi = 0u16;
+    while oi < (SURFACE_LEASE_MAX_OCCLUDERS as u16) + 2 {
+        let r = DirtyRect {
+            x: 130 + oi * 10,
+            y: 80,
+            width: 8,
+            height: 8,
+        };
+        assert!(ov_lease.push_occluder(r));
+        oi += 1;
+    }
+    assert_eq!(
+        usize::from(ov_lease.occluder_count),
+        SURFACE_LEASE_MAX_OCCLUDERS
+    );
+    let last_r = DirtyRect {
+        x: 130 + ((SURFACE_LEASE_MAX_OCCLUDERS as u16) + 1) * 10,
+        y: 80,
+        width: 8,
+        height: 8,
+    };
+    let tail_occ = ov_lease.occluders[SURFACE_LEASE_MAX_OCCLUDERS - 1];
+    assert_eq!(intersect_rect(tail_occ, last_r), last_r);
 }
 
 #[kani::proof]

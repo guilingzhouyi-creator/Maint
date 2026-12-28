@@ -101,8 +101,10 @@ pub(crate) fn run_boot_block_persistence_probe(
     {
         log_blk_marker(BLKDRV_MARKER_PERSIST_RECOVER);
         let ok = if rep.recovered_records == 1 {
-            let mut saw = blk.submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None)
-                == Ok(SYSD_WAKE_DRIVER_FAULT);
+            let mut saw = blk
+                .submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None)
+                .ok()
+                == Some(SYSD_WAKE_DRIVER_FAULT);
             if saw {
                 saw = false;
                 while let Some(ev) = portal.poll_upcall_event() {

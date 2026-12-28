@@ -146,6 +146,8 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         return true;
     }
 
+    let caller_gen = st.exit_latch.slot_generation(st.active_slot);
+    let mut next_switch: Option<(usize, u64)> = None;
     match cop {
         ClosedSyscallOp::ClockRead => {
             // SAFETY: `RDTSC` is architecturally available on x86_64 with no memory side effects.
@@ -160,7 +162,12 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             );
         }
         ClosedSyscallOp::SurfaceCommitOp => {
-            frame.rax = console_bridge::handle_surface_commit(caller_pid, caller_realm, frame.rdi);
+            frame.rax = console_bridge::handle_surface_commit(
+                caller_pid,
+                caller_gen,
+                caller_realm,
+                frame.rdi,
+            );
         }
         ClosedSyscallOp::InputQueueOp => {
             if frame.rsi == u64::MAX {
@@ -180,7 +187,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                     && st.exit_latch.slot_generation(target_slot) == expected_gen
                 {
                     frame.rax = 0;
-                    st.switch_to_slot(frame, target_slot, WAKE_KEEP_RAX, percpu);
+                    next_switch = Some((target_slot, WAKE_KEEP_RAX));
                 } else {
                     frame.rax = u64::MAX;
                 }
@@ -211,7 +218,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 frame.rax = rc;
                 if rc == 0 {
                     let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::IPC);
-                    st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_IDL_REQUEST, percpu);
+                    next_switch = Some((SLOT_SYSD, SYSD_WAKE_IDL_REQUEST));
                 }
             } else {
                 frame.rax = u64::MAX;
@@ -238,7 +245,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 if let Some(target) = target {
                     waitset::clear_slot(target);
                     st.voluntary_yields = st.voluntary_yields.wrapping_add(1);
-                    st.switch_to_slot(frame, target, WAKE_KEEP_RAX, percpu);
+                    next_switch = Some((target, WAKE_KEEP_RAX));
                 } else {
                     const SYSD_WAIT: WaitInterestMask = WaitInterestMask::INPUT
                         .union(WaitInterestMask::IPC)
@@ -270,12 +277,13 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                     let _ = waitset::signal_slot(target, WaitInterestMask::DRIVER_IRQ);
                 }
                 let wake = if is_drv { 0 } else { SYSD_WAKE_DAEMON_REPLY };
-                st.switch_to_slot(frame, target, wake, percpu);
+                next_switch = Some((target, wake));
             }
             active => {
                 if (frame.rdi & KERN_WAIT_FLAG_COMMIT_DIRTY) != 0 {
                     let _ = console_bridge::handle_surface_commit(
                         caller_pid,
+                        caller_gen,
                         caller_realm,
                         u64::MAX & !os_abi::constants::SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY,
                     );
@@ -283,29 +291,32 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 maybe_log_watchdog_rerender(st);
                 if active != st.focused_user_slot && st.is_workload_runnable(st.focused_user_slot) {
                     frame.rax = 0;
-                    st.switch_to_slot(frame, st.focused_user_slot, WAKE_KEEP_RAX, percpu);
-                    return true;
-                }
-                const USER_WAIT: WaitInterestMask = WaitInterestMask::INPUT
-                    .union(WaitInterestMask::UPCALL)
-                    .union(WaitInterestMask::STORAGE_WATCH)
-                    .union(WaitInterestMask::TIMER);
-                let (pushed, outcome) = wait_and_account(st, active, USER_WAIT, true);
-                if active < MAX_CPL3_SLOTS {
-                    st.hot[active].slice_ticks = 0;
-                }
-                if outcome.reason == WaitWakeReason::UpcallReady
-                    || console_bridge::has_pending_ring1_work(true)
-                    || (pushed == 0 && outcome.reason == WaitWakeReason::TimerExpired)
-                {
-                    frame.rax = 0;
-                    st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
+                    next_switch = Some((st.focused_user_slot, WAKE_KEEP_RAX));
                 } else {
-                    frame.rax = pushed;
+                    const USER_WAIT: WaitInterestMask = WaitInterestMask::INPUT
+                        .union(WaitInterestMask::UPCALL)
+                        .union(WaitInterestMask::STORAGE_WATCH)
+                        .union(WaitInterestMask::TIMER);
+                    let (pushed, outcome) = wait_and_account(st, active, USER_WAIT, true);
+                    if active < MAX_CPL3_SLOTS {
+                        st.hot[active].slice_ticks = 0;
+                    }
+                    if outcome.reason == WaitWakeReason::UpcallReady
+                        || console_bridge::has_pending_ring1_work(true)
+                        || (pushed == 0 && outcome.reason == WaitWakeReason::TimerExpired)
+                    {
+                        frame.rax = 0;
+                        next_switch = Some((SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK));
+                    } else {
+                        frame.rax = pushed;
+                    }
                 }
             }
         },
         _ => frame.rax = u64::MAX,
+    }
+    if let Some((target, wake)) = next_switch {
+        st.switch_to_slot(frame, target, wake, percpu);
     }
     true
 }

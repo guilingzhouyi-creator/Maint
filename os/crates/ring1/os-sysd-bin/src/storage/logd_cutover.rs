@@ -152,7 +152,7 @@ impl SysdRuntimeState {
         }
         if res.is_ok() {
             *digest_out = digest;
-        } else if res == Err(u16::MAX) && fsm.old_writer_revoked {
+        } else if res.err() == Some(u16::MAX) && fsm.old_writer_revoked {
             let _ = fsm.record_fault();
             reap_daemon_slot(slot, dgen);
         }
@@ -206,8 +206,10 @@ impl SysdRuntimeState {
         let ok = self
             .rpc_daemon_simple(svc, DAEMON_OP_ACTIVATE_GEN, new_gen, &[])
             .is_ok()
-            && self.rpc_daemon_simple(svc, stale_probe_op, 1, stale_args)
-                == Err(KernelErrorCode::InvalidGeneration.as_u16());
+            && self
+                .rpc_daemon_simple(svc, stale_probe_op, 1, stale_args)
+                .err()
+                == Some(KernelErrorCode::InvalidGeneration.as_u16());
         ok.then_some(new_gen)
     }
 
@@ -271,7 +273,6 @@ impl SysdRuntimeState {
 
     /// Attempt 5-step single-writer runtime cutover to isolated `LOGD.ELF` if staged in `GEX2`.
     #[cold]
-    #[inline(never)]
     pub(crate) fn try_cutover_logd_boot(&mut self) -> bool {
         let Some((pid, slot, dgen)) = self.spawn_and_preflight_daemon(
             BOOT_IMAGE_ID_LOGD,
@@ -339,8 +340,6 @@ impl SysdRuntimeState {
     }
 
     /// Forward one `TRACE_V2` wire triple to isolated `LOGD.ELF` without blocking on faults.
-    #[cold]
-    #[inline(never)]
     pub(crate) fn forward_trace_v2_to_logd(&mut self, words: [u64; 3]) -> u32 {
         if self.logd_cutover.is_active_new_writer() {
             let g = self.logd_cutover.new_write_gen;

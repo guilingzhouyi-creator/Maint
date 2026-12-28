@@ -29,6 +29,11 @@ pub(crate) const TRACE_CODE_COMPD_OVERLAY_DENIED_OK: u16 = 0xD00B;
 const TRACE_CODE_COMPD_FAULT_NONBLOCK_OK: u16 = 0xD00C;
 
 impl SysdRuntimeState {
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn compd_simple(&mut self, op: u16, wg: u32, args: &[u64]) -> Result<[u64; 4], u16> {
+        self.rpc_daemon_simple(DAEMON_SERVICE_COMPD, op, wg, args)
+    }
+
     /// Attempt 5-step single-writer runtime cutover to isolated `COMPD.ELF` if staged in `GEX2`.
     #[cold]
     #[inline(never)]
@@ -38,6 +43,7 @@ impl SysdRuntimeState {
         hdr: &ConsoleShmPortalHeader,
         verify_fault_nonblock: bool,
     ) -> bool {
+        const CUR_A0: u64 = 4 | (2 << 16) | (1 << 32) | (2 << 40) | (2 << 48);
         let Some((pid, slot, dgen)) = self.spawn_and_preflight_daemon(
             BOOT_IMAGE_ID_COMPD,
             CutoverServiceKind::Compd,
@@ -50,6 +56,7 @@ impl SysdRuntimeState {
         let meta =
             u64::from(RING2_CONSOLE_CLIENT_PID) | (1u64 << 16) | (u64::from(surf_pages) << 48);
         let commit_args = [1u64, user_monotonic_ticks()];
+        let cur_a1 = u64::from(hdr.fb_width as u16) | (u64::from(hdr.fb_height as u16) << 16);
         let finished = self
             .run_daemon_cutover_steps(
                 DAEMON_SERVICE_COMPD,
@@ -59,54 +66,26 @@ impl SysdRuntimeState {
                 &commit_args,
             )
             .and_then(|new_gen| {
-                self.rpc_daemon_simple(
-                    DAEMON_SERVICE_COMPD,
+                self.compd_simple(
                     COMPD_OP_UPSERT_LAYER,
                     new_gen,
                     &[1, meta, pack_dirty_rect_u64(rect), hdr.portal_user_va],
                 )
                 .ok()?;
                 let exp = self
-                    .rpc_daemon_simple(
-                        DAEMON_SERVICE_COMPD,
-                        COMPD_OP_STEP_TICK_EXPORT_LEASES,
-                        new_gen,
-                        &[],
-                    )
+                    .compd_simple(COMPD_OP_STEP_TICK_EXPORT_LEASES, new_gen, &[])
                     .ok()?;
                 let com = self
-                    .rpc_daemon_simple(
-                        DAEMON_SERVICE_COMPD,
-                        COMPD_OP_COMMIT_FRAME,
-                        new_gen,
-                        &commit_args,
-                    )
+                    .compd_simple(COMPD_OP_COMMIT_FRAME, new_gen, &commit_args)
                     .ok()?;
                 let ov = self
-                    .rpc_daemon_simple(
-                        DAEMON_SERVICE_COMPD,
-                        COMPD_OP_PROBE_OVERLAY_DENIED,
-                        new_gen,
-                        &[],
-                    )
+                    .compd_simple(COMPD_OP_PROBE_OVERLAY_DENIED, new_gen, &[])
                     .ok()?;
-                let cur_a0 = (4u16 as u64)
-                    | ((2u16 as u64) << 16)
-                    | (1u64 << 32)
-                    | (2u64 << 40)
-                    | (2u64 << 48);
-                let cur_a1 =
-                    u64::from(hdr.fb_width as u16) | (u64::from(hdr.fb_height as u16) << 16);
                 let cmv = self
-                    .rpc_daemon_simple(
-                        DAEMON_SERVICE_COMPD,
-                        COMPD_OP_MOVE_CURSOR,
-                        new_gen,
-                        &[cur_a0, cur_a1],
-                    )
+                    .compd_simple(COMPD_OP_MOVE_CURSOR, new_gen, &[CUR_A0, cur_a1])
                     .ok()?;
                 let qr = self
-                    .rpc_daemon_simple(DAEMON_SERVICE_COMPD, COMPD_OP_QUERY_DIGEST, new_gen, &[])
+                    .compd_simple(COMPD_OP_QUERY_DIGEST, new_gen, &[])
                     .ok()?;
                 let (ep, pres, stale) = (com[1] as u32, com[2] as u32, qr[3] as u32);
                 if exp[1] < 1
@@ -154,7 +133,7 @@ impl SysdRuntimeState {
         if verify_fault_nonblock {
             let _ = sys_proc_terminate_slot(slot, 0);
             if self
-                .rpc_daemon_simple(DAEMON_SERVICE_COMPD, COMPD_OP_QUERY_DIGEST, new_gen, &[])
+                .compd_simple(COMPD_OP_QUERY_DIGEST, new_gen, &[])
                 .is_err()
                 && !self.compd_cutover.can_old_writer_commit()
                 && !self.compd_cutover.can_new_writer_commit()

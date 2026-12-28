@@ -247,7 +247,7 @@ pub fn rasterize_approval_card_overlay(
 
 /// Stateful compositor engine managing direct-blit fastpath and multi-layer clipping.
 #[derive(Debug, Clone)]
-pub struct CompositorEngine<const LAYERS: usize = 8> {
+pub struct CompositorEngine<const LAYERS: usize = 12> {
     scene: LayerScene<LAYERS>,
     stats: CompositorStatsSnapshot,
 }

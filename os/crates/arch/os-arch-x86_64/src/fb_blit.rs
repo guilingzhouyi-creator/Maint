@@ -107,6 +107,7 @@ pub fn flush_wc_write_buffers() {
 /// 4-byte-aligned writable linear framebuffer belonging exclusively to the display surface.
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
+#[cfg_attr(target_os = "none", inline(never))]
 // SAFETY: Caller guarantees `target` addresses a mapped writable PAT-WC linear framebuffer.
 pub unsafe fn blit_dirty_rect_wc_nofence(
     target: &WcBlitTarget,

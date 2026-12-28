@@ -196,6 +196,7 @@ pub(crate) const DOM_IDL: u8 = 17;
 pub(crate) const DOM_R1_INPUT: u8 = 18;
 pub(crate) const DOM_R0_INPUT: u8 = 19;
 
+#[inline(never)]
 pub(crate) fn dom_tag_str(tag: u8) -> &'static str {
     nth_pipe_key(
         "ring1.procmgr|ring1.devmgr|ring0.mm|boot.mm|ring1.gov|drv.display|ring2.console|ring0.bridge|ring0.sched|ring0.timer|ring1.async|ring1.comp|ring1.storage|ring0.tcb|ring1.session|ring1.desktop|ring1.tree|ring1.idl|ring1.input|ring0.input",

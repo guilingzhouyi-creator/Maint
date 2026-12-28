@@ -63,14 +63,12 @@ impl SysdRuntimeState {
         {
             if !self.begin_t2_approval_modal(
                 primary_portal,
+                hdr,
                 caller_slot,
                 caller_gen,
                 peer,
-                req.domain_id,
-                req.operation_id,
-                req.req_seq,
-                req.schema_fingerprint,
-                req.wire_args.get(..wire_len).unwrap_or(&[]),
+                &req,
+                wire_len,
                 status.policy_epoch.max(1),
             ) {
                 let ep = self.render_epoch;

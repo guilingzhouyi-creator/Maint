@@ -2,7 +2,7 @@
 
 use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_PATH_FG};
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    CompositorZTier, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
 };
 use os_abi::constants::{DOMAIN_CONSOLE, DOMAIN_GOV, UI_PIXEL_FMT_BGRX8888};
@@ -19,7 +19,7 @@ fn layer2_approval_mathematically_occludes_client_damage() {
     let l0 = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
-        z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
+        z_layer: CompositorZTier::DesktopBackdrop as u8,
         visible: 1,
         surface_id: 1,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
@@ -36,6 +36,8 @@ fn layer2_approval_mathematically_occludes_client_damage() {
         pixel_format: UI_PIXEL_FMT_BGRX8888,
         flags: SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
         generation: 1,
+        sub_order: 0,
+        owner_realm: 0,
         reserved0: 0,
         crc32c: 0,
     }
@@ -45,7 +47,7 @@ fn layer2_approval_mathematically_occludes_client_damage() {
 
     // Untrusted console domain without SURFACE_CAP_TRUSTED_OVERLAY CANNOT register Layer 2.
     let forged_l2 = SurfaceLayerDesc {
-        z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
+        z_layer: CompositorZTier::TrustedApprovalModal as u8,
         surface_id: 99,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
         flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
@@ -65,7 +67,7 @@ fn layer2_approval_mathematically_occludes_client_damage() {
         height: 160,
     };
     let trusted_l2 = SurfaceLayerDesc {
-        z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
+        z_layer: CompositorZTier::TrustedApprovalModal as u8,
         surface_id: 2,
         owner_domain_id: u32::from(DOMAIN_GOV),
         clip_rect: occ,
@@ -160,13 +162,13 @@ fn glyph_8x16_distinguishes_case_and_rasterizes_dirty_span_only() {
 #[test]
 fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
     use os_abi::compositor_abi::{
-        CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+        CompositorZTier, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
         SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
     };
     use os_abi::error::KernelErrorCode;
     use os_svc_compositor::{FocusLeaseTable, LayerScene};
 
-    let mk = |sid: u32, dom: u32, z: CompositorLayerKind, vis: u8, rect: DirtyRect, flags: u16| {
+    let mk = |sid: u32, dom: u32, z: CompositorZTier, vis: u8, rect: DirtyRect, flags: u16| {
         SurfaceLayerDesc {
             magic: 0,
             abi_version: 0,
@@ -182,6 +184,8 @@ fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
             pixel_format: UI_PIXEL_FMT_BGRX8888,
             flags,
             generation: 1,
+            sub_order: 0,
+            owner_realm: 0,
             reserved0: 0,
             crc32c: 0,
         }
@@ -210,7 +214,7 @@ fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
             .upsert_layer(mk(
                 1,
                 2,
-                CompositorLayerKind::Layer0ClientFullscreen,
+                CompositorZTier::DesktopBackdrop,
                 1,
                 full,
                 SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE
@@ -225,7 +229,7 @@ fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
             .upsert_layer(mk(
                 1,
                 2,
-                CompositorLayerKind::Layer0ClientFullscreen,
+                CompositorZTier::DesktopBackdrop,
                 0,
                 full,
                 SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE
@@ -240,7 +244,7 @@ fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
             .upsert_layer(mk(
                 1,
                 2,
-                CompositorLayerKind::Layer0ClientFullscreen,
+                CompositorZTier::DesktopBackdrop,
                 1,
                 full,
                 SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE
@@ -252,7 +256,7 @@ fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
             .upsert_layer(mk(
                 2,
                 1,
-                CompositorLayerKind::Layer2TrustedApproval,
+                CompositorZTier::TrustedApprovalModal,
                 1,
                 card,
                 SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY
@@ -263,7 +267,7 @@ fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
     assert_eq!(scene.active_trusted_approval_rect(), Some(card));
 
     // Removing L2 restores O(1) direct-blit eligibility.
-    assert_eq!(scene.remove_layer(2, 1), Ok(()));
+    assert_eq!(scene.remove_layer(2, 1), Ok(card));
     assert_eq!(scene.active_trusted_approval_rect(), None);
     assert!(scene.is_direct_blit_eligible());
 

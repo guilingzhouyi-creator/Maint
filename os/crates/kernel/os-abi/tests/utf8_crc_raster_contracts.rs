@@ -296,16 +296,20 @@ fn d4_idl_cell_display_width_surface_lease_mask_and_catalog_lcp() {
     assert!(leases.find_active_for_owner(2).is_none());
     let mk_lease = |sid: u32, pid: u16| SurfaceLease {
         surface_id: sid,
+        owner_gen: 1,
         owner_pid: pid,
+        z_tier: 0,
         occluder_count: 0,
         active: 1,
+        sub_order: 0,
+        reserved0: 0,
         clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: 640,
             height: 480,
         },
-        occluders: [DirtyRect::default(); 4],
+        occluders: [DirtyRect::default(); os_abi::compositor_abi::SURFACE_LEASE_MAX_OCCLUDERS],
     };
     assert_eq!(leases.install_lease(mk_lease(1, 2)), Ok(0));
     assert_eq!(leases.install_lease(mk_lease(2, 3)), Ok(1));

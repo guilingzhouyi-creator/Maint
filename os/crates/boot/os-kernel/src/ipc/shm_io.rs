@@ -102,13 +102,17 @@ pub const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
 }
 
 /// Blit up to `KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` rects staged at `KERN_CONSOLE_SHM_DIRTY_BATCH_OFF`
-/// in ONE Ring 0 entry (zero VRAM reads, PAT-WC writes, hardware `SurfaceLease` occluder clipping).
+/// in ONE Ring 0 entry (zero VRAM reads, PAT-WC writes, hardware multi-lease Z-order clipping).
+// ALLOW_REASON: bare-metal Ring 0 blit helper passes scalar lease slice and identity without heap wrappers.
+#[allow(clippy::too_many_arguments)]
 pub fn blit_dirty_batch_from_shm(
     portal_hhdm_va: u64,
     trusted_overlay_va: u64,
     hdr: &ConsoleShmPortalHeader,
     fb: &BootFramebufferDesc,
-    lease: Option<&SurfaceLease>,
+    leases: &[SurfaceLease],
+    caller_pid: u16,
+    caller_gen: u32,
     requested_count: u64,
 ) -> u64 {
     let (batch_va, src_va, src_len_u32) = if trusted_overlay_va != 0 {
@@ -141,58 +145,82 @@ pub fn blit_dirty_batch_from_shm(
     }
     // SAFETY: HHDM WB-RAM surface validated by `hdr.validate()` or Ring 1 overlay; PAT-WC `fb` validated at boot.
     let src_pixels = unsafe { core::slice::from_raw_parts(src_va as *const u32, src_len_u32) };
-    let (ox, oy) = match lease {
-        Some(l) if l.is_window_local() => (l.clip_rect.x, l.clip_rect.y),
-        _ => (0u16, 0u16),
-    };
-    let target = WcBlitTarget {
+    let (mut pid_has_lease, mut matched_mask) = (false, 0u8);
+    let max_l = leases.len().min(8);
+    let mut li = 0usize;
+    while li < max_l {
+        let l = &leases[li];
+        if l.is_active() && l.owner_pid == caller_pid {
+            pid_has_lease = true;
+            if l.matches_owner(caller_pid, caller_gen) {
+                matched_mask |= 1u8 << li;
+            }
+        }
+        li += 1;
+    }
+    // Stale generation reuse: PID has active leases owned by a newer generation -> fail closed.
+    if pid_has_lease && matched_mask == 0 {
+        return 0;
+    }
+    let mut target = WcBlitTarget {
         dst_fb_va: fb.virt_base,
         dst_len_bytes: fb.size_bytes as usize,
         dst_stride_px: fb.stride_pixels as usize,
         width_px: fb.width as usize,
         height_px: fb.height as usize,
         band_y_origin: usize::from(band_y_origin),
-        src_origin_x: usize::from(ox),
-        src_origin_y: usize::from(oy),
+        src_origin_x: 0,
+        src_origin_y: 0,
     };
     let mut total_px = 0u64;
     let mut err = false;
     let mut strips = [os_abi::display_abi::DirtyRect::default(); 8];
     let mut i = 0usize;
-    while i < n {
+    while i < n && !err {
         // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
-        let mut rect =
+        let raw_rect =
             unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).rects[i])) };
-        rect.x = rect.x.saturating_add(ox);
-        rect.y = rect.y.saturating_add(oy);
-        let strip_n = if let Some(l) = lease {
-            clip_rect_against_lease(l, fb.width as u16, fb.height as u16, rect, &mut strips)
-                .min(strips.len())
-        } else {
-            strips[0] = rect;
-            1
-        };
-        let mut si = 0usize;
-        while si < strip_n {
-            // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
-            match unsafe {
-                blit_dirty_rect_wc_nofence(
-                    &target,
-                    src_pixels,
-                    hdr.fb_stride_pixels as usize,
-                    strips[si],
-                )
-            } {
-                Ok(px) => total_px = total_px.wrapping_add(px as u64),
-                Err(_) => {
-                    err = true;
-                    break;
+        let mut m = if matched_mask == 0 { 1u8 } else { matched_mask };
+        while m != 0 && !err {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let strip_n = if matched_mask == 0 {
+                strips[0] = raw_rect;
+                1
+            } else {
+                let l = &leases[idx];
+                let (ox, oy) = if l.is_window_local() {
+                    (l.clip_rect.x, l.clip_rect.y)
+                } else {
+                    (0u16, 0u16)
+                };
+                target.src_origin_x = usize::from(ox);
+                target.src_origin_y = usize::from(oy);
+                let mut rect = raw_rect;
+                rect.x = rect.x.saturating_add(ox);
+                rect.y = rect.y.saturating_add(oy);
+                clip_rect_against_lease(l, fb.width as u16, fb.height as u16, rect, &mut strips)
+                    .min(strips.len())
+            };
+            let mut si = 0usize;
+            while si < strip_n {
+                // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
+                match unsafe {
+                    blit_dirty_rect_wc_nofence(
+                        &target,
+                        src_pixels,
+                        hdr.fb_stride_pixels as usize,
+                        strips[si],
+                    )
+                } {
+                    Ok(px) => total_px = total_px.wrapping_add(px as u64),
+                    Err(_) => {
+                        err = true;
+                        break;
+                    }
                 }
+                si += 1;
             }
-            si += 1;
-        }
-        if err {
-            break;
         }
         i += 1;
     }
