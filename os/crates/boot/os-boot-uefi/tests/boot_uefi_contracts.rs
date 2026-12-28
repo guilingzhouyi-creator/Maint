@@ -12,8 +12,10 @@ fn build_synthetic_elf64(entry: u64, seg_vaddr: u64, seg_flags: u32) -> [u8; 256
     buf[6] = 1; // EV_CURRENT
     buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
     buf[24..32].copy_from_slice(&entry.to_le_bytes());
     buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize = 64
     buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
     buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
     // Program header at offset 64: PT_LOAD
@@ -23,6 +25,7 @@ fn build_synthetic_elf64(entry: u64, seg_vaddr: u64, seg_flags: u32) -> [u8; 256
     buf[80..88].copy_from_slice(&seg_vaddr.to_le_bytes());
     buf[96..104].copy_from_slice(&64u64.to_le_bytes()); // p_filesz
     buf[104..112].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+    buf[112..120].copy_from_slice(&1u64.to_le_bytes()); // p_align = 1
     buf
 }
 
@@ -99,6 +102,64 @@ fn elf64_loader_enforces_higher_half_and_strict_wx() {
     let low_elf = build_synthetic_elf64(0xFFFF_FFFF_8000_0000, 0x0010_0000, ELF_PF_R | ELF_PF_X);
     assert_eq!(
         parse_and_validate_elf64(&low_elf),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+}
+
+#[test]
+fn elf64_strict_header_alignment_and_bss_entry_negative_vectors() {
+    let base = 0xFFFF_FFFF_8000_0000u64;
+    let valid = build_synthetic_elf64(base, base, ELF_PF_R | ELF_PF_X);
+    assert!(parse_and_validate_elf64(&valid).is_ok());
+
+    // 1. ET_DYN (3) rejected on fixed-address loader path.
+    let mut et_dyn = valid;
+    et_dyn[16..18].copy_from_slice(&3u16.to_le_bytes());
+    assert_eq!(
+        parse_and_validate_elf64(&et_dyn),
+        Err(KernelErrorCode::InvalidField)
+    );
+
+    // 2. Invalid e_version (0) and e_ehsize (< 64) rejected.
+    let mut bad_ver = valid;
+    bad_ver[20..24].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        parse_and_validate_elf64(&bad_ver),
+        Err(KernelErrorCode::InvalidField)
+    );
+    let mut bad_ehsize = valid;
+    bad_ehsize[52..54].copy_from_slice(&60u16.to_le_bytes());
+    assert_eq!(
+        parse_and_validate_elf64(&bad_ehsize),
+        Err(KernelErrorCode::InvalidField)
+    );
+
+    // 3. Full phentsize tail overrun rejected even when 56-byte prefix fits.
+    let mut bad_phent = valid;
+    bad_phent[54..56].copy_from_slice(&200u16.to_le_bytes()); // 64 + 200 = 264 > 256
+    assert_eq!(
+        parse_and_validate_elf64(&bad_phent),
+        Err(KernelErrorCode::InvalidLength)
+    );
+
+    // 4. Non-power-of-two p_align rejected; incongruent vaddr/p_offset mod p_align rejected.
+    let mut bad_align_np2 = valid;
+    bad_align_np2[112..120].copy_from_slice(&3000u64.to_le_bytes());
+    assert_eq!(
+        parse_and_validate_elf64(&bad_align_np2),
+        Err(KernelErrorCode::InvalidField)
+    );
+    let mut bad_align_mod = valid;
+    bad_align_mod[112..120].copy_from_slice(&4096u64.to_le_bytes()); // vaddr%4096=0 != p_offset%4096=128
+    assert_eq!(
+        parse_and_validate_elf64(&bad_align_mod),
+        Err(KernelErrorCode::InvalidField)
+    );
+
+    // 5. Entry point inside BSS zero-tail (`vaddr + filesz <= entry < vaddr + memsz`) rejected!
+    let bss_entry = build_synthetic_elf64(base + 64, base, ELF_PF_R | ELF_PF_X);
+    assert_eq!(
+        parse_and_validate_elf64(&bss_entry),
         Err(KernelErrorCode::PermissionDenied)
     );
 }

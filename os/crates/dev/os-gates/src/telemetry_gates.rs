@@ -177,6 +177,7 @@ pub(crate) fn check_no_blocking_modal_or_string_decision(
 /// - Enforces boot-time `boot_dev_mode` lockdown preventing `settings.set --profile dev` in Production Mode.
 pub(crate) fn check_dev_prod_isolation_strict(os_root: &Path, out: &mut Vec<GateViolation>) {
     let required_pairs: &[(&str, &str)] = &[
+        ("crates/user/os-user-rt/Cargo.toml", "default = []"),
         ("crates/user/os-user-rt/Cargo.toml", "dev-mode = []"),
         (
             "crates/ring1/os-sysd-bin/Cargo.toml",
@@ -211,6 +212,36 @@ pub(crate) fn check_dev_prod_isolation_strict(os_root: &Path, out: &mut Vec<Gate
                 file: rel.to_owned(),
                 line: 1,
                 message: format!("Missing required Dev/Prod isolation guard `{needle}`."),
+            });
+        }
+    }
+
+    // Enforce explicit `default-features = false` on `os-user-rt` in every CPL3 binary manifest
+    // so `--no-default-features` production builds can never silently inherit `os-user-rt/dev-mode`.
+    let cpl3_manifests: &[&str] = &[
+        "crates/ring1/os-sysd-bin/Cargo.toml",
+        "crates/ring1/os-storaged-bin/Cargo.toml",
+        "crates/ring1/os-logd-bin/Cargo.toml",
+        "crates/ring1/os-compd-bin/Cargo.toml",
+        "crates/ring2/os-console-bin/Cargo.toml",
+        "crates/ring2/os-desktop-bin/Cargo.toml",
+        "crates/ring2/os-explorer-bin/Cargo.toml",
+        "crates/drivers/os-blkdrv-bin/Cargo.toml",
+        "crates/drivers/os-inputdrv-bin/Cargo.toml",
+        "crates/drivers/os-gpudrv-bin/Cargo.toml",
+    ];
+    for &rel in cpl3_manifests {
+        let raw = fs::read_to_string(os_root.join(rel)).unwrap_or_default();
+        let has_isolated_dep = raw.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("os-user-rt") && trimmed.contains("default-features = false")
+        });
+        if !has_isolated_dep {
+            out.push(GateViolation {
+                code: "OS_DEV_PROD_ISOLATION_STRICT",
+                file: rel.to_owned(),
+                line: 1,
+                message: "CPL3 binary MUST declare `os-user-rt = { ..., default-features = false }` to guarantee zero `dev-mode` leakage into production builds.".to_owned(),
             });
         }
     }

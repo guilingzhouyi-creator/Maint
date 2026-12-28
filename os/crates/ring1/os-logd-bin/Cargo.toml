@@ -11,4 +11,4 @@ workspace = true
 
 [dependencies]
 os-abi = { workspace = true, features = ["compact-crc"] }
-os-user-rt = { workspace = true }
+os-user-rt = { workspace = true, default-features = false }

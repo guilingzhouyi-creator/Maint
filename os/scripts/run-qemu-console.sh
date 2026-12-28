@@ -57,6 +57,9 @@ stage_esp() {
     if [[ -f "${INPUTDRV_ELF}" ]]; then
         cp "${INPUTDRV_ELF}" "${esp_dir}/EFI/OS/INPUTDRV.ELF"
     fi
+    if [[ -f "${GPUDRV_ELF}" ]]; then
+        cp "${GPUDRV_ELF}" "${esp_dir}/EFI/OS/GPUDRV.ELF"
+    fi
     if [[ -f "${EXPLORER_ELF}" ]]; then
         cp "${EXPLORER_ELF}" "${esp_dir}/EFI/OS/EXPLORER.ELF"
     fi
