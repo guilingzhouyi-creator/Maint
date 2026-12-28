@@ -301,17 +301,14 @@ pub fn discover_platform_and_pcie(
                         | ((VIRTIO_SPEC_DEV_BLK_MODERN as u32) << 16);
                     const VBLK_TRN: u32 = (VIRTIO_SPEC_PCI_VENDOR_ID as u32)
                         | ((VIRTIO_SPEC_DEV_BLK_TRANSITIONAL as u32) << 16);
-                    let is_vblk = id == VBLK_MOD || id == VBLK_TRN;
-                    if virtio_blk_bdf.is_none() && is_vblk {
+                    let class_rev = ecam_bdf_u32(&win, bdf, 0x08);
+                    let is_blk = id == VBLK_MOD || id == VBLK_TRN || (class_rev >> 8) == 0x01_0802;
+                    if virtio_blk_bdf.is_none() && is_blk {
                         virtio_blk_bdf = Some(bdf);
                     }
                     let dflags = if acpi.dmar_present {
                         SVC_DEV_FLAG_IOMMU_PROTECTED
-                            | if is_vblk {
-                                SVC_DEV_FLAG_ACS_ISOLATED
-                            } else {
-                                0
-                            }
+                            | if is_blk { SVC_DEV_FLAG_ACS_ISOLATED } else { 0 }
                     } else {
                         0
                     };
@@ -321,7 +318,7 @@ pub fn discover_platform_and_pcie(
                         pack_hw_meta(BUS_KIND_PCIE_ECAM, seg.segment_group, irq, dflags),
                         u64::from(bdf),
                         id,
-                        ecam_bdf_u32(&win, bdf, 0x08),
+                        class_rev,
                         u64::from(ecam_bdf_u32(&win, bdf, 0x10) & !0xF),
                     );
                     let hdr_raw = ((ecam_bdf_u32(&win, bdf, 0x0C) >> 16) & 0xFF) as u8;
@@ -365,59 +362,70 @@ pub fn discover_platform_and_pcie(
     )
 }
 
-/// Extract Modern VirtIO 1.2 PCI BAR physical base + capability offsets `[common, notify, notify_mult, device]`.
+/// Extract Modern VirtIO 1.2 or NVMe PCIe BAR physical base and optional VirtIO capability
+/// offsets `[common, notify, notify_mult, device]` directly from validated ECAM `cfg_va`.
+/// Returns `(bar_phys, is_nvme)`.
 #[cold]
 #[inline(never)]
-pub fn find_virtio_blk_caps(ecam: &EcamReadWindow, bdf: u16, out: &mut [u32; 4]) -> Option<u64> {
-    let status = (ecam_bdf_u32(ecam, bdf, 0x04) >> 16) as u16;
-    if (status & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST) == 0 {
-        return None;
-    }
-    let mut ptr = (ecam_bdf_u32(ecam, bdf, 0x34) & 0xFC) as u16;
-    let (mut bar_idx, mut mask, mut hops) = (0xFFu8, 0u8, 0u8);
-    while ptr >= 0x40 && ptr <= 0xF0 && hops < 48 {
-        let w0 = ecam_bdf_u32(ecam, bdf, ptr);
-        let cap_id = (w0 & 0xFF) as u8;
-        let next = ((w0 >> 8) & 0xFC) as u16;
-        let cap_len = ((w0 >> 16) & 0xFF) as u8;
-        let cfg_type = (w0 >> 24) as u8;
-        if cap_id == os_abi::constants::PCI_SPEC_CAP_ID_VENDOR && cap_len >= 16 {
-            let bar = (ecam_bdf_u32(ecam, bdf, ptr + 4) & 0xFF) as u8;
-            let bar_off = ecam_bdf_u32(ecam, bdf, ptr + 8);
-            if cfg_type == 1 {
-                bar_idx = bar;
-                out[0] = bar_off;
-                mask |= 1;
-            } else if bar_idx == 0xFF || bar == bar_idx {
-                if cfg_type == 2 && cap_len >= 20 && ptr <= 0xEC {
-                    out[1] = bar_off;
-                    out[2] = ecam_bdf_u32(ecam, bdf, ptr + 16);
-                    mask |= 2;
-                } else if cfg_type == 4 {
-                    out[3] = bar_off;
-                    mask |= 4;
+pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> Option<(u64, bool)> {
+    // SAFETY: Caller guarantees `cfg_va` is a validated 4 KiB-aligned HHDM PCIe ECAM window.
+    let rd = |off: u16| -> u32 {
+        unsafe { core::ptr::read_volatile((cfg_va + u64::from(off)) as *const u32) }
+    };
+    let is_nvme = (rd(0x08) >> 8) == 0x01_0802;
+    let bar_idx = if is_nvme {
+        0u8
+    } else {
+        if ((rd(0x04) >> 16) as u16 & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST) == 0 {
+            return None;
+        }
+        let mut ptr = (rd(0x34) & 0xFC) as u16;
+        let (mut bar_idx, mut mask, mut hops) = (0xFFu8, 0u8, 0u8);
+        while ptr >= 0x40 && ptr <= 0xF0 && hops < 48 {
+            let w0 = rd(ptr);
+            let cap_id = (w0 & 0xFF) as u8;
+            let next = ((w0 >> 8) & 0xFC) as u16;
+            let cap_len = ((w0 >> 16) & 0xFF) as u8;
+            let cfg_type = (w0 >> 24) as u8;
+            if cap_id == os_abi::constants::PCI_SPEC_CAP_ID_VENDOR && cap_len >= 16 {
+                let bar = (rd(ptr + 4) & 0xFF) as u8;
+                let bar_off = rd(ptr + 8);
+                if cfg_type == 1 {
+                    bar_idx = bar;
+                    out[0] = bar_off;
+                    mask |= 1;
+                } else if bar_idx == 0xFF || bar == bar_idx {
+                    if cfg_type == 2 && cap_len >= 20 && ptr <= 0xEC {
+                        out[1] = bar_off;
+                        out[2] = rd(ptr + 16);
+                        mask |= 2;
+                    } else if cfg_type == 4 {
+                        out[3] = bar_off;
+                        mask |= 4;
+                    }
                 }
             }
+            if next == 0 || next == ptr {
+                break;
+            }
+            ptr = next;
+            hops += 1;
         }
-        if next == 0 || next == ptr {
-            break;
+        if mask != 0x7 || bar_idx >= 6 {
+            return None;
         }
-        ptr = next;
-        hops += 1;
-    }
-    if mask != 0x7 || bar_idx >= 6 {
-        return None;
-    }
+        bar_idx
+    };
     let bar_reg = 0x10u16 + u16::from(bar_idx) * 4;
-    let lo = ecam_bdf_u32(ecam, bdf, bar_reg);
+    let lo = rd(bar_reg);
     if (lo & 1) != 0 {
         return None;
     }
     let hi = if (lo & 0x6) == 0x4 && bar_idx < 5 {
-        ecam_bdf_u32(ecam, bdf, bar_reg + 4)
+        rd(bar_reg + 4)
     } else {
         0
     };
     let bar_phys = (u64::from(hi) << 32) | u64::from(lo & !0xF);
-    (bar_phys != 0 && bar_phys.is_multiple_of(4096)).then_some(bar_phys)
+    (bar_phys != 0 && (bar_phys & 0xFFF) == 0).then_some((bar_phys, is_nvme))
 }

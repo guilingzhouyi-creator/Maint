@@ -1152,3 +1152,58 @@ finally:
 PY
 python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M11}" --diagnose-hang --strict
 echo "[PASS] Mode 11 (200Hz PS/2 AA Shadowed Cursor + Zero-Ghosting GOP Proof + 3-Daemon Runtime Cutover exit=33)"
+
+# Mode 12: Real Intel VT-d (GCMD.TE) + Isolated CPL3 BLKDRV.ELF over PCIe NVMe (`-device nvme`)
+# Cold-Reboot NVMe Persistence (Boot #1 -> #2) + Injected #PF Containment & Auto-Restart (Boot #2 -> #3)
+ESP_M12="/tmp/nativeos-esp-ci-m12"
+DISK_M12="/tmp/nativeos-ci-m12-nvme.img"
+LOG_M12_1="/tmp/nativeos-ci-m12-boot1.log"
+LOG_M12_2="/tmp/nativeos-ci-m12-boot2.log"
+LOG_M12_3="/tmp/nativeos-ci-m12-boot3.log"
+rm -f "${DISK_M12}" "${LOG_M12_1}" "${LOG_M12_2}" "${LOG_M12_3}"
+truncate -s 16M "${DISK_M12}"
+
+run_nvme_boot() {
+    local boot_idx="$1"
+    local log_file="$2"
+    shift 2
+    stage_esp "${ESP_M12}" "SELFCHECK" "yes"
+    set +e
+    timeout 30 qemu-system-x86_64 \
+        -machine q35 -cpu max -m 256M -vga std -display none \
+        -device intel-iommu,caching-mode=on,intremap=off \
+        -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+        -drive format=raw,file="fat:rw:${ESP_M12}" \
+        -drive if=none,id=nv0,format=raw,file="${DISK_M12}" \
+        -device nvme,serial=gateos0,drive=nv0 \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -serial file:"${log_file}" \
+        -no-reboot
+    local rc=$?
+    set -e
+    echo "=== MODE 12 NVME BOOT #${boot_idx} SERIAL LOG (rc=${rc}) ==="
+    cat "${log_file}"
+    if [[ "${rc}" -ne 33 ]]; then
+        echo "FAIL: Mode 12 NVMe Boot #${boot_idx} expected exit 33, got ${rc}" >&2
+        exit 1
+    fi
+    for marker in \
+        "OS_BOOT_UEFI_BLKDRV_LOADED" \
+        "OS_KERNEL_ACPI_PCIE_OK" \
+        "OS_KERNEL_VTD_DENY_OK" \
+        "OS_KERNEL_VTD_DMA_ENFORCED_OK" \
+        "OS_KERNEL_BLKDRV_BOUND_OK" \
+        "OS_USER_CONSOLE_SELFCHECK_OK" \
+        "OS_KERNEL_LOOP_OK" \
+        "$@"; do
+        if ! grep -q "${marker}" "${log_file}"; then
+            echo "FAIL: Mode 12 NVMe Boot #${boot_idx} missing marker ${marker}" >&2
+            exit 1
+        fi
+    done
+}
+
+run_nvme_boot 1 "${LOG_M12_1}" "OS_BLK_PERSIST_WRITE_OK"
+run_nvme_boot 2 "${LOG_M12_2}" "OS_BLK_PERSIST_RECOVER_OK" "OS_KERNEL_DRIVER_FAULT_CONTAINED" "OS_SYSD_DRIVER_RESTART_OK"
+run_nvme_boot 3 "${LOG_M12_3}" "OS_BLK_PERSIST_RECOVER_OK" "OS_SYSD_DRIVER_RESTART_OK"
+echo "[PASS] Mode 12 (Real Intel VT-d + Isolated CPL3 BLKDRV.ELF PCIe NVMe Cold-Reboot Persistence + #PF Fault Containment + Auto-Restart exit=33)"

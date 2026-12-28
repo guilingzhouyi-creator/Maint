@@ -152,6 +152,25 @@ impl DmarInfo {
         dev: u8,
         func: u8,
     ) -> Option<u8> {
+        self.resolve_iommu_unit_with_bridge_path(segment, bus, dev, func, &[])
+    }
+
+    /// Resolve the owning VT-d DRHD unit for PCI `(segment, bus, dev, func)` with optional
+    /// upstream PCIe bridge path `(bus, dev, func)` ordered closest-bridge-first.
+    ///
+    /// Precedence (Intel VT-d Spec §8.3.1):
+    /// 1. Exact PCI Endpoint (`scope_type == 1`) or direct match on `(segment, bus, dev, func)`.
+    /// 2. Ancestor PCI Sub-hierarchy / Bridge (`scope_type == 2`) in `upstream_bridges`.
+    /// 3. Segment-local `INCLUDE_PCI_ALL` (`flags & 1 != 0`) DRHD unit.
+    #[must_use]
+    pub const fn resolve_iommu_unit_with_bridge_path(
+        &self,
+        segment: u16,
+        bus: u8,
+        dev: u8,
+        func: u8,
+        upstream_bridges: &[(u8, u8, u8)],
+    ) -> Option<u8> {
         let mut i = 0usize;
         while i < self.scope_count && i < self.scopes.len() {
             let sc = self.scopes[i];
@@ -159,6 +178,24 @@ impl DmarInfo {
                 return Some(sc.unit_idx);
             }
             i += 1;
+        }
+        let mut b = 0usize;
+        while b < upstream_bridges.len() {
+            let (bb, bd, bf) = upstream_bridges[b];
+            let mut s = 0usize;
+            while s < self.scope_count && s < self.scopes.len() {
+                let sc = self.scopes[s];
+                if sc.scope_type == 2
+                    && sc.segment == segment
+                    && sc.bus == bb
+                    && sc.dev == bd
+                    && sc.func == bf
+                {
+                    return Some(sc.unit_idx);
+                }
+                s += 1;
+            }
+            b += 1;
         }
         let mut u = 0usize;
         while u < self.unit_count && u < self.units.len() {

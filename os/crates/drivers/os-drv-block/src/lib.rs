@@ -14,6 +14,8 @@ pub mod block_domain;
 pub mod class_mgr;
 pub mod host_loop;
 pub mod io_request;
+pub mod nvme;
+pub mod nvme_spec;
 pub mod virtio_blk;
 pub mod virtio_spec;
 
@@ -21,6 +23,10 @@ pub use block_domain::{DriverBlockIoReq, IsolatedBlockDomain};
 pub use class_mgr::{BlockClassManager, default_block_match_rules};
 pub use host_loop::BlockDriverHost;
 pub use io_request::{IoRequestSlot, IoRequestTable};
+pub use nvme::NvmePciTransport;
+pub use nvme_spec::{
+    NVME_MIN_BAR_BYTES, NVME_MIN_DMA_BYTES, NVME_PCI_CLASS_CODE, NVME_QUEUE_DEPTH,
+};
 pub use virtio_blk::VirtioBlkModernTransport;
 pub use virtio_spec::{
     VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
