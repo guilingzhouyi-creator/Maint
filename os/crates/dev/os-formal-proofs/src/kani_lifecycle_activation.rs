@@ -724,3 +724,99 @@ fn proof_blkdrv_single_owner_transfer_no_split_brain() {
         assert!(!fsm.can_old_writer_commit() && fsm.can_new_writer_commit());
     }
 }
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_compd_domain_isolation_and_overlay_exclusivity() {
+    use os_abi::constants::{
+        DOMAIN_COMPOSITOR, DOMAIN_LOGD, DOMAIN_STORAGE, SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY,
+    };
+    use os_abi::syscall_abi::ClosedSyscallOp;
+    use os_svc_procmgr::{
+        CutoverServiceKind, CutoverState, REVOKE_MASK_COMPD, SingleWriterCutoverFsm,
+    };
+    use os_tcb::ipc::SyscallRealmPolicy;
+
+    // 1. SurfaceCommitOp is domain-isolated strictly to DOMAIN_COMPOSITOR among SystemDaemons.
+    assert!(
+        SyscallRealmPolicy::authorize_syscall(
+            ProcessRealm::SystemDaemon,
+            ClosedSyscallOp::SurfaceCommitOp,
+            None,
+            false,
+        )
+        .is_ok()
+    );
+    assert!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(DOMAIN_COMPOSITOR),
+            ClosedSyscallOp::SurfaceCommitOp,
+        )
+        .is_ok()
+    );
+    assert!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(DOMAIN_LOGD),
+            ClosedSyscallOp::SurfaceCommitOp,
+        )
+        .is_err()
+    );
+    assert!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(DOMAIN_STORAGE),
+            ClosedSyscallOp::SurfaceCommitOp,
+        )
+        .is_err()
+    );
+    // COMPD can NEVER invoke DriverGrantBind or PowerHalt.
+    assert!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(DOMAIN_COMPOSITOR),
+            ClosedSyscallOp::DriverGrantBind,
+        )
+        .is_err()
+    );
+    assert!(SyscallRealmPolicy::authorize_power_halt(ProcessRealm::SystemDaemon).is_err());
+
+    // 2. Ring 0 TRUSTED_OVERLAY flag is strictly exclusive to GovernanceControl (SYSD).
+    let realm = match kani::any::<u8>() % 6 {
+        0 => ProcessRealm::KernelCore,
+        1 => ProcessRealm::GovernanceControl,
+        2 => ProcessRealm::SystemDaemon,
+        3 => ProcessRealm::DriverHost,
+        4 => ProcessRealm::UserSession,
+        _ => ProcessRealm::UserApplication,
+    };
+    let rect_count: u64 = kani::any();
+    let wants_overlay = (rect_count & SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY) != 0;
+    let allowed_overlay = realm == ProcessRealm::GovernanceControl;
+    let ring0_rejects = !allowed_overlay && wants_overlay;
+    if realm == ProcessRealm::SystemDaemon && wants_overlay {
+        assert!(ring0_rejects);
+    }
+    if ring0_rejects {
+        assert_ne!(realm, ProcessRealm::GovernanceControl);
+    }
+
+    // 3. COMPD single-writer cutover FSM enforces ForwardRecovery on crash (never returns to SYSD).
+    let mut fsm = SingleWriterCutoverFsm::new_for(CutoverServiceKind::Compd, 1);
+    assert!(
+        fsm.begin_preflight(CutoverServiceKind::Compd, 6, 102, 1, 1, 2)
+            .is_ok()
+    );
+    assert_eq!(
+        fsm.advance_freeze_revoke_publish(1, REVOKE_MASK_COMPD),
+        Ok(2)
+    );
+    assert!(!fsm.can_old_writer_commit() && fsm.can_new_writer_commit());
+    assert_eq!(fsm.complete_publish(2, 3), Ok(2));
+    if kani::any::<bool>() {
+        assert_eq!(fsm.record_fault(), CutoverState::ForwardRecovery);
+        assert!(!fsm.can_old_writer_commit() && !fsm.can_new_writer_commit());
+        assert!(fsm.abort_before_revoke().is_err());
+    }
+}

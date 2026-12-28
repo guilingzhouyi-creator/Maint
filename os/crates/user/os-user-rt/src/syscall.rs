@@ -354,6 +354,20 @@ pub fn verify_ring2_escalation_denied() -> bool {
     focus_rc == u64::MAX && bind_rc == u64::MAX && halt_rc == u64::MAX
 }
 
+/// Isolated `SystemDaemon` negative self-check probe: verifies Ring 0 blocks non-`SYSD` callers
+/// from setting `SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY` (`returns u64::MAX` + `SecurityViolation`).
+#[must_use]
+pub fn verify_daemon_overlay_denied() -> bool {
+    raw_syscall5(
+        KERN_SYS_SURFACE_COMMIT_OP,
+        os_abi::constants::SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY | 1,
+        0,
+        0,
+        0,
+        0,
+    ) == u64::MAX
+}
+
 /// Sleep/pump Ring 0 input & tick loop when the zero-syscall `InputRing` is empty (24).
 #[inline]
 #[must_use]

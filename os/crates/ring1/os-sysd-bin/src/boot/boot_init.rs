@@ -90,5 +90,6 @@ pub(crate) fn init_sysd_boot(
         state.persisted_diag_count = dc;
         state.persisted_dag_count = gc;
     }
+    let _ = state.try_cutover_compd_boot(portal, hdr, selfcheck_mode);
     (selfcheck_mode, desktop_boot)
 }

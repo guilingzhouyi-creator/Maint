@@ -4,17 +4,24 @@
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `0` heap, `0 B` ELF `.data`:
 //! - Owns `CompositorEngine<8>`, `CompositorPartitionTable<8>`, `AnimationScheduler<16>`,
 //!   `FramePacer`, and `TrustedColorPipeline` in `.bss`.
-//! - Enforces Layer 2 trusted modal exclusivity, client surface lease export, and deterministic
-//!   Q16.16 animation batch stepping isolated from storage/procmgr logic.
+//! - Serves `SYSD.ELF` via the 16 KiB headless `DaemonServicePortal` (`GDM1`) with single-writer
+//!   generation gating (`active_write_gen`) and non-overlay `SurfaceCommitOp` epoch commits.
+//! - Layer 2 T2 human-approval overlay remains permanently exclusive to `SYSD.ELF`.
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+mod rpc;
+
+use os_abi::codec::write_bytes;
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLayerDesc, SurfaceLease};
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
-use os_abi::constants::FRAME_PACER_60HZ_US;
+use os_abi::constants::{FRAME_PACER_60HZ_US, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
+use os_abi::daemon_portal::{
+    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
+};
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::ports::{CompositorPartitionPort, SurfaceAppearancePort};
@@ -24,7 +31,10 @@ use os_svc_compositor::{
     AnimationScheduler, CompositorEngine, CompositorPartitionTable, FramePacer, PartitionKind,
     TrustedColorPipeline,
 };
-use os_user_rt::{StaticBssSlot, sys_exit_console, sys_wait_notify, user_monotonic_ticks};
+use os_user_rt::{
+    DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_surface_commit_batch,
+    sys_wait_notify, user_monotonic_ticks, verify_daemon_overlay_denied,
+};
 
 /// Compact 32-byte zero-heap health snapshot exported by [`CompositorDaemonService`].
 #[repr(C)]
@@ -41,6 +51,35 @@ pub struct CompositorDaemonDigest {
 
 const _: () = assert!(core::mem::size_of::<CompositorDaemonDigest>() == 32);
 
+impl CompositorDaemonDigest {
+    #[must_use]
+    pub const fn to_le_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let a = self.active_layers.to_le_bytes();
+        let c = self.compositor_caps.to_le_bytes();
+        let s = self.frames_submitted.to_le_bytes();
+        let p = self.frames_presented.to_le_bytes();
+        let t = self.service_ticks.to_le_bytes();
+        out[0] = a[0];
+        out[1] = a[1];
+        out[2] = self.modal_exclusive;
+        out[3] = self.reserved0;
+        let mut i = 0usize;
+        while i < 4 {
+            out[4 + i] = c[i];
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < 8 {
+            out[8 + j] = s[j];
+            out[16 + j] = p[j];
+            out[24 + j] = t[j];
+            j += 1;
+        }
+        out
+    }
+}
+
 /// Zero-`.data`, zero-heap Ring 1 Compositor & Animation Daemon state hosted in `.bss`.
 pub struct CompositorDaemonService {
     pub engine: CompositorEngine<8>,
@@ -48,6 +87,13 @@ pub struct CompositorDaemonService {
     pub animator: AnimationScheduler<16>,
     pub frame_pacer: FramePacer,
     pub color_pipeline: TrustedColorPipeline,
+    pub active_write_gen: u32,
+    pub frozen: bool,
+    pub last_req_seq: u32,
+    pub rejected_stale_gen: u32,
+    pub display_epoch: u32,
+    pub overlay_escalation_blocked: bool,
+    pub initialized: bool,
     pub service_ticks: u64,
 }
 
@@ -59,6 +105,13 @@ impl CompositorDaemonService {
         animator: AnimationScheduler::ZERO,
         frame_pacer: FramePacer::ZERO,
         color_pipeline: TrustedColorPipeline::ZERO,
+        active_write_gen: 0,
+        frozen: false,
+        last_req_seq: 0,
+        rejected_stale_gen: 0,
+        display_epoch: 0,
+        overlay_escalation_blocked: false,
+        initialized: false,
         service_ticks: 0,
     };
 
@@ -71,6 +124,28 @@ impl CompositorDaemonService {
         );
         self.color_pipeline
             .set_preset(ConsoleThemePreset::SlateDark);
+        self.initialized = true;
+    }
+
+    pub(crate) fn ensure_init(&mut self) {
+        if !self.initialized {
+            self.init_zeroed();
+        }
+    }
+
+    pub(crate) fn require_active_gen(
+        &mut self,
+        call_gen: u32,
+        allow_frozen: bool,
+    ) -> Result<(), KernelErrorCode> {
+        if self.active_write_gen == 0 || call_gen != self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        if self.frozen && !allow_frozen {
+            return Err(KernelErrorCode::BackpressureFull);
+        }
+        Ok(())
     }
 
     /// Upsert one client surface layer and its compositor partition entry.
@@ -144,6 +219,18 @@ impl CompositorDaemonService {
         self.engine.export_surface_leases(out)
     }
 
+    #[must_use]
+    pub const fn state_flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.active_write_gen != 0 {
+            f |= DAEMON_STATE_ACTIVE;
+        }
+        if self.frozen {
+            f |= DAEMON_STATE_FROZEN;
+        }
+        f
+    }
+
     /// Export a fixed 32-byte health & telemetry digest.
     #[must_use]
     pub fn health_digest(&self) -> CompositorDaemonDigest {
@@ -157,20 +244,63 @@ impl CompositorDaemonService {
             service_ticks: self.service_ticks,
         }
     }
+
+    /// Process one validated `DaemonCallFrame` on `COMPD`'s isolated 16 KiB `GDM1` portal.
+    pub fn handle_portal_call(
+        &mut self,
+        call: &DaemonCallFrame,
+        payload: &mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+        commit_fn: &mut dyn FnMut(u64) -> u64,
+        probe_overlay_denied_fn: &mut dyn FnMut() -> bool,
+        now_tick: u64,
+    ) -> DaemonReplyFrame {
+        rpc::dispatch_portal_call(
+            self,
+            call,
+            payload,
+            commit_fn,
+            probe_overlay_denied_fn,
+            now_tick,
+        )
+    }
 }
 
 static COMPD_STATE: StaticBssSlot<CompositorDaemonService> =
     StaticBssSlot::new(CompositorDaemonService::ZERO);
+static PORTAL_STAGE: StaticBssSlot<[u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]> =
+    StaticBssSlot::new([0; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
 
 /// Safe entry point executed by `_start(portal_va)` inside isolated Ring 1 CPL3 `COMPD.ELF`.
-pub fn run_compd(_portal_va: u64) -> ! {
+pub fn run_compd(portal_va: u64) -> ! {
+    let Ok(mut portal) = DaemonPortalServerView::from_user_va(portal_va) else {
+        sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
+    };
     let _ = COMPD_STATE.with_exclusive(|svc| {
-        svc.init_zeroed();
-        loop {
-            let _ = sys_wait_notify(1);
-            let now = user_monotonic_ticks();
-            let _ = svc.step_tick(now);
-        }
+        let _ = PORTAL_STAGE.with_exclusive(|stage| {
+            svc.init_zeroed();
+            let mut commit_fn = |frame_seq: u64| sys_surface_commit_batch(0, frame_seq);
+            let mut probe_ov = verify_daemon_overlay_denied;
+            loop {
+                let now = user_monotonic_ticks();
+                let call = portal.read_call();
+                let req_len = (call.payload_len as usize).min(stage.len());
+                if req_len > 0 {
+                    portal.with_regions(|r| {
+                        let _ = write_bytes(stage, 0, &r.payload[..req_len]);
+                    });
+                }
+                let rep = svc.handle_portal_call(&call, stage, &mut commit_fn, &mut probe_ov, now);
+                let rep_len = (rep.payload_len as usize).min(stage.len());
+                portal.with_regions(|r| {
+                    if rep_len > 0 {
+                        let _ = write_bytes(r.payload, 0, &stage[..rep_len]);
+                    }
+                    *r.reply = rep;
+                });
+                svc.service_ticks = svc.service_ticks.saturating_add(1);
+                let _ = sys_wait_notify(0);
+            }
+        });
     });
     sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
 }

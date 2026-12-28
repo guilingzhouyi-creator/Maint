@@ -33,7 +33,8 @@ impl SyscallRealmPolicy {
             | (1 << (ClosedSyscallOp::IrqAckWait as u32));
         const DAEMON_ALLOW: u32 = (1 << (ClosedSyscallOp::ClockRead as u32))
             | (1 << (ClosedSyscallOp::UserWaitNotify as u32))
-            | (1 << (ClosedSyscallOp::DriverGrantBind as u32));
+            | (1 << (ClosedSyscallOp::DriverGrantBind as u32))
+            | (1 << (ClosedSyscallOp::SurfaceCommitOp as u32));
         const R2_DENY: u32 = (1 << (ClosedSyscallOp::DriverGrantBind as u32))
             | (1 << (ClosedSyscallOp::DriverDmaControl as u32))
             | (1 << (ClosedSyscallOp::DeviceInventoryQuery as u32))

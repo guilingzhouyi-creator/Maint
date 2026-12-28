@@ -9,7 +9,10 @@ use os_abi::gpudrv_shm::{
 };
 use os_abi::ports::{GpuQueuePort, RenderBackendPort};
 use os_drv_accel::{MultiEngineGpuScheduler, VirtioGpu2dEncoder};
-use os_svc_compositor::{FramePaceDecision, FramePacer};
+use os_svc_compositor::{
+    FRAME_STAGE_FLUSH_ACKED, FRAME_STAGE_PRESENTED, FRAME_STAGE_RELEASED, FRAME_STAGE_SUBMITTED,
+    FramePaceDecision, FramePacer,
+};
 
 #[test]
 fn gpu_scheduler_enforces_acs_pasid_vram_quota_and_isolated_tdr() {
@@ -207,4 +210,27 @@ fn frame_pacer_coalesces_commits_and_culls_occluded_pixels() {
         }
     ));
     assert_eq!(pacer.frames_presented(), 1);
+
+    // 5-state external commit failure MUST retain pending damage (never false SleepClean).
+    pacer.record_commit_stages(FRAME_STAGE_SUBMITTED);
+    assert_eq!(pacer.frames_submitted(), 3);
+    assert_eq!(pacer.frames_flush_acked(), 1);
+    assert_eq!(pacer.frames_presented(), 1);
+    assert_eq!(pacer.failed_submits(), 1);
+    assert!(pacer.pending_commits() > 0);
+    assert_ne!(pacer.evaluate_tick(45), FramePaceDecision::SleepClean);
+
+    // Successful 5-state progression clears pending damage and advances all 5 counters cleanly.
+    pacer.record_commit_stages(
+        FRAME_STAGE_SUBMITTED
+            | FRAME_STAGE_FLUSH_ACKED
+            | FRAME_STAGE_PRESENTED
+            | FRAME_STAGE_RELEASED,
+    );
+    assert_eq!(pacer.frames_submitted(), 4);
+    assert_eq!(pacer.frames_flush_acked(), 2);
+    assert_eq!(pacer.frames_presented(), 2);
+    assert_eq!(pacer.buffers_released(), 2);
+    assert_eq!(pacer.pending_commits(), 0);
+    assert_eq!(pacer.evaluate_tick(46), FramePaceDecision::SleepClean);
 }
