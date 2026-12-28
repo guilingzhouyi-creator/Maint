@@ -195,22 +195,13 @@ pub(crate) fn rasterize_desktop_band(
         draw_quick_menu_band(view, ctx, s, &p);
     }
     if view.toast_len > 0 {
-        let bh = if view.bottom_bar_visible {
-            view.layout.bottom_bar_rect.height
-        } else {
-            0
-        };
-        let rect = crate::toast::compute_toast_rect(ctx.fb_width, ctx.fb_height, s, bh);
         crate::toast::draw_public_toast_band(
             &view.toast_msg,
             view.toast_len,
-            rect,
+            view.toast_rect(),
             ctx,
             s,
-            p.menu,
-            p.border,
-            p.accent,
-            p.fg,
+            &p,
         );
     }
     if view.focused && view.pointer.visible && !view.hw_cursor_active {

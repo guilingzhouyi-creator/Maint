@@ -96,7 +96,7 @@ impl SysdRuntimeState {
             self.session
                 .record_console_spawned(cidx, slot_idx, pid, instance_gen, windowed)
         };
-        if slot_idx > 1 && slot_idx < 16 {
+        if (1..16).contains(&slot_idx) {
             self.mapped_secondary_slots_mask |= 1u16 << slot_idx;
         }
         let domains = primary_portal
@@ -149,7 +149,10 @@ impl SysdRuntimeState {
     ) {
         let plan = self.session.plan_console_launch(mode);
         self.session.launch_in_progress = true;
-        self.session.quick_menu_open = false;
+        if self.session.quick_menu_open {
+            self.session.quick_menu_open = false;
+            let _ = self.sync_quick_menu_layer(portal, hdr, false);
+        }
         let (mut mode, mut err_code) = (0u8, 0u16);
         let mut pseq = 0u32;
         let (mut t_meta, mut t_pc, mut t_a, mut t_b) = (0u32, 0u32, 0u64, 0u64);

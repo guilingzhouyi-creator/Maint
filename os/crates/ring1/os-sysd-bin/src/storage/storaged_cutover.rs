@@ -103,6 +103,7 @@ impl SysdRuntimeState {
     }
 
     /// Persist a durable CoW object strictly through isolated `STORAGED.ELF` RPC.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn storaged_persist_object(
         &mut self,
         obj_id: u64,
@@ -125,6 +126,7 @@ impl SysdRuntimeState {
     }
 
     /// Read a CRC32C-verified CoW object strictly through isolated `STORAGED.ELF` RPC.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn storaged_read_object(&mut self, obj_id: u64, dst: &mut [u8]) -> Option<usize> {
         if !self.storaged_cutover.is_active_new_writer() {
             return None;
@@ -388,38 +390,53 @@ impl SysdRuntimeState {
             )
             .is_ok_and(|ack| ack >= 1);
         let wg_hi = u64::from(write_gen) << 32;
-        mnt[5] = digest ^ 1;
-        let bad_ok =
-            self.storaged_m9_status(wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT), &mnt, RO_PATH)
-                == KernelErrorCode::StalePolicyEpoch.as_u16();
+        let mnt_bad = [1u64, 100, 0, 1, RO_CRC, digest ^ 1];
         mnt[5] = digest;
-        let ok = io_ok
-            && set_ok
-            && audit_ok
-            && digest != 0
-            && bad_ok
-            && self
-                .storaged_read_object(SENTINEL_ID, &mut rbuf)
-                .is_some_and(|n| n == SENTINEL.len() && &rbuf[..n] == SENTINEL)
-            && self.storaged_m9_status(wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT), &mnt, RO_PATH)
-                == 0
-            && self.storaged_m9_status(
+        let ro_put = [SENTINEL_ID, SENTINEL_CRC, 1, 1];
+        let um_bad = [100u64, 1, 0, BAD_CRC];
+        let um_ok = [100u64, 1, 0, RO_CRC];
+        let checks: [(u64, &[u64], &[u8], u16); 5] = [
+            (
+                wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT),
+                &mnt_bad,
+                RO_PATH,
+                KernelErrorCode::StalePolicyEpoch.as_u16(),
+            ),
+            (
+                wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT),
+                &mnt,
+                RO_PATH,
+                0,
+            ),
+            (
                 wg_hi
                     | (u64::from(STORAGED_FLAG_REQUIRE_RW_MOUNT) << 16)
                     | u64::from(STORAGED_OP_PERSIST_JOURNAL),
-                &[SENTINEL_ID, SENTINEL_CRC, 1, 1],
+                &ro_put,
                 SENTINEL,
-            ) == KernelErrorCode::PermissionDenied.as_u16()
-            && self.storaged_m9_status(
+                KernelErrorCode::PermissionDenied.as_u16(),
+            ),
+            (
                 wg_hi | u64::from(STORAGED_OP_UNMOUNT),
-                &[100, 1, 0, BAD_CRC],
+                &um_bad,
                 BAD_PATH,
-            ) == KernelErrorCode::ResourceNotFound.as_u16()
-            && self.storaged_m9_status(
-                wg_hi | u64::from(STORAGED_OP_UNMOUNT),
-                &[100, 1, 0, RO_CRC],
-                RO_PATH,
-            ) == 0;
+                KernelErrorCode::ResourceNotFound.as_u16(),
+            ),
+            (wg_hi | u64::from(STORAGED_OP_UNMOUNT), &um_ok, RO_PATH, 0),
+        ];
+        let mut ok = io_ok
+            && set_ok
+            && audit_ok
+            && digest != 0
+            && self
+                .storaged_read_object(SENTINEL_ID, &mut rbuf)
+                .is_some_and(|n| n == SENTINEL.len() && &rbuf[..n] == SENTINEL);
+        let mut ci = 0usize;
+        while ok && ci < checks.len() {
+            let (op_fl, args, pay, exp) = checks[ci];
+            ok = self.storaged_m9_status(op_fl, args, pay) == exp;
+            ci += 1;
+        }
         if ok {
             self.emit_daemon_trace(
                 pid,

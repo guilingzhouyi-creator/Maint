@@ -196,7 +196,7 @@ impl SysdRuntimeState {
         slot_idx: u16,
         scratch: &'a mut Option<Ring1PortalView>,
     ) -> Option<&'a mut Ring1PortalView> {
-        if slot_idx == 1 {
+        if slot_idx == 1 && (self.mapped_secondary_slots_mask & (1u16 << 1)) == 0 {
             return Some(primary);
         }
         if slot_idx >= 16 || (self.mapped_secondary_slots_mask & (1u16 << slot_idx)) == 0 {

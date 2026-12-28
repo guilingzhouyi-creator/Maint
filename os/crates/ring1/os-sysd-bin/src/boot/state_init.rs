@@ -217,15 +217,27 @@ impl SysdRuntimeState {
         self.render_epoch = 1;
         self.focus_gen = 1;
         self.nonce_counter = 1;
-        self.logd_cutover.service_kind = os_svc_procmgr::CutoverServiceKind::Logd as u8;
-        self.logd_cutover.required_revoke_mask = os_svc_procmgr::REVOKE_MASK_LOGD;
-        self.logd_cutover.old_write_gen = 1;
-        self.storaged_cutover.service_kind = os_svc_procmgr::CutoverServiceKind::Storaged as u8;
-        self.storaged_cutover.required_revoke_mask = os_svc_procmgr::REVOKE_MASK_STORAGED;
-        self.storaged_cutover.old_write_gen = 1;
-        self.compd_cutover.service_kind = os_svc_procmgr::CutoverServiceKind::Compd as u8;
-        self.compd_cutover.required_revoke_mask = os_svc_procmgr::REVOKE_MASK_COMPD;
-        self.compd_cutover.old_write_gen = 1;
+        for (fsm, kind, mask) in [
+            (
+                &mut self.logd_cutover,
+                os_svc_procmgr::CutoverServiceKind::Logd,
+                os_svc_procmgr::REVOKE_MASK_LOGD,
+            ),
+            (
+                &mut self.storaged_cutover,
+                os_svc_procmgr::CutoverServiceKind::Storaged,
+                os_svc_procmgr::REVOKE_MASK_STORAGED,
+            ),
+            (
+                &mut self.compd_cutover,
+                os_svc_procmgr::CutoverServiceKind::Compd,
+                os_svc_procmgr::REVOKE_MASK_COMPD,
+            ),
+        ] {
+            fsm.service_kind = kind as u8;
+            fsm.required_revoke_mask = mask;
+            fsm.old_write_gen = 1;
+        }
         self.config.init_defaults();
         self.frame_pacer =
             os_svc_compositor::FramePacer::new(os_abi::constants::FRAME_PACER_60HZ_US);

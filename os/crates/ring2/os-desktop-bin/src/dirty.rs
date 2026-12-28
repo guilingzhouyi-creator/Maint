@@ -14,7 +14,7 @@ pub struct DirtyRectSet<const N: usize = 4> {
     len: u8,
 }
 
-#[cfg_attr(target_os = "none", inline(never))]
+#[inline]
 fn rect_union_local(a: DirtyRect, b: DirtyRect) -> DirtyRect {
     let x0 = a.x.min(b.x);
     let y0 = a.y.min(b.y);
@@ -118,12 +118,15 @@ impl<const N: usize> DirtyRectSet<N> {
         }
         let mut min_y0 = fb_height;
         let mut max_y1 = 0u16;
-        for &r in &self.rects[..len] {
+        let mut i = 0usize;
+        while i < len {
+            let r = self.rects[i];
             let y1 = r.y.saturating_add(r.height).min(fb_height);
             if y1 > after_y {
                 min_y0 = min_y0.min(r.y.max(after_y));
                 max_y1 = max_y1.max(y1);
             }
+            i += 1;
         }
         (min_y0 < max_y1).then(|| (min_y0, band_h.min(max_y1 - min_y0)))
     }
@@ -140,16 +143,15 @@ impl<const N: usize> DirtyRectSet<N> {
         let len = usize::from(self.len).min(N);
         let band_y1 = band_y0.saturating_add(band_h);
         let mut written = 0usize;
-        for &r in &self.rects[..len] {
-            let Some(slot) = out.get_mut(written) else {
-                break;
-            };
+        let mut i = 0usize;
+        while i < len && written < out.len() {
+            let r = self.rects[i];
             let x0 = r.x;
             let x1 = r.x.saturating_add(r.width).min(fb_w);
             let y0 = r.y.max(band_y0);
             let y1 = r.y.saturating_add(r.height).min(band_y1);
             if x1 > x0 && y1 > y0 {
-                *slot = DirtyRect {
+                out[written] = DirtyRect {
                     x: x0,
                     y: y0,
                     width: x1 - x0,
@@ -157,6 +159,7 @@ impl<const N: usize> DirtyRectSet<N> {
                 };
                 written += 1;
             }
+            i += 1;
         }
         written
     }

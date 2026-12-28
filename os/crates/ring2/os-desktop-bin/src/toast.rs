@@ -87,6 +87,7 @@ impl DesktopShellApp {
         self.layout_epoch = self.layout_epoch.next();
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn toast_rect(&self) -> DirtyRect {
         let s = self.layout.scale_factor.clamp(1, 2);
         let bar_h = if self.bottom_bar_visible {
@@ -99,8 +100,7 @@ impl DesktopShellApp {
 
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn show_local_toast(&mut self, msg: &str) {
-        let n = msg.len().min(self.toast_msg.len());
-        self.toast_msg[..n].copy_from_slice(&msg.as_bytes()[..n]);
+        let n = os_abi::codec::write_bytes(&mut self.toast_msg, 0, msg.as_bytes());
         self.toast_len = n as u8;
         self.toast_expire_tick = 1; // armed; stamped to now_tick + TTL on next idle tick
         self.union_dirty(self.toast_rect());
@@ -174,8 +174,6 @@ pub(crate) fn poll_public_toast(
 }
 
 /// Draw a compact bottom-right public notification toast pill using strictly client palette colors.
-// ALLOW_REASON: zero-heap bare-metal band rasterizer passes encoded palette pixels directly.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn draw_public_toast_band(
     toast_msg: &[u8; 32],
@@ -183,13 +181,10 @@ pub(crate) fn draw_public_toast_band(
     rect: DirtyRect,
     ctx: &mut FrameBandContext<'_>,
     s: u16,
-    bg_px: u32,
-    border_px: u32,
-    accent_px: u32,
-    fg_px: u32,
+    p: &crate::render::DesktopPx,
 ) {
-    fill_ctx(ctx, rect, bg_px);
-    stroke_ctx(ctx, rect, 1, border_px);
+    fill_ctx(ctx, rect, p.menu);
+    stroke_ctx(ctx, rect, 1, p.border);
     fill_ctx(
         ctx,
         DirtyRect {
@@ -198,7 +193,7 @@ pub(crate) fn draw_public_toast_band(
             width: 3u16.saturating_mul(s),
             height: rect.height,
         },
-        accent_px,
+        p.accent,
     );
     let n = usize::from(toast_len).min(toast_msg.len());
     text_ctx(
@@ -208,8 +203,8 @@ pub(crate) fn draw_public_toast_band(
             .saturating_add(rect.height.saturating_sub(16u16.saturating_mul(s)) / 2),
         rect.x.saturating_add(rect.width),
         &toast_msg[..n],
-        fg_px,
-        bg_px,
+        p.fg,
+        p.menu,
         s,
     );
 }

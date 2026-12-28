@@ -334,7 +334,9 @@ impl Ring2AppCore for DesktopShellApp {
         host: &mut Ring2LoopHost<'_>,
     ) {
         if (events & MAILBOX_EVENT_TOGGLE_QUICK_MENU) != 0 {
-            self.toggle_quick_menu();
+            if self.shell_menu_epoch == 0 {
+                self.toggle_quick_menu();
+            }
             toast::submit_desktop_anim(
                 host,
                 if self.quick_menu_open {

@@ -1,21 +1,22 @@
 //! Isolated `COMPD.ELF` `DaemonServicePortal` (`GDM1`) RPC dispatch (`<= 280` lines,
 //! `#![forbid(unsafe_code)]`, 0 heap, 0 large stack arrays).
 
-use os_abi::codec::write_bytes;
 use os_abi::compositor_abi::{
     CompositorZTier, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SURFACE_LEASE_SYNC_MAX_SLOTS,
     SurfaceLayerDesc, SurfaceLease,
 };
 use os_abi::constants::{DOMAIN_CONSOLE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES, UI_PIXEL_FMT_BGRX8888};
 use os_abi::daemon_portal::{
-    COMPD_OP_COMMIT_FRAME, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
-    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_SET_REFRESH_HZ,
+    COMPD_OP_COMMIT_FRAME, COMPD_OP_HIT_TEST, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
+    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_SET_REFRESH_HZ, COMPD_OP_SET_SHELL_LAYER,
     COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_SUBMIT_ANIM, COMPD_OP_SYNC_MODAL_STATE,
     COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING,
-    DAEMON_SERVICE_COMPD, DaemonCallFrame, DaemonReplyFrame,
+    DAEMON_SERVICE_COMPD, DaemonCallFrame, DaemonReplyFrame, SURFACE_LEASE_WIRE_BYTES,
+    encode_surface_lease_64,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
+use os_abi::operation_abi::ProcessRealm;
 use os_abi::render_partition::{AnimEasingCurve, AnimIntentKind};
 use os_abi::syscall_abi::pack_dirty_rect_u64;
 use os_svc_compositor::{
@@ -34,29 +35,38 @@ fn unpack_rect(raw: u64) -> DirtyRect {
     }
 }
 
-fn encode_lease(lease: &SurfaceLease, out: &mut [u8]) {
-    let s = lease.surface_id.to_le_bytes();
-    let p = lease.owner_pid.to_le_bytes();
-    let r = pack_dirty_rect_u64(lease.clip_rect).to_le_bytes();
-    let bytes = [
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-        p[0],
-        p[1],
-        lease.occluder_count,
-        lease.active,
-        r[0],
-        r[1],
-        r[2],
-        r[3],
-        r[4],
-        r[5],
-        r[6],
-        r[7],
-    ];
-    let _ = write_bytes(out, 0, &bytes);
+fn build_client_layer(
+    sid: u32,
+    z: CompositorZTier,
+    meta_packed: u32,
+    rect: DirtyRect,
+    shm_va: u64,
+    gen_id: u64,
+) -> SurfaceLayerDesc {
+    let sub_order = meta_packed as u8;
+    let owner_realm = (meta_packed >> 8) as u8;
+    let direct_blit = ((meta_packed >> 16) & 1) != 0;
+    SurfaceLayerDesc {
+        magic: 0,
+        abi_version: 0,
+        z_layer: z as u8,
+        visible: 1,
+        surface_id: sid.max(1),
+        owner_domain_id: u32::from(DOMAIN_CONSOLE),
+        clip_rect: rect,
+        shm_va_or_phys: shm_va.max(0x1000),
+        width: u32::from(rect.width).max(1),
+        height: u32::from(rect.height).max(1),
+        stride_pixels: u32::from(rect.width).max(1),
+        pixel_format: UI_PIXEL_FMT_BGRX8888,
+        flags: u16::from(direct_blit) * SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+        generation: gen_id.max(1),
+        sub_order,
+        owner_realm,
+        reserved0: 0,
+        crc32c: 0,
+    }
+    .seal()
 }
 
 pub(crate) fn dispatch_portal_call(
@@ -111,43 +121,47 @@ pub(crate) fn dispatch_portal_call(
             rep.results[0] = svc.frame_pacer.frames_presented();
         }),
 
-        // Scene & partition layer registration (non-overlay client layers only).
+        // Scene & partition layer registration (non-TCB client/shell layers only; T7/T8 rejected).
         COMPD_OP_UPSERT_LAYER => svc
             .require_active_gen(call.write_gen, false)
             .and_then(|()| {
                 let sid = call.args[0] as u32;
+                let z_raw = ((call.args[0] >> 32) & 0xFF) as u8;
+                let sub_order = ((call.args[0] >> 40) & 0xFF) as u8;
+                let owner_realm = ((call.args[0] >> 48) & 0xFF) as u8;
                 let pid = call.args[1] as u16;
                 let slot_idx = (call.args[1] >> 16) as u16;
-                let is_windowed = (call.args[1] >> 32) != 0;
+                let is_windowed = ((call.args[1] >> 32) & 0xFFFF) != 0;
                 let surf_pages = (call.args[1] >> 48) as u16;
                 let rect = unpack_rect(call.args[2]);
-                let z = if is_windowed {
+                let owner_gen = call.args[4] as u32;
+                let z = if z_raw == 0 && is_windowed {
                     CompositorZTier::AppNormalWindow
                 } else {
-                    CompositorZTier::DesktopBackdrop
+                    CompositorZTier::from_u8(z_raw).ok_or(KernelErrorCode::InvalidField)?
                 };
-                let layer = SurfaceLayerDesc {
-                    magic: 0,
-                    abi_version: 0,
-                    z_layer: z as u8,
-                    visible: 1,
-                    surface_id: sid.max(1),
-                    owner_domain_id: u32::from(DOMAIN_CONSOLE),
-                    clip_rect: rect,
-                    shm_va_or_phys: call.args[3].max(0x1000),
-                    width: u32::from(rect.width).max(1),
-                    height: u32::from(rect.height).max(1),
-                    stride_pixels: u32::from(rect.width).max(1),
-                    pixel_format: UI_PIXEL_FMT_BGRX8888,
-                    flags: u16::from(!is_windowed) * SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-                    generation: u64::from(svc.active_write_gen),
-                    sub_order: 0,
-                    owner_realm: 0,
-                    reserved0: 0,
-                    crc32c: 0,
+                if z.is_trusted_tcb_tier() {
+                    return Err(KernelErrorCode::PermissionDenied);
                 }
-                .seal();
-                svc.register_client_layer(layer, pid, slot_idx, is_windowed, surf_pages)?;
+                let meta_packed = u32::from(sub_order)
+                    | (u32::from(owner_realm) << 8)
+                    | (u32::from(z == CompositorZTier::DesktopBackdrop) << 16);
+                let layer = build_client_layer(
+                    sid,
+                    z,
+                    meta_packed,
+                    rect,
+                    call.args[3],
+                    u64::from(owner_gen.max(svc.active_write_gen)),
+                );
+                svc.register_client_layer_gen(
+                    &layer,
+                    pid,
+                    owner_gen,
+                    slot_idx,
+                    is_windowed,
+                    surf_pages,
+                )?;
                 svc.frame_pacer.mark_surface_dirty(now_tick, false);
                 svc.last_req_seq = call.req_seq;
                 rep.results = [
@@ -159,9 +173,11 @@ pub(crate) fn dispatch_portal_call(
                 Ok(())
             }),
 
-        // Remove exited client layers & partitions, returning packed exposed DirtyRect.
+        // Remove exited client layers & partitions by (pid, owner_gen), returning exposed DirtyRect.
         COMPD_OP_REMOVE_PID => svc.require_active_gen(call.write_gen, false).map(|()| {
-            let (exposed, pages) = svc.remove_client_by_pid(call.args[0] as u16);
+            let pid = call.args[0] as u16;
+            let owner_gen = (call.args[0] >> 32) as u32;
+            let (exposed, pages) = svc.remove_client_by_pid_gen(pid, owner_gen);
             if exposed.is_some() {
                 svc.frame_pacer.mark_surface_dirty(now_tick, false);
             }
@@ -193,7 +209,7 @@ pub(crate) fn dispatch_portal_call(
             rep.results = [u64::from(ok), 0, 0, 0];
         }),
 
-        // Step active animations and export compact SurfaceLease records into Page 3.
+        // Step active animations and export full 64 B SurfaceLease records (w/ occluders[5]) to Page 3.
         COMPD_OP_STEP_TICK_EXPORT_LEASES => {
             svc.require_active_gen(call.write_gen, false).map(|()| {
                 let mask = svc.step_tick(now_tick);
@@ -201,9 +217,13 @@ pub(crate) fn dispatch_portal_call(
                 let n = svc.export_leases(&mut leases);
                 let mut pos = 0usize;
                 for l in leases.iter().take(n) {
-                    if pos + 16 <= payload.len() {
-                        encode_lease(l, &mut payload[pos..pos + 16]);
-                        pos += 16;
+                    if pos + SURFACE_LEASE_WIRE_BYTES <= payload.len()
+                        && encode_surface_lease_64(
+                            l,
+                            &mut payload[pos..pos + SURFACE_LEASE_WIRE_BYTES],
+                        )
+                    {
+                        pos += SURFACE_LEASE_WIRE_BYTES;
                     }
                 }
                 rep.payload_len = pos as u32;
@@ -315,6 +335,80 @@ pub(crate) fn dispatch_portal_call(
                 rep.results = [u64::from(hz), period_us, u64::from(svc.display_epoch), 0];
                 Ok(())
             }),
+
+        // Upsert or hide a Ring 2 system shell layer (`SystemBarDock=3`, `OverlayNotification=4`, `SystemPopup=5`).
+        COMPD_OP_SET_SHELL_LAYER => svc
+            .require_active_gen(call.write_gen, false)
+            .and_then(|()| {
+                let sid = (call.args[0] as u32).max(1);
+                let z = CompositorZTier::from_u8(((call.args[0] >> 32) & 0xFF) as u8)
+                    .ok_or(KernelErrorCode::InvalidField)?;
+                if !z.is_system_shell_tier() {
+                    return Err(KernelErrorCode::PermissionDenied);
+                }
+                let visible = ((call.args[0] >> 40) & 0xFF) != 0;
+                let sub_order = ((call.args[0] >> 48) & 0xFF) as u8;
+                let pid = call.args[1] as u16;
+                let slot_idx = (call.args[1] >> 16) as u16;
+                let owner_gen = (call.args[1] >> 32) as u32;
+                let rect = unpack_rect(call.args[2]);
+                let vacated = if visible {
+                    let meta_packed =
+                        u32::from(sub_order) | (u32::from(ProcessRealm::UserSession as u8) << 8);
+                    let layer = build_client_layer(
+                        sid,
+                        z,
+                        meta_packed,
+                        rect,
+                        call.args[3],
+                        u64::from(owner_gen.max(svc.active_write_gen)),
+                    );
+                    svc.register_client_layer_gen(&layer, pid, owner_gen, slot_idx, false, 0)?;
+                    svc.frame_pacer.mark_surface_dirty(now_tick, false);
+                    DirtyRect::ZERO
+                } else {
+                    let v = svc
+                        .engine
+                        .scene_mut()
+                        .remove_layer(sid, u32::from(DOMAIN_CONSOLE))
+                        .unwrap_or(DirtyRect::ZERO);
+                    if !v.is_empty() {
+                        svc.frame_pacer.mark_surface_dirty(now_tick, false);
+                    }
+                    v
+                };
+                svc.last_req_seq = call.req_seq;
+                rep.results = [
+                    pack_dirty_rect_u64(vacated),
+                    u64::from(svc.engine.scene().layer_count() as u32),
+                    u64::from(visible),
+                    0,
+                ];
+                Ok(())
+            }),
+
+        // Authoritative Z-order topmost pointer hit-test (`T7/T8` modal exclusive intercept first).
+        COMPD_OP_HIT_TEST => svc.require_active_gen(call.write_gen, true).map(|()| {
+            let px = call.args[0] as u16;
+            let py = (call.args[0] >> 16) as u16;
+            if svc.partitions.is_trusted_modal_exclusive() {
+                rep.results = [
+                    2,
+                    0,
+                    u64::from(CompositorZTier::TrustedApprovalModal as u8),
+                    u64::from(px) | (u64::from(py) << 16),
+                ];
+            } else if let Some(hit) = svc.engine.scene().hit_test_topmost(px, py) {
+                rep.results = [
+                    u64::from(hit.surface_id),
+                    u64::from(hit.owner_pid) | (u64::from(hit.owner_gen) << 32),
+                    u64::from(hit.z_tier as u8) | (u64::from(hit.sub_order) << 8),
+                    u64::from(hit.local_x) | (u64::from(hit.local_y) << 16),
+                ];
+            } else {
+                rep.results = [0; 4];
+            }
+        }),
 
         // Read-only health digest query (allowed while frozen if write_gen matches).
         COMPD_OP_QUERY_DIGEST => {

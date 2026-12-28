@@ -273,6 +273,7 @@ impl SysdRuntimeState {
 
     /// Attempt 5-step single-writer runtime cutover to isolated `LOGD.ELF` if staged in `GEX2`.
     #[cold]
+    #[inline(never)]
     pub(crate) fn try_cutover_logd_boot(&mut self) -> bool {
         let Some((pid, slot, dgen)) = self.spawn_and_preflight_daemon(
             BOOT_IMAGE_ID_LOGD,
@@ -340,6 +341,7 @@ impl SysdRuntimeState {
     }
 
     /// Forward one `TRACE_V2` wire triple to isolated `LOGD.ELF` without blocking on faults.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn forward_trace_v2_to_logd(&mut self, words: [u64; 3]) -> u32 {
         if self.logd_cutover.is_active_new_writer() {
             let g = self.logd_cutover.new_write_gen;

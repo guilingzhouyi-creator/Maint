@@ -7,10 +7,11 @@ use os_abi::compositor_abi::{
 };
 use os_abi::constants::{KERN_DAEMON_PORTAL_PAYLOAD_BYTES, UI_PIXEL_FMT_BGRX8888};
 use os_abi::daemon_portal::{
-    COMPD_OP_COMMIT_FRAME, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
-    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_STEP_TICK_EXPORT_LEASES,
-    COMPD_OP_SYNC_MODAL_STATE, COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN,
-    DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DaemonCallFrame,
+    COMPD_OP_COMMIT_FRAME, COMPD_OP_HIT_TEST, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
+    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_SET_SHELL_LAYER,
+    COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_SYNC_MODAL_STATE, COMPD_OP_UPSERT_LAYER,
+    DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD,
+    DaemonCallFrame, SURFACE_LEASE_WIRE_BYTES, decode_surface_lease_64,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
@@ -165,7 +166,13 @@ fn compd_portal_enforces_single_writer_gen_5state_pacer_and_overlay_denial() {
     );
     assert_eq!(exp.status, 0);
     assert_eq!(exp.results[1], 1);
-    assert_eq!(exp.payload_len, 16);
+    assert_eq!(exp.payload_len, SURFACE_LEASE_WIRE_BYTES as u32);
+    let Some(dec) = decode_surface_lease_64(&page3[..SURFACE_LEASE_WIRE_BYTES]) else {
+        unreachable!("decode 64B lease");
+    };
+    assert_eq!(dec.surface_id, 1);
+    assert_eq!(dec.owner_pid, 16);
+    assert_eq!(dec.clip_rect, rect);
 
     // 4. Failed SurfaceCommitOp MUST retain dirty state (pending_commits > 0, no false presented).
     let cfail = svc.handle_portal_call(
@@ -433,4 +440,302 @@ fn compd_cursor_plane_rpc_ballistics_coalescing_and_save_under_zero_ghosting() {
         max_touched < 1200,
         "Save-Under move must touch <1200 px vs full 16384 px frame (got {max_touched})"
     );
+}
+
+#[test]
+fn compd_m5c_shell_layer_tier5_occludes_app_hit_test_and_gen_reap() {
+    use os_abi::operation_abi::ProcessRealm;
+
+    let mut svc = Box::new(CompositorDaemonService::ZERO);
+    let mut page3 = Box::new([0u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
+    let act = svc.handle_portal_call(
+        &make_call(DAEMON_OP_ACTIVATE_GEN, 2, 1, [0; 8]),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        1,
+    );
+    assert_eq!(act.status, 0);
+
+    // 1. DesktopBackdrop (Tier 0, pid=2, gen=1) + AppNormalWindow (Tier 1, pid=3, gen=4).
+    let bg = DirtyRect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    let app = DirtyRect {
+        x: 128,
+        y: 72,
+        width: 1024,
+        height: 536,
+    };
+    let popup = DirtyRect {
+        x: 8,
+        y: 546,
+        width: 240,
+        height: 126,
+    };
+    let r_bg = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_UPSERT_LAYER,
+            2,
+            2,
+            [
+                1 | ((ProcessRealm::UserSession as u64) << 48),
+                2 | (1 << 16) | (16 << 48),
+                pack_dirty_rect_u64(bg),
+                0x2000,
+                1,
+                0,
+                0,
+                0,
+            ],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        2,
+    );
+    assert_eq!(r_bg.status, 0);
+    let r_app = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_UPSERT_LAYER,
+            2,
+            3,
+            [
+                2 | ((CompositorZTier::AppNormalWindow as u64) << 32)
+                    | ((ProcessRealm::UserApplication as u64) << 48),
+                3 | (3 << 16) | (1 << 32) | (16 << 48),
+                pack_dirty_rect_u64(app),
+                0x4000,
+                4,
+                0,
+                0,
+                0,
+            ],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        3,
+    );
+    assert_eq!(r_app.status, 0);
+
+    // 2. Register Tier 5 SystemPopup overlapping app bottom-left (128..248, 546..608).
+    let r_pop = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_SET_SHELL_LAYER,
+            2,
+            4,
+            [
+                201 | ((CompositorZTier::SystemPopup as u64) << 32) | (1 << 40),
+                2 | (1 << 16) | (1 << 32),
+                pack_dirty_rect_u64(popup),
+                0x2000,
+                0,
+                0,
+                0,
+                0,
+            ],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        4,
+    );
+    assert_eq!(r_pop.status, 0);
+
+    // Negative security check: COMPD MUST reject T7 TrustedApprovalModal via both opcodes.
+    let bad_t7 = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_SET_SHELL_LAYER,
+            2,
+            5,
+            [
+                202 | ((CompositorZTier::TrustedApprovalModal as u64) << 32) | (1 << 40),
+                2 | (1 << 16) | (1 << 32),
+                pack_dirty_rect_u64(popup),
+                0x2000,
+                0,
+                0,
+                0,
+                0,
+            ],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        5,
+    );
+    assert_eq!(bad_t7.status, KernelErrorCode::PermissionDenied.as_u16());
+
+    // 3. Export 64 B leases and assert AppNormalWindow (pid=3, gen=4) carries SystemPopup occluder!
+    let exp = svc.handle_portal_call(
+        &make_call(COMPD_OP_STEP_TICK_EXPORT_LEASES, 2, 6, [0; 8]),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        6,
+    );
+    assert_eq!(exp.status, 0);
+    assert_eq!(exp.results[1], 3);
+    assert_eq!(exp.payload_len, (3 * SURFACE_LEASE_WIRE_BYTES) as u32);
+    let mut found_app = None;
+    for i in 0..3 {
+        let off = i * SURFACE_LEASE_WIRE_BYTES;
+        let Some(l) = decode_surface_lease_64(&page3[off..off + SURFACE_LEASE_WIRE_BYTES]) else {
+            unreachable!("decode lease");
+        };
+        if l.owner_pid == 3 {
+            found_app = Some(l);
+        }
+    }
+    let Some(app_lease) = found_app else {
+        unreachable!("app lease present");
+    };
+    assert_eq!(app_lease.owner_gen, 4);
+    assert_eq!(app_lease.z_tier, CompositorZTier::AppNormalWindow as u8);
+    assert_eq!(app_lease.occluder_count, 1);
+    assert_eq!(
+        app_lease.occluders[0],
+        DirtyRect {
+            x: 128,
+            y: 546,
+            width: 120,
+            height: 62
+        }
+    );
+
+    // 4. Authoritative hit-test in overlap (150, 560) MUST hit Tier 5 SystemPopup (pid=2), not app!
+    let ht_pop = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_HIT_TEST,
+            2,
+            7,
+            [150 | (560 << 16), 0, 0, 0, 0, 0, 0, 0],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        7,
+    );
+    assert_eq!(ht_pop.status, 0);
+    assert_eq!(ht_pop.results[0], 201);
+    assert_eq!(ht_pop.results[1] as u16, 2);
+    assert_eq!(ht_pop.results[2] as u8, CompositorZTier::SystemPopup as u8);
+
+    // Hit-test outside popup inside app (400, 300) MUST hit Tier 1 AppNormalWindow with local coords.
+    let ht_app = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_HIT_TEST,
+            2,
+            8,
+            [400 | (300 << 16), 0, 0, 0, 0, 0, 0, 0],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        8,
+    );
+    assert_eq!(ht_app.status, 0);
+    assert_eq!(ht_app.results[0], 2);
+    assert_eq!(ht_app.results[1] as u16, 3);
+    assert_eq!((ht_app.results[1] >> 32) as u32, 4);
+    assert_eq!(
+        ht_app.results[2] as u8,
+        CompositorZTier::AppNormalWindow as u8
+    );
+    assert_eq!(ht_app.results[3] as u16, 400 - 128);
+    assert_eq!((ht_app.results[3] >> 16) as u16, 300 - 72);
+
+    // Modal sync activates T7 exclusive hit-test intercept even over SystemPopup!
+    let _ = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_SYNC_MODAL_STATE,
+            2,
+            9,
+            [1, pack_dirty_rect_u64(bg), 0, 0, 0, 0, 0, 0],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        9,
+    );
+    let ht_t7 = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_HIT_TEST,
+            2,
+            10,
+            [150 | (560 << 16), 0, 0, 0, 0, 0, 0, 0],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        10,
+    );
+    assert_eq!(
+        ht_t7.results[2] as u8,
+        CompositorZTier::TrustedApprovalModal as u8
+    );
+    let _ = svc.handle_portal_call(
+        &make_call(COMPD_OP_SYNC_MODAL_STATE, 2, 11, [0; 8]),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        11,
+    );
+
+    // 5. Hiding SystemPopup returns exact vacated popup rect and removes app occluder.
+    let hide = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_SET_SHELL_LAYER,
+            2,
+            12,
+            [
+                201 | ((CompositorZTier::SystemPopup as u64) << 32),
+                2 | (1 << 16) | (1 << 32),
+                0,
+                0x2000,
+                0,
+                0,
+                0,
+                0,
+            ],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        12,
+    );
+    assert_eq!(hide.status, 0);
+    assert_eq!(hide.results[0], pack_dirty_rect_u64(popup));
+
+    // 6. Stale-gen PID removal MUST NOT remove pid=3 gen=4; matching gen=4 removes it.
+    let stale_rm = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_REMOVE_PID,
+            2,
+            13,
+            [3 | (3 << 32), 0, 0, 0, 0, 0, 0, 0],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        13,
+    );
+    assert_eq!(stale_rm.results[2], 2, "wrong gen must not remove live app");
+    let ok_rm = svc.handle_portal_call(
+        &make_call(
+            COMPD_OP_REMOVE_PID,
+            2,
+            14,
+            [3 | (4 << 32), 0, 0, 0, 0, 0, 0, 0],
+        ),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        14,
+    );
+    assert_eq!(ok_rm.results[2], 1, "matching gen=4 must remove app layer");
 }

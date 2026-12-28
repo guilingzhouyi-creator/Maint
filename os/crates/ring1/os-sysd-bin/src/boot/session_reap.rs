@@ -37,6 +37,7 @@ impl SysdRuntimeState {
 
     /// Record a `ReapFailedQuarantine` diagnostic across all 3 structured lifecycle sinks.
     #[cold]
+    #[inline(never)]
     pub(crate) fn emit_reap_quarantine_fault(&mut self, slot_idx: u16, pid: u16, generation: u32) {
         self.emit_lifecycle_event(
             crate::storage::lifecycle_log::pack_lifecycle_evt(
@@ -72,7 +73,20 @@ impl SysdRuntimeState {
             self.mapped_secondary_slots_mask &= !(1u16 << slot_idx);
         }
         self.watchdog.remove_client(slot_idx);
-        let exposed = self.compositor.scene_mut().remove_layers_by_pid(pid);
+        let exposed = self
+            .compd_active(
+                os_abi::daemon_portal::COMPD_OP_REMOVE_PID,
+                &[u64::from(pid) | (u64::from(generation) << 32)],
+            )
+            .and_then(|r| {
+                let rect = DirtyRect {
+                    x: r[0] as u16,
+                    y: (r[0] >> 16) as u16,
+                    width: (r[0] >> 32) as u16,
+                    height: (r[0] >> 48) as u16,
+                };
+                (!rect.is_empty()).then_some(rect)
+            });
         let (_, surf_pg) = self.partitions.remove_partitions_by_pid(pid);
         self.session.record_pages_reclaimed(freed);
         let vspace_pg = (freed as u16).saturating_sub(surf_pg.saturating_add(16));
@@ -159,27 +173,29 @@ impl SysdRuntimeState {
                     );
                     let _ = self.reap_single_slot(cs, cp, cg);
                 }
-                let _ = self.reap_single_slot(desktop_slot, desktop_pid, desktop_gen);
-                self.respawn_system_console(portal, hdr);
+                self.reap_and_respawn_console(portal, hdr, desktop_slot, desktop_pid, desktop_gen);
             }
             SessionExitDirective::RespawnSystemConsole {
                 old_slot,
                 old_pid,
                 old_gen,
             } => {
-                let _ = self.reap_single_slot(old_slot, old_pid, old_gen);
-                self.respawn_system_console(portal, hdr);
+                self.reap_and_respawn_console(portal, hdr, old_slot, old_pid, old_gen);
             }
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn respawn_system_console(
+    fn reap_and_respawn_console(
         &mut self,
         portal: &mut Ring1PortalView,
         hdr: &ConsoleShmPortalHeader,
+        old_slot: u16,
+        old_pid: u16,
+        old_gen: u32,
     ) {
+        let _ = self.reap_single_slot(old_slot, old_pid, old_gen);
         self.publish_compositor_leases(portal, false);
         let _ = self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_CONSOLE, false, 0);
     }
