@@ -603,6 +603,82 @@ pub fn proof_volume_mount_generation_drift_and_session_teardown() {
     assert_eq!(tbl.active_mount_count(), 0);
 }
 
+// 10b. MemoryVolumeTable enforces per-write RW mount guard, plan digest stability, and format drain.
+#[kani::proof]
+#[kani::unwind(8)]
+// ALLOW_REASON: Deterministic O(1) SHA-256 update stub isolates RW mount write-guard invariants; real FIPS 180-4 SHA-256 is verified by golden vectors.
+#[kani::stub(os_abi::crypto::Sha256::update, stub_sha256_update)]
+// ALLOW_REASON: Deterministic O(1) SHA-256 finalize stub pairs with stub_sha256_update for mount plan digest isolation.
+#[kani::stub(os_abi::crypto::Sha256::finalize, stub_sha256_finalize)]
+pub fn proof_mount_plan_digest_and_rw_write_guard() {
+    let session_a: u32 = kani::any();
+    let session_b: u32 = kani::any();
+    kani::assume(session_a != 0 && session_b != 0 && session_a != session_b);
+
+    let mut tbl = MemoryVolumeTable::<2, 2>::new();
+    assert!(tbl.register_volume(10, 1, "va", false, false).is_ok());
+    // Unmounted volume MUST fail closed on RW write guard.
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_a),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+
+    // RO mount MUST fail closed on RW write guard.
+    let Ok(ro_plan) = tbl.preview_mount(
+        "va",
+        1,
+        MountAccessMode::ReadOnly,
+        MountLifetime::Session,
+        session_a,
+        DOMAIN_STORAGE,
+    ) else {
+        assert!(false);
+        return;
+    };
+    assert!(tbl.commit_mount(&ro_plan, false).is_ok());
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_a),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+
+    // RW mount requires explicit approval and grants write guard strictly to owning session.
+    let Ok(rw_plan) = tbl.preview_mount(
+        "va",
+        2,
+        MountAccessMode::ReadWrite,
+        MountLifetime::Session,
+        session_a,
+        DOMAIN_STORAGE,
+    ) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(
+        tbl.commit_mount(&rw_plan, false),
+        Err(KernelErrorCode::ApprovalRequired)
+    );
+    let Ok(mref) = tbl.commit_mount(&rw_plan, true) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_a),
+        Ok(mref.resource_id)
+    );
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_b),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+
+    // Explicit format bumps generation and drains all active mounts -> write guard fails closed.
+    assert_eq!(tbl.bump_volume_after_format(10), Ok(2));
+    assert_eq!(tbl.active_mount_count(), 0);
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_a),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+}
+
 // 11. KernelJobQuotaTree blocks child quota escalation, Ring 2 -> Ring 1 spawn, and depth > 4.
 #[kani::proof]
 #[kani::unwind(10)]

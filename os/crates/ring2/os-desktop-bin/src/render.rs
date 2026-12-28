@@ -5,9 +5,8 @@ use os_abi::appearance_abi::BackdropMaterial;
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::stream_abi::StreamRenderHeartbeat;
-use os_abi::utf8::str_from_fixed;
 use os_gfx_raster::{
-    OpticalIconKind, WallpaperVariant, blend_argb32_row_solid_swar, draw_ascii_scaled_band,
+    OpticalIconKind, WallpaperVariant, blend_argb32_row_solid_swar, draw_ascii_bytes_scaled_band,
     draw_optical_icon_band, draw_silk_wallpaper_band, fill_rect_band, stroke_rect_band,
     theme_tokens_by_id,
 };
@@ -66,12 +65,12 @@ pub(crate) fn text_ctx(
     x: u16,
     y: u16,
     max_x: u16,
-    s: &str,
+    s: &[u8],
     fg: u32,
     bg: u32,
     sc: u16,
 ) {
-    draw_ascii_scaled_band(
+    draw_ascii_bytes_scaled_band(
         ctx.surface,
         ctx.fb_stride,
         ctx.band_y_origin,
@@ -211,9 +210,11 @@ pub(crate) fn rasterize_desktop_band(
         );
     }
     if view.focused && view.pointer.visible {
-        crate::pointer::draw_pointer_cursor_band(
-            view.pointer.x,
-            view.pointer.y,
+        let (cx, cy) = view.pointer.ballistics.pixel_pos();
+        os_gfx_raster::draw_cursor_aa_band(
+            view.pointer.shape,
+            cx,
+            cy,
             ctx.surface,
             ctx.fb_width,
             ctx.fb_stride,
@@ -286,7 +287,7 @@ fn draw_bottom_bar_band(
         badge_rect.x.saturating_add(32u16.saturating_mul(s)),
         zones.text_y,
         badge_rect.x.saturating_add(badge_rect.width),
-        "GateOS",
+        b"GateOS",
         if view.quick_menu_open { p.accent } else { p.fg },
         badge_bg,
         s,
@@ -328,7 +329,7 @@ fn draw_bottom_bar_band(
             pr.x.saturating_add(32u16.saturating_mul(s)),
             zones.text_y,
             pr.x.saturating_add(pr.width),
-            str_from_fixed(&tbuf, tlen),
+            &tbuf[..tlen],
             p.fg,
             p.sel,
             s,
@@ -377,7 +378,7 @@ fn draw_quick_menu_band(
             ir.x.saturating_add(12u16.saturating_mul(s)),
             ry.saturating_add(ir.height.saturating_sub(16u16.saturating_mul(s)) / 2),
             ir.x.saturating_add(ir.width),
-            label,
+            label.as_bytes(),
             if is_sel { p.accent } else { p.fg },
             row_bg,
             s,

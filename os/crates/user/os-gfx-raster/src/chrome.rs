@@ -170,11 +170,11 @@ pub fn stroke_rect_band(
     );
 }
 
-/// Draw an ASCII string at `(x, y)` with integer scale (`1` or `2`, crisp pixel-doubling for 4K)
+/// Draw ASCII bytes at `(x, y)` with integer scale (`1` or `2`, crisp pixel-doubling for 4K)
 /// clipped safely to `[band_y, band_y + band_h)` and `max_x`.
 // ALLOW_REASON: zero-alloc band rasterizer accepts scalar coordinates directly.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_ascii_scaled_band(
+pub fn draw_ascii_bytes_scaled_band(
     surface: &mut [u32],
     stride: usize,
     band_y: u16,
@@ -182,7 +182,7 @@ pub fn draw_ascii_scaled_band(
     x: u16,
     y: u16,
     max_x: u16,
-    text: &str,
+    text: &[u8],
     fg_px: u32,
     bg_px: u32,
     scale: u16,
@@ -201,7 +201,7 @@ pub fn draw_ascii_scaled_band(
     let y1 = gy0.saturating_add(glyph_h).min(b1);
     let (y_start, y_end, rel_y) = (y0 - gy0, y1 - gy0, y0 - b0);
     let mut cx = usize::from(x);
-    for &ch in text.as_bytes() {
+    for &ch in text {
         if cx.saturating_add(glyph_w) > limit_x {
             break;
         }
@@ -221,6 +221,38 @@ pub fn draw_ascii_scaled_band(
         );
         cx += glyph_w;
     }
+}
+
+/// Draw an ASCII string at `(x, y)` with integer scale (`1` or `2`, crisp pixel-doubling for 4K)
+/// clipped safely to `[band_y, band_y + band_h)` and `max_x`.
+// ALLOW_REASON: zero-alloc band rasterizer accepts scalar coordinates directly.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ascii_scaled_band(
+    surface: &mut [u32],
+    stride: usize,
+    band_y: u16,
+    band_h: u16,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    text: &str,
+    fg_px: u32,
+    bg_px: u32,
+    scale: u16,
+) {
+    draw_ascii_bytes_scaled_band(
+        surface,
+        stride,
+        band_y,
+        band_h,
+        x,
+        y,
+        max_x,
+        text.as_bytes(),
+        fg_px,
+        bg_px,
+        scale,
+    );
 }
 
 /// Pure mathematical per-scanline vertical gradient for the empty Win11-style desktop canvas

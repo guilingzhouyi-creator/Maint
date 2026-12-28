@@ -8,9 +8,10 @@ use os_abi::codec::{crc32c_abi, write_bytes};
 use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_STORAGED,
-    DaemonCallFrame, STORAGED_OP_ATTACH_RECOVER, STORAGED_OP_CREATE_ENTRY, STORAGED_OP_FLUSH_SYNC,
-    STORAGED_OP_MOUNT_COMMIT, STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_QUERY_DIGEST,
-    STORAGED_OP_STAT_MEDIA, STORAGED_OP_UNMOUNT,
+    DaemonCallFrame, STORAGED_FLAG_REQUIRE_RW_MOUNT, STORAGED_OP_ATTACH_RECOVER,
+    STORAGED_OP_CREATE_ENTRY, STORAGED_OP_FLUSH_SYNC, STORAGED_OP_FORMAT_EXPLICIT,
+    STORAGED_OP_MOUNT_COMMIT, STORAGED_OP_MOUNT_PREVIEW, STORAGED_OP_PERSIST_JOURNAL,
+    STORAGED_OP_QUERY_DIGEST, STORAGED_OP_STAT_MEDIA, STORAGED_OP_UNMOUNT,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::StorageEntryKind;
@@ -502,4 +503,181 @@ fn storaged_mount_guardrails_enforce_ro_zero_write_rw_flush_error_and_exact_path
         11,
     );
     assert_eq!(q.status, 0);
+}
+
+#[test]
+fn storaged_strict_mount_plan_digest_rw_write_guard_and_explicit_format() {
+    let mut blk = MockBlockDevice::new(512);
+    let mut page3 = Box::new([0u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
+    let mut svc = Box::new(StorageDaemonService::ZERO);
+
+    let _ = svc.handle_portal_call(
+        &make_call(DAEMON_OP_ACTIVATE_GEN, 2, 1, [0; 8], 0),
+        &mut page3,
+        Some(&mut blk),
+        1,
+    );
+    // 1. Explicit format requires T2 approval flag (args[1] != 0).
+    let fmt_denied = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_FORMAT_EXPLICIT,
+            2,
+            2,
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            0,
+        ),
+        &mut page3,
+        Some(&mut blk),
+        2,
+    );
+    assert_eq!(
+        fmt_denied.status,
+        KernelErrorCode::ApprovalRequired.as_u16()
+    );
+    assert_eq!(blk.write_count, 0);
+
+    let fmt_ok = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_FORMAT_EXPLICIT,
+            2,
+            3,
+            [1, 1, STORAGED_DEFAULT_POOL_UUID, 0, 0, 0, 0, 0],
+            0,
+        ),
+        &mut page3,
+        Some(&mut blk),
+        3,
+    );
+    assert_eq!(fmt_ok.status, 0);
+    assert!(fmt_ok.results[0] >= 1);
+
+    // 2. Preview mount returns non-zero plan_digest_u64; commit rejects mismatched digest.
+    let path_ro = b"/mnt/ro-strict";
+    let _ = write_bytes(&mut *page3, 0, path_ro);
+    let prev = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_MOUNT_PREVIEW,
+            2,
+            4,
+            [1, 300, 0, 7, u64::from(crc32c_abi(path_ro)), 0, 0, 0],
+            path_ro.len(),
+        ),
+        &mut page3,
+        Some(&mut blk),
+        4,
+    );
+    assert_eq!(prev.status, 0);
+    let digest = prev.results[2];
+    assert_ne!(digest, 0);
+
+    let bad_commit = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_MOUNT_COMMIT,
+            2,
+            5,
+            [
+                1,
+                300,
+                0,
+                7,
+                u64::from(crc32c_abi(path_ro)),
+                digest ^ 1,
+                0,
+                0,
+            ],
+            path_ro.len(),
+        ),
+        &mut page3,
+        Some(&mut blk),
+        5,
+    );
+    assert_eq!(
+        bad_commit.status,
+        KernelErrorCode::StalePolicyEpoch.as_u16()
+    );
+
+    let ok_ro = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_MOUNT_COMMIT,
+            2,
+            6,
+            [1, 300, 0, 7, u64::from(crc32c_abi(path_ro)), digest, 0, 0],
+            path_ro.len(),
+        ),
+        &mut page3,
+        Some(&mut blk),
+        6,
+    );
+    assert_eq!(ok_ro.status, 0);
+
+    // 3. Per-write RW mount guard denies mutations while only RO mounted (0 disk writes!).
+    let writes_before = blk.write_count;
+    let payload = b"STRICT_RW_GUARD_TEST";
+    let _ = write_bytes(&mut *page3, 0, payload);
+    let mut w_ro = make_call(
+        STORAGED_OP_PERSIST_JOURNAL,
+        2,
+        7,
+        [0x3001, u64::from(crc32c_abi(payload)), 1, 7, 0, 0, 0, 0],
+        payload.len(),
+    );
+    w_ro.flags = STORAGED_FLAG_REQUIRE_RW_MOUNT;
+    let w_ro_rep = svc.handle_portal_call(&w_ro.seal(), &mut page3, Some(&mut blk), 7);
+    assert_eq!(w_ro_rep.status, KernelErrorCode::PermissionDenied.as_u16());
+    assert_eq!(blk.write_count, writes_before);
+
+    // 4. Commit RW mount -> RW-guarded write now succeeds -> explicit format bumps gen & drains mounts.
+    let path_rw = b"/mnt/rw-strict";
+    let _ = write_bytes(&mut *page3, 0, path_rw);
+    let ok_rw = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_MOUNT_COMMIT,
+            2,
+            8,
+            [
+                1,
+                301,
+                1,
+                7 | (1u64 << 32),
+                u64::from(crc32c_abi(path_rw)),
+                0,
+                0,
+                0,
+            ],
+            path_rw.len(),
+        ),
+        &mut page3,
+        Some(&mut blk),
+        8,
+    );
+    assert_eq!(ok_rw.status, 0);
+
+    let _ = write_bytes(&mut *page3, 0, payload);
+    let mut w_rw = make_call(
+        STORAGED_OP_PERSIST_JOURNAL,
+        2,
+        9,
+        [0x3001, u64::from(crc32c_abi(payload)), 1, 7, 0, 0, 0, 0],
+        payload.len(),
+    );
+    w_rw.flags = STORAGED_FLAG_REQUIRE_RW_MOUNT;
+    let w_rw_rep = svc.handle_portal_call(&w_rw.seal(), &mut page3, Some(&mut blk), 9);
+    assert_eq!(w_rw_rep.status, 0);
+    assert!(blk.write_count > writes_before);
+
+    let fmt_bump = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_FORMAT_EXPLICIT,
+            2,
+            10,
+            [1, 1, STORAGED_DEFAULT_POOL_UUID, 0, 0, 0, 0, 0],
+            0,
+        ),
+        &mut page3,
+        Some(&mut blk),
+        10,
+    );
+    assert_eq!(fmt_bump.status, 0);
+    assert!(fmt_bump.results[0] >= 2);
+    assert_eq!(svc.volumes.active_mount_count(), 0);
 }

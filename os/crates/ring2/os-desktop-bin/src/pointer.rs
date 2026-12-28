@@ -10,75 +10,11 @@ use os_abi::display_scale::DesktopViewportLayout;
 use os_abi::input_abi::{KeyAction, KeyEvent};
 use os_abi::pointer_abi::{PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent};
 use os_abi::{UiActionIntent, UiActionSource, UiLayoutEpoch, UiNodeId};
-use os_gfx_raster::{BreakpointClass, CaptureCancelReason, PointerCaptureFsm};
+use os_gfx_raster::{
+    BreakpointClass, CaptureCancelReason, CursorShape, PointerBallisticsQ16, PointerCaptureFsm,
+};
 
 use crate::{QUICK_MENU_ITEM_COUNT, QuickMenuAction};
-
-pub(crate) const CURSOR_BASE_W: u16 = 10;
-pub(crate) const CURSOR_BASE_H: u16 = 14;
-
-const CURSOR_OUTLINE: [u16; 14] = [
-    0x001, 0x003, 0x007, 0x00F, 0x01F, 0x03F, 0x07F, 0x0FF, 0x1FF, 0x03F, 0x06B, 0x0C3, 0x180,
-    0x180,
-];
-const CURSOR_FILL: [u16; 14] = [
-    0x000, 0x000, 0x002, 0x006, 0x00E, 0x01E, 0x03E, 0x07E, 0x0FE, 0x01E, 0x022, 0x040, 0x000,
-    0x000,
-];
-
-// ALLOW_REASON: zero-heap bare-metal band rasterizer passes explicit surface bounds and pixels.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_pointer_cursor_band(
-    cursor_x: u16,
-    cursor_y: u16,
-    surface: &mut [u32],
-    fb_w: u16,
-    fb_stride: usize,
-    band_y_origin: u16,
-    band_height_px: u16,
-    s: u16,
-    outline_px: u32,
-    fill_px: u32,
-) {
-    let band_y0 = usize::from(band_y_origin);
-    let band_y1 = band_y0.saturating_add(usize::from(band_height_px));
-    let (cy, cx, scale, fb_wu) = (
-        usize::from(cursor_y),
-        usize::from(cursor_x),
-        usize::from(s),
-        usize::from(fb_w),
-    );
-    if cy >= band_y1 || cy.saturating_add(14 * scale) <= band_y0 {
-        return;
-    }
-    for (row, (&omask, &fmask)) in CURSOR_OUTLINE.iter().zip(CURSOR_FILL.iter()).enumerate() {
-        for sy in 0..scale {
-            let py = cy.saturating_add(row * scale + sy);
-            if py < band_y0 || py >= band_y1 {
-                continue;
-            }
-            let row_off = (py - band_y0).saturating_mul(fb_stride);
-            for col in 0..10usize {
-                let bit = 1u16 << col;
-                let px_val = if (fmask & bit) != 0 {
-                    fill_px
-                } else if (omask & bit) != 0 {
-                    outline_px
-                } else {
-                    continue;
-                };
-                for sx in 0..scale {
-                    let px = cx.saturating_add(col * scale + sx);
-                    if px < fb_wu
-                        && let Some(dst) = surface.get_mut(row_off + px)
-                    {
-                        *dst = px_val;
-                    }
-                }
-            }
-        }
-    }
-}
 
 /// Shared hit-test target identifier (`1`=badge, `2`=terminal pill, `10+i`=quick menu item).
 pub(crate) fn hit_test_desktop_target(
@@ -192,19 +128,19 @@ pub(crate) fn hit_test_menu_item(layout: &DesktopViewportLayout, px: u16, py: u1
 /// Software cursor state tracked by `DesktopShellApp` (lives in `.bss`).
 #[derive(Clone, Copy)]
 pub(crate) struct DesktopPointerState {
-    pub x: u16,
-    pub y: u16,
     pub visible: bool,
     pub prev_buttons: u8,
+    pub shape: CursorShape,
+    pub ballistics: PointerBallisticsQ16,
     pub capture: PointerCaptureFsm,
 }
 
 impl DesktopPointerState {
     pub const ZERO: Self = Self {
-        x: 0,
-        y: 0,
         visible: false,
         prev_buttons: 0,
+        shape: CursorShape::Arrow,
+        ballistics: PointerBallisticsQ16::ZERO,
         capture: PointerCaptureFsm::ZERO,
     };
 
@@ -215,52 +151,30 @@ impl DesktopPointerState {
 
     #[must_use]
     pub fn cursor_rect(&self, scale: u16) -> DirtyRect {
-        let s = scale.clamp(1, 3);
-        DirtyRect {
-            x: self.x,
-            y: self.y,
-            width: CURSOR_BASE_W.saturating_mul(s),
-            height: CURSOR_BASE_H.saturating_mul(s),
-        }
+        let (x, y) = self.ballistics.pixel_pos();
+        self.shape.bounds_rect(x, y, scale)
     }
 
-    /// Update pointer position and return `(old_rect, new_rect, left_click_edge)`.
-    pub fn apply_event(
+    /// Update pointer position via Q16.16 ballistics and return `(old_rect, left_click_edge)`.
+    fn apply_event(
         &mut self,
         ev: PointerEvent,
         fb_w: u16,
         fb_h: u16,
         scale: u16,
-    ) -> (DirtyRect, DirtyRect, bool) {
+    ) -> (DirtyRect, bool) {
         let old_rect = if self.visible {
             self.cursor_rect(scale)
         } else {
             DirtyRect::default()
         };
-        if !self.visible {
-            self.x = fb_w / 2;
-            self.y = fb_h / 2;
-            self.visible = true;
-        }
-        let max_x = fb_w.saturating_sub(1);
-        let max_y = fb_h.saturating_sub(1);
-        let step_coord = |cur: u16, d: i16, dim: u16, hi: u16, rel: bool| -> u16 {
-            if rel {
-                i32::from(cur)
-                    .saturating_add(i32::from(d))
-                    .clamp(0, i32::from(hi)) as u16
-            } else {
-                ((u32::from(d.max(0) as u16).saturating_mul(u32::from(dim))) >> 15)
-                    .min(u32::from(hi)) as u16
-            }
-        };
+        self.visible = true;
         let rel = (ev.flags & PTR_FLAG_RELATIVE) != 0;
-        self.x = step_coord(self.x, ev.dx, fb_w, max_x, rel);
-        self.y = step_coord(self.y, ev.dy, fb_h, max_y, rel);
+        let _ = self.ballistics.apply_delta(ev.dx, ev.dy, rel, fb_w, fb_h);
         let left_now = (ev.buttons & PTR_BTN_LEFT) != 0;
         let left_prev = (self.prev_buttons & PTR_BTN_LEFT) != 0;
         self.prev_buttons = ev.buttons;
-        (old_rect, self.cursor_rect(scale), left_now && !left_prev)
+        (old_rect, left_now && !left_prev)
     }
 
     /// Full capture-aware pointer step (`flags`: bit0=menu_open, bit1=bar_vis, bit2=focused, bit3=enabled).
@@ -283,16 +197,23 @@ impl DesktopPointerState {
         let session_active = (flags & 4) != 0;
         let target_enabled = (flags & 8) != 0;
         let left_prev = (self.prev_buttons & PTR_BTN_LEFT) != 0;
-        let (old_r, new_r, pressed_edge) = self.apply_event(ev, fb_w, fb_h, scale);
+        let (old_r, pressed_edge) = self.apply_event(ev, fb_w, fb_h, scale);
         let released_edge = left_prev && (self.prev_buttons & PTR_BTN_LEFT) == 0;
+        let (px, py) = self.ballistics.pixel_pos();
         let hit = hit_test_desktop_target(
             layout,
             quick_menu_open,
             bottom_bar_visible,
             active_console_count,
-            self.x,
-            self.y,
+            px,
+            py,
         );
+        self.shape = if hit.is_some() {
+            CursorShape::PointerHand
+        } else {
+            CursorShape::Arrow
+        };
+        let new_r = self.cursor_rect(scale);
         let hover = hit.and_then(|t| (t >= 10).then_some((t - 10) as u8));
         let (mut toggle, mut act) = (false, QuickMenuAction::None);
         if pressed_edge {

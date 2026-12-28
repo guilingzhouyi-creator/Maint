@@ -6,7 +6,7 @@ use os_abi::console_shm::{CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW}
 use os_abi::constants::{DOMAIN_GOV, DOMAIN_STORAGE};
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness};
-use os_abi::ports::{EventLogSinkPort, LogSeverity};
+use os_abi::ports::LogSeverity;
 use os_abi::stream_abi::STREAM_FLAG_RERENDER_EPOCH;
 use os_user_rt::Ring1PortalView;
 
@@ -130,11 +130,10 @@ impl SysdRuntimeState {
         });
 
         // Drain deferred block I/O, propagate flush errors, persist settings, and publish notices.
-        self.storage.drain_pending_blk_op(primary_portal);
+        self.drain_runtime_blk_op();
         let flush_err = if core::mem::take(&mut self.storage.pending_flush_failed) {
             let e = self.storage.last_flush_err;
-            EventLogSinkPort::record_event(
-                &mut self.sys_log,
+            let _ = self.record_audit_critical_to_logd(
                 LogSeverity::Error,
                 DOMAIN_STORAGE,
                 e,
@@ -151,11 +150,7 @@ impl SysdRuntimeState {
 
         let target_ep = self.config.settings.settings_epoch;
         let persisted_ok = self.config.take_dirty_persist() && {
-            let ok = crate::storage::blk_transport::persist_system_settings(
-                primary_portal,
-                &mut self.storage,
-                &self.config.settings,
-            );
+            let ok = self.persist_runtime_settings();
             if ok {
                 self.config.mark_persisted(target_ep);
             } else {

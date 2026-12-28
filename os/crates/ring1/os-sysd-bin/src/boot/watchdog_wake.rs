@@ -54,12 +54,7 @@ impl SysdRuntimeState {
         let want_diag = self.sys_log.stats().pending_flush_anomalies > 0;
         let want_dag = self.op_dag_dirty && self.op_dag.total_recorded() > 0;
         if want_diag || want_dag {
-            let (d_ok, g_ok) = crate::storage::diag_persist::flush_persisted_vaults(
-                portal,
-                &mut self.storage,
-                want_diag.then(|| self.sys_log.anomalies()),
-                want_dag.then_some(&self.op_dag),
-            );
+            let (d_ok, g_ok) = self.flush_persisted_vaults_to_storaged(want_diag, want_dag);
             if d_ok {
                 let _ = self.sys_log.mark_anomalies_flushed();
             }

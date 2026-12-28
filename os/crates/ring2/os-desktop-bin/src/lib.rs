@@ -119,6 +119,7 @@ impl DesktopShellApp {
     }
 
     /// Toggle the 3-item `Win+X` quick-link menu and mark affected screen rects dirty.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn toggle_quick_menu(&mut self) {
         self.pointer
             .cancel_capture(os_gfx_raster::CaptureCancelReason::LayoutChanged);

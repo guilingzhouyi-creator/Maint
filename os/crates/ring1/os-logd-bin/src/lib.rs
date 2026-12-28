@@ -15,8 +15,8 @@ use os_abi::constants::SYSLOG_NORMAL_TTL_TICKS;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_LOGD,
     DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
-    LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER,
-    LOGD_OP_RECORD_OP_DAG, LOGD_OP_RECORD_TRACE_V2,
+    LOGD_FLAG_AUDIT_CRITICAL, LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL,
+    LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_OP_DAG, LOGD_OP_RECORD_TRACE_V2,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::op_dag::{DIAG_DAG_VAULT_OBJ_ID, OpDagEdge, OpDagKind, OpDagRing};
@@ -163,6 +163,7 @@ pub struct LogDaemonService {
     pub frozen: bool,
     pub last_req_seq: u32,
     pub rejected_stale_gen: u32,
+    pub audit_ack_seq: u32,
     pub service_ticks: u64,
 }
 
@@ -178,6 +179,7 @@ impl LogDaemonService {
         frozen: false,
         last_req_seq: 0,
         rejected_stale_gen: 0,
+        audit_ack_seq: 0,
         service_ticks: 0,
     };
 
@@ -406,11 +408,17 @@ impl LogDaemonService {
                             return Err(KernelErrorCode::InvalidField);
                         };
                         self.last_req_seq = call.req_seq;
+                        let r3 = if (call.flags & LOGD_FLAG_AUDIT_CRITICAL) != 0 {
+                            self.audit_ack_seq = self.audit_ack_seq.wrapping_add(1).max(1);
+                            u64::from(self.audit_ack_seq)
+                        } else {
+                            u64::from(self.rejected_stale_gen)
+                        };
                         rep.results = [
                             u64::from(local_seq),
                             u64::from(self.trace_ring.total_recorded()),
                             u64::from(self.unresolved_parent_edges),
-                            u64::from(self.rejected_stale_gen),
+                            r3,
                         ];
                         Ok(())
                     })
@@ -450,6 +458,10 @@ impl LogDaemonService {
                 );
                 self.last_req_seq = call.req_seq;
                 rep.results[0] = self.sys_log.anomalies().len() as u64;
+                if (call.flags & LOGD_FLAG_AUDIT_CRITICAL) != 0 {
+                    self.audit_ack_seq = self.audit_ack_seq.wrapping_add(1).max(1);
+                    rep.results[1] = u64::from(self.audit_ack_seq);
+                }
             }),
             LOGD_OP_ENCODE_VAULTS => self
                 .require_active_gen(call.write_gen, true)

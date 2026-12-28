@@ -9,6 +9,7 @@
 #![doc(hidden)]
 
 pub mod chrome;
+pub mod cursor_art;
 pub mod display_packed_raster;
 pub mod display_raster;
 pub mod glyph_font;
@@ -25,8 +26,11 @@ pub mod wallpaper;
 pub mod widgets;
 
 pub use chrome::{
-    blend_or_fill_rect_band, draw_ascii_scaled_band, draw_desktop_gradient_band,
-    draw_window_chrome_band, fill_rect_band, stroke_rect_band,
+    blend_or_fill_rect_band, draw_ascii_bytes_scaled_band, draw_ascii_scaled_band,
+    draw_desktop_gradient_band, draw_window_chrome_band, fill_rect_band, stroke_rect_band,
+};
+pub use cursor_art::{
+    CursorShape, PointerBallisticsProfile, PointerBallisticsQ16, draw_cursor_aa_band,
 };
 pub use display_packed_raster::{
     BandPaletteCache, CONTRAST_OK_MASK, ENCODED_CLIENT_PALETTES, encode_palette_lut,
