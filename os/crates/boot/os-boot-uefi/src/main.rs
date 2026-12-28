@@ -29,6 +29,7 @@ mod uefi_runtime {
     use os_abi::arch_port::PagePerms;
     use os_abi::boot::{BootRingTable, MemoryMapEntry};
     use os_abi::boot_info::{FirmwareAttest, KernelBootInfo};
+    use os_abi::codec::crc32c_abi;
     use os_abi::compositor_abi::InitUserProcessDesc;
     use os_abi::constants::*;
     use os_abi::crypto::sha256;
@@ -272,7 +273,7 @@ mod uefi_runtime {
         let mut pcr_in = [0u8; 64];
         pcr_in[..32].copy_from_slice(&kernel_sha256);
         pcr_in[32..64].copy_from_slice(&policy_sha);
-        let attest = FirmwareAttest {
+        let mut attest = FirmwareAttest {
             magic: ABI_FW_ATTEST_MAGIC,
             abi_version: ABI_VERSION,
             flags: 1,
@@ -283,8 +284,14 @@ mod uefi_runtime {
             attested_tick: 1,
             crc32c: 0,
             reserved1: 0,
-        }
-        .seal_const();
+        };
+        // SAFETY: `FirmwareAttest` is `#[repr(C)]` 128 B with zero padding in `[0..120)` before `crc32c`.
+        attest.crc32c = crc32c_abi(unsafe {
+            core::slice::from_raw_parts(
+                core::ptr::from_ref(&attest).cast::<u8>(),
+                core::mem::offset_of!(FirmwareAttest, crc32c),
+            )
+        });
         let attest_phys = boot_info_phys + KERN_BOOT_INFO_ATTEST_OFF;
         let fb_desc_phys = gop_fb.map_or(0, |_| boot_info_phys + KERN_BOOT_INFO_FB_OFF);
         let (init_desc_phys, init_desc_len) = init_console_desc.map_or((0, 0), |_| {
@@ -368,7 +375,13 @@ mod uefi_runtime {
                 0,
             );
         }
-        let boot_info = boot_info.seal_const();
+        // SAFETY: `KernelBootInfo` is `#[repr(C)]` 192 B with zero padding in `[0..184)` before `header_crc32c`.
+        boot_info.header_crc32c = crc32c_abi(unsafe {
+            core::slice::from_raw_parts(
+                core::ptr::from_ref(&boot_info).cast::<u8>(),
+                core::mem::offset_of!(KernelBootInfo, header_crc32c),
+            )
+        });
         // SAFETY: `boot_info_phys` and `mm_scratch_phys` are exclusive pages after `ExitBootServices`.
         unsafe {
             core::ptr::copy_nonoverlapping(

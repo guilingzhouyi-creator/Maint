@@ -46,6 +46,10 @@ pub const BLKDRV_MARKER_PERSIST_WRITE: u64 = 1;
 pub const BLKDRV_MARKER_PERSIST_RECOVER: u64 = 2;
 pub const BLKDRV_MARKER_DRIVER_RESTART: u64 = 3;
 
+/// `BlkDrvPortal::transport_kind` PCIe block transport selector.
+pub const BLKDRV_TRANSPORT_VIRTIO_MODERN: u32 = 0;
+pub const BLKDRV_TRANSPORT_NVME_PCIE: u32 = 1;
+
 /// Fixed byte offsets inside `BlkDrvPortal` (enabling zero-unsafe volatile window I/O in `BLKDRV.ELF`).
 pub const BLKPORTAL_OFF_MAGIC: usize = 0;
 pub const BLKPORTAL_OFF_ABI_VER: usize = 4;
@@ -58,7 +62,7 @@ pub const BLKPORTAL_OFF_COMMON_OFF: usize = 28;
 pub const BLKPORTAL_OFF_NOTIFY_OFF: usize = 32;
 pub const BLKPORTAL_OFF_NOTIFY_MULT: usize = 36;
 pub const BLKPORTAL_OFF_DEVICE_OFF: usize = 40;
-pub const BLKPORTAL_OFF_RESERVED0: usize = 44;
+pub const BLKPORTAL_OFF_TRANSPORT_KIND: usize = 44;
 pub const BLKPORTAL_OFF_DMA_VA: usize = 48;
 pub const BLKPORTAL_OFF_DMA_IOVA: usize = 56;
 pub const BLKPORTAL_OFF_TOTAL_SECTORS: usize = 64;
@@ -91,7 +95,7 @@ pub struct BlkDrvPortal {
     pub notify_off: u32,
     pub notify_mult: u32,
     pub device_off: u32,
-    pub reserved0: u32,
+    pub transport_kind: u32,
     pub dma_user_va: u64,
     pub dma_iova_base: u64,
     pub total_sectors: u64,
@@ -139,7 +143,7 @@ impl BlkDrvPortal {
             notify_off: 0,
             notify_mult: 0,
             device_off: 0,
-            reserved0: 0,
+            transport_kind: BLKDRV_TRANSPORT_VIRTIO_MODERN,
             dma_user_va: 0,
             dma_iova_base: 0,
             total_sectors: 0,

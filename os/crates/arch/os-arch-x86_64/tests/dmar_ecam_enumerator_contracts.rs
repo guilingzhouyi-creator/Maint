@@ -126,3 +126,96 @@ fn dmar_scope_and_ecam_topology_enumerator_bind_deterministic_uids() {
     assert_eq!(found[1].iommu_unit_idx, 0);
     assert_ne!(found[1].flags & SVC_DEV_FLAG_IOMMU_PROTECTED, 0);
 }
+
+#[test]
+fn multi_drhd_bridge_subhierarchy_and_boot_summary_segment_routing() {
+    use os_arch_x86_64::acpi::{
+        BootAcpiSummary, BootDmarUnit, DmarDeviceScope, DmarDrhdUnit, DmarInfo,
+    };
+
+    let mut dmar = DmarInfo {
+        host_addr_width_bits: 39,
+        flags: 0,
+        units: [DmarDrhdUnit::default(); 8],
+        unit_count: 3,
+        scopes: [DmarDeviceScope::default(); 32],
+        scope_count: 2,
+    };
+    // Unit 0: segment 0, dedicated PCIe root port bridge 00:1C.0 (scope_type=2).
+    dmar.units[0] = DmarDrhdUnit {
+        flags: 0,
+        segment: 0,
+        register_base_phys: 0xFED9_0000,
+    };
+    // Unit 1: segment 0, INCLUDE_PCI_ALL fallback.
+    dmar.units[1] = DmarDrhdUnit {
+        flags: 1,
+        segment: 0,
+        register_base_phys: 0xFED9_1000,
+    };
+    // Unit 2: segment 1, INCLUDE_PCI_ALL.
+    dmar.units[2] = DmarDrhdUnit {
+        flags: 1,
+        segment: 1,
+        register_base_phys: 0xFED9_2000,
+    };
+    // Scope 0: Bridge 00:1C.0 -> Unit 0.
+    dmar.scopes[0] = DmarDeviceScope {
+        unit_idx: 0,
+        scope_type: 2,
+        segment: 0,
+        bus: 0,
+        dev: 0x1C,
+        func: 0,
+    };
+    // Scope 1: Direct endpoint 00:04.0 -> Unit 0.
+    dmar.scopes[1] = DmarDeviceScope {
+        unit_idx: 0,
+        scope_type: 1,
+        segment: 0,
+        bus: 0,
+        dev: 4,
+        func: 0,
+    };
+
+    // NVMe endpoint on secondary bus 03:00.0 behind root port 00:1C.0 routes to Unit 0 via bridge scope!
+    assert_eq!(
+        dmar.resolve_iommu_unit_with_bridge_path(0, 3, 0, 0, &[(0, 0x1C, 0)]),
+        Some(0)
+    );
+    // Endpoint behind unrelated bridge 00:1D.0 falls back to segment 0 INCLUDE_PCI_ALL (Unit 1).
+    assert_eq!(
+        dmar.resolve_iommu_unit_with_bridge_path(0, 4, 0, 0, &[(0, 0x1D, 0)]),
+        Some(1)
+    );
+    // Endpoint on segment 1 routes to Unit 2.
+    assert_eq!(
+        dmar.resolve_iommu_unit_with_bridge_path(1, 0, 2, 0, &[]),
+        Some(2)
+    );
+
+    let mut summary = BootAcpiSummary::empty();
+    summary.dmar_present = true;
+    summary.dmar_unit_count = 3;
+    summary.dmar_units[0] = BootDmarUnit {
+        register_base_phys: 0xFED9_0000,
+        segment: 0,
+        flags: 0,
+        reserved: 0,
+    };
+    summary.dmar_units[1] = BootDmarUnit {
+        register_base_phys: 0xFED9_1000,
+        segment: 0,
+        flags: 1,
+        reserved: 0,
+    };
+    summary.dmar_units[2] = BootDmarUnit {
+        register_base_phys: 0xFED9_2000,
+        segment: 1,
+        flags: 1,
+        reserved: 0,
+    };
+    assert_eq!(summary.dmar_unit0_base(), 0xFED9_0000);
+    assert_eq!(summary.resolve_dmar_base_for_segment(0), 0xFED9_1000);
+    assert_eq!(summary.resolve_dmar_base_for_segment(1), 0xFED9_2000);
+}

@@ -204,6 +204,13 @@ pub(crate) fn flush_sysd_tlb_now(sysd_pml4: u64, pcid_enabled: bool) {
 
 #[cold]
 #[inline(never)]
+fn quarantine_frame_on_tlb_timeout(_dom: u16, _frame: FrameId) -> bool {
+    mem_domain::record_quarantined_frame();
+    false
+}
+
+#[cold]
+#[inline(never)]
 fn reclaim_slot_alias_and_ledger(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     lc: &mut ProcLifecycleState,
@@ -220,7 +227,12 @@ fn reclaim_slot_alias_and_ledger(
     st.flush_slot_mask |= 1u64 << (SLOT_SYSD as u32);
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
     let acc = HhdmLedgerAccess(hhdm);
-    ledger.drain_all_chained(&acc, mem_domain::free_and_scrub_frame_for)
+    let free_fn: fn(u16, FrameId) -> bool = if crate::boot::smp::shootdown_all_online_cpus(0) {
+        mem_domain::free_and_scrub_frame_for
+    } else {
+        quarantine_frame_on_tlb_timeout
+    };
+    ledger.drain_all_chained(&acc, free_fn)
 }
 
 #[cold]
@@ -372,7 +384,7 @@ fn spawn_from_image(
     st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
     if !is_daemon {
-        demand_paging::register_user_scratch_vma(slot_idx, dom);
+        let _vma_ok = demand_paging::register_user_scratch_vma(slot_idx, dom);
         let _ = st.set_window_focus_slot(slot_idx);
     }
     mem_domain::track_slot_lifecycle(

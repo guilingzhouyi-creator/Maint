@@ -8,19 +8,19 @@ use os_abi::compositor_abi::{
 };
 use os_abi::constants::{DOMAIN_CONSOLE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES, UI_PIXEL_FMT_BGRX8888};
 use os_abi::daemon_portal::{
-    COMPD_OP_COMMIT_FRAME, COMPD_OP_PROBE_OVERLAY_DENIED, COMPD_OP_QUERY_DIGEST,
-    COMPD_OP_REMOVE_PID, COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_SUBMIT_ANIM,
-    COMPD_OP_SYNC_MODAL_STATE, COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN,
-    DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DaemonCallFrame,
-    DaemonReplyFrame,
+    COMPD_OP_COMMIT_FRAME, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
+    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_SET_REFRESH_HZ,
+    COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_SUBMIT_ANIM, COMPD_OP_SYNC_MODAL_STATE,
+    COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING,
+    DAEMON_SERVICE_COMPD, DaemonCallFrame, DaemonReplyFrame,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::render_partition::{AnimEasingCurve, AnimIntentKind};
 use os_abi::syscall_abi::pack_dirty_rect_u64;
 use os_svc_compositor::{
-    FRAME_STAGE_FLUSH_ACKED, FRAME_STAGE_PRESENTED, FRAME_STAGE_RELEASED, FRAME_STAGE_SUBMITTED,
-    FramePaceDecision,
+    CursorShape, FRAME_STAGE_FLUSH_ACKED, FRAME_STAGE_PRESENTED, FRAME_STAGE_RELEASED,
+    FRAME_STAGE_SUBMITTED, FramePaceDecision,
 };
 
 use crate::CompositorDaemonService;
@@ -229,7 +229,7 @@ pub(crate) fn dispatch_portal_call(
                 }
                 let eval_tick = if force_due {
                     tick.max(now_tick)
-                        .saturating_add(os_abi::constants::FRAME_PACER_60HZ_US)
+                        .saturating_add(svc.frame_pacer.frame_period_ticks())
                 } else {
                     tick
                 };
@@ -279,6 +279,40 @@ pub(crate) fn dispatch_portal_call(
                     Ok(())
                 })
         }
+
+        // Decoupled Q16.16 cursor plane step (updates cursor bounds without full scene redraw).
+        COMPD_OP_MOVE_CURSOR => svc.require_active_gen(call.write_gen, false).map(|()| {
+            let dx = call.args[0] as i16;
+            let dy = (call.args[0] >> 16) as i16;
+            let relative = ((call.args[0] >> 32) & 1) != 0;
+            let shape = CursorShape::from_u8((call.args[0] >> 40) as u8);
+            let scale = (((call.args[0] >> 48) as u8) as u16).clamp(1, 3);
+            let fb_w = (call.args[1] as u16).max(320);
+            let fb_h = ((call.args[1] >> 16) as u16).max(200);
+            let (old_r, new_r) = svc
+                .cursor_plane
+                .step_position(dx, dy, relative, shape, fb_w, fb_h, scale);
+            let (cx, cy) = svc.cursor_plane.pixel_pos();
+            let packed_pos_epoch = u64::from(cx)
+                | (u64::from(cy) << 16)
+                | (u64::from(svc.cursor_plane.cursor_epoch) << 32);
+            rep.results = [
+                pack_dirty_rect_u64(old_r),
+                pack_dirty_rect_u64(new_r),
+                packed_pos_epoch,
+                svc.cursor_plane.total_moves,
+            ];
+        }),
+
+        // Adaptive display refresh cadence update (60/120/144 Hz, 30..=240 Hz validated).
+        COMPD_OP_SET_REFRESH_HZ => svc
+            .require_active_gen(call.write_gen, false)
+            .and_then(|()| {
+                let hz = call.args[0] as u16;
+                let period_us = svc.frame_pacer.set_refresh_hz(hz)?;
+                rep.results = [u64::from(hz), period_us, u64::from(svc.display_epoch), 0];
+                Ok(())
+            }),
 
         // Read-only health digest query (allowed while frozen if write_gen matches).
         COMPD_OP_QUERY_DIGEST => {

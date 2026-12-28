@@ -35,18 +35,20 @@ pub fn telemetry() -> (u32, u32, u32) {
 /// Register the standard lazy-backed RW+NX user scratch heap VMA for `slot`.
 #[cold]
 #[inline(never)]
-pub fn register_user_scratch_vma(slot: usize, mem_domain_id: u16) {
+pub fn register_user_scratch_vma(slot: usize, mem_domain_id: u16) -> bool {
     let ptr = &raw mut DEMAND_CTRL;
     let perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
     // SAFETY: Single-BSP Ring 0 boot/lifecycle context (`IF=0`).
     unsafe {
-        let _ = (*ptr).register_vma(
-            slot,
-            os_abi::constants::USER_CONSOLE_LAZY_SCRATCH_VA,
-            os_abi::constants::USER_CONSOLE_LAZY_SCRATCH_BYTES,
-            perms,
-            mem_domain_id.max(1),
-        );
+        (*ptr)
+            .register_vma(
+                slot,
+                os_abi::constants::USER_CONSOLE_LAZY_SCRATCH_VA,
+                os_abi::constants::USER_CONSOLE_LAZY_SCRATCH_BYTES,
+                perms,
+                mem_domain_id.max(1),
+            )
+            .is_ok()
     }
 }
 
@@ -59,7 +61,11 @@ fn unmap_and_free(
     dom: u16,
     frame: os_abi::arch_port::FrameId,
 ) -> bool {
-    if hhdm == 0 || pml4_phys == 0 || unmap_4k_page(hhdm, pml4_phys, page_va) {
+    if hhdm == 0
+        || pml4_phys == 0
+        || (unmap_4k_page(hhdm, pml4_phys, page_va)
+            && crate::boot::smp::shootdown_all_online_cpus(page_va))
+    {
         mem_domain::free_and_scrub_frame_for(dom, frame)
     } else {
         mem_domain::record_quarantined_frame();

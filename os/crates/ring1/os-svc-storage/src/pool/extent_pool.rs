@@ -15,8 +15,27 @@ pub use crate::pool::extent_record::{
 use crate::pool::extent_record::{EXTENT_MANIFEST_BYTES, EXTENT_MANIFEST_MAGIC};
 use crate::pool::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
 
+/// Immutable fixed-generation read-only snapshot pin inside [`MultiExtentPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PoolSnapshotPin {
+    pub snapshot_id: u32,
+    pub pinned_gen_epoch: u64,
+    pub log_count_at_pin: u16,
+    pub active: bool,
+}
+
+impl PoolSnapshotPin {
+    pub const ZERO: Self = Self {
+        snapshot_id: 0,
+        pinned_gen_epoch: 0,
+        log_count_at_pin: 0,
+        active: false,
+    };
+}
+
 /// Multi-extent CoW durable storage pool (`BlockPoolStore V3`) supporting objects `> 64 KiB`
-/// with 4 KiB streaming I/O, bitmap block allocation, tombstones, and Ping-Pong superblocks.
+/// with 4 KiB streaming I/O, bitmap block allocation, tombstones, fixed-generation RO snapshots,
+/// and Ping-Pong superblocks.
 #[derive(Debug, Clone)]
 pub struct MultiExtentPool<const MAX_LOGS: usize = 32> {
     pool_uuid: u64,
@@ -26,6 +45,8 @@ pub struct MultiExtentPool<const MAX_LOGS: usize = 32> {
     log_count: usize,
     allocator: BlockBitmapAllocator<16>,
     records: [ExtentManifestRecord; MAX_LOGS],
+    snapshots: [PoolSnapshotPin; 8],
+    next_snapshot_id: u32,
 }
 
 impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
@@ -39,6 +60,8 @@ impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
             log_count: 0,
             allocator: BlockBitmapAllocator::ZERO,
             records: [ExtentManifestRecord::ZERO; MAX_LOGS],
+            snapshots: [PoolSnapshotPin::ZERO; 8],
+            next_snapshot_id: 1,
         }
     }
 
@@ -107,6 +130,8 @@ impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
         self.last_log_crc = 0;
         self.log_count = 0;
         self.records = [ExtentManifestRecord::ZERO; MAX_LOGS];
+        self.snapshots = [PoolSnapshotPin::ZERO; 8];
+        self.next_snapshot_id = 1;
         self.write_superblock(transport, [0u8; 16])
     }
 
@@ -353,6 +378,102 @@ impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
             .iter()
             .rev()
             .find(|r| r.object_id == object_id)
+        else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
+        if (rec.flags & EXTENT_FLAG_TOMBSTONE) != 0 {
+            return Err(KernelErrorCode::ResourceNotFound);
+        }
+        let total = rec.total_bytes as usize;
+        if dst.len() < total {
+            return Err(KernelErrorCode::BufferTooSmall);
+        }
+        let mut h = Sha256::new();
+        let mut off = 0usize;
+        let mut chunk = [0u8; EXTENT_BLOCK_BYTES];
+        for ext in rec.extents.iter().take(usize::from(rec.extent_count)) {
+            let ext_blocks = (ext.sector_count as usize) / (EXTENT_BLOCK_SECTORS as usize);
+            let mut ext_rem = ext.byte_len as usize;
+            for b in 0..ext_blocks {
+                if ext_rem == 0 {
+                    break;
+                }
+                let lba = ext.start_lba + (b as u64) * EXTENT_BLOCK_SECTORS;
+                transport.read_sectors(lba, &mut chunk)?;
+                let take = ext_rem.min(EXTENT_BLOCK_BYTES).min(total - off);
+                dst[off..off + take].copy_from_slice(&chunk[..take]);
+                h.update(&chunk[..take]);
+                off += take;
+                ext_rem -= take;
+            }
+        }
+        let actual = h.finalize();
+        if off != total || !ct_eq(&actual, &rec.content_sha256) {
+            return Err(KernelErrorCode::InvalidCrc);
+        }
+        Ok(total)
+    }
+
+    /// Pin an immutable read-only snapshot at the current `gen_epoch` (`0` data copy; CoW records
+    /// remain intact as newer versions or tombstones are appended).
+    pub fn create_ro_snapshot(&mut self) -> Result<PoolSnapshotPin, KernelErrorCode> {
+        if self.gen_epoch == 0 {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        let Some(slot) = self.snapshots.iter_mut().find(|s| !s.active) else {
+            return Err(KernelErrorCode::QuotaExceeded);
+        };
+        let sid = self.next_snapshot_id.max(1);
+        self.next_snapshot_id = sid.wrapping_add(1).max(1);
+        let pin = PoolSnapshotPin {
+            snapshot_id: sid,
+            pinned_gen_epoch: self.gen_epoch,
+            log_count_at_pin: self.log_count as u16,
+            active: true,
+        };
+        *slot = pin;
+        Ok(pin)
+    }
+
+    /// Release a previously pinned read-only snapshot.
+    pub fn release_ro_snapshot(&mut self, snapshot_id: u32) -> Result<(), KernelErrorCode> {
+        let Some(slot) = self
+            .snapshots
+            .iter_mut()
+            .find(|s| s.active && s.snapshot_id == snapshot_id)
+        else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
+        *slot = PoolSnapshotPin::ZERO;
+        Ok(())
+    }
+
+    /// Inspect an active snapshot pin.
+    #[must_use]
+    pub fn get_ro_snapshot(&self, snapshot_id: u32) -> Option<PoolSnapshotPin> {
+        self.snapshots
+            .iter()
+            .copied()
+            .find(|s| s.active && s.snapshot_id == snapshot_id)
+    }
+
+    /// Stream back `object_id` strictly as it existed at `snapshot_id`'s pinned `gen_epoch`,
+    /// immune to subsequent CoW overwrites or tombstones, with full SHA-256 verification.
+    pub fn read_verified_at_snapshot<B: BlockTransportPort>(
+        &self,
+        transport: &mut B,
+        snapshot_id: u32,
+        object_id: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, KernelErrorCode> {
+        let Some(pin) = self.get_ro_snapshot(snapshot_id) else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
+        let bound = usize::from(pin.log_count_at_pin).min(self.log_count);
+        let Some(rec) = self.records[..bound]
+            .iter()
+            .rev()
+            .find(|r| r.object_id == object_id && r.gen_epoch <= pin.pinned_gen_epoch)
         else {
             return Err(KernelErrorCode::ResourceNotFound);
         };

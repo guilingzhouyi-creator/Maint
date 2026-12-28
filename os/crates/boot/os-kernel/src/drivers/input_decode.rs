@@ -125,7 +125,7 @@ pub unsafe fn pump_shm_input_events(
             pushed += push_key_kma(ring_va, cons_va, slots, kma, focus_generation, tick_seq);
         }
     }
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(port_byte) = try_read_ps2_byte() else {
             break;
         };

@@ -7,10 +7,10 @@ use os_abi::compositor_abi::{
 };
 use os_abi::constants::{KERN_DAEMON_PORTAL_PAYLOAD_BYTES, UI_PIXEL_FMT_BGRX8888};
 use os_abi::daemon_portal::{
-    COMPD_OP_COMMIT_FRAME, COMPD_OP_PROBE_OVERLAY_DENIED, COMPD_OP_QUERY_DIGEST,
-    COMPD_OP_REMOVE_PID, COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_SYNC_MODAL_STATE,
-    COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING,
-    DAEMON_SERVICE_COMPD, DaemonCallFrame,
+    COMPD_OP_COMMIT_FRAME, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
+    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_STEP_TICK_EXPORT_LEASES,
+    COMPD_OP_SYNC_MODAL_STATE, COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN,
+    DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DaemonCallFrame,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
@@ -271,4 +271,164 @@ fn compd_portal_enforces_single_writer_gen_5state_pacer_and_overlay_denial() {
     );
     assert_eq!(q.status, 0);
     assert_eq!(q.results[3], 1);
+}
+
+#[test]
+fn compd_cursor_plane_rpc_ballistics_coalescing_and_save_under_zero_ghosting() {
+    use os_abi::pointer_abi::{
+        PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent, PointerEventKind, PointerSeatRole,
+    };
+    use os_svc_compositor::{CursorPlaneState, CursorShape, coalesce_pointer_batch};
+
+    // 1. Pointer motion coalescing preserves button boundaries while merging pure Moves.
+    let evs = [
+        PointerEvent::new(
+            PointerEventKind::Move,
+            PTR_FLAG_RELATIVE,
+            1,
+            0,
+            0,
+            3,
+            -2,
+            0,
+            0,
+            PointerSeatRole::Primary,
+            1,
+        ),
+        PointerEvent::new(
+            PointerEventKind::Move,
+            PTR_FLAG_RELATIVE,
+            1,
+            0,
+            0,
+            5,
+            4,
+            0,
+            0,
+            PointerSeatRole::Primary,
+            1,
+        ),
+        PointerEvent::new(
+            PointerEventKind::Button,
+            PTR_FLAG_RELATIVE,
+            1,
+            PTR_BTN_LEFT,
+            0,
+            0,
+            0,
+            0,
+            0,
+            PointerSeatRole::Primary,
+            1,
+        ),
+        PointerEvent::new(
+            PointerEventKind::Move,
+            PTR_FLAG_RELATIVE,
+            1,
+            PTR_BTN_LEFT,
+            0,
+            2,
+            1,
+            0,
+            0,
+            PointerSeatRole::Primary,
+            1,
+        ),
+    ];
+    let mut coalesced = [PointerEvent::empty(); 4];
+    let n = coalesce_pointer_batch(&evs, &mut coalesced);
+    assert_eq!(n, 3);
+    assert_eq!((coalesced[0].dx, coalesced[0].dy), (8, 2));
+    assert_eq!(coalesced[1].event_kind, PointerEventKind::Button as u8);
+    assert_eq!((coalesced[2].dx, coalesced[2].dy), (2, 1));
+
+    // 2. COMPD_OP_MOVE_CURSOR RPC updates Q16.16 ballistics + polymorphic shape.
+    let mut svc = Box::new(CompositorDaemonService::ZERO);
+    let mut page3 = Box::new([0u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
+    let act = svc.handle_portal_call(
+        &make_call(DAEMON_OP_ACTIVATE_GEN, 1, 1, [0; 8]),
+        &mut page3,
+        &mut |_| 2,
+        &mut || true,
+        1,
+    );
+    assert_eq!(act.status, 0);
+
+    // 4 micro-steps of dx=+1 at 0.75x SmoothEpp accumulate exact sub-pixel progress (3 px total).
+    let pack_move = |dx: i16, dy: i16, rel: bool, shape: CursorShape, scale: u8| -> [u64; 8] {
+        let a0 = (dx as u16 as u64)
+            | ((dy as u16 as u64) << 16)
+            | (u64::from(rel) << 32)
+            | ((shape as u64) << 40)
+            | (u64::from(scale) << 48);
+        let a1 = 1280u64 | (720u64 << 16);
+        [a0, a1, 0, 0, 0, 0, 0, 0]
+    };
+    let mut last_x = 0u16;
+    for seq in 2..=5u32 {
+        let rep = svc.handle_portal_call(
+            &make_call(
+                COMPD_OP_MOVE_CURSOR,
+                1,
+                seq,
+                pack_move(1, 0, true, CursorShape::PointerHand, 2),
+            ),
+            &mut page3,
+            &mut |_| 2,
+            &mut || true,
+            u64::from(seq),
+        );
+        assert_eq!(rep.status, 0);
+        last_x = rep.results[2] as u16;
+    }
+    assert_eq!(
+        last_x, 643,
+        "4 micro-moves at 0.75x Q16.16 must preserve sub-pixel remainder -> +3 px"
+    );
+    assert_eq!(svc.cursor_plane.current_shape(), CursorShape::PointerHand);
+
+    // 3. Save-Under zero-ghosting & pixel-bandwidth savings check on textured 128x128 surface.
+    let (w, h) = (128u16, 128u16);
+    let mut reference = vec![0u32; usize::from(w) * usize::from(h)];
+    for y in 0..usize::from(h) {
+        for x in 0..usize::from(w) {
+            reference[y * usize::from(w) + x] =
+                ((x as u32 * 2) << 16) | ((y as u32 * 2) << 8) | 0x3A;
+        }
+    }
+    let mut fb = reference.clone();
+    let mut plane = Box::new(CursorPlaneState::ZERO);
+    let mut max_touched = 0u32;
+    for i in 0..12i16 {
+        let shape = CursorShape::from_u8((i as u8) % 5);
+        let (_old_r, _new_r, touched) = plane.move_and_composite_save_under(
+            &mut fb,
+            usize::from(w),
+            w,
+            h,
+            3,
+            if i % 2 == 0 { 2 } else { -1 },
+            true,
+            shape,
+            1,
+            0x0008_0C14,
+            0x00F8_FAFC,
+        );
+        max_touched = max_touched.max(touched);
+        assert_ne!(
+            fb, reference,
+            "cursor AA/shadow composition must modify pixels under cursor"
+        );
+    }
+    // Restoring Save-Under MUST recover 100% bit-identical background (zero ghosting).
+    let restored = plane.restore_save_under(&mut fb, usize::from(w), w, h);
+    assert!(restored > 0);
+    assert_eq!(
+        fb, reference,
+        "Save-Under restore must leave ZERO ghosting pixels"
+    );
+    assert!(
+        max_touched < 1200,
+        "Save-Under move must touch <1200 px vs full 16384 px frame (got {max_touched})"
+    );
 }

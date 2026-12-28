@@ -41,7 +41,8 @@ use os_abi::stream_abi::{
 use os_abi::syscall_abi::ClosedSyscallOp;
 use os_console::{StreamConsumeOutcome, StreamOutputConsumer};
 use os_svc_bus::{
-    DepNode, DependencyGraph, IdempotencyScopeKey, LedgerRegisterOutcome, OperationReceiptLedger,
+    DepNode, DependencyGraph, EffectKeyTriple, EffectReceiptFsm, EffectReceiptState,
+    EffectReconcileOutcome, IdempotencyScopeKey, LedgerRegisterOutcome, OperationReceiptLedger,
     OutputStreamRing, StreamEmitSpec,
 };
 use os_svc_compositor::TrustedColorPipeline;
@@ -601,6 +602,334 @@ pub fn proof_volume_mount_generation_drift_and_session_teardown() {
     assert_eq!(tbl.teardown_session_mounts(session_b), 0);
     assert_eq!(tbl.teardown_session_mounts(session_a), 1);
     assert_eq!(tbl.active_mount_count(), 0);
+}
+
+// 10b. MemoryVolumeTable enforces per-write RW mount guard, plan digest stability, and format drain.
+#[kani::proof]
+#[kani::unwind(8)]
+// ALLOW_REASON: Deterministic O(1) SHA-256 update stub isolates RW mount write-guard invariants; real FIPS 180-4 SHA-256 is verified by golden vectors.
+#[kani::stub(os_abi::crypto::Sha256::update, stub_sha256_update)]
+// ALLOW_REASON: Deterministic O(1) SHA-256 finalize stub pairs with stub_sha256_update for mount plan digest isolation.
+#[kani::stub(os_abi::crypto::Sha256::finalize, stub_sha256_finalize)]
+pub fn proof_mount_plan_digest_and_rw_write_guard() {
+    let session_a: u32 = kani::any();
+    let session_b: u32 = kani::any();
+    kani::assume(session_a != 0 && session_b != 0 && session_a != session_b);
+
+    let mut tbl = MemoryVolumeTable::<2, 2>::new();
+    assert!(tbl.register_volume(10, 1, "va", false, false).is_ok());
+    // Unmounted volume MUST fail closed on RW write guard.
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_a),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+
+    // RO mount MUST fail closed on RW write guard.
+    let Ok(ro_plan) = tbl.preview_mount(
+        "va",
+        1,
+        MountAccessMode::ReadOnly,
+        MountLifetime::Session,
+        session_a,
+        DOMAIN_STORAGE,
+    ) else {
+        assert!(false);
+        return;
+    };
+    assert!(tbl.commit_mount(&ro_plan, false).is_ok());
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_a),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+
+    // RW mount requires explicit approval and grants write guard strictly to owning session.
+    let Ok(rw_plan) = tbl.preview_mount(
+        "va",
+        2,
+        MountAccessMode::ReadWrite,
+        MountLifetime::Session,
+        session_a,
+        DOMAIN_STORAGE,
+    ) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(
+        tbl.commit_mount(&rw_plan, false),
+        Err(KernelErrorCode::ApprovalRequired)
+    );
+    let Ok(mref) = tbl.commit_mount(&rw_plan, true) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_a),
+        Ok(mref.resource_id)
+    );
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_b),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+
+    // Explicit format bumps generation and drains all active mounts -> write guard fails closed.
+    assert_eq!(tbl.bump_volume_after_format(10), Ok(2));
+    assert_eq!(tbl.active_mount_count(), 0);
+    assert_eq!(
+        tbl.verify_rw_mount_active(10, session_a),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+}
+
+// 10c. EffectReceiptFsm proves cancel NEVER overrides Applied or Unknown, Applied is strictly
+//      absorbing, and create_key/instance_id/effect_key separation prevents receipt aliasing.
+#[kani::proof]
+#[kani::unwind(8)]
+pub fn proof_cancel_never_overrides_applied_or_unknown_receipt() {
+    let create_key: u64 = kani::any();
+    let instance_id: u64 = kani::any();
+    let effect_key: u64 = kani::any();
+    let plan_digest: u64 = kani::any();
+    let other_instance: u64 = kani::any();
+    let branch: u8 = kani::any();
+    kani::assume(
+        create_key != 0
+            && instance_id != 0
+            && effect_key != 0
+            && plan_digest != 0
+            && other_instance != 0
+            && other_instance != instance_id,
+    );
+
+    let keys = EffectKeyTriple {
+        create_key,
+        instance_id,
+        effect_key,
+    };
+    let mut fsm = EffectReceiptFsm::ZERO;
+    assert_eq!(fsm.register(keys, plan_digest), Ok(false));
+    assert_eq!(fsm.register(keys, plan_digest), Ok(true));
+
+    let diff_inst = EffectKeyTriple {
+        instance_id: other_instance,
+        ..keys
+    };
+    assert_eq!(
+        fsm.register(diff_inst, plan_digest),
+        Err(KernelErrorCode::InvalidRequest)
+    );
+
+    if branch == 0 {
+        assert_eq!(fsm.request_cancel(), Ok(()));
+        assert_eq!(fsm.state, EffectReceiptState::Cancelled);
+        assert!(fsm.begin_commit().is_err());
+        assert!(!fsm.may_blind_retry());
+        return;
+    }
+
+    assert_eq!(fsm.begin_commit(), Ok(()));
+    assert!(!fsm.may_blind_retry());
+    assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+    assert_eq!(fsm.state, EffectReceiptState::Committing);
+
+    if branch == 1 {
+        assert_eq!(fsm.complete_applied(), Ok(()));
+        assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.complete_failed(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.mark_unknown(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.state, EffectReceiptState::Applied);
+        assert!(!fsm.may_blind_retry());
+    } else if branch == 2 {
+        assert_eq!(fsm.mark_unknown(), Ok(()));
+        assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.state, EffectReceiptState::Unknown);
+        assert!(!fsm.may_blind_retry());
+        assert_eq!(
+            fsm.reconcile_unknown(EffectReconcileOutcome::Applied),
+            Ok(())
+        );
+        assert_eq!(fsm.state, EffectReceiptState::Applied);
+        assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+    } else {
+        assert_eq!(fsm.complete_failed(), Ok(()));
+        assert!(fsm.may_blind_retry());
+        assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.state, EffectReceiptState::Failed);
+    }
+}
+
+// 10d. NVMe doorbell stride, SQE encoder, and IsolatedBlockDomain geometry update preserve
+//      alignment, exact little-endian fields, and strict IOVA/LBA authorization bounds.
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_nvme_doorbell_sqe_and_domain_geometry() {
+    use os_abi::arch_port::IommuDomainId;
+    use os_abi::device_abi::DriverClassId;
+    use os_drv_block::nvme_spec::{
+        NVME_MIN_DMA_BYTES, NVME_REG_DBL_BASE, encode_nvme_sqe, nvme_doorbell_off,
+    };
+    use os_drv_block::{DriverBlockIoReq, IsolatedBlockDomain};
+
+    let qid: u16 = kani::any();
+    let dstrd: u8 = kani::any();
+    let opcode: u8 = kani::any();
+    let cid: u16 = kani::any();
+    let nsid: u32 = kani::any();
+    let prp1: u64 = kani::any();
+    let cdw10: u32 = kani::any();
+    let cdw11: u32 = kani::any();
+    let cdw12: u32 = kani::any();
+    kani::assume(qid <= 16 && dstrd <= 4);
+
+    let sq_db = nvme_doorbell_off(qid, false, dstrd);
+    let cq_db = nvme_doorbell_off(qid, true, dstrd);
+    assert!(sq_db >= NVME_REG_DBL_BASE);
+    assert_eq!(cq_db, sq_db + (4usize << dstrd));
+
+    let sqe = encode_nvme_sqe(opcode, cid, nsid, prp1, cdw10, cdw11, cdw12);
+    assert_eq!(sqe[0], opcode);
+    assert_eq!(u16::from_le_bytes([sqe[2], sqe[3]]), cid);
+    assert_eq!(u32::from_le_bytes([sqe[4], sqe[5], sqe[6], sqe[7]]), nsid);
+    assert_eq!(
+        u64::from_le_bytes([
+            sqe[24], sqe[25], sqe[26], sqe[27], sqe[28], sqe[29], sqe[30], sqe[31],
+        ]),
+        prp1
+    );
+
+    let sectors: u64 = kani::any();
+    let lba: u64 = kani::any();
+    kani::assume(sectors >= 2 && sectors <= 64);
+    let Ok(mut dom) =
+        IsolatedBlockDomain::<4>::new(DriverClassId::BLOCK, 1, IommuDomainId(1), 512, 1)
+    else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(
+        dom.grant_dma_window(0x1000_0000, NVME_MIN_DMA_BYTES as u64, true),
+        Ok(())
+    );
+    assert_eq!(dom.update_geometry(512, sectors), Ok(()));
+    let req = DriverBlockIoReq {
+        lba,
+        block_count: 1,
+        dma_iova: 0x1000_4000,
+        len_bytes: 512,
+        is_write: true,
+        fua_flush: false,
+    };
+    if lba < sectors {
+        assert!(dom.submit_block_io(&req).is_ok());
+    } else {
+        assert!(dom.submit_block_io(&req).is_err());
+    }
+}
+
+// 10e. Asymmetric R1/R2 capacity accounting (`2*r2 + r1 == total_online`) and degraded-disk
+//      `gen_epoch` stale detection + exact delta-resync monotonicity across arbitrary sizes.
+#[kani::proof]
+#[kani::unwind(4)]
+pub fn proof_asymmetric_r1_r2_capacity_and_delta_resync() {
+    use os_svc_storage::pool::{BlockMediaProfileId, NativeStoragePool};
+
+    let c1: u8 = kani::any();
+    let c2: u8 = kani::any();
+    let c3: u8 = kani::any();
+    let stale_gen: u8 = kani::any();
+    let dirty_slot: u8 = kani::any();
+    kani::assume(c1 >= 1 && c2 >= 1 && c3 >= 1 && stale_gen <= 1);
+    let (b1, b2, b3) = (u64::from(c1), u64::from(c2), u64::from(c3));
+
+    let mut pool: NativeStoragePool<3, 1, 1> = NativeStoragePool::with_pool_uuid(0x4D34_4200);
+    assert_eq!(
+        pool.attach_device(1, 10, BlockMediaProfileId::CONVENTIONAL, b1),
+        Ok(())
+    );
+    assert_eq!(
+        pool.attach_device(2, 20, BlockMediaProfileId::FDP_HINTED, b2),
+        Ok(())
+    );
+    assert_eq!(
+        pool.attach_device(3, 30, BlockMediaProfileId::CONVENTIONAL, b3),
+        Ok(())
+    );
+
+    let cap = pool.capacity_summary();
+    let total = b1 + b2 + b3;
+    let max_d = b1.max(b2).max(b3);
+    assert_eq!(cap.total_online_blocks, total);
+    assert_eq!(cap.online_fault_domains, 3);
+    assert_eq!(cap.r2_dual_capacity_blocks, (total / 2).min(total - max_d));
+    assert_eq!(
+        cap.r2_dual_capacity_blocks * 2 + cap.r1_single_capacity_blocks,
+        total
+    );
+
+    assert_eq!(pool.offline_device(2), Ok(()));
+    assert_eq!(pool.mark_offline_dirty_extent(2, dirty_slot), Ok(()));
+    let Ok(rep) = pool.reconnect_device(2, u64::from(stale_gen)) else {
+        assert!(false);
+        return;
+    };
+    assert!(rep.stale_detected);
+    assert_eq!(rep.resynced_extents, 1);
+    assert_eq!(rep.new_gen_epoch, rep.previous_gen_epoch + 1);
+}
+
+// 10f. VirtIO-GPU 2D hardware cursor plane (64x64 RGBA8888 UPDATE_CURSOR / MOVE_CURSOR),
+//      adaptive 60/120/144 Hz FramePacer, and 1000 Hz HID quiesce invariants.
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_virtio_gpu_hw_cursor_adaptive_pacer_and_hid_quiesce() {
+    use os_abi::gpudrv_shm::{VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_UPDATE_CURSOR};
+    use os_drv_accel::VirtioGpu2dEncoder;
+    use os_drv_input::{HighHzPointerPoller, XhciHidMouseDecoder};
+    use os_svc_compositor::FramePacer;
+
+    let x: u16 = kani::any();
+    let y: u16 = kani::any();
+    let hx: u16 = kani::any();
+    let hy: u16 = kani::any();
+    let hz: u16 = kani::any();
+    kani::assume(hx < 64 && hy < 64);
+
+    let mut gpu = VirtioGpu2dEncoder::new();
+    // MOVE_CURSOR before UPDATE_CURSOR MUST fail closed.
+    assert!(gpu.build_move_cursor(x, y).is_err());
+    // Unaligned backing_phys MUST fail closed.
+    assert!(gpu.build_update_cursor(1, x, y, hx, hy, 0x1001).is_err());
+    let Ok(upd) = gpu.build_update_cursor(7, x, y, hx, hy, 0x2000_0000) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(upd.opcode, VIRTIO_GPU_CMD_UPDATE_CURSOR);
+    assert_eq!(upd.rect_w, hx);
+    assert_eq!(upd.rect_h, hy);
+    let Ok(mv) = gpu.build_move_cursor(x.wrapping_add(1), y.wrapping_add(1)) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(mv.opcode, VIRTIO_GPU_CMD_MOVE_CURSOR);
+    assert_eq!(mv.resource_id, 7);
+
+    let mut pacer = FramePacer::new(16_667);
+    if (30..=240).contains(&hz) {
+        let Ok(period) = pacer.set_refresh_hz(hz) else {
+            assert!(false);
+            return;
+        };
+        assert!(period > 0 && period <= 33_333);
+    } else {
+        assert!(pacer.set_refresh_hz(hz).is_err());
+    }
+
+    // Quiesced HighHzPointerPoller MUST emit 0 events (fail-closed revocation).
+    let mut poller = HighHzPointerPoller::new_1000hz();
+    let mut mouse = XhciHidMouseDecoder::default();
+    poller.quiesce();
+    let mut out = [os_abi::pointer_abi::PointerEvent::default(); 2];
+    let n = poller.ingest_xhci_burst(&mut mouse, &[[1, 5, 5, 0]], 1, &mut out);
+    assert_eq!(n, 0);
 }
 
 // 11. KernelJobQuotaTree blocks child quota escalation, Ring 2 -> Ring 1 spawn, and depth > 4.

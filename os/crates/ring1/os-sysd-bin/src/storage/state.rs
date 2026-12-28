@@ -1,7 +1,6 @@
 //! Persistent zero-`.data` Ring 1 storage runtime state (`SHT_NOBITS` `.bss`, `<= 450` lines).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::block_abi::BlockTransportPort;
 use os_abi::constants::{ABI_PAGE_BYTES, DOMAIN_STORAGE, OP_STORAGE_MOUNT, OP_STORAGE_UNMOUNT};
 use os_abi::crypto::sha256;
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageEntryKind, StorageWatchKind};
@@ -13,13 +12,13 @@ use os_user_rt::Ring1PortalView;
 
 use crate::storage::blk_transport::{BOOT_PERSIST_POOL_UUID, BlkDrvHandle};
 
-const SNAPSHOT_OBJECT_ID_BASE: u64 = 0x534E_4150_0000_0000;
+pub(crate) const SNAPSHOT_OBJECT_ID_BASE: u64 = 0x534E_4150_0000_0000;
 /// Reserved durable object ID holding the CRC32C-sealed `<4 KiB` catalog journal.
 pub const CATALOG_JOURNAL_OBJ_ID: u64 = 0x4341_544C_0000_0001;
 /// Base durable object ID for user catalog objects (`USER_OBJECT_ID_BASE | entry_id`).
 pub const USER_OBJECT_ID_BASE: u64 = 0x4F42_4A31_0000_0000;
-const INLINE_OBJ_SLOTS: usize = 8;
-const INLINE_OBJ_MAX_BYTES: usize = 256;
+pub(crate) const INLINE_OBJ_SLOTS: usize = 8;
+pub(crate) const INLINE_OBJ_MAX_BYTES: usize = 256;
 
 /// Deferred real-disk side effect executed immediately outside `portal.with_regions` borrow scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,13 +324,6 @@ impl SysdStorageState {
         self.project_online_blk0_into_catalog(capacity_blocks << 12, used_bytes, gen_epoch.max(1));
     }
 
-    fn sync_blk0_from_live(&mut self) {
-        let cap = self.blk_handle.total_4k_blocks();
-        let live = self.live_used_bytes();
-        let ep = self.blk_store.gen_epoch();
-        self.sync_online_blk0(cap, live, ep);
-    }
-
     /// Record the outcome of an explicit block flush so Ring 1 propagates failures instead of swallowing them.
     pub fn record_flush_result(&mut self, res: Result<(), os_abi::error::KernelErrorCode>) {
         match res {
@@ -340,74 +332,6 @@ impl SysdStorageState {
                 self.last_flush_err = e.as_u16().max(1);
                 self.pending_flush_failed = true;
             }
-        }
-    }
-
-    /// Execute any deferred real `BLKDRV.ELF` sector flush or durable CoW object/journal write.
-    #[inline(never)]
-    pub fn drain_pending_blk_op(&mut self, portal: &mut Ring1PortalView) {
-        let op = self.pending_op;
-        self.pending_op = PendingBlkOp::None;
-        if !self.blk_handle.attached
-            || self.blk_handle.media_state
-                != crate::storage::blk_transport::DiskMediaState::Recovered
-            || !self.blk_store.is_formatted()
-            || matches!(op, PendingBlkOp::None)
-        {
-            return;
-        }
-        let mut h = self.blk_handle;
-        let mut flush_res = Err(os_abi::error::KernelErrorCode::InvalidTransfer);
-        let sync_needed = h
-            .with_port(portal, |blk| match op {
-                PendingBlkOp::None | PendingBlkOp::PersistCatalogJournal => false,
-                PendingBlkOp::FlushBlk0 => {
-                    flush_res = blk.flush();
-                    false
-                }
-                PendingBlkOp::PersistObject { entry_id, slot_idx } => {
-                    let idx = usize::from(slot_idx).min(INLINE_OBJ_SLOTS - 1);
-                    let len = usize::from(self.obj_cache_lens[idx]).min(INLINE_OBJ_MAX_BYTES);
-                    let ok = self.obj_cache_ids[idx] == entry_id
-                        && len != 0
-                        && self
-                            .blk_store
-                            .put_durable_object(
-                                blk,
-                                USER_OBJECT_ID_BASE | (entry_id & 0xFFFF_FFFF),
-                                self.obj_cache_data[idx].get(..len).unwrap_or(&[]),
-                            )
-                            .is_ok();
-                    if ok {
-                        self.growth_ledger.record_io(
-                            u32::from(DOMAIN_STORAGE),
-                            GrowthPurposeKind::UserObject,
-                            len as u64,
-                            0,
-                            0,
-                        );
-                    }
-                    ok
-                }
-                PendingBlkOp::PersistSnapshot(snap_id) => {
-                    let mut tag = [0u8; 32];
-                    let s = fmt_prefixed_u64(&mut tag, "COW-SNAP-", u64::from(snap_id));
-                    self.blk_store
-                        .put_durable_object(
-                            blk,
-                            SNAPSHOT_OBJECT_ID_BASE | u64::from(snap_id),
-                            s.as_bytes(),
-                        )
-                        .is_ok()
-                }
-            })
-            .unwrap_or(false);
-        self.blk_handle = h;
-        if matches!(op, PendingBlkOp::FlushBlk0) {
-            self.record_flush_result(flush_res);
-        }
-        if sync_needed {
-            self.sync_blk0_from_live();
         }
     }
 

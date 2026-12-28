@@ -6,10 +6,11 @@ use os_abi::codec::write_bytes;
 use os_abi::constants::{DOMAIN_STORAGE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_STORAGED,
-    DaemonCallFrame, DaemonReplyFrame, STORAGED_OP_ATTACH_RECOVER, STORAGED_OP_CREATE_ENTRY,
-    STORAGED_OP_FLUSH_SYNC, STORAGED_OP_MOUNT_COMMIT, STORAGED_OP_MOUNT_PREVIEW,
-    STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_QUERY_DIGEST, STORAGED_OP_STAT_MEDIA,
-    STORAGED_OP_UNMOUNT,
+    DaemonCallFrame, DaemonReplyFrame, STORAGED_FLAG_REQUIRE_RW_MOUNT, STORAGED_OP_ATTACH_RECOVER,
+    STORAGED_OP_CREATE_ENTRY, STORAGED_OP_FLUSH_SYNC, STORAGED_OP_FORMAT_EXPLICIT,
+    STORAGED_OP_MOUNT_COMMIT, STORAGED_OP_MOUNT_PREVIEW, STORAGED_OP_PERSIST_JOURNAL,
+    STORAGED_OP_QUERY_DIGEST, STORAGED_OP_SNAPSHOT_CREATE, STORAGED_OP_SNAPSHOT_READ,
+    STORAGED_OP_STAT_MEDIA, STORAGED_OP_UNMOUNT,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::{MountAccessMode, MountLifetime};
@@ -154,20 +155,24 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     session_id,
                     DOMAIN_STORAGE,
                 )?;
+                let expected_digest = call.args[5];
                 if call.op_code == STORAGED_OP_MOUNT_COMMIT {
+                    if expected_digest != 0 && plan.plan_digest_u64() != expected_digest {
+                        return Err(KernelErrorCode::StalePolicyEpoch);
+                    }
                     let mref = svc.volumes.commit_mount(&plan, rw_approved)?;
                     svc.volumes.set_mount_target_path(mref.resource_id, target);
                     rep.results = [
                         mref.resource_id,
                         u64::from(svc.volumes.active_mount_count() as u32),
-                        0,
+                        plan.plan_digest_u64(),
                         0,
                     ];
                 } else {
                     rep.results = [
                         u64::from(plan.requires_rw_approval),
                         u64::from(plan.expected_ns_version),
-                        0,
+                        plan.plan_digest_u64(),
                         0,
                     ];
                 }
@@ -212,6 +217,11 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     {
                         return Err(KernelErrorCode::PermissionDenied);
                     }
+                    if (call.flags & STORAGED_FLAG_REQUIRE_RW_MOUNT) != 0 {
+                        let vol_id = call.args[2].max(1);
+                        let session_id = call.args[3] as u32;
+                        let _ = svc.volumes.verify_rw_mount_active(vol_id, session_id)?;
+                    }
                     let Some(b) = blk.as_deref_mut() else {
                         return Err(KernelErrorCode::ResourceNotFound);
                     };
@@ -233,6 +243,94 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     }
                     Ok(())
                 })
+        }
+        // Explicit T2-approved volume format (never triggered implicitly during mount/attach).
+        STORAGED_OP_FORMAT_EXPLICIT => {
+            svc.require_active_gen(call.write_gen, false)
+                .and_then(|()| {
+                    let vol_id = call.args[0].max(1);
+                    let t2_approved = call.args[1] != 0;
+                    if !t2_approved {
+                        return Err(KernelErrorCode::ApprovalRequired);
+                    }
+                    let Some(b) = blk.as_deref_mut() else {
+                        return Err(KernelErrorCode::ResourceNotFound);
+                    };
+                    let uuid = if call.args[2] != 0 {
+                        call.args[2]
+                    } else {
+                        crate::STORAGED_DEFAULT_POOL_UUID
+                    };
+                    svc.blk_store.init_zeroed(uuid);
+                    svc.blk_store.format_fresh(b)?;
+                    svc.blk_handle.media_state = DiskMediaState::Recovered;
+                    svc.blk_handle.total_sectors = b.geometry().total_sectors;
+                    let new_gen = if svc.volumes.find_volume_by_id(vol_id).is_some() {
+                        svc.volumes.bump_volume_after_format(vol_id)?
+                    } else {
+                        let _ = svc.volumes.register_volume(vol_id, 1, "blk0", false, false);
+                        let _ = svc.volumes.bind_volume_device(vol_id, 1);
+                        1
+                    };
+                    rep.results = [
+                        u64::from(new_gen),
+                        svc.blk_store.gen_epoch(),
+                        svc.blk_handle.total_sectors,
+                        0,
+                    ];
+                    Ok(())
+                })
+        }
+        // Pin an immutable read-only snapshot at current `gen_epoch`.
+        STORAGED_OP_SNAPSHOT_CREATE => {
+            svc.require_active_gen(call.write_gen, false)
+                .and_then(|()| {
+                    let cur_gen = svc.blk_store.gen_epoch();
+                    if svc.blk_handle.media_state != DiskMediaState::Recovered || cur_gen == 0 {
+                        return Err(KernelErrorCode::PermissionDenied);
+                    }
+                    let idx = usize::from(svc.snapshot_count);
+                    if idx >= svc.snapshot_gens.len() {
+                        return Err(KernelErrorCode::QuotaExceeded);
+                    }
+                    svc.snapshot_gens[idx] = cur_gen;
+                    svc.snapshot_count += 1;
+                    rep.results = [(idx + 1) as u64, cur_gen, u64::from(svc.snapshot_count), 0];
+                    Ok(())
+                })
+        }
+        // Read an object strictly as it existed at a pinned RO snapshot generation.
+        STORAGED_OP_SNAPSHOT_READ => {
+            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
+                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
+                Err(KernelErrorCode::InvalidGeneration)
+            } else {
+                let sid = call.args[0] as usize;
+                let obj_id = call.args[1];
+                if sid == 0 || sid > usize::from(svc.snapshot_count) || obj_id == 0 {
+                    Err(KernelErrorCode::ResourceNotFound)
+                } else {
+                    let pinned_gen = svc.snapshot_gens[sid - 1];
+                    match blk {
+                        None => Err(KernelErrorCode::ResourceNotFound),
+                        Some(b) => {
+                            let mut tmp = [0u8; 256];
+                            svc.blk_store
+                                .read_verified_object_at_gen(b, obj_id, pinned_gen, &mut tmp)
+                                .map(|n| {
+                                    let _ = write_bytes(payload, 0, &tmp[..n]);
+                                    rep.payload_len = n as u32;
+                                    rep.results = [
+                                        n as u64,
+                                        pinned_gen,
+                                        u64::from(os_abi::codec::crc32c_abi(&tmp[..n])),
+                                        0,
+                                    ];
+                                })
+                        }
+                    }
+                }
+            }
         }
         // Read-only media stats or CRC32C-verified CoW object readback.
         STORAGED_OP_STAT_MEDIA => {

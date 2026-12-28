@@ -121,6 +121,88 @@ impl XhciHidKeyboardDecoder {
     }
 }
 
+/// High-Hz (`500..=1000 Hz`) pointer report coalescing rate tracker & quiesce guard
+/// shared across VirtIO-Input (`EV_REL`/`EV_ABS`) and xHCI HID mouse pipelines (`0` heap, `0` unsafe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighHzPointerPoller {
+    pub poll_interval_us: u32,
+    pub quiesced: bool,
+    pub reports_ingested: u64,
+    pub reports_coalesced: u64,
+}
+
+impl Default for HighHzPointerPoller {
+    fn default() -> Self {
+        Self::new_1000hz()
+    }
+}
+
+impl HighHzPointerPoller {
+    #[must_use]
+    pub const fn new_1000hz() -> Self {
+        Self {
+            poll_interval_us: os_abi::constants::INPUT_POLL_1000HZ_US,
+            quiesced: false,
+            reports_ingested: 0,
+            reports_coalesced: 0,
+        }
+    }
+
+    pub fn set_poll_rate_hz(&mut self, hz: u16) -> Result<u32, os_abi::error::KernelErrorCode> {
+        if !(125..=1000).contains(&hz) {
+            return Err(os_abi::error::KernelErrorCode::InvalidField);
+        }
+        self.poll_interval_us = 1_000_000u32 / u32::from(hz);
+        Ok(self.poll_interval_us)
+    }
+
+    /// Quiesce polling immediately on `DriverHostPort::quiesce_host` / revocation.
+    pub fn quiesce(&mut self) {
+        self.quiesced = true;
+    }
+
+    /// Coalesce a burst of raw xHCI HID 3/4-byte relative mouse reports into a single smooth
+    /// `PointerEvent` whenever buttons are unchanged (preserving clicks & wheels in order).
+    pub fn ingest_xhci_burst(
+        &mut self,
+        decoder: &mut XhciHidMouseDecoder,
+        reports: &[[u8; 4]],
+        focus_generation: u64,
+        out: &mut [PointerEvent],
+    ) -> usize {
+        if self.quiesced {
+            return 0;
+        }
+        let mut out_n = 0usize;
+        for rep in reports {
+            let Some(ev) = decoder.decode_report(rep, focus_generation) else {
+                continue;
+            };
+            self.reports_ingested = self.reports_ingested.saturating_add(1);
+            let is_move =
+                ev.event_kind == PointerEventKind::Move as u8 && ev.wheel_v == 0 && ev.wheel_h == 0;
+            if is_move && out_n > 0 {
+                let prev = &mut out[out_n - 1];
+                if prev.event_kind == PointerEventKind::Move as u8
+                    && prev.buttons == ev.buttons
+                    && prev.wheel_v == 0
+                    && prev.wheel_h == 0
+                {
+                    prev.dx = prev.dx.saturating_add(ev.dx);
+                    prev.dy = prev.dy.saturating_add(ev.dy);
+                    self.reports_coalesced = self.reports_coalesced.saturating_add(1);
+                    continue;
+                }
+            }
+            if out_n < out.len() {
+                out[out_n] = ev;
+                out_n += 1;
+            }
+        }
+        out_n
+    }
+}
+
 /// Pure safe USB HID 1.11 Boot Protocol mouse decoder (3-byte or 4-byte `[btn, dx, dy, wheel]`).
 #[derive(Debug, Clone, Copy)]
 pub struct XhciHidMouseDecoder {

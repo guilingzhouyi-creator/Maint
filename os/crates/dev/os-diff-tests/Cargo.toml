@@ -1,0 +1,22 @@
+[package]
+name = "os-diff-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Host-only offline upstream differential tests (ELF64 via object, VirtIO 1.2 Split-Virtqueue, and read-only GPT/MBR/FAT32 zero-write parity)"
+
+[lib]
+bench = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+os-abi = { workspace = true }
+os-boot-uefi = { path = "../../boot/os-boot-uefi" }
+os-drv-block = { workspace = true }
+os-svc-storage = { workspace = true }
+object = { version = "0.36", default-features = false, features = ["read_core", "elf"] }

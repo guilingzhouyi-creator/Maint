@@ -1,14 +1,7 @@
-//! Crash-durable asynchronous anomaly log persistence over `BLKDRV.ELF` (`BlockPoolStore` CoW
-//! object `DIAG_LOG_VAULT_OBJ_ID = 0x1002`, CRC32C-sealed, `#![no_std]`, `#![forbid(unsafe_code)]`).
+//! Compact Ring 1 upcall FIFO queue & `dev-mode` block persistence probe (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
-use os_abi::process::kernel_diag::{
-    DIAG_LOG_VAULT_OBJ_ID, decode_anomaly_vault, encode_anomaly_vault,
-};
-use os_abi::process::op_dag::{DIAG_DAG_VAULT_OBJ_ID, OpDagNode, OpDagRing, decode_op_dag_vault};
-use os_abi::process::sys_log::AnomalyLogRecord;
+#[cfg(feature = "dev-mode")]
 use os_user_rt::Ring1PortalView;
-
-use crate::storage::state::SysdStorageState;
 
 /// Compact zero-generic 8-slot FIFO queue for concurrent Ring 0 -> Ring 1 upcalls (`0 B` `.data`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,60 +42,6 @@ impl Ring8U32 {
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
-}
-
-/// Load surviving persisted anomaly (`0x1002`) & causal DAG (`0x1003`) vaults at boot.
-#[inline(never)]
-pub fn load_persisted_vaults(
-    portal: &mut Ring1PortalView,
-    storage: &mut SysdStorageState,
-    out_diag: &mut [AnomalyLogRecord],
-    out_dag: &mut [OpDagNode],
-) -> (u8, u8) {
-    let mut raw = [0u8; 1024];
-    let dc = crate::storage::blk_transport::read_blk_object(
-        portal,
-        storage,
-        DIAG_LOG_VAULT_OBJ_ID,
-        &mut raw,
-    )
-    .map_or(0, |n| {
-        decode_anomaly_vault(raw.get(..n).unwrap_or(&[]), out_diag)
-    }) as u8;
-    let gc = crate::storage::blk_transport::read_blk_object(
-        portal,
-        storage,
-        DIAG_DAG_VAULT_OBJ_ID,
-        &mut raw,
-    )
-    .map_or(0, |n| {
-        decode_op_dag_vault(raw.get(..n).unwrap_or(&[]), out_dag)
-    }) as u8;
-    (dc, gc)
-}
-
-/// Flush sticky deduplicated anomalies (`0x1002`) and/or causal DAG (`0x1003`) to `BLKDRV.ELF`.
-#[inline(never)]
-pub fn flush_persisted_vaults(
-    portal: &mut Ring1PortalView,
-    storage: &mut SysdStorageState,
-    anomalies: Option<&[AnomalyLogRecord]>,
-    dag: Option<&OpDagRing<32>>,
-) -> (bool, bool) {
-    let mut raw = [0u8; 1024];
-    let mut flush_one = |obj_id: u64, bytes: &[u8]| -> bool {
-        !bytes.is_empty()
-            && crate::storage::blk_transport::put_blk_object(portal, storage, obj_id, bytes)
-    };
-    let diag_ok = anomalies.is_some_and(|a| {
-        let n = encode_anomaly_vault(a, &mut raw);
-        flush_one(DIAG_LOG_VAULT_OBJ_ID, raw.get(..n).unwrap_or(&[]))
-    });
-    let dag_ok = dag.is_some_and(|r| {
-        let n = r.encode_recent_vault(16, &mut raw);
-        flush_one(DIAG_DAG_VAULT_OBJ_ID, raw.get(..n).unwrap_or(&[]))
-    });
-    (diag_ok, dag_ok)
 }
 
 #[cfg(feature = "dev-mode")]

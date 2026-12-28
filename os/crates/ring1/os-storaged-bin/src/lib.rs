@@ -108,6 +108,8 @@ pub struct StorageDaemonService {
     pub last_flush_err: u16,
     pub service_ticks: u64,
     pub initialized: bool,
+    pub snapshot_gens: [u64; 8],
+    pub snapshot_count: u8,
     pub(crate) io_scratch: [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
 }
 
@@ -129,6 +131,8 @@ impl StorageDaemonService {
         last_flush_err: 0,
         service_ticks: 0,
         initialized: false,
+        snapshot_gens: [0; 8],
+        snapshot_count: 0,
         io_scratch: [0; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
     };
 

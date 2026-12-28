@@ -280,3 +280,70 @@ fn logd_portal_rpc_enforces_write_gen_freeze_and_vault_roundtrip() {
         assert!(rep.payload_len > 0);
     }
 }
+
+#[test]
+fn logd_audit_critical_flag_tracks_monotonic_ack_and_fails_closed_when_frozen() {
+    use os_abi::daemon_portal::LOGD_FLAG_AUDIT_CRITICAL;
+
+    let mut svc = Box::new(LogDaemonService::ZERO);
+    let mut payload = [0u8; 4096];
+
+    let act = DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_LOGD,
+        req_seq: 1,
+        write_gen: 2,
+        op_code: DAEMON_OP_ACTIVATE_GEN,
+        ..DaemonCallFrame::empty()
+    }
+    .seal();
+    assert_eq!(svc.handle_portal_call(&act, &mut payload, 10).status, 0);
+
+    let crit = DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_LOGD,
+        flags: LOGD_FLAG_AUDIT_CRITICAL,
+        req_seq: 2,
+        write_gen: 2,
+        op_code: LOGD_OP_RECORD_DUAL_TIER,
+        args: [
+            (LogSeverity::Critical as u64) | (5u64 << 16) | (99u64 << 32),
+            0xBEEF,
+            42,
+            0x1000,
+            0,
+            0,
+            0,
+            0,
+        ],
+        ..DaemonCallFrame::empty()
+    }
+    .seal();
+    let r1 = svc.handle_portal_call(&crit, &mut payload, 11);
+    assert_eq!(r1.status, 0);
+    assert_eq!(r1.results[1], 1);
+
+    let r2 = svc.handle_portal_call(
+        &DaemonCallFrame { req_seq: 3, ..crit }.seal(),
+        &mut payload,
+        12,
+    );
+    assert_eq!(r2.status, 0);
+    assert_eq!(r2.results[1], 2);
+
+    // Once frozen, audit-critical records MUST fail closed with Suspended.
+    let frz = DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_LOGD,
+        req_seq: 4,
+        write_gen: 2,
+        op_code: DAEMON_OP_FREEZE_AND_DRAIN,
+        ..DaemonCallFrame::empty()
+    }
+    .seal();
+    assert_eq!(svc.handle_portal_call(&frz, &mut payload, 13).status, 0);
+    let r3 = svc.handle_portal_call(
+        &DaemonCallFrame { req_seq: 5, ..crit }.seal(),
+        &mut payload,
+        14,
+    );
+    assert_eq!(r3.status, KernelErrorCode::Suspended.as_u16());
+    assert_eq!(svc.audit_ack_seq, 2);
+}

@@ -40,8 +40,8 @@ pub use pool::{
     BlockBitmapAllocator, BlockMediaProfileId, CommitLogEntry, DEFAULT_POOL_UUID,
     EXTENT_BLOCK_BYTES, EXTENT_FLAG_TOMBSTONE, EXTENT_POOL_MAX_EXTENTS, ExtentDesc,
     ExtentManifestRecord, LogicalObjectRecord, MultiExtentPool, NativeStoragePool, PhysicalDevice,
-    PoolCapacitySummary, PowerCutPoint, ReconnectReport, S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC,
-    StorageClass, StorageCommitSpec, SuperblockRecord,
+    PoolCapacitySummary, PoolSnapshotPin, PowerCutPoint, ReconnectReport, S0_FORMAT_VERSION,
+    S0_SUPERBLOCK_MAGIC, StorageClass, StorageCommitSpec, SuperblockRecord,
 };
 #[cfg(feature = "alloc-bridge")]
 pub use pool::{

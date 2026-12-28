@@ -3,16 +3,14 @@
 
 use core::sync::atomic::{Ordering, fence};
 
-use os_abi::blkdrv_shm::{
-    BLKDRV_REQ_FLUSH, BLKDRV_REQ_READ, BLKDRV_REQ_WRITE, DRV_GRANT_CMD_BIND, DRV_GRANT_CMD_QUERY,
-    DRV_GRANT_CMD_STEP,
-};
+use os_abi::blkdrv_shm::{BLKDRV_REQ_FLUSH, BLKDRV_REQ_READ, BLKDRV_REQ_WRITE, DRV_GRANT_CMD_STEP};
+#[cfg(feature = "dev-mode")]
+use os_abi::blkdrv_shm::{DRV_GRANT_CMD_BIND, DRV_GRANT_CMD_QUERY};
 use os_abi::block_abi::{BlockGeometry, BlockTransportPort};
-use os_abi::constants::{
-    ABI_PAGE_BYTES, BLK_SECTOR_BYTES, BLK_SECTOR_BYTES_U64, KERN_DRV_BLK_SHM_VA,
-};
+#[cfg(feature = "dev-mode")]
+use os_abi::constants::KERN_DRV_BLK_SHM_VA;
+use os_abi::constants::{ABI_PAGE_BYTES, BLK_SECTOR_BYTES, BLK_SECTOR_BYTES_U64};
 use os_abi::error::KernelErrorCode;
-use os_svc_storage::{BlockRecoveryReport, MemoryVolumeTable};
 use os_user_rt::{Ring1PortalView, sys_driver_grant_bind};
 
 use crate::storage::state::SysdStorageState;
@@ -96,6 +94,7 @@ pub struct IsolatedBlkDrvPort<'a> {
 }
 
 impl<'a> IsolatedBlkDrvPort<'a> {
+    #[cfg(feature = "dev-mode")]
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn bind_and_start(portal: &'a mut Ring1PortalView) -> Result<Self, KernelErrorCode> {
         if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1
@@ -244,73 +243,6 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
     }
 }
 
-/// Non-destructively bind an isolated CPL3 `BLKDRV.ELF` disk during interactive boot, probe GPT/MBR
-/// partitions, keep its persistent [`BlkDrvHandle`] and recovered [`BlockPoolStore`] alive in
-/// `SYSD_STATE`, and register its real geometry/generation into `volumes`.
-#[cold]
-#[inline(never)]
-pub fn probe_and_seed_online_volumes(
-    portal: &mut Ring1PortalView,
-    volumes: &mut MemoryVolumeTable<8, 16>,
-    storage: &mut SysdStorageState,
-) -> Option<BlockRecoveryReport> {
-    let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
-        return None;
-    };
-    let (report, media_state) = match storage.blk_store.recover_from_disk(&mut blk) {
-        Ok(rep) => (Some(rep), DiskMediaState::Recovered),
-        Err(KernelErrorCode::OwnerMismatch) => (None, DiskMediaState::ForeignPool),
-        Err(KernelErrorCode::InvalidMagic | KernelErrorCode::InternalCorruption) => {
-            let mut buf = [0u8; BLK_SECTOR_BYTES];
-            let blank = [0u64, 1, 8]
-                .into_iter()
-                .all(|lba| blk.read_sectors(lba, &mut buf).is_ok() && os_abi::is_all_zero(&buf));
-            (
-                None,
-                if blank {
-                    DiskMediaState::BlankUninitialized
-                } else {
-                    DiskMediaState::CorruptOrIoError
-                },
-            )
-        }
-        Err(_) => (None, DiskMediaState::CorruptOrIoError),
-    };
-    let sb_gen = report.map_or(0u32, |rep| (rep.recovered_records as u32).wrapping_add(1));
-    storage.blk_handle = BlkDrvHandle {
-        attached: true,
-        media_state,
-        grant_epoch: blk.grant_epoch,
-        next_seq: blk.next_seq,
-        total_sectors: blk.total_sectors,
-        supports_flush: blk.supports_flush,
-    };
-    let _ = volumes.register_volume(1, sb_gen.max(1), "blk0", false, false);
-    let _ = volumes.bind_volume_device(1, 1);
-    report.or(Some(BlockRecoveryReport {
-        gen_epoch: 0,
-        recovered_records: 0,
-        truncated_tail_slots: 0,
-        live_physical_bytes: 0,
-    }))
-}
-
-/// Shared verified object read from `BLKDRV.ELF`.
-#[inline(never)]
-pub fn read_blk_object(
-    portal: &mut Ring1PortalView,
-    storage: &mut SysdStorageState,
-    obj_id: u64,
-    dst: &mut [u8],
-) -> Option<usize> {
-    storage
-        .blk_handle
-        .with_port(portal, |b| {
-            storage.blk_store.read_verified_object(b, obj_id, dst)
-        })?
-        .ok()
-}
-
 /// Durable CoW write to `BLKDRV.ELF` + `FLUSH`. Forbids implicit `format_fresh` (`SUBSYSTEM_CONTRACTS.md §2.7`).
 #[inline(never)]
 pub fn put_blk_object(
@@ -350,32 +282,6 @@ pub fn put_blk_object(
         );
     }
     ok
-}
-
-pub fn load_system_settings(
-    portal: &mut Ring1PortalView,
-    storage: &mut SysdStorageState,
-) -> Option<os_abi::system_settings::SystemSettingsBlob> {
-    let mut raw = [0u8; 64];
-    let n = read_blk_object(
-        portal,
-        storage,
-        os_abi::system_settings::SYSTEM_SETTINGS_OBJ_ID,
-        &mut raw,
-    )?;
-    os_abi::system_settings::SystemSettingsBlob::decode_bytes(raw.get(..n)?).ok()
-}
-pub fn persist_system_settings(
-    portal: &mut Ring1PortalView,
-    storage: &mut SysdStorageState,
-    blob: &os_abi::system_settings::SystemSettingsBlob,
-) -> bool {
-    put_blk_object(
-        portal,
-        storage,
-        os_abi::system_settings::SYSTEM_SETTINGS_OBJ_ID,
-        &blob.encode_bytes(),
-    )
 }
 
 /// Compact zero-heap Ring 1 `SYSD.ELF` block persistence probe.

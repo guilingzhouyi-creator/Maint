@@ -97,6 +97,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "object"
+version = "0.36.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "os-abi"
 version = "0.1.0"
 
@@ -196,6 +205,17 @@ dependencies = [
  "os-abi",
  "os-gfx-raster",
  "os-user-rt",
+]
+
+[[package]]
+name = "os-diff-tests"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "os-abi",
+ "os-boot-uefi",
+ "os-drv-block",
+ "os-svc-storage",
 ]
 
 [[package]]
@@ -382,6 +402,7 @@ version = "0.1.0"
 dependencies = [
  "os-abi",
  "os-drv-accel",
+ "os-drv-input",
  "os-gfx-raster",
 ]
 

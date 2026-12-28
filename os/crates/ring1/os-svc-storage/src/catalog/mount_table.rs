@@ -85,6 +85,34 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             .any(|m| m.occupied && !m.draining && m.mount_id == mount_id)
     }
 
+    /// Verify that `volume_id` currently has an active, non-draining `ReadWrite` mount
+    /// (scoped to `session_id` when `session_id != 0`) and that the underlying volume is online
+    /// and writable. Fails closed with `PermissionDenied` on RO-only or missing mounts.
+    pub fn verify_rw_mount_active(
+        &self,
+        volume_id: u64,
+        session_id: u32,
+    ) -> Result<u64, KernelErrorCode> {
+        let Some(vol) = self.find_volume_by_id(volume_id) else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
+        if vol.read_only_media {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        self.mounts
+            .iter()
+            .find(|m| {
+                m.occupied
+                    && !m.draining
+                    && m.volume_ref.resource_id == volume_id
+                    && m.volume_ref.generation == vol.generation
+                    && m.mode == MountAccessMode::ReadWrite
+                    && (session_id == 0 || m.session_id == session_id)
+            })
+            .map(|m| m.mount_id)
+            .ok_or(KernelErrorCode::PermissionDenied)
+    }
+
     pub fn register_volume(
         &mut self,
         volume_id: u64,
