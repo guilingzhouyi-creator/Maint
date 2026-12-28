@@ -11,6 +11,12 @@ use os_abi::ports::RenderBackendPort;
 
 use crate::clip::OcclusionClipper;
 
+/// Explicit 5-state frame commit progression flags for [`FramePacer::record_commit_stages`].
+pub const FRAME_STAGE_SUBMITTED: u8 = 1 << 0;
+pub const FRAME_STAGE_FLUSH_ACKED: u8 = 1 << 1;
+pub const FRAME_STAGE_PRESENTED: u8 = 1 << 2;
+pub const FRAME_STAGE_RELEASED: u8 = 1 << 3;
+
 /// Decision emitted by `FramePacer::evaluate_tick` on each compositor tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FramePaceDecision {
@@ -38,6 +44,7 @@ pub struct FramePacer {
     frames_flush_acked: u64,
     frames_presented: u64,
     buffers_released: u64,
+    failed_submits: u64,
     coalesced_commits: u64,
     deadline_misses: u64,
     occluded_pixels_saved: u64,
@@ -56,6 +63,7 @@ impl FramePacer {
         frames_flush_acked: 0,
         frames_presented: 0,
         buffers_released: 0,
+        failed_submits: 0,
         coalesced_commits: 0,
         deadline_misses: 0,
         occluded_pixels_saved: 0,
@@ -79,6 +87,7 @@ impl FramePacer {
             frames_flush_acked: 0,
             frames_presented: 0,
             buffers_released: 0,
+            failed_submits: 0,
             coalesced_commits: 0,
             deadline_misses: 0,
             occluded_pixels_saved: 0,
@@ -207,6 +216,38 @@ impl FramePacer {
         Ok(px)
     }
 
+    /// Record explicit 5-state commit outcome flags (`FRAME_STAGE_*`) from an external
+    /// syscall/backend (`COMPD.ELF`). Dirty state (`pending_commits > 0`) is cleared ONLY when
+    /// `FRAME_STAGE_PRESENTED` is set, preventing false `SleepClean` after a failed commit.
+    #[inline]
+    pub fn record_commit_stages(&mut self, stage_mask: u8) {
+        let submitted = (stage_mask & FRAME_STAGE_SUBMITTED) != 0;
+        let flush_acked = (stage_mask & FRAME_STAGE_FLUSH_ACKED) != 0;
+        let presented = (stage_mask & FRAME_STAGE_PRESENTED) != 0;
+        let released = (stage_mask & FRAME_STAGE_RELEASED) != 0;
+        if submitted {
+            self.frames_submitted = self.frames_submitted.saturating_add(1);
+        }
+        if !submitted || !flush_acked || !presented {
+            self.failed_submits = self.failed_submits.saturating_add(1);
+            self.next_deadline_tick = 0;
+            if self.pending_commits == 0 {
+                self.pending_commits = 1;
+            }
+        }
+        if flush_acked {
+            self.frames_flush_acked = self.frames_flush_acked.saturating_add(1);
+        }
+        if presented {
+            self.frames_presented = self.frames_presented.saturating_add(1);
+            self.pending_commits = 0;
+            self.urgent_overlay = false;
+        }
+        if released {
+            self.buffers_released = self.buffers_released.saturating_add(1);
+        }
+    }
+
     /// Record explicit scanout buffer release confirmation from the presentation backend.
     #[inline(always)]
     pub fn record_buffer_released(&mut self) {
@@ -247,6 +288,12 @@ impl FramePacer {
     #[must_use]
     pub const fn buffers_released(&self) -> u64 {
         self.buffers_released
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn failed_submits(&self) -> u64 {
+        self.failed_submits
     }
 
     #[inline(always)]

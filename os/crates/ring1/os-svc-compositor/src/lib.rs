@@ -29,7 +29,10 @@ pub use animation::{
 };
 pub use clip::{OcclusionClipper, intersect_rect, subtract_occluder_rect};
 pub use color_pipeline::TrustedColorPipeline;
-pub use frame_pacer::{FramePaceDecision, FramePacer};
+pub use frame_pacer::{
+    FRAME_STAGE_FLUSH_ACKED, FRAME_STAGE_PRESENTED, FRAME_STAGE_RELEASED, FRAME_STAGE_SUBMITTED,
+    FramePaceDecision, FramePacer,
+};
 pub use glyph_atlas::{
     GLYPH_CHECK, GLYPH_CHEVRON, GLYPH_CROSS, GLYPH_DOT, GLYPH_ELLIPSIS, GLYPH_OS_BADGE,
     GlyphAtlas8x16, encode_pixel, glyph_8x16,

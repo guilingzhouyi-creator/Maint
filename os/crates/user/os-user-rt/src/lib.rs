@@ -84,7 +84,7 @@ pub use portal::{
 pub use syscall::sys_driver_grant_bind;
 pub use syscall::{
     pack_dirty_rect_arg, sys_clock_read, sys_exit_console, sys_idl_channel_call,
-    sys_surface_commit_batch, sys_wait_notify, user_monotonic_ticks,
+    sys_surface_commit_batch, sys_wait_notify, user_monotonic_ticks, verify_daemon_overlay_denied,
 };
 #[cfg(feature = "ring1-broker")]
 pub use syscall::{

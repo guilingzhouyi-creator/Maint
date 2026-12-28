@@ -208,7 +208,6 @@ fn ipc_leases_pinning_realm_policy_and_terminal_anchor_teardown() {
         ClosedSyscallOp::AuditDrain,
         ClosedSyscallOp::RescueProbe,
         ClosedSyscallOp::IdlChannelCall,
-        ClosedSyscallOp::SurfaceCommitOp,
     ] {
         assert_eq!(
             SyscallRealmPolicy::authorize_syscall(
@@ -248,6 +247,23 @@ fn ipc_leases_pinning_realm_policy_and_terminal_anchor_teardown() {
             ClosedSyscallOp::DriverGrantBind,
         ),
         Ok(())
+    );
+    assert_eq!(
+        SyscallRealmPolicy::authorize_syscall(
+            ProcessRealm::SystemDaemon,
+            ClosedSyscallOp::SurfaceCommitOp,
+            None,
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        SyscallRealmPolicy::authorize_daemon_domain_op(
+            ProcessRealm::SystemDaemon,
+            u32::from(os_abi::constants::DOMAIN_STORAGE),
+            ClosedSyscallOp::SurfaceCommitOp,
+        ),
+        Err(KernelErrorCode::PermissionDenied)
     );
     assert_eq!(
         SyscallRealmPolicy::authorize_daemon_domain_op(

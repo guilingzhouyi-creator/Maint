@@ -44,6 +44,16 @@ pub const STORAGED_OP_FLUSH_SYNC: u16 = 0x0208;
 pub const STORAGED_OP_PERSIST_JOURNAL: u16 = 0x0209;
 pub const STORAGED_OP_STAT_MEDIA: u16 = 0x020A;
 
+/// Typed `COMPD.ELF` service opcodes (`service_kind == DAEMON_SERVICE_COMPD`).
+pub const COMPD_OP_UPSERT_LAYER: u16 = 0x0301;
+pub const COMPD_OP_REMOVE_PID: u16 = 0x0302;
+pub const COMPD_OP_SYNC_MODAL_STATE: u16 = 0x0303;
+pub const COMPD_OP_SUBMIT_ANIM: u16 = 0x0304;
+pub const COMPD_OP_STEP_TICK_EXPORT_LEASES: u16 = 0x0305;
+pub const COMPD_OP_COMMIT_FRAME: u16 = 0x0306;
+pub const COMPD_OP_QUERY_DIGEST: u16 = 0x0307;
+pub const COMPD_OP_PROBE_OVERLAY_DENIED: u16 = 0x0308;
+
 /// Reply status flag indicating the daemon is active and accepting its bound `write_gen`.
 pub const DAEMON_STATE_ACTIVE: u8 = 1 << 0;
 /// Reply status flag indicating the daemon has frozen intake for cutover/drain.

@@ -50,6 +50,7 @@ pub(crate) struct ConsoleBridgeState {
     surface_leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
     surface_lease_count: u8,
     last_lease_epoch: u32,
+    display_epoch: u32,
 }
 
 static BRIDGE_READY: AtomicBool = AtomicBool::new(false);
@@ -98,7 +99,12 @@ pub unsafe fn init_bridge() -> bool {
         s.portal_hdr = hdr;
         s.stats.tick_seq = s.facts.ticks_executed.max(1);
         s.stats.attached_domains_mask = compute_attached_domains_mask(&s.facts);
-        (s.upcall_seq, s.focus_generation, s.next_proc_gen) = (1, 1, 1);
+        (
+            s.upcall_seq,
+            s.focus_generation,
+            s.next_proc_gen,
+            s.display_epoch,
+        ) = (1, 1, 1, 1);
         s.stats.input_transport_flags = os_abi::constants::INPUT_TRANSPORT_FLAG_PS2_TIER0
             | os_abi::constants::INPUT_TRANSPORT_FLAG_COM1_SERIAL;
         s.decoder.init_ps2_mouse();
@@ -159,6 +165,15 @@ pub fn handle_surface_commit(caller_pid: u16, caller_realm: ProcessRealm, rect_c
     };
     let portal_hhdm_va = st.facts.portal_hhdm_va;
     let is_gov = caller_realm == ProcessRealm::GovernanceControl;
+    let ov_flag = os_abi::constants::SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY;
+    if !is_gov && (rect_count & ov_flag) != 0 {
+        record_security_violation(
+            u32::from(os_abi::constants::DOMAIN_COMPOSITOR),
+            caller_pid,
+            os_abi::syscall_abi::KERN_SYS_SURFACE_COMMIT_OP as u32,
+        );
+        return u64::MAX;
+    }
     let slot = lease_sync_slot(portal_hhdm_va);
     if slot.is_trusted_modal_active() && !is_gov {
         record_kernel_diag(
@@ -168,13 +183,16 @@ pub fn handle_surface_commit(caller_pid: u16, caller_realm: ProcessRealm, rect_c
         );
         return 0;
     }
-    let ov_flag = os_abi::constants::SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY;
     let ov = if is_gov && (rect_count & ov_flag) != 0 {
         st.trusted_overlay_hhdm_va
     } else {
         0
     };
     let cnt = rect_count & !ov_flag;
+    if caller_realm == ProcessRealm::SystemDaemon && cnt == 0 {
+        st.display_epoch = st.display_epoch.wrapping_add(1).max(1);
+        return u64::from(st.display_epoch);
+    }
     let mut active_lease = None;
     if !is_gov {
         if slot.lease_epoch.load(Ordering::Acquire) != st.last_lease_epoch {

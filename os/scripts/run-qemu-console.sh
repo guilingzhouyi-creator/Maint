@@ -747,6 +747,34 @@ print(
     f"[MODE 8 VERIFIED] GEX2 >4 templates staged + isolated LOGD.ELF 5-step cutover "
     f"(slot={slot}, pid={ev['pid']}, new_gen={new_gen}, written={r1}, tail_digest_count={r3})"
 )
+comp_evts = [
+    e for e in report["events"]
+    if e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == 0xD00A
+]
+ov_evts = [
+    e for e in report["events"]
+    if e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == 0xD00B
+]
+fb_evts = [
+    e for e in report["events"]
+    if e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == 0xD00C
+]
+if not comp_evts or not ov_evts or not fb_evts:
+    raise SystemExit(
+        f"FAIL: Mode 8 missing COMPD cutover/overlay-deny/fault-nonblock events: "
+        f"0xD00A={len(comp_evts)} 0xD00B={len(ov_evts)} 0xD00C={len(fb_evts)}"
+    )
+cev = comp_evts[0]
+c_gen = (cev["arg0"] >> 16) & 0xFFFF
+c_ep = cev["arg0"] & 0xFFFF
+c_slot = (cev["arg1"] >> 16) & 0xFFFF
+c_stale = cev["arg1"] & 0xFFFF
+if c_gen != 2 or c_ep < 2 or c_slot < 1 or c_stale < 1:
+    raise SystemExit(f"FAIL: Mode 8 invalid COMPD 0xD00A payload: {cev}")
+print(
+    f"[MODE 8 COMPD VERIFIED] isolated COMPD.ELF 5-step cutover + overlay denied + crash ForwardRecovery "
+    f"(slot={c_slot}, pid={cev['pid']}, new_gen={c_gen}, display_epoch={c_ep}, stale_rejected={c_stale})"
+)
 PY
 python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M8}" --diagnose-hang --strict
 echo "[PASS] Mode 8 (GEX2 External RO Boot Catalog >4 Entries + Isolated LOGD.ELF 5-Step Single-Writer Cutover exit=33)"
@@ -860,3 +888,137 @@ PY
 run_storaged_cutover_boot 1 "${LOG_M9_1}" 2 "0xD008"
 run_storaged_cutover_boot 2 "${LOG_M9_2}" 1 "0xD009"
 echo "[PASS] Mode 9 (Physical BLKDRV Transfer + Isolated STORAGED.ELF 5-Step Cutover + Cold-Reboot Persistence + RO Exact-Path Guard exit=33)"
+
+# Mode 10: Full-Stack 3-Daemon Cutover (LOGD + STORAGED + COMPD + BLKDRV + DESKTOP + GOP + SYSD-Exclusive Layer 2 T2 Halt)
+ESP_M10="/tmp/nativeos-esp-ci-m10"
+DISK_M10="/tmp/nativeos-ci-m10-disk.img"
+LOG_M10="/tmp/nativeos-ci-m10.log"
+MON_M10="/tmp/nativeos-ci-m10.mon"
+SER_M10="/tmp/nativeos-ci-m10.ser"
+PPM_M10_DESK="/tmp/nativeos-ci-m10-desk.ppm"
+PPM_M10_T2="/tmp/nativeos-ci-m10-t2.ppm"
+rm -f "${DISK_M10}" "${LOG_M10}" "${MON_M10}" "${SER_M10}" "${PPM_M10_DESK}" "${PPM_M10_T2}"
+truncate -s 16M "${DISK_M10}"
+stage_esp "${ESP_M10}" "DESKTOP" "yes" "1280x720" "yes"
+
+python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M10}" "${DISK_M10}" "${MON_M10}" "${SER_M10}" "${LOG_M10}" "${PPM_M10_DESK}" "${PPM_M10_T2}" <<'PY'
+import os, socket, subprocess, sys, time
+script_dir, ovmf, esp, disk, mon_sock, ser_sock, log_p, ppm_desk, ppm_t2 = sys.argv[1:10]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-device", "bochs-display,xres=1280,yres=720,edid=on,vgamem=33554432",
+    "-display", "none",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"format=raw,file=fat:rw:{esp}",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-monitor", f"unix:{mon_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(mon_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    mon.connect(mon_sock)
+    mon.settimeout(0.5)
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+
+    buf = bytearray()
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(marker, timeout=20.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.1)
+            if marker.encode() in buf:
+                return True
+        return False
+
+    def mon_cmd(s, wait=0.3):
+        mon.sendall((s + "\n").encode())
+        time.sleep(wait)
+        try:
+            mon.recv(4096)
+        except socket.timeout:
+            pass
+
+    if not wait_for("OS_KERNEL_INTERACTIVE_READY", 20.0):
+        raise SystemExit("FAIL: Mode 10 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
+    drain(0.8)
+    mon_cmd(f"screendump {ppm_desk}", 0.4)
+
+    # Open Win+X -> Shut Down [U] -> SYSD-exclusive Layer 2 T2 modal -> Approve [A] -> exit=33
+    mon_cmd("sendkey meta_l-x", 0.4)
+    mon_cmd("sendkey u", 0.6)
+    mon_cmd(f"screendump {ppm_t2}", 0.4)
+    mon_cmd("sendkey a", 0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 10.0)
+    rc = proc.wait(timeout=10)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 10 FULL-STACK 3-DAEMON DESKTOP SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 10 expected exit 33, got {rc}")
+    for marker in [
+        "OS_BOOT_UEFI_H0_OK",
+        "OS_BOOT_UEFI_BLKDRV_LOADED",
+        "OS_KERNEL_GEX2_N=05",
+        "OS_KERNEL_VTD_DMA_ENFORCED_OK",
+        "OS_KERNEL_BLKDRV_BOUND_OK",
+        "OS_KERNEL_INTERACTIVE_READY",
+        "OS_SYSD_HALT_AUTHORIZED",
+        "OS_USER_CONSOLE_HALT_REQ",
+    ]:
+        if marker not in text:
+            raise SystemExit(f"FAIL: Mode 10 missing marker {marker}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 10 encountered unhandled kernel trap or RESCUE_EVT")
+
+    with open(ppm_desk, "rb") as f1, open(ppm_t2, "rb") as f2:
+        d1, d2 = f1.read(), f2.read()
+    if not d1.startswith(b"P6\n1280 720\n") or not d2.startswith(b"P6\n1280 720\n"):
+        raise SystemExit(f"FAIL: Mode 10 expected 1280x720 GOP PPM, got {d1[:24]!r}")
+    if d1 == d2:
+        raise SystemExit("FAIL: Mode 10 SYSD-exclusive Layer 2 T2 modal did not render over Desktop")
+
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 10 trace_replay reported {report['anomaly_count']} anomalies: {report['anomalies']}")
+    def has_v2(code):
+        return any(
+            e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == code
+            for e in report["events"]
+        )
+    for code, name in [(0xD006, "LOGD"), (0xD007, "STORAGED"), (0xD00A, "COMPD"), (0xD00B, "COMPD_OVERLAY_DENIED")]:
+        if not has_v2(code):
+            raise SystemExit(f"FAIL: Mode 10 missing TRACE_V2 event 0x{code:04X} ({name})")
+    print("[MODE 10 VERIFIED] Full-stack LOGD + STORAGED + COMPD + BLKDRV + DESKTOP + GOP + SYSD-exclusive Layer 2 T2 Halt!")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M10}" --diagnose-hang --strict
+echo "[PASS] Mode 10 (Full-Stack 3-Daemon Cutover LOGD+STORAGED+COMPD + GOP + SYSD-Exclusive Layer 2 T2 Halt exit=33)"
