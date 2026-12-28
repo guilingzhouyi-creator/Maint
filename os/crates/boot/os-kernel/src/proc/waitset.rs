@@ -42,7 +42,7 @@ pub fn reset_all() {
 }
 
 /// Signal `events` to a single CPL3 slot.
-#[inline]
+#[inline(never)]
 pub fn signal_slot(slot: usize, events: WaitInterestMask) -> bool {
     let ptr = &raw mut WAITSET;
     // SAFETY: Single-BSP Ring 0 syscall/IRQ context (`IF=0`).
@@ -58,7 +58,7 @@ pub fn waiting_bitmap() -> u64 {
 }
 
 /// Clear armed/pending wait state when a CPL3 slot is torn down or reset.
-#[inline]
+#[inline(never)]
 pub fn clear_slot(slot: usize) {
     let ptr = &raw mut WAITSET;
     // SAFETY: Single-BSP Ring 0 syscall/IRQ context (`IF=0`).

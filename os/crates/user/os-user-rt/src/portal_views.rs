@@ -247,6 +247,19 @@ impl DaemonPortalServerView {
         })
     }
 
+    /// Attach isolated `STORAGED.ELF`-only `BlkDrvPortal` SHM VA (`KERN_DRV_BLK_SHM_VA`) after Ring 0 transfer.
+    #[cfg(feature = "daemon-blk-client")]
+    pub fn attach_blkdrv_shm(&mut self, blkdrv_va: u64) -> Result<(), KernelErrorCode> {
+        if blkdrv_va == 0
+            || !blkdrv_va.is_multiple_of(4096)
+            || blkdrv_va as usize == self.inner.base_va
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        self.inner.blkdrv_va = blkdrv_va as usize;
+        Ok(())
+    }
+
     #[inline(always)]
     pub fn with_regions<R>(&mut self, f: impl FnOnce(DaemonServerRegions<'_>) -> R) -> R {
         if let ProjectedPortal::DaemonServer(r) = self.inner.project(PortalMode::DaemonServer) {

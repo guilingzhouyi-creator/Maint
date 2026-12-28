@@ -57,10 +57,11 @@ pub mod broker {
         DaemonClientRegions, DaemonPortalClientView, Ring1PortalRegions, Ring1PortalView,
     };
     pub use crate::syscall::{
-        sys_driver_dma_control, sys_driver_grant_bind, sys_input_focus_bump,
-        sys_power_halt_request, sys_preauth_batch_submit, sys_proc_compact_mem, sys_proc_reap_slot,
-        sys_proc_set_focus, sys_proc_spawn_image, sys_proc_step_daemon, sys_proc_terminate_slot,
-        sys_service_bind_channel, sys_trusted_overlay_commit_batch,
+        sys_driver_dma_control, sys_driver_grant_bind, sys_driver_transfer_blk_owner,
+        sys_input_focus_bump, sys_power_halt_request, sys_preauth_batch_submit,
+        sys_proc_compact_mem, sys_proc_reap_slot, sys_proc_set_focus, sys_proc_spawn_image,
+        sys_proc_step_daemon, sys_proc_terminate_slot, sys_service_bind_channel,
+        sys_trusted_overlay_commit_batch,
     };
 }
 
@@ -79,14 +80,16 @@ pub use portal::{
 pub use portal::{
     DaemonPortalServerView, DaemonServerRegions, Ring2PortalRegions, Ring2PortalView,
 };
+#[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
+pub use syscall::sys_driver_grant_bind;
 pub use syscall::{
     pack_dirty_rect_arg, sys_clock_read, sys_exit_console, sys_idl_channel_call,
     sys_surface_commit_batch, sys_wait_notify, user_monotonic_ticks,
 };
 #[cfg(feature = "ring1-broker")]
 pub use syscall::{
-    sys_driver_dma_control, sys_driver_grant_bind, sys_input_focus_bump, sys_input_focus_switch,
-    sys_power_halt_request, sys_preauth_batch_submit, sys_proc_compact_mem,
+    sys_driver_dma_control, sys_driver_transfer_blk_owner, sys_input_focus_bump,
+    sys_input_focus_switch, sys_power_halt_request, sys_preauth_batch_submit, sys_proc_compact_mem,
     sys_proc_emit_lifecycle_log, sys_proc_reap_slot, sys_proc_set_focus, sys_proc_spawn_image,
     sys_proc_step_daemon, sys_proc_terminate_slot, sys_service_bind_channel,
     sys_trusted_overlay_commit_batch,

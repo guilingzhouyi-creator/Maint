@@ -223,4 +223,98 @@ fn daemon_service_portal_call_and_reply_roundtrip_and_tamper_checks() {
     rep = rep.seal();
     assert!(rep.validate(DAEMON_SERVICE_LOGD).is_ok());
     assert_eq!(DAEMON_OP_ACTIVATE_GEN, 0x0002);
+
+    // M1.5-3: stable payload copy from shared Page 3 with CRC32C verification.
+    let mut page3 = [0u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES];
+    let msg = b"storaged-stable-payload";
+    page3[..msg.len()].copy_from_slice(msg);
+    let expected_crc = os_abi::codec::crc32c_abi(msg);
+    let mut call_p = DaemonCallFrame::empty();
+    call_p.service_kind = DAEMON_SERVICE_STORAGED;
+    call_p.payload_len = msg.len() as u32;
+    call_p = call_p.seal();
+    let mut local = [0u8; 64];
+    assert_eq!(
+        call_p.copy_stable_payload(&page3, &mut local, expected_crc),
+        Ok(msg.len())
+    );
+    assert_eq!(&local[..msg.len()], msg);
+    assert_eq!(
+        call_p.copy_stable_payload(&page3, &mut local, expected_crc ^ 1),
+        Err(KernelErrorCode::InvalidCrc)
+    );
+    let mut too_small = [0u8; 4];
+    assert_eq!(
+        call_p.copy_stable_payload(&page3, &mut too_small, expected_crc),
+        Err(KernelErrorCode::InvalidLength)
+    );
+}
+
+#[test]
+fn gex2_differential_boundary_vectors_reject_truncation_bad_ids_and_semantics() {
+    let valid_entries = [
+        make_entry(BOOT_IMAGE_ID_CONSOLE, ProcessRealm::UserApplication),
+        make_entry(BOOT_IMAGE_ID_DESKTOP, ProcessRealm::UserSession),
+        make_entry(BOOT_IMAGE_ID_STORAGED, ProcessRealm::SystemDaemon),
+        make_entry(BOOT_IMAGE_ID_LOGD, ProcessRealm::SystemDaemon),
+        make_entry(BOOT_IMAGE_ID_COMPD, ProcessRealm::SystemDaemon),
+    ];
+    let mut page = [0u8; 4096];
+    let active = ExternalBootCatalogHeader::write_and_seal(&mut page, &valid_entries, 1, 1, 0, 0)
+        .unwrap_or(0);
+    assert_eq!(active, 64 + 5 * 80);
+
+    // 1. Truncated buffer rejected fail-closed.
+    assert_eq!(
+        ExternalBootCatalogHeader::validate_region(&page[..63], 0),
+        Err(KernelErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        ExternalBootCatalogHeader::validate_region(&page[..active - 1], 0),
+        Err(KernelErrorCode::InvalidLength)
+    );
+
+    // 2. Semantic rejection (re-sealed with valid CRC) vs integrity rejection (stale CRC).
+    //    ID = 0 rejected at seal & validate; ID = 63 accepted by ABI & kernel u64 bitmap;
+    //    ID = 64 accepted by ABI entry validator if valid, while kernel u64 seen bitmap caps < 64.
+    let mut bad_zero = [make_entry(0, ProcessRealm::SystemDaemon)];
+    let mut scratch = [0u8; 4096];
+    assert_eq!(
+        ExternalBootCatalogHeader::write_and_seal(&mut scratch, &bad_zero, 1, 1, 0, 0),
+        Err(KernelErrorCode::InvalidField)
+    );
+    bad_zero[0] = make_entry(63, ProcessRealm::SystemDaemon);
+    assert!(ExternalBootCatalogHeader::write_and_seal(&mut scratch, &bad_zero, 1, 1, 0, 0).is_ok());
+    assert!(ExternalBootCatalogHeader::validate_region(&scratch, 0).is_ok());
+
+    // 3. Re-sealed corrupted entry_count exceeding total_bytes -> semantic InvalidLength.
+    let mut bad_total = page;
+    // Overwrite total_bytes (@ offset 20) to active - 4 and recompute CRC via canonical compute_region_crc.
+    bad_total[20..24].copy_from_slice(&((active - 4) as u32).to_le_bytes());
+    let new_crc =
+        ExternalBootCatalogHeader::compute_region_crc(&bad_total, active - 4).unwrap_or(0);
+    bad_total[40..44].copy_from_slice(&new_crc.to_le_bytes());
+    assert_eq!(
+        ExternalBootCatalogHeader::validate_region(&bad_total, 0),
+        Err(KernelErrorCode::InvalidLength)
+    );
+
+    // 4. Duplicate image_id crafted directly in raw bytes + valid CRC -> ProviderConflict.
+    let mut dup_raw = page;
+    let e0 = dup_raw[64..144].to_vec();
+    dup_raw[144..224].copy_from_slice(&e0);
+    let dup_crc = ExternalBootCatalogHeader::compute_region_crc(&dup_raw, active).unwrap_or(0);
+    dup_raw[40..44].copy_from_slice(&dup_crc.to_le_bytes());
+    assert_eq!(
+        ExternalBootCatalogHeader::validate_region(&dup_raw, 0),
+        Err(KernelErrorCode::ProviderConflict)
+    );
+
+    // 5. Differential parity: verify UEFI/kernel `crc32c_update` matches `compute_region_crc`.
+    let raw_crc = os_abi::codec::crc32c_update(
+        os_abi::codec::crc32c_update(0, &page[..40]),
+        &page[44..active],
+    );
+    let abi_crc = ExternalBootCatalogHeader::compute_region_crc(&page, active).unwrap_or(0);
+    assert_eq!(raw_crc, abi_crc);
 }

@@ -7,9 +7,8 @@
 #![cfg(target_os = "none")]
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use os_abi::arch_port::{FrameId, PagePerms};
 use os_abi::constants::{
     KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
     KERN_TAG_KERNEL_SMP_AP_ONLINE_OK, KERN_TAG_KERNEL_SMP_STEAL_OK,
@@ -25,11 +24,11 @@ use crate::boot::arch_bringup::{
     MAX_SMP_CPUS, boot_lapic, cpu_kstack_top, current_cpu_id, init_ap_cpu_hardware, log_com1,
     read_cr3_phys,
 };
-use crate::drivers::vtd_blk::{alloc_kernel_frame, map_4k_with_alloc, unmap_4k_page};
+use crate::drivers::vtd_blk::{alloc_kernel_frame, map_run_kernel, unmap_4k_page};
 
 const SMP_TLB_PROBE_VA: u64 = 0xFFFF_FFFF_9000_0000;
-const TLB_SENTINEL_PRE: u64 = 0x5A5A_4C42_2026_0001;
-const TLB_SENTINEL_POST: u64 = 0xA5A5_544C_4200_0002;
+const TLB_SENTINEL_PRE: u64 = 0x5A5A_0001;
+const TLB_SENTINEL_POST: u64 = 0x25A5_0002;
 const PHASE_LOAD_TLB: u32 = 1;
 const PHASE_VERIFY_TLB: u32 = 2;
 const PHASE_STEAL_WORK: u32 = 3;
@@ -44,7 +43,6 @@ static TLB_TARGET_VA: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_HITS: AtomicU64 = AtomicU64::new(0);
 static AP_TLB_VAL: AtomicU64 = AtomicU64::new(0);
 static AP_STOLEN_PACKED: AtomicU64 = AtomicU64::new(0);
-static RQ_LOCK: AtomicBool = AtomicBool::new(false);
 
 static SMP_TOPO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 struct SmpWorkState {
@@ -79,30 +77,23 @@ fn spin_delay_tsc(delta: u64) {
     }
 }
 
-/// Compact bare-metal CPUID topology leaf sampler (`x2APIC ID` via leaf `0x0B`/leaf `1` +
-/// Intel `CPUID.1AH` P/E hybrid core type byte, compiled at `opt-level = "z"`).
+/// Compact bare-metal CPUID topology sampler + recorder (`x2APIC ID` + Intel `CPUID.1AH` P/E class).
 #[cold]
 #[inline(never)]
-fn sample_cpu_id_and_type(logical_id: u16, has_hybrid: bool) -> (u32, u8) {
+fn sample_and_record_cpu_topo(idx: usize, has_hybrid: bool) -> u32 {
     let max_leaf = core::arch::x86_64::__cpuid(0).eax;
-    let x2apic_id = if max_leaf >= 0x0B {
+    let apic_id = if max_leaf >= 0x0B {
         core::arch::x86_64::__cpuid_count(0x0B, 0).edx
     } else if max_leaf >= 1 {
         (core::arch::x86_64::__cpuid(1).ebx >> 24) & 0xFF
     } else {
-        u32::from(logical_id)
+        idx as u32
     };
-    let core_type = if max_leaf >= 0x1A && has_hybrid {
+    let raw_t = if max_leaf >= 0x1A && has_hybrid {
         ((core::arch::x86_64::__cpuid(0x1A).eax >> 24) & 0xFF) as u8
     } else {
         0
     };
-    (x2apic_id, core_type)
-}
-
-#[cold]
-#[inline(never)]
-fn record_cpu_topo_entry(idx: usize, apic_id: u32, raw_t: u8) {
     let shift = idx * 8;
     let (slot, class_u8) = if raw_t == 0x20 {
         (1usize, 2u8)
@@ -112,6 +103,7 @@ fn record_cpu_topo_entry(idx: usize, apic_id: u32, raw_t: u8) {
     SMP_TOPO[slot].fetch_or(1u64 << idx, Ordering::Relaxed);
     SMP_TOPO[2].fetch_or(u64::from(apic_id & 0xFF) << shift, Ordering::Relaxed);
     SMP_TOPO[3].fetch_or(u64::from(class_u8) << shift, Ordering::Relaxed);
+    apic_id
 }
 
 #[cold]
@@ -122,8 +114,7 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
     if !unsafe { init_ap_cpu_hardware(idx, features) } {
         crate::baremetal_entry::halt_forever();
     }
-    let (apic_id, core_type) = sample_cpu_id_and_type(idx as u16, features.has_hybrid());
-    record_cpu_topo_entry(idx, apic_id, core_type);
+    let _ = sample_and_record_cpu_topo(idx, features.has_hybrid());
     AP_ONLINE_MASK.fetch_or(1u64 << idx, Ordering::Release);
     // SAFETY: AP IDT, GDT/TSS, GS_BASE, and Local APIC are fully initialized.
     unsafe { asm!("sti", options(nomem, nostack)) };
@@ -139,14 +130,8 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                     AP_TLB_VAL.store(v, Ordering::Release);
                 }
                 PHASE_STEAL_WORK => {
-                    while RQ_LOCK
-                        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                        .is_err()
-                    {
-                        core::hint::spin_loop();
-                    }
                     let cpu_bit = 1u64 << (idx as u64);
-                    // SAFETY: Protected by `RQ_LOCK` (`Acquire`/`Release`); BSP initialized `SMP_WORK`.
+                    // SAFETY: BSP published `SMP_WORK` prior to `SMP_PHASE.store(PHASE_STEAL_WORK, Release)` and awaits `SMP_AP_ACK`.
                     let stolen = unsafe {
                         let slots = &mut (*(&raw mut SMP_WORK)).slots;
                         let (mut found, mut si) = (0u16, slots.len());
@@ -160,7 +145,6 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                         }
                         found
                     };
-                    RQ_LOCK.store(false, Ordering::Release);
                     if stolen != 0 {
                         let packed = ((u64::from(current_cpu_id())) << 32) | u64::from(stolen);
                         AP_STOLEN_PACKED.store(packed, Ordering::Release);
@@ -181,12 +165,6 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
             core::hint::spin_loop();
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn map_kpage(hhdm: u64, pml4: u64, va: u64, frame: FrameId, perms: PagePerms) -> bool {
-    map_4k_with_alloc(hhdm, pml4, va, frame, perms, false).is_ok()
 }
 
 #[cold]
@@ -222,8 +200,7 @@ pub fn bringup_smp_and_verify(
     acpi: &BootAcpiSummary,
 ) -> u8 {
     BSP_FEATURES_BITS.store(bsp_features.bits(), Ordering::Release);
-    let (bsp_apic_id, bsp_core_type) = sample_cpu_id_and_type(0, bsp_features.has_hybrid());
-    record_cpu_topo_entry(0, bsp_apic_id, bsp_core_type);
+    let bsp_apic_id = sample_and_record_cpu_topo(0, bsp_features.has_hybrid());
     AP_ONLINE_MASK.store(1u64, Ordering::Release);
 
     let madt_n = usize::from(acpi.lapic_count).min(acpi.lapic_ids.len());
@@ -233,13 +210,13 @@ pub fn bringup_smp_and_verify(
     if let Some(lapic) = boot_lapic()
         && madt_n > 1
         && tramp_phys != 0
-        && map_kpage(
-            hhdm,
+        && map_run_kernel(
             kernel_pml4,
             tramp_phys,
-            FrameId(tramp_phys),
-            PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_EXEC),
+            tramp_phys,
+            1u32 | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_EXEC) << 16),
         )
+        .is_ok()
     {
         for idx in 0..madt_n {
             let apic_id = acpi.lapic_ids[idx];
@@ -323,7 +300,7 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, ap1_apic_id: u32)
     let (Ok(frame_pre), Ok(frame_post)) = (alloc_kernel_frame(), alloc_kernel_frame()) else {
         return false;
     };
-    let rw_perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
+    let rw_pp = 1u32 | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE) << 16);
     // SAFETY: `frame_pre` and `frame_post` are freshly allocated WB-RAM frames accessed via HHDM.
     unsafe {
         core::ptr::write_volatile(hhdm.wrapping_add(frame_pre.0) as *mut u64, TLB_SENTINEL_PRE);
@@ -332,7 +309,7 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, ap1_apic_id: u32)
             TLB_SENTINEL_POST,
         );
     }
-    if !map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, frame_pre, rw_perms) {
+    if map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_pre.0, rw_pp).is_err() {
         return false;
     }
     SMP_PHASE.store(PHASE_LOAD_TLB, Ordering::Release);
@@ -340,7 +317,7 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, ap1_apic_id: u32)
     if wait_ap_ack(PHASE_LOAD_TLB)
         && AP_TLB_VAL.load(Ordering::Acquire) == TLB_SENTINEL_PRE
         && unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA)
-        && map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, frame_post, rw_perms)
+        && map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_post.0, rw_pp).is_ok()
     {
         TLB_TARGET_VA.store(SMP_TLB_PROBE_VA, Ordering::Release);
         let flush_ok = shootdown_probe_va(ap1_apic_id);

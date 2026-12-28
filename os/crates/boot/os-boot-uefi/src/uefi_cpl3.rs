@@ -252,7 +252,7 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
     let ent_lo = u32::from_le_bytes([ent_hash[0], ent_hash[1], ent_hash[2], ent_hash[3]]);
     let ent_hi = u32::from_le_bytes([ent_hash[4], ent_hash[5], ent_hash[6], ent_hash[7]]);
 
-    let mut portal_flags = if interactive_mode {
+    let portal_flags = if interactive_mode {
         CONSOLE_PORTAL_FLAG_INTERACTIVE
     } else {
         CONSOLE_PORTAL_FLAG_SELFCHECK
@@ -269,7 +269,6 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
     } else {
         0
     };
-    let _ = &mut portal_flags;
     let portal_hdr = ConsoleShmPortalHeader {
         magic: 0,
         abi_version: 0,
@@ -375,41 +374,35 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
         None
     };
 
-    let console_desc = if let (true, Some(d_elf)) = (desktop_active, &desk_elf) {
-        const DESK_LAYOUT: Cpl3ImageLayout = Cpl3ImageLayout {
-            stack_guard_va: KERN_USER_DESKTOP_STACK_GUARD_VA,
-            stack_pages: KERN_USER_DESKTOP_STACK_PAGES as u16,
-            domain_id: DOMAIN_CONSOLE,
-            asid: 2,
-            realm: ProcessRealm::UserSession,
-            pid: 2,
-            map_ring1_private: false,
-            map_console_shm: true,
-            map_blkdrv_shm: false,
+    let (init_elf, init_guard_va, init_stack_pages) =
+        if let (true, Some(d_elf)) = (desktop_active, &desk_elf) {
+            (
+                d_elf,
+                KERN_USER_DESKTOP_STACK_GUARD_VA,
+                KERN_USER_DESKTOP_STACK_PAGES as u16,
+            )
+        } else {
+            (
+                &con_elf,
+                KERN_USER_CONSOLE_STACK_GUARD_VA,
+                KERN_USER_CONSOLE_STACK_PAGES as u16,
+            )
         };
-        // SAFETY: `bs` valid; builds isolated Ring 2 Desktop Shell PML4 #2.
-        unsafe {
-            build_isolated_cpl3_desc(
-                bs,
-                sink,
-                &build_ctx,
-                d_elf.bytes(),
-                &d_elf.parsed,
-                &DESK_LAYOUT,
-            )?
-        }
-    } else {
-        // SAFETY: `bs` valid; builds isolated Ring 2 Console PML4 #2 (zero SYSD/BLKDRV mappings!).
-        unsafe {
-            build_isolated_cpl3_desc(
-                bs,
-                sink,
-                &build_ctx,
-                con_elf.bytes(),
-                &con_elf.parsed,
-                &CON_LAYOUT,
-            )?
-        }
+    let init_layout = Cpl3ImageLayout {
+        stack_guard_va: init_guard_va,
+        stack_pages: init_stack_pages,
+        ..CON_LAYOUT
+    };
+    // SAFETY: `bs` valid; builds isolated Ring 2 initial session PML4 #2 (zero SYSD/BLKDRV mappings!).
+    let console_desc = unsafe {
+        build_isolated_cpl3_desc(
+            bs,
+            sink,
+            &build_ctx,
+            init_elf.bytes(),
+            &init_elf.parsed,
+            &init_layout,
+        )?
     };
 
     let blkdrv_desc = if let Some(ref b_elf) = blk_elf {
@@ -463,34 +456,40 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
         ext_count += 1;
     }
 
-    const DAEMON_SPECS: [(&[u8], u16, u16, u64); 3] = [
+    const DAEMON_SPECS: [(&[u8], u16, u16, u64, usize, u16); 3] = [
         (
             b"LOGD.ELF",
             BOOT_IMAGE_ID_LOGD,
             DOMAIN_LOGD,
             KERN_DAEMON_LOGD_STACK_GUARD_VA,
+            KERN_DAEMON_LOGD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
+            KERN_DAEMON_LOGD_STACK_PAGES as u16,
         ),
         (
             b"STORAGED.ELF",
             BOOT_IMAGE_ID_STORAGED,
             DOMAIN_STORAGE,
             KERN_DAEMON_STORAGED_STACK_GUARD_VA,
+            KERN_DAEMON_STORAGED_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
+            KERN_DAEMON_STORAGED_STACK_PAGES as u16,
         ),
         (
             b"COMPD.ELF",
             BOOT_IMAGE_ID_COMPD,
             DOMAIN_COMPOSITOR,
             KERN_DAEMON_COMPD_STACK_GUARD_VA,
+            KERN_DAEMON_COMPD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
+            KERN_DAEMON_COMPD_STACK_PAGES as u16,
         ),
     ];
-    for &(name_ascii, img_id, dom_id, guard_va) in &DAEMON_SPECS {
+    for &(name_ascii, img_id, dom_id, guard_va, max_pages, stack_pages) in &DAEMON_SPECS {
         // SAFETY: Optional Ring 1 daemon ELF read from ESP before `ExitBootServices`.
         if let Some(d_elf) = unsafe {
             load_and_parse(
                 image_handle,
                 bs,
                 name_ascii,
-                KERN_DAEMON_LOGD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
+                max_pages,
                 parse_and_validate_daemon_elf64,
             )?
         } {
@@ -502,7 +501,7 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
                     ProcessRealm::SystemDaemon,
                     dom_id,
                     guard_va,
-                    KERN_DAEMON_LOGD_STACK_PAGES as u16,
+                    stack_pages,
                     d_elf.bytes(),
                     &d_elf.parsed,
                 )?
@@ -547,7 +546,7 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
             ext_count,
         );
         let ext_buf = core::slice::from_raw_parts(ext_catalog_phys as *const u8, active_bytes);
-        let crc = !crc32c_update(crc32c_update(!0u32, &ext_buf[..40]), &ext_buf[44..]);
+        let crc = crc32c_update(crc32c_update(0, &ext_buf[..40]), &ext_buf[44..]);
         core::ptr::write((ext_catalog_phys + 40) as *mut u32, crc);
     }
 

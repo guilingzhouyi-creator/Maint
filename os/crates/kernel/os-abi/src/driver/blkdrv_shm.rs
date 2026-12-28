@@ -36,6 +36,10 @@ pub const DRV_GRANT_CMD_BIND: u64 = 1;
 pub const DRV_GRANT_CMD_STEP: u64 = 2;
 pub const DRV_GRANT_CMD_REVOKE: u64 = 3;
 pub const DRV_GRANT_CMD_LOG_MARKER: u64 = 4;
+/// Atomically quiesce `SLOT_BLKDRV`, unmap `KERN_DRV_BLK_SHM_VA` from `SYSD`, map it into
+/// an isolated `STORAGED.ELF` (`SystemDaemon`, `DOMAIN_STORAGE`) slot, and transfer exclusive
+/// `DriverGrantBind` ownership (`a2 = (target_gen << 16) | target_slot`).
+pub const DRV_GRANT_CMD_TRANSFER_OWNER: u64 = 5;
 
 /// Structured serial markers emitted via `DRV_GRANT_CMD_LOG_MARKER`.
 pub const BLKDRV_MARKER_PERSIST_WRITE: u64 = 1;

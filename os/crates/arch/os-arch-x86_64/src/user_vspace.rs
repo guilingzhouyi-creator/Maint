@@ -65,6 +65,55 @@ pub fn map_run(
     Ok(())
 }
 
+/// Explicit portal mapping layout selector (replaces fragile `priv_pages == 3` heuristics).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalMapLayout {
+    /// Ring 2 GUI client portal (`>= 14` private pages + 2 Domain A/B header pages).
+    GuiClient = 0,
+    /// Headless Ring 1 `SystemDaemon` 4-page (`GDM1`, 1 Domain A + 3 private) portal.
+    HeadlessDaemon = 1,
+}
+
+/// Zero-overhead typed private portal specification packing `(layout, priv_pages)` into one register.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalPrivSpec(usize);
+
+impl PortalPrivSpec {
+    const DAEMON_BIT: usize = 1usize << 31;
+
+    /// Build a typed Ring 2 GUI client portal specification (`priv_pages >= 14`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn gui_client(priv_pages: usize) -> Self {
+        Self(priv_pages & !Self::DAEMON_BIT)
+    }
+
+    /// Build a typed headless Ring 1 `SystemDaemon` (`GDM1`, 3 private + 1 Domain A) specification.
+    #[inline(always)]
+    #[must_use]
+    pub const fn headless_daemon(priv_pages: usize) -> Self {
+        Self((priv_pages & !Self::DAEMON_BIT) | Self::DAEMON_BIT)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn layout(self) -> PortalMapLayout {
+        if (self.0 & Self::DAEMON_BIT) != 0 {
+            PortalMapLayout::HeadlessDaemon
+        } else {
+            PortalMapLayout::GuiClient
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn priv_pages(self) -> usize {
+        self.0 & !Self::DAEMON_BIT
+    }
+}
+
 /// Build an isolated lower-half CPL3 PML4 from a pre-verified [`BootImageEntry`].
 ///
 /// `child_alloc` supplies frames owned by the spawned process (freed on reap), whereas
@@ -80,14 +129,20 @@ pub fn spawn_user_image_vspace(
     sysd_pml4: u64,
     domain_a_phys: u64,
     priv_phys: u64,
-    priv_pages: usize,
+    priv_spec: PortalPrivSpec,
     r1_va: u64,
     e: &BootImageEntry,
     child_alloc: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
     sysd_pt_alloc: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
 ) -> Result<(u64, u64), KernelErrorCode> {
-    let is_daemon = priv_pages == 3;
-    if e.ro_pages == 0 || e.rx_pages == 0 || e.stack_pages == 0 || (!is_daemon && priv_pages < 14) {
+    let is_daemon = priv_spec.layout() == PortalMapLayout::HeadlessDaemon;
+    let priv_pages = priv_spec.priv_pages();
+    if e.ro_pages == 0
+        || e.rx_pages == 0
+        || e.stack_pages == 0
+        || (is_daemon && priv_pages != 3)
+        || (!is_daemon && priv_pages < 14)
+    {
         return Err(KernelErrorCode::InvalidField);
     }
     let pml4 = child_alloc()?.0;

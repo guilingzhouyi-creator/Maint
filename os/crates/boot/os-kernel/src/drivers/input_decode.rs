@@ -65,23 +65,21 @@ unsafe fn push_spsc_event32(ring_va: usize, cons_va: usize, slots: u32, src: *co
     }
 }
 
-// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
-#[allow(clippy::unnecessary_safety_comment)]
+#[cold]
 #[inline(never)]
-// SAFETY: Caller guarantees `ring_va` (Page 2) and `cons_va` (Page 3) are validated HHDM SPSC ring regions.
-unsafe fn push_key_event(
+fn push_key_kma(
     ring_va: usize,
     cons_va: usize,
     slots: u32,
-    packed_kma: u32,
+    kma: u32,
     focus_generation: u64,
     tick_seq: u64,
 ) -> u64 {
     let event = KeyEvent::new(
-        KeyCode((packed_kma & 0xFFFF) as u16),
+        KeyCode(kma as u16),
         KeyAction::Press,
-        KeyModifiers(((packed_kma >> 16) & 0xFF) as u8),
-        (packed_kma >> 24) & 0xFF,
+        KeyModifiers((kma >> 16) as u8),
+        (kma >> 24) & 0xFF,
         focus_generation,
         tick_seq,
     );
@@ -124,9 +122,7 @@ pub unsafe fn pump_shm_input_events(
         seen_transports |= INPUT_TRANSPORT_FLAG_COM1_SERIAL;
         if let Some((keycode, modifiers, ascii)) = serial_byte_to_key_tuple(byte) {
             let kma = u32::from(keycode) | (u32::from(modifiers) << 16) | (u32::from(ascii) << 24);
-            // SAFETY: Validated HHDM SPSC input ring endpoints passed by caller.
-            pushed +=
-                unsafe { push_key_event(ring_va, cons_va, slots, kma, focus_generation, tick_seq) };
+            pushed += push_key_kma(ring_va, cons_va, slots, kma, focus_generation, tick_seq);
         }
     }
     for _ in 0..16 {
@@ -146,10 +142,8 @@ pub unsafe fn pump_shm_input_events(
                     let kma = u32::from(keycode)
                         | (u32::from(modifiers) << 16)
                         | (u32::from(ascii) << 24);
-                    // SAFETY: Validated HHDM SPSC input ring endpoints passed by caller.
-                    pushed += unsafe {
-                        push_key_event(ring_va, cons_va, slots, kma, focus_generation, tick_seq)
-                    };
+                    pushed +=
+                        push_key_kma(ring_va, cons_va, slots, kma, focus_generation, tick_seq);
                 }
             }
             Ps2PortByte::AuxMouse(aux_byte) => {

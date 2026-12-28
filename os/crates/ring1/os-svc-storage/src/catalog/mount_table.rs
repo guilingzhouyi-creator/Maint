@@ -388,6 +388,38 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         Ok((vol_id, was_rw))
     }
 
+    /// Orderly unmount verifying BOTH namespace target ID AND exact 48 B target path.
+    pub fn unmount_by_target_path(
+        &mut self,
+        target_ns_id: u64,
+        target_path: &str,
+        session_id: u32,
+    ) -> Result<(u64, bool), KernelErrorCode> {
+        let m = self
+            .mounts
+            .iter_mut()
+            .find(|m| {
+                m.occupied
+                    && m.namespace_ref.resource_id == target_ns_id
+                    && (m.target_len == 0 || m.target_str() == target_path)
+            })
+            .ok_or(KernelErrorCode::ResourceNotFound)?;
+        if m.session_id != session_id {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        m.draining = true;
+        if m.active_refs > 0 {
+            return Err(KernelErrorCode::BackpressureFull);
+        }
+        let res = (
+            m.volume_ref.resource_id,
+            m.mode == MountAccessMode::ReadWrite,
+        );
+        *m = ActiveMount::empty();
+        self.ns_version = self.ns_version.saturating_add(1);
+        Ok(res)
+    }
+
     /// Zero-copy visitor over active mounts (`ns.mounts.stat`).
     pub fn for_each_mount(&self, mut f: impl FnMut(&ActiveMount)) {
         for m in &self.mounts {

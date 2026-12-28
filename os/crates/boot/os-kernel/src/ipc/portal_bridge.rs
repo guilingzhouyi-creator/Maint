@@ -10,9 +10,7 @@ use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
 use os_abi::compositor_abi::{
     ConsoleShmPortalHeader, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease, SurfaceLeaseSyncSlot,
 };
-use os_abi::constants::{
-    DOMAIN_CONSOLE, KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_SURFACE_LEASES_OFF,
-};
+use os_abi::constants::{KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_SURFACE_LEASES_OFF};
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
 use os_abi::upcall_abi::KernelUpcallKind;
 use os_tcb::ipc::{PinnedChannelTable, TerminalLifecycleAnchorTable};
@@ -340,29 +338,11 @@ pub fn prepare_idl_handoff(
     st.stats.ipc_switch_count = st.stats.ipc_switch_count.wrapping_add(1);
     st.stats.snapshot_seq = st.stats.snapshot_seq.wrapping_add(1);
 
-    let peer = if st.channels.active_count() > 0 {
-        let Ok((_, p)) = st
-            .channels
-            .authenticate_client_call(caller_pid, caller_realm)
-        else {
-            return u64::MAX;
-        };
-        p
-    } else {
-        let h = &st.portal_hdr;
-        AuthenticatedPeer {
-            caller_pid,
-            caller_domain_id: DOMAIN_CONSOLE,
-            caller_realm: caller_realm as u8,
-            principal_kind: h.principal_kind,
-            session_max_tier: h.session_max_tier,
-            reserved0: 0,
-            caller_proc_gen: st.next_proc_gen,
-            session_id: h.session_id.max(1),
-            session_rights_mask: h.session_rights_mask,
-            channel_id: 0,
-            focus_generation: st.focus_generation,
-        }
+    let Ok((_, peer)) = st
+        .channels
+        .authenticate_client_call(caller_pid, caller_realm)
+    else {
+        return u64::MAX;
     };
     let peer_va = st
         .facts

@@ -5,4 +5,5 @@ pub mod diag_persist;
 pub mod lifecycle_log;
 pub mod logd_cutover;
 pub mod state;
+pub mod storaged_cutover;
 pub mod trace_sink;

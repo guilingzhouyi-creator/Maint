@@ -10,8 +10,10 @@ use os_abi::constants::{
     KERN_RING1_CLIENT_PORTAL_STRIDE, RING1_CLIENT_PORTAL_ALIAS_PAGES,
 };
 use os_abi::error::KernelErrorCode;
-use os_arch_x86_64::paging::{PTE_ADDR_MASK, PTE_PRESENT, lookup_leaf_pte_hhdm};
-use os_arch_x86_64::user_vspace::{spawn_user_image_vspace, unmap_ring1_client_portal};
+use os_arch_x86_64::paging::{PTE_ADDR_MASK, PTE_NX, PTE_PRESENT, PTE_WRITE, lookup_leaf_pte_hhdm};
+use os_arch_x86_64::user_vspace::{
+    PortalPrivSpec, spawn_user_image_vspace, unmap_ring1_client_portal,
+};
 
 const ARENA_PAGES: usize = 256;
 
@@ -117,7 +119,7 @@ fn spawn_reap_respawn_keeps_sysd_intermediate_pts_disjoint_from_child_ledger() {
         sysd_pml4,
         domain_a_phys,
         priv_s3_a,
-        priv_pages,
+        PortalPrivSpec::gui_client(priv_pages),
         r1_slot3,
         &img,
         &mut || {
@@ -186,7 +188,7 @@ fn spawn_reap_respawn_keeps_sysd_intermediate_pts_disjoint_from_child_ledger() {
             sysd_pml4,
             domain_a_phys,
             priv_s5,
-            priv_pages,
+            PortalPrivSpec::gui_client(priv_pages),
             r1_slot5,
             &img,
             &mut a1,
@@ -201,7 +203,7 @@ fn spawn_reap_respawn_keeps_sysd_intermediate_pts_disjoint_from_child_ledger() {
             sysd_pml4,
             domain_a_phys,
             priv_s3_b,
-            priv_pages,
+            PortalPrivSpec::gui_client(priv_pages),
             r1_slot3,
             &img,
             &mut a1,
@@ -216,4 +218,78 @@ fn spawn_reap_respawn_keeps_sysd_intermediate_pts_disjoint_from_child_ledger() {
     assert_eq!(pte_s5 & PTE_ADDR_MASK, priv_s5);
     assert_ne!(pte_s3_b & PTE_PRESENT, 0);
     assert_eq!(pte_s3_b & PTE_ADDR_MASK, priv_s3_b);
+}
+
+#[test]
+fn headless_daemon_layout_enforces_exact_gdm1_pte_permissions_and_rejects_mismatch() {
+    let mut arena = FakeHhdmArena::new();
+    let hhdm = arena.hhdm_base();
+    let alloc_ok = |a: &mut FakeHhdmArena| -> u64 { a.alloc_page().map_or(0, |f| f.0) };
+    let kernel_pml4 = alloc_ok(&mut arena);
+    let sysd_pml4 = alloc_ok(&mut arena);
+    let domain_a_phys = alloc_ok(&mut arena);
+    let ro_phys = alloc_ok(&mut arena);
+    let rx_phys = alloc_ok(&mut arena);
+    let priv_phys = alloc_ok(&mut arena);
+    let _ = alloc_ok(&mut arena);
+    let _ = alloc_ok(&mut arena);
+    let img = sample_image(ro_phys, rx_phys);
+    let r1_slot4 = KERN_RING1_CLIENT_PORTAL_BASE_VA + 4 * KERN_RING1_CLIENT_PORTAL_STRIDE;
+
+    let arena_ptr = &mut arena as *mut FakeHhdmArena;
+    let mut alloc_cb = || -> Result<FrameId, KernelErrorCode> {
+        // SAFETY: Single-threaded host test callback invoking sequential page allocation.
+        unsafe { (*arena_ptr).alloc_page() }
+    };
+    let mut alloc_cb2 = || -> Result<FrameId, KernelErrorCode> {
+        // SAFETY: Single-threaded host test callback invoking sequential page allocation.
+        unsafe { (*arena_ptr).alloc_page() }
+    };
+    // Mismatched priv_pages for HeadlessDaemon must fail closed.
+    assert_eq!(
+        spawn_user_image_vspace(
+            hhdm,
+            kernel_pml4,
+            sysd_pml4,
+            domain_a_phys,
+            priv_phys,
+            PortalPrivSpec::headless_daemon(4),
+            r1_slot4,
+            &img,
+            &mut alloc_cb,
+            &mut alloc_cb2,
+        ),
+        Err(KernelErrorCode::InvalidField)
+    );
+    // Exact 3 private pages -> 4-page GDM1 layout: (RO/RO, RO/RW, RW/RO, RW/RW), all NX.
+    let res = spawn_user_image_vspace(
+        hhdm,
+        kernel_pml4,
+        sysd_pml4,
+        domain_a_phys,
+        priv_phys,
+        PortalPrivSpec::headless_daemon(3),
+        r1_slot4,
+        &img,
+        &mut alloc_cb,
+        &mut alloc_cb2,
+    );
+    assert!(res.is_ok());
+    let Ok((daemon_pml4, _)) = res else { return };
+    let expected = [(false, false), (false, true), (true, false), (true, true)];
+    for (pg, (d_w, r1_w)) in expected.iter().enumerate() {
+        let off = (pg as u64) * ABI_PAGE_BYTES_U64;
+        let d_pte = lookup_leaf_pte_hhdm(
+            hhdm,
+            daemon_pml4,
+            os_abi::constants::KERN_USER_CONSOLE_SHM_VA + off,
+        );
+        let r_pte = lookup_leaf_pte_hhdm(hhdm, sysd_pml4, r1_slot4 + off);
+        assert_ne!(d_pte & PTE_PRESENT, 0);
+        assert_ne!(d_pte & PTE_NX, 0);
+        assert_eq!((d_pte & PTE_WRITE) != 0, *d_w);
+        assert_ne!(r_pte & PTE_PRESENT, 0);
+        assert_ne!(r_pte & PTE_NX, 0);
+        assert_eq!((r_pte & PTE_WRITE) != 0, *r1_w);
+    }
 }

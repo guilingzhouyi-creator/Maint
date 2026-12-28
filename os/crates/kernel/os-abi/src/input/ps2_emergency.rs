@@ -25,15 +25,22 @@ pub const fn ps2_e0_scancode_to_keycode(make: u8) -> u16 {
     if make >= 0x47 && make <= 0x53 {
         return EXT_NAV_LUT[(make - 0x47) as usize];
     }
-    match make {
-        0x1C => KEY_ENTER,
-        0x1D => KEY_LCTRL,
-        0x38 => KEY_RALT,
-        0x5B => KEY_LSUPER,
-        0x5C => KEY_RSUPER,
-        0x5D => KEY_MENU,
-        _ => 0,
+    const E0_EXTRA: [(u8, u16); 6] = [
+        (0x1C, KEY_ENTER),
+        (0x1D, KEY_LCTRL),
+        (0x38, KEY_RALT),
+        (0x5B, KEY_LSUPER),
+        (0x5C, KEY_RSUPER),
+        (0x5D, KEY_MENU),
+    ];
+    let mut i = 0usize;
+    while i < E0_EXTRA.len() {
+        if E0_EXTRA[i].0 == make {
+            return E0_EXTRA[i].1;
+        }
+        i += 1;
     }
+    0
 }
 
 /// Validate PS/2 AUX packet byte 0 framing (sync bit 3 set, X/Y overflow bits 6..7 clear).
@@ -112,6 +119,7 @@ impl Ps2EmergencyDecoder {
     }
 
     /// Decode one PS/2 AUX byte into `(kind, buttons, dx, dy, wheel_vertical)` on motion, scroll, or button edge.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn decode_aux_byte(&mut self, byte: u8) -> Option<(PointerEventKind, u8, i16, i16, i16)> {
         let packet_len = 3 + u8::from(self.aux_has_wheel);
         if self.aux_idx == 0 && !ps2_aux_packet_valid_header(byte) {
@@ -156,6 +164,7 @@ impl Ps2EmergencyDecoder {
     }
 
     /// Decode one PS/2 Set-1 scancode into `(keycode, modifiers, ascii)`.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn decode_set1_scancode(&mut self, scancode: u8) -> Option<(u16, u8, u8)> {
         if scancode == 0xE0 {
             self.e0_prefix = true;

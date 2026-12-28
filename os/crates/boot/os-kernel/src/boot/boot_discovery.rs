@@ -60,6 +60,20 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfo, out_zones: &mut UsableZoneTab
     let (mut total_pages, mut fb_start, mut fb_end) = (0u64, 0u64, 0u64);
     let page_bytes = ABI_PAGE_BYTES as u64;
     let min_zone = BOOT_MIN_USABLE_ZONE_PAGES * page_bytes;
+    let (mut ext_phys, mut ext_end, mut ext_pages) = (0u64, 0u64, 0u8);
+    if let Some((ep, mp, pv, fl)) = boot_info.ext_catalog_desc()
+        && pv == 1
+        && fl == 0
+        && ep != 0
+        && (ep & 0xFFF) == 0
+        && mp > 0
+        && mp <= 4
+        && let Some(ee) = ep.checked_add((u64::from(mp)) << 12)
+        && ee <= HHDM_MAPPED_PHYS_LIMIT
+    {
+        (ext_phys, ext_end, ext_pages) = (ep, ee, mp);
+    }
+    let mut ext_ok = 0u8;
     let mut i = 0usize;
     while i < count {
         // SAFETY: `os-boot-uefi` copied `count <= 127` immutable validated entries into HHDM `mem_map_phys_addr`;
@@ -73,15 +87,24 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfo, out_zones: &mut UsableZoneTab
             (e, c)
         };
         i += 1;
+        let Some(raw_end) = entry.base_phys.checked_add(entry.len_bytes) else {
+            continue;
+        };
+        if ext_phys != 0 && entry.len_bytes != 0 && entry.base_phys < ext_end && raw_end > ext_phys
+        {
+            let is_res = crc == entry.entry_crc32c
+                && (entry.mem_type == os_abi::constants::KERN_MEM_TYPE_RESERVED
+                    || entry.mem_type == os_abi::constants::KERN_MEM_TYPE_FW_RESERVED)
+                && entry.base_phys <= ext_phys
+                && raw_end >= ext_end;
+            ext_ok |= if is_res { 1 } else { 2 };
+        }
         if entry.mem_type == KERN_MEM_TYPE_USABLE
             && entry.base_phys != 0
             && entry.len_bytes != 0
             && crc == entry.entry_crc32c
         {
             total_pages = total_pages.wrapping_add(entry.len_bytes >> 12);
-            let Some(raw_end) = entry.base_phys.checked_add(entry.len_bytes) else {
-                continue;
-            };
             let aligned_end = raw_end.min(HHDM_MAPPED_PHYS_LIMIT) & !(page_bytes - 1);
             let low_end = raw_end.min(BOOT_LOW_MEM_TRAMPOLINE_LIMIT) & !(page_bytes - 1);
             if tramp0 == 0 {
@@ -127,7 +150,11 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfo, out_zones: &mut UsableZoneTab
         out_zones.zones[0] = (fb_start, fb_end);
         out_zones.count = 1;
     }
-    crate::proc::proc_lifecycle::init_boot_image_catalog(boot_info, ptr, count);
+    crate::proc::proc_lifecycle::init_boot_image_catalog(
+        boot_info,
+        if ext_ok == 1 { ext_phys } else { 0 },
+        ext_pages,
+    );
     (total_pages, if tramp0 != 0 { tramp0 } else { tramp1 })
 }
 
@@ -246,19 +273,16 @@ pub fn discover_platform_and_pcie(
         );
     }
     for seg in acpi.mcfg_segments.iter().take(usize::from(acpi.mcfg_count)) {
-        if seg.end_bus < seg.start_bus {
-            continue;
-        }
-        let bus_span = u64::from(seg.end_bus - seg.start_bus) + 1;
-        let Some(ecam_end) = seg.ecam_base_phys.checked_add(bus_span << 20) else {
-            continue;
-        };
-        if ecam_end > HHDM_MAPPED_PHYS_LIMIT || dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
-            continue;
+        if dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
+            break;
         }
         let Ok(win) = EcamReadWindow::new(hhdm, *seg) else {
             continue;
         };
+        let bus_span = u64::from(seg.end_bus - seg.start_bus) + 1;
+        if seg.ecam_base_phys.saturating_add(bus_span << 20) > HHDM_MAPPED_PHYS_LIMIT {
+            continue;
+        }
         let mut active_buses = 1u64 << (seg.start_bus & 63);
         let mut bus = seg.start_bus;
         loop {
@@ -341,18 +365,16 @@ pub fn discover_platform_and_pcie(
     )
 }
 
-/// Extract Modern VirtIO 1.2 PCI BAR physical base + capability offsets (`bar_phys`, `common`,
-/// `notify`, `notify_mult`, `device`) directly via `ecam_u32` (0 intermediate buffer).
+/// Extract Modern VirtIO 1.2 PCI BAR physical base + capability offsets `[common, notify, notify_mult, device]`.
 #[cold]
-pub fn find_virtio_blk_caps(ecam: &EcamReadWindow, bdf: u16) -> Option<(u64, u32, u32, u32, u32)> {
+#[inline(never)]
+pub fn find_virtio_blk_caps(ecam: &EcamReadWindow, bdf: u16, out: &mut [u32; 4]) -> Option<u64> {
     let status = (ecam_bdf_u32(ecam, bdf, 0x04) >> 16) as u16;
     if (status & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST) == 0 {
         return None;
     }
     let mut ptr = (ecam_bdf_u32(ecam, bdf, 0x34) & 0xFC) as u16;
-    let (mut bar_idx, mut c_off, mut n_off, mut n_mult, mut d_off) =
-        (0xFFu8, 0u32, 0u32, 0u32, 0u32);
-    let (mut mask, mut hops) = (0u8, 0u8);
+    let (mut bar_idx, mut mask, mut hops) = (0xFFu8, 0u8, 0u8);
     while ptr >= 0x40 && ptr <= 0xF0 && hops < 48 {
         let w0 = ecam_bdf_u32(ecam, bdf, ptr);
         let cap_id = (w0 & 0xFF) as u8;
@@ -364,15 +386,15 @@ pub fn find_virtio_blk_caps(ecam: &EcamReadWindow, bdf: u16) -> Option<(u64, u32
             let bar_off = ecam_bdf_u32(ecam, bdf, ptr + 8);
             if cfg_type == 1 {
                 bar_idx = bar;
-                c_off = bar_off;
+                out[0] = bar_off;
                 mask |= 1;
             } else if bar_idx == 0xFF || bar == bar_idx {
                 if cfg_type == 2 && cap_len >= 20 && ptr <= 0xEC {
-                    n_off = bar_off;
-                    n_mult = ecam_bdf_u32(ecam, bdf, ptr + 16);
+                    out[1] = bar_off;
+                    out[2] = ecam_bdf_u32(ecam, bdf, ptr + 16);
                     mask |= 2;
                 } else if cfg_type == 4 {
-                    d_off = bar_off;
+                    out[3] = bar_off;
                     mask |= 4;
                 }
             }
@@ -397,6 +419,5 @@ pub fn find_virtio_blk_caps(ecam: &EcamReadWindow, bdf: u16) -> Option<(u64, u32
         0
     };
     let bar_phys = (u64::from(hi) << 32) | u64::from(lo & !0xF);
-    (bar_phys != 0 && bar_phys.is_multiple_of(4096))
-        .then_some((bar_phys, c_off, n_off, n_mult, d_off))
+    (bar_phys != 0 && bar_phys.is_multiple_of(4096)).then_some(bar_phys)
 }

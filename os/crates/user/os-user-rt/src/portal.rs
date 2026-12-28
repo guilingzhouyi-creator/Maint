@@ -5,7 +5,7 @@
 
 use core::sync::atomic::AtomicU32;
 
-#[cfg(feature = "ring1-broker")]
+#[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
 use os_abi::blkdrv_shm::{BLKDRV_SHM_DATA_OFF, BlkDrvPortal};
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::client_mailbox::ClientControlMailbox;
@@ -77,6 +77,8 @@ pub struct DaemonServerRegions<'a> {
     pub call: &'a DaemonCallFrame,
     pub reply: &'a mut DaemonReplyFrame,
     pub payload: &'a mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+    #[cfg(feature = "daemon-blk-client")]
+    pub blkdrv_shm: Option<(&'a mut BlkDrvPortal, &'a mut [u8; 4096])>,
 }
 
 /// Ring 1 `SYSD` client-side projection into an isolated `SystemDaemon`'s 4-page portal alias.
@@ -174,7 +176,7 @@ pub(crate) enum ProjectedPortal<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct PortalInner {
     pub(crate) base_va: usize,
-    #[cfg(feature = "ring1-broker")]
+    #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
     pub(crate) blkdrv_va: usize,
     #[cfg(feature = "ring1-broker")]
     pub(crate) trusted_overlay_va: usize,
@@ -189,7 +191,7 @@ impl PortalInner {
         }
         let mut probe = Self {
             base_va: portal_va as usize,
-            #[cfg(feature = "ring1-broker")]
+            #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
             blkdrv_va: 0,
             #[cfg(feature = "ring1-broker")]
             trusted_overlay_va: 0,
@@ -210,7 +212,7 @@ impl PortalInner {
         }
         Ok(Self {
             base_va: portal_va as usize,
-            #[cfg(feature = "ring1-broker")]
+            #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
             blkdrv_va: 0,
             #[cfg(feature = "ring1-broker")]
             trusted_overlay_va: 0,
@@ -391,6 +393,15 @@ impl PortalInner {
                     reply: &mut *((base + KERN_DAEMON_PORTAL_REPLY_OFF) as *mut DaemonReplyFrame),
                     payload: &mut *((base + KERN_DAEMON_PORTAL_PAYLOAD_OFF)
                         as *mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]),
+                    #[cfg(feature = "daemon-blk-client")]
+                    blkdrv_shm: if self.blkdrv_va != 0 {
+                        Some((
+                            &mut *(self.blkdrv_va as *mut BlkDrvPortal),
+                            &mut *((self.blkdrv_va + BLKDRV_SHM_DATA_OFF) as *mut [u8; 4096]),
+                        ))
+                    } else {
+                        None
+                    },
                 }),
                 #[cfg(feature = "ring1-broker")]
                 PortalMode::DaemonClient => ProjectedPortal::DaemonClient(DaemonClientRegions {

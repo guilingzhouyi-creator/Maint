@@ -138,6 +138,11 @@ pub struct SysdRuntimeState {
     pub logd_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
     pub logd_req_seq: u32,
     pub logd_digest: [u32; 4],
+    pub local_trace_writer_locked: bool,
+    pub logd_forward_failures: u32,
+    pub storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
+    pub storaged_req_seq: u32,
+    pub storaged_digest: [u32; 4],
 }
 
 impl Default for SysdRuntimeState {
@@ -240,6 +245,14 @@ impl SysdRuntimeState {
             ),
             logd_req_seq: 0,
             logd_digest: [0; 4],
+            local_trace_writer_locked: false,
+            logd_forward_failures: 0,
+            storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_for(
+                os_svc_procmgr::CutoverServiceKind::Storaged,
+                1,
+            ),
+            storaged_req_seq: 0,
+            storaged_digest: [0; 4],
         }
     }
 }

@@ -3,7 +3,6 @@
 #![cfg(target_os = "none")]
 
 use os_abi::arch_port::FrameId;
-use os_abi::boot::MemoryMapEntry;
 use os_abi::boot_image_catalog::{
     ABI_EXT_CATALOG_MAGIC, BootImageEntry, EXT_CATALOG_PROTO_V1, ExternalBootCatalogHeader,
 };
@@ -28,7 +27,7 @@ use os_abi::syscall_abi::{
 };
 use os_arch_x86_64::cpu::write_cr3_with_pcid;
 use os_arch_x86_64::trap::TrapFrame;
-use os_arch_x86_64::user_vspace::{map_run, spawn_user_image_vspace, unmap_ring1_client_portal};
+use os_arch_x86_64::user_vspace::{PortalPrivSpec, spawn_user_image_vspace};
 use os_tcb::mm::{LedgerOverflowAccess, ProcessPageLedger};
 use os_tcb::sched::{ProcessSlotCold, ProcessSlotHot, ProcessSlotState, SLOT_SYSD};
 
@@ -72,63 +71,18 @@ pub(crate) struct ProcLifecycleState {
 }
 
 /// Validate and bind the single canonical external read-only `GEX2` boot image catalog
-/// after verifying `[ext_phys, ext_phys + max_pages * 4096)` lies exclusively in reserved RAM.
+/// after `scan_usable_mem` verified `[verified_ext_phys, +max_pages * 4096)` lies exclusively in reserved RAM.
 #[cold]
 #[inline(never)]
-pub fn init_boot_image_catalog(
-    boot_info: &KernelBootInfo,
-    mmap: *const MemoryMapEntry,
-    mmap_count: usize,
-) {
+pub fn init_boot_image_catalog(boot_info: &KernelBootInfo, verified_ext_phys: u64, max_pages: u8) {
     let lc = crate::proc::context_switch::proc_lifecycle_mut();
     lc.next_pid = DYNAMIC_USER_PID_BASE;
     lc.desktop_boot_session = (boot_info.boot_flags & KERN_BOOT_FLAG_DESKTOP_SESSION) != 0;
-    let Some((ext_phys, max_pages, pv, fl)) = boot_info.ext_catalog_desc() else {
+    if verified_ext_phys == 0 || max_pages == 0 {
         return;
-    };
+    }
     let region_bytes = usize::from(max_pages) << 12;
-    let Some(ext_end) = ext_phys.checked_add(region_bytes as u64) else {
-        return;
-    };
-    if pv != 1
-        || fl != 0
-        || ext_phys == 0
-        || (ext_phys & 0xFFF) != 0
-        || max_pages == 0
-        || max_pages > 4
-        || ext_end > crate::boot::boot_discovery::HHDM_MAPPED_PHYS_LIMIT
-    {
-        return;
-    }
-    let mut ext_ok = 0u8;
-    let mut i = 0usize;
-    while i < mmap_count {
-        // SAFETY: `mmap` points to `mmap_count <= 127` immutable HHDM `MemoryMapEntry` descriptors.
-        let e = unsafe { &*mmap.add(i) };
-        i += 1;
-        let Some(end) = e.base_phys.checked_add(e.len_bytes) else {
-            continue;
-        };
-        if e.len_bytes != 0 && e.base_phys < ext_end && end > ext_phys {
-            // SAFETY: Validated `MemoryMapEntry` (`entry_crc32c` @ 20).
-            let crc = unsafe {
-                crate::ipc::shm_io::crc32c_raw_prefix(
-                    (e as *const MemoryMapEntry).cast::<u8>(),
-                    core::mem::offset_of!(MemoryMapEntry, entry_crc32c),
-                )
-            };
-            let is_res = crc == e.entry_crc32c
-                && (e.mem_type == os_abi::constants::KERN_MEM_TYPE_RESERVED
-                    || e.mem_type == os_abi::constants::KERN_MEM_TYPE_FW_RESERVED)
-                && e.base_phys <= ext_phys
-                && end >= ext_end;
-            ext_ok |= if is_res { 1 } else { 2 };
-        }
-    }
-    if ext_ok != 1 {
-        return;
-    }
-    let va = boot_info.hhdm_offset.wrapping_add(ext_phys);
+    let va = boot_info.hhdm_offset.wrapping_add(verified_ext_phys);
     // SAFETY: `ext_phys` was verified 4 KiB-aligned inside `RESERVED`/`FW_RESERVED` memory and mapped in HHDM.
     let hdr = unsafe { &*(va as *const ExternalBootCatalogHeader) };
     let active = 64usize + usize::from(hdr.entry_count) * 80usize;
@@ -151,7 +105,7 @@ pub fn init_boot_image_catalog(
                 core::slice::from_raw_parts((va + 44) as *const u8, total - 44),
             )
         };
-        if !os_abi::codec::crc32c_update(os_abi::codec::crc32c_update(!0u32, head), tail)
+        if os_abi::codec::crc32c_update(os_abi::codec::crc32c_update(0, head), tail)
             == hdr.header_and_entries_crc32c
         {
             let mut seen = 0u64;
@@ -170,6 +124,12 @@ pub fn init_boot_image_catalog(
             }
             lc.ext_catalog_va = va;
             lc.ext_catalog_count = hdr.entry_count;
+            crate::ipc::rescue_io::write_com1_u64(
+                b"OS_KERNEL_GEX2_N=",
+                u64::from(hdr.entry_count),
+                2,
+            );
+            crate::boot::arch_bringup::log_com1("\n");
         }
     }
 }
@@ -211,12 +171,11 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
     };
     let rw =
         u32::from(os_abi::constants::KERN_PAGE_PERM_READ | os_abi::constants::KERN_PAGE_PERM_WRITE);
-    if map_run(
-        &[hhdm, sysd_pml4],
+    if crate::drivers::vtd_blk::map_run_kernel(
+        sysd_pml4,
         os_abi::constants::KERN_RING1_TRUSTED_OVERLAY_VA,
         base.0,
         (pages as u32) | (rw << 16),
-        &mut crate::drivers::vtd_blk::alloc_kernel_frame,
     )
     .is_ok()
     {
@@ -227,7 +186,7 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
 /// Immediately invalidate `SLOT_SYSD`'s TLB after mutating `sysd_pml4` while executing in `SYSD`.
 #[cold]
 #[inline(never)]
-fn flush_sysd_tlb_now(sysd_pml4: u64, pcid_enabled: bool) {
+pub(crate) fn flush_sysd_tlb_now(sysd_pml4: u64, pcid_enabled: bool) {
     if sysd_pml4 == 0 {
         return;
     }
@@ -253,8 +212,7 @@ fn reclaim_slot_alias_and_ledger(
     let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
     let hhdm = mem_domain::hhdm_offset();
     let ledger = &mut lc.ledgers[slot_idx];
-    unmap_ring1_client_portal(
-        hhdm,
+    crate::drivers::vtd_blk::unmap_pages_kernel(
         sysd_pml4,
         ledger.ring1_portal_va,
         usize::from(ledger.ring1_portal_pages),
@@ -335,28 +293,34 @@ fn spawn_from_image(
     let pid = lc.next_pid.max(DYNAMIC_USER_PID_BASE);
     lc.next_pid = pid.wrapping_add(1).max(DYNAMIC_USER_PID_BASE);
     let priv_hhdm_va = hhdm.wrapping_add(priv_base.0);
-    let Some((pml4, stack_top, instance_gen)) = spawn_user_image_vspace(
+    let priv_spec = if is_daemon {
+        PortalPrivSpec::headless_daemon(priv_pages)
+    } else {
+        PortalPrivSpec::gui_client(priv_pages)
+    };
+    let Ok((pml4, stack_top)) = spawn_user_image_vspace(
         hhdm,
         st.kernel_pml4_phys,
         sysd_pml4,
         domain_a_phys,
         priv_base.0,
-        priv_pages,
+        priv_spec,
         r1_va,
         entry,
         &mut child_alloc,
         &mut sysd_pt_alloc,
-    )
-    .ok()
-    .and_then(|(p, s)| {
-        st.exit_latch
-            .arm_slot_generation(slot_idx)
-            .map(|g| (p, s, g))
-    })
-    .filter(|_| is_daemon || console_bridge::register_client_portal(pid, priv_hhdm_va)) else {
+    ) else {
         let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
         return u64::MAX;
     };
+    let Some(instance_gen) = st.exit_latch.arm_slot_generation(slot_idx) else {
+        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
+        return u64::MAX;
+    };
+    if !is_daemon && !console_bridge::register_client_portal(pid, priv_hhdm_va) {
+        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
+        return u64::MAX;
+    }
     if !is_daemon {
         let client_va = priv_hhdm_va.wrapping_sub(CLIENT_PORTAL_PRIV_BASE_OFFSET);
         let wflags = MAILBOX_WIN_FLAG_FOCUSED
@@ -462,6 +426,7 @@ pub fn handle_proc_lifecycle_op(
             let Some((reaped_pid, _)) = st.teardown_slot(slot_idx, expected_gen) else {
                 return u64::MAX;
             };
+            crate::drivers::vtd_blk::revoke_blk_owner_slot(slot_idx, h.root_table_phys);
             crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, reaped_pid);
             let freed = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
             mem_domain::track_slot_lifecycle(slot_idx, 0, 0);

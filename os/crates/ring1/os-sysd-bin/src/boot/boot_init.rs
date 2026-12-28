@@ -53,15 +53,19 @@ pub(crate) fn init_sysd_boot(
     let _ = state.try_cutover_logd_boot();
     if selfcheck_mode {
         #[cfg(feature = "dev-mode")]
-        storage::blk_transport::run_boot_block_persistence_probe(
+        if !state.try_cutover_storaged_boot(true) {
+            storage::blk_transport::run_boot_block_persistence_probe(
+                portal,
+                &mut state.storage.blk_store,
+            );
+        }
+    } else if !state.try_cutover_storaged_boot(false)
+        && let Some(rep) = storage::blk_transport::probe_and_seed_online_volumes(
             portal,
-            &mut state.storage.blk_store,
-        );
-    } else if let Some(rep) = storage::blk_transport::probe_and_seed_online_volumes(
-        portal,
-        &mut state.volumes,
-        &mut state.storage,
-    ) {
+            &mut state.volumes,
+            &mut state.storage,
+        )
+    {
         let cap = state.storage.blk_handle.total_4k_blocks();
         state
             .storage

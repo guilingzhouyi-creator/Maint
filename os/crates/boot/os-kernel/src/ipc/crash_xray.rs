@@ -16,6 +16,7 @@ static DAG_RING_HEAD: AtomicU32 = AtomicU32::new(0);
 
 /// Record one Ring 0 causal operation DAG node into `.bss` (`64 x 32 B`, `0 B` ELF / `.data`).
 #[cold]
+#[inline(never)]
 pub fn record_r0_dag(meta: u64, op_or_vec: u32, arg_a: u64, _arg_b: u64) {
     let seq = DAG_RING_HEAD
         .fetch_add(1, Ordering::Relaxed)

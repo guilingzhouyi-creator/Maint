@@ -1,66 +1,37 @@
-//! Generalized isolated CPL3 `DriverHost` grant binding, stepping, revocation, and fault
-//! containment backed by `os_tcb::driver_slots::DriverSlotRegistry<4>`
-//! (`#![cfg(target_os = "none")]`).
+//! Isolated CPL3 `DriverHost` (`BLKDRV.ELF`) grant binding, physical ownership transfer,
+//! stepping, revocation, and fault containment (`#![cfg(target_os = "none")]`).
 
 #![cfg(target_os = "none")]
 
 use os_abi::blkdrv_shm::{
     DRV_GRANT_CMD_BIND, DRV_GRANT_CMD_LOG_MARKER, DRV_GRANT_CMD_QUERY, DRV_GRANT_CMD_REVOKE,
-    DRV_GRANT_CMD_STEP, MAX_DRIVER_RESTARTS,
+    DRV_GRANT_CMD_STEP, DRV_GRANT_CMD_TRANSFER_OWNER,
 };
+use os_abi::constants::DOMAIN_STORAGE;
 use os_abi::operation_abi::ProcessRealm;
 use os_arch_x86_64::cpu::PerCpuArea;
 use os_arch_x86_64::trap::TrapFrame;
-use os_tcb::driver_slots::{DriverSlotKind, DriverSlotRegistry, DriverSlotState};
 use os_tcb::sched::ProcessSlotState;
 
 use crate::drivers::vtd_blk;
 use crate::proc::cpl3_table::{
-    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_INPUTDRV, WAKE_KEEP_RAX,
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_SYSD, WAKE_KEEP_RAX,
 };
 
-static mut DRIVER_REG: DriverSlotRegistry<4> = DriverSlotRegistry::new();
-
-/// Initialize the generalized `DriverSlotRegistry<4>` from installed `DriverHost` CPL3 slots.
+/// Record boot-installed isolated `BLKDRV.ELF` driver slot registration.
 #[cold]
 pub fn register_boot_drivers(table: &Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
-    let ptr = &raw mut DRIVER_REG;
-    // SAFETY: Single-BSP Ring 0 boot initialization prior to entering CPL3 (`.bss` starts zeroed).
-    let registry = unsafe { &mut *ptr };
-    for (slot_idx, &slot) in table.hot.iter().enumerate() {
-        if slot.root_table_phys == 0 || slot.realm != ProcessRealm::DriverHost as u8 {
-            continue;
-        }
-        let (kind, requires_iommu) = match slot_idx {
-            SLOT_BLKDRV => (DriverSlotKind::Block, true),
-            SLOT_INPUTDRV => (DriverSlotKind::Input, false),
-            _ => (DriverSlotKind::Network, true),
-        };
-        let _ = registry.register_driver(
-            slot_idx as u8,
-            kind,
-            slot.domain_id.max(1),
-            requires_iommu,
-            MAX_DRIVER_RESTARTS as u8,
-        );
-    }
-}
-
-/// Live isolated driver slot summary `(registered, bound, quarantined, total_restarts)`.
-#[inline]
-pub fn telemetry() -> (u8, u8, u8, u32) {
-    let ptr = &raw const DRIVER_REG;
-    // SAFETY: Single-BSP Ring 0 read of `.bss` driver slot registry (`IF=0`).
-    unsafe { (*ptr).summary() }
+    let s = table.hot[SLOT_BLKDRV];
+    vtd_blk::set_blkdrv_registered(
+        s.root_table_phys != 0 && s.realm == ProcessRealm::DriverHost as u8,
+    );
 }
 
 /// Revoke all active hardware grants during orderly Ring 0 teardown.
 #[cold]
 pub fn revoke_all_drivers() {
     vtd_blk::quiesce_and_revoke_driver_grant();
-    let ptr = &raw mut DRIVER_REG;
-    // SAFETY: Single-BSP Ring 0 teardown after CPL3 exit.
-    unsafe { (*ptr).clear_all() };
+    vtd_blk::set_blkdrv_registered(false);
 }
 
 #[cold]
@@ -68,19 +39,20 @@ pub fn revoke_all_drivers() {
 pub fn crash_driver_slot(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     slot: usize,
-    fault_vector: u32,
+    _fault_vector: u32,
 ) {
-    let ptr = &raw mut DRIVER_REG;
-    // SAFETY: Single-BSP Ring 0 fault handler (`IF=0`).
-    let reg = unsafe { &mut *ptr };
-    if let Some(desc) = reg.lookup(slot)
-        && desc.kind == DriverSlotKind::Block
-    {
-        vtd_blk::quiesce_and_revoke_driver_grant();
-    }
-    let next_cpl3_state = match reg.record_fault(slot, fault_vector) {
-        Ok(DriverSlotState::Quarantined) => ProcessSlotState::Quarantined,
-        _ => ProcessSlotState::Crashed,
+    let next_cpl3_state = if slot == SLOT_BLKDRV {
+        let owner = vtd_blk::blk_owner_slot();
+        if owner != SLOT_SYSD && owner < MAX_CPL3_SLOTS {
+            st.saved_frames[owner].rax = u64::MAX;
+        }
+        if vtd_blk::record_blkdrv_fault() {
+            ProcessSlotState::Quarantined
+        } else {
+            ProcessSlotState::Crashed
+        }
+    } else {
+        ProcessSlotState::Quarantined
     };
     st.reset_slot_frame(slot, next_cpl3_state);
 }
@@ -95,61 +67,76 @@ pub fn handle_driver_grant_bind(
     let slot_idx = frame.rdi as usize;
     let cmd = frame.rsi;
     frame.rax = u64::MAX;
-    let Some(slot) = st.hot.get(slot_idx) else {
-        return;
-    };
-    if slot.realm != ProcessRealm::DriverHost as u8 {
+    if slot_idx != SLOT_BLKDRV {
         return;
     }
-    let ptr = &raw mut DRIVER_REG;
-    // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`).
-    let reg = unsafe { &mut *ptr };
-    let Some(desc) = reg.lookup(slot_idx).copied() else {
-        return;
-    };
-    let is_blk = desc.kind == DriverSlotKind::Block;
-    if !is_blk && percpu.active_realm == ProcessRealm::SystemDaemon as u8 {
-        return;
-    }
+    let slot = st.hot[SLOT_BLKDRV];
     let pml4 = slot.root_table_phys;
-    let state = slot.state;
+    if pml4 == 0 || slot.realm != ProcessRealm::DriverHost as u8 {
+        return;
+    }
+    let caller_slot = st.active_slot;
+    let caller_gen = if caller_slot == SLOT_SYSD {
+        0
+    } else {
+        st.exit_latch.slot_generation(caller_slot)
+    };
+    let owned = vtd_blk::is_blk_owner(caller_slot, caller_gen);
+    if !owned && cmd != DRV_GRANT_CMD_QUERY && cmd != DRV_GRANT_CMD_TRANSFER_OWNER {
+        crate::ipc::portal_bridge::record_security_violation(
+            percpu.active_domain_id,
+            percpu.active_pid,
+            os_abi::syscall_abi::KERN_SYS_DRIVER_GRANT_BIND as u32,
+        );
+        return;
+    }
     match cmd {
         DRV_GRANT_CMD_QUERY => {
-            let hw_ok = !is_blk || vtd_blk::is_blkdrv_available();
-            frame.rax = u64::from(pml4 != 0 && hw_ok && desc.state != DriverSlotState::Quarantined);
+            frame.rax = u64::from(owned && vtd_blk::is_blkdrv_available());
         }
-        DRV_GRANT_CMD_BIND if pml4 != 0 => {
-            let hw_res = reg.bind_slot(slot_idx).and_then(|reg_epoch| {
-                if is_blk {
-                    vtd_blk::bind_driver_grant()
-                } else {
-                    Ok(reg_epoch)
-                }
-            });
-            match hw_res {
-                Ok(epoch) => {
-                    st.reset_slot_frame(slot_idx, ProcessSlotState::Runnable);
-                    frame.rax = u64::from(epoch);
-                }
-                Err(_) => {
-                    let _ = reg.record_fault(slot_idx, 0);
-                    st.hot[slot_idx].state = ProcessSlotState::Quarantined;
-                }
+        DRV_GRANT_CMD_BIND => match vtd_blk::bind_driver_grant() {
+            Ok(epoch) => {
+                st.reset_slot_frame(SLOT_BLKDRV, ProcessSlotState::Runnable);
+                frame.rax = u64::from(epoch);
             }
-        }
-        DRV_GRANT_CMD_STEP if state == ProcessSlotState::Runnable => {
+            Err(_) => {
+                let _ = vtd_blk::record_blkdrv_fault();
+                st.hot[SLOT_BLKDRV].state = ProcessSlotState::Quarantined;
+            }
+        },
+        DRV_GRANT_CMD_STEP if slot.state == ProcessSlotState::Runnable => {
             frame.rax = 0;
-            st.switch_to_slot(frame, slot_idx, WAKE_KEEP_RAX, percpu);
+            st.switch_to_slot(frame, SLOT_BLKDRV, WAKE_KEEP_RAX, percpu);
         }
-        DRV_GRANT_CMD_REVOKE => {
-            if is_blk {
+        DRV_GRANT_CMD_REVOKE | DRV_GRANT_CMD_TRANSFER_OWNER => {
+            if cmd == DRV_GRANT_CMD_TRANSFER_OWNER {
+                let target_slot = (frame.rdx & 0xFFFF) as usize;
+                let target_gen = (frame.rdx >> 16) as u32;
+                let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
+                if percpu.active_realm != ProcessRealm::GovernanceControl as u8
+                    || !st.is_system_daemon_slot(target_slot)
+                    || st.hot[target_slot].domain_id != u32::from(DOMAIN_STORAGE)
+                    || st.hot[target_slot].state != ProcessSlotState::Runnable
+                    || st.exit_latch.slot_generation(target_slot) != target_gen
+                    || vtd_blk::transfer_blk_owner(
+                        sysd_pml4,
+                        target_slot,
+                        target_gen,
+                        st.hot[target_slot].root_table_phys,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                st.flush_slot_mask |= (1u64 << (SLOT_SYSD as u32)) | (1u64 << (target_slot as u32));
+                crate::proc::proc_lifecycle::flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
+            } else {
                 vtd_blk::quiesce_and_revoke_driver_grant();
             }
-            let _ = reg.revoke_slot(slot_idx);
-            st.reset_slot_frame(slot_idx, ProcessSlotState::Empty);
+            st.reset_slot_frame(SLOT_BLKDRV, ProcessSlotState::Empty);
             frame.rax = 0;
         }
-        DRV_GRANT_CMD_LOG_MARKER if is_blk => {
+        DRV_GRANT_CMD_LOG_MARKER => {
             frame.rax = vtd_blk::log_blkdrv_marker(frame.rdx);
         }
         _ => {}
