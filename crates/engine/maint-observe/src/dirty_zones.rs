@@ -92,6 +92,7 @@ pub fn build_usn_dirty_zone_mask(
         }
     });
     let matcher = usn_dirty_zone_matcher();
+    let mut watch_rules: Option<Vec<(u32, String)>> = None;
     let mut env_prefixes: Option<Vec<String>> = None;
     let mut mask = 0u32;
     for raw in dirty_prefixes {
@@ -116,17 +117,28 @@ pub fn build_usn_dirty_zone_mask(
         if let Some(ac) = matcher {
             mask = ac.fold_overlapping(p_norm.as_bytes(), mask, |acc, bit| acc | bit);
         }
-        let p_low = p_norm.to_ascii_lowercase();
-        for z in policy.registered_zones.iter() {
-            let bit = zone_id_dirty_bit(&z.id);
-            if bit != 0
-                && (mask & bit) == 0
-                && z.usn_watch_prefixes.iter().any(|wp| {
+        let rules = watch_rules.get_or_insert_with(|| {
+            let mut out = Vec::new();
+            for z in &policy.registered_zones {
+                let bit = zone_id_dirty_bit(&z.id);
+                if bit == 0 {
+                    continue;
+                }
+                for wp in &z.usn_watch_prefixes {
                     let wp_clean = wp.trim().replace('/', "\\").to_ascii_lowercase();
-                    !wp_clean.is_empty() && p_low.contains(&wp_clean)
-                })
-            {
-                mask |= bit;
+                    if !wp_clean.is_empty() {
+                        out.push((bit, wp_clean));
+                    }
+                }
+            }
+            out
+        });
+        if rules.iter().any(|(bit, _)| (mask & *bit) == 0) {
+            let p_low = p_norm.to_ascii_lowercase();
+            for (bit, wp_clean) in rules.iter() {
+                if (mask & *bit) == 0 && p_low.contains(wp_clean.as_str()) {
+                    mask |= *bit;
+                }
             }
         }
         if (mask & ZONE_BIT_DEV_DRIVE) == 0 {

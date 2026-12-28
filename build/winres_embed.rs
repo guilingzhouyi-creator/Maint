@@ -22,8 +22,9 @@ fn escape_rc_str(s: &str) -> String {
 
 fn find_tool(candidates: &[&str], fixed_fallbacks: &[&str]) -> Option<PathBuf> {
     if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
-            for name in candidates {
+        let dirs: Vec<PathBuf> = env::split_paths(&paths).collect();
+        for name in candidates {
+            for dir in &dirs {
                 let cand = dir.join(name);
                 if cand.is_file() {
                     return Some(cand);

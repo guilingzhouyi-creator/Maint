@@ -202,7 +202,7 @@ if [ -n "$CODE_OR_POLICY" ] || [ -n "$BASELINE_STAGED" ]; then
 fi
 
 # 7. Fast SSOT drift & config-pointer contract check when rules, schemas, clean catalog, or policy pointers are staged
-SSOT_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(crates/engine/maint-observe/src/audit/rules\.rs$|crates/engine/maint-observe/src/clean_catalog/|crates/engine/maint-observe/tests/ssot_drift\.rs$|crates/engine/maint-remediate/src/clean\.rs$|crates/engine/maint-remediate/src/clean/|crates/engine/maint-remediate/src/cleanup_catalog\.rs$|crates/engine/maint-remediate/tests/ssot_remediate_drift\.rs$|crates/core/maint-primitives/|crates/domain/maint-core/src/config/|crates/domain/maint-data/|crates/domain/maint-governance/|crates/engine/maint-ops/src/config\.rs$|crates/dev/maint-dev/src/compat/)' || true)"
+SSOT_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(crates/engine/maint-observe/src/audit/rules\.rs$|crates/engine/maint-observe/src/clean_catalog/|crates/engine/maint-observe/tests/ssot_drift\.rs$|crates/engine/maint-remediate/src/clean/|crates/engine/maint-remediate/src/cleanup_catalog\.rs$|crates/engine/maint-remediate/tests/ssot_remediate_drift\.rs$|crates/core/maint-primitives/|crates/domain/maint-core/src/config/|crates/domain/maint-data/|crates/domain/maint-governance/|crates/engine/maint-ops/src/config\.rs$|crates/dev/maint-dev/src/compat/)' || true)"
 if [ -n "$SSOT_TOUCHED" ]; then
     cargo test -p maint-observe --test ssot_drift --quiet
     cargo test -p maint-remediate --test ssot_remediate_drift --quiet

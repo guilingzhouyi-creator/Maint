@@ -2,6 +2,7 @@
 //! client capability checks, async task helpers, and tamper-evident HMAC-SHA256 MRTR `requestState`.
 
 use super::SUPPORTED_MCP_VERSIONS;
+use super::rpc_error::sanitize_requested_mcp_version;
 use crate::strings::{
     ERROR_CODE_MCP_HEADER_MISMATCH, ERROR_CODE_MCP_MISSING_CAPABILITY,
     ERROR_CODE_MCP_UNSUPPORTED_VERSION, MCP_HEADER_METHOD, MCP_HEADER_NAME,
@@ -138,10 +139,11 @@ pub fn validate_mcp_protocol_version(version: &str) -> std::result::Result<(), (
     if SUPPORTED_MCP_VERSIONS.contains(&trimmed) {
         Ok(())
     } else {
+        let displayed = sanitize_requested_mcp_version(trimmed).unwrap_or_default();
         Err((
             ERROR_CODE_MCP_UNSUPPORTED_VERSION,
             format!(
-                "unsupported MCP protocol version `{trimmed}` (supported: {})",
+                "unsupported MCP protocol version `{displayed}` (supported: {})",
                 SUPPORTED_MCP_VERSIONS.join(", ")
             ),
         ))

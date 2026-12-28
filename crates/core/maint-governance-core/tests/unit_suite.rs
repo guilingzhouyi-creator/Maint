@@ -1044,6 +1044,36 @@ mod idempotency_ownership {
     }
 
     #[test]
+    fn record_ref_matches_record_and_enforces_owner_scope() {
+        let mut ledger = IdempotencyLedger::with_quotas(32, 1);
+        let original = receipt("alice", "inspect");
+        assert_eq!(ledger.record_ref("k", "h", &original), Ok(()));
+        assert_eq!(
+            ledger.lookup_ref("k", "h"),
+            IdempotencyLookupRef::Replay(&original)
+        );
+        let updated = KernelConsumedReceipt {
+            decision_id: "updated".into(),
+            consumed_epoch_secs: 9,
+            ..original.clone()
+        };
+        assert_eq!(ledger.record_ref("k", "h2", &updated), Ok(()));
+        assert_eq!(
+            ledger.lookup_ref("k", "h2"),
+            IdempotencyLookupRef::Replay(&updated)
+        );
+        assert_eq!(
+            ledger.record_ref("k", "h2", &receipt("bob", "inspect")),
+            Err(GovernanceErrorCode::IdempotencyConflict)
+        );
+        assert_eq!(
+            ledger.record_ref("k2", "h", &original),
+            Err(GovernanceErrorCode::QuotaExceeded)
+        );
+        assert_eq!(ledger.len(), 1);
+    }
+
+    #[test]
     fn same_raw_key_in_different_scopes_is_independent() {
         let mut ledger = IdempotencyLedger::with_quotas(32, 1);
         for session in ["a", "b"] {

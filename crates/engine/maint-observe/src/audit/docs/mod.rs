@@ -169,6 +169,9 @@ fn collect_doc_targets(setup_dir: &Path, main_dir: Option<&Path>) -> Result<Vec<
 
 #[cfg(windows)]
 fn markdown_files(docs_dir: &Path) -> Result<Vec<PathBuf>> {
+    if docs_dir.symlink_metadata()?.file_type().is_symlink() {
+        return Err(std::io::Error::other("documentation root is a symbolic link").into());
+    }
     struct MdCollectSink {
         out: std::sync::Mutex<Vec<PathBuf>>,
     }
@@ -220,13 +223,14 @@ fn markdown_files(docs_dir: &Path) -> Result<Vec<PathBuf>> {
             let kind = entry.file_type()?;
             if kind.is_dir() && depth < MAX_DOC_DEPTH {
                 pending.push((entry.path(), depth + 1));
-            } else if kind.is_file()
-                && entry
-                    .path()
+            } else if kind.is_file() {
+                let file_name = entry.file_name();
+                if Path::new(&file_name)
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-            {
-                files.push(entry.path());
+                {
+                    files.push(entry.path());
+                }
             }
         }
     }

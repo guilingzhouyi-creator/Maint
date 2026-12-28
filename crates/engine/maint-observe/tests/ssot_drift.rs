@@ -226,12 +226,19 @@ fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
     pol.registered_zones
         .push(maint_core::rules::RecognitionZoneSpec {
             id: ZONE_AI_AGENTS.to_owned(),
-            usn_watch_prefixes: vec![r"\.agent-store".to_owned()],
+            usn_watch_prefixes: vec!["   ".to_owned(), r" /.agent-store ".to_owned()],
             ..Default::default()
         });
     let os_mask = build_usn_dirty_zone_mask(&[r"C:\Windows\Temp\foo".to_owned()], &pol);
     let dev_mask = build_usn_dirty_zone_mask(&[r"R:\.bun\install\cache\foo".to_owned()], &pol);
     let ag_mask = build_usn_dirty_zone_mask(&[r"C:\Users\u\.agent-store\tmp".to_owned()], &pol);
+    let combined_mask = build_usn_dirty_zone_mask(
+        &[
+            r"C:\Users\u\unrelated".to_owned(),
+            r"C:\Users\u\.AGENT-STORE\cache".to_owned(),
+        ],
+        &pol,
+    );
     let blind_mask = build_usn_dirty_zone_mask(
         &["c:/users/u/appdata/local/app_cache/d3dscache".to_owned()],
         &pol,
@@ -239,6 +246,7 @@ fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
     assert_eq!(os_mask, 1);
     assert_eq!(dev_mask, 2);
     assert_eq!(ag_mask, 4);
+    assert_eq!(combined_mask, 4);
     assert_eq!(blind_mask, 8);
 }
 

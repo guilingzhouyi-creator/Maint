@@ -294,4 +294,19 @@ impl IdempotencyLedger {
     ) -> Result<(), GovernanceErrorCode> {
         self.record_inner(None, &key, Cow::Owned(args_sha256), Cow::Owned(receipt))
     }
+
+    /// Use the receipt's `principal_id` as the session for [`Self::record_for_session_ref`].
+    pub fn record_ref(
+        &mut self,
+        key: &str,
+        args_sha256: &str,
+        receipt: &KernelConsumedReceipt,
+    ) -> Result<(), GovernanceErrorCode> {
+        self.record_inner(
+            None,
+            key,
+            Cow::Borrowed(args_sha256),
+            Cow::Borrowed(receipt),
+        )
+    }
 }
