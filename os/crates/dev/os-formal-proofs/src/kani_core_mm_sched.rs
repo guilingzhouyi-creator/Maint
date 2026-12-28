@@ -440,3 +440,81 @@ pub fn proof_runtime_telemetry_and_firmware_snapshot_seqlock() {
     assert_eq!(out[0].reg_base_phys, node_base);
     assert_eq!(out[0].acpi_sig, *b"APIC");
 }
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_tlb_shootdown_and_affine_lease_zero_leak() {
+    use os_abi::error::KernelErrorCode;
+    use os_tcb::objects::{
+        AtomicContextGuard, DmaGrantToken, IrqToken, TlbShootdownLease, assert_may_block,
+        atomic_context_depth, is_in_atomic_context, quarantined_tlb_leases, unacked_irq_drops,
+        unacked_tlb_lease_drops, unreleased_dma_drops,
+    };
+
+    // 1. AtomicContextGuard strictly blocks sleeping while active and restores depth to 0 on drop.
+    assert_eq!(atomic_context_depth(), 0);
+    assert!(assert_may_block().is_ok());
+    {
+        let _outer = AtomicContextGuard::enter();
+        assert!(is_in_atomic_context());
+        assert_eq!(assert_may_block(), Err(KernelErrorCode::Busy));
+        if kani::any::<bool>() {
+            let _inner = AtomicContextGuard::enter();
+            assert_eq!(atomic_context_depth(), 2);
+            assert_eq!(assert_may_block(), Err(KernelErrorCode::Busy));
+        }
+        assert_eq!(atomic_context_depth(), 1);
+    }
+    assert_eq!(atomic_context_depth(), 0);
+    assert!(assert_may_block().is_ok());
+
+    // 2. TlbShootdownLease NEVER authorizes frame release while any remote CPU bit is un-ACKed.
+    let page_idx: u32 = kani::any();
+    kani::assume(page_idx >= 1 && page_idx <= 4096);
+    let frame_phys = u64::from(page_idx) << 12;
+    let remote_mask: u8 = kani::any();
+    kani::assume(remote_mask != 0 && (remote_mask & 0b1111_0000) == 0);
+    let mut lease = TlbShootdownLease::issue(frame_phys, u64::from(remote_mask)).unwrap();
+    let do_timeout: bool = kani::any();
+    if do_timeout {
+        let q0 = quarantined_tlb_leases();
+        let d0 = unacked_tlb_lease_drops();
+        let (q_phys, q_rem) = lease.quarantine_on_timeout();
+        assert_eq!(q_phys, frame_phys);
+        assert_eq!(q_rem, u64::from(remote_mask));
+        assert_eq!(quarantined_tlb_leases(), q0 + 1);
+        assert_eq!(unacked_tlb_lease_drops(), d0);
+    } else {
+        let mut cpu = 0u16;
+        while cpu < 4 {
+            if (remote_mask & (1u8 << cpu)) != 0 {
+                // Must still reject release before final remote CPU ACKs.
+                let Err((next_l, err)) = lease.release_after_ack() else {
+                    panic!("lease released with pending remote CPU bit");
+                };
+                assert_eq!(err, KernelErrorCode::Busy);
+                lease = next_l;
+                assert!(lease.ack_remote_cpu(cpu).is_ok());
+            }
+            cpu += 1;
+        }
+        assert_eq!(lease.pending_cpu_mask(), 0);
+        assert_eq!(lease.release_after_ack().ok(), Some(frame_phys));
+    }
+
+    // 3. Unconsumed affine hardware tokens deterministically record leak telemetry.
+    let irq0 = unacked_irq_drops();
+    let dma0 = unreleased_dma_drops();
+    if kani::any::<bool>() {
+        let t = IrqToken::issue(12, 1).unwrap();
+        assert_eq!(t.ack(), 12);
+        assert_eq!(unacked_irq_drops(), irq0);
+    } else {
+        let t = IrqToken::issue(12, 1).unwrap();
+        drop(t);
+        assert_eq!(unacked_irq_drops(), irq0 + 1);
+    }
+    let d = DmaGrantToken::issue(1, frame_phys, 4096).unwrap();
+    assert_eq!(d.release_unmap(), (1, frame_phys, 4096));
+    assert_eq!(unreleased_dma_drops(), dma0);
+}

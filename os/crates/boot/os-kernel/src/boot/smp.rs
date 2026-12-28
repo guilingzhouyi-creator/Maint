@@ -16,7 +16,7 @@ use os_abi::constants::{
 };
 use os_arch_x86_64::acpi::BootAcpiSummary;
 use os_arch_x86_64::apic::{LAPIC_TLB_SHOOTDOWN_VECTOR, LapicIpiKind, build_ap_trampoline_page};
-use os_arch_x86_64::cpu::CpuFeatures;
+use os_arch_x86_64::cpu::{CpuFeatures, write_cr3_with_pcid};
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_INDIVIDUAL_ADDR, invpcid_hw};
 use os_arch_x86_64::paging::invalidate_page;
 
@@ -40,6 +40,7 @@ static BSP_FEATURES_BITS: AtomicU64 = AtomicU64::new(0);
 static SMP_PHASE: AtomicU32 = AtomicU32::new(0);
 static SMP_AP_ACK: AtomicU32 = AtomicU32::new(0);
 static TLB_TARGET_VA: AtomicU64 = AtomicU64::new(0);
+static TLB_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_HITS: AtomicU64 = AtomicU64::new(0);
 static AP_TLB_VAL: AtomicU64 = AtomicU64::new(0);
 static AP_STOLEN_PACKED: AtomicU64 = AtomicU64::new(0);
@@ -52,15 +53,28 @@ struct SmpWorkState {
 
 static mut SMP_WORK: SmpWorkState = SmpWorkState { slots: [(0, 0); 2] };
 
-/// Hardware IDT Vector `0xFE` TLB shootdown handler (zero heap, zero locks, zero serial I/O).
-pub fn on_tlb_shootdown_ipi(_cpu_id: u16) {
-    let va = TLB_TARGET_VA.load(Ordering::Acquire);
+#[cold]
+#[inline(never)]
+fn flush_local_tlb(va: u64) {
     if va != 0 {
-        // SAFETY: CPL0 inside Vector `0xFE` interrupt gate with canonical kernel scratch `va`.
+        // SAFETY: CPL0 single-page TLB invalidation for canonical target `va`.
         if unsafe { invpcid_hw(INVPCID_TYPE_INDIVIDUAL_ADDR, 0, va) }.is_err() {
             invalidate_page(va);
         }
+    } else {
+        // SAFETY: Full local non-global TLB flush on CPL0 CR3 reload (`va == 0`).
+        unsafe {
+            write_cr3_with_pcid(read_cr3_phys(), 0, false);
+        }
     }
+}
+
+/// Hardware IDT Vector `0xFE` TLB shootdown handler (zero heap, zero locks, zero serial I/O).
+#[cold]
+#[inline(never)]
+pub fn on_tlb_shootdown_ipi(cpu_id: u16) {
+    flush_local_tlb(TLB_TARGET_VA.load(Ordering::Acquire));
+    TLB_PENDING_MASK.fetch_and(!(1u64 << (cpu_id & 63)), Ordering::AcqRel);
     TLB_SHOOTDOWN_HITS.fetch_add(1, Ordering::Release);
 }
 
@@ -167,20 +181,36 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
     }
 }
 
+/// Broadcast a synchronous Vector `0xFE` TLB shootdown (`va != 0` single page, `va == 0` full)
+/// across all online AP cores and await every remote ACK bit before returning `true`.
+/// Returns `true` immediately with `0` IPIs on single-CPU systems; returns `false` on timeout
+/// so callers MUST quarantine affected physical frames instead of zeroing/reusing them.
 #[cold]
 #[inline(never)]
-fn shootdown_probe_va(ap_apic_id: u32) -> bool {
+pub fn shootdown_all_online_cpus(va: u64) -> bool {
+    flush_local_tlb(va);
+    let remote_mask = AP_ONLINE_MASK.load(Ordering::Acquire) & !1u64;
+    if remote_mask == 0 {
+        return true;
+    }
     let Some(lapic) = boot_lapic() else {
         return false;
     };
-    invalidate_page(SMP_TLB_PROBE_VA);
-    let before = TLB_SHOOTDOWN_HITS.load(Ordering::Acquire);
-    // SAFETY: Hardware LAPIC Vector `0xFE` TLB shootdown IPI targeting verified online AP #1.
-    unsafe {
-        lapic.send_ipi(ap_apic_id, LapicIpiKind::Fixed(LAPIC_TLB_SHOOTDOWN_VECTOR));
+    TLB_TARGET_VA.store(va, Ordering::Release);
+    TLB_PENDING_MASK.store(remote_mask, Ordering::Release);
+    let packed_ids = SMP_TOPO[2].load(Ordering::Acquire);
+    let mut rem = remote_mask;
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let apic_id = ((packed_ids >> (idx * 8)) & 0xFF) as u32;
+        // SAFETY: Hardware LAPIC Vector `0xFE` TLB shootdown IPI targeting verified online AP `idx`.
+        unsafe {
+            lapic.send_ipi(apic_id, LapicIpiKind::Fixed(LAPIC_TLB_SHOOTDOWN_VECTOR));
+        }
     }
     for _ in 0..20_000_000u32 {
-        if TLB_SHOOTDOWN_HITS.load(Ordering::Acquire) > before {
+        if TLB_PENDING_MASK.load(Ordering::Acquire) == 0 {
             return true;
         }
         core::hint::spin_loop();
@@ -206,7 +236,6 @@ pub fn bringup_smp_and_verify(
     let madt_n = usize::from(acpi.lapic_count).min(acpi.lapic_ids.len());
     let kernel_pml4 = read_cr3_phys();
     let mut online_cpus = 1usize;
-    let mut ap1_apic_id = 0u32;
     if let Some(lapic) = boot_lapic()
         && madt_n > 1
         && tramp_phys != 0
@@ -224,9 +253,6 @@ pub fn bringup_smp_and_verify(
                 continue;
             }
             let logical_id = online_cpus;
-            if logical_id == 1 {
-                ap1_apic_id = apic_id;
-            }
             // SAFETY: `hhdm + tramp_phys` is a validated `< 1 MiB` usable WB-RAM page owned exclusively by BSP.
             let Ok(vec_page) = (unsafe {
                 let dst = &mut *(hhdm.wrapping_add(tramp_phys) as *mut [u8; 4096]);
@@ -273,7 +299,7 @@ pub fn bringup_smp_and_verify(
         return online_cpus as u8;
     }
     log_com1(KERN_TAG_KERNEL_SMP_AP_ONLINE_OK);
-    if verify_cross_cpu_tlb_shootdown(hhdm, kernel_pml4, ap1_apic_id) {
+    if verify_cross_cpu_tlb_shootdown(hhdm, kernel_pml4) {
         log_com1(KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK);
     }
     if verify_cross_cpu_hybrid_steal() {
@@ -296,7 +322,7 @@ fn wait_ap_ack(expected: u32) -> bool {
 }
 
 #[cold]
-fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, ap1_apic_id: u32) -> bool {
+fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64) -> bool {
     let (Ok(frame_pre), Ok(frame_post)) = (alloc_kernel_frame(), alloc_kernel_frame()) else {
         return false;
     };
@@ -319,15 +345,14 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, ap1_apic_id: u32)
         && unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA)
         && map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_post.0, rw_pp).is_ok()
     {
-        TLB_TARGET_VA.store(SMP_TLB_PROBE_VA, Ordering::Release);
-        let flush_ok = shootdown_probe_va(ap1_apic_id);
+        let flush_ok = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
         SMP_PHASE.store(PHASE_VERIFY_TLB, Ordering::Release);
         ok = flush_ok
             && wait_ap_ack(PHASE_VERIFY_TLB)
             && AP_TLB_VAL.load(Ordering::Acquire) == TLB_SENTINEL_POST;
     }
     let _ = unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA);
-    let _ = shootdown_probe_va(ap1_apic_id);
+    let _ = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
     ok
 }
 
