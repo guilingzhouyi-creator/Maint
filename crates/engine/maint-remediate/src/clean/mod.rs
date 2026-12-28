@@ -12,7 +12,7 @@ use declarative::{
     clean_a10_ipch, clean_a13_rustup_pnpm, clean_b4_agent_rules, clean_declarative_rules_for_id,
 };
 use dumps::{clean_a12_dumps_and_logs, clean_recycle_bins};
-use maint_core::config::catalog::{ACCESS_TIER_REVERSIBLE_LOCAL, FILE_CLEAN_ROTATING_LOG};
+use maint_core::config::catalog::FILE_CLEAN_ROTATING_LOG;
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
 use maint_core::logging::{LogLevel, MaintEvent, new_op_id, rotate_log_file, write_maint_event};
@@ -90,13 +90,7 @@ pub fn prune_sqlite_event_table(_db_path: &Path, _dry_run: bool) -> Result<(u64,
     Ok((0, 0, 0, true))
 }
 
-/// Declarative safe cleanup rule descriptor matching category codes in `policy.json`.
-#[derive(Clone, Copy)]
-pub struct CleanupRuleSpec {
-    pub id: &'static str,
-    pub action_tier: &'static str,
-    run: fn(&mut CleanRunCtx<'_>),
-}
+pub use crate::cleanup_catalog::{CLEANUP_RULES, CleanupHandler, CleanupRuleSpec};
 
 fn clean_user_temp(ctx: &mut CleanRunCtx<'_>) {
     clean_a1_temp(ctx);
@@ -114,41 +108,6 @@ fn clean_workspace_caches(ctx: &mut CleanRunCtx<'_>) {
     clean_a10_ipch(ctx);
     clean_b4_agent_rules(ctx);
 }
-
-fn clean_declarative_only(_ctx: &mut CleanRunCtx<'_>) {}
-
-pub const CLEANUP_RULES: &[CleanupRuleSpec] = &[
-    CleanupRuleSpec {
-        id: "os.user_temp",
-        action_tier: ACCESS_TIER_REVERSIBLE_LOCAL,
-        run: clean_user_temp,
-    },
-    CleanupRuleSpec {
-        id: "os.user_crash_dumps",
-        action_tier: ACCESS_TIER_REVERSIBLE_LOCAL,
-        run: clean_a12_dumps_and_logs,
-    },
-    CleanupRuleSpec {
-        id: "os.wer_user_archive",
-        action_tier: ACCESS_TIER_REVERSIBLE_LOCAL,
-        run: clean_declarative_only,
-    },
-    CleanupRuleSpec {
-        id: "os.wer_user_queue",
-        action_tier: ACCESS_TIER_REVERSIBLE_LOCAL,
-        run: clean_declarative_only,
-    },
-    CleanupRuleSpec {
-        id: "os.package_manager_temp",
-        action_tier: ACCESS_TIER_REVERSIBLE_LOCAL,
-        run: clean_package_manager_caches,
-    },
-    CleanupRuleSpec {
-        id: "storage.workspace_caches",
-        action_tier: ACCESS_TIER_REVERSIBLE_LOCAL,
-        run: clean_workspace_caches,
-    },
-];
 
 /// Serial reversible local cleanup honoring `Policy::ensure_unprotected` strictly.
 pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
@@ -267,7 +226,13 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
             .iter()
             .find(|r| r.id.eq_ignore_ascii_case(cat.as_str()))
         {
-            (spec.run)(&mut ctx);
+            match spec.handler {
+                CleanupHandler::UserTemp => clean_user_temp(&mut ctx),
+                CleanupHandler::CrashDumps => clean_a12_dumps_and_logs(&mut ctx),
+                CleanupHandler::PackageCaches => clean_package_manager_caches(&mut ctx),
+                CleanupHandler::WorkspaceCaches => clean_workspace_caches(&mut ctx),
+                CleanupHandler::Declarative => {}
+            }
             already_ran_declarative = cat.eq_ignore_ascii_case("storage.workspace_caches");
         }
         if !already_ran_declarative {

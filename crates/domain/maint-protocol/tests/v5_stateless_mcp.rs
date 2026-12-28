@@ -222,9 +222,74 @@ fn stateless_protocol_headers_capabilities_and_error_codes_enforced() {
         dispatch_mcp_jsonrpc_with_ctx(&bad_ver_req, &mut backend, &mut ctx, "2026-12-19T00:00:00Z")
             .unwrap_or(Value::Null);
     assert_eq!(
+        bad_ver_resp.pointer("/error/data/requested"),
+        bad_ver_req.pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+    );
+    assert_eq!(
         bad_ver_resp.pointer("/error/code").and_then(Value::as_i64),
         Some(-32022)
     );
+}
+
+#[test]
+fn version_probe_preserves_metadata_normalization() {
+    use maint_protocol::mcp_contract::stateless::mcp_request_protocol_version;
+    for (value, expected) in [
+        (Value::Null, None),
+        (json!(42), None),
+        (json!({}), None),
+        (json!("   "), None),
+        (json!("  unsupported  "), Some("unsupported")),
+        (
+            json!(SUPPORTED_MCP_VERSIONS[0]),
+            Some(SUPPORTED_MCP_VERSIONS[0]),
+        ),
+    ] {
+        let req = json!({"params": {"_meta": {"io.modelcontextprotocol/protocolVersion": value}}});
+        assert_eq!(mcp_request_protocol_version(&req), expected);
+        assert_eq!(
+            extract_mcp_request_meta(&req).protocol_version.as_deref(),
+            expected
+        );
+    }
+    for req in [
+        json!({}),
+        json!({"params": []}),
+        json!({"params":{"_meta": false}}),
+    ] {
+        assert_eq!(mcp_request_protocol_version(&req), None);
+    }
+}
+
+#[test]
+fn version_checks_precede_tool_dispatch_and_preserve_client_metadata() {
+    let mut backend = StatelessTestBackend::new();
+    let mut ctx =
+        ExecutionContext::enter(None, Some("t-meta"), None, ExposurePolicy::default(), None);
+    let version = SUPPORTED_MCP_VERSIONS[0];
+    let mut req = json!({"jsonrpc":"2.0","id":"meta","method":"tools/call","params":{
+        "name": "inspect",
+        "requestState": "opaque",
+        "inputResponses":{"prompt":{"value":"ok"}},
+        "_meta":{
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientInfo": {"name":"test","version":"1"},
+            "io.modelcontextprotocol/clientCapabilities":{"sampling":{}},
+            "io.modelcontextprotocol/extensions":["example/test"],
+            "headers":{"mcpProtocolVersion":"mismatch"}
+        }
+    }});
+    let ts = "2026-12-19T00:00:00Z";
+    let denied =
+        dispatch_mcp_jsonrpc_with_ctx(&req, &mut backend, &mut ctx, ts).unwrap_or(Value::Null);
+    assert_eq!(denied.pointer("/error/code"), Some(&json!(-32020)));
+    assert!(denied.pointer("/error/data/requested").is_none());
+    assert!(backend.last_meta.is_none());
+
+    req["params"]["_meta"]["headers"]["mcpProtocolVersion"] = json!(version);
+    let ok = dispatch_mcp_jsonrpc_with_ctx(&req, &mut backend, &mut ctx, ts).unwrap_or(Value::Null);
+    assert!(ok.get("result").is_some());
+    assert_eq!(backend.last_meta, Some(extract_mcp_request_meta(&req)));
 }
 
 #[test]

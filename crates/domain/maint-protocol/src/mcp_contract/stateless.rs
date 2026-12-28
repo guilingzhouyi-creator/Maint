@@ -51,6 +51,21 @@ impl McpResultType {
     }
 }
 
+/// Borrow only the declared protocol version for transport and dispatch checks.
+/// This deliberately leaves capabilities, client info and input responses untouched.
+#[must_use]
+pub fn mcp_request_protocol_version(req: &Value) -> Option<&str> {
+    let meta = req.get("params")?.get("_meta")?.as_object()?;
+    protocol_version_from_meta(meta)
+}
+
+fn protocol_version_from_meta(meta: &serde_json::Map<String, Value>) -> Option<&str> {
+    meta.get(MCP_META_PROTOCOL_VERSION)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Extract self-describing protocol version, client info, capabilities, extensions from
 /// `params._meta["io.modelcontextprotocol/*"]`, plus MRTR `params.{requestState,inputResponses}`.
 #[must_use]
@@ -77,12 +92,7 @@ pub fn extract_mcp_request_meta(req: &Value) -> McpRequestMeta {
             ..Default::default()
         };
     };
-    let protocol_version = meta
-        .get(MCP_META_PROTOCOL_VERSION)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let protocol_version = protocol_version_from_meta(meta).map(str::to_owned);
     let client_info = meta.get(MCP_META_CLIENT_INFO).cloned();
     let capabilities = meta
         .get(MCP_META_CLIENT_CAPABILITIES)

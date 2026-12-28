@@ -1,10 +1,10 @@
+pub use super::rules::AuditConstraintRow;
 use crate::scan_zones::ScanZoneCacheStore;
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::LogLevel;
 use maint_core::{StreamFrameKind, StreamSink};
 use serde::Serialize;
 use serde_json::Value;
-use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,15 +20,6 @@ pub struct AuditOpts<'a> {
     pub agent_summary: bool,
     pub include_context: bool,
     pub all_zones: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AuditConstraintRow {
-    pub id: String,
-    pub pass: bool,
-    pub sev: Cow<'static, str>,
-    pub tier: Cow<'static, str>,
-    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

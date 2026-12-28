@@ -419,6 +419,49 @@ mod tests {
         );
         assert!(bad_ver.contains("-32022"), "expected -32022: {bad_ver}");
 
+        assert!(bad_ver.starts_with("HTTP/1.1 400 "));
+        let error: serde_json::Value =
+            serde_json::from_str(bad_ver.split_once("\r\n\r\n").map_or("", |(_, body)| body))
+                .unwrap_or_default();
+        assert_eq!(
+            error
+                .pointer("/error/data/requested")
+                .and_then(serde_json::Value::as_str),
+            Some("2025-11-25")
+        );
+
+        // A supported HTTP header must not hide an unsupported version in the body.
+        let version = maint_protocol::SUPPORTED_MCP_VERSIONS[0];
+        let bad_meta = serde_json::json!({
+            "jsonrpc":"2.0", "id":"meta", "method":"ping",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"  unsupported  "}}
+        })
+        .to_string();
+        let response = raw_http_roundtrip(
+            host_port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMCP-Protocol-Version: {version}\r\nMcp-Method: ping\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_meta}",
+                bad_meta.len()
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        let error: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").map_or("", |(_, body)| body))
+                .unwrap_or_default();
+        assert_eq!(error.get("id"), Some(&serde_json::json!("meta")));
+        assert_eq!(
+            error.pointer("/error/code"),
+            Some(&serde_json::json!(-32022))
+        );
+        assert_eq!(
+            error.pointer("/error/data/requested"),
+            Some(&serde_json::json!("unsupported"))
+        );
+        assert_eq!(
+            error.pointer("/error/data/supported"),
+            Some(&serde_json::json!([version]))
+        );
+
         // Verify -32021 missing capability enforcement via stateless meta check & CORS OPTIONS
         let meta = maint_protocol::extract_mcp_request_meta(&serde_json::json!({
             "params": {

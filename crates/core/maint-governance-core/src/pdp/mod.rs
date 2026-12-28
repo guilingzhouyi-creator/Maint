@@ -11,7 +11,7 @@ pub mod types;
 
 pub use errors::{GovernanceErrorCode, KernelGovernanceError, KernelPolicyDenial};
 pub use evaluate::{KernelGovernancePdp, KernelRequest, OcapRequestMeta};
-pub use idempotency::{IdempotencyLedger, IdempotencyLookup};
+pub use idempotency::{IdempotencyLedger, IdempotencyLookup, IdempotencyLookupRef};
 pub use ledger::{
     DEFAULT_MEMORY_LEDGER_CAPACITY, FixedRingNumericLedger, GovernanceLedgerPort,
     KernelConsumedReceipt, KernelDecisionReceipt, KernelReceiptHashFields, MemoryGovernanceLedger,

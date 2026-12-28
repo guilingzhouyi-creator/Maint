@@ -7,6 +7,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- The governance ledger rejects updates that change the session, principal or action of a live idempotency key. Rejected writes preserve the original receipt, session quotas and FIFO order.
+- MCP stdio and HTTP version errors now include the redacted requested version alongside the supported versions.
+
+### Changed
+- Added borrowed replay and write APIs for callers that retain their buffers. MCP dispatch reads the version without copying unrelated metadata.
+- Linux developers can run the portable review, compatibility and catalog checks. Native Windows benchmark execution and release operations remain platform-specific.
+
 ## [5.3.1] - 2026-12-27
 
 ### Fixed

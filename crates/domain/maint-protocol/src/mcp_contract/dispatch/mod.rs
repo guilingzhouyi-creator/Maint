@@ -3,9 +3,10 @@
 mod handlers;
 
 use super::envelope::{build_rpc_protocol_err, format_mcp_tool_call_err, format_mcp_tool_call_ok};
+use super::rpc_error::build_mcp_validation_err;
 use super::stateless::{
-    McpRequestMeta, McpResultType, extract_mcp_request_meta, stamp_mcp_result_type,
-    validate_mcp_protocol_version,
+    McpRequestMeta, McpResultType, extract_mcp_request_meta, mcp_request_protocol_version,
+    stamp_mcp_result_type, validate_mcp_protocol_version,
 };
 use super::{MCP_CATALOG_TTL_MS, MCP_TASKS_EXTENSION_ID, SUPPORTED_MCP_VERSIONS};
 use crate::strings::{
@@ -197,20 +198,17 @@ pub fn dispatch_mcp_jsonrpc_with_ctx(
         ));
     }
 
-    let meta = extract_mcp_request_meta(req);
-    if let Some(ref proto) = meta.protocol_version
+    let protocol_version = mcp_request_protocol_version(req);
+    if let Some(proto) = protocol_version
         && let Err((code, msg)) = validate_mcp_protocol_version(proto)
     {
-        return Some(build_rpc_protocol_err(id, code, &msg, ctx));
+        return Some(build_mcp_validation_err(id, code, &msg, ctx, Some(proto)));
     }
     if let Some(hdr_proto) = req
         .pointer("/params/_meta/headers/mcpProtocolVersion")
         .and_then(Value::as_str)
     {
-        let matches_meta = meta
-            .protocol_version
-            .as_deref()
-            .is_none_or(|m| m == hdr_proto.trim());
+        let matches_meta = protocol_version.is_none_or(|m| m == hdr_proto.trim());
         if !matches_meta {
             return Some(build_rpc_protocol_err(
                 id,
@@ -222,7 +220,13 @@ pub fn dispatch_mcp_jsonrpc_with_ctx(
             ));
         }
         if let Err((code, msg)) = validate_mcp_protocol_version(hdr_proto) {
-            return Some(build_rpc_protocol_err(id, code, &msg, ctx));
+            return Some(build_mcp_validation_err(
+                id,
+                code,
+                &msg,
+                ctx,
+                Some(hdr_proto),
+            ));
         }
     }
 
@@ -246,7 +250,7 @@ pub fn dispatch_mcp_jsonrpc_with_ctx(
             })
         }
         "tools/list" => handlers::handle_tools_list(id, req, backend, ctx),
-        "tools/call" => handle_tools_call(id, req, backend, ctx, &meta, timestamp_iso),
+        "tools/call" => handle_tools_call(id, req, backend, ctx, timestamp_iso),
         "tasks/get" | "tasks/result" | "tasks/list" | "tasks/cancel" | "tasks/update" => {
             handlers::handle_tasks_method(method, id, req, backend, ctx)
         }
@@ -269,7 +273,6 @@ fn handle_tools_call(
     req: &Value,
     backend: &mut dyn McpBackendEngine,
     ctx: &mut ExecutionContext<'_>,
-    meta: &McpRequestMeta,
     timestamp_iso: &str,
 ) -> Value {
     let params = req.get("params").unwrap_or(&Value::Null);
@@ -287,7 +290,8 @@ fn handle_tools_call(
             Err((code, msg)) => build_rpc_protocol_err(id, code, &msg, ctx),
         }
     } else {
-        match backend.call_tool_with_meta(ctx, meta, tname, targs) {
+        let meta = extract_mcp_request_meta(req);
+        match backend.call_tool_with_meta(ctx, &meta, tname, targs) {
             Ok((raw_payload, link_info)) => {
                 if raw_payload.get("resultType").and_then(Value::as_str)
                     == Some(MCP_RESULT_TYPE_INPUT_REQUIRED)

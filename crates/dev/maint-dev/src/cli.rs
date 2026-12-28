@@ -90,8 +90,7 @@ fn help_text() -> &'static str {
 }
 
 pub fn run_dev_cli_entrypoint() -> i32 {
-    maint_win32::init_win32_pal_ports();
-    maint_remediate::init_remediate_hooks();
+    maint_ops::services::init_host_runtime();
     match run_inner() {
         Ok(code) => code,
         Err(e) => {

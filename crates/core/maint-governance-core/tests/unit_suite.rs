@@ -773,3 +773,296 @@ mod hardening_regressions {
         assert!(GovernancePolicyCompiler::compile(&max_ttl_profile, 1).is_err());
     }
 }
+
+#[test]
+fn borrowed_replay_tracks_updates_quota_denial_and_fifo_eviction() {
+    use maint_governance_core::{
+        GovernanceErrorCode, IdempotencyLedger, IdempotencyLookup, IdempotencyLookupRef,
+        KernelConsumedReceipt,
+    };
+    let receipt = KernelConsumedReceipt {
+        decision_id: "decision".into(),
+        op_id: "op".into(),
+        action_name: "inspect".into(),
+        principal_id: "principal".into(),
+        consumed_epoch_secs: 1,
+    };
+    let capacity = maint_primitives::limits::IDEMPOTENCY_MIN_CAPACITY;
+    let mut ledger = IdempotencyLedger::with_quotas(capacity, 1);
+    assert_eq!(
+        ledger.lookup_ref("key", "first"),
+        IdempotencyLookupRef::Fresh
+    );
+    assert_eq!(
+        ledger.record("key".into(), "first".into(), receipt.clone()),
+        Ok(())
+    );
+    let owned = ledger.lookup("key", "first");
+    assert_eq!(owned, IdempotencyLookup::Replay(receipt.clone()));
+    let updated = KernelConsumedReceipt {
+        consumed_epoch_secs: 2,
+        ..receipt.clone()
+    };
+    assert_eq!(
+        ledger.record("key".into(), "second".into(), updated.clone()),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.record("extra".into(), "third".into(), receipt.clone()),
+        Err(GovernanceErrorCode::QuotaExceeded)
+    );
+    assert_eq!(ledger.len(), 1);
+    let conflict = ledger.lookup_ref("key", "first");
+    assert_eq!(
+        conflict,
+        IdempotencyLookupRef::Conflict {
+            key: "key",
+            prior_args_sha256: "second"
+        }
+    );
+    assert_eq!(ledger.lookup("key", "first"), conflict.into());
+    assert_eq!(
+        ledger.lookup_ref("key", "second"),
+        IdempotencyLookupRef::Replay(&updated)
+    );
+    for n in 1..capacity {
+        assert_eq!(
+            ledger.record_for_session(
+                &format!("other-{n}"),
+                format!("k-{n}"),
+                "h".into(),
+                receipt.clone()
+            ),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        ledger.record("new".into(), "third".into(), receipt.clone()),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.lookup_ref("key", "second"),
+        IdempotencyLookupRef::Fresh
+    );
+    assert_eq!(
+        ledger.lookup_ref("new", "third"),
+        IdempotencyLookupRef::Replay(&receipt)
+    );
+    assert_eq!(ledger.len(), capacity);
+    assert_eq!(owned, IdempotencyLookup::Replay(receipt));
+}
+
+mod idempotency_ownership {
+    use maint_governance_core::{
+        GovernanceErrorCode, IdempotencyLedger, IdempotencyLookupRef, KernelConsumedReceipt,
+        scoped_idempotency_key,
+    };
+
+    fn receipt(principal: &str, action: &str) -> KernelConsumedReceipt {
+        KernelConsumedReceipt {
+            principal_id: principal.into(),
+            action_name: action.into(),
+            decision_id: "original".into(),
+            op_id: "op".into(),
+            consumed_epoch_secs: 1,
+        }
+    }
+
+    #[test]
+    fn borrowed_writes_match_owned_on_replacement_denial_and_eviction() {
+        let capacity = maint_primitives::limits::IDEMPOTENCY_MIN_CAPACITY;
+        let mut owned = IdempotencyLedger::with_quotas(capacity, 1);
+        let mut borrowed = owned.clone();
+        let original = receipt("alice", "inspect");
+        let changed = KernelConsumedReceipt {
+            decision_id: "longer-decision".into(),
+            op_id: "different-op".into(),
+            consumed_epoch_secs: 42,
+            ..original.clone()
+        };
+        let mut apply =
+            |session: &str, key: &str, hash: &str, value: &KernelConsumedReceipt, expected| {
+                assert_eq!(
+                    owned.record_for_session(session, key.into(), hash.into(), value.clone()),
+                    expected
+                );
+                assert_eq!(
+                    borrowed.record_for_session_ref(session, key, hash, value),
+                    expected
+                );
+                assert_eq!(owned.len(), borrowed.len());
+                for probe in [key, "first", "second"] {
+                    for digest in ["a", "longer-hash", hash] {
+                        assert_eq!(
+                            owned.lookup_ref(probe, digest),
+                            borrowed.lookup_ref(probe, digest)
+                        );
+                    }
+                }
+            };
+        apply("s", "first", "a", &original, Ok(()));
+        apply("s", "first", "longer-hash", &changed, Ok(()));
+        let denied = Err(GovernanceErrorCode::IdempotencyConflict);
+        apply("other", "first", "a", &original, denied);
+        apply("s", "first", "a", &receipt("bob", "inspect"), denied);
+        apply("s", "first", "a", &receipt("alice", "edit"), denied);
+        apply(
+            "s",
+            "second",
+            "a",
+            &original,
+            Err(GovernanceErrorCode::QuotaExceeded),
+        );
+        apply("s", "first", "a", &original, Ok(()));
+        for i in 1..capacity {
+            apply(
+                &format!("session-{i}"),
+                &format!("key-{i}"),
+                "a",
+                &original,
+                Ok(()),
+            );
+        }
+        apply("s", "second", "a", &changed, Ok(()));
+        assert_eq!(
+            borrowed.lookup_ref("first", "a"),
+            IdempotencyLookupRef::Fresh
+        );
+        assert_eq!(
+            borrowed.lookup_ref("second", "a"),
+            IdempotencyLookupRef::Replay(&changed)
+        );
+    }
+
+    #[test]
+    fn occupied_key_cannot_change_owner_or_action() {
+        let original = receipt("alice", "inspect");
+        for (session, principal, action) in [
+            ("other", "alice", "inspect"),
+            ("shared", "bob", "inspect"),
+            ("shared", "alice", "change"),
+        ] {
+            let mut ledger = IdempotencyLedger::with_quotas(32, 1);
+            assert_eq!(
+                ledger.record_for_session("shared", "k".into(), "h".into(), original.clone()),
+                Ok(())
+            );
+            for hash in ["h", "different"] {
+                assert_eq!(
+                    ledger.record_for_session(
+                        session,
+                        "k".into(),
+                        hash.into(),
+                        KernelConsumedReceipt {
+                            decision_id: "replacement".into(),
+                            ..receipt(principal, action)
+                        }
+                    ),
+                    Err(GovernanceErrorCode::IdempotencyConflict),
+                    "session={session}, principal={principal}, action={action}"
+                );
+                assert_eq!(
+                    ledger.lookup_ref("k", "h"),
+                    IdempotencyLookupRef::Replay(&original)
+                );
+                assert_eq!(ledger.len(), 1);
+            }
+            assert_eq!(
+                ledger.record_for_session("shared", "next".into(), "h".into(), original.clone()),
+                Err(GovernanceErrorCode::QuotaExceeded)
+            );
+            assert_eq!(
+                ledger.record_for_session("other", "next".into(), "h".into(), original.clone()),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_principal_cannot_replace_another_sessions_receipt() {
+        let mut ledger = IdempotencyLedger::with_quotas(32, 1);
+        let original = receipt("alice", "inspect");
+        assert_eq!(
+            ledger.record("k".into(), "h".into(), original.clone()),
+            Ok(())
+        );
+        let other = receipt("bob", "inspect");
+        assert_eq!(
+            ledger.record("k".into(), "h".into(), other.clone()),
+            Err(GovernanceErrorCode::IdempotencyConflict)
+        );
+        assert_eq!(
+            ledger.lookup_ref("k", "h"),
+            IdempotencyLookupRef::Replay(&original)
+        );
+        assert_eq!(ledger.record("another".into(), "h".into(), other), Ok(()));
+    }
+
+    #[test]
+    fn denied_update_preserves_fifo_and_eviction_releases_the_key() {
+        let capacity = maint_primitives::limits::IDEMPOTENCY_MIN_CAPACITY;
+        let mut ledger = IdempotencyLedger::with_quotas(capacity, 1);
+        let original = receipt("alice", "inspect");
+        for n in 0..capacity {
+            assert_eq!(
+                ledger.record_for_session(
+                    &format!("s{n}"),
+                    format!("k{n}"),
+                    "h".into(),
+                    original.clone()
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            ledger.record_for_session("new", "k0".into(), "h".into(), original.clone()),
+            Err(GovernanceErrorCode::IdempotencyConflict)
+        );
+        assert_eq!(ledger.len(), capacity);
+        assert_eq!(
+            ledger.lookup_ref("k0", "h"),
+            IdempotencyLookupRef::Replay(&original)
+        );
+        assert_eq!(
+            ledger.record_for_session("new", "fresh".into(), "h".into(), original.clone()),
+            Ok(())
+        );
+        assert_eq!(ledger.lookup_ref("k0", "h"), IdempotencyLookupRef::Fresh);
+        assert_eq!(
+            ledger.lookup_ref("k1", "h"),
+            IdempotencyLookupRef::Replay(&original)
+        );
+        let other = receipt("bob", "inspect");
+        assert_eq!(
+            ledger.record("k0".into(), "h".into(), other.clone()),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.lookup_ref("k0", "h"),
+            IdempotencyLookupRef::Replay(&other)
+        );
+    }
+
+    #[test]
+    fn same_raw_key_in_different_scopes_is_independent() {
+        let mut ledger = IdempotencyLedger::with_quotas(32, 1);
+        for session in ["a", "b"] {
+            let key = scoped_idempotency_key("alice", session, "inspect", "k");
+            let entry = KernelConsumedReceipt {
+                decision_id: session.into(),
+                ..receipt("alice", "inspect")
+            };
+            assert_eq!(
+                ledger.record_for_session(session, key, "h".into(), entry),
+                Ok(())
+            );
+        }
+        assert_eq!(ledger.len(), 2);
+        for session in ["a", "b"] {
+            let key = scoped_idempotency_key("alice", session, "inspect", "k");
+            assert!(
+                matches!(ledger.lookup_ref(&key, "h"), IdempotencyLookupRef::Replay(r) if r.decision_id == session)
+            );
+        }
+    }
+}

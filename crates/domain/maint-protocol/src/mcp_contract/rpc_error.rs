@@ -83,6 +83,19 @@ pub fn build_rpc_protocol_err(
     message: &str,
     ctx: &ExecutionContext<'_>,
 ) -> Value {
+    build_mcp_validation_err(id, code, message, ctx, None)
+}
+
+/// Include the offending version only on UnsupportedProtocolVersionError.
+/// Transport adapters supply the source value, never a parsed error message.
+#[must_use]
+pub fn build_mcp_validation_err(
+    id: Value,
+    code: i64,
+    message: &str,
+    ctx: &ExecutionContext<'_>,
+    requested_version: Option<&str>,
+) -> Value {
     let clean_msg = redact_text_cow(message);
     let (error_code, exit_code, retryable, hint) = match code {
         -32700 => (
@@ -127,19 +140,19 @@ pub fn build_rpc_protocol_err(
             false,
             crate::strings::HINT_RPC_NOT_FOUND,
         ),
-        -32020 => (
+        crate::strings::ERROR_CODE_MCP_HEADER_MISMATCH => (
             crate::strings::CODE_MCP_HEADER_MISMATCH,
             crate::strings::EXIT_CODE_INVALID_ARGS,
             false,
             crate::strings::HINT_MCP_HEADER_MISMATCH,
         ),
-        -32021 => (
+        crate::strings::ERROR_CODE_MCP_MISSING_CAPABILITY => (
             crate::strings::CODE_MCP_MISSING_CAPABILITY,
             crate::strings::EXIT_CODE_CRITICAL_OR_AUTH,
             false,
             crate::strings::HINT_MCP_MISSING_CAPABILITY,
         ),
-        -32022 => (
+        crate::strings::ERROR_CODE_MCP_UNSUPPORTED_VERSION => (
             crate::strings::CODE_MCP_UNSUPPORTED_VERSION,
             crate::strings::EXIT_CODE_INVALID_ARGS,
             false,
@@ -164,6 +177,12 @@ pub fn build_rpc_protocol_err(
         && let Some(obj) = data.as_object_mut()
     {
         obj.insert("supported".to_owned(), json!(SUPPORTED_MCP_VERSIONS));
+        if let Some(version) = requested_version {
+            obj.insert(
+                "requested".to_owned(),
+                Value::String(redact_text_cow(version.trim()).into_owned()),
+            );
+        }
     }
     rpc_err_with_data(id, code, clean_msg.as_ref(), data)
 }

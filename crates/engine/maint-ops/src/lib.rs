@@ -18,6 +18,7 @@ pub mod net_stacks;
 pub mod persist;
 #[cfg(not(windows))]
 mod portable_facades;
+mod repo_root;
 pub mod services;
 #[cfg(windows)]
 pub mod tasks;

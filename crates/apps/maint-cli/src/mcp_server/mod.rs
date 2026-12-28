@@ -15,7 +15,6 @@ use maint_ops::mcp::{
     McpRequestSession, drain_async_push_notifications, exposure_policy_from_rpc,
     process_mcp_request_with_role_and_ctx,
 };
-use maint_protocol::extract_mcp_request_meta;
 use progress::McpStdioProgressSink;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -224,7 +223,6 @@ pub(crate) fn run_mcp_serve_with_role(
                             cancel,
                         } => {
                             let method = req.get("method").and_then(Value::as_str);
-                            let _meta = extract_mcp_request_meta(&req);
                             let is_call = matches!(
                                 method,
                                 Some("tools/call" | "tasks/update" | "server/discover")

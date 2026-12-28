@@ -1,8 +1,17 @@
-use super::runner::AuditConstraintRow;
 use maint_core::config::{GovernanceConstraintSpec, GovernanceMatrix, Policy};
 use maint_core::{FastHashMap, Severity};
+use serde::Serialize;
 use std::borrow::Cow;
 use std::path::Path;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditConstraintRow {
+    pub id: String,
+    pub pass: bool,
+    pub sev: Cow<'static, str>,
+    pub tier: Cow<'static, str>,
+    pub detail: String,
+}
 
 fn canonical_sev(s: &str) -> Cow<'static, str> {
     match s {

@@ -14,8 +14,9 @@ use maint_core::config::TelemetryDigestCfg;
 use maint_core::{
     AccessTier, ExecutionContext, ExposurePolicy, current_trace_context, now_iso_utc_stack,
 };
+use maint_protocol::mcp_contract::rpc_error::build_mcp_validation_err;
 use maint_protocol::mcp_contract::stateless::{
-    McpRequestMeta, extract_mcp_request_meta, validate_mcp_http_headers,
+    McpRequestMeta, mcp_request_protocol_version, validate_mcp_http_headers,
     validate_mcp_protocol_version,
 };
 use maint_protocol::{
@@ -231,9 +232,15 @@ pub(super) fn handle_mcp_http_post(
         )
     {
         let ctx = ExecutionContext::enter(None, Some(&op_id), None, policy, None);
-        let body = serde_json::to_string(&build_rpc_protocol_err(req_id, code, &msg, &ctx))
-            .unwrap_or_default()
-            .into_bytes();
+        let body = serde_json::to_string(&build_mcp_validation_err(
+            req_id,
+            code,
+            &msg,
+            &ctx,
+            protocol_version_header,
+        ))
+        .unwrap_or_default()
+        .into_bytes();
         return McpHttpOutcome {
             status: "400 Bad Request",
             body,
@@ -244,13 +251,18 @@ pub(super) fn handle_mcp_http_post(
         };
     }
 
-    let meta = extract_mcp_request_meta(&req);
-    if let Some(ref proto) = meta.protocol_version {
+    if let Some(proto) = mcp_request_protocol_version(&req) {
         if let Err((code, msg)) = validate_mcp_protocol_version(proto) {
             let ctx = ExecutionContext::enter(None, Some(&op_id), None, policy, None);
-            let body = serde_json::to_string(&build_rpc_protocol_err(req_id, code, &msg, &ctx))
-                .unwrap_or_default()
-                .into_bytes();
+            let body = serde_json::to_string(&build_mcp_validation_err(
+                req_id,
+                code,
+                &msg,
+                &ctx,
+                Some(proto),
+            ))
+            .unwrap_or_default()
+            .into_bytes();
             return McpHttpOutcome {
                 status: "400 Bad Request",
                 body,
