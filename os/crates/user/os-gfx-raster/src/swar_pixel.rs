@@ -107,23 +107,20 @@ pub fn blend_argb32_row_solid_swar(dst: &mut [u32], color: u32, alpha_q8: u8) {
     let s_g_a = ((c2 & G_MASK_64) >> 8).wrapping_mul(a);
     #[cfg(not(target_os = "none"))]
     {
-        let mut chunks = dst.chunks_exact_mut(2);
-        for pair in &mut chunks {
-            if let [p0, p1] = pair {
-                let d2 = pack_px2(*p0, *p1);
-                let d_rb = d2 & RB_MASK_64;
-                let rb = ((s_rb_a.wrapping_add(d_rb.wrapping_mul(inv))) >> 8) & RB_MASK_64;
-                let d_g = (d2 & G_MASK_64) >> 8;
-                let g = (s_g_a.wrapping_add(d_g.wrapping_mul(inv))) & G_MASK_64;
-                let (o0, o1) = unpack_px2(rb | g);
-                *p0 = o0;
-                *p1 = o1;
-            }
+        let (chunks, rem) = dst.as_chunks_mut::<2>();
+        for [p0, p1] in chunks {
+            let d2 = pack_px2(*p0, *p1);
+            let d_rb = d2 & RB_MASK_64;
+            let rb = ((s_rb_a.wrapping_add(d_rb.wrapping_mul(inv))) >> 8) & RB_MASK_64;
+            let d_g = (d2 & G_MASK_64) >> 8;
+            let g = (s_g_a.wrapping_add(d_g.wrapping_mul(inv))) & G_MASK_64;
+            let (o0, o1) = unpack_px2(rb | g);
+            *p0 = o0;
+            *p1 = o1;
         }
-        if let Some(tail) = chunks.into_remainder().first_mut() {
+        if let Some(tail) = rem.first_mut() {
             *tail = blend_argb32_scalar(*tail, c, alpha_q8);
         }
-        return;
     }
     #[cfg(target_os = "none")]
     {
@@ -199,7 +196,6 @@ pub fn box_blur_horizontal_u32(src: &[u32], dst: &mut [u32], radius_shift: u8) {
             srb = srb + (pi & 0x00FF_00FF) - (po & 0x00FF_00FF);
             sg = sg + ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
         }
-        return;
     }
     #[cfg(not(target_os = "none"))]
     if n <= win {
@@ -251,12 +247,10 @@ pub fn diff_u32_span_swar(a: &[u32], b: &[u32]) -> Option<(usize, usize)> {
     let n = a.len().min(b.len());
     let mut first = usize::MAX;
     let mut last = 0usize;
-    let a_chunks = a[..n].chunks_exact(2);
-    let b_chunks = b[..n].chunks_exact(2);
-    let a_rem = a_chunks.remainder();
-    let b_rem = b_chunks.remainder();
-    for (pair_idx, (ca, cb)) in a_chunks.zip(b_chunks).enumerate() {
-        let x = pack_px2(ca[0], ca[1]) ^ pack_px2(cb[0], cb[1]);
+    let (a_chunks, a_rem) = a[..n].as_chunks::<2>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<2>();
+    for (pair_idx, (&[a0, a1], &[b0, b1])) in a_chunks.iter().zip(b_chunks.iter()).enumerate() {
+        let x = pack_px2(a0, a1) ^ pack_px2(b0, b1);
         if x != 0 {
             let base = pair_idx << 1;
             if (x & 0xFFFF_FFFF) != 0 {
