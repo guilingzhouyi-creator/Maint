@@ -67,6 +67,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         return false;
     }
     let op = frame.rax;
+    // 1. Validate caller realm fail-closed before inspecting any syscall opcode.
     let caller_pid = percpu.active_pid;
     let caller_domain = percpu.active_domain_id;
     let Some(caller_realm) = os_tcb::sched::validate_cpl3_caller_realm(percpu.active_realm) else {
@@ -74,6 +75,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         return true;
     };
 
+    // 2. Process exit / power-halt syscall path (power halt strictly requires GovernanceControl).
     if op == KERN_USER_EXIT_SYSCALL_OP {
         if frame.rdi == KERN_USER_EXIT_POWER_HALT {
             if SyscallRealmPolicy::authorize_power_halt(caller_realm).is_err() {
@@ -84,6 +86,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             exit_to_kernel_start(st.kernel_pml4_phys, KERN_USER_EXIT_POWER_HALT);
             return true;
         }
+
         let active = st.active_slot;
         let is_usr = caller_realm.is_ring2_user();
         let is_daemon = caller_realm == ProcessRealm::SystemDaemon;
@@ -97,6 +100,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 frame.rdi as i32,
                 tick,
             );
+
             console_bridge::push_domain_upcall(
                 if is_usr {
                     os_abi::upcall_abi::KernelUpcallKind::ProcExited
@@ -107,6 +111,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 caller_pid,
                 frame.rdi as u32,
             );
+
             let wake = if is_usr {
                 maybe_log_watchdog_rerender(st);
                 crate::proc::cpl3_table::release_user_slot_ephemeral(st, active, caller_pid);
@@ -118,6 +123,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 );
                 SYSD_WAKE_DAEMON_FAULT
             };
+
             if let Some(slot) = st.hot.get_mut(active) {
                 slot.state = ProcessSlotState::Empty;
             }
@@ -134,10 +140,12 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         return true;
     }
 
+    // 3. Closed syscall opcode decoding & realm/domain least-privilege authorization.
     let Some(cop) = ClosedSyscallOp::from_u64(op) else {
         frame.rax = u64::MAX;
         return true;
     };
+
     let is_focus_switch = matches!(cop, ClosedSyscallOp::InputQueueOp);
     if SyscallRealmPolicy::authorize_syscall(caller_realm, cop, None, is_focus_switch).is_err()
         || SyscallRealmPolicy::authorize_daemon_domain_op(caller_realm, caller_domain, cop).is_err()
@@ -146,6 +154,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         return true;
     }
 
+    // 4. Execute authorized Ring 0 syscall and compute optional cooperative CR3 switch target.
     let caller_gen = st.exit_latch.slot_generation(st.active_slot);
     let mut next_switch: Option<(usize, u64)> = None;
     match cop {
@@ -153,6 +162,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             // SAFETY: `RDTSC` is architecturally available on x86_64 with no memory side effects.
             frame.rax = unsafe { core::arch::x86_64::_rdtsc() }.max(1);
         }
+
         ClosedSyscallOp::PreAuthBatchSubmit => {
             frame.rax = console_bridge::handle_preauth_batch_submit(
                 caller_realm,
@@ -161,6 +171,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 frame.rdx as u32,
             );
         }
+
         ClosedSyscallOp::SurfaceCommitOp => {
             frame.rax = console_bridge::handle_surface_commit(
                 caller_pid,
@@ -169,6 +180,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 frame.rdi,
             );
         }
+
         ClosedSyscallOp::InputQueueOp => {
             if frame.rsi == u64::MAX {
                 let _ = st.cycle_window_focus_slot();
@@ -177,7 +189,9 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             }
             frame.rax = console_bridge::handle_input_focus_bump(frame.rdi);
         }
+
         ClosedSyscallOp::DriverGrantBind => handle_driver_grant_bind(st, frame, percpu),
+
         ClosedSyscallOp::ProcLifecycleOp => {
             if frame.rdi == PROC_LIFECYCLE_SUBOP_STEP_DAEMON {
                 let target_slot = (frame.rsi & 0xFFFF) as usize;
@@ -195,6 +209,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 frame.rax = crate::proc::proc_lifecycle::handle_proc_lifecycle_op(st, frame);
             }
         }
+
         ClosedSyscallOp::ServiceBindChannel => {
             frame.rax = console_bridge::handle_service_bind_channel(
                 caller_realm,
@@ -204,6 +219,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 frame.r10 as u16,
             );
         }
+
         ClosedSyscallOp::IdlChannelCall => {
             let active = st.active_slot;
             if caller_realm.is_ring2_user() {
@@ -224,6 +240,8 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 frame.rax = u64::MAX;
             }
         }
+
+        // 5. Cooperative wait/yield dispatch across SYSD, isolated daemons/drivers, and Ring 2.
         ClosedSyscallOp::UserWaitNotify => match st.active_slot {
             SLOT_SYSD => {
                 let pending = core::mem::take(&mut st.last_user_slot);

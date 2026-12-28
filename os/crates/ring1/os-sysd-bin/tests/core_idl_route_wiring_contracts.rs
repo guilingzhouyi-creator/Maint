@@ -19,8 +19,8 @@ use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::operation_abi::{AuthenticatedPeer, CatalogEntryState, DataFreshness, ProcessRealm};
 use os_svc_bus::project_registry_to_view_checked;
+use os_sysd_bin::providers::storage_query::PendingBlkOp;
 use os_sysd_bin::services::mount_args_need_rw_approval;
-use os_sysd_bin::storage_handlers::PendingBlkOp;
 use os_sysd_bin::{BootVolumeSpec, SysdBootManifest, SysdRuntimeState};
 
 fn admin_peer() -> AuthenticatedPeer {

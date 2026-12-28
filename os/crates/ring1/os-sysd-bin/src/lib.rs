@@ -13,7 +13,6 @@ pub mod ui;
 
 pub use boot::services;
 pub use dispatch::dispatcher::DEFAULT_BOOT_WORKSPACES;
-pub use providers::{storage_query as storage_handlers, telemetry as query_providers};
 
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::console_shm::{
@@ -34,8 +33,8 @@ use os_user_rt::{
     Ring1PortalView, StaticBssSlot, sys_exit_console, sys_wait_notify, user_monotonic_ticks,
 };
 
+use providers::storage_query::SysdStorageState;
 pub use services::{BootVolumeSpec, SysdBootManifest};
-use storage_handlers::SysdStorageState;
 
 /// Cache-line-aligned (`64 B`) hot wake-loop counters touched on every Ring 1 `sys_wait_notify`
 /// wakeup, eliminating false-sharing bounces across cold `.bss` registries in `SysdRuntimeState`.
@@ -86,8 +85,6 @@ pub struct SysdRuntimeState {
     pub gov_loop: GovAuditLoop,
     pub compositor: CompositorEngine<12>,
     pub partitions: os_svc_compositor::CompositorPartitionTable<12>,
-    pub animator: os_svc_compositor::AnimationScheduler<16>,
-    pub frame_pacer: os_svc_compositor::FramePacer,
     pub color_pipeline: TrustedColorPipeline,
     pub overlay: ApprovalCardOverlay,
     pub approvals: Ring1ApprovalChannel<8>,
@@ -221,8 +218,6 @@ impl SysdRuntimeState {
             partitions: os_svc_compositor::DynamicCompositorAssembler::from_config(
                 &os_abi::sys_config::OsSystemConfigBlob::BUILTIN_PROD_SEALED,
             ),
-            animator: os_svc_compositor::AnimationScheduler::ZERO,
-            frame_pacer: os_svc_compositor::FramePacer::new(os_abi::constants::FRAME_PACER_60HZ_US),
             color_pipeline: TrustedColorPipeline::from_preset(ConsoleThemePreset::SlateDark),
             overlay: ApprovalCardOverlay::new(),
             approvals: Ring1ApprovalChannel::new(),

@@ -13,11 +13,7 @@ pub extern "sysv64" fn _start(portal_va: u64) -> ! {
     os_explorer_bin::run_explorer(portal_va)
 }
 
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic_halt(_info: &core::panic::PanicInfo<'_>) -> ! {
-    os_user_rt::sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR)
-}
+os_user_rt::define_baremetal_panic_handler!();
 
 #[cfg(not(target_os = "none"))]
 fn main() {

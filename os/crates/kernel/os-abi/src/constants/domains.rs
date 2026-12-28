@@ -22,16 +22,21 @@ pub const DOMAIN_SCHED: u16 = 18;
 pub const DOMAIN_LOGD: u16 = 19;
 
 /// Canonical typed native operation IDs (`u32`, clustered by domain high byte).
+// Domain 0x01: VFS operations.
 pub const OP_VFS_READ: u32 = 0x0101;
 pub const OP_VFS_STAT: u32 = 0x0102;
 pub const OP_VFS_WRITE: u32 = 0x0103;
 pub const OP_VFS_DELETE: u32 = 0x0104;
+
+// Domain 0x02: Namespace & workspace operations.
 pub const OP_NS_STAT: u32 = 0x0201;
 pub const OP_NS_RFORK: u32 = 0x0202;
 pub const OP_NS_BIND: u32 = 0x0203;
 pub const OP_NS_MOUNT: u32 = 0x0204;
 pub const OP_NS_UNMOUNT: u32 = 0x0205;
 pub const OP_NS_WORKSPACE_ACTIVATE: u32 = 0x0206;
+
+// Domain 0x03: Governance, approvals, notifications, and settings.
 pub const OP_GOV_INSPECT: u32 = 0x0301;
 pub const OP_GOV_APPLY: u32 = 0x0302;
 pub const OP_GOV_ROLLBACK: u32 = 0x0303;
@@ -48,8 +53,12 @@ pub const OP_GOV_NOTIFY_DISMISS: u32 = 0x030D;
 pub const OP_GOV_DIAG_LOG: u32 = 0x030E;
 pub const OP_GOV_SETTINGS_APPEARANCE: u32 = 0x030F;
 pub const OP_GOV_SETTINGS_UX: u32 = 0x0310;
+
+// Domain 0x04: Event plumber pub/sub.
 pub const OP_PLUMBER_PUBLISH: u32 = 0x0401;
 pub const OP_PLUMBER_SUBSCRIBE: u32 = 0x0402;
+
+// Domain 0x05: CoW object storage, pools, disks, and strict mounts.
 pub const OP_STORAGE_LIST: u32 = 0x0501;
 pub const OP_STORAGE_OPEN: u32 = 0x0502;
 pub const OP_STORAGE_READ: u32 = 0x0503;
@@ -70,6 +79,8 @@ pub const OP_STORAGE_MOUNT: u32 = 0x0517;
 pub const OP_STORAGE_UNMOUNT: u32 = 0x0518;
 pub const OP_STORAGE_DISK_PARTITIONS: u32 = 0x0519;
 pub const OP_STORAGE_CACHE_PLAN: u32 = 0x0520;
+
+// Domain 0x06: Process, scheduler, memory, and session lifecycle.
 pub const OP_PROCMGR_SPAWN: u32 = 0x0601;
 pub const OP_PROCMGR_STOP: u32 = 0x0602;
 pub const OP_PROCMGR_INSPECT: u32 = 0x0603;
@@ -84,6 +95,8 @@ pub const OP_PROCMGR_PROC_INSPECT: u32 = 0x060B;
 pub const OP_PROCMGR_PROC_TERMINATE: u32 = 0x060C;
 pub const OP_PROCMGR_SCHED_POLICY: u32 = 0x060D;
 pub const OP_PROCMGR_MEM_MONITOR: u32 = 0x060E;
+
+// Domains 0x07..0x10: Devices, accel, rescue, firmware, display, input, console, IDL, compositor, jobs.
 pub const OP_DEVMGR_PROBE: u32 = 0x0701;
 pub const OP_DEVMGR_BIND: u32 = 0x0702;
 pub const OP_DEVMGR_QUARANTINE: u32 = 0x0703;

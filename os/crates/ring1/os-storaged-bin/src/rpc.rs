@@ -113,6 +113,7 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 Ok(())
             }
         }
+        // Catalog object / collection creation under active single-writer generation.
         STORAGED_OP_CREATE_ENTRY => svc
             .require_active_gen(call.write_gen, false)
             .and_then(|()| {
@@ -131,7 +132,8 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 rep.results = [eid, u64::from(svc.catalog.catalog_epoch()), 0, 0];
                 Ok(())
             }),
-        // Volume mount/unmount with 48 B exact-path matching and RW flush enforcement.
+
+        // Volume mount preview & commit with 48 B exact-path matching and RW digest verification.
         STORAGED_OP_MOUNT_PREVIEW | STORAGED_OP_MOUNT_COMMIT => svc
             .require_active_gen(call.write_gen, false)
             .and_then(|()| {
@@ -178,6 +180,8 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 }
                 Ok(())
             }),
+
+        // Volume unmount by exact target path (flushes RW mounts before releasing).
         STORAGED_OP_UNMOUNT => svc
             .require_active_gen(call.write_gen, false)
             .and_then(|()| {
@@ -201,7 +205,8 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 ];
                 Ok(())
             }),
-        // Durable block sync, object/journal persistence, and verified readback.
+
+        // Durable block flush synchronization.
         STORAGED_OP_FLUSH_SYNC => svc
             .require_active_gen(call.write_gen, false)
             .and_then(|()| {
@@ -209,6 +214,8 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 rep.results = [svc.blk_store.gen_epoch(), 0, 0, 0];
                 Ok(())
             }),
+
+        // Durable object or catalog journal writeback gated on recovered media and optional RW mount.
         STORAGED_OP_PERSIST_JOURNAL => {
             svc.require_active_gen(call.write_gen, false)
                 .and_then(|()| {
