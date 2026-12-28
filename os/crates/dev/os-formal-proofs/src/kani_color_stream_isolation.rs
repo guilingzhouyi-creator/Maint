@@ -825,6 +825,57 @@ pub fn proof_nvme_doorbell_sqe_and_domain_geometry() {
     }
 }
 
+// 10e. Asymmetric R1/R2 capacity accounting (`2*r2 + r1 == total_online`) and degraded-disk
+//      `gen_epoch` stale detection + exact delta-resync monotonicity across arbitrary sizes.
+#[kani::proof]
+#[kani::unwind(4)]
+pub fn proof_asymmetric_r1_r2_capacity_and_delta_resync() {
+    use os_svc_storage::pool::{BlockMediaProfileId, NativeStoragePool};
+
+    let c1: u8 = kani::any();
+    let c2: u8 = kani::any();
+    let c3: u8 = kani::any();
+    let stale_gen: u8 = kani::any();
+    let dirty_slot: u8 = kani::any();
+    kani::assume(c1 >= 1 && c2 >= 1 && c3 >= 1 && stale_gen <= 1);
+    let (b1, b2, b3) = (u64::from(c1), u64::from(c2), u64::from(c3));
+
+    let mut pool: NativeStoragePool<3, 1, 1> = NativeStoragePool::with_pool_uuid(0x4D34_4200);
+    assert_eq!(
+        pool.attach_device(1, 10, BlockMediaProfileId::CONVENTIONAL, b1),
+        Ok(())
+    );
+    assert_eq!(
+        pool.attach_device(2, 20, BlockMediaProfileId::FDP_HINTED, b2),
+        Ok(())
+    );
+    assert_eq!(
+        pool.attach_device(3, 30, BlockMediaProfileId::CONVENTIONAL, b3),
+        Ok(())
+    );
+
+    let cap = pool.capacity_summary();
+    let total = b1 + b2 + b3;
+    let max_d = b1.max(b2).max(b3);
+    assert_eq!(cap.total_online_blocks, total);
+    assert_eq!(cap.online_fault_domains, 3);
+    assert_eq!(cap.r2_dual_capacity_blocks, (total / 2).min(total - max_d));
+    assert_eq!(
+        cap.r2_dual_capacity_blocks * 2 + cap.r1_single_capacity_blocks,
+        total
+    );
+
+    assert_eq!(pool.offline_device(2), Ok(()));
+    assert_eq!(pool.mark_offline_dirty_extent(2, dirty_slot), Ok(()));
+    let Ok(rep) = pool.reconnect_device(2, u64::from(stale_gen)) else {
+        assert!(false);
+        return;
+    };
+    assert!(rep.stale_detected);
+    assert_eq!(rep.resynced_extents, 1);
+    assert_eq!(rep.new_gen_epoch, rep.previous_gen_epoch + 1);
+}
+
 // 11. KernelJobQuotaTree blocks child quota escalation, Ring 2 -> Ring 1 spawn, and depth > 4.
 #[kani::proof]
 #[kani::unwind(10)]

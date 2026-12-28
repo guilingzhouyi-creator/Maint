@@ -375,10 +375,23 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         object_id: u64,
         dst: &mut [u8],
     ) -> Result<usize, KernelErrorCode> {
+        self.read_verified_object_at_gen(transport, object_id, u64::MAX, dst)
+    }
+
+    /// Read back `object_id` as of an immutable fixed generation `max_gen_epoch` (RO snapshot
+    /// isolation against later CoW overwrites) and verify full 32-byte SHA-256 integrity.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn read_verified_object_at_gen<B: BlockTransportPort>(
+        &self,
+        transport: &mut B,
+        object_id: u64,
+        max_gen_epoch: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, KernelErrorCode> {
         let Some(rec) = self.records[..self.log_count]
             .iter()
             .rev()
-            .find(|r| r.object_id == object_id)
+            .find(|r| r.object_id == object_id && r.gen_epoch <= max_gen_epoch)
         else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
