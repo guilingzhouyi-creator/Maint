@@ -46,6 +46,8 @@ pub const STORAGED_OP_FLUSH_SYNC: u16 = 0x0208;
 pub const STORAGED_OP_PERSIST_JOURNAL: u16 = 0x0209;
 pub const STORAGED_OP_STAT_MEDIA: u16 = 0x020A;
 pub const STORAGED_OP_FORMAT_EXPLICIT: u16 = 0x020B;
+pub const STORAGED_OP_SNAPSHOT_CREATE: u16 = 0x020C;
+pub const STORAGED_OP_SNAPSHOT_READ: u16 = 0x020D;
 /// `DaemonCallFrame::flags` bit requiring an active RW mount before any object/catalog mutation.
 pub const STORAGED_FLAG_REQUIRE_RW_MOUNT: u8 = 1 << 0;
 

@@ -14,7 +14,7 @@ pub use asymmetric_pool::NativeStoragePool;
 pub use core_index::{
     ExtentEytzingerMap, MappedExtent, Mfr1WalCodec, OidFuseFilter, StorageSchemaUpcaster,
 };
-pub use extent_pool::MultiExtentPool;
+pub use extent_pool::{MultiExtentPool, PoolSnapshotPin};
 pub use extent_record::{
     BlockBitmapAllocator, EXTENT_BLOCK_BYTES, EXTENT_FLAG_TOMBSTONE, EXTENT_POOL_MAX_EXTENTS,
     ExtentDesc, ExtentManifestRecord,

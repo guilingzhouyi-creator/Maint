@@ -681,3 +681,118 @@ fn storaged_strict_mount_plan_digest_rw_write_guard_and_explicit_format() {
     assert!(fmt_bump.results[0] >= 2);
     assert_eq!(svc.volumes.active_mount_count(), 0);
 }
+
+#[test]
+fn storaged_ro_snapshot_rpc_preserves_pinned_generation_across_overwrites() {
+    use os_abi::daemon_portal::{STORAGED_OP_SNAPSHOT_CREATE, STORAGED_OP_SNAPSHOT_READ};
+
+    let mut svc = Box::new(StorageDaemonService::ZERO);
+    let mut blk = MockBlockDevice::new(512);
+    let mut page3 = Box::new([0u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
+
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(DAEMON_OP_ACTIVATE_GEN, 2, 1, [0; 8], 0),
+            &mut page3,
+            Some(&mut blk),
+            1,
+        )
+        .status,
+        0
+    );
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(
+                STORAGED_OP_ATTACH_RECOVER,
+                2,
+                2,
+                [STORAGED_DEFAULT_POOL_UUID, 1, 0, 0, 0, 0, 0, 0],
+                0,
+            ),
+            &mut page3,
+            Some(&mut blk),
+            2,
+        )
+        .status,
+        0
+    );
+
+    let v1 = b"SNAPSHOT_V1_IMMUTABLE";
+    let _ = write_bytes(&mut *page3, 0, v1);
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(
+                STORAGED_OP_PERSIST_JOURNAL,
+                2,
+                3,
+                [0x4042, u64::from(crc32c_abi(v1)), 0, 0, 0, 0, 0, 0],
+                v1.len(),
+            ),
+            &mut page3,
+            Some(&mut blk),
+            3,
+        )
+        .status,
+        0
+    );
+
+    let snap = svc.handle_portal_call(
+        &make_call(STORAGED_OP_SNAPSHOT_CREATE, 2, 4, [0; 8], 0),
+        &mut page3,
+        Some(&mut blk),
+        4,
+    );
+    assert_eq!(snap.status, 0);
+    let snap_id = snap.results[0];
+    assert_eq!(snap_id, 1);
+
+    let v2 = b"SNAPSHOT_V2_OVERWRITE";
+    let _ = write_bytes(&mut *page3, 0, v2);
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(
+                STORAGED_OP_PERSIST_JOURNAL,
+                2,
+                5,
+                [0x4042, u64::from(crc32c_abi(v2)), 0, 0, 0, 0, 0, 0],
+                v2.len(),
+            ),
+            &mut page3,
+            Some(&mut blk),
+            5,
+        )
+        .status,
+        0
+    );
+
+    let rd_snap = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_SNAPSHOT_READ,
+            2,
+            6,
+            [snap_id, 0x4042, 0, 0, 0, 0, 0, 0],
+            0,
+        ),
+        &mut page3,
+        Some(&mut blk),
+        6,
+    );
+    assert_eq!(rd_snap.status, 0);
+    assert_eq!(rd_snap.payload_len as usize, v1.len());
+    assert_eq!(&page3[..v1.len()], v1);
+
+    let rd_live = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_STAT_MEDIA,
+            2,
+            7,
+            [0x4042, 0, 0, 0, 0, 0, 0, 0],
+            0,
+        ),
+        &mut page3,
+        Some(&mut blk),
+        7,
+    );
+    assert_eq!(rd_live.status, 0);
+    assert_eq!(&page3[..v2.len()], v2);
+}
