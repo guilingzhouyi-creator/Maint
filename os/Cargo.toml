@@ -41,6 +41,7 @@ members = [
     "crates/dev/os-bench",
     "crates/dev/os-formal-proofs",
     "crates/dev/os-idl-gen",
+    "crates/dev/os-diff-tests",
 ]
 exclude = ["fuzz"]
 

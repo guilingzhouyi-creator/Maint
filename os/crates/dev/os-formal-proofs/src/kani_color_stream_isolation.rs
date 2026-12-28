@@ -41,7 +41,8 @@ use os_abi::stream_abi::{
 use os_abi::syscall_abi::ClosedSyscallOp;
 use os_console::{StreamConsumeOutcome, StreamOutputConsumer};
 use os_svc_bus::{
-    DepNode, DependencyGraph, IdempotencyScopeKey, LedgerRegisterOutcome, OperationReceiptLedger,
+    DepNode, DependencyGraph, EffectKeyTriple, EffectReceiptFsm, EffectReceiptState,
+    EffectReconcileOutcome, IdempotencyScopeKey, LedgerRegisterOutcome, OperationReceiptLedger,
     OutputStreamRing, StreamEmitSpec,
 };
 use os_svc_compositor::TrustedColorPipeline;
@@ -677,6 +678,83 @@ pub fn proof_mount_plan_digest_and_rw_write_guard() {
         tbl.verify_rw_mount_active(10, session_a),
         Err(KernelErrorCode::PermissionDenied)
     );
+}
+
+// 10c. EffectReceiptFsm proves cancel NEVER overrides Applied or Unknown, Applied is strictly
+//      absorbing, and create_key/instance_id/effect_key separation prevents receipt aliasing.
+#[kani::proof]
+#[kani::unwind(8)]
+pub fn proof_cancel_never_overrides_applied_or_unknown_receipt() {
+    let create_key: u64 = kani::any();
+    let instance_id: u64 = kani::any();
+    let effect_key: u64 = kani::any();
+    let plan_digest: u64 = kani::any();
+    let other_instance: u64 = kani::any();
+    let branch: u8 = kani::any();
+    kani::assume(
+        create_key != 0
+            && instance_id != 0
+            && effect_key != 0
+            && plan_digest != 0
+            && other_instance != 0
+            && other_instance != instance_id,
+    );
+
+    let keys = EffectKeyTriple {
+        create_key,
+        instance_id,
+        effect_key,
+    };
+    let mut fsm = EffectReceiptFsm::ZERO;
+    assert_eq!(fsm.register(keys, plan_digest), Ok(false));
+    assert_eq!(fsm.register(keys, plan_digest), Ok(true));
+
+    let diff_inst = EffectKeyTriple {
+        instance_id: other_instance,
+        ..keys
+    };
+    assert_eq!(
+        fsm.register(diff_inst, plan_digest),
+        Err(KernelErrorCode::InvalidRequest)
+    );
+
+    if branch == 0 {
+        assert_eq!(fsm.request_cancel(), Ok(()));
+        assert_eq!(fsm.state, EffectReceiptState::Cancelled);
+        assert!(fsm.begin_commit().is_err());
+        assert!(!fsm.may_blind_retry());
+        return;
+    }
+
+    assert_eq!(fsm.begin_commit(), Ok(()));
+    assert!(!fsm.may_blind_retry());
+    assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+    assert_eq!(fsm.state, EffectReceiptState::Committing);
+
+    if branch == 1 {
+        assert_eq!(fsm.complete_applied(), Ok(()));
+        assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.complete_failed(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.mark_unknown(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.state, EffectReceiptState::Applied);
+        assert!(!fsm.may_blind_retry());
+    } else if branch == 2 {
+        assert_eq!(fsm.mark_unknown(), Ok(()));
+        assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.state, EffectReceiptState::Unknown);
+        assert!(!fsm.may_blind_retry());
+        assert_eq!(
+            fsm.reconcile_unknown(EffectReconcileOutcome::Applied),
+            Ok(())
+        );
+        assert_eq!(fsm.state, EffectReceiptState::Applied);
+        assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+    } else {
+        assert_eq!(fsm.complete_failed(), Ok(()));
+        assert!(fsm.may_blind_retry());
+        assert_eq!(fsm.request_cancel(), Err(KernelErrorCode::InvalidRequest));
+        assert_eq!(fsm.state, EffectReceiptState::Failed);
+    }
 }
 
 // 11. KernelJobQuotaTree blocks child quota escalation, Ring 2 -> Ring 1 spawn, and depth > 4.
