@@ -3,6 +3,7 @@
 
 pub mod accel_port;
 pub mod affine_tokens;
+pub mod atomic_guard;
 pub mod budget;
 pub mod caller_grant;
 pub mod device_inventory;
@@ -22,6 +23,10 @@ pub use affine_tokens::{
     DmaGrantToken, IrqToken, PassthroughDoorbellToken, ReplyToken, SurfaceLeaseToken,
     unacked_irq_drops, unconsumed_reply_drops, unreleased_dma_drops, unreleased_doorbell_drops,
     unreleased_surface_lease_drops,
+};
+pub use atomic_guard::{
+    AtomicContextGuard, TlbShootdownLease, assert_may_block, atomic_block_violations,
+    atomic_context_depth, is_in_atomic_context, quarantined_tlb_leases, unacked_tlb_lease_drops,
 };
 pub use budget::{BudgetContext, MAX_IPC_DONATION_DEPTH, SchedulingContext};
 pub use caller_grant::{CallerGrantEntry, CallerGrantRegion};
