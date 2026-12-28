@@ -49,8 +49,12 @@ impl SysdRuntimeState {
         let Some(target) = self.open_client_portal(primary_portal, dslot, &mut dyn_view) else {
             return;
         };
+        let shell_flags = (u32::from(self.session.quick_menu_open) * SHELL_STATE_QUICK_MENU_OPEN)
+            | (u32::from(self.notify_snapshot_count > 0) * SHELL_STATE_TOAST_VISIBLE);
+        let menu_ep = self.render_epoch;
         target.with_regions(|r| {
             self.publish_appearance_to_mailbox(r.mailbox);
+            r.mailbox.publish_shell_state(shell_flags, menu_ep);
             r.mailbox.update_window_state(
                 lay.canvas_rect,
                 wflags,

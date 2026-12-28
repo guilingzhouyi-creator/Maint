@@ -55,7 +55,25 @@ impl DesktopShellApp {
     }
     #[must_use]
     pub const fn cursor_visible(&self) -> bool {
-        self.focused && self.pointer.visible
+        self.focused && self.pointer.visible && !self.hw_cursor_active
+    }
+
+    #[must_use]
+    pub const fn hw_cursor_active(&self) -> bool {
+        self.hw_cursor_active
+    }
+
+    pub fn set_hw_cursor_active(&mut self, active: bool) {
+        if active && !self.hw_cursor_active && self.pointer.visible {
+            let old_r = self.pointer.cursor_rect(self.metrics.pointer_scale_px());
+            self.union_dirty(old_r);
+        }
+        self.hw_cursor_active = active;
+    }
+
+    #[must_use]
+    pub const fn dirty_rect_count(&self) -> usize {
+        self.dirty_set.count()
     }
 
     #[must_use]
@@ -117,25 +135,9 @@ impl DesktopShellApp {
         }
     }
 
-    #[cfg_attr(target_os = "none", inline(never))]
+    #[inline]
     pub(crate) fn union_dirty(&mut self, r: DirtyRect) {
-        if r.is_empty() {
-            return;
-        }
-        if self.dirty_rect.is_empty() {
-            self.dirty_rect = r;
-            return;
-        }
-        let x0 = self.dirty_rect.x.min(r.x);
-        let y0 = self.dirty_rect.y.min(r.y);
-        let x1 = self.dirty_rect.right().max(r.right());
-        let y1 = self.dirty_rect.bottom().max(r.bottom());
-        self.dirty_rect = DirtyRect {
-            x: x0,
-            y: y0,
-            width: x1.saturating_sub(u32::from(x0)) as u16,
-            height: y1.saturating_sub(u32::from(y0)) as u16,
-        };
+        self.dirty_set.insert(r);
     }
 }
 

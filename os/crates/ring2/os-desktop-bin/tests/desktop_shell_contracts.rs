@@ -112,7 +112,7 @@ fn desktop_band_rasterizer_paints_gradient_bar_and_quick_menu_without_overflow()
         out_rects: &mut rects,
     };
     let n = app.rasterize_desktop_band(&mut ctx);
-    assert_eq!(n, 1);
+    assert!((1..=2).contains(&n));
     assert!(surface.iter().any(|&px| px != 0));
 }
 
@@ -250,14 +250,19 @@ fn desktop_rendered_bottom_bar_and_menu_exclude_deferred_files_and_settings() {
         surface: &mut surface,
         out_rects: &mut rects,
     };
-    assert_eq!(app.rasterize_desktop_band(&mut ctx), 1);
+    assert!((1..=2).contains(&app.rasterize_desktop_band(&mut ctx)));
     assert!(surface.iter().any(|&px| px != 0));
-    let src = include_str!("../src/render.rs");
-    for banned in ["\"Files\"", "\"Explorer\"", "\"Settings\""] {
-        assert!(
-            !src.contains(banned),
-            "desktop render must NOT expose deferred entry {banned}"
-        );
+    for src in [
+        include_str!("../src/render.rs"),
+        include_str!("../src/bar.rs"),
+        include_str!("../src/menu.rs"),
+    ] {
+        for banned in ["\"Files\"", "\"Explorer\"", "\"Settings\""] {
+            assert!(
+                !src.contains(banned),
+                "desktop render must NOT expose deferred entry {banned}"
+            );
+        }
     }
 }
 

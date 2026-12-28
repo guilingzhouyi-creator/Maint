@@ -15,7 +15,6 @@ use os_user_rt::*;
 use crate::SysdRuntimeState;
 
 impl SysdRuntimeState {
-    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn reset_focused_watchdog_grace(&mut self) {
         if let Some((slot, pid, gen_id, _)) = self.focused_watchdog_client() {
             self.watchdog
@@ -214,7 +213,6 @@ impl SysdRuntimeState {
         )
     }
 
-    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn publish_appearance_to_mailbox(
         &self,
         mb: &os_abi::client_mailbox::ClientControlMailbox,

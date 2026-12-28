@@ -35,8 +35,8 @@ pub mod idl {
 /// Orthogonal Ring 2 application runtime traits and loop host (`Ring2AppCore` + `Ring2RenderSurface`).
 pub mod app {
     pub use crate::app_rt::{
-        FrameBandContext, HeadlessApp, Ring2AppCore, Ring2LoopHost, Ring2RenderSurface,
-        run_ring2_app_loop,
+        FrameBandContext, HeadlessApp, MAX_INPUT_EVENTS_PER_STEP, Ring2AppCore, Ring2LoopHost,
+        Ring2RenderSurface, run_ring2_app_loop,
     };
 }
 

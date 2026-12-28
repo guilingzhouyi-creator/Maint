@@ -28,6 +28,71 @@ pub const MAILBOX_WIN_FLAG_WINDOWED: u16 = 1 << 0;
 pub const MAILBOX_WIN_FLAG_FOCUSED: u16 = 1 << 1;
 pub const MAILBOX_WIN_FLAG_BAR_VISIBLE: u16 = 1 << 2;
 
+/// Absolute Ring 1 -> Ring 2 shell state bits packed in `ClientControlMailbox::reserved[2]` low 32 bits.
+pub const SHELL_STATE_QUICK_MENU_OPEN: u32 = 1 << 0;
+/// Hardware cursor plane (`VirtIO-GPU` / `COMPD`) is active; Ring 2 MUST exit software cursor drawing.
+pub const SHELL_STATE_HW_CURSOR_ACTIVE: u32 = 1 << 1;
+/// Public system notification toast overlay is active.
+pub const SHELL_STATE_TOAST_VISIBLE: u32 = 1 << 2;
+
+/// Decoded absolute shell state mirrored in `ClientControlMailbox::reserved[2]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientShellState {
+    pub quick_menu_open: bool,
+    pub hw_cursor_active: bool,
+    pub toast_visible: bool,
+    pub menu_state_epoch: u32,
+}
+
+impl ClientShellState {
+    pub const ZERO: Self = Self {
+        quick_menu_open: false,
+        hw_cursor_active: false,
+        toast_visible: false,
+        menu_state_epoch: 0,
+    };
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_raw(word: u64) -> Self {
+        let flags = word as u32;
+        Self {
+            quick_menu_open: (flags & SHELL_STATE_QUICK_MENU_OPEN) != 0,
+            hw_cursor_active: (flags & SHELL_STATE_HW_CURSOR_ACTIVE) != 0,
+            toast_visible: (flags & SHELL_STATE_TOAST_VISIBLE) != 0,
+            menu_state_epoch: (word >> 32) as u32,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn to_raw(self) -> u64 {
+        let flags = (if self.quick_menu_open {
+            SHELL_STATE_QUICK_MENU_OPEN
+        } else {
+            0
+        }) | (if self.hw_cursor_active {
+            SHELL_STATE_HW_CURSOR_ACTIVE
+        } else {
+            0
+        }) | (if self.toast_visible {
+            SHELL_STATE_TOAST_VISIBLE
+        } else {
+            0
+        });
+        (flags as u64) | ((self.menu_state_epoch as u64) << 32)
+    }
+}
+
+/// Checked viewport & shell-state snapshot returned by [`ClientControlMailbox::read_viewport_stable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientViewportChecked {
+    pub snap: ClientViewportSnapshot,
+    pub geom_epoch: u32,
+    pub stable: bool,
+    pub shell_state: ClientShellState,
+}
+
 /// Named viewport geometry & child-session snapshot read from [`ClientControlMailbox`]
 /// (replaces error-prone positional tuples so `active_child_pid` can never be misread).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -246,6 +311,42 @@ impl ClientControlMailbox {
     pub fn read_viewport_or(&self, fallback: ClientViewportSnapshot) -> ClientViewportSnapshot {
         self.read_viewport_checked()
             .map_or(fallback, |(snap, _)| snap)
+    }
+
+    /// Ring 2 tear-free seqlock read returning snapshot, even `geom_epoch`, stability flag, and
+    /// absolute shell state (`reserved[2]`), preserving LKG `(fallback, fallback_epoch)` on contention.
+    #[inline]
+    #[must_use]
+    pub fn read_viewport_stable(
+        &self,
+        fallback: ClientViewportSnapshot,
+        fallback_epoch: u32,
+    ) -> ClientViewportChecked {
+        let shell_state = self.read_shell_state();
+        let (snap, geom_epoch, stable) = match self.read_viewport_checked() {
+            Some((s, ep)) => (s, ep, true),
+            None => (fallback, fallback_epoch, false),
+        };
+        ClientViewportChecked {
+            snap,
+            geom_epoch,
+            stable,
+            shell_state,
+        }
+    }
+
+    /// Ring 1 atomically publishes absolute shell state (`SHELL_STATE_*` + `menu_state_epoch`).
+    #[inline]
+    pub fn publish_shell_state(&self, flags: u32, menu_state_epoch: u32) {
+        let word = u64::from(flags) | (u64::from(menu_state_epoch) << 32);
+        self.reserved[2].store(word, Ordering::Release);
+    }
+
+    /// Ring 2 lock-free read of the absolute shell state word (`reserved[2]`).
+    #[inline(always)]
+    #[must_use]
+    pub fn read_shell_state(&self) -> ClientShellState {
+        ClientShellState::from_raw(self.reserved[2].load(Ordering::Acquire))
     }
 
     /// Ring 2 reads current viewport geometry as a strongly typed [`ClientViewportSnapshot`]

@@ -3,37 +3,57 @@
 
 use crate::display_raster::write_glyph_row_8px;
 
+/// Sentinel `bg` value instructing [`write_glyph_row_scaled`] to skip background writes so
+/// foreground glyph strokes overlay seamlessly onto an existing gradient scanline.
+pub const BG_TRANSPARENT: u32 = u32::MAX;
+
 /// Write one glyph scanline expanded horizontally by `scale_x2` (`2`=8px, `3`=12px, `4`=16px, `6`=24px).
+/// Passing `bg == BG_TRANSPARENT` leaves non-glyph pixels untouched (seamless gradient overlay).
 #[cfg_attr(not(target_os = "none"), inline(always))]
 #[cfg_attr(target_os = "none", inline(never))]
 pub fn write_glyph_row_scaled(dst: &mut [u32], mask: u8, scale_x2: u8, bg: u32, fg: u32) {
-    match scale_x2 {
-        3 => {
-            if dst.len() < 12 {
-                return;
-            }
-            // Symmetric 3:2 expansion [1, 2, 1, 2, 2, 1, 2, 1] = 12 px for crisp balanced stems.
-            const REPS: [u8; 8] = [1, 2, 1, 2, 2, 1, 2, 1];
-            let mut x = 0usize;
-            for (i, &rep) in REPS.iter().enumerate() {
-                let px = if (mask & (0x80u8 >> i)) != 0 { fg } else { bg };
-                let end = x + usize::from(rep);
-                dst[x..end].fill(px);
-                x = end;
+    let transparent = bg == BG_TRANSPARENT;
+    if transparent && mask == 0 {
+        return;
+    }
+    #[cfg(not(target_os = "none"))]
+    if scale_x2 <= 2 && !transparent {
+        write_glyph_row_8px(dst, mask, bg, fg);
+        return;
+    }
+    #[cfg(target_os = "none")]
+    let _ = write_glyph_row_8px;
+    // Symmetric 3:2 expansion [1, 2, 1, 2, 2, 1, 2, 1] = 12 px for crisp balanced 1.5x stems.
+    const REPS_3: [u8; 8] = [1, 2, 1, 2, 2, 1, 2, 1];
+    let need = match scale_x2 {
+        3 => 12usize,
+        4 => 16,
+        6 => 24,
+        _ => 8,
+    };
+    if dst.len() < need {
+        return;
+    }
+    let mut x = 0usize;
+    let mut i = 0usize;
+    while i < 8 {
+        let rep = match scale_x2 {
+            3 => usize::from(REPS_3[i]),
+            4 => 2,
+            6 => 3,
+            _ => 1,
+        };
+        let on = (mask & (0x80u8 >> i)) != 0;
+        if on || !transparent {
+            let px = if on { fg } else { bg };
+            let mut k = 0usize;
+            while k < rep {
+                dst[x + k] = px;
+                k += 1;
             }
         }
-        4 | 6 => {
-            let rep = usize::from(scale_x2 / 2);
-            if dst.len() < rep * 8 {
-                return;
-            }
-            for i in 0..8usize {
-                let px = if (mask & (0x80u8 >> i)) != 0 { fg } else { bg };
-                let base = i * rep;
-                dst[base..base + rep].fill(px);
-            }
-        }
-        _ => write_glyph_row_8px(dst, mask, bg, fg),
+        x += rep;
+        i += 1;
     }
 }
 

@@ -1,5 +1,5 @@
-//! Zero-telemetry band-staged rasterizer for `DesktopShellApp` (gradient canvas, optional
-//! centered bottom bar, and 3-item keyboard-first `Win+X` quick-link menu).
+//! Zero-telemetry band-staged rasterizer orchestrator for `DesktopShellApp` (gradient canvas,
+//! partial dirty rect emission, hardware cursor auto-exit, and modular bar/menu/toast bands).
 
 use os_abi::appearance_abi::BackdropMaterial;
 use os_abi::color_abi::ConsoleThemePreset;
@@ -12,24 +12,40 @@ use os_gfx_raster::{
 };
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
 
-use crate::pointer::compute_bottom_bar_zones;
-use crate::{DesktopShellApp, QUICK_MENU_ITEM_COUNT};
-
-const MENU_LABELS: [&str; QUICK_MENU_ITEM_COUNT] = [
-    "Terminal          [I]",
-    "Exit Desktop      [E]",
-    "Shut Down         [U]",
-];
+use crate::DesktopShellApp;
+use crate::bar::draw_bottom_bar_band;
+use crate::menu::draw_quick_menu_band;
 
 #[derive(Clone, Copy)]
-struct DesktopPx {
-    bar: u32,
-    menu: u32,
-    sel: u32,
-    border: u32,
-    accent: u32,
-    fg: u32,
-    alpha_q8: u8,
+pub(crate) struct DesktopPx {
+    pub(crate) bar: u32,
+    pub(crate) menu: u32,
+    pub(crate) sel: u32,
+    pub(crate) border: u32,
+    pub(crate) accent: u32,
+    pub(crate) fg: u32,
+    pub(crate) alpha_q8: u8,
+}
+
+#[inline]
+pub(crate) fn fill_xywh(
+    ctx: &mut FrameBandContext<'_>,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    px: u32,
+) {
+    fill_ctx(
+        ctx,
+        DirtyRect {
+            x,
+            y,
+            width,
+            height,
+        },
+        px,
+    );
 }
 
 #[cfg_attr(target_os = "none", inline(never))]
@@ -85,8 +101,7 @@ pub(crate) fn text_ctx(
     );
 }
 
-#[cfg_attr(target_os = "none", inline(never))]
-fn icon_ctx(
+pub(crate) fn icon_ctx(
     ctx: &mut FrameBandContext<'_>,
     x: u16,
     y: u16,
@@ -111,7 +126,7 @@ fn icon_ctx(
 }
 
 #[cfg_attr(target_os = "none", inline(never))]
-fn blend_ctx(ctx: &mut FrameBandContext<'_>, r: DirtyRect, px: u32, p: &DesktopPx) {
+pub(crate) fn blend_ctx(ctx: &mut FrameBandContext<'_>, r: DirtyRect, px: u32, p: &DesktopPx) {
     if p.alpha_q8 == 255 {
         fill_ctx(ctx, r, px);
         return;
@@ -155,19 +170,7 @@ pub(crate) fn rasterize_desktop_band(
         WallpaperVariant::resolve(ctx.fb_width, tid, is_locked, false),
         ctx.pixel_format,
     );
-    let raw = [
-        tok.surface0,
-        tok.surface2,
-        tok.surface3,
-        tok.border_blur,
-        tok.accent,
-        tok.fg_primary,
-        0x050810,
-    ];
-    let mut enc = [0u32; 7];
-    for (d, &c) in enc.iter_mut().zip(&raw) {
-        *d = encode_pixel(c, ctx.pixel_format);
-    }
+    let pf = ctx.pixel_format;
     let mat = app.effective_material(!ctx.surface.is_empty() && !is_hc, false);
     let alpha_q8 = if mat == BackdropMaterial::Solid || app.spec.opacity_permille >= 1000 {
         255
@@ -175,14 +178,15 @@ pub(crate) fn rasterize_desktop_band(
         ((u32::from(app.spec.opacity_permille.clamp(500, 1000)) * 261) >> 10).min(255) as u8
     };
     let p = DesktopPx {
-        bar: enc[0],
-        menu: enc[1],
-        sel: enc[2],
-        border: enc[3],
-        accent: enc[4],
-        fg: enc[5],
+        bar: encode_pixel(tok.surface0, pf),
+        menu: encode_pixel(tok.surface2, pf),
+        sel: encode_pixel(tok.surface3, pf),
+        border: encode_pixel(tok.border_blur, pf),
+        accent: encode_pixel(tok.accent, pf),
+        fg: encode_pixel(tok.fg_primary, pf),
         alpha_q8,
     };
+    let cursor_outline = encode_pixel(0x050810, pf);
 
     if view.bottom_bar_visible && !view.layout.bottom_bar_rect.is_empty() {
         draw_bottom_bar_band(view, ctx, s, &p);
@@ -209,7 +213,7 @@ pub(crate) fn rasterize_desktop_band(
             p.fg,
         );
     }
-    if view.focused && view.pointer.visible {
+    if view.focused && view.pointer.visible && !view.hw_cursor_active {
         let (cx, cy) = view.pointer.ballistics.pixel_pos();
         os_gfx_raster::draw_cursor_aa_band(
             view.pointer.shape,
@@ -221,12 +225,21 @@ pub(crate) fn rasterize_desktop_band(
             ctx.band_y_origin,
             ctx.band_height_px,
             view.metrics.pointer_scale_px().clamp(1, 3),
-            enc[6],
+            cursor_outline,
             p.fg,
         );
     }
     if ctx.out_rects.is_empty() {
         return 0;
+    }
+    let partial = view.dirty_set.collect_band_rects(
+        ctx.band_y_origin,
+        ctx.band_height_px,
+        ctx.fb_width,
+        ctx.out_rects,
+    );
+    if partial > 0 {
+        return partial;
     }
     ctx.out_rects[0] = DirtyRect {
         x: 0,
@@ -235,155 +248,6 @@ pub(crate) fn rasterize_desktop_band(
         height: ctx.band_height_px,
     };
     1
-}
-
-fn draw_bottom_bar_band(
-    view: &DesktopShellApp,
-    ctx: &mut FrameBandContext<'_>,
-    s: u16,
-    p: &DesktopPx,
-) {
-    let br = view.layout.bottom_bar_rect;
-    blend_ctx(ctx, br, p.bar, p);
-    fill_ctx(
-        ctx,
-        DirtyRect {
-            x: br.x,
-            y: br.y,
-            width: br.width,
-            height: 1,
-        },
-        p.border,
-    );
-    let zones = compute_bottom_bar_zones(&view.layout, view.active_console_count);
-    let badge_rect = zones.badge_rect;
-    let badge_bg = if view.quick_menu_open { p.sel } else { p.bar };
-    fill_ctx(ctx, badge_rect, badge_bg);
-    stroke_ctx(
-        ctx,
-        badge_rect,
-        1,
-        if view.quick_menu_open {
-            p.accent
-        } else {
-            p.border
-        },
-    );
-    let icon_sz = os_gfx_raster::snap_optical_icon_size(20u16.saturating_mul(s));
-    let badge_y = badge_rect
-        .y
-        .saturating_add(badge_rect.height.saturating_sub(icon_sz) / 2);
-    icon_ctx(
-        ctx,
-        badge_rect.x.saturating_add(8u16.saturating_mul(s)),
-        badge_y,
-        icon_sz,
-        OpticalIconKind::DesktopBadge,
-        view.quick_menu_open,
-        p,
-    );
-    text_ctx(
-        ctx,
-        badge_rect.x.saturating_add(32u16.saturating_mul(s)),
-        zones.text_y,
-        badge_rect.x.saturating_add(badge_rect.width),
-        b"GateOS",
-        if view.quick_menu_open { p.accent } else { p.fg },
-        badge_bg,
-        s,
-    );
-
-    if !zones.pill_rect.is_empty() {
-        let pr = zones.pill_rect;
-        fill_ctx(ctx, pr, p.sel);
-        fill_ctx(
-            ctx,
-            DirtyRect {
-                x: pr.x.saturating_add(pr.width / 4),
-                y: pr
-                    .y
-                    .saturating_add(pr.height.saturating_sub(2u16.saturating_mul(s))),
-                width: pr.width / 2,
-                height: 2u16.saturating_mul(s),
-            },
-            p.accent,
-        );
-        let mut tbuf = *b"Terminal x0";
-        let tlen = if view.active_console_count > 1 {
-            tbuf[10] = b'0' + view.active_console_count.min(9);
-            11
-        } else {
-            8
-        };
-        icon_ctx(
-            ctx,
-            pr.x.saturating_add(8u16.saturating_mul(s)),
-            badge_y,
-            icon_sz,
-            OpticalIconKind::Terminal,
-            false,
-            p,
-        );
-        text_ctx(
-            ctx,
-            pr.x.saturating_add(32u16.saturating_mul(s)),
-            zones.text_y,
-            pr.x.saturating_add(pr.width),
-            &tbuf[..tlen],
-            p.fg,
-            p.sel,
-            s,
-        );
-    }
-}
-
-fn draw_quick_menu_band(
-    view: &DesktopShellApp,
-    ctx: &mut FrameBandContext<'_>,
-    s: u16,
-    p: &DesktopPx,
-) {
-    let mr = view.layout.quick_menu_rect;
-    blend_ctx(ctx, mr, p.menu, p);
-    stroke_ctx(ctx, mr, s, p.border);
-    let pad = 8u16.saturating_mul(s);
-    let row_h = (mr.height.saturating_sub(pad.saturating_mul(2))) / (QUICK_MENU_ITEM_COUNT as u16);
-    for (i, label) in MENU_LABELS.iter().enumerate() {
-        let ry =
-            mr.y.saturating_add(pad)
-                .saturating_add(row_h.saturating_mul(i as u16));
-        let ir = DirtyRect {
-            x: mr.x.saturating_add(pad / 2),
-            y: ry,
-            width: mr.width.saturating_sub(pad),
-            height: row_h.saturating_sub(2),
-        };
-        let is_sel = usize::from(view.menu_selected) == i;
-        let row_bg = if is_sel { p.sel } else { p.menu };
-        if is_sel {
-            fill_ctx(ctx, ir, row_bg);
-            fill_ctx(
-                ctx,
-                DirtyRect {
-                    x: ir.x,
-                    y: ir.y + 4,
-                    width: 3u16.saturating_mul(s),
-                    height: ir.height.saturating_sub(8),
-                },
-                p.accent,
-            );
-        }
-        text_ctx(
-            ctx,
-            ir.x.saturating_add(12u16.saturating_mul(s)),
-            ry.saturating_add(ir.height.saturating_sub(16u16.saturating_mul(s)) / 2),
-            ir.x.saturating_add(ir.width),
-            label.as_bytes(),
-            if is_sel { p.accent } else { p.fg },
-            row_bg,
-            s,
-        );
-    }
 }
 
 impl Ring2RenderSurface for DesktopShellApp {
@@ -400,7 +264,7 @@ impl Ring2RenderSurface for DesktopShellApp {
     }
 
     fn has_pending_dirty(&self) -> bool {
-        !self.dirty_rect.is_empty()
+        !self.dirty_set.is_empty()
     }
 
     fn prepare_dirty_frame(&mut self, fb_width: u16, fb_height: u16, force_full: bool) -> bool {
@@ -410,24 +274,14 @@ impl Ring2RenderSurface for DesktopShellApp {
             self.recompute_layout();
         }
         if force_full {
-            self.dirty_rect = DirtyRect {
-                x: 0,
-                y: 0,
-                width: fb_width,
-                height: fb_height,
-            };
+            self.dirty_set.set_full(fb_width, fb_height);
             return true;
         }
-        !self.dirty_rect.is_empty()
+        !self.dirty_set.is_empty()
     }
 
     fn next_dirty_band(&self, after_y: u16, band_h: u16, fb_height: u16) -> Option<(u16, u16)> {
-        if self.dirty_rect.is_empty() || band_h == 0 {
-            return None;
-        }
-        let y0 = self.dirty_rect.y.max(after_y);
-        let y1 = (self.dirty_rect.bottom() as u16).min(fb_height);
-        (y0 < y1).then(|| (y0, band_h.min(y1 - y0)))
+        self.dirty_set.next_dirty_band(after_y, band_h, fb_height)
     }
 
     fn rasterize_band(&self, ctx: &mut FrameBandContext<'_>) -> usize {
@@ -435,7 +289,7 @@ impl Ring2RenderSurface for DesktopShellApp {
     }
 
     fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64, frame_seq: u64) {
-        self.dirty_rect = DirtyRect::default();
+        self.dirty_set.clear();
         hb.record_commit(now_tick, frame_seq, 0, 0);
     }
 }

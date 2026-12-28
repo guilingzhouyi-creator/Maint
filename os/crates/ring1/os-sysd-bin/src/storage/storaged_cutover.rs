@@ -103,8 +103,6 @@ impl SysdRuntimeState {
     }
 
     /// Persist a durable CoW object strictly through isolated `STORAGED.ELF` RPC.
-    #[cold]
-    #[inline(never)]
     pub(crate) fn storaged_persist_object(
         &mut self,
         obj_id: u64,
@@ -127,8 +125,6 @@ impl SysdRuntimeState {
     }
 
     /// Read a CRC32C-verified CoW object strictly through isolated `STORAGED.ELF` RPC.
-    #[cold]
-    #[inline(never)]
     pub(crate) fn storaged_read_object(&mut self, obj_id: u64, dst: &mut [u8]) -> Option<usize> {
         if !self.storaged_cutover.is_active_new_writer() {
             return None;
@@ -393,17 +389,18 @@ impl SysdRuntimeState {
             .is_ok_and(|ack| ack >= 1);
         let wg_hi = u64::from(write_gen) << 32;
         mnt[5] = digest ^ 1;
-        let bad_commit =
-            self.storaged_m9_status(wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT), &mnt, RO_PATH);
+        let bad_ok =
+            self.storaged_m9_status(wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT), &mnt, RO_PATH)
+                == KernelErrorCode::StalePolicyEpoch.as_u16();
         mnt[5] = digest;
         let ok = io_ok
             && set_ok
             && audit_ok
             && digest != 0
+            && bad_ok
             && self
                 .storaged_read_object(SENTINEL_ID, &mut rbuf)
                 .is_some_and(|n| n == SENTINEL.len() && &rbuf[..n] == SENTINEL)
-            && bad_commit == KernelErrorCode::StalePolicyEpoch.as_u16()
             && self.storaged_m9_status(wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT), &mnt, RO_PATH)
                 == 0
             && self.storaged_m9_status(

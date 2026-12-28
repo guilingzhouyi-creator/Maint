@@ -37,7 +37,6 @@ impl SysdRuntimeState {
 
     /// Record a `ReapFailedQuarantine` diagnostic across all 3 structured lifecycle sinks.
     #[cold]
-    #[inline(never)]
     pub(crate) fn emit_reap_quarantine_fault(&mut self, slot_idx: u16, pid: u16, generation: u32) {
         self.emit_lifecycle_event(
             crate::storage::lifecycle_log::pack_lifecycle_evt(

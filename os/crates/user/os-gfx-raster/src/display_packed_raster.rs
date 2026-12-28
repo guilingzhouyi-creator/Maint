@@ -9,11 +9,12 @@ use os_abi::constants::{UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888};
 use os_abi::display_abi::{PackedCell, PackedGridBandParams};
 use os_abi::display_geom::{DirtyRect, encode_pixel};
 
+use crate::blend_argb32_scalar;
 #[cfg(not(target_os = "none"))]
 use crate::display_raster::write_glyph_row_8px;
 use crate::glyph_font::glyph_8x16_ref;
 use crate::palettes::client_palette_by_preset;
-use crate::scaled_raster::{fill_blank_cell_scaled, raster_glyph_scaled_band};
+use crate::scaled_raster::{BG_TRANSPARENT, fill_blank_cell_scaled, raster_glyph_scaled_band};
 use crate::viewport::{viewport_pad_x, viewport_row_y_bounds};
 
 const PRESET_ORDER: [ConsoleThemePreset; 3] = [
@@ -239,10 +240,11 @@ pub fn rasterize_packed_grid_band_with_cache(
         return (0, 0);
     }
     let stride = params.fb_stride;
-    let (cur_px, divider_px, status_bg_px) = (
+    let (cur_px, divider_px, status_bg_px, canvas_bg_px) = (
         pal_cache.pal_lut[PAL_CURSOR as usize],
         pal_cache.pal_lut[PAL_CONTEXT_FG as usize],
         pal_cache.pal_lut[PAL_LIST_SEL_BG as usize],
+        pal_cache.pal_lut[PAL_BG as usize],
     );
     let status_vis_row = params.visible_rows.saturating_sub(1);
     let has_status_bar = !params.status_bar.is_empty() && params.scroll_rows < params.visible_rows;
@@ -275,11 +277,19 @@ pub fn rasterize_packed_grid_band_with_cache(
         let (clip_y0, clip_y1) = (py.max(band_y0), py_end.min(band_y1));
 
         let (row_y_start, row_y_end, row_rel_y, col_lo, col_hi, skip_status_bg) = if is_status {
+            let denom = py_end.saturating_sub(py).saturating_sub(1).max(1) as u32;
             for y in clip_y0..clip_y1 {
+                let step = (y - py) as u32;
                 let row_px = if y == py && params.divider_above_status {
                     divider_px
-                } else {
+                } else if step >= denom {
                     status_bg_px
+                } else {
+                    blend_argb32_scalar(
+                        canvas_bg_px,
+                        status_bg_px,
+                        (96 + (159 * step) / denom) as u8,
+                    )
                 };
                 let off = (y - band_y0) * stride;
                 if let Some(dst) = pixels.get_mut(off..off + fb_w) {
@@ -341,42 +351,56 @@ pub fn rasterize_packed_grid_band_with_cache(
                     .unwrap_or(PackedCell::SPACE_DEFAULT)
             };
             let (cp, fg_slot, bg_slot) = (cell.glyph(), cell.fg(), cell.bg());
-            if skip_status_bg && cp == 0x20 && bg_slot == PAL_LIST_SEL_BG {
+            let overlay_status_glyph =
+                skip_status_bg && (bg_slot == PAL_LIST_SEL_BG || bg_slot == PAL_BG);
+            if overlay_status_glyph && cp == 0x20 {
                 continue;
             }
             if fg_slot != last_fg_slot || bg_slot != last_bg_slot {
                 (fg, bg) = pal_cache.resolve_pair(fg_slot, bg_slot);
                 (last_fg_slot, last_bg_slot) = (fg_slot, bg_slot);
             }
+            let eff_bg = if overlay_status_glyph {
+                BG_TRANSPARENT
+            } else {
+                bg
+            };
             let (ry, ys, ye, sc) = (row_rel_y, row_y_start, row_y_end, cm.scale_x2);
             #[cfg(target_os = "none")]
             let drawn = {
                 let _ = full_1x_cell;
                 if cp == 0x20 {
-                    fill_blank_cell_scaled(pixels, stride, px, ry, ys, ye, gw, bg)
+                    fill_blank_cell_scaled(pixels, stride, px, ry, ys, ye, gw, eff_bg)
                 } else {
                     let bits = glyph_8x16_ref(cp);
                     raster_glyph_scaled_band(
-                        pixels, stride, px, ry, ys, ye, gw, gh, sc, bits, bg, fg,
+                        pixels, stride, px, ry, ys, ye, gw, gh, sc, bits, eff_bg, fg,
                     )
                 }
             };
             #[cfg(not(target_os = "none"))]
-            let drawn = raster_cell_host(
-                pixels,
-                stride,
-                px,
-                ry,
-                ys,
-                ye,
-                gw,
-                gh,
-                sc,
-                full_1x_cell,
-                cp,
-                bg,
-                fg,
-            );
+            let drawn = if overlay_status_glyph {
+                let bits = glyph_8x16_ref(cp);
+                raster_glyph_scaled_band(
+                    pixels, stride, px, ry, ys, ye, gw, gh, sc, bits, eff_bg, fg,
+                )
+            } else {
+                raster_cell_host(
+                    pixels,
+                    stride,
+                    px,
+                    ry,
+                    ys,
+                    ye,
+                    gw,
+                    gh,
+                    sc,
+                    full_1x_cell,
+                    cp,
+                    eff_bg,
+                    fg,
+                )
+            };
             if !is_status {
                 px_count = px_count.saturating_add(drawn);
             }

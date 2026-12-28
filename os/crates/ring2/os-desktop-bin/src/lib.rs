@@ -14,6 +14,9 @@
 #![doc(hidden)]
 
 mod actions;
+mod bar;
+pub mod dirty;
+mod menu;
 mod pointer;
 mod render;
 mod toast;
@@ -21,15 +24,20 @@ mod toast;
 pub use actions::{
     QuickMenuAction, WIRE_ARGS_MODE_FOCUS, WIRE_ARGS_MODE_REPLACE, wire_args_for_action,
 };
+pub use dirty::{DirtyRectSet, PendingActionQueue};
 
 use os_abi::client_mailbox::{
-    ClientViewportSnapshot, MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE,
-    MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_TOGGLE_QUICK_MENU, MAILBOX_WIN_FLAG_BAR_VISIBLE,
-    MAILBOX_WIN_FLAG_FOCUSED,
+    ClientShellState, ClientViewportSnapshot, MAILBOX_EVENT_CONFIG_SYNC,
+    MAILBOX_EVENT_EXPOSE_DAMAGE, MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_TOGGLE_QUICK_MENU,
+    MAILBOX_WIN_FLAG_BAR_VISIBLE, MAILBOX_WIN_FLAG_FOCUSED,
 };
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
-use os_abi::constants::{KERN_CONSOLE_SHM_LOCALE_BYTES, UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX};
+use os_abi::constants::{
+    DOMAIN_CONSOLE, DOMAIN_PROCMGR, KERN_CONSOLE_SHM_LOCALE_BYTES, OP_CONSOLE_POWER_HALT,
+    OP_PROCMGR_SESSION_LAUNCH_CONSOLE, OP_PROCMGR_SESSION_LEAVE_DESKTOP, UI_FB_MIN_HEIGHT_PX,
+    UI_FB_MIN_WIDTH_PX,
+};
 use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::{DesktopViewportLayout, DisplayScaleMetrics};
 use os_abi::error::KernelErrorCode;
@@ -63,9 +71,11 @@ pub struct DesktopShellApp {
     pub(crate) pointer: DesktopPointerState,
     pub(crate) layout_epoch: UiLayoutEpoch,
     pub(crate) pending_intent: UiActionIntent,
-    pending_click_action: QuickMenuAction,
+    pub(crate) pending_actions: PendingActionQueue<4>,
+    pub(crate) hw_cursor_active: bool,
+    pub(crate) shell_menu_epoch: u32,
     pub(crate) needs_backdrop_flush: bool,
-    pub(crate) dirty_rect: DirtyRect,
+    pub(crate) dirty_set: DirtyRectSet<4>,
     pub(crate) next_req_seq: u32,
     pub(crate) fp_launch_console: u64,
     pub(crate) fp_leave_desktop: u64,
@@ -91,9 +101,11 @@ impl DesktopShellApp {
         pointer: DesktopPointerState::ZERO,
         layout_epoch: UiLayoutEpoch::ZERO,
         pending_intent: UiActionIntent::ZERO,
-        pending_click_action: QuickMenuAction::None,
+        pending_actions: PendingActionQueue::ZERO,
+        hw_cursor_active: false,
+        shell_menu_epoch: 0,
         needs_backdrop_flush: false,
-        dirty_rect: DirtyRect::ZERO,
+        dirty_set: DirtyRectSet::ZERO,
         next_req_seq: 0,
         fp_launch_console: 0,
         fp_leave_desktop: 0,
@@ -104,7 +116,6 @@ impl DesktopShellApp {
         toast_msg: [0u8; 32],
     };
 
-    #[inline(never)]
     fn dirty_menu_and_bar(&mut self) {
         self.union_dirty(self.layout.quick_menu_rect);
         if self.bottom_bar_visible {
@@ -113,23 +124,27 @@ impl DesktopShellApp {
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
-    fn close_menu_dirty(&mut self) {
-        self.quick_menu_open = false;
-        self.dirty_menu_and_bar();
-    }
-
-    /// Toggle the 3-item `Win+X` quick-link menu and mark affected screen rects dirty.
-    #[cfg_attr(target_os = "none", inline(never))]
-    pub fn toggle_quick_menu(&mut self) {
-        self.pointer
-            .cancel_capture(os_gfx_raster::CaptureCancelReason::LayoutChanged);
-        self.pending_intent = UiActionIntent::ZERO;
-        self.layout_epoch = self.layout_epoch.next();
-        self.quick_menu_open = !self.quick_menu_open;
-        if self.quick_menu_open {
+    fn set_menu_open(&mut self, open: bool, reset_capture: bool) {
+        if reset_capture {
+            self.pointer
+                .cancel_capture(os_gfx_raster::CaptureCancelReason::LayoutChanged);
+            self.pending_intent = UiActionIntent::ZERO;
+            self.layout_epoch = self.layout_epoch.next();
+        }
+        self.quick_menu_open = open;
+        if open {
             self.menu_selected = 0;
         }
         self.dirty_menu_and_bar();
+    }
+
+    fn close_menu_dirty(&mut self) {
+        self.set_menu_open(false, false);
+    }
+
+    /// Toggle the 3-item `Win+X` quick-link menu and mark affected screen rects dirty.
+    pub fn toggle_quick_menu(&mut self) {
+        self.set_menu_open(!self.quick_menu_open, true);
     }
 
     /// Pure keyboard handler for the 3-item `Win+X` / `Alt+X` quick-link menu.
@@ -153,6 +168,7 @@ impl DesktopShellApp {
     }
 
     /// Process one pointer event (software cursor motion, menu hover, and capture-safe click).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn handle_pointer_event(&mut self, ev: PointerEvent) -> QuickMenuAction {
         if !self.focused {
             self.pointer
@@ -176,8 +192,10 @@ impl DesktopShellApp {
             self.layout_epoch,
             &mut self.pending_intent,
         );
-        self.union_dirty(old_r);
-        self.union_dirty(new_r);
+        if !self.hw_cursor_active {
+            self.union_dirty(old_r);
+            self.union_dirty(new_r);
+        }
         if let Some(idx) = hover
             && idx != self.menu_selected
         {
@@ -222,13 +240,17 @@ impl Ring2AppCore for DesktopShellApp {
         self.menu_selected = 0;
         self.active_console_count = 0;
         self.needs_backdrop_flush = false;
-        self.dirty_rect = DirtyRect::default();
+        self.dirty_set.clear();
+        self.pending_actions.clear();
+        let sh = regions.mailbox.read_shell_state();
+        self.hw_cursor_active = sh.hw_cursor_active;
+        self.shell_menu_epoch = sh.menu_state_epoch;
         self.next_req_seq = 0;
         let cat = regions.catalog;
-        let lookup = |n| cat.lookup_by_name(n).map_or(0, |e| e.schema_fingerprint);
-        self.fp_launch_console = lookup("session.launch-console");
-        self.fp_leave_desktop = lookup("session.leave-desktop");
-        self.fp_power_halt = lookup("power.halt");
+        let lookup = |d, op| cat.lookup_by_id(d, op).map_or(0, |e| e.schema_fingerprint);
+        self.fp_launch_console = lookup(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE);
+        self.fp_leave_desktop = lookup(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP);
+        self.fp_power_halt = lookup(DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT);
         self.recompute_layout();
         Ok(())
     }
@@ -283,14 +305,24 @@ impl Ring2AppCore for DesktopShellApp {
     fn on_pointer_event(&mut self, ev: PointerEvent, _now_tick: u64) {
         let action = self.handle_pointer_event(ev);
         if action != QuickMenuAction::None {
-            self.pending_click_action = action;
+            let _ = self.pending_actions.push(action, self.layout_epoch);
         }
     }
 
     fn on_post_input_batch(&mut self, host: &mut Ring2LoopHost<'_>) {
-        let action = core::mem::replace(&mut self.pending_click_action, QuickMenuAction::None);
-        if action != QuickMenuAction::None {
+        while let Some((action, _epoch)) = self.pending_actions.pop() {
             self.dispatch_action(action, host);
+        }
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn on_shell_state_changed(&mut self, state: ClientShellState, _host: &mut Ring2LoopHost<'_>) {
+        self.set_hw_cursor_active(state.hw_cursor_active);
+        if state.menu_state_epoch != 0 && state.menu_state_epoch != self.shell_menu_epoch {
+            self.shell_menu_epoch = state.menu_state_epoch;
+            if state.quick_menu_open != self.quick_menu_open {
+                self.set_menu_open(state.quick_menu_open, true);
+            }
         }
     }
 
@@ -335,7 +367,9 @@ impl Ring2AppCore for DesktopShellApp {
                 if !self.focused && self.pointer.visible {
                     let old_r = self.pointer.cursor_rect(self.metrics.pointer_scale_px());
                     self.pointer.visible = false;
-                    self.union_dirty(old_r);
+                    if !self.hw_cursor_active {
+                        self.union_dirty(old_r);
+                    }
                 }
             }
             let next_bar = (vp.win_flags & MAILBOX_WIN_FLAG_BAR_VISIBLE) != 0;

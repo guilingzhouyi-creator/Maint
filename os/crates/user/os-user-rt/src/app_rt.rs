@@ -1,7 +1,7 @@
 //! Generic zero-unsafe Ring 2 CPL3 application runtime SDK (`Ring2App`, `Ring2LoopHost`,
 //! `run_ring2_app_loop`, `#![no_std]`, 0 heap, shared by `CONSOLE.ELF` and future Ring 2 apps).
 
-use os_abi::client_mailbox::{ClientViewportSnapshot, MAILBOX_WIN_FLAG_WINDOWED};
+use os_abi::client_mailbox::{ClientShellState, ClientViewportSnapshot, MAILBOX_WIN_FLAG_WINDOWED};
 use os_abi::compositor_abi::*;
 use os_abi::console_shm::*;
 use os_abi::constants::KERN_USER_CONSOLE_SHM_VA;
@@ -15,14 +15,19 @@ use crate::syscall::*;
 
 pub use crate::headless::{FrameBandContext, HeadlessApp, Ring2AppCore, Ring2RenderSurface};
 
+/// Maximum alternating keyboard/pointer events polled per deterministic `step_once` pump.
+pub const MAX_INPUT_EVENTS_PER_STEP: usize = 16;
+
 /// Host controller owning the Ring 2 SHM portal, frame counter, and deferred Bug-R2 commit state.
 pub struct Ring2LoopHost<'a> {
-    portal: &'a mut Ring2PortalView,
+    pub(crate) portal: &'a mut Ring2PortalView,
     hdr: ConsoleShmPortalHeader,
     frame_seq: u64,
     pending_commit_seq: u64,
-    last_vp: ClientViewportSnapshot,
-    pending_dirty: u16,
+    pub(crate) last_vp: ClientViewportSnapshot,
+    pub(crate) last_geom_epoch: u32,
+    pub(crate) last_shell_state: ClientShellState,
+    pub(crate) pending_dirty: u16,
     pending_dirty_rect: DirtyRect,
     last_fast_status_seq: u32,
 }
@@ -32,13 +37,20 @@ impl<'a> Ring2LoopHost<'a> {
     #[must_use]
     pub fn new(portal: &'a mut Ring2PortalView) -> Self {
         let hdr = *portal.header();
-        let last_vp = portal.with_regions(|r| r.mailbox.read_viewport());
+        let ((last_vp, last_geom_epoch), last_shell_state) = portal.with_regions(|r| {
+            (
+                r.mailbox.read_viewport_checked().unwrap_or_default(),
+                r.mailbox.read_shell_state(),
+            )
+        });
         Self {
             portal,
             hdr,
             frame_seq: 0,
             pending_commit_seq: 0,
             last_vp,
+            last_geom_epoch,
+            last_shell_state,
             pending_dirty: 0,
             pending_dirty_rect: DirtyRect::default(),
             last_fast_status_seq: 0,
@@ -61,6 +73,24 @@ impl<'a> Ring2LoopHost<'a> {
     #[must_use]
     pub const fn pending_dirty(&self) -> u16 {
         self.pending_dirty
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn last_geom_epoch(&self) -> u32 {
+        self.last_geom_epoch
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn shell_state(&self) -> ClientShellState {
+        self.last_shell_state
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn hw_cursor_active(&self) -> bool {
+        self.last_shell_state.hw_cursor_active
     }
 
     #[inline(always)]
@@ -181,11 +211,14 @@ impl<'a> Ring2LoopHost<'a> {
     /// is active, otherwise full physical framebuffer dimensions (retains LKG on seqlock contention).
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn active_viewport_dims(&mut self) -> (u16, u16) {
-        let fallback = self.last_vp;
-        let vp = self
+        if let Some((vp, ep)) = self
             .portal
-            .with_regions(|reg| reg.mailbox.read_viewport_or(fallback));
-        self.last_vp = vp;
+            .with_regions(|reg| reg.mailbox.read_viewport_checked())
+        {
+            self.last_vp = vp;
+            self.last_geom_epoch = ep;
+        }
+        let vp = self.last_vp;
         if (vp.win_flags & MAILBOX_WIN_FLAG_WINDOWED) != 0 && !vp.rect.is_empty() {
             (vp.rect.width, vp.rect.height)
         } else {
@@ -362,51 +395,6 @@ impl<'a> Ring2LoopHost<'a> {
             r.heartbeat.set_idle_sleeping(idle);
         });
         now
-    }
-
-    pub fn step_once<A: Ring2AppCore + Ring2RenderSurface>(
-        &mut self,
-        app: &mut A,
-        now_tick: u64,
-    ) -> bool {
-        if self
-            .portal
-            .with_regions(|r| app.check_watchdog_rerender(r.heartbeat))
-            .is_some()
-        {
-            self.sync_fast_status(app);
-            self.fill_backdrop_and_flush(app);
-        }
-        self.sync_fast_status(app);
-        let fallback_vp = self.last_vp;
-        let (mb_events, mb_expose, mb_vp) = self.portal.with_regions(|r| {
-            let (ev, dmg) = r.mailbox.consume_events();
-            (ev, dmg, r.mailbox.read_viewport_or(fallback_vp))
-        });
-        self.last_vp = mb_vp;
-        let mut drained = false;
-        if mb_events != 0 {
-            drained = true;
-            app.on_mailbox_events(mb_events, mb_expose, mb_vp, self);
-        }
-        app.begin_input_batch();
-        while let Some(key) = self.portal.poll_key_event() {
-            drained = true;
-            app.on_key_event(key, user_monotonic_ticks(), self);
-        }
-        while let Some(pev) = self.portal.poll_pointer_event() {
-            drained = true;
-            app.on_pointer_event(pev, user_monotonic_ticks());
-        }
-        app.end_input_batch();
-        app.on_post_input_batch(self);
-        let idle_dirty = app.on_idle_tick(now_tick);
-        if app.take_needs_backdrop_flush() {
-            self.fill_backdrop_and_flush(app);
-        } else if drained || idle_dirty || app.has_pending_dirty() || self.pending_dirty > 0 {
-            self.flush_dirty_now(app, true);
-        }
-        drained
     }
 }
 
