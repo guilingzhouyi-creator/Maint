@@ -1037,7 +1037,8 @@ mod review_tests {
 
 #[cfg(unix)]
 #[test]
-fn portable_dev_gate_accepts_baseline_and_rejects_native_operations() -> std::io::Result<()> {
+fn portable_dev_gate_accepts_baseline_and_rejects_native_operations() -> anyhow::Result<()> {
+    use anyhow::ensure;
     use std::process::Command;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let invoke = |args: &[&str]| {
@@ -1047,20 +1048,21 @@ fn portable_dev_gate_accepts_baseline_and_rejects_native_operations() -> std::io
             .output()
     };
     let check = invoke(&["bench", "--check-baseline", "--format", "json"])?;
-    assert!(
+    ensure!(
         check.status.success(),
         "{}",
         String::from_utf8_lossy(&check.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&check.stdout)?;
-    assert_eq!(report["ok"], true);
+    ensure!(report["ok"] == true, "baseline check failed: {report}");
     for args in [
         &["bench", "--sandbox-only"][..],
         &["release", "--dry-run", "--keep-version"],
     ] {
         let denied = invoke(args)?;
-        assert!(!denied.status.success());
-        assert!(String::from_utf8_lossy(&denied.stderr).contains("require Windows"));
+        ensure!(!denied.status.success(), "{args:?} unexpectedly succeeded");
+        let reason = String::from_utf8_lossy(&denied.stderr);
+        ensure!(reason.contains("require Windows"), "{args:?}: {reason}");
     }
     Ok(())
 }
