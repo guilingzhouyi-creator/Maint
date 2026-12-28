@@ -13,6 +13,7 @@ mod core_services_platform;
 mod core_services_storage;
 mod core_services_sys;
 pub mod dep_graph;
+pub mod effect_receipt;
 pub mod graph;
 pub mod idl_registry;
 mod idl_registry_wire;
@@ -39,6 +40,9 @@ pub use core_services::{
     register_core_domain_services,
 };
 pub use dep_graph::{DepBlocker, DepEdge, DepNode, DependencyGraph, DependencyResolutionReport};
+pub use effect_receipt::{
+    EffectKeyTriple, EffectReceiptFsm, EffectReceiptState, EffectReconcileOutcome,
+};
 pub use idl_registry::IdlSchemaRegistry;
 pub use receipt_ledger::{
     ExecutionReceipt, IdempotencyScopeKey, LedgerRegisterOutcome, MAX_RECEIPT_TARGETS,
