@@ -1,7 +1,9 @@
 //! Ring 1 `SYSD.ELF` cold boot initialization sequence (compositor seed, fractal process root,
 //! watchdog calibration, and optional block-backed settings/vault hydration).
 
-use crate::{RING2_CONSOLE_CLIENT_PID, SysdRuntimeState, storage};
+#[cfg(feature = "dev-mode")]
+use crate::storage;
+use crate::{RING2_CONSOLE_CLIENT_PID, SysdRuntimeState};
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_DESKTOP_SHELL, CONSOLE_PORTAL_FLAG_DEV_MODE, CONSOLE_PORTAL_FLAG_SELFCHECK,
     ConsoleShmPortalHeader,
@@ -59,36 +61,8 @@ pub(crate) fn init_sysd_boot(
                 &mut state.storage.blk_store,
             );
         }
-    } else if !state.try_cutover_storaged_boot(false)
-        && let Some(rep) = storage::blk_transport::probe_and_seed_online_volumes(
-            portal,
-            &mut state.volumes,
-            &mut state.storage,
-        )
-    {
-        let cap = state.storage.blk_handle.total_4k_blocks();
-        state
-            .storage
-            .sync_online_blk0(cap, rep.live_physical_bytes, rep.gen_epoch);
-        if let Some(loaded) =
-            storage::blk_transport::load_system_settings(portal, &mut state.storage)
-        {
-            state.apply_settings_blob(loaded);
-            state.sync_desktop_and_mirror(
-                portal,
-                hdr,
-                os_abi::client_mailbox::MAILBOX_EVENT_CONFIG_SYNC,
-                None,
-            );
-        }
-        let (dc, gc) = storage::diag_persist::load_persisted_vaults(
-            portal,
-            &mut state.storage,
-            &mut state.persisted_diags,
-            &mut state.persisted_dag,
-        );
-        state.persisted_diag_count = dc;
-        state.persisted_dag_count = gc;
+    } else if state.try_cutover_storaged_boot(false) {
+        state.hydrate_runtime_from_storaged(portal, hdr);
     }
     let _ = state.try_cutover_compd_boot(portal, hdr, selfcheck_mode);
     (selfcheck_mode, desktop_boot)

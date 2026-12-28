@@ -31,6 +31,8 @@ pub const LOGD_OP_RECORD_OP_DAG: u16 = 0x0102;
 pub const LOGD_OP_RECORD_DUAL_TIER: u16 = 0x0103;
 pub const LOGD_OP_ENCODE_VAULTS: u16 = 0x0104;
 pub const LOGD_OP_QUERY_DIGEST_AND_TAIL: u16 = 0x0105;
+/// `DaemonCallFrame::flags` bit marking an audit-critical governance record requiring durable ACK.
+pub const LOGD_FLAG_AUDIT_CRITICAL: u8 = 1 << 0;
 
 /// Typed `STORAGED.ELF` service opcodes (`service_kind == DAEMON_SERVICE_STORAGED`).
 pub const STORAGED_OP_ATTACH_RECOVER: u16 = 0x0201;
@@ -43,6 +45,9 @@ pub const STORAGED_OP_CREATE_ENTRY: u16 = 0x0207;
 pub const STORAGED_OP_FLUSH_SYNC: u16 = 0x0208;
 pub const STORAGED_OP_PERSIST_JOURNAL: u16 = 0x0209;
 pub const STORAGED_OP_STAT_MEDIA: u16 = 0x020A;
+pub const STORAGED_OP_FORMAT_EXPLICIT: u16 = 0x020B;
+/// `DaemonCallFrame::flags` bit requiring an active RW mount before any object/catalog mutation.
+pub const STORAGED_FLAG_REQUIRE_RW_MOUNT: u8 = 1 << 0;
 
 /// Typed `COMPD.ELF` service opcodes (`service_kind == DAEMON_SERVICE_COMPD`).
 pub const COMPD_OP_UPSERT_LAYER: u16 = 0x0301;
@@ -53,6 +58,7 @@ pub const COMPD_OP_STEP_TICK_EXPORT_LEASES: u16 = 0x0305;
 pub const COMPD_OP_COMMIT_FRAME: u16 = 0x0306;
 pub const COMPD_OP_QUERY_DIGEST: u16 = 0x0307;
 pub const COMPD_OP_PROBE_OVERLAY_DENIED: u16 = 0x0308;
+pub const COMPD_OP_MOVE_CURSOR: u16 = 0x0309;
 
 /// Reply status flag indicating the daemon is active and accepting its bound `write_gen`.
 pub const DAEMON_STATE_ACTIVE: u8 = 1 << 0;

@@ -133,7 +133,11 @@ pub fn init_ps2_intellimouse_nonblocking() -> bool {
                 let mouse_id = ps2_io_wait(false, None);
                 has_wheel = mouse_id == 3 || mouse_id == 4;
             }
-            let _ = send_ps2_aux(0xF4);
+            // Restore 200 Hz reporting (probe leaves controller at 80 Hz) before enabling stream.
+            static POST_SEQ: [u8; 3] = [0xF3, 200, 0xF4];
+            for &b in &POST_SEQ {
+                let _ = send_ps2_aux(b);
+            }
         }
         has_wheel
     }

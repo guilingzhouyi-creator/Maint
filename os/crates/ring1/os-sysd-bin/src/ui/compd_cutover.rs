@@ -8,8 +8,9 @@ use os_abi::boot_image_catalog::BOOT_IMAGE_ID_COMPD;
 use os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::daemon_portal::{
-    COMPD_OP_COMMIT_FRAME, COMPD_OP_PROBE_OVERLAY_DENIED, COMPD_OP_QUERY_DIGEST,
-    COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_UPSERT_LAYER, DAEMON_SERVICE_COMPD,
+    COMPD_OP_COMMIT_FRAME, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
+    COMPD_OP_QUERY_DIGEST, COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_UPSERT_LAYER,
+    DAEMON_SERVICE_COMPD,
 };
 use os_abi::syscall_abi::pack_dirty_rect_u64;
 use os_svc_procmgr::{CutoverServiceKind, REVOKE_MASK_COMPD};
@@ -89,11 +90,33 @@ impl SysdRuntimeState {
                         &[],
                     )
                     .ok()?;
+                let cur_a0 = (4u16 as u64)
+                    | ((2u16 as u64) << 16)
+                    | (1u64 << 32)
+                    | (2u64 << 40)
+                    | (2u64 << 48);
+                let cur_a1 =
+                    u64::from(hdr.fb_width as u16) | (u64::from(hdr.fb_height as u16) << 16);
+                let cmv = self
+                    .rpc_daemon_simple(
+                        DAEMON_SERVICE_COMPD,
+                        COMPD_OP_MOVE_CURSOR,
+                        new_gen,
+                        &[cur_a0, cur_a1],
+                    )
+                    .ok()?;
                 let qr = self
                     .rpc_daemon_simple(DAEMON_SERVICE_COMPD, COMPD_OP_QUERY_DIGEST, new_gen, &[])
                     .ok()?;
                 let (ep, pres, stale) = (com[1] as u32, com[2] as u32, qr[3] as u32);
-                if exp[1] < 1 || com[0] != 2 || ep < 2 || pres < 1 || ov[0] != 1 || stale < 1 {
+                if exp[1] < 1
+                    || com[0] != 2
+                    || ep < 2
+                    || pres < 1
+                    || ov[0] != 1
+                    || cmv[3] < 1
+                    || stale < 1
+                {
                     return None;
                 }
                 self.finish_daemon_publish(DAEMON_SERVICE_COMPD, new_gen)

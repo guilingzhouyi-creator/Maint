@@ -7,7 +7,8 @@ use os_abi::console_shm::SYSD_WAKE_DAEMON_REPLY;
 use os_abi::constants::DOMAIN_GOV;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DAEMON_SERVICE_LOGD,
-    DAEMON_SERVICE_STORAGED, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_TRACE_V2,
+    DAEMON_SERVICE_STORAGED, LOGD_FLAG_AUDIT_CRITICAL, LOGD_OP_QUERY_DIGEST_AND_TAIL,
+    LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_TRACE_V2,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
@@ -71,6 +72,24 @@ impl SysdRuntimeState {
         payload_in: &[u8],
         payload_out: Option<&mut [u8]>,
     ) -> Result<([u64; 4], usize), u16> {
+        self.rpc_daemon_flags(svc, op_code, 0, write_gen, args, payload_in, payload_out)
+    }
+
+    /// Unified `DaemonServicePortal` (`GDM1`) RPC client with explicit per-call `flags`.
+    // ALLOW_REASON: bare-metal zero-heap portal RPC forwards scalar header fields directly.
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rpc_daemon_flags(
+        &mut self,
+        svc: u8,
+        op_code: u16,
+        flags: u8,
+        write_gen: u32,
+        args: &[u64],
+        payload_in: &[u8],
+        payload_out: Option<&mut [u8]>,
+    ) -> Result<([u64; 4], usize), u16> {
         let (fsm, req_seq, digest_out) = self.daemon_ctrl_mut(svc);
         if fsm.state == os_svc_procmgr::CutoverState::ForwardRecovery {
             return Err(u16::MAX);
@@ -87,7 +106,7 @@ impl SysdRuntimeState {
                     let _ = write_bytes(r.payload, 0, &payload_in[..plen]);
                 }
                 r.call.service_kind = svc;
-                r.call.flags = 0;
+                r.call.flags = flags;
                 r.call.req_seq = seq;
                 r.call.write_gen = write_gen;
                 r.call.op_code = op_code;
@@ -337,5 +356,56 @@ impl SysdRuntimeState {
         self.logd_forward_failures = self.logd_forward_failures.saturating_add(1);
         self.logd_cutover.record_dropped();
         0
+    }
+
+    /// Record an audit-critical event with fail-closed `LOGD` ACK semantics: once `LOGD` cutover
+    /// revoked the legacy writer, a faulted/frozen `LOGD` (`ForwardRecovery`) MUST fail closed
+    /// with `Err(Suspended)` instead of falling back to local co-located logs.
+    // ALLOW_REASON: bare-metal audit-critical RPC mirrors `EventLogSinkPort::record_event` fields.
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_audit_critical_to_logd(
+        &mut self,
+        sev: LogSeverity,
+        subsystem: u16,
+        err_code: u16,
+        site_hash: u32,
+        subject_id: u64,
+        sample_addr: u64,
+        now_tick: u64,
+    ) -> Result<u32, KernelErrorCode> {
+        if self.logd_cutover.is_active_new_writer() {
+            let g = self.logd_cutover.new_write_gen;
+            let a0 =
+                u64::from(sev as u8) | (u64::from(subsystem) << 16) | (u64::from(err_code) << 32);
+            return self
+                .rpc_daemon_flags(
+                    DAEMON_SERVICE_LOGD,
+                    LOGD_OP_RECORD_DUAL_TIER,
+                    LOGD_FLAG_AUDIT_CRITICAL,
+                    g,
+                    &[a0, u64::from(site_hash), subject_id, sample_addr],
+                    &[],
+                    None,
+                )
+                .ok()
+                .and_then(|(r, _)| (r[1] >= 1).then_some(r[1] as u32))
+                .ok_or(KernelErrorCode::Suspended);
+        }
+        if self.logd_cutover.old_writer_revoked {
+            return Err(KernelErrorCode::Suspended);
+        }
+        os_abi::ports::EventLogSinkPort::record_event(
+            &mut self.sys_log,
+            sev,
+            subsystem,
+            err_code,
+            site_hash,
+            subject_id,
+            sample_addr,
+            now_tick,
+        );
+        Ok(1)
     }
 }

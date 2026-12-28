@@ -5,7 +5,6 @@ use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::{DesktopViewportLayout, DisplayScaleMetrics};
 use os_abi::public_notify::SystemNotificationRecord;
 use os_abi::render_partition::{AnimEasingCurve, AnimIntentKind};
-use os_abi::utf8::str_from_fixed;
 use os_user_rt::app::{FrameBandContext, Ring2LoopHost};
 
 use crate::DesktopShellApp;
@@ -80,6 +79,7 @@ impl DesktopShellApp {
         compute_toast_rect(self.metrics.fb_width, self.metrics.fb_height, s, bar_h)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn show_local_toast(&mut self, msg: &str) {
         let n = msg.len().min(self.toast_msg.len());
         self.toast_msg[..n].copy_from_slice(&msg.as_bytes()[..n]);
@@ -117,6 +117,7 @@ impl DesktopShellApp {
         }
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn union_dirty(&mut self, r: DirtyRect) {
         if r.is_empty() {
             return;
@@ -197,14 +198,14 @@ pub(crate) fn draw_public_toast_band(
         },
         accent_px,
     );
-    let msg = str_from_fixed(toast_msg, usize::from(toast_len));
+    let n = usize::from(toast_len).min(toast_msg.len());
     text_ctx(
         ctx,
         rect.x.saturating_add(10u16.saturating_mul(s)),
         rect.y
             .saturating_add(rect.height.saturating_sub(16u16.saturating_mul(s)) / 2),
         rect.x.saturating_add(rect.width),
-        msg,
+        &toast_msg[..n],
         fg_px,
         bg_px,
         s,

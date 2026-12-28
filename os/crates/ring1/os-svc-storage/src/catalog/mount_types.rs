@@ -67,6 +67,24 @@ pub struct MountPlan {
     pub plan_digest: [u8; 32],
 }
 
+impl MountPlan {
+    /// Compact little-endian 64-bit prefix of the SHA-256 plan digest for RPC commit verification.
+    #[inline]
+    #[must_use]
+    pub const fn plan_digest_u64(&self) -> u64 {
+        u64::from_le_bytes([
+            self.plan_digest[0],
+            self.plan_digest[1],
+            self.plan_digest[2],
+            self.plan_digest[3],
+            self.plan_digest[4],
+            self.plan_digest[5],
+            self.plan_digest[6],
+            self.plan_digest[7],
+        ])
+    }
+}
+
 /// Active published mount entry bound to a session/task lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveMount {
