@@ -5,19 +5,15 @@
 #![deny(unsafe_code)]
 
 #[cfg(target_os = "none")]
-// ALLOW_REASON: Edition 2024 bare-metal ELF64 `_start` linker symbol export (zero unsafe blocks/ops).
-#[allow(unsafe_code)]
+// ALLOW_REASON: Edition 2024 bare-metal ELF64 `_start` linker symbol export (zero unsafe blocks/ops) and `REV001_UNSAFE_SAFETY` alignment.
+#[allow(unsafe_code, clippy::unnecessary_safety_comment)]
 // SAFETY: Unique bare-metal ELF64 `_start` symbol required by `x86_64-explorer.ld` entry point.
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn _start(portal_va: u64) -> ! {
     os_explorer_bin::run_explorer(portal_va)
 }
 
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic_halt(_info: &core::panic::PanicInfo<'_>) -> ! {
-    os_user_rt::sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR)
-}
+os_user_rt::define_baremetal_panic_handler!();
 
 #[cfg(not(target_os = "none"))]
 fn main() {

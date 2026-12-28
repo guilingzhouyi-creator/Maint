@@ -207,11 +207,15 @@ os-bench base="HEAD":
 os-build-prod:
     cargo rustc --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-kernel --bin os-kernel -- -C code-model=kernel -C relocation-model=static
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-sysd-bin --bin os-sysd-bin --no-default-features
-    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-storaged-bin --bin os-storaged-bin
-    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-logd-bin --bin os-logd-bin
-    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-compd-bin --bin os-compd-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-storaged-bin --bin os-storaged-bin --no-default-features
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-logd-bin --bin os-logd-bin --no-default-features
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-compd-bin --bin os-compd-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-console-bin --bin os-console-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-desktop-bin --bin os-desktop-bin --no-default-features
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-explorer-bin --bin os-explorer-bin --no-default-features
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-blkdrv-bin --bin os-blkdrv-bin --no-default-features
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-inputdrv-bin --bin os-inputdrv-bin --no-default-features
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-gpudrv-bin --bin os-gpudrv-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal -p os-boot-uefi --bin os-boot-uefi --target x86_64-unknown-uefi
 
 # Run headless Dual-CPL3 QEMU/OVMF end-to-end console regression (ci|gui; requires qemu-system-x86_64 + OVMF on Linux/WSL)

@@ -49,6 +49,7 @@ pub(crate) struct BottomBarHitZones {
     pub text_y: u16,
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub(crate) fn compute_bottom_bar_zones(
     layout: &DesktopViewportLayout,
@@ -101,7 +102,8 @@ pub(crate) fn compute_bottom_bar_zones(
     }
 }
 
-#[inline]
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub(crate) fn rect_contains(r: DirtyRect, px: u16, py: u16) -> bool {
     px >= r.x && py >= r.y && u32::from(px) < r.right() && u32::from(py) < r.bottom()
@@ -144,11 +146,12 @@ impl DesktopPointerState {
         capture: PointerCaptureFsm::ZERO,
     };
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn cancel_capture(&mut self, reason: CaptureCancelReason) {
         self.capture.cancel(reason);
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn cursor_rect(&self, scale: u16) -> DirtyRect {
         let (x, y) = self.ballistics.pixel_pos();

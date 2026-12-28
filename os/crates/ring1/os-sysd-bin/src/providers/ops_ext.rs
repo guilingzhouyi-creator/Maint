@@ -129,18 +129,21 @@ impl ExtendedQueryProvider<'_> {
             )
             .unwrap_or("");
         }
+        // Emit active settings text, boolean toggles, numeric parameters, and CRC32C seals.
         push_kv_text_packed(
             out,
             dom1(DOM_GOV),
             "theme|command_profile|quick_menu_hotkey|sched_profile|material|cursor|padding|scrollbar|units|motion|provenance",
             &vals,
         );
+
         push_kv_bool_packed(
             out,
             dom1(DOM_DISP),
             "bottom_bar_visible|compact_agent_output|cursor_smooth",
             &[s.bottom_bar_visible(), s.compact_agent_output(), cur_smooth],
         );
+
         push_kv_u64_packed(
             out,
             dom1(DOM_DISP),
@@ -156,6 +159,7 @@ impl ExtendedQueryProvider<'_> {
                 u64::from(s.settings_epoch),
             ],
         );
+
         push_kv_hex32_packed(
             out,
             dom1(DOM_GOV),
@@ -165,6 +169,7 @@ impl ExtendedQueryProvider<'_> {
         Ok(())
     }
 
+    /// Return recent operation receipt lifecycle entries (or an idle heartbeat row when empty).
     fn query_audit_tail(
         &self,
         ctx: &QueryContext<'_>,
@@ -172,6 +177,7 @@ impl ExtendedQueryProvider<'_> {
     ) -> Result<(), KernelErrorCode> {
         let limit = read_arg_limit(ctx.wire_args, 1, 12, 16)?;
         out.reset_with_packed_columns(b"RECEIPT AUDIT TAIL", AUDIT_COLS);
+
         #[cfg_attr(target_os = "none", inline(never))]
         fn push_audit(
             out: &mut IdlResultTable,
@@ -186,6 +192,7 @@ impl ExtendedQueryProvider<'_> {
                 w.u64(rid).u64(dom).hex32(op).str(ph).u64(req).u64(tick);
             }
         }
+
         let mut pushed = 0usize;
         self.state.receipts.for_each_active(|rec| {
             if pushed >= limit {
@@ -203,6 +210,7 @@ impl ExtendedQueryProvider<'_> {
             pushed += 1;
             true
         });
+
         if pushed == 0 {
             push_audit(
                 out,
@@ -217,6 +225,7 @@ impl ExtendedQueryProvider<'_> {
         Ok(())
     }
 
+    /// List registered driver cluster entries with optional cluster filtering.
     fn query_drv_list(
         &self,
         ctx: &QueryContext<'_>,
@@ -230,6 +239,7 @@ impl ExtendedQueryProvider<'_> {
             None | Some(0) => None,
             Some(idx) => DriverClassCluster::from_u8((idx - 1) as u8),
         };
+
         out.reset_with_packed_columns(b"DRIVER REGISTRY", DRV_COLS);
         for ent in self.state.drv_registry.active_slice() {
             if let Some(cf) = cluster_filter
@@ -250,6 +260,7 @@ impl ExtendedQueryProvider<'_> {
         Ok(())
     }
 
+    /// Inspect a single live hardware inventory record by `device_uid`.
     fn query_dev_inspect(
         &self,
         ctx: &QueryContext<'_>,

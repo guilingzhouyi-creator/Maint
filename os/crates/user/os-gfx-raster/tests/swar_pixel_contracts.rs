@@ -1,9 +1,11 @@
 //! Bit-exactness contracts for zero-`unsafe` 64-bit SWAR pixel & cell operators (`os-gfx-raster`).
 
+use os_abi::display_abi::DirtyRect;
 use os_gfx_raster::{
-    SCROLL_FADE_7STOP_Q8, blend_argb32_pair_swar, blend_argb32_row_solid_swar,
+    SCROLL_FADE_7STOP_Q8, WallpaperVariant, blend_argb32_pair_swar, blend_argb32_row_solid_swar,
     blend_argb32_row_swar, blend_argb32_scalar, box_blur_horizontal_u32, diff_u32_span_swar,
-    dim_scanline_50pct_swar, fade_scanline_7stop_swar,
+    dim_scanline_50pct_swar, draw_silk_wallpaper_band, draw_silk_wallpaper_band_clipped,
+    fade_scanline_7stop_swar,
 };
 
 #[test]
@@ -72,6 +74,115 @@ fn swar_dim_50pct_fade_7stop_box_blur_and_dirty_span_work() {
     b[1] = 99;
     b[6] = 88;
     assert_eq!(diff_u32_span_swar(&a, &b), Some((1, 6)));
+
+    // Split interior/edge box blur must match naive clamped sliding-window reference bit-for-bit.
+    for len in [1usize, 2, 4, 7, 8, 16, 17, 63, 128] {
+        let src_v: Vec<u32> = (0..len)
+            .map(|i| (((i * 53) & 0xFF) << 16 | ((i * 29) & 0xFF) << 8 | ((i * 97) & 0xFF)) as u32)
+            .collect();
+        for shift in 0u8..=4 {
+            let mut got = vec![0u32; len];
+            box_blur_horizontal_u32(&src_v, &mut got, shift);
+            let mut exp = vec![0u32; len];
+            if shift == 0 {
+                exp.copy_from_slice(&src_v);
+            } else {
+                let win = 1usize << shift;
+                let half = win >> 1;
+                for (x, out) in exp.iter_mut().enumerate() {
+                    let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                    for j in 0..win {
+                        let p = src_v[(x + j).saturating_sub(half).min(len - 1)];
+                        sr += (p >> 16) & 0xFF;
+                        sg += (p >> 8) & 0xFF;
+                        sb += p & 0xFF;
+                    }
+                    *out = ((sr >> shift) << 16) | ((sg >> shift) << 8) | (sb >> shift);
+                }
+            }
+            assert_eq!(got, exp, "box_blur mismatch len={len} shift={shift}");
+        }
+    }
+}
+
+#[test]
+fn clipped_silk_wallpaper_matches_full_band_bit_for_bit() {
+    let (w, h, band_h) = (1280u16, 720u16, 64u16);
+    let stride = usize::from(w);
+    let canvas = DirtyRect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+    let clips = [
+        DirtyRect {
+            x: 612,
+            y: 440,
+            width: 32,
+            height: 32,
+        },
+        DirtyRect {
+            x: 8,
+            y: 540,
+            width: 240,
+            height: 128,
+        },
+        DirtyRect {
+            x: 0,
+            y: 664,
+            width: w,
+            height: 56,
+        },
+    ];
+    for clip in clips {
+        let band_y = (clip.y / band_h) * band_h;
+        let bh = band_h.min(h - band_y);
+        let mut full = vec![0u32; stride * usize::from(bh)];
+        let mut partial = vec![0xDEAD_BEEFu32; stride * usize::from(bh)];
+        draw_silk_wallpaper_band(
+            &mut full,
+            stride,
+            band_y,
+            bh,
+            canvas,
+            0,
+            WallpaperVariant::Wide,
+            0,
+        );
+        draw_silk_wallpaper_band_clipped(
+            &mut partial,
+            stride,
+            band_y,
+            bh,
+            canvas,
+            clip,
+            0,
+            WallpaperVariant::Wide,
+            0,
+        );
+        let y0 = usize::from(clip.y.max(band_y));
+        let y1 = usize::from(clip.bottom().min(u32::from(band_y + bh)) as u16);
+        let x0 = usize::from(clip.x);
+        let x1 = usize::from(clip.right().min(u32::from(w)) as u16);
+        for y in y0..y1 {
+            let row = (y - usize::from(band_y)) * stride;
+            assert_eq!(&partial[row + x0..row + x1], &full[row + x0..row + x1]);
+            if x0 > 0 {
+                assert_eq!(
+                    partial[row], 0xDEAD_BEEF,
+                    "must not touch pixels left of clip"
+                );
+            }
+            if x1 < stride {
+                assert_eq!(
+                    partial[row + stride - 1],
+                    0xDEAD_BEEF,
+                    "must not touch pixels right of clip"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -160,5 +271,71 @@ fn bench_swar_vs_scalar_controlled_trials() {
     println!(
         "SWAR diff_u32_span (160 cells): scalar={cs_med:.1}ns [{cs_min:.1}..{cs_max:.1}] swar={cw_med:.1}ns [{cw_min:.1}..{cw_max:.1}] speedup={:.2}x",
         cs_med / cw_med
+    );
+
+    let mut solid_row = vec![0x0024_3658u32; 1280];
+    let (sb_med, sb_min, sb_max) = measure(20_000, || {
+        blend_argb32_row_solid_swar(black_box(&mut solid_row), 0x00CA_B0FD, 192);
+        black_box(solid_row[0]);
+    });
+    println!(
+        "SWAR blend_argb32_solid (1280px, hoisted): median={sb_med:.1}ns [{sb_min:.1}..{sb_max:.1}]"
+    );
+
+    let blur_src: Vec<u32> = (0..1280).map(|i| ((i * 37) & 0xFF_FFFF) as u32).collect();
+    let mut blur_dst = vec![0u32; 1280];
+    let (bl_med, bl_min, bl_max) = measure(10_000, || {
+        box_blur_horizontal_u32(black_box(&blur_src), black_box(&mut blur_dst), 3);
+        black_box(blur_dst[640]);
+    });
+    println!(
+        "SWAR box_blur_horizontal (1280px, win=8): median={bl_med:.1}ns [{bl_min:.1}..{bl_max:.1}]"
+    );
+
+    // Controlled A/B: full-band (1280x64) vs clipped cursor dirty-rect (32x32) silk wallpaper.
+    let mut surf_full = vec![0u32; 1280 * 64];
+    let mut surf_clip = vec![0u32; 1280 * 64];
+    let canvas = DirtyRect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    let cursor_clip = DirtyRect {
+        x: 612,
+        y: 448,
+        width: 32,
+        height: 32,
+    };
+    let (wf_med, wf_min, wf_max) = measure(200, || {
+        draw_silk_wallpaper_band(
+            black_box(&mut surf_full),
+            1280,
+            448,
+            64,
+            canvas,
+            0,
+            WallpaperVariant::Wide,
+            0,
+        );
+        black_box(surf_full[612]);
+    });
+    let (wc_med, wc_min, wc_max) = measure(2_000, || {
+        draw_silk_wallpaper_band_clipped(
+            black_box(&mut surf_clip),
+            1280,
+            448,
+            64,
+            canvas,
+            cursor_clip,
+            0,
+            WallpaperVariant::Wide,
+            0,
+        );
+        black_box(surf_clip[612]);
+    });
+    println!(
+        "Wallpaper dirty-clip (1280x64 -> 32x32): full={wf_med:.1}ns [{wf_min:.1}..{wf_max:.1}] clipped={wc_med:.1}ns [{wc_min:.1}..{wc_max:.1}] speedup={:.2}x",
+        wf_med / wc_med
     );
 }

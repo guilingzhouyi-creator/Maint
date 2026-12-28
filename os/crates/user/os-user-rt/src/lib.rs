@@ -16,6 +16,19 @@ mod portal_views;
 pub mod storage;
 pub mod syscall;
 
+/// Emit the canonical bare-metal `#[panic_handler]` for CPL3 GateOS ELF64 binaries.
+/// Exits cleanly through `sys_exit_console(KERN_USER_EXIT_PORTAL_ERR)` with zero panic formatting.
+#[macro_export]
+macro_rules! define_baremetal_panic_handler {
+    () => {
+        #[cfg(target_os = "none")]
+        #[panic_handler]
+        fn panic_halt(_info: &core::panic::PanicInfo<'_>) -> ! {
+            $crate::sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR)
+        }
+    };
+}
+
 /// Ring 2-safe CPL3 syscall wrappers (`0` Ring 1 broker symbols).
 pub mod sys {
     pub use crate::syscall::{

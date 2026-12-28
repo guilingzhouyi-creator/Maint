@@ -88,6 +88,7 @@ pub fn blend_argb32_row_swar(dst: &mut [u32], src: &[u32], alpha_q8: u8) {
 }
 
 /// Blend a uniform solid color over `dst` in-place using 2-pixel 64-bit SWAR (for tint/fade masks).
+/// Hoists loop-invariant `src * alpha` channel products outside the 2-pixel loop (50% fewer muls).
 #[cfg_attr(target_os = "none", inline(never))]
 pub fn blend_argb32_row_solid_swar(dst: &mut [u32], color: u32, alpha_q8: u8) {
     let n = dst.len();
@@ -99,17 +100,45 @@ pub fn blend_argb32_row_solid_swar(dst: &mut [u32], color: u32, alpha_q8: u8) {
         dst.fill(c);
         return;
     }
+    let a = u64::from(alpha_q8);
+    let inv = 256u64 - a;
     let c2 = pack_px2(c, c);
-    let mut i = 0usize;
-    while i + 1 < n {
-        let d2 = pack_px2(dst[i], dst[i + 1]);
-        let (o0, o1) = unpack_px2(blend_argb32_pair_swar(d2, c2, alpha_q8));
-        dst[i] = o0;
-        dst[i + 1] = o1;
-        i += 2;
+    let s_rb_a = (c2 & RB_MASK_64).wrapping_mul(a);
+    let s_g_a = ((c2 & G_MASK_64) >> 8).wrapping_mul(a);
+    #[cfg(not(target_os = "none"))]
+    {
+        let (chunks, rem) = dst.as_chunks_mut::<2>();
+        for [p0, p1] in chunks {
+            let d2 = pack_px2(*p0, *p1);
+            let d_rb = d2 & RB_MASK_64;
+            let rb = ((s_rb_a.wrapping_add(d_rb.wrapping_mul(inv))) >> 8) & RB_MASK_64;
+            let d_g = (d2 & G_MASK_64) >> 8;
+            let g = (s_g_a.wrapping_add(d_g.wrapping_mul(inv))) & G_MASK_64;
+            let (o0, o1) = unpack_px2(rb | g);
+            *p0 = o0;
+            *p1 = o1;
+        }
+        if let Some(tail) = rem.first_mut() {
+            *tail = blend_argb32_scalar(*tail, c, alpha_q8);
+        }
     }
-    if i < n {
-        dst[i] = blend_argb32_scalar(dst[i], c, alpha_q8);
+    #[cfg(target_os = "none")]
+    {
+        let mut i = 0usize;
+        while i + 1 < n {
+            let d2 = pack_px2(dst[i], dst[i + 1]);
+            let d_rb = d2 & RB_MASK_64;
+            let rb = ((s_rb_a.wrapping_add(d_rb.wrapping_mul(inv))) >> 8) & RB_MASK_64;
+            let d_g = (d2 & G_MASK_64) >> 8;
+            let g = (s_g_a.wrapping_add(d_g.wrapping_mul(inv))) & G_MASK_64;
+            let (o0, o1) = unpack_px2(rb | g);
+            dst[i] = o0;
+            dst[i + 1] = o1;
+            i += 2;
+        }
+        if i < n {
+            dst[i] = blend_argb32_scalar(dst[i], c, alpha_q8);
+        }
     }
 }
 
@@ -158,12 +187,57 @@ pub fn box_blur_horizontal_u32(src: &[u32], dst: &mut [u32], radius_shift: u8) {
         srb += p & 0x00FF_00FF;
         sg += (p >> 8) & 0xFF;
     }
-    for (x, out) in dst[..n].iter_mut().enumerate() {
-        *out = (((srb >> k) & 0x00FF_00FF) | ((sg >> k) << 8)) & 0x00FF_FFFF;
-        let po = src[x.saturating_sub(half)];
-        let pi = src[(x + win - half).min(n - 1)];
-        srb = srb + (pi & 0x00FF_00FF) - (po & 0x00FF_00FF);
-        sg = sg + ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
+    #[cfg(target_os = "none")]
+    {
+        for (x, out) in dst[..n].iter_mut().enumerate() {
+            *out = (((srb >> k) & 0x00FF_00FF) | ((sg >> k) << 8)) & 0x00FF_FFFF;
+            let po = src[x.saturating_sub(half)];
+            let pi = src[(x + half).min(n - 1)];
+            srb = srb + (pi & 0x00FF_00FF) - (po & 0x00FF_00FF);
+            sg = sg + ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    if n <= win {
+        for (x, out) in dst[..n].iter_mut().enumerate() {
+            *out = (((srb >> k) & 0x00FF_00FF) | ((sg >> k) << 8)) & 0x00FF_FFFF;
+            let po = src[x.saturating_sub(half)];
+            let pi = src[(x + half).min(n - 1)];
+            srb = srb + (pi & 0x00FF_00FF) - (po & 0x00FF_00FF);
+            sg = sg + ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
+        }
+        return;
+    }
+    // Left clamped edge `[0..half)`.
+    #[cfg(not(target_os = "none"))]
+    {
+        let p_first = src[0];
+        let p_first_rb = p_first & 0x00FF_00FF;
+        let p_first_g = (p_first >> 8) & 0xFF;
+        for (out, &pi) in dst[..half].iter_mut().zip(&src[half..win]) {
+            *out = (((srb >> k) & 0x00FF_00FF) | ((sg >> k) << 8)) & 0x00FF_FFFF;
+            srb = srb + (pi & 0x00FF_00FF) - p_first_rb;
+            sg = sg + ((pi >> 8) & 0xFF) - p_first_g;
+        }
+        // Branchless interior `[half..n - half)` (0 clamping branches, 0 bounds checks).
+        for ((out, &po), &pi) in dst[half..n - half]
+            .iter_mut()
+            .zip(&src[..n - win])
+            .zip(&src[win..n])
+        {
+            *out = (((srb >> k) & 0x00FF_00FF) | ((sg >> k) << 8)) & 0x00FF_FFFF;
+            srb = srb + (pi & 0x00FF_00FF) - (po & 0x00FF_00FF);
+            sg = sg + ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
+        }
+        // Right clamped edge `[n - half..n)`.
+        let p_last = src[n - 1];
+        let p_last_rb = p_last & 0x00FF_00FF;
+        let p_last_g = (p_last >> 8) & 0xFF;
+        for (out, &po) in dst[n - half..n].iter_mut().zip(&src[n - win..n - half]) {
+            *out = (((srb >> k) & 0x00FF_00FF) | ((sg >> k) << 8)) & 0x00FF_FFFF;
+            srb = srb + p_last_rb - (po & 0x00FF_00FF);
+            sg = sg + p_last_g - ((po >> 8) & 0xFF);
+        }
     }
 }
 
@@ -173,26 +247,28 @@ pub fn diff_u32_span_swar(a: &[u32], b: &[u32]) -> Option<(usize, usize)> {
     let n = a.len().min(b.len());
     let mut first = usize::MAX;
     let mut last = 0usize;
-    let mut i = 0usize;
-    while i + 1 < n {
-        let pa = pack_px2(a[i], a[i + 1]);
-        let pb = pack_px2(b[i], b[i + 1]);
-        let x = pa ^ pb;
+    let (a_chunks, a_rem) = a[..n].as_chunks::<2>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<2>();
+    for (pair_idx, (&[a0, a1], &[b0, b1])) in a_chunks.iter().zip(b_chunks.iter()).enumerate() {
+        let x = pack_px2(a0, a1) ^ pack_px2(b0, b1);
         if x != 0 {
+            let base = pair_idx << 1;
             if (x & 0xFFFF_FFFF) != 0 {
-                first = first.min(i);
-                last = i;
+                first = first.min(base);
+                last = base;
             }
             if (x >> 32) != 0 {
-                first = first.min(i + 1);
-                last = i + 1;
+                first = first.min(base + 1);
+                last = base + 1;
             }
         }
-        i += 2;
     }
-    if i < n && a[i] != b[i] {
-        first = first.min(i);
-        last = i;
+    if let (Some(&la), Some(&lb)) = (a_rem.first(), b_rem.first())
+        && la != lb
+    {
+        let idx = n - 1;
+        first = first.min(idx);
+        last = idx;
     }
     (first <= last).then_some((first, last))
 }

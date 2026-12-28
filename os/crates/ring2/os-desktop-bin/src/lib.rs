@@ -229,6 +229,7 @@ impl Ring2AppCore for DesktopShellApp {
         hdr: ConsoleShmPortalHeader,
         regions: &Ring2PortalRegions<'_>,
     ) -> Result<(), KernelErrorCode> {
+        *self = Self::ZERO;
         let fb_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
         let fb_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;
         let vp = regions.mailbox.read_viewport();
@@ -236,21 +237,29 @@ impl Ring2AppCore for DesktopShellApp {
         self.theme_preset_id = hdr.theme_preset_id;
         self.bottom_bar_visible = true;
         self.focused = vp.win_flags == 0 || (vp.win_flags & MAILBOX_WIN_FLAG_FOCUSED) != 0;
-        self.quick_menu_open = false;
-        self.menu_selected = 0;
-        self.active_console_count = 0;
-        self.needs_backdrop_flush = false;
-        self.dirty_set.clear();
-        self.pending_actions.clear();
         let sh = regions.mailbox.read_shell_state();
         self.hw_cursor_active = sh.hw_cursor_active;
         self.shell_menu_epoch = sh.menu_state_epoch;
-        self.next_req_seq = 0;
         let cat = regions.catalog;
-        let lookup = |d, op| cat.lookup_by_id(d, op).map_or(0, |e| e.schema_fingerprint);
-        self.fp_launch_console = lookup(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE);
-        self.fp_leave_desktop = lookup(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP);
-        self.fp_power_halt = lookup(DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT);
+        let ops = [
+            (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE),
+            (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP),
+            (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT),
+        ];
+        let mut fps = [0u64; 3];
+        let mut i = 0usize;
+        while i < 3 {
+            let (d, op) = ops[i];
+            if let Some(e) = cat.lookup_by_id(d, op) {
+                fps[i] = e.schema_fingerprint;
+            }
+            i += 1;
+        }
+        [
+            self.fp_launch_console,
+            self.fp_leave_desktop,
+            self.fp_power_halt,
+        ] = fps;
         self.recompute_layout();
         Ok(())
     }

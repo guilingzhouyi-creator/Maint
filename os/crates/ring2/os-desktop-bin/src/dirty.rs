@@ -131,18 +131,20 @@ impl<const N: usize> DirtyRectSet<N> {
         (min_y0 < max_y1).then(|| (min_y0, band_h.min(max_y1 - min_y0)))
     }
 
-    /// Clip active dirty rectangles against `[0..fb_w, band_y0..band_y0+band_h)` into `out`.
+    /// Clip active dirty rectangles against `[0..fb_w, band_y0..band_y0+band_h)` into `out`
+    /// and return `(written_count, band_clip_rect)`.
     #[cfg_attr(target_os = "none", inline(never))]
-    pub fn collect_band_rects(
+    pub fn collect_band_rects_with_clip(
         &self,
         band_y0: u16,
         band_h: u16,
         fb_w: u16,
         out: &mut [DirtyRect],
-    ) -> usize {
+    ) -> (usize, DirtyRect) {
         let len = usize::from(self.len).min(N);
         let band_y1 = band_y0.saturating_add(band_h);
         let mut written = 0usize;
+        let (mut min_x, mut max_x) = (fb_w, 0u16);
         let mut i = 0usize;
         while i < len && written < out.len() {
             let r = self.rects[i];
@@ -157,11 +159,36 @@ impl<const N: usize> DirtyRectSet<N> {
                     width: x1 - x0,
                     height: y1 - y0,
                 };
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
                 written += 1;
             }
             i += 1;
         }
-        written
+        let clip = DirtyRect {
+            x: if written > 0 { min_x } else { 0 },
+            y: band_y0,
+            width: if written > 0 {
+                max_x.saturating_sub(min_x)
+            } else {
+                fb_w
+            },
+            height: band_h,
+        };
+        (written, clip)
+    }
+
+    /// Clip active dirty rectangles against `[0..fb_w, band_y0..band_y0+band_h)` into `out`.
+    #[inline]
+    pub fn collect_band_rects(
+        &self,
+        band_y0: u16,
+        band_h: u16,
+        fb_w: u16,
+        out: &mut [DirtyRect],
+    ) -> usize {
+        self.collect_band_rects_with_clip(band_y0, band_h, fb_w, out)
+            .0
     }
 }
 

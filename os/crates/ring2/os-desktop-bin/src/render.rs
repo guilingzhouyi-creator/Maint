@@ -7,7 +7,7 @@ use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_gfx_raster::{
     OpticalIconKind, WallpaperVariant, blend_argb32_row_solid_swar, draw_ascii_bytes_scaled_band,
-    draw_optical_icon_band, draw_silk_wallpaper_band, fill_rect_band, stroke_rect_band,
+    draw_optical_icon_band, draw_silk_wallpaper_band_clipped, fill_rect_band, stroke_rect_band,
     theme_tokens_by_id,
 };
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
@@ -146,6 +146,11 @@ pub(crate) fn blend_ctx(ctx: &mut FrameBandContext<'_>, r: DirtyRect, px: u32, p
     }
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
+fn enc_px(rgb: u32, pf: u16) -> u32 {
+    encode_pixel(rgb, pf)
+}
+
 /// Rasterize empty proportional silk-arc canvas + optional zero-telemetry bottom bar + 3-item `Win+X` menu.
 pub(crate) fn rasterize_desktop_band(
     view: &DesktopShellApp,
@@ -160,12 +165,19 @@ pub(crate) fn rasterize_desktop_band(
     );
     let is_hc = tid == ConsoleThemePreset::HighContrast as u16;
     let tok = theme_tokens_by_id(tid);
-    draw_silk_wallpaper_band(
+    let (partial, band_clip) = view.dirty_set.collect_band_rects_with_clip(
+        ctx.band_y_origin,
+        ctx.band_height_px,
+        ctx.fb_width,
+        ctx.out_rects,
+    );
+    draw_silk_wallpaper_band_clipped(
         ctx.surface,
         ctx.fb_stride,
         ctx.band_y_origin,
         ctx.band_height_px,
         view.layout.canvas_rect,
+        band_clip,
         tid,
         WallpaperVariant::resolve(ctx.fb_width, tid, is_locked, false),
         ctx.pixel_format,
@@ -178,15 +190,15 @@ pub(crate) fn rasterize_desktop_band(
         ((u32::from(app.spec.opacity_permille.clamp(500, 1000)) * 261) >> 10).min(255) as u8
     };
     let p = DesktopPx {
-        bar: encode_pixel(tok.surface0, pf),
-        menu: encode_pixel(tok.surface2, pf),
-        sel: encode_pixel(tok.surface3, pf),
-        border: encode_pixel(tok.border_blur, pf),
-        accent: encode_pixel(tok.accent, pf),
-        fg: encode_pixel(tok.fg_primary, pf),
+        bar: enc_px(tok.surface0, pf),
+        menu: enc_px(tok.surface2, pf),
+        sel: enc_px(tok.surface3, pf),
+        border: enc_px(tok.border_blur, pf),
+        accent: enc_px(tok.accent, pf),
+        fg: enc_px(tok.fg_primary, pf),
         alpha_q8,
     };
-    let cursor_outline = encode_pixel(0x050810, pf);
+    let cursor_outline = enc_px(0x050810, pf);
 
     if view.bottom_bar_visible && !view.layout.bottom_bar_rect.is_empty() {
         draw_bottom_bar_band(view, ctx, s, &p);
@@ -223,21 +235,10 @@ pub(crate) fn rasterize_desktop_band(
     if ctx.out_rects.is_empty() {
         return 0;
     }
-    let partial = view.dirty_set.collect_band_rects(
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        ctx.fb_width,
-        ctx.out_rects,
-    );
     if partial > 0 {
         return partial;
     }
-    ctx.out_rects[0] = DirtyRect {
-        x: 0,
-        y: ctx.band_y_origin,
-        width: ctx.fb_width,
-        height: ctx.band_height_px,
-    };
+    ctx.out_rects[0] = band_clip;
     1
 }
 

@@ -313,7 +313,19 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
             OP_PROCMGR_MEM_MONITOR => self.handle_mem_monitor(ctx, out)?,
             OP_COMPOSITOR_STATS => {
                 let comp = st.compositor.snapshot_stats();
-                let fp = &st.frame_pacer;
+                let compd_live = st.compd_cutover.is_active_new_writer();
+                let active_layers = if compd_live {
+                    u64::from(st.compd_digest[0] & 0xFFFF)
+                } else {
+                    u64::from(comp.active_layers)
+                };
+                let frames_submitted = u64::from(st.compd_digest[2]);
+                let frames_presented = if compd_live {
+                    frames_submitted
+                } else {
+                    st.hot.observed_l0_frames
+                };
+                let buffers_released = u64::from(st.compd_digest[3]);
                 reset_kv_table(out, "RENDER COMPOSITOR TELEMETRY");
                 push_kv_u64_packed(
                     out,
@@ -323,12 +335,12 @@ impl QueryProviderPort for LiveTelemetryQueryProvider<'_> {
                         comp.frames_committed,
                         comp.direct_blit_hits,
                         comp.approval_occlusions,
-                        u64::from(comp.active_layers),
-                        fp.frames_submitted(),
-                        fp.frames_flush_acked(),
-                        fp.frames_presented(),
-                        fp.buffers_released(),
-                        fp.deadline_misses(),
+                        active_layers,
+                        frames_submitted,
+                        st.hot.observed_l0_frames,
+                        frames_presented,
+                        buffers_released,
+                        0,
                     ],
                 );
             }

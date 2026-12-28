@@ -397,7 +397,7 @@ fn surface_lease_sync_slot_excludes_ring1_l2_modal_pixels_from_ring2_blits() {
     };
     assert!(l0_lease.push_occluder(modal_card));
     let ep = slot.publish_leases(&[l0_lease], true);
-    assert_eq!(ep, 1);
+    assert_eq!(ep, 2);
     assert!(slot.is_trusted_modal_active());
     assert!(!slot.is_watchdog_rerender_acked());
     slot.mark_watchdog_rerender_acked();
@@ -407,7 +407,14 @@ fn surface_lease_sync_slot_excludes_ring1_l2_modal_pixels_from_ring2_blits() {
     // fullscreen Ring 2 blit (`pid = 2`).
     let mut snap = [SurfaceLease::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS];
     let (snap_ep, count, modal) = slot.read_snapshot(&mut snap);
-    assert_eq!((snap_ep, count, modal), (1, 1, true));
+    assert_eq!((snap_ep, count, modal), (2, 1, true));
+    // Odd in-flight seqlock epoch MUST be rejected fail-closed (`(0, 0, modal)`), never returning torn leases.
+    slot.begin_lease_write();
+    let mut torn_snap = [l0_lease; SURFACE_LEASE_SYNC_MAX_SLOTS];
+    let (torn_ep, torn_count, _) = slot.read_snapshot(&mut torn_snap);
+    assert_eq!((torn_ep, torn_count), (0, 0));
+    let ep2 = slot.commit_published_leases(1, true);
+    assert_eq!(ep2, 4);
     let mut table = SurfaceLeaseTable::<8>::new();
     table.replace_all(&snap[..count]);
 

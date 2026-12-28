@@ -27,6 +27,23 @@ pub fn blit_dirty_rect_band_slice(
     if ry < band_y_origin {
         return Err(KernelErrorCode::Overrun);
     }
+    if rx == 0 && rw == dst_stride_px && dst_stride_px == src_stride_px {
+        let total = rw.checked_mul(rh).ok_or(KernelErrorCode::InvalidLength)?;
+        let src_off = (ry - band_y_origin)
+            .checked_mul(src_stride_px)
+            .ok_or(KernelErrorCode::InvalidLength)?;
+        let dst_off = ry
+            .checked_mul(dst_stride_px)
+            .ok_or(KernelErrorCode::InvalidLength)?;
+        let src_span = src_pixels
+            .get(src_off..src_off + total)
+            .ok_or(KernelErrorCode::Overrun)?;
+        let dst_span = dst_pixels
+            .get_mut(dst_off..dst_off + total)
+            .ok_or(KernelErrorCode::Overrun)?;
+        dst_span.copy_from_slice(src_span);
+        return Ok(total);
+    }
     let mut pixels_written = 0usize;
     for row in 0..rh {
         let y = ry + row;
@@ -151,16 +168,22 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
     if last_dst > dst_len_bytes / 4 || last_src > src_pixels.len() {
         return Err(KernelErrorCode::Overrun);
     }
+    let (rows, row_px) =
+        if rx == 0 && src_x == 0 && rw == dst_stride_px && dst_stride_px == src_stride_px {
+            (1usize, rw * rh)
+        } else {
+            (rh, rw)
+        };
     let mut src_off = src_y0 * src_stride_px + src_x;
     let mut dst_off = ry * dst_stride_px + rx;
-    for _ in 0..rh {
+    for _ in 0..rows {
         // SAFETY: Endpoint bounds for row `rh - 1` were checked above; every row
-        // `src_off..src_off+rw` and `dst_off..dst_off+rw` is in-bounds and disjoint WB -> PAT-WC.
+        // (or single contiguous full-width span) is in-bounds and disjoint WB -> PAT-WC.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 src_pixels.as_ptr().add(src_off),
                 (dst_fb_va as *mut u32).add(dst_off),
-                rw,
+                row_px,
             );
         }
         src_off += src_stride_px;

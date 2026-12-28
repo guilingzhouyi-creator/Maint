@@ -130,15 +130,16 @@ pub const KERN_DRV_BLK_BAR_VA: u64 = 0x0000_0080_00A0_0000;
 pub const KERN_DRV_BLK_DMA_VA: u64 = 0x0000_0080_00B0_0000;
 
 /// Lower-half isolated CPL3 input driver layout (`\EFI\OS\INPUTDRV.ELF`, `CR3 #5 / ASID=5`).
-pub const KERN_DRV_INPUT_BASE_VA: u64 = 0x0000_0080_00C0_0000;
+/// Disjoint from `BLKDRV` (`0x70..0x7F`/`0x90..0xBF`), `SystemDaemon` (`0xA0..0xDF`), and `GPUDRV` (`0xE0..0xFF`).
+pub const KERN_DRV_INPUT_BASE_VA: u64 = 0x0000_0080_0080_0000;
 pub const KERN_DRV_INPUT_MAX_IMAGE_BYTES: usize = 128 * 1024;
-pub const KERN_DRV_INPUT_STACK_GUARD_VA: u64 = 0x0000_0080_00C4_0000;
-pub const KERN_DRV_INPUT_STACK_BASE_VA: u64 = 0x0000_0080_00C4_1000;
+pub const KERN_DRV_INPUT_STACK_GUARD_VA: u64 = 0x0000_0080_0084_0000;
+pub const KERN_DRV_INPUT_STACK_BASE_VA: u64 = 0x0000_0080_0084_1000;
 pub const KERN_DRV_INPUT_STACK_PAGES: usize = 4;
 pub const KERN_DRV_INPUT_STACK_TOP_VA: u64 =
     KERN_DRV_INPUT_STACK_BASE_VA + (KERN_DRV_INPUT_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
 /// Dedicated 4 KiB SHM portal mapped ONLY into Ring 0/1 and `INPUTDRV.ELF` (unmapped in Ring 2).
-pub const KERN_DRV_INPUT_SHM_VA: u64 = 0x0000_0080_00D0_0000;
+pub const KERN_DRV_INPUT_SHM_VA: u64 = 0x0000_0080_0088_0000;
 
 /// Lower-half isolated CPL3 GPU/Accel driver layout (`\EFI\OS\GPUDRV.ELF`, `CR3 #6 / ASID=6`).
 pub const KERN_DRV_GPU_BASE_VA: u64 = 0x0000_0080_00E0_0000;

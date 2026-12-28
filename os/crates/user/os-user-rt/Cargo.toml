@@ -10,7 +10,7 @@ description = "Audited CPL3 user-space SYSCALL thin wrapper and zero-copy Consol
 workspace = true
 
 [features]
-default = ["dev-mode"]
+default = []
 # Ring 1 governance broker APIs (`Ring1PortalView` + broker syscalls); strictly forbidden in Ring 2.
 ring1-broker = []
 # Least-privilege isolated storage daemon (`os-storaged-bin`) access to `BlkDrvPortal` + `DriverGrantBind`.

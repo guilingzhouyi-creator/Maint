@@ -5,12 +5,6 @@
 use core::ffi::c_void;
 
 use os_abi::blkdrv_shm::{BLKDRV_SHM_BYTES, BlkDrvPortal};
-use os_abi::boot_image_catalog::{
-    ABI_EXT_CATALOG_MAGIC, BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP,
-    BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED, BootImageEntry, EXT_CATALOG_ENTRY_STRIDE,
-    EXT_CATALOG_HEADER_BYTES, EXT_CATALOG_PROTO_V1, ExternalBootCatalogHeader,
-};
-use os_abi::codec::crc32c_update;
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_DESKTOP_SHELL,
@@ -25,11 +19,12 @@ use os_abi::operation_abi::ProcessRealm;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_boot_uefi::{
     PageFrameSink, PageTableBuilder, parse_and_validate_blkdrv_elf64,
-    parse_and_validate_daemon_elf64, parse_and_validate_sysd_elf64, parse_and_validate_user_elf64,
+    parse_and_validate_sysd_elf64, parse_and_validate_user_elf64,
 };
 
 pub(crate) use super::uefi_cpl3_iso::map_parsed_elf_segments;
 use super::uefi_cpl3_iso::{Cpl3BuildCtx, Cpl3ImageLayout, build_isolated_cpl3_desc};
+use super::uefi_ext_catalog::stage_external_boot_catalog;
 use super::uefi_fs::{EfiBootServices, alloc_zeroed_pages, free_pages, read_esp_file};
 
 /// Result of staging optional Ring 1 `SYSD.ELF`, initial Ring 2 (`CONSOLE.ELF` or `DESKTOP.ELF`),
@@ -60,19 +55,61 @@ impl Drop for EspPagesGuard {
 ///
 /// # Safety
 /// Must be called before `ExitBootServices` after higher-half kernel/ACPI/FB mappings exist.
-struct LoadedEspElf {
+pub(crate) struct LoadedEspElf {
     phys: u64,
     len: usize,
-    parsed: os_boot_uefi::Elf64ParsedImage,
+    pub(crate) parsed: os_boot_uefi::Elf64ParsedImage,
     _guard: EspPagesGuard,
 }
 
 impl LoadedEspElf {
     #[inline]
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: `read_esp_file` populated `self.len` readable bytes at `self.phys` guarded by `_guard`.
         unsafe { core::slice::from_raw_parts(self.phys as *const u8, self.len) }
     }
+}
+
+#[inline(never)]
+// ALLOW_REASON: bare-metal UEFI ESP loader passes explicit firmware handles and satisfies `REV001_UNSAFE_SAFETY`.
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: Caller invokes before `ExitBootServices` to load & validate an optional ESP ELF under `\EFI\OS\`.
+pub(crate) unsafe fn load_and_parse_esp_elf(
+    image_handle: *mut c_void,
+    bs: *mut EfiBootServices,
+    filename_ascii: &[u8],
+    max_pages: usize,
+    parse_fn: fn(&[u8]) -> Result<os_boot_uefi::Elf64ParsedImage, KernelErrorCode>,
+) -> Result<Option<LoadedEspElf>, KernelErrorCode> {
+    let mut path_u16 = [0u16; 24];
+    const PREFIX: &[u8] = b"\\EFI\\OS\\";
+    for (i, &b) in PREFIX.iter().chain(filename_ascii.iter()).enumerate() {
+        if i + 1 < path_u16.len() {
+            path_u16[i] = u16::from(b);
+        }
+    }
+    let plen = (PREFIX.len() + filename_ascii.len() + 1).min(path_u16.len());
+    let (phys, len) = match {
+        // SAFETY: Optional measured CPL3 ELF read from ESP before ExitBootServices.
+        unsafe { read_esp_file(image_handle, bs, &path_u16[..plen], max_pages) }
+    } {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let guard = EspPagesGuard {
+        bs,
+        phys,
+        pages: max_pages,
+    };
+    // SAFETY: `read_esp_file` populated `len` readable bytes at `phys`.
+    let bytes = unsafe { core::slice::from_raw_parts(phys as *const u8, len) };
+    let parsed = parse_fn(bytes)?;
+    Ok(Some(LoadedEspElf {
+        phys,
+        len,
+        parsed,
+        _guard: guard,
+    }))
 }
 
 // ALLOW_REASON: bare-metal UEFI staging helper passes explicit physical/UEFI descriptors without heap and satisfies `REV001_UNSAFE_SAFETY`.
@@ -91,49 +128,9 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
     let (dev_mode, mode_kind) = ((boot_mode & 0x80) != 0, boot_mode & 0x7F);
     let (interactive_mode, desktop_requested) = (mode_kind != 0, mode_kind == 2);
 
-    #[inline(never)]
-    // SAFETY: Caller invokes before `ExitBootServices` to load & validate an optional ESP ELF under `\EFI\OS\`.
-    unsafe fn load_and_parse(
-        image_handle: *mut c_void,
-        bs: *mut EfiBootServices,
-        filename_ascii: &[u8],
-        max_pages: usize,
-        parse_fn: fn(&[u8]) -> Result<os_boot_uefi::Elf64ParsedImage, KernelErrorCode>,
-    ) -> Result<Option<LoadedEspElf>, KernelErrorCode> {
-        let mut path_u16 = [0u16; 24];
-        const PREFIX: &[u8] = b"\\EFI\\OS\\";
-        for (i, &b) in PREFIX.iter().chain(filename_ascii.iter()).enumerate() {
-            if i + 1 < path_u16.len() {
-                path_u16[i] = u16::from(b);
-            }
-        }
-        let plen = (PREFIX.len() + filename_ascii.len() + 1).min(path_u16.len());
-        let (phys, len) = match {
-            // SAFETY: Optional measured CPL3 ELF read from ESP before ExitBootServices.
-            unsafe { read_esp_file(image_handle, bs, &path_u16[..plen], max_pages) }
-        } {
-            Ok(v) => v,
-            Err(_) => return Ok(None),
-        };
-        let guard = EspPagesGuard {
-            bs,
-            phys,
-            pages: max_pages,
-        };
-        // SAFETY: `read_esp_file` populated `len` readable bytes at `phys`.
-        let bytes = unsafe { core::slice::from_raw_parts(phys as *const u8, len) };
-        let parsed = parse_fn(bytes)?;
-        Ok(Some(LoadedEspElf {
-            phys,
-            len,
-            parsed,
-            _guard: guard,
-        }))
-    }
-
     // SAFETY: `image_handle` and `bs` are valid before ExitBootServices.
     let Some(con_elf) = (unsafe {
-        load_and_parse(
+        load_and_parse_esp_elf(
             image_handle,
             bs,
             b"CONSOLE.ELF",
@@ -152,7 +149,7 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
 
     // SAFETY: `image_handle` and `bs` are valid before ExitBootServices.
     let desk_elf = unsafe {
-        load_and_parse(
+        load_and_parse_esp_elf(
             image_handle,
             bs,
             b"DESKTOP.ELF",
@@ -164,7 +161,7 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
 
     // SAFETY: `image_handle` and `bs` are valid before ExitBootServices.
     let sysd_elf = unsafe {
-        load_and_parse(
+        load_and_parse_esp_elf(
             image_handle,
             bs,
             b"SYSD.ELF",
@@ -175,7 +172,7 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
 
     // SAFETY: `image_handle` and `bs` are valid before ExitBootServices.
     let blk_elf = unsafe {
-        load_and_parse(
+        load_and_parse_esp_elf(
             image_handle,
             bs,
             b"BLKDRV.ELF",
@@ -421,134 +418,17 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
         None
     };
 
-    // Stage pre-verified zero-copy RO/RX segment templates into HHDM and publish the single
-    // canonical CRC32C-sealed external read-only boot catalog (`GEX2`, >4 entries).
-    let mut ext_entries = [BootImageEntry::EMPTY; 8];
-    let mut ext_count = 0usize;
-    // SAFETY: `bs` is valid before `ExitBootServices`.
-    ext_entries[ext_count] = unsafe {
-        stage_template_image(
+    // SAFETY: `image_handle` and `bs` are valid before `ExitBootServices`.
+    let ext_catalog_phys = unsafe {
+        stage_external_boot_catalog(
+            image_handle,
             bs,
-            BOOT_IMAGE_ID_CONSOLE,
-            ProcessRealm::UserApplication,
-            DOMAIN_CONSOLE,
-            KERN_USER_CONSOLE_STACK_GUARD_VA,
-            KERN_USER_CONSOLE_STACK_PAGES as u16,
-            con_elf.bytes(),
-            &con_elf.parsed,
+            sink,
+            kernel_pml4_phys,
+            &con_elf,
+            desk_elf.as_ref(),
         )?
     };
-    ext_count += 1;
-    if let Some(ref d_elf) = desk_elf {
-        // SAFETY: `bs` is valid before `ExitBootServices`.
-        ext_entries[ext_count] = unsafe {
-            stage_template_image(
-                bs,
-                BOOT_IMAGE_ID_DESKTOP,
-                ProcessRealm::UserSession,
-                DOMAIN_CONSOLE,
-                KERN_USER_DESKTOP_STACK_GUARD_VA,
-                KERN_USER_DESKTOP_STACK_PAGES as u16,
-                d_elf.bytes(),
-                &d_elf.parsed,
-            )?
-        };
-        ext_count += 1;
-    }
-
-    const DAEMON_SPECS: [(&[u8], u16, u16, u64, usize, u16); 3] = [
-        (
-            b"LOGD.ELF",
-            BOOT_IMAGE_ID_LOGD,
-            DOMAIN_LOGD,
-            KERN_DAEMON_LOGD_STACK_GUARD_VA,
-            KERN_DAEMON_LOGD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
-            KERN_DAEMON_LOGD_STACK_PAGES as u16,
-        ),
-        (
-            b"STORAGED.ELF",
-            BOOT_IMAGE_ID_STORAGED,
-            DOMAIN_STORAGE,
-            KERN_DAEMON_STORAGED_STACK_GUARD_VA,
-            KERN_DAEMON_STORAGED_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
-            KERN_DAEMON_STORAGED_STACK_PAGES as u16,
-        ),
-        (
-            b"COMPD.ELF",
-            BOOT_IMAGE_ID_COMPD,
-            DOMAIN_COMPOSITOR,
-            KERN_DAEMON_COMPD_STACK_GUARD_VA,
-            KERN_DAEMON_COMPD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
-            KERN_DAEMON_COMPD_STACK_PAGES as u16,
-        ),
-    ];
-    for &(name_ascii, img_id, dom_id, guard_va, max_pages, stack_pages) in &DAEMON_SPECS {
-        // SAFETY: Optional Ring 1 daemon ELF read from ESP before `ExitBootServices`.
-        if let Some(d_elf) = unsafe {
-            load_and_parse(
-                image_handle,
-                bs,
-                name_ascii,
-                max_pages,
-                parse_and_validate_daemon_elf64,
-            )?
-        } {
-            // SAFETY: `bs` is valid before `ExitBootServices`.
-            let ent = unsafe {
-                stage_template_image(
-                    bs,
-                    img_id,
-                    ProcessRealm::SystemDaemon,
-                    dom_id,
-                    guard_va,
-                    stack_pages,
-                    d_elf.bytes(),
-                    &d_elf.parsed,
-                )?
-            };
-            ext_entries[ext_count] = ent;
-            ext_count += 1;
-        }
-    }
-
-    // SAFETY: Allocate 1 zeroed 4 KiB reserved page (`EFI_LOADER_DATA` -> `KERN_MEM_TYPE_FW_RESERVED`) for `GEX2`.
-    let ext_catalog_phys = unsafe { alloc_zeroed_pages(bs, 1, false)? };
-    {
-        let mut kpt = PageTableBuilder::from_existing(sink, kernel_pml4_phys);
-        kpt.ensure_hhdm_2m_range(KERN_HHDM_OFFSET, ext_catalog_phys, ABI_PAGE_BYTES as u64)?;
-    }
-    let active_bytes =
-        usize::from(EXT_CATALOG_HEADER_BYTES) + ext_count * usize::from(EXT_CATALOG_ENTRY_STRIDE);
-    // SAFETY: `ext_catalog_phys` is our exclusive zeroed 4 KiB physical page before `ExitBootServices`.
-    unsafe {
-        core::ptr::write(
-            ext_catalog_phys as *mut ExternalBootCatalogHeader,
-            ExternalBootCatalogHeader {
-                magic: ABI_EXT_CATALOG_MAGIC,
-                protocol_ver: EXT_CATALOG_PROTO_V1,
-                header_bytes: EXT_CATALOG_HEADER_BYTES,
-                entry_stride: EXT_CATALOG_ENTRY_STRIDE,
-                entry_count: ext_count as u16,
-                max_pages: 1,
-                reserved0: 0,
-                source_gen: 1,
-                total_bytes: active_bytes as u32,
-                required_caps_mask: 0,
-                optional_caps_mask: 0,
-                header_and_entries_crc32c: 0,
-                reserved1: 0,
-                reserved2: [0; 2],
-            },
-        );
-        core::ptr::copy_nonoverlapping(
-            ext_entries.as_ptr(),
-            (ext_catalog_phys + 64) as *mut BootImageEntry,
-            ext_count,
-        );
-        let ext_buf = core::slice::from_raw_parts(ext_catalog_phys as *const u8, active_bytes);
-        let crc = crc32c_update(crc32c_update(0, &ext_buf[..40]), &ext_buf[44..]);
-        core::ptr::write((ext_catalog_phys + 40) as *mut u32, crc);
-    }
 
     Ok(MultiCpl3Staged {
         sysd: sysd_desc,
@@ -557,67 +437,4 @@ pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
         ext_catalog_phys,
         desktop_active,
     })
-}
-
-// ALLOW_REASON: zero-heap UEFI boot staging passes scalar descriptors directly to avoid code duplication.
-#[allow(clippy::too_many_arguments, clippy::unnecessary_safety_comment)]
-#[inline(never)]
-// SAFETY: Caller passes valid pre-ExitBootServices `bs` pointer and verified `Elf64ParsedImage`.
-unsafe fn stage_template_image(
-    bs: *mut EfiBootServices,
-    image_id: u16,
-    realm: ProcessRealm,
-    domain_id: u16,
-    stack_guard_va: u64,
-    stack_pages: u16,
-    bytes: &[u8],
-    parsed: &os_boot_uefi::Elf64ParsedImage,
-) -> Result<BootImageEntry, KernelErrorCode> {
-    os_boot_uefi::validate_template_segments(parsed)?;
-    let mut ent = BootImageEntry {
-        image_id,
-        default_realm: realm as u8,
-        flags: 0,
-        domain_id,
-        stack_pages,
-        entry_vaddr: parsed.entry_vaddr,
-        stack_guard_va,
-        ..BootImageEntry::EMPTY
-    };
-    let hash = sha256(bytes);
-    ent.image_hash_lo = u64::from_le_bytes([
-        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
-    ]);
-    for idx in 0..parsed.load_count {
-        let seg = parsed.load_segments[idx];
-        let seg_va = seg.vaddr & !(ABI_PAGE_BYTES as u64 - 1);
-        let page_off = (seg.vaddr & (ABI_PAGE_BYTES as u64 - 1)) as usize;
-        let pages = page_off
-            .saturating_add(seg.mem_len as usize)
-            .div_ceil(ABI_PAGE_BYTES);
-        if (seg.flags & os_abi::boot_handoff::ELF_PF_W) != 0 {
-            (ent.rw_vaddr, ent.rw_pages) = (seg_va, pages as u16);
-            continue;
-        }
-        // SAFETY: Allocates immutable 4 KiB-aligned RO/RX template pages before ExitBootServices.
-        let phys = unsafe { alloc_zeroed_pages(bs, pages, false)? };
-        let flen = seg.file_len as usize;
-        if flen > 0 {
-            let foff = parsed.file_offsets[idx] as usize;
-            // SAFETY: Bounds validated by ELF64 parser.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr().add(foff),
-                    (phys as *mut u8).add(page_off),
-                    flen,
-                )
-            };
-        }
-        if (seg.flags & os_abi::boot_handoff::ELF_PF_X) != 0 {
-            (ent.rx_vaddr, ent.rx_phys, ent.rx_pages) = (seg_va, phys, pages as u16);
-        } else {
-            (ent.ro_vaddr, ent.ro_phys, ent.ro_pages) = (seg_va, phys, pages as u16);
-        }
-    }
-    Ok(ent)
 }

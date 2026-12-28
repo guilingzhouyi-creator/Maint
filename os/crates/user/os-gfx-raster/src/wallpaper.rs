@@ -98,11 +98,16 @@ const fn lerp3_q8(
     blend_argb32_scalar(c0, c1, a)
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
+fn enc_wp_px(rgb: u32, pf: u16) -> u32 {
+    encode_pixel(rgb, pf)
+}
+
 /// Rasterize the 4-layer silk-arc wallpaper clipped strictly to `[band_y, band_y + band_h)`.
 /// Guaranteed pixel-identical whether rendered in 16px/64px bands or as one full-frame call.
 // ALLOW_REASON: zero-alloc bare-metal scanline rasterizer takes explicit bounds and palette IDs.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(target_os = "none", inline(never))]
+#[inline]
 pub fn draw_silk_wallpaper_band(
     surface: &mut [u32],
     stride: usize,
@@ -113,21 +118,50 @@ pub fn draw_silk_wallpaper_band(
     variant: WallpaperVariant,
     pixel_format: u16,
 ) {
+    draw_silk_wallpaper_band_clipped(
+        surface,
+        stride,
+        band_y,
+        band_h,
+        canvas,
+        canvas,
+        theme_preset_id,
+        variant,
+        pixel_format,
+    );
+}
+
+/// Rasterize the 4-layer silk-arc wallpaper evaluated in `canvas` phase space, writing ONLY
+/// pixels inside `clip ∩ canvas ∩ [band_y, band_y + band_h)` (100% bit-identical to full-frame).
+// ALLOW_REASON: zero-alloc bare-metal scanline rasterizer takes explicit canvas/clip bounds and palette IDs.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn draw_silk_wallpaper_band_clipped(
+    surface: &mut [u32],
+    stride: usize,
+    band_y: u16,
+    band_h: u16,
+    canvas: DirtyRect,
+    clip: DirtyRect,
+    theme_preset_id: u16,
+    variant: WallpaperVariant,
+    pixel_format: u16,
+) {
     if canvas.is_empty() || stride == 0 {
         return;
     }
     let b0 = usize::from(band_y);
     let b1 = b0.saturating_add(usize::from(band_h));
-    let y0 = usize::from(canvas.y).max(b0);
-    let y1 = (canvas.bottom() as usize).min(b1);
-    let x0 = usize::from(canvas.x).min(stride);
-    let x1 = (canvas.right() as usize).min(stride);
+    let y0 = usize::from(canvas.y.max(clip.y)).max(b0);
+    let y1 = (canvas.bottom().min(clip.bottom()) as usize).min(b1);
+    let x0 = usize::from(canvas.x.max(clip.x)).min(stride);
+    let x1 = (canvas.right().min(clip.right()) as usize).min(stride);
     if y0 >= y1 || x0 >= x1 {
         return;
     }
     let tok = theme_tokens_by_id(theme_preset_id);
     if variant == WallpaperVariant::SolidOnly {
-        let solid = encode_pixel(tok.surface1, pixel_format);
+        let solid = enc_wp_px(tok.surface1, pixel_format);
         for y in y0..y1 {
             let off = (y - b0).saturating_mul(stride);
             if let Some(row) = surface.get_mut(off + x0..off + x1) {
@@ -150,12 +184,16 @@ pub fn draw_silk_wallpaper_band(
         &WALLPAPER_CLAUDE_LAYERS
     };
     let mut layers = [[0u32; 3]; 4];
-    for (dst, src) in layers.iter_mut().zip(raw_layers.iter()) {
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d = encode_pixel(s, pixel_format);
+    let mut li = 0usize;
+    while li < 4 {
+        let mut sj = 0usize;
+        while sj < 3 {
+            layers[li][sj] = enc_wp_px(raw_layers[li][sj], pixel_format);
+            sj += 1;
         }
+        li += 1;
     }
-    let calm_px = encode_pixel(tok.bg_bot, pixel_format);
+    let calm_px = enc_wp_px(tok.bg_bot, pixel_format);
     // Zero-division Q16 incremental x stepping + Q22 reciprocal curve evaluation (0 divs/pixel).
     let step_x_q16 = (1000u32 << 16) / cw;
     let start_nx_q16 = ((x0 - usize::from(canvas.x)) as u32).saturating_mul(step_x_q16);

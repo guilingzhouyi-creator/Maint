@@ -10,6 +10,8 @@ mod uefi_cpl3;
 #[cfg(target_os = "uefi")]
 mod uefi_cpl3_iso;
 #[cfg(target_os = "uefi")]
+mod uefi_ext_catalog;
+#[cfg(target_os = "uefi")]
 mod uefi_fs;
 #[cfg(target_os = "uefi")]
 mod uefi_gop;

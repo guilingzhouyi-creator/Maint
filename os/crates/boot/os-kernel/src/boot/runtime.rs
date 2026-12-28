@@ -115,9 +115,12 @@ impl<
         args: KernelSyscallArgs<'_>,
     ) -> Result<KernelSyscallResult, KernelErrorCode> {
         match args {
+            // Driver DMA and IRQ control path.
             KernelSyscallArgs::DriverDmaControl { .. } | KernelSyscallArgs::IrqAckWait { .. } => {
                 dispatch_driver_syscall(self.state, self.drivers, self.driver_arch, args)
             }
+
+            // Pre-authorized zero-hop batch submission lane.
             KernelSyscallArgs::PreAuthBatchSubmit {
                 handle,
                 sqes,
@@ -133,6 +136,8 @@ impl<
                 )?;
                 Ok(KernelSyscallResult::PreAuthBatch(summary))
             }
+
+            // Control-plane channel binding validation.
             KernelSyscallArgs::ServiceBindChannel(desc) => {
                 desc.validate()?;
                 Ok(KernelSyscallResult::ServiceChannelBound {
@@ -140,6 +145,8 @@ impl<
                     generation: desc.generation,
                 })
             }
+
+            // Virtual memory reservation, commit, and release operations.
             KernelSyscallArgs::MemCommitOp(action) => match action {
                 MemCommitAction::Reserve {
                     domain_id,
@@ -162,6 +169,8 @@ impl<
                     Ok(KernelSyscallResult::Count(freed))
                 }
             },
+
+            // Thread arena lifecycle & epoch-reclaimed reaping.
             KernelSyscallArgs::ThreadSchedOp(action) => match action {
                 ThreadSchedAction::Spawn(desc) => {
                     let handle = self.threads.spawn(desc)?;
@@ -180,12 +189,16 @@ impl<
                     Ok(KernelSyscallResult::Count(reaped as u64))
                 }
             },
+
+            // Read-only SMP hybrid core topology summary.
             KernelSyscallArgs::TopologyQuery => Ok(KernelSyscallResult::TopologySummary {
                 online_cpus: self.topology.online_mask().count_ones() as u16,
                 p_cores: self.topology.p_core_mask().count_ones() as u16,
                 e_cores: self.topology.e_core_mask().count_ones() as u16,
                 lpe_cores: self.topology.lpe_core_mask().count_ones() as u16,
             }),
+
+            // Process lifecycle spawn, bounded cascade teardown, and slot reap.
             KernelSyscallArgs::ProcLifecycleOp(action) => match action {
                 ProcLifecycleAction::Spawn(req) => {
                     req.validate()?;

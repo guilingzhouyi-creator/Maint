@@ -78,7 +78,7 @@ pub use tokens::{
 pub use viewport::{viewport_pad_x, viewport_row_y_bounds};
 pub use wallpaper::{
     WALLPAPER_RIDGE_STOPS, WALLPAPER_SILK_STOPS, WALLPAPER_SKY_STOPS, WALLPAPER_WAVE_STOPS,
-    WallpaperVariant, draw_silk_wallpaper_band,
+    WallpaperVariant, draw_silk_wallpaper_band, draw_silk_wallpaper_band_clipped,
 };
 pub use widgets::{
     BadgeKind, BadgeSpec, ButtonSpec, FocusRingSpec, ProgressBarSpec, StatusBannerSpec,

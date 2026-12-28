@@ -12,7 +12,11 @@ use os_abi::error::KernelErrorCode;
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT_U8: u8 = 1;
+const ET_EXEC: u16 = 2;
 const EM_X86_64: u16 = 62;
+const EV_CURRENT_U32: u32 = 1;
+const ELF64_EHDR_MIN_BYTES: u16 = 64;
 const PT_LOAD: u32 = 1;
 const HIGHER_HALF_MIN: u64 = KERN_HIGHER_HALF_MIN;
 
@@ -63,20 +67,31 @@ fn parse_and_validate_elf64_range(
     if raw[0..4] != ELF_MAGIC {
         return Err(KernelErrorCode::InvalidMagic);
     }
-    if raw[4] != ELFCLASS64 || raw[5] != ELFDATA2LSB {
+    if raw[4] != ELFCLASS64 || raw[5] != ELFDATA2LSB || raw[6] != EV_CURRENT_U8 {
         return Err(KernelErrorCode::UnsupportedArch);
     }
+    let e_type = read_u16_le(raw, 16);
     let machine = read_u16_le(raw, 18);
+    let e_version = read_u32_le(raw, 20);
     if machine != EM_X86_64 {
         return Err(KernelErrorCode::UnsupportedArch);
     }
     let entry_vaddr = read_u64_le(raw, 24);
     let phoff = read_u64_le(raw, 32);
+    let ehsize = read_u16_le(raw, 52);
     let phentsize = read_u16_le(raw, 54);
     let phnum = read_u16_le(raw, 56);
-    if entry_vaddr < min_vaddr || entry_vaddr >= max_vaddr || phentsize < 56 || phnum == 0 {
+    if e_type != ET_EXEC
+        || e_version != EV_CURRENT_U32
+        || ehsize < ELF64_EHDR_MIN_BYTES
+        || entry_vaddr < min_vaddr
+        || entry_vaddr >= max_vaddr
+        || phentsize < 56
+        || phnum == 0
+    {
         return Err(KernelErrorCode::InvalidField);
     }
+    let phent_bytes = usize::from(phentsize);
     let mut load_segments = [ElfSegmentDesc {
         vaddr: 0,
         mem_len: 0,
@@ -87,14 +102,19 @@ fn parse_and_validate_elf64_range(
     let mut load_count = 0usize;
 
     for idx in 0..usize::from(phnum) {
-        let Some(off_u64) = phoff.checked_add((idx as u64).saturating_mul(u64::from(phentsize)))
-        else {
+        let Some(stride_off) = (idx as u64).checked_mul(u64::from(phentsize)) else {
+            return Err(KernelErrorCode::InvalidLength);
+        };
+        let Some(off_u64) = phoff.checked_add(stride_off) else {
             return Err(KernelErrorCode::InvalidLength);
         };
         let Ok(off) = usize::try_from(off_u64) else {
             return Err(KernelErrorCode::InvalidLength);
         };
-        if off.saturating_add(56) > raw.len() {
+        let Some(phdr_end) = off.checked_add(phent_bytes) else {
+            return Err(KernelErrorCode::InvalidLength);
+        };
+        if phdr_end > raw.len() {
             return Err(KernelErrorCode::InvalidLength);
         }
         let p_type = read_u32_le(raw, off);
@@ -109,6 +129,12 @@ fn parse_and_validate_elf64_range(
         let vaddr = read_u64_le(raw, off + 16);
         let file_len = read_u64_le(raw, off + 32);
         let mem_len = read_u64_le(raw, off + 40);
+        let p_align = read_u64_le(raw, off + 48);
+        if p_align > 1
+            && (!p_align.is_power_of_two() || (vaddr & (p_align - 1)) != (p_offset & (p_align - 1)))
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
         let Some(seg_end) = vaddr.checked_add(mem_len) else {
             return Err(KernelErrorCode::InvalidLength);
         };
@@ -135,14 +161,14 @@ fn parse_and_validate_elf64_range(
         return Err(KernelErrorCode::InvalidField);
     }
     validate_elf_wx_segments(&load_segments[..load_count], ABI_PAGE_BYTES_U64)?;
-    let entry_in_exec_segment = load_segments[..load_count].iter().any(|seg| {
+    let entry_in_exec_file_bytes = load_segments[..load_count].iter().any(|seg| {
         let is_exec_only = (seg.flags & ELF_PF_X) != 0 && (seg.flags & ELF_PF_W) == 0;
-        let Some(end) = seg.vaddr.checked_add(seg.mem_len) else {
+        let Some(file_vaddr_end) = seg.vaddr.checked_add(seg.file_len) else {
             return false;
         };
-        is_exec_only && entry_vaddr >= seg.vaddr && entry_vaddr < end
+        is_exec_only && entry_vaddr >= seg.vaddr && entry_vaddr < file_vaddr_end
     });
-    if !entry_in_exec_segment {
+    if !entry_in_exec_file_bytes {
         return Err(KernelErrorCode::PermissionDenied);
     }
     Ok(Elf64ParsedImage {

@@ -12,4 +12,4 @@ workspace = true
 [dependencies]
 os-abi = { workspace = true, features = ["compact-crc"] }
 os-svc-storage = { workspace = true, default-features = false }
-os-user-rt = { workspace = true, features = ["daemon-blk-client"] }
+os-user-rt = { workspace = true, default-features = false, features = ["daemon-blk-client"] }

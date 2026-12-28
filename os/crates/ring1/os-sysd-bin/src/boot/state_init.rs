@@ -39,8 +39,6 @@ impl SysdRuntimeState {
         gov_loop: os_svc_governance::GovAuditLoop::new(),
         compositor: os_svc_compositor::CompositorEngine::new(),
         partitions: os_svc_compositor::CompositorPartitionTable::ZERO,
-        animator: os_svc_compositor::AnimationScheduler::ZERO,
-        frame_pacer: os_svc_compositor::FramePacer::ZERO,
         color_pipeline: os_svc_compositor::TrustedColorPipeline::ZERO,
         overlay: os_svc_compositor::ApprovalCardOverlay::new(),
         approvals: os_svc_governance::Ring1ApprovalChannel::ZERO,
@@ -239,8 +237,6 @@ impl SysdRuntimeState {
             fsm.old_write_gen = 1;
         }
         self.config.init_defaults();
-        self.frame_pacer =
-            os_svc_compositor::FramePacer::new(os_abi::constants::FRAME_PACER_60HZ_US);
         os_abi::ports::CompositorPartitionPort::assemble_from_config(
             &mut self.partitions,
             &self.config.platform,

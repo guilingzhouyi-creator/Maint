@@ -73,9 +73,13 @@ fn synthetic_wx_elf64() -> [u8; 512] {
     raw[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
     raw[4] = 2; // ELF64
     raw[5] = 1; // LE
+    raw[6] = 1; // EV_CURRENT
+    raw[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     raw[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    raw[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
     raw[24..32].copy_from_slice(&0xFFFF_FFFF_8000_0000u64.to_le_bytes()); // entry
     raw[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
+    raw[52..54].copy_from_slice(&64u16.to_le_bytes()); // ehsize
     raw[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
     raw[56..58].copy_from_slice(&2u16.to_le_bytes()); // phnum = 2 (.text + .rodata)
 
@@ -418,9 +422,13 @@ fn two_phdr_static_blkdrv_elf64_without_writable_data_passes_strict_wx_parse() {
     elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
     elf[4] = 2; // ELFCLASS64
     elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
     elf[24..32].copy_from_slice(&KERN_DRV_BLK_BASE_VA.to_le_bytes()); // e_entry
     elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
     elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
     elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
 

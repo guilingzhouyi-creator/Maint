@@ -12,4 +12,4 @@ workspace = true
 [dependencies]
 os-abi = { workspace = true, features = ["compact-crc"] }
 os-gfx-raster = { workspace = true }
-os-user-rt = { workspace = true }
+os-user-rt = { workspace = true, default-features = false }
