@@ -198,43 +198,38 @@ impl SysdRuntimeState {
         );
     }
 
-    /// Consume client declarative animation intents and step `AnimationScheduler<16>` in one batch.
+    /// Forward client declarative animation intents to authoritative `COMPD.ELF` (`COMPD_OP_SUBMIT_ANIM`).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn step_client_animations(
         &mut self,
         portal: &mut Ring1PortalView,
         hdr: &ConsoleShmPortalHeader,
         slot_idx: u16,
-        now_tick: u64,
+        _now_tick: u64,
     ) {
         let anim_on = self.config.platform.anim_enabled();
         let mut dv = None;
         let Some(target) = self.open_client_portal(portal, slot_idx, &mut dv) else {
             return;
         };
-        target.with_regions(|r| {
-            if let Some((kind, curve, dur_ms)) = r.anim_state.poll_intent() {
-                let full = os_abi::display_abi::DirtyRect {
-                    x: 0,
-                    y: 0,
-                    width: hdr.fb_width as u16,
-                    height: hdr.fb_height as u16,
-                };
-                let _ = self.animator.submit_or_retarget(
-                    slot_idx as u8,
-                    kind,
-                    curve,
+        let intent = target.with_regions(|r| r.anim_state.poll_intent());
+        if let Some((kind, curve, dur_ms)) = intent {
+            let full = os_abi::display_abi::DirtyRect {
+                x: 0,
+                y: 0,
+                width: hdr.fb_width as u16,
+                height: hdr.fb_height as u16,
+            };
+            let _ = self.compd_active(
+                os_abi::daemon_portal::COMPD_OP_SUBMIT_ANIM,
+                &[
+                    u64::from(slot_idx),
+                    u64::from(kind as u8) | (u64::from(curve as u8) << 8),
                     u64::from(dur_ms) * 1_000_000,
-                    now_tick,
-                    full,
-                    anim_on,
-                );
-            }
-            let batch = self.animator.step_batch(now_tick, &mut self.frame_pacer);
-            if batch.any_advanced {
-                let ch = self.animator.channel_values_4(slot_idx as u8);
-                r.anim_state
-                    .publish_progress(batch.active_mask, ch[0], ch[1], ch[2], ch[3]);
-            }
-        });
+                    os_abi::syscall_abi::pack_dirty_rect_u64(full),
+                    u64::from(anim_on),
+                ],
+            );
+        }
     }
 }

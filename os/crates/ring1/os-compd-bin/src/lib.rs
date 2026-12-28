@@ -150,18 +150,19 @@ impl CompositorDaemonService {
         Ok(())
     }
 
-    /// Upsert one client surface layer and its compositor partition entry.
-    pub fn register_client_layer(
+    /// Upsert one client surface layer with explicit `(pid, owner_gen)` and partition entry.
+    pub fn register_client_layer_gen(
         &mut self,
-        layer: SurfaceLayerDesc,
+        layer: &SurfaceLayerDesc,
         pid: u16,
+        owner_gen: u32,
         slot_idx: u16,
         is_windowed: bool,
         surface_pages: u16,
     ) -> Result<(), KernelErrorCode> {
         self.engine
             .scene_mut()
-            .upsert_layer_for_pid(layer, pid, is_windowed)?;
+            .upsert_layer_for_pid_gen_ref(layer, pid, owner_gen, is_windowed)?;
         let tier = os_abi::compositor_abi::CompositorZTier::from_u8(layer.z_layer)
             .unwrap_or(os_abi::compositor_abi::CompositorZTier::DesktopBackdrop);
         let kind = PartitionKind::from_z_tier(tier);
@@ -171,11 +172,35 @@ impl CompositorDaemonService {
         Ok(())
     }
 
-    /// Remove all layers & partitions belonging to `pid` and return exposed dirty damage.
-    pub fn remove_client_by_pid(&mut self, pid: u16) -> (Option<DirtyRect>, u16) {
-        let exposed = self.engine.scene_mut().remove_layers_by_pid(pid);
+    /// Upsert one client surface layer (`owner_gen = 0`) and its compositor partition entry.
+    pub fn register_client_layer(
+        &mut self,
+        layer: SurfaceLayerDesc,
+        pid: u16,
+        slot_idx: u16,
+        is_windowed: bool,
+        surface_pages: u16,
+    ) -> Result<(), KernelErrorCode> {
+        self.register_client_layer_gen(&layer, pid, 0, slot_idx, is_windowed, surface_pages)
+    }
+
+    /// Remove all layers & partitions belonging to `(pid, owner_gen)` and return exposed damage.
+    pub fn remove_client_by_pid_gen(
+        &mut self,
+        pid: u16,
+        owner_gen: u32,
+    ) -> (Option<DirtyRect>, u16) {
+        let exposed = self
+            .engine
+            .scene_mut()
+            .remove_layers_by_pid_gen(pid, owner_gen);
         let (_, surf_pages) = self.partitions.remove_partitions_by_pid(pid);
         (exposed, surf_pages)
+    }
+
+    /// Remove all layers & partitions belonging to `pid` and return exposed dirty damage.
+    pub fn remove_client_by_pid(&mut self, pid: u16) -> (Option<DirtyRect>, u16) {
+        self.remove_client_by_pid_gen(pid, 0)
     }
 
     /// Toggle Layer 2 trusted human-approval modal exclusivity; returns updated epoch.

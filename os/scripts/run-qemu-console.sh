@@ -84,7 +84,7 @@ if [[ "${MODE}" == "gui" ]]; then
     GUI_H="${GUI_RES#*x}"
     QEMU_DISK_ARGS=()
     if [[ "${GUI_NO_DISK:-0}" != "1" ]]; then
-        stage_esp "${ESP_DIR}" "${GUI_BOOT_MODE}" "yes" "${GUI_RES}"
+        stage_esp "${ESP_DIR}" "${GUI_BOOT_MODE}" "yes" "${GUI_RES}" "yes"
         if [[ ! -f "${GUI_DISK_IMG}" ]]; then
             truncate -s 16M "${GUI_DISK_IMG}"
         fi
@@ -94,7 +94,7 @@ if [[ "${MODE}" == "gui" ]]; then
             -device virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off
         )
     else
-        stage_esp "${ESP_DIR}" "${GUI_BOOT_MODE}" "no" "${GUI_RES}"
+        stage_esp "${ESP_DIR}" "${GUI_BOOT_MODE}" "no" "${GUI_RES}" "yes"
     fi
     GUI_FULLSCREEN="${GUI_FULLSCREEN:-1}"
     DISPLAY_OPT="gtk,show-menubar=off,zoom-to-fit=on,show-cursor=off"
@@ -133,6 +133,211 @@ if [[ "${MODE}" == "gui" ]]; then
         -chardev "stdio,id=ser0,logfile=${GUI_SERIAL_LOG},logappend=off" \
         -serial chardev:ser0 \
         -no-reboot
+fi
+
+run_mode14() {
+    # Mode 14: M5 Pixel-Accurate Z-Order Proof (Tier 5 SystemPopup > Tier 1 Terminal zero bleed-through +
+    # 1-frame EXPOSE_DAMAGE ghost-free recovery + Tier 7 SYSD-exclusive T2 Halt over 3-Daemon runtime)
+    local ESP_M14="/tmp/nativeos-esp-ci-m14"
+    local DISK_M14="/tmp/nativeos-ci-m14-disk.img"
+    local LOG_M14="/tmp/nativeos-ci-m14.log"
+    local MON_M14="/tmp/nativeos-ci-m14.mon"
+    local SER_M14="/tmp/nativeos-ci-m14.ser"
+    local PPM_TERM="/tmp/nativeos-ci-m14-term.ppm"
+    local PPM_POP="/tmp/nativeos-ci-m14-pop.ppm"
+    local PPM_TYPE="/tmp/nativeos-ci-m14-type.ppm"
+    local PPM_CLOSE="/tmp/nativeos-ci-m14-close.ppm"
+    local PPM_T2="/tmp/nativeos-ci-m14-t2.ppm"
+    rm -f "${DISK_M14}" "${LOG_M14}" "${MON_M14}" "${SER_M14}" \
+        "${PPM_TERM}" "${PPM_POP}" "${PPM_TYPE}" "${PPM_CLOSE}" "${PPM_T2}"
+    truncate -s 16M "${DISK_M14}"
+    stage_esp "${ESP_M14}" "DESKTOP" "yes" "1280x720" "yes"
+
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M14}" "${DISK_M14}" "${MON_M14}" "${SER_M14}" "${LOG_M14}" \
+        "${PPM_TERM}" "${PPM_POP}" "${PPM_TYPE}" "${PPM_CLOSE}" "${PPM_T2}" <<'PY'
+import os, socket, subprocess, sys, time
+(
+    script_dir, ovmf, esp, disk, mon_sock, ser_sock, log_p,
+    ppm_term, ppm_pop, ppm_type, ppm_close, ppm_t2,
+) = sys.argv[1:13]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-device", "bochs-display,xres=1280,yres=720,edid=on,vgamem=33554432",
+    "-display", "none",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"format=raw,file=fat:rw:{esp}",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-monitor", f"unix:{mon_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(mon_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    mon.connect(mon_sock)
+    mon.settimeout(0.5)
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+
+    buf = bytearray()
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(marker, timeout=20.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.1)
+            if marker.encode() in buf:
+                return True
+        return False
+
+    def mon_cmd(s, wait=0.35):
+        mon.sendall((s + "\n").encode())
+        time.sleep(wait)
+        try:
+            mon.recv(4096)
+        except socket.timeout:
+            pass
+
+    if not wait_for("OS_KERNEL_INTERACTIVE_READY", 20.0):
+        raise SystemExit("FAIL: Mode 14 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
+    drain(0.8)
+
+    # 1. Launch windowed GateOS Terminal (Tier 1: 128..1152, 75..608) via Win+X -> I.
+    mon_cmd("sendkey meta_l-x", 0.4)
+    mon_cmd("sendkey i", 0.9)
+    mon_cmd(f"screendump {ppm_term}", 0.4)
+
+    # 2. Open Tier 5 SystemPopup (10..250, 546..674) overlapping Terminal corner (128..250, 546..608).
+    mon_cmd("sendkey meta_l-x", 0.5)
+    mon_cmd(f"screendump {ppm_pop}", 0.4)
+
+    # 3. Focus Terminal via Alt+Tab while SystemPopup stays open, run `help` to repaint full window!
+    mon_cmd("sendkey alt-tab", 0.4)
+    for k in ["h", "e", "l", "p", "ret"]:
+        mon_cmd(f"sendkey {k}", 0.12)
+    drain(0.7)
+    mon_cmd(f"screendump {ppm_type}", 0.4)
+
+    # 4. Close Tier 5 SystemPopup via Win+X -> EXPOSE_DAMAGE restores Terminal + Desktop cleanly.
+    mon_cmd("sendkey meta_l-x", 0.7)
+    mon_cmd(f"screendump {ppm_close}", 0.4)
+
+    # 5. Open SYSD-exclusive Tier 7 T2 approval modal (Win+X -> U) and approve halt (A) -> exit=33.
+    mon_cmd("sendkey meta_l-x", 0.4)
+    mon_cmd("sendkey u", 0.6)
+    mon_cmd(f"screendump {ppm_t2}", 0.4)
+    mon_cmd("sendkey a", 0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 10.0)
+    rc = proc.wait(timeout=10)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 14 Z-ORDER HIERARCHY & COMPD AUTHORITY SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 14 expected exit 33, got {rc}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 14 encountered unhandled kernel trap or RESCUE_EVT")
+
+    def load_rgb(path):
+        raw = open(path, "rb").read()
+        assert raw.startswith(b"P6\n1280 720\n255\n"), f"Unexpected PPM header in {path}"
+        return raw[len(b"P6\n1280 720\n255\n"):]
+
+    def rect_diff(a, b, x0, y0, x1, y1):
+        cnt = 0
+        for y in range(y0, y1):
+            row = y * 1280 * 3
+            s0, s1 = row + x0 * 3, row + x1 * 3
+            if a[s0:s1] != b[s0:s1]:
+                for x in range(x0, x1):
+                    p = row + x * 3
+                    if a[p:p+3] != b[p:p+3]:
+                        cnt += 1
+        return cnt
+
+    p_term = load_rgb(ppm_term)
+    p_pop = load_rgb(ppm_pop)
+    p_type = load_rgb(ppm_type)
+    p_close = load_rgb(ppm_close)
+    p_t2 = load_rgb(ppm_t2)
+
+    # A. SystemPopup (Tier 5) MUST visibly paint over Terminal overlap (128..250, 546..608).
+    popup_over_term = rect_diff(p_term, p_pop, 128, 546, 250, 608)
+    if popup_over_term < 500:
+        raise SystemExit(f"FAIL: Mode 14 SystemPopup did not occlude Terminal overlap (diff={popup_over_term})")
+
+    # B. Terminal live `help` output MUST paint inside non-overlapped Terminal area (260..900, 100..500).
+    term_painted = rect_diff(p_pop, p_type, 260, 100, 900, 500)
+    if term_painted < 200:
+        raise SystemExit(f"FAIL: Mode 14 Terminal did not render live `help` output (diff={term_painted})")
+
+    # C. ZERO bleed-through from Tier 1 Terminal into Tier 5 SystemPopup overlap (128..250, 546..608)!
+    app_bleed_px = rect_diff(p_pop, p_type, 128, 546, 250, 608)
+    if app_bleed_px != 0:
+        raise SystemExit(f"FAIL: Mode 14 Tier 1 Terminal bled {app_bleed_px} px into Tier 5 SystemPopup!")
+
+    # D. Closing SystemPopup MUST restore BOTH outside-terminal backdrop (10..126, 546..672)
+    #    AND overlapped Terminal corner (128..250, 546..608) cleanly with zero popup ghosts!
+    backdrop_ghosts = rect_diff(p_term, p_close, 10, 546, 126, 672)
+    if backdrop_ghosts != 0:
+        raise SystemExit(f"FAIL: Mode 14 left {backdrop_ghosts} SystemPopup ghost pixels on Desktop backdrop!")
+    term_restored = rect_diff(p_pop, p_close, 128, 546, 250, 608)
+    if term_restored < 500:
+        raise SystemExit(f"FAIL: Mode 14 Terminal overlap corner did not restore after closing popup (diff={term_restored})")
+
+    # E. SYSD-exclusive Tier 7 T2 approval modal MUST preempt everything.
+    if p_close == p_t2:
+        raise SystemExit("FAIL: Mode 14 Tier 7 T2 modal did not render over Desktop+Terminal")
+
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 14 trace_replay reported {report['anomaly_count']} anomalies: {report['anomalies']}")
+    def has_v2(code):
+        return any(
+            e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == code
+            for e in report["events"]
+        )
+    for code, name in [(0xD006, "LOGD"), (0xD007, "STORAGED"), (0xD00A, "COMPD"), (0xD00B, "COMPD_OVERLAY_DENIED")]:
+        if not has_v2(code):
+            raise SystemExit(f"FAIL: Mode 14 missing TRACE_V2 event 0x{code:04X} ({name})")
+    print(
+        f"[MODE 14 VERIFIED] Tier 5 SystemPopup > Tier 1 Terminal (popup_px={popup_over_term}, "
+        f"term_live_px={term_painted}, app_bleed_px={app_bleed_px}, backdrop_ghosts={backdrop_ghosts}, "
+        f"term_restored_px={term_restored}, T7_modal=OK, anomalies=0)!"
+    )
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M14}" --diagnose-hang --strict
+    echo "[PASS] Mode 14 (Pixel-Accurate Z-Order Tier 5 SystemPopup > Tier 1 Terminal Zero-Bleed + EXPOSE_DAMAGE + Tier 7 T2 Halt exit=33)"
+}
+
+if [[ "${MODE}" == "mode14" ]]; then
+    run_mode14
+    exit 0
 fi
 
 # Mode 1: Headless CI Self-Check (Real Dual-CPL3 SYSD.ELF + CONSOLE.ELF self-check -> exit 33)
@@ -438,7 +643,7 @@ PPM_M7_DESK="/tmp/nativeos-ci-m7-desk.ppm"
 PPM_M7_WIN="/tmp/nativeos-ci-m7-win.ppm"
 MON_M7="/tmp/nativeos-ci-m7-mon.sock"
 SER_M7="/tmp/nativeos-ci-m7-ser.sock"
-stage_esp "${ESP_M7}" "DESKTOP" "no" "1920x1080"
+stage_esp "${ESP_M7}" "DESKTOP" "no" "1920x1080" "yes"
 rm -f "${LOG_M7}" "${PPM_M7_DESK}" "${PPM_M7_WIN}" "${MON_M7}" "${SER_M7}"
 
 python3 - "${OVMF_CODE}" "${ESP_M7}" "${LOG_M7}" "${PPM_M7_DESK}" "${PPM_M7_WIN}" "${MON_M7}" "${SER_M7}" <<'PY'
@@ -1337,3 +1542,5 @@ finally:
 PY
 python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M13}" --diagnose-hang --strict
 echo "[PASS] Mode 13 (VirtIO-GPU 2D + VirtIO-Input + 3-Daemon Runtime + Smooth AA Cursor Zero-Ghosting exit=33)"
+
+run_mode14

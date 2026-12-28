@@ -1,10 +1,7 @@
 //! Ring 1 bare-metal session catalog projection, surface registration, and viewport layout
 //! (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, split from `session_spawn` / `session_focus`).
 
-use os_abi::compositor_abi::{
-    CompositorZTier, ConsoleShmPortalHeader, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-    SurfaceLayerDesc,
-};
+use os_abi::compositor_abi::{CompositorZTier, ConsoleShmPortalHeader};
 use os_abi::constants::*;
 use os_abi::display_abi::DirtyRect;
 use os_abi::operation_abi::ProcessRealm;
@@ -15,7 +12,6 @@ use os_user_rt::*;
 use crate::SysdRuntimeState;
 
 impl SysdRuntimeState {
-    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn reset_focused_watchdog_grace(&mut self) {
         if let Some((slot, pid, gen_id, _)) = self.focused_watchdog_client() {
             self.watchdog
@@ -114,7 +110,7 @@ impl SysdRuntimeState {
     // ALLOW_REASON: internal bare-metal layer registration helper packs scalar IDs in `meta`.
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_os = "none", inline(never))]
-    fn register_one_layer(
+    pub(crate) fn register_one_layer(
         &mut self,
         hdr: &ConsoleShmPortalHeader,
         sid: u32,
@@ -127,70 +123,33 @@ impl SysdRuntimeState {
         let pid = meta as u16;
         let slot_idx = (meta >> 16) as u16;
         let gen_id = (meta >> 32) as u32;
-        let flags = u16::from(z == CompositorZTier::DesktopBackdrop)
-            * SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE;
-        let pkind = match z {
-            CompositorZTier::AppNormalWindow => os_svc_compositor::PartitionKind::AppWindow,
-            CompositorZTier::SystemBarDock => os_svc_compositor::PartitionKind::SystemBarDock,
-            _ => os_svc_compositor::PartitionKind::DesktopBackdrop,
-        };
-        let layer = Self::make_layer_desc(
-            hdr,
-            sid,
-            u32::from(DOMAIN_CONSOLE),
-            z,
-            rect,
-            (u32::from(rect.width), u32::from(rect.height)),
-            flags,
-            u64::from(gen_id.max(1)),
-            owner_realm,
-        );
-        let _ = self.compositor.scene_mut().upsert_layer_for_pid_gen_ref(
-            &layer,
-            pid,
-            gen_id,
-            z == CompositorZTier::AppNormalWindow,
-        );
+        let pkind = os_svc_compositor::PartitionKind::from_z_tier(z);
+        if self.compd_cutover.is_active_new_writer() {
+            let pr = os_abi::syscall_abi::pack_dirty_rect_u64(rect);
+            let is_shell = z.is_system_shell_tier();
+            let op = if is_shell {
+                os_abi::daemon_portal::COMPD_OP_SET_SHELL_LAYER
+            } else {
+                os_abi::daemon_portal::COMPD_OP_UPSERT_LAYER
+            };
+            let is_win = z == CompositorZTier::AppNormalWindow;
+            let a0 = u64::from(sid)
+                | (u64::from(z as u8) << 32)
+                | (u64::from(is_shell) << 40)
+                | (u64::from(owner_realm) << 48);
+            let a1 = if is_shell {
+                meta
+            } else {
+                u64::from(pid)
+                    | (u64::from(slot_idx) << 16)
+                    | (u64::from(is_win) << 32)
+                    | (u64::from(surf_pg) << 48)
+            };
+            let _ = self.compd_active(op, &[a0, a1, pr, hdr.portal_user_va, u64::from(gen_id)]);
+        }
         let _ = self
             .partitions
             .upsert_partition(pkind, pid, slot_idx, rect, surf_pg);
-    }
-
-    // ALLOW_REASON: bare-metal layer descriptor constructor packs scalar geometry without heap wrappers.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "none", inline(never))]
-    pub(crate) fn make_layer_desc(
-        hdr: &ConsoleShmPortalHeader,
-        surface_id: u32,
-        owner_domain_id: u32,
-        z: CompositorZTier,
-        clip_rect: DirtyRect,
-        dims: (u32, u32),
-        flags: u16,
-        generation: u64,
-        owner_realm: u8,
-    ) -> SurfaceLayerDesc {
-        SurfaceLayerDesc {
-            magic: 0,
-            abi_version: 0,
-            z_layer: z as u8,
-            visible: 1,
-            surface_id,
-            owner_domain_id,
-            clip_rect,
-            shm_va_or_phys: hdr.portal_user_va,
-            width: dims.0,
-            height: dims.1,
-            stride_pixels: hdr.fb_stride_pixels.max(dims.0),
-            pixel_format: hdr.pixel_format,
-            flags,
-            generation,
-            sub_order: 0,
-            owner_realm,
-            reserved0: 0,
-            crc32c: 0,
-        }
-        .seal()
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
@@ -214,7 +173,6 @@ impl SysdRuntimeState {
         )
     }
 
-    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn publish_appearance_to_mailbox(
         &self,
         mb: &os_abi::client_mailbox::ClientControlMailbox,

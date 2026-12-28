@@ -9,8 +9,11 @@
 //! - Page 3 (`+0x3000`, `R1:RW | Daemon:RW`): 4 KiB bulk payload/vault/tail exchange buffer.
 
 use crate::codec::{Crc32cHasher, write_bytes};
+use crate::compositor_abi::{SURFACE_LEASE_MAX_OCCLUDERS, SurfaceLease};
 use crate::constants::{ABI_VERSION, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE};
+use crate::display_abi::DirtyRect;
 use crate::error::KernelErrorCode;
+use crate::syscall_abi::pack_dirty_rect_u64;
 
 /// Magic identifying `DaemonCallFrame` and `DaemonReplyFrame` (`"GDM1"`).
 pub const ABI_DAEMON_PORTAL_MAGIC: u32 = u32::from_le_bytes(*b"GDM1");
@@ -62,6 +65,88 @@ pub const COMPD_OP_QUERY_DIGEST: u16 = 0x0307;
 pub const COMPD_OP_PROBE_OVERLAY_DENIED: u16 = 0x0308;
 pub const COMPD_OP_MOVE_CURSOR: u16 = 0x0309;
 pub const COMPD_OP_SET_REFRESH_HZ: u16 = 0x030A;
+pub const COMPD_OP_SET_SHELL_LAYER: u16 = 0x030B;
+pub const COMPD_OP_HIT_TEST: u16 = 0x030C;
+
+/// Exact wire size of one full 64 B `SurfaceLease` record inside Page 3 (`8 x 64 B = 512 B`).
+pub const SURFACE_LEASE_WIRE_BYTES: usize = 64;
+
+/// Encode one full 64 B `SurfaceLease` (including `owner_gen`, `z_tier`, `sub_order`, and all
+/// 5 `occluders`) into Page 3 bulk payload without unsafe pointer casts.
+pub fn encode_surface_lease_64(lease: &SurfaceLease, out: &mut [u8]) -> bool {
+    if out.len() < SURFACE_LEASE_WIRE_BYTES {
+        return false;
+    }
+    let _ = write_bytes(out, 0, &lease.surface_id.to_le_bytes());
+    let _ = write_bytes(out, 4, &lease.owner_gen.to_le_bytes());
+    let _ = write_bytes(out, 8, &lease.owner_pid.to_le_bytes());
+    out[10] = lease.z_tier;
+    out[11] = lease.occluder_count;
+    out[12] = lease.active;
+    out[13] = lease.sub_order;
+    let _ = write_bytes(out, 14, &lease.reserved0.to_le_bytes());
+    let _ = write_bytes(out, 16, &pack_dirty_rect_u64(lease.clip_rect).to_le_bytes());
+    let mut k = 0usize;
+    while k < SURFACE_LEASE_MAX_OCCLUDERS {
+        let _ = write_bytes(
+            out,
+            24 + k * 8,
+            &pack_dirty_rect_u64(lease.occluders[k]).to_le_bytes(),
+        );
+        k += 1;
+    }
+    true
+}
+
+/// Decode one full 64 B `SurfaceLease` exported by `COMPD.ELF` over Page 3.
+#[must_use]
+pub fn decode_surface_lease_64(src: &[u8]) -> Option<SurfaceLease> {
+    let b = src.first_chunk::<SURFACE_LEASE_WIRE_BYTES>()?;
+    if usize::from(b[11]) > SURFACE_LEASE_MAX_OCCLUDERS {
+        return None;
+    }
+    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let rect_at = |o: usize| DirtyRect {
+        x: u16_at(o),
+        y: u16_at(o + 2),
+        width: u16_at(o + 4),
+        height: u16_at(o + 6),
+    };
+    let mut lease = SurfaceLease {
+        surface_id: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        owner_gen: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        owner_pid: u16_at(8),
+        z_tier: b[10],
+        occluder_count: b[11],
+        active: b[12],
+        sub_order: b[13],
+        reserved0: u16_at(14),
+        clip_rect: rect_at(16),
+        occluders: [DirtyRect::ZERO; SURFACE_LEASE_MAX_OCCLUDERS],
+    };
+    let mut k = 0usize;
+    while k < SURFACE_LEASE_MAX_OCCLUDERS {
+        lease.occluders[k] = rect_at(24 + k * 8);
+        k += 1;
+    }
+    Some(lease)
+}
+
+/// Decode up to `expected` 64 B `SurfaceLease` records from a Page-3 bulk slice directly into `out`.
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn decode_surface_leases_batch(src: &[u8], expected: usize, out: &mut [SurfaceLease]) -> usize {
+    let mut written = 0usize;
+    for chunk in src.as_chunks::<SURFACE_LEASE_WIRE_BYTES>().0 {
+        if written >= expected || written >= out.len() {
+            break;
+        }
+        if let Some(lease) = decode_surface_lease_64(chunk) {
+            out[written] = lease;
+            written += 1;
+        }
+    }
+    written
+}
 
 /// Reply status flag indicating the daemon is active and accepting its bound `write_gen`.
 pub const DAEMON_STATE_ACTIVE: u8 = 1 << 0;

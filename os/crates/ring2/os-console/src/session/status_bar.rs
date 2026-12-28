@@ -2,7 +2,9 @@
 //! assembly reveal animation (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, 0 FPU).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_PATH_FG, PAL_TOK_COMMAND, PAL_TOK_MUTED};
+use os_abi::color_abi::{
+    PAL_BG, PAL_FG, PAL_PATH_FG, PAL_TOK_COMMAND, PAL_TOK_ERROR, PAL_TOK_MUTED,
+};
 use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::display::render_partition::ANIM_Q16_ONE;
 use os_abi::locale_abi::{EnglishDefaultLocale, LocaleCatalogPort};
@@ -23,10 +25,13 @@ fn reveal_len(full_len: usize, progress_q16: i32) -> usize {
 }
 
 #[inline(never)]
+// ALLOW_REASON: bare-metal status module helper packs scalar row/col/reveal parameters without heap wrappers.
+#[allow(clippy::too_many_arguments)]
 fn write_labeled_revealed<const C: usize, const R: usize, const N: usize>(
     grid: &mut crate::render::terminal_grid::TerminalGridSoA<C, R, N>,
     row: usize,
     mut col: usize,
+    vc: usize,
     label: &str,
     val_buf: &[u8],
     val_len: usize,
@@ -37,6 +42,9 @@ fn write_labeled_revealed<const C: usize, const R: usize, const N: usize>(
     if shown == 0 {
         return col;
     }
+    if col > 0 && col + 2 < vc {
+        col = grid.write_str_at(row, col, " |", PAL_TOK_MUTED, PAL_BG);
+    }
     let lbl_shown = shown.min(label.len());
     col = grid.write_str_at(row, col, &label[..lbl_shown], PAL_TOK_MUTED, PAL_BG);
     let rem = shown.saturating_sub(lbl_shown);
@@ -44,6 +52,25 @@ fn write_labeled_revealed<const C: usize, const R: usize, const N: usize>(
         col = grid.write_str_at(row, col, str_from_fixed(val_buf, rem), PAL_FG, PAL_BG);
     }
     col
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn fmt_tag_u64(buf: &mut [u8], pos: usize, tag: &str, val: u64) -> usize {
+    let p = copy_ascii_at(buf, pos, tag);
+    write_u64_dec(buf, p, val)
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn write_zone<const C: usize, const R: usize, const N: usize>(
+    grid: &mut crate::render::terminal_grid::TerminalGridSoA<C, R, N>,
+    row: usize,
+    from_col: usize,
+    target_col: usize,
+    text: &str,
+    fg: u8,
+) -> usize {
+    grid.fill_span(row, from_col, target_col, 0x20, PAL_FG, PAL_BG);
+    grid.write_str_at(row, target_col, text, fg, PAL_BG)
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
@@ -69,79 +96,105 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut buf = [0u8; 64];
         let mut col = 0usize;
 
-        // Module 0: MEM <used>/<total> (V6: dimmed label, bright value)
         let used = snap
             .mem_committed_pages
             .saturating_mul(ABI_PAGE_BYTES as u64);
         let total = snap.mem_total_pages.saturating_mul(ABI_PAGE_BYTES as u64);
         let mut p = os_abi::units::format_bytes_iec_compact(used, &mut buf, 0);
-        if total > 0 {
-            p = copy_ascii_at(&mut buf, p, "/");
-            p = os_abi::units::format_bytes_iec_compact(total, &mut buf, p);
+        if total > 0 && p < buf.len() {
+            buf[p] = b'/';
+            p = os_abi::units::format_bytes_iec_compact(total, &mut buf, p + 1);
         }
         col = write_labeled_revealed(
             &mut self.grid,
             bar_row,
             col,
+            vc,
             " MEM ",
             &buf,
             p,
             self.status_bar_anim.module_progress_q16(0),
         );
 
-        // Modules 1..3: PROCS / CPU / DSK
+        const MOD_LBLS: [&str; 3] = [" PROCS ", " CPU ", " DSK "];
+        let vals = [
+            u64::from(snap.active_procs),
+            u64::from(snap.online_cpus.max(1)),
+            u64::from(snap.disks_online),
+        ];
         for i in 0..3usize {
-            let (lbl, val, enabled) = match i {
-                0 => (" PROCS ", u64::from(snap.active_procs), true),
-                1 => (" CPU ", u64::from(snap.online_cpus.max(1)), true),
-                _ => (" DSK ", u64::from(snap.disks_online), snap.disks_online > 0),
-            };
-            if !enabled {
+            if i == 2 && vals[2] == 0 {
                 continue;
             }
-            let n = write_u64_dec(&mut buf, 0, val);
-            let prog = self.status_bar_anim.module_progress_q16(i + 1);
-            if reveal_len(lbl.len() + n, prog) == 0 {
-                continue;
-            }
-            if col > 0 && col + 2 < vc {
-                col = self
-                    .grid
-                    .write_str_at(bar_row, col, " |", PAL_TOK_MUTED, PAL_BG);
-            }
-            col = write_labeled_revealed(&mut self.grid, bar_row, col, lbl, &buf, n, prog);
-        }
-
-        if self.scroll_offset > 0 {
-            let s = copy_ascii_at(&mut buf, 0, " | SCROLL -");
-            let s = write_u64_dec(&mut buf, s, self.scroll_offset as u64);
-            let s = copy_ascii_at(&mut buf, s, "/");
-            let s = write_u64_dec(&mut buf, s, self.scrollback_len() as u64);
-            col = self.grid.write_str_at(
+            let n = write_u64_dec(&mut buf, 0, vals[i]);
+            col = write_labeled_revealed(
+                &mut self.grid,
                 bar_row,
                 col,
-                str_from_fixed(&buf, s),
-                PAL_TOK_COMMAND,
-                PAL_BG,
+                vc,
+                MOD_LBLS[i],
+                &buf,
+                n,
+                self.status_bar_anim.module_progress_q16(i + 1),
             );
         }
 
-        let mut wn = copy_ascii_at(&mut buf, 0, "s");
-        wn = write_u64_dec(&mut buf, wn, u64::from(self.active_session_id.max(1)));
-        wn = copy_ascii_at(&mut buf, wn, "/");
-        wn = copy_ascii_at(&mut buf, wn, self.active_workspace_str());
-        wn = copy_ascii_at(&mut buf, wn, " ");
+        let (rbuf, cbuf) = buf.split_at_mut(32);
+        let mut wn = fmt_tag_u64(rbuf, 0, "s", u64::from(self.active_session_id.max(1)));
+        if wn < rbuf.len() {
+            rbuf[wn] = b'/';
+            wn += 1;
+        }
+        wn = copy_ascii_at(rbuf, wn, self.active_workspace_str());
+        if wn < rbuf.len() {
+            rbuf[wn] = b' ';
+            wn += 1;
+        }
         let ws_shown = reveal_len(wn, self.status_bar_anim.module_progress_q16(3));
-        if ws_shown > 0 && vc > col + ws_shown + 1 {
-            let start_c = vc - ws_shown;
-            self.grid
-                .fill_span(bar_row, col, start_c, 0x20, PAL_FG, PAL_BG);
-            col = self.grid.write_str_at(
+        let right_start = if ws_shown > 0 && vc > col + ws_shown + 1 {
+            vc - ws_shown
+        } else {
+            vc
+        };
+
+        let (center_len, center_fg) = if self.scroll_offset > 0 {
+            let s = fmt_tag_u64(cbuf, 0, "SCROLL -", self.scroll_offset as u64);
+            (
+                fmt_tag_u64(cbuf, s, "/", self.scrollback_len() as u64),
+                PAL_TOK_COMMAND,
+            )
+        } else if let Some(jid) = self.active_job_id {
+            (
+                fmt_tag_u64(cbuf, 0, "JOB #", u64::from(jid)),
+                PAL_TOK_COMMAND,
+            )
+        } else if !self.last_cmd_ok {
+            (copy_ascii_at(cbuf, 0, "ERR"), PAL_TOK_ERROR)
+        } else {
+            (0, PAL_TOK_MUTED)
+        };
+        if center_len > 0 && right_start > col + center_len + 2 {
+            let c_start = (vc.saturating_sub(center_len) / 2)
+                .max(col + 2)
+                .min(right_start - center_len - 2);
+            col = write_zone(
+                &mut self.grid,
                 bar_row,
-                start_c,
-                str_from_fixed(&buf, ws_shown),
+                col,
+                c_start,
+                str_from_fixed(cbuf, center_len),
+                center_fg,
+            );
+        }
+
+        if right_start < vc {
+            col = write_zone(
+                &mut self.grid,
+                bar_row,
+                col,
+                right_start,
+                str_from_fixed(rbuf, ws_shown),
                 PAL_PATH_FG,
-                PAL_BG,
             );
         }
         self.grid.clear_row_tail(bar_row, col, PAL_BG);

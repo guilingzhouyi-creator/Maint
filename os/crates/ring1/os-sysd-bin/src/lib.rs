@@ -50,7 +50,8 @@ pub struct SysdHotLoopState {
     pub pending_mem_pressure: u8,
     pub watchdog_banner_visible: bool,
     pub expose_restore_slot: u16,
-    pub _reserved: [u8; 20],
+    pub quick_menu_epoch: u32,
+    pub _reserved: [u8; 16],
 }
 
 const _: () = {
@@ -68,7 +69,8 @@ impl SysdHotLoopState {
         pending_mem_pressure: 0,
         watchdog_banner_visible: false,
         expose_restore_slot: 0,
-        _reserved: [0u8; 20],
+        quick_menu_epoch: 0,
+        _reserved: [0u8; 16],
     };
 }
 
@@ -158,16 +160,40 @@ pub(crate) const RING2_CONSOLE_CLIENT_PID: u16 = os_abi::constants::RING2_INITIA
 impl SysdRuntimeState {
     /// Export visible client `SurfaceLease` records into Domain B so Ring 0 enforces hardware
     /// occluder clipping inline on `SurfaceCommitOp` without per-frame Ring 1 hops.
+    /// True single-writer: reads exclusively from authoritative `COMPD.ELF` (zero local dual-write).
     #[inline(never)]
     pub(crate) fn publish_compositor_leases(
-        &self,
+        &mut self,
         portal: &mut Ring1PortalView,
         modal_active: bool,
     ) {
+        let mut raw = [0u8; os_abi::compositor_abi::SURFACE_LEASE_SYNC_MAX_SLOTS
+            * os_abi::daemon_portal::SURFACE_LEASE_WIRE_BYTES];
+        let compd_meta = if self.compd_cutover.is_active_new_writer() {
+            let g = self.compd_cutover.new_write_gen;
+            self.rpc_daemon(
+                os_abi::daemon_portal::DAEMON_SERVICE_COMPD,
+                os_abi::daemon_portal::COMPD_OP_STEP_TICK_EXPORT_LEASES,
+                g,
+                &[],
+                &[],
+                Some(&mut raw),
+            )
+            .ok()
+            .map(|(res, out_n)| (res[1] as usize, out_n))
+        } else {
+            None
+        };
         portal.with_regions(|r| {
-            let n = self
-                .compositor
-                .export_surface_leases(&mut r.surface_leases.leases);
+            let n = if let Some((expected, out_n)) = compd_meta {
+                os_abi::daemon_portal::decode_surface_leases_batch(
+                    raw.get(..out_n).unwrap_or(&[]),
+                    expected,
+                    &mut r.surface_leases.leases,
+                )
+            } else {
+                0
+            };
             let mut i = 0usize;
             while i < n {
                 if r.surface_leases.leases[i].owner_pid == DOMAIN_CONSOLE {
@@ -311,7 +337,9 @@ fn run_sysd_loop(
         while let Some(ev) = portal.poll_upcall_event() {
             let _ = state.route_kernel_upcall(&ev);
         }
+        let mut handled_hotkey = false;
         while let Some(hk) = state.pending_hotkeys.pop() {
+            handled_hotkey = true;
             state.record_r1_dag(
                 os_abi::op_dag::OpDagKind::InputHotkey,
                 os_abi::op_dag::OpDagEdge::Accepted,
@@ -358,7 +386,7 @@ fn run_sysd_loop(
             let _ = state.step_pending_t2_modal(portal, hdr, now_tick);
         }
         if wake == SYSD_WAKE_WATCHDOG_TICK {
-            if state.hot.expose_restore_slot != 0 {
+            if !handled_hotkey && state.hot.expose_restore_slot != 0 {
                 let restore = core::mem::take(&mut state.hot.expose_restore_slot);
                 let _ = os_user_rt::sys_proc_set_focus(u64::from(restore));
                 continue;

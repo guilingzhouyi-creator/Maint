@@ -158,6 +158,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// Return `true` iff every pixel inside `rect` is guaranteed to be overwritten by the current
     /// pending dirty rows (so a superseded single-rect deferred commit can be discarded safely).
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn dirty_covers_pixel_rect(&self, rect: DirtyRect, fb_width: u16, fb_height: u16) -> bool {
         if rect.is_empty() || self.scroll_offset > 0 || fb_width == 0 || fb_height == 0 {
@@ -171,11 +172,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let pad_y = self.theme.pad_y_px;
         let gw = usize::from(cm.cell_w);
         let rx0 = usize::from(rect.x);
-        let rx1 = rx0.saturating_add(usize::from(rect.width));
+        let rx1 = rx0 + usize::from(rect.width);
         let ry0 = rect.y;
         let ry1 = rect.y.saturating_add(rect.height);
-        let mut cov_top = u16::MAX;
-        let mut cov_bot = 0u16;
+        let (mut cov_top, mut cov_bot) = (u16::MAX, 0u16);
         let dirty = self.grid.dirty_rows();
         for r in 0..vr {
             let (y0, y1, _) = viewport_row_y_bounds(r, vr, has_bar, pad_y, fb_height, cm);
@@ -185,21 +185,16 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if !dirty.contains(r) {
                 return false;
             }
-            let (px0, px1) = if self.grid.is_status_bar_row(r) {
-                (0usize, usize::from(fb_width))
+            let ok_x = if self.grid.is_status_bar_row(r) {
+                rx1 <= usize::from(fb_width)
+            } else if let Some((c0, c1)) = self.grid.dirty_span(r)
+                && c0 <= c1
+            {
+                pad_x + usize::from(c0) * gw <= rx0 && pad_x + (usize::from(c1) + 1) * gw >= rx1
             } else {
-                let Some((c0, c1)) = self.grid.dirty_span(r) else {
-                    return false;
-                };
-                if c0 > c1 {
-                    return false;
-                }
-                (
-                    pad_x.saturating_add(usize::from(c0) * gw),
-                    pad_x.saturating_add((usize::from(c1) + 1) * gw),
-                )
+                false
             };
-            if px0 > rx0 || px1 < rx1 {
+            if !ok_x {
                 return false;
             }
             cov_top = cov_top.min(y0);
@@ -344,7 +339,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 .min(fb_height);
             let b0 = usize::from(band_y_origin);
             let y0 = usize::from(dy0).max(b0);
-            let y1 = usize::from(dy1).min(b0.saturating_add(usize::from(band_height_px)));
+            let y1 = usize::from(dy1).min(b0 + usize::from(band_height_px));
             if y0 < y1 {
                 let bg_px = pal_cache.pal_lut[PAL_BG as usize];
                 let alpha_q8 = ((u32::from(
@@ -360,7 +355,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                     alpha_q8,
                 );
                 for y in y0..y1 {
-                    let off = (y - b0).saturating_mul(fb_stride);
+                    let off = (y - b0) * fb_stride;
                     if let Some(row) = pixels.get_mut(off..off + usize::from(fb_width)) {
                         for px in row.iter_mut() {
                             if *px == bg_px {

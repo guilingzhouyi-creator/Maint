@@ -1,12 +1,9 @@
 //! Ring 1 exclusive Layer 2 T2 human approval modal & 50% L0 dim veil (`os-sysd-bin`, `CR3 #1`).
 
 use crate::dispatch::reply_fmt::sha256_tagged;
-use os_abi::compositor_abi::{
-    CompositorZTier, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
-};
 use os_abi::constants::{
     ABI_DOM_RING1_ARGS_V2, ABI_DOM_RING1_NONCE_V2, ABI_DOM_RING1_PROFILE_V2, ABI_DOM_RING1_URI_V2,
-    DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, OP_CONSOLE_POWER_HALT, OP_STORAGE_DISK_FORMAT,
+    DOMAIN_CONSOLE, DOMAIN_STORAGE, OP_CONSOLE_POWER_HALT, OP_STORAGE_DISK_FORMAT,
     OP_STORAGE_MOUNT, SVC_APPROVAL_DECISION_APPROVE, UI_APPROVAL_CARD_HEIGHT_PX,
     UI_APPROVAL_CARD_WIDTH_PX,
 };
@@ -110,18 +107,6 @@ impl SysdRuntimeState {
             width: UI_APPROVAL_CARD_WIDTH_PX.min(fb_w),
             height: UI_APPROVAL_CARD_HEIGHT_PX.min(fb_h),
         };
-        let l2 = Self::make_layer_desc(
-            hdr,
-            2,
-            u32::from(DOMAIN_GOV),
-            CompositorZTier::TrustedApprovalModal,
-            card,
-            (hdr.fb_width, hdr.fb_height),
-            SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
-            intent.approval_id,
-            ProcessRealm::GovernanceControl as u8,
-        );
-        let _ = self.compositor.scene_mut().upsert_layer_ref(&l2);
         self.compositor.record_l2_approval_occlusion();
         Some(card)
     }
@@ -288,6 +273,7 @@ impl SysdRuntimeState {
             true,
             full,
         );
+        self.compd_sync_modal_state(true, full);
         self.broadcast_appearance_to_clients(portal, hdr);
         self.publish_compositor_leases(portal, true);
         self.render_t2_modal_overlay(portal, hdr, req.domain_id, req.operation_id, card);

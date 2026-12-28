@@ -279,15 +279,12 @@ impl SysdRuntimeState {
         self.pending_modal.clear();
         self.focus_gen = self.focus_gen.wrapping_add(1);
         let _ = os_user_rt::sys_input_focus_bump(self.focus_gen);
-        let _ = self
-            .compositor
-            .scene_mut()
-            .remove_layer(2, u32::from(os_abi::constants::DOMAIN_GOV));
         let _ = os_abi::ports::CompositorPartitionPort::set_trusted_modal_exclusive(
             &mut self.partitions,
             false,
             DirtyRect::ZERO,
         );
+        self.compd_sync_modal_state(false, DirtyRect::ZERO);
         self.publish_compositor_leases(portal, false);
         self.hot.expose_restore_slot = 0;
         if was_modal {

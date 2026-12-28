@@ -1,7 +1,7 @@
 //! Zero-overhead headless Ring 2 application wrapper (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use os_abi::appearance_abi::EffectiveAppearanceSnapshot;
-use os_abi::client_mailbox::{ClientControlMailbox, ClientViewportSnapshot};
+use os_abi::client_mailbox::{ClientControlMailbox, ClientShellState, ClientViewportSnapshot};
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::constants::KERN_CONSOLE_SHM_LOCALE_BYTES;
 use os_abi::display::ui_contract::UiFreshnessState;
@@ -12,7 +12,7 @@ use os_abi::input_abi::KeyEvent;
 use os_abi::pointer_abi::PointerEvent;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 
-use crate::app_rt::Ring2LoopHost;
+use crate::app_rt::{MAX_INPUT_EVENTS_PER_STEP, Ring2LoopHost};
 use crate::portal::Ring2PortalRegions;
 
 /// Core lifecycle, status, and input contract for any Ring 2 CPL3 application (`0` unsafe/alloc).
@@ -45,6 +45,8 @@ pub trait Ring2AppCore {
         _host: &mut Ring2LoopHost<'_>,
     ) {
     }
+    /// Optional hook notified whenever Ring 1's absolute `ClientShellState` word changes.
+    fn on_shell_state_changed(&mut self, _state: ClientShellState, _host: &mut Ring2LoopHost<'_>) {}
     fn on_idle_tick(&mut self, _now_tick: u64) -> bool {
         false
     }
@@ -111,6 +113,9 @@ impl<A: Ring2AppCore> Ring2AppCore for HeadlessApp<A> {
     fn on_post_input_batch(&mut self, host: &mut Ring2LoopHost<'_>) {
         self.0.on_post_input_batch(host);
     }
+    fn on_shell_state_changed(&mut self, state: ClientShellState, host: &mut Ring2LoopHost<'_>) {
+        self.0.on_shell_state_changed(state, host);
+    }
     fn on_idle_tick(&mut self, now_tick: u64) -> bool {
         self.0.on_idle_tick(now_tick)
     }
@@ -167,5 +172,80 @@ impl<A> Ring2RenderSurface for HeadlessApp<A> {
     }
     fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64, frame_seq: u64) {
         hb.record_commit(now_tick, frame_seq, 0, 1);
+    }
+}
+
+impl Ring2LoopHost<'_> {
+    /// Deterministic 6-phase Ring 2 event pump: watchdog invalidation, snapshot/mailbox/shell-state
+    /// sync (`geom_epoch` freeze on contention), bounded alternating key/pointer poll (<=16),
+    /// post-input dispatch, idle timers, and incremental dirty flush retaining dirty state on busy.
+    pub fn step_once<A: Ring2AppCore + Ring2RenderSurface>(
+        &mut self,
+        app: &mut A,
+        now_tick: u64,
+    ) -> bool {
+        let (rerender, mb_events, mb_expose, sh, vp_opt) = self.portal.with_regions(|r| {
+            let rr = app.check_watchdog_rerender(r.heartbeat).is_some();
+            let (ev, dmg) = r.mailbox.consume_events();
+            (
+                rr,
+                ev,
+                dmg,
+                r.mailbox.read_shell_state(),
+                r.mailbox.read_viewport_checked(),
+            )
+        });
+        self.sync_fast_status(app);
+        if rerender {
+            self.fill_backdrop_and_flush(app);
+        }
+        let shell_changed = sh.to_raw() != self.last_shell_state.to_raw();
+        self.last_shell_state = sh;
+        let stable = if let Some((snap, ep)) = vp_opt {
+            self.last_vp = snap;
+            self.last_geom_epoch = ep;
+            true
+        } else {
+            false
+        };
+        let mut drained = false;
+        if shell_changed {
+            drained = true;
+            app.on_shell_state_changed(self.last_shell_state, self);
+        }
+        if mb_events != 0 {
+            drained = true;
+            app.on_mailbox_events(mb_events, mb_expose, self.last_vp, self);
+        }
+        if stable {
+            app.begin_input_batch();
+            let mut count = 0usize;
+            while count < MAX_INPUT_EVENTS_PER_STEP {
+                let before = count;
+                if let Some(key) = self.portal.poll_key_event() {
+                    count += 1;
+                    app.on_key_event(key, now_tick, self);
+                }
+                if count < MAX_INPUT_EVENTS_PER_STEP
+                    && let Some(pev) = self.portal.poll_pointer_event()
+                {
+                    count += 1;
+                    app.on_pointer_event(pev, now_tick);
+                }
+                if count == before {
+                    break;
+                }
+                drained = true;
+            }
+            app.end_input_batch();
+            app.on_post_input_batch(self);
+        }
+        let idle_dirty = app.on_idle_tick(now_tick);
+        if app.take_needs_backdrop_flush() {
+            self.fill_backdrop_and_flush(app);
+        } else if drained || idle_dirty || app.has_pending_dirty() || self.pending_dirty > 0 {
+            self.flush_dirty_now(app, true);
+        }
+        drained
     }
 }

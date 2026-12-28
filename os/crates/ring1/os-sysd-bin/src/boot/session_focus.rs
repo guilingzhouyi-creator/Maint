@@ -49,8 +49,12 @@ impl SysdRuntimeState {
         let Some(target) = self.open_client_portal(primary_portal, dslot, &mut dyn_view) else {
             return;
         };
+        let shell_flags = (u32::from(self.session.quick_menu_open) * SHELL_STATE_QUICK_MENU_OPEN)
+            | (u32::from(self.notify_snapshot_count > 0) * SHELL_STATE_TOAST_VISIBLE);
+        let menu_ep = self.hot.quick_menu_epoch;
         target.with_regions(|r| {
             self.publish_appearance_to_mailbox(r.mailbox);
+            r.mailbox.publish_shell_state(shell_flags, menu_ep);
             r.mailbox.update_window_state(
                 lay.canvas_rect,
                 wflags,
@@ -98,6 +102,7 @@ impl SysdRuntimeState {
     }
 
     #[cold]
+    #[inline(never)]
     pub(crate) fn execute_pending_session_action(
         &mut self,
         portal: &mut Ring1PortalView,
@@ -145,6 +150,7 @@ impl SysdRuntimeState {
     }
 
     #[cold]
+    #[inline(never)]
     pub(crate) fn handle_global_hotkey(
         &mut self,
         portal: &mut Ring1PortalView,
@@ -154,21 +160,39 @@ impl SysdRuntimeState {
         if !self.session.desktop_alive() {
             return;
         }
-        let (ev, tk, tslot, tpid, tcode) = match hotkey_id {
+        let (ev, expose, tk, tslot, tpid, tcode) = match hotkey_id {
             HOTKEY_ID_QUICK_MENU => {
                 self.session.quick_menu_open = !self.session.quick_menu_open;
+                let exposed = self.sync_quick_menu_layer(portal, hdr, self.session.quick_menu_open);
                 let (slot, pid) = if self.session.quick_menu_open {
+                    self.hot.expose_restore_slot = 0;
                     (self.session.desktop.slot_idx, self.session.desktop.pid)
+                } else if let Some(c) = self.session.active_console() {
+                    // Wake Desktop first to erase backdrop outside terminal, then restore focus to terminal.
+                    self.hot.expose_restore_slot = c.slot_idx;
+                    self.broadcast_clients_mailbox(
+                        portal,
+                        false,
+                        false,
+                        MAILBOX_EVENT_EXPOSE_DAMAGE | MAILBOX_EVENT_FOCUS_CHANGED,
+                        exposed,
+                    );
+                    (self.session.desktop.slot_idx, c.pid)
                 } else {
-                    self.session.active_console().map_or(
-                        (self.session.desktop.slot_idx, self.session.desktop.pid),
-                        |c| (c.slot_idx, c.pid),
-                    )
+                    (self.session.desktop.slot_idx, self.session.desktop.pid)
                 };
                 let _ = sys_proc_set_focus(u64::from(slot));
                 self.session.focused_pid = pid;
+                let ev_bits = MAILBOX_EVENT_TOGGLE_QUICK_MENU
+                    | MAILBOX_EVENT_FOCUS_CHANGED
+                    | if exposed.is_some() {
+                        MAILBOX_EVENT_EXPOSE_DAMAGE
+                    } else {
+                        0
+                    };
                 (
-                    MAILBOX_EVENT_TOGGLE_QUICK_MENU | MAILBOX_EVENT_FOCUS_CHANGED,
+                    ev_bits,
+                    exposed,
                     TraceEventKind::HotkeyToggleMenu,
                     slot as u8,
                     pid,
@@ -183,6 +207,7 @@ impl SysdRuntimeState {
                 self.session.focused_pid = next_pid as u16;
                 (
                     MAILBOX_EVENT_FOCUS_CHANGED,
+                    None,
                     TraceEventKind::HotkeyFocusCycle,
                     0,
                     self.session.focused_pid,
@@ -198,6 +223,6 @@ impl SysdRuntimeState {
             0,
         );
         self.reset_focused_watchdog_grace();
-        self.sync_desktop_and_mirror(portal, hdr, ev, None);
+        self.sync_desktop_and_mirror(portal, hdr, ev, expose);
     }
 }
