@@ -1207,3 +1207,133 @@ run_nvme_boot 1 "${LOG_M12_1}" "OS_BLK_PERSIST_WRITE_OK"
 run_nvme_boot 2 "${LOG_M12_2}" "OS_BLK_PERSIST_RECOVER_OK" "OS_KERNEL_DRIVER_FAULT_CONTAINED" "OS_SYSD_DRIVER_RESTART_OK"
 run_nvme_boot 3 "${LOG_M12_3}" "OS_BLK_PERSIST_RECOVER_OK" "OS_SYSD_DRIVER_RESTART_OK"
 echo "[PASS] Mode 12 (Real Intel VT-d + Isolated CPL3 BLKDRV.ELF PCIe NVMe Cold-Reboot Persistence + #PF Fault Containment + Auto-Restart exit=33)"
+
+# Mode 13: VirtIO-GPU 2D + VirtIO-Input (Keyboard/Mouse) + 3-Daemon Runtime + Smooth AA Cursor Zero-Ghosting
+ESP_M13="/tmp/nativeos-esp-ci-m13"
+DISK_M13="/tmp/nativeos-ci-m13-disk.img"
+LOG_M13="/tmp/nativeos-ci-m13.log"
+MON_M13="/tmp/nativeos-ci-m13.mon"
+SER_M13="/tmp/nativeos-ci-m13.ser"
+PPM_M13_IDLE="/tmp/nativeos-ci-m13-idle.ppm"
+PPM_M13_M1="/tmp/nativeos-ci-m13-m1.ppm"
+PPM_M13_M2="/tmp/nativeos-ci-m13-m2.ppm"
+rm -f "${DISK_M13}" "${LOG_M13}" "${MON_M13}" "${SER_M13}" "${PPM_M13_IDLE}" "${PPM_M13_M1}" "${PPM_M13_M2}"
+truncate -s 16M "${DISK_M13}"
+stage_esp "${ESP_M13}" "DESKTOP" "yes" "1280x720" "yes"
+
+python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M13}" "${DISK_M13}" "${MON_M13}" "${SER_M13}" "${LOG_M13}" "${PPM_M13_IDLE}" "${PPM_M13_M1}" "${PPM_M13_M2}" <<'PY'
+import os, socket, subprocess, sys, time
+script_dir, ovmf, esp, disk, mon_sock, ser_sock, log_p, ppm_idle, ppm_m1, ppm_m2 = sys.argv[1:11]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-vga", "none",
+    "-device", "bochs-display,xres=1280,yres=720,edid=on,vgamem=33554432",
+    "-device", "virtio-gpu-pci",
+    "-device", "virtio-keyboard-pci",
+    "-device", "virtio-mouse-pci",
+    "-display", "none",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"format=raw,file=fat:rw:{esp}",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-monitor", f"unix:{mon_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(mon_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    mon = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    mon.connect(mon_sock)
+    mon.settimeout(0.5)
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+
+    buf = bytearray()
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(marker, timeout=20.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.1)
+            if marker.encode() in buf:
+                return True
+        return False
+
+    def mon_cmd(s, wait=0.35):
+        mon.sendall((s + "\n").encode())
+        time.sleep(wait)
+        try:
+            mon.recv(4096)
+        except socket.timeout:
+            pass
+
+    if not wait_for("OS_KERNEL_INTERACTIVE_READY", 20.0):
+        raise SystemExit("FAIL: Mode 13 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
+    drain(0.7)
+    mon_cmd(f"screendump {ppm_idle}", 0.4)
+
+    # Burst cursor moves over VirtIO-GPU 2D display & verify zero ghosting.
+    mon_cmd("mouse_move 36 22", 0.5)
+    mon_cmd(f"screendump {ppm_m1}", 0.4)
+    mon_cmd("mouse_move 130 85", 0.5)
+    mon_cmd(f"screendump {ppm_m2}", 0.4)
+
+    mon_cmd("sendkey meta_l-x", 0.4)
+    mon_cmd("sendkey u", 0.6)
+    mon_cmd("sendkey a", 0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 10.0)
+    rc = proc.wait(timeout=10)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 13 VIRTIO-GPU 2D + VIRTIO-INPUT + 3-DAEMON SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 13 expected exit 33, got {rc}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 13 encountered unhandled kernel trap or RESCUE_EVT")
+
+    def load_rgb(path):
+        raw = open(path, "rb").read()
+        assert raw.startswith(b"P6\n1280 720\n255\n"), f"Unexpected PPM header in {path}: {raw[:32]!r}"
+        return raw[len(b"P6\n1280 720\n255\n"):]
+
+    p0, p1, p2 = load_rgb(ppm_idle), load_rgb(ppm_m1), load_rgb(ppm_m2)
+    diff1 = [i for i in range(0, len(p0), 3) if p0[i:i+3] != p1[i:i+3]]
+    diff2 = [i for i in range(0, len(p0), 3) if p0[i:i+3] != p2[i:i+3]]
+    if len(diff1) < 60 or len(diff2) < 60:
+        raise SystemExit(f"FAIL: Mode 13 AA cursor did not render visibly on VirtIO-GPU (diff1={len(diff1)}, diff2={len(diff2)})")
+    ghosts = [i for i in diff1 if p2[i:i+3] != p0[i:i+3]]
+    if ghosts:
+        raise SystemExit(f"FAIL: Mode 13 left {len(ghosts)} ghosting pixels on VirtIO-GPU!")
+    print(f"[MODE 13 VERIFIED] VirtIO-GPU 2D + VirtIO-Input + 3-Daemon + AA cursor (px1={len(diff1)}, px2={len(diff2)}, ghosts=0)!")
+
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 13 trace_replay reported {report['anomaly_count']} anomalies: {report['anomalies']}")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M13}" --diagnose-hang --strict
+echo "[PASS] Mode 13 (VirtIO-GPU 2D + VirtIO-Input + 3-Daemon Runtime + Smooth AA Cursor Zero-Ghosting exit=33)"

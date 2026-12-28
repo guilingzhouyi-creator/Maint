@@ -69,7 +69,7 @@ impl FramePacer {
         occluded_pixels_saved: 0,
     };
 
-    /// Construct a pacer with `frame_period_ticks` (e.g. calibrated 60 Hz = 16.67 ms in ticks).
+    /// Construct a pacer with `frame_period_ticks` (e.g. calibrated 60/120/144 Hz in us/ticks).
     #[must_use]
     pub const fn new(frame_period_ticks: u64) -> Self {
         Self {
@@ -92,6 +92,28 @@ impl FramePacer {
             deadline_misses: 0,
             occluded_pixels_saved: 0,
         }
+    }
+
+    /// Reconfigure target display refresh cadence (`60`, `120`, `144`, or any `30..=240` Hz)
+    /// without dropping pending dirty state (`FRAME_PACER_{60,120,144}HZ_US`).
+    pub fn set_refresh_hz(&mut self, hz: u16) -> Result<u64, KernelErrorCode> {
+        if !(30..=240).contains(&hz) {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let period = match hz {
+            60 => os_abi::constants::FRAME_PACER_60HZ_US,
+            120 => os_abi::constants::FRAME_PACER_120HZ_US,
+            144 => os_abi::constants::FRAME_PACER_144HZ_US,
+            other => 1_000_000u64 / u64::from(other),
+        };
+        self.frame_period_ticks = period.max(1);
+        Ok(self.frame_period_ticks)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn frame_period_ticks(&self) -> u64 {
+        self.frame_period_ticks
     }
 
     /// Record a surface commit arrival; multiple commits before vblank coalesce cleanly.

@@ -6,9 +6,10 @@
 
 use os_abi::error::KernelErrorCode;
 use os_abi::gpudrv_shm::{
-    GpuCommandDesc, GpuEngineClass, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
-    VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_SET_SCANOUT,
-    VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+    GpuCommandDesc, GpuEngineClass, VIRTIO_GPU_CMD_MOVE_CURSOR,
+    VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+    VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+    VIRTIO_GPU_CMD_UPDATE_CURSOR, VIRTIO_GPU_CURSOR_DIM_PX,
 };
 use os_abi::ports::GpuQueuePort;
 
@@ -270,13 +271,19 @@ impl<const MAX_CTX: usize> GpuQueuePort for MultiEngineGpuScheduler<MAX_CTX> {
     }
 }
 
-/// Zero-heap VirtIO-GPU 2D command ring encoder (`0` unsafe, VirtIO 1.2 §5.7).
+/// Zero-heap VirtIO-GPU 2D + hardware cursor plane command encoder (`0` unsafe, VirtIO 1.2 §5.7).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VirtioGpu2dEncoder {
     pub active_resource_id: u32,
+    pub cursor_resource_id: u32,
     pub scanout_width: u16,
     pub scanout_height: u16,
+    pub cursor_x: u16,
+    pub cursor_y: u16,
+    pub cursor_hot_x: u16,
+    pub cursor_hot_y: u16,
     pub frames_flushed: u64,
+    pub cursor_moves: u64,
 }
 
 impl VirtioGpu2dEncoder {
@@ -284,9 +291,15 @@ impl VirtioGpu2dEncoder {
     pub const fn new() -> Self {
         Self {
             active_resource_id: 0,
+            cursor_resource_id: 0,
             scanout_width: 0,
             scanout_height: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_hot_x: 0,
+            cursor_hot_y: 0,
             frames_flushed: 0,
+            cursor_moves: 0,
         }
     }
 
@@ -388,5 +401,66 @@ impl VirtioGpu2dEncoder {
                 ..GpuCommandDesc::ZERO
             },
         ])
+    }
+
+    /// Encode `VIRTIO_GPU_CMD_UPDATE_CURSOR` uploading a `64x64` RGBA8888 hardware cursor tile
+    /// (`backing_phys` 4 KiB-aligned, `hot_x`/`hot_y` < 64) on the dedicated hardware cursor plane.
+    pub fn build_update_cursor(
+        &mut self,
+        cursor_resource_id: u32,
+        x: u16,
+        y: u16,
+        hot_x: u16,
+        hot_y: u16,
+        backing_phys: u64,
+    ) -> Result<GpuCommandDesc, KernelErrorCode> {
+        if cursor_resource_id == 0
+            || backing_phys == 0
+            || (backing_phys & 0xFFF) != 0
+            || hot_x >= VIRTIO_GPU_CURSOR_DIM_PX
+            || hot_y >= VIRTIO_GPU_CURSOR_DIM_PX
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        self.cursor_resource_id = cursor_resource_id;
+        self.cursor_x = x;
+        self.cursor_y = y;
+        self.cursor_hot_x = hot_x;
+        self.cursor_hot_y = hot_y;
+        self.cursor_moves = self.cursor_moves.saturating_add(1);
+        Ok(GpuCommandDesc {
+            opcode: VIRTIO_GPU_CMD_UPDATE_CURSOR,
+            resource_id: cursor_resource_id,
+            rect_x: x,
+            rect_y: y,
+            rect_w: hot_x,
+            rect_h: hot_y,
+            backing_phys,
+            vram_bytes: u64::from(VIRTIO_GPU_CURSOR_DIM_PX)
+                * u64::from(VIRTIO_GPU_CURSOR_DIM_PX)
+                * 4,
+            engine_class: GpuEngineClass::Render as u8,
+            ..GpuCommandDesc::ZERO
+        })
+    }
+
+    /// Encode `VIRTIO_GPU_CMD_MOVE_CURSOR` (`0` framebuffer redraws, `0` host tile transfer).
+    pub fn build_move_cursor(&mut self, x: u16, y: u16) -> Result<GpuCommandDesc, KernelErrorCode> {
+        if self.cursor_resource_id == 0 {
+            return Err(KernelErrorCode::InvalidRequest);
+        }
+        self.cursor_x = x;
+        self.cursor_y = y;
+        self.cursor_moves = self.cursor_moves.saturating_add(1);
+        Ok(GpuCommandDesc {
+            opcode: VIRTIO_GPU_CMD_MOVE_CURSOR,
+            resource_id: self.cursor_resource_id,
+            rect_x: x,
+            rect_y: y,
+            rect_w: self.cursor_hot_x,
+            rect_h: self.cursor_hot_y,
+            engine_class: GpuEngineClass::Render as u8,
+            ..GpuCommandDesc::ZERO
+        })
     }
 }

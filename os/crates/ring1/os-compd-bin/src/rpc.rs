@@ -9,10 +9,10 @@ use os_abi::compositor_abi::{
 use os_abi::constants::{DOMAIN_CONSOLE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES, UI_PIXEL_FMT_BGRX8888};
 use os_abi::daemon_portal::{
     COMPD_OP_COMMIT_FRAME, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
-    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_STEP_TICK_EXPORT_LEASES,
-    COMPD_OP_SUBMIT_ANIM, COMPD_OP_SYNC_MODAL_STATE, COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN,
-    DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DaemonCallFrame,
-    DaemonReplyFrame,
+    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_SET_REFRESH_HZ,
+    COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_SUBMIT_ANIM, COMPD_OP_SYNC_MODAL_STATE,
+    COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING,
+    DAEMON_SERVICE_COMPD, DaemonCallFrame, DaemonReplyFrame,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
@@ -229,7 +229,7 @@ pub(crate) fn dispatch_portal_call(
                 }
                 let eval_tick = if force_due {
                     tick.max(now_tick)
-                        .saturating_add(os_abi::constants::FRAME_PACER_60HZ_US)
+                        .saturating_add(svc.frame_pacer.frame_period_ticks())
                 } else {
                     tick
                 };
@@ -303,6 +303,16 @@ pub(crate) fn dispatch_portal_call(
                 svc.cursor_plane.total_moves,
             ];
         }),
+
+        // Adaptive display refresh cadence update (60/120/144 Hz, 30..=240 Hz validated).
+        COMPD_OP_SET_REFRESH_HZ => svc
+            .require_active_gen(call.write_gen, false)
+            .and_then(|()| {
+                let hz = call.args[0] as u16;
+                let period_us = svc.frame_pacer.set_refresh_hz(hz)?;
+                rep.results = [u64::from(hz), period_us, u64::from(svc.display_epoch), 0];
+                Ok(())
+            }),
 
         // Read-only health digest query (allowed while frozen if write_gen matches).
         COMPD_OP_QUERY_DIGEST => {

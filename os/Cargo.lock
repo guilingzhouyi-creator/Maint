@@ -402,6 +402,7 @@ version = "0.1.0"
 dependencies = [
  "os-abi",
  "os-drv-accel",
+ "os-drv-input",
  "os-gfx-raster",
 ]
 

@@ -61,6 +61,7 @@ pub const COMPD_OP_COMMIT_FRAME: u16 = 0x0306;
 pub const COMPD_OP_QUERY_DIGEST: u16 = 0x0307;
 pub const COMPD_OP_PROBE_OVERLAY_DENIED: u16 = 0x0308;
 pub const COMPD_OP_MOVE_CURSOR: u16 = 0x0309;
+pub const COMPD_OP_SET_REFRESH_HZ: u16 = 0x030A;
 
 /// Reply status flag indicating the daemon is active and accepting its bound `write_gen`.
 pub const DAEMON_STATE_ACTIVE: u8 = 1 << 0;
