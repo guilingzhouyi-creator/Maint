@@ -198,16 +198,20 @@ fn context_aware_idl_catalog_filters_enter_desktop_and_desktop_bar() {
     );
     let lease = SurfaceLease {
         surface_id: 2,
+        owner_gen: 1,
         owner_pid: 3,
+        z_tier: 1,
         occluder_count: 0,
         active: SURFACE_LEASE_FLAG_ACTIVE | SURFACE_LEASE_FLAG_WINDOW_LOCAL,
+        sub_order: 0,
+        reserved0: 0,
         clip_rect: DirtyRect {
             x: 100,
             y: 60,
             width: 960,
             height: 540,
         },
-        occluders: [DirtyRect::default(); 4],
+        occluders: [DirtyRect::default(); os_abi::compositor_abi::SURFACE_LEASE_MAX_OCCLUDERS],
     };
     assert!(lease.is_active());
     assert!(lease.is_window_local());

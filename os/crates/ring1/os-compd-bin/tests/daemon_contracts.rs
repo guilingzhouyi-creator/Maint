@@ -3,7 +3,7 @@
 //! Layer 2 `TRUSTED_OVERLAY` escalation denial, lease export, and freeze/drain.
 
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLayerDesc, SurfaceLease,
+    CompositorZTier, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLayerDesc, SurfaceLease,
 };
 use os_abi::constants::{KERN_DAEMON_PORTAL_PAYLOAD_BYTES, UI_PIXEL_FMT_BGRX8888};
 use os_abi::daemon_portal::{
@@ -42,7 +42,7 @@ fn compd_service_manages_layers_leases_modal_exclusivity_and_animations() {
     let layer = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
-        z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
+        z_layer: CompositorZTier::DesktopBackdrop as u8,
         visible: 1,
         surface_id: 2,
         owner_domain_id: 13,
@@ -54,6 +54,8 @@ fn compd_service_manages_layers_leases_modal_exclusivity_and_animations() {
         pixel_format: UI_PIXEL_FMT_BGRX8888,
         flags: 0,
         generation: 1,
+        sub_order: 0,
+        owner_realm: 0,
         reserved0: 0,
         crc32c: 0,
     }

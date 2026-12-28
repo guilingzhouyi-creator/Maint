@@ -10,7 +10,7 @@
 use os_abi::bitset_pool::GenHandle;
 use os_abi::circuit_breaker::CircuitBreakerPolicy;
 use os_abi::compositor_abi::{
-    CompositorLayerKind, InitUserProcessDesc, SURFACE_CAP_TRUSTED_OVERLAY,
+    CompositorZTier, InitUserProcessDesc, SURFACE_CAP_TRUSTED_OVERLAY,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
 };
 use os_abi::console_shm::{ConsoleTypedTableReply, REPLY_FLAG_ACTION_COMMITTED};
@@ -441,7 +441,7 @@ fn proof_modal_overlay_stale_focus_enter_reject_and_dismiss_clears_layer2() {
     let l2 = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
-        z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
+        z_layer: CompositorZTier::TrustedApprovalModal as u8,
         visible: 1,
         surface_id: 2,
         owner_domain_id: u32::from(DOMAIN_GOV),
@@ -458,6 +458,8 @@ fn proof_modal_overlay_stale_focus_enter_reject_and_dismiss_clears_layer2() {
         pixel_format: os_abi::constants::UI_PIXEL_FMT_BGRX8888,
         flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
         generation: 3,
+        sub_order: 0,
+        owner_realm: 0,
         reserved0: 0,
         crc32c: 0,
     }

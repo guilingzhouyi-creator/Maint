@@ -206,8 +206,8 @@ pub const KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES: usize = 8;
 pub const KERN_CONSOLE_SHM_PEER_OFF: usize = 4_096;
 pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 4_224;
 pub const KERN_CONSOLE_SHM_UPCALL_SLOTS: usize = 16;
-/// Ring 1 -> Ring 0 compositor `SurfaceLeaseSyncSlot` (256 B @ Page 1 `6144..6400`, R2 UNMAPPED).
-pub const KERN_CONSOLE_SHM_SURFACE_LEASES_OFF: usize = 6_144;
+/// Ring 1 -> Ring 0 compositor `SurfaceLeaseSyncSlot` (576 B @ Page 1 `5824..6400`, R2 UNMAPPED).
+pub const KERN_CONSOLE_SHM_SURFACE_LEASES_OFF: usize = 5_824;
 /// Ring 0 -> Ring 1 lock-free `KernelMemMonitorRing` (1,088 B @ Page 1 `6400..7488`, R2 UNMAPPED).
 pub const KERN_CONSOLE_SHM_MEM_MONITOR_OFF: usize = 6_400;
 /// Ring 0 -> Ring 1 lock-free `KernelDiagRing<16>` (576 B @ Page 1 `7552..8128`, R2 UNMAPPED, `+0 B` RAM).

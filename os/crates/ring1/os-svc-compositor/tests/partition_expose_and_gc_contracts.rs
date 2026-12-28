@@ -38,7 +38,7 @@ fn l2_modal_removal_exposes_both_desktop_l0_and_windowed_console_l1() {
     );
     assert!(
         table
-            .upsert_partition(PartitionKind::ClientWindow, 16, 3, win, 64)
+            .upsert_partition(PartitionKind::AppWindow, 16, 3, win, 64)
             .is_ok()
     );
 

@@ -2,7 +2,7 @@
 
 use crate::dispatch::reply_fmt::sha256_tagged;
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
+    CompositorZTier, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
 };
 use os_abi::constants::{
     ABI_DOM_RING1_ARGS_V2, ABI_DOM_RING1_NONCE_V2, ABI_DOM_RING1_PROFILE_V2, ABI_DOM_RING1_URI_V2,
@@ -114,13 +114,14 @@ impl SysdRuntimeState {
             hdr,
             2,
             u32::from(DOMAIN_GOV),
-            CompositorLayerKind::Layer2TrustedApproval,
+            CompositorZTier::TrustedApprovalModal,
             card,
             (hdr.fb_width, hdr.fb_height),
             SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
             intent.approval_id,
+            ProcessRealm::GovernanceControl as u8,
         );
-        let _ = self.compositor.scene_mut().upsert_layer(l2);
+        let _ = self.compositor.scene_mut().upsert_layer_ref(&l2);
         self.compositor.record_l2_approval_occlusion();
         Some(card)
     }
@@ -245,32 +246,30 @@ impl SysdRuntimeState {
         decided_permit_id
     }
 
-    // ALLOW_REASON: bare-metal Ring 1 modal stages scalar IPC args without heap struct overhead.
+    // ALLOW_REASON: bare-metal Ring 1 modal passes borrowed portal/header/req without copying 128 B header.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_t2_approval_modal(
         &mut self,
         portal: &mut Ring1PortalView,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
         caller_slot: u16,
         caller_gen: u32,
         peer: &AuthenticatedPeer,
-        domain_id: u16,
-        operation_id: u32,
-        req_seq: u32,
-        schema_fingerprint: u64,
-        wire_args: &[u8],
+        req: &os_abi::console_shm::ConsoleIpcRequest,
+        wire_len: usize,
         policy_epoch: u64,
     ) -> bool {
-        let hdr = *portal.header();
         let now_tick = user_monotonic_ticks();
         // Conservative upper-bound fallback until runtime TSC frequency calibration is wired.
         const FALLBACK_TSC_TICKS_PER_SEC: u64 = 4_000_000_000;
         let ttl_ticks = u64::from(self.config.platform.t2_modal_ttl_secs)
             .wrapping_mul(FALLBACK_TSC_TICKS_PER_SEC);
+        let wire_args = req.wire_args.get(..wire_len).unwrap_or(&[]);
         let Some(card) = self.stage_t2_approval_intent(
-            &hdr,
+            hdr,
             peer,
-            domain_id,
-            operation_id,
+            req.domain_id,
+            req.operation_id,
             wire_args,
             policy_epoch,
             now_tick,
@@ -289,17 +288,17 @@ impl SysdRuntimeState {
             true,
             full,
         );
-        self.broadcast_appearance_to_clients(portal, &hdr);
+        self.broadcast_appearance_to_clients(portal, hdr);
         self.publish_compositor_leases(portal, true);
-        self.render_t2_modal_overlay(portal, &hdr, domain_id, operation_id, card);
+        self.render_t2_modal_overlay(portal, hdr, req.domain_id, req.operation_id, card);
         self.pending_modal.arm_ref(
             caller_slot,
             caller_gen,
             peer,
-            domain_id,
-            operation_id,
-            req_seq,
-            schema_fingerprint,
+            req.domain_id,
+            req.operation_id,
+            req.req_seq,
+            req.schema_fingerprint,
             wire_args,
             policy_epoch,
             now_tick,

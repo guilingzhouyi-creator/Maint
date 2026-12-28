@@ -256,7 +256,15 @@ const _: () = {
         KERN_CONSOLE_SHM_PEER_OFF == 4_096
             && KERN_CONSOLE_SHM_PEER_OFF + 32 <= KERN_CONSOLE_SHM_UPCALL_RING_OFF
     );
-    assert!(KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_BYTES <= 8_192);
+    assert!(
+        KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_BYTES
+            <= crate::constants::KERN_CONSOLE_SHM_SURFACE_LEASES_OFF
+    );
+    assert!(
+        crate::constants::KERN_CONSOLE_SHM_SURFACE_LEASES_OFF
+            + core::mem::size_of::<crate::surface_lease::SurfaceLeaseSyncSlot>()
+            <= KERN_CONSOLE_SHM_MEM_MONITOR_OFF
+    );
     assert!(
         KERN_CONSOLE_SHM_MEM_MONITOR_OFF
             + core::mem::size_of::<crate::mem_monitor::KernelMemMonitorRing>()

@@ -8,6 +8,7 @@ use os_abi::appearance_abi::{
     COMP_CAP_DEFAULT_BAND, ConfigProvenance, EffectiveAppearanceSnapshot, SurfaceAppearanceSpec,
 };
 use os_abi::bitset_pool::valid_mask_u64;
+use os_abi::compositor_abi::CompositorZTier;
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::ports::{
@@ -17,25 +18,55 @@ use os_abi::ports::{
 use os_abi::sys_config::OsSystemConfigBlob;
 use os_abi::system_settings::SystemSettingsBlob;
 
-/// Partition semantic class mapped onto explicit compositor Z tiers (`0..=2`).
+/// Partition semantic class mapped 1:1 onto strict 9-level [`CompositorZTier`] (`0..=8`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PartitionKind {
     #[default]
     DesktopBackdrop = 0,
-    DesktopBar = 1,
-    ClientWindow = 2,
-    TrustedModal = 3,
+    AppWindow = 1,
+    AppPopover = 2,
+    SystemBarDock = 3,
+    SystemNotification = 4,
+    SystemPopup = 5,
+    TrustedModal = 7,
+    TrustedLockRescue = 8,
 }
 
 impl PartitionKind {
     #[inline(always)]
     #[must_use]
-    pub const fn default_z_layer(self) -> u8 {
+    pub const fn default_z_tier(self) -> CompositorZTier {
         match self {
-            Self::DesktopBackdrop | Self::DesktopBar => 0,
-            Self::ClientWindow => 1,
-            Self::TrustedModal => 2,
+            Self::DesktopBackdrop => CompositorZTier::DesktopBackdrop,
+            Self::AppWindow => CompositorZTier::AppNormalWindow,
+            Self::AppPopover => CompositorZTier::AppTransientPopover,
+            Self::SystemBarDock => CompositorZTier::SystemBarDock,
+            Self::SystemNotification => CompositorZTier::SystemOverlayNotification,
+            Self::SystemPopup => CompositorZTier::SystemPopup,
+            Self::TrustedModal => CompositorZTier::TrustedApprovalModal,
+            Self::TrustedLockRescue => CompositorZTier::TrustedLockRescue,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn default_z_layer(self) -> u8 {
+        self.default_z_tier() as u8
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_z_tier(tier: CompositorZTier) -> Self {
+        match tier {
+            CompositorZTier::DesktopBackdrop => Self::DesktopBackdrop,
+            CompositorZTier::AppNormalWindow => Self::AppWindow,
+            CompositorZTier::AppTransientPopover => Self::AppPopover,
+            CompositorZTier::SystemBarDock => Self::SystemBarDock,
+            CompositorZTier::SystemOverlayNotification => Self::SystemNotification,
+            CompositorZTier::SystemPopup | CompositorZTier::SystemCursorPlane => Self::SystemPopup,
+            CompositorZTier::TrustedApprovalModal => Self::TrustedModal,
+            CompositorZTier::TrustedLockRescue => Self::TrustedLockRescue,
         }
     }
 }
@@ -113,10 +144,10 @@ impl DynamicCompositorAssembly {
     }
 }
 
-/// Zero-heap, all-zero `.bss` partitioned compositor table & render buffer GC tracker (`N <= 8`).
+/// Zero-heap, all-zero `.bss` partitioned compositor table & render buffer GC tracker (`N <= 16`).
 #[derive(Debug, Clone)]
-pub struct CompositorPartitionTable<const N: usize = 8> {
-    occupied_mask: u8,
+pub struct CompositorPartitionTable<const N: usize = 12> {
+    occupied_mask: u16,
     trusted_modal_exclusive: bool,
     commit_epoch: u32,
     modal_rect: DirtyRect,
@@ -133,7 +164,7 @@ impl<const N: usize> Default for CompositorPartitionTable<N> {
 
 impl<const N: usize> CompositorPartitionTable<N> {
     pub const ZERO: Self = {
-        assert!(N > 0 && N <= 8);
+        assert!(N > 0 && N <= 16);
         Self {
             occupied_mask: 0,
             trusted_modal_exclusive: false,
@@ -164,6 +195,7 @@ impl<const N: usize> CompositorPartitionTable<N> {
     }
 
     /// Upsert a partition entry for `(owner_pid, slot_idx)` and advance `commit_epoch`.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn upsert_partition(
         &mut self,
         kind: PartitionKind,
@@ -177,26 +209,28 @@ impl<const N: usize> CompositorPartitionTable<N> {
         }
         let z = kind.default_z_layer();
         let next_epoch = self.commit_epoch.wrapping_add(1).max(1);
+        let mut target = None;
         let mut m = self.occupied_mask;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
             if self.entries[i].owner_pid == owner_pid && self.entries[i].kind == kind as u8 {
-                self.entries[i].slot_idx = slot_idx;
-                self.entries[i].z_layer = z;
-                self.entries[i].rect = rect;
-                self.entries[i].visible = true;
-                self.entries[i].buffer_pages = buffer_pages;
-                self.entries[i].commit_epoch = next_epoch;
-                self.commit_epoch = next_epoch;
-                return Ok(i);
+                target = Some(i);
+                break;
             }
         }
-        let free = (!self.occupied_mask) & (valid_mask_u64(N) as u8);
-        if free == 0 {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        let idx = free.trailing_zeros() as usize;
+        let (idx, dmg) = match target {
+            Some(i) => (i, self.entries[i].damage_rect),
+            None => {
+                let free = (!self.occupied_mask) & (valid_mask_u64(N) as u16);
+                if free == 0 {
+                    return Err(KernelErrorCode::BackpressureFull);
+                }
+                let i = free.trailing_zeros() as usize;
+                self.occupied_mask |= 1u16 << i;
+                (i, rect)
+            }
+        };
         self.entries[idx] = CompositorPartitionEntry {
             active: true,
             visible: true,
@@ -208,11 +242,31 @@ impl<const N: usize> CompositorPartitionTable<N> {
             reserved0: 0,
             commit_epoch: next_epoch,
             rect,
-            damage_rect: rect,
+            damage_rect: dmg,
         };
-        self.occupied_mask |= 1u8 << idx;
         self.commit_epoch = next_epoch;
         Ok(idx)
+    }
+
+    /// Remove a specific `(owner_pid, kind)` partition (e.g. closing `SystemPopup` / `SystemNotification`).
+    pub fn remove_partition_by_pid_kind(
+        &mut self,
+        owner_pid: u16,
+        kind: PartitionKind,
+    ) -> Option<DirtyRect> {
+        let mut m = self.occupied_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.entries[i].owner_pid == owner_pid && self.entries[i].kind == kind as u8 {
+                let r = self.entries[i].rect;
+                self.entries[i] = CompositorPartitionEntry::ZERO;
+                self.occupied_mask &= !(1u16 << i);
+                self.commit_epoch = self.commit_epoch.wrapping_add(1).max(1);
+                return (!r.is_empty()).then_some(r);
+            }
+        }
+        None
     }
 
     /// Remove all partitions owned by `owner_pid`, returning unioned exposed rect & reclaimed surface pages.
@@ -230,7 +284,7 @@ impl<const N: usize> CompositorPartitionTable<N> {
                 exposed = exposed.union(self.entries[i].rect);
                 reclaimed_pages = reclaimed_pages.saturating_add(self.entries[i].buffer_pages);
                 self.entries[i] = CompositorPartitionEntry::ZERO;
-                self.occupied_mask &= !(1u8 << i);
+                self.occupied_mask &= !(1u16 << i);
             }
         }
         if !exposed.is_empty() {

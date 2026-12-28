@@ -20,7 +20,6 @@ use os_abi::hw_inventory_snapshot::{
     HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,
 };
 use os_arch_x86_64::acpi::BootAcpiSummary;
-use os_arch_x86_64::pci::{EcamReadWindow, PciEcamReadPort};
 
 pub const HHDM_MAPPED_PHYS_LIMIT: u64 = BOOT_HHDM_MAPPED_PHYS_LIMIT;
 
@@ -158,16 +157,10 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfo, out_zones: &mut UsableZoneTab
     (total_pages, if tramp0 != 0 { tramp0 } else { tramp1 })
 }
 
-#[cold]
-#[inline(never)]
-fn ecam_bdf_u32(win: &EcamReadWindow, bdf: u16, off: u16) -> u32 {
-    win.read_u32(
-        (bdf >> 8) as u8,
-        ((bdf >> 3) & 0x1F) as u8,
-        (bdf & 7) as u8,
-        off,
-    )
-    .unwrap_or(0)
+#[inline(always)]
+fn ecam_cfg_u32(cfg_va: u64, off: u16) -> u32 {
+    // SAFETY: Caller guarantees `cfg_va` is a validated 4 KiB-aligned HHDM PCIe ECAM window.
+    unsafe { core::ptr::read_volatile((cfg_va + u64::from(off)) as *const u32) }
 }
 
 /// Compact 6-register-only helper (`0` stack args across all 3 call sites) that constructs,
@@ -273,25 +266,28 @@ pub fn discover_platform_and_pcie(
         );
     }
     for seg in acpi.mcfg_segments.iter().take(usize::from(acpi.mcfg_count)) {
-        if dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
-            break;
-        }
-        let Ok(win) = EcamReadWindow::new(hhdm, *seg) else {
+        if dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS
+            || seg.ecam_base_phys == 0
+            || seg.end_bus < seg.start_bus
+        {
             continue;
-        };
+        }
         let bus_span = u64::from(seg.end_bus - seg.start_bus) + 1;
         if seg.ecam_base_phys.saturating_add(bus_span << 20) > HHDM_MAPPED_PHYS_LIMIT {
             continue;
         }
+        let ecam_va = hhdm.wrapping_add(seg.ecam_base_phys);
         let mut active_buses = 1u64 << (seg.start_bus & 63);
         let mut bus = seg.start_bus;
         loop {
             if bus < 64 && ((active_buses >> bus) & 1) != 0 {
+                let bus_va = ecam_va.wrapping_add(u64::from(bus - seg.start_bus) << 20);
                 let mut df = 0u16;
                 while df < 256 && dev_count < HW_INVENTORY_DEFAULT_MAX_DEVS {
                     let bdf = (u16::from(bus) << 8) | df;
+                    let cfg_va = bus_va.wrapping_add(u64::from(df) << 12);
                     let func = (df & 7) as u8;
-                    let id = ecam_bdf_u32(&win, bdf, 0);
+                    let id = ecam_cfg_u32(cfg_va, 0);
                     let vendor_id = (id & 0xFFFF) as u16;
                     if vendor_id == PCI_SPEC_VENDOR_INVALID || vendor_id == 0 {
                         df += if func == 0 { 8 } else { 1 };
@@ -301,7 +297,7 @@ pub fn discover_platform_and_pcie(
                         | ((VIRTIO_SPEC_DEV_BLK_MODERN as u32) << 16);
                     const VBLK_TRN: u32 = (VIRTIO_SPEC_PCI_VENDOR_ID as u32)
                         | ((VIRTIO_SPEC_DEV_BLK_TRANSITIONAL as u32) << 16);
-                    let class_rev = ecam_bdf_u32(&win, bdf, 0x08);
+                    let class_rev = ecam_cfg_u32(cfg_va, 0x08);
                     let is_blk = id == VBLK_MOD || id == VBLK_TRN || (class_rev >> 8) == 0x01_0802;
                     if virtio_blk_bdf.is_none() && is_blk {
                         virtio_blk_bdf = Some(bdf);
@@ -312,18 +308,18 @@ pub fn discover_platform_and_pcie(
                     } else {
                         0
                     };
-                    let irq = (ecam_bdf_u32(&win, bdf, 0x3C) & 0xFF) as u16;
+                    let irq = (ecam_cfg_u32(cfg_va, 0x3C) & 0xFF) as u16;
                     emit_hw_desc(
                         hw_out,
                         pack_hw_meta(BUS_KIND_PCIE_ECAM, seg.segment_group, irq, dflags),
                         u64::from(bdf),
                         id,
                         class_rev,
-                        u64::from(ecam_bdf_u32(&win, bdf, 0x10) & !0xF),
+                        u64::from(ecam_cfg_u32(cfg_va, 0x10) & !0xF),
                     );
-                    let hdr_raw = ((ecam_bdf_u32(&win, bdf, 0x0C) >> 16) & 0xFF) as u8;
+                    let hdr_raw = ((ecam_cfg_u32(cfg_va, 0x0C) >> 16) & 0xFF) as u8;
                     if (hdr_raw & 0x7F) == PCI_SPEC_HEADER_TYPE_BRIDGE {
-                        let bus_numbers = ecam_bdf_u32(&win, bdf, 0x18);
+                        let bus_numbers = ecam_cfg_u32(cfg_va, 0x18);
                         let sec = ((bus_numbers >> 8) & 0xFF) as u8;
                         let sub = ((bus_numbers >> 16) & 0xFF) as u8;
                         let b = sec.max(seg.start_bus);
@@ -368,10 +364,7 @@ pub fn discover_platform_and_pcie(
 #[cold]
 #[inline(never)]
 pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> Option<(u64, bool)> {
-    // SAFETY: Caller guarantees `cfg_va` is a validated 4 KiB-aligned HHDM PCIe ECAM window.
-    let rd = |off: u16| -> u32 {
-        unsafe { core::ptr::read_volatile((cfg_va + u64::from(off)) as *const u32) }
-    };
+    let rd = |off: u16| -> u32 { ecam_cfg_u32(cfg_va, off) };
     let is_nvme = (rd(0x08) >> 8) == 0x01_0802;
     let bar_idx = if is_nvme {
         0u8

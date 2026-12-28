@@ -12,11 +12,12 @@ use crate::constants::KERN_CONSOLE_SHM_SURFACE_LEASES_OFF;
 use crate::display_abi::DirtyRect;
 use crate::error::KernelErrorCode;
 
-/// Maximum higher-Z occluders tracked per client surface lease.
-pub const SURFACE_LEASE_MAX_OCCLUDERS: usize = 4;
-/// Maximum active client surface leases synced per epoch in Domain B (`4 x 48 B + 64 B = 256 B`).
-pub const SURFACE_LEASE_SYNC_MAX_SLOTS: usize = 4;
-/// Flag bits packed in `SurfaceLease::active` (preserves exact 48 B ABI layout).
+/// Maximum higher-Z occluders tracked per client surface lease (overflow merges conservatively).
+/// Exact 64 B cache-line layout: `16 B header + 8 B clip_rect + 5 x 8 B occluders = 64 B`.
+pub const SURFACE_LEASE_MAX_OCCLUDERS: usize = 5;
+/// Maximum active client surface leases synced per epoch in Domain B (`64 B + 8 x 64 B = 576 B`).
+pub const SURFACE_LEASE_SYNC_MAX_SLOTS: usize = 8;
+/// Flag bits packed in `SurfaceLease::active` (preserves exact 64 B cache-line ABI layout).
 pub const SURFACE_LEASE_FLAG_ACTIVE: u8 = 1 << 0;
 /// Client coordinates in `ConsoleDirtyBatch` are window-local `(0..clip_rect.width, 0..clip_rect.height)`
 /// and translated by `(clip_rect.x, clip_rect.y)` in Ring 0 before hardware clipping.
@@ -24,36 +25,39 @@ pub const SURFACE_LEASE_FLAG_WINDOW_LOCAL: u8 = 1 << 1;
 /// Client surface currently holds interactive focus.
 pub const SURFACE_LEASE_FLAG_FOCUSED: u8 = 1 << 2;
 
-/// Ring 1 -> Ring 0 hardware clipping lease for one visible client surface.
-#[repr(C)]
+/// Ring 1 -> Ring 0 hardware clipping lease for one visible client surface (64 B cache-line aligned).
+#[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SurfaceLease {
     pub surface_id: u32,
+    pub owner_gen: u32,
     pub owner_pid: u16,
+    pub z_tier: u8,
     pub occluder_count: u8,
     pub active: u8,
+    pub sub_order: u8,
+    pub reserved0: u16,
     pub clip_rect: DirtyRect,
     pub occluders: [DirtyRect; SURFACE_LEASE_MAX_OCCLUDERS],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<SurfaceLease>() == 64);
+    assert!(core::mem::align_of::<SurfaceLease>() == 64);
+};
+
 impl SurfaceLease {
     pub const EMPTY: Self = Self {
         surface_id: 0,
+        owner_gen: 0,
         owner_pid: 0,
+        z_tier: 0,
         occluder_count: 0,
         active: 0,
-        clip_rect: DirtyRect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        },
-        occluders: [DirtyRect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        }; SURFACE_LEASE_MAX_OCCLUDERS],
+        sub_order: 0,
+        reserved0: 0,
+        clip_rect: DirtyRect::ZERO,
+        occluders: [DirtyRect::ZERO; SURFACE_LEASE_MAX_OCCLUDERS],
     };
 
     #[inline(always)]
@@ -70,13 +74,36 @@ impl SurfaceLease {
         (self.active & SURFACE_LEASE_FLAG_WINDOW_LOCAL) != 0
     }
 
+    /// Match a caller `(pid, gen)` cleanly (`owner_gen == 0` accepts legacy boot-static slots).
+    #[inline(always)]
+    #[must_use]
+    pub const fn matches_owner(&self, pid: u16, gen_id: u32) -> bool {
+        self.is_active()
+            && self.owner_pid == pid
+            && (self.owner_gen == 0 || gen_id == 0 || self.owner_gen == gen_id)
+    }
+
+    /// Attach a higher-Z occluder rectangle clipped against `self.clip_rect`.
+    /// Non-intersecting rectangles are skipped; overflow beyond `SURFACE_LEASE_MAX_OCCLUDERS`
+    /// conservatively unions into the tail slot (fail-closed: never drops a higher occluder).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn push_occluder(&mut self, rect: DirtyRect) -> bool {
-        let idx = usize::from(self.occluder_count);
-        if rect.is_empty() || idx >= SURFACE_LEASE_MAX_OCCLUDERS {
+        let inter = if self.clip_rect.is_empty() {
+            rect
+        } else {
+            rect.intersect(self.clip_rect)
+        };
+        if inter.is_empty() {
             return false;
         }
-        self.occluders[idx] = rect;
-        self.occluder_count = (idx + 1) as u8;
+        let idx = usize::from(self.occluder_count);
+        if idx < SURFACE_LEASE_MAX_OCCLUDERS {
+            self.occluders[idx] = inter;
+            self.occluder_count = (idx + 1) as u8;
+        } else {
+            let last = SURFACE_LEASE_MAX_OCCLUDERS - 1;
+            self.occluders[last] = self.occluders[last].union(inter);
+        }
         true
     }
 }
@@ -319,7 +346,7 @@ impl<const N: usize> SurfaceLeaseTable<N> {
     }
 }
 
-/// Ring 1 -> Ring 0 Domain B compositor lease & trusted-modal sync slot (256 B).
+/// Ring 1 -> Ring 0 Domain B compositor lease & trusted-modal sync slot (576 B).
 #[repr(C, align(64))]
 pub struct SurfaceLeaseSyncSlot {
     pub lease_epoch: AtomicU32,
@@ -336,10 +363,10 @@ pub struct SurfaceLeaseSyncSlot {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<SurfaceLeaseSyncSlot>() == 256);
+    assert!(core::mem::size_of::<SurfaceLeaseSyncSlot>() == 576);
     assert!(core::mem::align_of::<SurfaceLeaseSyncSlot>() == 64);
     assert!(
-        KERN_CONSOLE_SHM_SURFACE_LEASES_OFF + core::mem::size_of::<SurfaceLeaseSyncSlot>() <= 8_192
+        KERN_CONSOLE_SHM_SURFACE_LEASES_OFF + core::mem::size_of::<SurfaceLeaseSyncSlot>() <= 6_400
     );
 };
 
@@ -362,13 +389,15 @@ impl SurfaceLeaseSyncSlot {
         }
     }
 
-    /// Publish a fresh lease table and trusted-modal state from Ring 1 (`SYSD.ELF`) to Ring 0.
-    pub fn publish_leases(&mut self, leases: &[SurfaceLease], modal_active: bool) -> u32 {
-        let count = leases.len().min(SURFACE_LEASE_SYNC_MAX_SLOTS);
-        for (i, dst) in self.leases.iter_mut().enumerate() {
-            *dst = leases.get(i).copied().unwrap_or(SurfaceLease::EMPTY);
+    /// Commit `count` leases already written directly into `self.leases[..count]`, zeroing tail slots.
+    pub fn commit_published_leases(&mut self, count: usize, modal_active: bool) -> u32 {
+        let mut i = count.min(SURFACE_LEASE_SYNC_MAX_SLOTS);
+        let n = i;
+        while i < SURFACE_LEASE_SYNC_MAX_SLOTS {
+            self.leases[i] = SurfaceLease::EMPTY;
+            i += 1;
         }
-        self.lease_count.store(count as u32, Ordering::Relaxed);
+        self.lease_count.store(n as u32, Ordering::Relaxed);
         self.trusted_modal_active
             .store(u32::from(modal_active), Ordering::Release);
         let next = self
@@ -378,6 +407,17 @@ impl SurfaceLeaseSyncSlot {
             .max(1);
         self.lease_epoch.store(next, Ordering::Release);
         next
+    }
+
+    /// Publish a fresh lease table and trusted-modal state from Ring 1 (`SYSD.ELF`) to Ring 0.
+    pub fn publish_leases(&mut self, leases: &[SurfaceLease], modal_active: bool) -> u32 {
+        let count = leases.len().min(SURFACE_LEASE_SYNC_MAX_SLOTS);
+        let mut i = 0usize;
+        while i < count {
+            self.leases[i] = leases[i];
+            i += 1;
+        }
+        self.commit_published_leases(count, modal_active)
     }
 
     /// Snapshot leases into `out` on Ring 0; returns `(epoch, count, trusted_modal_active)`.

@@ -2,11 +2,12 @@
 //! (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, split from `session_spawn` / `session_focus`).
 
 use os_abi::compositor_abi::{
-    CompositorLayerKind, ConsoleShmPortalHeader, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    CompositorZTier, ConsoleShmPortalHeader, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SurfaceLayerDesc,
 };
 use os_abi::constants::*;
 use os_abi::display_abi::DirtyRect;
+use os_abi::operation_abi::ProcessRealm;
 use os_abi::ports::SurfaceAppearancePort;
 use os_svc_bus::project_registry_to_view_checked;
 use os_user_rt::*;
@@ -72,34 +73,31 @@ impl SysdRuntimeState {
         is_backdrop: bool,
         sync_ev: u32,
     ) {
-        let z = if is_windowed {
-            CompositorLayerKind::Layer1FloatingPopover
+        let (z, realm) = if is_windowed {
+            (
+                CompositorZTier::AppNormalWindow,
+                ProcessRealm::UserApplication,
+            )
         } else {
-            CompositorLayerKind::Layer0ClientFullscreen
-        };
-        let layer = Self::make_layer_desc(
-            hdr,
-            sid,
-            u32::from(DOMAIN_CONSOLE),
-            z,
-            rect,
-            (u32::from(rect.width), u32::from(rect.height)),
-            u16::from(!is_windowed) * SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-            1,
-        );
-        let _ = self
-            .compositor
-            .scene_mut()
-            .upsert_layer_for_pid(layer, pid, is_windowed);
-        let pkind = if is_backdrop {
-            os_svc_compositor::PartitionKind::DesktopBackdrop
-        } else {
-            os_svc_compositor::PartitionKind::ClientWindow
+            (CompositorZTier::DesktopBackdrop, ProcessRealm::UserSession)
         };
         let surf_pg = (hdr.surface_bytes >> 12) as u16;
-        let _ = self
-            .partitions
-            .upsert_partition(pkind, pid, slot_idx, rect, surf_pg);
+        let meta = u64::from(pid) | (u64::from(slot_idx) << 16) | (u64::from(gen_id) << 32);
+        self.register_one_layer(hdr, sid, z, rect, meta, realm as u8, surf_pg);
+        if is_backdrop && self.session.config.bottom_bar_visible {
+            let bar_rect = self.current_layout(hdr).bottom_bar_rect;
+            if !bar_rect.is_empty() {
+                self.register_one_layer(
+                    hdr,
+                    sid.wrapping_add(100),
+                    CompositorZTier::SystemBarDock,
+                    bar_rect,
+                    meta,
+                    realm as u8,
+                    0,
+                );
+            }
+        }
         if !is_backdrop {
             os_abi::ports::RenderBufferGcPort::record_surface_alloc(
                 &mut self.partitions,
@@ -113,6 +111,51 @@ impl SysdRuntimeState {
         self.sync_desktop_and_mirror(portal, hdr, sync_ev, None);
     }
 
+    // ALLOW_REASON: internal bare-metal layer registration helper packs scalar IDs in `meta`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn register_one_layer(
+        &mut self,
+        hdr: &ConsoleShmPortalHeader,
+        sid: u32,
+        z: CompositorZTier,
+        rect: DirtyRect,
+        meta: u64,
+        owner_realm: u8,
+        surf_pg: u16,
+    ) {
+        let pid = meta as u16;
+        let slot_idx = (meta >> 16) as u16;
+        let gen_id = (meta >> 32) as u32;
+        let flags = u16::from(z == CompositorZTier::DesktopBackdrop)
+            * SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE;
+        let pkind = match z {
+            CompositorZTier::AppNormalWindow => os_svc_compositor::PartitionKind::AppWindow,
+            CompositorZTier::SystemBarDock => os_svc_compositor::PartitionKind::SystemBarDock,
+            _ => os_svc_compositor::PartitionKind::DesktopBackdrop,
+        };
+        let layer = Self::make_layer_desc(
+            hdr,
+            sid,
+            u32::from(DOMAIN_CONSOLE),
+            z,
+            rect,
+            (u32::from(rect.width), u32::from(rect.height)),
+            flags,
+            u64::from(gen_id.max(1)),
+            owner_realm,
+        );
+        let _ = self.compositor.scene_mut().upsert_layer_for_pid_gen_ref(
+            &layer,
+            pid,
+            gen_id,
+            z == CompositorZTier::AppNormalWindow,
+        );
+        let _ = self
+            .partitions
+            .upsert_partition(pkind, pid, slot_idx, rect, surf_pg);
+    }
+
     // ALLOW_REASON: bare-metal layer descriptor constructor packs scalar geometry without heap wrappers.
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_os = "none", inline(never))]
@@ -120,11 +163,12 @@ impl SysdRuntimeState {
         hdr: &ConsoleShmPortalHeader,
         surface_id: u32,
         owner_domain_id: u32,
-        z: CompositorLayerKind,
+        z: CompositorZTier,
         clip_rect: DirtyRect,
         dims: (u32, u32),
         flags: u16,
         generation: u64,
+        owner_realm: u8,
     ) -> SurfaceLayerDesc {
         SurfaceLayerDesc {
             magic: 0,
@@ -141,6 +185,8 @@ impl SysdRuntimeState {
             pixel_format: hdr.pixel_format,
             flags,
             generation,
+            sub_order: 0,
+            owner_realm,
             reserved0: 0,
             crc32c: 0,
         }

@@ -82,8 +82,8 @@ impl CompositorDaemonDigest {
 
 /// Zero-`.data`, zero-heap Ring 1 Compositor & Animation Daemon state hosted in `.bss`.
 pub struct CompositorDaemonService {
-    pub engine: CompositorEngine<8>,
-    pub partitions: CompositorPartitionTable<8>,
+    pub engine: CompositorEngine<12>,
+    pub partitions: CompositorPartitionTable<12>,
     pub animator: AnimationScheduler<16>,
     pub frame_pacer: FramePacer,
     pub color_pipeline: TrustedColorPipeline,
@@ -162,11 +162,9 @@ impl CompositorDaemonService {
         self.engine
             .scene_mut()
             .upsert_layer_for_pid(layer, pid, is_windowed)?;
-        let kind = if is_windowed {
-            PartitionKind::ClientWindow
-        } else {
-            PartitionKind::DesktopBackdrop
-        };
+        let tier = os_abi::compositor_abi::CompositorZTier::from_u8(layer.z_layer)
+            .unwrap_or(os_abi::compositor_abi::CompositorZTier::DesktopBackdrop);
+        let kind = PartitionKind::from_z_tier(tier);
         let _ =
             self.partitions
                 .upsert_partition(kind, pid, slot_idx, layer.clip_rect, surface_pages);

@@ -62,20 +62,14 @@ impl SysdRuntimeState {
             )
             .and_then(|new_gen| {
                 let attach = self
-                    .rpc_daemon_simple(
-                        DAEMON_SERVICE_STORAGED,
+                    .storaged_simple(
                         STORAGED_OP_ATTACH_RECOVER,
                         new_gen,
                         &[BOOT_PERSIST_POOL_UUID, 0],
                     )
                     .ok()?;
                 let qr = self
-                    .rpc_daemon_simple(
-                        DAEMON_SERVICE_STORAGED,
-                        STORAGED_OP_QUERY_DIGEST,
-                        new_gen,
-                        &[],
-                    )
+                    .storaged_simple(STORAGED_OP_QUERY_DIGEST, new_gen, &[])
                     .ok()?;
                 let rejected_stale = qr[3] as u32;
                 if rejected_stale < 1 {
@@ -152,9 +146,15 @@ impl SysdRuntimeState {
         .map(|(_, n)| n)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn read_storaged_settings(&mut self) -> Option<SystemSettingsBlob> {
+        let mut raw = [0u8; 64];
+        let n = self.storaged_read_object(SYSTEM_SETTINGS_OBJ_ID, &mut raw)?;
+        SystemSettingsBlob::decode_bytes(raw.get(..n)?).ok()
+    }
+
     /// Hydrate `blk0` volume capacity and persisted `SET1` settings from `STORAGED.ELF` at boot.
     #[cold]
-    #[inline(never)]
     pub(crate) fn hydrate_runtime_from_storaged(
         &mut self,
         portal: &mut Ring1PortalView,
@@ -164,14 +164,11 @@ impl SysdRuntimeState {
             return;
         }
         let g = self.storaged_cutover.new_write_gen;
-        if let Ok(st) =
-            self.rpc_daemon_simple(DAEMON_SERVICE_STORAGED, STORAGED_OP_STAT_MEDIA, g, &[0])
+        if let Ok(st) = self.storaged_simple(STORAGED_OP_STAT_MEDIA, g, &[0])
             && st[1] > 0
         {
             let cap_4k = st[1] / 8;
-            if let Ok(dg) =
-                self.rpc_daemon_simple(DAEMON_SERVICE_STORAGED, STORAGED_OP_QUERY_DIGEST, g, &[])
-            {
+            if let Ok(dg) = self.storaged_simple(STORAGED_OP_QUERY_DIGEST, g, &[]) {
                 self.storage.sync_online_blk0(cap_4k, dg[1], dg[0]);
             }
             if self.volumes.find_volume_by_id(1).is_none() {
@@ -179,10 +176,7 @@ impl SysdRuntimeState {
                 let _ = self.volumes.bind_volume_device(1, 1);
             }
         }
-        let mut raw = [0u8; 64];
-        if let Some(n) = self.storaged_read_object(SYSTEM_SETTINGS_OBJ_ID, &mut raw)
-            && let Ok(loaded) = SystemSettingsBlob::decode_bytes(raw.get(..n).unwrap_or(&[]))
-        {
+        if let Some(loaded) = self.read_storaged_settings() {
             self.apply_settings_blob(loaded);
             self.sync_desktop_and_mirror(
                 portal,
@@ -213,7 +207,6 @@ impl SysdRuntimeState {
 
     /// Flush sticky anomaly (`0x1002`) and OpDAG (`0x1003`) vaults strictly via `STORAGED.ELF`.
     #[cold]
-    #[inline(never)]
     pub(crate) fn flush_persisted_vaults_to_storaged(
         &mut self,
         want_diag: bool,
@@ -261,7 +254,7 @@ impl SysdRuntimeState {
             PendingBlkOp::FlushBlk0 => {
                 let res = if self.storaged_cutover.is_active_new_writer() {
                     let g = self.storaged_cutover.new_write_gen;
-                    self.rpc_daemon_simple(DAEMON_SERVICE_STORAGED, STORAGED_OP_FLUSH_SYNC, g, &[])
+                    self.storaged_simple(STORAGED_OP_FLUSH_SYNC, g, &[])
                         .map(|_| ())
                         .map_err(|_| KernelErrorCode::InternalCorruption)
                 } else {
@@ -294,11 +287,32 @@ impl SysdRuntimeState {
 
     /// Persist `SET1` system settings strictly via `STORAGED.ELF` (zero legacy `BLKDRV` fallback).
     #[cold]
-    #[inline(never)]
     pub(crate) fn persist_runtime_settings(&mut self) -> bool {
         let raw = self.config.settings.encode_bytes();
         self.storaged_persist_object(SYSTEM_SETTINGS_OBJ_ID, &raw)
             .is_ok()
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn storaged_simple(&mut self, op: u16, wg: u32, args: &[u64]) -> Result<[u64; 4], u16> {
+        self.rpc_daemon_simple(DAEMON_SERVICE_STORAGED, op, wg, args)
+    }
+
+    #[cfg(feature = "dev-mode")]
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn storaged_m9_status(&mut self, op_fl_wg: u64, args: &[u64], pay: &[u8]) -> u16 {
+        match self.rpc_daemon_flags(
+            DAEMON_SERVICE_STORAGED,
+            op_fl_wg as u16,
+            (op_fl_wg >> 16) as u8,
+            (op_fl_wg >> 32) as u32,
+            args,
+            pay,
+            None,
+        ) {
+            Ok(_) => 0,
+            Err(e) => e,
+        }
     }
 
     #[cfg(feature = "dev-mode")]
@@ -323,14 +337,16 @@ impl SysdRuntimeState {
         const SENTINEL: &[u8] = b"GATEOS_M2_SD_V1";
         const RO_PATH: &[u8] = b"/mnt/ro";
         const BAD_PATH: &[u8] = b"/mnt/rx";
+        const RO_CRC: u64 = crc32c_abi(RO_PATH) as u64;
+        const BAD_CRC: u64 = crc32c_abi(BAD_PATH) as u64;
+        const SENTINEL_CRC: u64 = crc32c_abi(SENTINEL) as u64;
         let mut rbuf = [0u8; 64];
-        let mut cfg_blob = self.config.settings;
-        cfg_blob.settings_epoch = 7;
-        let cfg_raw = cfg_blob.encode_bytes();
         let (code, io_ok) = if media_state == DiskMediaState::BlankUninitialized as u8 {
+            let mut cfg_blob = self.config.settings;
+            cfg_blob.settings_epoch = 7;
+            let cfg_raw = cfg_blob.encode_bytes();
             let ok = self
-                .rpc_daemon_simple(
-                    DAEMON_SERVICE_STORAGED,
+                .storaged_simple(
                     STORAGED_OP_ATTACH_RECOVER,
                     write_gen,
                     &[BOOT_PERSIST_POOL_UUID, 1],
@@ -341,12 +357,7 @@ impl SysdRuntimeState {
                     .storaged_persist_object(SYSTEM_SETTINGS_OBJ_ID, &cfg_raw)
                     .is_ok()
                 && self
-                    .rpc_daemon_simple(
-                        DAEMON_SERVICE_STORAGED,
-                        STORAGED_OP_FLUSH_SYNC,
-                        write_gen,
-                        &[],
-                    )
+                    .storaged_simple(STORAGED_OP_FLUSH_SYNC, write_gen, &[])
                     .is_ok();
             (TRACE_CODE_STORAGED_PERSIST_OK, ok)
         } else if media_state == DiskMediaState::Recovered as u8 {
@@ -354,22 +365,20 @@ impl SysdRuntimeState {
         } else {
             return;
         };
-        let ro_crc = u64::from(crc32c_abi(RO_PATH));
-        let bad_crc = u64::from(crc32c_abi(BAD_PATH));
+        let mut mnt = [1u64, 100, 0, 1, RO_CRC, 0];
         let digest = self
             .rpc_daemon(
                 DAEMON_SERVICE_STORAGED,
                 STORAGED_OP_MOUNT_PREVIEW,
                 write_gen,
-                &[1, 100, 0, 1, ro_crc],
+                &mnt[..5],
                 RO_PATH,
                 None,
             )
             .ok()
             .map_or(0, |(r, _)| r[2]);
         let set_ok = self
-            .storaged_read_object(SYSTEM_SETTINGS_OBJ_ID, &mut rbuf)
-            .and_then(|n| SystemSettingsBlob::decode_bytes(rbuf.get(..n)?).ok())
+            .read_storaged_settings()
             .is_some_and(|b| b.settings_epoch == 7);
         let audit_ok = self
             .record_audit_critical_to_logd(
@@ -382,6 +391,11 @@ impl SysdRuntimeState {
                 1,
             )
             .is_ok_and(|ack| ack >= 1);
+        let wg_hi = u64::from(write_gen) << 32;
+        mnt[5] = digest ^ 1;
+        let bad_commit =
+            self.storaged_m9_status(wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT), &mnt, RO_PATH);
+        mnt[5] = digest;
         let ok = io_ok
             && set_ok
             && audit_ok
@@ -389,51 +403,26 @@ impl SysdRuntimeState {
             && self
                 .storaged_read_object(SENTINEL_ID, &mut rbuf)
                 .is_some_and(|n| n == SENTINEL.len() && &rbuf[..n] == SENTINEL)
-            && self.rpc_daemon(
-                DAEMON_SERVICE_STORAGED,
-                STORAGED_OP_MOUNT_COMMIT,
-                write_gen,
-                &[1, 100, 0, 1, ro_crc, digest ^ 1],
-                RO_PATH,
-                None,
-            ) == Err(KernelErrorCode::StalePolicyEpoch.as_u16())
-            && self
-                .rpc_daemon(
-                    DAEMON_SERVICE_STORAGED,
-                    STORAGED_OP_MOUNT_COMMIT,
-                    write_gen,
-                    &[1, 100, 0, 1, ro_crc, digest],
-                    RO_PATH,
-                    None,
-                )
-                .is_ok()
-            && self.rpc_daemon_flags(
-                DAEMON_SERVICE_STORAGED,
-                STORAGED_OP_PERSIST_JOURNAL,
-                STORAGED_FLAG_REQUIRE_RW_MOUNT,
-                write_gen,
-                &[SENTINEL_ID, u64::from(crc32c_abi(SENTINEL)), 1, 1],
+            && bad_commit == KernelErrorCode::StalePolicyEpoch.as_u16()
+            && self.storaged_m9_status(wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT), &mnt, RO_PATH)
+                == 0
+            && self.storaged_m9_status(
+                wg_hi
+                    | (u64::from(STORAGED_FLAG_REQUIRE_RW_MOUNT) << 16)
+                    | u64::from(STORAGED_OP_PERSIST_JOURNAL),
+                &[SENTINEL_ID, SENTINEL_CRC, 1, 1],
                 SENTINEL,
-                None,
-            ) == Err(KernelErrorCode::PermissionDenied.as_u16())
-            && self.rpc_daemon(
-                DAEMON_SERVICE_STORAGED,
-                STORAGED_OP_UNMOUNT,
-                write_gen,
-                &[100, 1, 0, bad_crc],
+            ) == KernelErrorCode::PermissionDenied.as_u16()
+            && self.storaged_m9_status(
+                wg_hi | u64::from(STORAGED_OP_UNMOUNT),
+                &[100, 1, 0, BAD_CRC],
                 BAD_PATH,
-                None,
-            ) == Err(KernelErrorCode::ResourceNotFound.as_u16())
-            && self
-                .rpc_daemon(
-                    DAEMON_SERVICE_STORAGED,
-                    STORAGED_OP_UNMOUNT,
-                    write_gen,
-                    &[100, 1, 0, ro_crc],
-                    RO_PATH,
-                    None,
-                )
-                .is_ok();
+            ) == KernelErrorCode::ResourceNotFound.as_u16()
+            && self.storaged_m9_status(
+                wg_hi | u64::from(STORAGED_OP_UNMOUNT),
+                &[100, 1, 0, RO_CRC],
+                RO_PATH,
+            ) == 0;
         if ok {
             self.emit_daemon_trace(
                 pid,

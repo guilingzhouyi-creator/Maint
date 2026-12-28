@@ -99,7 +99,7 @@ fn proof_partitioned_compositor_l2_dismiss_exposes_all_lower_layers() {
     table.record_surface_alloc(1, surf_pg);
     assert!(
         table
-            .upsert_partition(PartitionKind::ClientWindow, 16, 3, win, surf_pg)
+            .upsert_partition(PartitionKind::AppWindow, 16, 3, win, surf_pg)
             .is_ok()
     );
     table.record_surface_alloc(3, surf_pg);

@@ -8,7 +8,7 @@
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG, PAL_CONTEXT_FG, PAL_LIST_SEL_BG};
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    CompositorZTier, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc, SurfaceLease, SurfaceLeaseTable,
 };
 use os_abi::constants::{
@@ -280,7 +280,7 @@ fn w3_compositor_surface_lease_exports_l2_occluder_and_clips_zero_leak() {
     let l0 = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
-        z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
+        z_layer: CompositorZTier::DesktopBackdrop as u8,
         visible: 1,
         surface_id: 1,
         owner_domain_id: 2,
@@ -297,6 +297,8 @@ fn w3_compositor_surface_lease_exports_l2_occluder_and_clips_zero_leak() {
         pixel_format: UI_PIXEL_FMT_BGRX8888,
         flags: SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
         generation: 1,
+        sub_order: 0,
+        owner_realm: 0,
         reserved0: 0,
         crc32c: 0,
     }
@@ -308,7 +310,7 @@ fn w3_compositor_surface_lease_exports_l2_occluder_and_clips_zero_leak() {
         height: 112,
     };
     let l2 = SurfaceLayerDesc {
-        z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
+        z_layer: CompositorZTier::TrustedApprovalModal as u8,
         surface_id: 99,
         owner_domain_id: 1,
         clip_rect: card,

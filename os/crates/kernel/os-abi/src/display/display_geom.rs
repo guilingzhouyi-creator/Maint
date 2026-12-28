@@ -119,33 +119,39 @@ impl DirtyRect {
     }
 
     /// Clip this rectangle cleanly against `(max_w, max_h)` without overflow.
-    #[inline]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn clip(self, max_w: u16, max_h: u16) -> Self {
-        self.intersect(Self {
-            x: 0,
-            y: 0,
-            width: max_w,
-            height: max_h,
-        })
+        if self.x >= max_w || self.y >= max_h || self.width == 0 || self.height == 0 {
+            return Self::ZERO;
+        }
+        let rw = max_w - self.x;
+        let rh = max_h - self.y;
+        Self {
+            x: self.x,
+            y: self.y,
+            width: if self.width < rw { self.width } else { rw },
+            height: if self.height < rh { self.height } else { rh },
+        }
     }
 
     /// Exact intersection of two rectangles (empty if disjoint).
     #[inline]
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {
-        let x0 = if self.x > other.x { self.x } else { other.x } as u32;
-        let y0 = if self.y > other.y { self.y } else { other.y } as u32;
-        let x1 = if self.right() < other.right() {
-            self.right()
-        } else {
-            other.right()
-        };
-        let y1 = if self.bottom() < other.bottom() {
-            self.bottom()
-        } else {
-            other.bottom()
-        };
+        let ax0 = self.x as u32;
+        let ay0 = self.y as u32;
+        let bx0 = other.x as u32;
+        let by0 = other.y as u32;
+        let ar = ax0 + self.width as u32;
+        let ab = ay0 + self.height as u32;
+        let br = bx0 + other.width as u32;
+        let bb = by0 + other.height as u32;
+        let x0 = if ax0 > bx0 { ax0 } else { bx0 };
+        let y0 = if ay0 > by0 { ay0 } else { by0 };
+        let x1 = if ar < br { ar } else { br };
+        let y1 = if ab < bb { ab } else { bb };
         if x1 <= x0 || y1 <= y0 {
             return Self::ZERO;
         }
@@ -171,7 +177,8 @@ impl DirtyRect {
     }
 
     /// Minimum bounding rectangle covering both `self` and `other`.
-    #[inline]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         if self.is_empty() {
@@ -182,18 +189,14 @@ impl DirtyRect {
         }
         let x0 = if self.x < other.x { self.x } else { other.x };
         let y0 = if self.y < other.y { self.y } else { other.y };
-        let r = if self.right() > other.right() {
-            self.right()
-        } else {
-            other.right()
-        };
-        let b = if self.bottom() > other.bottom() {
-            self.bottom()
-        } else {
-            other.bottom()
-        };
-        let w = r.saturating_sub(x0 as u32);
-        let h = b.saturating_sub(y0 as u32);
+        let ar = self.right();
+        let br = other.right();
+        let ab = self.bottom();
+        let bb = other.bottom();
+        let r = if ar > br { ar } else { br };
+        let b = if ab > bb { ab } else { bb };
+        let w = r - (x0 as u32);
+        let h = b - (y0 as u32);
         Self {
             x: x0,
             y: y0,

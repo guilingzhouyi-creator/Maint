@@ -156,7 +156,12 @@ pub fn register_trusted_overlay(overlay_hhdm_va: u64) {
 }
 
 #[inline(never)]
-pub fn handle_surface_commit(caller_pid: u16, caller_realm: ProcessRealm, rect_count: u64) -> u64 {
+pub fn handle_surface_commit(
+    caller_pid: u16,
+    caller_gen: u32,
+    caller_realm: ProcessRealm,
+    rect_count: u64,
+) -> u64 {
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
@@ -193,25 +198,27 @@ pub fn handle_surface_commit(caller_pid: u16, caller_realm: ProcessRealm, rect_c
         st.display_epoch = st.display_epoch.wrapping_add(1).max(1);
         return u64::from(st.display_epoch);
     }
-    let mut active_lease = None;
-    if !is_gov {
+    let leases: &[SurfaceLease] = if !is_gov {
         if slot.lease_epoch.load(Ordering::Acquire) != st.last_lease_epoch {
             let (snap_ep, n, _) = slot.read_snapshot(&mut st.surface_leases);
             (st.surface_lease_count, st.last_lease_epoch) = (n as u8, snap_ep);
         }
         let lease_n = usize::from(st.surface_lease_count).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
-        let mut idx = 0usize;
-        while idx < lease_n {
-            if st.surface_leases[idx].is_active() && st.surface_leases[idx].owner_pid == caller_pid
-            {
-                active_lease = Some(&st.surface_leases[idx]);
-                break;
-            }
-            idx += 1;
-        }
-    }
+        &st.surface_leases[..lease_n]
+    } else {
+        &[]
+    };
     let cva = resolve_client_va(st, portal_hhdm_va, caller_pid);
-    blit_dirty_batch_from_shm(cva, ov, &st.portal_hdr, fb, active_lease, cnt)
+    blit_dirty_batch_from_shm(
+        cva,
+        ov,
+        &st.portal_hdr,
+        fb,
+        leases,
+        caller_pid,
+        caller_gen,
+        cnt,
+    )
 }
 
 #[cold]

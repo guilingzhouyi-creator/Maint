@@ -2,7 +2,7 @@
 
 use os_abi::{
     ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqe, AsyncEventKind, AsyncPriorityClass, AsyncSqe,
-    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CompositorLayerKind,
+    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CompositorZTier,
     ConsoleShmPortalHeader, ConsoleThemePreset, DOMAIN_CONSOLE, DirtyRect,
     INIT_USER_FLAG_INTERACTIVE, InitUserProcessDesc, KERN_CONSOLE_SHM_IDL_BUF_BYTES,
     KERN_CONSOLE_SHM_IDL_REP_OFF, KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF,
@@ -108,7 +108,7 @@ fn surface_layer_async_sqe_cqe_and_themes_validate() {
     let layer = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
-        z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
+        z_layer: CompositorZTier::DesktopBackdrop as u8,
         visible: 1,
         surface_id: 1,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
@@ -125,6 +125,8 @@ fn surface_layer_async_sqe_cqe_and_themes_validate() {
         pixel_format: UI_PIXEL_FMT_BGRX8888,
         flags: SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
         generation: 1,
+        sub_order: 0,
+        owner_realm: 0,
         reserved0: 0,
         crc32c: 0,
     }

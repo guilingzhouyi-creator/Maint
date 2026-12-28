@@ -11,7 +11,7 @@ use os_abi::async_abi::{
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG, PAL_FG, PAL_TOK_COMMAND};
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    CompositorZTier, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
 };
 use os_abi::constants::{
@@ -190,7 +190,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     let l0 = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
-        z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
+        z_layer: CompositorZTier::DesktopBackdrop as u8,
         visible: 1,
         surface_id: 1,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
@@ -207,6 +207,8 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
         pixel_format: UI_PIXEL_FMT_BGRX8888,
         flags: SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
         generation: 1,
+        sub_order: 0,
+        owner_realm: 0,
         reserved0: 0,
         crc32c: 0,
     }
@@ -250,7 +252,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
         height: 128,
     };
     let l2 = SurfaceLayerDesc {
-        z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
+        z_layer: CompositorZTier::TrustedApprovalModal as u8,
         surface_id: 2,
         owner_domain_id: u32::from(DOMAIN_GOV),
         clip_rect: occ,
