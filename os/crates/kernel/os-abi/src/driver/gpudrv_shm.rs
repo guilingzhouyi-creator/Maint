@@ -45,7 +45,12 @@ pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
 pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
 pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+/// VirtIO-GPU 2D hardware cursor plane opcodes (VirtIO 1.2 §5.7.6.10, `cursorq`).
+pub const VIRTIO_GPU_CMD_UPDATE_CURSOR: u32 = 0x0300;
+pub const VIRTIO_GPU_CMD_MOVE_CURSOR: u32 = 0x0301;
 pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
+/// Canonical VirtIO-GPU hardware cursor tile dimension (`64 x 64` RGBA8888 = 16 KiB).
+pub const VIRTIO_GPU_CURSOR_DIM_PX: u16 = 64;
 
 /// Portal header field byte offsets inside the 4 KiB `GpuDrvPortal` page.
 pub const GPUPORTAL_OFF_MAGIC: usize = 0;

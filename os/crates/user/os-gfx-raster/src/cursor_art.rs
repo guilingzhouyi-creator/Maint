@@ -264,6 +264,55 @@ const TONE_ALPHA: [u8; 16] = [
     0, 32, 66, 108, 76, 166, 255, 64, 128, 192, 255, 0, 0, 0, 0, 0,
 ];
 
+/// Render a polymorphic AA soft-shadowed cursor directly into a `64x64` RGBA8888 hardware
+/// cursor tile (VirtIO-GPU `UPDATE_CURSOR`, zero heap, zero FPU).
+/// Returns `(hotspot_x, hotspot_y)` in tile coordinates.
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn rasterize_hw_cursor_rgba64(
+    shape: CursorShape,
+    scale: u16,
+    outline_px: u32,
+    fill_px: u32,
+    tile_out: &mut [u32; 64 * 64],
+) -> (u16, u16) {
+    tile_out.fill(0);
+    let s = u32::from(scale.clamp(1, 3));
+    let inv = [0u32, 256, 128, 86][s as usize];
+    let (bx, by) = shape.hotspot();
+    let (hx, hy) = (
+        bx.saturating_mul(s as u16).min(63),
+        by.saturating_mul(s as u16).min(63),
+    );
+    let w = (16 * s).min(64);
+    let h = (20 * s).min(64);
+    let sprite = &CURSOR_SPRITES[(shape as usize) % 5];
+    let mut py = 0u32;
+    while py < h {
+        let row = ((py * inv) >> 8).min(19) as usize;
+        let row_off = (py as usize) * 64;
+        let mut px = 0u32;
+        while px < w {
+            let col = ((px * inv) >> 8).min(15) as usize;
+            let tone = usize::from((sprite[row * 8 + (col >> 1)] >> ((col & 1) << 2)) & 0xF);
+            let a = TONE_ALPHA[tone];
+            if a != 0 {
+                let rgb = if tone > 6 {
+                    blend_argb32_scalar(outline_px, fill_px, a)
+                } else if tone > 3 {
+                    outline_px
+                } else {
+                    0
+                };
+                let alpha_out = if tone > 6 { 0xFFu32 } else { u32::from(a) };
+                tile_out[row_off + px as usize] = (alpha_out << 24) | (rgb & 0x00FF_FFFF);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    (hx, hy)
+}
+
 /// Composite a 4x4-supersampled anti-aliased, soft drop-shadowed cursor onto a band surface
 /// anchored at hotspot `(cursor_x, cursor_y)`. Zero heap, zero FPU, compact bare-metal `.text`.
 // ALLOW_REASON: bare-metal zero-heap band rasterizer takes explicit bounds and palette colors directly.

@@ -27,8 +27,8 @@ pub use virtio_mmio::{
     VirtioInputModernTransport,
 };
 pub use xhci_hid::{
-    XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder, XhciHidMouseDecoder,
-    hid_usage_to_keycode,
+    HighHzPointerPoller, XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder,
+    XhciHidMouseDecoder, hid_usage_to_keycode,
 };
 
 /// Declarative capability manifest for the Tier 1 isolated multi-source input driver domain.

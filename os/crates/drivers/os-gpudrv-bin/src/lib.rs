@@ -19,7 +19,8 @@ use os_abi::gpudrv_shm::{
     GPUDRV_STATE_TDR_RESET, GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_CMD_CONS_TAIL,
     GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_COMPLETED_FENCE,
     GPUPORTAL_OFF_DRIVER_READY, GPUPORTAL_OFF_FRAMES_FLUSHED, GPUPORTAL_OFF_MAGIC,
-    GPUPORTAL_OFF_STATE, GPUPORTAL_OFF_TDR_RESETS, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+    GPUPORTAL_OFF_STATE, GPUPORTAL_OFF_TDR_RESETS, VIRTIO_GPU_CMD_MOVE_CURSOR,
+    VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_UPDATE_CURSOR,
 };
 use os_abi::ports::{
     DRIVER_HOST_KIND_GPU, DriverHealthDigest, DriverHostPort, DriverHostState, GpuQueuePort,
@@ -153,8 +154,13 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
             let engine_class = shm.read(slot_off + 24, MmioWidth::U8).unwrap_or(0) as u8;
             let vram_bytes = shm.read(slot_off + 32, MmioWidth::U64).unwrap_or(0);
             let fence_seq = shm.read(slot_off + 40, MmioWidth::U64).unwrap_or(0);
-            if opcode == VIRTIO_GPU_CMD_RESOURCE_FLUSH {
-                frames_flushed = frames_flushed.saturating_add(1);
+            if opcode == VIRTIO_GPU_CMD_RESOURCE_FLUSH
+                || opcode == VIRTIO_GPU_CMD_UPDATE_CURSOR
+                || opcode == VIRTIO_GPU_CMD_MOVE_CURSOR
+            {
+                if opcode == VIRTIO_GPU_CMD_RESOURCE_FLUSH {
+                    frames_flushed = frames_flushed.saturating_add(1);
+                }
                 if fence_seq > completed_fence {
                     completed_fence = fence_seq;
                 }

@@ -2,6 +2,14 @@
 
 /// Default 60 Hz compositor frame-pacer period in microseconds (`1_000_000 / 60`).
 pub const FRAME_PACER_60HZ_US: u64 = 16_667;
+/// High-refresh 120 Hz compositor frame-pacer period in microseconds (`1_000_000 / 120`).
+pub const FRAME_PACER_120HZ_US: u64 = 8_333;
+/// High-refresh 144 Hz compositor frame-pacer period in microseconds (`1_000_000 / 144`).
+pub const FRAME_PACER_144HZ_US: u64 = 6_944;
+/// 500 Hz USB HID / VirtIO-Input polling interval in microseconds.
+pub const INPUT_POLL_500HZ_US: u32 = 2_000;
+/// 1000 Hz USB HID / VirtIO-Input polling interval in microseconds.
+pub const INPUT_POLL_1000HZ_US: u32 = 1_000;
 /// Default retention window for normal-tier Ring 1 system log entries (TSC ticks).
 pub const SYSLOG_NORMAL_TTL_TICKS: u64 = 30_000_000_000;
 /// Ring 0 periodic memory monitor sampling mask (`sample every 64 ticks`).

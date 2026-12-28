@@ -876,6 +876,62 @@ pub fn proof_asymmetric_r1_r2_capacity_and_delta_resync() {
     assert_eq!(rep.new_gen_epoch, rep.previous_gen_epoch + 1);
 }
 
+// 10f. VirtIO-GPU 2D hardware cursor plane (64x64 RGBA8888 UPDATE_CURSOR / MOVE_CURSOR),
+//      adaptive 60/120/144 Hz FramePacer, and 1000 Hz HID quiesce invariants.
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_virtio_gpu_hw_cursor_adaptive_pacer_and_hid_quiesce() {
+    use os_abi::gpudrv_shm::{VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_UPDATE_CURSOR};
+    use os_drv_accel::VirtioGpu2dEncoder;
+    use os_drv_input::{HighHzPointerPoller, XhciHidMouseDecoder};
+    use os_svc_compositor::FramePacer;
+
+    let x: u16 = kani::any();
+    let y: u16 = kani::any();
+    let hx: u16 = kani::any();
+    let hy: u16 = kani::any();
+    let hz: u16 = kani::any();
+    kani::assume(hx < 64 && hy < 64);
+
+    let mut gpu = VirtioGpu2dEncoder::new();
+    // MOVE_CURSOR before UPDATE_CURSOR MUST fail closed.
+    assert!(gpu.build_move_cursor(x, y).is_err());
+    // Unaligned backing_phys MUST fail closed.
+    assert!(gpu.build_update_cursor(1, x, y, hx, hy, 0x1001).is_err());
+    let Ok(upd) = gpu.build_update_cursor(7, x, y, hx, hy, 0x2000_0000) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(upd.opcode, VIRTIO_GPU_CMD_UPDATE_CURSOR);
+    assert_eq!(upd.rect_w, hx);
+    assert_eq!(upd.rect_h, hy);
+    let Ok(mv) = gpu.build_move_cursor(x.wrapping_add(1), y.wrapping_add(1)) else {
+        assert!(false);
+        return;
+    };
+    assert_eq!(mv.opcode, VIRTIO_GPU_CMD_MOVE_CURSOR);
+    assert_eq!(mv.resource_id, 7);
+
+    let mut pacer = FramePacer::new(16_667);
+    if (30..=240).contains(&hz) {
+        let Ok(period) = pacer.set_refresh_hz(hz) else {
+            assert!(false);
+            return;
+        };
+        assert!(period > 0 && period <= 33_333);
+    } else {
+        assert!(pacer.set_refresh_hz(hz).is_err());
+    }
+
+    // Quiesced HighHzPointerPoller MUST emit 0 events (fail-closed revocation).
+    let mut poller = HighHzPointerPoller::new_1000hz();
+    let mut mouse = XhciHidMouseDecoder::default();
+    poller.quiesce();
+    let mut out = [os_abi::pointer_abi::PointerEvent::default(); 2];
+    let n = poller.ingest_xhci_burst(&mut mouse, &[[1, 5, 5, 0]], 1, &mut out);
+    assert_eq!(n, 0);
+}
+
 // 11. KernelJobQuotaTree blocks child quota escalation, Ring 2 -> Ring 1 spawn, and depth > 4.
 #[kani::proof]
 #[kani::unwind(10)]

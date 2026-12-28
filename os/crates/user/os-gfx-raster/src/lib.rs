@@ -31,6 +31,7 @@ pub use chrome::{
 };
 pub use cursor_art::{
     CursorShape, PointerBallisticsProfile, PointerBallisticsQ16, draw_cursor_aa_band,
+    rasterize_hw_cursor_rgba64,
 };
 pub use display_packed_raster::{
     BandPaletteCache, CONTRAST_OK_MASK, ENCODED_CLIENT_PALETTES, encode_palette_lut,
