@@ -5,7 +5,7 @@
 //! open/close/focus/Layer-2 approval card activation). Ring 0 enforces `clip_rect \ occluders`
 //! inline during `SurfaceCommitOp` PAT-WC blits with **0** per-frame Ring 1 hops.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use crate::bitset_pool::valid_mask_u64;
 use crate::constants::KERN_CONSOLE_SHM_SURFACE_LEASES_OFF;
@@ -108,7 +108,8 @@ impl SurfaceLease {
     }
 }
 
-#[inline(never)]
+#[cfg_attr(not(target_os = "none"), inline(always))]
+#[cfg_attr(target_os = "none", inline(never))]
 fn push_clipped_strip(dst: &mut [DirtyRect; 16], next_n: &mut usize, rect: DirtyRect) {
     let idx = *next_n;
     if !rect.is_empty() && idx < 16 {
@@ -119,6 +120,7 @@ fn push_clipped_strip(dst: &mut [DirtyRect; 16], next_n: &mut usize, rect: Dirty
 
 /// Clip `raw` against framebuffer bounds, `lease.clip_rect`, and all active higher-Z occluders.
 /// Writes non-overlapping visible strips into `out` and returns exact strip count (`0..=out.len()`).
+/// Uses zero-copy ping-pong buffers to avoid per-occluder array copying.
 #[inline(never)]
 pub fn clip_rect_against_lease(
     lease: &SurfaceLease,
@@ -139,23 +141,28 @@ pub fn clip_rect_against_lease(
         out[0] = base;
         return 1;
     }
-    let mut cur = [DirtyRect::ZERO; 16];
-    let mut nxt = [DirtyRect::ZERO; 16];
-    cur[0] = base;
-    let (mut cur_n, mut oi) = (1usize, 0usize);
+    let mut buf_a = [DirtyRect::ZERO; 16];
+    let mut buf_b = [DirtyRect::ZERO; 16];
+    buf_a[0] = base;
+    let (mut cur_n, mut use_a, mut oi) = (1usize, true, 0usize);
     while oi < occ_n {
         let occ = lease.occluders[oi];
         oi += 1;
         if occ.is_empty() {
             continue;
         }
+        let (src, dst) = if use_a {
+            (&buf_a, &mut buf_b)
+        } else {
+            (&buf_b, &mut buf_a)
+        };
         let (mut next_n, mut ci) = (0usize, 0usize);
         while ci < cur_n {
-            let r = cur[ci];
+            let r = src[ci];
             ci += 1;
             let inter = r.intersect(occ);
             if inter.is_empty() {
-                push_clipped_strip(&mut nxt, &mut next_n, r);
+                push_clipped_strip(dst, &mut next_n, r);
             } else {
                 let (sx0, sy0, sx1, sy1) = (r.x, r.y, r.right() as u16, r.bottom() as u16);
                 let (cx0, cy0, cx1, cy1) = (
@@ -193,7 +200,7 @@ pub fn clip_rect_against_lease(
                 ];
                 let mut pi = 0usize;
                 while pi < 4 {
-                    push_clipped_strip(&mut nxt, &mut next_n, pieces[pi]);
+                    push_clipped_strip(dst, &mut next_n, pieces[pi]);
                     pi += 1;
                 }
             }
@@ -202,18 +209,11 @@ pub fn clip_rect_against_lease(
         if cur_n == 0 {
             return 0;
         }
-        let mut k = 0usize;
-        while k < cur_n {
-            cur[k] = nxt[k];
-            k += 1;
-        }
+        use_a = !use_a;
     }
+    let final_buf = if use_a { &buf_a } else { &buf_b };
     let n = cur_n.min(out.len()).min(16);
-    let mut k = 0usize;
-    while k < n {
-        out[k] = cur[k];
-        k += 1;
-    }
+    out[..n].copy_from_slice(&final_buf[..n]);
     n
 }
 
@@ -389,7 +389,17 @@ impl SurfaceLeaseSyncSlot {
         }
     }
 
+    /// Begin a writer-side seqlock section by publishing an odd `lease_epoch`.
+    /// Must be paired with [`Self::commit_published_leases`] after writing `self.leases`.
+    #[inline]
+    pub fn begin_lease_write(&mut self) {
+        let cur = self.lease_epoch.load(Ordering::Relaxed);
+        self.lease_epoch.store(cur | 1, Ordering::Release);
+        fence(Ordering::Release);
+    }
+
     /// Commit `count` leases already written directly into `self.leases[..count]`, zeroing tail slots.
+    /// Publishes an even non-zero seqlock epoch (`2, 4, 6, ...`) so SMP readers detect mid-write tears.
     pub fn commit_published_leases(&mut self, count: usize, modal_active: bool) -> u32 {
         let mut i = count.min(SURFACE_LEASE_SYNC_MAX_SLOTS);
         let n = i;
@@ -400,17 +410,17 @@ impl SurfaceLeaseSyncSlot {
         self.lease_count.store(n as u32, Ordering::Relaxed);
         self.trusted_modal_active
             .store(u32::from(modal_active), Ordering::Release);
-        let next = self
-            .lease_epoch
-            .load(Ordering::Relaxed)
+        fence(Ordering::Release);
+        let next = (self.lease_epoch.load(Ordering::Relaxed) | 1)
             .wrapping_add(1)
-            .max(1);
+            .max(2);
         self.lease_epoch.store(next, Ordering::Release);
         next
     }
 
     /// Publish a fresh lease table and trusted-modal state from Ring 1 (`SYSD.ELF`) to Ring 0.
     pub fn publish_leases(&mut self, leases: &[SurfaceLease], modal_active: bool) -> u32 {
+        self.begin_lease_write();
         let count = leases.len().min(SURFACE_LEASE_SYNC_MAX_SLOTS);
         let mut i = 0usize;
         while i < count {
@@ -420,25 +430,38 @@ impl SurfaceLeaseSyncSlot {
         self.commit_published_leases(count, modal_active)
     }
 
-    /// Snapshot leases into `out` on Ring 0; returns `(epoch, count, trusted_modal_active)`.
+    /// Tear-free even/odd seqlock snapshot into `out` on Ring 0; returns `(epoch, count, modal)`.
+    /// Returns `(0, 0, modal)` if a writer holds an odd epoch across all bounded retries.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn read_snapshot(
         &self,
         out: &mut [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
     ) -> (u32, usize, bool) {
-        let ep = self.lease_epoch.load(Ordering::Acquire);
-        let count =
-            (self.lease_count.load(Ordering::Acquire) as usize).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
-        let modal = self.trusted_modal_active.load(Ordering::Acquire) != 0;
-        let mut i = 0usize;
-        while i < count {
-            out[i] = self.leases[i];
-            i += 1;
+        let mut attempt = 0usize;
+        while attempt < 8 {
+            attempt += 1;
+            let ep1 = self.lease_epoch.load(Ordering::Acquire);
+            if (ep1 & 1) == 0 {
+                let count = (self.lease_count.load(Ordering::Acquire) as usize)
+                    .min(SURFACE_LEASE_SYNC_MAX_SLOTS);
+                let modal = self.trusted_modal_active.load(Ordering::Acquire) != 0;
+                let mut i = 0usize;
+                while i < SURFACE_LEASE_SYNC_MAX_SLOTS {
+                    out[i] = if i < count {
+                        self.leases[i]
+                    } else {
+                        SurfaceLease::EMPTY
+                    };
+                    i += 1;
+                }
+                fence(Ordering::Acquire);
+                if ep1 == self.lease_epoch.load(Ordering::Acquire) {
+                    return (ep1, count, modal);
+                }
+            }
+            core::hint::spin_loop();
         }
-        while i < SURFACE_LEASE_SYNC_MAX_SLOTS {
-            out[i] = SurfaceLease::EMPTY;
-            i += 1;
-        }
-        (ep, count, modal)
+        (0, 0, self.trusted_modal_active.load(Ordering::Acquire) != 0)
     }
 
     #[inline(always)]

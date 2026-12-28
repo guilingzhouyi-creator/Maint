@@ -24,12 +24,15 @@ pub fn write_glyph_row_scaled(dst: &mut [u32], mask: u8, scale_x2: u8, bg: u32, 
     #[cfg(target_os = "none")]
     let _ = write_glyph_row_8px;
     // Symmetric 3:2 expansion [1, 2, 1, 2, 2, 1, 2, 1] = 12 px for crisp balanced 1.5x stems.
-    const REPS_3: [u8; 8] = [1, 2, 1, 2, 2, 1, 2, 1];
-    let need = match scale_x2 {
-        3 => 12usize,
-        4 => 16,
-        6 => 24,
-        _ => 8,
+    const REPS_1X: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1];
+    const REPS_15X: [u8; 8] = [1, 2, 1, 2, 2, 1, 2, 1];
+    const REPS_2X: [u8; 8] = [2, 2, 2, 2, 2, 2, 2, 2];
+    const REPS_3X: [u8; 8] = [3, 3, 3, 3, 3, 3, 3, 3];
+    let (need, reps) = match scale_x2 {
+        3 => (12usize, &REPS_15X),
+        4 => (16, &REPS_2X),
+        6 => (24, &REPS_3X),
+        _ => (8, &REPS_1X),
     };
     if dst.len() < need {
         return;
@@ -37,12 +40,7 @@ pub fn write_glyph_row_scaled(dst: &mut [u32], mask: u8, scale_x2: u8, bg: u32, 
     let mut x = 0usize;
     let mut i = 0usize;
     while i < 8 {
-        let rep = match scale_x2 {
-            3 => usize::from(REPS_3[i]),
-            4 => 2,
-            6 => 3,
-            _ => 1,
-        };
+        let rep = usize::from(reps[i]);
         let on = (mask & (0x80u8 >> i)) != 0;
         if on || !transparent {
             let px = if on { fg } else { bg };
@@ -105,10 +103,13 @@ pub(crate) fn raster_glyph_scaled_band(
     let mut drawn = 0u64;
     for r in y_start..y_end {
         let src_r = if cell_h == 16 {
-            r.min(15)
+            r
+        } else if cell_h == 32 {
+            r >> 1
         } else {
-            ((r * 16) / cell_h).min(15)
-        };
+            (r * 16) / cell_h
+        }
+        .min(15);
         let off = (rel_y + (r - y_start)) * stride + px;
         if let Some(dst) = pixels.get_mut(off..off + cell_w) {
             write_glyph_row_scaled(dst, bits[src_r], scale_x2, bg, fg);

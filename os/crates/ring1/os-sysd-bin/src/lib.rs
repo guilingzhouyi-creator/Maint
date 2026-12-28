@@ -185,6 +185,7 @@ impl SysdRuntimeState {
             None
         };
         portal.with_regions(|r| {
+            r.surface_leases.begin_lease_write();
             let n = if let Some((expected, out_n)) = compd_meta {
                 os_abi::daemon_portal::decode_surface_leases_batch(
                     raw.get(..out_n).unwrap_or(&[]),

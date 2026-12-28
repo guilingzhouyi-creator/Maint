@@ -199,9 +199,12 @@ pub fn handle_surface_commit(
         return u64::from(st.display_epoch);
     }
     let leases: &[SurfaceLease] = if !is_gov {
-        if slot.lease_epoch.load(Ordering::Acquire) != st.last_lease_epoch {
+        let ep = slot.lease_epoch.load(Ordering::Acquire);
+        if (ep & 1) == 0 && ep != st.last_lease_epoch {
             let (snap_ep, n, _) = slot.read_snapshot(&mut st.surface_leases);
-            (st.surface_lease_count, st.last_lease_epoch) = (n as u8, snap_ep);
+            if snap_ep != 0 {
+                (st.surface_lease_count, st.last_lease_epoch) = (n as u8, snap_ep);
+            }
         }
         let lease_n = usize::from(st.surface_lease_count).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
         &st.surface_leases[..lease_n]

@@ -71,3 +71,34 @@ fn band_blit_copies_exact_scanlines_and_rejects_underflow_or_overrun() {
     );
     assert_eq!(err_over, Err(KernelErrorCode::Overrun));
 }
+
+#[test]
+fn full_width_contiguous_band_fastpath_matches_exact_pixels() {
+    let stride = 128usize;
+    let fb_h = 64usize;
+    let band_h = 16usize;
+    let mut dst = vec![0u32; stride * fb_h];
+    let band: Vec<u32> = (0..stride * band_h)
+        .map(|i| 0x00A0_0000 | (i as u32))
+        .collect();
+    let full_band_rect = DirtyRect {
+        x: 0,
+        y: 32,
+        width: stride as u16,
+        height: band_h as u16,
+    };
+    let copied = blit_dirty_rect_band_slice(
+        &mut dst,
+        stride,
+        &band,
+        stride,
+        stride,
+        fb_h,
+        32,
+        full_band_rect,
+    );
+    assert_eq!(copied, Ok(stride * band_h));
+    assert_eq!(&dst[32 * stride..48 * stride], band.as_slice());
+    assert!(dst[..32 * stride].iter().all(|&p| p == 0));
+    assert!(dst[48 * stride..].iter().all(|&p| p == 0));
+}

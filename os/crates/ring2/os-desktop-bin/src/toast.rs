@@ -161,15 +161,15 @@ pub(crate) fn poll_public_toast(
     toast_msg: &mut [u8; 32],
 ) -> bool {
     let mut nbuf = [SystemNotificationRecord::EMPTY; 1];
-    let (ncnt, nseq) = host
+    let (_ncnt, nseq) = host
         .portal_mut()
         .with_regions(|r| r.public_notify.snapshot_active(&mut nbuf));
     if nseq == *last_seq {
         return false;
     }
     *last_seq = nseq;
-    *toast_len = if ncnt > 0 { nbuf[0].msg_len } else { 0 };
-    *toast_msg = if ncnt > 0 { nbuf[0].msg } else { [0; 32] };
+    *toast_len = nbuf[0].msg_len;
+    *toast_msg = nbuf[0].msg;
     true
 }
 
