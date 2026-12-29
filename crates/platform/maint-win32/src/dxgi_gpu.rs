@@ -10,7 +10,7 @@ use windows::core::Interface;
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 
-fn read_registry_gpu_drivers() -> BTreeMap<String, String> {
+pub(crate) fn read_registry_gpu_drivers() -> BTreeMap<String, String> {
     type DriverMapCache = std::sync::Mutex<Option<(std::time::Instant, BTreeMap<String, String>)>>;
     static GPU_DRIVER_CACHE: std::sync::OnceLock<DriverMapCache> = std::sync::OnceLock::new();
     let cache = GPU_DRIVER_CACHE.get_or_init(|| std::sync::Mutex::new(None));

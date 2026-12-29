@@ -21,7 +21,9 @@ pub use os_cpu::{
 };
 pub use pdh_sampler::{
     DiskRawSample, MemCacheDelta, PdhSampler, PerfSnapshot, RawCounterSample,
-    compute_mem_cache_delta,
+    compute_engine_max_pct_with, compute_gpu_engine_max_pct,
+    compute_gpu_engine_max_pct_excluding_luids, compute_mem_cache_delta,
+    compute_npu_engine_max_pct_for_luids, parse_engine_bucket_luid,
 };
 pub use proc_identity::{
     MemoryCompressionStats, check_process_instance_alive, query_handle_birth_ticks,

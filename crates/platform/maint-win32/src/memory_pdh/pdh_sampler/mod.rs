@@ -15,9 +15,14 @@ use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetRawCounterValue, PdhOpenQueryW,
 };
 
-pub use arrays::compute_gpu_engine_max_pct;
 #[doc(hidden)]
 pub use arrays::gpu_engine_bucket;
+pub use arrays::{
+    compute_engine_max_pct_with, compute_gpu_engine_max_pct,
+    compute_gpu_engine_max_pct_excluding_luids, compute_npu_engine_max_pct_for_luids,
+    parse_engine_bucket_luid,
+};
+pub(crate) use arrays::{decode_wide_ptr_ascii_or_string, fetch_pdh_array_into};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RawCounterSample {
