@@ -3,19 +3,22 @@ use maint_core::error::MaintError;
 use maint_core::error::Result;
 use maint_core::{IpcBusListener, IpcBusListenerPort};
 #[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+#[cfg(unix)]
 use std::path::PathBuf;
 
 #[cfg(unix)]
 struct UdsClient {
     id: u64,
     stream: std::os::unix::net::UnixStream,
-    buf: Vec<u8>,
+    buf: maint_core::open_bus::ipc::ControlBuffer,
 }
 
 #[cfg(unix)]
 struct UdsBusListener {
     listener: std::os::unix::net::UnixListener,
     sock_path: PathBuf,
+    identity: (u64, u64),
     next_id: u64,
     clients: Vec<UdsClient>,
 }
@@ -23,7 +26,11 @@ struct UdsBusListener {
 #[cfg(unix)]
 impl Drop for UdsBusListener {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.sock_path);
+        if std::fs::symlink_metadata(&self.sock_path)
+            .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == self.identity)
+        {
+            let _ = std::fs::remove_file(&self.sock_path);
+        }
     }
 }
 
@@ -31,19 +38,20 @@ impl Drop for UdsBusListener {
 impl IpcBusListener for UdsBusListener {
     fn poll_accept_all(&mut self) -> Vec<u64> {
         let mut accepted = Vec::new();
-        while let Ok((stream, _)) = self.listener.accept() {
-            let _ = stream.set_nonblocking(true);
+        while self.clients.len() < 16
+            && let Ok((stream, _)) = self.listener.accept()
+        {
+            if stream.set_nonblocking(true).is_err() {
+                break;
+            }
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
             self.clients.push(UdsClient {
                 id,
                 stream,
-                buf: Vec::with_capacity(512),
+                buf: Default::default(),
             });
             accepted.push(id);
-            if self.clients.len() >= 16 {
-                break;
-            }
         }
         accepted
     }
@@ -57,13 +65,11 @@ impl IpcBusListener for UdsBusListener {
             match c.stream.read(&mut tmp) {
                 Ok(0) => dead.push(c.id),
                 Ok(n) => {
-                    c.buf.extend_from_slice(&tmp[..n]);
-                    while let Some(nl) = c.buf.iter().position(|&b| b == b'\n') {
-                        let line = String::from_utf8_lossy(&c.buf[..nl]).trim().to_owned();
-                        c.buf.drain(..=nl);
-                        if !line.is_empty() {
-                            out.push((c.id, line));
-                        }
+                    if !c
+                        .buf
+                        .feed(&tmp[..n], |line| out.push((c.id, line.to_owned())))
+                    {
+                        dead.push(c.id);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -82,7 +88,12 @@ impl IpcBusListener for UdsBusListener {
             return false;
         };
         let payload = format!("{line}\n");
-        c.stream.write_all(payload.as_bytes()).is_ok()
+        if c.stream.write_all(payload.as_bytes()).is_err() {
+            // write_all may have emitted a prefix. Never append a second frame.
+            self.clients.retain(|client| client.id != client_id);
+            return false;
+        }
+        true
     }
 
     fn client_ids(&self) -> Vec<u64> {
@@ -109,16 +120,22 @@ impl IpcBusListenerPort for PosixIpcBusListenerPort {
             {
                 std::fs::create_dir_all(parent)?;
             }
-            let _ = std::fs::remove_file(&sock_path);
+            // An occupied path may name another listener or a regular file.
             let listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
-            listener.set_nonblocking(true)?;
-            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
-            Ok(Box::new(UdsBusListener {
+            let m = std::fs::symlink_metadata(&sock_path)?;
+            if !m.file_type().is_socket() {
+                return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into());
+            }
+            let server = UdsBusListener {
                 listener,
                 sock_path,
+                identity: (m.dev(), m.ino()),
                 next_id: 1,
                 clients: Vec::new(),
-            }))
+            };
+            std::fs::set_permissions(&server.sock_path, std::fs::Permissions::from_mode(0o600))?;
+            server.listener.set_nonblocking(true)?;
+            Ok(Box::new(server))
         }
         #[cfg(not(unix))]
         {

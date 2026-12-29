@@ -42,6 +42,17 @@ fn protocol_ssot_parity() {
     );
     assert_eq!(disc["streamContracts"]["telemetry"]["route"], "streamSse");
     assert_eq!(disc["streamContracts"]["mcp"]["method"], "POST");
+    assert_eq!(disc["ipcControlRps"], cfg.push.rate_limit_rps);
+    let ipc = &disc["streamContracts"]["ipc"];
+    assert_eq!(
+        ipc["maxControlBytes"],
+        maint_core::open_bus::ipc::MAX_CONTROL_BYTES
+    );
+    assert_eq!(ipc["replayCursor"], "lastSeq");
+    assert_eq!(
+        ipc["overrunEvent"],
+        disc["streamContracts"]["telemetry"]["overrunEvent"]
+    );
     let ssot_routes: BTreeSet<&str> = OPEN_BUS_ROUTES.iter().map(|r| r.path).collect();
     assert!(ssot_routes.contains("/mcp"));
     assert!(ssot_routes.contains("/v1/telemetry/stream"));
@@ -101,6 +112,14 @@ fn protocol_ssot_parity() {
 
     let openapi = maint_bus::build_open_bus_openapi_json("http://127.0.0.1:43118");
     let document: Value = serde_json::from_str(&openapi).unwrap_or_default();
+    let stream = &document["paths"]["/v1/telemetry/stream"]["get"];
+    assert!(stream["parameters"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|p| p["in"] == "header" && p["name"] == "Last-Event-ID")
+    }));
+    for code in ["400", "503"] {
+        assert!(stream["responses"][code].is_object());
+    }
     assert_eq!(
         document["paths"].as_object().map(|paths| paths.len()),
         Some(ssot_routes.len())

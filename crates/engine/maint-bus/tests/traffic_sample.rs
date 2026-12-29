@@ -169,7 +169,11 @@ fn agent_can_distinguish_deltas_reuse_decreases_denial_and_failed_reads() {
     assert_eq!(cached["reused"], true);
     assert!(cached["ageNs"].is_u64());
     assert_eq!(CALLS.load(Ordering::SeqCst), 6);
+    let invalid = fetch(&rt, "/v1/telemetry/stream?lastEventId=invalid", true, 400);
+    assert!(invalid.contains("E_INVALID_CURSOR"));
     let metrics = fetch(&rt, "/metrics", true, 200);
+    assert!(metrics.contains("maint_openbus_sse_invalid_cursors_total 1\n"));
+    assert!(metrics.contains("maint_openbus_ipc_write_failures_total 0\n"));
     for (key, count) in [
         ("reads", 6),
         ("failures", 1),

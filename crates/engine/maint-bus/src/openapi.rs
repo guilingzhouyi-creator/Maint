@@ -160,7 +160,7 @@ fn simple_get_op<'a>(
     operation_id: &'a str,
     summary: &'a str,
     content_type: &'static str,
-    parameters: Vec<TypedParam<'a>>,
+    mut parameters: Vec<TypedParam<'a>>,
 ) -> GenericOp<'a> {
     let mut ok_content = BTreeMap::new();
     let mut responses = BTreeMap::from([("401", error_401_response())]);
@@ -189,6 +189,19 @@ fn simple_get_op<'a>(
             );
         }
         MIME_TEXT_EVENT_STREAM => {
+            parameters.push(typed_param("Last-Event-ID", "header", false, "string"));
+            for (status, description) in [
+                ("400", "Invalid or repeated resume cursor"),
+                ("503", "Subscriber capacity exhausted"),
+            ] {
+                responses.insert(
+                    status,
+                    SimpleResponse::with_content(
+                        description,
+                        json_ref_content("#/components/schemas/MaintErrorEnvelope"),
+                    ),
+                );
+            }
             ok_content.insert(
                 content_type,
                 MediaContent::Stream {

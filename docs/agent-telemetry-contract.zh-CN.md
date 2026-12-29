@@ -117,6 +117,20 @@ HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload
 
 另见 [OpenAPI 3.2.1](https://spec.openapis.org/oas/v3.2.1.html#complete-vs-streaming-content) 与 [AsyncAPI 3.1.0](https://github.com/asyncapi/spec/releases/tag/v3.1.0)。
 
+### 订阅、回放与恢复
+
+| 通道 | 客户端约定 |
+| --- | --- |
+| 遥测 SSE | `Last-Event-ID` 优先，缺省才读 `lastEventId`。按十进制无符号 64 位整数原文处理。所选来源为空、重复、带符号或越界时，鉴权后返回 400 和 `E_INVALID_CURSOR`。游标 0 从保留的首条开始。 |
+| 本地 IPC | 从 `streamContracts.ipc` 读取 `maint.pipe.ctrl.v1` 限制，另行检查端点是否可用。每条 UTF-8 控制命令以 LF 结束，LF 前最多 32768 字节。无效编码、超长或写入不完整将断开连接。 |
+| `subscribe` | 传 `since` 从指定序号之后补读，每轮最多 64 条，无需等待下一次写入。服务端把超前游标限制到当前最新序号。`types` 为最多 32 个非空字符串，精确匹配，省略或空数组接收全部。无效命令保留原订阅。 |
+| `replay` | 每次读取一页，`limit` 默认 64，限制在 1 至 256。提供独立 `traceId`。确认收到同一 `traceId` 的 `replayed` 后，用其 `lastSeq` 作为下一页 `since`。它包含被过滤的记录，即使实时订阅更靠前也不跳页。空页保持原游标。 |
+| 缺口和重连 | 按未过滤的序列检查缺口。非零游标后发现缺口会先发 `overrun`，应更新快照。只保存已处理的游标，断线后重订并按 `maintseq` 去重。 |
+| 控制限流 | 每个 IPC 会话单独使用 `push.rate_limit_rps`，发现字段为 `ipcControlRps`，突发上限为两秒额度。超额返回 `E_RATE_LIMITED`，按退避策略重试。实时事件不消耗控制额度。计数器为 `maint_openbus_ipc_rate_limited_total`。 |
+| 监控 | `/metrics` 提供 `maint_openbus_ipc_write_failures_total` 和 `maint_openbus_sse_invalid_cursors_total`。计数按进程内总线实例累计，无客户端身份标签。 |
+
+Linux 使用受信任的私有目录。已有套接字、符号链接或普通文件会阻止绑定。异常退出后，先确认旧监听器已停止，再由运维人员处理遗留套接字。
+
 ### 网络流量计数器
 
 只读接口 `GET /v1/network/traffic` 在服务发现和 OpenAPI 中名为 `networkTraffic`。它沿用主机、来源、Bearer 和受众校验配置。

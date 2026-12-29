@@ -113,7 +113,7 @@ pub struct DigestPushCfg {
     pub require_audience: Option<String>,
     /// Bounded concurrent HTTP `/mcp` request slots (protects low-memory nodes from saturation).
     pub max_concurrent_mcp_requests: usize,
-    /// Integer Token Bucket rate limit (requests/sec) for `/mcp` ingress.
+    /// Independent token buckets (requests/sec) for MCP, traffic reads and each IPC session.
     pub rate_limit_rps: u32,
     pub traffic: TrafficProbeCfg,
     pub named_pipe_enabled: bool,

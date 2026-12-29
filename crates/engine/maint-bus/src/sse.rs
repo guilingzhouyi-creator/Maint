@@ -27,27 +27,42 @@ struct SseConnectedEvent<'a, K: Serialize> {
 }
 
 const MAX_SSE_CLIENTS: usize = 8;
-const SSE_BATCH_LIMIT: usize = 64;
+use maint_core::open_bus::TELEMETRY_PAGE_SIZE as SSE_BATCH_LIMIT;
 
 fn sse_type_matches(filters: &[String], ev_type: &str) -> bool {
     if filters.is_empty() {
         return true;
     }
-    let low = ev_type.to_ascii_lowercase();
-    filters
-        .iter()
-        .any(|f| low == *f || low.contains(f.as_str()))
+    let lower;
+    let low = if ev_type.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = ev_type.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        ev_type
+    };
+    filters.iter().any(|f| low.contains(f.as_str()))
 }
 
 pub(super) fn serve_sse_stream(
     mut stream: TcpStream,
     shared: Arc<PushRuntimeState>,
     stop: Arc<AtomicBool>,
-    last_event_id: Option<u64>,
+    last_event_id: Result<Option<u64>, ()>,
     cors_origin: Option<&str>,
     type_filters: &[String],
     include_snapshot: bool,
 ) {
+    let Ok(cursor) = last_event_id else {
+        shared.sse_invalid_cursors.fetch_add(1, Ordering::Relaxed);
+        write_http_err_json(
+            &mut stream,
+            "400 Bad Request",
+            "E_INVALID_CURSOR",
+            "expected one unsigned decimal event cursor",
+            cors_origin,
+        );
+        return;
+    };
     struct ClientGuard(Arc<PushRuntimeState>);
     impl Drop for ClientGuard {
         fn drop(&mut self) {
@@ -71,7 +86,7 @@ pub(super) fn serve_sse_stream(
     );
     push_cors_headers(&mut hdr, cors_origin);
     hdr.push_str("\r\nretry: 3000\n\n");
-    if stream.write_all(hdr.as_bytes()).is_err() {
+    if stop.load(Ordering::Acquire) || stream.write_all(hdr.as_bytes()).is_err() {
         return;
     }
     if include_snapshot {
@@ -94,13 +109,13 @@ pub(super) fn serve_sse_stream(
         })
         .unwrap_or_default();
         let frame = format!("event: {CLOUD_EVENT_CONNECTED}\ndata: {handshake}\n\n");
-        if stream.write_all(frame.as_bytes()).is_err() {
+        if stop.load(Ordering::Acquire) || stream.write_all(frame.as_bytes()).is_err() {
             return;
         }
     }
     let _ = stream.flush();
 
-    let mut cursor = last_event_id.unwrap_or(0);
+    let mut cursor = cursor.unwrap_or(0);
     let mut last_hb = Instant::now();
     let mut last_stream_sig: Option<(u64, u128)> = None;
     let mut first_pass = true;
@@ -134,28 +149,30 @@ pub(super) fn serve_sse_stream(
                         let ts = maint_core::now_iso_utc_stack(&mut ts_buf);
                         let ev_gap =
                             TelemetryOverrunEvent::new(ts, cursor.saturating_add(1), ev.maintseq);
-                        if let Ok(overrun) = serde_json::to_vec(&ev_gap) {
-                            frame_buf.extend_from_slice(b"event: ");
-                            frame_buf.extend_from_slice(CLOUD_EVENT_OVERRUN.as_bytes());
-                            frame_buf.extend_from_slice(b"\ndata: ");
-                            frame_buf.extend_from_slice(&overrun);
-                            frame_buf.extend_from_slice(b"\n\n");
+                        let _ = write!(frame_buf, "event: {CLOUD_EVENT_OVERRUN}\ndata: ");
+                        if serde_json::to_writer(&mut frame_buf, &ev_gap).is_err() {
+                            return;
                         }
-                    }
-                    cursor = ev.maintseq;
-                    if !sse_type_matches(type_filters, &ev.event_type) {
-                        continue;
-                    }
-                    if let Ok(data) = serde_json::to_vec(&ev) {
-                        use std::io::Write as _;
-                        let _ = write!(
-                            frame_buf,
-                            "id: {}\nevent: {}\ndata: ",
-                            ev.maintseq, ev.event_type
-                        );
-                        frame_buf.extend_from_slice(&data);
                         frame_buf.extend_from_slice(b"\n\n");
                     }
+                    cursor = ev.maintseq;
+                    if ev.event_type.contains(['\r', '\n', '\0'])
+                        || !sse_type_matches(type_filters, &ev.event_type)
+                    {
+                        continue;
+                    }
+                    let _ = write!(
+                        frame_buf,
+                        "id: {}\nevent: {}\ndata: ",
+                        ev.maintseq, ev.event_type
+                    );
+                    if serde_json::to_writer(&mut frame_buf, &ev).is_err() {
+                        return;
+                    }
+                    frame_buf.extend_from_slice(b"\n\n");
+                }
+                if stop.load(Ordering::Acquire) {
+                    return;
                 }
                 if !frame_buf.is_empty() {
                     if stream.write_all(&frame_buf).is_err() || stream.flush().is_err() {

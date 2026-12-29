@@ -117,6 +117,20 @@ See [MCP versioning](https://modelcontextprotocol.io/specification/versioning) a
 
 See [OpenAPI 3.2.1 streaming](https://spec.openapis.org/oas/v3.2.1.html#complete-vs-streaming-content) and [AsyncAPI 3.1.0](https://github.com/asyncapi/spec/releases/tag/v3.1.0).
 
+### Subscription, replay and recovery
+
+| Channel | Consumer contract |
+| --- | --- |
+| Telemetry SSE | Use unsigned decimal 64-bit text. The header wins, including zero. An empty, repeated, signed or overflowing selected cursor returns 400 and `E_INVALID_CURSOR` after authentication. Zero starts at the oldest retained event. |
+| Local IPC | Inspect `streamContracts.ipc` for `maint.pipe.ctrl.v1` limits and check endpoint availability separately. Use UTF-8 with at most 32768 bytes before LF. Invalid encoding, oversized commands or incomplete writes close the connection. |
+| `subscribe` | Supply `since` to drain up to 64 events per tick without new writes. Future cursors clamp to the latest sequence. Supply up to 32 nonempty exact `types`. Omit or send [] for all. Invalid controls preserve the session. |
+| `replay` | One page per request. `limit` defaults to 64 and clamps to 1–256. Match `replayed` by a unique `traceId`. Use `lastSeq` as the next `since`. It includes filtered rows even when live delivery is ahead. Empty pages keep the cursor. |
+| Recovery | Gaps after a nonzero cursor trigger an overrun before type filtering. Refresh the snapshot. Persist processed cursors, resubscribe after disconnect and deduplicate by `maintseq`. |
+| Control budget | Each IPC session gets `push.rate_limit_rps` (`ipcControlRps`) with a two-second burst. Back off on `E_RATE_LIMITED`. Live delivery is independent. Track `maint_openbus_ipc_rate_limited_total`. |
+| Monitoring | `/metrics` reports `maint_openbus_ipc_write_failures_total` and `maint_openbus_sse_invalid_cursors_total` per bus instance without client labels. |
+
+Use a trusted private Linux directory. Existing sockets, symlinks and regular files block binding. After a crash, operators should verify the old listener has stopped before removing a stale socket.
+
 ### Network traffic counters
 
 Find read-only `GET /v1/network/traffic` under `networkTraffic` in discovery and OpenAPI. It uses the configured host, origin, bearer and audience checks.

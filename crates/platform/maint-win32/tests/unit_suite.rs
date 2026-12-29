@@ -2439,6 +2439,35 @@ mod sync {
     }
 
     #[test]
+    fn pipe_control_utf8_and_capacity_boundaries() {
+        use std::io::Write;
+        let name = format!(r"\\.\pipe\MaintFrameTest_{}", std::process::id());
+        let listener = TelemetryPipeListener::bind(&name);
+        assert!(listener.is_ok());
+        let Ok(mut srv) = listener else { return };
+        let client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&name);
+        assert!(client.is_ok());
+        let Ok(mut client) = client else { return };
+        let ids = srv.poll_accept_all();
+        assert_eq!(ids.len(), 1);
+        let line = "订阅\n".as_bytes();
+        assert!(client.write_all(&line[..2]).is_ok());
+        assert!(srv.poll_inbound_lines().is_empty());
+        assert!(client.write_all(&line[2..]).is_ok());
+        assert_eq!(srv.poll_inbound_lines(), ["订阅"]);
+        for _ in 0..8 {
+            assert!(client.write_all(&[b'a'; 4096]).is_ok());
+            assert!(srv.poll_inbound_lines().is_empty());
+        }
+        assert!(client.write_all(b"z\n").is_ok());
+        assert!(srv.poll_inbound_lines().is_empty());
+        assert_eq!(srv.connected_count(), 0);
+    }
+
+    #[test]
     fn telemetry_pipe_listener_binds_and_pushes_ndjson() {
         let name = format!(r"\\.\pipe\MaintTelemetryTest_{}", std::process::id());
         let Ok(mut srv) = TelemetryPipeListener::bind(&name) else {

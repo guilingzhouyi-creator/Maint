@@ -11,6 +11,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Agents can read lossless timed network counters at `GET /v1/network/traffic/sample`, preview sampling policy changes and monitor probe failures. Central logs retain sub-millisecond event time. Invalid or overflowing live network totals return 503.
 
 ### Fixed
+- IPC subscriptions drain retained events and report the scanned page cursor. SSE rejects invalid resume IDs. Linux and Windows bound control frames and disconnect on incomplete writes.
 - Log analytics preserve fractional seconds, retain late events in the correct order and decode escaped messages before redaction.
 - JSON and NDJSON log and audit pages share redaction. Linux plugin probes read both path separators. MCP idempotent retries validate headers before replay.
 - Telemetry SSE bounds retained events per page and reports gaps inside batches. AsyncAPI 3.1.0 preserves YAML nesting and drops an unimplemented notification channel.

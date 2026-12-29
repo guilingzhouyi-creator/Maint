@@ -145,6 +145,18 @@ pub(crate) fn handle_telemetry_and_report_route(
                     }
                     body.push_str(&extra);
                     shared.traffic.append_metrics(&mut body);
+                    for (metric, counter) in [
+                        ("ipc_rate_limited", &shared.ipc_rate_limited),
+                        ("ipc_write_failures", &shared.ipc_write_failures),
+                        ("sse_invalid_cursors", &shared.sse_invalid_cursors),
+                    ] {
+                        use std::fmt::Write as _;
+                        let _ = writeln!(
+                            body,
+                            "# TYPE maint_openbus_{metric} counter\nmaint_openbus_{metric}_total {}",
+                            counter.load(Ordering::Relaxed)
+                        );
+                    }
                     body.push_str("# EOF\n");
                     write_http_response(
                         &mut stream,

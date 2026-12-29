@@ -52,6 +52,7 @@ struct StreamContracts {
     ndjson: PageContract,
     telemetry: TelemetryContract,
     mcp: McpContract,
+    ipc: IpcContract,
 }
 
 #[derive(Serialize)]
@@ -90,6 +91,19 @@ struct McpContract {
     resumable: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IpcContract {
+    schema: &'static str,
+    max_control_bytes: usize,
+    max_filters: usize,
+    max_replay_items: usize,
+    batch_items: usize,
+    replay_cursor: &'static str,
+    overrun_event: &'static str,
+}
+
+use maint_core::open_bus::{TELEMETRY_PAGE_SIZE, ipc};
 const STREAM_CONTRACTS: StreamContracts = StreamContracts {
     ndjson: PageContract {
         schema: maint_core::STREAM_SCHEMA_V1,
@@ -108,6 +122,15 @@ const STREAM_CONTRACTS: StreamContracts = StreamContracts {
         route: "streamSse",
         resume_header: "Last-Event-ID",
         resume_param: "lastEventId",
+        overrun_event: CLOUD_EVENT_OVERRUN,
+    },
+    ipc: IpcContract {
+        schema: ipc::CONTROL_SCHEMA,
+        max_control_bytes: ipc::MAX_CONTROL_BYTES,
+        max_filters: ipc::MAX_FILTERS,
+        max_replay_items: ipc::MAX_REPLAY_ITEMS,
+        batch_items: TELEMETRY_PAGE_SIZE,
+        replay_cursor: "lastSeq",
         overrun_event: CLOUD_EVENT_OVERRUN,
     },
     mcp: McpContract {
@@ -141,6 +164,7 @@ struct OpenBusDiscoveryPayload<'a> {
     enabled: bool,
     sse_enabled: bool,
     named_pipe_enabled: bool,
+    ipc_control_rps: u32,
     endpoint: Option<&'a str>,
     configured_endpoint: String,
     pipe_name: Option<&'a str>,
@@ -210,6 +234,7 @@ fn discovery<'a>(
         enabled: cfg.enabled,
         sse_enabled: sse_on,
         named_pipe_enabled: pipe_on,
+        ipc_control_rps: cfg.push.rate_limit_rps,
         endpoint: live_endpoint,
         configured_endpoint: configured_ep,
         pipe_name: live_pipe,

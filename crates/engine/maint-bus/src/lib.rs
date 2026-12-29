@@ -37,7 +37,7 @@ pub use http_io::parse_digest_window_query;
 pub use maint_observe::telemetry_digest::{
     build_open_bus_discovery_payload, filter_curves_by_domain,
 };
-pub(crate) use mcp_dispatch::TokenBucketLimiter;
+mod rate_limit;
 pub use mcp_dispatch::{dispatch_open_bus_mcp_in_dirs, dispatch_open_bus_mcp_with_bridge};
 pub use openapi::build_open_bus_openapi_json;
 pub use outbound_push::{
@@ -47,6 +47,7 @@ pub use outbound_push::{
 };
 pub(crate) use pipe_control::read_stream_file_sig;
 pub use pipe_control::{PipeClientSession, handle_pipe_inbound_command};
+pub(crate) use rate_limit::TokenBucketLimiter;
 
 /// Request payload forwarded from `maint-bus` HTTP `/mcp` into an external `maint-ops` MCP handler.
 pub struct McpBridgeCall<'a> {
@@ -111,6 +112,9 @@ pub struct PushRuntimeState {
     pub live_endpoint: RwLock<Option<String>>,
     pub live_pipe: RwLock<Option<String>>,
     pub latest_seq: AtomicU64,
+    pub(crate) ipc_rate_limited: AtomicU64,
+    pub(crate) ipc_write_failures: AtomicU64,
+    pub(crate) sse_invalid_cursors: AtomicU64,
     pub active_sse_clients: AtomicUsize,
     pub active_http_conns: AtomicUsize,
     pub active_mcp_requests: AtomicUsize,
@@ -196,6 +200,9 @@ impl PushBusRuntime {
             live_endpoint: RwLock::new(None),
             live_pipe: RwLock::new(None),
             latest_seq: AtomicU64::new(initial_seq),
+            ipc_rate_limited: AtomicU64::new(0),
+            ipc_write_failures: AtomicU64::new(0),
+            sse_invalid_cursors: AtomicU64::new(0),
             active_sse_clients: AtomicUsize::new(0),
             active_http_conns: AtomicUsize::new(0),
             active_mcp_requests: AtomicUsize::new(0),
@@ -256,7 +263,8 @@ impl PushBusRuntime {
         ensure_token_persisted_if_needed(&self.shared.out_dir, cfg, &self.shared.bearer_token);
         if cfg.enabled && cfg.push.enabled && (cfg.push.sse_enabled || cfg.push.named_pipe_enabled)
         {
-            self.stop.store(false, Ordering::Release);
+            // Detached connections must never rejoin a subsequent policy generation.
+            self.stop = Arc::new(AtomicBool::new(false));
             self.spawn_worker();
         }
     }

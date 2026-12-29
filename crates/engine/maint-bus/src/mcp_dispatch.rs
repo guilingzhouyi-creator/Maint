@@ -1,5 +1,6 @@
-//! In-process MCP HTTP dispatch helper and token-bucket rate limiter for `maint-bus`.
+//! In-process MCP HTTP dispatch helper for `maint-bus`.
 
+use crate::TokenBucketLimiter;
 use crate::mcp_http::{McpHttpPostCtx, extract_rpc_target_name, handle_mcp_http_post};
 use crate::{McpOpsBridge, PushRuntimeState};
 use maint_core::FastHashMap;
@@ -9,40 +10,6 @@ use maint_protocol::strings::{MCP_HEADER_METHOD, MCP_HEADER_NAME, MCP_HEADER_PRO
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::Instant;
-
-pub(crate) struct TokenBucketLimiter {
-    tokens_milli: u64,
-    last_refill: Instant,
-}
-
-impl TokenBucketLimiter {
-    pub(crate) fn new(rps: u32) -> Self {
-        let burst_milli = (u64::from(rps.max(1))).saturating_mul(2_000);
-        Self {
-            tokens_milli: burst_milli,
-            last_refill: Instant::now(),
-        }
-    }
-
-    pub(crate) fn try_consume(&mut self, rps: u32, now: Instant) -> bool {
-        let rate = u64::from(rps.max(1));
-        let burst_milli = rate.saturating_mul(2_000);
-        let elapsed_ms = u64::try_from(now.saturating_duration_since(self.last_refill).as_millis())
-            .unwrap_or(u64::MAX);
-        if elapsed_ms > 0 {
-            let refill = elapsed_ms.saturating_mul(rate);
-            self.tokens_milli = self.tokens_milli.saturating_add(refill).min(burst_milli);
-            self.last_refill = now;
-        }
-        if self.tokens_milli >= 1_000 {
-            self.tokens_milli -= 1_000;
-            true
-        } else {
-            false
-        }
-    }
-}
 
 /// Execute a single Open Bus HTTP `POST /mcp` JSON-RPC request in-process without binding sockets.
 pub fn dispatch_open_bus_mcp_in_dirs(
@@ -72,6 +39,9 @@ pub fn dispatch_open_bus_mcp_with_bridge(
         live_endpoint: RwLock::new(None),
         live_pipe: RwLock::new(None),
         latest_seq: AtomicU64::new(0),
+        ipc_rate_limited: Default::default(),
+        ipc_write_failures: Default::default(),
+        sse_invalid_cursors: Default::default(),
         active_sse_clients: AtomicUsize::new(0),
         active_http_conns: AtomicUsize::new(0),
         active_mcp_requests: AtomicUsize::new(0),

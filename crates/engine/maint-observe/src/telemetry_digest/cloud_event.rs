@@ -128,7 +128,6 @@ pub fn serialize_cloud_event_json(event: &TelemetryCloudEventV1) -> Result<Strin
 pub fn read_latest_push_seq(out_dir: &Path) -> u64 {
     #[derive(serde::Deserialize, serde::Serialize)]
     struct PushSeqRow {
-        #[serde(default)]
         maintseq: u64,
     }
     let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
@@ -147,21 +146,58 @@ pub fn read_push_stream_since(
 ) -> Vec<TelemetryCloudEventV1> {
     let max_items = limit.clamp(1, 500);
     let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-    // The store visits newest first. Keep the earliest page after the
-    // cursor even if the unread suffix spans many batches.
-    let mut page = std::collections::VecDeque::new();
-    RollingStore::<TelemetryCloudEventV1>::new(&stream_p, 1).for_each_tail_until(
-        usize::MAX,
-        |ev| {
-            if ev.maintseq <= after_seq {
-                return true;
-            }
-            if page.len() == max_items {
-                page.pop_back();
-            }
-            page.push_front(ev);
-            false
-        },
-    );
-    page.into()
+    // The common case is a near-live subscriber. Bound reverse decoding
+    // to one page and a lookahead, even if lag grows to the entire store.
+    if after_seq != 0 {
+        let tail = RollingStore::<TelemetryCloudEventV1>::new(&stream_p, 1)
+            .read_tail_until(max_items + 1, |ev| ev.maintseq <= after_seq);
+        if tail.len() <= max_items {
+            return tail;
+        }
+    }
+    seek_page(&stream_p, after_seq, max_items).unwrap_or_default()
+}
+
+// The writer appends increasing sequence numbers. Seek by byte offsets,
+// advancing the lower bound only past a complete, decoded record. Unknown
+// probes narrow the search to the left without excluding the right suffix.
+fn seek_page(path: &Path, after: u64, limit: usize) -> std::io::Result<Vec<TelemetryCloudEventV1>> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    let file = std::fs::File::open(path)?;
+    let end = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let (mut lo, mut hi) = (0, end);
+    while after != 0 && hi - lo > reader.capacity() as u64 {
+        let mid = lo + (hi - lo) / 2;
+        reader.seek(SeekFrom::Start(mid))?;
+        let mut probe = reader.by_ref().take(end - mid);
+        probe.skip_until(b'\n')?;
+        line.clear();
+        probe.read_until(b'\n', &mut line)?;
+        if maint_core::from_json_bytes::<TelemetryCloudEventV1>(&line)
+            .is_ok_and(|ev| ev.maintseq <= after)
+        {
+            lo = end - probe.limit();
+            hi = hi.max(lo);
+        } else {
+            hi = mid;
+        }
+    }
+    reader.seek(SeekFrom::Start(lo))?;
+    let mut input = reader.take(end - lo);
+    let mut page = Vec::with_capacity(limit);
+    while page.len() < limit {
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let bytes = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line);
+        if let Ok(ev) = maint_core::from_json_bytes::<TelemetryCloudEventV1>(bytes)
+            && ev.maintseq > after
+        {
+            page.push(ev);
+        }
+    }
+    Ok(page)
 }

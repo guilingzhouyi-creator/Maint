@@ -2,6 +2,8 @@
 //! and telemetry report section validator (SSOT shared across `maint-observe` and `maint-protocol`).
 
 use serde::Serialize;
+pub mod ipc;
+pub const TELEMETRY_PAGE_SIZE: usize = 64;
 
 /// Canonical static prefix / schema version for Open Bus discovery payloads.
 pub const OPEN_BUS_DISCOVERY_SCHEMA_VERSION: &str = "1.0";
