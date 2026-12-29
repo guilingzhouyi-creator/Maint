@@ -1,6 +1,86 @@
+use crate::nt_constants::{NVML_BLOCKED_DLL_VERSIONS, NVML_BLOCKED_DRIVER_VERSIONS};
 use libloading::Library;
 use std::ffi::{CStr, c_char, c_int, c_uint};
+use std::path::Path;
 use std::sync::OnceLock;
+
+/// Check whether a candidate `nvml.dll` PE `FileVersion` is allowed (exact match against known crashing builds).
+#[must_use]
+pub fn nvml_dll_version_allowed(version: Option<&str>, extra_blocked: &[&str]) -> bool {
+    let Some(ver) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !NVML_BLOCKED_DLL_VERSIONS.contains(&ver) && !extra_blocked.iter().any(|b| b.trim() == ver)
+}
+
+/// Check whether installed display driver versions avoid known crashing NVML builds (exact match).
+#[must_use]
+pub fn nvml_drivers_supported<'a>(
+    versions: impl Iterator<Item = &'a str>,
+    extra_blocked: &[&str],
+) -> bool {
+    for raw in versions {
+        let ver = raw.trim();
+        if ver.is_empty() {
+            continue;
+        }
+        if NVML_BLOCKED_DRIVER_VERSIONS.contains(&ver)
+            || extra_blocked.iter().any(|b| b.trim() == ver)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(feature = "win32-admin-com"))]
+fn read_display_driver_versions() -> Vec<String> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    let mut out = Vec::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(cls) = hklm.open_subkey_with_flags(crate::constants::REG_DISPLAY_CLASS_SUBKEY, KEY_READ)
+    else {
+        return out;
+    };
+    for sub in cls.enum_keys().flatten() {
+        if !sub.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(k) = cls.open_subkey_with_flags(&sub, KEY_READ)
+            && let Ok(ver) = k.get_value::<String, _>("DriverVersion")
+        {
+            let clean = ver.trim();
+            if !clean.is_empty() {
+                out.push(clean.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Verify both the `nvml.dll` PE `FileVersion` and display driver registry versions before loading `nvml.dll`.
+#[must_use]
+pub fn is_nvml_load_allowed(
+    sys32_nvml: &Path,
+    extra_blocked_dlls: &[&str],
+    extra_blocked_drivers: &[&str],
+) -> bool {
+    let dll_ver = crate::pe_audit::read_pe_file_version(sys32_nvml);
+    if !nvml_dll_version_allowed(dll_ver.as_deref(), extra_blocked_dlls) {
+        return false;
+    }
+    #[cfg(feature = "win32-admin-com")]
+    {
+        let map = crate::dxgi_gpu::read_registry_gpu_drivers();
+        nvml_drivers_supported(map.values().map(String::as_str), extra_blocked_drivers)
+    }
+    #[cfg(not(feature = "win32-admin-com"))]
+    {
+        let versions = read_display_driver_versions();
+        nvml_drivers_supported(versions.iter().map(String::as_str), extra_blocked_drivers)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -35,7 +115,7 @@ pub struct NvidiaTelemetry {
 /// Dynamically probe NVIDIA GPU via `nvml.dll` without spawning `nvidia-smi.exe`.
 #[must_use]
 pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
-    query_nvidia_nvml_with_thresholds(80, 90.0)
+    query_nvidia_nvml_with_opts(80, 90.0, &[], &[])
 }
 
 /// Dynamically probe NVIDIA GPU via `nvml.dll`, ranking devices against `HardwareGuardCfg` thermal/VRAM thresholds.
@@ -43,6 +123,18 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
 pub fn query_nvidia_nvml_with_thresholds(
     warn_temp_c: u32,
     warn_vram_pct: f64,
+) -> Option<NvidiaTelemetry> {
+    query_nvidia_nvml_with_opts(warn_temp_c, warn_vram_pct, &[], &[])
+}
+
+/// Dynamically probe NVIDIA GPU via `nvml.dll` with caller-supplied extra blocked DLL/driver versions
+/// checked **before** `Library::new` (and on subsequent calls against the loaded PE `FileVersion`).
+#[must_use]
+pub fn query_nvidia_nvml_with_opts(
+    warn_temp_c: u32,
+    warn_vram_pct: f64,
+    extra_blocked_dlls: &[&str],
+    extra_blocked_drivers: &[&str],
 ) -> Option<NvidiaTelemetry> {
     type FnInit = unsafe extern "C" fn() -> c_int;
     type FnShutdown = unsafe extern "C" fn() -> c_int;
@@ -88,11 +180,13 @@ pub fn query_nvidia_nvml_with_thresholds(
     }
 
     static NVML_SESSION: OnceLock<Option<NvmlSession>> = OnceLock::new();
+    let sys32_nvml = crate::os_env::cached_system_root().join(crate::constants::DLL_SYSTEM32_NVML);
+    if !is_nvml_load_allowed(&sys32_nvml, extra_blocked_dlls, extra_blocked_drivers) {
+        return None;
+    }
     let session = NVML_SESSION
         .get_or_init(|| {
-            let sys32_nvml =
-                crate::os_env::cached_system_root().join(crate::constants::DLL_SYSTEM32_NVML);
-            // SAFETY: loads vendor NVML strictly from System32 to avoid CWD/PATH DLL hijacking inside elevated workers.
+            // SAFETY: loads vendor NVML strictly from System32 after PE/driver denylist check to avoid AV crashes and DLL hijacking.
             unsafe {
                 let lib = Library::new(sys32_nvml).ok()?;
                 let init = *lib.get::<FnInit>(b"nvmlInit_v2\0").ok()?;

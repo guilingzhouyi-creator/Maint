@@ -21,6 +21,7 @@ pub mod git_probe;
 pub mod handle_scan;
 pub mod handle_scan_host;
 pub mod handles;
+pub mod hv_clock;
 pub mod hw_guard;
 pub mod job_supervisor;
 pub mod lock_probe;
@@ -33,6 +34,7 @@ pub mod os_env;
 pub mod pal_ports;
 pub mod pcw_clock;
 pub mod pe_audit;
+pub mod pipe_auth;
 pub mod pnp_watch;
 pub mod refs_clone;
 pub mod reg_helpers;
@@ -110,6 +112,9 @@ pub use filesystem_ntfs::{
 pub use fs_watch::{NativeDirWatcher, NativeWatchPollResult};
 pub use handle_scan::{probe_file_type_index, run_worker_stdio, scan_handles_with_callback};
 pub use handle_scan_host::scan_locking_handles_isolated;
+pub use hv_clock::{
+    HvClockReading, HvClockSampler, HvLpRawCounter, compute_hv_clocks, derive_tsc_mhz,
+};
 pub use hw_guard::{
     BackgroundThreadPriorityGuard, NvmeSmartHealthSample, ProcessEcoQosGuard,
     ProcessMemoryPriorityGuard, apply_file_very_low_io_priority, parse_nvme_health_info_log,
@@ -169,7 +174,10 @@ pub use ntfs_dedup::{
     NtfsImmutableLinkOutcome, link_immutable_duplicate_ntfs,
     link_immutable_duplicate_ntfs_preverified,
 };
-pub use nvml::{NvidiaTelemetry, query_nvidia_nvml, query_nvidia_nvml_with_thresholds};
+pub use nvml::{
+    NvidiaTelemetry, is_nvml_load_allowed, nvml_dll_version_allowed, nvml_drivers_supported,
+    query_nvidia_nvml, query_nvidia_nvml_with_opts, query_nvidia_nvml_with_thresholds,
+};
 pub use os_env::{
     CREATE_NO_WINDOW_FLAG, WinKnownFolder, cached_program_files_dir, cached_program_files_x86_dir,
     cached_system_root, decode_win_cli_bytes, decode_win_cli_bytes_with_codepages,
@@ -185,6 +193,10 @@ pub use pe_audit::{
     PeAuditInfo, inspect_pe_bytes, inspect_prod_pe_markers, read_pe_file_version,
     self_test_marker_needle, verify_pe_execution_level, verify_prod_pe_hygiene,
     verify_stripped_pe32_plus,
+};
+pub use pipe_auth::{
+    ImageDigestAnchor, VerifiedPipeClients, is_file_mapped_to_process,
+    is_valid_local_nt_image_path, open_mapped_process_image,
 };
 pub use pnp_watch::{DiskInterfaceWatcher, disk_interface_generation, take_disk_interface_dirty};
 pub use refs_clone::{RefsCloneOutcome, clone_file_extents_refs};

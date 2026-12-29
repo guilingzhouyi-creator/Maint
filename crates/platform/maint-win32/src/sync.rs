@@ -655,6 +655,21 @@ impl TelemetryPipeListener {
             .collect()
     }
 
+    /// Resolve the Windows process ID backing a connected client slot via `GetNamedPipeClientProcessId`.
+    #[must_use]
+    pub fn client_pid(&self, client_id: u64) -> Option<u32> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.id == client_id && s.connected)?;
+        let mut pid = 0u32;
+        // SAFETY: `slot.handle` is a live connected named-pipe server handle.
+        let ok = unsafe {
+            windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(slot.handle, &mut pid)
+        };
+        (ok != 0 && pid != 0).then_some(pid)
+    }
+
     /// True when at least one Named Pipe reader is currently attached.
     #[must_use]
     pub fn is_client_connected(&self) -> bool {

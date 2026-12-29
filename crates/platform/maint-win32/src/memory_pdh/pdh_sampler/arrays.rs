@@ -1,11 +1,15 @@
 use super::{DiskRawSample, PdhCounterKey, PerfSnapshot};
+use crate::nt_constants::MAX_TELEMETRY_SAMPLE_GAP_100NS;
 use maint_core::FastHashMap;
 use maint_core::math::round_n;
 use windows_sys::Win32::System::Performance::{
     PDH_HCOUNTER, PDH_MORE_DATA, PDH_RAW_COUNTER_ITEM_W, PdhGetRawCounterArrayW,
 };
 
-fn fetch_pdh_array_into(ch: PDH_HCOUNTER, scratch: &mut Vec<u64>) -> &[PDH_RAW_COUNTER_ITEM_W] {
+pub(crate) fn fetch_pdh_array_into(
+    ch: PDH_HCOUNTER,
+    scratch: &mut Vec<u64>,
+) -> &[PDH_RAW_COUNTER_ITEM_W] {
     let mut buf_sz = (scratch.len() * std::mem::size_of::<u64>()) as u32;
     let mut item_cnt = 0u32;
     if buf_sz > 0 {
@@ -86,7 +90,7 @@ pub fn gpu_engine_bucket(instance_name: &str) -> &str {
     instance_name
 }
 
-fn decode_wide_ptr_ascii_or_string(
+pub(crate) fn decode_wide_ptr_ascii_or_string(
     ptr: *const u16,
     ascii_buf: &mut [u8; 256],
 ) -> std::result::Result<&str, String> {
@@ -155,25 +159,97 @@ pub(super) fn collect_gpu_engine_array(
     }
 }
 
-/// Compute max utilization (%) across active WDDM GPU engine buckets from two `PerfSnapshot` samples.
+/// Parse the 64-bit WDDM adapter LUID (`(high << 32) | low`) from a GPU/NPU engine instance or bucket name.
 #[must_use]
-pub fn compute_gpu_engine_max_pct(t0: &PerfSnapshot, t1: &PerfSnapshot) -> Option<f64> {
+pub fn parse_engine_bucket_luid(instance_or_bucket: &str) -> Option<u64> {
+    let bucket = gpu_engine_bucket(instance_or_bucket);
+    let rest = bucket
+        .strip_prefix("luid_")
+        .or_else(|| bucket.strip_prefix("LUID_"))?;
+    let mut parts = rest.split('_');
+    let high_raw = parts.next()?;
+    let low_raw = parts.next()?;
+    let high_hex = high_raw
+        .strip_prefix("0x")
+        .or_else(|| high_raw.strip_prefix("0X"))?;
+    let low_hex = low_raw
+        .strip_prefix("0x")
+        .or_else(|| low_raw.strip_prefix("0X"))?;
+    let high = u32::from_str_radix(high_hex, 16).ok()?;
+    let low = u32::from_str_radix(low_hex, 16).ok()?;
+    Some((u64::from(high) << 32) | u64::from(low))
+}
+
+/// Compute max utilization (%) across matching WDDM engine buckets between `t0` and `t1`.
+///
+/// Discards deltas whose elapsed timestamp exceeds `max_gap_100ns` (sleep/suspend gap marker) so
+/// callers distinguish missing telemetry (`None`) from genuine idle (`Some(0.0)`).
+#[must_use]
+pub fn compute_engine_max_pct_with(
+    t0: &PerfSnapshot,
+    t1: &PerfSnapshot,
+    max_gap_100ns: u64,
+    include_bucket: impl Fn(&str) -> bool,
+) -> Option<f64> {
     if t0.gpu_engine_ticks.is_empty() || t1.gpu_engine_ticks.is_empty() {
         return None;
     }
     let mut max_pct: Option<f64> = None;
     for (eng, &(v1, ts1)) in &t1.gpu_engine_ticks {
+        if !include_bucket(eng) {
+            continue;
+        }
         let Some(&(v0, ts0)) = t0.gpu_engine_ticks.get(eng) else {
             continue;
         };
         if ts1 <= ts0 || v1 < v0 {
             continue;
         }
-        let pct = ((v1 - v0) as f64 / (ts1 - ts0) as f64) * 100.0;
+        let dt = ts1 - ts0;
+        if dt > max_gap_100ns {
+            continue;
+        }
+        let pct = ((v1 - v0) as f64 / dt as f64) * 100.0;
         let clamped = round_n(pct.clamp(0.0, 100.0), 1);
         max_pct = Some(max_pct.map_or(clamped, |prev| prev.max(clamped)));
     }
     max_pct
+}
+
+/// Compute max utilization (%) across WDDM GPU engine buckets (gap-safe at 65 s).
+#[must_use]
+pub fn compute_gpu_engine_max_pct(t0: &PerfSnapshot, t1: &PerfSnapshot) -> Option<f64> {
+    compute_engine_max_pct_with(t0, t1, MAX_TELEMETRY_SAMPLE_GAP_100NS, |_| true)
+}
+
+/// Compute max utilization (%) across WDDM GPU engine buckets, excluding known hardware NPU LUIDs.
+#[must_use]
+pub fn compute_gpu_engine_max_pct_excluding_luids(
+    t0: &PerfSnapshot,
+    t1: &PerfSnapshot,
+    excluded_luids: &[u64],
+) -> Option<f64> {
+    compute_engine_max_pct_with(t0, t1, MAX_TELEMETRY_SAMPLE_GAP_100NS, |bucket| {
+        if excluded_luids.is_empty() {
+            return true;
+        }
+        parse_engine_bucket_luid(bucket).is_none_or(|luid| !excluded_luids.contains(&luid))
+    })
+}
+
+/// Compute max utilization (%) across WDDM NPU engine buckets matched strictly by DXCore LUID.
+#[must_use]
+pub fn compute_npu_engine_max_pct_for_luids(
+    t0: &PerfSnapshot,
+    t1: &PerfSnapshot,
+    npu_luids: &[u64],
+) -> Option<f64> {
+    if npu_luids.is_empty() {
+        return None;
+    }
+    compute_engine_max_pct_with(t0, t1, MAX_TELEMETRY_SAMPLE_GAP_100NS, |bucket| {
+        parse_engine_bucket_luid(bucket).is_some_and(|luid| npu_luids.contains(&luid))
+    })
 }
 
 pub(super) fn collect_disk_array(

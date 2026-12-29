@@ -17,14 +17,22 @@ pub const SYSTEM_PROCESS_ID_INFO_CLASS: i32 = 88;
 pub const SYSTEM_QPC_INFO_CLASS: i32 = 124;
 pub const SYSTEM_BASIC_PROCESS_INFO_CLASS: i32 = 252;
 pub const PROCESS_HANDLE_INFO_CLASS: u32 = 51;
+pub const PROCESS_IMAGE_FILE_MAPPING_INFO_CLASS: u32 = 44;
 pub const PROCESS_SEQUENCE_NUMBER_INFO_CLASS: u32 = 92;
 pub const OBJECT_TYPE_INFO_CLASS: u32 = 2;
 
 // --- NT object / file / handle flags & caps ---
 pub const OBJ_DONT_REPARSE_FLAG: u32 = 0x0000_1000;
 pub const FILE_READ_ATTRIBUTES_MASK: u32 = 0x0000_0080;
+pub const FILE_READ_DATA_MASK: u32 = 0x0000_0001;
+pub const FILE_EXECUTE_MASK: u32 = 0x0000_0020;
+pub const SYNCHRONIZE_MASK: u32 = 0x0010_0000;
+pub const FILE_SHARE_READ_DELETE_MASK: u32 = 0x0000_0001 | 0x0000_0004;
 pub const FILE_OPEN_DISPOSITION: u32 = 1;
+pub const FILE_NON_DIRECTORY_FILE_OPT: u32 = 0x0000_0040;
+pub const FILE_SYNCHRONOUS_IO_NONALERT_OPT: u32 = 0x0000_0020;
 pub const FILE_TYPE_DISK_ID: u32 = 1;
+pub const PIPE_CLIENT_AUTH_CACHE_LIMIT: usize = 32;
 pub const PROCESS_EXTENDED_IS_FROZEN_FLAG: u32 = 1 << 4;
 pub const MAX_SYS_HANDLE_BUF_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_PROC_HANDLE_BUF_BYTES: usize = 64 * 1024 * 1024;
@@ -106,6 +114,21 @@ pub const GUID_DEVINTERFACE_DISK: GUID = GUID {
     data3: 0x11d0,
     data4: [0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b],
 };
+
+// --- P0/P1 (Argus v0.10.0+ distilled): NVML crash denylist & sample gap cutoff ---
+/// Known crashing `nvml.dll` PE `FileVersion` strings (native AV before return code).
+pub const NVML_BLOCKED_DLL_VERSIONS: &[&str] = &["8.17.15.6624"];
+/// Known crashing display driver `DriverVersion` strings corresponding to blocked `nvml.dll`.
+pub const NVML_BLOCKED_DRIVER_VERSIONS: &[&str] = &["32.0.15.6624"];
+/// Maximum valid counter delta interval (65 s in 100 ns ticks); longer intervals indicate sleep/stall.
+pub const MAX_TELEMETRY_SAMPLE_GAP_100NS: u64 = 65 * 10_000_000;
+/// Minimum active C0 reference cycles required to compute a Hyper-V per-LP frequency ratio.
+pub const HV_MIN_REF_CYCLES: u64 = 1_000;
+/// Minimum elapsed refresh window (50 ms in 100 ns ticks) preferred when calibrating TSC MHz.
+pub const HV_MIN_TSC_CAL_100NS: u64 = 500_000;
+/// Inclusive plausible TSC frequency range in MHz.
+pub const HV_MIN_VALID_TSC_MHZ: f64 = 100.0;
+pub const HV_MAX_VALID_TSC_MHZ: f64 = 12_000.0;
 
 // Compile-time guard verifying our alias type matches `windows-sys`.
 const _: fn(_Ignore) = |_| {};
