@@ -65,6 +65,7 @@ pub struct CompanionSlot {
     pub result_code: Arc<std::sync::atomic::AtomicI32>,
     pub pending_op: Option<PendingCompanionOp>,
     pub last_probe_at: Option<Instant>,
+    pub steady_streak: u32,
     pub last_pending_down: bool,
     pub last_paused: bool,
     pub last_reset_poll_at: Option<Instant>,
@@ -86,6 +87,7 @@ impl Default for CompanionSlot {
             result_code: Arc::new(std::sync::atomic::AtomicI32::new(i32::MIN)),
             pending_op: None,
             last_probe_at: None,
+            steady_streak: 0,
             last_pending_down: false,
             last_paused: false,
             last_reset_poll_at: None,
@@ -93,6 +95,22 @@ impl Default for CompanionSlot {
             watch: CompanionWatchSlot::default(),
         }
     }
+}
+
+pub fn effective_companion_probe_interval_sec(
+    base_sec: u64,
+    phase: LifecyclePhase,
+    steady_streak: u32,
+    unhealthy_streak: u32,
+    pending_down: bool,
+) -> u64 {
+    if unhealthy_streak > 0 || pending_down {
+        return base_sec;
+    }
+    if matches!(phase, LifecyclePhase::Healthy | LifecyclePhase::Stopped) && steady_streak >= 4 {
+        return base_sec.saturating_mul(2).min(60).max(base_sec);
+    }
+    base_sec
 }
 
 pub fn collect_companion_snaps(

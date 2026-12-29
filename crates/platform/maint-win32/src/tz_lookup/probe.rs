@@ -179,10 +179,33 @@ pub fn probe_toolchain_timezone(
         .open_subkey_with_flags(crate::constants::REG_INTERNATIONAL_GEO_SUBKEY, KEY_READ)
         .ok()
         .and_then(|k| k.get_value::<String, _>("Nation").ok());
-    let wsl_tz = wsl_tz_file_path
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let wsl_tz = wsl_tz_file_path.and_then(|p| {
+        type Cache = std::sync::Mutex<Option<(std::path::PathBuf, (u64, u128), Option<String>)>>;
+        static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+        let meta = std::fs::metadata(p).ok()?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let sig = (meta.len(), mtime_ns);
+        let mtx = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(guard) = mtx.lock()
+            && let Some((ref cp, csig, ref val)) = *guard
+            && csig == sig
+            && cp == p
+        {
+            return val.clone();
+        }
+        let val = std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut guard) = mtx.lock() {
+            *guard = Some((p.to_path_buf(), sig, val.clone()));
+        }
+        val
+    });
 
     let conflict_reasons = evaluate_tz_conflicts(
         eff_exit_iana.as_deref(),

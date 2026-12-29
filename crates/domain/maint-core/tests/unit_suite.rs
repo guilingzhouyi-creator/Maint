@@ -1294,7 +1294,7 @@ mod tests {
             assert!(pol.scan_zones.interleaved_enabled);
             assert_eq!(pol.daemon_schedule.governor_idle_interval_sec, 600);
             assert_eq!(pol.daemon_schedule.governor_pressure_interval_sec, 120);
-            assert_eq!(pol.daemon_schedule.stable_poll_sleep_ms, 9000);
+            assert_eq!(pol.daemon_schedule.stable_poll_sleep_ms, 15000);
             assert!(pol.hardware_guard.enabled);
             assert_eq!(pol.hardware_guard.max_scan_threads, 4);
         }

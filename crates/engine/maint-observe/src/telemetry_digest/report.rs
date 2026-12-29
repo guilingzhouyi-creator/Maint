@@ -33,7 +33,9 @@ pub(crate) fn shrink_digest_report_cache() -> usize {
     before.saturating_sub(g.len())
 }
 
-fn digest_inputs_stat_sig(out_dir: &Path, main_dir: &Path) -> u128 {
+/// Fast metadata-only signature of telemetry digest inputs (`O(1)` stat calls, zero body reads).
+#[must_use]
+pub fn digest_inputs_stat_sig(out_dir: &Path, main_dir: &Path) -> u128 {
     let paths = OutPaths::new(out_dir);
     let hp = maint_core::HomePaths::new(main_dir);
     maint_core::pool::files_stat_sig(&[

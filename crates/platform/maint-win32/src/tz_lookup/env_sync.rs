@@ -34,10 +34,35 @@ pub struct TzSyncRequest {
     pub applied_ok: Option<bool>,
 }
 
-/// Read persisted [`EnvTzBaseline`] from disk (`None` if absent/unreadable).
+fn file_len_mtime_sig(path: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime_ns))
+}
+
+/// Read persisted [`EnvTzBaseline`] from disk (`None` if absent/unreadable), cached by `(len, mtime)`.
 #[must_use]
 pub fn read_env_tz_baseline(path: &std::path::Path) -> Option<EnvTzBaseline> {
-    maint_core::sync::read_json_no_bom(path).ok()
+    type Cache = std::sync::Mutex<Option<(std::path::PathBuf, (u64, u128), EnvTzBaseline)>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let sig = file_len_mtime_sig(path)?;
+    let mtx = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = mtx.lock()
+        && let Some((ref cached_p, cached_sig, ref val)) = *guard
+        && cached_sig == sig
+        && cached_p == path
+    {
+        return Some(val.clone());
+    }
+    let parsed: EnvTzBaseline = maint_core::sync::read_json_no_bom(path).ok()?;
+    if let Ok(mut guard) = mtx.lock() {
+        *guard = Some((path.to_path_buf(), sig, parsed.clone()));
+    }
+    Some(parsed)
 }
 
 /// Atomically persist [`EnvTzBaseline`] to disk.

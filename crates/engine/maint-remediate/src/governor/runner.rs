@@ -1,4 +1,7 @@
 use super::eco_qos::summarize_procs_mem;
+use super::gov_io::{
+    authorize_gov_tick, ensure_gov_dirs, enter_gov_context, record_gov_mutation_receipt,
+};
 use super::runtime_guards::{
     GovRuntimeEnv, GovernorOpts, GovernorTickReport, WsTrimExecCtx, WslHostContext,
     govern_idle_eco_qos, govern_inference_daemon, govern_wsl_idle, load_state,
@@ -24,7 +27,6 @@ use maint_core::with_named_lock;
 use maint_observe::storage_reclaim::ReclaimLedgerEvent;
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::query_visible_window_pids;
-use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -40,40 +42,14 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
     let outp = maint_core::OutPaths::new(&out_dir);
     let log_dir = outp.logs_dir();
     let rep_dir = outp.reports_dir();
-    fs::create_dir_all(&log_dir)?;
-    fs::create_dir_all(&rep_dir)?;
+    ensure_gov_dirs(&log_dir, &rep_dir)?;
 
     let run_inner = || -> Result<GovernorTickReport> {
         let op_id = new_op_id("gov");
         let state_path = outp.runtime_governor_state();
+        let gov_ctx = enter_gov_context();
         if !opts.dry_run {
-            let gov_ctx = maint_core::ExecutionContext::enter(
-                None,
-                None,
-                None,
-                maint_core::ExposurePolicy {
-                    tier: maint_core::AccessTier::ReversibleLocal,
-                    dry_run: false,
-                    approve: true,
-                    ..Default::default()
-                },
-                None,
-            );
-            let _receipt = crate::authorize_remediate_and_consume(
-                Some(&gov_ctx),
-                &policy,
-                Some(&out_dir),
-                &maint_governance::GovernanceRequest {
-                    op_id: &op_id,
-                    action_name: "governor.tick_apply",
-                    required_tier: maint_core::AccessTier::ReversibleLocal,
-                    dry_run: false,
-                    approve: true,
-                    target_paths: &[],
-                    requires_safelist: false,
-                    requires_delete_tree_guard: false,
-                },
-            )?;
+            authorize_gov_tick(&gov_ctx, &policy, &op_id)?;
         }
         let mut state = load_state(&state_path);
 
@@ -292,6 +268,15 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             );
 
         let total_mem_recl_mb = round_n(mem_recl_mb + ws_trimmed_mb + wsl_reclaimed_mb, 1);
+        let mutated_host = orphans_pruned > 0
+            || ws_trimmed_count > 0
+            || wsl_reclaimed_mb > 0.0
+            || temp_hyg_mb >= 0.1
+            || mem_rescue_signaled
+            || vram_recl_mb > 0.0;
+        if !opts.dry_run && mutated_host {
+            record_gov_mutation_receipt(&gov_ctx, &policy, &out_dir, &op_id);
+        }
         if !opts.dry_run
             && (total_mem_recl_mb > 0.0
                 || vram_recl_mb > 0.0
