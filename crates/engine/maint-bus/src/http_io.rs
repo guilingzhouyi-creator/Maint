@@ -1,9 +1,7 @@
 //! HTTP/1.1 request parser, query parameter helpers, and response writers.
 
 use crate::cors::push_cors_headers;
-use maint_core::{
-    StreamFrameKind, current_trace_context, format_ndjson_frame_redacted, redact_text_cow,
-};
+use maint_core::{current_trace_context, redact_text_cow};
 use maint_observe::telemetry_digest::DigestWindowQuery;
 use serde_json::json;
 use std::io::{Read, Write};
@@ -408,40 +406,4 @@ pub(crate) fn write_http_response_with_extra(
         let _ = stream.write_all(body);
     }
     let _ = stream.flush();
-}
-
-pub(crate) fn write_chunked_ndjson_head(stream: &mut TcpStream, cors_origin: Option<&str>) -> bool {
-    let mut hdr = String::from(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n",
-    );
-    push_cors_headers(&mut hdr, cors_origin);
-    hdr.push_str("\r\n");
-    stream.write_all(hdr.as_bytes()).is_ok()
-}
-
-fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> bool {
-    if data.is_empty() {
-        return true;
-    }
-    let prefix = format!("{:x}\r\n", data.len());
-    stream.write_all(prefix.as_bytes()).is_ok()
-        && stream.write_all(data).is_ok()
-        && stream.write_all(b"\r\n").is_ok()
-}
-
-pub(crate) fn write_ndjson_frame_chunk<T: serde::Serialize>(
-    stream: &mut TcpStream,
-    op_id: &str,
-    seq: &mut u64,
-    kind: StreamFrameKind,
-    payload: &T,
-) -> bool {
-    *seq = seq.saturating_add(1);
-    let Ok(val) = maint_core::to_json_value(payload) else {
-        return false;
-    };
-    let Ok(line) = format_ndjson_frame_redacted(kind, *seq, op_id, &val, true) else {
-        return false;
-    };
-    write_http_chunk(stream, line.as_bytes())
 }

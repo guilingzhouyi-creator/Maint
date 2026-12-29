@@ -2,7 +2,7 @@
 
 > [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-29 (`v5.3.1`)
 >
 > Legacy aliases, dual-read fallbacks, undocumented lint suppressions, eager hot-path regexes, test/profiling leaks in production code, oversized modules, and crate boundary leaks accumulate asymmetric complexity over time. **`Maint`** enforces a fail-closed, monotonically ratcheted **`v5.0.0-strict-governance`** gate via `crates/dev/maint-dev/src/compat/mod.rs` (`scanners.rs`, `repo_hygiene.rs`, `module_size_gate.rs`), `.ast-grep/rules/`, `maint-dev compat`, `maint-dev review`, `cargo test`, `.githooks`, and CI (`trusted-gate-overlay.yml` runs standalone `compat gate` with fail-closed exit status).
 
@@ -35,6 +35,18 @@
 | **`architecture_isolation_violations`** | Crate dependency/feature leaks (`ProdSourcePurity`, `OsBoundaryPurity`, layered crate DAG, `maintd-user`/`maintd-sys` profiles), unconsumed `GovernancePermit`, or shell/interpreter spawns | **`0`** | Fail `cargo test`, `compat gate`, and CI |
 | **`module_size_and_repo_hygiene`** | `ModuleSizeGate` (`<= 450` lines/file on governed host crates, zero unconditional `#[allow(dead_code)]`), `KANI_HARNESS_UNWIND_MISSING`, `KANI_SHARD_UNREGISTERED`, `DEAD_CONFIG_GLOB` (including `typos.toml` path validation), `VAGUE_MODULE_OR_FILE`, `NON_RUST_ASSET_IN_SRC` | **`0`** | Fail `compat gate`, `compat diff`, and CI |
 | **`registered_migrator_hits` & `expired_entries`** | Active migration bridges, `TTL > 3`, dangling paths, or expired/stale entries | **`0`** | Block release until physically deleted |
+
+### Migration permissions and retirement
+
+Use a unique `COMPAT-` ID with hyphen-separated uppercase ASCII words or digits. Use repo-relative paths with forward slashes, nonempty single-line patterns, a positive hit cap, a replacement and cleanup steps.
+
+`registry.rs` grants exact category, file and pattern matches only while `introduced_ver <= current_ver < sunset_ver`. Invalid entries, duplicate IDs and expired entries grant no permission.
+
+Register each retired brand, schema key, storage helper or single-line deprecation attribute separately. Count one hit per matching line and entry. At sunset remove remaining references or delete the empty entry.
+
+Scoped audits count selected files only. Run the full gate before retirement. The registry remains empty and the global budget stays at zero.
+
+Rust dual reads require a `// INTEROP_EXTERNAL:` line comment. Strings, block comments and migration entries cannot grant this exception. It covers that line and the next 10 lines. Invalid notes cancel it.
 
 ---
 

@@ -52,7 +52,7 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 - **Win32/NT/IPC adapters & POSIX reference PAL**: `crates/platform/maint-win32/src/`, `crates/platform/maint-posix/src/`.
 - **AI session redaction/distillation, `usage-ledger` SQLite FTS5, config-driven adapters, `MAINTPK3` Zlib vault**: `crates/domain/maint-sessions/src/`.
 - **Pure read-only audits (`22` canonical hierarchical constraints), `storage_reclaim`, `memory_file_cache`, headless DTOs (zero writes/HTTP/MD)**: `crates/engine/maint-observe/src/`.
-- **Decoupled loopback Open Bus HTTP/1.1, WHATWG SSE, `outbound_push.rs`, `/.well-known/*`, OpenAPI 3.1 & stateless `/mcp`**: `crates/engine/maint-bus/src/`.
+- **Decoupled loopback Open Bus HTTP/1.1, WHATWG SSE, `outbound_push.rs`, `/.well-known/*`, OpenAPI 3.2.1 & stateless `/mcp`**: `crates/engine/maint-bus/src/`.
 - **Permit-gated reversible remediation (`reclaim_ledger.rs`, `autogc`, `clean`, `dedup`, `governor`, `plan_engine`, `wsl_clean`)**: `crates/engine/maint-remediate/src/`.
 - **Typed service facade (`services/`), 8-target `config` (`migrate` removed in `v5.3.0`), `net_stacks`, `uac_worker`, `deploy`, `verify-prod`, `mcp/`**: `crates/engine/maint-ops/src/`.
 - **Thin CLI frontend (`maint.exe`, `parser/`, `args/`, `formatters/` English Markdown tables, depends only on `maint-core`/`maint-protocol`/`maint-ops`)**: `crates/apps/maint-cli/src/`.

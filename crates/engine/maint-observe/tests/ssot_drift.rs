@@ -329,10 +329,13 @@ fn portable_doc_scan_obeys_depth_and_does_not_follow_links()
     symlink(root.path().join("outside.md"), docs.join("linked.md"))?;
     symlink(root.path(), docs.join("cycle"))?;
     let report = maint_observe::audit::verify_docs_contract(root.path(), None)?;
-    assert_eq!(report.checked_files, 1);
-    assert!(report.checks.iter().any(|c| c.file.ends_with("visible.MD")));
+    if report.checked_files != 1 || !report.checks.iter().any(|c| c.file.ends_with("visible.MD")) {
+        return Err("expected only the visible document within the scan depth".into());
+    }
     let redirected = tempfile::tempdir()?;
     symlink(&docs, redirected.path().join("docs"))?;
-    assert!(maint_observe::audit::verify_docs_contract(redirected.path(), None).is_err());
+    if maint_observe::audit::verify_docs_contract(redirected.path(), None).is_ok() {
+        return Err("the verifier followed a symlinked documentation root".into());
+    }
     Ok(())
 }

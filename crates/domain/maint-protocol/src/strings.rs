@@ -14,7 +14,7 @@ pub const URI_MCP_PROTOCOL_CATALOG: &str = "maint://protocol/catalog";
 pub const URI_TELEMETRY_PUSH_STREAM: &str = "maint://telemetry/push-stream";
 pub const MIME_APPLICATION_JSON: &str = "application/json";
 pub const MIME_APPLICATION_SCHEMA_JSON: &str = "application/schema+json";
-pub const MIME_APPLICATION_NDJSON: &str = "application/x-ndjson";
+pub const MIME_APPLICATION_NDJSON: &str = maint_core::open_bus::STREAM_NDJSON_MEDIA;
 pub const MIME_TEXT_PLAIN: &str = "text/plain";
 pub const MIME_TEXT_EVENT_STREAM: &str = "text/event-stream";
 pub const MIME_TEXT_EVENT_STREAM_UTF8: &str = "text/event-stream; charset=utf-8";

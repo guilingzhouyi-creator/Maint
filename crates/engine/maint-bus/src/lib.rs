@@ -28,6 +28,7 @@ mod routes_mcp;
 mod routes_streams;
 mod routes_telemetry;
 mod routes_telemetry_types;
+mod routes_traffic;
 mod runtime_worker;
 mod sse;
 
@@ -37,7 +38,7 @@ pub use maint_observe::telemetry_digest::{
 };
 pub(crate) use mcp_dispatch::TokenBucketLimiter;
 pub use mcp_dispatch::{dispatch_open_bus_mcp_in_dirs, dispatch_open_bus_mcp_with_bridge};
-pub use openapi::build_open_bus_openapi_3_1_json;
+pub use openapi::build_open_bus_openapi_json;
 pub use outbound_push::{
     PushDispatchOutcome, emit_lifecycle_cloud_event, emit_telemetry_push_event,
     push_telemetry_snapshot, serialize_outbound_cloud_event, serialize_outbound_json,
@@ -79,7 +80,6 @@ pub(crate) const MAX_HTTP_CONNS: usize = 32;
 #[derive(Clone)]
 pub(crate) struct IdempotencyEntry {
     pub req_hash: String,
-    pub status: &'static str,
     pub body: Vec<u8>,
     pub created_at: Instant,
 }
@@ -121,12 +121,10 @@ pub struct PushRuntimeState {
     pub push_wake: (Mutex<u64>, Condvar),
     pub(crate) snapshot_cache: Mutex<Option<CachedOpenBusDigest>>,
     pub(crate) openapi_cache: OnceLock<Arc<str>>,
-    pub(crate) mcp_inflight_cancels: Mutex<FastHashMap<String, Arc<AtomicBool>>>,
-    pub(crate) mcp_sse_replay: Mutex<VecDeque<(u64, String)>>,
-    pub(crate) mcp_sse_seq: AtomicU64,
     pub(crate) ops_bridge: Option<Arc<dyn McpOpsBridge>>,
     pub(crate) idempotency_cache: Mutex<(VecDeque<String>, FastHashMap<String, IdempotencyEntry>)>,
     pub(crate) rate_limiter: Mutex<TokenBucketLimiter>,
+    pub(crate) traffic_limiter: Mutex<TokenBucketLimiter>,
 }
 
 fn generate_boot_bearer_token() -> String {
@@ -207,12 +205,10 @@ impl PushBusRuntime {
             push_wake: (Mutex::new(0), Condvar::new()),
             snapshot_cache: Mutex::new(None),
             openapi_cache: OnceLock::new(),
-            mcp_inflight_cancels: Mutex::new(FastHashMap::default()),
-            mcp_sse_replay: Mutex::new(VecDeque::new()),
-            mcp_sse_seq: AtomicU64::new(0),
             ops_bridge,
             idempotency_cache: Mutex::new((VecDeque::new(), FastHashMap::default())),
             rate_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
+            traffic_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
         });
         let stop = Arc::new(AtomicBool::new(false));
         outbound_push::register_push_runtime_state(&shared);
@@ -261,7 +257,7 @@ impl PushBusRuntime {
         (enabled, seq, ep, pipe)
     }
 
-    /// Return the cached OpenAPI 3.1.0 JSON string (`OnceLock<Arc<str>>`) for this runtime.
+    /// Return the cached OpenAPI 3.2 JSON string (`OnceLock<Arc<str>>`) for this runtime.
     #[must_use]
     pub fn cached_openapi_json(&self) -> Arc<str> {
         let cfg = self
@@ -283,10 +279,10 @@ impl PushBusRuntime {
                     cfg.push.sse_port
                 )
             });
-        openapi::cached_openapi_3_1_json(&self.shared, &base)
+        openapi::cached_openapi_json(&self.shared, &base)
     }
 
-    /// Prune expired HTTP idempotency entries, stale inflight cancels, and cached digest snapshots during idle daemon ticks.
+    /// Prune expired HTTP idempotency entries and cached digest snapshots during idle daemon ticks.
     pub fn shrink_idle_caches(&self) -> usize {
         let now = Instant::now();
         let mut evicted = 0usize;
@@ -297,14 +293,6 @@ impl PushBusRuntime {
         {
             *guard = None;
             evicted += 1;
-        }
-        if let Ok(mut cancels) = self.shared.mcp_inflight_cancels.lock() {
-            let before = cancels.len();
-            cancels.retain(|_, flag| !flag.load(Ordering::Acquire) && Arc::strong_count(flag) > 1);
-            evicted = evicted.saturating_add(before.saturating_sub(cancels.len()));
-            if cancels.is_empty() && cancels.capacity() > 16 {
-                cancels.shrink_to(8);
-            }
         }
         if let Ok(mut g) = self.shared.idempotency_cache.lock() {
             let (queue, map) = &mut *g;

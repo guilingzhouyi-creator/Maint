@@ -583,6 +583,13 @@ impl maint_core::NetworkProbeAndConfigPort for Win32NetworkProbePort {
         true
     }
 
+    fn query_network_traffic(&self) -> maint_core::PortOutcome<maint_core::NetworkTrafficCounters> {
+        match crate::network_win::traffic::read_traffic() {
+            Ok(counters) => maint_core::PortOutcome::Ok(counters),
+            Err(error) => maint_core::PortOutcome::Err(error.into()),
+        }
+    }
+
     fn query_tcp_listeners(&self) -> maint_core::PortOutcome<Vec<maint_core::TcpListenerRow>> {
         let rows = crate::query_tcp_listener_rows()
             .into_iter()

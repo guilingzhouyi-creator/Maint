@@ -3,7 +3,7 @@ use crate::json_extract::val_str;
 use maint_core::config::ContextGovCfg;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -59,6 +59,21 @@ pub struct GlobalContextAudit {
     pub plugin_drift: MonitoredPluginsDrift,
 }
 
+fn plugin_file(root: &Path, relative: &str) -> Option<PathBuf> {
+    // Configurations can travel between Windows and Unix. Interpret both
+    // separators in one pass without probing alternative filenames.
+    let mut file = root.to_path_buf();
+    for part in relative.trim().split(['/', '\\']) {
+        if matches!(part, "" | "..") || part.contains(':') {
+            return None;
+        }
+        if part != "." {
+            file.push(part);
+        }
+    }
+    (file != root).then_some(file)
+}
+
 #[doc(hidden)]
 pub fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> MonitoredPluginsDrift {
     let read_eager = |mcp_path: &Path, server_key: &str| -> Vec<String> {
@@ -93,19 +108,26 @@ pub fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> Monitor
             continue;
         }
         let pdir = expand_home_path(&pl.dir, home);
-        let eager = if !pl.server_key.trim().is_empty() {
-            read_eager(&pdir.join(pl.mcp_config_rel.trim()), pl.server_key.trim())
-        } else {
-            Vec::new()
-        };
-        let rb = if pl.rules_rel.trim().is_empty() {
-            0
-        } else {
-            std::fs::metadata(pdir.join(pl.rules_rel.trim()))
-                .map(|m| m.len())
-                .unwrap_or(0)
-        };
         let mut drifted = false;
+        let mut eager = Vec::new();
+        if !pl.server_key.trim().is_empty() {
+            if let Some(path) = plugin_file(&pdir, &pl.mcp_config_rel) {
+                eager = read_eager(&path, pl.server_key.trim());
+            } else {
+                drifted = true;
+            }
+        }
+        let mut rb = 0;
+        if !pl.rules_rel.trim().is_empty() {
+            if let Some(path) = plugin_file(&pdir, &pl.rules_rel) {
+                rb = std::fs::metadata(path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map_or(0, |m| m.len());
+            } else {
+                drifted = true;
+            }
+        }
         if pl.max_rule_bytes > 0 && rb > pl.max_rule_bytes {
             drifted = true;
         }

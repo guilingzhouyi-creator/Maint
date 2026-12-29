@@ -1,4 +1,4 @@
-//! Typed OpenAPI 3.1.0 schema structs (zero dynamic `json!()` construction).
+//! Typed OpenAPI 3.2 schema structs (zero dynamic `json!()` construction).
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -24,8 +24,47 @@ pub(super) struct EnumStringSchema<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct MediaContent<S: Serialize> {
-    pub(super) schema: S,
+#[serde(untagged)]
+pub(super) enum MediaContent<S: Serialize> {
+    Complete {
+        schema: S,
+    },
+    Stream {
+        #[serde(rename = "itemSchema")]
+        item_schema: S,
+    },
+}
+
+#[derive(Serialize)]
+pub(super) struct FrameSchema {
+    #[serde(rename = "type")]
+    pub(super) schema_type: &'static str,
+    pub(super) required: &'static [&'static str],
+    pub(super) properties: FrameProperties,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FrameProperties {
+    pub(super) schema: PropType,
+    pub(super) frame: FrameKinds,
+    pub(super) seq: SequenceNumber,
+    pub(super) ts: PropType,
+    pub(super) op_id: PropType,
+    pub(super) payload: AnyProp,
+}
+
+#[derive(Serialize)]
+pub(super) struct SequenceNumber {
+    #[serde(rename = "type")]
+    pub(super) schema_type: &'static str,
+    pub(super) minimum: u64,
+}
+
+#[derive(Serialize)]
+pub(super) struct FrameKinds {
+    #[serde(rename = "enum")]
+    pub(super) values: &'static [maint_core::StreamFrameKind],
 }
 
 #[derive(Serialize)]
@@ -40,6 +79,19 @@ pub(super) enum SchemaKind<'a> {
     Type(TypeSchema),
     Ref(SchemaRef<'a>),
     EnumStr(EnumStringSchema<'a>),
+    Traffic(TrafficSchema),
+    ErrorAlternatives {
+        #[serde(rename = "oneOf")]
+        one_of: [SchemaRef<'a>; 2],
+    },
+}
+
+#[derive(Serialize)]
+pub(super) struct TrafficSchema {
+    #[serde(rename = "type")]
+    pub(super) schema_type: &'static str,
+    pub(super) required: &'static [&'static str],
+    pub(super) properties: BTreeMap<&'static str, PropType>,
 }
 
 #[derive(Serialize)]
@@ -181,6 +233,8 @@ pub(super) struct McpRespProps {
 
 #[derive(Serialize)]
 pub(super) struct OpenApiSchemas {
+    #[serde(rename = "MaintStreamFrameV1")]
+    pub(super) stream_frame: FrameSchema,
     #[serde(rename = "MaintErrorEnvelope")]
     pub(super) maint_error_envelope: ErrorEnvelopeSchema,
     #[serde(rename = "McpJsonRpcRequest")]

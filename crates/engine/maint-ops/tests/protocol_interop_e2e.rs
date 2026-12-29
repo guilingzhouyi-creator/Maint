@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 #[cfg(feature = "telemetry-digest")]
-use maint_bus::{build_open_bus_discovery_payload, dispatch_open_bus_mcp_in_dirs};
+use maint_bus::dispatch_open_bus_mcp_in_dirs;
 use maint_core::capabilities::{ProbeSnapshot, build_capability_registry, init_maint_home};
 #[cfg(feature = "telemetry-digest")]
 use maint_core::config::TelemetryDigestCfg;
@@ -10,12 +10,8 @@ use maint_core::{
     current_trace_context, format_ndjson_frame_redacted,
 };
 use maint_observe::audit::{AuditOpts, AuditScope, run_audit_with_sink};
-#[cfg(feature = "telemetry-digest")]
-use maint_observe::telemetry_digest::build_telemetry_asyncapi_3_1_with;
 use maint_ops::mcp::{McpControlBackend, McpExposureProfile, handle_jsonrpc_value_with_ctx};
 use maint_protocol::{MCP_TOOL_CATALOG, McpBackendEngine, OPEN_BUS_ROUTES};
-#[cfg(feature = "telemetry-digest")]
-use maint_protocol::{McpToolProjection, OPEN_BUS_CLOUD_EVENT_TYPES, project_mcp_tools};
 use maint_remediate::autogc::{AutoGcOpts, run_auto_gc_with_sink};
 use maint_remediate::dedup::{DedupOpts, run_dedup_with_sink};
 use maint_testkit::VecStreamSink;
@@ -32,93 +28,6 @@ fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path) -> Option<
         None,
     );
     handle_jsonrpc_value_with_ctx(req, main_dir, out_dir, None, None, &mut exec_ctx)
-}
-
-#[cfg(feature = "telemetry-digest")]
-#[test]
-fn protocol_ssot_parity() {
-    let Ok(td) = tempfile::tempdir() else {
-        return;
-    };
-    let home = td.path().join("home");
-    let out_dir = td.path().join("out");
-    let cfg = TelemetryDigestCfg::default();
-    let disc = build_open_bus_discovery_payload(
-        &home,
-        &out_dir,
-        &cfg,
-        Some("127.0.0.1:43118"),
-        Some(r"\\.\pipe\maint-telemetry-v1"),
-    );
-
-    let ssot_routes: BTreeSet<&str> = OPEN_BUS_ROUTES.iter().map(|r| r.path).collect();
-    assert!(ssot_routes.contains("/mcp"));
-    assert!(ssot_routes.contains("/v1/telemetry/stream"));
-    assert!(ssot_routes.contains("/v1/telemetry/discovery"));
-    assert!(ssot_routes.contains("/v1/network/compiled"));
-    assert!(ssot_routes.contains("/v1/extensions/topology"));
-    assert!(ssot_routes.contains("/v1/config/domains"));
-    assert!(ssot_routes.contains("/v1/streams/logs"));
-
-    let disc_routes_opt = disc.pointer("/routes").and_then(Value::as_object);
-    assert!(
-        disc_routes_opt.is_some(),
-        "discovery payload must expose /routes object"
-    );
-    if let Some(disc_routes) = disc_routes_opt {
-        for spec in &OPEN_BUS_ROUTES {
-            assert!(
-                disc_routes.contains_key(spec.key),
-                "discovery /routes missing SSOT key `{}`",
-                spec.key
-            );
-        }
-    }
-    let disc_res_opt = disc.pointer("/mcpResources").and_then(Value::as_array);
-    assert!(
-        disc_res_opt.is_some(),
-        "discovery payload must expose /mcpResources array"
-    );
-    if let Some(disc_res) = disc_res_opt {
-        let disc_uris: BTreeSet<&str> = disc_res.iter().filter_map(Value::as_str).collect();
-        let canonical_val = maint_protocol::canonical_open_bus_resources(true, true);
-        let canonical_uris: BTreeSet<&str> = canonical_val
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.get("uri").and_then(Value::as_str))
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert_eq!(
-            disc_uris, canonical_uris,
-            "OPEN_BUS_DISCOVERY_MCP_RESOURCES must match canonical_open_bus_resources(true, true) 1:1"
-        );
-    }
-
-    let openapi = maint_bus::build_open_bus_openapi_3_1_json("http://127.0.0.1:43118");
-    for r in &ssot_routes {
-        assert!(openapi.contains(r), "OpenAPI missing SSOT route `{r}`");
-    }
-    let asyncapi =
-        build_telemetry_asyncapi_3_1_with("127.0.0.1:43118", r"\\.\pipe\maint-telemetry-v1");
-    assert!(asyncapi.contains("/v1/telemetry/stream"));
-    assert!(asyncapi.contains("/mcp/notifications"));
-    assert!(!asyncapi.contains("/v1/telemetry/health"));
-    for ev in OPEN_BUS_CLOUD_EVENT_TYPES {
-        assert!(asyncapi.contains(ev), "AsyncAPI missing CloudEvent `{ev}`");
-    }
-
-    let ob_tools = project_mcp_tools(McpToolProjection::OpenBusReadOnly);
-    let arr = ob_tools.as_array();
-    assert!(arr.is_some());
-    for tool in arr.into_iter().flatten() {
-        assert_eq!(
-            tool.pointer("/_meta/tier").and_then(Value::as_str),
-            Some("read_only")
-        );
-    }
-    assert_eq!(MCP_TOOL_CATALOG.len(), 6);
 }
 
 #[cfg(feature = "telemetry-digest")]

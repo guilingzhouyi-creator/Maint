@@ -182,6 +182,21 @@ pub struct BlockDeviceSummary {
     pub temp_celsius: Option<f64>,
 }
 
+/// Cumulative interface octets, summed across non-loopback links of the current host view.
+/// Virtual interfaces can count the same packet at several layers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkTrafficCounters {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+impl NetworkTrafficCounters {
+    pub fn add_interface(&mut self, rx_bytes: u64, tx_bytes: u64) {
+        self.rx_bytes = self.rx_bytes.saturating_add(rx_bytes);
+        self.tx_bytes = self.tx_bytes.saturating_add(tx_bytes);
+    }
+}
+
 /// OS-neutral network interface descriptor with link state, MAC/speed, and traffic counters.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]

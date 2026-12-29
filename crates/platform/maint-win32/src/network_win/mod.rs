@@ -9,6 +9,7 @@ pub mod proxy_discovery;
 pub mod proxy_hygiene;
 pub mod services;
 pub mod supervisor_ops;
+pub(crate) mod traffic;
 pub mod winhttp;
 
 pub use winhttp::{probe_https_headers, probe_https_headers_with_cfg};

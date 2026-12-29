@@ -5,7 +5,6 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use maint_core::limits::MAX_SSE_REPLAY_EVENTS;
 use maint_core::{StreamFrameKind, StreamSink};
 use serde::Serialize;
 use serde_json::Value;
@@ -27,8 +26,6 @@ struct McpProgressNotif<'a> {
     params: McpProgressParams<'a>,
 }
 
-use crate::PushRuntimeState;
-
 fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
     if data.is_empty() {
         return Ok(());
@@ -42,7 +39,6 @@ fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> 
 pub(super) struct ChunkedSseStreamSink<'a> {
     pub(super) op_id: String,
     pub(super) seq: u64,
-    pub(super) shared: &'a PushRuntimeState,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) progress_token: Option<Value>,
     pub(super) sse_writer: Option<(&'a mut TcpStream, String)>,
@@ -76,14 +72,7 @@ impl ChunkedSseStreamSink<'_> {
         let Some((ref mut stream, _)) = self.sse_writer else {
             return;
         };
-        let event_id = self.shared.mcp_sse_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut q) = self.shared.mcp_sse_replay.lock() {
-            if q.len() >= MAX_SSE_REPLAY_EVENTS {
-                q.pop_front();
-            }
-            q.push_back((event_id, data_json.to_owned()));
-        }
-        let frame = format!("id: {event_id}\nevent: message\ndata: {data_json}\n\n");
+        let frame = format!("event: message\ndata: {data_json}\n\n");
         if write_http_chunk(stream, frame.as_bytes()).is_err() {
             self.io_failed = true;
             self.cancel.store(true, Ordering::Release);
@@ -121,9 +110,7 @@ impl StreamSink for ChunkedSseStreamSink<'_> {
         kind: StreamFrameKind,
         payload: &Value,
     ) -> maint_core::Result<()> {
-        if kind == StreamFrameKind::Progress
-            && (self.sse_writer.is_some() || self.progress_token.is_some())
-        {
+        if kind == StreamFrameKind::Progress && self.progress_token.is_some() && !self.io_failed {
             let mut clean = payload.clone();
             maint_core::redact_json_value(&mut clean);
             let zero = Value::from(0);
@@ -140,7 +127,7 @@ impl StreamSink for ChunkedSseStreamSink<'_> {
                 },
             };
             if let Ok(line) = serde_json::to_string(&notif) {
-                if self.sse_writer.is_some() && self.progress_token.is_some() {
+                if self.sse_writer.is_some() {
                     self.write_sse_frame(&line);
                 } else {
                     self.collected_events.push(line);

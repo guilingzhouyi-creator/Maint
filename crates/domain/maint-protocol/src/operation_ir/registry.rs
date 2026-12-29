@@ -47,7 +47,7 @@ macro_rules! op_desc {
         http: $http:expr,
         tier: ($tier:expr, $label:literal),
         flags: ($approve:expr, $stream:expr, $idem:expr, $destr:expr),
-        schema: $schema:literal
+        schema: $schema:expr
     ) => {
         OperationDescriptor {
             op_code: OperationId($code),
@@ -90,6 +90,7 @@ pub const OPERATION_REGISTRY: &[OperationDescriptor] = &[
     op_desc!(code: 0x0109, id: "observe.verify_prod", cli: (Some("verify-prod"), None), mcp: (Some("maint_observe"), Some("inspect"), Some("verify_prod")), http: None, tier: (AccessTier::ReadOnly, "read_only"), flags: (false, false, true, false), schema: "maint.observe.verify_prod.v1"),
     op_desc!(code: 0x0208, id: "observe.telemetry_discovery", cli: (None, None), mcp: (Some("maint_observe"), Some("inspect"), Some("telemetry_discovery")), http: Some("/v1/telemetry/discovery"), tier: (AccessTier::ReadOnly, "read_only"), flags: (false, false, true, false), schema: "maint.telemetry.discovery.v1"),
     op_desc!(code: 0x0209, id: "observe.logs_health", cli: (None, None), mcp: (Some("maint_observe"), Some("inspect"), Some("logs_health")), http: Some("/v1/logs/health"), tier: (AccessTier::ReadOnly, "read_only"), flags: (false, false, true, false), schema: "maint.logs.health.v1"),
+    op_desc!(code: 0x020A, id: "observe.network_traffic", cli: (None, None), mcp: (None, None, None), http: Some(maint_core::open_bus::NETWORK_TRAFFIC_PATH), tier: (AccessTier::ReadOnly, "read_only"), flags: (false, false, true, false), schema: maint_core::open_bus::NETWORK_TRAFFIC_SCHEMA),
     // --- 0x04xx Control Plane (Peer/Bus/Scope) & 0x05xx Governance ---
     op_desc!(code: 0x0401, id: "control.peer_status", cli: (None, None), mcp: (Some("maint_control_plane"), Some("peer.status"), None), http: None, tier: (AccessTier::ReadOnly, "read_only"), flags: (false, false, true, false), schema: "maint.control.peer_status.v1"),
     op_desc!(code: 0x0402, id: "control.peer_dispatch", cli: (None, None), mcp: (Some("maint_control_plane"), Some("peer.dispatch"), None), http: None, tier: (AccessTier::ReversibleLocal, "reversible_approval_gated"), flags: (true, false, true, false), schema: "maint.control.peer_dispatch.v1"),
