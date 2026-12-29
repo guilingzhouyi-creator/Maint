@@ -3,19 +3,18 @@
 
 use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::{DesktopViewportLayout, DisplayScaleMetrics};
-use os_abi::public_notify::SystemNotificationRecord;
 use os_abi::render_partition::{AnimEasingCurve, AnimIntentKind};
-use os_user_rt::app::{FrameBandContext, Ring2LoopHost};
+use os_user_rt::app::Ring2LoopHost;
 
 use crate::DesktopShellApp;
-use crate::render::{fill_ctx, stroke_ctx, text_ctx};
+use crate::render::{DrawEnv, PX_ACCENT, PX_BORDER, PX_FG, PX_MENU};
 
 pub(crate) fn compute_toast_rect(fb_w: u16, fb_h: u16, s: u16, bar_h: u16) -> DirtyRect {
-    let tw = 280u16.saturating_mul(s).min(fb_w.saturating_sub(24));
-    let th = 30u16.saturating_mul(s);
+    let tw = (280 * s).min(fb_w.saturating_sub(24));
+    let th = 30 * s;
     DirtyRect {
-        x: fb_w.saturating_sub(tw.saturating_add(16)),
-        y: fb_h.saturating_sub(bar_h.saturating_add(th).saturating_add(12)),
+        x: fb_w.saturating_sub(tw + 16),
+        y: fb_h.saturating_sub(bar_h + th + 12),
         width: tw,
         height: th,
     }
@@ -160,51 +159,29 @@ pub(crate) fn poll_public_toast(
     toast_len: &mut u8,
     toast_msg: &mut [u8; 32],
 ) -> bool {
-    let mut nbuf = [SystemNotificationRecord::EMPTY; 1];
-    let (_ncnt, nseq) = host
+    if let Some(len) = host
         .portal_mut()
-        .with_regions(|r| r.public_notify.snapshot_active(&mut nbuf));
-    if nseq == *last_seq {
-        return false;
+        .with_regions(|r| r.public_notify.poll_latest_msg(last_seq, toast_msg))
+    {
+        *toast_len = len;
+        return true;
     }
-    *last_seq = nseq;
-    *toast_len = nbuf[0].msg_len;
-    *toast_msg = nbuf[0].msg;
-    true
+    false
 }
 
 /// Draw a compact bottom-right public notification toast pill using strictly client palette colors.
-#[cfg_attr(target_os = "none", inline(never))]
-pub(crate) fn draw_public_toast_band(
-    toast_msg: &[u8; 32],
-    toast_len: u8,
-    rect: DirtyRect,
-    ctx: &mut FrameBandContext<'_>,
-    s: u16,
-    p: &crate::render::DesktopPx,
-) {
-    fill_ctx(ctx, rect, p.menu);
-    stroke_ctx(ctx, rect, 1, p.border);
-    fill_ctx(
-        ctx,
-        DirtyRect {
-            x: rect.x,
-            y: rect.y,
-            width: 3u16.saturating_mul(s),
-            height: rect.height,
-        },
-        p.accent,
-    );
-    let n = usize::from(toast_len).min(toast_msg.len());
-    text_ctx(
-        ctx,
-        rect.x.saturating_add(10u16.saturating_mul(s)),
-        rect.y
-            .saturating_add(rect.height.saturating_sub(16u16.saturating_mul(s)) / 2),
-        rect.x.saturating_add(rect.width),
-        &toast_msg[..n],
-        p.fg,
-        p.menu,
-        s,
+pub(crate) fn draw_public_toast_band(view: &DesktopShellApp, env: &mut DrawEnv<'_, '_>) {
+    let rect = view.toast_rect();
+    let s = env.s;
+    env.box_rect(rect, PX_MENU, PX_BORDER);
+    env.fill_xywh(rect.x, rect.y, 3 * s, rect.height, PX_ACCENT);
+    let n = usize::from(view.toast_len).min(view.toast_msg.len());
+    env.text(
+        rect.x + 10 * s,
+        rect.y + 7 * s,
+        rect.x + rect.width,
+        &view.toast_msg[..n],
+        PX_FG,
+        PX_MENU,
     );
 }

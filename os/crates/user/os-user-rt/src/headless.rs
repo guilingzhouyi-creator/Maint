@@ -179,19 +179,20 @@ impl Ring2LoopHost<'_> {
     /// Deterministic 6-phase Ring 2 event pump: watchdog invalidation, snapshot/mailbox/shell-state
     /// sync (`geom_epoch` freeze on contention), bounded alternating key/pointer poll (<=16),
     /// post-input dispatch, idle timers, and incremental dirty flush retaining dirty state on busy.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn step_once<A: Ring2AppCore + Ring2RenderSurface>(
         &mut self,
         app: &mut A,
         now_tick: u64,
     ) -> bool {
-        let (rerender, mb_events, mb_expose, sh, vp_opt) = self.portal.with_regions(|r| {
+        let (rerender, mb_events, mb_expose, sh_raw, vp_opt) = self.portal.with_regions(|r| {
             let rr = app.check_watchdog_rerender(r.heartbeat).is_some();
             let (ev, dmg) = r.mailbox.consume_events();
             (
                 rr,
                 ev,
                 dmg,
-                r.mailbox.read_shell_state(),
+                r.mailbox.read_shell_state_raw(),
                 r.mailbox.read_viewport_checked(),
             )
         });
@@ -199,8 +200,8 @@ impl Ring2LoopHost<'_> {
         if rerender {
             self.fill_backdrop_and_flush(app);
         }
-        let shell_changed = sh.to_raw() != self.last_shell_state.to_raw();
-        self.last_shell_state = sh;
+        let shell_changed = sh_raw != self.last_shell_state_raw;
+        self.last_shell_state_raw = sh_raw;
         let stable = if let Some((snap, ep)) = vp_opt {
             self.last_vp = snap;
             self.last_geom_epoch = ep;
@@ -211,7 +212,7 @@ impl Ring2LoopHost<'_> {
         let mut drained = false;
         if shell_changed {
             drained = true;
-            app.on_shell_state_changed(self.last_shell_state, self);
+            app.on_shell_state_changed(ClientShellState::from_raw(sh_raw), self);
         }
         if mb_events != 0 {
             drained = true;
@@ -241,10 +242,9 @@ impl Ring2LoopHost<'_> {
             app.on_post_input_batch(self);
         }
         let idle_dirty = app.on_idle_tick(now_tick);
-        if app.take_needs_backdrop_flush() {
-            self.fill_backdrop_and_flush(app);
-        } else if drained || idle_dirty || app.has_pending_dirty() || self.pending_dirty > 0 {
-            self.flush_dirty_now(app, true);
+        let full = app.take_needs_backdrop_flush();
+        if full || drained || idle_dirty || app.has_pending_dirty() || self.pending_dirty > 0 {
+            self.flush_bands(app, full, !full);
         }
         drained
     }

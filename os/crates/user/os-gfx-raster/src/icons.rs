@@ -12,10 +12,14 @@ use crate::chrome::{fill_rect_band, stroke_rect_band};
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpticalIconKind {
-    /// Four-quadrant minimal GateOS badge mark.
+    /// GateOS architectural arch-gate emblem (`gateos-desktop.svg` `#emblem`).
     DesktopBadge = 0,
-    /// Framed prompt chevron (`>_`) terminal mark.
+    /// Framed prompt chevron (`>_`) terminal mark (`gateos-menu.svg` `#consoleIcon`).
     Terminal = 1,
+    /// Doorframe + exit arrow (`Exit Desktop [E]`, `gateos-menu.svg`).
+    ExitDesktop = 2,
+    /// Open ring + top stem power glyph (`Shut Down [U]`, `gateos-menu.svg`).
+    PowerOff = 3,
 }
 
 /// Canonical optical icon sizes (`20x20` leaves 2-unit safe margin on all sides).
@@ -192,6 +196,58 @@ pub fn draw_optical_icon_band(
                     0,
                 );
             }
+        }
+        OpticalIconKind::ExitDesktop => {
+            icon_rect(
+                surface,
+                stride,
+                band_y,
+                band_h,
+                icon_x,
+                icon_y,
+                inner / 2,
+                inner,
+                main_px,
+                stroke,
+            );
+            icon_rect(
+                surface,
+                stride,
+                band_y,
+                band_h,
+                icon_x + inner / 3,
+                icon_y + inner / 2,
+                inner.saturating_sub(inner / 3),
+                stroke,
+                main_px,
+                0,
+            );
+        }
+        OpticalIconKind::PowerOff => {
+            icon_rect(
+                surface,
+                stride,
+                band_y,
+                band_h,
+                icon_x + stroke,
+                icon_y + stroke * 2,
+                inner.saturating_sub(stroke * 2),
+                inner.saturating_sub(stroke * 2),
+                main_px,
+                stroke,
+            );
+            icon_rect(
+                surface,
+                stride,
+                band_y,
+                band_h,
+                icon_x + inner / 2,
+                icon_y,
+                stroke,
+                inner / 2,
+                main_px,
+                0,
+            );
         }
     }
 

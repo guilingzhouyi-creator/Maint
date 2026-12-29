@@ -14,28 +14,30 @@ pub struct DirtyRectSet<const N: usize = 4> {
     len: u8,
 }
 
-#[inline]
-fn rect_union_local(a: DirtyRect, b: DirtyRect) -> DirtyRect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
-    let y1 =
-        a.y.saturating_add(a.height)
-            .max(b.y.saturating_add(b.height));
-    DirtyRect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    }
+#[cfg_attr(target_os = "none", inline(never))]
+fn rect_union_into(dst: &mut DirtyRect, b: &DirtyRect) {
+    let x0 = dst.x.min(b.x);
+    let y0 = dst.y.min(b.y);
+    let x1 = dst
+        .x
+        .saturating_add(dst.width)
+        .max(b.x.saturating_add(b.width));
+    let y1 = dst
+        .y
+        .saturating_add(dst.height)
+        .max(b.y.saturating_add(b.height));
+    dst.x = x0;
+    dst.y = y0;
+    dst.width = x1 - x0;
+    dst.height = y1 - y0;
 }
 
 #[inline(always)]
-fn rect_touches_local(a: DirtyRect, b: DirtyRect) -> bool {
-    a.x <= b.x.saturating_add(b.width)
-        && b.x <= a.x.saturating_add(a.width)
-        && a.y <= b.y.saturating_add(b.height)
-        && b.y <= a.y.saturating_add(a.height)
+fn rect_touches_local(a: &DirtyRect, b: &DirtyRect) -> bool {
+    u32::from(a.x) <= b.right()
+        && u32::from(b.x) <= a.right()
+        && u32::from(a.y) <= b.bottom()
+        && u32::from(b.y) <= a.bottom()
 }
 
 impl<const N: usize> DirtyRectSet<N> {
@@ -91,19 +93,23 @@ impl<const N: usize> DirtyRectSet<N> {
         let mut i = 0usize;
         while i < len {
             let r = self.rects[i];
-            if rect_touches_local(r, cur) {
-                cur = rect_union_local(r, cur);
+            if rect_touches_local(&r, &cur) {
+                rect_union_into(&mut cur, &r);
                 len -= 1;
-                self.rects[i] = self.rects[len];
+                if let Some(&last) = self.rects.get(len)
+                    && let Some(slot) = self.rects.get_mut(i)
+                {
+                    *slot = last;
+                }
             } else {
                 i += 1;
             }
         }
-        if len < N {
-            self.rects[len] = cur;
+        if let Some(slot) = self.rects.get_mut(len) {
+            *slot = cur;
             len += 1;
-        } else {
-            self.rects[N - 1] = rect_union_local(self.rects[N - 1], cur);
+        } else if let Some(last) = self.rects.last_mut() {
+            rect_union_into(last, &cur);
         }
         self.len = len as u8;
     }
@@ -165,17 +171,20 @@ impl<const N: usize> DirtyRectSet<N> {
             }
             i += 1;
         }
-        let clip = DirtyRect {
-            x: if written > 0 { min_x } else { 0 },
-            y: band_y0,
-            width: if written > 0 {
-                max_x.saturating_sub(min_x)
-            } else {
-                fb_w
-            },
-            height: band_h,
+        let (cx, cw) = if written > 0 {
+            (min_x, max_x - min_x)
+        } else {
+            (0, fb_w)
         };
-        (written, clip)
+        (
+            written,
+            DirtyRect {
+                x: cx,
+                y: band_y0,
+                width: cw,
+                height: band_h,
+            },
+        )
     }
 
     /// Clip active dirty rectangles against `[0..fb_w, band_y0..band_y0+band_h)` into `out`.

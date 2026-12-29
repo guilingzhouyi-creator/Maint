@@ -528,6 +528,29 @@ try:
     drain(0.9)
     p_base = screendump("base")
 
+    # 0. M8-C analytical AA SVG wallpaper verification on live 1280x720 desktop screendump:
+    #    confirm smooth intermediate anti-aliased luma steps across curved silk-arc fold seams
+    #    and rich palette continuity (rejects flat solid or binary stairstep regressions).
+    aa_smooth_steps = 0
+    seen_lumas = set()
+    for sx in range(360, 1160, 32):
+        prev_lum = None
+        for sy in range(120, 620):
+            p = (sy * W + sx) * 3
+            r, g, b = p_base[p], p_base[p + 1], p_base[p + 2]
+            lum = (r * 213 + g * 715 + b * 72) // 1000
+            seen_lumas.add(lum)
+            if prev_lum is not None:
+                d = abs(lum - prev_lum)
+                if 3 <= d <= 42:
+                    aa_smooth_steps += 1
+            prev_lum = lum
+    if aa_smooth_steps < 20 or len(seen_lumas) < 35:
+        raise SystemExit(
+            f"FAIL: Mode 15 M8-C wallpaper AA check failed: aa_smooth_steps={aa_smooth_steps}, "
+            f"distinct_lumas={len(seen_lumas)}"
+        )
+
     # A. 9-point 1:1 absolute pointer accuracy (<= 1 px) + zero ghosting across full 1280x720 desktop.
     grid_pts = [
         (40, 40), (640, 40), (1230, 40),

@@ -11,6 +11,9 @@ use os_abi::color_abi::{
     PAL_TOK_NUMBER, TRUSTED_COLOR_MIN_DELTA, rgb_manhattan_distance,
 };
 
+pub use crate::linear_color::{
+    resolve_accessible_fg_rgb, wcag_contrast_ratio_x10, wcag_relative_luminance_q12,
+};
 use crate::palettes::{DARK_TRUSTED_COLORS, HIGH_CONTRAST_TRUSTED_COLORS};
 
 /// Authoritative per-preset surface, chrome, desktop gradient, and accent tokens (`52 B`, `Copy`).
@@ -135,7 +138,8 @@ pub const fn theme_tokens_by_preset(preset: ConsoleThemePreset) -> &'static Them
 }
 
 /// O(1) lookup of the canonical [`ThemeTokenRecord`] by raw preset ID (clamps safely to `SlateDark`).
-#[inline(always)]
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn theme_tokens_by_id(preset_id: u16) -> &'static ThemeTokenRecord {
     match ConsoleThemePreset::from_u16(preset_id) {

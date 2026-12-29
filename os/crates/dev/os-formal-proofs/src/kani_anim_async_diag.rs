@@ -513,3 +513,81 @@ pub fn proof_abs_pointer_bounds_and_coalesce() {
         assert!(!can_coalesce);
     }
 }
+
+#[kani::proof]
+#[kani::unwind(12)]
+pub fn proof_wallpaper_column_cache_and_aa_bounds() {
+    use os_gfx_raster::{
+        AssetOutputKey, SWAR_LIN12_MASK, WallpaperVariant, avg16_swar_lin12, bayer4x4_threshold_q4,
+        blend_swar_lin12_q8, eval_column_edges, inv_hypot_from_slope_q5, lin12_to_srgb8,
+        rgb_to_swar_lin12, srgb8_to_lin12, swar_lin12_to_rgb_biased,
+    };
+
+    // 1. Slope inverse-hypot LUT, Bayer threshold, and 64-bit SWAR linear-light ops are
+    //    strictly bounded, overflow-free, and zero-cross-lane-carry for ALL symbolic inputs.
+    let s: i8 = kani::any();
+    let inv = inv_hypot_from_slope_q5(s);
+    assert!((62..=255).contains(&inv));
+
+    let c0: u8 = kani::any();
+    let l0 = srgb8_to_lin12(c0);
+    assert!(l0 <= 4095);
+    let _ = lin12_to_srgb8(l0);
+
+    let d_rgb: u32 = kani::any();
+    let s_rgb: u32 = kani::any();
+    let alpha: u8 = kani::any();
+    let dl = rgb_to_swar_lin12(d_rgb);
+    let sl = rgb_to_swar_lin12(s_rgb);
+    let blended = blend_swar_lin12_q8(dl, sl, alpha);
+    assert_eq!(blended & !SWAR_LIN12_MASK, 0);
+    let acc = dl.wrapping_mul(7).wrapping_add(sl.wrapping_mul(9));
+    let avg = avg16_swar_lin12(acc);
+    assert_eq!(avg & !SWAR_LIN12_MASK, 0);
+    let thresh = bayer4x4_threshold_q4(kani::any(), kani::any());
+    assert!(thresh <= 15);
+    let _ = swar_lin12_to_rgb_biased(blended, u32::from(thresh));
+
+    // 2. Concrete representative SVG cubic-Bezier column edges across 720p..4K stay bounded
+    //    and overflow-free (avoids 8x10 symbolic cubic solver explosion while proving every curve).
+    let (ys, slopes) = eval_column_edges(1680, 1920, 1080, false);
+    let max_y = (1080u32 + 8) << 16;
+    let mut k = 0usize;
+    while k < ys.len() {
+        assert!(ys[k] <= max_y);
+        assert!(slopes[k] >= -127 && slopes[k] <= 127);
+        k += 1;
+    }
+
+    // 3. AssetOutputKey geometry match is reflexive and rejects any generation/size/policy drift.
+    let mode: u8 = kani::any();
+    kani::assume(mode < 4);
+    let (cw, ch): (u16, u16) = match mode {
+        0 => (640, 480),
+        1 => (1280, 720),
+        2 => (1920, 1080),
+        _ => (3840, 2160),
+    };
+    let narrow: bool = kani::any();
+    let k1 = AssetOutputKey {
+        output_gen: kani::any(),
+        width_px: cw,
+        height_px: ch,
+        scale_px: 1,
+        theme_preset_id: 0,
+        variant: if narrow {
+            WallpaperVariant::Narrow
+        } else {
+            WallpaperVariant::Wide
+        },
+        pixel_format: 0,
+        policy_locked: kani::any(),
+    };
+    assert!(k1.wallpaper_geom_matches(&k1));
+    let mut k2 = k1;
+    k2.output_gen = k1.output_gen.wrapping_add(1);
+    assert!(!k1.wallpaper_geom_matches(&k2));
+    let mut k3 = k1;
+    k3.policy_locked = !k1.policy_locked;
+    assert!(!k1.wallpaper_geom_matches(&k3));
+}

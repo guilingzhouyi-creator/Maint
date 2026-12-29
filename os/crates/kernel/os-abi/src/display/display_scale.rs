@@ -129,18 +129,9 @@ impl DisplayScaleMetrics {
 
     #[inline]
     const fn bottom_bar_h_norm(n: Self, scale: u16) -> u16 {
-        let prop = ((n.fb_height as u32) * 44) / 1080;
-        let min_h = 36u32 * (scale as u32);
-        let max_h = 52u32 * (scale as u32);
-        let clamped = if prop < min_h {
-            min_h
-        } else if prop > max_h {
-            max_h
-        } else {
-            prop
-        };
-        let cap = (n.fb_height as u32) / 6;
-        (if clamped > cap { cap } else { clamped }) as u16
+        let prop = (((n.fb_height as u32) * 44) / 1080) as u16;
+        let clamped = min_u16(max_u16(prop, 36 * scale), 52 * scale);
+        min_u16(clamped, n.fb_height / 6)
     }
 
     /// Resolve proportional bottom bar height (`0` when hidden; ~40-48 px at 1x, ~80-96 px at 2x).
@@ -160,13 +151,10 @@ impl DisplayScaleMetrics {
     pub const fn compute_layout(self, bar_visible: bool) -> DesktopViewportLayout {
         let n = self.normalized();
         let scale = n.effective_scale_factor();
-        const fn pm(v: u16, r: u16) -> u16 {
-            (((v as u32) * (r as u32)) / 1000) as u16
-        }
-        let cw = pm(n.fb_width, n.canvas_ratio_permille);
-        let ch = pm(n.fb_height, n.canvas_ratio_permille);
-        let cx = n.fb_width.saturating_sub(cw) / 2;
-        let cy = n.fb_height.saturating_sub(ch) / 2;
+        let cw = scale_permille(n.fb_width, n.canvas_ratio_permille);
+        let ch = scale_permille(n.fb_height, n.canvas_ratio_permille);
+        let cx = (n.fb_width - cw) / 2;
+        let cy = (n.fb_height - ch) / 2;
         let canvas_rect = DirtyRect {
             x: cx,
             y: cy,
@@ -179,10 +167,11 @@ impl DisplayScaleMetrics {
         } else {
             0
         };
+        let work_h = ch - bar_h;
         let bottom_bar_rect = if bar_h > 0 {
             DirtyRect {
                 x: cx,
-                y: cy.saturating_add(ch.saturating_sub(bar_h)),
+                y: cy + work_h,
                 width: cw,
                 height: bar_h,
             }
@@ -190,7 +179,6 @@ impl DisplayScaleMetrics {
             DirtyRect::ZERO
         };
 
-        let work_h = ch.saturating_sub(bar_h);
         let work_area_rect = DirtyRect {
             x: cx,
             y: cy,
@@ -199,33 +187,26 @@ impl DisplayScaleMetrics {
         };
 
         let win_w = max_u16(
-            pm(cw, n.window_w_permille),
-            min_u16(320u16.saturating_mul(scale), cw),
+            scale_permille(cw, n.window_w_permille),
+            min_u16(320 * scale, cw),
         );
         let win_h = max_u16(
-            pm(work_h, n.window_h_permille),
-            min_u16(200u16.saturating_mul(scale), work_h),
+            scale_permille(work_h, n.window_h_permille),
+            min_u16(200 * scale, work_h),
         );
         let console_window_rect = DirtyRect {
-            x: cx.saturating_add(cw.saturating_sub(win_w) / 2),
-            y: cy.saturating_add(work_h.saturating_sub(win_h) / 2),
+            x: cx + (cw - win_w) / 2,
+            y: cy + (work_h - win_h) / 2,
             width: win_w,
             height: win_h,
         };
 
-        let menu_w = min_u16(240u16.saturating_mul(scale), cw.saturating_sub(16));
-        let menu_h = min_u16(128u16.saturating_mul(scale), work_h.saturating_sub(16));
-        let pad = 10u16.saturating_mul(scale);
+        let menu_w = min_u16(240 * scale, cw - 16);
+        let menu_h = min_u16(128 * scale, work_h - 16);
+        let pad = 10 * scale;
         let quick_menu_rect = DirtyRect {
-            x: min_u16(
-                cx.saturating_add(pad),
-                cx.saturating_add(cw.saturating_sub(menu_w)),
-            ),
-            y: max_u16(
-                cy.saturating_add(work_h.saturating_sub(menu_h))
-                    .saturating_sub(pad),
-                cy,
-            ),
+            x: cx + min_u16(pad, cw - menu_w),
+            y: cy + (work_h - menu_h).saturating_sub(pad),
             width: menu_w,
             height: menu_h,
         };
@@ -426,7 +407,14 @@ const fn max_u16(a: u16, b: u16) -> u16 {
     if a > b { a } else { b }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(target_os = "none", inline(never))]
+const fn scale_permille(v: u16, r: u16) -> u16 {
+    (((v as u32) * (r as u32)) / 1000) as u16
+}
+
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(target_os = "none", inline(never))]
 const fn clamp_permille(raw: u16, min: u16, default_val: u16) -> u16 {
     if raw == 0 {
         default_val
