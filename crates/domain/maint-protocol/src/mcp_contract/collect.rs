@@ -27,6 +27,10 @@ pub(super) fn project(tools: &Value, compact: bool) -> Result<Value, String> {
             tool.insert(key.into(), v.clone());
         }
     }
+    // The cluster includes core actions. This projection exposes only collect.
+    if let Some(meta) = tool.get_mut("_meta").and_then(Value::as_object_mut) {
+        meta.insert("minProfile".into(), Value::from("standard"));
+    }
     tool.insert(
         "description".into(),
         Value::from("Read probes in request order. Check each status. No writes."),

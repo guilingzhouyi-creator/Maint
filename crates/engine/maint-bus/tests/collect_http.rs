@@ -54,6 +54,9 @@ fn bus_honors_preflight_cancellation_and_exact_values() {
         schema["result"]["tools"][0]["inputSchema"]["properties"]["action"]["const"], "collect",
         "{schema}"
     );
+    let tool = &schema["result"]["tools"][0];
+    assert_eq!(tool["_meta"]["minProfile"], "standard");
+    assert!(tool.get("execution").is_none());
     let args =
         |probes| json!({"name":"maint_observe","arguments":{"action":"collect","probes":probes}});
     assert_eq!(

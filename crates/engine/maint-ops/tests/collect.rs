@@ -31,6 +31,8 @@ fn scoped_discovery_respects_profile_and_no_nested_mutations() {
     let filter = json!({"cluster":"observe","action":"collect","compact":true});
     let schema = rpc(home, false, "tools/list", filter.clone());
     let tool = &schema["result"]["tools"][0];
+    assert_eq!(tool["_meta"]["minProfile"], "standard");
+    assert_eq!(tool["execution"]["taskSupport"], "optional");
     assert_eq!(
         tool["inputSchema"]["additionalProperties"], false,
         "{schema}"
