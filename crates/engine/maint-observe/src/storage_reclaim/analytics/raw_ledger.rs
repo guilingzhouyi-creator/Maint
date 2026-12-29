@@ -356,25 +356,15 @@ pub(super) fn ingest_ledger_and_vol_snapshots(
         }
     });
 
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct TrendVolSnapLine<'a> {
-        #[serde(default)]
-        ts: &'a str,
-        #[serde(default)]
-        system_free_gb: Option<f64>,
-        #[serde(default)]
-        dev_free_gb: Option<f64>,
-    }
     let _ = maint_core::logging::for_each_any_log_line(runtime_trend, |ln| {
-        if !ln.contains("systemFreeGb") && !ln.contains("devFreeGb") {
+        if !ln.contains("systemFreeGib") && !ln.contains("devFreeGib") {
             return;
         }
-        if let Ok(row) = maint_core::from_json_bytes::<TrendVolSnapLine<'_>>(ln.as_bytes())
+        if let Ok(row) = maint_core::from_json_bytes::<HistVolSnapLine<'_>>(ln.as_bytes())
             && !row.ts.is_empty()
-            && (row.system_free_gb.is_some() || row.dev_free_gb.is_some())
+            && (row.system_free_gib.is_some() || row.dev_free_gib.is_some())
         {
-            st.add_vol_snap(row.ts, row.system_free_gb, row.dev_free_gb);
+            st.add_vol_snap(row.ts, row.system_free_gib, row.dev_free_gib);
         }
     });
     st

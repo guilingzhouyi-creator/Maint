@@ -156,8 +156,9 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
         logs_bytes = t.len();
         *c == 0
             && logs_bytes < 4500
-            && maint_core::from_json_bytes::<Value>(t.as_bytes())
-                .is_ok_and(|v| v.get("schemaVersion").and_then(Value::as_str) == Some("5.0"))
+            && maint_core::from_json_bytes::<Value>(t.as_bytes()).is_ok_and(|v| {
+                v.get("schemaVersion").and_then(Value::as_str) == Some(env!("CARGO_PKG_VERSION"))
+            })
     });
     check(
         logs_ok,

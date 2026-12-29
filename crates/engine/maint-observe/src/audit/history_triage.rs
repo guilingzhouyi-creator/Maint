@@ -123,8 +123,8 @@ pub(in crate::audit) fn compute_audit_history_payloads(
         "bootWinPrivGib": round_n(input.pt.core_boot_gb + input.pt.early_app_gb, 2),
         "cleanableGib": input.cleanable_gb,
         "agentPhysGib": input.agent_phys_gb,
-        "constraintsPassed": input.pass_cnt,
-        "constraintsTotal": input.tot_cnt,
+        "constraintsPass": input.pass_cnt,
+        "constraintsTot": input.tot_cnt,
         "warnErr24h": input.warn_error_count,
     });
 

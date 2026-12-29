@@ -108,18 +108,33 @@ pub(super) struct AuditBaseline<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct AuditCompactTriage<'a> {
+    pub constraints_pass: usize,
+    pub constraints_tot: usize,
+    pub anomaly_counts: &'a Value,
+    pub anomalies: &'a [String],
+    pub next_actions: &'a Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AuditCompactDrives {
+    pub system_free_gib: f64,
+    pub dev_free_gib: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct AuditCompactSummary<'a> {
+    pub schema_version: &'static str,
     pub version: &'static str,
     pub timestamp: &'a str,
     pub scope: &'static str,
     pub duration_sec: f64,
     pub verdict: &'a str,
     pub exit_code: i32,
-    pub constraints_passed: &'a str,
-    pub anomalies: &'a [String],
-    pub next_actions: &'a Value,
-    pub system_free_gib: f64,
-    pub dev_free_gib: f64,
+    pub triage: AuditCompactTriage<'a>,
+    pub drives: AuditCompactDrives,
     pub zones_scanned: Option<&'a Value>,
     pub zones_cached: Option<&'a Value>,
     pub mem_used_gib: f64,

@@ -302,8 +302,17 @@ fn summarize_ok_payload(payload: &Value, truncated: bool) -> String {
             parts.push_str(&format!(" anom={cnt}"));
         }
     }
-    if let Some(dev_gb) = payload.pointer("/drives/devFreeGb").and_then(Value::as_f64) {
-        parts.push_str(&format!(" dev={dev_gb:.1}G"));
+    if let Some(dev_gib) = payload
+        .pointer("/drives/devFreeGib")
+        .and_then(Value::as_f64)
+    {
+        parts.push_str(&format!(" dev={dev_gib:.1}G"));
+    }
+    if let Some(sys_gib) = payload
+        .pointer("/drives/systemFreeGib")
+        .and_then(Value::as_f64)
+    {
+        parts.push_str(&format!(" sysFree={sys_gib:.1}G"));
     }
     if let Some(safe_gb) = payload
         .pointer("/triage/safeNowGb")
@@ -337,6 +346,9 @@ fn summarize_ok_payload(payload: &Value, truncated: bool) -> String {
             if sys_on { "on" } else { "off" },
             if usr_on { "on" } else { "off" }
         ));
+        if payload.get("binaryStale").and_then(Value::as_bool) == Some(true) {
+            parts.push_str(" stale=1");
+        }
     }
     if truncated {
         parts.push_str(" [truncated]");

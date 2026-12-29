@@ -1,6 +1,7 @@
+use super::registry::Registry;
 use super::{
-    AllowSuppressionEntry, CompatBudgetCeiling, CompatDimensionMetrics, CompatEntry,
-    CompatViolation, InteropBoundaryEntry, UNREGISTERED_BRAND_PATTERNS,
+    AllowSuppressionEntry, CompatBudgetCeiling, CompatCategory, CompatDimensionMetrics,
+    CompatEntry, CompatViolation, InteropBoundaryEntry, UNREGISTERED_BRAND_PATTERNS,
     UNREGISTERED_DRIVE_PROXY_PATTERNS, UNREGISTERED_STORAGE_SHIM_PATTERNS,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,7 +124,7 @@ pub(super) struct ScanAccum<'a> {
     pub current_ver: maint_core::SemVer3,
     pub metrics: &'a mut CompatDimensionMetrics,
     pub violations: &'a mut Vec<CompatViolation>,
-    pub entry_hits: &'a mut BTreeMap<&'static str, usize>,
+    pub entry_hits: &'a mut [usize],
     pub interop_boundaries: &'a mut Vec<InteropBoundaryEntry>,
     pub documented_suppressions: &'a mut Vec<AllowSuppressionEntry>,
 }
@@ -270,7 +271,30 @@ where
         if !on_char(i, b[i]) {
             break;
         }
-        i += 1;
+        // Report the opening slash to line-comment consumers, then skip comment
+        // text before resuming lexical scanning across the next source line.
+        if b[i..].starts_with(b"//") {
+            i += b[i..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .unwrap_or(b.len() - i);
+        } else if b[i..].starts_with(b"/*") {
+            i += 2;
+            let mut depth = 1usize;
+            while i < b.len() && depth > 0 {
+                if b[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if b[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -313,20 +337,52 @@ fn line_has_alias_key(trimmed: &str) -> bool {
         || compact.contains("visible_short_alias=")
 }
 
-fn line_has_json_dual_read_fallback(trimmed: &str) -> bool {
-    if !trimmed.contains(".or_else(||") {
+const FALLBACK_CONTEXT_LINES: usize = 2;
+
+fn previous_code_matches(lines: &[&str], idx: usize, predicate: fn(&str) -> bool) -> bool {
+    lines[idx.saturating_sub(FALLBACK_CONTEXT_LINES)..idx]
+        .iter()
+        .any(|line| predicate(strip_line_comment_outside_strings(line.trim())))
+}
+
+fn has_key_read(code: &str) -> bool {
+    code.contains(".get(\"") || code.contains("val_")
+}
+
+fn has_json_dual_read(lines: &[&str], idx: usize, code: &str) -> bool {
+    if !code.contains(".or_else") {
         return false;
     }
-    let compact: String = trimmed
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    compact.contains(".or_else(||val_str(")
-        || compact.contains(".or_else(||val_f64(")
-        || compact.contains(".or_else(||val_i64(")
-        || compact.contains(".or_else(||val_bool(")
-        || compact.contains(".or_else(||val_str_arr(")
-        || (compact.contains(".or_else(||") && compact.contains(".get(\""))
+    let compact: String = code.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let Some((_, body)) = compact.rsplit_once(".or_else(||") else {
+        return false;
+    };
+    if compact.contains(".get(\"")
+        || [
+            ".or_else(||val_str(",
+            ".or_else(||val_f64(",
+            ".or_else(||val_i64(",
+            ".or_else(||val_bool(",
+            ".or_else(||val_str_arr(",
+        ]
+        .iter()
+        .any(|name| compact.contains(name))
+    {
+        return true;
+    }
+    if !previous_code_matches(lines, idx, has_key_read) {
+        return false;
+    }
+    // Only look ahead for an open closure. Never attach an unrelated later
+    // statement to a completed fallback.
+    compact.contains("val_")
+        || (matches!(body, "" | "{")
+            && lines[idx + 1..]
+                .iter()
+                .take(FALLBACK_CONTEXT_LINES)
+                .map(|line| strip_line_comment_outside_strings(line.trim()))
+                .find(|line| !line.is_empty())
+                .is_some_and(has_key_read))
 }
 
 fn is_reason_evasive(reason: &str) -> bool {
@@ -343,12 +399,37 @@ fn extract_tag_reason(line: &str, tag: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
-fn has_valid_interop_context(lines: &[&str], idx: usize) -> bool {
-    let lo = idx.saturating_sub(10);
-    lines[lo..=idx].iter().any(|l| {
-        extract_tag_reason(l, "INTEROP_EXTERNAL:")
-            .is_some_and(|r| r.len() >= 12 && !is_reason_evasive(&r))
-    })
+const INTEROP_TAG: &str = "INTEROP_EXTERNAL:";
+const INTEROP_CONTEXT_LINES: usize = 10;
+const MIN_INTEROP_REASON_BYTES: usize = 12;
+
+/// Only actual Rust line comments can grant an exception. Scan the entire
+/// source so a line in a multi-line literal cannot masquerade as a comment.
+fn rust_interop_comments(raw: &str) -> BTreeMap<usize, &str> {
+    let mut comments = BTreeMap::new();
+    if !raw.contains(INTEROP_TAG) {
+        return comments;
+    }
+    let mut offset = 0;
+    let mut line = 1;
+    scan_rust_code_tokens(raw, |i, c| {
+        if c == b'/'
+            && let Some(comment) = raw[i..].strip_prefix("//")
+            && let Some(reason) = comment
+                .lines()
+                .next()
+                .and_then(|text| text.trim_start().strip_prefix(INTEROP_TAG))
+        {
+            line += raw.as_bytes()[offset..i]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            offset = i;
+            comments.insert(line, reason.trim());
+        }
+        true
+    });
+    comments
 }
 
 fn line_has_literal_regex_new(code: &str) -> bool {
@@ -404,9 +485,7 @@ pub(super) fn scan_file_contents(
     rel: &str,
     raw: &str,
     registry_spec: &[CompatEntry],
-    allowed_brand: &BTreeSet<&str>,
-    allowed_storage: &BTreeSet<&str>,
-    allowed_schema: &BTreeSet<&str>,
+    registry: &Registry,
     acc: &mut ScanAccum<'_>,
 ) {
     let is_rs = rel.ends_with(".rs");
@@ -417,6 +496,8 @@ pub(super) fn scan_file_contents(
         audit_crate_manifest_isolation(rel, &lines, acc);
     }
 
+    let comments = is_rs.then(|| rust_interop_comments(raw));
+    let mut last_interop = None;
     let mut serde_attr_depth = 0isize;
     let mut cli_attr_depth = 0isize;
     let mut allow_attr_depth = 0isize;
@@ -594,9 +675,15 @@ pub(super) fn scan_file_contents(
         let in_test_scope = test_brace_depth > 0 || rel.contains("/tests/");
         let is_comment = trimmed.starts_with("//");
 
-        // Validate every explicit INTEROP_EXTERNAL: marker anywhere in scanned files.
-        if let Some(reason) = extract_tag_reason(line, "INTEROP_EXTERNAL:") {
-            if reason.len() < 12 || is_reason_evasive(&reason) {
+        let reason = match &comments {
+            Some(notes) => notes.get(&line_no).copied(),
+            None => line
+                .split_once(INTEROP_TAG)
+                .map(|(_, reason)| reason.trim()),
+        };
+        if let Some(reason) = reason {
+            last_interop = None;
+            if reason.len() < MIN_INTEROP_REASON_BYTES || is_reason_evasive(reason) {
                 acc.metrics.invalid_interop_annotations += 1;
                 acc.violations.push(CompatViolation {
                     code: "INVALID_INTEROP_JUSTIFICATION",
@@ -612,26 +699,18 @@ pub(super) fn scan_file_contents(
                             .to_owned(),
                 });
             } else {
+                last_interop = Some(idx);
                 acc.interop_boundaries.push(InteropBoundaryEntry {
                     file: rel.to_owned(),
                     line: line_no,
-                    reason,
+                    reason: reason.to_owned(),
                 });
             }
         }
 
+        let within_interop = last_interop.is_some_and(|start| idx - start <= INTEROP_CONTEXT_LINES);
         if is_rs && !is_comment && !trimmed.is_empty() {
             let code_only = strip_line_comment_outside_strings(trimmed);
-            let prev_code_window = if idx > 0 {
-                let lo = idx.saturating_sub(2);
-                lines[lo..idx]
-                    .iter()
-                    .map(|l| strip_line_comment_outside_strings(l.trim()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                String::new()
-            };
             if code_only.contains("get_or_init(")
                 || code_only.contains("LazyLock::new(")
                 || code_only.contains("static_regex!")
@@ -704,11 +783,7 @@ pub(super) fn scan_file_contents(
             }
 
             // T6b: JSON `.or_else(|| ...)` dual-read fallbacks (single-line or multi-line) without INTEROP_EXTERNAL boundary.
-            let multi_json_fallback = line_has_json_dual_read_fallback(code_only)
-                || (code_only.contains(".or_else(||")
-                    && (prev_code_window.contains(".get(\"") || prev_code_window.contains("val_"))
-                    && (code_only.contains(".get(\"") || code_only.contains("val_")));
-            if multi_json_fallback && !has_valid_interop_context(&lines, idx) {
+            if !within_interop && has_json_dual_read(&lines, idx, code_only) {
                 acc.metrics.dual_read_fallbacks += 1;
                 acc.violations.push(CompatViolation {
                     code: "UNREGISTERED_DUAL_READ_FALLBACK",
@@ -730,9 +805,10 @@ pub(super) fn scan_file_contents(
                 || code_only.contains("env::var_os("))
                 && code_only.contains(".or_else("))
                 || (code_only.contains(".or_else(")
-                    && (prev_code_window.contains("env::var(")
-                        || prev_code_window.contains("env::var_os(")));
-            if multi_env_fallback && !has_valid_interop_context(&lines, idx) {
+                    && previous_code_matches(&lines, idx, |s| {
+                        s.contains("env::var(") || s.contains("env::var_os(")
+                    }));
+            if multi_env_fallback && !within_interop {
                 acc.metrics.unregistered_env_fallbacks += 1;
                 acc.violations.push(CompatViolation {
                     code: "UNREGISTERED_ENV_FALLBACK",
@@ -749,8 +825,7 @@ pub(super) fn scan_file_contents(
             // T8: Unregistered `#[deprecated]` attributes in production Rust code.
             if !in_test_scope
                 && code_only.contains("#[deprecated")
-                && !allowed_schema.contains(rel)
-                && !allowed_storage.contains(rel)
+                && !registry.permits_deprecation(rel, code_only)
             {
                 acc.metrics.unregistered_deprecated_attrs += 1;
                 acc.violations.push(CompatViolation {
@@ -1014,11 +1089,11 @@ pub(super) fn scan_file_contents(
         }
 
         // Track hits for registered registry entries on their allowed files.
-        for entry in registry_spec {
+        for (entry, hits) in registry_spec.iter().zip(acc.entry_hits.iter_mut()) {
             if entry.allowed_files.contains(&rel) {
                 for pat in entry.patterns {
-                    if line.contains(pat) {
-                        *acc.entry_hits.entry(entry.id).or_insert(0) += 1;
+                    if !pat.trim().is_empty() && line.contains(pat) {
+                        *hits += 1;
                         acc.metrics.registered_migrator_hits += 1;
                         break;
                     }
@@ -1027,25 +1102,23 @@ pub(super) fn scan_file_contents(
         }
 
         // T2: Unregistered legacy brand strings outside authorized migrator.
-        if !allowed_brand.contains(rel) {
-            for pat in UNREGISTERED_BRAND_PATTERNS {
-                if line.contains(pat) {
-                    acc.metrics.unregistered_brand_refs += 1;
-                    acc.violations.push(CompatViolation {
-                        code: "UNREGISTERED_LEGACY_BRAND",
-                        dimension: "LegacyBrand",
-                        file: rel.to_owned(),
-                        line: line_no,
-                        pattern: (*pat).to_owned(),
-                        message: format!(
-                            "Legacy brand pattern `{pat}` found outside registered migration boundary."
-                        ),
-                        remediation:
-                            "Replace with unified `Maint` identifier/path or register a time-boxed migration rule."
-                                .to_owned(),
-                    });
-                    break;
-                }
+        for pat in UNREGISTERED_BRAND_PATTERNS {
+            if line.contains(pat) && !registry.permits(CompatCategory::LegacyBrand, rel, pat) {
+                acc.metrics.unregistered_brand_refs += 1;
+                acc.violations.push(CompatViolation {
+                    code: "UNREGISTERED_LEGACY_BRAND",
+                    dimension: "LegacyBrand",
+                    file: rel.to_owned(),
+                    line: line_no,
+                    pattern: (*pat).to_owned(),
+                    message: format!(
+                        "Legacy brand pattern `{pat}` found outside registered migration boundary."
+                    ),
+                    remediation:
+                        "Replace with unified `Maint` identifier/path or register a time-boxed migration rule."
+                            .to_owned(),
+                });
+                break;
             }
         }
 
@@ -1057,7 +1130,7 @@ pub(super) fn scan_file_contents(
             && !is_shell_comment
             && (is_rs || is_script_sh_ps1)
             && rel != "crates/dev/maint-dev/src/compat/scanners.rs"
-            && !(is_rs && has_valid_interop_context(&lines, idx))
+            && !(is_rs && within_interop)
         {
             let target_str = if is_rs {
                 strip_line_comment_outside_strings(trimmed)
@@ -1087,48 +1160,44 @@ pub(super) fn scan_file_contents(
         }
 
         // T3: Unregistered drive/proxy legacy schema keys outside authorized migrator.
-        if !allowed_schema.contains(rel) {
-            for pat in UNREGISTERED_DRIVE_PROXY_PATTERNS {
-                if line.contains(pat) {
-                    acc.metrics.unregistered_drive_proxy_keys += 1;
-                    acc.violations.push(CompatViolation {
-                        code: "UNREGISTERED_DRIVE_PROXY_KEY",
-                        dimension: "SchemaContract",
-                        file: rel.to_owned(),
-                        line: line_no,
-                        pattern: (*pat).to_owned(),
-                        message: format!(
-                            "Deprecated host-specific drive/proxy key `{pat}` detected outside migrator."
-                        ),
-                        remediation:
-                            "Use generic `systemDrive` / `devDrive` / `volumes` / `perVolumeUsn` / `proxyOnline` schema."
-                                .to_owned(),
-                    });
-                    break;
-                }
+        for pat in UNREGISTERED_DRIVE_PROXY_PATTERNS {
+            if line.contains(pat) && !registry.permits(CompatCategory::SchemaContract, rel, pat) {
+                acc.metrics.unregistered_drive_proxy_keys += 1;
+                acc.violations.push(CompatViolation {
+                    code: "UNREGISTERED_DRIVE_PROXY_KEY",
+                    dimension: "SchemaContract",
+                    file: rel.to_owned(),
+                    line: line_no,
+                    pattern: (*pat).to_owned(),
+                    message: format!(
+                        "Deprecated host-specific drive/proxy key `{pat}` detected outside migrator."
+                    ),
+                    remediation:
+                        "Use generic `systemDrive` / `devDrive` / `volumes` / `perVolumeUsn` / `proxyOnline` schema."
+                            .to_owned(),
+                });
+                break;
             }
         }
 
         // T4: Unregistered runtime dual-read storage shims outside authorized migrator.
-        if !allowed_storage.contains(rel) {
-            for pat in UNREGISTERED_STORAGE_SHIM_PATTERNS {
-                if line.contains(pat) {
-                    acc.metrics.unregistered_storage_shims += 1;
-                    acc.violations.push(CompatViolation {
-                        code: "UNREGISTERED_STORAGE_SHIM",
-                        dimension: "DataStorage",
-                        file: rel.to_owned(),
-                        line: line_no,
-                        pattern: (*pat).to_owned(),
-                        message: format!(
-                            "Retired runtime dual-read storage helper `{pat}` found in workspace."
-                        ),
-                        remediation:
-                            "Remove retired storage helper and use canonical v2 schema directly."
-                                .to_owned(),
-                    });
-                    break;
-                }
+        for pat in UNREGISTERED_STORAGE_SHIM_PATTERNS {
+            if line.contains(pat) && !registry.permits(CompatCategory::DataStorage, rel, pat) {
+                acc.metrics.unregistered_storage_shims += 1;
+                acc.violations.push(CompatViolation {
+                    code: "UNREGISTERED_STORAGE_SHIM",
+                    dimension: "DataStorage",
+                    file: rel.to_owned(),
+                    line: line_no,
+                    pattern: (*pat).to_owned(),
+                    message: format!(
+                        "Retired runtime dual-read storage helper `{pat}` found in workspace."
+                    ),
+                    remediation:
+                        "Remove retired storage helper and use canonical v2 schema directly."
+                            .to_owned(),
+                });
+                break;
             }
         }
 
@@ -2351,108 +2420,6 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             }
         }
     }
-}
-
-pub(super) fn validate_registry_metadata_and_paths(
-    repo_root: &Path,
-    entry: &CompatEntry,
-    current_ver: maint_core::SemVer3,
-    max_ttl_minors: u64,
-    violations: &mut Vec<CompatViolation>,
-    metrics: &mut CompatDimensionMetrics,
-    hits: usize,
-) -> bool {
-    if entry.max_ttl_minors > max_ttl_minors {
-        violations.push(CompatViolation {
-            code: "TTL_CAP_EXCEEDED",
-            dimension: "TTL",
-            file: entry.owner_module.to_owned(),
-            line: 1,
-            pattern: entry.id.to_owned(),
-            message: format!(
-                "CompatEntry `{}` declares max_ttl_minors={} > cap {}.",
-                entry.id, entry.max_ttl_minors, max_ttl_minors
-            ),
-            remediation: format!("Reduce max_ttl_minors to <= {max_ttl_minors} minor releases."),
-        });
-    }
-    let max_sunset = maint_core::SemVer3::new(
-        entry.introduced_ver.major,
-        entry
-            .introduced_ver
-            .minor
-            .saturating_add(entry.max_ttl_minors),
-        u64::MAX,
-    );
-    if entry.sunset_ver > max_sunset {
-        violations.push(CompatViolation {
-            code: "SUNSET_EXCEEDS_TTL_WINDOW",
-            dimension: "TTL",
-            file: entry.owner_module.to_owned(),
-            line: 1,
-            pattern: entry.id.to_owned(),
-            message: format!(
-                "CompatEntry `{}` sunset v{} exceeds introduced v{} + {} minors.",
-                entry.id, entry.sunset_ver, entry.introduced_ver, entry.max_ttl_minors
-            ),
-            remediation: "Align sunset_ver within introduced_ver + max_ttl_minors.".to_owned(),
-        });
-    }
-
-    let owner_path = repo_root.join(entry.owner_module);
-    if !owner_path.is_file() {
-        violations.push(CompatViolation {
-            code: "DANGLING_COMPAT_PATH",
-            dimension: "RegistryIntegrity",
-            file: entry.owner_module.to_owned(),
-            line: 1,
-            pattern: entry.id.to_owned(),
-            message: format!(
-                "CompatEntry `{}` owner_module `{}` does not exist.",
-                entry.id, entry.owner_module
-            ),
-            remediation: "Update owner_module or retire obsolete registry entry.".to_owned(),
-        });
-    }
-    for allowed in entry.allowed_files {
-        if !repo_root.join(allowed).is_file() {
-            violations.push(CompatViolation {
-                code: "DANGLING_COMPAT_PATH",
-                dimension: "RegistryIntegrity",
-                file: (*allowed).to_owned(),
-                line: 1,
-                pattern: entry.id.to_owned(),
-                message: format!(
-                    "CompatEntry `{}` allowed_file `{allowed}` does not exist.",
-                    entry.id
-                ),
-                remediation: "Prune deleted file path from CompatEntry::allowed_files.".to_owned(),
-            });
-        }
-    }
-
-    let expired = current_ver >= entry.sunset_ver;
-    if expired {
-        metrics.expired_entries += 1;
-        let code = if hits > 0 {
-            "EXPIRED_COMPAT_SUNSET"
-        } else {
-            "STALE_COMPAT_REGISTRY_ENTRY"
-        };
-        violations.push(CompatViolation {
-            code,
-            dimension: "TTL",
-            file: entry.owner_module.to_owned(),
-            line: 1,
-            pattern: entry.id.to_owned(),
-            message: format!(
-                "Compatibility entry `{}` reached sunset version v{} (hits={hits}).",
-                entry.id, entry.sunset_ver
-            ),
-            remediation: entry.cleanup_procedure.to_owned(),
-        });
-    }
-    expired
 }
 
 pub(super) fn check_global_budget_ceilings(

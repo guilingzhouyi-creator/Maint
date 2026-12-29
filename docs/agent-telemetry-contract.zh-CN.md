@@ -2,7 +2,7 @@
 
 > [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-29（`v5.3.1`）
 
 本契约定义 **`Maint`**（`v5.3.1`）的命令行、无状态 MCP 接口、错误口径、OCap 治理规则与落盘格式。
 
@@ -87,10 +87,61 @@
   - stdio 与 Open Bus `/mcp` 的 `tools/list` 均支持按 `cluster` 过滤与 `compact` 精简模式的渐进式发现。
 
 ### MCP Resources、模板与标准开放传输总线（无头纯数据平面）
-- **Resources 与模板（`resources/templates/list`）**：开放总线注册 `16` 个规范 URI（`maint://protocol/catalog`、`maint://runtime/daemons`、`maint://config/{capabilities,domains}`、`maint://logs/health`、`maint://reports/audit-latest`、`maint://telemetry/{discovery,endpoints,snapshot,series,openmetrics,otlp-metrics,otlp-logs,push-stream,schema,asyncapi}`），stdio 另附配置与报告 URI（`maint://config/target/{policy,network,logging_policy,catalog_overrides,third_party_extensions,governance_profile,docs_contract,integrations}`、`maint://reports/{audit-history,autogc-latest,memory-file-cache,storage-reclaim}`、`maint://analytics/{sessions,sessions-ir,session-lifecycle}`）；`GET /mcp` SSE 推送通知（Open Bus HTTP 固定 `resources.subscribe = false`）。
-- **标准化开放推送与抓取总线（`maintd-user`、`crates/engine/maint-bus` + `maint-observe::telemetry_digest`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0.2** `specversion="1.0"`、严格 RFC 3986 绝对 URI `dataschema`，发射 `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1`）、可选回环 `127.0.0.1` HTTP/1.1（免鉴权 `/.well-known/{mcp,mcp.json,agent-card.json}`、无状态 `POST /mcp`）、`/metrics` **OpenMetrics 1.0**（规范 SI 单位 `bytes`/`seconds`/`ratio`/`usd`、`# EOF\n`、拆分 `maint_ai_cost_usd` 与 `maint_ai_cache_hit_ratio`、`maint_telemetry_push_last_latency_seconds`）、`/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON**（动态 `os.type`、统一 `service.name: "maint"`、UCUM `By`/`s`/`1`、`system.filesystem.mountpoint`、无真实追踪数据时返回空 `resourceSpans`）、`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}`（**AsyncAPI 3.1.0** 仅含异步流、缓存 OpenAPI 3.1）、`/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`、`/v1/streams/{logs,audit-history}`、Windows 命名管道（`\\.\pipe\MaintTelemetryV1`）与 Fail-Closed `outbound_push.rs` Webhook/OTLP 推送。
+- **Resources 与模板（`resources/templates/list`）**：开放总线注册 `16` 个规范 URI（`maint://protocol/catalog`、`maint://runtime/daemons`、`maint://config/{capabilities,domains}`、`maint://logs/health`、`maint://reports/audit-latest`、`maint://telemetry/{discovery,endpoints,snapshot,series,openmetrics,otlp-metrics,otlp-logs,push-stream,schema,asyncapi}`），stdio 另附配置与报告 URI（`maint://config/target/{policy,network,logging_policy,catalog_overrides,third_party_extensions,governance_profile,docs_contract,integrations}`、`maint://reports/{audit-history,autogc-latest,memory-file-cache,storage-reclaim}`、`maint://analytics/{sessions,sessions-ir,session-lifecycle}`）。Open Bus HTTP 使用 `POST /mcp`，保留 `resources.subscribe = false`。
+- **标准化开放推送与抓取总线（`maintd-user`、`crates/engine/maint-bus` + `maint-observe::telemetry_digest`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0.2** `specversion="1.0"`、严格 RFC 3986 绝对 URI `dataschema`，发射 `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1`）、可选回环 `127.0.0.1` HTTP/1.1（免鉴权 `/.well-known/{mcp,mcp.json,agent-card.json}`、无状态 `POST /mcp`）、`/metrics` **OpenMetrics 1.0**（规范 SI 单位 `bytes`/`seconds`/`ratio`/`usd`、`# EOF\n`、拆分 `maint_ai_cost_usd` 与 `maint_ai_cache_hit_ratio`、`maint_telemetry_push_last_latency_seconds`）、`/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON**（动态 `os.type`、统一 `service.name: "maint"`、UCUM `By`/`s`/`1`、`system.filesystem.mountpoint`、无真实追踪数据时返回空 `resourceSpans`）、`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}`（**AsyncAPI 3.1.0** 仅含异步流、缓存 OpenAPI 3.2.1）、`/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`、`/v1/streams/{logs,audit-history}`、Windows 命名管道（`\\.\pipe\MaintTelemetryV1`）与 Fail-Closed `outbound_push.rs` Webhook/OTLP 推送。
 
 ---
+
+### Agent 与 GUI 的流式消费契约
+
+从 `GET /v1/telemetry/discovery` 读取 `streamContracts` 与 `routes`。路由描述的是能力。调用前检查 `enabled`、`sseEnabled` 和 `auth`。客户端不得把令牌放进 URL。
+
+| 用途 | 传输与版本 | 消费规则 |
+| --- | --- | --- |
+| 多个 Agent 并发读取日志或历史 | `streamsLogs` 和 `streamsAuditHistory`，Maint 自研 `maint.stream.v1` | 按换行切分 NDJSON。不要按 HTTP 分块切分。每页使用独立的 `X-Op-Id` 并校验 `X-Stream-Schema: maint.stream.v1`，各帧 `opId` 必须一致。 |
+| GUI 增量刷新 | `streamSse`，遥测 SSE | 保存最近处理完成的事件 ID。重连首选 `Last-Event-ID`，其次为 `lastEventId`。遇到 `dev.maint.telemetry.overrun.v1` 时重新获取快照。 |
+| 工具调用与进度 | `POST /mcp`，MCP `2026-07-28` | 客户端声明接受 JSON 与 SSE。进度与结果仅属于当前响应。HTTP 不接受 stdio 的取消通知。 |
+
+HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload`。以 `meta` 开始，随后是零个或多个 `item`，最后是 `summary`。序号从 1 连续递增。CLI 另可使用 `progress` 与 `error`，且 `stream_ndjson_batch` 摘要同样输出 `emitted`。
+
+- **规范化体检摘要**：`schemaVersion: "maint.audit.summary.v1"`（嵌套 `triage.{constraintsPass,constraintsTot,anomalyCounts,anomalies,nextActions}` 与 `drives.{systemFreeGib,devFreeGib}`）。
+- **零旧别名**：`autogc`、`runtime-trend` 与 `history-metrics` 统一为 `systemFreeGib` / `devFreeGib` 及 `constraintsPass` / `constraintsTot`。
+
+仅在响应完整、`summary.payload.ok` 为真且 `emitted` 与条数相符时提交该页。若 `hasMore` 为真，将 `nextCursor` 作为日志的 `cursor` 或历史的 `afterSeq`。每页默认 100 条，最多 500 条。无效游标返回 400。
+
+游标是当前视图内的偏移量，数据滚动时可能变化。中断时丢弃未完成页并重试。需要跨重连追踪变化时使用遥测 SSE。JSON 整页与 NDJSON 逐条响应共用脱敏规则。
+
+`GET /mcp` 返回 405。原通知消费者应订阅 `/v1/telemetry/stream`，根据事件类型刷新对应资源。旧的 MCP 事件编号不能用于遥测续传。首次接入时先读取快照。
+
+协议依据包括 [MCP 当前版本](https://modelcontextprotocol.io/specification/versioning)、[HTTP 传输](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)。
+
+另见 [OpenAPI 3.2.1](https://spec.openapis.org/oas/v3.2.1.html#complete-vs-streaming-content) 与 [AsyncAPI 3.1.0](https://github.com/asyncapi/spec/releases/tag/v3.1.0)。
+
+### 网络流量计数器
+
+只读接口 `GET /v1/network/traffic` 在服务发现和 OpenAPI 中名为 `networkTraffic`。它沿用主机、来源、Bearer 和受众校验配置。
+
+轮询使用独立的令牌桶，速率取推送配置。采样或限流响应带有 `Cache-Control: no-store`。
+
+```json
+{"ok":true,"schemaVersion":"maint.network.traffic.v1","rxBytes":1200,"txBytes":3400}
+```
+
+两个字节计数器均为无符号 64 位整数。请用无损 JSON 解码器读取。累计值在整数上限饱和，包含虚拟接口、排除回环。
+
+设备变更可能使计数重置，同一流量可能在多层计入。此数据不能直接表示速率或去重后的有效载荷。接口不返回网卡标识和地址。
+
+| HTTP | 含义 |
+| --- | --- |
+| 200 | 采样有效，包括真实零流量 |
+| 401 / 403 / 405 | 认证、策略或请求方法未通过 |
+| 429 | 超出采样限额，按 `Retry-After` 重试 |
+| 501 | 平台不支持时返回 `E_NETWORK_TRAFFIC_UNSUPPORTED` |
+| 503 | 采样失败返回 `E_NETWORK_TRAFFIC_UNAVAILABLE`，遥测停用返回 `E_SERVICE_DISABLED` |
+
+- Linux 从当前网络命名空间读取[内核计数器](https://docs.kernel.org/networking/statistics.html)，样本超过 1 MiB、收发计数对无效或缺少回环行时拒绝返回总数。
+- Windows 使用 [GetIfTable2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getiftable2) 并调用 `FreeMibTable` 释放表。
+- 原有硬件摘要保留尽力采集的行为。
 
 ## 4. `22` 项规范治理约束与状态存储清单
 

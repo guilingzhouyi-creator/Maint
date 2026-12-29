@@ -2,7 +2,7 @@
 
 > [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-29 (`v5.3.1`)
 
 Canonical protocol specification for **`Maint`** (`v5.3.1`).
 
@@ -87,10 +87,61 @@ Emitted when `--format json|jsonl` or `--agent-summary` encounters an error:
   - Supports progressive `tools/list` filtering (`cluster`, `compact`) across both stdio and Open Bus `/mcp`.
 
 ### MCP Resources, Templates & Open Wire Transports (`Headless Data Plane`)
-- **Resources & Templates (`resources/templates/list`)**: `16` canonical Open Bus URIs (`maint://protocol/catalog`, `maint://runtime/daemons`, `maint://config/{capabilities,domains}`, `maint://logs/health`, `maint://reports/audit-latest`, `maint://telemetry/{discovery,endpoints,snapshot,series,openmetrics,otlp-metrics,otlp-logs,push-stream,schema,asyncapi}`) plus stdio config/report URIs (`maint://config/target/{policy,network,logging_policy,catalog_overrides,third_party_extensions,governance_profile,docs_contract,integrations}`, `maint://reports/{audit-history,autogc-latest,memory-file-cache,storage-reclaim}`, `maint://analytics/{sessions,sessions-ir,session-lifecycle}`); `GET /mcp` SSE streams notifications (`resources.subscribe = false` on Open Bus HTTP).
-- **Standardized Open Push & Scrape Bus (`maintd-user`, `crates/engine/maint-bus` + `maint-observe::telemetry_digest`)**: Bounded `analytics/push-stream.jsonl` (CNCF **CloudEvents v1.0.2** `specversion="1.0"`, strict RFC 3986 absolute URI `dataschema`, emitting `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1`), opt-in loopback `127.0.0.1` HTTP/1.1 (`GET`/`OPTIONS`, unauthenticated `/.well-known/{mcp,mcp.json,agent-card.json}`, stateless `POST /mcp`), `/metrics` **OpenMetrics 1.0** (canonical SI `bytes`/`seconds`/`ratio`/`usd` units, `# EOF\n`, split `maint_ai_cost_usd` + `maint_ai_cache_hit_ratio`, `maint_telemetry_push_last_latency_seconds`), `/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON** (dynamic `os.type`, `service.name: "maint"`, UCUM `By`/`s`/`1`, `system.filesystem.mountpoint`, empty `resourceSpans` if none), `/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}` (**AsyncAPI 3.1.0** async-only channels, cached OpenAPI 3.1), `/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`, `/v1/streams/{logs,audit-history}`, Windows Named Pipe (`\\.\pipe\MaintTelemetryV1`), and fail-closed `outbound_push.rs` CloudEvents/OTLP webhooks.
+- **Resources & Templates (`resources/templates/list`)**: `16` canonical Open Bus URIs (`maint://protocol/catalog`, `maint://runtime/daemons`, `maint://config/{capabilities,domains}`, `maint://logs/health`, `maint://reports/audit-latest`, `maint://telemetry/{discovery,endpoints,snapshot,series,openmetrics,otlp-metrics,otlp-logs,push-stream,schema,asyncapi}`) plus stdio config/report URIs (`maint://config/target/{policy,network,logging_policy,catalog_overrides,third_party_extensions,governance_profile,docs_contract,integrations}`, `maint://reports/{audit-history,autogc-latest,memory-file-cache,storage-reclaim}`, `maint://analytics/{sessions,sessions-ir,session-lifecycle}`). Open Bus HTTP uses `POST /mcp` with `resources.subscribe = false`.
+- **Standardized Open Push & Scrape Bus (`maintd-user`, `crates/engine/maint-bus` + `maint-observe::telemetry_digest`)**: Bounded `analytics/push-stream.jsonl` (CNCF **CloudEvents v1.0.2** `specversion="1.0"`, strict RFC 3986 absolute URI `dataschema`, emitting `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1`), opt-in loopback `127.0.0.1` HTTP/1.1 (`GET`/`OPTIONS`, unauthenticated `/.well-known/{mcp,mcp.json,agent-card.json}`, stateless `POST /mcp`), `/metrics` **OpenMetrics 1.0** (canonical SI `bytes`/`seconds`/`ratio`/`usd` units, `# EOF\n`, split `maint_ai_cost_usd` + `maint_ai_cache_hit_ratio`, `maint_telemetry_push_last_latency_seconds`), `/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON** (dynamic `os.type`, `service.name: "maint"`, UCUM `By`/`s`/`1`, `system.filesystem.mountpoint`, empty `resourceSpans` if none), `/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}` (**AsyncAPI 3.1.0** async-only channels, cached OpenAPI 3.2.1), `/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`, `/v1/streams/{logs,audit-history}`, Windows Named Pipe (`\\.\pipe\MaintTelemetryV1`), and fail-closed `outbound_push.rs` CloudEvents/OTLP webhooks.
 
 ---
+
+### Stream contracts for agents and GUI clients
+
+Read `streamContracts` and `routes` from `GET /v1/telemetry/discovery`. Routes describe capabilities. Check `enabled`, `sseEnabled` and `auth` before use. Keep tokens out of URLs.
+
+| Use | Transport and version | Consumer behavior |
+| --- | --- | --- |
+| Concurrent log and history readers | `streamsLogs` and `streamsAuditHistory`, Maint's own `maint.stream.v1` | Split NDJSON on line breaks. HTTP chunk boundaries are independent. Match each frame's `opId` with the page's unique `X-Op-Id` and verify `X-Stream-Schema: maint.stream.v1`. |
+| Incremental GUI refresh | `streamSse`, telemetry SSE | Store the last processed event ID. Resume with `Last-Event-ID`, which takes precedence over `lastEventId`. Fetch a fresh snapshot on `dev.maint.telemetry.overrun.v1`. |
+| Tool calls and progress | `POST /mcp`, MCP `2026-07-28` | Advertise both JSON and SSE. Progress and results belong to one response. HTTP rejects stdio cancellation notifications. |
+
+HTTP pages carry `schema`, `frame`, `seq`, `ts`, `opId` and `payload` (`meta`, `item*`, `summary`). Sequence numbers start at 1. CLI adds `progress`/`error` and `emitted` in summaries.
+
+- **Canonical Audit Summary**: `schemaVersion: "maint.audit.summary.v1"` (`triage.{constraintsPass,constraintsTot,anomalyCounts,anomalies,nextActions}`, `drives.{systemFreeGib,devFreeGib}`).
+- **Zero Aliases**: `autogc`, `runtime-trend`, and `history-metrics` standardize on `systemFreeGib` / `devFreeGib` and `constraintsPass` / `constraintsTot`.
+
+Commit a complete page only if `summary.payload.ok` is true and `emitted` matches the item count. If `hasMore` is true, pass `nextCursor` as `cursor` for logs or `afterSeq` for history. Invalid cursors return 400.
+
+Pages default to 100 items and cap at 500. Cursors are offsets into a changing view. Discard partial pages and retry. Resume changes with telemetry SSE. JSON pages and NDJSON use the same redaction rules.
+
+`GET /mcp` returns 405. Subscribe to `/v1/telemetry/stream` and use event types to refresh resources. Start with a snapshot. Old MCP event IDs do not map to telemetry sequence numbers.
+
+See [MCP versioning](https://modelcontextprotocol.io/specification/versioning) and [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http).
+
+See [OpenAPI 3.2.1 streaming](https://spec.openapis.org/oas/v3.2.1.html#complete-vs-streaming-content) and [AsyncAPI 3.1.0](https://github.com/asyncapi/spec/releases/tag/v3.1.0).
+
+### Network traffic counters
+
+Find read-only `GET /v1/network/traffic` under `networkTraffic` in discovery and OpenAPI. It uses the configured host, origin, bearer and audience checks.
+
+Polling uses an independent bucket at the configured push rate. Sampling and throttling responses carry `Cache-Control: no-store`.
+
+```json
+{"ok":true,"schemaVersion":"maint.network.traffic.v1","rxBytes":1200,"txBytes":3400}
+```
+
+Use a lossless JSON decoder for these unsigned 64-bit counters. Sums saturate at the integer maximum and include virtual links. Loopback is excluded.
+
+Counters can reset. A packet may contribute to several links, so the totals measure neither rates nor unique payload bytes. Adapter identifiers and addresses stay local.
+
+| HTTP | Meaning |
+| --- | --- |
+| 200 | A valid sample, including zero traffic |
+| 401 / 403 / 405 | Authentication, policy or method rejection |
+| 429 | Sampling budget exhausted. Respect `Retry-After`. |
+| 501 | `E_NETWORK_TRAFFIC_UNSUPPORTED` on an unsupported platform |
+| 503 | `E_NETWORK_TRAFFIC_UNAVAILABLE` on sample failure, or `E_SERVICE_DISABLED` when telemetry is disabled |
+
+- Linux reads [kernel counters](https://docs.kernel.org/networking/statistics.html) in the current network namespace. It rejects samples over 1 MiB, invalid counter pairs and missing loopback rows.
+- Windows reads [GetIfTable2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getiftable2) and releases the table with `FreeMibTable`.
+- The existing hardware summary retains its best-effort behavior.
 
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 

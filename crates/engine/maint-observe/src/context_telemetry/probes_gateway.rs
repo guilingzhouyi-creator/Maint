@@ -199,9 +199,9 @@ pub struct SystemSyncAudit {
     pub autogc_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watermark: Option<String>,
-    #[serde(rename = "systemFreeGb", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "systemFreeGib", skip_serializing_if = "Option::is_none")]
     pub system_free_gb: Option<f64>,
-    #[serde(rename = "devFreeGb", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "devFreeGib", skip_serializing_if = "Option::is_none")]
     pub dev_free_gb: Option<f64>,
     #[serde(rename = "safeNowGb", skip_serializing_if = "Option::is_none")]
     pub safe_now_gb: Option<f64>,
@@ -247,8 +247,8 @@ pub fn audit_system_and_gc_state(out_dir: &Path) -> SystemSyncAudit {
         info.autogc_at = val_str(&ag, "generatedAt");
         info.watermark = val_str(&ag, "watermark");
         if let Some(drv) = ag.get("drives") {
-            info.system_free_gb = val_f64(drv, "systemFreeGb");
-            info.dev_free_gb = val_f64(drv, "devFreeGb");
+            info.system_free_gb = val_f64(drv, "systemFreeGib");
+            info.dev_free_gb = val_f64(drv, "devFreeGib");
         }
         if let Some(tri) = ag.get("triage") {
             info.safe_now_gb = val_f64(tri, "safeNowGb");

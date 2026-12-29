@@ -102,18 +102,19 @@ pub(crate) fn handle_http_conn(
         return;
     }
 
-    let method_allowed = match req.path.as_str() {
-        "/mcp" => matches!(req.method.as_str(), "GET" | "POST"),
-        _ => req.method == "GET",
+    let (method, allow) = match req.path.as_str() {
+        "/mcp" => ("POST", "POST, OPTIONS"),
+        _ => ("GET", "GET, OPTIONS"),
     };
-    if !method_allowed {
+    if req.method != method {
         shared.http_rejected_total.fetch_add(1, Ordering::Relaxed);
-        write_http_err_json(
+        write_http_err_json_with_headers(
             &mut stream,
             "405 Method Not Allowed",
             "E_METHOD_NOT_ALLOWED",
             "method_not_allowed",
             cors_origin,
+            &[("Allow", allow)],
         );
         return;
     }

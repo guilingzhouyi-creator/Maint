@@ -402,7 +402,7 @@ mod audit_tests {
     }
 }
 
-#[cfg(feature = "full-scanners")]
+#[cfg(all(windows, feature = "full-scanners"))]
 mod audit_evaluator {
     use maint_observe::audit::evaluator::evaluate_network_constraints;
     use serde_json::json;
@@ -461,7 +461,7 @@ mod audit_evaluator {
     }
 }
 
-#[cfg(feature = "full-scanners")]
+#[cfg(all(windows, feature = "full-scanners"))]
 mod audit_report {
     use maint_core::logging::LogLevel;
     use maint_observe::audit::report::*;
@@ -519,7 +519,7 @@ mod audit_report {
     }
 }
 
-#[cfg(feature = "full-scanners")]
+#[cfg(all(windows, feature = "full-scanners"))]
 mod audit_findings {
     use maint_core::FastHashSet;
     use maint_core::config::Policy;
@@ -710,7 +710,7 @@ mod autogc_scan_cargo_pruner {
     }
 }
 
-#[cfg(feature = "full-scanners")]
+#[cfg(all(windows, feature = "full-scanners"))]
 mod autogc_scan_ecosystem {
     use maint_core::config::Policy;
     use maint_observe::autogc_scan::ecosystem::*;
@@ -742,7 +742,7 @@ mod autogc_scan_ecosystem {
     }
 }
 
-#[cfg(feature = "full-scanners")]
+#[cfg(all(windows, feature = "full-scanners"))]
 mod autogc_scan_rules_layout_tests {
     use maint_observe::autogc_scan::rules::AutoGcAction;
 
@@ -948,6 +948,31 @@ mod context_telemetry_probes {
         assert_eq!(res.plugins.len(), 2);
         assert_eq!(res.plugins[0].version.as_deref(), Some("0.3.3"));
         assert_eq!(res.plugins[0].rule_bytes, 6236);
+        assert_eq!(res.plugins[1].rule_bytes, 1237);
+        let mut cfg_override = cg;
+        let Some(plugin) = cfg_override.monitored_plugins.first_mut() else {
+            return;
+        };
+        plugin.rules_rel = r"rules\AGENTS.md".to_owned();
+        plugin.max_rule_bytes = 6235;
+        let exceeded = check_monitored_plugins_drift(cfg, &cfg_override);
+        assert!(exceeded.drifted);
+        assert_eq!(exceeded.plugins[0].rule_bytes, 6236);
+        assert!(exceeded.plugins[0].drifted);
+        assert!(!exceeded.plugins[1].drifted);
+        for invalid in [
+            "../mem-plugin/rules/AGENTS.md",
+            r"..\mem-plugin\rules\AGENTS.md",
+            "/outside",
+            "C:/outside",
+        ] {
+            if let Some(first) = cfg_override.monitored_plugins.first_mut() {
+                first.rules_rel = invalid.to_owned();
+            }
+            let denied = check_monitored_plugins_drift(cfg, &cfg_override);
+            assert!(denied.plugins[0].drifted);
+            assert_eq!(denied.plugins[0].rule_bytes, 0);
+        }
     }
 }
 
@@ -1418,7 +1443,7 @@ mod memory_file_cache_types_layout_tests {
     }
 }
 
-#[cfg(feature = "full-scanners")]
+#[cfg(all(windows, feature = "full-scanners"))]
 mod probe_engine {
     use maint_core::config::Policy;
     use maint_observe::probe_engine::find_safe_program_cache_subdir;
@@ -2172,8 +2197,8 @@ mod telemetry_digest {
                     json!({
                         "ts": "2026-12-05T08:00:00Z",
                         "verdict": "HEALTHY",
-                        "constraintsPassed": 14,
-                        "constraintsTotal": 14,
+                        "constraintsPass": 14,
+                        "constraintsTot": 14,
                         "systemFreeGib": 165.0,
                         "devFreeGib": 84.0
                     })
@@ -2275,10 +2300,21 @@ mod telemetry_digest {
         );
         assert!(asyncapi.contains(&expected_default_ipc));
         assert!(asyncapi.contains("/v1/telemetry/stream"));
-        assert!(asyncapi.contains("/mcp/notifications"));
+        assert!(
+            asyncapi.contains("channels:\n  telemetryPushSse:\n    address: /v1/telemetry/stream")
+        );
+        assert!(asyncapi.contains("operations:\n  receiveTelemetrySse:\n    action: receive"));
+        assert!(!asyncapi.contains("/mcp/notifications"));
         assert!(!asyncapi.contains("/v1/telemetry/health"));
         assert!(!asyncapi.contains("/v1/telemetry/snapshot"));
         assert!(asyncapi.contains("TelemetryCloudEventV1:"));
+        let quoted = maint_observe::telemetry_digest::build_telemetry_asyncapi_3_1_with(
+            "http://[::1]:4000",
+            "unix:///tmp/owner's.sock\nchannels: override",
+        );
+        assert!(quoted.contains("    host: '[::1]:4000'"));
+        assert!(quoted.contains("    address: 'unix:///tmp/owner''s.sock channels: override'"));
+        assert_eq!(quoted.matches("\nchannels:").count(), 1);
 
         let ce_data = build_digest_cloud_event_data(&built.digest);
         let ce_res = build_cloud_event_envelope(

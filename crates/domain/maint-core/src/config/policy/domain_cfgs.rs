@@ -26,7 +26,7 @@ impl Default for MonitoredPluginSpec {
             dir: String::new(),
             mcp_config_rel: "mcp_config.json".to_owned(),
             server_key: String::new(),
-            rules_rel: r"rules\AGENTS.md".to_owned(),
+            rules_rel: "rules/AGENTS.md".to_owned(),
             max_rule_bytes: 0,
             forbidden_eager_tools: Vec::new(),
             enabled: true,

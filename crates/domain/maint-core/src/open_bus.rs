@@ -11,12 +11,14 @@ pub const WELL_KNOWN_MCP_PATH: &str = "/.well-known/mcp.json";
 pub const WELL_KNOWN_AGENT_CARD_PATH: &str = "/.well-known/agent-card.json";
 
 /// Supported Open Telemetry Bus protocols advertised in `/v1/telemetry/discovery` and `/v1/telemetry/health`.
-pub const OPEN_BUS_PROTOCOLS: [&str; 6] = [
+pub const OPEN_BUS_PROTOCOLS: [&str; 8] = [
     "cloudevents/1.0",
     "openmetrics/1.0",
     "otlp-http-json/1.0",
     "json-schema/2020-12",
-    "asyncapi/3.0",
+    crate::STREAM_SCHEMA_V1,
+    "asyncapi/3.1",
+    "openapi/3.2",
     "mcp/2026-07-28",
 ];
 
@@ -68,7 +70,7 @@ pub const fn canonical_open_bus_resource_uris() -> [&'static str; 16] {
 /// Canonical MCP resource URIs associated with the Open Telemetry Bus discovery manifest.
 pub const OPEN_BUS_DISCOVERY_MCP_RESOURCES: [&str; 16] = canonical_open_bus_resource_uris();
 
-/// Canonical HTTP route descriptor shared across `http_router`, AsyncAPI 3.0, OpenAPI 3.1, and `maint schema`.
+/// Canonical HTTP route descriptor shared across `http_router`, AsyncAPI 3.1, OpenAPI 3.2, and `maint schema`.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenBusRouteSpec {
@@ -80,8 +82,20 @@ pub struct OpenBusRouteSpec {
     pub summary: &'static str,
 }
 
-/// Complete Open Telemetry Bus HTTP route table (29 live routes).
-pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 29] = [
+pub const NETWORK_TRAFFIC_PATH: &str = "/v1/network/traffic";
+pub const NETWORK_TRAFFIC_SCHEMA: &str = "maint.network.traffic.v1";
+
+/// Bounded, request-scoped HTTP pages of Maint NDJSON frames.
+pub const STREAM_PAGE_MAX_ITEMS: usize = 500;
+pub const STREAM_PAGE_DEFAULT_ITEMS: usize = 100;
+pub const STREAM_OPERATION_HEADER: &str = "X-Op-Id";
+pub const STREAM_SCHEMA_HEADER: &str = "X-Stream-Schema";
+pub const STREAM_LOGS_CURSOR: &str = "cursor";
+pub const STREAM_HISTORY_CURSOR: &str = "afterSeq";
+pub const STREAM_NDJSON_MEDIA: &str = "application/x-ndjson";
+
+/// Complete Open Telemetry Bus HTTP route table.
+pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 30] = [
     OpenBusRouteSpec {
         key: "wellKnownMcp",
         template: WELL_KNOWN_MCP_PATH,
@@ -123,14 +137,6 @@ pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 29] = [
         summary: "MCP 2026-07-28 Streamable HTTP T0 read-only JSON-RPC / SSE endpoint",
     },
     OpenBusRouteSpec {
-        key: "mcpStream",
-        template: "/mcp",
-        path: "/mcp",
-        method: "GET",
-        content_type: "text/event-stream",
-        summary: "MCP Streamable HTTP JSON-RPC server notification SSE stream (event: message)",
-    },
-    OpenBusRouteSpec {
         key: "snapshot",
         template: "/v1/telemetry/snapshot{?window,bucket,days,hours}",
         path: "/v1/telemetry/snapshot",
@@ -168,7 +174,7 @@ pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 29] = [
         path: "/v1/telemetry/openapi.json",
         method: "GET",
         content_type: "application/openapi+json",
-        summary: "OpenAPI 3.1.0 specification for Open Telemetry Bus routes",
+        summary: "OpenAPI specification for Open Telemetry Bus routes",
     },
     OpenBusRouteSpec {
         key: "asyncapi",
@@ -219,6 +225,14 @@ pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 29] = [
         summary: "Consolidated 8-domain configuration plane inventory",
     },
     OpenBusRouteSpec {
+        key: "reportsDigest",
+        template: "/v1/reports/digest{?window,hours}",
+        path: "/v1/reports/digest",
+        method: "GET",
+        content_type: "application/json",
+        summary: "Headless telemetry digest summary",
+    },
+    OpenBusRouteSpec {
         key: "reportsAuditLatest",
         template: "/v1/reports/audit-latest",
         path: "/v1/reports/audit-latest",
@@ -263,7 +277,7 @@ pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 29] = [
         template: "/v1/streams/logs{?hours,level,domain,component,limit,cursor}",
         path: "/v1/streams/logs",
         method: "GET",
-        content_type: "application/x-ndjson",
+        content_type: STREAM_NDJSON_MEDIA,
         summary: "Redacted chunked NDJSON runtime log stream (maint.stream.v1)",
     },
     OpenBusRouteSpec {
@@ -271,7 +285,7 @@ pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 29] = [
         template: "/v1/streams/audit-history{?afterSeq,limit}",
         path: "/v1/streams/audit-history",
         method: "GET",
-        content_type: "application/x-ndjson",
+        content_type: STREAM_NDJSON_MEDIA,
         summary: "Redacted chunked NDJSON audit history stream (maint.stream.v1)",
     },
     OpenBusRouteSpec {
@@ -313,6 +327,14 @@ pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 29] = [
         method: "GET",
         content_type: "application/json",
         summary: "Compiled network stack rules and LKG shadow diagnostics",
+    },
+    OpenBusRouteSpec {
+        key: "networkTraffic",
+        template: NETWORK_TRAFFIC_PATH,
+        path: NETWORK_TRAFFIC_PATH,
+        method: "GET",
+        content_type: "application/json",
+        summary: "Cumulative receive and transmit bytes across non-loopback interfaces",
     },
 ];
 

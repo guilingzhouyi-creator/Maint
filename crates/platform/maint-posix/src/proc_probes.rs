@@ -290,41 +290,77 @@ pub fn compute_cpu_busy_pct_delta(prev: Option<(u64, u64)>, cur: (u64, u64)) -> 
     ((busy_delta as f64) * 100.0 / (total_delta as f64)).clamp(0.0, 100.0)
 }
 
-/// Parse `/proc/net/dev` into `(interface_name, rx_bytes, tx_bytes)` tuples.
-#[must_use]
-pub fn parse_proc_net_dev_entries(text: &str) -> Vec<(String, u64, u64)> {
-    let mut out = Vec::new();
-    for line in text.lines().skip(2) {
-        let Some((iface, stats)) = line.split_once(':') else {
-            continue;
-        };
-        let name = iface.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let nums: Vec<&str> = stats.split_whitespace().collect();
-        if nums.len() >= 9 {
-            let rx = nums[0].parse::<u64>().unwrap_or(0);
-            let tx = nums[8].parse::<u64>().unwrap_or(0);
-            out.push((name.to_owned(), rx, tx));
-        }
+/// Linux exposes eight receive fields before the transmit fields in /proc/net/dev.
+fn net_dev_row(line: &str) -> Option<(&str, u64, u64)> {
+    const RX_FIELDS: usize = 8;
+    let (iface, stats) = line.rsplit_once(':')?;
+    let name = iface.trim();
+    if name.is_empty() {
+        return None;
     }
-    out
+    let mut fields = stats.split_ascii_whitespace();
+    let rx = fields.next()?.parse().ok()?;
+    let tx = fields.nth(RX_FIELDS - 1)?.parse().ok()?;
+    Some((name, rx, tx))
 }
 
-/// Parse `/proc/net/dev` summing RX and TX byte counters across all non-loopback (`lo`) interfaces.
+fn net_dev_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().skip(2).filter(|line| !line.trim().is_empty())
+}
+
+fn net_dev_rows(text: &str) -> impl Iterator<Item = (&str, u64, u64)> {
+    net_dev_lines(text).filter_map(net_dev_row)
+}
+
+/// Require a complete table for the live API. A partial sample cannot establish zero traffic.
+#[must_use]
+pub fn checked_network_traffic(
+    text: &str,
+    loopback: &str,
+) -> Option<maint_core::NetworkTrafficCounters> {
+    let mut totals = maint_core::NetworkTrafficCounters::default();
+    let mut saw_loopback = false;
+    for line in net_dev_lines(text) {
+        let (name, rx, tx) = net_dev_row(line)?;
+        if name == loopback {
+            saw_loopback = true;
+        } else {
+            totals.add_interface(rx, tx);
+        }
+    }
+    saw_loopback.then_some(totals)
+}
+
+/// Return valid rows in source order, including loopback. Skip malformed counter pairs.
+#[must_use]
+pub fn parse_proc_net_dev_entries(text: &str) -> Vec<(String, u64, u64)> {
+    net_dev_rows(text)
+        .map(|(name, rx, tx)| (name.to_owned(), rx, tx))
+        .collect()
+}
+
+pub(crate) const DEFAULT_LOOPBACK: &str = "lo";
+
+/// Fold the entire table, even when the visitor only retains a bounded subset.
+pub(crate) fn visit_net_dev(
+    text: &str,
+    loopback: &str,
+    mut visit: impl FnMut(&str, u64, u64),
+) -> (u64, u64) {
+    let mut totals = maint_core::NetworkTrafficCounters::default();
+    for (name, rx, tx) in net_dev_rows(text) {
+        if name != loopback {
+            totals.add_interface(rx, tx);
+            visit(name, rx, tx);
+        }
+    }
+    (totals.rx_bytes, totals.tx_bytes)
+}
+
+/// Sum valid RX and TX counters across all interfaces except the default loopback.
 #[must_use]
 pub fn parse_proc_net_dev(text: &str) -> (u64, u64) {
-    let mut rx_total = 0u64;
-    let mut tx_total = 0u64;
-    for (iface, rx, tx) in parse_proc_net_dev_entries(text) {
-        if iface == "lo" {
-            continue;
-        }
-        rx_total = rx_total.saturating_add(rx);
-        tx_total = tx_total.saturating_add(tx);
-    }
-    (rx_total, tx_total)
+    visit_net_dev(text, DEFAULT_LOOPBACK, |_, _, _| {})
 }
 
 fn decode_proc_ip(hex_ip: &str, ipv6: bool) -> Option<String> {

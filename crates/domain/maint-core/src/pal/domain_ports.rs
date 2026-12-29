@@ -263,6 +263,15 @@ pub trait NetworkProbeAndConfigPort: Send + Sync {
     fn is_supported(&self) -> bool {
         false
     }
+    /// Read cumulative octets without enumerating endpoints or returning interface identifiers.
+    fn query_network_traffic(&self) -> PortOutcome<crate::NetworkTrafficCounters> {
+        PortOutcome::Unsupported(CapabilityUnavailable {
+            capability: "network.traffic",
+            platform_id: super::platform_ports().identity.id,
+            reason: "interface counters unavailable on this platform".to_owned(),
+        })
+    }
+
     fn query_tcp_listeners(&self) -> PortOutcome<Vec<crate::platform_dto::TcpListenerRow>> {
         PortOutcome::Unsupported(CapabilityUnavailable {
             capability: "network.tcp_listeners",

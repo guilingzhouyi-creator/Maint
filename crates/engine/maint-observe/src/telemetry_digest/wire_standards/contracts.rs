@@ -19,7 +19,16 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
     maint_core::from_json_bytes(TELEMETRY_JSON_SCHEMA_2020_12_STR.as_bytes()).unwrap_or(Value::Null)
 }
 
-/// Emit an OS-neutral AsyncAPI 3.1.0 contract modeling ONLY asynchronous event streams (SSE, MCP notifications, local IPC streams).
+fn yaml_endpoint(value: &str) -> String {
+    value
+        .replace(
+            |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+            " ",
+        )
+        .replace('\'', "''")
+}
+
+/// Emit an OS-neutral AsyncAPI 3.1.0 contract modeling ONLY asynchronous event streams (telemetry SSE and local IPC streams).
 #[must_use]
 pub fn build_telemetry_asyncapi_3_1_with(http_host: &str, ipc_endpoint: &str) -> String {
     let clean_host = http_host
@@ -43,145 +52,128 @@ pub fn build_telemetry_asyncapi_3_1_with(http_host: &str, ipc_endpoint: &str) ->
     } else {
         clean_ipc
     };
+    // YAML single-quoted scalars preserve paths and IPv6 literals. Keep each
+    // endpoint on one line even when supplied by a caller outside the daemon.
+    let eff_host = yaml_endpoint(eff_host);
+    let eff_ipc = yaml_endpoint(eff_ipc);
     let event_types_yaml: String = maint_core::open_bus::OPEN_BUS_CLOUD_EVENT_TYPES
         .iter()
         .map(|ev| format!("        - {ev}"))
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "asyncapi: '3.1.0'\n\
-info:\n\
-  title: Maint Headless Telemetry Event Streams\n\
-  version: '{}'\n\
-  description: OS-neutral asynchronous CloudEvents v1.0.2 event streams, SSE notification channels, and local IPC push streams.\n\
-servers:\n\
-  loopbackSse:\n\
-    host: {eff_host}\n\
-    protocol: http\n\
-    security:\n\
-      - $ref: '#/components/securitySchemes/bearerAuth'\n\
-  localIpc:\n\
-    host: '{eff_ipc}'\n\
-    protocol: ipc\n\
-channels:\n\
-  telemetryPushSse:\n\
-    address: /v1/telemetry/stream\n\
-    servers:\n\
-      - $ref: '#/servers/loopbackSse'\n\
-    messages:\n\
-      telemetryCloudEventSse:\n\
-        $ref: '#/components/messages/TelemetryCloudEventSseV1'\n\
-  mcpNotifications:\n\
-    address: /mcp/notifications\n\
-    servers:\n\
-      - $ref: '#/servers/loopbackSse'\n\
-    messages:\n\
-      mcpNotification:\n\
-        $ref: '#/components/messages/McpStreamNotificationV1'\n\
-  localIpcStream:\n\
-    address: '{eff_ipc}'\n\
-    servers:\n\
-      - $ref: '#/servers/localIpc'\n\
-    messages:\n\
-      cloudEventNdjson:\n\
-        $ref: '#/components/messages/TelemetryCloudEventV1'\n\
-      ipcStreamControl:\n\
-        $ref: '#/components/messages/IpcStreamControlV1'\n\
-operations:\n\
-  receiveTelemetrySse:\n\
-    action: receive\n\
-    channel:\n\
-      $ref: '#/channels/telemetryPushSse'\n\
-  receiveMcpNotifications:\n\
-    action: receive\n\
-    channel:\n\
-      $ref: '#/channels/mcpNotifications'\n\
-  receiveLocalIpcStream:\n\
-    action: receive\n\
-    channel:\n\
-      $ref: '#/channels/localIpcStream'\n\
-components:\n\
-  securitySchemes:\n\
-    bearerAuth:\n\
-      type: http\n\
-      scheme: bearer\n\
-      description: Per-boot bearer token stored in the configured out_dir state token file\n\
-  messages:\n\
-    TelemetryCloudEventV1:\n\
-      contentType: application/cloudevents+json\n\
-      x-cloudEventTypes:\n\
-{event_types_yaml}\n\
-      payload:\n\
-        $ref: '#/components/schemas/TelemetryCloudEventV1'\n\
-    TelemetryCloudEventSseV1:\n\
-      contentType: text/event-stream\n\
-      payload:\n\
-        $ref: '#/components/schemas/TelemetryCloudEventV1'\n\
-    McpStreamNotificationV1:\n\
-      contentType: text/event-stream\n\
-      payload:\n\
-        $ref: '#/components/schemas/McpNotificationV1'\n\
-    IpcStreamControlV1:\n\
-      contentType: application/x-ndjson\n\
-      payload:\n\
-        $ref: '#/components/schemas/IpcStreamControlV1'\n\
-  schemas:\n\
-    DigestKpisV1:\n\
-      type: object\n\
-      required: [storageReclaimedGib, lzxSavedGib, memVramReclaimedGib, aiRequests, aiCacheHitPct, aiCostUsd]\n\
-      properties:\n\
-        storageReclaimedGib: {{ type: number }}\n\
-        storageDeltaPct: {{ type: [number, 'null'] }}\n\
-        lzxSavedGib: {{ type: number }}\n\
-        memVramReclaimedGib: {{ type: number }}\n\
-        avgCopyHitPct: {{ type: [number, 'null'] }}\n\
-        auditHealthyPct: {{ type: [number, 'null'] }}\n\
-        aiRequests: {{ type: integer, minimum: 0 }}\n\
-        aiCacheHitPct: {{ type: number }}\n\
-        aiCostUsd: {{ type: number }}\n\
-        aiCostDeltaPct: {{ type: [number, 'null'] }}\n\
-    TelemetryCloudEventDataV1:\n\
-      type: object\n\
-      required: [windowKind, windowLabel, kpis, seriesIds, deltaHighlights]\n\
-      properties:\n\
-        windowKind: {{ type: string }}\n\
-        windowLabel: {{ type: string }}\n\
-        kpis:\n\
-          $ref: '#/components/schemas/DigestKpisV1'\n\
-        seriesIds:\n\
-          type: array\n\
-          items: {{ type: string }}\n\
-        deltaHighlights:\n\
-          type: array\n\
-          items: {{ type: string }}\n\
-    TelemetryCloudEventV1:\n\
-      type: object\n\
-      required: [specversion, id, source, type, subject, time, datacontenttype, dataschema, maintseq, data]\n\
-      properties:\n\
-        specversion: {{ type: string, const: '1.0' }}\n\
-        id: {{ type: string }}\n\
-        source: {{ type: string, format: uri-reference }}\n\
-        type: {{ type: string }}\n\
-        subject: {{ type: string }}\n\
-        time: {{ type: string, format: date-time }}\n\
-        datacontenttype: {{ type: string, const: application/json }}\n\
-        dataschema: {{ type: string, format: uri }}\n\
-        maintseq: {{ type: integer, minimum: 1 }}\n\
-        data:\n\
-          $ref: '#/components/schemas/TelemetryCloudEventDataV1'\n\
-    McpNotificationV1:\n\
-      type: object\n\
-      required: [jsonrpc, method]\n\
-      properties:\n\
-        jsonrpc: {{ type: string, const: '2.0' }}\n\
-        method: {{ type: string }}\n\
-        params: {{ type: object }}\n\
-    IpcStreamControlV1:\n\
-      type: object\n\
-      required: [op]\n\
-      properties:\n\
-        op: {{ type: string, enum: [ping, subscribe, replay, query, error] }}\n\
-        afterSeq: {{ type: integer, minimum: 0 }}\n",
+        "asyncapi: '3.1.0'
+info:
+  title: Maint Headless Telemetry Event Streams
+  version: '{}'
+  description: OS-neutral asynchronous CloudEvents v1.0.2 event streams, telemetry SSE, and local IPC push streams.
+servers:
+  loopbackSse:
+    host: '{eff_host}'
+    protocol: http
+    security:
+      - $ref: '#/components/securitySchemes/bearerAuth'
+  localIpc:
+    host: '{eff_ipc}'
+    protocol: ipc
+channels:
+  telemetryPushSse:
+    address: /v1/telemetry/stream
+    servers:
+      - $ref: '#/servers/loopbackSse'
+    messages:
+      telemetryCloudEventSse:
+        $ref: '#/components/messages/TelemetryCloudEventSseV1'
+  localIpcStream:
+    address: '{eff_ipc}'
+    servers:
+      - $ref: '#/servers/localIpc'
+    messages:
+      cloudEventNdjson:
+        $ref: '#/components/messages/TelemetryCloudEventV1'
+      ipcStreamControl:
+        $ref: '#/components/messages/IpcStreamControlV1'
+operations:
+  receiveTelemetrySse:
+    action: receive
+    channel:
+      $ref: '#/channels/telemetryPushSse'
+  receiveLocalIpcStream:
+    action: receive
+    channel:
+      $ref: '#/channels/localIpcStream'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Per-boot bearer token stored in the configured out_dir state token file
+  messages:
+    TelemetryCloudEventV1:
+      contentType: application/cloudevents+json
+      x-cloudEventTypes:
+{event_types_yaml}
+      payload:
+        $ref: '#/components/schemas/TelemetryCloudEventV1'
+    TelemetryCloudEventSseV1:
+      contentType: text/event-stream
+      payload:
+        $ref: '#/components/schemas/TelemetryCloudEventV1'
+    IpcStreamControlV1:
+      contentType: application/x-ndjson
+      payload:
+        $ref: '#/components/schemas/IpcStreamControlV1'
+  schemas:
+    DigestKpisV1:
+      type: object
+      required: [storageReclaimedGib, lzxSavedGib, memVramReclaimedGib, aiRequests, aiCacheHitPct, aiCostUsd]
+      properties:
+        storageReclaimedGib: {{ type: number }}
+        storageDeltaPct: {{ type: [number, 'null'] }}
+        lzxSavedGib: {{ type: number }}
+        memVramReclaimedGib: {{ type: number }}
+        avgCopyHitPct: {{ type: [number, 'null'] }}
+        auditHealthyPct: {{ type: [number, 'null'] }}
+        aiRequests: {{ type: integer, minimum: 0 }}
+        aiCacheHitPct: {{ type: number }}
+        aiCostUsd: {{ type: number }}
+        aiCostDeltaPct: {{ type: [number, 'null'] }}
+    TelemetryCloudEventDataV1:
+      type: object
+      required: [windowKind, windowLabel, kpis, seriesIds, deltaHighlights]
+      properties:
+        windowKind: {{ type: string }}
+        windowLabel: {{ type: string }}
+        kpis:
+          $ref: '#/components/schemas/DigestKpisV1'
+        seriesIds:
+          type: array
+          items: {{ type: string }}
+        deltaHighlights:
+          type: array
+          items: {{ type: string }}
+    TelemetryCloudEventV1:
+      type: object
+      required: [specversion, id, source, type, subject, time, datacontenttype, dataschema, maintseq, data]
+      properties:
+        specversion: {{ type: string, const: '1.0' }}
+        id: {{ type: string }}
+        source: {{ type: string, format: uri-reference }}
+        type: {{ type: string }}
+        subject: {{ type: string }}
+        time: {{ type: string, format: date-time }}
+        datacontenttype: {{ type: string, const: application/json }}
+        dataschema: {{ type: string, format: uri }}
+        maintseq: {{ type: integer, minimum: 1 }}
+        data:
+          $ref: '#/components/schemas/TelemetryCloudEventDataV1'
+    IpcStreamControlV1:
+      type: object
+      required: [op]
+      properties:
+        op: {{ type: string, enum: [ping, subscribe, replay, query, error] }}
+        afterSeq: {{ type: integer, minimum: 0 }}
+",
         env!("CARGO_PKG_VERSION")
     )
 }

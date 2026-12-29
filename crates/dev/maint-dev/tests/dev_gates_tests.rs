@@ -369,7 +369,7 @@ fn bad_interop(v: &serde_json::Value) -> Option<&str> {{
 }}
 fn ok_external_json(v: &serde_json::Value) -> Option<&str> {{
     // INTEROP_EXTERNAL: external GeoIP format variance across upstream APIs
-    v.get("query").or_else(|| v.get("ip")).and_then(|x| x.as_str())
+    v.get("query").{or_json_external}.and_then(|x| x.as_str())
 }}
 const OLD_DIR: &str = r"%LOCALAPPDATA%\{old_brand}";
 "#,
@@ -377,6 +377,7 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\{old_brand}";
             drive_key = concat!("cFree", "Gb"),
             cli_alias = concat!("al", "ias = \"main-dir\""),
             or_env = concat!("or_else(|_| std::env::var(\"", "PC", "MAINT_OLD\"))"),
+            or_json_external = concat!("or_else(|| ", "v.get(\"ip\"))"),
             or_json_old = concat!("or_else(|| ", "v.get(\"oldKey\"))"),
             bad_interop_note =
                 concat!("// INTEROP_", "EXTERNAL: temp bypass for long reason check"),

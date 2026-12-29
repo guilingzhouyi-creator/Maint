@@ -48,6 +48,16 @@ pub struct OwnedNdjsonFrameV1 {
     pub payload: Value,
 }
 
+/// Canonical `summary` payload emitted at the end of bounded `maint.stream.v1` pages.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamPageSummary<'a> {
+    pub ok: bool,
+    pub emitted: usize,
+    pub has_more: bool,
+    pub next_cursor: Option<&'a str>,
+}
+
 /// Sink trait allowing scanners and pipelines to stream incremental events without transport coupling.
 pub trait StreamSink {
     /// Operation identifier correlated across all frames emitted by this pipeline run.
@@ -150,6 +160,21 @@ impl Serialize for RedactedJsonValue<'_> {
             other => other.serialize(serializer),
         }
     }
+}
+
+/// Serialize a JSON page with exactly the same redaction as individual NDJSON
+/// frames. Only one temporary item is materialized at a time.
+pub fn serialize_redacted_items<S: serde::Serializer, T: Serialize>(
+    items: &[T],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in items {
+        let value = crate::to_json_value(item).map_err(serde::ser::Error::custom)?;
+        seq.serialize_element(&RedactedJsonValue(&value))?;
+    }
+    seq.end()
 }
 
 /// Format a [`StreamFrameKind`] + JSON payload into a single redacted `maint.stream.v1` NDJSON line (trailing `\n`).

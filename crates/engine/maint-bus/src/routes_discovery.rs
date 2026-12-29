@@ -5,7 +5,7 @@ use crate::PushRuntimeState;
 use crate::http_io::{
     write_http_err_json, write_http_response, write_http_response_with_etag, write_json_response,
 };
-use crate::openapi::cached_openapi_3_1_json;
+use crate::openapi::cached_openapi_json;
 use maint_core::OutPaths;
 use maint_core::config::TelemetryDigestCfg;
 use maint_observe::telemetry_digest::{
@@ -309,7 +309,7 @@ pub(crate) fn try_handle_discovery_route(
         }
         "/v1/telemetry/openapi.json" => {
             let base = resolved_base_endpoint(shared, cfg);
-            let spec = cached_openapi_3_1_json(shared, &base);
+            let spec = cached_openapi_json(shared, &base);
             write_http_response_with_etag(
                 stream,
                 "application/openapi+json; charset=utf-8",

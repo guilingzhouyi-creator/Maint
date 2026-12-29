@@ -152,6 +152,7 @@ pub(super) struct McpHttpPostCtx<'a> {
     pub cancel_flag: Arc<AtomicBool>,
     pub sse_writer: Option<(&'a mut TcpStream, String)>,
     pub force_sse: bool,
+    pub replay: Option<Vec<u8>>,
 }
 
 pub(super) fn handle_mcp_http_post(
@@ -170,6 +171,7 @@ pub(super) fn handle_mcp_http_post(
         cancel_flag,
         sse_writer,
         force_sse,
+        replay,
     } = post_ctx;
     let policy = ExposurePolicy {
         tier: AccessTier::ReadOnly,
@@ -200,18 +202,10 @@ pub(super) fn handle_mcp_http_post(
 
     let method_name = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method_name == "notifications/cancelled" {
-        if let Some(req_id) = req.pointer("/params/requestId") {
-            let key = req_id
-                .as_str()
-                .map_or_else(|| req_id.to_string(), ToOwned::to_owned);
-            if let Ok(map) = shared.mcp_inflight_cancels.lock()
-                && let Some(flag) = map.get(&key)
-            {
-                flag.store(true, Ordering::Release);
-            }
-        }
+        // MCP 2026-07-28 reserves cancellation notifications for stdio.
+        // HTTP cancellation is scoped to the response stream, never a global ID.
         return McpHttpOutcome {
-            status: "202 Accepted",
+            status: "400 Bad Request",
             body: Vec::new(),
             negotiated_version: SUPPORTED_MCP_VERSIONS[0],
             is_notification: true,
@@ -297,17 +291,19 @@ pub(super) fn handle_mcp_http_post(
         }
     }
 
-    let req_cancel = Arc::new(AtomicBool::new(cancel_flag.load(Ordering::Acquire)));
-    let req_id_key = req.get("id").map(|id| {
-        id.as_str()
-            .map_or_else(|| id.to_string(), ToOwned::to_owned)
-    });
-    if let Some(ref k) = req_id_key
-        && let Ok(mut map) = shared.mcp_inflight_cancels.lock()
-    {
-        map.insert(k.clone(), Arc::clone(&req_cancel));
+    // An idempotency key binds the body, not this request's transport headers.
+    // Return a stored success only after the same validation as a fresh call.
+    if let Some(body) = replay {
+        return McpHttpOutcome {
+            status: "200 OK",
+            body,
+            negotiated_version: SUPPORTED_MCP_VERSIONS[0],
+            is_notification: false,
+            streamed_sse: false,
+            progress_events: Vec::new(),
+        };
     }
-
+    let req_cancel = Arc::new(AtomicBool::new(cancel_flag.load(Ordering::Acquire)));
     let req_trace = req
         .pointer("/params/_meta/traceId")
         .and_then(Value::as_str)
@@ -317,7 +313,6 @@ pub(super) fn handle_mcp_http_post(
     let mut progress_sink = ChunkedSseStreamSink {
         op_id: op_id.clone(),
         seq: 0,
-        shared,
         cancel: Arc::clone(&req_cancel),
         progress_token,
         sse_writer,
@@ -362,12 +357,6 @@ pub(super) fn handle_mcp_http_post(
         drop(ctx);
         (resp_opt, SUPPORTED_MCP_VERSIONS[0])
     };
-    if let Some(ref k) = req_id_key
-        && let Ok(mut map) = shared.mcp_inflight_cancels.lock()
-    {
-        map.remove(k);
-    }
-
     let Some(resp) = resp_opt else {
         return McpHttpOutcome {
             status: "202 Accepted",

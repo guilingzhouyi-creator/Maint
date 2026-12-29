@@ -8,19 +8,17 @@
 //! 3. Verified non-evasive `INTEROP_EXTERNAL:` and `ALLOW_REASON:` audit manifests plus SARIF 2.1.0 / Markdown reporting.
 
 mod module_size_gate;
+mod registry;
 mod repo_hygiene;
 mod scanners;
 
 use maint_core::SemVer3;
 use maint_core::error::{MaintError, Result};
-use scanners::{
-    ScanAccum, check_global_budget_ceilings, scan_file_contents,
-    validate_registry_metadata_and_paths,
-};
+use scanners::{ScanAccum, check_global_budget_ceilings, scan_file_contents};
 #[doc(hidden)]
 pub use scanners::{collect_repo_scan_files, normalize_rel_path};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -485,25 +483,11 @@ pub fn evaluate_compat_workspace_with_spec(
         )));
     }
     let files = collect_repo_scan_files(repo_root, filter_paths);
-    let allowed_brand: BTreeSet<&str> = registry_spec
-        .iter()
-        .filter(|e| e.category == CompatCategory::LegacyBrand)
-        .flat_map(|e| e.allowed_files.iter().copied())
-        .collect();
-    let allowed_storage: BTreeSet<&str> = registry_spec
-        .iter()
-        .filter(|e| e.category == CompatCategory::DataStorage)
-        .flat_map(|e| e.allowed_files.iter().copied())
-        .collect();
-    let allowed_schema: BTreeSet<&str> = registry_spec
-        .iter()
-        .filter(|e| e.category == CompatCategory::SchemaContract)
-        .flat_map(|e| e.allowed_files.iter().copied())
-        .collect();
-
-    let mut entry_hits: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut entry_hits = vec![0; registry_spec.len()];
     let mut metrics = CompatDimensionMetrics::default();
     let mut violations = Vec::new();
+    let permissions =
+        registry::Registry::validate(repo_root, registry_spec, current_ver, &mut violations);
     let mut interop_boundaries = Vec::new();
     let mut documented_suppressions = Vec::new();
 
@@ -525,29 +509,13 @@ pub fn evaluate_compat_workspace_with_spec(
         let Ok(raw) = fs::read_to_string(file) else {
             continue;
         };
-        scan_file_contents(
-            &rel,
-            &raw,
-            registry_spec,
-            &allowed_brand,
-            &allowed_storage,
-            &allowed_schema,
-            &mut accum,
-        );
+        scan_file_contents(&rel, &raw, registry_spec, &permissions, &mut accum);
     }
 
     let mut registry = Vec::with_capacity(registry_spec.len());
-    for entry in registry_spec {
-        let hits = entry_hits.get(entry.id).copied().unwrap_or(0);
-        let expired = validate_registry_metadata_and_paths(
-            repo_root,
-            entry,
-            current_ver,
-            MAX_COMPAT_TTL_MINORS,
-            &mut violations,
-            &mut metrics,
-            hits,
-        );
+    for (entry, hits) in registry_spec.iter().zip(entry_hits) {
+        let expired =
+            registry::check_sunset(entry, current_ver, &mut violations, &mut metrics, hits);
         let within_budget = hits <= entry.max_hits;
         if !within_budget {
             violations.push(CompatViolation {

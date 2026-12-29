@@ -27,10 +27,10 @@ pub fn format_audit_markdown(verdict: &str, exit_code: i32, op_id: &str, report:
         .pointer("/baseline/memory/commitPct")
         .and_then(Value::as_f64);
     let pass_cnt = report
-        .pointer("/triage/constraintsPassed")
+        .pointer("/triage/constraintsPass")
         .and_then(Value::as_u64);
     let total_cnt = report
-        .pointer("/triage/constraintsTotal")
+        .pointer("/triage/constraintsTot")
         .and_then(Value::as_u64);
     let constraints_str = match (pass_cnt, total_cnt) {
         (Some(p), Some(t)) => format!("{p}/{t}"),

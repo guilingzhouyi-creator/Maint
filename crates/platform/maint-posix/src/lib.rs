@@ -23,6 +23,8 @@ pub use host_ports::{
 };
 pub use ipc_uds::PosixIpcBusListenerPort;
 pub use rule_catalog::PosixRuleCatalogPort;
+#[cfg(unix)]
+pub use telemetry_ports::{LinuxNetworkSample, sample_linux_network};
 pub use telemetry_ports::{PosixHostTelemetryPort, PosixNetworkProbeAndConfigPort};
 
 use maint_core::{

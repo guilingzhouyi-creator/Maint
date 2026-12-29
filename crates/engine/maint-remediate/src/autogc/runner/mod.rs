@@ -273,6 +273,7 @@ pub fn run_auto_gc_with_sink(
                         &AutoGcSummaryFrame {
                             ok: true,
                             deferred: true,
+                            emitted: deferred_report.executed.len(),
                             mode: &deferred_report.mode,
                             watermark: &deferred_report.watermark,
                             summary: &deferred_report.summary,
@@ -431,6 +432,7 @@ pub fn run_auto_gc_with_sink(
             &AutoGcSummaryFrame {
                 ok: true,
                 deferred: false,
+                emitted: rep.executed.len(),
                 mode: &rep.mode,
                 watermark: &rep.watermark,
                 summary: &rep.summary,

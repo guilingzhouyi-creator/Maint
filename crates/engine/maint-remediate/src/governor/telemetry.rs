@@ -112,9 +112,9 @@ struct RuntimeTrendEntry<'a> {
     temp_clean_mb: f64,
     #[serde(rename = "msMpPrivMb")]
     ms_mp_priv_mb: f64,
-    #[serde(rename = "systemFreeGb")]
+    #[serde(rename = "systemFreeGib")]
     system_free_gb: Option<f64>,
-    #[serde(rename = "devFreeGb")]
+    #[serde(rename = "devFreeGib")]
     dev_free_gb: Option<f64>,
     #[serde(rename = "dataDriveFreeGb")]
     data_drive_free_gb: Option<f64>,
