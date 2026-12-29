@@ -63,13 +63,15 @@ pub mod wmi_storage;
 pub mod wof;
 
 pub use companion::{
-    CompanionExecOutcome, CompanionLiveProbe, CompanionLivenessLive, CompanionProbeContext,
-    CompanionSpawnEnv, MAX_COMPANION_STDERR_TAIL_BYTES, ProcessAliasSyncItem, WatchTreeSnapshot,
-    Win32ProbeRunner, check_readiness_ports_excluded, ensure_process_aliases,
-    evaluate_liveness_response, exec_companion_command, exec_companion_command_with_env,
-    format_excluded_port_warnings, format_stderr_tail_redacted, probe_companion_health_in,
-    probe_companion_health_with_liveness_in, probe_companion_liveness_check, push_bounded_tail,
-    snapshot_watch_tree, split_cli_args, validate_json_watch_files,
+    CREATE_NEW_PROCESS_GROUP_FLAG, CompanionExecOutcome, CompanionLiveProbe, CompanionLivenessLive,
+    CompanionProbeContext, CompanionSpawnEnv, DetachedSpawnHandle, MAX_COMPANION_STDERR_TAIL_BYTES,
+    PortlessReadinessOutcome, ProcessAliasSyncItem, WatchTreeSnapshot, Win32ProbeRunner,
+    check_heartbeat_file_at, check_readiness_ports_excluded, ensure_process_aliases,
+    evaluate_liveness_response, evaluate_portless_readiness, exec_companion_command,
+    exec_companion_command_with_env, format_excluded_port_warnings, format_stderr_tail_redacted,
+    parse_pid_file_text, probe_companion_health_in, probe_companion_health_with_liveness_in,
+    probe_companion_liveness_check, push_bounded_tail, snapshot_watch_tree,
+    spawn_companion_detached, split_cli_args, validate_json_watch_files,
 };
 pub use constants::Win32IntegrityLevel;
 pub use daemon_rt::{

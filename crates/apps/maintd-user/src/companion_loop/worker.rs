@@ -9,6 +9,7 @@ use maint_win32::constants::DEFAULT_COMPANION_SYNC_MUTEX_PREFIX;
 use maint_win32::sync::NamedMutex;
 use maint_win32::{
     CompanionExecOpts, ensure_process_aliases, exec_companion_command_isolated_with_stderr,
+    spawn_companion_detached,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -39,6 +40,9 @@ pub(super) fn handle_completed_worker(
             None => format!("stop_rc={rc}"),
         });
         if rc == 0 {
+            if let Ok(mut jg) = slot.detached_job.lock() {
+                *jg = None;
+            }
             slot.managed.phase = LifecyclePhase::WaitingDeps;
             slot.managed.mark_observed();
         }
@@ -211,6 +215,8 @@ pub(super) fn spawn_lifecycle_worker(
     let flag = Arc::clone(&slot.in_flight);
     let res_out = Arc::clone(&slot.result_code);
     let stderr_out = Arc::clone(&slot.last_stderr_tail);
+    let detached_job_out = Arc::clone(&slot.detached_job);
+    let is_detached_start = is_start && spec.resolved_spawn_mode() == "detached";
     let cmd_owned = cmd_s.clone();
     let args_owned = args_s.clone();
     let wd_owned = spec.working_dir.clone();
@@ -241,7 +247,29 @@ pub(super) fn spawn_lifecycle_worker(
             if is_start && !aliases.is_empty() {
                 let _ = ensure_process_aliases(&aliases, false);
             }
-            let (code, tail) =
+            let (code, tail) = if is_detached_start {
+                match spawn_companion_detached(
+                    &CompanionExecOpts {
+                        raw_cmd: &cmd_owned,
+                        raw_args: &args_owned,
+                        raw_work_dir: &wd_owned,
+                        env_cfg: &spawn_env,
+                        isolation: &isolation_cfg,
+                        stop_on_daemon_exit: stop_on_exit,
+                        job_name: None,
+                        cancel_flag: None,
+                    },
+                    true,
+                ) {
+                    Ok(handle) => {
+                        if let Ok(mut g) = detached_job_out.lock() {
+                            *g = handle.job_guard;
+                        }
+                        (0, None)
+                    }
+                    Err(e) => (-1, Some(e.to_string())),
+                }
+            } else {
                 match exec_companion_command_isolated_with_stderr(&CompanionExecOpts {
                     raw_cmd: &cmd_owned,
                     raw_args: &args_owned,
@@ -254,7 +282,8 @@ pub(super) fn spawn_lifecycle_worker(
                 }) {
                     Ok(out) => (out.exit_code, out.stderr_tail),
                     Err(e) => (-1, Some(e.to_string())),
-                };
+                }
+            };
             if let Ok(mut g) = stderr_out.lock() {
                 *g = tail;
             }

@@ -11,6 +11,7 @@ compact_json_struct!(CompanionSupervisorSpec {
     "id" => id,
     "enabled" => enabled,
     "probe_mode" => probe_mode,
+    "spawn_mode" => spawn_mode,
     "unhealthy_threshold" => unhealthy_threshold,
     "probe_interval_sec" => probe_interval_sec,
     "startup_grace_sec" => startup_grace_sec,
@@ -38,6 +39,7 @@ compact_json_struct!(CompanionSupervisorSpec {
     "depends_on" => depends_on,
     "startup_probe" => startup_probe,
     "readiness_probes" => readiness_probes,
+    "readiness_checks" => readiness_checks,
     "circuit_breaker" => circuit_breaker,
     "isolation" => isolation,
 });

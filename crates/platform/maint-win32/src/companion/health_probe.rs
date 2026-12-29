@@ -27,12 +27,18 @@ impl CompanionProbeContext {
         let need_ports = specs
             .iter()
             .any(|s| s.enabled && s.resolved_probe_mode() != "tcp_connect");
-        let need_procs = specs.iter().any(|s| {
-            s.enabled
-                && s.depends_on
-                    .iter()
-                    .any(|d| matches!(d.target, maint_core::DependencyKind::ProcessRunning { .. }))
-        });
+        let need_procs =
+            specs.iter().any(|s| {
+                s.enabled
+                    && (s.depends_on.iter().any(|d| {
+                        matches!(d.target, maint_core::DependencyKind::ProcessRunning { .. })
+                    }) || s.readiness_checks.iter().any(|c| {
+                        matches!(
+                            c,
+                            maint_core::config::CompanionReadinessCheckSpec::ProcessMatch { .. }
+                        )
+                    }))
+            });
         let listen_ports = need_ports.then(query_listening_port_set);
         let proc_names_soa = need_procs.then(snapshot_processes_soa);
         Self {
@@ -253,9 +259,15 @@ pub fn probe_companion_health_in(
             listening_ports.push(p);
         }
     }
-    let any_companion_up = !listening_ports.is_empty();
     let configured_ports: usize = spec.readiness_ports.iter().filter(|&&p| p > 0).count();
-    let all_companions_up = configured_ports > 0 && listening_ports.len() == configured_ports;
+    let ports_all_up = configured_ports == 0 || listening_ports.len() == configured_ports;
+    let now_unix = maint_core::UtcTimestamp::now().timestamp();
+    let portless =
+        super::portless_probe::evaluate_portless_readiness(&spec.readiness_checks, ctx, now_unix);
+    let portless_all_up = portless.configured == 0 || portless.all_up;
+    let any_companion_up = !listening_ports.is_empty() || portless.any_up;
+    let all_companions_up =
+        (configured_ports > 0 || portless.configured > 0) && ports_all_up && portless_all_up;
 
     let mut paused_by = Vec::new();
     if let Some(od) = out_dir {
