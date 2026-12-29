@@ -207,7 +207,7 @@ pub fn proof_memory_coordinator_pressure_reclaim_protects_dirty_r2() {
 /// 5. `ProcessSlotController` EEVDF selection picks minimum `vtime_ticks` (tie-breaking on focus),
 ///    forbids focusing non-user/faulted slots, and arms TLB flush on quarantine.
 #[kani::proof]
-#[kani::unwind(14)]
+#[kani::unwind(16)]
 pub fn proof_process_slot_controller_eevdf_fair_pick_and_focus_invariant() {
     let v1: u64 = kani::any();
     let v2: u64 = kani::any();
