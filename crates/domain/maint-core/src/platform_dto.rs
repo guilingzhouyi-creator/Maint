@@ -191,9 +191,57 @@ pub struct NetworkTrafficCounters {
 }
 
 impl NetworkTrafficCounters {
+    /// Strict aggregation for live sampling. Never publish a saturated counter as exact.
+    #[must_use]
+    pub fn checked_add_interface(self, rx: u64, tx: u64) -> Option<Self> {
+        Some(Self {
+            rx_bytes: self.rx_bytes.checked_add(rx)?,
+            tx_bytes: self.tx_bytes.checked_add(tx)?,
+        })
+    }
+
+    /// Best-effort display summaries retain their historical saturating behavior.
     pub fn add_interface(&mut self, rx_bytes: u64, tx_bytes: u64) {
         self.rx_bytes = self.rx_bytes.saturating_add(rx_bytes);
         self.tx_bytes = self.tx_bytes.saturating_add(tx_bytes);
+    }
+}
+
+/// No subtraction across counter decreases, zero-duration reads or stale baselines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficChange {
+    Baseline,
+    Gap,
+    CounterDecrease,
+    Delta {
+        interval_ns: u64,
+        bytes: NetworkTrafficCounters,
+    },
+}
+
+impl NetworkTrafficCounters {
+    /// Compare aggregate counters from a single probe history using monotonic time.
+    #[must_use]
+    pub fn change_since(
+        self,
+        previous: Self,
+        elapsed: std::time::Duration,
+        max_interval_ms: u32,
+    ) -> TrafficChange {
+        if elapsed.is_zero() || elapsed > std::time::Duration::from_millis(max_interval_ms.into()) {
+            return TrafficChange::Gap;
+        }
+        let (Some(rx_bytes), Some(tx_bytes)) = (
+            self.rx_bytes.checked_sub(previous.rx_bytes),
+            self.tx_bytes.checked_sub(previous.tx_bytes),
+        ) else {
+            return TrafficChange::CounterDecrease;
+        };
+        TrafficChange::Delta {
+            // Bounded above by u32::MAX milliseconds.
+            interval_ns: elapsed.as_nanos() as u64,
+            bytes: Self { rx_bytes, tx_bytes },
+        }
     }
 }
 

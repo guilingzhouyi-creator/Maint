@@ -48,6 +48,12 @@ fn protocol_ssot_parity() {
     assert!(ssot_routes.contains("/v1/telemetry/discovery"));
     assert!(ssot_routes.contains("/v1/network/compiled"));
     assert!(ssot_routes.contains("/v1/network/traffic"));
+    assert!(ssot_routes.contains(maint_core::open_bus::NETWORK_SAMPLE_PATH));
+    assert!(
+        disc.pointer("/routes/networkTrafficSample")
+            .and_then(Value::as_str)
+            .is_some_and(|url| url.ends_with(maint_core::open_bus::NETWORK_SAMPLE_PATH))
+    );
     assert!(
         disc.pointer("/routes/networkTraffic")
             .and_then(Value::as_str)

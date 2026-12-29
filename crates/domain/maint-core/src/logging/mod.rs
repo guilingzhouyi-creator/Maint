@@ -142,6 +142,7 @@ pub fn write_maint_event_meta_with_cfg(
         return Ok(());
     }
 
+    let captured_at = UtcTimestamp::now();
     let log_dir = match ev.out_dir {
         Some(d) => d.join(catalog::DIR_LOGS),
         None => {
@@ -230,9 +231,10 @@ pub fn write_maint_event_meta_with_cfg(
         None
     };
 
-    let now_iso = UtcTimestamp::now().to_iso_millis_z();
+    let mut timestamp = [0; 30];
+    let now_iso = captured_at.format_iso_nanos_z_stack(&mut timestamp);
     let rec = MaintEventRecord {
-        ts: &now_iso,
+        ts: now_iso,
         level: ev.level.as_str(),
         sev: ev.level.otel_severity_number(),
         component: ev.component,

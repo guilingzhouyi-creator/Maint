@@ -138,7 +138,7 @@ fn collect_otlp_log_records(
         let sev_num = row
             .sev
             .unwrap_or_else(|| u64::from(parsed_lvl.otel_severity_number()));
-        let msg_raw = row.message.unwrap_or("");
+        let msg_raw = row.message();
         let comp_raw = row.component.unwrap_or("");
         let event_raw = row.event.unwrap_or("");
         let op_id_raw = row.op_id.unwrap_or("");
@@ -258,7 +258,7 @@ pub fn build_otlp_traces_json(out_dir: &Path, main_dir: &Path, hours: i64, limit
             0
         };
         let comp_raw = row.component.unwrap_or("");
-        let msg_raw = row.message.unwrap_or("");
+        let msg_raw = row.message();
         let event_raw = row.event.unwrap_or("");
         let op_id_raw = row.op_id.unwrap_or("");
         let scope_raw = row.source_scope.unwrap_or("");

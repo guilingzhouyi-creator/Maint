@@ -127,7 +127,7 @@ HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload
 {"ok":true,"schemaVersion":"maint.network.traffic.v1","rxBytes":1200,"txBytes":3400}
 ```
 
-两个字节计数器均为无符号 64 位整数。请用无损 JSON 解码器读取。累计值在整数上限饱和，包含虚拟接口、排除回环。
+两个字节计数器均为无符号 64 位整数。请用无损 JSON 解码器读取。累计值包含虚拟接口、排除回环，溢出时返回 503。
 
 设备变更可能使计数重置，同一流量可能在多层计入。此数据不能直接表示速率或去重后的有效载荷。接口不返回网卡标识和地址。
 
@@ -139,9 +139,50 @@ HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload
 | 501 | 平台不支持时返回 `E_NETWORK_TRAFFIC_UNSUPPORTED` |
 | 503 | 采样失败返回 `E_NETWORK_TRAFFIC_UNAVAILABLE`，遥测停用返回 `E_SERVICE_DISABLED` |
 
-- Linux 从当前网络命名空间读取[内核计数器](https://docs.kernel.org/networking/statistics.html)，样本超过 1 MiB、收发计数对无效或缺少回环行时拒绝返回总数。
+- Linux 从当前网络命名空间读取[内核计数器](https://docs.kernel.org/networking/statistics.html)，样本超过 1 MiB、任一行的 16 列计数不完整或格式错误、回环行缺失或重复时拒绝返回总数。
 - Windows 使用 [GetIfTable2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getiftable2) 并调用 `FreeMibTable` 释放表。
 - 原有硬件摘要保留尽力采集的行为。
+
+### 定时信息与受控配置
+
+在服务发现中查找 `networkTrafficSample`，调用 `GET /v1/network/traffic/sample`。它与原始计数接口共用采样限额和授权校验。每个运行实例只保留最近一次带时间的样本，供所有调用方共享。读取原始计数不会推进该序列，也不会启动后台定时采集。
+
+```json
+{"ok":true,"schemaVersion":"maint.network.traffic.sample.v1","capturedAtUtc":"2026-12-29T08:00:01.000000001Z","probeDurationNs":40000,"ageNs":0,"reused":false,"rxBytes":"1200","txBytes":"3400","state":"delta","intervalNs":1000000000,"rxDeltaBytes":"200","txDeltaBytes":"400"}
+```
+
+| 状态 | 消费方式 |
+| --- | --- |
+| `baseline` | 启动、重新配置或原生采样失败后的首个样本，用作新基线。 |
+| `delta` | 按十进制整数读取字节数字符串。字节增量除以 `intervalNs / 1e9`，得到单调时钟两次采样完成之间的每秒速率。 |
+| `gap` | 间隔为零或超过上限。从当前样本重新计算。 |
+| `counterDecrease` | 至少一个累计值下降，两个方向的增量均无效。其他接口的增长可能掩盖单个接口的重置。 |
+
+仅 `delta` 包含间隔与增量。`reused=true` 时不重复计入序列。`ageNs` 是选取时的样本年龄，`probeDurationNs` 是原生调用耗时。已有采样在进行时可能收到 503 和 `E_NETWORK_TRAFFIC_BUSY`，应退避后重试。
+
+在授权且已开放变更工具的 stdio MCP 会话内用 `maint_control_plane` 预演配置变更。只读 HTTP 配置不提供此写入权限。
+
+```json
+{"action":"config.patch","domain":"observability_logs","pointer":"/telemetryDigest/push/traffic","value":{"enabled":true,"max_age_ms":50,"max_interval_ms":30000},"dryRun":true,"approve":false}
+```
+
+默认启用，复用时间为 0，间隔上限为 30,000 毫秒。复用时间范围为 0–1,000 毫秒，必须小于间隔上限，间隔上限最大为 300,000 毫秒。停用时两个接口均返回 403。先核对生效配置和变更差异，授权写入还需显式传递 `dryRun=false` 和 `approve=true`。恢复原值也走同一流程。运行时重新加载时，单独修改这组参数会清空历史基线并保留监听端口。
+
+OpenMetrics 提供 `maint_network_traffic_{reads,failures,reused,decreases}_total`。读取与失败次数覆盖两个接口的原生采集，复用和计数下降次数仅统计带时间的接口。
+
+### 日志事件排序
+
+中央 JSONL 与文本日志共用保留 9 位小数的 UTC 时间戳，读取端仍兼容旧的毫秒时间戳。有效分辨率取决于宿主时钟。
+
+| 视图 | 排序与保留规则 |
+| --- | --- |
+| `recentWarnErrors` 与 `/v1/streams/logs` | 在扫描到的文件中按事件时间保留最新 25 条告警与错误。时间相同时优先展示后读到的记录。 |
+| `lastByComponent` | 按事件时间选取每个组件的最新记录，兼容晚到记录和轮转文件。 |
+| `warnErrorClusters` | 先按严重程度，其次按最新事件时间和签名排序，最多展示 15 个聚类。计数包含最近 25 条之外的匹配事件。 |
+| `opTrace` | 按扫描顺序保留最多 40 条匹配记录。 |
+| OTLP 日志 | `timeUnixNano` 以十进制字符串表示事件时刻。 |
+
+JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧的时间表示传递时刻。读取端先解码转义消息再脱敏。
 
 ## 4. `22` 项规范治理约束与状态存储清单
 

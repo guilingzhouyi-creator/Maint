@@ -107,6 +107,8 @@ pub struct OpenBusRouteSpec {
     pub summary: &'static str,
 }
 
+pub const NETWORK_SAMPLE_PATH: &str = "/v1/network/traffic/sample";
+pub const NETWORK_SAMPLE_SCHEMA: &str = "maint.network.traffic.sample.v1";
 pub const NETWORK_TRAFFIC_PATH: &str = "/v1/network/traffic";
 pub const NETWORK_TRAFFIC_SCHEMA: &str = "maint.network.traffic.v1";
 
@@ -120,7 +122,7 @@ pub const STREAM_HISTORY_CURSOR: &str = "afterSeq";
 pub const STREAM_NDJSON_MEDIA: &str = "application/x-ndjson";
 
 /// Complete Open Telemetry Bus HTTP route table.
-pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 30] = [
+pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 31] = [
     OpenBusRouteSpec {
         key: "wellKnownMcp",
         template: WELL_KNOWN_MCP_PATH,
@@ -352,6 +354,14 @@ pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 30] = [
         method: "GET",
         content_type: "application/json",
         summary: "Compiled network stack rules and LKG shadow diagnostics",
+    },
+    OpenBusRouteSpec {
+        key: "networkTrafficSample",
+        template: NETWORK_SAMPLE_PATH,
+        path: NETWORK_SAMPLE_PATH,
+        method: "GET",
+        content_type: "application/json",
+        summary: "Timed aggregate byte counters and valid deltas between consecutive samples",
     },
     OpenBusRouteSpec {
         key: "networkTraffic",

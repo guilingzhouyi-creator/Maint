@@ -86,6 +86,7 @@ pub fn dispatch_open_bus_mcp_with_bridge(
         ops_bridge,
         idempotency_cache: Mutex::new((VecDeque::new(), FastHashMap::default())),
         rate_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
+        traffic: crate::traffic::TrafficMonitor::default(),
         traffic_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
     };
     let bytes = match serde_json::to_vec(req) {

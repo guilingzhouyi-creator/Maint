@@ -92,7 +92,7 @@ pub use session_cfg::{
 };
 pub use telemetry_cfg::{
     DEFAULT_DIGEST_PIPE_NAME, DEFAULT_DIGEST_SSE_BIND, DEFAULT_DIGEST_SSE_PORT, DigestPushCfg,
-    DigestWebhookSpec, TelemetryDigestCfg,
+    DigestWebhookSpec, TelemetryDigestCfg, TrafficProbeCfg,
 };
 
 #[inline]

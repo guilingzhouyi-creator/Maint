@@ -1741,6 +1741,16 @@ mod logging {
             assert!(!jsonl.contains("tok_secret_999"));
             assert!(!jsonl.contains("secret_123456"));
             assert!(jsonl.contains("Bearer ***"));
+            let record: Value = serde_json::from_str(&jsonl).unwrap_or_default();
+            let ts = record["ts"].as_str().unwrap_or_default();
+            assert_eq!(ts.len(), 30);
+            let text = std::fs::read_to_string(dir.path().join("logs/maintenance.log"))
+                .unwrap_or_default();
+            assert!(text.starts_with(ts));
+            assert_eq!(
+                get_line_utc(&jsonl, maint_core::UtcTimestamp::UNIX_EPOCH),
+                get_line_utc(&text, maint_core::UtcTimestamp::UNIX_EPOCH)
+            );
         }
     }
 

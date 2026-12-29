@@ -91,7 +91,28 @@ pub(super) struct TrafficSchema {
     #[serde(rename = "type")]
     pub(super) schema_type: &'static str,
     pub(super) required: &'static [&'static str],
-    pub(super) properties: BTreeMap<&'static str, PropType>,
+    pub(super) properties: BTreeMap<&'static str, TrafficField>,
+    #[serde(rename = "oneOf", skip_serializing_if = "Option::is_none")]
+    pub(super) variants: Option<[TrafficVariant; 2]>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum TrafficField {
+    Scalar(PropType),
+    States(EnumStringSchema<'static>),
+    Octets {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        pattern: &'static str,
+    },
+    Disallow(bool),
+}
+
+#[derive(Serialize)]
+pub(super) struct TrafficVariant {
+    pub(super) properties: BTreeMap<&'static str, TrafficField>,
+    pub(super) required: &'static [&'static str],
 }
 
 #[derive(Serialize)]

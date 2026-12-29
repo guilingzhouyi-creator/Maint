@@ -141,10 +141,11 @@ pub(crate) fn handle_telemetry_and_report_route(
                         shared.active_sse_clients.load(Ordering::Relaxed),
                     );
                     if let Some(stripped) = body.strip_suffix("# EOF\n") {
-                        body = format!("{stripped}{extra}# EOF\n");
-                    } else {
-                        body.push_str(&extra);
+                        body.truncate(stripped.len());
                     }
+                    body.push_str(&extra);
+                    shared.traffic.append_metrics(&mut body);
+                    body.push_str("# EOF\n");
                     write_http_response(
                         &mut stream,
                         "200 OK",
@@ -239,11 +240,12 @@ pub(crate) fn handle_telemetry_and_report_route(
             let payload = build_extensions_topology_payload(&shared.main_dir, &shared.out_dir);
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
-        maint_core::open_bus::NETWORK_TRAFFIC_PATH => {
+        maint_core::open_bus::NETWORK_TRAFFIC_PATH | maint_core::open_bus::NETWORK_SAMPLE_PATH => {
             crate::routes_traffic::handle_network_traffic(
                 &mut stream,
                 &shared,
-                cfg_snap.push.rate_limit_rps,
+                &cfg_snap.push,
+                path == maint_core::open_bus::NETWORK_SAMPLE_PATH,
                 cors_origin,
             );
         }

@@ -127,7 +127,7 @@ Polling uses an independent bucket at the configured push rate. Sampling and thr
 {"ok":true,"schemaVersion":"maint.network.traffic.v1","rxBytes":1200,"txBytes":3400}
 ```
 
-Use a lossless JSON decoder for these unsigned 64-bit counters. Sums saturate at the integer maximum and include virtual links. Loopback is excluded.
+Use a lossless JSON decoder for these unsigned 64-bit counters. Sums include virtual links. An overflowing aggregate returns 503. Loopback is excluded.
 
 Counters can reset. A packet may contribute to several links, so the totals measure neither rates nor unique payload bytes. Adapter identifiers and addresses stay local.
 
@@ -139,9 +139,66 @@ Counters can reset. A packet may contribute to several links, so the totals meas
 | 501 | `E_NETWORK_TRAFFIC_UNSUPPORTED` on an unsupported platform |
 | 503 | `E_NETWORK_TRAFFIC_UNAVAILABLE` on sample failure, or `E_SERVICE_DISABLED` when telemetry is disabled |
 
-- Linux reads [kernel counters](https://docs.kernel.org/networking/statistics.html) in the current network namespace. It rejects samples over 1 MiB, invalid counter pairs and missing loopback rows.
+- Linux reads [kernel counters](https://docs.kernel.org/networking/statistics.html) in the current network namespace. It rejects samples over 1 MiB, incomplete or malformed 16-counter rows and missing or duplicate loopback rows.
 - Windows reads [GetIfTable2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getiftable2) and releases the table with `FreeMibTable`.
 - The existing hardware summary retains its best-effort behavior.
+
+### Timed samples and controlled configuration
+
+Use the discovery key `networkTrafficSample` for `GET /v1/network/traffic/sample`. It shares the traffic bucket and authorization checks with the raw route.
+
+Each runtime keeps one completed timed sample across callers. Raw GETs do not advance it. No periodic sampler runs.
+
+```json
+{"ok":true,"schemaVersion":"maint.network.traffic.sample.v1","capturedAtUtc":"2026-12-29T08:00:01.000000001Z","probeDurationNs":40000,"ageNs":0,"reused":false,"rxBytes":"1200","txBytes":"3400","state":"delta","intervalNs":1000000000,"rxDeltaBytes":"200","txDeltaBytes":"400"}
+```
+
+| State | Consumer action |
+| --- | --- |
+| `baseline` | Start a series after startup, reconfiguration or a failed native read. |
+| `delta` | Decode octets as decimal integers. Divide byte deltas by `intervalNs / 1e9` for the rate between monotonic read completions. |
+| `gap` | A zero or excessive interval invalidated the delta. Start again with this sample. |
+| `counterDecrease` | At least one total decreased. Discard both deltas. A reset hidden by another interface's growth cannot be detected. |
+
+Only `delta` includes the interval and byte deltas. Ignore repeat observations with `reused=true`. `ageNs` is the age at selection.
+
+`probeDurationNs` measures the native call.
+
+Sampling during a pending timed read can return 503 with `E_NETWORK_TRAFFIC_BUSY`. Back off before retrying.
+
+Preview a `maint_control_plane` patch via an authorized stdio MCP profile with mutation tools exposed. The read-only HTTP profile cannot change configuration.
+
+```json
+{"action":"config.patch","domain":"observability_logs","pointer":"/telemetryDigest/push/traffic","value":{"enabled":true,"max_age_ms":50,"max_interval_ms":30000},"dryRun":true,"approve":false}
+```
+
+Defaults are enabled, no reuse and a 30,000 ms interval ceiling.
+
+The reuse bound is 0–1,000 ms and must be less than the interval ceiling (maximum 300,000 ms).
+
+Disabling the group returns 403 on both routes. Review the effective overlay and diff before requesting approval.
+
+Only a permitted write with `dryRun=false` and `approve=true` can persist changes. Restore prior values through the same flow.
+
+On reconciliation, a traffic-only change preserves the listener and invalidates the history.
+
+OpenMetrics exposes `maint_network_traffic_{reads,failures,reused,decreases}_total`.
+
+Reads and failures cover native attempts on both routes. Reuse and decreases refer to the timed route.
+
+### Log event ordering
+
+Central JSONL and text logs share a UTC timestamp with nine fractional digits. The log reader accepts older millisecond stamps. The host clock determines resolution.
+
+| View | Ordering and retention |
+| --- | --- |
+| `recentWarnErrors` and `/v1/streams/logs` | The newest 25 warnings and errors by event time across scanned files. Equal timestamps prefer the last row read. |
+| `lastByComponent` | The newest event for each component, including late or rotated files. |
+| `warnErrorClusters` | Up to 15 clusters by severity, then latest event time and signature. Counts include matching events outside the recent window. |
+| `opTrace` | Up to 40 matches in scan order. |
+| OTLP logs | `timeUnixNano` carries the event instant as a decimal string. |
+
+JSON and NDJSON consumers use the item's `ts` for event time. The envelope timestamp describes delivery. Escaped JSON messages are decoded before redaction.
 
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 

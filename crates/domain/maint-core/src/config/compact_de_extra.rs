@@ -140,6 +140,7 @@ compact_json_struct!(DigestPushCfg {
     "named_pipe_enabled" => named_pipe_enabled,
     "pipe_name" => pipe_name;
     serde:
+    "traffic" => traffic,
     "webhooks" => webhooks,
     "otlp_export_endpoints" => otlp_export_endpoints,
 });

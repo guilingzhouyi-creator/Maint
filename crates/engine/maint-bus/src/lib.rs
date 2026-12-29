@@ -31,6 +31,7 @@ mod routes_telemetry_types;
 mod routes_traffic;
 mod runtime_worker;
 mod sse;
+mod traffic;
 
 pub use http_io::parse_digest_window_query;
 pub use maint_observe::telemetry_digest::{
@@ -124,6 +125,7 @@ pub struct PushRuntimeState {
     pub(crate) ops_bridge: Option<Arc<dyn McpOpsBridge>>,
     pub(crate) idempotency_cache: Mutex<(VecDeque<String>, FastHashMap<String, IdempotencyEntry>)>,
     pub(crate) rate_limiter: Mutex<TokenBucketLimiter>,
+    pub(crate) traffic: traffic::TrafficMonitor,
     pub(crate) traffic_limiter: Mutex<TokenBucketLimiter>,
 }
 
@@ -208,6 +210,7 @@ impl PushBusRuntime {
             ops_bridge,
             idempotency_cache: Mutex::new((VecDeque::new(), FastHashMap::default())),
             rate_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
+            traffic: crate::traffic::TrafficMonitor::default(),
             traffic_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -230,9 +233,24 @@ impl PushBusRuntime {
         if cfg == &self.last_cfg {
             return;
         }
+        // This policy is read per request. Leave the listener, SSE subscribers
+        // and rate budget intact when no other push settings changed.
+        if self.last_cfg.push.traffic != cfg.push.traffic {
+            let mut candidate = self.last_cfg.clone();
+            candidate.push.traffic = cfg.push.traffic;
+            if &candidate == cfg {
+                if let Ok(mut current) = self.shared.cfg.write() {
+                    self.shared.traffic.invalidate();
+                    current.push.traffic = cfg.push.traffic;
+                    self.last_cfg = candidate;
+                }
+                return;
+            }
+        }
         self.last_cfg = cfg.clone();
         self.stop_worker();
         if let Ok(mut w) = self.shared.cfg.write() {
+            self.shared.traffic.invalidate();
             *w = cfg.clone();
         }
         ensure_token_persisted_if_needed(&self.shared.out_dir, cfg, &self.shared.bearer_token);
