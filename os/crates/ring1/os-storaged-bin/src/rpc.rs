@@ -14,7 +14,9 @@ use os_abi::daemon_portal::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::{MountAccessMode, MountLifetime};
+use os_abi::path_name::MountTargetPath;
 use os_abi::storage_fs_abi::StorageEntryKind;
+use os_svc_storage::CatalogRecoveryState;
 
 use crate::{DiskMediaState, STORAGED_CATALOG_JOURNAL_OBJ_ID, StorageDaemonService};
 
@@ -133,25 +135,34 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 Ok(())
             }),
 
-        // Volume mount preview & commit with 48 B exact-path matching and RW digest verification.
+        // Volume mount preview & commit with strict 48 B path binding and RW digest verification.
         STORAGED_OP_MOUNT_PREVIEW | STORAGED_OP_MOUNT_COMMIT => svc
             .require_active_gen(call.write_gen, false)
             .and_then(|()| {
                 let mut pbuf = [0u8; 48];
                 let n = call.copy_stable_payload(payload, &mut pbuf, call.args[4] as u32)?;
-                let target =
+                let target_str =
                     core::str::from_utf8(&pbuf[..n]).map_err(|_| KernelErrorCode::InvalidField)?;
-                let target_ns = call.args[1].max(1);
+                let parsed_target = MountTargetPath::parse_strict(target_str)?;
+                let target_ns = if call.args[1] != 0 {
+                    call.args[1]
+                } else {
+                    parsed_target.candidate_hash_u64()
+                };
                 let mode = if call.args[2] != 0 {
                     MountAccessMode::ReadWrite
                 } else {
                     MountAccessMode::ReadOnly
                 };
-                let session_id = (call.args[3] as u32).max(1);
+                let session_id = call.args[3] as u32;
+                if session_id == 0 {
+                    return Err(KernelErrorCode::InvalidField);
+                }
                 let rw_approved = (call.args[3] >> 32) != 0;
-                let plan = svc.volumes.preview_mount(
+                let plan = svc.volumes.preview_mount_path(
                     "blk0",
                     target_ns,
+                    &parsed_target,
                     mode,
                     MountLifetime::Session,
                     session_id,
@@ -163,7 +174,6 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                         return Err(KernelErrorCode::StalePolicyEpoch);
                     }
                     let mref = svc.volumes.commit_mount(&plan, rw_approved)?;
-                    svc.volumes.set_mount_target_path(mref.resource_id, target);
                     rep.results = [
                         mref.resource_id,
                         u64::from(svc.volumes.active_mount_count() as u32),
@@ -189,8 +199,12 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 let n = call.copy_stable_payload(payload, &mut pbuf, call.args[3] as u32)?;
                 let target =
                     core::str::from_utf8(&pbuf[..n]).map_err(|_| KernelErrorCode::InvalidField)?;
-                let target_ns = call.args[0].max(1);
-                let session_id = (call.args[1] as u32).max(1);
+                let target_ns = call.args[0];
+                let session_id =
+                    u32::try_from(call.args[1]).map_err(|_| KernelErrorCode::InvalidField)?;
+                if session_id == 0 {
+                    return Err(KernelErrorCode::InvalidField);
+                }
                 let (vol_id, was_rw) = svc
                     .volumes
                     .unmount_by_target_path(target_ns, target, session_id)?;
@@ -225,8 +239,12 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                         return Err(KernelErrorCode::PermissionDenied);
                     }
                     if (call.flags & STORAGED_FLAG_REQUIRE_RW_MOUNT) != 0 {
-                        let vol_id = call.args[2].max(1);
-                        let session_id = call.args[3] as u32;
+                        let vol_id = call.args[2];
+                        let session_id = u32::try_from(call.args[3])
+                            .map_err(|_| KernelErrorCode::InvalidField)?;
+                        if vol_id == 0 || session_id == 0 {
+                            return Err(KernelErrorCode::InvalidField);
+                        }
                         let _ = svc.volumes.verify_rw_mount_active(vol_id, session_id)?;
                     }
                     let Some(b) = blk.as_deref_mut() else {
@@ -234,14 +252,25 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     };
                     let obj_id = call.args[0];
                     if obj_id != 0 {
-                        let mut local = [0u8; 256];
-                        let n =
-                            call.copy_stable_payload(payload, &mut local, call.args[1] as u32)?;
-                        svc.blk_store.put_durable_object(b, obj_id, &local[..n])?;
+                        if obj_id == STORAGED_CATALOG_JOURNAL_OBJ_ID
+                            && !svc.catalog_state.allows_mutation()
+                        {
+                            return Err(KernelErrorCode::PermissionDenied);
+                        }
+                        let n = call.copy_stable_payload(
+                            payload,
+                            &mut svc.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+                            call.args[1] as u32,
+                        )?;
+                        svc.blk_store
+                            .put_streaming_object(b, obj_id, &svc.io_scratch[..n])?;
                         rep.results = [n as u64, svc.blk_store.gen_epoch(), 0, 0];
                     } else {
+                        if !svc.catalog_state.allows_mutation() {
+                            return Err(KernelErrorCode::PermissionDenied);
+                        }
                         let jn = svc.catalog.serialize_journal(&mut svc.io_scratch)?;
-                        svc.blk_store.put_durable_object(
+                        svc.blk_store.put_streaming_object(
                             b,
                             STORAGED_CATALOG_JOURNAL_OBJ_ID,
                             &svc.io_scratch[..jn],
@@ -270,6 +299,9 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     };
                     svc.blk_store.init_zeroed(uuid);
                     svc.blk_store.format_fresh(b)?;
+                    svc.catalog.init_zeroed();
+                    svc.catalog.seed_default_hierarchy(now_tick);
+                    svc.catalog_state = CatalogRecoveryState::FreshSeeded;
                     svc.blk_handle.media_state = DiskMediaState::Recovered;
                     svc.blk_handle.total_sectors = b.geometry().total_sectors;
                     let new_gen = if svc.volumes.find_volume_by_id(vol_id).is_some() {
@@ -292,17 +324,16 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
         STORAGED_OP_SNAPSHOT_CREATE => {
             svc.require_active_gen(call.write_gen, false)
                 .and_then(|()| {
-                    let cur_gen = svc.blk_store.gen_epoch();
-                    if svc.blk_handle.media_state != DiskMediaState::Recovered || cur_gen == 0 {
+                    if svc.blk_handle.media_state != DiskMediaState::Recovered {
                         return Err(KernelErrorCode::PermissionDenied);
                     }
-                    let idx = usize::from(svc.snapshot_count);
-                    if idx >= svc.snapshot_gens.len() {
-                        return Err(KernelErrorCode::QuotaExceeded);
-                    }
-                    svc.snapshot_gens[idx] = cur_gen;
-                    svc.snapshot_count += 1;
-                    rep.results = [(idx + 1) as u64, cur_gen, u64::from(svc.snapshot_count), 0];
+                    let pin = svc.blk_store.create_ro_snapshot()?;
+                    rep.results = [
+                        u64::from(pin.snapshot_id),
+                        pin.pinned_gen_epoch,
+                        svc.blk_store.active_snapshot_count() as u64,
+                        0,
+                    ];
                     Ok(())
                 })
         }
@@ -312,30 +343,30 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
                 Err(KernelErrorCode::InvalidGeneration)
             } else {
-                let sid = call.args[0] as usize;
                 let obj_id = call.args[1];
-                if sid == 0 || sid > usize::from(svc.snapshot_count) || obj_id == 0 {
-                    Err(KernelErrorCode::ResourceNotFound)
-                } else {
-                    let pinned_gen = svc.snapshot_gens[sid - 1];
-                    match blk {
-                        None => Err(KernelErrorCode::ResourceNotFound),
-                        Some(b) => {
-                            let mut tmp = [0u8; 256];
-                            svc.blk_store
-                                .read_verified_object_at_gen(b, obj_id, pinned_gen, &mut tmp)
-                                .map(|n| {
-                                    let _ = write_bytes(payload, 0, &tmp[..n]);
-                                    rep.payload_len = n as u32;
-                                    rep.results = [
-                                        n as u64,
-                                        pinned_gen,
-                                        u64::from(os_abi::codec::crc32c_abi(&tmp[..n])),
-                                        0,
-                                    ];
-                                })
-                        }
-                    }
+                let pin_opt = u32::try_from(call.args[0])
+                    .ok()
+                    .and_then(|sid| svc.blk_store.get_ro_snapshot(sid).map(|p| (sid, p)));
+                match (pin_opt, obj_id, blk) {
+                    (Some((sid, pin)), oid, Some(b)) if oid != 0 => svc
+                        .blk_store
+                        .read_verified_at_snapshot(
+                            b,
+                            sid,
+                            oid,
+                            &mut svc.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+                        )
+                        .map(|n| {
+                            let _ = write_bytes(payload, 0, &svc.io_scratch[..n]);
+                            rep.payload_len = n as u32;
+                            rep.results = [
+                                n as u64,
+                                pin.pinned_gen_epoch,
+                                u64::from(os_abi::codec::crc32c_abi(&svc.io_scratch[..n])),
+                                0,
+                            ];
+                        }),
+                    _ => Err(KernelErrorCode::ResourceNotFound),
                 }
             }
         }
@@ -347,28 +378,31 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
             } else if call.args[0] != 0 {
                 match blk {
                     None => Err(KernelErrorCode::ResourceNotFound),
-                    Some(b) => {
-                        let mut tmp = [0u8; 256];
-                        svc.blk_store
-                            .read_verified_object(b, call.args[0], &mut tmp)
-                            .map(|n| {
-                                let _ = write_bytes(payload, 0, &tmp[..n]);
-                                rep.payload_len = n as u32;
-                                rep.results = [
-                                    n as u64,
-                                    u64::from(os_abi::codec::crc32c_abi(&tmp[..n])),
-                                    svc.blk_store.gen_epoch(),
-                                    u64::from(svc.blk_handle.media_state as u8),
-                                ];
-                            })
-                    }
+                    Some(b) => svc
+                        .blk_store
+                        .read_verified_streaming(
+                            b,
+                            call.args[0],
+                            &mut svc.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+                        )
+                        .map(|n| {
+                            let _ = write_bytes(payload, 0, &svc.io_scratch[..n]);
+                            rep.payload_len = n as u32;
+                            rep.results = [
+                                n as u64,
+                                u64::from(os_abi::codec::crc32c_abi(&svc.io_scratch[..n])),
+                                svc.blk_store.gen_epoch(),
+                                u64::from(svc.blk_handle.media_state as u8),
+                            ];
+                        }),
                 }
             } else {
                 rep.results = [
                     u64::from(svc.blk_handle.media_state as u8),
                     svc.blk_handle.total_sectors,
                     u64::from(svc.last_flush_err),
-                    u64::from(svc.volumes.active_mount_count() as u32),
+                    u64::from(svc.volumes.active_mount_count() as u32)
+                        | (u64::from(svc.catalog_state as u8) << 32),
                 ];
                 Ok(())
             }

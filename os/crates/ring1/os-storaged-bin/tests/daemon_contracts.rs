@@ -16,9 +16,11 @@ use os_abi::daemon_portal::{
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::StorageEntryKind;
 use os_storaged_bin::{
-    DiskMediaState, STORAGED_DEFAULT_POOL_UUID, StorageDaemonDigest, StorageDaemonService,
+    DiskMediaState, STORAGED_CATALOG_JOURNAL_OBJ_ID, STORAGED_DEFAULT_POOL_UUID,
+    StorageDaemonDigest, StorageDaemonService,
 };
-use os_svc_storage::CATALOG_ROOT_ENTRY_ID;
+use os_svc_storage::catalog_journal::CATALOG_JOURNAL_RETIRED_MAGIC;
+use os_svc_storage::{CATALOG_ROOT_ENTRY_ID, CatalogRecoveryState};
 
 struct MockBlockDevice {
     sectors: Vec<[u8; 512]>,
@@ -795,4 +797,210 @@ fn storaged_ro_snapshot_rpc_preserves_pinned_generation_across_overwrites() {
     );
     assert_eq!(rd_live.status, 0);
     assert_eq!(&page3[..v2.len()], v2);
+}
+
+#[test]
+fn storaged_catalog_recovery_distinguishes_clean_legacy_and_corrupt_and_blocks_zero_session() {
+    let mut blk = MockBlockDevice::new(512);
+    let mut page3 = Box::new([0u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
+    let mut svc = Box::new(StorageDaemonService::ZERO);
+
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(DAEMON_OP_ACTIVATE_GEN, 2, 1, [0; 8], 0),
+            &mut page3,
+            Some(&mut blk),
+            1,
+        )
+        .status,
+        0
+    );
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(
+                STORAGED_OP_ATTACH_RECOVER,
+                2,
+                2,
+                [STORAGED_DEFAULT_POOL_UUID, 1, 0, 0, 0, 0, 0, 0],
+                0,
+            ),
+            &mut page3,
+            Some(&mut blk),
+            2,
+        )
+        .status,
+        0
+    );
+    assert_eq!(svc.catalog_state, CatalogRecoveryState::FreshSeeded);
+
+    // 1. Create exact 43 B ASCII + 9-CJK (27 B) UTF-8 entries & persist catalog via MultiExtentPool.
+    let name43 = "a".repeat(43);
+    let name_cjk = "\u{4E2D}".repeat(9);
+    for (seq, nm) in [(3u32, name43.as_bytes()), (4u32, name_cjk.as_bytes())] {
+        let _ = write_bytes(&mut *page3, 0, nm);
+        let rep = svc.handle_portal_call(
+            &make_call(
+                STORAGED_OP_CREATE_ENTRY,
+                2,
+                seq,
+                [
+                    CATALOG_ROOT_ENTRY_ID,
+                    1,
+                    128,
+                    u64::from(crc32c_abi(nm)),
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                nm.len(),
+            ),
+            &mut page3,
+            Some(&mut blk),
+            u64::from(seq),
+        );
+        assert_eq!(rep.status, 0);
+    }
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(STORAGED_OP_PERSIST_JOURNAL, 2, 5, [0; 8], 0),
+            &mut page3,
+            Some(&mut blk),
+            5,
+        )
+        .status,
+        0
+    );
+
+    // Cold reboot recovers RecoveredClean with exact 43 B & 27 B UTF-8 names intact.
+    let mut rebooted = Box::new(StorageDaemonService::ZERO);
+    assert_eq!(
+        rebooted
+            .handle_portal_call(
+                &make_call(DAEMON_OP_ACTIVATE_GEN, 2, 1, [0; 8], 0),
+                &mut page3,
+                Some(&mut blk),
+                10,
+            )
+            .status,
+        0
+    );
+    assert_eq!(
+        rebooted
+            .handle_portal_call(
+                &make_call(
+                    STORAGED_OP_ATTACH_RECOVER,
+                    2,
+                    2,
+                    [STORAGED_DEFAULT_POOL_UUID, 0, 0, 0, 0, 0, 0, 0],
+                    0,
+                ),
+                &mut page3,
+                Some(&mut blk),
+                11,
+            )
+            .status,
+        0
+    );
+    assert_eq!(rebooted.catalog_state, CatalogRecoveryState::RecoveredClean);
+    assert!(
+        rebooted
+            .catalog
+            .find_child_id_by_name(CATALOG_ROOT_ENTRY_ID, &name43)
+            .is_some()
+    );
+    assert!(
+        rebooted
+            .catalog
+            .find_child_id_by_name(CATALOG_ROOT_ENTRY_ID, &name_cjk)
+            .is_some()
+    );
+
+    // 2. Zero session_id / over-wide session_id / zero vol_id strictly rejected on RW-guarded write.
+    let pay = b"ZERO_SESS_BLOCK";
+    let _ = write_bytes(&mut *page3, 0, pay);
+    for (seq, vid, sid) in [
+        (3u32, 1u64, 0u64),
+        (4u32, 0u64, 7u64),
+        (5u32, 1u64, (1u64 << 32) | 7),
+    ] {
+        let mut c = make_call(
+            STORAGED_OP_PERSIST_JOURNAL,
+            2,
+            seq,
+            [0x7001, u64::from(crc32c_abi(pay)), vid, sid, 0, 0, 0, 0],
+            pay.len(),
+        );
+        c.flags = STORAGED_FLAG_REQUIRE_RW_MOUNT;
+        let r = rebooted.handle_portal_call(&c.seal(), &mut page3, Some(&mut blk), u64::from(seq));
+        assert_eq!(r.status, KernelErrorCode::InvalidField.as_u16());
+    }
+
+    // 3. Retired GCJ1 catalog object triggers UnsupportedFormat (read-only) and blocks writes.
+    let mut retired_blob = [0u8; 64];
+    retired_blob[0..4].copy_from_slice(&CATALOG_JOURNAL_RETIRED_MAGIC.to_le_bytes());
+    let _ = write_bytes(&mut *page3, 0, &retired_blob);
+    assert_eq!(
+        rebooted
+            .handle_portal_call(
+                &make_call(
+                    STORAGED_OP_PERSIST_JOURNAL,
+                    2,
+                    6,
+                    [
+                        STORAGED_CATALOG_JOURNAL_OBJ_ID,
+                        u64::from(crc32c_abi(&retired_blob)),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    retired_blob.len(),
+                ),
+                &mut page3,
+                Some(&mut blk),
+                12,
+            )
+            .status,
+        0
+    );
+    let mut leg_svc = Box::new(StorageDaemonService::ZERO);
+    let _ = leg_svc.handle_portal_call(
+        &make_call(DAEMON_OP_ACTIVATE_GEN, 2, 1, [0; 8], 0),
+        &mut page3,
+        Some(&mut blk),
+        20,
+    );
+    let att_leg = leg_svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_ATTACH_RECOVER,
+            2,
+            2,
+            [STORAGED_DEFAULT_POOL_UUID, 1, 0, 0, 0, 0, 0, 0],
+            0,
+        ),
+        &mut page3,
+        Some(&mut blk),
+        21,
+    );
+    assert_eq!(att_leg.results[0], DiskMediaState::Recovered as u64);
+    assert_eq!(
+        leg_svc.catalog_state,
+        CatalogRecoveryState::UnsupportedFormat
+    );
+    let w_before = blk.write_count;
+    assert_eq!(
+        leg_svc
+            .handle_portal_call(
+                &make_call(STORAGED_OP_PERSIST_JOURNAL, 2, 3, [0; 8], 0),
+                &mut page3,
+                Some(&mut blk),
+                22,
+            )
+            .status,
+        KernelErrorCode::PermissionDenied.as_u16()
+    );
+    assert_eq!(blk.write_count, w_before);
 }

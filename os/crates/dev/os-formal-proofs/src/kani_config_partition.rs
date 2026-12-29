@@ -3,12 +3,44 @@
 //! 2. Partitioned compositor L2 modal dismissal exposing ALL lower layers + Render Buffer GC conservation
 
 use os_abi::display_abi::DirtyRect;
+use os_abi::error::KernelErrorCode;
+use os_abi::path_name::{ENTRY_NAME_MAX_BYTES, validate_entry_name_bytes};
 use os_abi::ports::{CompositorPartitionPort, ExposedPartitionDamage, RenderBufferGcPort};
+use os_abi::storage_fs_abi::StorageEntryKind;
 use os_abi::sys_config::{
     OSCFG_DEFAULT_MAX_WINDOWS, OSCFG_MAX_MEM_SAMPLE_TICKS, OSCFG_MAX_T2_TTL_SECS,
     OsSystemConfigBlob, PLATFORM_FLAG_DEFAULT,
 };
+use os_abi::utf8::{contains_forbidden_control_or_bidi, is_valid_utf8_bytes};
 use os_svc_compositor::{CompositorPartitionTable, DynamicCompositorAssembler, PartitionKind};
+use os_svc_storage::catalog_journal::{
+    CATALOG_JOURNAL_HDR_BYTES, CATALOG_JOURNAL_MAX_BYTES, CATALOG_JOURNAL_RETIRED_MAGIC,
+};
+use os_svc_storage::{CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex};
+
+fn stub_catalog_crc32c(bytes: &[u8]) -> u32 {
+    let mut h = bytes.len() as u32;
+    if let Some(&b0) = bytes.first() {
+        h ^= u32::from(b0);
+    }
+    if let Some(&last) = bytes.last() {
+        h = h.rotate_left(5) ^ u32::from(last);
+    }
+    h
+}
+
+fn stub_validate_entry_name_bytes(bytes: &[u8]) -> Result<(), KernelErrorCode> {
+    if bytes.is_empty() {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    if bytes.len() > ENTRY_NAME_MAX_BYTES {
+        return Err(KernelErrorCode::InvalidLength);
+    }
+    if bytes[0] == b'/' {
+        return Err(KernelErrorCode::InvalidUri);
+    }
+    Ok(())
+}
 
 #[kani::proof]
 #[kani::unwind(130)]
@@ -142,4 +174,126 @@ fn proof_partitioned_compositor_l2_dismiss_exposes_all_lower_layers() {
     assert_eq!(st.active_surface_pages, 0);
     assert_eq!(st.surface_pages_reclaimed, u32::from(surf_pg) * 2);
     assert_eq!(st.gc_cycles, 2);
+}
+
+#[kani::proof]
+#[kani::unwind(48)]
+// ALLOW_REASON: structural catalog journal roundtrip and failure-atomicity proof stubs CRC32C table loop with stub_catalog_crc32c; exact Castagnoli CRC32C parity is verified by unit golden vectors.
+#[kani::stub(os_abi::codec::crc32c_abi, stub_catalog_crc32c)]
+// ALLOW_REASON: full symbolic UTF-8/Bidi/separator validation is proved separately in proof_entry_name_bytes_utf8_and_bidi_bounds so 43-byte journal framing stays linear in CBMC.
+#[kani::stub(
+    os_abi::path_name::validate_entry_name_bytes,
+    stub_validate_entry_name_bytes
+)]
+fn proof_catalog_journal_lossless_and_failure_atomic() {
+    let mut src = CatalogTreeIndex::<4>::ZERO;
+    src.init_zeroed();
+    let long43 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let eid = match src.create_entry(
+        CATALOG_ROOT_ENTRY_ID,
+        long43,
+        StorageEntryKind::Object,
+        1,
+        42,
+        4096,
+        1,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!(),
+    };
+    let mut buf = [0u8; 256];
+    let n = match src.serialize_journal(&mut buf) {
+        Ok(n) => n,
+        Err(_) => unreachable!(),
+    };
+    assert!(n > CATALOG_JOURNAL_HDR_BYTES && n <= CATALOG_JOURNAL_MAX_BYTES);
+
+    // 1. Valid lossless roundtrip preserves the exact 43-byte name without truncation.
+    let mut dst_ok = CatalogTreeIndex::<4>::ZERO;
+    dst_ok.init_zeroed();
+    assert_eq!(dst_ok.deserialize_journal(&buf[..n]), Ok(2));
+    assert_eq!(dst_ok.catalog_epoch(), src.catalog_epoch());
+    let recovered = match dst_ok.stat_entry(eid) {
+        Some(e) => e,
+        None => unreachable!(),
+    };
+    assert_eq!(recovered.name_len, 43);
+    let expected_bytes = long43.as_bytes();
+    for i in 0..43 {
+        assert_eq!(recovered.name[i], expected_bytes[i]);
+    }
+
+    // 2. Symbolic header tamper (retired GCJ1, unknown flags, bad version, bad CRC) ALWAYS
+    //    fails closed and leaves destination tree completely untouched.
+    let mut dst = CatalogTreeIndex::<4>::ZERO;
+    dst.init_zeroed();
+    let keep_id = match dst.create_entry(
+        CATALOG_ROOT_ENTRY_ID,
+        "keep",
+        StorageEntryKind::Object,
+        1,
+        1,
+        4096,
+        1,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!(),
+    };
+    let keep_epoch = dst.catalog_epoch();
+    let mut tampered = buf;
+    let mode: u8 = kani::any();
+    kani::assume(mode < 4);
+    match mode {
+        0 => tampered[0..4].copy_from_slice(&CATALOG_JOURNAL_RETIRED_MAGIC.to_le_bytes()),
+        1 => tampered[6] = 1,
+        2 => tampered[4] = 9,
+        _ => tampered[28] ^= 0xFF,
+    }
+    let err = dst.deserialize_journal(&tampered[..n]);
+    assert!(err.is_err());
+    if mode == 0 {
+        assert_eq!(err, Err(KernelErrorCode::UnsupportedVersion));
+    }
+    assert_eq!(dst.catalog_epoch(), keep_epoch);
+    assert_eq!(dst.live_count(), 2);
+    assert!(dst.stat_entry(keep_id).is_some());
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_entry_name_bytes_utf8_and_bidi_bounds() {
+    let raw: [u8; 6] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let slice = &raw[..len];
+    let res = validate_entry_name_bytes(slice);
+    if len == 0 {
+        assert_eq!(res, Err(KernelErrorCode::InvalidField));
+    } else if !is_valid_utf8_bytes(slice) {
+        assert_eq!(res, Err(KernelErrorCode::InvalidField));
+    } else if slice == b"." || slice == b".." || contains_forbidden_control_or_bidi(slice) {
+        assert_eq!(res, Err(KernelErrorCode::InvalidUri));
+    }
+    if res.is_ok() {
+        assert!(is_valid_utf8_bytes(slice));
+        assert!(!contains_forbidden_control_or_bidi(slice));
+        for &b in slice {
+            assert!(b != b'/' && b != b'\\' && b != b':');
+        }
+    }
+    // Over-limit (> 43 B), invalid UTF-8 surrogate, and Bidi override MUST fail closed.
+    let over44 = [b'x'; ENTRY_NAME_MAX_BYTES + 1];
+    assert_eq!(
+        validate_entry_name_bytes(&over44),
+        Err(KernelErrorCode::InvalidLength)
+    );
+    assert_eq!(
+        validate_entry_name_bytes(&[0xED, 0xA0, 0x80]),
+        Err(KernelErrorCode::InvalidField)
+    );
+    assert_eq!(
+        validate_entry_name_bytes(&[b'a', 0xE2, 0x80, 0xAE, b'b']),
+        Err(KernelErrorCode::InvalidUri)
+    );
+    assert!(validate_entry_name_bytes("文档".as_bytes()).is_ok());
 }

@@ -279,7 +279,7 @@ pub use page_grant::{PageGrantDesc, UntypedDesc};
 pub use passthrough_abi::{DmaWindowTable, DriverPassthroughGrant, PassthroughMode};
 pub use path_name::{
     ENTRY_NAME_MAX_BYTES, MOUNT_TARGET_PATH_MAX_BYTES, MountTargetPath, VOLUME_ALIAS_MAX_BYTES,
-    VolumeAlias, validate_entry_name_strict,
+    VolumeAlias, validate_entry_name_bytes, validate_entry_name_strict,
 };
 pub use pipe_stage_abi::{MAX_SELECT_COLS, PipeStageList, PipeStageSpec};
 pub use pipeline_abi::{PipeCmpOp, PipeStageOpKind, UserJobState, UserSessionScope};
@@ -388,6 +388,6 @@ pub use uri::{
 pub use utf8::{
     BoundedStrWriter, contains_ascii_ci, contains_forbidden_control_or_bidi, copy_bytes_at,
     copy_fixed_utf8, copy_utf8_at, floor_char_boundary, is_ascii_swar,
-    is_forbidden_control_or_bidi_char, sanitize_display_utf8, str_from_fixed, trim_nul_swar,
-    try_copy_fixed_utf8, try_str_from_fixed,
+    is_forbidden_control_or_bidi_char, is_valid_utf8_bytes, sanitize_display_utf8, str_from_fixed,
+    trim_nul_swar, try_copy_fixed_utf8, try_str_from_fixed,
 };

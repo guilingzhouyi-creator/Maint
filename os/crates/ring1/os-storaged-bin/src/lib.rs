@@ -20,8 +20,9 @@ use os_abi::daemon_portal::{
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageEntryKind};
 use os_svc_storage::{
-    BlockPoolStore, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, GrowthPurposeKind, MemoryVolumeTable,
-    StorageGrowthLedger, probe_partition_table, validate_entry_name,
+    CATALOG_JOURNAL_MAX_BYTES, CATALOG_ROOT_ENTRY_ID, CatalogRecoveryState, CatalogTreeIndex,
+    GrowthPurposeKind, MemoryVolumeTable, MultiExtentPool, StorageGrowthLedger,
+    probe_partition_table, validate_entry_name,
 };
 use os_user_rt::{
     DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_wait_notify, user_monotonic_ticks,
@@ -31,7 +32,7 @@ pub use blk_port::{DiskMediaState, StoragedBlkHandle, StoragedBlkPort};
 
 /// Default pool UUID for isolated `STORAGED.ELF` cold-start initialization.
 pub const STORAGED_DEFAULT_POOL_UUID: u64 = 0x4741_5445_4F53_5132;
-/// Reserved CoW object ID for the CRC32C-sealed `< 4 KiB` catalog journal.
+/// Reserved CoW object ID for the lossless CRC32C-sealed `<= 8 KiB` catalog journal.
 pub const STORAGED_CATALOG_JOURNAL_OBJ_ID: u64 = 0x4341_544C_0000_0001;
 /// Base CoW object ID for user catalog objects (`USER_OBJ_ID_BASE | entry_id`).
 pub const STORAGED_USER_OBJ_ID_BASE: u64 = 0x4F42_4A31_0000_0000;
@@ -94,9 +95,10 @@ impl StorageDaemonDigest {
 /// Zero-`.data`, zero-heap Ring 1 Storage Daemon state hosted in `SHT_NOBITS` `.bss`.
 pub struct StorageDaemonService {
     pub blk_handle: StoragedBlkHandle,
-    pub blk_store: BlockPoolStore<16>,
+    pub blk_store: MultiExtentPool<32>,
     pub volumes: MemoryVolumeTable<8, 16>,
     pub catalog: CatalogTreeIndex<64>,
+    pub catalog_state: CatalogRecoveryState,
     pub growth_ledger: StorageGrowthLedger<8>,
     pub partitions: [PartitionDesc; 8],
     pub partition_count: u8,
@@ -108,18 +110,17 @@ pub struct StorageDaemonService {
     pub last_flush_err: u16,
     pub service_ticks: u64,
     pub initialized: bool,
-    pub snapshot_gens: [u64; 8],
-    pub snapshot_count: u8,
-    pub(crate) io_scratch: [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+    pub(crate) io_scratch: [u8; CATALOG_JOURNAL_MAX_BYTES],
 }
 
 impl StorageDaemonService {
     /// All-zero sentinel guaranteeing `0 B` ELF `.data` (`SHT_NOBITS` `.bss`).
     pub const ZERO: Self = Self {
         blk_handle: StoragedBlkHandle::ZERO,
-        blk_store: BlockPoolStore::ZERO,
+        blk_store: MultiExtentPool::ZERO,
         volumes: MemoryVolumeTable::ZERO,
         catalog: CatalogTreeIndex::ZERO,
+        catalog_state: CatalogRecoveryState::Uninitialized,
         growth_ledger: StorageGrowthLedger::ZERO,
         partitions: [PartitionDesc::ZERO; 8],
         partition_count: 0,
@@ -131,9 +132,7 @@ impl StorageDaemonService {
         last_flush_err: 0,
         service_ticks: 0,
         initialized: false,
-        snapshot_gens: [0; 8],
-        snapshot_count: 0,
-        io_scratch: [0; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+        io_scratch: [0; CATALOG_JOURNAL_MAX_BYTES],
     };
 
     /// Initialize an all-zero `.bss` storage daemon in-place and seed the hierarchical catalog root.
@@ -143,6 +142,7 @@ impl StorageDaemonService {
         self.volumes.init_zeroed();
         self.catalog.init_zeroed();
         self.catalog.seed_default_hierarchy(1);
+        self.catalog_state = CatalogRecoveryState::FreshSeeded;
         self.initialized = true;
     }
 
@@ -190,17 +190,30 @@ impl StorageDaemonService {
         let media_state = match self.blk_store.recover_from_disk(blk) {
             Ok(rep) => {
                 recovered_records = rep.recovered_records as u64;
-                if let Ok(jn) = self.blk_store.read_verified_object(
+                self.catalog_state = match self.blk_store.read_verified_streaming(
                     blk,
                     STORAGED_CATALOG_JOURNAL_OBJ_ID,
                     &mut self.io_scratch,
-                ) && let Some(s) = self.io_scratch.get(..jn)
-                {
-                    let _ = self.catalog.deserialize_journal(s);
-                }
+                ) {
+                    Ok(jn) => match self.io_scratch.get(..jn) {
+                        Some(raw) => match self.catalog.deserialize_journal(raw) {
+                            Ok(_) => CatalogRecoveryState::RecoveredClean,
+                            Err(KernelErrorCode::UnsupportedVersion) => {
+                                CatalogRecoveryState::UnsupportedFormat
+                            }
+                            Err(_) => CatalogRecoveryState::CorruptReadOnly,
+                        },
+                        None => CatalogRecoveryState::CorruptReadOnly,
+                    },
+                    Err(KernelErrorCode::ResourceNotFound) => CatalogRecoveryState::FreshSeeded,
+                    Err(_) => CatalogRecoveryState::CorruptReadOnly,
+                };
                 DiskMediaState::Recovered
             }
-            Err(KernelErrorCode::OwnerMismatch) => DiskMediaState::ForeignPool,
+            Err(KernelErrorCode::OwnerMismatch) => {
+                self.catalog_state = CatalogRecoveryState::Uninitialized;
+                DiskMediaState::ForeignPool
+            }
             Err(KernelErrorCode::InvalidMagic | KernelErrorCode::InternalCorruption) => {
                 let mut buf = [0u8; BLK_SECTOR_BYTES];
                 let blank = [0u64, 1, 8].into_iter().all(|lba| {
@@ -209,15 +222,23 @@ impl StorageDaemonService {
                 if blank {
                     if allow_format_blank {
                         self.blk_store.format_fresh(blk)?;
+                        self.catalog.init_zeroed();
+                        self.catalog.seed_default_hierarchy(1);
+                        self.catalog_state = CatalogRecoveryState::FreshSeeded;
                         DiskMediaState::Recovered
                     } else {
+                        self.catalog_state = CatalogRecoveryState::Uninitialized;
                         DiskMediaState::BlankUninitialized
                     }
                 } else {
+                    self.catalog_state = CatalogRecoveryState::CorruptReadOnly;
                     DiskMediaState::CorruptOrIoError
                 }
             }
-            Err(_) => DiskMediaState::CorruptOrIoError,
+            Err(_) => {
+                self.catalog_state = CatalogRecoveryState::CorruptReadOnly;
+                DiskMediaState::CorruptOrIoError
+            }
         };
         self.blk_handle.media_state = media_state;
         self.blk_handle.total_sectors = geom.total_sectors;
@@ -241,6 +262,9 @@ impl StorageDaemonService {
         logical_bytes: u64,
         now_tick: u64,
     ) -> Result<u64, KernelErrorCode> {
+        if !self.catalog_state.allows_mutation() {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
         validate_entry_name(name)?;
         let eid = self.catalog.create_entry(
             parent_id.max(CATALOG_ROOT_ENTRY_ID),

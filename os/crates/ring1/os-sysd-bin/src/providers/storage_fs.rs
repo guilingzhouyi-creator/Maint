@@ -30,9 +30,11 @@ fn push_catalog_row(
     bytes: u64,
     ver: u64,
 ) {
+    let (name_cell, altered) = os_abi::idl::IdlCell::from_display_sanitized(name);
     if let Some(mut w) = out.begin_row() {
-        w.u64(id).str(kind).str(name).bytes(bytes).u64(ver);
+        w.u64(id).str(kind).cell(name_cell).bytes(bytes).u64(ver);
     }
+    out.truncated |= altered;
 }
 
 fn read_arg_id_or_root(wire_args: &[u8]) -> Result<u64, KernelErrorCode> {
@@ -138,7 +140,7 @@ pub(crate) fn handle_storage_fs_query(
                     e.version,
                 );
             }
-            out.truncated = cur.has_more != 0;
+            out.truncated |= cur.has_more != 0;
             Ok(true)
         }
         OP_STORAGE_READ => handle_storage_object_read(storage, ctx, out),
@@ -227,9 +229,9 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
                     None => StorageEntryKind::Collection,
                 };
                 let purpose = read_arg_u64_or(ctx.wire_args, 4, 1)?.min(u64::from(u16::MAX)) as u16;
-                os_svc_storage::validate_entry_name(entry_name)?;
                 let preview = ctx.is_preview();
                 if preview {
+                    os_svc_storage::validate_entry_name(entry_name)?;
                     w.s("storage.collection.create PREVIEW: ");
                 } else {
                     let eid = self.storage.catalog.create_entry(

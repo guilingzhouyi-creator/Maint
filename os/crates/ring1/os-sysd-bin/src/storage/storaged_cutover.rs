@@ -165,6 +165,8 @@ impl SysdRuntimeState {
         if let Ok(st) = self.storaged_simple(STORAGED_OP_STAT_MEDIA, g, &[0])
             && st[1] > 0
         {
+            self.storage.catalog_state =
+                os_svc_storage::CatalogRecoveryState::from_u8((st[3] >> 32) as u8);
             let cap_4k = st[1] / 8;
             if let Ok(dg) = self.storaged_simple(STORAGED_OP_QUERY_DIGEST, g, &[]) {
                 self.storage.sync_online_blk0(cap_4k, dg[1], dg[0]);
@@ -248,11 +250,19 @@ impl SysdRuntimeState {
         let op = self.storage.pending_op;
         self.storage.pending_op = PendingBlkOp::None;
         match op {
-            PendingBlkOp::None | PendingBlkOp::PersistCatalogJournal => {}
-            PendingBlkOp::FlushBlk0 => {
-                let res = if self.storaged_cutover.is_active_new_writer() {
+            PendingBlkOp::None => {}
+            PendingBlkOp::PersistCatalogJournal | PendingBlkOp::FlushBlk0 => {
+                let is_cat = matches!(op, PendingBlkOp::PersistCatalogJournal);
+                let res = if is_cat && !self.storage.catalog_state.allows_mutation() {
+                    Err(KernelErrorCode::PermissionDenied)
+                } else if self.storaged_cutover.is_active_new_writer() {
                     let g = self.storaged_cutover.new_write_gen;
-                    self.storaged_simple(STORAGED_OP_FLUSH_SYNC, g, &[])
+                    let (rpc_op, args): (u16, &[u64]) = if is_cat {
+                        (STORAGED_OP_PERSIST_JOURNAL, &[0])
+                    } else {
+                        (STORAGED_OP_FLUSH_SYNC, &[])
+                    };
+                    self.storaged_simple(rpc_op, g, args)
                         .map(|_| ())
                         .map_err(|_| KernelErrorCode::InternalCorruption)
                 } else {
@@ -298,12 +308,12 @@ impl SysdRuntimeState {
 
     #[cfg(feature = "dev-mode")]
     #[cfg_attr(target_os = "none", inline(never))]
-    fn storaged_m9_status(&mut self, op_fl_wg: u64, args: &[u64], pay: &[u8]) -> u16 {
+    fn storaged_m9_status(&mut self, write_gen: u32, op_fl: u32, args: &[u64], pay: &[u8]) -> u16 {
         match self.rpc_daemon_flags(
             DAEMON_SERVICE_STORAGED,
-            op_fl_wg as u16,
-            (op_fl_wg >> 16) as u8,
-            (op_fl_wg >> 32) as u32,
+            op_fl as u16,
+            (op_fl >> 16) as u8,
+            write_gen,
             args,
             pay,
             None,
@@ -326,20 +336,60 @@ impl SysdRuntimeState {
     ) {
         use os_abi::codec::crc32c_abi;
         use os_abi::daemon_portal::{
-            STORAGED_FLAG_REQUIRE_RW_MOUNT, STORAGED_OP_MOUNT_COMMIT, STORAGED_OP_MOUNT_PREVIEW,
-            STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_UNMOUNT,
+            STORAGED_FLAG_REQUIRE_RW_MOUNT, STORAGED_OP_CREATE_ENTRY, STORAGED_OP_MOUNT_COMMIT,
+            STORAGED_OP_MOUNT_PREVIEW, STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_UNMOUNT,
         };
         use os_abi::error::KernelErrorCode;
+        use os_svc_storage::CATALOG_ROOT_ENTRY_ID;
 
         const SENTINEL_ID: u64 = 0x2029;
         const SENTINEL: &[u8] = b"GATEOS_M2_SD_V1";
+        const NAME43: &[u8] = b"a234567890123456789012345678901234567890123";
+        const NAME_CJK: &[u8] =
+            "\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}".as_bytes();
         const RO_PATH: &[u8] = b"/mnt/ro";
         const BAD_PATH: &[u8] = b"/mnt/rx";
+        const TRAV_PATH: &[u8] = b"/mnt/../bad";
         const RO_CRC: u64 = crc32c_abi(RO_PATH) as u64;
         const BAD_CRC: u64 = crc32c_abi(BAD_PATH) as u64;
+        const TRAV_CRC: u64 = crc32c_abi(TRAV_PATH) as u64;
         const SENTINEL_CRC: u64 = crc32c_abi(SENTINEL) as u64;
+        const NAME43_CRC: u64 = crc32c_abi(NAME43) as u64;
+        const NAME_CJK_CRC: u64 = crc32c_abi(NAME_CJK) as u64;
+        const C43: [u64; 4] = [CATALOG_ROOT_ENTRY_ID, 1, 64, NAME43_CRC];
+        const CCJK: [u64; 4] = [CATALOG_ROOT_ENTRY_ID, 1, 64, NAME_CJK_CRC];
+        const RW_PERSIST_OP: u32 =
+            (STORAGED_FLAG_REQUIRE_RW_MOUNT as u32) << 16 | (STORAGED_OP_PERSIST_JOURNAL as u32);
+        const STATIC_CHECKS: [(u32, [u32; 5], &[u8], u16); 6] = [
+            (STORAGED_OP_PERSIST_JOURNAL as u32, [0, 0, 0, 0, 0], &[], 0),
+            (STORAGED_OP_FLUSH_SYNC as u32, [0, 0, 0, 0, 0], &[], 0),
+            (
+                STORAGED_OP_MOUNT_PREVIEW as u32,
+                [1, 101, 0, 1, TRAV_CRC as u32],
+                TRAV_PATH,
+                KernelErrorCode::InvalidUri.as_u16(),
+            ),
+            (
+                RW_PERSIST_OP,
+                [SENTINEL_ID as u32, SENTINEL_CRC as u32, 1, 0, 0],
+                SENTINEL,
+                KernelErrorCode::InvalidField.as_u16(),
+            ),
+            (
+                RW_PERSIST_OP,
+                [SENTINEL_ID as u32, SENTINEL_CRC as u32, 1, 1, 0],
+                SENTINEL,
+                KernelErrorCode::PermissionDenied.as_u16(),
+            ),
+            (
+                STORAGED_OP_UNMOUNT as u32,
+                [100, 1, 0, BAD_CRC as u32, 0],
+                BAD_PATH,
+                KernelErrorCode::ResourceNotFound.as_u16(),
+            ),
+        ];
         let mut rbuf = [0u8; 64];
-        let (code, io_ok) = if media_state == DiskMediaState::BlankUninitialized as u8 {
+        let (code, mut ok) = if media_state == DiskMediaState::BlankUninitialized as u8 {
             let mut cfg_blob = self.config.settings;
             cfg_blob.settings_epoch = 7;
             let cfg_raw = cfg_blob.encode_bytes();
@@ -353,15 +403,17 @@ impl SysdRuntimeState {
                 && self.storaged_persist_object(SENTINEL_ID, SENTINEL).is_ok()
                 && self
                     .storaged_persist_object(SYSTEM_SETTINGS_OBJ_ID, &cfg_raw)
-                    .is_ok()
-                && self
-                    .storaged_simple(STORAGED_OP_FLUSH_SYNC, write_gen, &[])
                     .is_ok();
             (TRACE_CODE_STORAGED_PERSIST_OK, ok)
         } else if media_state == DiskMediaState::Recovered as u8 {
             (TRACE_CODE_STORAGED_REBOOT_RECOVER_OK, true)
         } else {
             return;
+        };
+        let exp_cat = if code == TRACE_CODE_STORAGED_PERSIST_OK {
+            0
+        } else {
+            KernelErrorCode::ProviderConflict.as_u16()
         };
         let mut mnt = [1u64, 100, 0, 1, RO_CRC, 0];
         let digest = self
@@ -375,68 +427,67 @@ impl SysdRuntimeState {
             )
             .ok()
             .map_or(0, |(r, _)| r[2]);
-        let set_ok = self
-            .read_storaged_settings()
-            .is_some_and(|b| b.settings_epoch == 7);
-        let audit_ok = self
-            .record_audit_critical_to_logd(
-                os_abi::ports::LogSeverity::Warn,
-                os_abi::constants::DOMAIN_STORAGE,
-                0,
-                0xD00D,
-                u64::from(pid),
-                u64::from(write_gen),
-                1,
-            )
-            .is_ok_and(|ack| ack >= 1);
-        let wg_hi = u64::from(write_gen) << 32;
-        let mnt_bad = [1u64, 100, 0, 1, RO_CRC, digest ^ 1];
-        mnt[5] = digest;
-        let ro_put = [SENTINEL_ID, SENTINEL_CRC, 1, 1];
-        let um_bad = [100u64, 1, 0, BAD_CRC];
-        let um_ok = [100u64, 1, 0, RO_CRC];
-        let checks: [(u64, &[u64], &[u8], u16); 5] = [
-            (
-                wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT),
-                &mnt_bad,
-                RO_PATH,
-                KernelErrorCode::StalePolicyEpoch.as_u16(),
-            ),
-            (
-                wg_hi | u64::from(STORAGED_OP_MOUNT_COMMIT),
-                &mnt,
-                RO_PATH,
-                0,
-            ),
-            (
-                wg_hi
-                    | (u64::from(STORAGED_FLAG_REQUIRE_RW_MOUNT) << 16)
-                    | u64::from(STORAGED_OP_PERSIST_JOURNAL),
-                &ro_put,
-                SENTINEL,
-                KernelErrorCode::PermissionDenied.as_u16(),
-            ),
-            (
-                wg_hi | u64::from(STORAGED_OP_UNMOUNT),
-                &um_bad,
-                BAD_PATH,
-                KernelErrorCode::ResourceNotFound.as_u16(),
-            ),
-            (wg_hi | u64::from(STORAGED_OP_UNMOUNT), &um_ok, RO_PATH, 0),
-        ];
-        let mut ok = io_ok
-            && set_ok
-            && audit_ok
+        ok = ok
             && digest != 0
             && self
+                .read_storaged_settings()
+                .is_some_and(|b| b.settings_epoch == 7)
+            && self
+                .record_audit_critical_to_logd(
+                    os_abi::ports::LogSeverity::Warn,
+                    os_abi::constants::DOMAIN_STORAGE,
+                    0,
+                    0xD00D,
+                    u64::from(pid),
+                    u64::from(write_gen),
+                    1,
+                )
+                .is_ok_and(|ack| ack >= 1)
+            && self
                 .storaged_read_object(SENTINEL_ID, &mut rbuf)
-                .is_some_and(|n| n == SENTINEL.len() && &rbuf[..n] == SENTINEL);
-        let mut ci = 0usize;
-        while ok && ci < checks.len() {
-            let (op_fl, args, pay, exp) = checks[ci];
-            ok = self.storaged_m9_status(op_fl, args, pay) == exp;
-            ci += 1;
+                .is_some_and(|n| n == SENTINEL.len() && &rbuf[..n] == SENTINEL)
+            && self.storaged_m9_status(
+                write_gen,
+                u32::from(STORAGED_OP_CREATE_ENTRY),
+                &C43,
+                NAME43,
+            ) == exp_cat
+            && self.storaged_m9_status(
+                write_gen,
+                u32::from(STORAGED_OP_CREATE_ENTRY),
+                &CCJK,
+                NAME_CJK,
+            ) == exp_cat;
+        mnt[5] = digest ^ 1;
+        ok = ok
+            && self.storaged_m9_status(
+                write_gen,
+                u32::from(STORAGED_OP_MOUNT_COMMIT),
+                &mnt,
+                RO_PATH,
+            ) == KernelErrorCode::StalePolicyEpoch.as_u16();
+        mnt[5] = digest;
+        ok = ok
+            && self.storaged_m9_status(
+                write_gen,
+                u32::from(STORAGED_OP_MOUNT_COMMIT),
+                &mnt,
+                RO_PATH,
+            ) == 0;
+        for &(op_fl, a32, pay, exp) in &STATIC_CHECKS {
+            let a64 = [
+                u64::from(a32[0]),
+                u64::from(a32[1]),
+                u64::from(a32[2]),
+                u64::from(a32[3]),
+                u64::from(a32[4]),
+            ];
+            ok = ok && self.storaged_m9_status(write_gen, op_fl, &a64, pay) == exp;
         }
+        let um_ok = [100u64, 1, 0, RO_CRC];
+        ok = ok
+            && self.storaged_m9_status(write_gen, u32::from(STORAGED_OP_UNMOUNT), &um_ok, RO_PATH)
+                == 0;
         if ok {
             self.emit_daemon_trace(
                 pid,

@@ -340,10 +340,12 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
     assert!(!typed.notice_str().contains("flushed)"));
 
     // RW mount -> RW unmount MUST queue FlushBlk0 and honestly report `flush queued)`.
-    let rw_ns_id = u64::from(os_abi::codec::crc32c_abi(b"/rw_honest")).max(1);
-    let rw_plan = state.volumes.preview_mount(
+    let rw_target = os_abi::path_name::MountTargetPath::parse_strict("/rw_honest")
+        .unwrap_or(os_abi::path_name::MountTargetPath::ZERO);
+    let rw_plan = state.volumes.preview_mount_path(
         "blk0-pool",
-        rw_ns_id,
+        rw_target.candidate_hash_u64(),
+        &rw_target,
         os_abi::operation_abi::MountAccessMode::ReadWrite,
         os_abi::operation_abi::MountLifetime::Session,
         peer.session_id.max(1),

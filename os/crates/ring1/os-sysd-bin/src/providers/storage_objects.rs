@@ -69,8 +69,9 @@ pub(crate) fn handle_storage_object_mutation(
     let preview = ctx.is_preview();
     let mut w = MsgWriter::new();
     if ctx.operation_id == OP_STORAGE_RENAME {
-        os_svc_storage::validate_entry_name(arg2)?;
-        if !preview {
+        if preview {
+            os_svc_storage::validate_entry_name(arg2)?;
+        } else {
             let parent_id = storage
                 .catalog
                 .stat_entry(entry_id)
