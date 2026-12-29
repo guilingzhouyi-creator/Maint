@@ -138,6 +138,14 @@ fn issue_templates_labels_and_triage_workflow_stay_in_lockstep() {
         !linker_yml.contains("actions/checkout"),
         "pr-issue-linker.yml must never check out untrusted PR code"
     );
+    assert!(
+        triage_yml.contains("'state' || 'classify'"),
+        "issue-triage.yml must split state and classify concurrency groups so label bursts cannot cancel initial triage"
+    );
+    assert!(
+        triage_yml.contains("github.rest.issues.get("),
+        "issue-triage.yml must fetch latest issue labels to avoid stale concurrency payload races"
+    );
 
     let mut all_headings = BTreeSet::new();
     for tpl in [

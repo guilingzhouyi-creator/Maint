@@ -417,6 +417,21 @@ jobs:
               labelsToAdd.add('breaking-change');
             }
 
+            // 4b. Dominant language label (`lang: zh-CN` vs `lang: en`, mutually exclusive).
+            const prose = `${title}\n${body}`
+              .replace(/```[\s\S]*?```/g, ' ')
+              .replace(/<!--[\s\S]*?-->/g, ' ')
+              .replace(/`[^`\n]+`/g, ' ')
+              .replace(/https?:\/\/\S+/g, ' ');
+            const cjkCount = (prose.match(/[\u4e00-\u9fff]/g) || []).length;
+            const latinCount = (prose.match(/[A-Za-z]+/g) || []).length;
+            const langLabel =
+              (cjkCount >= 4 || (cjkCount > 0 && cjkCount * 3 >= latinCount)) ? 'lang: zh-CN' :
+              latinCount >= 3 ? 'lang: en' : null;
+            if (langLabel) {
+              labelsToAdd.add(langLabel);
+            }
+
             // 5. PR Size bucketing (additive/deletions)
             const totalAdditions = files.reduce((a, f) => a + f.additions, 0);
             const totalDeletions = files.reduce((a, f) => a + f.deletions, 0);
@@ -452,12 +467,16 @@ jobs:
               notes.push(`PR adds **${addedAllow}** \`#[allow(...)]\` line(s) — high-risk suppressions require \`// ALLOW_REASON: <reason>\` (\`maint-dev compat gate\`).`);
             }
 
-            // 7. Reconcile size/* and apply labels cleanly (skip gracefully on read-only fork PRs)
+            // 7. Reconcile size/*, track:*, lang:* and apply labels cleanly (skip gracefully on read-only fork PRs)
             if (pr.head.repo && pr.head.repo.full_name === `${owner}/${repo}`) {
               try {
                 const existingLabels = (pr.labels || []).map(l => l.name);
                 for (const cur of existingLabels) {
-                  if ((cur.startsWith('size/') && cur !== sizeLabel) || (cur.startsWith('track:') && cur !== trackLabel)) {
+                  if (
+                    (cur.startsWith('size/') && cur !== sizeLabel) ||
+                    (cur.startsWith('track:') && cur !== trackLabel) ||
+                    (cur.startsWith('lang:') && langLabel && cur !== langLabel)
+                  ) {
                     await github.rest.issues.removeLabel({ owner, repo, issue_number: pull_number, name: cur });
                   }
                 }

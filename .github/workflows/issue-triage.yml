@@ -7,7 +7,9 @@ on:
 permissions: read-all
 
 concurrency:
-  group: issue-triage-${{ github.event.issue.number }}
+  # Split classify (opened/reopened/edited) from state (labeled/unlabeled) so multi-label
+  # bursts from `gh issue create --label ...` cannot cancel initial language/area triage.
+  group: issue-triage-${{ github.event.issue.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && 'state' || 'classify' }}
   cancel-in-progress: true
 
 jobs:
@@ -28,9 +30,10 @@ jobs:
             if (!issue || issue.pull_request) return;
 
             const issue_number = issue.number;
-            const currentLabels = new Set((issue.labels || []).map(l => l.name));
-            const title = String(issue.title || '');
-            const body = String(issue.body || '');
+            const latestIssue = (await github.rest.issues.get({ owner, repo, issue_number })).data;
+            const currentLabels = new Set((latestIssue.labels || []).map(l => l.name));
+            const title = String(latestIssue.title || '');
+            const body = String(latestIssue.body || '');
             const text = `${title}\n${body}`;
             const lowText = text.toLowerCase();
 
