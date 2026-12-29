@@ -2,13 +2,49 @@
 
 供修改启动器、内核、sysd 和独立服务前复核。本文只描述下列取样。先核目标提交，再查[模块建设顺序](SYSTEM_COMPONENT_ROADMAP.md)和[单写者契约](SERVICE_OWNERSHIP.md)。
 
-## 1. 固定取样边界
+## 主线 `218c6afc` 的运行证据
+
+目标 `218c6afcca0fcb384e8ea3d7c702cba134bf8560`，`os` 树 `ce07a41182e06e35dbe4f7c8f4efd616aa1f2ff1`。按 `git archive 218c6afc -- os crates/core .cargo .github Cargo.toml Cargo.lock justfile` 隔离，原锁 `cargo metadata --offline --locked --format-version 1` 得 41 个工作区成员。以下路径相对 `os/crates`。新任务先按[交付计划](DELIVERY_PLAN.md)选验收对象。后文编号 1–4 保留 M1 开发取样及更早对照，尤其不可套用旧映射判据和启动角色数。
+
+### 从入口追到实际使用者
+
+| 所有者与定位 | 本次查到的行为 | 下一项必须单独证明 |
+|---|---|---|
+| `ring1/os-sysd-bin/src/boot/boot_init.rs` | 依次尝试 LOGD、STORAGED、COMPD。日志与合成返回值在此忽略。普通启动 `try_cutover_storaged_boot(false)` 成功才恢复运行态。自检的开发分支传 true，有额外探测 | 按模式列实际镜像、PID、槽代、写者代和健康请求。启动尝试不保证常驻成功，生产不得继承自检格式化权限 |
+| `ring1/os-sysd-bin/src/storage/logd_cutover.rs` 与 `ring1/os-sysd-bin/src/boot/client_wake.rs` | 共用 `run_daemon_cutover_steps`，调用方提供撤权掩码。关键审计经 `LOGD_FLAG_AUDIT_CRITICAL` 发出，活动新写者要求回复 `r[1] ≥ 1`。刷写失败的告警调用丢弃返回值 | 分开记录原业务失败、日志接收和持久化。对要求强审计的动作，在不可逆点前核验策略和可用回执，不能用本地计数代替耐久序 |
+| `ring1/os-sysd-bin/src/storage/storaged_cutover.rs`、`boot/os-kernel/src/drivers/driver_slots.rs` | 转交块端口后检查 QUERY 为零、旧 BIND 为 `u64::MAX`。运行期有 `drain_runtime_blk_op`、`persist_runtime_settings` 和恢复读取。`ring1/os-storaged-bin/src/rpc.rs` 处理日志与对象写 | 按[挂载模式与写入来源](STRICT_MOUNT_CONTRACTS.md)核不同标志的调用。另测排空期间拔盘、回执丢失、旧 DMA 完成、重启回读和新代唯一写入 |
+| `ring1/os-sysd-bin/src/ui/compd_cutover.rs`、`boot/os-kernel/src/ipc/portal_bridge.rs` | 接管时上送图层、导出租约、提交、探测越权并移动指针。非治理域带可信标志返回 `u64::MAX`，可信模态活跃时非治理提交返回零 | 在 sysd 源内查 `COMPD_OP_COMMIT_FRAME` 和 `COMPD_OP_MOVE_CURSOR`，直接引用集中在接管文件。继续追真实窗口、普通帧、独立移动、可信抢占和撤回，不用启动探测推断稳态全量委派 |
+| `ring1/os-compd-bin/src/rpc.rs`、`ring1/os-svc-compositor/src/frame_pacer.rs` | 默认 60 Hz，`set_refresh_hz` 接受 30–240 Hz。提交遇零或全一记录 Submitted 并返回 Busy，其他值一次记录 Submitted、FlushAcked、Presented、Released | 同次返回派生的计数无法独立证实设备扫描与页释放。核刷新请求来源、时钟单位、真实 vblank、旧帧失效与租约归还 |
+| `drivers/os-drv-accel/src/gpu_sched.rs`、`drivers/os-gpudrv-bin/src/lib.rs` | 支持 64×64 光标 UPDATE/MOVE 编码。驱动环识别两个操作并推进 completed fence，只有 RESOURCE_FLUSH 增加帧数 | 追资源上传、设备队列、完成中断、屏上热点和软硬互斥。桌面仍有软件指针及整宽提交，见[局部恢复](DAMAGE_AND_HIT_TESTING.md) |
+| `drivers/os-drv-input/src/xhci_hid.rs` | `HighHzPointerPoller` 接受 125–1000 Hz，期望间隔按整数微秒计算，支持移动合并与停用。生产 `src` 检索到定义和导出，未找到该类型的运行器构造 | 从端点协商到报告实际间隔、合并、按键保持及回显分别测量。不能据构造器名宣称千赫设备已生效 |
+| `drivers/os-blkdrv-bin/src/lib.rs`、`arch/os-arch-x86_64/src/acpi/{tables,hhdm_walk}.rs` | 有 `NvmePciTransport::init` 分支。DMAR 解析表上界 8 个单元、32 个作用域，启动摘要仅 4 个 DRHD | 查实际绑定使用哪份结果，桥链、跨段、容量溢出与归属不确定须拒绝错误绑定。CPU 的 `shootdown_all_online_cpus` 不替代 IOTLB 失效 |
+| `ring1/os-svc-storage/src/pool/extent_pool.rs` | `MultiExtentPool` 有 8 个固定代快照槽，提供创建、按快照读取与释放。重排测试覆盖 500 种种子 | 核服务暴露、重挂后旧标识拒绝、读者未退时回收和真实介质屏障。内存中的 pin 不承诺跨启动存在 |
+| `ring1/os-svc-bus/src/effect_receipt.rs` | 三键与计划摘要、取消和对账已有状态机。检查非开发源树未发现该类型的业务构造调用 | 按[效果协议](PRODUCTION_API_CONTRACTS.md)寻找具体持久化所有者、查询和过期语义，先验证一个端到端操作 |
+
+### 并行层级设计的兼容风险
+
+`feat/os-m5a-z-tier-and-kernel-cliff` 以该提交为基点。取样时 `kernel/os-abi/src/display/compositor_abi.rs` 未提交草稿从三层 `CompositorLayerKind` 改为九层 `CompositorZTier`。旧值 2 表示可信审批，草稿值 2 为应用弹出层，可信审批及锁定救援为 7 和 8。该观察仅用于兼容设计。不得按整数大小或旧值推断权能。
+
+切换前把生产者、解码者、映射、场景排序、输入、硬件平面和可信覆盖按同版整组审核。混版在解释枚举前拒绝，必要时整组重新装载。至少测旧发新收、新发旧收、未知层、普通应用声明系统层、模态期间晚到提交、硬件光标越过可信层、取消后焦点归属。不能独立回退某一端。下列验证没有编译该草稿。
+
+### 本次独立复核
+
+Windows GNU，Rust 1.100.1。归档根 `just os-gates` 通过 32 项及 ast-grep。进入归档 `os`，首次经 sccache 编译失败，仅在重跑进程清空 `RUSTC_WRAPPER`。原锁两组 233 + 61 项通过，默认忽略的单项另跑通过，共 16 个包、295 项。未把宿主运行耗时当成速度收益。
+
+```sh
+cargo test --offline --locked --release -j 3 -p os-svc-compositor -p os-svc-storage -p os-svc-procmgr -p os-desktop-bin -p os-gfx-raster -p os-console -p os-drv-block -p os-compd-bin -p os-storaged-bin -p os-logd-bin -p os-abi -p os-diff-tests -p os-drv-input --tests
+cargo test --offline --locked --release -j 2 -p os-svc-bus -p os-sysd-bin -p os-drv-accel --tests
+cargo test --offline --locked --release -p os-gfx-raster --test swar_pixel_contracts -- --ignored --exact bench_swar_vs_scalar_controlled_trials
+```
+
+另见[分块与编码实测](TEXTURE_REUSE.md)。本次没有运行 QEMU、Kani、Miri、裸机尺寸、实机或断电测试。拒绝仅凭提交标题、符号或自检通过签收生产部署。
+
+## 1. 历史 M1 固定取样边界
 
 | 取样 | 证据 | 能回答的问题 |
 |---|---|---|
-| 已合入主线 `e8f4c1cb`（PR #79 `be00c2cb` + PR #81 `5fc8d4cf` + PR #82 `e8f4c1cb`） | GEX2 按守护进程配额 + CRC32C 差分、显式 `PortalMapLayout`、Page 3 抗 TOCTOU CRC、`LOGD`/`STORAGED`/`COMPD` 三守护进程 5 步单写者切换、Ring 0 `DRV_GRANT_CMD_TRANSFER_OWNER` 物理 `BLKDRV` 撤权、`DOMAIN_COMPOSITOR` `SurfaceCommitOp` 与 `SYSD` 独占 `TRUSTED_OVERLAY`、5 态 `FramePacer`、10-Mode QEMU CI（Modes 1–10）与 Kani 证明均已合入 `origin/main` | 三个独立守护进程的启动期单写者接管、物理撤权与 10-Mode QEMU 已验证；下一步（M3-B）将 `SYSD` 运行期业务命令热路径全量委派至三守护并移除旧同址写路径 |
-| 历史取样 `076f1111`、`9f29d475`、`3372912b` | `git rev-parse 076f1111:os 9f29d475:os 3372912b:os` 均为 `d67df7e894dd8e767df08e0522ddbc9ba0c724cc` | 历史对照：`proc_lifecycle.rs` 当时仍用内联表（容量 4） |
-| 历史并行提交 `0ab5e3a66ef85c60c2d7017ded0bde58f91c207c` | 已作为 PR #79 (`be00c2cb`) 合入 `main` | 历史 M1 取样（仅 `LOGD` 接管与 Mode 8） |
+| 已提交 `076f1111`、`9f29d475`、`3372912b` | `git rev-parse 076f1111:os 9f29d475:os 3372912b:os` 均为 `d67df7e894dd8e767df08e0522ddbc9ba0c724cc` | `proc_lifecycle.rs` 仍导入内联表，容量 4。共享 core、根配方、锁及产物须独立核对 |
+| 并行提交 `0ab5e3a66ef85c60c2d7017ded0bde58f91c207c` | `os` 树 `154c32a76d8f2c34241e864c138aa5d05d23e704`。以 `9f29d475` 加并行改动取得的隔离输入，已和此次提交归档逐文件核对，1051 项一致 | 以下 GEX2、专用通信页与 LOGD 接管路径属于该提交。取样时远端 main 为 `076f1111` |
 | 文档工作树 `2d7d492c` | 相对源码链接解析到本地检出 | 历史 `1209596a` 的预算与 `3372912b` 的光栅结果仍按[原取样](PRODUCTION_OPTIMIZATION_PLAN.md)解释 |
 
 复查未提交变更要同时列 `git diff HEAD -- os` 和 `git ls-files --others --exclude-standard -- os`，包括新测试。隔离清单取 `git ls-files --cached --others --exclude-standard -- os crates/core Cargo.toml Cargo.lock justfile rust-toolchain.toml .cargo` 的 1051 个文件，按路径去重，逐文件复制后重新比对。路径用 `/`，小写十六进制摘要，Python `json.dumps(mapping, sort_keys=True, indent=1)` 的 UTF-8 无尾换行清单，按 LF 取 SHA-256 为 `7935e68c56c57410435f7c9aaf29de74eaf83d4b211eba91c4e8b56a54e93d53`，原 Windows CRLF 清单为 `f9821554d678139c8b8c09d93e28ff9250e63d55c4bd099db10c9ddfc3e621fc`。新取样重新编号，记录生成物差异。不得从原提交或同一分支名推定二进制相同。
@@ -37,7 +73,7 @@
 1. 创建独立实例，预检 1 → 2，PING。拒绝或超时须核验终止、退槽和页差。启动调用忽略布尔结果，必须从状态及真实写入结果确认服务可用。
 2. 冻结最后本地序号，推进撤权与发布。`REVOKE_MASK_LOGD` 由调用者传入。要从能力表和通道分别取回旧代拒绝证据，记录生效代。撤权前可证明未提交时才允许取消，部分撤权后隔离并向前恢复。
 3. 激活新代，旧代写应得 `InvalidGeneration`，新代写成功，查询摘要及尾记录计数后 `complete_publish`。应另核来源、序号、负载和重试去重，断电恢复单测持久层。`trace_sink` 选择本地写或转发，转发失败在 `forward_trace_v2_to_logd` 内计损，调用方未使用返回值。串口仍有事件时也要核实际接收、丢弃和背压。
-4. **主线 `e8f4c1cb` 进展**：PR #81 (`5fc8d4cf`) 已实现 `STORAGED` 的 Ring 0 物理 `BLKDRV` 所有权移交（`DRV_GRANT_CMD_TRANSFER_OWNER` + unmap/TLB flush + `blk_owner_slot()` 路由）、RO 零写挂载、48 B 精准卸载路径与 QEMU Mode 9 双冷重启；PR #82 (`e8f4c1cb`) 已实现 `COMPD` 的 `DOMAIN_COMPOSITOR`-only `SurfaceCommitOp`、`SYSD` 独占 Layer 2 `TRUSTED_OVERLAY`、5 态 `FramePacer` 与 QEMU Mode 10 全栈 3-Daemon 验证。下一步（M3-B）将 `SYSD` 运行期业务命令与常规窗口帧提交彻底切至三守护并移除旧同址热路径。
+4. `STORAGED` 另需映射及设备撤权、块队列排空、同步失败回报、拔盘后旧句柄拒绝和最后耐久序。`COMPD` 另需表面映射撤权、旧帧栅栏、可信层和焦点重建。两者均未在该取样证实完整接管。
 
 ## 4. 验证范围
 

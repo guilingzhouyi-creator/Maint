@@ -6,6 +6,8 @@ NAPI、runtime PM、GEOM、busdma、WDF 和 NVMe 复位可按[固定源码入口
 
 ## 1. 可追踪的最短路径
 
+`218c6afc` 已有 `ActiveBlockTransport::Nvme`、光标命令及刷新节拍。按[当前设备证据](SYSTEM_IMPLEMENTATION_DELTA.md)补真实完成队列、故障与复位。以下旧版定位不能用于判断新版本缺失。
+
 - `1209596a` 的 `CatalogTreeIndex::find_slot_query` 以 `CatalogSlotQuery` 区分 ID、任意子项与同名子项，替换 `dyn FnMut`。容量不超过 64 时扫描一个位图字，否则扫描两个。以线性参考遍历对照 63/64/65/128 容量、空表、最后一位、同名不同父、忽略自身及满表。分开测命中位置、未命中、指令体积和尾延迟。此优化不改变上层续页计量。
 - 同版 `scale_u64_bar` 仅在乘积溢出时用 16 步恢复除法。进入该分支时数值小于总量，宽度是 16 位，乘积小于总量乘以 65536，商因此小于 65536。变更宽度类型须重证上界。宿主用更宽整数核对向下取整的商与单调性，覆盖零、极值、整除与跨乘法溢出点。裸机另核链接符号、帧成本与尺寸，不由步数推断加速。
 - `1209596a` 在 `os-abi/src/ports/driver_host_port.rs` 定义 `DriverHostPort`。三个驱动包均可测试 `init_host`、`step_once`、`health_digest`、`quiesce_host`。沿运行时方法调用查到块驱动 `io_loop.rs` 请求静止并忽略返回，未查到另外两者同名调用。统一接口可以复用测试，但实际停机路径要从设备解绑一路追到最后一个描述符、IRQ 与映射回收。

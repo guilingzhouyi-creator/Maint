@@ -1,12 +1,14 @@
 # GateOS 系统级架构补充
 
-**实现复核**　`0ab5e3a6` 已引入外置目录和日志写者切换，见[引导与接管证据](SYSTEM_IMPLEMENTATION_DELTA.md)。按[系统组件建设表](SYSTEM_COMPONENT_ROADMAP.md)区分本地机制、隔离服务与尚待验证的设备能力。下文保留历史取样的设计依据。
+**实现复核**　以 `218c6afc` 的[三服务、设备与显示接线](SYSTEM_IMPLEMENTATION_DELTA.md)为取样，从[生产任务到服务恢复](DELIVERY_PLAN.md)确定先决条件。按[系统组件建设表](SYSTEM_COMPONENT_ROADMAP.md)区分本地机制、隔离服务与尚待验证的设备能力。下文保留历史取样的设计依据。
 
 **系统设计基线 `1209596a`**　从故障时仍须兑现的承诺划域。Ring0 保证可撤销的执行、内存与设备边界。Ring1 以会话、许可及对象代次决定操作能否生效。驱动只执行获授设备操作。Ring2 按可见范围提交意图、投影结果。主机工具重建证据。逻辑 Ring、x86 CPL、地址空间和 UI 层分别记录。两个 CPL3 客户端是否隔离取决于映射、能力和通道，不能由编号推出。
 
 **架构复核**　每项状态标出唯一提交者。控制路径发放并撤销资格，数据路径传输有界负载，观测路径记录可丢失的事实。先用[状态接管协议](SERVICE_OWNERSHIP.md)界定写入点，再用[追踪与恢复](TRACE_AND_RECOVERY.md)说明失败后谁能查证。缺少结果时保持未知，禁止借超时重复执行写入。
 
-**生产实现边界**　[组件与执行位置](MODULE_BOUNDARIES.md)按 40 个包核依赖、实际装载及授权。设备绑定只发布受限硬件端口，服务激活只交付实例租约，卷挂载只改变授权范围内的名称解析。三条路径各有自己的代次、冻结、排空和回收确认。跨边界引用须逐次复核，禁止用其中一条的成功代替另外两条。对照[严格挂载](STRICT_MOUNT_CONTRACTS.md)、[硬件撤销](HARDWARE_OPTIMIZATION.md)及[目标版本](PRODUCTION_OPTIMIZATION_PLAN.md)。
+**生产实现边界**　[组件与执行位置](MODULE_BOUNDARIES.md)按目标工作区核依赖、实际装载及授权。设备绑定只发布受限硬件端口，服务激活只交付实例租约，卷挂载只改变授权范围内的名称解析。三条路径各有自己的代次、冻结、排空和回收确认。跨边界引用须逐次复核，禁止用其中一条的成功代替另外两条。对照[严格挂载](STRICT_MOUNT_CONTRACTS.md)、[硬件撤销](HARDWARE_OPTIMIZATION.md)及[目标版本](PRODUCTION_OPTIMIZATION_PLAN.md)。
+
+**字符串与资源身份**　先按[字段契约](STRING_CONTRACTS.md)区分原始字节、身份和显示，再按[寿命与复用](STRING_STORAGE.md)决定内联、借用、驻留或共享。已有对象名到持久化的[容量反例](CATALOG_NAME_RECOVERY.md)表明，局部校验通过并不能证明重挂后仍能定位原对象。
 
 **裸机交接链**　按[职责表](BAREMETAL_DOMAINS.md)区分编译、介质、执行和授权。先核[固件退出与保留页](BOOT_HANDOFF.md)，再核[镜像和只读目录](ELF_IMAGE_CONTRACTS.md)、[实例撤权及页表归属](SPAWN_AND_RECLAIM.md)。新增角色须同时给出[成品和峰值预算](IMAGE_BUDGETS.md)及明确的失败退出点。
 

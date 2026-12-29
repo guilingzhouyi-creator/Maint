@@ -1,6 +1,6 @@
 # GateOS 服务装载、状态所有权与故障切换
 
-`e8f4c1cb`（PR #79 / #81 / #82 已合入 `origin/main`）已完成 `LOGD`、`STORAGED`、`COMPD` 三独立守护进程的 `GEX2` 装载、`GDM1` 16 KiB 门户真实 RPC、Ring 0 `BLKDRV` 物理撤权、`SYSD` 独占 Layer 2 `TRUSTED_OVERLAY` 与 10-Mode QEMU CI 验证；详见[接管增量](SYSTEM_IMPLEMENTATION_DELTA.md)。下文 §1 表保留 `1209596a` 历史取样对照，§2–4 持续作为运行期全量业务热路径委派与故障切换准入契约。实例租约见[服务激活](SERVICE_ACTIVATION.md)，设备与卷见[严格挂载](STRICT_MOUNT_CONTRACTS.md)。本页不分配镜像号、系统调用或新权限。
+`218c6afc` 启动链已调用 LOGD、STORAGED、COMPD 接管，分别检查审计确认、块端口撤权和可信层拒绝。实际激活随启动模式和返回值变化。[接管增量](SYSTEM_IMPLEMENTATION_DELTA.md)区分日志、存储与合成的验收差异。下文取样适用 `1209596a`。§1 是取证结果，§2–4 用于验收运行期委派及故障切换。实例租约见[服务激活](SERVICE_ACTIVATION.md)，设备与卷见[严格挂载](STRICT_MOUNT_CONTRACTS.md)。本页不分配镜像号、系统调用或新权限。
 
 ## 1. 从构建走到真实请求
 

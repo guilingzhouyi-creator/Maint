@@ -4,6 +4,8 @@
 
 ## 1. 先核实际工作量
 
+`218c6afc` 复查仍见整宽提交。先看[精确损伤和命中](DAMAGE_AND_HIT_TESTING.md)的跨代条件和[实际壁纸分块实验](TEXTURE_REUSE.md)，再用以下取样解释原路径。
+
 以下针对 `3372912b`。相对链接用于定位模块。新增文件以 `git show 3372912b:os/crates/user/os-gfx-raster/src/wallpaper.rs` 等命令查目标版本。
 
 1. [桌面状态](../crates/ring2/os-desktop-bin/src/lib.rs)合并指针旧、新矩形和菜单、底栏、暴露区。[运行时](../crates/user/os-user-rt/src/app_rt.rs)的 `flush_dirty_now` 无脏区时可跳过绘制。另查强刷 `fill_backdrop_and_flush`。不能按刷新率推算实际重算次数。
