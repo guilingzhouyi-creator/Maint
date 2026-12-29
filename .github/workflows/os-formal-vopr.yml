@@ -58,6 +58,7 @@ jobs:
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test compositor_async_theme_contracts
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test device_procmgr_loop_contracts
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test session_mux_and_trace_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test service_identity_and_telem_contracts
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test string_and_path_contracts
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-abi --test syscall_upcall_pipeline_contracts
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-alloc -p os-drv-display -p os-drv-input

@@ -119,7 +119,6 @@ impl Ps2EmergencyDecoder {
     }
 
     /// Decode one PS/2 AUX byte into `(kind, buttons, dx, dy, wheel_vertical)` on motion, scroll, or button edge.
-    #[cfg_attr(target_os = "none", inline(never))]
     pub fn decode_aux_byte(&mut self, byte: u8) -> Option<(PointerEventKind, u8, i16, i16, i16)> {
         let packet_len = 3 + u8::from(self.aux_has_wheel);
         if self.aux_idx == 0 && !ps2_aux_packet_valid_header(byte) {
@@ -164,7 +163,6 @@ impl Ps2EmergencyDecoder {
     }
 
     /// Decode one PS/2 Set-1 scancode into `(keycode, modifiers, ascii)`.
-    #[cfg_attr(target_os = "none", inline(never))]
     pub fn decode_set1_scancode(&mut self, scancode: u8) -> Option<(u16, u8, u8)> {
         if scancode == 0xE0 {
             self.e0_prefix = true;

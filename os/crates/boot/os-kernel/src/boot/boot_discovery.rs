@@ -179,50 +179,43 @@ fn emit_hw_desc(
         return;
     }
     // SAFETY: `inv` is non-null validated Domain A HHDM WB-RAM owned exclusively by BSP at boot.
-    let Some(d) = (unsafe { (*inv).alloc_boot_slot() }) else {
-        return;
-    };
-    let bus = (bus_seg_irq_flags & 0xFFFF) as u16;
-    let seg = ((bus_seg_irq_flags >> 16) & 0xFFFF) as u16;
-    let irq = ((bus_seg_irq_flags >> 32) & 0xFFFF) as u16;
-    let bdf = (bdf_barlen & 0xFFFF_FFFF) as u32;
-    let (vid, did, rev) = (
-        (vid_did & 0xFFFF) as u16,
-        (vid_did >> 16) as u16,
-        (cls_rev & 0xFF) as u8,
-    );
-    d.magic = ABI_DEVICE_DESC_MAGIC;
-    d.abi_version = ABI_VERSION;
-    d.flags = ((bus_seg_irq_flags >> 48) & 0xFFFF) as u16;
-    d.device_uid = stable_device_uid(bus, seg, bdf, vid, did, rev);
-    (
-        d.bus_kind,
-        d.segment,
-        d.bus_addr_bdf,
-        d.vendor_id,
-        d.device_id,
-    ) = (bus, seg, bdf, vid, did);
-    (d.class_code, d.subclass, d.prog_if, d.revision) = (
-        ((cls_rev >> 24) & 0xFF) as u8,
-        ((cls_rev >> 16) & 0xFF) as u8,
-        ((cls_rev >> 8) & 0xFF) as u8,
-        rev,
-    );
-    d.bar_count = u8::from(bar0 != 0);
-    d.irq_hint = if irq == 0xFF { 0 } else { irq };
-    d.acs_group_id = if bus == BUS_KIND_PCIE_ECAM {
-        bdf.max(1)
-    } else {
-        0
-    };
-    (d.bar0_phys, d.bar0_len) = (bar0, (bdf_barlen >> 32) as u32);
-    // SAFETY: `DeviceDesc` is `#[repr(C)]` 64 B with no padding and `crc32c` at offset 60.
-    d.crc32c = unsafe {
-        crate::ipc::shm_io::crc32c_raw_prefix(
-            core::ptr::from_ref(d).cast::<u8>(),
-            core::mem::offset_of!(DeviceDesc, crc32c),
-        )
-    };
+    if let Some(d) = unsafe { (*inv).alloc_boot_slot() } {
+        let bus = (bus_seg_irq_flags & 0xFFFF) as u16;
+        let seg = ((bus_seg_irq_flags >> 16) & 0xFFFF) as u16;
+        let irq = ((bus_seg_irq_flags >> 32) & 0xFFFF) as u16;
+        let bdf = bdf_barlen as u32;
+        let (vid, did, rev) = (vid_did as u16, (vid_did >> 16) as u16, cls_rev as u8);
+        *d = DeviceDesc::empty();
+        (d.magic, d.abi_version, d.flags) = (
+            ABI_DEVICE_DESC_MAGIC,
+            ABI_VERSION,
+            (bus_seg_irq_flags >> 48) as u16,
+        );
+        (d.bus_kind, d.segment, d.bus_addr_bdf) = (bus, seg, bdf);
+        (d.vendor_id, d.device_id) = (vid, did);
+        (d.class_code, d.subclass, d.prog_if, d.revision) = (
+            (cls_rev >> 24) as u8,
+            (cls_rev >> 16) as u8,
+            (cls_rev >> 8) as u8,
+            rev,
+        );
+        d.bar_count = u8::from(bar0 != 0);
+        d.irq_hint = if irq == 0xFF { 0 } else { irq };
+        d.acs_group_id = if bus == BUS_KIND_PCIE_ECAM {
+            bdf.max(1)
+        } else {
+            0
+        };
+        (d.bar0_phys, d.bar0_len) = (bar0, (bdf_barlen >> 32) as u32);
+        d.device_uid = stable_device_uid(bus, seg, bdf, vid, did, rev);
+        // SAFETY: `DeviceDesc` is `#[repr(C)]` 64 B with no padding and `crc32c` at offset 60.
+        d.crc32c = unsafe {
+            crate::ipc::shm_io::crc32c_raw_prefix(
+                core::ptr::from_ref(d).cast::<u8>(),
+                core::mem::offset_of!(DeviceDesc, crc32c),
+            )
+        };
+    }
 }
 
 #[inline(always)]
@@ -362,7 +355,6 @@ pub fn discover_platform_and_pcie(
 /// offsets `[common, notify, notify_mult, device]` directly from validated ECAM `cfg_va`.
 /// Returns `(bar_phys, is_nvme)`.
 #[cold]
-#[inline(never)]
 pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> Option<(u64, bool)> {
     let rd = |off: u16| -> u32 { ecam_cfg_u32(cfg_va, off) };
     let is_nvme = (rd(0x08) >> 8) == 0x01_0802;

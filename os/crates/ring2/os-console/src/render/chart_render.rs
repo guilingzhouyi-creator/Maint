@@ -175,41 +175,43 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return;
         }
         if contains_ascii_ci(title, b"PROC") {
-            let (mut pid_col, mut mem_col) = (None, None);
+            let (mut pid_col, mut gen_col, mut mem_col) = (usize::MAX, usize::MAX, usize::MAX);
             for (i, c) in table.columns().iter().enumerate() {
                 let t = c.title_str();
                 if t.eq_ignore_ascii_case("PID") {
-                    pid_col = Some(i);
+                    pid_col = i;
+                } else if t.eq_ignore_ascii_case("GEN") {
+                    gen_col = i;
                 } else if t.eq_ignore_ascii_case("MEM") {
-                    mem_col = Some(i);
+                    mem_col = i;
                 }
             }
-            let Some(mc) = mem_col else { return };
+            if mem_col == usize::MAX {
+                return;
+            }
             let rows = usize::from(table.row_count);
-            // Fuse generation-bound selection guard (`instance_gen = 0`: current `proc.list`
-            // has no instance generation column) with `max_b` scan in a single pass.
+            // Fuse generation-bound selection guard (reading real `GEN` when projected)
+            // with `max_b` scan in a single pass.
             let mut live_pids = [(0u16, 0u32); 16];
             let mut live_n = 0usize;
             let mut max_b = 0u64;
             for r in 0..rows {
-                if let Some(pc) = pid_col
-                    && live_n < live_pids.len()
-                    && let Some(pid) = row_col_u64(table, r, pc)
+                if let Some(pid) = row_col_u64(table, r, pid_col)
+                    && live_n < 16
                 {
-                    live_pids[live_n] = (pid.min(u64::from(u16::MAX)) as u16, 0);
+                    let inst_gen = row_col_u64(table, r, gen_col).unwrap_or(0) as u32;
+                    live_pids[live_n] = (pid as u16, inst_gen);
                     live_n += 1;
                 }
-                if let Some(b) = row_col_u64(table, r, mc) {
+                if let Some(b) = row_col_u64(table, r, mem_col) {
                     max_b = max_b.max(b);
                 }
             }
             if !self
                 .proc_sel_guard
                 .apply_snapshot(self.active_req_seq, &live_pids[..live_n])
+                || max_b == 0
             {
-                return;
-            }
-            if max_b == 0 {
                 return;
             }
             let mut drawn = 0usize;
@@ -217,13 +219,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 if drawn >= 6 {
                     break;
                 }
-                let Some(b) = row_col_u64(table, r, mc) else {
+                let Some(b) = row_col_u64(table, r, mem_col) else {
                     continue;
                 };
                 let bar = ProcCommitBar::compute(b, max_b, 20);
-                let pid = pid_col
-                    .and_then(|pc| row_col_u64(table, r, pc))
-                    .unwrap_or(r as u64);
+                let pid = row_col_u64(table, r, pid_col).unwrap_or(r as u64);
                 let mut buf = [0u8; 64];
                 let mut p = copy_ascii_at(&mut buf, 0, "  pid=");
                 p = write_u64_dec(&mut buf, p, pid);

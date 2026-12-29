@@ -18,11 +18,12 @@ use os_abi::constants::{
     OP_PROCMGR_MEM_STATS, OP_PROCMGR_PROC_INSPECT, OP_PROCMGR_PROC_TERMINATE,
     OP_PROCMGR_SCHED_POLICY, OP_PROCMGR_SCHED_STATS, OP_PROCMGR_SESSION_CLOSE_CLIENT,
     OP_PROCMGR_SESSION_ENTER_DESKTOP, OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
-    OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS, OP_RESCUE_DIAG,
-    OP_STORAGE_CACHE_PLAN, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_FORMAT,
-    OP_STORAGE_DISK_LIST, OP_STORAGE_DISK_PARTITIONS, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST,
-    OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT, OP_STORAGE_READ, OP_STORAGE_RENAME,
-    OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT, OP_STORAGE_UNMOUNT, OP_STORAGE_WRITE_NEW_VERSION,
+    OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS, OP_PROCMGR_SVC_LIST,
+    OP_RESCUE_DIAG, OP_STORAGE_CACHE_PLAN, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE,
+    OP_STORAGE_DISK_FORMAT, OP_STORAGE_DISK_LIST, OP_STORAGE_DISK_PARTITIONS,
+    OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST, OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT,
+    OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT, OP_STORAGE_UNMOUNT,
+    OP_STORAGE_WRITE_NEW_VERSION,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTable;
@@ -49,9 +50,10 @@ pub const CORE_HW_FW_ROUTES: &[(u16, u32)] = &[
     (DOMAIN_FIRMWARE, OP_FW_TELEMETRY_READ),
 ];
 
-/// Declarative route table for live process table & structured rescue diagnostics (`provider_idx = 3`).
+/// Declarative route table for live process table, clustered services & rescue diagnostics (`provider_idx = 3`).
 pub const CORE_PROC_RESCUE_ROUTES: &[(u16, u32)] = &[
     (DOMAIN_PROCMGR, OP_PROCMGR_INSPECT),
+    (DOMAIN_PROCMGR, OP_PROCMGR_SVC_LIST),
     (DOMAIN_RESCUE, OP_RESCUE_DIAG),
 ];
 
@@ -179,23 +181,49 @@ const _: () = {
     }
 };
 
+/// Packed 4-byte query/handler/T2 route record (`[dom: u8, idx: u8, op: u16]`).
+const fn pack_route_u32(dom: u16, op: u32, idx: u8) -> u32 {
+    (dom as u32) | ((idx as u32) << 8) | (op << 16)
+}
+
 /// Register core query provider routes into `QueryProviderRegistry` from declarative tables.
 pub fn register_core_query_routes<const CAP: usize>(
     qreg: &mut QueryProviderRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
-    const GROUPS: [&[(u16, u32)]; 7] = [
-        CORE_TELEMETRY_ROUTES,
-        CORE_CATALOG_ROUTES,
-        CORE_STORAGE_QUERY_ROUTES,
-        CORE_PROC_RESCUE_ROUTES,
-        CORE_HW_FW_ROUTES,
-        CORE_SESSION_QUERY_ROUTES,
-        CORE_EXT_QUERY_ROUTES,
-    ];
-    for (idx, group) in GROUPS.iter().enumerate() {
-        for &(dom, op) in *group {
-            let _ = qreg.register(dom, op, idx)?;
+    const Q_COUNT: usize = CORE_TELEMETRY_ROUTES.len()
+        + CORE_CATALOG_ROUTES.len()
+        + CORE_STORAGE_QUERY_ROUTES.len()
+        + CORE_PROC_RESCUE_ROUTES.len()
+        + CORE_HW_FW_ROUTES.len()
+        + CORE_SESSION_QUERY_ROUTES.len()
+        + CORE_EXT_QUERY_ROUTES.len();
+    const PACKED_Q: [u32; Q_COUNT] = {
+        let groups: [&[(u16, u32)]; 7] = [
+            CORE_TELEMETRY_ROUTES,
+            CORE_CATALOG_ROUTES,
+            CORE_STORAGE_QUERY_ROUTES,
+            CORE_PROC_RESCUE_ROUTES,
+            CORE_HW_FW_ROUTES,
+            CORE_SESSION_QUERY_ROUTES,
+            CORE_EXT_QUERY_ROUTES,
+        ];
+        let mut out = [0u32; Q_COUNT];
+        let mut k = 0usize;
+        let mut g = 0usize;
+        while g < groups.len() {
+            let mut i = 0usize;
+            while i < groups[g].len() {
+                let (d, o) = groups[g][i];
+                out[k] = pack_route_u32(d, o, g as u8);
+                k += 1;
+                i += 1;
+            }
+            g += 1;
         }
+        out
+    };
+    for &p in &PACKED_Q {
+        let _ = qreg.register((p & 0xFF) as u16, p >> 16, ((p >> 8) & 0xFF) as usize)?;
     }
     Ok(())
 }
@@ -204,8 +232,18 @@ pub fn register_core_query_routes<const CAP: usize>(
 pub fn register_core_handler_routes<const CAP: usize>(
     hreg: &mut ServiceHandlerRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
-    for &(dom, op, idx) in CORE_HANDLER_ROUTES {
-        let _ = hreg.register(dom, op, usize::from(idx))?;
+    const PACKED_H: [u32; CORE_HANDLER_ROUTES.len()] = {
+        let mut out = [0u32; CORE_HANDLER_ROUTES.len()];
+        let mut i = 0usize;
+        while i < CORE_HANDLER_ROUTES.len() {
+            let (d, o, idx) = CORE_HANDLER_ROUTES[i];
+            out[i] = pack_route_u32(d, o, idx);
+            i += 1;
+        }
+        out
+    };
+    for &p in &PACKED_H {
+        let _ = hreg.register((p & 0xFF) as u16, p >> 16, ((p >> 8) & 0xFF) as usize)?;
     }
     Ok(())
 }
@@ -214,8 +252,18 @@ pub fn register_core_handler_routes<const CAP: usize>(
 pub fn register_core_t2_routes<const CAP: usize>(
     t2reg: &mut T2ActionExecutorRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
-    for &(dom, op, idx) in CORE_T2_ROUTES {
-        let _ = t2reg.register(dom, op, usize::from(idx))?;
+    const PACKED_T2: [u32; CORE_T2_ROUTES.len()] = {
+        let mut out = [0u32; CORE_T2_ROUTES.len()];
+        let mut i = 0usize;
+        while i < CORE_T2_ROUTES.len() {
+            let (d, o, idx) = CORE_T2_ROUTES[i];
+            out[i] = pack_route_u32(d, o, idx);
+            i += 1;
+        }
+        out
+    };
+    for &p in &PACKED_T2 {
+        let _ = t2reg.register((p & 0xFF) as u16, p >> 16, ((p >> 8) & 0xFF) as usize)?;
     }
     Ok(())
 }

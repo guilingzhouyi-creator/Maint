@@ -118,8 +118,11 @@ if [[ "${MODE}" == "gui" ]]; then
         )
     fi
     GUI_SERIAL_LOG="${GUI_SERIAL_LOG:-/tmp/nativeos-gui-serial.log}"
-    echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}: SYSD.ELF CR3#1 + DESKTOP.ELF/CONSOLE.ELF CR3#2 + BLKDRV.ELF CR3#3) in QEMU (${DISPLAY_OPT})..."
+    GUI_TELEM_LOG="${GUI_TELEM_LOG:-/tmp/nativeos-gui-telem.log}"
+    echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}: sys.governance CR3#1 + ui.desktop/ui.console.sys CR3#2 + drv.block CR3#3) in QEMU (${DISPLAY_OPT})..."
     echo "[NativeOS] Persistent COM1 serial log: ${GUI_SERIAL_LOG}"
+    echo "[NativeOS] Dedicated COM2 AI-Agent telemetry stream: ${GUI_TELEM_LOG}"
+    echo "[NativeOS] Live audit: python3 os/scripts/trace_replay.py ${GUI_TELEM_LOG} --follow --ndjson"
     echo "[NativeOS] Host QEMU keys: Ctrl+Alt+F (toggle fullscreen/windowed) | Ctrl+Alt+G (release mouse)"
     echo "[NativeOS] Desktop shortcut: Win+X or Alt+X (or click [GateOS]) -> Terminal [I] | Exit Desktop [E] | Shut Down [U]"
     exec qemu-system-x86_64 \
@@ -135,6 +138,8 @@ if [[ "${MODE}" == "gui" ]]; then
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -chardev "stdio,id=ser0,logfile=${GUI_SERIAL_LOG},logappend=off" \
         -serial chardev:ser0 \
+        -chardev "file,id=ser1,path=${GUI_TELEM_LOG},logappend=off" \
+        -serial chardev:ser1 \
         -no-reboot
 fi
 
@@ -144,6 +149,7 @@ run_mode14() {
     local ESP_M14="/tmp/nativeos-esp-ci-m14"
     local DISK_M14="/tmp/nativeos-ci-m14-disk.img"
     local LOG_M14="/tmp/nativeos-ci-m14.log"
+    local TELEM_M14="/tmp/nativeos-ci-m14-telem.log"
     local MON_M14="/tmp/nativeos-ci-m14.mon"
     local SER_M14="/tmp/nativeos-ci-m14.ser"
     local PPM_TERM="/tmp/nativeos-ci-m14-term.ppm"
@@ -151,18 +157,18 @@ run_mode14() {
     local PPM_TYPE="/tmp/nativeos-ci-m14-type.ppm"
     local PPM_CLOSE="/tmp/nativeos-ci-m14-close.ppm"
     local PPM_T2="/tmp/nativeos-ci-m14-t2.ppm"
-    rm -f "${DISK_M14}" "${LOG_M14}" "${MON_M14}" "${SER_M14}" \
+    rm -f "${DISK_M14}" "${LOG_M14}" "${TELEM_M14}" "${MON_M14}" "${SER_M14}" \
         "${PPM_TERM}" "${PPM_POP}" "${PPM_TYPE}" "${PPM_CLOSE}" "${PPM_T2}"
     truncate -s 16M "${DISK_M14}"
     stage_esp "${ESP_M14}" "DESKTOP" "yes" "1280x720" "yes"
 
-    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M14}" "${DISK_M14}" "${MON_M14}" "${SER_M14}" "${LOG_M14}" \
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M14}" "${DISK_M14}" "${MON_M14}" "${SER_M14}" "${LOG_M14}" "${TELEM_M14}" \
         "${PPM_TERM}" "${PPM_POP}" "${PPM_TYPE}" "${PPM_CLOSE}" "${PPM_T2}" <<'PY'
 import os, socket, subprocess, sys, time
 (
-    script_dir, ovmf, esp, disk, mon_sock, ser_sock, log_p,
+    script_dir, ovmf, esp, disk, mon_sock, ser_sock, log_p, telem_p,
     ppm_term, ppm_pop, ppm_type, ppm_close, ppm_t2,
-) = sys.argv[1:13]
+) = sys.argv[1:14]
 sys.path.insert(0, script_dir)
 import trace_replay
 
@@ -179,6 +185,7 @@ cmd = [
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
     "-monitor", f"unix:{mon_sock},server,nowait",
     "-serial", f"unix:{ser_sock},server,nowait",
+    "-serial", f"file:{telem_p}",
     "-no-reboot",
 ]
 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -216,7 +223,7 @@ try:
 
     def mon_cmd(s, wait=0.35):
         mon.sendall((s + "\n").encode())
-        time.sleep(wait)
+        drain(wait)
         try:
             mon.recv(4096)
         except socket.timeout:
@@ -317,6 +324,16 @@ try:
     report = trace_replay.analyze_log(text)
     if report["anomaly_count"] != 0:
         raise SystemExit(f"FAIL: Mode 14 trace_replay reported {report['anomaly_count']} anomalies: {report['anomalies']}")
+    if report["legacy_events"] != 0:
+        raise SystemExit(f"FAIL: Mode 14 emitted {report['legacy_events']} legacy_lifecycle frames (expected 0)")
+    telem_text = open(telem_p, "r", encoding="utf-8", errors="replace").read() if os.path.exists(telem_p) else ""
+    telem_report = trace_replay.analyze_log(telem_text)
+    if telem_report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 14 COM2 telemetry reported anomalies: {telem_report['anomalies']}")
+    if telem_report["mem_ledger_events"] < 3 or telem_report["trace_v2_events"] < 4:
+        raise SystemExit(
+            f"FAIL: Mode 14 COM2 telemetry stream too sparse: mem_ledger={telem_report['mem_ledger_events']} trace_v2={telem_report['trace_v2_events']}"
+        )
     def has_v2(code):
         return any(
             e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == code
@@ -328,14 +345,16 @@ try:
     print(
         f"[MODE 14 VERIFIED] Tier 5 SystemPopup > Tier 1 Terminal (popup_px={popup_over_term}, "
         f"term_live_px={term_painted}, app_bleed_px={app_bleed_px}, backdrop_ghosts={backdrop_ghosts}, "
-        f"term_restored_px={term_restored}, T7_modal=OK, anomalies=0)!"
+        f"term_restored_px={term_restored}, com2_mem_ledger={telem_report['mem_ledger_events']}, "
+        f"com2_telem={telem_report['trace_v2_events']}, legacy=0, T7_modal=OK, anomalies=0)!"
     )
 finally:
     if proc.poll() is None:
         proc.kill()
 PY
     python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M14}" --diagnose-hang --strict
-    echo "[PASS] Mode 14 (Pixel-Accurate Z-Order Tier 5 SystemPopup > Tier 1 Terminal Zero-Bleed + EXPOSE_DAMAGE + Tier 7 T2 Halt exit=33)"
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${TELEM_M14}" --diagnose-hang --strict
+    echo "[PASS] Mode 14 (Pixel-Accurate Z-Order + COM2 MEM_LEDGER/TELEM_EVT 0-Leak + Tier 7 T2 Halt exit=33)"
 }
 
 if [[ "${MODE}" == "mode14" ]]; then
@@ -702,7 +721,7 @@ try:
 
     def mon_cmd(s, wait=0.25):
         mon.sendall((s + "\n").encode())
-        time.sleep(wait)
+        drain(wait)
         try:
             mon.recv(4096)
         except socket.timeout:
@@ -742,7 +761,7 @@ try:
     #     then press 'd' (Deny) and verify 1-frame full underlying pixel restoration (zero dark veil!).
     send_ser("power.halt\n", 0.6)
     mon_cmd(f"screendump {ppm_win}.t2_open", 0.4)
-    time.sleep(3.2)
+    drain(3.2)
     mon_cmd(f"screendump {ppm_win}.t2_still", 0.4)
     mon_cmd("sendkey d", 0.7)
     mon_cmd(f"screendump {ppm_win}.post_deny", 0.4)
@@ -776,7 +795,7 @@ try:
     mon_cmd("sendkey alt-x", 0.4)
     mon_cmd("sendkey i", 0.9)
     mon_cmd(f"screendump {ppm_win}.reopen_pre", 0.4)
-    time.sleep(1.5)
+    drain(1.5)
     send_ser("\n\n\n", 0.3)
     send_ser("sys.status\n", 0.5)
     send_ser("mem.monitor\n", 0.5)
@@ -1165,7 +1184,7 @@ try:
 
     def mon_cmd(s, wait=0.3):
         mon.sendall((s + "\n").encode())
-        time.sleep(wait)
+        drain(wait)
         try:
             mon.recv(4096)
         except socket.timeout:
@@ -1300,7 +1319,7 @@ try:
 
     def mon_cmd(s, wait=0.35):
         mon.sendall((s + "\n").encode())
-        time.sleep(wait)
+        drain(wait)
         try:
             mon.recv(4096)
         except socket.timeout:
@@ -1489,7 +1508,7 @@ try:
 
     def mon_cmd(s, wait=0.35):
         mon.sendall((s + "\n").encode())
-        time.sleep(wait)
+        drain(wait)
         try:
             mon.recv(4096)
         except socket.timeout:

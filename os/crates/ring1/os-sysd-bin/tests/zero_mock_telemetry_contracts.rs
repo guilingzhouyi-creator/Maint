@@ -282,7 +282,7 @@ fn dev_list_dev_tree_and_fw_list_project_real_domain_a_snapshots() {
     assert!(!state.dispatch_request(&req_bad, peer(), telem, 102, &[], &mut tt, &mut reply));
     assert_eq!(reply.status, KernelErrorCode::InvalidField as u16);
 
-    // 4. dev.tree --bus pcie shows BLKDRV.ELF and pcie.root with epoch 7.
+    // 4. dev.tree --bus pcie shows drv.block and pcie.root with epoch 7.
     let (wt, wt_len) = wire_str(1, b"pcie");
     let req_t = make_req(&state, 4, DOMAIN_DEVMGR, OP_DEVMGR_TREE, &wt[..wt_len]);
     assert!(state.dispatch_request(&req_t, peer(), telem, 103, &[], &mut tt, &mut reply));
@@ -290,7 +290,7 @@ fn dev_list_dev_tree_and_fw_list_project_real_domain_a_snapshots() {
     assert_eq!(tt.table.row_count, 2);
     assert_eq!(
         tt.table.row_slice(0).map(|r| (r[4], r[6])),
-        Some((IdlCell::from_str_trunc("BLKDRV.ELF"), IdlCell::U64(7)))
+        Some((IdlCell::from_str_trunc("drv.block"), IdlCell::U64(7)))
     );
 
     // 5. fw.list --sig DMAR returns 1 row with base phys 0xFED90000 and aux 2.

@@ -29,7 +29,7 @@ use crate::boot::arch_bringup::log_com1;
 
 use crate::boot::boot_discovery::find_blk_device_bar;
 use crate::mm::mem_domain::{
-    alloc_contiguous_zeroed_frames_for, alloc_zeroed_frame_for, free_and_scrub_frame_for,
+    alloc_contiguous_zeroed_frames_phys, alloc_zeroed_frame_for, free_and_scrub_frame_for,
 };
 
 const VTD_BLK_DOMAIN_ID: u16 = 1;
@@ -47,10 +47,7 @@ struct VtdBlkAuthorityState {
     pci_cmd_va: u64,
     bar_phys: u64,
     bar_pages: usize,
-    common_off: u32,
-    notify_off: u32,
-    notify_mult: u32,
-    device_off: u32,
+    virtio_caps: [u32; 4],
     transport_kind: u32,
     dma_base: FrameId,
     grant_epoch: u32,
@@ -73,10 +70,7 @@ impl VtdBlkAuthorityState {
         pci_cmd_va: 0,
         bar_phys: 0,
         bar_pages: 0,
-        common_off: 0,
-        notify_off: 0,
-        notify_mult: 0,
-        device_off: 0,
+        virtio_caps: [0; 4],
         transport_kind: BLKDRV_TRANSPORT_VIRTIO_MODERN,
         dma_base: FrameId(0),
         grant_epoch: 0,
@@ -92,13 +86,9 @@ static mut AUTH_STATE: VtdBlkAuthorityState = VtdBlkAuthorityState::ZERO;
 
 #[cold]
 #[inline(never)]
-fn vtd_map_4k_rw(
-    vtd: &mut VtdHwController,
-    dom: u16,
-    iova: u64,
-    pa: u64,
-) -> Result<(), KernelErrorCode> {
+fn vtd_map_4k_rw(vtd: &mut VtdHwController, dom: u16, iova: u64, pa: u64) -> bool {
     vtd.map_domain_4k(dom, iova, pa, true, &mut alloc_kernel_frame)
+        .is_ok()
 }
 
 #[inline(never)]
@@ -136,8 +126,8 @@ pub fn init_vtd_blk_authority(
     {
         return 0;
     }
-    if vtd_map_4k_rw(&mut st.vtd, 0, IOVA_QUEUE_PAGE, 0x0100_0000).is_ok()
-        || vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, 0x123, 0x0100_0000).is_ok()
+    if vtd_map_4k_rw(&mut st.vtd, 0, IOVA_QUEUE_PAGE, 0x0100_0000)
+        || vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, 0x123, 0x0100_0000)
     {
         return 0;
     }
@@ -155,8 +145,7 @@ pub fn init_vtd_blk_authority(
         (u64::from(bus.wrapping_sub(seg.start_bus)) << 20) | (u64::from(bdf & 0xFF) << 12),
     );
     st.pci_cmd_va = cfg_va | 4;
-    let mut caps = [0u32; 4];
-    let Some((bar_phys, is_nvme)) = find_blk_device_bar(cfg_va, &mut caps) else {
+    let Some((bar_phys, is_nvme)) = find_blk_device_bar(cfg_va, &mut st.virtio_caps) else {
         return 0;
     };
     st.bar_phys = bar_phys;
@@ -164,10 +153,8 @@ pub fn init_vtd_blk_authority(
         st.bar_pages = 4;
         st.transport_kind = BLKDRV_TRANSPORT_NVME_PCIE;
     } else {
-        let [c, n, nm, d] = caps;
-        let pages = ((c.max(n).max(d) as usize + 0x1FFF) >> 12).clamp(1, MAX_BAR_MAP_PAGES);
-        st.bar_pages = pages;
-        (st.common_off, st.notify_off, st.notify_mult, st.device_off) = (c, n, nm, d);
+        let [c, n, _, d] = st.virtio_caps;
+        st.bar_pages = ((c.max(n).max(d) as usize + 0x1FFF) >> 12).clamp(1, MAX_BAR_MAP_PAGES);
     }
 
     if st
@@ -238,28 +225,28 @@ pub fn transfer_blk_owner(
     target_slot: usize,
     target_gen: u32,
     target_pml4: u64,
-) -> Result<(), KernelErrorCode> {
+) -> bool {
     let p = &raw mut AUTH_STATE;
     // SAFETY: Single-BSP CPL0 syscall handler owns `AUTH_STATE` exclusively (`IF=0`).
     let st = unsafe { &mut *p };
     if !st.vtd_ready || st.quarantined || st.owner_slot != 0 {
-        return Err(KernelErrorCode::PermissionDenied);
+        return false;
     }
     quiesce_and_revoke_driver_grant();
     if st.quarantined {
-        return Err(KernelErrorCode::PermissionDenied);
+        return false;
     }
     unmap_pages_kernel(sysd_pml4, KERN_DRV_BLK_SHM_VA, 2);
     let shm_phys = st.blkdrv_shm_hhdm.wrapping_sub(st.hhdm);
     let rw_pp = 2u32 | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE) << 16);
-    if map_run_kernel(target_pml4, KERN_DRV_BLK_SHM_VA, shm_phys, rw_pp).is_err() {
+    if !map_run_kernel(target_pml4, KERN_DRV_BLK_SHM_VA, shm_phys, rw_pp) {
         st.owner_slot = u16::MAX;
         st.owner_gen = 0;
-        return Err(KernelErrorCode::QuotaExceeded);
+        return false;
     }
     st.owner_slot = target_slot as u16;
     st.owner_gen = target_gen;
-    Ok(())
+    true
 }
 
 /// Fail-closed ForwardRecovery hook when an owning `STORAGED` slot faults, exits, or is reaped:
@@ -284,12 +271,7 @@ pub fn revoke_blk_owner_slot(slot: usize, pml4: u64) {
 /// Shared Ring 0 `map_run` wrapper eliminating repeated `hhdm` / `&mut alloc_kernel_frame` setup.
 #[cold]
 #[inline(never)]
-pub fn map_run_kernel(
-    pml4: u64,
-    va: u64,
-    phys: u64,
-    pages_and_perms: u32,
-) -> Result<(), KernelErrorCode> {
+pub fn map_run_kernel(pml4: u64, va: u64, phys: u64, pages_and_perms: u32) -> bool {
     os_arch_x86_64::user_vspace::map_run(
         &[crate::mm::mem_domain::hhdm_offset(), pml4],
         va,
@@ -297,6 +279,7 @@ pub fn map_run_kernel(
         pages_and_perms,
         &mut alloc_kernel_frame,
     )
+    .is_ok()
 }
 
 #[cold]
@@ -337,7 +320,7 @@ fn dma_pages_op(st: &mut VtdBlkAuthorityState, base_phys: u64, op: u8) -> bool {
         } else {
             let iova = IOVA_QUEUE_PAGE + off;
             ok &= if op == 0 {
-                vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, iova, base_phys + off).is_ok()
+                vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, iova, base_phys + off)
             } else {
                 st.vtd.unmap_domain_4k(VTD_BLK_DOMAIN_ID, iova).is_ok()
             };
@@ -363,42 +346,52 @@ fn set_pci_cmd(st: &VtdBlkAuthorityState, set: u16, clear: u16) -> bool {
 
 /// Ring 1 `ClosedSyscallOp::DriverGrantBind(BIND)`: scrub DMA, bind VT-d IOVAs, map UC+NX BAR &
 /// RW+NX DMA into `BLKDRV.ELF` `PML4 #3`, enable PCI Bus Master, and stamp `BlkDrvPortal`.
+/// Returns new non-zero `grant_epoch` on success, or `0` on failure.
 #[cold]
-pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
+pub fn bind_driver_grant() -> u32 {
     let p = &raw mut AUTH_STATE;
     // SAFETY: Single-BSP CPL0 syscall handler has exclusive access to `AUTH_STATE`.
     let st = unsafe { &mut *p };
     if !st.vtd_ready || st.quarantined || st.bound {
-        return Err(KernelErrorCode::PermissionDenied);
+        return 0;
     }
     if st.crashed {
         if st.restart_count >= MAX_DRIVER_RESTARTS {
             st.quarantined = true;
             write_portal_state(st, BLKDRV_STATE_QUARANTINED);
-            return Err(KernelErrorCode::PermissionDenied);
+            return 0;
         }
         st.restart_count = st.restart_count.wrapping_add(1);
         st.crashed = false;
     }
     let dma_pages = dma_page_count(st);
-    let base_phys = alloc_contiguous_zeroed_frames_for(DOMAIN_STORAGE, dma_pages)?;
+    let base_phys = FrameId(alloc_contiguous_zeroed_frames_phys(
+        DOMAIN_STORAGE,
+        dma_pages,
+    ));
+    if base_phys.0 == 0 {
+        return 0;
+    }
     st.dma_base = base_phys;
     if base_phys.0 == IOVA_QUEUE_PAGE || !dma_pages_op(st, base_phys.0, 0) {
         st.dma_base = FrameId(0);
         let _ = dma_pages_op(st, base_phys.0, 2);
-        return Err(KernelErrorCode::InvalidField);
+        return 0;
     }
 
     let bar_pp = (st.bar_pages as u32)
         | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_DEVICE) << 16);
     let dma_pp = (dma_pages as u32) | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE) << 16);
     let (bar_va, dma_va) = (KERN_DRV_BLK_BAR_VA, KERN_DRV_BLK_DMA_VA);
-    map_run_kernel(st.blkdrv_pml4, bar_va, st.bar_phys, bar_pp)?;
-    map_run_kernel(st.blkdrv_pml4, dma_va, base_phys.0, dma_pp)?;
+    if !map_run_kernel(st.blkdrv_pml4, bar_va, st.bar_phys, bar_pp)
+        || !map_run_kernel(st.blkdrv_pml4, dma_va, base_phys.0, dma_pp)
+    {
+        return 0;
+    }
 
     let cmd_bits = PCI_SPEC_CMD_MEM_SPACE | PCI_SPEC_CMD_BUS_MASTER | PCI_SPEC_CMD_INTX_DISABLE;
     if !set_pci_cmd(st, cmd_bits, 0) {
-        return Err(KernelErrorCode::InvalidField);
+        return 0;
     }
 
     st.grant_epoch = st.grant_epoch.wrapping_add(1);
@@ -422,10 +415,10 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
             p.device_off,
             p.transport_kind,
         ) = (
-            st.common_off,
-            st.notify_off,
-            st.notify_mult,
-            st.device_off,
+            st.virtio_caps[0],
+            st.virtio_caps[1],
+            st.virtio_caps[2],
+            st.virtio_caps[3],
             st.transport_kind,
         );
         (p.dma_user_va, p.dma_iova_base) = (dma_va, IOVA_QUEUE_PAGE);
@@ -434,7 +427,7 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
     if st.grant_epoch == 1 {
         log_com1(KERN_TAG_KERNEL_BLKDRV_BOUND);
     }
-    Ok(st.grant_epoch)
+    st.grant_epoch
 }
 
 /// Strict `SYSTEM_ARCHITECTURE.md §8.2` hardware quiesce & revocation on `BLKDRV.ELF` fault or revoke.
@@ -482,21 +475,18 @@ fn write_portal_state(st: &VtdBlkAuthorityState, state: u16) {
     core::sync::atomic::fence(Ordering::Release);
 }
 
-/// Live VT-d & isolated block driver telemetry `(vtd_enforced, reg, bound, quar, grant_epoch, restarts)`.
+/// Live VT-d & isolated block driver telemetry `(packed_flags_u32, grant_epoch, restarts)`.
 #[inline]
-pub fn telemetry() -> (u8, u8, u8, u8, u32, u32) {
+pub fn telemetry() -> (u32, u32, u32) {
     let ptr = &raw const AUTH_STATE;
     // SAFETY: Single-BSP Ring 0 read of `.bss` VT-d authority state.
     unsafe {
         let st = &*ptr;
-        (
-            u8::from(st.vtd_ready),
-            u8::from(st.registered),
-            u8::from(st.bound),
-            u8::from(st.quarantined),
-            st.grant_epoch,
-            st.restart_count,
-        )
+        let flags = u32::from(st.registered)
+            | (u32::from(st.bound) << 8)
+            | (u32::from(st.quarantined) << 16)
+            | (u32::from(st.vtd_ready) << 24);
+        (flags, st.grant_epoch, st.restart_count)
     }
 }
 

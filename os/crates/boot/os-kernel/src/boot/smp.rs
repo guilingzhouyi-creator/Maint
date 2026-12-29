@@ -24,7 +24,7 @@ use crate::boot::arch_bringup::{
     MAX_SMP_CPUS, boot_lapic, cpu_kstack_top, current_cpu_id, init_ap_cpu_hardware, log_com1,
     read_cr3_phys,
 };
-use crate::drivers::vtd_blk::{alloc_kernel_frame, map_run_kernel, unmap_4k_page};
+use crate::drivers::vtd_blk::{map_run_kernel, unmap_4k_page};
 
 const SMP_TLB_PROBE_VA: u64 = 0xFFFF_FFFF_9000_0000;
 const TLB_SENTINEL_PRE: u64 = 0x5A5A_0001;
@@ -245,7 +245,6 @@ pub fn bringup_smp_and_verify(
             tramp_phys,
             1u32 | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_EXEC) << 16),
         )
-        .is_ok()
     {
         for idx in 0..madt_n {
             let apic_id = acpi.lapic_ids[idx];
@@ -274,7 +273,7 @@ pub fn bringup_smp_and_verify(
                 spin_delay_tsc(10_000_000);
             }
             let bit = 1u64 << logical_id;
-            'sipi: for _ in 0..2u8 {
+            for _ in 0..2u8 {
                 // SAFETY: Intel SDM SIPI launch targeting validated `< 1 MiB` trampoline page.
                 unsafe {
                     lapic.send_ipi(
@@ -284,12 +283,17 @@ pub fn bringup_smp_and_verify(
                         },
                     );
                 }
-                for _ in 0..15_000_000u32 {
+                let mut waited = 0u32;
+                while waited < 15_000_000 {
                     if (AP_ONLINE_MASK.load(Ordering::Acquire) & bit) != 0 {
-                        online_cpus += 1;
-                        break 'sipi;
+                        break;
                     }
                     core::hint::spin_loop();
+                    waited += 1;
+                }
+                if (AP_ONLINE_MASK.load(Ordering::Acquire) & bit) != 0 {
+                    online_cpus += 1;
+                    break;
                 }
             }
         }
@@ -323,19 +327,20 @@ fn wait_ap_ack(expected: u32) -> bool {
 
 #[cold]
 fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64) -> bool {
-    let (Ok(frame_pre), Ok(frame_post)) = (alloc_kernel_frame(), alloc_kernel_frame()) else {
+    let frame_pre =
+        crate::mm::mem_domain::alloc_zeroed_frame_phys(os_abi::constants::DOMAIN_STORAGE);
+    let frame_post =
+        crate::mm::mem_domain::alloc_zeroed_frame_phys(os_abi::constants::DOMAIN_STORAGE);
+    if frame_pre == 0 || frame_post == 0 {
         return false;
-    };
+    }
     let rw_pp = 1u32 | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE) << 16);
     // SAFETY: `frame_pre` and `frame_post` are freshly allocated WB-RAM frames accessed via HHDM.
     unsafe {
-        core::ptr::write_volatile(hhdm.wrapping_add(frame_pre.0) as *mut u64, TLB_SENTINEL_PRE);
-        core::ptr::write_volatile(
-            hhdm.wrapping_add(frame_post.0) as *mut u64,
-            TLB_SENTINEL_POST,
-        );
+        core::ptr::write_volatile(hhdm.wrapping_add(frame_pre) as *mut u64, TLB_SENTINEL_PRE);
+        core::ptr::write_volatile(hhdm.wrapping_add(frame_post) as *mut u64, TLB_SENTINEL_POST);
     }
-    if map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_pre.0, rw_pp).is_err() {
+    if !map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_pre, rw_pp) {
         return false;
     }
     SMP_PHASE.store(PHASE_LOAD_TLB, Ordering::Release);
@@ -343,7 +348,7 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64) -> bool {
     if wait_ap_ack(PHASE_LOAD_TLB)
         && AP_TLB_VAL.load(Ordering::Acquire) == TLB_SENTINEL_PRE
         && unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA)
-        && map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_post.0, rw_pp).is_ok()
+        && map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_post, rw_pp)
     {
         let flush_ok = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
         SMP_PHASE.store(PHASE_VERIFY_TLB, Ordering::Release);

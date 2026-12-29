@@ -66,7 +66,6 @@ unsafe fn push_spsc_event32(ring_va: usize, cons_va: usize, slots: u32, src: *co
 }
 
 #[cold]
-#[inline(never)]
 fn push_key_kma(
     ring_va: usize,
     cons_va: usize,

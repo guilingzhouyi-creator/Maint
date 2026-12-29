@@ -222,6 +222,7 @@ mod baremetal_entry {
         boot_info_ptr: *const KernelBootInfo,
     ) -> (&'static KernelBootInfo, CpuFeatures) {
         Uart16550::com1().init();
+        crate::boot::arch_bringup::init_com2_telemetry();
         fail_if(boot_info_ptr.is_null(), 0);
         fail_if(!verify_linker_wx_boundaries(), 1);
         fail_if(!verify_cpu_wp_and_nxe(), 2);

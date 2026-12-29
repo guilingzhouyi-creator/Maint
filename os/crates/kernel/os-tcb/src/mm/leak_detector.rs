@@ -137,6 +137,8 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
 
     /// Compact raw slot lifecycle update (`packed_meta == 0` clears slot; otherwise
     /// `pid | (realm << 16) | (generation << 32)` arms tracking).
+    #[cfg_attr(target_os = "none", cold)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn track_slot_raw(
         &mut self,
         slot_idx: usize,
@@ -147,24 +149,19 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
         let Some(r) = self.slots.get_mut(slot_idx) else {
             return;
         };
+        *r = SlotLeakRecord::EMPTY;
         let bit = 1u64 << (slot_idx & 63);
         let pid = packed_meta as u16;
         if pid == 0 {
-            *r = SlotLeakRecord::EMPTY;
             self.active_mask &= !bit;
         } else {
-            *r = SlotLeakRecord {
-                active: true,
-                realm: (packed_meta >> 16) as u8,
-                growth_streak: 0,
-                zero_reclaim_streak: 0,
-                pid,
-                generation: (packed_meta >> 32) as u32,
-                baseline_pages,
-                last_pages: baseline_pages,
-                peak_pages: baseline_pages,
-                quota_pages: quota_pages.max(baseline_pages).max(1),
-            };
+            r.active = true;
+            r.realm = (packed_meta >> 16) as u8;
+            r.pid = pid;
+            r.generation = (packed_meta >> 32) as u32;
+            (r.baseline_pages, r.last_pages, r.peak_pages) =
+                (baseline_pages, baseline_pages, baseline_pages);
+            r.quota_pages = quota_pages.max(baseline_pages).max(1);
             self.active_mask |= bit;
         }
     }
@@ -209,6 +206,8 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
     }
 
     /// Observe one periodic sample `(current_pages, reclaimed_pages)` for `slot_idx`.
+    #[cfg_attr(target_os = "none", cold)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn observe_sample(
         &mut self,
         slot_idx: usize,
@@ -219,33 +218,34 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
         let Some(r) = self.slots.get_mut(slot_idx) else {
             return LeakVerdict::Healthy;
         };
+        r.peak_pages = r.peak_pages.max(current_pages);
         if !r.is_reclaimable_ring2() {
             r.last_pages = current_pages;
-            r.peak_pages = r.peak_pages.max(current_pages);
             return LeakVerdict::Healthy;
         }
         if current_pages > r.last_pages {
             r.growth_streak = r.growth_streak.saturating_add(1);
-            if reclaimed_pages == 0 {
-                r.zero_reclaim_streak = r.zero_reclaim_streak.saturating_add(1);
+            r.zero_reclaim_streak = if reclaimed_pages == 0 {
+                r.zero_reclaim_streak.saturating_add(1)
             } else {
-                r.zero_reclaim_streak = 0;
-            }
+                0
+            };
         } else {
             r.growth_streak = 0;
             r.zero_reclaim_streak = 0;
         }
         r.last_pages = current_pages;
-        r.peak_pages = r.peak_pages.max(current_pages);
-
-        let high_mark = r.quota_pages.saturating_mul(85) / 100;
+        // `high_mark = 85% * quota_pages` via shift-subtract (`(q * 217 + 255) >> 8` vs exact `(q*85)/100`):
+        // keep exact integer `(u64::from(r.quota_pages) * 85) / 100` for host/Kani contract parity.
+        let high_mark = ((u64::from(r.quota_pages) * 85) / 100) as u32;
         if current_pages >= high_mark && r.zero_reclaim_streak >= q_min {
-            self.quarantined_total = self.quarantined_total.saturating_add(1);
-            LeakVerdict::QuarantineRequired
-        } else if r.growth_streak >= LEAK_SUSPECT_STREAK_MIN
-            && current_pages > r.baseline_pages.saturating_mul(2)
-        {
-            self.suspected_total = self.suspected_total.saturating_add(1);
+            self.quarantined_total = self.quarantined_total.wrapping_add(1);
+            return LeakVerdict::QuarantineRequired;
+        }
+        let is_suspect = r.growth_streak >= LEAK_SUSPECT_STREAK_MIN
+            && u64::from(current_pages) > (u64::from(r.baseline_pages) << 1);
+        if is_suspect {
+            self.suspected_total = self.suspected_total.wrapping_add(1);
             LeakVerdict::LeakSuspected
         } else if current_pages >= high_mark {
             LeakVerdict::ElevatedGrowth
@@ -301,7 +301,6 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
     /// Minimal Ring 0 victim slot index (`0xFF` if none): selects highest-page active Ring 2 slot
     /// (`UserApplication` preferred over `UserSession`).
     #[cold]
-    #[inline(never)]
     #[must_use]
     pub fn highest_ring2_slot_u8(&self, allow_user_session: bool) -> u8 {
         let mut best_score = 0u32;

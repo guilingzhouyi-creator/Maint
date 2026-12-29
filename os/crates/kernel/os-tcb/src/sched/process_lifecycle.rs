@@ -3,6 +3,7 @@
 
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::procmgr_abi::ProcExitNotify;
+use os_abi::service_identity::CanonicalUnitId;
 
 use super::process_controller::ProcessSlotController;
 
@@ -71,6 +72,8 @@ pub struct ProcessSlotCold {
     pub fault_count: u16,
     pub parent_slot: u8,
     pub name_len: u8,
+    pub unit_id: u8,
+    pub health_flags: u8,
     pub name: [u8; 24],
 }
 
@@ -85,6 +88,8 @@ impl ProcessSlotCold {
         fault_count: 0,
         parent_slot: 0,
         name_len: 0,
+        unit_id: 0,
+        health_flags: 0,
         name: [0; 24],
     };
 }
@@ -101,17 +106,22 @@ pub const fn realm_to_ring(realm: u8) -> u8 {
 }
 
 #[must_use]
-pub const fn default_slot_label(slot_idx: usize, ring: u8) -> &'static [u8] {
+pub const fn default_slot_unit(slot_idx: usize, ring: u8) -> CanonicalUnitId {
     match slot_idx {
-        SLOT_SYSD => b"SYSD.ELF",
-        SLOT_CONSOLE => b"CONSOLE.ELF",
-        SLOT_BLKDRV => b"BLKDRV.ELF",
-        SLOT_EXPLORER => b"EXPLORER.ELF",
-        SLOT_INPUTDRV => b"INPUTDRV.ELF",
-        SLOT_DESKTOP => b"DESKTOP.ELF",
-        _ if ring == 3 => b"DRV.ELF",
-        _ => b"USERAPP.ELF",
+        SLOT_SYSD => CanonicalUnitId::SysGovernance,
+        SLOT_CONSOLE => CanonicalUnitId::UiConsoleSys,
+        SLOT_BLKDRV => CanonicalUnitId::DrvBlock,
+        SLOT_EXPLORER => CanonicalUnitId::AppExplorer,
+        SLOT_INPUTDRV => CanonicalUnitId::DrvInput,
+        SLOT_DESKTOP => CanonicalUnitId::UiDesktop,
+        _ if ring == 3 => CanonicalUnitId::DrvGpu,
+        _ => CanonicalUnitId::AppTerminal,
     }
+}
+
+#[must_use]
+pub const fn default_slot_label(slot_idx: usize, ring: u8) -> &'static [u8] {
+    default_slot_unit(slot_idx, ring).canonical_bytes()
 }
 
 /// Const zeroed `ProcExitNotify` sentinel for `.bss` (`SHT_NOBITS`) static tables.
@@ -318,9 +328,28 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         None
     }
 
-    /// Stamp a human/diagnostic process label (`"DESKTOP.ELF"`, `"CONSOLE.ELF"`) into cold metadata.
+    /// Stamp canonical unit identity and its human/AI-Agent dot-separated name into cold metadata.
     #[cold]
     #[inline(never)]
+    pub fn set_slot_identity(&mut self, slot_idx: usize, unit: CanonicalUnitId, parent_slot: u8) {
+        if let Some(cold) = self.cold.get_mut(slot_idx) {
+            cold.unit_id = unit as u8;
+            cold.parent_slot = parent_slot;
+            cold.health_flags = (cold.health_flags & 0xF0) | (unit.cluster() as u8);
+            let label = unit.canonical_bytes();
+            cold.name = [0; 24];
+            let n = label.len().min(24);
+            let mut i = 0usize;
+            while i < n {
+                cold.name[i] = label[i];
+                i += 1;
+            }
+            cold.name_len = n as u8;
+        }
+    }
+
+    /// Stamp a human/diagnostic process label (`"ui.desktop"`, `"app.terminal"`) into cold metadata.
+    #[cold]
     pub fn set_slot_label(&mut self, slot_idx: usize, label: &[u8]) {
         if let Some(cold) = self.cold.get_mut(slot_idx) {
             cold.name = [0; 24];

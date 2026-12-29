@@ -248,7 +248,6 @@ pub fn handle_preauth_batch_submit(
     })
 }
 #[cold]
-#[inline(never)]
 pub fn handle_service_bind_channel(
     broker_realm: ProcessRealm,
     client_pid: u16,

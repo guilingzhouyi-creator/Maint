@@ -5,6 +5,7 @@
 
 use core::arch::asm;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use os_abi::boot_info::KernelBootInfo;
 use os_abi::compositor_abi::InitUserProcessDesc;
@@ -73,21 +74,43 @@ static mut BOOT_TIMER: BootApicTimerState = BootApicTimerState {
     lapic: MaybeUninit::zeroed(),
 };
 
-/// Write a byte slice to COM1 via one shared cold stub.
+static COM2_READY: AtomicBool = AtomicBool::new(false);
+static ACTIVE_UART_COM2: AtomicBool = AtomicBool::new(false);
+
+/// Probe and initialize optional COM2 (`0x2F8`) dedicated machine-telemetry stream UART.
+#[cold]
+pub fn init_com2_telemetry() {
+    COM2_READY.store(Uart16550::com2().probe_and_init(), Ordering::Release);
+}
+
+#[inline]
+pub fn is_com2_ready() -> bool {
+    COM2_READY.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_active_uart_com2(com2: bool) {
+    ACTIVE_UART_COM2.store(com2, Ordering::Relaxed);
+}
+
+/// Write a byte slice to active UART (COM1 default, or COM2 while `ACTIVE_UART_COM2` is set).
 #[cold]
 #[inline(never)]
-pub fn write_com1_bytes(bytes: &[u8]) {
-    let uart = Uart16550::com1();
+pub fn write_uart_bytes(bytes: &[u8]) {
+    let uart = if ACTIVE_UART_COM2.load(Ordering::Relaxed) {
+        Uart16550::com2()
+    } else {
+        Uart16550::com1()
+    };
     for &b in bytes {
         uart.write_byte(b);
     }
 }
 
-/// Emit a kernel serial diagnostic tag on COM1 via one shared cold stub.
-#[cold]
-#[inline(never)]
+/// Emit a kernel serial diagnostic tag on COM1 via the shared cold UART stub.
+#[inline(always)]
 pub fn log_com1(msg: &str) {
-    write_com1_bytes(msg.as_bytes());
+    write_uart_bytes(msg.as_bytes());
 }
 
 #[inline]

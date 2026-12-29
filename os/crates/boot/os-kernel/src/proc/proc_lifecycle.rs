@@ -73,7 +73,6 @@ pub(crate) struct ProcLifecycleState {
 /// Validate and bind the single canonical external read-only `GEX2` boot image catalog
 /// after `scan_usable_mem` verified `[verified_ext_phys, +max_pages * 4096)` lies exclusively in reserved RAM.
 #[cold]
-#[inline(never)]
 pub fn init_boot_image_catalog(boot_info: &KernelBootInfo, verified_ext_phys: u64, max_pages: u8) {
     let lc = crate::proc::context_switch::proc_lifecycle_mut();
     lc.next_pid = DYNAMIC_USER_PID_BASE;
@@ -164,22 +163,20 @@ pub fn is_desktop_boot_session() -> bool {
 pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
     let hhdm = mem_domain::hhdm_offset();
     let pages = os_abi::constants::KERN_RING1_TRUSTED_OVERLAY_PAGES;
-    let Ok(base) =
-        mem_domain::alloc_contiguous_zeroed_frames_for(os_abi::constants::DOMAIN_GOV, pages)
-    else {
+    let base_phys =
+        mem_domain::alloc_contiguous_zeroed_frames_phys(os_abi::constants::DOMAIN_GOV, pages);
+    if base_phys == 0 {
         return;
-    };
+    }
     let rw =
         u32::from(os_abi::constants::KERN_PAGE_PERM_READ | os_abi::constants::KERN_PAGE_PERM_WRITE);
     if crate::drivers::vtd_blk::map_run_kernel(
         sysd_pml4,
         os_abi::constants::KERN_RING1_TRUSTED_OVERLAY_VA,
-        base.0,
+        base_phys,
         (pages as u32) | (rw << 16),
-    )
-    .is_ok()
-    {
-        console_bridge::register_trusted_overlay(hhdm.wrapping_add(base.0));
+    ) {
+        console_bridge::register_trusted_overlay(hhdm.wrapping_add(base_phys));
     }
 }
 
@@ -218,7 +215,7 @@ fn reclaim_slot_alias_and_ledger(
 ) -> usize {
     let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
     let hhdm = mem_domain::hhdm_offset();
-    let ledger = &mut lc.ledgers[slot_idx];
+    let ledger = &mut lc.ledgers[slot_idx & (MAX_CPL3_SLOTS - 1)];
     crate::drivers::vtd_blk::unmap_pages_kernel(
         sysd_pml4,
         ledger.ring1_portal_va,
@@ -277,9 +274,11 @@ fn spawn_from_image(
     } else {
         DOMAIN_CONSOLE
     };
-    let Ok(priv_base) = mem_domain::alloc_contiguous_zeroed_frames_for(dom, priv_pages) else {
+    let priv_base_phys = mem_domain::alloc_contiguous_zeroed_frames_phys(dom, priv_pages);
+    if priv_base_phys == 0 {
         return u64::MAX;
-    };
+    }
+    let priv_base = FrameId(priv_base_phys);
     let r1_va = KERN_RING1_CLIENT_PORTAL_BASE_VA
         .wrapping_add((slot_idx as u64).wrapping_mul(KERN_RING1_CLIENT_PORTAL_STRIDE));
     let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
@@ -293,7 +292,11 @@ fn spawn_from_image(
     };
     ledger.set_contiguous_range(priv_base.0, priv_pages as u16);
     let mut child_alloc = || -> Result<FrameId, os_abi::error::KernelErrorCode> {
-        let f = mem_domain::alloc_zeroed_frame_for(dom)?;
+        let f_phys = mem_domain::alloc_zeroed_frame_phys(dom);
+        if f_phys == 0 {
+            return Err(os_abi::error::KernelErrorCode::QuotaExceeded);
+        }
+        let f = FrameId(f_phys);
         let mut acc = HhdmLedgerAccess(hhdm);
         if let Err(e) = ledger.push_chained(f, &mut acc, mem_domain::alloc_zeroed_frame_for) {
             let _ = mem_domain::free_and_scrub_frame_for(dom, f);
@@ -373,14 +376,9 @@ fn spawn_from_image(
         (entry.entry_vaddr, stack_top, KERN_USER_CONSOLE_SHM_VA);
     let committed = lc.ledgers[slot_idx].len() as u32;
     (c.committed_pages, c.quota_pages) = (committed, DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES);
-    let lbl: &[u8] = match image_id {
-        2 => b"DESKTOP.ELF",
-        5 => b"STORAGED.ELF",
-        6 => b"LOGD.ELF",
-        7 => b"COMPD.ELF",
-        _ => b"CONSOLE.ELF",
-    };
-    st.set_slot_label(slot_idx, lbl);
+    let unit =
+        os_abi::service_identity::CanonicalUnitId::from_boot_image_and_realm(image_id, realm);
+    st.set_slot_identity(slot_idx, unit, 0);
     write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
     st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
@@ -388,12 +386,12 @@ fn spawn_from_image(
         let _vma_ok = demand_paging::register_user_scratch_vma(slot_idx, dom);
         let _ = st.set_window_focus_slot(slot_idx);
     }
-    mem_domain::track_slot_lifecycle(
-        slot_idx,
-        u64::from(pid) | (u64::from(realm as u8) << 16) | (u64::from(instance_gen) << 32),
+    let _ = mem_domain::on_slot_mem_transition(
+        (slot_idx as u64) | (1u64 << 8) | (u64::from(pid) << 16) | (u64::from(realm as u8) << 32),
         committed,
+        instance_gen,
+        st.timer_irq_count as u32,
     );
-    console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Spawn);
     u64::from(pid) | ((slot_idx as u64) << 16) | (u64::from(instance_gen) << 32)
 }
 
@@ -442,8 +440,12 @@ pub fn handle_proc_lifecycle_op(
             crate::drivers::vtd_blk::revoke_blk_owner_slot(slot_idx, h.root_table_phys);
             crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, reaped_pid);
             let freed = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
-            mem_domain::track_slot_lifecycle(slot_idx, 0, 0);
-            console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Reap);
+            let _ = mem_domain::on_slot_mem_transition(
+                (slot_idx as u64) | (2u64 << 8) | (u64::from(reaped_pid) << 16),
+                freed as u32,
+                expected_gen,
+                st.timer_irq_count as u32,
+            );
             (freed as u64, Some(os_abi::op_dag::OpDagKind::ProcReap))
         }
         PROC_LIFECYCLE_SUBOP_SET_FOCUS => {
@@ -469,11 +471,17 @@ pub fn handle_proc_lifecycle_op(
             )
         }
         PROC_LIFECYCLE_SUBOP_EMIT_LOG => {
-            crate::ipc::rescue_io::emit_hex_list(
-                "LIFECYCLE_EVT",
-                b" 0x",
-                &[frame.rsi, frame.rdx, frame.r10],
-            );
+            let aux = if frame.r8 != 0 {
+                frame.r8
+            } else {
+                os_abi::diag_site::pack_telem_aux_word(
+                    st.timer_irq_count as u32,
+                    os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                    os_abi::diag_site::DiagSiteId::Unspecified,
+                    0,
+                )
+            };
+            crate::ipc::rescue_io::emit_telem_words(false, &[frame.rsi, frame.rdx, frame.r10, aux]);
             return 0;
         }
         _ => return u64::MAX,

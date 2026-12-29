@@ -155,23 +155,23 @@ impl HwAndFirmwareQueryProvider<'_> {
 }
 
 fn parse_opt_bus_filter(wire_args: &[u8]) -> Result<Option<u16>, KernelErrorCode> {
-    const MAP: [u16; 9] = [
+    const MAP: [u8; 9] = [
         0,
-        BUS_KIND_PCIE_ECAM,
-        BUS_KIND_PCIE_ECAM,
-        BUS_KIND_ACPI_PLATFORM,
-        BUS_KIND_ACPI_PLATFORM,
-        BUS_KIND_VIRTIO_MMIO,
-        BUS_KIND_FIRMWARE_TABLE,
-        BUS_KIND_FIRMWARE_TABLE,
-        BUS_KIND_USB_XHCI_HID,
+        BUS_KIND_PCIE_ECAM as u8,
+        BUS_KIND_PCIE_ECAM as u8,
+        BUS_KIND_ACPI_PLATFORM as u8,
+        BUS_KIND_ACPI_PLATFORM as u8,
+        BUS_KIND_VIRTIO_MMIO as u8,
+        BUS_KIND_FIRMWARE_TABLE as u8,
+        BUS_KIND_FIRMWARE_TABLE as u8,
+        BUS_KIND_USB_XHCI_HID as u8,
     ];
     Ok(read_choice_arg(
         wire_args,
         1,
         "all|pcie|pci|acpi|platform|virtio|fw|firmware|usb",
     )?
-    .and_then(|i| MAP.get(i).copied().filter(|&v| v != 0)))
+    .and_then(|i| MAP.get(i).copied().filter(|&v| v != 0).map(u16::from)))
 }
 
 fn bus_label(bus: u16) -> &'static str {

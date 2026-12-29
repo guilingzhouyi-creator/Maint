@@ -203,6 +203,7 @@ impl Plan9TypedPipeline {
     }
 
     /// Apply a read-only Plan 9 pipeline directly onto `table` without plumber router dispatch.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn execute_table_in_place_no_plumb(
         &self,
         table: &mut IdlResultTable,

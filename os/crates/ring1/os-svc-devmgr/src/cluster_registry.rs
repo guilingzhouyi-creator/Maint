@@ -70,18 +70,18 @@ impl DriverClusterEntry {
             };
         }
         match self.cluster {
-            DriverClassCluster::BootCore => "r0.core",
-            DriverClassCluster::DisplayGpu => "GPUDRV.ELF",
+            DriverClassCluster::BootCore => "core.kernel",
+            DriverClassCluster::DisplayGpu => "drv.gpu",
             DriverClassCluster::StorageBlock => {
                 if self.grant_epoch > 0 || matches!(self.state, DeviceLifecycleState::Online) {
-                    "BLKDRV.ELF"
+                    "drv.block"
                 } else {
                     "blk.ready"
                 }
             }
             DriverClassCluster::InputHid => {
                 if self.grant_epoch > 0 || matches!(self.state, DeviceLifecycleState::Online) {
-                    "INPUTDRV.ELF"
+                    "drv.input"
                 } else {
                     "input.ready"
                 }

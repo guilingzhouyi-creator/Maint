@@ -13,6 +13,7 @@ pub mod headless;
 pub mod idl_client;
 pub mod portal;
 mod portal_views;
+pub mod service_client;
 pub mod storage;
 pub mod syscall;
 
@@ -93,6 +94,7 @@ pub use portal::{
 pub use portal::{
     DaemonPortalServerView, DaemonServerRegions, Ring2PortalRegions, Ring2PortalView,
 };
+pub use service_client::{ServiceClusterRow, decode_svc_list_row};
 #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
 pub use syscall::sys_driver_grant_bind;
 pub use syscall::{
@@ -103,7 +105,7 @@ pub use syscall::{
 pub use syscall::{
     sys_driver_dma_control, sys_driver_transfer_blk_owner, sys_input_focus_bump,
     sys_input_focus_switch, sys_power_halt_request, sys_preauth_batch_submit, sys_proc_compact_mem,
-    sys_proc_emit_lifecycle_log, sys_proc_reap_slot, sys_proc_set_focus, sys_proc_spawn_image,
-    sys_proc_step_daemon, sys_proc_terminate_slot, sys_service_bind_channel,
+    sys_proc_emit_lifecycle_log, sys_proc_emit_telemetry, sys_proc_reap_slot, sys_proc_set_focus,
+    sys_proc_spawn_image, sys_proc_step_daemon, sys_proc_terminate_slot, sys_service_bind_channel,
     sys_trusted_overlay_commit_batch,
 };

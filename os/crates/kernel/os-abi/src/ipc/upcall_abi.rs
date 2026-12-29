@@ -135,7 +135,8 @@ impl KernelUpcallEvent {
         self
     }
 
-    #[inline]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_UPCALL_EVENT_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);

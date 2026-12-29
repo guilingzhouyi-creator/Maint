@@ -11,14 +11,16 @@ use os_abi::constants::{
 };
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::proc_snapshot::{
-    KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotState,
+    KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
+    ProcessSnapshotState,
 };
 use os_abi::procmgr_abi::ProcExitNotify;
+use os_abi::service_identity::CanonicalUnitId;
 
 pub use super::process_lifecycle::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotHot, ProcessSlotState, SLOT_BLKDRV,
     SLOT_CONSOLE, SLOT_DESKTOP, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD, default_slot_label,
-    realm_to_ring,
+    default_slot_unit, realm_to_ring,
 };
 use super::process_lifecycle::{SlotExitLatch, is_system_daemon_realm, is_user_workload_realm};
 
@@ -112,9 +114,12 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     #[inline]
     #[must_use]
     pub fn is_workload_runnable(&self, slot_idx: usize) -> bool {
-        self.is_user_workload_slot(slot_idx)
-            && self.hot[slot_idx].state == ProcessSlotState::Runnable
-            && !self.exit_latch.has_pending_exit(slot_idx)
+        self.hot.get(slot_idx).is_some_and(|slot| {
+            slot.root_table_phys != 0
+                && is_user_workload_realm(slot.realm)
+                && slot.state == ProcessSlotState::Runnable
+                && !self.exit_latch.has_pending_exit(slot_idx)
+        })
     }
 
     #[inline]
@@ -174,22 +179,16 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             quantum_ticks,
             realm: realm as u8,
         };
-        self.cold[slot_idx] = ProcessSlotCold {
-            entry_vaddr: desc.entry_vaddr,
-            stack_top_vaddr: desc.stack_top_vaddr,
-            shm_portal_vaddr: desc.shm_portal_vaddr,
-            committed_pages,
-            quota_pages,
-            parent_gen: 0,
-            fault_count: 0,
-            parent_slot: 0,
-            name_len: 0,
-            name: [0; 24],
-        };
-        self.set_slot_label(
-            slot_idx,
-            default_slot_label(slot_idx, realm_to_ring(realm as u8)),
+        let c = &mut self.cold[slot_idx];
+        *c = ProcessSlotCold::EMPTY;
+        (c.entry_vaddr, c.stack_top_vaddr, c.shm_portal_vaddr) = (
+            desc.entry_vaddr,
+            desc.stack_top_vaddr,
+            desc.shm_portal_vaddr,
         );
+        (c.committed_pages, c.quota_pages) = (committed_pages, quota_pages);
+        let unit = default_slot_unit(slot_idx, realm_to_ring(realm as u8));
+        self.set_slot_identity(slot_idx, unit, 0);
         true
     }
 
@@ -223,8 +222,10 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     /// Credit EEVDF interactive wakeup lag when live input arrives for a runnable user slot.
     #[inline]
     pub fn boost_interactive_slot(&mut self, slot_idx: usize) {
-        if self.is_workload_runnable(slot_idx) {
-            self.hot[slot_idx].vtime_ticks = self.hot[slot_idx].vtime_ticks.saturating_sub(2);
+        if self.is_workload_runnable(slot_idx)
+            && let Some(h) = self.hot.get_mut(slot_idx)
+        {
+            h.vtime_ticks = h.vtime_ticks.saturating_sub(2);
             self.sched_wakeup_boosts = self.sched_wakeup_boosts.wrapping_add(1);
         }
     }
@@ -329,13 +330,13 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         let odd_seq = dst.begin_publish();
         let mut w = [
             0u64,
-            u64::from(ProcessSnapshotState::Running as u8) | (0xFFu64 << 16) | (6u64 << 24),
+            u64::from(ProcessSnapshotState::Running as u8) | (0xFFu64 << 16) | (11u64 << 24),
             KERN_KERNEL_STACK_PAGES as u64,
             kernel_ticks,
-            u64::from_le_bytes(*b"kernel\0\0"),
+            u64::from_le_bytes(*b"core.ker"),
+            u64::from_le_bytes(*b"nel\0\0\0\0\0"),
             0,
-            0,
-            0,
+            ProcessSnapshotEntry::pack_identity_word(1, 0, CanonicalUnitId::CoreKernel, 0),
         ];
         dst.write_slot_words(0, &w);
         let (mut count, mut rt, mut fair) = (1usize, 0u8, 0u8);
@@ -368,6 +369,16 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                 st_packed += 1u64 << (u32::from(st_u8) * 8);
                 let cold = &self.cold[slot_idx];
                 let res0 = (hot.slice_ticks.min(255) as u16) | (u16::from(hot.quantum_ticks) << 8);
+                let parent_pid = if slot_idx == SLOT_SYSD {
+                    0
+                } else {
+                    self.hot[usize::from(cold.parent_slot) & (SLOTS - 1)].pid
+                };
+                let inst_gen = self.exit_latch.generations[slot_idx];
+                let id_w7 = u64::from(inst_gen)
+                    | (u64::from(parent_pid) << 32)
+                    | (u64::from(cold.unit_id) << 48)
+                    | (u64::from(cold.health_flags) << 56);
                 w = [
                     u64::from(hot.pid)
                         | (u64::from(hot.asid) << 16)
@@ -385,7 +396,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                     0,
                     0,
                     0,
-                    0,
+                    id_w7,
                 ];
                 let (chunks, _) = cold.name.as_chunks::<8>();
                 let mut ni = 0usize;
