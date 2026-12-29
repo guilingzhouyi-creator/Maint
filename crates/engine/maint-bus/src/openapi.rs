@@ -1,11 +1,11 @@
-//! OpenAPI 3.1.0 specification builder and `OnceLock<Arc<str>>` cache for Open Telemetry Bus routes.
+//! OpenAPI 3.2 specification builder and `OnceLock<Arc<str>>` cache for Open Telemetry Bus routes.
 
 use super::openapi_schema::{
     AnyProp, BearerScheme, ConstVal, EnumStringSchema, ErrorEnvelopeProps, ErrorEnvelopeSchema,
-    GenericOp, McpReqProps, McpReqSchema, McpRespProps, McpRespSchema, MediaContent,
-    OpenApiComponents, OpenApiDoc, OpenApiInfo, OpenApiSchemas, OpenApiServer, PropType,
-    RequestBodySpec, SchemaKind, SchemaRef, SecurityReq, SecuritySchemes, SimpleResponse,
-    TypeSchema, TypedParam,
+    FrameKinds, FrameProperties, FrameSchema, GenericOp, McpReqProps, McpReqSchema, McpRespProps,
+    McpRespSchema, MediaContent, OpenApiComponents, OpenApiDoc, OpenApiInfo, OpenApiSchemas,
+    OpenApiServer, PropType, RequestBodySpec, SchemaKind, SchemaRef, SecurityReq, SecuritySchemes,
+    SequenceNumber, SimpleResponse, TypeSchema, TypedParam,
 };
 use crate::PushRuntimeState;
 use maint_protocol::strings::{MCP_HEADER_METHOD, MCP_HEADER_NAME, MCP_HEADER_PROTOCOL_VERSION};
@@ -47,8 +47,6 @@ fn openapi_schema_type(content_type: &str) -> &'static str {
     let ct = content_type.trim().to_ascii_lowercase();
     if ct.starts_with(MIME_OPENMETRICS_PREFIX)
         || ct.starts_with(MIME_YAML)
-        || ct.starts_with(MIME_TEXT_EVENT_STREAM)
-        || ct.starts_with(MIME_APPLICATION_NDJSON)
         || ct.starts_with(MIME_TEXT_PLAIN)
     {
         "string"
@@ -62,7 +60,7 @@ fn json_ref_content(
 ) -> BTreeMap<&'static str, MediaContent<SchemaKind<'static>>> {
     BTreeMap::from([(
         MIME_APPLICATION_JSON,
-        MediaContent {
+        MediaContent::Complete {
             schema: SchemaKind::Ref(SchemaRef { ref_path }),
         },
     )])
@@ -75,21 +73,30 @@ fn error_401_response() -> SimpleResponse {
     }
 }
 
+const OPENAPI_VERSION: &str = "3.2.1";
+
 fn mcp_post_op(summary: &str) -> GenericOp<'_> {
     let req_content = BTreeMap::from([(
         MIME_APPLICATION_JSON,
-        MediaContent {
+        MediaContent::Complete {
             schema: SchemaRef {
                 ref_path: "#/components/schemas/McpJsonRpcRequest",
             },
         },
     )]);
+    let mut success = json_ref_content("#/components/schemas/McpJsonRpcResponse");
+    success.insert(
+        MIME_TEXT_EVENT_STREAM,
+        MediaContent::Stream {
+            item_schema: type_schema("object"),
+        },
+    );
     let responses = BTreeMap::from([
         (
             "200",
             SimpleResponse {
                 description: "JSON-RPC response or Streamable HTTP SSE stream",
-                content: None,
+                content: Some(success),
             },
         ),
         (
@@ -103,7 +110,21 @@ fn mcp_post_op(summary: &str) -> GenericOp<'_> {
             "400",
             SimpleResponse {
                 description: "Invalid JSON-RPC, header mismatch (-32020), or unsupported protocol version (-32022)",
-                content: Some(json_ref_content("#/components/schemas/MaintErrorEnvelope")),
+                content: Some(BTreeMap::from([(
+                    MIME_APPLICATION_JSON,
+                    MediaContent::Complete {
+                        schema: SchemaKind::ErrorAlternatives {
+                            one_of: [
+                                SchemaRef {
+                                    ref_path: "#/components/schemas/McpJsonRpcResponse",
+                                },
+                                SchemaRef {
+                                    ref_path: "#/components/schemas/MaintErrorEnvelope",
+                                },
+                            ],
+                        },
+                    },
+                )])),
             },
         ),
         ("401", error_401_response()),
@@ -141,72 +162,62 @@ fn mcp_post_op(summary: &str) -> GenericOp<'_> {
     }
 }
 
-fn mcp_get_op(summary: &str) -> GenericOp<'_> {
-    let sse = BTreeMap::from([(
-        "text/event-stream",
-        MediaContent {
-            schema: type_schema("string"),
-        },
-    )]);
-    let responses = BTreeMap::from([
-        (
-            "200",
-            SimpleResponse {
-                description: "MCP JSON-RPC 2.0 Server-Sent Events stream (event: message)",
-                content: Some(sse),
-            },
-        ),
-        (
-            "406",
-            SimpleResponse {
-                description: "Accept: text/event-stream required",
-                content: None,
-            },
-        ),
-    ]);
-    GenericOp {
-        operation_id: "mcpStream",
-        summary,
-        parameters: vec![
-            TypedParam {
-                name: MCP_HEADER_PROTOCOL_VERSION,
-                location: "header",
-                required: false,
-                schema: SchemaKind::EnumStr(EnumStringSchema {
-                    schema_type: "string",
-                    values: &SUPPORTED_MCP_VERSIONS,
-                }),
-            },
-            typed_param("Last-Event-ID", "header", false, "integer"),
-            typed_param("X-Maint-Audience", "header", false, "string"),
-        ],
-        request_body: None,
-        responses,
-    }
-}
-
 fn simple_get_op<'a>(
     operation_id: &'a str,
     summary: &'a str,
     content_type: &'static str,
     parameters: Vec<TypedParam<'a>>,
 ) -> GenericOp<'a> {
-    let ok_content = BTreeMap::from([(
-        content_type,
-        MediaContent {
-            schema: type_schema(openapi_schema_type(content_type)),
+    let mut ok_content = BTreeMap::new();
+    let mut responses = BTreeMap::from([("401", error_401_response())]);
+    match content_type {
+        MIME_APPLICATION_NDJSON => {
+            ok_content.insert(
+                content_type,
+                MediaContent::Stream {
+                    item_schema: SchemaKind::Ref(SchemaRef {
+                        ref_path: "#/components/schemas/MaintStreamFrameV1",
+                    }),
+                },
+            );
+            ok_content.insert(
+                MIME_APPLICATION_JSON,
+                MediaContent::Complete {
+                    schema: type_schema("object"),
+                },
+            );
+            responses.insert(
+                "400",
+                SimpleResponse {
+                    description: "Invalid page cursor",
+                    content: Some(json_ref_content("#/components/schemas/MaintErrorEnvelope")),
+                },
+            );
+        }
+        MIME_TEXT_EVENT_STREAM => {
+            ok_content.insert(
+                content_type,
+                MediaContent::Stream {
+                    item_schema: type_schema("object"),
+                },
+            );
+        }
+        _ => {
+            ok_content.insert(
+                content_type,
+                MediaContent::Complete {
+                    schema: type_schema(openapi_schema_type(content_type)),
+                },
+            );
+        }
+    }
+    responses.insert(
+        "200",
+        SimpleResponse {
+            description: "OK",
+            content: Some(ok_content),
         },
-    )]);
-    let responses = BTreeMap::from([
-        (
-            "200",
-            SimpleResponse {
-                description: "OK",
-                content: Some(ok_content),
-            },
-        ),
-        ("401", error_401_response()),
-    ]);
+    );
     GenericOp {
         operation_id,
         summary,
@@ -214,6 +225,57 @@ fn simple_get_op<'a>(
         request_body: None,
         responses,
     }
+}
+
+fn traffic_op(operation_id: &'static str, summary: &'static str) -> GenericOp<'static> {
+    let mut op = simple_get_op(operation_id, summary, MIME_APPLICATION_JSON, Vec::new());
+    let schema = SchemaKind::Traffic(super::openapi_schema::TrafficSchema {
+        schema_type: "object",
+        required: &["ok", "schemaVersion", "rxBytes", "txBytes"],
+        properties: BTreeMap::from([
+            (
+                "ok",
+                PropType {
+                    prop_type: "boolean",
+                    const_val: Some(ConstVal::Bool(true)),
+                },
+            ),
+            (
+                "schemaVersion",
+                PropType {
+                    prop_type: "string",
+                    const_val: Some(ConstVal::Str(maint_core::open_bus::NETWORK_TRAFFIC_SCHEMA)),
+                },
+            ),
+            ("rxBytes", prop("integer")),
+            ("txBytes", prop("integer")),
+        ]),
+    });
+    op.responses.insert(
+        "200",
+        SimpleResponse {
+            description: "Non-loopback byte counters, including virtual interfaces",
+            content: Some(BTreeMap::from([(
+                MIME_APPLICATION_JSON,
+                MediaContent::Complete { schema },
+            )])),
+        },
+    );
+    for (status, description) in [
+        ("403", "Forbidden host, origin or audience"),
+        ("429", "Traffic sampling rate exceeded"),
+        ("501", "Network counters unsupported on the active platform"),
+        ("503", "Telemetry disabled or sample unavailable"),
+    ] {
+        op.responses.insert(
+            status,
+            SimpleResponse {
+                description,
+                content: Some(json_ref_content("#/components/schemas/MaintErrorEnvelope")),
+            },
+        );
+    }
+    op
 }
 
 fn build_components() -> OpenApiComponents {
@@ -226,6 +288,30 @@ fn build_components() -> OpenApiComponents {
             },
         },
         schemas: OpenApiSchemas {
+            stream_frame: FrameSchema {
+                schema_type: "object",
+                required: &["schema", "frame", "seq", "ts", "opId", "payload"],
+                properties: FrameProperties {
+                    schema: PropType {
+                        prop_type: "string",
+                        const_val: Some(ConstVal::Str(maint_core::STREAM_SCHEMA_V1)),
+                    },
+                    frame: FrameKinds {
+                        values: &[
+                            maint_core::StreamFrameKind::Meta,
+                            maint_core::StreamFrameKind::Item,
+                            maint_core::StreamFrameKind::Summary,
+                        ],
+                    },
+                    seq: SequenceNumber {
+                        schema_type: "integer",
+                        minimum: 1,
+                    },
+                    ts: prop("string"),
+                    op_id: prop("string"),
+                    payload: AnyProp,
+                },
+            },
             maint_error_envelope: ErrorEnvelopeSchema {
                 schema_type: "object",
                 required: &[
@@ -280,31 +366,23 @@ fn build_components() -> OpenApiComponents {
     }
 }
 
-/// Build the OpenAPI 3.1.0 specification JSON string for the given server base URL.
+/// Build the OpenAPI 3.2 specification JSON string for the given server base URL.
 #[must_use]
-pub fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
+pub fn build_open_bus_openapi_json(base_ep: &str) -> String {
     let mut paths: BTreeMap<&str, BTreeMap<&'static str, GenericOp<'_>>> = BTreeMap::new();
     for spec in &OPEN_BUS_ROUTES {
-        if spec.path == "/mcp" {
-            let entry = paths.entry(spec.path).or_default();
-            if spec.method == "POST" {
-                entry.insert("post", mcp_post_op(spec.summary));
-            } else if spec.method == "GET" {
-                entry.insert("get", mcp_get_op(spec.summary));
-            }
+        if spec.path == maint_core::open_bus::NETWORK_TRAFFIC_PATH {
+            paths.insert(
+                spec.path,
+                BTreeMap::from([("get", traffic_op(spec.key, spec.summary))]),
+            );
             continue;
         }
-        if spec.path.starts_with("/v1/reports/")
-            && !matches!(
+        if spec.path == "/mcp" {
+            paths.insert(
                 spec.path,
-                "/v1/reports/audit-latest"
-                    | "/v1/reports/audit-history"
-                    | "/v1/reports/memory-file-cache"
-                    | "/v1/reports/storage-reclaim"
-                    | "/v1/reports/logs"
-                    | "/v1/reports/digest"
-            )
-        {
+                BTreeMap::from([("post", mcp_post_op(spec.summary))]),
+            );
             continue;
         }
         let mut params = Vec::new();
@@ -325,43 +403,12 @@ pub fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
             )]),
         );
     }
-    for (canon_path, op_id, summary, q_params) in [
-        (
-            "/v1/reports/memory-file-cache",
-            "reportsMemoryFileCache",
-            "Memory file-cache and standby footprint analytics",
-            &["hours"][..],
-        ),
-        (
-            "/v1/reports/storage-reclaim",
-            "reportsStorageReclaim",
-            "Storage reclaim history and category analytics",
-            &[][..],
-        ),
-        (
-            "/v1/reports/digest",
-            "reportsDigest",
-            "Headless telemetry digest summary",
-            &["window", "hours"][..],
-        ),
-    ] {
-        paths.entry(canon_path).or_insert_with(|| {
-            let params = q_params
-                .iter()
-                .map(|name| typed_param(name, "query", false, "string"))
-                .collect();
-            BTreeMap::from([(
-                "get",
-                simple_get_op(op_id, summary, "application/json", params),
-            )])
-        });
-    }
     let doc = OpenApiDoc {
-        openapi: "3.1.0",
+        openapi: OPENAPI_VERSION,
         info: OpenApiInfo {
             title: "Maint Open Telemetry Bus",
             version: env!("CARGO_PKG_VERSION"),
-            description: "Headless loopback HTTP/1.1 + SSE + stateless Streamable MCP (2026-07-28) observability and AI Agent interaction API.",
+            description: "Headless loopback HTTP/1.1 + SSE + stateless Streamable MCP observability and AI Agent interaction API.",
         },
         servers: [OpenApiServer { url: base_ep }],
         security: [SecurityReq { bearer_auth: [] }],
@@ -371,11 +418,11 @@ pub fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
     serde_json::to_string(&doc).unwrap_or_else(|_| "{}".to_owned())
 }
 
-/// Return the cached OpenAPI 3.1.0 JSON document (`OnceLock<Arc<str>>`) for this runtime instance.
-pub(crate) fn cached_openapi_3_1_json(shared: &PushRuntimeState, base_ep: &str) -> Arc<str> {
+/// Return the cached OpenAPI 3.2 JSON document (`OnceLock<Arc<str>>`) for this runtime instance.
+pub(crate) fn cached_openapi_json(shared: &PushRuntimeState, base_ep: &str) -> Arc<str> {
     Arc::clone(
         shared
             .openapi_cache
-            .get_or_init(|| Arc::from(build_open_bus_openapi_3_1_json(base_ep))),
+            .get_or_init(|| Arc::from(build_open_bus_openapi_json(base_ep))),
     )
 }

@@ -186,8 +186,9 @@ pub use pal::{
 };
 pub use platform_dto::{
     AcceleratorOrPciSummary, BlockDeviceSummary, FileCompressionState, HostHardwareQuick,
-    NetworkInterfaceSummary, OsMemoryQuick, PeerNodeTelemetrySnapshot, SystemBoardIdentity,
-    TcpListenerRow, VolumeForecast, VolumeScanBackend, VolumeSpaceInfo, WorkspaceRoleScope,
+    NetworkInterfaceSummary, NetworkTrafficCounters, OsMemoryQuick, PeerNodeTelemetrySnapshot,
+    SystemBoardIdentity, TcpListenerRow, VolumeForecast, VolumeScanBackend, VolumeSpaceInfo,
+    WorkspaceRoleScope,
 };
 pub use pool::{
     AlignedU64Pool, BoundedLruCache, ByteBufferPool, CachedSnapshot, CompiledRegex,

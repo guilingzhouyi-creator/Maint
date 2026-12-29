@@ -239,6 +239,14 @@ pub(crate) fn handle_telemetry_and_report_route(
             let payload = build_extensions_topology_payload(&shared.main_dir, &shared.out_dir);
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
+        maint_core::open_bus::NETWORK_TRAFFIC_PATH => {
+            crate::routes_traffic::handle_network_traffic(
+                &mut stream,
+                &shared,
+                cfg_snap.push.rate_limit_rps,
+                cors_origin,
+            );
+        }
         "/v1/network/compiled" => {
             let payload = build_network_compiled_payload(&shared.main_dir, &shared.out_dir);
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);

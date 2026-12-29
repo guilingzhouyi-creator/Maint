@@ -3,14 +3,11 @@
 mod common;
 
 use common::BenchRunner;
-use maint_core::config::{ScanZoneCfg, WorkspaceAliasCfg};
+use maint_core::config::WorkspaceAliasCfg;
 use maint_core::{TimeDelta, UtcTimestamp};
 use maint_data::save_boot_snapshot_entry;
 use maint_observe::memory_file_cache::build_maint_memory_file_cache_report;
-use maint_observe::scan_zones::{
-    ScanZone, ZoneAuditCacheEntry, ZoneProbeInput, build_usn_dirty_zone_mask,
-    select_interleaved_zones,
-};
+use maint_observe::scan_zones::build_usn_dirty_zone_mask;
 use maint_sessions::core::{
     ExtractArtifactsInput, WorkspaceNormCfg, extract_engineering_artifacts, redact_secret_text,
     strip_boilerplate,
@@ -19,47 +16,54 @@ use maint_sessions::usage_ledger::{
     IngestStats, build_token_analytics, ingest_usage_csv, open_ledger,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 fn main() {
     let mut runner = BenchRunner::new("maint-observe");
 
     let now = UtcTimestamp::now();
-    let zone_cfg = ScanZoneCfg::default();
-    let mut zone_cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
-    for (i, z) in ScanZone::all().into_iter().enumerate() {
-        let age_h = if i == 1 { 15 } else { 1 };
-        zone_cache.insert(
-            z.as_str().to_owned(),
-            ZoneAuditCacheEntry {
-                scanned_utc: (now - TimeDelta::hours(age_h)).to_rfc3339(),
-                duration_ms: 420,
-                system_free_gb: Some(120.0),
-                dev_free_gb: Some(300.0),
-                ..Default::default()
-            },
-        );
+    #[cfg(windows)]
+    {
+        use maint_core::config::ScanZoneCfg;
+        use maint_observe::scan_zones::{
+            ScanZone, ZoneAuditCacheEntry, ZoneProbeInput, select_interleaved_zones,
+        };
+        use std::collections::BTreeMap;
+        let zone_cfg = ScanZoneCfg::default();
+        let mut zone_cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
+        for (i, z) in ScanZone::all().into_iter().enumerate() {
+            let age_h = if i == 1 { 15 } else { 1 };
+            zone_cache.insert(
+                z.as_str().to_owned(),
+                ZoneAuditCacheEntry {
+                    scanned_utc: (now - TimeDelta::hours(age_h)).to_rfc3339(),
+                    duration_ms: 420,
+                    system_free_gb: Some(120.0),
+                    dev_free_gb: Some(300.0),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut cursor = 0usize;
+        runner.run_batched("scan_zone_select_interleaved", 10, 40, 100, || {
+            let sel = select_interleaved_zones(
+                &zone_cache,
+                &mut cursor,
+                &ZoneProbeInput {
+                    cfg: &zone_cfg,
+                    now_utc: now,
+                    system_free_gb: 120.0,
+                    dev_free_gb: Some(300.0),
+                    force_all: false,
+                    emergency: false,
+                    defer_heavy: false,
+                    has_dev_drive: true,
+                    system_usn_head: None,
+                },
+            );
+            sel.scan_zones.len() + sel.cached_zones.len()
+        });
     }
-    let mut cursor = 0usize;
-    runner.run_batched("scan_zone_select_interleaved", 10, 40, 100, || {
-        let sel = select_interleaved_zones(
-            &zone_cache,
-            &mut cursor,
-            &ZoneProbeInput {
-                cfg: &zone_cfg,
-                now_utc: now,
-                system_free_gb: 120.0,
-                dev_free_gb: Some(300.0),
-                force_all: false,
-                emergency: false,
-                defer_heavy: false,
-                has_dev_drive: true,
-                system_usn_head: None,
-            },
-        );
-        sel.scan_zones.len() + sel.cached_zones.len()
-    });
 
     let dirty_msg = "<system-reminder>internal context block</system-reminder><USER_REQUEST>Audit CON-PORT-04 in `crates/maint-cli/src/main.rs` token=secret_abcdef1234567890</USER_REQUEST>";
     let assistant_msg = "## Architecture Summary\nUpdated `crates/engine/maint-observe/src/scan_zones.rs` and validated `CON-DISK-01` plus `PdhSampler`.";

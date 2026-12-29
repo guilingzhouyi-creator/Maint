@@ -1,0 +1,152 @@
+//! A headless reader exercises the same discovery and framing as an agent or GUI.
+use maint_bus::PushBusRuntime;
+use maint_core::{OutPaths, OwnedNdjsonFrameV1, STREAM_SCHEMA_V1, StreamFrameKind};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+fn fetch(addr: &str, target: &str, media: &str) -> std::io::Result<String> {
+    let mut conn = TcpStream::connect(addr)?;
+    conn.set_read_timeout(Some(Duration::from_secs(3)))?;
+    write!(
+        conn,
+        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: {media}\r\nAuthorization: Bearer example-only\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    conn.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+// HTTP chunks and NDJSON records do not necessarily share boundaries.
+fn read_frames(raw: &str) -> Option<Vec<OwnedNdjsonFrameV1>> {
+    let (headers, body) = raw.split_once("\r\n\r\n")?;
+    let id = headers.lines().find_map(|s| s.strip_prefix("X-Op-Id: "))?;
+    let mut bytes = body.as_bytes();
+    let mut lines = Vec::new();
+    loop {
+        let at = bytes.windows(2).position(|b| b == b"\r\n")?;
+        let length = usize::from_str_radix(std::str::from_utf8(bytes.get(..at)?).ok()?, 16).ok()?;
+        bytes = bytes.get(at + 2..)?;
+        lines.extend_from_slice(bytes.get(..length)?);
+        bytes = bytes.get(length..)?.strip_prefix(b"\r\n")?;
+        if length == 0 {
+            break;
+        }
+    }
+    let mut frames = Vec::new();
+    for line in std::str::from_utf8(&lines).ok()?.lines() {
+        let frame: OwnedNdjsonFrameV1 = serde_json::from_str(line).ok()?;
+        if frame.op_id != id
+            || id.is_empty()
+            || frame.schema != STREAM_SCHEMA_V1
+            || frame.seq != frames.len() as u64 + 1
+            || frame.ts.is_empty()
+        {
+            return None;
+        }
+        frames.push(frame);
+    }
+    if frames.first()?.frame != StreamFrameKind::Meta
+        || frames.last()?.frame != StreamFrameKind::Summary
+    {
+        return None;
+    }
+    Some(frames)
+}
+
+#[test]
+fn consume_pages_using_discovery_and_resume_only_after_summary() {
+    let root = tempfile::tempdir();
+    assert!(root.is_ok());
+    let Ok(root) = root else { return };
+    let cfg_dir = root.path().join("config");
+    let out = root.path().join("out");
+    assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
+    assert!(std::fs::create_dir_all(OutPaths::new(&out).reports_dir()).is_ok());
+    let mut policy = maint_core::config::LoggingPolicy::default();
+    let cfg = &mut policy.telemetry_digest;
+    cfg.enabled = true;
+    cfg.push.enabled = true;
+    cfg.push.sse_enabled = true;
+    cfg.push.sse_port = 0;
+    cfg.push.sse_require_bearer = true;
+    assert!(
+        std::fs::write(
+            cfg_dir.join("logging-policy.json"),
+            serde_json::to_vec(&policy).unwrap_or_default()
+        )
+        .is_ok()
+    );
+    let rows = concat!(
+        "{\"row\":1,\"password\":\"private-fixture\"}\n",
+        "{\"row\":2,\"password\":\"private-fixture\"}\n"
+    );
+    assert!(std::fs::write(OutPaths::new(&out).history_metrics(), rows).is_ok());
+    let rt = PushBusRuntime::start_with_bridge_and_token(
+        root.path().into(),
+        out,
+        policy.telemetry_digest,
+        None,
+        Some("example-only".into()),
+    );
+    let ep = (0..60).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        rt.snapshot_meta().2
+    });
+    assert!(ep.is_some());
+    let Some(ep) = ep else { return };
+    let addr = ep.trim_start_matches("http://");
+    let get = |path: &str, media: &str| fetch(addr, path, media).unwrap_or_default();
+    let json = |path| {
+        let raw = get(path, "application/json");
+        assert!(raw.starts_with("HTTP/1.1 200 "));
+        assert!(!raw.contains("private-fixture"));
+        serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").map_or("", |(_, b)| b))
+            .unwrap_or_default()
+    };
+    let page = json("/v1/streams/audit-history?limit=1");
+    assert_eq!(page["items"][0]["row"], 1);
+    let discovery = json("/v1/telemetry/discovery");
+    let contracts = &discovery["streamContracts"];
+    let ndjson = &contracts["ndjson"];
+    assert_eq!(ndjson["schema"], STREAM_SCHEMA_V1);
+    assert_eq!(ndjson["cursorParams"]["streamsLogs"], "cursor");
+    assert_eq!(contracts["telemetry"]["resumeHeader"], "Last-Event-ID");
+    assert_eq!(contracts["mcp"]["resumable"], false);
+    assert!(!discovery["auth"]["methods"].to_string().contains("DELETE"));
+    let route = "streamsAuditHistory";
+    let param = ndjson["cursorParams"][route].as_str().unwrap_or_default();
+    let path = discovery["routes"][route]
+        .as_str()
+        .and_then(|s| s.strip_prefix(&ep))
+        .and_then(|s| s.split_once('{'))
+        .map_or("", |(p, _)| p);
+    let media = ndjson["contentType"].as_str().unwrap_or_default();
+    let mut cursor = String::from("0");
+    let mut previous = String::new();
+    for row in [1, 2] {
+        let raw = get(&format!("{path}?{param}={cursor}&limit=1"), media);
+        assert!(!raw.contains("private-fixture"));
+        let frames = read_frames(&raw);
+        assert!(frames.is_some());
+        let Some(frames) = frames else { return };
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1].frame, StreamFrameKind::Item);
+        assert_eq!(frames[1].payload["row"], row);
+        assert_ne!(frames[1].op_id, previous);
+        previous.clone_from(&frames[1].op_id);
+        assert_eq!(frames[2].payload["hasMore"], row == 1);
+        cursor = frames[2].payload["nextCursor"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(read_frames(raw.trim_end_matches("0\r\n\r\n")).is_none());
+    }
+    assert!(cursor.is_empty());
+    let invalid = get(&format!("{path}?{param}=bad"), media);
+    assert!(invalid.starts_with("HTTP/1.1 400 "));
+    assert!(invalid.contains("E_INVALID_CURSOR"));
+    let logs = get("/v1/streams/logs?limit=1", media);
+    assert!(read_frames(&logs).is_some());
+}

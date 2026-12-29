@@ -4,10 +4,17 @@ use super::{QuantitativeCurve, read_latest_push_seq};
 use maint_core::OutPaths;
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::open_bus::{
+    CLOUD_EVENT_OVERRUN, STREAM_HISTORY_CURSOR, STREAM_LOGS_CURSOR, STREAM_NDJSON_MEDIA,
+    STREAM_OPERATION_HEADER, STREAM_PAGE_MAX_ITEMS,
+};
+use maint_core::open_bus::{
     OPEN_BUS_CLOUD_EVENT_TYPES, OPEN_BUS_DISCOVERY_MCP_RESOURCES,
     OPEN_BUS_DISCOVERY_SCHEMA_VERSION, OPEN_BUS_PROTOCOLS, OPEN_BUS_ROUTES,
 };
+use serde::Serialize;
+use serde::ser::SerializeMap;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::path::Path;
 
 /// Filter [`QuantitativeCurve`] items by domain identifier (`storage_reclaim`, `memory_file_cache`, `audit_health`, `ai_sessions`).
@@ -26,110 +33,89 @@ pub fn filter_curves_by_domain(
         .collect()
 }
 
-fn push_json_str(out: &mut String, s: &str) {
-    if let Ok(q) = serde_json::to_string(s) {
-        out.push_str(&q);
-    } else {
-        out.push_str("\"\"");
+/// Serialize route URLs directly into either JSON representation.
+struct RouteTemplates<'a>(Cow<'a, str>);
+
+impl Serialize for RouteTemplates<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(OPEN_BUS_ROUTES.len()))?;
+        for route in &OPEN_BUS_ROUTES {
+            map.serialize_entry(route.key, &format_args!("{}{}", self.0, route.template))?;
+        }
+        map.end()
     }
 }
 
-fn push_json_opt_str(out: &mut String, opt: Option<&str>) {
-    match opt {
-        Some(s) => push_json_str(out, s),
-        None => out.push_str("null"),
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamContracts {
+    ndjson: PageContract,
+    telemetry: TelemetryContract,
+    mcp: McpContract,
 }
 
-/// Build the canonical Open Bus discovery JSON directly without allocating intermediate `serde_json::Map`s.
-#[must_use]
-pub fn build_open_bus_discovery_json(
-    main_dir: &Path,
-    out_dir: &Path,
-    cfg: &TelemetryDigestCfg,
-    live_endpoint: Option<&str>,
-    live_pipe: Option<&str>,
-) -> String {
-    use std::fmt::Write as _;
-
-    let outp = OutPaths::new(out_dir);
-    let configured_ep = format!(
-        "http://{}:{}",
-        cfg.push.resolved_bind_addr(),
-        cfg.push.sse_port
-    );
-    let seq = read_latest_push_seq(out_dir);
-    let token_p = outp.telemetry_push_token_file();
-    let base_url = live_endpoint.unwrap_or(&configured_ep);
-    let sse_on = cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled;
-    let pipe_on = cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled;
-
-    let mut out = String::with_capacity(3200);
-    out.push_str(r#"{"ok":true,"schemaVersion":"#);
-    push_json_str(&mut out, OPEN_BUS_DISCOVERY_SCHEMA_VERSION);
-    out.push_str(r#","protocols":["#);
-    for (idx, proto) in OPEN_BUS_PROTOCOLS.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_json_str(&mut out, proto);
-    }
-    out.push_str(r#"],"mcpResources":["#);
-    for (idx, uri) in OPEN_BUS_DISCOVERY_MCP_RESOURCES.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_json_str(&mut out, uri);
-    }
-    out.push_str(r#"],"cloudEventTypes":["#);
-    for (idx, ev) in OPEN_BUS_CLOUD_EVENT_TYPES.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_json_str(&mut out, ev);
-    }
-    out.push_str(r#"],"enableHint":"maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve","#);
-    out.push_str("\"maintHome\":");
-    push_json_str(&mut out, &main_dir.display().to_string());
-    out.push_str(",\"outDir\":");
-    push_json_str(&mut out, &out_dir.display().to_string());
-    let _ = write!(
-        out,
-        ",\"enabled\":{},\"sseEnabled\":{},\"namedPipeEnabled\":{},\"endpoint\":",
-        cfg.enabled, sse_on, pipe_on
-    );
-    push_json_opt_str(&mut out, live_endpoint);
-    out.push_str(",\"configuredEndpoint\":");
-    push_json_str(&mut out, &configured_ep);
-    out.push_str(",\"pipeName\":");
-    push_json_opt_str(&mut out, live_pipe);
-    out.push_str(",\"configuredPipeName\":");
-    push_json_str(&mut out, cfg.push.resolved_pipe_name());
-    let _ = write!(
-        out,
-        ",\"latestSeq\":{seq},\"auth\":{{\"bearerRequired\":{},\"tokenFile\":",
-        cfg.push.sse_require_bearer
-    );
-    push_json_str(&mut out, &token_p.display().to_string());
-    let _ = write!(
-        out,
-        ",\"tokenFileExists\":{},\"loopbackCorsOnly\":true,\"methods\":[\"GET\",\"POST\",\"DELETE\",\"OPTIONS\"]}},\"routes\":{{",
-        token_p.is_file()
-    );
-    for (idx, spec) in OPEN_BUS_ROUTES.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_json_str(&mut out, spec.key);
-        out.push(':');
-        let mut full = String::with_capacity(base_url.len() + spec.template.len());
-        full.push_str(base_url);
-        full.push_str(spec.template);
-        push_json_str(&mut out, &full);
-    }
-    out.push_str("}}");
-    out
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageContract {
+    schema: &'static str,
+    content_type: &'static str,
+    operation_header: &'static str,
+    first_seq: u64,
+    first_frame: maint_core::StreamFrameKind,
+    final_frame: maint_core::StreamFrameKind,
+    max_items: usize,
+    cursor_params: CursorParams,
 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorParams {
+    streams_logs: &'static str,
+    streams_audit_history: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetryContract {
+    route: &'static str,
+    resume_header: &'static str,
+    resume_param: &'static str,
+    overrun_event: &'static str,
+}
+
+#[derive(Serialize)]
+struct McpContract {
+    route: &'static str,
+    method: &'static str,
+    resumable: bool,
+}
+
+const STREAM_CONTRACTS: StreamContracts = StreamContracts {
+    ndjson: PageContract {
+        schema: maint_core::STREAM_SCHEMA_V1,
+        content_type: STREAM_NDJSON_MEDIA,
+        operation_header: STREAM_OPERATION_HEADER,
+        first_seq: 1,
+        first_frame: maint_core::StreamFrameKind::Meta,
+        final_frame: maint_core::StreamFrameKind::Summary,
+        max_items: STREAM_PAGE_MAX_ITEMS,
+        cursor_params: CursorParams {
+            streams_logs: STREAM_LOGS_CURSOR,
+            streams_audit_history: STREAM_HISTORY_CURSOR,
+        },
+    },
+    telemetry: TelemetryContract {
+        route: "streamSse",
+        resume_header: "Last-Event-ID",
+        resume_param: "lastEventId",
+        overrun_event: CLOUD_EVENT_OVERRUN,
+    },
+    mcp: McpContract {
+        route: "mcp",
+        method: "POST",
+        resumable: false,
+    },
+};
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,7 +124,7 @@ struct OpenBusAuthPayload {
     token_file: String,
     token_file_exists: bool,
     loopback_cors_only: bool,
-    methods: [&'static str; 4],
+    methods: [&'static str; 3],
 }
 
 #[derive(serde::Serialize)]
@@ -161,7 +147,8 @@ struct OpenBusDiscoveryPayload<'a> {
     configured_pipe_name: &'a str,
     latest_seq: u64,
     auth: OpenBusAuthPayload,
-    routes: serde_json::Map<String, Value>,
+    routes: RouteTemplates<'a>,
+    stream_contracts: &'static StreamContracts,
 }
 
 /// Build the canonical headless Open Bus discovery payload (`OpenBusDiscoveryV1`) without exposing raw Bearer secrets.
@@ -173,6 +160,30 @@ pub fn build_open_bus_discovery_payload(
     live_endpoint: Option<&str>,
     live_pipe: Option<&str>,
 ) -> Value {
+    maint_core::to_json_value(discovery(main_dir, out_dir, cfg, live_endpoint, live_pipe))
+        .unwrap_or(Value::Null)
+}
+
+/// Build the canonical headless Open Bus discovery JSON (`OpenBusDiscoveryV1`) without exposing raw Bearer secrets.
+#[must_use]
+pub fn build_open_bus_discovery_json(
+    main_dir: &Path,
+    out_dir: &Path,
+    cfg: &TelemetryDigestCfg,
+    live_endpoint: Option<&str>,
+    live_pipe: Option<&str>,
+) -> String {
+    serde_json::to_string(&discovery(main_dir, out_dir, cfg, live_endpoint, live_pipe))
+        .unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn discovery<'a>(
+    main_dir: &Path,
+    out_dir: &Path,
+    cfg: &'a TelemetryDigestCfg,
+    live_endpoint: Option<&'a str>,
+    live_pipe: Option<&'a str>,
+) -> OpenBusDiscoveryPayload<'a> {
     let outp = OutPaths::new(out_dir);
     let configured_ep = format!(
         "http://{}:{}",
@@ -181,17 +192,13 @@ pub fn build_open_bus_discovery_payload(
     );
     let seq = read_latest_push_seq(out_dir);
     let token_p = outp.telemetry_push_token_file();
-    let base_url = live_endpoint.unwrap_or(&configured_ep);
+    let routes = RouteTemplates(
+        live_endpoint.map_or_else(|| Cow::Owned(configured_ep.clone()), Cow::Borrowed),
+    );
     let sse_on = cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled;
     let pipe_on = cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled;
-    let mut routes = serde_json::Map::with_capacity(OPEN_BUS_ROUTES.len());
-    for spec in OPEN_BUS_ROUTES {
-        let mut full = String::with_capacity(base_url.len() + spec.template.len());
-        full.push_str(base_url);
-        full.push_str(spec.template);
-        routes.insert(spec.key.to_owned(), Value::String(full));
-    }
-    let payload = OpenBusDiscoveryPayload {
+    OpenBusDiscoveryPayload {
+        stream_contracts: &STREAM_CONTRACTS,
         ok: true,
         schema_version: OPEN_BUS_DISCOVERY_SCHEMA_VERSION,
         protocols: &OPEN_BUS_PROTOCOLS,
@@ -213,9 +220,8 @@ pub fn build_open_bus_discovery_payload(
             token_file: token_p.display().to_string(),
             token_file_exists: token_p.is_file(),
             loopback_cors_only: true,
-            methods: ["GET", "POST", "DELETE", "OPTIONS"],
+            methods: ["GET", "POST", "OPTIONS"],
         },
         routes,
-    };
-    maint_core::to_json_value(payload).unwrap_or(Value::Null)
+    }
 }

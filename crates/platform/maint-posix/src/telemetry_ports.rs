@@ -1,10 +1,13 @@
+#[cfg(unix)]
+mod linux_network;
+#[cfg(unix)]
+pub use linux_network::{LinuxNetworkSample, sample_linux_network};
+
 use crate::POSIX_PLATFORM_IDENTITY;
 #[cfg(unix)]
 use crate::proc_probes;
 #[cfg(unix)]
-use maint_core::{
-    AcceleratorOrPciSummary, BlockDeviceSummary, NetworkInterfaceSummary, SystemBoardIdentity,
-};
+use maint_core::{AcceleratorOrPciSummary, BlockDeviceSummary, SystemBoardIdentity};
 use maint_core::{HostHardwareQuick, NetworkProbeAndConfigPort, PortOutcome, TcpListenerRow};
 #[cfg(unix)]
 use std::path::Path;
@@ -94,19 +97,11 @@ impl maint_core::HostTelemetryPort for PosixHostTelemetryPort {
                     }
                     proc_probes::compute_cpu_busy_pct_delta(prev, cur)
                 });
-            let net_raw = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
-            let net_entries = proc_probes::parse_proc_net_dev_entries(&net_raw);
-            let network_interfaces = scan_linux_network_interfaces(&net_entries);
-            let (net_rx_bytes, net_tx_bytes) = if network_interfaces.is_empty() {
-                proc_probes::parse_proc_net_dev(&net_raw)
-            } else {
-                network_interfaces.iter().fold((0u64, 0u64), |acc, nic| {
-                    (
-                        acc.0.saturating_add(nic.rx_bytes.unwrap_or(0)),
-                        acc.1.saturating_add(nic.tx_bytes.unwrap_or(0)),
-                    )
-                })
-            };
+            let LinuxNetworkSample {
+                rx_bytes: net_rx_bytes,
+                tx_bytes: net_tx_bytes,
+                interfaces: network_interfaces,
+            } = linux_network::read_network_sample();
             let uptime_secs = match self.query_uptime_secs() {
                 PortOutcome::Ok(v) => v,
                 _ => 0,
@@ -287,49 +282,6 @@ fn scan_linux_block_devices() -> Vec<BlockDeviceSummary> {
 }
 
 #[cfg(unix)]
-fn scan_linux_network_interfaces(
-    net_entries: &[(String, u64, u64)],
-) -> Vec<NetworkInterfaceSummary> {
-    const ARPHRD_LOOPBACK: &str = "772";
-    const MAX_NET_IFACES: usize = 32;
-    let Ok(rd) = std::fs::read_dir("/sys/class/net") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for ent in rd.flatten() {
-        let path = ent.path();
-        if read_sysfs_clean(&path.join("type")).as_deref() == Some(ARPHRD_LOOPBACK) {
-            continue;
-        }
-        let name = ent.file_name().to_string_lossy().into_owned();
-        let state = read_sysfs_clean(&path.join("operstate")).unwrap_or_else(|| "unknown".into());
-        let mac = read_sysfs_clean(&path.join("address"))
-            .and_then(|s| proc_probes::normalize_non_zero_mac(&s));
-        let speed_mbps = read_sysfs_clean(&path.join("speed"))
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|&v| v > 0)
-            .and_then(|v| u64::try_from(v).ok());
-        let stats = net_entries
-            .iter()
-            .find(|(n, _, _)| n == &name)
-            .map(|(_, rx, tx)| (*rx, *tx));
-        let is_virtual = Some(!path.join("device").exists());
-        out.push(NetworkInterfaceSummary {
-            name,
-            state,
-            mac,
-            speed_mbps,
-            rx_bytes: stats.map(|s| s.0),
-            tx_bytes: stats.map(|s| s.1),
-            is_virtual,
-        });
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out.truncate(MAX_NET_IFACES);
-    out
-}
-
-#[cfg(unix)]
 fn scan_linux_accelerators() -> Vec<AcceleratorOrPciSummary> {
     const MAX_PCI_DEVICES: usize = 48;
     let mut drm_vram_by_slot: std::collections::BTreeMap<String, u64> =
@@ -399,6 +351,14 @@ pub struct PosixNetworkProbeAndConfigPort;
 impl NetworkProbeAndConfigPort for PosixNetworkProbeAndConfigPort {
     fn is_supported(&self) -> bool {
         cfg!(unix)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn query_network_traffic(&self) -> PortOutcome<maint_core::NetworkTrafficCounters> {
+        match linux_network::read_traffic() {
+            Ok(counters) => PortOutcome::Ok(counters),
+            Err(error) => PortOutcome::Err(error.into()),
+        }
     }
 
     fn query_tcp_listeners(&self) -> PortOutcome<Vec<TcpListenerRow>> {

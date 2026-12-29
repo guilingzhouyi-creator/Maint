@@ -71,7 +71,7 @@ mod tests {
             let _ = std::fs::create_dir_all(par);
         }
         let mut lines = String::new();
-        for seq in 1..=75u64 {
+        for seq in (1..=75u64).filter(|&n| n != 71) {
             let ev = TelemetryCloudEventV1 {
                 specversion: "1.0".to_owned(),
                 id: format!("ce-{seq:03}"),
@@ -117,11 +117,12 @@ mod tests {
             return;
         };
         let host_port = ep.trim_start_matches("http://");
-        if let Ok(mut s) = TcpStream::connect(host_port) {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = s.write_all(
-                b"GET /v1/telemetry/stream?lastEventId=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            );
+        for (resume, expected_first) in [("", 1), ("Last-Event-ID: 67\r\n", 68)] {
+            let conn = TcpStream::connect(host_port);
+            assert!(conn.is_ok());
+            let Ok(mut s) = conn else { return };
+            assert!(s.set_read_timeout(Some(Duration::from_secs(2))).is_ok());
+            assert!(write!(s, "GET /v1/telemetry/stream?lastEventId=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n{resume}\r\n").is_ok());
             let mut acc = String::new();
             let mut buf = [0u8; 4096];
             while let Ok(n) = s.read(&mut buf) {
@@ -133,9 +134,22 @@ mod tests {
                     break;
                 }
             }
-            assert!(acc.contains("id: 1\n"));
-            assert!(acc.contains("id: 65\n"));
-            assert!(acc.contains("id: 75\n"));
+            let ids: Vec<u64> = acc
+                .lines()
+                .filter_map(|l| l.strip_prefix("id: ")?.parse().ok())
+                .collect();
+            assert_eq!(
+                ids,
+                (expected_first..=75)
+                    .filter(|n| *n != 71)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                acc.matches("event: dev.maint.telemetry.overrun.v1\n")
+                    .count(),
+                1
+            );
+            assert!(acc.contains(r#""expectedSeq":71,"observedSeq":72"#));
         }
     }
 
@@ -297,8 +311,31 @@ mod tests {
         );
         rt.maybe_refresh_digest(true, "dev.maint.telemetry.digest.ready.v1");
 
-        let Some(ep) = wait_endpoint(&rt) else { return };
+        let endpoint = wait_endpoint(&rt);
+        assert!(endpoint.is_some(), "loopback server failed to bind");
+        let Some(ep) = endpoint else { return };
         let host_port = ep.trim_start_matches("http://");
+
+        for extra in ["", "Accept: text/event-stream\r\nLast-Event-ID: 1\r\n"] {
+            let rejected = raw_http_roundtrip(
+                host_port,
+                &format!("GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}\r\n"),
+            );
+            assert!(rejected.starts_with("HTTP/1.1 405 "));
+            assert!(rejected.contains("\r\nAllow: POST, OPTIONS\r\n"));
+            assert!(!rejected.contains("event: message"));
+        }
+        let cancel =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":21}}"#;
+        let rejected = raw_http_roundtrip(
+            host_port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cancel}",
+                cancel.len()
+            ),
+        );
+        assert!(rejected.starts_with("HTTP/1.1 400 "));
+        assert!(rejected.ends_with("\r\n\r\n"));
 
         for (route, needle) in [
             ("/v1/telemetry/discovery", "cloudEventTypes"),
@@ -317,7 +354,7 @@ mod tests {
                 "storage_reclaim",
             ),
             ("/v1/telemetry/asyncapi", "asyncapi: '3.1.0'"),
-            ("/v1/telemetry/openapi.json", "\"openapi\":\"3.1.0\""),
+            ("/v1/telemetry/openapi.json", "\"openapi\":\"3.2.1\""),
             ("/v1/streams/logs?hours=24&limit=10", "maint.stream.v1"),
         ] {
             let resp = raw_http_roundtrip(
@@ -336,13 +373,20 @@ mod tests {
             }
         }
 
-        // OpenAPI 3.1 schema checks: non-object text routes, stateless headers, zero Mcp-Session-Id
+        // OpenAPI 3.2 schema checks: non-object text routes, stateless headers, zero Mcp-Session-Id
         let openapi_resp = raw_http_roundtrip(
             host_port,
             "GET /v1/telemetry/openapi.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         let (_, openapi_body) = openapi_resp.split_once("\r\n\r\n").unwrap_or(("", ""));
         let doc: serde_json::Value = serde_json::from_str(openapi_body).unwrap_or_default();
+        assert!(doc.pointer("/paths/~1mcp/get").is_none());
+        let success = &doc["paths"]["/mcp"]["post"]["responses"]["200"]["content"];
+        assert_eq!(
+            success["application/json"]["schema"]["$ref"],
+            "#/components/schemas/McpJsonRpcResponse"
+        );
+        assert_eq!(success["text/event-stream"]["itemSchema"]["type"], "object");
         assert!(!openapi_body.contains("Mcp-Session-Id"));
         assert!(!openapi_body.contains("/v1/reports/memcache"));
         assert!(!openapi_body.contains("/v1/reports/gc-trend"));
@@ -373,15 +417,21 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("string")
         );
+        assert_eq!(doc.pointer("/paths/~1v1~1telemetry~1stream/get/responses/200/content/text~1event-stream/itemSchema/type")
+                .and_then(serde_json::Value::as_str),Some("object"));
+        for route in ["/v1/streams/logs", "/v1/streams/audit-history"] {
+            let content = &doc["paths"][route]["get"]["responses"]["200"]["content"];
+            assert_eq!(
+                content["application/x-ndjson"]["itemSchema"]["$ref"],
+                "#/components/schemas/MaintStreamFrameV1"
+            );
+            assert_eq!(content["application/json"]["schema"]["type"], "object");
+        }
+        let frame = &doc["components"]["schemas"]["MaintStreamFrameV1"]["properties"];
+        assert_eq!(frame["schema"]["const"], maint_core::STREAM_SCHEMA_V1);
         assert_eq!(
-            doc.pointer("/paths/~1v1~1telemetry~1stream/get/responses/200/content/text~1event-stream/schema/type")
-                .and_then(serde_json::Value::as_str),
-            Some("string")
-        );
-        assert_eq!(
-            doc.pointer("/paths/~1v1~1streams~1logs/get/responses/200/content/application~1x-ndjson/schema/type")
-                .and_then(serde_json::Value::as_str),
-            Some("string")
+            frame["frame"]["enum"],
+            serde_json::json!(["meta", "item", "summary"])
         );
         assert!(openapi_body.contains("MCP-Protocol-Version"));
         assert!(openapi_body.contains("Mcp-Method"));
@@ -389,7 +439,7 @@ mod tests {
         assert!(openapi_body.contains("Idempotency-Key"));
         assert!(openapi_body.contains("X-Maint-Audience"));
 
-        // OpenAPI 3.1 cache returns identical Arc<str> pointer across calls
+        // OpenAPI 3.2 cache returns identical Arc<str> pointer across calls
         assert!(std::sync::Arc::ptr_eq(
             &rt.cached_openapi_json(),
             &rt.cached_openapi_json()
@@ -527,6 +577,9 @@ mod tests {
         assert!(prompts_sse.contains("text/event-stream"));
         assert!(prompts_sse.contains("Transfer-Encoding: chunked"));
         assert!(prompts_sse.contains("telemetry_health_brief"));
+        assert!(prompts_sse.contains("event: message\ndata: "));
+        assert!(!prompts_sse.contains("\nid: "));
+        assert!(prompts_sse.ends_with("0\r\n\r\n"));
 
         let body_res = r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"maint://telemetry/push-stream"}}"#;
         let res_ok = raw_http_roundtrip(
@@ -839,6 +892,20 @@ mod tests {
         let first = raw_http_roundtrip(host_port, &ok_req);
         assert!(first.contains("200 OK"));
         assert!(first.contains(r#""bridgeCalls":1"#));
+        for (header, invalid, code) in [
+            ("Mcp-Method: tools/list", "Mcp-Method: ping", "-32020"),
+            (
+                "MCP-Protocol-Version: 2026-07-28",
+                "MCP-Protocol-Version: unsupported",
+                "-32022",
+            ),
+        ] {
+            let rejected = raw_http_roundtrip(host_port, &ok_req.replace(header, invalid));
+            assert!(rejected.starts_with("HTTP/1.1 400 "));
+            assert!(rejected.contains(code));
+            assert!(!rejected.contains("X-Idempotent-Replay"));
+            assert!(!rejected.contains("bridgeCalls"));
+        }
         let replay = raw_http_roundtrip(host_port, &ok_req);
         assert!(replay.contains("200 OK"));
         assert!(replay.contains("X-Idempotent-Replay: true"));

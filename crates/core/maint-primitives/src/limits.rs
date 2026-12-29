@@ -3,9 +3,6 @@
 //! Eliminates scattered magic numeric literals across protocol, bus, storage, analytics,
 //! and governance crates while enforcing mathematical invariants at compile time.
 
-/// Maximum buffered SSE replay events kept in memory per loopback Open Bus instance.
-pub const MAX_SSE_REPLAY_EVENTS: usize = 64;
-
 /// Cross-process lock acquisition timeout (ms) for deduplicated boot snapshot writes.
 pub const BOOT_SNAPSHOT_LOCK_TIMEOUT_MS: u32 = 1_500;
 
@@ -99,7 +96,6 @@ pub const GOV_LEDGER_FLUSH_INTERVAL_MS_MAX: u64 = 5_000;
 /// Fixed lowercase hex character width of a SHA-256 tail hash in rolling ledger caches.
 pub const ROLLING_TAIL_HASH_HEX_LEN: usize = 64;
 
-const _: () = assert!(MAX_SSE_REPLAY_EVENTS.is_power_of_two());
 const _: () = assert!(BOOT_SNAPSHOT_LOCK_TIMEOUT_MS >= 100);
 const _: () = assert!(BOOT_SNAPSHOT_CLUSTER_WINDOW_SECS > 0);
 const _: () = assert!(BOOT_SNAPSHOT_MAX_OFFENDERS > 0 && BOOT_SNAPSHOT_MAX_SAMPLES > 0);

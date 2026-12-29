@@ -83,12 +83,10 @@ pub fn dispatch_open_bus_mcp_with_bridge(
         push_wake: (Mutex::new(0), Condvar::new()),
         snapshot_cache: Mutex::new(None),
         openapi_cache: OnceLock::new(),
-        mcp_inflight_cancels: Mutex::new(FastHashMap::default()),
-        mcp_sse_replay: Mutex::new(VecDeque::new()),
-        mcp_sse_seq: AtomicU64::new(0),
         ops_bridge,
         idempotency_cache: Mutex::new((VecDeque::new(), FastHashMap::default())),
         rate_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
+        traffic_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
     };
     let bytes = match serde_json::to_vec(req) {
         Ok(b) => b,
@@ -123,6 +121,7 @@ pub fn dispatch_open_bus_mcp_with_bridge(
             cancel_flag,
             sse_writer: None,
             force_sse: false,
+            replay: None,
         },
     );
     let _ = (

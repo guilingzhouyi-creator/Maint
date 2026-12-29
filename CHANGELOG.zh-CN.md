@@ -7,11 +7,17 @@
 ## [Unreleased]
 
 ### 修复
+- 日志与审计流的 JSON 和 NDJSON 共用脱敏规则。Linux 插件探针识别两种路径分隔符。MCP 幂等重试重新校验请求头。
+- 遥测 SSE 按页限制积压事件的内存占用，检测批次内序号缺口。AsyncAPI 3.1.0 恢复 YAML 层级并移除不存在的通知通道。
+- 兼容门禁按类别、文件与模式限定迁移许可，拒绝重复或过期登记，并拦截用字符串冒充外部协议说明的双读。
+- Linux 宿主遥测按全部有效的非回环网卡汇总流量，明细仍限 32 项。收发计数不完整时将该网卡的计数标记为未知，汇总时跳过该行。
 - 治理账本拒绝更改已占用幂等键的会话、主体或操作。拒绝写入后保留原回执、会话配额与先进先出顺序。
 - MCP 标准输入和 HTTP 的版本错误响应同时返回支持的版本列表和脱敏后的请求版本，按 UTF-8 字符边界截断至最多 64 字节（截断时附加 `...`），并忽略空白值。
 - Windows 文档校验同步拒绝符号链接 `docs/` 根目录，与 Unix 行为一致；`winres_embed.rs` 优先按候选工具顺序而非 `PATH` 目录顺序查找资源编译器。
 
 ### 变更
+- Open Bus 通过发现清单和 OpenAPI 3.2.1 描述 Maint 自研流式帧与分页。无效游标返回 400。MCP HTTP 使用 POST，原 GET 消费者需迁移至遥测 SSE。内部 Rust 构建函数更名为 `build_open_bus_openapi_json`。
+- Open Bus 新增只读接口 `GET /v1/network/traffic`，汇总非回环接口收发字节数，明确区分平台不支持和采样失败。
 - 新增借用式回放和写入接口（`lookup_ref`、`record_for_session_ref`、`record_ref`），方便调用方复用已有缓冲区。MCP 分发读取协议版本时跳过无关元数据的复制。
 - Linux 开发环境可运行跨平台审查、兼容性与目录一致性检查。原生 Windows 基准执行和发布操作仍依赖 Windows。
 - 优化 Unix Markdown 文档扫描以减少重复 `PathBuf` 分配，将 `usn_watch_prefixes` 归一化移出脏区匹配循环，并清理 `.githooks/pre-commit` 中已过时的 `clean.rs` 正则条目。

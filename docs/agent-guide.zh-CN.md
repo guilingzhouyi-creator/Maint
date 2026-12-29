@@ -52,7 +52,7 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 - **Win32/NT/IPC 原生实现与 POSIX 参考 PAL**：`crates/platform/maint-win32/src/`、`crates/platform/maint-posix/src/`。
 - **AI 会话脱敏/蒸馏、`usage-ledger` SQLite FTS5、配置驱动适配器、`MAINTPK3` 流式 Zlib 金库**：`crates/domain/maint-sessions/src/`。
 - **100% 纯只读审计（`22` 项层级化约束）、`storage_reclaim`、`memory_file_cache` 与无头 DTO（零写盘/零 HTTP/零 Markdown）**：`crates/engine/maint-observe/src/`。
-- **解耦开放总线 HTTP/1.1、WHATWG SSE、`outbound_push.rs`、`/.well-known/*`、OpenAPI 3.1 与无状态 `/mcp`**：`crates/engine/maint-bus/src/`。
+- **解耦开放总线 HTTP/1.1、WHATWG SSE、`outbound_push.rs`、`/.well-known/*`、OpenAPI 3.2.1 与无状态 `/mcp`**：`crates/engine/maint-bus/src/`。
 - **持证可逆变更执行器（`reclaim_ledger.rs`、`autogc`、`clean`、`dedup`、`governor`、`plan_engine`、`wsl_clean`）**：`crates/engine/maint-remediate/src/`。
 - **强类型服务门面（`services/`）、8 目标 `config`（`migrate` 已于 `v5.3.0` 移除）、`net_stacks`、`uac_worker`、`deploy`/`verify-prod`、`mcp/`**：`crates/engine/maint-ops/src/`。
 - **瘦 CLI 前端（`maint.exe`，`parser/`、`args/`、`formatters/` 英文 Markdown 格式化器，仅依赖 `maint-core`/`maint-protocol`/`maint-ops`）**：`crates/apps/maint-cli/src/`。

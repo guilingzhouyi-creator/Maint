@@ -2,7 +2,7 @@
 
 > [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-29（`v5.3.1`）
 >
 > 历史别名、双读兼容壳、无理由 lint 抑制、热路径重复编译正则、生产源码测试/剖析残留、模块膨胀与 Crate 依赖越界会持续制造架构熵增。**`Maint`** 通过 `crates/dev/maint-dev/src/compat/mod.rs`（`scanners.rs`、`repo_hygiene.rs`、`module_size_gate.rs`）、`.ast-grep/rules/`、`maint-dev compat`、`maint-dev review`、`cargo test`、`.githooks` 与 CI（`trusted-gate-overlay.yml` 独立运行 Fail-Closed 的 `compat gate`）强制实施只降不升的 **`v5.0.0-strict-governance`** 门禁。
 
@@ -35,6 +35,16 @@
 | **`architecture_isolation_violations`** | Crate 依赖/纯洁度越界（`ProdSourcePurity`、`OsBoundaryPurity`、分层 Crate DAG、`maintd-user`/`maintd-sys` 特性隔离）、未消耗 `GovernancePermit` 或壳进程拉起 | **`0`** | 阻断 `cargo test`、`compat gate` 与 CI |
 | **`module_size_and_repo_hygiene`** | `ModuleSizeGate`（受管目录单文件 `<= 450` 行、零无条件 `#[allow(dead_code)]`）、`KANI_HARNESS_UNWIND_MISSING`、`KANI_SHARD_UNREGISTERED`、`DEAD_CONFIG_GLOB`（含 `typos.toml` 路径校验）、`VAGUE_MODULE_OR_FILE`、`NON_RUST_ASSET_IN_SRC` | **`0`** | 阻断 `compat gate`、`compat diff` 与 CI |
 | **`registered_migrator_hits` & `expired_entries`** | 活跃迁移桥接、`TTL > 3`、悬空路径或到期/空壳条目 | **`0`** | 禁止发版，强制物理移除 |
+
+### 迁移许可与退出条件
+
+临时条目使用唯一的 `COMPAT-` ID，后缀由连字符分隔的 ASCII 大写字母或数字组成。登记仓库内以正斜杠分隔的相对文件路径、非空单行模式、正数命中上限、替代方案与清理步骤。
+
+`registry.rs` 只在 `introduced_ver <= current_ver < sunset_ver` 时按类别、文件和模式精确授权。旧品牌、旧字段、存储兼容函数和完整的单行弃用属性均单独匹配。无效、重复 ID 或过期的条目不授予许可。
+
+每个条目每行最多记一次命中。到期仍有命中时删除剩余引用，零命中时删除登记。局部检查只能统计所选文件，退出前需跑全仓门禁。当前注册表为空，全局预算仍为零。
+
+Rust 双读豁免只认实际行注释中的 `// INTEROP_EXTERNAL:`。字符串或块注释中的标记无效。作用范围为当行及后续 10 行，遇到无效说明立即失效。迁移登记不能替代外部协议说明。
 
 ---
 

@@ -147,8 +147,21 @@ pub fn read_push_stream_since(
 ) -> Vec<TelemetryCloudEventV1> {
     let max_items = limit.clamp(1, 500);
     let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-    let mut events = RollingStore::<TelemetryCloudEventV1>::new(&stream_p, 1)
-        .read_tail_until(usize::MAX, |ev| ev.maintseq <= after_seq);
-    events.truncate(max_items);
-    events
+    // The store visits newest first. Keep the earliest page after the
+    // cursor even if the unread suffix spans many batches.
+    let mut page = std::collections::VecDeque::new();
+    RollingStore::<TelemetryCloudEventV1>::new(&stream_p, 1).for_each_tail_until(
+        usize::MAX,
+        |ev| {
+            if ev.maintseq <= after_seq {
+                return true;
+            }
+            if page.len() == max_items {
+                page.pop_back();
+            }
+            page.push_front(ev);
+            false
+        },
+    );
+    page.into()
 }
