@@ -344,6 +344,38 @@ pub fn bringup_x86_64_and_verify_cpl3(
     (fb_desc, cpl3_tick)
 }
 
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+#[allow(clippy::unnecessary_safety_comment)]
+#[cold]
+// SAFETY: Single-BSP CPL0 timer arm/disarm around CPL3 loop with valid LAPIC.
+unsafe fn set_boot_timer(arm: bool) {
+    // SAFETY: Single-BSP CPL0 timer arm/disarm around CPL3 loop.
+    unsafe {
+        let timer_state = &mut *(&raw mut BOOT_TIMER);
+        timer_state.timer_armed = arm;
+        let Some(lapic) = boot_lapic() else {
+            return;
+        };
+        if !arm {
+            let _ = lapic.configure_timer(LapicTimerConfig::Disarmed);
+            return;
+        }
+        if !timer_state.use_tsc_deadline
+            || lapic
+                .configure_timer(LapicTimerConfig::TscDeadline {
+                    target_tsc: core::arch::x86_64::_rdtsc().saturating_add(timer_state.tsc_delta),
+                })
+                .is_err()
+        {
+            timer_state.use_tsc_deadline = false;
+            let _ = lapic.configure_timer(LapicTimerConfig::Periodic {
+                initial_count: timer_state.lapic_periodic_init,
+                divide_cfg: LAPIC_DIVIDE_BY_16,
+            });
+        }
+    }
+}
+
 /// Launch hardware-isolated Ring 1 `SYSD.ELF` (`CR3 #1`) + Ring 2 `CONSOLE.ELF` (`CR3 #2`).
 ///
 /// # Safety
@@ -380,35 +412,14 @@ pub unsafe fn launch_multi_cpl3(
             0
         };
         write_cr3_with_pcid(sysd_desc.page_table_root_phys, init_pcid, false);
-        let lapic_opt = boot_lapic();
-        if let Some(lapic) = lapic_opt {
-            let timer_state = &mut *(&raw mut BOOT_TIMER);
-            timer_state.timer_armed = true;
-            if !timer_state.use_tsc_deadline
-                || lapic
-                    .configure_timer(LapicTimerConfig::TscDeadline {
-                        target_tsc: core::arch::x86_64::_rdtsc()
-                            .saturating_add(timer_state.tsc_delta),
-                    })
-                    .is_err()
-            {
-                timer_state.use_tsc_deadline = false;
-                let _ = lapic.configure_timer(LapicTimerConfig::Periodic {
-                    initial_count: timer_state.lapic_periodic_init,
-                    divide_cfg: LAPIC_DIVIDE_BY_16,
-                });
-            }
-        }
+        set_boot_timer(true);
         let exit_reason = enter_cpl3_user_process(
             sysd_desc.entry_vaddr,
             sysd_desc.stack_top_vaddr,
             KERN_USER_RFLAGS_IRQ_ENABLED,
             sysd_desc.shm_portal_vaddr,
         );
-        (*(&raw mut BOOT_TIMER)).timer_armed = false;
-        if let Some(lapic) = lapic_opt {
-            let _ = lapic.configure_timer(LapicTimerConfig::Disarmed);
-        }
+        set_boot_timer(false);
         multi_cpl3::finish_multi_cpl3(percpu);
         exit_reason
     }

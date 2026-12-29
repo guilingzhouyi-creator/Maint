@@ -59,7 +59,6 @@ pub struct VtdHwController {
 }
 
 #[cold]
-#[inline(never)]
 fn vtd_mmio_read(drhd_va: u64, off: usize, is_64: bool) -> u64 {
     let addr = drhd_va.wrapping_add(off as u64);
     // SAFETY: `drhd_va` is a validated 4 KiB-aligned UC HHDM alias of an ACPI DMAR DRHD unit.
@@ -73,7 +72,6 @@ fn vtd_mmio_read(drhd_va: u64, off: usize, is_64: bool) -> u64 {
 }
 
 #[cold]
-#[inline(never)]
 fn vtd_mmio_write(drhd_va: u64, off: usize, val: u64, is_64: bool) {
     let addr = drhd_va.wrapping_add(off as u64);
     // SAFETY: `drhd_va` is a validated 4 KiB-aligned UC HHDM alias of an ACPI DMAR DRHD unit.
@@ -83,6 +81,39 @@ fn vtd_mmio_write(drhd_va: u64, off: usize, val: u64, is_64: bool) {
         } else {
             core::ptr::write_volatile(addr as *mut u32, val as u32);
         }
+    }
+}
+
+/// Plain function-pointer frame allocator for bare-metal Ring 0 (zero vtable / fat-pointer overhead).
+pub type VtdFrameAllocFn = fn() -> Result<FrameId, KernelErrorCode>;
+
+trait VtdAlloc {
+    fn alloc_frame(&mut self) -> Result<FrameId, KernelErrorCode>;
+}
+
+impl VtdAlloc for VtdFrameAllocFn {
+    #[inline(always)]
+    fn alloc_frame(&mut self) -> Result<FrameId, KernelErrorCode> {
+        self()
+    }
+}
+
+impl<F: FnMut() -> Result<FrameId, KernelErrorCode> + ?Sized> VtdAlloc for &mut F {
+    #[inline(always)]
+    fn alloc_frame(&mut self) -> Result<FrameId, KernelErrorCode> {
+        (**self)()
+    }
+}
+
+#[cold]
+fn alloc_zero_vtd_frame<A: VtdAlloc>(hhdm: u64, alloc_frame: &mut A) -> u64 {
+    let Ok(f) = alloc_frame.alloc_frame() else {
+        return 0;
+    };
+    if zero_frame_ok(hhdm, f) {
+        f.0 & VTD_ADDR_MASK
+    } else {
+        0
     }
 }
 
@@ -108,18 +139,38 @@ impl VtdHwController {
         }
     }
 
+    /// Probe a live ACPI DMAR DRHD unit in place using a plain function pointer (zero vtable overhead).
+    #[cold]
+    pub fn init_from_drhd_in_place_fn(
+        &mut self,
+        hhdm_offset: u64,
+        drhd_reg_base_phys: u64,
+        mut alloc_frame: VtdFrameAllocFn,
+    ) -> Result<(), KernelErrorCode> {
+        self.init_from_drhd_inner(hhdm_offset, drhd_reg_base_phys, &mut alloc_frame)
+    }
+
     /// Probe a live ACPI DMAR DRHD unit in place (zero 192 B stack copy).
     #[cold]
     pub fn init_from_drhd_in_place<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
         &mut self,
         hhdm_offset: u64,
         drhd_reg_base_phys: u64,
-        alloc_frame: &mut F,
+        mut alloc_frame: &mut F,
+    ) -> Result<(), KernelErrorCode> {
+        self.init_from_drhd_inner(hhdm_offset, drhd_reg_base_phys, &mut alloc_frame)
+    }
+
+    #[cold]
+    fn init_from_drhd_inner<A: VtdAlloc>(
+        &mut self,
+        hhdm_offset: u64,
+        drhd_reg_base_phys: u64,
+        alloc_frame: &mut A,
     ) -> Result<(), KernelErrorCode> {
         if hhdm_offset == 0
-            || !hhdm_offset.is_multiple_of(PAGE_BYTES)
             || drhd_reg_base_phys == 0
-            || !drhd_reg_base_phys.is_multiple_of(PAGE_BYTES)
+            || ((hhdm_offset | drhd_reg_base_phys) & (PAGE_BYTES - 1)) != 0
         {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -130,25 +181,26 @@ impl VtdHwController {
             return Err(KernelErrorCode::Unsupported);
         }
         let sagaw = (cap >> 8) & 0x1F;
-        let aw_is_48 = if (sagaw & (1 << 2)) != 0 {
-            true
-        } else if (sagaw & (1 << 1)) != 0 {
-            false
-        } else {
+        if (sagaw & 6) == 0 {
             return Err(KernelErrorCode::Unsupported);
-        };
+        }
+        let aw_is_48 = (sagaw & 4) != 0;
         let iotlb_reg_off = (((ecap >> 8) & 0x3FF) as usize) * 16 + 0x08;
         if iotlb_reg_off + 8 > PAGE_BYTES as usize {
             return Err(KernelErrorCode::Unsupported);
         }
-        let root_frame = alloc_frame()?;
-        if !zero_frame_ok(hhdm_offset, root_frame) {
-            return Err(KernelErrorCode::InvalidField);
+        let root_phys = alloc_zero_vtd_frame(hhdm_offset, alloc_frame);
+        if root_phys == 0 {
+            return Err(KernelErrorCode::QuotaExceeded);
         }
-        self.domains = [DomainSlptSlot {
-            domain_id: 0,
-            slpt_root_phys: 0,
-        }; MAX_DOMAINS];
+        let mut i = 0usize;
+        while i < 8 {
+            self.domains[i] = DomainSlptSlot {
+                domain_id: 0,
+                slpt_root_phys: 0,
+            };
+            i += 1;
+        }
         (
             self.hhdm_offset,
             self.drhd_va,
@@ -162,7 +214,7 @@ impl VtdHwController {
             drhd_va,
             iotlb_reg_off,
             aw_is_48,
-            root_frame.0,
+            root_phys,
             false,
             0,
         );
@@ -199,104 +251,126 @@ impl VtdHwController {
     }
 
     #[cold]
-    #[inline(never)]
-    fn find_or_alloc_domain_slpt(
+    fn find_or_alloc_domain_slpt<A: VtdAlloc>(
         &mut self,
         domain_id: u16,
-        alloc_frame: Option<&mut dyn FnMut() -> Result<FrameId, KernelErrorCode>>,
-    ) -> Result<u64, KernelErrorCode> {
+        alloc_frame: Option<&mut A>,
+    ) -> u64 {
         if domain_id == 0 {
-            return Err(KernelErrorCode::InvalidField);
+            return 0;
         }
         let mut free_idx = MAX_DOMAINS;
-        let mut i = 0usize;
-        while i < MAX_DOMAINS {
-            let slot = self.domains[i];
+        for (i, slot) in self.domains.iter().enumerate() {
             if slot.domain_id == domain_id {
-                return Ok(slot.slpt_root_phys);
+                return slot.slpt_root_phys;
             }
             if slot.domain_id == 0 && free_idx == MAX_DOMAINS {
                 free_idx = i;
             }
-            i += 1;
         }
         let Some(af) = alloc_frame else {
-            return Err(KernelErrorCode::ResourceNotFound);
+            return 0;
         };
         if free_idx >= MAX_DOMAINS {
-            return Err(KernelErrorCode::QuotaExceeded);
+            return 0;
         }
-        let slpt_root = af()?;
-        if !zero_frame_ok(self.hhdm_offset, slpt_root) {
-            return Err(KernelErrorCode::InvalidField);
+        let slpt_root = alloc_zero_vtd_frame(self.hhdm_offset, af);
+        if slpt_root != 0 {
+            self.domains[free_idx] = DomainSlptSlot {
+                domain_id,
+                slpt_root_phys: slpt_root,
+            };
         }
-        self.domains[free_idx] = DomainSlptSlot {
-            domain_id,
-            slpt_root_phys: slpt_root.0,
-        };
-        Ok(slpt_root.0)
+        slpt_root
+    }
+
+    /// Attach a PCIe `(bus, dev, func)` BDF exclusively to `domain_id` using a plain function pointer.
+    #[cold]
+    #[inline(never)]
+    pub fn attach_bdf_domain_fn(
+        &mut self,
+        bdf: u16,
+        domain_id: u16,
+        mut alloc_frame: VtdFrameAllocFn,
+    ) -> Result<(), KernelErrorCode> {
+        self.attach_bdf_domain_inner(bdf, domain_id, &mut alloc_frame)
     }
 
     /// Attach a PCIe `(bus, dev, func)` BDF exclusively to `domain_id`'s Second-Level Page Table.
     #[cold]
+    #[inline(never)]
+    pub fn attach_bdf_domain_dyn(
+        &mut self,
+        bdf: u16,
+        domain_id: u16,
+        mut alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
+    ) -> Result<(), KernelErrorCode> {
+        self.attach_bdf_domain_inner(bdf, domain_id, &mut alloc_frame)
+    }
+
+    #[cold]
+    fn attach_bdf_domain_inner<A: VtdAlloc>(
+        &mut self,
+        bdf: u16,
+        domain_id: u16,
+        alloc_frame: &mut A,
+    ) -> Result<(), KernelErrorCode> {
+        let slpt_root_phys = self.find_or_alloc_domain_slpt(domain_id, Some(alloc_frame));
+        if slpt_root_phys == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let (bus, devfn) = (usize::from((bdf >> 8) & 0xFF), usize::from(bdf & 0xFF));
+        let root_lo = slpt_read_u64(self.hhdm_offset, self.root_table_phys, bus * 2);
+        let ctx_phys = if (root_lo & 1) != 0 {
+            root_lo & VTD_ADDR_MASK
+        } else {
+            let cf = alloc_zero_vtd_frame(self.hhdm_offset, alloc_frame);
+            if cf == 0 {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            slpt_write_u64(self.hhdm_offset, self.root_table_phys, bus * 2 + 1, 0);
+            slpt_write_u64(self.hhdm_offset, self.root_table_phys, bus * 2, cf | 1);
+            cf
+        };
+        let ctx_hi = (u64::from(domain_id) << 8) | u64::from(self.address_width() as u8);
+        slpt_write_u64(self.hhdm_offset, ctx_phys, devfn * 2 + 1, ctx_hi);
+        slpt_write_u64(self.hhdm_offset, ctx_phys, devfn * 2, slpt_root_phys | 1);
+        if self.enabled && !self.invalidate_global_context_and_iotlb() {
+            return Err(KernelErrorCode::Overrun);
+        }
+        Ok(())
+    }
+
+    /// Attach a PCIe `(bus, dev, func)` BDF exclusively to `domain_id`'s Second-Level Page Table.
+    #[cold]
+    #[inline]
     pub fn attach_bdf_domain<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
         &mut self,
         bdf: u16,
         domain_id: u16,
         alloc_frame: &mut F,
     ) -> Result<(), KernelErrorCode> {
-        let slpt_root_phys = self.find_or_alloc_domain_slpt(domain_id, Some(alloc_frame))?;
-        let (bus, devfn) = (usize::from((bdf >> 8) & 0xFF), usize::from(bdf & 0xFF));
-        let root_lo = slpt_read_u64(self.hhdm_offset, self.root_table_phys, bus * 2);
-        let ctx_phys = if (root_lo & 1) != 0 {
-            root_lo & VTD_ADDR_MASK
-        } else {
-            let ctx_frame = alloc_frame()?;
-            if !zero_frame_ok(self.hhdm_offset, ctx_frame) {
-                return Err(KernelErrorCode::InvalidField);
-            }
-            slpt_write_u64(self.hhdm_offset, self.root_table_phys, bus * 2 + 1, 0);
-            slpt_write_u64(
-                self.hhdm_offset,
-                self.root_table_phys,
-                bus * 2,
-                (ctx_frame.0 & VTD_ADDR_MASK) | 1,
-            );
-            ctx_frame.0
-        };
-        let ctx_lo = (slpt_root_phys & VTD_ADDR_MASK) | 1;
-        let ctx_hi = (u64::from(domain_id) << 8) | u64::from(self.address_width() as u8);
-        slpt_write_u64(self.hhdm_offset, ctx_phys, devfn * 2 + 1, ctx_hi);
-        slpt_write_u64(self.hhdm_offset, ctx_phys, devfn * 2, ctx_lo);
-        if self.enabled {
-            self.invalidate_global_context_and_iotlb()?;
-        }
-        Ok(())
+        self.attach_bdf_domain_dyn(bdf, domain_id, alloc_frame)
     }
 
     #[cold]
     #[inline(never)]
-    fn update_domain_4k(
+    fn update_domain_4k<A: VtdAlloc>(
         &mut self,
         domain_id: u16,
         iova: u64,
-        leaf_val: Option<u64>,
-        mut alloc_frame: Option<&mut dyn FnMut() -> Result<FrameId, KernelErrorCode>>,
-    ) -> Result<(), KernelErrorCode> {
-        if domain_id == 0
-            || iova == 0
-            || !iova.is_multiple_of(PAGE_BYTES)
-            || iova >= self.address_width().max_iova_excl()
+        leaf_val: u64,
+        mut alloc_frame: Option<&mut A>,
+    ) -> bool {
+        let max_shift = if self.aw_is_48 { 48u32 } else { 39u32 };
+        if domain_id == 0 || iova == 0 || (iova & (PAGE_BYTES - 1)) != 0 || (iova >> max_shift) != 0
         {
-            return Err(KernelErrorCode::InvalidField);
+            return false;
         }
-        let mut table = self.find_or_alloc_domain_slpt(
-            domain_id,
-            match alloc_frame {
-                Some(ref mut af) => Some(&mut **af),
-                None => None,
-            },
-        )?;
+        let mut table = self.find_or_alloc_domain_slpt(domain_id, alloc_frame.as_deref_mut());
+        if table == 0 {
+            return false;
+        }
         let mut sh = if self.aw_is_48 { 39u8 } else { 30u8 };
         while sh >= 21 {
             let idx = ((iova >> sh) & 0x1FF) as usize;
@@ -304,40 +378,52 @@ impl VtdHwController {
             table = if (cur & (VTD_SL_READ | VTD_SL_WRITE)) != 0 {
                 cur & VTD_ADDR_MASK
             } else if let Some(ref mut af) = alloc_frame {
-                let child = af()?;
-                if !zero_frame_ok(self.hhdm_offset, child) {
-                    return Err(KernelErrorCode::InvalidField);
+                let child = alloc_zero_vtd_frame(self.hhdm_offset, *af);
+                if child == 0 {
+                    return false;
                 }
-                let entry = (child.0 & VTD_ADDR_MASK) | VTD_SL_READ | VTD_SL_WRITE;
-                slpt_write_u64(self.hhdm_offset, table, idx, entry);
-                child.0 & VTD_ADDR_MASK
+                slpt_write_u64(
+                    self.hhdm_offset,
+                    table,
+                    idx,
+                    child | VTD_SL_READ | VTD_SL_WRITE,
+                );
+                child
             } else {
-                return Err(KernelErrorCode::ResourceNotFound);
+                return false;
             };
             sh -= 9;
         }
         let i1 = ((iova >> 12) & 0x1FF) as usize;
         let present =
             (slpt_read_u64(self.hhdm_offset, table, i1) & (VTD_SL_READ | VTD_SL_WRITE)) != 0;
-        let new_entry = match leaf_val {
-            Some(v) => {
-                if present {
-                    return Err(KernelErrorCode::ProviderConflict);
-                }
-                v
-            }
-            None => {
-                if !present {
-                    return Err(KernelErrorCode::ResourceNotFound);
-                }
-                0
-            }
-        };
-        slpt_write_u64(self.hhdm_offset, table, i1, new_entry);
-        if self.enabled {
-            self.invalidate_domain_iotlb(domain_id)?;
+        if (leaf_val != 0) == present {
+            return false;
         }
-        Ok(())
+        slpt_write_u64(self.hhdm_offset, table, i1, leaf_val);
+        !self.enabled || self.invalidate_domain_iotlb(domain_id).is_ok()
+    }
+
+    /// Map one 4 KiB IOVA page -> `frame_phys` inside `domain_id` using a plain function pointer.
+    #[cold]
+    pub fn map_domain_4k_fn(
+        &mut self,
+        domain_id: u16,
+        iova: u64,
+        frame_phys: u64,
+        writable: bool,
+        mut alloc_frame: VtdFrameAllocFn,
+    ) -> Result<(), KernelErrorCode> {
+        if frame_phys == 0 || !frame_phys.is_multiple_of(PAGE_BYTES) {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let leaf =
+            (frame_phys & VTD_ADDR_MASK) | VTD_SL_READ | if writable { VTD_SL_WRITE } else { 0 };
+        if self.update_domain_4k(domain_id, iova, leaf, Some(&mut alloc_frame)) {
+            Ok(())
+        } else {
+            Err(KernelErrorCode::InvalidField)
+        }
     }
 
     /// Map one 4 KiB IOVA page -> `frame_phys` inside `domain_id` (no EXEC, rejects overlap).
@@ -348,79 +434,93 @@ impl VtdHwController {
         iova: u64,
         frame_phys: u64,
         writable: bool,
-        alloc_frame: &mut F,
+        mut alloc_frame: &mut F,
     ) -> Result<(), KernelErrorCode> {
         if frame_phys == 0 || !frame_phys.is_multiple_of(PAGE_BYTES) {
             return Err(KernelErrorCode::InvalidField);
         }
         let leaf =
             (frame_phys & VTD_ADDR_MASK) | VTD_SL_READ | if writable { VTD_SL_WRITE } else { 0 };
-        self.update_domain_4k(domain_id, iova, Some(leaf), Some(alloc_frame))
+        if self.update_domain_4k(domain_id, iova, leaf, Some(&mut alloc_frame)) {
+            Ok(())
+        } else {
+            Err(KernelErrorCode::InvalidField)
+        }
     }
 
     #[cold]
     pub fn unmap_domain_4k(&mut self, domain_id: u16, iova: u64) -> Result<(), KernelErrorCode> {
-        self.update_domain_4k(domain_id, iova, None, None)
+        if self.update_domain_4k::<VtdFrameAllocFn>(domain_id, iova, 0, None) {
+            Ok(())
+        } else {
+            Err(KernelErrorCode::ResourceNotFound)
+        }
     }
 
     #[cold]
-    #[inline(never)]
-    fn set_gcmd_bit(&self, cmd_bit: u32, sts_bit: u32) -> Result<(), KernelErrorCode> {
+    fn set_gcmd_bit(&self, cmd_bit: u32, sts_bit: u32) -> bool {
         let cur = (vtd_mmio_read(self.drhd_va, VTD_REG_GSTS, false) as u32) & VTD_GSTS_CMD_MASK;
         vtd_mmio_write(self.drhd_va, VTD_REG_GCMD, u64::from(cur | cmd_bit), false);
         for _ in 0..VTD_POLL_SPINS {
             if ((vtd_mmio_read(self.drhd_va, VTD_REG_GSTS, false) as u32) & sts_bit) != 0 {
-                return Ok(());
+                return true;
             }
             core::hint::spin_loop();
         }
-        Err(KernelErrorCode::Overrun)
+        false
     }
 
     #[cold]
-    fn wait_reg64_clear(&self, off: usize, mask: u64) -> Result<(), KernelErrorCode> {
+    fn write_and_wait_bit63(&self, off: usize, cmd: u64) -> bool {
+        const _: () = assert!(VTD_CCMD_ICC == (1u64 << 63) && VTD_IOTLB_IVT == (1u64 << 63));
+        vtd_mmio_write(self.drhd_va, off, cmd, true);
         for _ in 0..VTD_POLL_SPINS {
-            if (vtd_mmio_read(self.drhd_va, off, true) & mask) == 0 {
-                return Ok(());
+            if (vtd_mmio_read(self.drhd_va, off, true) as i64) >= 0 {
+                return true;
             }
             core::hint::spin_loop();
         }
-        Err(KernelErrorCode::Overrun)
+        false
     }
 
     #[cold]
-    fn issue_iotlb_inv(&mut self, cmd: u64) -> Result<(), KernelErrorCode> {
-        vtd_mmio_write(self.drhd_va, self.iotlb_reg_off, cmd, true);
-        self.wait_reg64_clear(self.iotlb_reg_off, VTD_IOTLB_IVT)?;
-        self.iotlb_flushes = self.iotlb_flushes.wrapping_add(1);
-        Ok(())
+    fn issue_iotlb_inv(&mut self, cmd: u64) -> bool {
+        if self.write_and_wait_bit63(self.iotlb_reg_off, cmd) {
+            self.iotlb_flushes = self.iotlb_flushes.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     #[cold]
-    fn invalidate_global_context_and_iotlb(&mut self) -> Result<(), KernelErrorCode> {
-        let gcmd = VTD_CCMD_ICC | VTD_CCMD_GLOBAL;
-        vtd_mmio_write(self.drhd_va, VTD_REG_CCMD, gcmd, true);
-        self.wait_reg64_clear(VTD_REG_CCMD, VTD_CCMD_ICC)?;
-        self.issue_iotlb_inv(VTD_IOTLB_IVT | VTD_IOTLB_GLOBAL | VTD_IOTLB_DR | VTD_IOTLB_DW)
+    fn invalidate_global_context_and_iotlb(&mut self) -> bool {
+        self.write_and_wait_bit63(VTD_REG_CCMD, VTD_CCMD_ICC | VTD_CCMD_GLOBAL)
+            && self.issue_iotlb_inv(VTD_IOTLB_IVT | VTD_IOTLB_GLOBAL | VTD_IOTLB_DR | VTD_IOTLB_DW)
     }
 
     #[cold]
     pub fn invalidate_domain_iotlb(&mut self, domain_id: u16) -> Result<(), KernelErrorCode> {
-        if domain_id == 0 {
-            return Err(KernelErrorCode::InvalidField);
-        }
         let base = VTD_IOTLB_IVT | VTD_IOTLB_DOMAIN | VTD_IOTLB_DR | VTD_IOTLB_DW;
-        self.issue_iotlb_inv(base | (u64::from(domain_id) << 32))
+        if domain_id != 0 && self.issue_iotlb_inv(base | (u64::from(domain_id) << 32)) {
+            Ok(())
+        } else {
+            Err(KernelErrorCode::Overrun)
+        }
     }
 
     /// Program `RTADDR_REG`, flush context & IOTLB caches, and enable VT-d DMA Remapping (`GCMD.TE`).
     #[cold]
     pub fn enable_translation(&mut self) -> Result<(), KernelErrorCode> {
         vtd_mmio_write(self.drhd_va, VTD_REG_RTADDR, self.root_table_phys, true);
-        self.set_gcmd_bit(VTD_GCMD_SRTP, VTD_GSTS_RTPS)?;
-        self.invalidate_global_context_and_iotlb()?;
-        self.set_gcmd_bit(VTD_GCMD_TE, VTD_GSTS_TES)?;
-        self.enabled = true;
-        Ok(())
+        if self.set_gcmd_bit(VTD_GCMD_SRTP, VTD_GSTS_RTPS)
+            && self.invalidate_global_context_and_iotlb()
+            && self.set_gcmd_bit(VTD_GCMD_TE, VTD_GSTS_TES)
+        {
+            self.enabled = true;
+            Ok(())
+        } else {
+            Err(KernelErrorCode::Overrun)
+        }
     }
 }

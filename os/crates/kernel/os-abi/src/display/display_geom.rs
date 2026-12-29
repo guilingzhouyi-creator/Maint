@@ -137,7 +137,8 @@ impl DirtyRect {
     }
 
     /// Exact intersection of two rectangles (empty if disjoint).
-    #[inline]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {
         let ax0 = self.x as u32;

@@ -216,7 +216,7 @@ pub(crate) fn rasterize_desktop_band(
             &p,
         );
     }
-    if view.focused && view.pointer.visible && !view.hw_cursor_active {
+    if view.pointer.visible && !view.hw_cursor_active {
         let (cx, cy) = view.pointer.ballistics.pixel_pos();
         os_gfx_raster::draw_cursor_aa_band(
             view.pointer.shape,

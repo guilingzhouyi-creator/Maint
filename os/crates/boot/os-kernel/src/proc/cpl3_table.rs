@@ -25,21 +25,23 @@ use os_tcb::sched::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
 };
 
-pub use os_tcb::sched::{SLOT_BLKDRV, SLOT_CONSOLE, SLOT_SYSD};
+pub use os_tcb::sched::{SLOT_BLKDRV, SLOT_CONSOLE, SLOT_INPUTDRV, SLOT_SYSD};
 
 pub const MAX_CPL3_SLOTS: usize = MAX_PROCESS_SLOTS;
 pub const WAKE_KEEP_RAX: u64 = u64::MAX;
 
 pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
+    pub ctrl: ProcessSlotController<N>,
     pub active: bool,
     pub pcid_enabled: bool,
     pub invpcid_enabled: bool,
-    pub kernel_pml4_phys: u64,
-    pub ctrl: ProcessSlotController<N>,
-    pub saved_frames: [TrapFrame; N],
     pub logged_escalation_blocked: bool,
     pub logged_watchdog_ok: bool,
     pub logged_timer_preempt_ok: bool,
+    pub kernel_pml4_phys: u64,
+    pub input_poll_tick: u64,
+    pub input_return_slot: usize,
+    pub saved_frames: [TrapFrame; N],
 }
 
 impl<const N: usize> Deref for Cpl3ProcessTable<N> {
@@ -66,6 +68,8 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             kernel_pml4_phys: 0,
             ctrl: ProcessSlotController::new_zero(),
             saved_frames: [TrapFrame::ZERO; N],
+            input_poll_tick: 0,
+            input_return_slot: 0,
             logged_escalation_blocked: false,
             logged_watchdog_ok: false,
             logged_timer_preempt_ok: false,
@@ -172,7 +176,6 @@ pub fn stamp_percpu_slot(percpu: &mut PerCpuArea, slot: &ProcessSlotHot) {
 }
 
 #[cold]
-#[inline(never)]
 pub(crate) fn exit_to_kernel_start(k_pml4: u64, code: u64) {
     // SAFETY: Restoring validated kernel higher-half PML4 at CPL0 and returning cleanly to `_start`.
     unsafe {
@@ -246,18 +249,12 @@ pub(crate) fn contain_cpl3_fault_inner(
     let realm = percpu.active_realm;
     let is_drv = realm == ProcessRealm::DriverHost as u8;
     let is_daemon = realm == ProcessRealm::SystemDaemon as u8;
-    let is_usr = os_tcb::sched::is_user_workload_realm(realm);
-    if !is_drv && !is_daemon && !is_usr {
+    let is_sys = is_drv || is_daemon;
+    if !is_sys && !os_tcb::sched::is_user_workload_realm(realm) {
         return false;
     }
-    crate::ipc::rescue_io::publish_cpl3_fault_diag(
-        is_drv || is_daemon,
-        percpu,
-        active,
-        frame,
-        fault_cr2,
-    );
-    let (wake, tag) = if is_drv || is_daemon {
+    crate::ipc::rescue_io::publish_cpl3_fault_diag(is_sys, percpu, active, frame, fault_cr2);
+    let (wake, tag) = if is_sys {
         let w = if is_drv {
             crate::drivers::driver_slots::crash_driver_slot(st, active, frame.vector as u32);
             SYSD_WAKE_DRIVER_FAULT

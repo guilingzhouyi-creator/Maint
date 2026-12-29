@@ -19,17 +19,24 @@ pub const INPUTDRV_STATE_READY: u16 = 1;
 pub const INPUTDRV_STATE_FAULTED: u16 = 2;
 pub const INPUTDRV_STATE_QUARANTINED: u16 = 3;
 
-/// Input transport protocol selector for raw 8-byte packets in `raw_packets`.
+/// Input transport protocol selector for raw 8-byte packets or PCIe Modern VirtIO-Input grants.
 pub const INPUTDRV_TRANSPORT_VIRTIO_INPUT: u16 = 1;
 pub const INPUTDRV_TRANSPORT_XHCI_HID_KBD: u16 = 2;
 pub const INPUTDRV_TRANSPORT_XHCI_HID_MOUSE: u16 = 3;
+/// Modern VirtIO 1.2 `EV_ABS` absolute tablet (`virtio-tablet-pci`) active inside `drv.input`.
+pub const INPUTDRV_TRANSPORT_VIRTIO_TABLET: u16 = 4;
+
+/// High bit of `InputDeviceGrant::device_uid` indicating mandatory VT-d `VIRTIO_F_ACCESS_PLATFORM`.
+pub const INPUT_DEV_UID_FLAG_IOMMU: u32 = 1 << 31;
 
 /// Fixed bounded ring capacities inside the single 4 KiB portal page.
 pub const INPUTDRV_RAW_RING_SLOTS: usize = 64;
 pub const INPUTDRV_KEY_RING_SLOTS: usize = 32;
 pub const INPUTDRV_PTR_RING_SLOTS: usize = 32;
-/// Maximum simultaneous PCIe Modern VirtIO-Input devices granted into `INPUTDRV.ELF` (kbd + mouse).
-pub const INPUTDRV_MAX_DEVICES: usize = 2;
+/// Maximum simultaneous PCIe Modern VirtIO-Input devices granted into `INPUTDRV.ELF` (kbd + mouse + tablet).
+pub const INPUTDRV_MAX_DEVICES: usize = 3;
+/// Stride in bytes of one [`InputDeviceGrant`] inside `InputDrvPortal::device_grants`.
+pub const INPUTPORTAL_DEV_GRANT_STRIDE: usize = 48;
 
 /// Canonical byte offsets for zero-unsafe `CheckedMmioWindow` access in `os-inputdrv-bin`.
 pub const INPUTPORTAL_OFF_MAGIC: usize = 0;

@@ -132,6 +132,7 @@ impl SysdRuntimeState {
         use os_abi::upcall_abi::KernelUpcallKind as K;
         match K::from_u16(ev.kind) {
             Some(K::GlobalHotkey) => self.pending_hotkeys.push(ev.detail_code),
+            Some(K::PointerClick) => self.hot.pending_click_xy = ev.detail_code,
             Some(k @ (K::ProcExited | K::MemoryPressure | K::DomainFault | K::WatchdogAlert)) => {
                 if k == K::ProcExited {
                     self.pending_exited_pids.push(ev.subject_id);

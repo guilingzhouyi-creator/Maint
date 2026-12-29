@@ -18,23 +18,22 @@ static mut DEMAND_CTRL: DemandPagingController<MAX_CPL3_SLOTS, 4, 64> =
     DemandPagingController::new();
 static DEMAND_FAULTS_RESOLVED: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
+static DEMAND_TOTAL_MAPPED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static DEMAND_TOTAL_REJECTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Live demand-paging counters `(mapped_pages, faults_resolved, faults_rejected)`.
 #[inline]
 pub fn telemetry() -> (u32, u32, u32) {
-    let ptr = &raw const DEMAND_CTRL;
-    // SAFETY: Single-BSP Ring 0 read of `.bss` demand paging state (`IF=0`).
-    let (mapped, rejected) = unsafe { (*ptr).summary() };
+    use core::sync::atomic::Ordering::Relaxed;
     (
-        mapped,
-        DEMAND_FAULTS_RESOLVED.load(core::sync::atomic::Ordering::Relaxed),
-        rejected,
+        DEMAND_TOTAL_MAPPED.load(Relaxed),
+        DEMAND_FAULTS_RESOLVED.load(Relaxed),
+        DEMAND_TOTAL_REJECTED.load(Relaxed),
     )
 }
 
 /// Register the standard lazy-backed RW+NX user scratch heap VMA for `slot`.
 #[cold]
-#[inline(never)]
 pub fn register_user_scratch_vma(slot: usize, mem_domain_id: u16) -> bool {
     let ptr = &raw mut DEMAND_CTRL;
     let perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
@@ -53,7 +52,6 @@ pub fn register_user_scratch_vma(slot: usize, mem_domain_id: u16) -> bool {
 }
 
 #[cold]
-#[inline(never)]
 fn unmap_and_free(
     hhdm: u64,
     pml4_phys: u64,
@@ -92,6 +90,7 @@ pub fn try_handle_user_page_fault(
     // SAFETY: Single-BSP Ring 0 `#PF` exception gate (`IF=0`).
     let ctrl = unsafe { &mut *ptr };
     let Ok(action) = ctrl.classify_page_fault(slot, fault_va, err_code) else {
+        DEMAND_TOTAL_REJECTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return false;
     };
     let frame_phys = mem_domain::alloc_zeroed_frame_phys(action.mem_domain_id);
@@ -111,6 +110,7 @@ pub fn try_handle_user_page_fault(
             .is_ok()
     {
         st.cold[slot].committed_pages = st.cold[slot].committed_pages.saturating_add(1);
+        DEMAND_TOTAL_MAPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         DEMAND_FAULTS_RESOLVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return true;
     }
@@ -159,6 +159,11 @@ fn reclaim_slot_impl(
         })
     };
     if freed > 0 {
+        let cur = DEMAND_TOTAL_MAPPED.load(core::sync::atomic::Ordering::Relaxed);
+        DEMAND_TOTAL_MAPPED.store(
+            cur.saturating_sub(freed as u32),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         if let Some(c) = st.cold.get_mut(slot) {
             c.committed_pages = c.committed_pages.saturating_sub(freed as u32);
         }

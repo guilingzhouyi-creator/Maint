@@ -275,11 +275,6 @@ static CONSOLE_APP: StaticBssSlot<ConsoleApp> = StaticBssSlot::new(ConsoleApp::Z
 
 /// Safe entry point executed by `_start(portal_va)` inside Ring 2 CPL3 (`CR3 #2 / ASID=2`).
 pub fn run_user_console(portal_va: u64) -> ! {
-    if CONSOLE_APP
-        .with_exclusive(|app| run_ring2_app_loop(portal_va, app))
-        .is_none()
-    {
-        sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
-    }
+    let _ = CONSOLE_APP.with_exclusive(|app| run_ring2_app_loop(portal_va, app));
     sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
 }

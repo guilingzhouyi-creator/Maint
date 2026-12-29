@@ -95,23 +95,55 @@ impl SysdRuntimeState {
         py: u16,
     ) -> Option<LayerHitResult> {
         let hit = self.hit_test_pointer_topmost(px, py)?;
-        if hit.z_tier.is_trusted_tcb_tier() || hit.z_tier.is_system_shell_tier() {
+        if hit.z_tier.is_trusted_tcb_tier() {
             return Some(hit);
         }
         let mut exposed = None;
-        if self.session.quick_menu_open {
-            self.session.quick_menu_open = false;
-            exposed = self.sync_quick_menu_layer(portal, hdr, false);
+        let mut focus_target: Option<(u16, u16)> = None;
+        if hit.z_tier.is_system_shell_tier() {
+            if hit.z_tier == CompositorZTier::SystemBarDock && self.session.desktop.active {
+                let lay = self.current_layout(hdr);
+                let s = lay.scale_factor.clamp(1, 2);
+                let br = lay.bottom_bar_rect;
+                let bw = 108u16.saturating_mul(s);
+                let tw =
+                    bw.saturating_add(u16::from(self.session.active_console().is_some()) * 150 * s);
+                let bx = br.x.saturating_add(if br.width <= 640 {
+                    8 * s
+                } else {
+                    br.width.saturating_sub(tw) / 2
+                });
+                if px >= bx && px < bx.saturating_add(bw) {
+                    self.handle_global_hotkey(portal, hdr, os_abi::constants::HOTKEY_ID_QUICK_MENU);
+                    return Some(hit);
+                }
+            }
+            if self.session.desktop.active && self.session.focused_pid != self.session.desktop.pid {
+                focus_target = Some((self.session.desktop.slot_idx, self.session.desktop.pid));
+            }
+        } else {
+            if self.session.quick_menu_open {
+                self.session.quick_menu_open = false;
+                exposed = self.sync_quick_menu_layer(portal, hdr, false);
+            }
+            if hit.z_tier.is_app_tier()
+                && let Some(c) = self.session.find_client_by_pid(hit.owner_pid)
+                && (hit.owner_gen == 0 || c.generation == hit.owner_gen)
+            {
+                focus_target = Some((c.slot_idx, c.pid));
+            } else if hit.z_tier == CompositorZTier::DesktopBackdrop
+                && self.session.desktop.active
+                && self.session.focused_pid != self.session.desktop.pid
+            {
+                focus_target = Some((self.session.desktop.slot_idx, self.session.desktop.pid));
+            }
         }
-        if hit.z_tier.is_app_tier()
-            && let Some(c) = self.session.find_client_by_pid(hit.owner_pid)
-            && (hit.owner_gen == 0 || c.generation == hit.owner_gen)
-        {
+        if let Some((slot, pid)) = focus_target {
             self.apply_single_focus(
                 portal,
                 hdr,
-                c.slot_idx,
-                c.pid,
+                slot,
+                pid,
                 MAILBOX_EVENT_FOCUS_CHANGED | MAILBOX_EVENT_CONFIG_SYNC,
                 exposed,
                 true,
@@ -125,5 +157,20 @@ impl SysdRuntimeState {
             );
         }
         Some(hit)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn route_packed_click_xy(
+        &mut self,
+        portal: &mut Ring1PortalView,
+        hdr: &ConsoleShmPortalHeader,
+        click_xy: u32,
+    ) {
+        let ax = click_xy & 0x7FFF;
+        let ay = (click_xy >> 16) & 0x7FFF;
+        let px = ((ax * hdr.fb_width.saturating_sub(1) + 16_383) / 32_767) as u16;
+        let py = ((ay * hdr.fb_height.saturating_sub(1) + 16_383) / 32_767) as u16;
+        let _ = self.route_pointer_click_focus(portal, hdr, px, py);
     }
 }

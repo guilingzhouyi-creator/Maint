@@ -16,7 +16,12 @@ pub fn blit_dirty_rect_band_slice(
     band_y_origin: usize,
     rect: DirtyRect,
 ) -> Result<usize, KernelErrorCode> {
-    let clipped = rect.clip(width_px as u16, height_px as u16);
+    let clipped = rect.intersect(DirtyRect {
+        x: 0,
+        y: 0,
+        width: width_px as u16,
+        height: height_px as u16,
+    });
     if clipped.is_empty() {
         return Ok(0);
     }
@@ -145,7 +150,12 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
     if dst_fb_va == 0 || !dst_fb_va.is_multiple_of(4) || dst_len_bytes < 4 {
         return Err(KernelErrorCode::InvalidField);
     }
-    let clipped = rect.clip(width_px as u16, height_px as u16);
+    let clipped = rect.intersect(DirtyRect {
+        x: 0,
+        y: 0,
+        width: width_px as u16,
+        height: height_px as u16,
+    });
     if clipped.is_empty() {
         return Ok(0);
     }
@@ -159,13 +169,19 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
     }
     let src_x = rx - src_origin_x;
     let src_y0 = ry - src_y_base;
-    let last_dst = (ry + rh - 1)
-        .saturating_mul(dst_stride_px)
-        .saturating_add(rx + rw);
-    let last_src = (src_y0 + rh - 1)
-        .saturating_mul(src_stride_px)
-        .saturating_add(src_x + rw);
-    if last_dst > dst_len_bytes / 4 || last_src > src_pixels.len() {
+    let Some(last_dst) = (ry + rh - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|v| v.checked_add(rx + rw))
+    else {
+        return Err(KernelErrorCode::Overrun);
+    };
+    let Some(last_src) = (src_y0 + rh - 1)
+        .checked_mul(src_stride_px)
+        .and_then(|v| v.checked_add(src_x + rw))
+    else {
+        return Err(KernelErrorCode::Overrun);
+    };
+    if last_dst > (dst_len_bytes >> 2) || last_src > src_pixels.len() {
         return Err(KernelErrorCode::Overrun);
     }
     let (rows, row_px) =
@@ -180,6 +196,15 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
         // SAFETY: Endpoint bounds for row `rh - 1` were checked above; every row
         // (or single contiguous full-width span) is in-bounds and disjoint WB -> PAT-WC.
         unsafe {
+            #[cfg(target_os = "none")]
+            core::arch::asm!(
+                "rep movsd",
+                inout("rsi") src_pixels.as_ptr().add(src_off) => _,
+                inout("rdi") (dst_fb_va as *mut u32).add(dst_off) => _,
+                inout("rcx") row_px => _,
+                options(nostack, preserves_flags)
+            );
+            #[cfg(not(target_os = "none"))]
             core::ptr::copy_nonoverlapping(
                 src_pixels.as_ptr().add(src_off),
                 (dst_fb_va as *mut u32).add(dst_off),

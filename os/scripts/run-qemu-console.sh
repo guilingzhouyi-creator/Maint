@@ -100,22 +100,35 @@ if [[ "${MODE}" == "gui" ]]; then
         stage_esp "${ESP_DIR}" "${GUI_BOOT_MODE}" "no" "${GUI_RES}" "yes"
     fi
     GUI_FULLSCREEN="${GUI_FULLSCREEN:-1}"
-    DISPLAY_OPT="gtk,show-menubar=off,zoom-to-fit=on,show-cursor=off"
-    if [[ "${GUI_GRAB_ON_HOVER:-0}" == "1" ]]; then
-        DISPLAY_OPT="${DISPLAY_OPT},grab-on-hover=on"
-    fi
-    if [[ "${GUI_FULLSCREEN}" == "1" ]]; then
-        DISPLAY_OPT="${DISPLAY_OPT},full-screen=on"
-    fi
-    if ! qemu-system-x86_64 -display help 2>/dev/null | grep -q "^gtk"; then
+    GUI_DISPLAY_BACKEND="${GUI_DISPLAY_BACKEND:-gtk}"
+    if [[ "${GUI_DISPLAY_BACKEND}" == "sdl" ]] || ! qemu-system-x86_64 -display help 2>/dev/null | grep -q "^gtk"; then
         DISPLAY_OPT="sdl,show-cursor=off"
+        if [[ "${GUI_FULLSCREEN}" == "1" ]]; then
+            DISPLAY_OPT="${DISPLAY_OPT},full-screen=on"
+        fi
+    else
+        # zoom-to-fit=off guarantees strict 1:1 pixel geometry with zero GTK letterbox pointer drift.
+        DISPLAY_OPT="gtk,show-menubar=off,zoom-to-fit=off,show-cursor=off"
+        if [[ "${GUI_GRAB_ON_HOVER:-0}" == "1" ]]; then
+            DISPLAY_OPT="${DISPLAY_OPT},grab-on-hover=on"
+        fi
+        if [[ "${GUI_FULLSCREEN}" == "1" ]]; then
+            DISPLAY_OPT="${DISPLAY_OPT},full-screen=on"
+        fi
     fi
     QEMU_INPUT_ARGS=()
-    if [[ "${GUI_VIRTIO_INPUT:-0}" == "1" ]]; then
-        QEMU_INPUT_ARGS=(
-            -device virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off
-            -device virtio-mouse-pci,iommu_platform=on,disable-legacy=on,disable-modern=off
-        )
+    if [[ "${GUI_VIRTIO_INPUT:-1}" == "1" ]]; then
+        if [[ "${GUI_NO_DISK:-0}" != "1" ]]; then
+            QEMU_INPUT_ARGS=(
+                -device virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off
+                -device virtio-tablet-pci,iommu_platform=on,disable-legacy=on,disable-modern=off
+            )
+        else
+            QEMU_INPUT_ARGS=(
+                -device virtio-keyboard-pci,disable-legacy=on,disable-modern=off
+                -device virtio-tablet-pci,disable-legacy=on,disable-modern=off
+            )
+        fi
     fi
     GUI_SERIAL_LOG="${GUI_SERIAL_LOG:-/tmp/nativeos-gui-serial.log}"
     GUI_TELEM_LOG="${GUI_TELEM_LOG:-/tmp/nativeos-gui-telem.log}"
@@ -359,6 +372,307 @@ PY
 
 if [[ "${MODE}" == "mode14" ]]; then
     run_mode14
+    exit 0
+fi
+
+run_mode15() {
+    # Mode 15: M8-B VirtIO-Tablet 1:1 Absolute Pointer (<=1px across 9-point grid) + Global Cursor
+    # Live While Windowed Terminal Has Focus + Click Focus/Popup via COMPD_OP_HIT_TEST + Clean T2 Halt
+    local ESP_M15="/tmp/nativeos-esp-ci-m15"
+    local DISK_M15="/tmp/nativeos-ci-m15-disk.img"
+    local LOG_M15="/tmp/nativeos-ci-m15.log"
+    local TELEM_M15="/tmp/nativeos-ci-m15-telem.log"
+    local QMP_M15="/tmp/nativeos-ci-m15.qmp"
+    local SER_M15="/tmp/nativeos-ci-m15.ser"
+    local PPM_DIR="/tmp/nativeos-ci-m15-ppm"
+    rm -rf "${DISK_M15}" "${LOG_M15}" "${TELEM_M15}" "${QMP_M15}" "${SER_M15}" "${PPM_DIR}"
+    mkdir -p "${PPM_DIR}"
+    truncate -s 16M "${DISK_M15}"
+    stage_esp "${ESP_M15}" "DESKTOP" "yes" "1280x720" "yes"
+
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M15}" "${DISK_M15}" "${QMP_M15}" "${SER_M15}" "${LOG_M15}" "${TELEM_M15}" "${PPM_DIR}" <<'PY'
+import json, os, socket, subprocess, sys, time
+script_dir, ovmf, esp, disk, qmp_sock, ser_sock, log_p, telem_p, ppm_dir = sys.argv[1:10]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+W, H = 1280, 720
+
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-device", f"bochs-display,xres={W},yres={H},edid=on,vgamem=33554432",
+    "-display", "none",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"format=raw,file=fat:rw:{esp}",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-tablet-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-qmp", f"unix:{qmp_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-serial", f"file:{telem_p}",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(qmp_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp.connect(qmp_sock)
+    qmp.settimeout(2.0)
+    qmp_f = qmp.makefile("rwb", buffering=0)
+    _greeting = qmp_f.readline()
+
+    def qmp_call(execute, arguments=None):
+        req = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        qmp_f.write((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            line = qmp_f.readline()
+            if not line:
+                raise SystemExit(f"FAIL: QMP closed during {execute}")
+            msg = json.loads(line.decode("utf-8", errors="replace"))
+            if "return" in msg or "error" in msg:
+                if "error" in msg:
+                    raise SystemExit(f"FAIL: QMP error on {execute}: {msg['error']}")
+                return msg["return"]
+
+    qmp_call("qmp_capabilities")
+
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+    buf = bytearray()
+
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(marker, timeout=22.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.1)
+            if marker.encode() in buf:
+                return True
+        return False
+
+    def send_abs(px, py, wait=0.35):
+        ax = int(round(px * 32767 / (W - 1)))
+        ay = int(round(py * 32767 / (H - 1)))
+        qmp_call("input-send-event", {
+            "events": [
+                {"type": "abs", "data": {"axis": "x", "value": ax}},
+                {"type": "abs", "data": {"axis": "y", "value": ay}},
+            ]
+        })
+        drain(wait)
+
+    def send_click(px, py, hold=0.25, post=0.45):
+        send_abs(px, py, wait=0.2)
+        qmp_call("input-send-event", {
+            "events": [{"type": "btn", "data": {"down": True, "button": "left"}}]
+        })
+        drain(hold)
+        qmp_call("input-send-event", {
+            "events": [{"type": "btn", "data": {"down": False, "button": "left"}}]
+        })
+        drain(post)
+
+    def send_keys(qcodes, hold=100, wait=0.35):
+        qmp_call("send-key", {
+            "keys": [{"type": "qcode", "data": k} for k in qcodes],
+            "hold-time": hold,
+        })
+        drain(wait)
+
+    def screendump(name):
+        p = os.path.join(ppm_dir, f"{name}.ppm")
+        qmp_call("screendump", {"filename": p})
+        drain(0.25)
+        raw = open(p, "rb").read()
+        hdr = f"P6\n{W} {H}\n255\n".encode()
+        assert raw.startswith(hdr), f"Unexpected PPM header in {p}: {raw[:32]!r}"
+        return raw[len(hdr):]
+
+    def diff_bbox(base, img, rx0=0, ry0=0, rx1=W, ry1=H):
+        min_x, min_y, max_x, max_y, cnt = W, H, -1, -1, 0
+        for y in range(ry0, ry1):
+            row = y * W * 3
+            s0, s1 = row + rx0 * 3, row + rx1 * 3
+            if base[s0:s1] != img[s0:s1]:
+                for x in range(rx0, rx1):
+                    p = row + x * 3
+                    if base[p:p+3] != img[p:p+3]:
+                        cnt += 1
+                        if x < min_x: min_x = x
+                        if x > max_x: max_x = x
+                        if y < min_y: min_y = y
+                        if y > max_y: max_y = y
+        return cnt, (min_x, min_y, max_x, max_y)
+
+    if not wait_for("OS_KERNEL_INTERACTIVE_READY", 22.0):
+        raise SystemExit("FAIL: Mode 15 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
+    drain(0.9)
+    p_base = screendump("base")
+
+    # A. 9-point 1:1 absolute pointer accuracy (<= 1 px) + zero ghosting across full 1280x720 desktop.
+    grid_pts = [
+        (40, 40), (640, 40), (1230, 40),
+        (40, 360), (640, 360), (1230, 360),
+        (40, 650), (640, 650), (1230, 650),
+    ]
+    max_err_px = 0
+    for idx, (tx, ty) in enumerate(grid_pts):
+        send_abs(tx, ty, wait=0.35)
+        img = screendump(f"grid_{idx}")
+        cnt, (mnx, mny, mxx, mxy) = diff_bbox(p_base, img)
+        if cnt < 60:
+            raise SystemExit(f"FAIL: Mode 15 cursor missing at grid pt ({tx},{ty}), diff_px={cnt}")
+        # Arrow sprite hotspot is (1,1) at scale=1 -> top-left painted pixel is (tx-1, ty-1).
+        det_x, det_y = mnx + 1, mny + 1
+        err = max(abs(det_x - tx), abs(det_y - ty))
+        if err > max_err_px:
+            max_err_px = err
+        if err > 1:
+            raise SystemExit(
+                f"FAIL: Mode 15 abs pointer drift > 1px at ({tx},{ty}): detected ({det_x},{det_y}), "
+                f"bbox=({mnx},{mny}..{mxx},{mxy}), diff_px={cnt}"
+            )
+        if (mxx - mnx) > 22 or (mxy - mny) > 26:
+            raise SystemExit(
+                f"FAIL: Mode 15 ghosting outside cursor box at ({tx},{ty}): bbox=({mnx},{mny}..{mxx},{mxy})"
+            )
+
+    # B. Launch windowed Terminal (Win+X -> I) and verify global cursor stays LIVE & accurate while Terminal has focus.
+    send_keys(["meta_l", "x"], wait=0.45)
+    send_keys(["i"], wait=0.95)
+    p_term = screendump("term")
+    for _ in range(8):
+        if diff_bbox(p_base, p_term, 200, 100, 1000, 500)[0] > 10_000:
+            break
+        drain(0.35)
+        p_term = screendump("term")
+
+    def wait_cursor(base, tx, ty, rx0, ry0, rx1, ry1, tag):
+        send_abs(tx, ty, wait=0.35)
+        img = screendump(tag)
+        cnt, bbox = diff_bbox(base, img, rx0, ry0, rx1, ry1)
+        for _ in range(6):
+            if cnt >= 60 and max(abs((bbox[0] + 1) - tx), abs((bbox[1] + 1) - ty)) <= 1:
+                break
+            drain(0.3)
+            img = screendump(tag)
+            cnt, bbox = diff_bbox(base, img, rx0, ry0, rx1, ry1)
+        return img, cnt, bbox
+
+    p_term_m1, cnt1, (x1, y1, x1b, y1b) = wait_cursor(p_term, 50, 200, 0, 0, 124, 680, "term_m1")
+    if cnt1 < 60 or max(abs((x1 + 1) - 50), abs((y1 + 1) - 200)) > 1:
+        raise SystemExit(
+            f"FAIL: Mode 15 global cursor did not track at (50,200) while Terminal focused: "
+            f"cnt={cnt1} bbox=({x1},{y1}..{x1b},{y1b})"
+        )
+
+    p_term_m2, cnt2, (x2, y2, x2b, y2b) = wait_cursor(p_term, 1210, 420, 1156, 0, W, 680, "term_m2")
+    ghost_left, _ = diff_bbox(p_term, p_term_m2, 0, 0, 124, 680)
+    if ghost_left != 0:
+        raise SystemExit(f"FAIL: Mode 15 left {ghost_left} cursor ghost pixels on left strip while Terminal focused")
+    if cnt2 < 60 or max(abs((x2 + 1) - 1210), abs((y2 + 1) - 420)) > 1:
+        raise SystemExit(
+            f"FAIL: Mode 15 global cursor did not track at (1210,420) while Terminal focused: "
+            f"cnt={cnt2} bbox=({x2},{y2}..{x2b},{y2b})"
+        )
+
+    # C. Click [GateOS] badge (565, 702) -> COMPD_OP_HIT_TEST routes focus & opens Tier 5 SystemPopup over Terminal.
+    send_click(565, 702, hold=0.25, post=0.55)
+    p_pop = screendump("pop")
+    pop_px, _ = diff_bbox(p_term_m2, p_pop, 128, 546, 250, 608)
+    for _ in range(5):
+        if pop_px >= 500:
+            break
+        drain(0.3)
+        p_pop = screendump("pop")
+        pop_px, _ = diff_bbox(p_term_m2, p_pop, 128, 546, 250, 608)
+    if pop_px < 500:
+        raise SystemExit(f"FAIL: Mode 15 clicking [GateOS] badge did not open Tier 5 SystemPopup (diff={pop_px})")
+
+    # D. Click Terminal interior (500, 300) -> dismisses Tier 5 SystemPopup & restores Terminal keyboard focus.
+    send_click(500, 300, hold=0.25, post=0.55)
+    p_refoc = screendump("refoc")
+    pop_ghosts, _ = diff_bbox(p_term, p_refoc, 10, 546, 124, 672)
+    for _ in range(5):
+        if pop_ghosts == 0:
+            break
+        drain(0.3)
+        p_refoc = screendump("refoc")
+        pop_ghosts, _ = diff_bbox(p_term, p_refoc, 10, 546, 124, 672)
+    if pop_ghosts != 0:
+        raise SystemExit(f"FAIL: Mode 15 left {pop_ghosts} SystemPopup ghost pixels after clicking Terminal")
+    for k in ["h", "e", "l", "p", "ret"]:
+        send_keys([k], hold=60, wait=0.14)
+    drain(0.65)
+    p_typed = screendump("typed")
+    typed_px, _ = diff_bbox(p_refoc, p_typed, 260, 100, 900, 500)
+    for _ in range(5):
+        if typed_px >= 200:
+            break
+        drain(0.3)
+        p_typed = screendump("typed")
+        typed_px, _ = diff_bbox(p_refoc, p_typed, 260, 100, 900, 500)
+    if typed_px < 200:
+        raise SystemExit(f"FAIL: Mode 15 Terminal did not regain keyboard focus after click (typed_px={typed_px})")
+
+    # E. Authorized Tier 7 T2 Halt via Win+X -> U -> A -> exit 33.
+    send_keys(["meta_l", "x"], wait=0.45)
+    send_keys(["u"], wait=0.6)
+    send_keys(["a"], wait=0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 10.0)
+    rc = proc.wait(timeout=10)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 15 VIRTIO-TABLET 1:1 POINTER & GLOBAL CURSOR SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 15 expected exit 33, got {rc}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 15 encountered unhandled kernel trap or RESCUE_EVT")
+
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 15 trace_replay anomalies: {report['anomalies']}")
+    telem_text = open(telem_p, "r", encoding="utf-8", errors="replace").read() if os.path.exists(telem_p) else ""
+    telem_report = trace_replay.analyze_log(telem_text)
+    if telem_report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 15 COM2 telemetry anomalies: {telem_report['anomalies']}")
+    print(
+        f"[MODE 15 VERIFIED] 9-pt virtio-tablet-pci 1:1 max_err={max_err_px}px (<=1px), "
+        f"global cursor live over focused Terminal (c1={cnt1}, c2={cnt2}, ghosts=0), "
+        f"badge click Tier 5 popup={pop_px}px, Terminal click refocus typed={typed_px}px, anomalies=0!"
+    )
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M15}" --diagnose-hang --strict
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${TELEM_M15}" --diagnose-hang --strict
+    echo "[PASS] Mode 15 (VirtIO-Tablet 1:1 Absolute Pointer <=1px + Global Cursor + COMPD Click Focus exit=33)"
+}
+
+if [[ "${MODE}" == "mode15" ]]; then
+    run_mode15
     exit 0
 fi
 
@@ -929,7 +1243,7 @@ if [[ "${RC8}" -ne 33 ]]; then
 fi
 for marker in \
     "OS_BOOT_UEFI_H0_OK" \
-    "OS_KERNEL_GEX2_N=05" \
+    "OS_KERNEL_GEX2_N=06" \
     "OS_KERNEL_DUAL_CPL3_LAUNCH" \
     "OS_USER_CONSOLE_SELFCHECK_OK" \
     "OS_KERNEL_LOOP_OK"; do
@@ -1042,7 +1356,7 @@ run_storaged_cutover_boot() {
     for marker in \
         "OS_BOOT_UEFI_H0_OK" \
         "OS_BOOT_UEFI_BLKDRV_LOADED" \
-        "OS_KERNEL_GEX2_N=05" \
+        "OS_KERNEL_GEX2_N=06" \
         "OS_KERNEL_VTD_DENY_OK" \
         "OS_KERNEL_VTD_DMA_ENFORCED_OK" \
         "OS_KERNEL_BLKDRV_BOUND_OK" \
@@ -1212,7 +1526,7 @@ try:
     for marker in [
         "OS_BOOT_UEFI_H0_OK",
         "OS_BOOT_UEFI_BLKDRV_LOADED",
-        "OS_KERNEL_GEX2_N=05",
+        "OS_KERNEL_GEX2_N=06",
         "OS_KERNEL_VTD_DMA_ENFORCED_OK",
         "OS_KERNEL_BLKDRV_BOUND_OK",
         "OS_KERNEL_INTERACTIVE_READY",
@@ -1566,3 +1880,4 @@ python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M13}" --diagnose-hang --strict
 echo "[PASS] Mode 13 (VirtIO-GPU 2D + VirtIO-Input + 3-Daemon Runtime + Smooth AA Cursor Zero-Ghosting exit=33)"
 
 run_mode14
+run_mode15

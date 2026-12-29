@@ -140,6 +140,7 @@ impl LocalApic {
     /// # Safety
     /// SAFETY: Must execute at CPL0 after 8259 PIC is masked and IDT is loaded.
     #[cold]
+    #[inline(never)]
     #[cfg(target_os = "none")]
     pub unsafe fn init_hardware(&self) {
         let svr = LAPIC_SVR_SW_ENABLE | u32::from(LAPIC_SPURIOUS_VECTOR);
@@ -247,6 +248,8 @@ impl LocalApic {
     /// for `Startup { vector_page }`, a validated AP trampoline must be staged at `vector_page << 12`.
     // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
     #[allow(clippy::unnecessary_safety_comment)]
+    #[cold]
+    #[inline(never)]
     // SAFETY: Caller guarantees CPL0 APIC mapping, installed IDT vector, or staged trampoline page.
     pub unsafe fn send_ipi(&self, target_apic_id: u32, kind: LapicIpiKind) {
         let Ok(icr_lo) = kind.encode_icr_lo() else {

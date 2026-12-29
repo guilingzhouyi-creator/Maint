@@ -27,9 +27,9 @@ use os_abi::syscall_abi::{
 };
 use os_arch_x86_64::cpu::write_cr3_with_pcid;
 use os_arch_x86_64::trap::TrapFrame;
-use os_arch_x86_64::user_vspace::{PortalPrivSpec, spawn_user_image_vspace};
+use os_arch_x86_64::user_vspace::{PortalPrivSpec, spawn_user_image_vspace_raw};
 use os_tcb::mm::{LedgerOverflowAccess, ProcessPageLedger};
-use os_tcb::sched::{ProcessSlotCold, ProcessSlotHot, ProcessSlotState, SLOT_SYSD};
+use os_tcb::sched::{ProcessSlotCold, ProcessSlotHot, ProcessSlotState, SLOT_INPUTDRV, SLOT_SYSD};
 
 use crate::ipc::portal_bridge as console_bridge;
 use crate::mm::{demand_paging, mem_domain};
@@ -62,10 +62,31 @@ impl LedgerOverflowAccess for HhdmLedgerAccess {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn spawn_child_alloc_frame() -> Result<FrameId, os_abi::error::KernelErrorCode> {
+    let lc = crate::proc::context_switch::proc_lifecycle_mut();
+    let slot_idx = lc.spawn_alloc_slot & (MAX_CPL3_SLOTS - 1);
+    let ledger = &mut lc.ledgers[slot_idx];
+    let dom = ledger.domain_id;
+    let f_phys = mem_domain::alloc_zeroed_frame_phys(dom);
+    if f_phys == 0 {
+        return Err(os_abi::error::KernelErrorCode::QuotaExceeded);
+    }
+    let f = FrameId(f_phys);
+    let mut acc = HhdmLedgerAccess(mem_domain::hhdm_offset());
+    if let Err(e) = ledger.push_chained(f, &mut acc, mem_domain::alloc_zeroed_frame_for) {
+        let _ = mem_domain::free_and_scrub_frame_for(dom, f);
+        return Err(e);
+    }
+    Ok(f)
+}
+
 pub(crate) struct ProcLifecycleState {
     pub(crate) desktop_boot_session: bool,
     pub(crate) next_pid: u16,
     pub(crate) ext_catalog_count: u16,
+    pub(crate) spawn_alloc_slot: usize,
     pub(crate) ext_catalog_va: u64,
     pub(crate) ledgers: [ProcessPageLedger<INLINE_LEDGER_CAP>; MAX_CPL3_SLOTS],
 }
@@ -91,9 +112,12 @@ pub fn init_boot_image_catalog(boot_info: &KernelBootInfo, verified_ext_phys: u6
         && hdr.header_bytes == 64
         && hdr.entry_stride == 80
         && hdr.max_pages == u16::from(max_pages)
-        && (u32::from(hdr.reserved0) | hdr.reserved1) == 0
-        && (hdr.reserved2[0] | hdr.reserved2[1]) == 0
-        && hdr.required_caps_mask == 0
+        && (u64::from(hdr.reserved0)
+            | u64::from(hdr.reserved1)
+            | hdr.reserved2[0]
+            | hdr.reserved2[1]
+            | hdr.required_caps_mask)
+            == 0
         && total >= active
         && total <= region_bytes
     {
@@ -239,23 +263,31 @@ fn spawn_from_image(
     lc: &mut ProcLifecycleState,
     frame: &TrapFrame,
 ) -> u64 {
-    if lc.ext_catalog_va == 0 {
-        return u64::MAX;
-    }
     let image_id = frame.rsi as u16;
-    let Some(realm) = ProcessRealm::from_u8((frame.rsi >> 16) as u8)
-        .filter(|r| r.is_ring2_user() || *r == ProcessRealm::SystemDaemon)
-    else {
+    let Some(realm) = ProcessRealm::from_u8((frame.rsi >> 16) as u8).filter(|r| {
+        r.is_ring2_user()
+            || *r == ProcessRealm::SystemDaemon
+            || (*r == ProcessRealm::DriverHost
+                && image_id == os_abi::boot_image_catalog::BOOT_IMAGE_ID_INPUTDRV)
+    }) else {
         return u64::MAX;
     };
     let Some(entry) = lookup_catalog_entry(lc, image_id) else {
         return u64::MAX;
     };
     let is_daemon = realm == ProcessRealm::SystemDaemon;
-    if (entry.default_realm == ProcessRealm::SystemDaemon as u8) != is_daemon {
+    let is_drv_in = realm == ProcessRealm::DriverHost;
+    let is_gui = !is_daemon && !is_drv_in;
+    if (entry.default_realm == ProcessRealm::SystemDaemon as u8) != is_daemon
+        || (entry.default_realm == ProcessRealm::DriverHost as u8) != is_drv_in
+    {
         return u64::MAX;
     }
-    let Some(slot_idx) = st.find_free_user_slot(((frame.rdx >> 16) & 0xFFFF) as usize) else {
+    let Some(slot_idx) = (if is_drv_in {
+        (st.hot[SLOT_INPUTDRV].root_table_phys == 0).then_some(SLOT_INPUTDRV)
+    } else {
+        st.find_free_user_slot(((frame.rdx >> 16) & 0xFFFF) as usize)
+    }) else {
         return u64::MAX;
     };
     let slot_idx = slot_idx & (MAX_CPL3_SLOTS - 1);
@@ -264,10 +296,22 @@ fn spawn_from_image(
     if hhdm == 0 || domain_a_phys == 0 {
         return u64::MAX;
     }
-    let priv_pages = if is_daemon {
-        KERN_DAEMON_PORTAL_PAGES - 1
+    let (priv_pages, r1_pages, priv_spec) = if is_drv_in {
+        (1usize, 0u16, PortalPrivSpec::driver_input())
+    } else if is_daemon {
+        (
+            KERN_DAEMON_PORTAL_PAGES - 1,
+            KERN_DAEMON_PORTAL_PAGES as u16,
+            PortalPrivSpec::headless_daemon(KERN_DAEMON_PORTAL_PAGES - 1),
+        )
     } else {
-        CLIENT_PORTAL_PRIV_HEADER_PAGES + (surf_bytes as usize).div_ceil(ABI_PAGE_BYTES).max(1)
+        let pp =
+            CLIENT_PORTAL_PRIV_HEADER_PAGES + (surf_bytes as usize).div_ceil(ABI_PAGE_BYTES).max(1);
+        (
+            pp,
+            RING1_CLIENT_PORTAL_ALIAS_PAGES,
+            PortalPrivSpec::gui_client(pp),
+        )
     };
     let dom = if entry.domain_id != 0 {
         entry.domain_id
@@ -279,65 +323,82 @@ fn spawn_from_image(
         return u64::MAX;
     }
     let priv_base = FrameId(priv_base_phys);
-    let r1_va = KERN_RING1_CLIENT_PORTAL_BASE_VA
-        .wrapping_add((slot_idx as u64).wrapping_mul(KERN_RING1_CLIENT_PORTAL_STRIDE));
+    let r1_va = if is_drv_in {
+        0
+    } else {
+        KERN_RING1_CLIENT_PORTAL_BASE_VA
+            .wrapping_add((slot_idx as u64).wrapping_mul(KERN_RING1_CLIENT_PORTAL_STRIDE))
+    };
     let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
     let ledger = &mut lc.ledgers[slot_idx];
     ledger.domain_id = dom;
     ledger.ring1_portal_va = r1_va;
-    ledger.ring1_portal_pages = if is_daemon {
-        KERN_DAEMON_PORTAL_PAGES as u16
-    } else {
-        RING1_CLIENT_PORTAL_ALIAS_PAGES
-    };
+    ledger.ring1_portal_pages = r1_pages;
     ledger.set_contiguous_range(priv_base.0, priv_pages as u16);
-    let mut child_alloc = || -> Result<FrameId, os_abi::error::KernelErrorCode> {
-        let f_phys = mem_domain::alloc_zeroed_frame_phys(dom);
-        if f_phys == 0 {
-            return Err(os_abi::error::KernelErrorCode::QuotaExceeded);
-        }
-        let f = FrameId(f_phys);
-        let mut acc = HhdmLedgerAccess(hhdm);
-        if let Err(e) = ledger.push_chained(f, &mut acc, mem_domain::alloc_zeroed_frame_for) {
-            let _ = mem_domain::free_and_scrub_frame_for(dom, f);
-            return Err(e);
-        }
-        Ok(f)
-    };
-    let mut sysd_pt_alloc = crate::drivers::vtd_blk::alloc_kernel_frame;
+    lc.spawn_alloc_slot = slot_idx;
     let pid = lc.next_pid.max(DYNAMIC_USER_PID_BASE);
     lc.next_pid = pid.wrapping_add(1).max(DYNAMIC_USER_PID_BASE);
     let priv_hhdm_va = hhdm.wrapping_add(priv_base.0);
-    let priv_spec = if is_daemon {
-        PortalPrivSpec::headless_daemon(priv_pages)
-    } else {
-        PortalPrivSpec::gui_client(priv_pages)
-    };
-    let spawned = spawn_user_image_vspace(
-        hhdm,
-        st.kernel_pml4_phys,
-        sysd_pml4,
-        domain_a_phys,
-        priv_base.0,
-        priv_spec,
-        r1_va,
+    let pml4 = spawn_user_image_vspace_raw(
+        &[
+            hhdm,
+            st.kernel_pml4_phys,
+            sysd_pml4,
+            domain_a_phys,
+            priv_base.0,
+            priv_spec.raw() as u64,
+            r1_va,
+        ],
         entry,
-        &mut child_alloc,
-        &mut sysd_pt_alloc,
-    )
-    .ok()
-    .and_then(|(pml4, stack_top)| {
-        let instance_gen = st.exit_latch.arm_slot_generation(slot_idx)?;
-        if !is_daemon && !console_bridge::register_client_portal(pid, priv_hhdm_va) {
-            return None;
-        }
-        Some((pml4, stack_top, instance_gen))
-    });
-    let Some((pml4, stack_top, instance_gen)) = spawned else {
+        spawn_child_alloc_frame,
+        crate::drivers::vtd_blk::alloc_kernel_frame,
+    );
+    let instance_gen = if pml4 != 0
+        && (!is_drv_in || crate::drivers::vtd_blk::bind_inputdrv_grant(pml4, priv_hhdm_va) != 0)
+        && (!is_gui || console_bridge::register_client_portal(pid, priv_hhdm_va))
+    {
+        st.exit_latch.arm_slot_generation(slot_idx).unwrap_or(0)
+    } else {
+        0
+    };
+    if instance_gen == 0 {
         let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
         return u64::MAX;
+    }
+    let stack_top = entry
+        .stack_guard_va
+        .wrapping_add((u64::from(entry.stack_pages) + 1) << 12)
+        - 16;
+    st.hot[slot_idx] = ProcessSlotHot {
+        root_table_phys: pml4,
+        vtime_ticks: 0,
+        slice_ticks: 0,
+        domain_id: u32::from(dom),
+        asid: (slot_idx as u16) + 1,
+        pid,
+        state: ProcessSlotState::Runnable,
+        sched_class: u8::from(is_gui),
+        quantum_ticks: 2,
+        realm: realm as u8,
     };
-    if !is_daemon {
+    let c = &mut st.cold[slot_idx];
+    *c = ProcessSlotCold::EMPTY;
+    let portal_va = if is_drv_in {
+        os_abi::constants::KERN_DRV_INPUT_SHM_VA
+    } else {
+        KERN_USER_CONSOLE_SHM_VA
+    };
+    (c.entry_vaddr, c.stack_top_vaddr, c.shm_portal_vaddr) =
+        (entry.entry_vaddr, stack_top, portal_va);
+    let committed = lc.ledgers[slot_idx].len() as u32;
+    (c.committed_pages, c.quota_pages) = (committed, DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES);
+    let unit =
+        os_abi::service_identity::CanonicalUnitId::from_boot_image_and_realm(image_id, realm);
+    st.set_slot_identity(slot_idx, unit, 0);
+    write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
+    st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
+    flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
+    if is_gui {
         let client_va = priv_hhdm_va.wrapping_sub(CLIENT_PORTAL_PRIV_BASE_OFFSET);
         let wflags = MAILBOX_WIN_FLAG_FOCUSED
             | if realm == ProcessRealm::UserApplication {
@@ -357,32 +418,6 @@ fn spawn_from_image(
                 as *const ClientControlMailbox))
                 .init_viewport_raw(pid, instance_gen, frame.r10, u32::from(wflags));
         }
-    }
-    st.hot[slot_idx] = ProcessSlotHot {
-        root_table_phys: pml4,
-        vtime_ticks: 0,
-        slice_ticks: 0,
-        domain_id: u32::from(dom),
-        asid: (slot_idx as u16) + 1,
-        pid,
-        state: ProcessSlotState::Runnable,
-        sched_class: u8::from(!is_daemon),
-        quantum_ticks: 2,
-        realm: realm as u8,
-    };
-    let c = &mut st.cold[slot_idx];
-    *c = ProcessSlotCold::EMPTY;
-    (c.entry_vaddr, c.stack_top_vaddr, c.shm_portal_vaddr) =
-        (entry.entry_vaddr, stack_top, KERN_USER_CONSOLE_SHM_VA);
-    let committed = lc.ledgers[slot_idx].len() as u32;
-    (c.committed_pages, c.quota_pages) = (committed, DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES);
-    let unit =
-        os_abi::service_identity::CanonicalUnitId::from_boot_image_and_realm(image_id, realm);
-    st.set_slot_identity(slot_idx, unit, 0);
-    write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
-    st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
-    flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
-    if !is_daemon {
         let _vma_ok = demand_paging::register_user_scratch_vma(slot_idx, dom);
         let _ = st.set_window_focus_slot(slot_idx);
     }

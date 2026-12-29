@@ -54,7 +54,6 @@ struct SmpWorkState {
 static mut SMP_WORK: SmpWorkState = SmpWorkState { slots: [(0, 0); 2] };
 
 #[cold]
-#[inline(never)]
 fn flush_local_tlb(va: u64) {
     if va != 0 {
         // SAFETY: CPL0 single-page TLB invalidation for canonical target `va`.
@@ -71,7 +70,6 @@ fn flush_local_tlb(va: u64) {
 
 /// Hardware IDT Vector `0xFE` TLB shootdown handler (zero heap, zero locks, zero serial I/O).
 #[cold]
-#[inline(never)]
 pub fn on_tlb_shootdown_ipi(cpu_id: u16) {
     flush_local_tlb(TLB_TARGET_VA.load(Ordering::Acquire));
     TLB_PENDING_MASK.fetch_and(!(1u64 << (cpu_id & 63)), Ordering::AcqRel);
@@ -93,7 +91,6 @@ fn spin_delay_tsc(delta: u64) {
 
 /// Compact bare-metal CPUID topology sampler + recorder (`x2APIC ID` + Intel `CPUID.1AH` P/E class).
 #[cold]
-#[inline(never)]
 fn sample_and_record_cpu_topo(idx: usize, has_hybrid: bool) -> u32 {
     let max_leaf = core::arch::x86_64::__cpuid(0).eax;
     let apic_id = if max_leaf >= 0x0B {
@@ -273,7 +270,7 @@ pub fn bringup_smp_and_verify(
                 spin_delay_tsc(10_000_000);
             }
             let bit = 1u64 << logical_id;
-            for _ in 0..2u8 {
+            'sipi: for _ in 0..2u8 {
                 // SAFETY: Intel SDM SIPI launch targeting validated `< 1 MiB` trampoline page.
                 unsafe {
                     lapic.send_ipi(
@@ -283,17 +280,12 @@ pub fn bringup_smp_and_verify(
                         },
                     );
                 }
-                let mut waited = 0u32;
-                while waited < 15_000_000 {
+                for _ in 0..15_000_000u32 {
                     if (AP_ONLINE_MASK.load(Ordering::Acquire) & bit) != 0 {
-                        break;
+                        online_cpus += 1;
+                        break 'sipi;
                     }
                     core::hint::spin_loop();
-                    waited += 1;
-                }
-                if (AP_ONLINE_MASK.load(Ordering::Acquire) & bit) != 0 {
-                    online_cpus += 1;
-                    break;
                 }
             }
         }
@@ -315,9 +307,10 @@ pub fn bringup_smp_and_verify(
 
 #[cold]
 #[inline(never)]
-fn wait_ap_ack(expected: u32) -> bool {
+fn run_ap_phase(phase: u32) -> bool {
+    SMP_PHASE.store(phase, Ordering::Release);
     for _ in 0..30_000_000u32 {
-        if SMP_AP_ACK.load(Ordering::Acquire) >= expected {
+        if SMP_AP_ACK.load(Ordering::Acquire) >= phase {
             return true;
         }
         core::hint::spin_loop();
@@ -327,36 +320,39 @@ fn wait_ap_ack(expected: u32) -> bool {
 
 #[cold]
 fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64) -> bool {
-    let frame_pre =
-        crate::mm::mem_domain::alloc_zeroed_frame_phys(os_abi::constants::DOMAIN_STORAGE);
-    let frame_post =
-        crate::mm::mem_domain::alloc_zeroed_frame_phys(os_abi::constants::DOMAIN_STORAGE);
-    if frame_pre == 0 || frame_post == 0 {
+    let frame_pre = crate::mm::mem_domain::alloc_contiguous_zeroed_frames_phys(
+        os_abi::constants::DOMAIN_STORAGE,
+        2,
+    );
+    if frame_pre == 0 {
         return false;
     }
     let rw_pp = 1u32 | (u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE) << 16);
-    // SAFETY: `frame_pre` and `frame_post` are freshly allocated WB-RAM frames accessed via HHDM.
+    // SAFETY: `frame_pre` and `frame_pre + 4096` are freshly allocated contiguous WB-RAM frames accessed via HHDM.
     unsafe {
         core::ptr::write_volatile(hhdm.wrapping_add(frame_pre) as *mut u64, TLB_SENTINEL_PRE);
-        core::ptr::write_volatile(hhdm.wrapping_add(frame_post) as *mut u64, TLB_SENTINEL_POST);
+        core::ptr::write_volatile(
+            hhdm.wrapping_add(frame_pre + 4096) as *mut u64,
+            TLB_SENTINEL_POST,
+        );
     }
-    if !map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_pre, rw_pp) {
-        return false;
+    let (mut ok, mut pass) = (true, 0u8);
+    while pass < 2 {
+        let pa = frame_pre + (u64::from(pass) << 12);
+        let exp = if pass == 0 {
+            TLB_SENTINEL_PRE
+        } else {
+            TLB_SENTINEL_POST
+        };
+        if ok {
+            ok = map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, pa, rw_pp)
+                && (pass == 0 || shootdown_all_online_cpus(SMP_TLB_PROBE_VA))
+                && run_ap_phase(PHASE_LOAD_TLB + u32::from(pass))
+                && AP_TLB_VAL.load(Ordering::Acquire) == exp;
+            let _ = unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA);
+        }
+        pass += 1;
     }
-    SMP_PHASE.store(PHASE_LOAD_TLB, Ordering::Release);
-    let mut ok = false;
-    if wait_ap_ack(PHASE_LOAD_TLB)
-        && AP_TLB_VAL.load(Ordering::Acquire) == TLB_SENTINEL_PRE
-        && unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA)
-        && map_run_kernel(kernel_pml4, SMP_TLB_PROBE_VA, frame_post, rw_pp)
-    {
-        let flush_ok = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
-        SMP_PHASE.store(PHASE_VERIFY_TLB, Ordering::Release);
-        ok = flush_ok
-            && wait_ap_ack(PHASE_VERIFY_TLB)
-            && AP_TLB_VAL.load(Ordering::Acquire) == TLB_SENTINEL_POST;
-    }
-    let _ = unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA);
     let _ = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
     ok
 }
@@ -367,8 +363,7 @@ fn verify_cross_cpu_hybrid_steal() -> bool {
     unsafe {
         (*(&raw mut SMP_WORK)).slots = [(1, 0b01), (2, 0b11)];
     }
-    SMP_PHASE.store(PHASE_STEAL_WORK, Ordering::Release);
-    if !wait_ap_ack(PHASE_STEAL_WORK) {
+    if !run_ap_phase(PHASE_STEAL_WORK) {
         return false;
     }
     let packed = AP_STOLEN_PACKED.load(Ordering::Acquire);

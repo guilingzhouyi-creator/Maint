@@ -50,7 +50,8 @@ pub struct SysdHotLoopState {
     pub watchdog_banner_visible: bool,
     pub expose_restore_slot: u16,
     pub quick_menu_epoch: u32,
-    pub _reserved: [u8; 16],
+    pub pending_click_xy: u32,
+    pub _reserved: [u8; 12],
 }
 
 const _: () = {
@@ -69,7 +70,8 @@ impl SysdHotLoopState {
         watchdog_banner_visible: false,
         expose_restore_slot: 0,
         quick_menu_epoch: 0,
-        _reserved: [0u8; 16],
+        pending_click_xy: 0,
+        _reserved: [0u8; 12],
     };
 }
 
@@ -346,6 +348,10 @@ fn run_sysd_loop(
             );
             state.handle_global_hotkey(portal, hdr, hk);
         }
+        let click_xy = core::mem::take(&mut state.hot.pending_click_xy);
+        if click_xy != 0 && !modal_was_active {
+            state.route_packed_click_xy(portal, hdr, click_xy);
+        }
         if state.hot.pending_mem_pressure > 0 {
             let lvl = core::mem::take(&mut state.hot.pending_mem_pressure);
             state.handle_memory_pressure(portal, hdr, lvl, now_tick);
@@ -382,7 +388,7 @@ fn run_sysd_loop(
             let _ = state.step_pending_t2_modal(portal, hdr, now_tick);
         }
         if wake == SYSD_WAKE_WATCHDOG_TICK {
-            if !handled_hotkey && state.hot.expose_restore_slot != 0 {
+            if !modal_was_active && !handled_hotkey && state.hot.expose_restore_slot != 0 {
                 let restore = core::mem::take(&mut state.hot.expose_restore_slot);
                 let _ = os_user_rt::sys_proc_set_focus(u64::from(restore));
                 continue;

@@ -108,8 +108,7 @@ impl SurfaceLease {
     }
 }
 
-#[cfg_attr(not(target_os = "none"), inline(always))]
-#[cfg_attr(target_os = "none", inline(never))]
+#[inline(always)]
 fn push_clipped_strip(dst: &mut [DirtyRect; 16], next_n: &mut usize, rect: DirtyRect) {
     let idx = *next_n;
     if !rect.is_empty() && idx < 16 {
@@ -132,22 +131,21 @@ pub fn clip_rect_against_lease(
     if !lease.is_active() || out.is_empty() {
         return 0;
     }
-    let base = raw.clip(fb_w, fb_h).intersect(lease.clip_rect);
+    let base = raw
+        .intersect(DirtyRect {
+            x: 0,
+            y: 0,
+            width: fb_w,
+            height: fb_h,
+        })
+        .intersect(lease.clip_rect);
     if base.is_empty() {
         return 0;
     }
     let occ_n = usize::from(lease.occluder_count).min(SURFACE_LEASE_MAX_OCCLUDERS);
-    if occ_n == 0 {
-        if let Some(d) = out.first_mut() {
-            *d = base;
-            return 1;
-        }
-        return 0;
-    }
-    let mut buf_a = [DirtyRect::ZERO; 16];
-    let mut buf_b = [DirtyRect::ZERO; 16];
-    buf_a[0] = base;
-    let (mut cur_n, mut use_a, mut oi) = (1usize, true, 0usize);
+    let mut bufs = [[DirtyRect::ZERO; 16]; 2];
+    bufs[0][0] = base;
+    let (mut cur_n, mut cur_buf, mut oi) = (1usize, 0usize, 0usize);
     while oi < occ_n {
         let Some(&occ) = lease.occluders.get(oi) else {
             break;
@@ -156,17 +154,16 @@ pub fn clip_rect_against_lease(
         if occ.is_empty() {
             continue;
         }
-        let (src, dst) = if use_a {
-            (&buf_a, &mut buf_b)
+        let (first, second) = bufs.split_at_mut(1);
+        let (src, dst) = if cur_buf == 0 {
+            (&first[0], &mut second[0])
         } else {
-            (&buf_b, &mut buf_a)
+            (&second[0], &mut first[0])
         };
         let (mut next_n, mut ci) = (0usize, 0usize);
         let limit = cur_n.min(16);
         while ci < limit {
-            let Some(&r) = src.get(ci) else {
-                break;
-            };
+            let r = src[ci & 15];
             ci += 1;
             let inter = r.intersect(occ);
             if inter.is_empty() {
@@ -217,12 +214,14 @@ pub fn clip_rect_against_lease(
         if cur_n == 0 {
             return 0;
         }
-        use_a = !use_a;
+        cur_buf ^= 1;
     }
-    let final_buf = if use_a { &buf_a } else { &buf_b };
+    let final_buf = &bufs[cur_buf];
     let n = cur_n.min(out.len()).min(16);
-    for (d, &s) in out.iter_mut().zip(final_buf.iter()).take(n) {
-        *d = s;
+    let mut k = 0usize;
+    while k < n {
+        out[k] = final_buf[k];
+        k += 1;
     }
     n
 }
@@ -368,7 +367,11 @@ pub struct SurfaceLeaseSyncSlot {
     pub session_pids: AtomicU32,
     pub viewport_scale_lo: AtomicU32,
     pub viewport_scale_hi: AtomicU32,
-    pub reserved0: [u32; 7],
+    /// Global authoritative pointer position `(x: u16) | ((y: u16) << 16)` (Domain B, `+0 B` ABI).
+    pub global_pointer_lo: AtomicU32,
+    /// Global pointer state `(buttons: u8) | ((flags: u8) << 8) | ((seq: u16) << 16)`.
+    pub global_pointer_hi: AtomicU32,
+    pub reserved0: [u32; 5],
     pub leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
 }
 
@@ -394,7 +397,9 @@ impl SurfaceLeaseSyncSlot {
             session_pids: AtomicU32::new(0),
             viewport_scale_lo: AtomicU32::new(0),
             viewport_scale_hi: AtomicU32::new(0),
-            reserved0: [0; 7],
+            global_pointer_lo: AtomicU32::new(0),
+            global_pointer_hi: AtomicU32::new(0),
+            reserved0: [0; 5],
             leases: [SurfaceLease::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS],
         }
     }
@@ -442,6 +447,7 @@ impl SurfaceLeaseSyncSlot {
 
     /// Tear-free even/odd seqlock snapshot into `out` on Ring 0; returns `(epoch, count, modal)`.
     /// Returns `(0, 0, modal)` if a writer holds an odd epoch across all bounded retries.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn read_snapshot(
         &self,
         out: &mut [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
@@ -455,12 +461,8 @@ impl SurfaceLeaseSyncSlot {
                     .min(SURFACE_LEASE_SYNC_MAX_SLOTS);
                 let modal = self.trusted_modal_active.load(Ordering::Acquire) != 0;
                 let mut i = 0usize;
-                while i < SURFACE_LEASE_SYNC_MAX_SLOTS {
-                    out[i] = if i < count {
-                        self.leases[i]
-                    } else {
-                        SurfaceLease::EMPTY
-                    };
+                while i < count {
+                    out[i] = self.leases[i];
                     i += 1;
                 }
                 fence(Ordering::Acquire);
@@ -509,6 +511,36 @@ impl SurfaceLeaseSyncSlot {
             self.session_pids.load(Ordering::Acquire),
             self.viewport_scale_lo.load(Ordering::Acquire),
             self.viewport_scale_hi.load(Ordering::Acquire),
+        )
+    }
+
+    /// Publish global authoritative pointer state `(x, y, buttons, abs_mode)` from Ring 0.
+    #[inline]
+    pub fn publish_global_pointer(&self, x: u16, y: u16, buttons: u8, abs_mode: bool) {
+        let prev_hi = self.global_pointer_hi.load(Ordering::Relaxed);
+        let next_seq = (prev_hi >> 16).wrapping_add(1) & 0xFFFF;
+        let flags = 1u32 | (u32::from(abs_mode) << 1);
+        self.global_pointer_lo
+            .store(u32::from(x) | (u32::from(y) << 16), Ordering::Relaxed);
+        self.global_pointer_hi.store(
+            u32::from(buttons) | (flags << 8) | (next_seq << 16),
+            Ordering::Release,
+        );
+    }
+
+    /// Read global authoritative pointer state `(x, y, buttons, visible, abs_mode, seq)`.
+    #[inline]
+    #[must_use]
+    pub fn read_global_pointer(&self) -> (u16, u16, u8, bool, bool, u16) {
+        let hi = self.global_pointer_hi.load(Ordering::Acquire);
+        let lo = self.global_pointer_lo.load(Ordering::Relaxed);
+        (
+            lo as u16,
+            (lo >> 16) as u16,
+            hi as u8,
+            ((hi >> 8) & 1) != 0,
+            ((hi >> 9) & 1) != 0,
+            (hi >> 16) as u16,
         )
     }
 }

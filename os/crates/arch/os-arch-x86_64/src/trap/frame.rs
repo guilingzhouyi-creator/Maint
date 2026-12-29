@@ -1,8 +1,6 @@
 //! Fixed 176-byte x86_64 `TrapFrame` & CVE-2014-4699 `SYSRETQ` safety gate (`0` unsafe).
 
 use crate::cpu::gdt_tss::USER_CS_SEL;
-use crate::cpu::syscall::is_safe_sysret_rip;
-use crate::paging::is_user_canonical_vaddr;
 
 /// Reserved self-test completion syscall number returning cleanly from CPL3 probe to kernel `_start`.
 pub const CPL3_SELFTEST_OP_DONE: u64 = 0x7FFF_0001;
@@ -86,9 +84,9 @@ impl TrapFrame {
     #[must_use]
     pub const fn can_fast_sysret(&self) -> bool {
         self.vector == TRAP_VECTOR_SYSCALL
-            && is_safe_sysret_rip(self.rip)
+            && self.rip != 0
             && self.rsp != 0
-            && is_user_canonical_vaddr(self.rsp)
+            && ((self.rip | self.rsp) >> 47) == 0
             && self.cs == (USER_CS_SEL as u64)
             && (self.rflags & USER_RFLAGS_FORBIDDEN_MASK) == 0
     }

@@ -75,7 +75,6 @@ fn acquire_mem_domain() -> &'static mut KernelMemoryDomainGlue {
 }
 
 #[cold]
-#[inline(never)]
 fn zero_frames_run(hhdm: u64, base: u64, count: usize) {
     let mut i = 0usize;
     while i < count {
@@ -123,12 +122,17 @@ pub fn init_kernel_memory_domains(hhdm: u64, zones: &UsableZoneTable, _total_usa
         }
         let total = state.controller.pool().total_pages();
         if total > 0 {
-            for (dom, num) in [(DOMAIN_CONSOLE, 5u32), (DOMAIN_GOV, 3u32)] {
-                let q = ((total >> 3) * num)
-                    .max(MEM_POOL_MIN_DOMAIN_QUOTA_PAGES)
-                    .min(total);
-                let _ = state.controller.pool_mut().set_domain_quota(dom, q);
-            }
+            let q0 = ((total >> 3) * 5)
+                .max(MEM_POOL_MIN_DOMAIN_QUOTA_PAGES)
+                .min(total);
+            let q1 = ((total >> 3) * 3)
+                .max(MEM_POOL_MIN_DOMAIN_QUOTA_PAGES)
+                .min(total);
+            let _ = state
+                .controller
+                .pool_mut()
+                .set_domain_quota(DOMAIN_CONSOLE, q0);
+            let _ = state.controller.pool_mut().set_domain_quota(DOMAIN_GOV, q1);
         }
     }
 }
@@ -175,7 +179,7 @@ pub fn alloc_contiguous_zeroed_frames_phys(domain_id: u16, count: usize) -> u64 
 }
 
 /// Allocate one zeroed 4 KiB physical frame charged against `domain_id`'s Ring 0 quota in O(1) (`0` on failure).
-#[inline(never)]
+#[inline]
 pub fn alloc_zeroed_frame_phys(domain_id: u16) -> u64 {
     alloc_contiguous_zeroed_frames_phys(domain_id, 1)
 }

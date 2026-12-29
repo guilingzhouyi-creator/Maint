@@ -100,21 +100,34 @@ pub fn publish_fast_status(
         | (u64::from(f.acpi_flags) << 40)
         | (u64::from(drv_flags >> 24) << 48)
         | (u64::from(f.cpu_sec_flags) << 56);
-    rt.store_words(
+    rt.store_word(
         15,
-        &[
-            u64::from(demand_mapped) | (u64::from(demand_resolved) << 32),
-            u64::from(demand_rejected) | (u64::from(d.security_violations) << 32),
-            w17,
-            u64::from(d.upcalls_published) | (u64::from(upcall_dropped_count(base)) << 32),
-            u64::from(f.hw_topology_epoch)
-                | (u64::from(f.fw_nodes_verified) << 32)
-                | (u64::from(f.pcie_devices_found) << 48),
-            u64::from(vtd_restarts) | (u64::from(blk_grant_epoch) << 32),
-            u64::from(d.input_events_total)
-                | (u64::from(d.hotkey_hits) << 32)
-                | (u64::from(d.input_transport_flags) << 48),
-        ],
+        u64::from(demand_mapped) | (u64::from(demand_resolved) << 32),
+    );
+    rt.store_word(
+        16,
+        u64::from(demand_rejected) | (u64::from(d.security_violations) << 32),
+    );
+    rt.store_word(17, w17);
+    rt.store_word(
+        18,
+        u64::from(d.upcalls_published) | (u64::from(upcall_dropped_count(base)) << 32),
+    );
+    rt.store_word(
+        19,
+        u64::from(f.hw_topology_epoch)
+            | (u64::from(f.fw_nodes_verified) << 32)
+            | (u64::from(f.pcie_devices_found) << 48),
+    );
+    rt.store_word(
+        20,
+        u64::from(vtd_restarts) | (u64::from(blk_grant_epoch) << 32),
+    );
+    rt.store_word(
+        21,
+        u64::from(d.input_events_total)
+            | (u64::from(d.hotkey_hits) << 32)
+            | (u64::from(d.input_transport_flags) << 48),
     );
     rt.finish_publish(rt_odd, slot_meta);
 
@@ -151,26 +164,33 @@ pub fn publish_fast_status(
         | (u32::from(f.online_cpus) << 8)
         | (u32::from(f.disks_online as u8) << 16)
         | (u32::from(blk_grant_epoch.min(255) as u8) << 24);
-    let pt_w =
-        u32::from(active_procs) | (u32::from(f.active_timers.wrapping_add(waiters_pending)) << 16);
+    let pt_w = u32::from(active_procs) | (u32::from(1u16.wrapping_add(waiters_pending)) << 16);
     let dv_w = u32::from(f.devices_discovered) | (u32::from(f.devices_online) << 16);
-    let fast_words = [
-        f.policy_epoch,
-        total_committed,
-        f.mem_total_pages,
-        f.mem_total_pages.saturating_sub(total_committed),
-        d.ipc_switch_count,
-        d.tick_seq,
+    let odd = fast.begin_raw_publish(flags, pt_w, dv_w);
+    fast.store_word(0, 1);
+    fast.store_word(1, total_committed);
+    fast.store_word(2, f.mem_total_pages);
+    fast.store_word(3, f.mem_total_pages.saturating_sub(total_committed));
+    fast.store_word(4, d.ipc_switch_count);
+    fast.store_word(5, d.tick_seq);
+    fast.store_word(
+        6,
         u64::from(f.fw_nodes_verified)
             | (u64::from(runnable_rt) << 16)
             | (u64::from(runnable_fair) << 32)
             | (u64::from(waiters_pending) << 48),
+    );
+    fast.store_word(
+        7,
         u64::from(fb_w) | (u64::from(fb_h) << 16) | (u64::from(hdr.theme_preset_id) << 32),
+    );
+    fast.store_word(
+        8,
         u64::from(d.attached_domains_mask) | (u64::from(d.snapshot_seq) << 32),
-        u64::from(d.req_seq) | (u64::from(d.op_id) << 32),
-        d.async_completed_count,
-        u64::from(sess_lo) | (u64::from(sess_pids) << 32),
-        u64::from(sc_lo) | (u64::from(sc_hi) << 32),
-    ];
-    fast.publish_raw_words(flags, pt_w, dv_w, &fast_words);
+    );
+    fast.store_word(9, u64::from(d.req_seq) | (u64::from(d.op_id) << 32));
+    fast.store_word(10, d.async_completed_count);
+    fast.store_word(11, u64::from(sess_lo) | (u64::from(sess_pids) << 32));
+    fast.store_word(12, u64::from(sc_lo) | (u64::from(sc_hi) << 32));
+    fast.finish_raw_publish(odd);
 }

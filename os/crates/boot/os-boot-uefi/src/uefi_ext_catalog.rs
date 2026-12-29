@@ -4,43 +4,74 @@ use core::ffi::c_void;
 
 use os_abi::boot_image_catalog::{
     ABI_EXT_CATALOG_MAGIC, BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP,
-    BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED, BootImageEntry, EXT_CATALOG_ENTRY_STRIDE,
-    EXT_CATALOG_HEADER_BYTES, EXT_CATALOG_PROTO_V1, ExternalBootCatalogHeader,
+    BOOT_IMAGE_ID_INPUTDRV, BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED, BootImageEntry,
+    EXT_CATALOG_ENTRY_STRIDE, EXT_CATALOG_HEADER_BYTES, EXT_CATALOG_PROTO_V1,
+    ExternalBootCatalogHeader,
 };
 use os_abi::codec::crc32c_update;
 use os_abi::constants::*;
 use os_abi::crypto::sha256;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
-use os_boot_uefi::{PageFrameSink, PageTableBuilder, parse_and_validate_daemon_elf64};
+use os_boot_uefi::{
+    PageFrameSink, PageTableBuilder, parse_and_validate_daemon_elf64,
+    parse_and_validate_inputdrv_elf64,
+};
 
 use super::uefi_cpl3::{LoadedEspElf, load_and_parse_esp_elf};
 use super::uefi_fs::{EfiBootServices, alloc_zeroed_pages};
 
-const DAEMON_TEMPLATE_SPECS: [(&[u8], u16, u16, u64, usize, u16); 3] = [
+type ElfValidatorFn = fn(&[u8]) -> Result<os_boot_uefi::Elf64ParsedImage, KernelErrorCode>;
+
+const EXT_TEMPLATE_SPECS: [(
+    &[u8],
+    u16,
+    ProcessRealm,
+    u16,
+    u64,
+    usize,
+    u16,
+    ElfValidatorFn,
+); 4] = [
     (
         b"LOGD.ELF",
         BOOT_IMAGE_ID_LOGD,
+        ProcessRealm::SystemDaemon,
         DOMAIN_LOGD,
         KERN_DAEMON_LOGD_STACK_GUARD_VA,
         KERN_DAEMON_LOGD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
         KERN_DAEMON_LOGD_STACK_PAGES as u16,
+        parse_and_validate_daemon_elf64,
     ),
     (
         b"STORAGED.ELF",
         BOOT_IMAGE_ID_STORAGED,
+        ProcessRealm::SystemDaemon,
         DOMAIN_STORAGE,
         KERN_DAEMON_STORAGED_STACK_GUARD_VA,
         KERN_DAEMON_STORAGED_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
         KERN_DAEMON_STORAGED_STACK_PAGES as u16,
+        parse_and_validate_daemon_elf64,
     ),
     (
         b"COMPD.ELF",
         BOOT_IMAGE_ID_COMPD,
+        ProcessRealm::SystemDaemon,
         DOMAIN_COMPOSITOR,
         KERN_DAEMON_COMPD_STACK_GUARD_VA,
         KERN_DAEMON_COMPD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
         KERN_DAEMON_COMPD_STACK_PAGES as u16,
+        parse_and_validate_daemon_elf64,
+    ),
+    (
+        b"INPUTDRV.ELF",
+        BOOT_IMAGE_ID_INPUTDRV,
+        ProcessRealm::DriverHost,
+        DOMAIN_INPUT,
+        KERN_DRV_INPUT_STACK_GUARD_VA,
+        KERN_DRV_INPUT_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
+        KERN_DRV_INPUT_STACK_PAGES as u16,
+        parse_and_validate_inputdrv_elf64,
     ),
 ];
 
@@ -95,23 +126,19 @@ pub(crate) unsafe fn stage_external_boot_catalog<S: PageFrameSink>(
         ext_count += 1;
     }
 
-    for &(name_ascii, img_id, dom_id, guard_va, max_pages, stack_pages) in &DAEMON_TEMPLATE_SPECS {
-        // SAFETY: Optional Ring 1 daemon ELF read from ESP before `ExitBootServices`.
-        if let Some(d_elf) = unsafe {
-            load_and_parse_esp_elf(
-                image_handle,
-                bs,
-                name_ascii,
-                max_pages,
-                parse_and_validate_daemon_elf64,
-            )?
-        } {
+    for &(name_ascii, img_id, realm, dom_id, guard_va, max_pages, stack_pages, validator) in
+        &EXT_TEMPLATE_SPECS
+    {
+        // SAFETY: Optional Ring 1 daemon / DriverHost ELF read from ESP before `ExitBootServices`.
+        if let Some(d_elf) =
+            unsafe { load_and_parse_esp_elf(image_handle, bs, name_ascii, max_pages, validator)? }
+        {
             // SAFETY: `bs` is valid before `ExitBootServices`.
             let ent = unsafe {
                 stage_template_image(
                     bs,
                     img_id,
-                    ProcessRealm::SystemDaemon,
+                    realm,
                     dom_id,
                     guard_va,
                     stack_pages,

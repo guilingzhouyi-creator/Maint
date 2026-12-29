@@ -167,19 +167,14 @@ impl DesktopShellApp {
         }
     }
 
-    /// Process one pointer event (software cursor motion, menu hover, and capture-safe click).
+    /// Process one pointer event (global cursor plane, menu hover, and capture-safe click).
+    /// Remains live even when an app window holds keyboard focus so Tier 3/5 shell chrome stays responsive.
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn handle_pointer_event(&mut self, ev: PointerEvent) -> QuickMenuAction {
-        if !self.focused {
-            self.pointer
-                .cancel_capture(os_gfx_raster::CaptureCancelReason::FocusLost);
-            self.pending_intent = UiActionIntent::ZERO;
-            return QuickMenuAction::None;
-        }
         let scale = self.metrics.pointer_scale_px();
         let ptr_flags = u8::from(self.quick_menu_open)
             | (u8::from(self.bottom_bar_visible) << 1)
-            | (u8::from(self.focused) << 2)
+            | (1u8 << 2)
             | (u8::from(!self.launch_inflight) << 3);
         let (old_r, new_r, hover, toggle, action) = self.pointer.step_pointer_fsm(
             ev,
@@ -374,13 +369,6 @@ impl Ring2AppCore for DesktopShellApp {
                 if !self.focused {
                     self.pointer
                         .cancel_capture(os_gfx_raster::CaptureCancelReason::FocusLost);
-                }
-                if !self.focused && self.pointer.visible {
-                    let old_r = self.pointer.cursor_rect(self.metrics.pointer_scale_px());
-                    self.pointer.visible = false;
-                    if !self.hw_cursor_active {
-                        self.union_dirty(old_r);
-                    }
                 }
             }
             let next_bar = (vp.win_flags & MAILBOX_WIN_FLAG_BAR_VISIBLE) != 0;

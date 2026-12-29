@@ -168,11 +168,12 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
         return;
     }
     let pushed = console_bridge::pump_input_events();
+    waitset::on_timer_tick();
     if pushed > 0 {
         let fslot = st.focused_user_slot;
         st.boost_interactive_slot(fslot);
+        waitset::broadcast_input();
     }
-    let _ = waitset::on_timer_tick(pushed);
     st.timer_irq_count = st.timer_irq_count.wrapping_add(1);
     let sample_mem = (st.timer_irq_count & os_abi::constants::MEM_MONITOR_SAMPLE_TICK_MASK) == 0;
     let active = st.active_slot;
@@ -215,10 +216,9 @@ pub fn publish_process_table_snapshot(
     rt.store_word(0, st.timer_irq_count);
     rt.store_word(1, st.preempt_switches);
     rt.store_word(2, st.voluntary_yields);
-    let q_ticks = st
-        .hot
-        .get(st.focused_user_slot)
-        .map_or(2u8, |h| h.quantum_ticks.max(1));
+    let q_ticks = st.hot[st.focused_user_slot & (MAX_CPL3_SLOTS - 1)]
+        .quantum_ticks
+        .max(1);
     let w22 = u64::from(st.sched_wakeup_boosts)
         | (u64::from(q_ticks) << 32)
         | (u64::from(st.sched_profile) << 40)

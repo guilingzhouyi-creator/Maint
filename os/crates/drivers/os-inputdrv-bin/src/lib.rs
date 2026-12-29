@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+mod dma_window;
+
 use core::sync::atomic::{Ordering, fence};
 
 use os_abi::block_abi::{MmioWidth, MmioWindowPort};
@@ -18,24 +20,29 @@ use os_abi::constants::{ABI_VERSION, KERN_DRV_INPUT_SHM_VA};
 use os_abi::error::KernelErrorCode;
 use os_abi::input_abi::KeyEvent;
 use os_abi::inputdrv_shm::{
-    INPUTDRV_KEY_RING_SLOTS, INPUTDRV_PORTAL_MAGIC, INPUTDRV_PTR_RING_SLOTS,
-    INPUTDRV_RAW_RING_SLOTS, INPUTDRV_SHM_BYTES, INPUTDRV_STATE_READY,
-    INPUTDRV_TRANSPORT_VIRTIO_INPUT, INPUTDRV_TRANSPORT_XHCI_HID_KBD,
-    INPUTDRV_TRANSPORT_XHCI_HID_MOUSE, INPUTPORTAL_OFF_ABI_VER, INPUTPORTAL_OFF_DRIVER_READY,
-    INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_KEY_CONS_TAIL, INPUTPORTAL_OFF_KEY_PROD_HEAD,
-    INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_MAGIC, INPUTPORTAL_OFF_MALFORMED_DROPS,
-    INPUTPORTAL_OFF_PROCESSED_EVENTS, INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD,
-    INPUTPORTAL_OFF_PTR_RING, INPUTPORTAL_OFF_RAW_CONS_TAIL, INPUTPORTAL_OFF_RAW_PROD_HEAD,
-    INPUTPORTAL_OFF_RAW_RING, INPUTPORTAL_OFF_STATE, INPUTPORTAL_OFF_TRANSPORT_KIND,
+    INPUT_DEV_UID_FLAG_IOMMU, INPUTDRV_KEY_RING_SLOTS, INPUTDRV_MAX_DEVICES, INPUTDRV_PORTAL_MAGIC,
+    INPUTDRV_PTR_RING_SLOTS, INPUTDRV_RAW_RING_SLOTS, INPUTDRV_SHM_BYTES, INPUTDRV_STATE_READY,
+    INPUTDRV_TRANSPORT_VIRTIO_INPUT, INPUTDRV_TRANSPORT_VIRTIO_TABLET,
+    INPUTDRV_TRANSPORT_XHCI_HID_KBD, INPUTDRV_TRANSPORT_XHCI_HID_MOUSE,
+    INPUTPORTAL_DEV_GRANT_STRIDE, INPUTPORTAL_OFF_ABI_VER, INPUTPORTAL_OFF_DEV_GRANTS,
+    INPUTPORTAL_OFF_DEVICE_COUNT, INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN,
+    INPUTPORTAL_OFF_KEY_CONS_TAIL, INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING,
+    INPUTPORTAL_OFF_MAGIC, INPUTPORTAL_OFF_MALFORMED_DROPS, INPUTPORTAL_OFF_PROCESSED_EVENTS,
+    INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD, INPUTPORTAL_OFF_PTR_RING,
+    INPUTPORTAL_OFF_RAW_CONS_TAIL, INPUTPORTAL_OFF_RAW_PROD_HEAD, INPUTPORTAL_OFF_RAW_RING,
+    INPUTPORTAL_OFF_STATE, INPUTPORTAL_OFF_TRANSPORT_KIND,
 };
 use os_abi::pointer_abi::PointerEvent;
 use os_abi::ports::{DRIVER_HOST_KIND_INPUT, DriverHealthDigest, DriverHostPort, DriverHostState};
 use os_arch_x86_64::CheckedMmioWindow;
 use os_drv_input::{
-    DecodedInputEvent, VirtioInputDecoder, XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder,
+    DecodedInputEvent, VIRTIO_INPUT_DMA_BYTES, VirtioInputBarLayout, VirtioInputDecoder,
+    VirtioInputModernTransport, XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder,
     XhciHidMouseDecoder,
 };
 use os_user_rt::{sys_clock_read, sys_exit_console, sys_wait_notify};
+
+use crate::dma_window::WindowDmaRegion;
 
 fn write_key_event(shm: &CheckedMmioWindow, slot: usize, ev: &KeyEvent) {
     let base = INPUTPORTAL_OFF_KEY_RING + (slot % INPUTDRV_KEY_RING_SLOTS) * 32;
@@ -170,6 +177,75 @@ impl DriverHostPort for InputDrvHostState {
     }
 }
 
+type HwInputTransport = VirtioInputModernTransport<CheckedMmioWindow, WindowDmaRegion>;
+
+fn init_granted_virtio_inputs(
+    shm: &CheckedMmioWindow,
+) -> ([Option<HwInputTransport>; INPUTDRV_MAX_DEVICES], bool) {
+    let mut transports: [Option<HwInputTransport>; INPUTDRV_MAX_DEVICES] = [None, None, None];
+    let count = (shm
+        .read(INPUTPORTAL_OFF_DEVICE_COUNT, MmioWidth::U8)
+        .unwrap_or(0) as usize)
+        .min(INPUTDRV_MAX_DEVICES);
+    let mut abs_active = false;
+    let mut i = 0usize;
+    while i < count {
+        let off = INPUTPORTAL_OFF_DEV_GRANTS + i * INPUTPORTAL_DEV_GRANT_STRIDE;
+        let bar_va = shm.read(off, MmioWidth::U64).unwrap_or(0);
+        let dma_va = shm.read(off + 8, MmioWidth::U64).unwrap_or(0);
+        let dma_iova = shm.read(off + 16, MmioWidth::U64).unwrap_or(0);
+        let bar_len = shm.read(off + 24, MmioWidth::U32).unwrap_or(0) as usize;
+        let common_off = shm.read(off + 28, MmioWidth::U32).unwrap_or(0) as usize;
+        let notify_off = shm.read(off + 32, MmioWidth::U32).unwrap_or(0) as usize;
+        let notify_mult = shm.read(off + 36, MmioWidth::U32).unwrap_or(0) as u32;
+        let device_off = shm.read(off + 40, MmioWidth::U32).unwrap_or(0) as usize;
+        let raw_uid = shm.read(off + 44, MmioWidth::U32).unwrap_or(0) as u32;
+        let req_iommu = (raw_uid & INPUT_DEV_UID_FLAG_IOMMU) != 0;
+        let dev_uid = (raw_uid & !INPUT_DEV_UID_FLAG_IOMMU).max(0x0105_2001 + i as u32);
+        if bar_va != 0
+            && dma_va != 0
+            && dma_iova != 0
+            && bar_len >= 4096
+            && let Ok(mmio) = CheckedMmioWindow::new_checked(bar_va, bar_len)
+            && let Ok(dma_win) = CheckedMmioWindow::new_checked(dma_va, VIRTIO_INPUT_DMA_BYTES)
+            && let Ok(dma) = WindowDmaRegion::new(dma_iova, dma_win)
+        {
+            let layout = VirtioInputBarLayout {
+                common_off,
+                notify_off,
+                notify_off_multiplier: notify_mult,
+                device_off,
+            };
+            if let Ok(tr) = HwInputTransport::init(mmio, dma, layout, dev_uid, i as u8, req_iommu) {
+                if tr.supports_abs_pointer() {
+                    abs_active = true;
+                }
+                transports[i] = Some(tr);
+            }
+        }
+        i += 1;
+    }
+    // When an `EV_ABS` tablet (`virtio-tablet-pci`) is active, quiesce relative-only mice
+    // (`has_rel && !has_abs && !has_key`) so both devices never fight over the global pointer.
+    if abs_active {
+        for slot in &mut transports {
+            if let Some(tr) = slot.as_mut() {
+                let c = tr.caps();
+                if c.has_rel && !c.has_abs && !c.has_key {
+                    let _ = tr.quiesce_and_reset();
+                    *slot = None;
+                }
+            }
+        }
+        let _ = shm.write(
+            INPUTPORTAL_OFF_TRANSPORT_KIND,
+            MmioWidth::U16,
+            u64::from(INPUTDRV_TRANSPORT_VIRTIO_TABLET),
+        );
+    }
+    (transports, abs_active)
+}
+
 /// Safe entry point executed inside isolated CPL3 `INPUTDRV.ELF` (`ASID=5`, `ProcessRealm::DriverHost`).
 pub fn run_inputdrv(shm_va: u64) -> ! {
     let base = if shm_va != 0 {
@@ -188,6 +264,8 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     }
 
+    let (mut hw_transports, _abs_active) = init_granted_virtio_inputs(&shm);
+
     let _ = shm.write(INPUTPORTAL_OFF_DRIVER_READY, MmioWidth::U8, 1);
     let _ = shm.write(
         INPUTPORTAL_OFF_STATE,
@@ -201,70 +279,90 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
     let mut hid_mouse = XhciHidMouseDecoder::default();
     let mut processed = 0u64;
     let mut kbd_batch = [KeyEvent::empty(); XHCI_HID_MAX_EVENTS_PER_REPORT];
+    let mut hw_batch: [Option<DecodedInputEvent>; 8] = [None; 8];
 
     let _ = sys_wait_notify(0);
     loop {
         fence(Ordering::Acquire);
+        let focus_gen = shm
+            .read(INPUTPORTAL_OFF_FOCUS_GEN, MmioWidth::U64)
+            .unwrap_or(1)
+            .max(1);
+        let now_tick = sys_clock_read();
+        let mut any_work = false;
+
+        let mut hw_drops = 0u64;
+        for tr in hw_transports.iter_mut().flatten() {
+            if let Ok(n) = tr.poll_decoded(focus_gen, now_tick, &mut hw_batch) {
+                for ev in hw_batch.iter().take(n).flatten() {
+                    match ev {
+                        DecodedInputEvent::Key(k) => push_key_event(&shm, k),
+                        DecodedInputEvent::Pointer(p) => push_pointer_event(&shm, p),
+                    }
+                    processed = processed.saturating_add(1);
+                    any_work = true;
+                }
+            }
+            hw_drops = hw_drops.saturating_add(tr.malformed_drops());
+        }
+
         let head = shm
             .read(INPUTPORTAL_OFF_RAW_PROD_HEAD, MmioWidth::U32)
             .unwrap_or(0) as u32;
         let mut tail = shm
             .read(INPUTPORTAL_OFF_RAW_CONS_TAIL, MmioWidth::U32)
             .unwrap_or(0) as u32;
-        if head == tail {
-            let _ = sys_wait_notify(0);
-            continue;
-        }
-        let transport = shm
-            .read(INPUTPORTAL_OFF_TRANSPORT_KIND, MmioWidth::U16)
-            .unwrap_or(0) as u16;
-        let focus_gen = shm
-            .read(INPUTPORTAL_OFF_FOCUS_GEN, MmioWidth::U64)
-            .unwrap_or(1)
-            .max(1);
-        let now_tick = sys_clock_read();
-
-        while tail != head {
-            let off = INPUTPORTAL_OFF_RAW_RING + ((tail as usize) % INPUTDRV_RAW_RING_SLOTS) * 8;
-            let raw_u64 = shm.read(off, MmioWidth::U64).unwrap_or(0);
-            let bytes = raw_u64.to_le_bytes();
-            match transport {
-                INPUTDRV_TRANSPORT_VIRTIO_INPUT => {
-                    let pkt = VirtioInputDecoder::parse_raw_bytes(bytes);
-                    match virtio.feed_raw(pkt, focus_gen, now_tick) {
-                        Some(DecodedInputEvent::Key(k)) => push_key_event(&shm, &k),
-                        Some(DecodedInputEvent::Pointer(p)) => push_pointer_event(&shm, &p),
-                        None => {}
+        if head != tail {
+            let transport = shm
+                .read(INPUTPORTAL_OFF_TRANSPORT_KIND, MmioWidth::U16)
+                .unwrap_or(0) as u16;
+            while tail != head {
+                let off =
+                    INPUTPORTAL_OFF_RAW_RING + ((tail as usize) % INPUTDRV_RAW_RING_SLOTS) * 8;
+                let raw_u64 = shm.read(off, MmioWidth::U64).unwrap_or(0);
+                let bytes = raw_u64.to_le_bytes();
+                match transport {
+                    INPUTDRV_TRANSPORT_VIRTIO_INPUT | INPUTDRV_TRANSPORT_VIRTIO_TABLET => {
+                        let pkt = VirtioInputDecoder::parse_raw_bytes(bytes);
+                        match virtio.feed_raw(pkt, focus_gen, now_tick) {
+                            Some(DecodedInputEvent::Key(k)) => push_key_event(&shm, &k),
+                            Some(DecodedInputEvent::Pointer(p)) => push_pointer_event(&shm, &p),
+                            None => {}
+                        }
                     }
-                }
-                INPUTDRV_TRANSPORT_XHCI_HID_KBD => {
-                    let n = hid_kbd.decode_report(bytes, focus_gen, now_tick, &mut kbd_batch);
-                    for ev in &kbd_batch[..n] {
-                        push_key_event(&shm, ev);
+                    INPUTDRV_TRANSPORT_XHCI_HID_KBD => {
+                        let n = hid_kbd.decode_report(bytes, focus_gen, now_tick, &mut kbd_batch);
+                        for ev in &kbd_batch[..n] {
+                            push_key_event(&shm, ev);
+                        }
                     }
-                }
-                INPUTDRV_TRANSPORT_XHCI_HID_MOUSE => {
-                    if let Some(p) = hid_mouse.decode_report(&bytes[..4], focus_gen) {
-                        push_pointer_event(&shm, &p);
+                    INPUTDRV_TRANSPORT_XHCI_HID_MOUSE => {
+                        if let Some(p) = hid_mouse.decode_report(&bytes[..4], focus_gen) {
+                            push_pointer_event(&shm, &p);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+                processed = processed.saturating_add(1);
+                tail = tail.wrapping_add(1);
+                any_work = true;
             }
-            processed = processed.saturating_add(1);
-            tail = tail.wrapping_add(1);
+            fence(Ordering::Release);
+            let _ = shm.write(
+                INPUTPORTAL_OFF_RAW_CONS_TAIL,
+                MmioWidth::U32,
+                u64::from(tail),
+            );
         }
 
-        let drops = virtio
-            .malformed_drops()
-            .saturating_add(hid_kbd.rollover_drops());
-        let _ = shm.write(INPUTPORTAL_OFF_PROCESSED_EVENTS, MmioWidth::U64, processed);
-        let _ = shm.write(INPUTPORTAL_OFF_MALFORMED_DROPS, MmioWidth::U64, drops);
-        fence(Ordering::Release);
-        let _ = shm.write(
-            INPUTPORTAL_OFF_RAW_CONS_TAIL,
-            MmioWidth::U32,
-            u64::from(tail),
-        );
+        if any_work {
+            let drops = hw_drops
+                .saturating_add(virtio.malformed_drops())
+                .saturating_add(hid_kbd.rollover_drops());
+            let _ = shm.write(INPUTPORTAL_OFF_PROCESSED_EVENTS, MmioWidth::U64, processed);
+            let _ = shm.write(INPUTPORTAL_OFF_MALFORMED_DROPS, MmioWidth::U64, drops);
+            fence(Ordering::Release);
+        }
         let _ = sys_wait_notify(0);
     }
 }

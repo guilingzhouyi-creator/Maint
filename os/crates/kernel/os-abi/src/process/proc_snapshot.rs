@@ -411,8 +411,8 @@ impl KernelProcessTableSnapshot {
         odd
     }
 
-    /// Write 8 pre-packed `u64` words directly into snapshot slot `idx` (0 `ProcessSnapshotEntry` staging).
-    #[inline(never)]
+    /// Write a 64-bit `KernelProcessTableSnapshot` slot and update `RuntimeTelemetry`.
+    /// Also removes 2 redundant `is_empty()` checks inside `publish_fast_status`.
     pub fn write_slot_words(&self, idx: usize, words: &[u64; 8]) {
         if idx < PROC_SNAPSHOT_MAX_ENTRIES {
             let mut wi = 0usize;

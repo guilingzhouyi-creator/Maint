@@ -58,6 +58,7 @@ pub fn waiting_bitmap() -> u64 {
 }
 
 /// Clear armed/pending wait state when a CPL3 slot is torn down or reset.
+#[inline(never)]
 pub fn clear_slot(slot: usize) {
     let ptr = &raw mut WAITSET;
     // SAFETY: Single-BSP Ring 0 syscall/IRQ context (`IF=0`).
@@ -66,17 +67,23 @@ pub fn clear_slot(slot: usize) {
 
 /// Advance monotonic waitset tick on LAPIC Vector `0x20` IRQ and expire due wait deadlines.
 #[inline]
-pub fn on_timer_tick(pushed_input: u64) -> u64 {
+pub fn on_timer_tick() {
     let ptr = &raw mut WAITSET;
     let now = WAITSET_TICK.load(Ordering::Relaxed).wrapping_add(1);
     WAITSET_TICK.store(now, Ordering::Release);
     // SAFETY: Single-BSP Ring 0 IDT interrupt gate (`IF=0`).
     unsafe {
-        let mut woken = (*ptr).expire_deadlines(now);
-        if pushed_input > 0 {
-            woken |= (*ptr).broadcast_interest(WaitInterestMask::INPUT);
-        }
-        woken
+        let _ = (*ptr).expire_deadlines(now);
+    }
+}
+
+/// Wake all slots waiting on `WaitInterestMask::INPUT`.
+#[inline]
+pub fn broadcast_input() {
+    let ptr = &raw mut WAITSET;
+    // SAFETY: Single-BSP Ring 0 IDT interrupt gate (`IF=0`).
+    unsafe {
+        let _ = (*ptr).broadcast_interest(WaitInterestMask::INPUT);
     }
 }
 
@@ -110,8 +117,14 @@ pub fn wait_until_event_or_deadline(
 
     let ptr = &raw mut WAITSET;
     let now = WAITSET_TICK.load(Ordering::Acquire);
-    let deadline = if deadline_delta_ticks > 0 {
-        now.wrapping_add(deadline_delta_ticks)
+    let inp_active = crate::drivers::vtd_blk::is_inputdrv_bound();
+    let eff_delta = if inp_active && deadline_delta_ticks > 1 {
+        1
+    } else {
+        deadline_delta_ticks
+    };
+    let deadline = if eff_delta > 0 {
+        now.wrapping_add(eff_delta)
     } else {
         0
     };
@@ -126,7 +139,9 @@ pub fn wait_until_event_or_deadline(
         return (pushed, outcome, 0);
     }
 
-    arch_bringup::set_timer_idle_backoff(true);
+    if !inp_active {
+        arch_bringup::set_timer_idle_backoff(true);
+    }
     // Sleep on hardware `HLT` until waitset transitions this slot out of `waiting_bitmap`
     // (woken immediately by input, IPC, Ring 1 upcall, driver IRQ, or timer deadline).
     loop {

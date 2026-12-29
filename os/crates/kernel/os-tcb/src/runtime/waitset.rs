@@ -53,10 +53,11 @@ impl<const N: usize> KernelWaitsetTable<N> {
 
     #[inline(never)]
     fn finish_wake(&mut self, slot: usize, ready: u32) -> WaitWakeOutcome {
-        self.pending_mask[slot] &= !ready;
-        self.armed_mask[slot] = 0;
-        self.deadline_tick[slot] = 0;
-        self.waiting_bitmap &= !(1u64 << slot);
+        let s = slot & (N - 1);
+        self.pending_mask[s] &= !ready;
+        self.armed_mask[s] = 0;
+        self.deadline_tick[s] = 0;
+        self.waiting_bitmap &= !(1u64 << s);
         let rm = WaitInterestMask(ready);
         WaitWakeOutcome {
             reason: WaitWakeReason::from_ready_mask(rm),

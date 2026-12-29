@@ -55,7 +55,7 @@ impl DesktopShellApp {
     }
     #[must_use]
     pub const fn cursor_visible(&self) -> bool {
-        self.focused && self.pointer.visible && !self.hw_cursor_active
+        self.pointer.visible && !self.hw_cursor_active
     }
 
     #[must_use]

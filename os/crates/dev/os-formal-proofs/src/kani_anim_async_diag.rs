@@ -438,3 +438,78 @@ pub fn proof_proc_snapshot_identity_and_mem_ledger_roundtrip() {
     };
     assert_eq!(MemLedgerWire::unpack_words(ledger.pack_words()), ledger);
 }
+
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_abs_pointer_bounds_and_coalesce() {
+    use os_abi::pointer_abi::{PTR_FLAG_RELATIVE, PointerEvent, PointerEventKind, PointerSeatRole};
+    use os_drv_input::VirtioInputDecoder;
+    use os_gfx_raster::PointerBallisticsQ16;
+
+    // 1. Hardware EV_ABS axis normalization is bounded in 0..=32767 and monotonic across both
+    //    canonical 0..=32767 and arbitrary offset/non-32767 spans.
+    let mode: u8 = kani::any();
+    kani::assume(mode < 4);
+    let (min_v, max_v): (u32, u32) = match mode {
+        0 => (0, 32_767),
+        1 => (0, 4095),
+        2 => (100, 2147),
+        _ => (50, 50), // degenerate span (max <= min) fail-closed clamp
+    };
+    let r1: u32 = kani::any();
+    let r2: u32 = kani::any();
+    kani::assume(r1 <= r2 && r2 <= 40_000);
+    let n1 = VirtioInputDecoder::normalize_abs_axis(r1, min_v, max_v);
+    let n2 = VirtioInputDecoder::normalize_abs_axis(r2, min_v, max_v);
+    assert!((0..=32_767).contains(&n1));
+    assert!((0..=32_767).contains(&n2));
+    assert!(n1 <= n2);
+
+    // 2. Absolute Q16.16 viewport projection stays strictly inside 0..fb_w x 0..fb_h and monotonic.
+    let res_mode: u8 = kani::any();
+    kani::assume(res_mode < 4);
+    let (fb_w, fb_h): (u16, u16) = match res_mode {
+        0 => (320, 200),
+        1 => (1280, 720),
+        2 => (1920, 1080),
+        _ => (3840, 2160),
+    };
+    let ax1: i16 = kani::any();
+    let ax2: i16 = kani::any();
+    kani::assume(0 <= ax1 && ax1 <= ax2);
+    let mut b = PointerBallisticsQ16::ZERO;
+    let (px1, py1) = b.apply_delta(ax1, ax1, false, fb_w, fb_h);
+    let (px2, py2) = b.apply_delta(ax2, ax2, false, fb_w, fb_h);
+    assert!(px1 < fb_w && py1 < fb_h);
+    assert!(px2 < fb_w && py2 < fb_h);
+    assert!(px1 <= px2 && py1 <= py2);
+
+    // 3. Pure-move coalescing predicate strictly preserves Button, Wheel, and relative events.
+    let kind_raw: u8 = kani::any();
+    kani::assume(kind_raw <= 2);
+    let kind = match kind_raw {
+        0 => PointerEventKind::Move,
+        1 => PointerEventKind::Button,
+        _ => PointerEventKind::Wheel,
+    };
+    let rel: bool = kani::any();
+    let wv: i16 = kani::any();
+    let wh: i16 = kani::any();
+    let ev = PointerEvent::new(
+        kind,
+        if rel { PTR_FLAG_RELATIVE } else { 0 },
+        1,
+        kani::any(),
+        0,
+        ax1,
+        ax2,
+        wv,
+        wh,
+        PointerSeatRole::Primary,
+        1,
+    );
+    let can_coalesce = VirtioInputDecoder::is_pure_abs_move(&ev);
+    if !matches!(kind, PointerEventKind::Move) || rel || wv != 0 || wh != 0 {
+        assert!(!can_coalesce);
+    }
+}
