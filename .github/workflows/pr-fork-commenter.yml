@@ -86,8 +86,13 @@ jobs:
               const prData = (await github.rest.pulls.get({ owner, repo, pull_number })).data;
               const sizeLabel = allowedLabels.find(l => l.startsWith('size/'));
               const trackLabel = allowedLabels.find(l => l.startsWith('track:'));
+              const langLabel = allowedLabels.find(l => l.startsWith('lang:'));
               for (const cur of (prData.labels || []).map(l => l.name)) {
-                if ((cur.startsWith('size/') && sizeLabel && cur !== sizeLabel) || (cur.startsWith('track:') && trackLabel && cur !== trackLabel)) {
+                if (
+                  (cur.startsWith('size/') && sizeLabel && cur !== sizeLabel) ||
+                  (cur.startsWith('track:') && trackLabel && cur !== trackLabel) ||
+                  (cur.startsWith('lang:') && langLabel && cur !== langLabel)
+                ) {
                   await github.rest.issues.removeLabel({ owner, repo, issue_number: pull_number, name: cur });
                 }
               }

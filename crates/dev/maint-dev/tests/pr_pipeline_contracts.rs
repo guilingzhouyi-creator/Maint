@@ -246,4 +246,19 @@ fn pr_templates_and_fork_commenter_allowlist_exist_and_stay_clean() {
             "pr-fork-commenter.yml KNOWN_LABELS missing `{lbl}`"
         );
     }
+    assert!(
+        fc.contains("cur.startsWith('lang:')"),
+        "pr-fork-commenter.yml must mutually exclude opposite lang:* labels"
+    );
+    let pr_rev_res = fs::read_to_string(root.join(".github/workflows/pr-review.yml"));
+    assert!(pr_rev_res.is_ok(), "missing pr-review.yml");
+    let pr_rev = pr_rev_res.unwrap_or_default();
+    assert!(
+        pr_rev.contains("labelsToAdd.add(langLabel)"),
+        "pr-review.yml must apply detected lang:* label directly to PRs"
+    );
+    assert!(
+        pr_rev.contains("cur.startsWith('lang:')"),
+        "pr-review.yml must mutually exclude opposite lang:* labels"
+    );
 }
