@@ -1,0 +1,41 @@
+name: 功能建议（中文）
+description: 提议新的治理约束、Win32 探针、适配器或基准指标
+title: "[Feat]: "
+labels: ["enhancement", "lang: zh-CN", "status: needs-triage"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: 目标组件 / Crate
+      description: 该能力主要归属的子系统。
+      options:
+        - maint-core (Config / Policy / SSOT / ProbeIR)
+        - maint-win32 (Native Win32 / NT / COM / WMI / Defender)
+        - maint-observe / maint-remediate (Audit / AutoGC / Clean / Governor / Dedup)
+        - maint-ops / maint-cli / maint-dev (maint CLI / MCP / release / git / deploy)
+        - maintd-sys / maintd-user (Background Daemons & Tasks)
+        - CI / Docs / Benchmarks
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 背景与痛点
+      description: 该需求解决什么实际运维痛点、遥测缺口或宿主场景？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议设计
+      description: 建议落在哪个 crate、`CON-*` 规则或配置字段中？
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: 工程适配检查
+      options:
+        - label: 可通过运行期探测或 `policy.json` 保持机器无关
+        - label: 保留 `--dry-run` 默认与可逆隔离语义
+        - label: 可通过 `cargo bench` 或 `maint-dev.exe bench` 度量

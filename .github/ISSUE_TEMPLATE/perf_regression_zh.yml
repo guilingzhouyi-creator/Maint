@@ -1,0 +1,41 @@
+name: 性能回归（中文）
+description: 报告相对基线 SLA 的二进制体积膨胀、微基准或 CLI 延迟回归
+title: "[Perf]: "
+labels: ["performance", "benchmark", "area: bench", "lang: zh-CN", "status: needs-triage"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: 受影响层级 / Crate
+      options:
+        - Binary Size (maint / maintd-* stripped PE32+)
+        - Microbenchmark (maint-core / maint-win32 / maint-observe / maint-remediate)
+        - SandboxCLI (audit / clean / dedup / init latency)
+        - LiveHost (daemon tick / USN / WMI probe)
+    validations:
+      required: true
+  - type: textarea
+    id: metric
+    attributes:
+      label: 回归指标与层级
+      description: 请说明 `Binary`、`Micro`、`SandboxCLI` 或 `LiveHost` 中具体退化的指标。
+      placeholder: |
+        SandboxCLI / sandbox_audit_quick = 1920 ms (baseline 1101.85 ms)
+    validations:
+      required: true
+  - type: textarea
+    id: bench_json
+    attributes:
+      label: 基准输出（`maint-dev bench` / `cargo bench`）
+      description: 粘贴 `maint-dev.exe bench --sandbox-only --format json` 或 Criterion 对比输出。
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 宿主硬件与电源状态
+      value: |
+        - CPU / RAM:
+        - Power Source (AC / Battery):
+        - Toolchain (`rustc --version`):
