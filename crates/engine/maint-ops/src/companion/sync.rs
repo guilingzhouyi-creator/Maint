@@ -7,7 +7,7 @@ use maint_win32::{
     CompanionExecOpts, CompanionProbeContext, CompanionSpawnEnv, NamedMutex,
     check_readiness_ports_excluded, ensure_process_aliases,
     exec_companion_command_isolated_with_stderr, exec_companion_command_with_env,
-    format_excluded_port_warnings, probe_companion_health_in,
+    format_excluded_port_warnings, probe_companion_health_in, spawn_companion_detached,
     write_third_party_component_log_file_only,
 };
 use serde_json::Value;
@@ -115,6 +115,62 @@ pub(super) fn sync_one(spec: &CompanionSupervisorSpec, opts: &SyncOneOpts<'_>) -
             };
         }
         let spawn_env = resolve_spawn_ctx_for_spec(spec, opts.upstream_port, opts.stacks, false);
+        if spec.resolved_spawn_mode() == "detached" {
+            return match spawn_companion_detached(
+                &CompanionExecOpts {
+                    raw_cmd: &spec.start_command,
+                    raw_args: &spec.start_arguments,
+                    raw_work_dir: &spec.working_dir,
+                    env_cfg: &spawn_env,
+                    isolation: &spec.isolation,
+                    stop_on_daemon_exit: spec.stop_on_daemon_exit,
+                    job_name: None,
+                    cancel_flag: None,
+                },
+                false,
+            ) {
+                Ok(_handle) => {
+                    let wait_cap = spec.startup_grace_sec.min(15);
+                    let deadline = Instant::now() + Duration::from_secs(wait_cap);
+                    let mut after = probe_companion_health_in(None, spec, Some(opts.out_dir));
+                    while !after.all_companions_up && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(500));
+                        after = probe_companion_health_in(None, spec, Some(opts.out_dir));
+                    }
+                    CompanionSyncRow {
+                        id: spec.id.clone(),
+                        outcome: if after.all_companions_up {
+                            "started".to_owned()
+                        } else {
+                            "started_unready".to_owned()
+                        },
+                        exit_code: Some(0),
+                        error: (!after.all_companions_up).then(|| {
+                            format!(
+                                "detached companion spawned but readiness checks did not converge within {wait_cap}s"
+                            )
+                        }),
+                        probe: after,
+                    }
+                }
+                Err(e) => {
+                    let mut msg = e.to_string();
+                    let port_warns = format_excluded_port_warnings(
+                        &check_readiness_ports_excluded(&spec.readiness_ports),
+                    );
+                    if !port_warns.is_empty() {
+                        msg.push_str(&format!("; {}", port_warns.join("; ")));
+                    }
+                    CompanionSyncRow {
+                        id: spec.id.clone(),
+                        outcome: "start_error".to_owned(),
+                        exit_code: None,
+                        error: Some(msg),
+                        probe,
+                    }
+                }
+            };
+        }
         return match exec_companion_command_isolated_with_stderr(&CompanionExecOpts {
             raw_cmd: &spec.start_command,
             raw_args: &spec.start_arguments,

@@ -1,7 +1,8 @@
 mod probe_isolation;
 
 pub use probe_isolation::{
-    AppLogRetentionCfg, CompanionLivenessProbeSpec, CompanionWatchReloadCfg, ProcessIsolationCfg,
+    AppLogRetentionCfg, CompanionLivenessProbeSpec, CompanionReadinessCheckSpec,
+    CompanionWatchReloadCfg, ProcessIsolationCfg,
 };
 
 use super::*;
@@ -13,12 +14,15 @@ pub struct CompanionSupervisorSpec {
     pub id: String,
     pub enabled: bool,
     pub probe_mode: String,
+    pub spawn_mode: String,
     pub unhealthy_threshold: u32,
     pub probe_interval_sec: u64,
     pub startup_grace_sec: u64,
     pub down_grace_sec: u64,
     pub restart_cooldown_sec: u64,
     pub readiness_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readiness_checks: Vec<CompanionReadinessCheckSpec>,
     pub start_command: String,
     pub start_arguments: String,
     pub stop_command: String,
@@ -57,12 +61,14 @@ impl Default for CompanionSupervisorSpec {
             id: String::new(),
             enabled: true,
             probe_mode: "auto".to_owned(),
+            spawn_mode: "wait".to_owned(),
             unhealthy_threshold: 3,
             probe_interval_sec: 15,
             startup_grace_sec: 2,
             down_grace_sec: 15,
             restart_cooldown_sec: 60,
             readiness_ports: Vec::new(),
+            readiness_checks: Vec::new(),
             start_command: String::new(),
             start_arguments: String::new(),
             stop_command: String::new(),
@@ -120,6 +126,15 @@ impl CompanionSupervisorSpec {
             "tcp_connect"
         } else {
             "auto"
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_spawn_mode(&self) -> &str {
+        if self.spawn_mode.trim().eq_ignore_ascii_case("detached") {
+            "detached"
+        } else {
+            "wait"
         }
     }
 
@@ -196,6 +211,16 @@ impl CompanionSupervisorSpec {
                 "companion_supervisors[`{}`].probe_mode `{}` invalid (expected auto|listen_socket|tcp_connect)",
                 self.id, self.probe_mode
             )));
+        }
+        let sm = self.spawn_mode.trim();
+        if !sm.is_empty() && !matches!(sm.to_ascii_lowercase().as_str(), "wait" | "detached") {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{}`].spawn_mode `{}` invalid (expected wait|detached)",
+                self.id, self.spawn_mode
+            )));
+        }
+        for rc in &self.readiness_checks {
+            rc.validate(&self.id)?;
         }
         if self.start_command.trim().is_empty() {
             return Err(MaintError::InvalidConfig(format!(

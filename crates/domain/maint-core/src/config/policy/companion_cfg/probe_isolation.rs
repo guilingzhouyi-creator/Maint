@@ -330,3 +330,84 @@ impl ProcessIsolationCfg {
         Ok(())
     }
 }
+
+fn default_heartbeat_max_age_sec() -> u64 {
+    60
+}
+
+/// Optional portless readiness probe attached to a [`CompanionSupervisorSpec`] (Issue #109).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompanionReadinessCheckSpec {
+    /// Verify a PID file points to a live process (optionally matching image basename).
+    PidFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_image: Option<String>,
+    },
+    /// Verify a heartbeat file exists and its mtime is within `max_age_sec` (clamped `5..=3600`).
+    HeartbeatFile {
+        path: String,
+        #[serde(default = "default_heartbeat_max_age_sec")]
+        max_age_sec: u64,
+    },
+    /// Verify a matching running process image (optionally narrowed by cmdline substring).
+    ProcessMatch {
+        image: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cmdline_contains: Option<String>,
+    },
+}
+
+impl CompanionReadinessCheckSpec {
+    #[must_use]
+    pub fn resolved_max_age_sec(max_age_sec: u64) -> u64 {
+        or_pos_u64(max_age_sec, 60).clamp(5, 3600)
+    }
+
+    pub fn validate(&self, comp_id: &str) -> Result<()> {
+        let check_path = |raw: &str, field: &str| -> Result<()> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains(['\r', '\n', '\0'])
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{comp_id}`].readiness_checks[].{field} invalid: `{raw}`"
+                )));
+            }
+            Ok(())
+        };
+        match self {
+            Self::PidFile { path, expect_image } => {
+                check_path(path, "path")?;
+                if let Some(img) = expect_image
+                    && (img.trim().is_empty() || img.contains(['\r', '\n', '\0']))
+                {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "companion_supervisors[`{comp_id}`].readiness_checks[].expect_image invalid"
+                    )));
+                }
+            }
+            Self::HeartbeatFile { path, .. } => {
+                check_path(path, "path")?;
+            }
+            Self::ProcessMatch {
+                image,
+                cmdline_contains,
+            } => {
+                let img = image.trim();
+                if img.is_empty()
+                    || img == "*"
+                    || img.contains(['\r', '\n', '\0'])
+                    || cmdline_contains
+                        .as_deref()
+                        .is_some_and(|s| s.contains(['\r', '\n', '\0']))
+                {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "companion_supervisors[`{comp_id}`].readiness_checks[].process_match invalid"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
