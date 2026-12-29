@@ -113,7 +113,10 @@ jobs:
             const compRaw = extractSection(
               'Affected Component / Crate',
               'Target Component / Crate',
-              'Affected Layer / Crate'
+              'Affected Layer / Crate',
+              '受影响组件 / Crate',
+              '目标组件 / Crate',
+              '受影响层级 / Crate'
             ).toLowerCase();
             const sevRaw = extractSection('Severity', '严重程度').toLowerCase();
 

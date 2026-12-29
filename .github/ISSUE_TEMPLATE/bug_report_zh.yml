@@ -1,0 +1,77 @@
+name: 缺陷报告（中文）
+description: 反馈缺陷、Win32 探针异常、遥测偏差或行为回归
+title: "[Bug]: "
+labels: ["bug", "lang: zh-CN", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢反馈问题。请勿粘贴个人令牌、原始凭证或本地敏感工作区信息。
+  - type: dropdown
+    id: component
+    attributes:
+      label: 受影响组件 / Crate
+      description: 选择问题所属的 crate 或子系统（不确定可选择 Unknown）。
+      options:
+        - maint-core (Config / Policy / SSOT / ProbeIR)
+        - maint-win32 (Native Win32 / NT / COM / WMI / Defender)
+        - maint-observe / maint-remediate (Audit / AutoGC / Clean / Governor / Dedup)
+        - maint-ops / maint-cli / maint-dev (maint CLI / MCP / release / git / deploy)
+        - maintd-sys / maintd-user (Background Daemons & Tasks)
+        - CI / Docs / Unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 严重程度
+      description: 对安全性、正确性或主流程的影响等级。
+      default: 2
+      options:
+        - P0 - Critical (数据丢失、崩溃或权限/安全失效)
+        - P1 - High (核心命令或遥测不可用)
+        - P2 - Medium (回退异常、边界缺陷或输出降级)
+        - P3 - Low (轻微输出或格式瑕疵)
+    validations:
+      required: true
+  - type: dropdown
+    id: integrity_level
+    attributes:
+      label: Windows 完整性级别
+      default: 0
+      options:
+        - Medium IL (标准用户)
+        - High IL (提权管理员)
+        - Both / Unknown
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: 现象描述
+      description: 请清晰说明异常行为、退出码或与预期不符之处。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤 / 命令
+      description: 触发问题的完整 `maint.exe` 命令或守护进程场景。
+      placeholder: |
+        maint.exe audit --scope Quick --no-wsl --agent-summary
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      description: "`rustc --version`、Windows 版本号与 `maint.exe --version`。"
+      value: |
+        - OS: Windows 11 x64
+        - Rust:
+        - maint --version:
+  - type: textarea
+    id: output
+    attributes:
+      label: 错误信封 / 脱敏输出
+      description: 粘贴脱敏后的 JSON `MaintErrorEnvelope` 或 `maint-dev.exe bench` 输出。
+      render: json

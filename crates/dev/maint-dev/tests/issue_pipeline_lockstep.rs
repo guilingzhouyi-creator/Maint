@@ -154,8 +154,11 @@ fn issue_templates_labels_and_triage_workflow_stay_in_lockstep() {
         "governance_kernel_en.yml",
         "governance_kernel_zh.yml",
         "bug_report.yml",
+        "bug_report_zh.yml",
         "feature_request.yml",
+        "feature_request_zh.yml",
         "perf_regression.yml",
+        "perf_regression_zh.yml",
     ] {
         let raw = read_utf8(&root.join(".github/ISSUE_TEMPLATE").join(tpl));
         for lbl in extract_form_frontmatter_labels(&raw) {
@@ -194,6 +197,9 @@ fn issue_templates_labels_and_triage_workflow_stay_in_lockstep() {
         "Affected Component / Crate",
         "Target Component / Crate",
         "Affected Layer / Crate",
+        "受影响组件 / Crate",
+        "目标组件 / Crate",
+        "受影响层级 / Crate",
     ] {
         assert!(
             all_headings.contains(expected_heading),

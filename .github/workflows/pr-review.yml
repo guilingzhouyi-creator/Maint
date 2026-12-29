@@ -468,9 +468,16 @@ jobs:
             }
 
             // 7. Reconcile size/*, track:*, lang:* and apply labels cleanly (skip gracefully on read-only fork PRs)
+            const existingLabels = (pr.labels || []).map(l => l.name);
+            if (existingLabels.includes('harm-stop') && addedUnsafe === 0 && !labelsToAdd.has('breaking-change')) {
+              if (isGateTouched) {
+                notes.push('Stale-check hint: PR carries `harm-stop`, and current head has zero added `unsafe` or breaking markers (only gate/workflow paths trigger `HARM001`). After maintainer review, pass `--harm-cleared` to `maint-dev git merge-pr`.');
+              } else if (!labelsToAdd.has('security-boundary')) {
+                notes.push('Stale-check hint: PR carries `harm-stop`, but current head shows no code/gate/security-boundary risk triggers. Verify prior findings are resolved before removing `harm-stop` or passing `--harm-cleared`.');
+              }
+            }
             if (pr.head.repo && pr.head.repo.full_name === `${owner}/${repo}`) {
               try {
-                const existingLabels = (pr.labels || []).map(l => l.name);
                 for (const cur of existingLabels) {
                   if (
                     (cur.startsWith('size/') && cur !== sizeLabel) ||
