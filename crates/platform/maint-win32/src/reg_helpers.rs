@@ -152,6 +152,49 @@ pub struct OrphanSystemEntry {
     pub source: String,
 }
 
+/// Tri-state filesystem existence check that never conflates ACL denial with absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetExistence {
+    Present,
+    Missing,
+    AccessDenied,
+    OtherError,
+}
+
+/// Classify an `std::fs::metadata` result without swallowing `PermissionDenied` or sharing violations.
+#[must_use]
+pub fn classify_metadata_result<T>(res: &std::io::Result<T>) -> TargetExistence {
+    match res {
+        Ok(_) => TargetExistence::Present,
+        Err(e) => match e.kind() {
+            std::io::ErrorKind::NotFound => TargetExistence::Missing,
+            std::io::ErrorKind::PermissionDenied => TargetExistence::AccessDenied,
+            // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) indicate an existing locked file.
+            _ if matches!(e.raw_os_error(), Some(32 | 33)) => TargetExistence::Present,
+            // ERROR_ACCESS_DENIED (5) fallback if std maps an ACL failure differently.
+            _ if e.raw_os_error() == Some(5) => TargetExistence::AccessDenied,
+            _ => TargetExistence::OtherError,
+        },
+    }
+}
+
+/// Probe target existence using `std::fs::metadata`, distinguishing `NotFound` from `PermissionDenied`.
+#[must_use]
+pub fn classify_target_existence(path: &Path) -> TargetExistence {
+    classify_metadata_result(&std::fs::metadata(path))
+}
+
+fn is_confirmed_missing(path: &Path, sum: &mut OrphanAuditSummary) -> bool {
+    match classify_target_existence(path) {
+        TargetExistence::Missing => true,
+        TargetExistence::AccessDenied => {
+            sum.unverified_acl_count += 1;
+            false
+        }
+        TargetExistence::Present | TargetExistence::OtherError => false,
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct OrphanAuditSummary {
     #[serde(rename = "uninstallCount")]
@@ -164,6 +207,8 @@ pub struct OrphanAuditSummary {
     pub startup_count: usize,
     #[serde(rename = "taskScriptCount")]
     pub task_script_count: usize,
+    #[serde(rename = "unverifiedAclCount")]
+    pub unverified_acl_count: usize,
     pub samples: Vec<OrphanSystemEntry>,
 }
 
@@ -300,7 +345,10 @@ pub fn scan_task_script_orphans(
         if let Some(ref raw_cmd) = t.exec_command {
             let expanded_cmd = expand_env_vars(raw_cmd.trim().trim_matches('"'));
             let p = Path::new(&expanded_cmd);
-            if p.is_absolute() && !is_unc_network_path(&expanded_cmd) && !p.exists() {
+            if p.is_absolute()
+                && !is_unc_network_path(&expanded_cmd)
+                && is_confirmed_missing(p, sum)
+            {
                 sum.task_script_count += 1;
                 if sum.samples.len() < max_samples {
                     sum.samples.push(OrphanSystemEntry {
@@ -316,7 +364,10 @@ pub fn scan_task_script_orphans(
             for raw_tok in extract_script_path_tokens(args) {
                 let expanded = expand_env_vars(&raw_tok);
                 let p = Path::new(&expanded);
-                if p.is_absolute() && !is_unc_network_path(&expanded) && !p.exists() {
+                if p.is_absolute()
+                    && !is_unc_network_path(&expanded)
+                    && is_confirmed_missing(p, sum)
+                {
                     sum.task_script_count += 1;
                     if sum.samples.len() < max_samples {
                         sum.samples.push(OrphanSystemEntry {
@@ -370,7 +421,7 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
             if looks_like_system_relative_exe(&exe) || is_unc_network_path(&exe) {
                 continue;
             }
-            if !Path::new(&exe).exists() {
+            if is_confirmed_missing(Path::new(&exe), &mut sum) {
                 sum.uninstall_count += 1;
                 if sum.samples.len() < max_samples {
                     sum.samples.push(OrphanSystemEntry {
@@ -409,7 +460,9 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
             {
                 continue;
             }
-            if Path::new(&resolved).is_absolute() && !Path::new(&resolved).exists() {
+            if Path::new(&resolved).is_absolute()
+                && is_confirmed_missing(Path::new(&resolved), &mut sum)
+            {
                 sum.service_count += 1;
                 if sum.samples.len() < max_samples {
                     sum.samples.push(OrphanSystemEntry {
@@ -441,7 +494,7 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
             let expanded = expand_env_vars(trimmed);
             if !expanded.is_empty()
                 && !is_unc_network_path(&expanded)
-                && !Path::new(&expanded).exists()
+                && is_confirmed_missing(Path::new(&expanded), &mut sum)
             {
                 sum.dead_path_count += 1;
                 if sum.samples.len() < max_samples {
@@ -469,7 +522,10 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
             let cmd = val_res.to_string();
             if let Some(exe) = extract_leading_exe_path(&cmd) {
                 let p = Path::new(&exe);
-                if p.is_absolute() && !is_unc_network_path(&exe) && !p.exists() {
+                if p.is_absolute()
+                    && !is_unc_network_path(&exe)
+                    && is_confirmed_missing(p, &mut sum)
+                {
                     sum.startup_count += 1;
                     if sum.samples.len() < max_samples {
                         sum.samples.push(OrphanSystemEntry {
