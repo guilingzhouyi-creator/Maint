@@ -333,7 +333,7 @@ pub(super) fn cmd_plan_purge(
 ) -> anyhow::Result<i32> {
     #[cfg(windows)]
     {
-        use maint_ops::services::remediate_api::plan_engine::purge_expired_plan_quarantines;
+        use maint_ops::services::remediate_api::plan_engine::purge_expired_plan_quarantines_for_home;
         let ttl_days = match older_than_days {
             Some(d) => d.max(1),
             None => maint_core::config_plane::global_config_plane_pool()
@@ -343,7 +343,7 @@ pub(super) fn cmd_plan_purge(
                 }),
         };
         let eff_dry = g_dry || !g_approve;
-        let rep = purge_expired_plan_quarantines(out_dir, ttl_days, eff_dry)?;
+        let rep = purge_expired_plan_quarantines_for_home(main_dir, out_dir, ttl_days, eff_dry)?;
         print_value(&rep, out_fmt)?;
         Ok(0)
     }
