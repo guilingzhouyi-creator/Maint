@@ -94,16 +94,16 @@ pub fn handle_driver_grant_bind(
         DRV_GRANT_CMD_QUERY => {
             frame.rax = u64::from(owned && vtd_blk::is_blkdrv_available());
         }
-        DRV_GRANT_CMD_BIND => match vtd_blk::bind_driver_grant() {
-            Ok(epoch) => {
+        DRV_GRANT_CMD_BIND => {
+            let epoch = vtd_blk::bind_driver_grant();
+            if epoch != 0 {
                 st.reset_slot_frame(SLOT_BLKDRV, ProcessSlotState::Runnable);
                 frame.rax = u64::from(epoch);
-            }
-            Err(_) => {
+            } else {
                 let _ = vtd_blk::record_blkdrv_fault();
                 st.hot[SLOT_BLKDRV].state = ProcessSlotState::Quarantined;
             }
-        },
+        }
         DRV_GRANT_CMD_STEP if slot.state == ProcessSlotState::Runnable => {
             frame.rax = 0;
             st.switch_to_slot(frame, SLOT_BLKDRV, WAKE_KEEP_RAX, percpu);
@@ -118,13 +118,12 @@ pub fn handle_driver_grant_bind(
                     || st.hot[target_slot].domain_id != u32::from(DOMAIN_STORAGE)
                     || st.hot[target_slot].state != ProcessSlotState::Runnable
                     || st.exit_latch.slot_generation(target_slot) != target_gen
-                    || vtd_blk::transfer_blk_owner(
+                    || !vtd_blk::transfer_blk_owner(
                         sysd_pml4,
                         target_slot,
                         target_gen,
                         st.hot[target_slot].root_table_phys,
                     )
-                    .is_err()
                 {
                     return;
                 }

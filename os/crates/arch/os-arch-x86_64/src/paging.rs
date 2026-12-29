@@ -137,36 +137,27 @@ fn pt_index(vaddr: u64) -> usize {
     ((vaddr >> 12) & 0x1FF) as usize
 }
 
-fn pte_ptr(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<*mut u64, KernelErrorCode> {
-    if index >= 512 {
-        return Err(KernelErrorCode::InvalidField);
-    }
-    let addr = phys_to_hhdm(hhdm_offset, table_phys)?
-        .checked_add((index as u64) * 8)
-        .ok_or(KernelErrorCode::InternalCorruption)?;
-    Ok(addr as *mut u64)
+#[inline(always)]
+fn pte_ptr_checked(hhdm_offset: u64, table_phys: u64, index: usize) -> *mut u64 {
+    hhdm_offset
+        .wrapping_add(table_phys & PTE_ADDR_MASK)
+        .wrapping_add(((index & 0x1FF) as u64) * 8) as *mut u64
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn read_pte(hhdm: u64, table_phys: u64, index: usize) -> Result<u64, KernelErrorCode> {
-    let ptr = pte_ptr(hhdm, table_phys, index)?;
-    // SAFETY: `ptr` lies in validated HHDM page-table memory and is 8-byte aligned.
-    Ok(unsafe { core::ptr::read_volatile(ptr) })
+pub(crate) fn read_pte(hhdm: u64, table_phys: u64, index: usize) -> u64 {
+    let ptr = pte_ptr_checked(hhdm, table_phys, index);
+    // SAFETY: Caller validated `hhdm` and `table_phys` page-table frame; `index & 0x1FF < 512` is 8-byte aligned.
+    unsafe { core::ptr::read_volatile(ptr) }
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn write_pte(
-    hhdm: u64,
-    table_phys: u64,
-    index: usize,
-    value: u64,
-) -> Result<(), KernelErrorCode> {
-    let ptr = pte_ptr(hhdm, table_phys, index)?;
-    // SAFETY: `ptr` targets an HHDM page-table slot for index < 512; volatile preserves walker view.
+pub(crate) fn write_pte(hhdm: u64, table_phys: u64, index: usize, value: u64) {
+    let ptr = pte_ptr_checked(hhdm, table_phys, index);
+    // SAFETY: Caller validated `hhdm` and `table_phys` page-table frame; `index & 0x1FF < 512` is 8-byte aligned.
     unsafe { core::ptr::write_volatile(ptr, value) };
-    Ok(())
 }
 
 /// Walk PML4 -> PDPT -> PD -> PT and return the physical address of the leaf PTE page.
@@ -175,7 +166,7 @@ fn walk_pt_phys(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<u64, Ker
     let mut table = pml4_phys;
     let mut sh = 39u8;
     while sh >= 21 {
-        let e = read_pte(hhdm_offset, table, ((vaddr >> sh) & 0x1FF) as usize)?;
+        let e = read_pte(hhdm_offset, table, ((vaddr >> sh) & 0x1FF) as usize);
         if (e & PTE_PRESENT) == 0 {
             return Err(if sh == 39 {
                 KernelErrorCode::InvalidRequest
@@ -203,15 +194,16 @@ pub fn map_page(
     perms: PagePerms,
 ) -> Result<(), KernelErrorCode> {
     validate_paging_config(hhdm_offset, pml4_phys)?;
+    let _ = phys_to_hhdm(hhdm_offset, pml4_phys)?;
     validate_page_args(vspace, vaddr, frame, page_shift)?;
     let pte_value = leaf_pte_for_vaddr(vaddr, perms, frame)?;
     let pt_phys = walk_pt_phys(hhdm_offset, pml4_phys, vaddr)?;
     let idx = pt_index(vaddr);
-    let existing = read_pte(hhdm_offset, pt_phys, idx)?;
+    let existing = read_pte(hhdm_offset, pt_phys, idx);
     if existing & PTE_PRESENT != 0 {
         return Err(KernelErrorCode::InvalidRequest);
     }
-    write_pte(hhdm_offset, pt_phys, idx, pte_value)?;
+    write_pte(hhdm_offset, pt_phys, idx, pte_value);
     invalidate_page(vaddr);
     Ok(())
 }
@@ -224,7 +216,7 @@ fn ensure_table_alloc_dyn(
     user_accessible: bool,
     alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
 ) -> Result<u64, KernelErrorCode> {
-    let existing = read_pte(hhdm_offset, table_phys, index)?;
+    let existing = read_pte(hhdm_offset, table_phys, index);
     let next = if (existing & PTE_PRESENT) != 0 {
         if (existing & PTE_HUGE) != 0 {
             return Err(KernelErrorCode::Unsupported);
@@ -235,11 +227,13 @@ fn ensure_table_alloc_dyn(
         existing | PTE_USER
     } else {
         let child = alloc_frame()?;
-        zero_frame(hhdm_offset, child)?;
+        if !zero_frame_ok(hhdm_offset, child) {
+            return Err(KernelErrorCode::InvalidField);
+        }
         let flags = PTE_PRESENT | PTE_WRITE | if user_accessible { PTE_USER } else { 0 };
         (child.0 & PTE_ADDR_MASK) | flags
     };
-    write_pte(hhdm_offset, table_phys, index, next)?;
+    write_pte(hhdm_offset, table_phys, index, next);
     Ok(next & PTE_ADDR_MASK)
 }
 
@@ -256,6 +250,7 @@ pub fn map_page_4k_dyn(
     alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
 ) -> Result<(), KernelErrorCode> {
     validate_paging_config(hhdm_offset, pml4_phys)?;
+    let _ = phys_to_hhdm(hhdm_offset, pml4_phys)?;
     if frame.0 == 0
         || vaddr == 0
         || ((frame.0 | vaddr) & (PAGE_BYTES - 1)) != 0
@@ -278,10 +273,10 @@ pub fn map_page_4k_dyn(
         sh -= 9;
     }
     let idx = pt_index(vaddr);
-    if (read_pte(hhdm_offset, table, idx)? & PTE_PRESENT) != 0 {
+    if (read_pte(hhdm_offset, table, idx) & PTE_PRESENT) != 0 {
         return Err(KernelErrorCode::InvalidRequest);
     }
-    write_pte(hhdm_offset, table, idx, leaf)?;
+    write_pte(hhdm_offset, table, idx, leaf);
     invalidate_page(vaddr);
     Ok(())
 }
@@ -332,7 +327,7 @@ pub fn lookup_leaf_pte_hhdm(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> u64
     let Ok(pt_phys) = walk_pt_phys(hhdm_offset, pml4_phys, vaddr) else {
         return 0;
     };
-    read_pte(hhdm_offset, pt_phys, pt_index(vaddr)).unwrap_or(0)
+    read_pte(hhdm_offset, pt_phys, pt_index(vaddr))
 }
 
 /// Unmap a single present 4 KiB page without touching unrelated tables.
@@ -341,10 +336,10 @@ pub fn lookup_leaf_pte_hhdm(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> u64
 pub fn unmap_page_4k(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<(), KernelErrorCode> {
     let pt_phys = walk_pt_phys(hhdm_offset, pml4_phys, vaddr)?;
     let idx = pt_index(vaddr);
-    if (read_pte(hhdm_offset, pt_phys, idx)? & PTE_PRESENT) == 0 {
+    if (read_pte(hhdm_offset, pt_phys, idx) & PTE_PRESENT) == 0 {
         return Err(KernelErrorCode::ResourceNotFound);
     }
-    write_pte(hhdm_offset, pt_phys, idx, 0)?;
+    write_pte(hhdm_offset, pt_phys, idx, 0);
     invalidate_page(vaddr);
     Ok(())
 }
@@ -427,12 +422,25 @@ pub fn invalidate_range(pml4_phys: u64, vaddr: u64, len: u64) -> Result<(), Kern
 #[cold]
 #[inline(never)]
 pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCode> {
-    if hhdm_offset == 0 || frame.0 == 0 || (frame.0 & (PAGE_BYTES - 1)) != 0 {
-        return Err(KernelErrorCode::InvalidField);
+    if zero_frame_ok(hhdm_offset, frame) {
+        Ok(())
+    } else {
+        Err(KernelErrorCode::InvalidField)
     }
-    let base = phys_to_hhdm(hhdm_offset, frame.0)?;
+}
+
+/// Compact `bool`-returning core of [`zero_frame`] eliminating 16-byte `Result` ABI overhead.
+#[cold]
+#[inline(never)]
+pub fn zero_frame_ok(hhdm_offset: u64, frame: FrameId) -> bool {
+    if hhdm_offset == 0 || frame.0 == 0 || (frame.0 & !PTE_ADDR_MASK) != 0 {
+        return false;
+    }
+    let Some(base) = hhdm_offset.checked_add(frame.0) else {
+        return false;
+    };
     if base.checked_add(PAGE_BYTES).is_none() {
-        return Err(KernelErrorCode::InternalCorruption);
+        return false;
     }
     // SAFETY: `[base, base + 4096)` is a non-wrapping HHDM alias of one 4 KiB frame (`DF=0` SysV ABI).
     unsafe {
@@ -443,7 +451,7 @@ pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCod
             core::ptr::write_volatile((base as *mut u64).add(i), 0);
         }
     }
-    Ok(())
+    true
 }
 
 const _: () =

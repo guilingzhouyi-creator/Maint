@@ -118,11 +118,12 @@ impl<const CAP: usize> TerminalLifecycleAnchorTable<CAP> {
         while scan != 0 {
             let i = scan.trailing_zeros() as usize;
             scan &= scan - 1;
-            let a = &self.anchors[i];
-            if a.pid == pid {
+            if let Some(a) = self.anchors.get_mut(i)
+                && a.pid == pid
+            {
                 let proc_gen = a.proc_gen;
                 self.active_mask &= !(1u32 << i);
-                self.anchors[i].active = 0;
+                a.active = 0;
                 let _ = channels.revoke_by_process(pid, proc_gen);
                 found = true;
             }

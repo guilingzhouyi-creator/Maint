@@ -42,20 +42,14 @@ impl CpuClockInfo {
         {
             let max_leaf = core::arch::x86_64::__cpuid(0).eax;
             if max_leaf >= 1 {
-                let leaf1 = core::arch::x86_64::__cpuid(1);
-                info.hypervisor_present = (leaf1.ecx & (1 << 31)) != 0;
+                info.hypervisor_present = (core::arch::x86_64::__cpuid(1).ecx & (1 << 31)) != 0;
             }
-            if info.hypervisor_present {
-                let max_hv = core::arch::x86_64::__cpuid(0x4000_0000).eax;
-                if max_hv >= 0x4000_0010 {
-                    let hv_time = core::arch::x86_64::__cpuid(0x4000_0010);
-                    if hv_time.eax != 0 {
-                        info.tsc_khz = hv_time.eax;
-                    }
-                    if hv_time.ebx != 0 {
-                        info.apic_bus_khz = hv_time.ebx;
-                    }
-                }
+            if info.hypervisor_present
+                && core::arch::x86_64::__cpuid(0x4000_0000).eax >= 0x4000_0010
+            {
+                let hv_time = core::arch::x86_64::__cpuid(0x4000_0010);
+                info.tsc_khz = hv_time.eax;
+                info.apic_bus_khz = hv_time.ebx;
             }
             if info.tsc_khz == 0 && max_leaf >= 0x15 {
                 let leaf15 = core::arch::x86_64::__cpuid(0x15);
@@ -68,8 +62,7 @@ impl CpuClockInfo {
                 }
             }
             if info.tsc_khz == 0 && max_leaf >= 0x16 {
-                let leaf16 = core::arch::x86_64::__cpuid(0x16);
-                let base_mhz = leaf16.eax & 0xFFFF;
+                let base_mhz = core::arch::x86_64::__cpuid(0x16).eax & 0xFFFF;
                 if base_mhz != 0 {
                     info.tsc_khz = base_mhz * 1000;
                 }

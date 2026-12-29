@@ -75,6 +75,11 @@ pub enum TraceEventKind {
     WatchdogL3Kill = 20,
     DriverFault = 21,
     Ring2Fault = 22,
+    MemLedgerSnapshot = 23,
+    LeakVerdictChanged = 24,
+    StorageRecoveryState = 25,
+    CompositorFenceEvent = 26,
+    InputTransportSwitch = 27,
 }
 
 impl TraceEventKind {
@@ -104,6 +109,11 @@ impl TraceEventKind {
             20 => Self::WatchdogL3Kill,
             21 => Self::DriverFault,
             22 => Self::Ring2Fault,
+            23 => Self::MemLedgerSnapshot,
+            24 => Self::LeakVerdictChanged,
+            25 => Self::StorageRecoveryState,
+            26 => Self::CompositorFenceEvent,
+            27 => Self::InputTransportSwitch,
             _ => Self::Unknown,
         }
     }
@@ -135,6 +145,11 @@ impl TraceEventKind {
             Self::WatchdogL3Kill => "watchdog.l3.kill",
             Self::DriverFault => "driver.fault",
             Self::Ring2Fault => "ring2.fault",
+            Self::MemLedgerSnapshot => "mem.ledger",
+            Self::LeakVerdictChanged => "mem.leak.verdict",
+            Self::StorageRecoveryState => "storage.recovery",
+            Self::CompositorFenceEvent => "compositor.fence",
+            Self::InputTransportSwitch => "input.transport",
         }
     }
 }

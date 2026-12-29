@@ -154,6 +154,7 @@ impl SysdRuntimeState {
             let _ = self.sync_quick_menu_layer(portal, hdr, false);
         }
         let (mut mode, mut err_code) = (0u8, 0u16);
+        let mut diag_site = os_abi::diag_site::DiagSiteId::Unspecified;
         let mut pseq = 0u32;
         let (mut t_meta, mut t_pc, mut t_a, mut t_b) = (0u32, 0u32, 0u64, 0u64);
         let mut focus_target: Option<(u16, u16, Option<os_abi::display_abi::DirtyRect>)> = None;
@@ -208,10 +209,12 @@ impl SysdRuntimeState {
                         t_a = trace_u64_pair(freed as u32, u32::from(old.pid));
                         t_b = trace_u64_pair(pseq, (spawned >> 32) as u32);
                     } else {
-                        err_code = 1;
+                        err_code = os_abi::error::KernelErrorCode::QuotaExceeded.as_u16();
+                        diag_site = os_abi::diag_site::DiagSiteId::R1SessionSpawnReplaceFail;
                     }
                 } else {
                     err_code = os_abi::error::KernelErrorCode::InvalidGeneration.as_u16();
+                    diag_site = os_abi::diag_site::DiagSiteId::R1SessionSpawnInvalidGen;
                 }
             }
             ConsoleLaunchPlan::SpawnFresh { .. } => {
@@ -220,10 +223,14 @@ impl SysdRuntimeState {
                 {
                     mode = 1;
                 } else {
-                    err_code = 2;
+                    err_code = os_abi::error::KernelErrorCode::QuotaExceeded.as_u16();
+                    diag_site = os_abi::diag_site::DiagSiteId::R1SessionSpawnAllocFail;
                 }
             }
-            ConsoleLaunchPlan::Reject(err) => err_code = err.as_u16(),
+            ConsoleLaunchPlan::Reject(err) => {
+                err_code = err.as_u16();
+                diag_site = os_abi::diag_site::DiagSiteId::R1SessionLaunchDenied;
+            }
         }
         if mode == 0 {
             let fb = self
@@ -255,7 +262,16 @@ impl SysdRuntimeState {
             );
         }
         if t_meta != 0 {
-            let _ = self.emit_trace_packed(t_meta, t_pc, t_a, t_b);
+            let _ = self.emit_trace_with_site(
+                t_meta,
+                t_pc,
+                t_a,
+                t_b,
+                crate::storage::trace_sink::trace_origin_site(
+                    os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                    diag_site,
+                ),
+            );
         }
         self.session.launch_in_progress = false;
     }

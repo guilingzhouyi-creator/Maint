@@ -149,8 +149,10 @@ pub fn blit_dirty_batch_from_shm(
     let max_l = leases.len().min(8);
     let mut li = 0usize;
     while li < max_l {
-        let l = &leases[li];
-        if l.is_active() && l.owner_pid == caller_pid {
+        if let Some(l) = leases.get(li)
+            && l.is_active()
+            && l.owner_pid == caller_pid
+        {
             pid_has_lease = true;
             if l.matches_owner(caller_pid, caller_gen) {
                 matched_mask |= 1u8 << li;
@@ -187,8 +189,7 @@ pub fn blit_dirty_batch_from_shm(
             let strip_n = if matched_mask == 0 {
                 strips[0] = raw_rect;
                 1
-            } else {
-                let l = &leases[idx];
+            } else if let Some(l) = leases.get(idx) {
                 let (ox, oy) = if l.is_window_local() {
                     (l.clip_rect.x, l.clip_rect.y)
                 } else {
@@ -201,6 +202,8 @@ pub fn blit_dirty_batch_from_shm(
                 rect.y = rect.y.saturating_add(oy);
                 clip_rect_against_lease(l, fb.width as u16, fb.height as u16, rect, &mut strips)
                     .min(strips.len())
+            } else {
+                0
             };
             let mut si = 0usize;
             while si < strip_n {
@@ -210,7 +213,7 @@ pub fn blit_dirty_batch_from_shm(
                         &target,
                         src_pixels,
                         hdr.fb_stride_pixels as usize,
-                        strips[si],
+                        strips[si & 7],
                     )
                 } {
                     Ok(px) => total_px = total_px.wrapping_add(px as u64),

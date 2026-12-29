@@ -167,6 +167,23 @@ impl SysdRuntimeState {
         {
             self.storage.catalog_state =
                 os_svc_storage::CatalogRecoveryState::from_u8((st[3] >> 32) as u8);
+            let _ = self.emit_trace_with_site(
+                crate::storage::trace_sink::trace_meta(
+                    os_abi::trace_log::TraceEventKind::StorageRecoveryState,
+                    os_abi::ports::LogSeverity::Info,
+                    self.storaged_cutover.daemon_slot as u8,
+                ),
+                crate::storage::trace_sink::trace_pid_code(
+                    self.storaged_cutover.daemon_pid,
+                    u16::from(self.storage.catalog_state as u8),
+                ),
+                trace_u64_pair(g, st[1] as u32),
+                u64::from(self.storaged_cutover.daemon_gen),
+                crate::storage::trace_sink::trace_origin_site(
+                    os_abi::diag_site::TelemetryOriginId::SvcStoraged,
+                    os_abi::diag_site::DiagSiteId::R1StorageRecoveryState,
+                ),
+            );
             let cap_4k = st[1] / 8;
             if let Ok(dg) = self.storaged_simple(STORAGED_OP_QUERY_DIGEST, g, &[]) {
                 self.storage.sync_online_blk0(cap_4k, dg[1], dg[0]);
@@ -388,7 +405,7 @@ impl SysdRuntimeState {
                 KernelErrorCode::ResourceNotFound.as_u16(),
             ),
         ];
-        let mut rbuf = [0u8; 64];
+        let mut raw = [0u8; 64];
         let (code, mut ok) = if media_state == DiskMediaState::BlankUninitialized as u8 {
             let mut cfg_blob = self.config.settings;
             cfg_blob.settings_epoch = 7;
@@ -444,8 +461,8 @@ impl SysdRuntimeState {
                 )
                 .is_ok_and(|ack| ack >= 1)
             && self
-                .storaged_read_object(SENTINEL_ID, &mut rbuf)
-                .is_some_and(|n| n == SENTINEL.len() && &rbuf[..n] == SENTINEL)
+                .storaged_read_object(SENTINEL_ID, &mut raw)
+                .is_some_and(|n| n == SENTINEL.len() && &raw[..n] == SENTINEL)
             && self.storaged_m9_status(
                 write_gen,
                 u32::from(STORAGED_OP_CREATE_ENTRY),
@@ -458,22 +475,19 @@ impl SysdRuntimeState {
                 &CCJK,
                 NAME_CJK,
             ) == exp_cat;
-        mnt[5] = digest ^ 1;
-        ok = ok
-            && self.storaged_m9_status(
-                write_gen,
-                u32::from(STORAGED_OP_MOUNT_COMMIT),
-                &mnt,
-                RO_PATH,
-            ) == KernelErrorCode::StalePolicyEpoch.as_u16();
-        mnt[5] = digest;
-        ok = ok
-            && self.storaged_m9_status(
-                write_gen,
-                u32::from(STORAGED_OP_MOUNT_COMMIT),
-                &mnt,
-                RO_PATH,
-            ) == 0;
+        for (d, exp) in [
+            (digest ^ 1, KernelErrorCode::StalePolicyEpoch.as_u16()),
+            (digest, 0),
+        ] {
+            mnt[5] = d;
+            ok = ok
+                && self.storaged_m9_status(
+                    write_gen,
+                    u32::from(STORAGED_OP_MOUNT_COMMIT),
+                    &mnt,
+                    RO_PATH,
+                ) == exp;
+        }
         for &(op_fl, a32, pay, exp) in &STATIC_CHECKS {
             let a64 = [
                 u64::from(a32[0]),

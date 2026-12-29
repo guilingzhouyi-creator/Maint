@@ -52,10 +52,11 @@ pub use ipc::{
 };
 pub(crate) use process::init_proc_abi;
 pub use process::{
-    addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, fast_status,
-    firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant, proc_snapshot, procmgr_abi,
-    pt_xray, rescue_diag, rescue_port, runtime_telemetry, session_mux, sys_config, sys_log,
-    syscall_abi, system_settings, thread_abi, topology, trace_log,
+    addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, diag_site,
+    fast_status, firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant, proc_snapshot,
+    procmgr_abi, pt_xray, rescue_diag, rescue_port, runtime_telemetry, service_identity,
+    session_mux, sys_config, sys_log, syscall_abi, system_settings, thread_abi, topology,
+    trace_log,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -177,6 +178,9 @@ pub use daemon_portal::{
 pub use device_abi::{
     BusEnumeratorPort, BusKind, DeviceAdmissionPort, DeviceDesc, DeviceLifecycleState,
     DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
+};
+pub use diag_site::{
+    DiagSiteId, MemLedgerWire, TelemetryOriginId, pack_telem_aux_word, unpack_telem_aux_word,
 };
 pub use display::focus_lease::FocusLeaseTable;
 pub use display::ui_contract::{
@@ -327,6 +331,10 @@ pub use service_channel::{
     CachePersistPort, DigestAccelPort, NoopCachePersist, SERVICE_CHAN_FLAG_ALL,
     SERVICE_CHAN_FLAG_FIXED_BUF, SERVICE_CHAN_FLAG_ISOLATED_DMA, SERVICE_CHAN_FLAG_MUTATING,
     ServiceChannelDesc, ServiceState, SoftDigestAccel,
+};
+pub use service_identity::{
+    CanonicalUnitId, ServiceCluster, UNIT_HEALTH_DEGRADED, UNIT_HEALTH_LEAK_SUSPECT,
+    UNIT_HEALTH_MASK, UNIT_HEALTH_READ_ONLY, UNIT_HEALTH_WRITER_ACTIVE,
 };
 pub use shared_epoch::SharedEpochTracker;
 pub use shm_ring::{

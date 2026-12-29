@@ -4,6 +4,7 @@
 //! `SysdRuntimeState::trace_ring` (`2 KiB .bss`) and emitting lossless 3x`u64` `TRACE_V2` wire
 //! frames via `PROC_LIFECYCLE_SUBOP_EMIT_LOG` to COM1.
 
+use os_abi::diag_site::{DiagSiteId, TelemetryOriginId};
 use os_abi::ports::LogSeverity;
 use os_abi::trace_log::{TRACE_V2_MARKER_BIT, TraceEventKind, TraceRecord, TraceRing};
 
@@ -24,16 +25,24 @@ pub(crate) const fn trace_u64_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+#[inline(always)]
+pub(crate) const fn trace_origin_site(origin: TelemetryOriginId, site: DiagSiteId) -> u32 {
+    ((origin as u32) << 16) | (site as u32)
+}
+
 impl SysdRuntimeState {
-    /// Record one pre-packed causal trace event into `trace_ring` and emit `TRACE_V2` on COM1.
+    /// Record one pre-packed causal trace event into `trace_ring` (or `svc.logd` post-cutover)
+    /// and emit a lossless 4-word telemetry frame (`TELEM_EVT` on COM2, `LIFECYCLE_EVT` on COM1)
+    /// carrying `tick_lo`, `TelemetryOriginId`, `DiagSiteId`, and monotonic `drop_watermark`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn emit_trace_packed(
+    pub(crate) fn emit_trace_with_site(
         &mut self,
         meta: u32,
         pid_code: u32,
         arg0_arg1: u64,
         pseq_gen: u64,
+        origin_site: u32,
     ) -> u32 {
         let now = os_user_rt::user_monotonic_ticks();
         let (seq, words) =
@@ -62,7 +71,31 @@ impl SysdRuntimeState {
                 let _ = self.forward_trace_v2_to_logd(w);
                 (local_seq, w)
             };
-        let _ = os_user_rt::sys_proc_emit_lifecycle_log(words[0], words[1], words[2]);
+        let drop_wm = (self.logd_forward_failures.min(u32::from(u8::MAX))) as u64;
+        let aux_w3 = (u64::from(now as u32))
+            | (u64::from((origin_site >> 16) as u8) << 32)
+            | (u64::from(origin_site as u16) << 40)
+            | (drop_wm << 56);
+        let _ = os_user_rt::sys_proc_emit_telemetry(words[0], words[1], words[2], aux_w3);
         seq
+    }
+
+    /// Record one pre-packed causal trace event with default `SysGovernance` origin & unspecified site.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn emit_trace_packed(
+        &mut self,
+        meta: u32,
+        pid_code: u32,
+        arg0_arg1: u64,
+        pseq_gen: u64,
+    ) -> u32 {
+        self.emit_trace_with_site(
+            meta,
+            pid_code,
+            arg0_arg1,
+            pseq_gen,
+            trace_origin_site(TelemetryOriginId::SysGovernance, DiagSiteId::Unspecified),
+        )
     }
 }

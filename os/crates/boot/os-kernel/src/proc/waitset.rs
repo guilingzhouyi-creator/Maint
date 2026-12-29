@@ -58,7 +58,6 @@ pub fn waiting_bitmap() -> u64 {
 }
 
 /// Clear armed/pending wait state when a CPL3 slot is torn down or reset.
-#[inline(never)]
 pub fn clear_slot(slot: usize) {
     let ptr = &raw mut WAITSET;
     // SAFETY: Single-BSP Ring 0 syscall/IRQ context (`IF=0`).

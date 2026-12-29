@@ -84,7 +84,11 @@ pub unsafe fn prepare_multi_cpl3(
             ProcessSlotState::Runnable,
         );
         if crate::proc::proc_lifecycle::is_desktop_boot_session() {
-            st.set_slot_label(SLOT_CONSOLE, b"DESKTOP.ELF");
+            st.set_slot_identity(
+                SLOT_CONSOLE,
+                os_abi::service_identity::CanonicalUnitId::UiDesktop,
+                0,
+            );
         }
         if let Some(bd) = blkdrv_desc
             && bd.page_table_root_phys != 0
@@ -131,6 +135,31 @@ pub fn finish_multi_cpl3(percpu: &mut PerCpuArea) {
     }
 }
 
+#[cold]
+fn sample_active_ring2_leaks(st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
+    let tick_lo = st.timer_irq_count as u32;
+    let mut si = 1usize;
+    while si < MAX_CPL3_SLOTS {
+        let h = st.hot[si];
+        if h.root_table_phys != 0
+            && h.state == ProcessSlotState::Runnable
+            && os_tcb::sched::is_user_workload_realm(h.realm)
+        {
+            let v = crate::mm::mem_domain::on_slot_mem_transition(
+                (si as u64) | (4u64 << 8) | (u64::from(h.pid) << 16),
+                st.cold[si].committed_pages,
+                st.exit_latch.generations[si],
+                tick_lo,
+            );
+            let bit = os_abi::service_identity::UNIT_HEALTH_LEAK_SUSPECT;
+            st.cold[si].health_flags =
+                (st.cold[si].health_flags & !bit) | if v >= 2 { bit } else { 0 };
+        }
+        si += 1;
+    }
+    console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Periodic);
+}
+
 /// Preempt Ring 2 `CONSOLE.ELF` on hardware LAPIC Vector `0x20` IRQ when its time slice expires.
 pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
     // SAFETY: Single-core BSP interrupt handler (`IF=0` via IDT interrupt gate).
@@ -166,7 +195,7 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
         }
     }
     if sample_mem {
-        console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Periodic);
+        sample_active_ring2_leaks(st);
     }
 }
 
@@ -177,11 +206,11 @@ pub fn publish_process_table_snapshot(
     blocked_mask: u64,
     dst: &KernelProcessTableSnapshot,
     rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry,
-) -> Option<(u64, u32)> {
+) -> (u64, u32) {
     // SAFETY: Single-core BSP read of `.bss` `PROC_TABLE` inside Ring 0 telemetry publication.
     let st = unsafe { &*core::ptr::addr_of!((*(&raw const PROC_TABLE)).table) };
     if !st.active {
-        return None;
+        return (0, 0);
     }
     rt.store_word(0, st.timer_irq_count);
     rt.store_word(1, st.preempt_switches);
@@ -195,7 +224,7 @@ pub fn publish_process_table_snapshot(
         | (u64::from(st.sched_profile) << 40)
         | (u64::from(st.idle_hlt_cycles) << 48);
     rt.store_word(22, w22);
-    Some(st.publish_process_snapshot_with_waitset(tick_seq, blocked_mask, dst))
+    st.publish_process_snapshot_with_waitset(tick_seq, blocked_mask, dst)
 }
 
 #[cold]

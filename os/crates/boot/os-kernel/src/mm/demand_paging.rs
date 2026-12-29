@@ -94,16 +94,17 @@ pub fn try_handle_user_page_fault(
     let Ok(action) = ctrl.classify_page_fault(slot, fault_va, err_code) else {
         return false;
     };
-    let Ok(frame) = mem_domain::alloc_zeroed_frame_for(action.mem_domain_id) else {
+    let frame_phys = mem_domain::alloc_zeroed_frame_phys(action.mem_domain_id);
+    if frame_phys == 0 {
         return false;
-    };
+    }
+    let frame = os_abi::arch_port::FrameId(frame_phys);
     let mapped = map_run_kernel(
         pml4_phys,
         action.page_va,
         frame.0,
         1u32 | (u32::from(action.perms.bits()) << 16),
-    )
-    .is_ok();
+    );
     if mapped
         && ctrl
             .record_mapped_page(slot, action.page_va, frame, action.mem_domain_id)

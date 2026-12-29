@@ -138,15 +138,20 @@ pub fn clip_rect_against_lease(
     }
     let occ_n = usize::from(lease.occluder_count).min(SURFACE_LEASE_MAX_OCCLUDERS);
     if occ_n == 0 {
-        out[0] = base;
-        return 1;
+        if let Some(d) = out.first_mut() {
+            *d = base;
+            return 1;
+        }
+        return 0;
     }
     let mut buf_a = [DirtyRect::ZERO; 16];
     let mut buf_b = [DirtyRect::ZERO; 16];
     buf_a[0] = base;
     let (mut cur_n, mut use_a, mut oi) = (1usize, true, 0usize);
     while oi < occ_n {
-        let occ = lease.occluders[oi];
+        let Some(&occ) = lease.occluders.get(oi) else {
+            break;
+        };
         oi += 1;
         if occ.is_empty() {
             continue;
@@ -157,8 +162,11 @@ pub fn clip_rect_against_lease(
             (&buf_b, &mut buf_a)
         };
         let (mut next_n, mut ci) = (0usize, 0usize);
-        while ci < cur_n {
-            let r = src[ci];
+        let limit = cur_n.min(16);
+        while ci < limit {
+            let Some(&r) = src.get(ci) else {
+                break;
+            };
             ci += 1;
             let inter = r.intersect(occ);
             if inter.is_empty() {
@@ -213,7 +221,9 @@ pub fn clip_rect_against_lease(
     }
     let final_buf = if use_a { &buf_a } else { &buf_b };
     let n = cur_n.min(out.len()).min(16);
-    out[..n].copy_from_slice(&final_buf[..n]);
+    for (d, &s) in out.iter_mut().zip(final_buf.iter()).take(n) {
+        *d = s;
+    }
     n
 }
 
@@ -432,7 +442,6 @@ impl SurfaceLeaseSyncSlot {
 
     /// Tear-free even/odd seqlock snapshot into `out` on Ring 0; returns `(epoch, count, modal)`.
     /// Returns `(0, 0, modal)` if a writer holds an odd epoch across all bounded retries.
-    #[cfg_attr(target_os = "none", inline(never))]
     pub fn read_snapshot(
         &self,
         out: &mut [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],

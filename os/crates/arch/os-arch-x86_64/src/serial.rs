@@ -26,6 +26,22 @@ impl Uart16550 {
     }
 
     #[must_use]
+    pub const fn com2() -> Self {
+        Self::new(COM2_PORT)
+    }
+
+    /// Probe and initialize optional UART via 16550 Scratch Register (`base + 7`, `0x5A` probe).
+    #[cold]
+    pub fn probe_and_init(&self) -> bool {
+        self.outb(7, 0x5A);
+        if self.inb(7) != 0x5A {
+            return false;
+        }
+        self.init();
+        true
+    }
+
+    #[must_use]
     pub const fn base_port(&self) -> u16 {
         self.base_port
     }
@@ -66,17 +82,22 @@ impl Uart16550 {
     }
 
     /// Initialize UART 16550 to 115200 8N1 with FIFO enabled (no interrupts).
+    #[cold]
     pub fn init(&self) {
-        self.outb(1, 0x00); // Disable interrupts
-        self.outb(3, 0x80); // Enable DLAB
-        self.outb(0, 0x01); // Divisor low (115200 baud)
-        self.outb(1, 0x00); // Divisor high
-        self.outb(3, 0x03); // 8 bits, no parity, 1 stop
-        self.outb(2, 0xC7); // Enable & clear FIFOs
-        self.outb(4, 0x0B); // IRQs enabled, RTS/DSR set
+        const SEQ: [(u8, u8); 7] = [
+            (1, 0x00),
+            (3, 0x80),
+            (0, 0x01),
+            (1, 0x00),
+            (3, 0x03),
+            (2, 0xC7),
+            (4, 0x0B),
+        ];
+        for &(reg, val) in &SEQ {
+            self.outb(u16::from(reg), val);
+        }
     }
 
-    #[inline(never)]
     pub fn write_byte(&self, byte: u8) {
         for _ in 0..8192 {
             if (self.inb(5) & 0x20) != 0 {

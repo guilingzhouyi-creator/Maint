@@ -164,12 +164,11 @@ impl ExtendedMutHandler<'_> {
             next.theme_preset_id = i as u8;
         }
         if let Some(i) = read_choice_arg(ctx.wire_args, 2, "both|super+x|alt+x")? {
-            const HK: [u32; 3] = [
-                GLOBAL_HOTKEY_MASK_DEFAULT,
-                GLOBAL_HOTKEY_BIT_SUPER_X | GLOBAL_HOTKEY_BIT_ALT_TAB,
-                GLOBAL_HOTKEY_BIT_ALT_X | GLOBAL_HOTKEY_BIT_ALT_TAB,
-            ];
-            next.hotkey_enable_mask = HK[i.min(2)];
+            next.hotkey_enable_mask = match i {
+                1 => GLOBAL_HOTKEY_BIT_SUPER_X | GLOBAL_HOTKEY_BIT_ALT_TAB,
+                2 => GLOBAL_HOTKEY_BIT_ALT_X | GLOBAL_HOTKEY_BIT_ALT_TAB,
+                _ => GLOBAL_HOTKEY_MASK_DEFAULT,
+            };
         }
         if let Some(i) = read_choice_arg(ctx.wire_args, 3, "prod|dev")? {
             if i == 0 {

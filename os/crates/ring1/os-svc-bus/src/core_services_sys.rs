@@ -12,8 +12,8 @@ use os_abi::constants::{
     OP_PROCMGR_PROC_TERMINATE, OP_PROCMGR_SCHED_POLICY, OP_PROCMGR_SCHED_STATS,
     OP_PROCMGR_SESSION_CLOSE_CLIENT, OP_PROCMGR_SESSION_ENTER_DESKTOP,
     OP_PROCMGR_SESSION_LAUNCH_CONSOLE, OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS,
-    OP_RESCUE_DIAG, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY,
-    SVC_TIER_T1_REVERSIBLE,
+    OP_PROCMGR_SVC_LIST, OP_RESCUE_DIAG, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST,
+    SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE,
 };
 use os_abi::idl::{IdlParamSpec, IdlPrimitiveType as T, copy_fixed_ascii};
 use os_abi::native_bus::NativeOpKind;
@@ -202,7 +202,9 @@ pub(crate) const fn t1(
 const P_PROC_LIST: &[ParamDef] = &[
     param_spec(1, "ring", T::BoundedUtf8, 0, 0, 16),
     param_spec(2, "state", T::BoundedUtf8, 0, 0, 16),
+    param_spec(3, "cluster", T::BoundedUtf8, 0, 0, 16),
 ];
+const P_SVC_LIST: &[ParamDef] = &[param_spec(1, "cluster", T::BoundedUtf8, 0, 0, 16)];
 const P_PID_REQ: &[ParamDef] = &[param_spec(1, "pid", T::U16, REQ | BND, 0, 4096)];
 const P_SCHED_POLICY: &[ParamDef] = &[
     param_spec(1, "profile", T::BoundedUtf8, REQ, 0, 16),
@@ -227,8 +229,17 @@ pub const PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             P_PROC_LIST,
         )
         .with_hints(
-            "\x010|1|2|driver\x1FRing\x02running|runnable|blocked|crashed|quarantined\x1FState",
+            "\x010|1|2|driver\x1FRing\x02running|runnable|blocked|crashed|quarantined\x1FState\x03core|daemon|driver|session|app\x1FCluster",
         ),
+        ro(
+            "svc.list",
+            "Clustered services",
+            DOMAIN_PROCMGR,
+            OP_PROCMGR_SVC_LIST,
+            NativeOpKind::Read,
+            P_SVC_LIST,
+        )
+        .with_hints("\x01core|daemon|driver|session|app\x1FCluster"),
         ro(
             "proc.inspect",
             "Inspect slot by PID",

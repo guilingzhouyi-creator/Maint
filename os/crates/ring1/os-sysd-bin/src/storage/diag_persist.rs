@@ -47,23 +47,26 @@ impl Ring8U32 {
 #[cfg(feature = "dev-mode")]
 #[cold]
 #[inline(never)]
-fn probe_obj(
-    pool: &mut os_svc_storage::BlockPoolStore<16>,
+fn probe_sector(
     blk: &mut crate::storage::blk_transport::IsolatedBlkDrvPort<'_>,
-    second: bool,
+    lba: u64,
+    exp: &[u8],
     write: bool,
 ) -> bool {
-    let (id, exp): (u64, &[u8]) = if second {
-        (0x2027, b"GATEOS_Q3_BLKDRV_POST_RESTART_OK")
-    } else {
-        (0x2026, b"GATEOS_Q2_VTD_VIRTIO_PERSIST_V1")
-    };
-    if write && pool.put_durable_object(blk, id, exp).is_err() {
-        return false;
+    use os_abi::block_abi::BlockTransportPort;
+    let mut sec = [0u8; 512];
+    let crc = os_abi::codec::crc32c_abi(exp);
+    if write {
+        os_abi::codec::write_bytes(&mut sec, 0, exp);
+        os_abi::codec::write_bytes(&mut sec, 60, &crc.to_le_bytes());
+        if blk.write_sectors(lba, &sec, true).is_err() {
+            return false;
+        }
+        sec.fill(0);
     }
-    let mut rbuf = [0u8; 64];
-    pool.read_verified_object(blk, id, &mut rbuf)
-        .is_ok_and(|n| n == exp.len() && rbuf.get(..n) == Some(exp))
+    blk.read_sectors(lba, &mut sec).is_ok()
+        && sec.get(..exp.len()) == Some(exp)
+        && os_abi::codec::read_u32_le(&sec, 60) == crc
 }
 
 #[cfg(feature = "dev-mode")]
@@ -74,12 +77,14 @@ fn log_blk_marker(mk: u64) {
 }
 
 /// Supervise `BLKDRV.ELF`, prove cold-reboot persistence, and verify Ring 0 fault containment.
+/// Uses direct CRC32C-sealed raw sector probes (all production `MultiExtentPool` persistence
+/// runs exclusively inside isolated `STORAGED.ELF`, avoiding duplicate pool instantiation in `SYSD`).
 #[cfg(feature = "dev-mode")]
 #[cold]
 #[inline(never)]
 pub(crate) fn run_boot_block_persistence_probe(
     portal: &mut Ring1PortalView,
-    pool: &mut os_svc_storage::BlockPoolStore<16>,
+    _pool: &mut os_svc_storage::BlockPoolStore<16>,
 ) {
     use os_abi::blkdrv_shm::{
         BLKDRV_MARKER_DRIVER_RESTART, BLKDRV_MARKER_PERSIST_RECOVER, BLKDRV_MARKER_PERSIST_WRITE,
@@ -88,19 +93,20 @@ pub(crate) fn run_boot_block_persistence_probe(
     use os_abi::console_shm::SYSD_WAKE_DRIVER_FAULT;
     use os_abi::upcall_abi::KernelUpcallKind;
 
-    use crate::storage::blk_transport::{BOOT_PERSIST_POOL_UUID, IsolatedBlkDrvPort};
+    use crate::storage::blk_transport::IsolatedBlkDrvPort;
+
+    const LBA_S1: u64 = 64;
+    const LBA_S2: u64 = 65;
+    const S1: &[u8] = b"GATEOS_Q2_VTD_VIRTIO_PERSIST_V1";
+    const S2: &[u8] = b"GATEOS_Q3_BLKDRV_POST_RESTART_OK";
 
     let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
         return;
     };
-    pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
     let mut mk = 0u64;
-    if let Ok(rep) = pool.recover_from_disk(&mut blk)
-        && rep.recovered_records >= 1
-        && probe_obj(pool, &mut blk, false, false)
-    {
+    if probe_sector(&mut blk, LBA_S1, S1, false) {
         log_blk_marker(BLKDRV_MARKER_PERSIST_RECOVER);
-        let ok = if rep.recovered_records == 1 {
+        let ok = if !probe_sector(&mut blk, LBA_S2, S2, false) {
             let mut saw = blk
                 .submit_cmd(BLKDRV_REQ_FAULT_INJECT, 0, 0, None, None)
                 .ok()
@@ -112,26 +118,23 @@ pub(crate) fn run_boot_block_persistence_probe(
                 }
             }
             if saw && let Ok(mut rb) = IsolatedBlkDrvPort::bind_and_start(portal) {
-                pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
                 rb.restart_count < MAX_DRIVER_RESTARTS
                     && rb.grant_epoch >= 2
-                    && pool.recover_from_disk(&mut rb).is_ok()
-                    && probe_obj(pool, &mut rb, false, false)
-                    && probe_obj(pool, &mut rb, true, true)
+                    && probe_sector(&mut rb, LBA_S1, S1, false)
+                    && probe_sector(&mut rb, LBA_S2, S2, true)
             } else {
                 false
             }
         } else {
-            probe_obj(pool, &mut blk, true, false)
+            true
         };
         if ok {
             mk = BLKDRV_MARKER_DRIVER_RESTART;
         }
-    } else if pool.format_fresh(&mut blk).is_ok() && probe_obj(pool, &mut blk, false, true) {
+    } else if probe_sector(&mut blk, LBA_S1, S1, true) {
         mk = BLKDRV_MARKER_PERSIST_WRITE;
     }
     if mk != 0 {
         log_blk_marker(mk);
     }
-    pool.init_zeroed(BOOT_PERSIST_POOL_UUID);
 }

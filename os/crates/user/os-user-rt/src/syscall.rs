@@ -217,19 +217,27 @@ pub fn sys_proc_compact_mem(max_pages: u32) -> u64 {
     )
 }
 
-/// Ring 1-only: emit one structured `LIFECYCLE_EVT` line on COM1 for AI-Agent triage (`ProcLifecycleOp`).
+/// Ring 1-only: emit one structured 4-word `TELEM_EVT`/`LIFECYCLE_EVT` frame (w3 = `tick_lo|origin|site|drops`).
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_emit_telemetry(w0: u64, w1: u64, w2: u64, aux_w3: u64) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_EMIT_LOG,
+        w0,
+        w1,
+        w2,
+        aux_w3,
+    )
+}
+
+/// Ring 1-only: emit one structured 3-word `LIFECYCLE_EVT` line (kernel auto-stamps `tick_lo` into `w3`).
 #[cfg(feature = "ring1-broker")]
 #[inline]
 #[must_use]
 pub fn sys_proc_emit_lifecycle_log(packed_meta: u64, arg_a: u64, arg_b: u64) -> u64 {
-    raw_syscall5(
-        KERN_SYS_PROC_LIFECYCLE_OP,
-        PROC_LIFECYCLE_SUBOP_EMIT_LOG,
-        packed_meta,
-        arg_a,
-        arg_b,
-        0,
-    )
+    sys_proc_emit_telemetry(packed_meta, arg_a, arg_b, 0)
 }
 
 /// Ring 1-only: synchronously step an isolated `SystemDaemon` slot (`LOGD`/`STORAGED`/`COMPD`)

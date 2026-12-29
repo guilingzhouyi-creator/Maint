@@ -95,6 +95,7 @@ pub const OP_PROCMGR_PROC_INSPECT: u32 = 0x060B;
 pub const OP_PROCMGR_PROC_TERMINATE: u32 = 0x060C;
 pub const OP_PROCMGR_SCHED_POLICY: u32 = 0x060D;
 pub const OP_PROCMGR_MEM_MONITOR: u32 = 0x060E;
+pub const OP_PROCMGR_SVC_LIST: u32 = 0x060F;
 
 // Domains 0x07..0x10: Devices, accel, rescue, firmware, display, input, console, IDL, compositor, jobs.
 pub const OP_DEVMGR_PROBE: u32 = 0x0701;

@@ -259,7 +259,25 @@ impl SysdRuntimeState {
         code: u16,
         arg0_arg1: u64,
     ) {
-        let _ = self.emit_trace_packed(
+        let (origin, site) = match code {
+            0xD006 => (
+                os_abi::diag_site::TelemetryOriginId::SvcLogd,
+                os_abi::diag_site::DiagSiteId::R1LogdCutover,
+            ),
+            0xD007..=0xD009 => (
+                os_abi::diag_site::TelemetryOriginId::SvcStoraged,
+                os_abi::diag_site::DiagSiteId::R1StoragedCutover,
+            ),
+            0xD00A..=0xD00C => (
+                os_abi::diag_site::TelemetryOriginId::SvcCompd,
+                os_abi::diag_site::DiagSiteId::R1CompdCutover,
+            ),
+            _ => (
+                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                os_abi::diag_site::DiagSiteId::Unspecified,
+            ),
+        };
+        let _ = self.emit_trace_with_site(
             crate::storage::trace_sink::trace_meta(
                 TraceEventKind::ProcSpawn,
                 LogSeverity::Info,
@@ -268,6 +286,7 @@ impl SysdRuntimeState {
             crate::storage::trace_sink::trace_pid_code(pid, code),
             arg0_arg1,
             crate::storage::trace_sink::trace_u64_pair(0, dgen),
+            crate::storage::trace_sink::trace_origin_site(origin, site),
         );
     }
 

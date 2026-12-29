@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::constants::ABI_PAGE_BYTES;
 use crate::operation_abi::ProcessRealm;
+use crate::service_identity::{CanonicalUnitId, ServiceCluster, UNIT_HEALTH_MASK};
 use crate::utf8::str_from_fixed;
 
 pub const PROC_SNAPSHOT_MAX_ENTRIES: usize = 8;
@@ -153,6 +154,71 @@ impl ProcessSnapshotEntry {
     #[must_use]
     pub const fn committed_bytes(&self) -> u64 {
         (self.committed_pages as u64).saturating_mul(ABI_PAGE_BYTES as u64)
+    }
+
+    /// Pack `(instance_gen, parent_pid, unit_id, health_flags)` into the 8-byte `reserved1` word
+    /// with `+0 B` ABI growth (preserving `reserved0` scheduler slice/quantum fields).
+    #[inline]
+    #[must_use]
+    pub const fn pack_identity_word(
+        instance_gen: u32,
+        parent_pid: u16,
+        unit_id: CanonicalUnitId,
+        health_flags: u8,
+    ) -> u64 {
+        let cluster_and_health = (unit_id.cluster() as u8) | (health_flags & UNIT_HEALTH_MASK);
+        (instance_gen as u64)
+            | ((parent_pid as u64) << 32)
+            | ((unit_id as u64) << 48)
+            | ((cluster_and_health as u64) << 56)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_identity(
+        mut self,
+        instance_gen: u32,
+        parent_pid: u16,
+        unit_id: CanonicalUnitId,
+        health_flags: u8,
+    ) -> Self {
+        self.reserved1 = Self::pack_identity_word(instance_gen, parent_pid, unit_id, health_flags);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn instance_gen(&self) -> u32 {
+        (self.reserved1 & 0xFFFF_FFFF) as u32
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn parent_pid(&self) -> u16 {
+        ((self.reserved1 >> 32) & 0xFFFF) as u16
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn unit_id(&self) -> CanonicalUnitId {
+        CanonicalUnitId::from_u8(((self.reserved1 >> 48) & 0xFF) as u8)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cluster(&self) -> ServiceCluster {
+        let raw = ((self.reserved1 >> 56) & 0x0F) as u8;
+        if raw != 0 {
+            ServiceCluster::from_u8(raw)
+        } else {
+            ServiceCluster::from_realm(self.realm)
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn health_flags(&self) -> u8 {
+        ((self.reserved1 >> 56) as u8) & UNIT_HEALTH_MASK
     }
 
     #[must_use]

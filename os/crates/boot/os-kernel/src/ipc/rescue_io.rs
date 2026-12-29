@@ -9,14 +9,14 @@ use os_abi::rescue_diag::{
     RescueDiagnosticRing, RescueHintCode, RescueLayer,
 };
 
-use crate::boot::arch_bringup::{log_com1, write_com1_bytes};
+use crate::boot::arch_bringup::{is_com2_ready, log_com1, set_active_uart_com2, write_uart_bytes};
 pub use crate::ipc::crash_xray::{pack_r0_dag_meta, record_r0_dag};
 
-/// Write a decimal (`hex_nibbles == 0`) or fixed-width uppercase hex `val` after `key` on COM1.
+/// Write a decimal (`hex_nibbles == 0`) or fixed-width uppercase hex `val` after `key` on active UART.
 #[cold]
 #[inline(never)]
 pub fn write_com1_u64(key: &[u8], mut val: u64, hex_nibbles: u8) {
-    write_com1_bytes(key);
+    write_uart_bytes(key);
     let mut digits = [0u8; 16];
     let mut n = 0usize;
     if hex_nibbles > 0 {
@@ -39,25 +39,60 @@ pub fn write_com1_u64(key: &[u8], mut val: u64, hex_nibbles: u8) {
         }
     }
     if let Some(s) = digits.get(16usize.saturating_sub(n)..) {
-        write_com1_bytes(s);
+        write_uart_bytes(s);
     }
 }
 
 #[cold]
 #[inline(never)]
 pub(crate) fn emit_hex_list(prefix: &str, sep: &[u8], vals: &[u64]) {
-    log_com1(prefix);
+    write_uart_bytes(prefix.as_bytes());
     let mut i = 0usize;
     while i < vals.len() {
         write_com1_u64(sep, vals[i], 16);
         i += 1;
     }
-    log_com1("\n");
+    write_uart_bytes(b"\n");
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn emit_hex_list_pfx(prefix: &str, vals: &[u64]) {
+    emit_hex_list(prefix, b" 0x", vals);
+}
+
+/// Emit a 4-word machine telemetry frame (`is_mem_ledger`: `MEM_LEDGER` vs `TELEM_EVT`/`LIFECYCLE_EVT`)
+/// to dedicated COM2 (`0x2F8`) when present, and to COM1 when lifecycle or COM2 is absent.
+#[cold]
+#[inline(never)]
+pub(crate) fn emit_telem_words(is_mem_ledger: bool, vals: &[u64; 4]) {
+    let com2 = is_com2_ready();
+    if com2 {
+        set_active_uart_com2(true);
+        emit_hex_list_pfx(
+            if is_mem_ledger {
+                "MEM_LEDGER"
+            } else {
+                "TELEM_EVT"
+            },
+            vals,
+        );
+        set_active_uart_com2(false);
+    }
+    if !is_mem_ledger || !com2 {
+        emit_hex_list_pfx(
+            if is_mem_ledger {
+                "MEM_LEDGER"
+            } else {
+                "LIFECYCLE_EVT"
+            },
+            vals,
+        );
+    }
 }
 
 /// Pack `(sub, err, pid, slot, sev)` into one `u64` and push to Domain B `KernelDiagRing<16>`.
 #[cold]
-#[inline(never)]
 pub fn record_kernel_diag(site_hash: u32, packed_meta: u64, detail_u64: u64) {
     let portal_va = crate::ipc::portal_bridge::portal_hhdm_va();
     if portal_va == 0 {
@@ -232,7 +267,9 @@ pub fn publish_cpl3_fault_diag(
             off += 1;
         }
         let wcode = (WIDTH_BITS >> (p * 2)) & 3;
-        write_com1_u64(&KEYS_PACKED[start..off], vals[p], (wcode as u8) << 3);
+        if let Some(k) = KEYS_PACKED.get(start..off) {
+            write_com1_u64(k, vals[p], (wcode as u8) << 3);
+        }
         off += 1;
         p += 1;
     }
@@ -241,8 +278,9 @@ pub fn publish_cpl3_fault_diag(
         let hhdm = crate::mm::mem_domain::hhdm_offset();
         let active_pml4 = crate::boot::arch_bringup::read_cr3_phys();
         if hhdm != 0 && active_pml4 != 0 {
-            let leaf = os_arch_x86_64::paging::lookup_leaf_pte_hhdm(hhdm, active_pml4, fault_cr2);
-            emit_hex_list("RESCUE_PT", b" 0x", &[active_pml4, leaf]);
+            let leaf =
+                crate::ipc::crash_xray::walk_leaf_pte_hhdm(hhdm, active_pml4, fault_cr2, false);
+            emit_hex_list_pfx("RESCUE_PT", &[active_pml4, leaf]);
         }
     }
 }

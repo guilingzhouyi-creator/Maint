@@ -384,3 +384,57 @@ pub fn verify_memcg_watermarks_policy_monotonic_and_overflow_safe() {
     assert!(wm_max.high_reclaim_pages <= wm_max.max_hard_pages);
     assert!(wm_max.max_hard_pages <= u64::MAX);
 }
+
+#[kani::proof]
+#[kani::unwind(4)]
+pub fn proof_proc_snapshot_identity_and_mem_ledger_roundtrip() {
+    use os_abi::diag_site::{
+        DiagSiteId, MemLedgerWire, TelemetryOriginId, pack_telem_aux_word, unpack_telem_aux_word,
+    };
+    use os_abi::proc_snapshot::ProcessSnapshotEntry;
+    use os_abi::service_identity::{CanonicalUnitId, UNIT_HEALTH_MASK};
+
+    let inst_gen: u32 = kani::any();
+    let parent_pid: u16 = kani::any();
+    let unit_raw: u8 = kani::any();
+    kani::assume(unit_raw <= 12);
+    let unit = CanonicalUnitId::from_u8(unit_raw);
+    let health_raw: u8 = kani::any();
+    let e = ProcessSnapshotEntry::EMPTY.with_identity(inst_gen, parent_pid, unit, health_raw);
+    assert_eq!(e.instance_gen(), inst_gen);
+    assert_eq!(e.parent_pid(), parent_pid);
+    assert_eq!(e.unit_id(), unit);
+    assert_eq!(e.health_flags(), health_raw & UNIT_HEALTH_MASK);
+    if unit_raw != 0 {
+        assert_eq!(e.cluster(), unit.cluster());
+    }
+
+    let tick: u32 = kani::any();
+    let origin_raw: u8 = kani::any();
+    kani::assume(origin_raw <= 9);
+    let drop_wm: u8 = kani::any();
+    let origin = TelemetryOriginId::from_u8(origin_raw);
+    let aux = pack_telem_aux_word(tick, origin, DiagSiteId::R0MemLedgerReap, drop_wm);
+    let (t2, o2, s2, d2) = unpack_telem_aux_word(aux);
+    assert_eq!(t2, tick);
+    assert_eq!(o2, origin);
+    assert_eq!(s2, DiagSiteId::R0MemLedgerReap);
+    assert_eq!(d2, drop_wm);
+
+    let ledger = MemLedgerWire {
+        used_pages: kani::any(),
+        free_pages: kani::any(),
+        quarantined_pages: kani::any(),
+        scrubbed_pages_lo: kani::any(),
+        slot_committed_pages: kani::any(),
+        slot_idx: kani::any(),
+        event_kind: kani::any(),
+        pid: kani::any(),
+        instance_gen: inst_gen,
+        tick_lo: tick,
+        origin,
+        site: DiagSiteId::R0MemLedgerSpawn,
+        leak_verdict: kani::any(),
+    };
+    assert_eq!(MemLedgerWire::unpack_words(ledger.pack_words()), ledger);
+}

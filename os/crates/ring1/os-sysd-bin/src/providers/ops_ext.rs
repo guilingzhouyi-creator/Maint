@@ -419,12 +419,15 @@ impl ExtendedQueryProvider<'_> {
             .find(|e| e.pid == pid)
             .ok_or(KernelErrorCode::ResourceNotFound)?;
         reset_kv_table(out, "PROCESS INSPECT");
+        let unit = p.unit_id();
         push_kv_text_packed(
             out,
             dom1(DOM_PROCMGR),
-            "name|ring|realm|state",
+            "unit|cluster|image|ring|realm|state",
             &[
                 p.name_str(),
+                p.cluster().label(),
+                unit.boot_image_name(),
                 p.ring_label(),
                 p.realm_label(),
                 p.state_enum().label(),
@@ -439,9 +442,11 @@ impl ExtendedQueryProvider<'_> {
         push_kv_u64_packed(
             out,
             dom1(DOM_SCHED),
-            "pid|domain_id|vtime_ticks|fault_count|slice_ticks|quantum_ticks",
+            "pid|instance_gen|parent_pid|domain_id|vtime_ticks|fault_count|slice_ticks|quantum_ticks",
             &[
                 u64::from(p.pid),
+                u64::from(p.instance_gen()),
+                u64::from(p.parent_pid()),
                 u64::from(p.domain_id),
                 p.vtime_ticks,
                 u64::from(p.fault_count),

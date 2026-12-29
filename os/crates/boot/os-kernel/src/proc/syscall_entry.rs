@@ -27,7 +27,6 @@ use crate::proc::cpl3_table::{
 use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
 
 #[cold]
-#[inline(never)]
 fn maybe_log_watchdog_rerender(st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
     if !st.logged_watchdog_ok && console_bridge::is_watchdog_rerender_acked() {
         st.logged_watchdog_ok = true;
@@ -119,7 +118,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             } else {
                 crate::drivers::vtd_blk::revoke_blk_owner_slot(
                     active,
-                    st.hot[active].root_table_phys,
+                    st.hot.get(active).map_or(0, |s| s.root_table_phys),
                 );
                 SYSD_WAKE_DAEMON_FAULT
             };
@@ -197,7 +196,10 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 let target_slot = (frame.rsi & 0xFFFF) as usize;
                 let expected_gen = (frame.rsi >> 16) as u32;
                 if st.is_system_daemon_slot(target_slot)
-                    && st.hot[target_slot].state == ProcessSlotState::Runnable
+                    && st
+                        .hot
+                        .get(target_slot)
+                        .is_some_and(|s| s.state == ProcessSlotState::Runnable)
                     && st.exit_latch.slot_generation(target_slot) == expected_gen
                 {
                     frame.rax = 0;
@@ -283,7 +285,11 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 st.voluntary_yields = st.voluntary_yields.wrapping_add(1);
                 let target = if is_drv && st.active_slot == SLOT_BLKDRV {
                     let owner = crate::drivers::vtd_blk::blk_owner_slot();
-                    if owner < MAX_CPL3_SLOTS && st.hot[owner].state == ProcessSlotState::Runnable {
+                    if st
+                        .hot
+                        .get(owner)
+                        .is_some_and(|s| s.state == ProcessSlotState::Runnable)
+                    {
                         owner
                     } else {
                         SLOT_SYSD
@@ -316,8 +322,8 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                         .union(WaitInterestMask::STORAGE_WATCH)
                         .union(WaitInterestMask::TIMER);
                     let (pushed, outcome) = wait_and_account(st, active, USER_WAIT, true);
-                    if active < MAX_CPL3_SLOTS {
-                        st.hot[active].slice_ticks = 0;
+                    if let Some(s) = st.hot.get_mut(active) {
+                        s.slice_ticks = 0;
                     }
                     if outcome.reason == WaitWakeReason::UpcallReady
                         || console_bridge::has_pending_ring1_work(true)

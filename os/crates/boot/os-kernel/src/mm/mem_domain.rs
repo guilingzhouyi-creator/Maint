@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use os_abi::arch_port::FrameId;
 use os_abi::constants::{DOMAIN_CONSOLE, DOMAIN_GOV, MEM_POOL_MIN_DOMAIN_QUOTA_PAGES};
 use os_abi::error::KernelErrorCode;
-use os_arch_x86_64::paging::zero_frame;
+use os_arch_x86_64::paging::zero_frame_ok;
 use os_tcb::mm::{
     KernelMemoryController, MAX_PHYS_ZONES, MemoryCompactionEngine, ZoneBitmapAccess,
     required_bitmap_pages,
@@ -79,7 +79,7 @@ fn acquire_mem_domain() -> &'static mut KernelMemoryDomainGlue {
 fn zero_frames_run(hhdm: u64, base: u64, count: usize) {
     let mut i = 0usize;
     while i < count {
-        let _ = zero_frame(hhdm, FrameId(base + ((i as u64) << 12)));
+        let _ = zero_frame_ok(hhdm, FrameId(base + ((i as u64) << 12)));
         i += 1;
     }
 }
@@ -133,12 +133,9 @@ pub fn init_kernel_memory_domains(hhdm: u64, zones: &UsableZoneTable, _total_usa
     }
 }
 
-/// Allocate `count` physically contiguous zeroed 4 KiB frames charged against `domain_id`.
+/// Allocate `count` physically contiguous zeroed 4 KiB frames charged against `domain_id` (`0` on failure).
 #[inline(never)]
-pub fn alloc_contiguous_zeroed_frames_for(
-    domain_id: u16,
-    count: usize,
-) -> Result<FrameId, KernelErrorCode> {
+pub fn alloc_contiguous_zeroed_frames_phys(domain_id: u16, count: usize) -> u64 {
     let state = acquire_mem_domain();
     let hhdm = state.hhdm_offset;
     let mut bm = HhdmZoneBitmap {
@@ -149,7 +146,7 @@ pub fn alloc_contiguous_zeroed_frames_for(
         .pool_mut()
         .alloc_contiguous_for(&mut bm, domain_id, count);
     let mut esc_detail = 0u32;
-    if let Ok(base) = res {
+    let phys = if let Ok(base) = res {
         let used = state.controller.pool().used_pages();
         if used > state.peak_pages {
             state.peak_pages = used;
@@ -161,7 +158,10 @@ pub fn alloc_contiguous_zeroed_frames_for(
             let vslot = state.controller.leak_detector().highest_ring2_slot_u8(crit);
             esc_detail = (2u32 + u32::from(crit)) | (u32::from(vslot) << 8);
         }
-    }
+        base.0
+    } else {
+        0
+    };
     MEM_DOMAIN_LOCK.store(false, Ordering::Release);
     if esc_detail != 0 {
         crate::ipc::portal_bridge::push_domain_upcall(
@@ -171,13 +171,24 @@ pub fn alloc_contiguous_zeroed_frames_for(
             esc_detail,
         );
     }
-    res
+    phys
+}
+
+/// Allocate one zeroed 4 KiB physical frame charged against `domain_id`'s Ring 0 quota in O(1) (`0` on failure).
+#[inline(never)]
+pub fn alloc_zeroed_frame_phys(domain_id: u16) -> u64 {
+    alloc_contiguous_zeroed_frames_phys(domain_id, 1)
 }
 
 /// Allocate one zeroed 4 KiB physical frame charged against `domain_id`'s Ring 0 quota in O(1).
 #[inline(never)]
 pub fn alloc_zeroed_frame_for(domain_id: u16) -> Result<FrameId, KernelErrorCode> {
-    alloc_contiguous_zeroed_frames_for(domain_id, 1)
+    let phys = alloc_zeroed_frame_phys(domain_id);
+    if phys != 0 {
+        Ok(FrameId(phys))
+    } else {
+        Err(KernelErrorCode::QuotaExceeded)
+    }
 }
 
 /// Zero-scrub a 4 KiB physical frame BEFORE releasing it to the pool; quarantine on scrub failure.
@@ -186,7 +197,7 @@ pub fn alloc_zeroed_frame_for(domain_id: u16) -> Result<FrameId, KernelErrorCode
 pub fn free_and_scrub_frame_for(domain_id: u16, frame: FrameId) -> bool {
     let state = acquire_mem_domain();
     let hhdm = state.hhdm_offset;
-    let released = if zero_frame(hhdm, frame).is_ok() {
+    let released = if zero_frame_ok(hhdm, frame) {
         let mut bm = HhdmZoneBitmap {
             bitmap_va: &state.bitmap_va,
         };
@@ -223,18 +234,81 @@ pub fn record_compaction_pass(folded: u32) {
     MEM_DOMAIN_LOCK.store(false, Ordering::Release);
 }
 
-/// Track Ring 2 slot lifecycle inside `KernelMemoryController::leak_detector`
-/// (`packed_meta == 0` clears the slot; otherwise `pid | (realm << 16) | (gen_id << 32)` arms tracking).
+/// Unified Ring 0 physical memory pool & leak-detector accounting (`0 B .data`, `.bss`-hosted).
+/// `kind` packed in byte 1 of `slot_kind_realm_pid`: `0` = periodic leak sample, `1` = Spawn, `2` = Reap.
 #[cold]
-pub fn track_slot_lifecycle(slot_idx: usize, packed_meta: u64, pages: u32) {
+#[inline(never)]
+pub fn on_slot_mem_transition(
+    slot_kind_realm_pid: u64,
+    pages: u32,
+    gen_id: u32,
+    tick_lo: u32,
+) -> u8 {
+    let slot_idx = (slot_kind_realm_pid & 0xFF) as usize;
+    let kind = ((slot_kind_realm_pid >> 8) & 0xFF) as u8;
+    let pid = ((slot_kind_realm_pid >> 16) & 0xFFFF) as u16;
+
+    let is_sample = kind == 4;
     let state = acquire_mem_domain();
-    state.controller.leak_detector_mut().track_slot_raw(
-        slot_idx,
-        packed_meta,
-        pages,
-        os_abi::constants::DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES,
-    );
+    let ld = state.controller.leak_detector_mut();
+    let verdict = if is_sample {
+        ld.observe_sample(slot_idx, pages, 0) as u8
+    } else {
+        let meta = if kind == 1 {
+            ((slot_kind_realm_pid >> 16) & 0x00FF_FFFF) | (u64::from(gen_id) << 32)
+        } else {
+            0
+        };
+        ld.track_slot_raw(
+            slot_idx,
+            meta,
+            pages,
+            os_abi::constants::DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES,
+        );
+        0
+    };
+    let total_pages = state.controller.pool().total_pages();
+    let used_pages = state.controller.pool().used_pages();
+    let quar_pages = state.controller.pool().quarantined_pages();
+    let scrub_pages = state.scrubbed_pages;
     MEM_DOMAIN_LOCK.store(false, Ordering::Release);
+
+    if !is_sample || verdict >= 2 {
+        // DiagSiteId codes: R0MemLeakSuspected=0x0101, Quarantine=0x0102, Spawn=0x0103, Reap=0x0104.
+        let site: u64 = 0x0100
+            | u64::from(if is_sample {
+                verdict.wrapping_sub(1)
+            } else {
+                2u8.wrapping_add(kind)
+            });
+        let w0 = u64::from(used_pages) | (u64::from(total_pages.saturating_sub(used_pages)) << 32);
+        let w1 = u64::from(quar_pages as u16)
+            | (u64::from(scrub_pages as u16) << 16)
+            | (u64::from(pages) << 32);
+        let words = [
+            w0,
+            w1,
+            u64::from(slot_kind_realm_pid as u32) | (u64::from(gen_id) << 32),
+            u64::from(tick_lo) | (site << 40) | (u64::from(verdict) << 56),
+        ];
+        crate::ipc::rescue_io::emit_telem_words(true, &words);
+        if is_sample {
+            crate::ipc::portal_bridge::push_domain_upcall(
+                os_abi::upcall_abi::KernelUpcallKind::MemoryPressure,
+                u32::from(DOMAIN_CONSOLE),
+                pid,
+                u32::from(verdict) | ((slot_idx as u32) << 8),
+            );
+        }
+    }
+    if !is_sample {
+        crate::ipc::portal_bridge::record_mem_event(if kind == 1 {
+            os_abi::mem_monitor::KernelMemEventKind::Spawn
+        } else {
+            os_abi::mem_monitor::KernelMemEventKind::Reap
+        });
+    }
+    verdict
 }
 
 /// Live physical frame usage (`in_use_dynamic_pages`) for Domain A fast status.

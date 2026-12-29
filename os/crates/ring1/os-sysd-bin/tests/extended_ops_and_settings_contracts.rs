@@ -350,7 +350,7 @@ fn driver_cluster_ops_dev_inspect_input_display_proc_and_sched_policy() {
     );
     assert!(ok);
     assert_eq!(
-        kv_find(&ptbl, "name").and_then(IdlCell::as_text),
+        kv_find(&ptbl, "unit").and_then(IdlCell::as_text),
         Some("console")
     );
 
