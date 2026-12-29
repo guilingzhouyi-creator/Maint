@@ -38,6 +38,16 @@ pub struct PrAgentDigest {
     pub head_sha: String,
     pub verdict: String,
     pub risk_level: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub track: String,
+    #[serde(default)]
+    pub is_cross_zone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_checks: Vec<String>,
+    #[serde(default)]
+    pub receipt_required: bool,
     pub size_label: String,
     pub files_changed: usize,
     pub churn_lines: usize,
@@ -182,12 +192,32 @@ pub fn build_pr_digest(input: &PrDigestInput<'_>) -> PrAgentDigest {
     }
 
     let harm_stop = has_harm_stop(input.harm_signals);
+    let path_signals = crate::review::detect_path_risk_signals(input.touched_files);
+    let header_parsed = split_conventional_header(input.pr_title.trim());
+    let has_breaking = header_parsed.is_some_and(|(_, _, bang, _)| bang);
+    let track = crate::git_merge_pr_policy::classify_pr_track(&path_signals, has_breaking);
+    let required_checks =
+        crate::git_merge_pr_policy::required_checks_for_track(track, &path_signals);
+    let receipt_required = crate::git_merge_pr_policy::is_receipt_required(track, &path_signals);
+    let lang_label =
+        crate::git_merge_pr_policy::detect_prose_language(input.pr_title, "").map(str::to_owned);
+
     let mut labels = BTreeSet::new();
     labels.insert(input.report.size_label.clone());
-    if input.report.security_boundary_hit {
+    labels.insert(track.to_owned());
+    if let Some(ref lang) = lang_label {
+        labels.insert(lang.clone());
+    }
+    if path_signals.touches_os {
+        labels.insert("area: os".to_owned());
+    }
+    if path_signals.touches_governance_kernel || input.report.ssot_touched {
+        labels.insert("domain: governance".to_owned());
+    }
+    if input.report.security_boundary_hit || path_signals.security_boundary {
         labels.insert("security-boundary".to_owned());
     }
-    if input.report.gate_touched {
+    if input.report.gate_touched || path_signals.governance_tooling {
         labels.insert("gate-touched".to_owned());
     }
     if input.report.added_unsafe > 0 {
@@ -197,7 +227,7 @@ pub fn build_pr_digest(input: &PrDigestInput<'_>) -> PrAgentDigest {
     if harm_stop {
         labels.insert("harm-stop".to_owned());
     }
-    if let Some((kind, _, bang, _)) = split_conventional_header(input.pr_title.trim()) {
+    if let Some((kind, _, bang, _)) = header_parsed {
         match kind {
             "feat" => {
                 labels.insert("enhancement".to_owned());
@@ -237,6 +267,8 @@ pub fn build_pr_digest(input: &PrDigestInput<'_>) -> PrAgentDigest {
 
     let verdict = if !input.report.ok || !input.failed_gates.is_empty() {
         "BLOCKED"
+    } else if path_signals.is_cross_zone {
+        "CROSS_ZONE_BLOCKED"
     } else if harm_stop {
         "HARM_STOP"
     } else {
@@ -245,12 +277,22 @@ pub fn build_pr_digest(input: &PrDigestInput<'_>) -> PrAgentDigest {
 
     let short_head = &input.head_sha[..input.head_sha.len().min(8)];
     let recommended_next_command = match (verdict, input.pr) {
+        ("MERGE_READY", Some(n)) if receipt_required => {
+            format!(
+                "maint-dev git merge-pr --pr {n} --match-head {short_head} --auto-receipt --dry-run"
+            )
+        }
         ("MERGE_READY", Some(n)) => {
             format!("maint-dev git merge-pr --pr {n} --match-head {short_head} --dry-run")
         }
+        ("CROSS_ZONE_BLOCKED", Some(n)) => {
+            format!(
+                "split os/ and host crates/ into separate PRs (or add label `allow-cross-zone` + justification on PR #{n})"
+            )
+        }
         ("HARM_STOP", Some(n)) => {
             format!(
-                "maint-dev git merge-pr --pr {n} --match-head {short_head} --harm-cleared --dry-run"
+                "maint-dev git merge-pr --pr {n} --match-head {short_head} --harm-cleared --auto-receipt --dry-run"
             )
         }
         _ => "maint-dev review --base origin/main --harm-first --format json".to_owned(),
@@ -263,6 +305,11 @@ pub fn build_pr_digest(input: &PrDigestInput<'_>) -> PrAgentDigest {
         head_sha: input.head_sha.to_owned(),
         verdict: verdict.to_owned(),
         risk_level: risk_level.to_owned(),
+        track: track.to_owned(),
+        is_cross_zone: path_signals.is_cross_zone,
+        lang_label,
+        required_checks,
+        receipt_required,
         size_label: input.report.size_label.clone(),
         files_changed: input.report.files_changed,
         churn_lines: input.report.churn_lines,

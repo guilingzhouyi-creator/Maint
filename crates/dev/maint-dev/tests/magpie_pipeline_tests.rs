@@ -156,6 +156,10 @@ fn git_merge_pr_enforces_head_sha_cancelled_harm_and_co_authored_trailers() {
         checks_pending: 0,
         checks_cancelled: 0,
         has_harm_stop_label: false,
+        has_allow_cross_zone_label: false,
+        changed_files: vec!["crates/dev/maint-dev/src/release_verify.rs".to_owned()],
+        check_conclusions: std::collections::BTreeMap::new(),
+        unresolved_threads: 0,
     };
     assert!(evaluate_merge_pr_snapshot(&snap, "abcdef12", false).is_empty());
 

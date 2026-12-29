@@ -54,6 +54,7 @@ jobs:
               $norm -like '*.md' -or
               $norm -eq '.github/PULL_REQUEST_TEMPLATE.md' -or
               $norm -like '.github/ISSUE_TEMPLATE/*' -or
+              $norm -like '.github/PULL_REQUEST_TEMPLATE/*' -or
               $norm -eq '.github/CODEOWNERS' -or
               $norm -eq '.github/labels.yml' -or
               $norm -eq '.github/labeler.yml' -or

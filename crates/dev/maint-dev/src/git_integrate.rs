@@ -30,6 +30,10 @@ pub const MAX_LOCAL_CRATES: usize = 2;
 #[serde(rename_all = "camelCase")]
 pub struct RouteDecision {
     pub route: String,
+    pub track: String,
+    pub is_cross_zone: bool,
+    pub required_checks: Vec<String>,
+    pub receipt_required: bool,
     pub ok_for_local_main: bool,
     pub base_ref: String,
     pub head_ref: String,
@@ -154,7 +158,12 @@ pub fn classify_change_route(
         .into());
     }
 
-    let numstat = git_stdout_trim_in(repo_root, &["diff", "--numstat", base, head])?;
+    // Use merge-base so stale local `main` / `origin/main` divergence does not inflate changed files.
+    let diff_base = git_stdout_trim_in(repo_root, &["merge-base", base, head])
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| base.to_owned());
+    let numstat = git_stdout_trim_in(repo_root, &["diff", "--numstat", &diff_base, head])?;
     let mut files: Vec<String> = Vec::new();
     let mut insertions = 0usize;
     let mut deletions = 0usize;
@@ -194,15 +203,25 @@ pub fn classify_change_route(
     if signals.baseline_json {
         risk_triggers.push("benches/baseline.json".to_owned());
     }
-    if signals.cargo_lock && cargo_lock_has_dependency_change(repo_root, base, head) {
+    let has_breaking = has_breaking_commit_in_range(repo_root, &diff_base, head);
+    if signals.cargo_lock && cargo_lock_has_dependency_change(repo_root, &diff_base, head) {
         risk_triggers.push("cargo-lock-deps".to_owned());
     }
     if signals.os_or_fuzz {
         risk_triggers.push("os-or-fuzz".to_owned());
     }
-    if has_breaking_commit_in_range(repo_root, base, head) {
+    if signals.is_cross_zone {
+        risk_triggers.push("cross-zone-mix".to_owned());
+    }
+    if signals.touches_governance_kernel {
+        risk_triggers.push("governance-kernel".to_owned());
+    }
+    if has_breaking {
         risk_triggers.push("breaking".to_owned());
     }
+    let track = crate::git_merge_pr_policy::classify_pr_track(&signals, has_breaking).to_owned();
+    let required_checks = crate::git_merge_pr_policy::required_checks_for_track(&track, &signals);
+    let receipt_required = crate::git_merge_pr_policy::is_receipt_required(&track, &signals);
 
     if files.len() > MAX_LOCAL_FILES {
         reasons.push(format!(
@@ -242,6 +261,10 @@ pub fn classify_change_route(
 
     Ok(RouteDecision {
         route: route.to_owned(),
+        track,
+        is_cross_zone: signals.is_cross_zone,
+        required_checks,
+        receipt_required,
         ok_for_local_main,
         base_ref: base.to_owned(),
         head_ref: head.to_owned(),

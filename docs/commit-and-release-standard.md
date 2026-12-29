@@ -53,7 +53,17 @@ Both tracks run the **exact same** specification, preflight, review, and changel
 | Track | Eligibility | Command |
 | :--- | :--- | :--- |
 | **Local `main` Squash (`local_main`)** | `<= 5` files, `<= 250` churn lines (`add + del`), `<= 2` Rust crates, and **zero** high-risk triggers | `maint-dev git integrate --from <BRANCH> --message-file <MSG> --dry-run` (then `--approve`; add `--push --approve` to publish) |
-| **Pull Request (`pull_request`)** | Any threshold exceeded **or** touches `security_boundary`, `ssot`, `gate-touched` (`.github/`, `.githooks/`, `.ast-grep/`, `compat/`, `review`, `commit_spec/`, `git_integrate.rs`, `release_tag.rs`, `justfile`, `clippy.toml`, `rustfmt.toml`), `benches/baseline.json`, `Cargo.lock` dependency changes, `os/`, `fuzz/`, or breaking changes (`!`) | `gh pr create --base main --head <BRANCH> --title "<type>(<scope>): <subject>" --body-file <PR_BODY.md>` |
+| **Pull Request (`pull_request`)** | Any threshold exceeded **or** touches `security_boundary` (incl. `maint-governance*`, `maint-protocol`, `governance_port.rs`), `ssot`, `gate-touched` (`.github/`, `.githooks/`, `.ast-grep/`, `compat/`, `review`, `commit_spec/`, `git_integrate.rs`, `git_merge_pr*`, `release_tag.rs`, `justfile`, `clippy.toml`, `rustfmt.toml`), `benches/baseline.json`, `Cargo.lock` dependency changes, `os/`, `fuzz/`, or breaking changes (`!`) | `gh pr create --base main --head <BRANCH> --title "<type>(<scope>): <subject>" --body-file <PR_BODY.md>` |
+
+### Four-Track PR Routing & Cross-Zone Quarantine
+
+| Track | Scope | Required Checks (`SUCCESS`, never `SKIPPED`) | Review Receipt | Host `vX.Y.Z`? |
+| :--- | :--- | :--- | :--- | :--- |
+| `local_main` | Host micro-change (`<=5` files, `<=250` lines, `<=2` crates, zero high-risk, zero `os/`) | `commit_spec` + `preflight` + `review` | N/A | Yes |
+| `track: host` | Host `maint-*` / `maintd-*` / docs (zero `os/`, zero gov/gate) | `Format, Multi-Feature Clippy & Tests`, `Analyze Rust Workspace`, `Conventional PR Title Gate`, `Compat & Architecture Isolation SARIF Review`, `Repo Neutrality, UTF-8 & Commit Lint` | Optional | Yes |
+| `track: os` | Independent `os/**` workspace only | `Bare-Metal Targets, Clippy, Tests & os-gates`, `Conventional PR Title Gate`, `Repo Neutrality, UTF-8 & Commit Lint` | Optional | **No** |
+| `track: gov` | Governance kernel, `security-boundary`, `gate-touched`, `baseline.json`, `Cargo.lock`, `!` | All `track: host` + `Trusted Base-Branch Gate & Semantic Anti-Gaming Audit`, `GitHub Actions Security Lint (zizmor)`, `Fast Format, Machete, Typos & Actionlint` (+ `Cargo.lock` audits if changed) | **Mandatory** (`--auto-receipt` or `--review-note`) | Only if host runtime touched |
+| `track: mixed` | Both `os/**` and host `crates/**` | **Hard-blocked (`E_CROSS_ZONE_MIX`)** unless labeled `allow-cross-zone` with `Cross-Zone Justification: <reason>` | **Mandatory** | If host runtime touched |
 
 Check classification before integrating or opening a PR:
 
@@ -64,11 +74,11 @@ maint-dev git route --base main --head HEAD --format json
 GitHub `main` enforces **Squash-Only** merges with `PR_TITLE` + `PR_BODY`, keeping history linear and fully audited. Prefer head-SHA-locked merges so pushes made after review never slip in unverified:
 
 ```powershell
-# Read-only pre-merge gate check (verifies OPEN, non-draft, exact head SHA, green CI, zero cancelled, harm-stop clearance, Co-authored-by)
-maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --dry-run
+# Read-only AI-Agent pre-merge contract check (structured blockers + nextAction + receiptPreview)
+maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --auto-receipt --agent-actor <AGENT> --dry-run --format json
 
-# Post optional Review Receipt comment and squash-merge locked to exact reviewed SHA
-maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --review-note <RECEIPT.md> --approve
+# Post SHA-locked Review Receipt (maint.review_receipt.v1) and squash-merge locked to exact reviewed SHA
+maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --auto-receipt --agent-actor <AGENT> --approve --format json
 ```
 
 Bare `gh pr merge` calls without `--match-head-commit` are prohibited for automated agents.

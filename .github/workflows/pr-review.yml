@@ -353,13 +353,48 @@ jobs:
             if (!nameSet.has('CHANGELOG.md') && nameSet.has('CHANGELOG.zh-CN.md')) {
               warnings.push('Updated `CHANGELOG.zh-CN.md` without matching `CHANGELOG.md` (`maint-dev changelog lint` enforces bilingual parity).');
             }
-            if (names.some(f => f.startsWith('crates/platform/maint-win32/') || f.startsWith('crates/experimental/') || f.includes('uac_worker') || f.endsWith('rules.rs') || f.endsWith('prefix_trie.rs'))) {
+            if (names.some(f => f.startsWith('crates/core/maint-governance-core/') || f.startsWith('crates/domain/maint-governance/') || f.startsWith('crates/domain/maint-protocol/') || f === 'crates/core/maint-primitives/src/governance_port.rs' || f.startsWith('crates/platform/maint-win32/') || f.includes('uac_worker') || f.endsWith('rules.rs') || f.endsWith('prefix_trie.rs'))) {
               labelsToAdd.add('security-boundary');
+            }
+            if (names.some(f => f.startsWith('crates/core/maint-governance-core/') || f.startsWith('crates/domain/maint-governance/') || f.endsWith('audit/rules.rs') || f.includes('config/governance'))) {
+              labelsToAdd.add('domain: governance');
+            }
+            const touchesOs = names.some(f => f.startsWith('os/'));
+            const touchesHostCrates = names.some(f =>
+              f.startsWith('crates/core/') || f.startsWith('crates/domain/') ||
+              f.startsWith('crates/platform/') || f.startsWith('crates/engine/') || f.startsWith('crates/apps/')
+            );
+            const isCrossZone = touchesOs && touchesHostCrates;
+            const hasAllowCrossZone = (pr.labels || []).some(l => l.name === 'allow-cross-zone');
+            const isGateTouched = names.some(f =>
+              f === '.github/CODEOWNERS' || f.startsWith('.github/workflows/') || f.startsWith('.ast-grep/') ||
+              f.startsWith('crates/dev/maint-formal-proofs/') || f.startsWith('crates/dev/maint-dev/src/compat/') ||
+              f.startsWith('crates/dev/maint-dev/src/commit_spec/') || f.startsWith('crates/dev/maint-dev/src/review') ||
+              f === 'crates/dev/maint-dev/src/git_integrate.rs' || f.startsWith('crates/dev/maint-dev/src/git_merge_pr') ||
+              f === 'crates/dev/maint-dev/src/release_tag.rs'
+            );
+            const trackLabel = isCrossZone
+              ? 'track: mixed'
+              : touchesOs
+                ? 'track: os'
+                : (isGateTouched || labelsToAdd.has('security-boundary') || labelsToAdd.has('domain: governance') || names.some(f => f === 'benches/baseline.json' || f === 'Cargo.lock'))
+                  ? 'track: gov'
+                  : 'track: host';
+            labelsToAdd.add(trackLabel);
+            if (touchesOs) labelsToAdd.add('area: os');
+            if (isCrossZone) {
+              if (!hasAllowCrossZone) {
+                core.setFailed('Cross-zone PR mixes `os/` and host `crates/` without `allow-cross-zone` label. Split into separate OS and Host PRs.');
+                warnings.push('**Cross-Zone Quarantine (`E_CROSS_ZONE_MIX`)**: PR touches both `os/` and host `crates/`. Split into separate PRs or apply `allow-cross-zone` with `Cross-Zone Justification:`.');
+              } else if (!/^Cross-Zone Justification:\s*\S.{9,}/m.test(String(pr.body || ''))) {
+                core.setFailed('Cross-zone PR carries `allow-cross-zone` but lacks `Cross-Zone Justification: <reason>` in PR body.');
+                warnings.push('**Cross-Zone Exemption Incomplete**: add `Cross-Zone Justification: <reason + dual rollback plan>` to PR body.');
+              }
             }
             if (names.some(f => f.startsWith('.github/') || f.startsWith('.githooks/') || f === 'justfile' || f === 'clippy.toml' || f === 'rustfmt.toml' || f === '.editorconfig')) {
               labelsToAdd.add('area: ci');
             }
-            if (names.some(f => f === '.github/CODEOWNERS' || f.startsWith('.github/workflows/') || f.startsWith('.ast-grep/') || f.startsWith('crates/dev/maint-formal-proofs/') || f.startsWith('crates/dev/maint-dev/src/compat/') || f.startsWith('crates/dev/maint-dev/src/review'))) {
+            if (isGateTouched) {
               labelsToAdd.add('gate-touched');
               notes.push('PR modifies gate/proof/CODEOWNERS definitions (`gate-touched`): Trusted Base-Branch Gate Overlay and anti-gaming checks apply.');
             }
@@ -422,7 +457,7 @@ jobs:
               try {
                 const existingLabels = (pr.labels || []).map(l => l.name);
                 for (const cur of existingLabels) {
-                  if (cur.startsWith('size/') && cur !== sizeLabel) {
+                  if ((cur.startsWith('size/') && cur !== sizeLabel) || (cur.startsWith('track:') && cur !== trackLabel)) {
                     await github.rest.issues.removeLabel({ owner, repo, issue_number: pull_number, name: cur });
                   }
                 }

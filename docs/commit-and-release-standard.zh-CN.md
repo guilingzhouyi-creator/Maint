@@ -49,7 +49,17 @@ Verification: <实测命令> (PASS)
 | 轨道 | 准入条件 | 标准命令 |
 | :--- | :--- | :--- |
 | **本地 `main` 合入（`local_main`）** | 文件数 `<= 5`、净变更行数（`add + del`）`<= 250`、涉及 Rust crate `<= 2`，且**未触及**任何高危边界 | `maint-dev git integrate --from <BRANCH> --message-file <MSG> --dry-run`（确认后改用 `--approve`；需联动推送则显式附加 `--push --approve`） |
-| **Pull Request（`pull_request`）** | 任一阈值超限，或触及 `security_boundary`、`ssot`、`gate-touched`（`.github/`、`.githooks/`、`.ast-grep/`、`compat/`、`review`、`commit_spec/`、`git_integrate.rs`、`release_tag.rs`、`justfile`、`clippy.toml`、`rustfmt.toml`）、`benches/baseline.json`、`Cargo.lock` 依赖变更、`os/`、`fuzz/` 或破坏性变更（`!`） | `gh pr create --base main --head <BRANCH> --title "<type>(<scope>): <subject>" --body-file <PR_BODY.md>` |
+| **Pull Request（`pull_request`）** | 任一阈值超限，或触及 `security_boundary`（含 `maint-governance*`、`maint-protocol`、`governance_port.rs`）、`ssot`、`gate-touched`（`.github/`、`.githooks/`、`.ast-grep/`、`compat/`、`review`、`commit_spec/`、`git_integrate.rs`、`git_merge_pr*`、`release_tag.rs`、`justfile`、`clippy.toml`、`rustfmt.toml`）、`benches/baseline.json`、`Cargo.lock` 依赖变更、`os/`、`fuzz/` 或破坏性变更（`!`） | `gh pr create --base main --head <BRANCH> --title "<type>(<scope>): <subject>" --body-file <PR_BODY.md>` |
+
+### 四轨道分区与跨区硬隔离
+
+| 轨道 | 适用范围 | 必过检查（须为 `SUCCESS`，禁 `SKIPPED`） | Review Receipt | 触发宿主 `vX.Y.Z`？ |
+| :--- | :--- | :--- | :--- | :--- |
+| `local_main` | 宿主微改（`<=5` 文件、`<=250` 行、`<=2` crate、零高危、零 `os/`） | `commit_spec` + `preflight` + `review` | 否 | 是 |
+| `track: host` | 宿主 `maint-*` / `maintd-*` / 文档（零 `os/`、零治理/门禁） | `Format, Multi-Feature Clippy & Tests`、`Analyze Rust Workspace`、`Conventional PR Title Gate`、`Compat & Architecture Isolation SARIF Review`、`Repo Neutrality, UTF-8 & Commit Lint` | 可选 | 是 |
+| `track: os` | 独立 `os/**` 工作区 | `Bare-Metal Targets, Clippy, Tests & os-gates`、`Conventional PR Title Gate`、`Repo Neutrality, UTF-8 & Commit Lint` | 可选 | **否** |
+| `track: gov` | 治理内核、`security-boundary`、`gate-touched`、`baseline.json`、`Cargo.lock`、`!` | 全套 `track: host` + `Trusted Base-Branch Gate & Semantic Anti-Gaming Audit`、`GitHub Actions Security Lint (zizmor)`、`Fast Format, Machete, Typos & Actionlint`（改依赖时另加 `Cargo.lock` 两项审计） | **必填**（`--auto-receipt` 或 `--review-note`） | 仅涉宿主运行时 |
+| `track: mixed` | 同时改动 `os/**` 与宿主 `crates/**` | **默认硬阻断（`E_CROSS_ZONE_MIX`）**；仅限加 `allow-cross-zone` 标签并附 `Cross-Zone Justification:` 豁免 | **必填** | 若涉宿主运行时 |
 
 合入或提 PR 前先做自动分类：
 
@@ -60,11 +70,11 @@ maint-dev git route --base main --head HEAD --format json
 远端 `main` 采用 **Squash-Only** 合并策略（使用 `PR_TITLE` + `PR_BODY`），保持主干线性且每条提交可溯源审计。合入须绑定已审查的精确 Head SHA，防止审查后新增未验证提交被一并合入：
 
 ```powershell
-# 只读合入前校验（验证 OPEN、非 Draft、精确 Head SHA、CI 全绿、零 cancelled、harm-stop 放行与 Co-authored-by）
-maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --dry-run
+# 只读 AI Agent 合入契约校验（返回结构化 blockers、nextAction 与 receiptPreview）
+maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --auto-receipt --agent-actor <AGENT> --dry-run --format json
 
-# 可选粘贴 Review Receipt 并按精确 Head SHA 执行 Squash 合入
-maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --review-note <RECEIPT.md> --approve
+# 自动发布 SHA-locked Review Receipt（maint.review_receipt.v1）并按精确 Head SHA 执行 Squash 合入
+maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --auto-receipt --agent-actor <AGENT> --approve --format json
 ```
 
 自动化 Agent 严禁裸跑不带 `--match-head-commit` 的 `gh pr merge`。
