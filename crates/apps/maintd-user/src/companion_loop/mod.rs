@@ -224,6 +224,51 @@ pub fn tick_companions(
             }
         }
 
+        if all_ready {
+            slot.start_verify_deadline_sec = None;
+        } else if let Some(deadline) = slot.start_verify_deadline_sec
+            && now_sec >= deadline
+            && !slot.managed.in_flight
+            && !live.paused
+        {
+            slot.start_verify_deadline_sec = None;
+            let seed = now_sec ^ (spec_fp & 0xFFFF_FFFF);
+            slot.managed
+                .circuit
+                .record_failure(&spec.circuit_breaker, now_sec, seed);
+            slot.managed.last_error = Some(
+                "start_unready: rc=0 but readiness not reached within startup_grace_sec".to_owned(),
+            );
+            emit_companion_log(
+                ctx,
+                spec,
+                LogLevel::Warn,
+                "companion_start_unready",
+                &format!(
+                    "companion={} op=start_unready failures={} cooldown_rem={}s (rc=0 but readiness probes still down)",
+                    spec.id,
+                    slot.managed.circuit.consecutive_failures,
+                    slot.managed.circuit.remaining_cooldown_sec(now_sec)
+                ),
+            );
+            if slot.managed.circuit.state == CircuitStateKind::Open {
+                slot.managed.phase = LifecyclePhase::CircuitOpen;
+                emit_companion_log(
+                    ctx,
+                    spec,
+                    LogLevel::Warn,
+                    "companion_circuit_open",
+                    &format!(
+                        "companion={} circuit_open failures={} cooldown_rem={}s",
+                        spec.id,
+                        slot.managed.circuit.consecutive_failures,
+                        slot.managed.circuit.remaining_cooldown_sec(now_sec)
+                    ),
+                );
+            }
+            *state_changed = true;
+        }
+
         let prev_phase = slot.managed.phase;
         let (reconcile_act, _) = slot.managed.evaluate_step(ReconcileStepInput {
             enabled: spec.enabled,

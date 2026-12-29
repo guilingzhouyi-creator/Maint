@@ -1,5 +1,6 @@
 mod health_probe;
 mod liveness;
+pub mod stderr_diag;
 mod watch_spawn;
 
 pub use health_probe::{
@@ -9,6 +10,10 @@ pub use health_probe::{
 pub use liveness::{
     CompanionLiveProbe, CompanionLivenessLive, check_pause_flag_active, check_pause_flag_active_at,
     evaluate_liveness_response, probe_companion_liveness_check,
+};
+pub use stderr_diag::{
+    CompanionExecOutcome, MAX_COMPANION_STDERR_TAIL_BYTES, check_readiness_ports_excluded,
+    format_excluded_port_warnings, format_stderr_tail_redacted, push_bounded_tail,
 };
 pub use watch_spawn::{
     CompanionSpawnEnv, ProcessAliasSyncItem, WatchTreeSnapshot, ensure_process_aliases,

@@ -4,8 +4,11 @@ use maint_core::config::{CompanionSupervisorSpec, OutPaths, Policy};
 use maint_core::network_stacks::{NetworkStacksDoc, resolve_companion_network_env};
 use maint_core::third_party::{load_third_party_extensions, merge_user_extensions_into_policy};
 use maint_win32::{
-    CompanionProbeContext, CompanionSpawnEnv, NamedMutex, ensure_process_aliases,
-    exec_companion_command_with_env, probe_companion_health_in,
+    CompanionExecOpts, CompanionProbeContext, CompanionSpawnEnv, NamedMutex,
+    check_readiness_ports_excluded, ensure_process_aliases,
+    exec_companion_command_isolated_with_stderr, exec_companion_command_with_env,
+    format_excluded_port_warnings, probe_companion_health_in,
+    write_third_party_component_log_file_only,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -112,14 +115,42 @@ pub(super) fn sync_one(spec: &CompanionSupervisorSpec, opts: &SyncOneOpts<'_>) -
             };
         }
         let spawn_env = resolve_spawn_ctx_for_spec(spec, opts.upstream_port, opts.stacks, false);
-        return match exec_companion_command_with_env(
-            &spec.start_command,
-            &spec.start_arguments,
-            &spec.working_dir,
-            &spawn_env,
-        ) {
-            Ok(code) => {
+        return match exec_companion_command_isolated_with_stderr(&CompanionExecOpts {
+            raw_cmd: &spec.start_command,
+            raw_args: &spec.start_arguments,
+            raw_work_dir: &spec.working_dir,
+            env_cfg: &spawn_env,
+            isolation: &spec.isolation,
+            stop_on_daemon_exit: spec.stop_on_daemon_exit,
+            job_name: None,
+            cancel_flag: None,
+        }) {
+            Ok(out) => {
+                let code = out.exit_code;
                 let after = probe_companion_health_in(None, spec, Some(opts.out_dir));
+                let err_msg = (code != 0).then(|| {
+                    let mut msg = format!("start command exited with code {code}");
+                    if let Some(ref tail) = out.stderr_tail {
+                        let comp = spec.resolved_log_component();
+                        let stem = spec.resolved_log_file_stem();
+                        write_third_party_component_log_file_only(
+                            opts.out_dir,
+                            opts.out_dir,
+                            &stem,
+                            &comp,
+                            "WARN",
+                            &format!("companion={} op=start rc={code} stderr={tail}", spec.id),
+                        );
+                        msg.push_str(&format!("; stderr={tail}"));
+                    }
+                    let port_warns = format_excluded_port_warnings(
+                        &check_readiness_ports_excluded(&spec.readiness_ports),
+                    );
+                    if !port_warns.is_empty() {
+                        msg.push_str(&format!("; {}", port_warns.join("; ")));
+                    }
+                    msg
+                });
                 CompanionSyncRow {
                     id: spec.id.clone(),
                     outcome: if code == 0 {
@@ -128,17 +159,26 @@ pub(super) fn sync_one(spec: &CompanionSupervisorSpec, opts: &SyncOneOpts<'_>) -
                         "start_failed".to_owned()
                     },
                     exit_code: Some(code),
-                    error: (code != 0).then(|| format!("start command exited with code {code}")),
+                    error: err_msg,
                     probe: after,
                 }
             }
-            Err(e) => CompanionSyncRow {
-                id: spec.id.clone(),
-                outcome: "start_error".to_owned(),
-                exit_code: None,
-                error: Some(e.to_string()),
-                probe,
-            },
+            Err(e) => {
+                let mut msg = e.to_string();
+                let port_warns = format_excluded_port_warnings(&check_readiness_ports_excluded(
+                    &spec.readiness_ports,
+                ));
+                if !port_warns.is_empty() {
+                    msg.push_str(&format!("; {}", port_warns.join("; ")));
+                }
+                CompanionSyncRow {
+                    id: spec.id.clone(),
+                    outcome: "start_error".to_owned(),
+                    exit_code: None,
+                    error: Some(msg),
+                    probe,
+                }
+            }
         };
     }
 

@@ -63,11 +63,13 @@ pub mod wmi_storage;
 pub mod wof;
 
 pub use companion::{
-    CompanionLiveProbe, CompanionLivenessLive, CompanionProbeContext, CompanionSpawnEnv,
-    ProcessAliasSyncItem, WatchTreeSnapshot, Win32ProbeRunner, ensure_process_aliases,
+    CompanionExecOutcome, CompanionLiveProbe, CompanionLivenessLive, CompanionProbeContext,
+    CompanionSpawnEnv, MAX_COMPANION_STDERR_TAIL_BYTES, ProcessAliasSyncItem, WatchTreeSnapshot,
+    Win32ProbeRunner, check_readiness_ports_excluded, ensure_process_aliases,
     evaluate_liveness_response, exec_companion_command, exec_companion_command_with_env,
-    probe_companion_health_in, probe_companion_health_with_liveness_in,
-    probe_companion_liveness_check, snapshot_watch_tree, split_cli_args, validate_json_watch_files,
+    format_excluded_port_warnings, format_stderr_tail_redacted, probe_companion_health_in,
+    probe_companion_health_with_liveness_in, probe_companion_liveness_check, push_bounded_tail,
+    snapshot_watch_tree, split_cli_args, validate_json_watch_files,
 };
 pub use constants::Win32IntegrityLevel;
 pub use daemon_rt::{
@@ -81,8 +83,8 @@ pub use disk_counters_24h2::{
 pub use doh::{
     DohApplyOpts, DohGuardReport, DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
-    ensure_doh_tick_for_network, remove_wsl_portproxy_with, restore_dns_baseline_with,
-    set_doh_resolver_with, verify_ports_contract_for_cfg_with_tcp,
+    ensure_doh_tick_for_network, find_excluded_port_range, remove_wsl_portproxy_with,
+    restore_dns_baseline_with, set_doh_resolver_with, verify_ports_contract_for_cfg_with_tcp,
 };
 #[cfg(feature = "win32-admin-com")]
 pub use dxgi_gpu::query_video_adapters_fast;
@@ -125,7 +127,7 @@ pub use hw_guard::{
 };
 pub use job_supervisor::{
     CompanionExecOpts, CompanionWorkerPool, JobAccountingSnapshot, JobObjectConfig, Win32JobGuard,
-    exec_companion_command_isolated,
+    exec_companion_command_isolated, exec_companion_command_isolated_with_stderr,
 };
 pub use lock_probe::{
     LockProbeError, LockingProcessInfo, query_locking_processes, try_query_locking_processes,

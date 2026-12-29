@@ -323,6 +323,15 @@ pub struct CompanionExecOpts<'a> {
 pub fn exec_companion_command_isolated(
     opts: &CompanionExecOpts<'_>,
 ) -> std::io::Result<(i32, JobAccountingSnapshot)> {
+    let out = exec_companion_command_isolated_with_stderr(opts)?;
+    Ok((out.exit_code, out.accounting))
+}
+
+/// Execute a companion command windowlessly with Win32 Job containment, hard timeout, and
+/// bounded redacted `stderr` tail capture (`<= 2 KiB`) retained strictly on failure/timeout.
+pub fn exec_companion_command_isolated_with_stderr(
+    opts: &CompanionExecOpts<'_>,
+) -> std::io::Result<crate::companion::CompanionExecOutcome> {
     let cmd_str = expand_env_vars(opts.raw_cmd.trim());
     if cmd_str.is_empty() {
         return Err(std::io::Error::new(
@@ -348,9 +357,17 @@ pub fn exec_companion_command_isolated(
     cmd.args(&arg_vec)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            crate::companion::stderr_diag::drain_reader_tail(
+                pipe,
+                crate::companion::MAX_COMPANION_STDERR_TAIL_BYTES,
+            )
+        })
+    });
     let job_opt = if opts.isolation.use_job_object {
         let jcfg = JobObjectConfig {
             name: opts.job_name.map(ToOwned::to_owned),
@@ -381,7 +398,20 @@ pub fn exec_companion_command_isolated(
                 JobAccountingSnapshot::default,
                 Win32JobGuard::query_accounting,
             );
-            return Ok((status.code().unwrap_or(1), acct));
+            let exit_code = status.code().unwrap_or(1);
+            let stderr_tail = if exit_code != 0 {
+                stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .and_then(|raw| crate::companion::format_stderr_tail_redacted(&raw))
+            } else {
+                drop(stderr_handle);
+                None
+            };
+            return Ok(crate::companion::CompanionExecOutcome {
+                exit_code,
+                stderr_tail,
+                accounting: acct,
+            });
         }
         let cancelled = opts.cancel_flag.is_some_and(|f| f.load(Ordering::Acquire));
         if cancelled || start.elapsed() >= timeout {
@@ -390,14 +420,19 @@ pub fn exec_companion_command_isolated(
             }
             let _ = child.kill();
             let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                if cancelled {
-                    "companion command cancelled"
-                } else {
-                    "companion command exceeded execution_timeout_sec"
-                },
-            ));
+            let tail = stderr_handle
+                .and_then(|h| h.join().ok())
+                .and_then(|raw| crate::companion::format_stderr_tail_redacted(&raw));
+            let base = if cancelled {
+                "companion command cancelled"
+            } else {
+                "companion command exceeded execution_timeout_sec"
+            };
+            let msg = match tail {
+                Some(t) => format!("{base}; stderr_tail={t}"),
+                None => base.to_owned(),
+            };
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
