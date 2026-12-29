@@ -10,7 +10,7 @@ use maint_core::open_bus::{
     STREAM_HISTORY_CURSOR, STREAM_LOGS_CURSOR, STREAM_PAGE_DEFAULT_ITEMS, STREAM_PAGE_MAX_ITEMS,
 };
 use maint_core::store::RollingStore;
-use maint_core::{OutPaths, StreamFrameKind, new_op_id};
+use maint_core::{OutPaths, StreamFrameKind, StreamPageSummary, new_op_id};
 use serde::Serialize;
 use std::io::Write;
 use std::net::TcpStream;
@@ -46,15 +46,6 @@ struct HistoryStreamMeta {
     route: &'static str,
     total: usize,
     after_seq: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StreamSummary<'a> {
-    ok: bool,
-    emitted: usize,
-    has_more: bool,
-    next_cursor: Option<&'a str>,
 }
 
 fn page_cursor(
@@ -101,7 +92,7 @@ fn write_page<T: Serialize, M: Serialize>(
             return;
         }
     }
-    let summary = StreamSummary {
+    let summary = StreamPageSummary {
         ok: true,
         emitted: items.len(),
         has_more: next_cursor.is_some(),
@@ -265,9 +256,12 @@ fn write_chunked_ndjson_head(
     cors_origin: Option<&str>,
     op_id: &str,
 ) -> bool {
-    use maint_core::open_bus::{STREAM_NDJSON_MEDIA, STREAM_OPERATION_HEADER};
+    use maint_core::open_bus::{
+        STREAM_NDJSON_MEDIA, STREAM_OPERATION_HEADER, STREAM_SCHEMA_HEADER,
+    };
+    let schema = maint_core::STREAM_SCHEMA_V1;
     let mut hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {STREAM_NDJSON_MEDIA}; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n{STREAM_OPERATION_HEADER}: {op_id}\r\nConnection: close\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {STREAM_NDJSON_MEDIA}; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n{STREAM_OPERATION_HEADER}: {op_id}\r\n{STREAM_SCHEMA_HEADER}: {schema}\r\nConnection: close\r\n",
     );
     push_cors_headers(&mut hdr, cors_origin);
     hdr.push_str("\r\n");

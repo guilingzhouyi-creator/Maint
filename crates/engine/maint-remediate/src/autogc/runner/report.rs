@@ -290,9 +290,9 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
         }),
         drives: to_val(&AutoGcDrives {
             system_free_before_gb: ctx.c_free,
-            system_free_gb: c_after,
+            system_free_gib: c_after,
             dev_free_before_gb: ctx.r_free.unwrap_or(0.0),
-            dev_free_gb: r_after.unwrap_or(0.0),
+            dev_free_gib: r_after.unwrap_or(0.0),
             dev_used_gb: r_used_after,
             dev_size_gb: r_size_after.unwrap_or(0.0),
             data_drive_free_gb: ctx.data_free,

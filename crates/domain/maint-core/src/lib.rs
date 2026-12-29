@@ -232,7 +232,7 @@ pub use stats::{
 pub use store::{RollingStore, read_tail_lines, scan_tail_jsonl_bytes_rev, write_capped_lines};
 pub use stream::{
     NdjsonFrameV1, NdjsonWriterSink, OwnedNdjsonFrameV1, STREAM_SCHEMA_V1, StreamFrameKind,
-    StreamSink, emit_stream_envelope, emit_stream_error, emit_typed_frame,
+    StreamPageSummary, StreamSink, emit_stream_envelope, emit_stream_error, emit_typed_frame,
     format_ndjson_frame_redacted,
 };
 pub use strings::{

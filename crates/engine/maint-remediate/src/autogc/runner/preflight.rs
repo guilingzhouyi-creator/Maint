@@ -160,8 +160,8 @@ pub(super) fn check_boot_quiet_or_hw_guard(
                     watermark,
                     active_processes: empty_obj(),
                     drives: to_val(&AutoGcDeferredDrives {
-                        system_free_gb: c_free,
-                        dev_free_gb: r_free.unwrap_or(0.0),
+                        system_free_gib: c_free,
+                        dev_free_gib: r_free.unwrap_or(0.0),
                         dev_used_gb: r_used,
                     }),
                     dev_drive_breakdown_gb: BTreeMap::new(),

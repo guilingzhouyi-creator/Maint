@@ -98,11 +98,14 @@
 
 | 用途 | 传输与版本 | 消费规则 |
 | --- | --- | --- |
-| 多个 Agent 并发读取日志或历史 | `streamsLogs` 和 `streamsAuditHistory`，Maint 自研 `maint.stream.v1` | 按换行切分 NDJSON。不要按 HTTP 分块切分。每页使用独立的 `X-Op-Id`，各帧 `opId` 必须一致。 |
+| 多个 Agent 并发读取日志或历史 | `streamsLogs` 和 `streamsAuditHistory`，Maint 自研 `maint.stream.v1` | 按换行切分 NDJSON。不要按 HTTP 分块切分。每页使用独立的 `X-Op-Id` 并校验 `X-Stream-Schema: maint.stream.v1`，各帧 `opId` 必须一致。 |
 | GUI 增量刷新 | `streamSse`，遥测 SSE | 保存最近处理完成的事件 ID。重连首选 `Last-Event-ID`，其次为 `lastEventId`。遇到 `dev.maint.telemetry.overrun.v1` 时重新获取快照。 |
 | 工具调用与进度 | `POST /mcp`，MCP `2026-07-28` | 客户端声明接受 JSON 与 SSE。进度与结果仅属于当前响应。HTTP 不接受 stdio 的取消通知。 |
 
-HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload`。以 `meta` 开始，随后是零个或多个 `item`，最后是 `summary`。序号从 1 连续递增。CLI 另可使用 `progress` 与 `error`。
+HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload`。以 `meta` 开始，随后是零个或多个 `item`，最后是 `summary`。序号从 1 连续递增。CLI 另可使用 `progress` 与 `error`，且 `stream_ndjson_batch` 摘要同样输出 `emitted`。
+
+- **规范化体检摘要**：`schemaVersion: "maint.audit.summary.v1"`（嵌套 `triage.{constraintsPass,constraintsTot,anomalyCounts,anomalies,nextActions}` 与 `drives.{systemFreeGib,devFreeGib}`）。
+- **零旧别名**：`autogc`、`runtime-trend` 与 `history-metrics` 统一为 `systemFreeGib` / `devFreeGib` 及 `constraintsPass` / `constraintsTot`。
 
 仅在响应完整、`summary.payload.ok` 为真且 `emitted` 与条数相符时提交该页。若 `hasMore` 为真，将 `nextCursor` 作为日志的 `cursor` 或历史的 `afterSeq`。每页默认 100 条，最多 500 条。无效游标返回 400。
 

@@ -89,6 +89,7 @@ pub const NETWORK_TRAFFIC_SCHEMA: &str = "maint.network.traffic.v1";
 pub const STREAM_PAGE_MAX_ITEMS: usize = 500;
 pub const STREAM_PAGE_DEFAULT_ITEMS: usize = 100;
 pub const STREAM_OPERATION_HEADER: &str = "X-Op-Id";
+pub const STREAM_SCHEMA_HEADER: &str = "X-Stream-Schema";
 pub const STREAM_LOGS_CURSOR: &str = "cursor";
 pub const STREAM_HISTORY_CURSOR: &str = "afterSeq";
 pub const STREAM_NDJSON_MEDIA: &str = "application/x-ndjson";

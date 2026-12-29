@@ -48,6 +48,16 @@ pub struct OwnedNdjsonFrameV1 {
     pub payload: Value,
 }
 
+/// Canonical `summary` payload emitted at the end of bounded `maint.stream.v1` pages.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamPageSummary<'a> {
+    pub ok: bool,
+    pub emitted: usize,
+    pub has_more: bool,
+    pub next_cursor: Option<&'a str>,
+}
+
 /// Sink trait allowing scanners and pipelines to stream incremental events without transport coupling.
 pub trait StreamSink {
     /// Operation identifier correlated across all frames emitted by this pipeline run.

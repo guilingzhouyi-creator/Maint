@@ -428,7 +428,7 @@ impl<'a> LogIngestAcc<'a> {
 
         LogAnalyticsReport {
             schema: 4,
-            schema_version: "5.0".to_owned(),
+            schema_version: env!("CARGO_PKG_VERSION").to_owned(),
             contract: "tz=UTC-ISO8601; units=GiB/MiB/ms/%/C; warnErrorClusters=signature-deduped; correlations=traceId+opId+15mWindow".to_owned(),
             window_hours: hours,
             triage_verdict: verdict.to_owned(),

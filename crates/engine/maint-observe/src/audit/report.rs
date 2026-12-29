@@ -1,8 +1,8 @@
 use super::probe_metrics::BuiltHistoryPayloads;
 use super::report_types::{
-    AgentStoreBaseline, AuditBaseline, AuditCompactSummary, CpuBaseline, DevDriveBaseline,
-    GpuBaseline, StorageHardwareBaseline, SystemVolumeBaseline, WslDevBaseline, WslGuestBaseline,
-    WslVhdxBaseline,
+    AgentStoreBaseline, AuditBaseline, AuditCompactDrives, AuditCompactSummary, AuditCompactTriage,
+    CpuBaseline, DevDriveBaseline, GpuBaseline, StorageHardwareBaseline, SystemVolumeBaseline,
+    WslDevBaseline, WslGuestBaseline, WslVhdxBaseline,
 };
 use super::runner::{AuditConstraintRow, AuditOpts, AuditRunResult};
 use crate::audit_findings::FindingsSummary;
@@ -293,7 +293,7 @@ pub(super) fn finalize_audit_report(inp: AuditReportInput<'_>) -> Result<AuditRu
     let dur_s = round_n(inp.sw.elapsed().as_secs_f64(), 1);
     let findings_val = maint_core::to_json_value(&inp.findings_sum.findings)?;
     let report_val = maint_core::to_json_value(AuditReportDoc {
-        schema_version: "5.0",
+        schema_version: env!("CARGO_PKG_VERSION"),
         generated_at: inp.now_iso,
         op_id: inp.op_id,
         scope: inp.opts.scope.as_str(),
@@ -350,24 +350,35 @@ pub(super) fn finalize_audit_report(inp: AuditReportInput<'_>) -> Result<AuditRu
             format!("[{}|{}|{}] {d}", c.sev, c.tier, c.id)
         })
         .collect();
-    let con_pass_str = format!("{}/{}", inp.pass_cnt, inp.tot_cnt);
+    let anomaly_counts = inp
+        .triage_val
+        .get("anomalyCounts")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let next_actions = inp
         .triage_val
         .get("nextActions")
         .cloned()
         .unwrap_or_else(|| Value::Array(Vec::new()));
     let summary_json = serde_json::to_string(&AuditCompactSummary {
-        version: "5.0",
+        schema_version: "maint.audit.summary.v1",
+        version: env!("CARGO_PKG_VERSION"),
         timestamp: inp.now_iso,
         scope: inp.opts.scope.as_str(),
         duration_sec: dur_s,
         verdict: inp.verdict,
         exit_code: inp.exit_code,
-        constraints_passed: &con_pass_str,
-        anomalies: &compact_anomalies,
-        next_actions: &next_actions,
-        system_free_gib: inp.c_free,
-        dev_free_gib: inp.r_free,
+        triage: AuditCompactTriage {
+            constraints_pass: inp.pass_cnt,
+            constraints_tot: inp.tot_cnt,
+            anomaly_counts: &anomaly_counts,
+            anomalies: &compact_anomalies,
+            next_actions: &next_actions,
+        },
+        drives: AuditCompactDrives {
+            system_free_gib: inp.c_free,
+            dev_free_gib: inp.r_free,
+        },
         zones_scanned: inp.findings_sum.totals.get("zonesScanned"),
         zones_cached: inp.findings_sum.totals.get("zonesCached"),
         mem_used_gib: inp.os_mem.used_gb,

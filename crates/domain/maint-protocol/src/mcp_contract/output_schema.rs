@@ -66,10 +66,13 @@ fn canonical_tool_output_schema_uncached(name: &str) -> Value {
     match name {
         "maint_observe" => build_output_schema(
             &[
+                ("schemaVersion", "string"),
                 ("verdict", "string"),
                 ("scope", "string"),
                 ("constraints", "object"),
                 ("triage", "object"),
+                ("drives", "object"),
+                ("baseline", "object"),
                 ("summary", "object"),
                 ("target", "string"),
                 ("version", "string"),
@@ -118,6 +121,8 @@ fn canonical_tool_output_schema_uncached(name: &str) -> Value {
                 ("reclaimableGb", "number"),
                 ("reclaimedMb", "number"),
                 ("watermark", "string"),
+                ("drives", "object"),
+                ("triage", "object"),
                 ("verdict", "string"),
             ],
             &["ok"],

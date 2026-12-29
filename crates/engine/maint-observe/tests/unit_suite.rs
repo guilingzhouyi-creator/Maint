@@ -2197,8 +2197,8 @@ mod telemetry_digest {
                     json!({
                         "ts": "2026-12-05T08:00:00Z",
                         "verdict": "HEALTHY",
-                        "constraintsPassed": 14,
-                        "constraintsTotal": 14,
+                        "constraintsPass": 14,
+                        "constraintsTot": 14,
                         "systemFreeGib": 165.0,
                         "devFreeGib": 84.0
                     })

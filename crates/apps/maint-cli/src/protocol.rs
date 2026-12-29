@@ -76,7 +76,13 @@ pub(crate) fn stream_ndjson_batch<T: Serialize>(
     for item in items {
         maint_core::emit_typed_frame(&mut sink, maint_core::StreamFrameKind::Item, item)?;
     }
-    sink.emit_frame_value(maint_core::StreamFrameKind::Summary, summary)?;
+    let mut canonical_summary = summary.clone();
+    if let Some(obj) = canonical_summary.as_object_mut() {
+        obj.entry("ok".to_owned()).or_insert(Value::Bool(true));
+        obj.entry("emitted".to_owned())
+            .or_insert_with(|| Value::from(items.len() as u64));
+    }
+    sink.emit_frame_value(maint_core::StreamFrameKind::Summary, &canonical_summary)?;
     sink.flush()?;
     Ok(())
 }

@@ -22,6 +22,12 @@ fn fetch(addr: &str, target: &str, media: &str) -> std::io::Result<String> {
 fn read_frames(raw: &str) -> Option<Vec<OwnedNdjsonFrameV1>> {
     let (headers, body) = raw.split_once("\r\n\r\n")?;
     let id = headers.lines().find_map(|s| s.strip_prefix("X-Op-Id: "))?;
+    let schema_hdr = headers
+        .lines()
+        .find_map(|s| s.strip_prefix("X-Stream-Schema: "))?;
+    if schema_hdr != STREAM_SCHEMA_V1 {
+        return None;
+    }
     let mut bytes = body.as_bytes();
     let mut lines = Vec::new();
     loop {

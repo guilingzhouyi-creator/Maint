@@ -98,11 +98,14 @@ Read `streamContracts` and `routes` from `GET /v1/telemetry/discovery`. Routes d
 
 | Use | Transport and version | Consumer behavior |
 | --- | --- | --- |
-| Concurrent log and history readers | `streamsLogs` and `streamsAuditHistory`, Maint's own `maint.stream.v1` | Split NDJSON on line breaks. HTTP chunk boundaries are independent. Match each frame's `opId` with the page's unique `X-Op-Id`. |
+| Concurrent log and history readers | `streamsLogs` and `streamsAuditHistory`, Maint's own `maint.stream.v1` | Split NDJSON on line breaks. HTTP chunk boundaries are independent. Match each frame's `opId` with the page's unique `X-Op-Id` and verify `X-Stream-Schema: maint.stream.v1`. |
 | Incremental GUI refresh | `streamSse`, telemetry SSE | Store the last processed event ID. Resume with `Last-Event-ID`, which takes precedence over `lastEventId`. Fetch a fresh snapshot on `dev.maint.telemetry.overrun.v1`. |
 | Tool calls and progress | `POST /mcp`, MCP `2026-07-28` | Advertise both JSON and SSE. Progress and results belong to one response. HTTP rejects stdio cancellation notifications. |
 
-HTTP pages carry `schema`, `frame`, `seq`, `ts`, `opId` and `payload`. Expect `meta`, zero or more `item` frames and a final `summary`. Sequence numbers start at 1 with no gaps. CLI also supports `progress` and `error`.
+HTTP pages carry `schema`, `frame`, `seq`, `ts`, `opId` and `payload` (`meta`, `item*`, `summary`). Sequence numbers start at 1. CLI adds `progress`/`error` and `emitted` in summaries.
+
+- **Canonical Audit Summary**: `schemaVersion: "maint.audit.summary.v1"` (`triage.{constraintsPass,constraintsTot,anomalyCounts,anomalies,nextActions}`, `drives.{systemFreeGib,devFreeGib}`).
+- **Zero Aliases**: `autogc`, `runtime-trend`, and `history-metrics` standardize on `systemFreeGib` / `devFreeGib` and `constraintsPass` / `constraintsTot`.
 
 Commit a complete page only if `summary.payload.ok` is true and `emitted` matches the item count. If `hasMore` is true, pass `nextCursor` as `cursor` for logs or `afterSeq` for history. Invalid cursors return 400.
 

@@ -23,6 +23,7 @@ pub(super) struct AutoGcSummaryFrame<'a> {
     pub(super) ok: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) deferred: bool,
+    pub(super) emitted: usize,
     pub(super) mode: &'a str,
     pub(super) watermark: &'a str,
     pub(super) summary: &'a Value,
@@ -41,8 +42,8 @@ pub(super) struct AutoGcActiveLock<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AutoGcDeferredDrives {
-    pub(super) system_free_gb: f64,
-    pub(super) dev_free_gb: f64,
+    pub(super) system_free_gib: f64,
+    pub(super) dev_free_gib: f64,
     pub(super) dev_used_gb: f64,
 }
 
@@ -68,9 +69,9 @@ pub(super) struct AutoGcActiveProcesses {
 #[serde(rename_all = "camelCase")]
 pub(super) struct AutoGcDrives<'a> {
     pub(super) system_free_before_gb: f64,
-    pub(super) system_free_gb: f64,
+    pub(super) system_free_gib: f64,
     pub(super) dev_free_before_gb: f64,
-    pub(super) dev_free_gb: f64,
+    pub(super) dev_free_gib: f64,
     pub(super) dev_used_gb: f64,
     pub(super) dev_size_gb: f64,
     pub(super) data_drive_free_gb: Option<f64>,
