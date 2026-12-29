@@ -21,6 +21,7 @@ pub use cache::{
     CACHE_TIER_R1_RECLAIMABLE, CACHE_TIER_R2_DURABLE, S3FifoBlockCache, S3FifoStats,
     StorageDataWindow,
 };
+pub use catalog::journal::{CATALOG_JOURNAL_MAX_BYTES, CatalogRecoveryState};
 pub use catalog::{
     ActiveMount, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, CatalogTreeSizeSummary,
     DiskStorageQueryService, GrowthLedgerSlot, GrowthPurposeKind, MemoryVolume, MemoryVolumeTable,

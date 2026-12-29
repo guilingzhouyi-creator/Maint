@@ -7,7 +7,7 @@
 
 use crate::crc32c::crc32c_abi;
 use crate::error::KernelErrorCode;
-use crate::utf8::{contains_forbidden_control_or_bidi, str_from_fixed, try_copy_fixed_utf8};
+use crate::utf8::{contains_forbidden_control_or_bidi, str_from_fixed};
 
 /// Maximum UTF-8 byte length of a single catalog entry name (`StorageDirEntry::name`).
 pub const ENTRY_NAME_MAX_BYTES: usize = 43;
@@ -22,38 +22,56 @@ pub const VOLUME_ALIAS_MAX_BYTES: usize = 24;
 ///
 /// Distinguishes empty (`InvalidField`), over-limit (`InvalidLength`), and forbidden syntax or
 /// control/Bidi bytes (`InvalidUri`). Never trims, case-folds, or normalizes.
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn validate_entry_name_strict(name: &str) -> Result<(), KernelErrorCode> {
-    if name.is_empty() {
+    validate_entry_name_verified_utf8(name.as_bytes())
+}
+
+/// Strictly validate raw UTF-8 entry name bytes (`1..=43 B`, valid UTF-8, no separators/C0/C1/Bidi).
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn validate_entry_name_bytes(bytes: &[u8]) -> Result<(), KernelErrorCode> {
+    if bytes.is_empty() {
         return Err(KernelErrorCode::InvalidField);
     }
-    if name.len() > ENTRY_NAME_MAX_BYTES {
+    if bytes.len() > ENTRY_NAME_MAX_BYTES {
         return Err(KernelErrorCode::InvalidLength);
     }
-    if name == "." || name == ".." {
+    if !crate::utf8::is_valid_utf8_bytes(bytes) {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    validate_entry_name_verified_utf8(bytes)
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn validate_entry_name_verified_utf8(bytes: &[u8]) -> Result<(), KernelErrorCode> {
+    if bytes.is_empty() {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    if bytes.len() > ENTRY_NAME_MAX_BYTES {
+        return Err(KernelErrorCode::InvalidLength);
+    }
+    if bytes == b"." || bytes == b".." || contains_forbidden_control_or_bidi(bytes) {
         return Err(KernelErrorCode::InvalidUri);
     }
-    let bytes = name.as_bytes();
-    if contains_forbidden_control_or_bidi(bytes) {
-        return Err(KernelErrorCode::InvalidUri);
-    }
-    if bytes.iter().any(|&b| b == b'/' || b == b'\\' || b == b':') {
-        return Err(KernelErrorCode::InvalidUri);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' || b == b'\\' || b == b':' {
+            return Err(KernelErrorCode::InvalidUri);
+        }
+        i += 1;
     }
     Ok(())
 }
 
-/// Compute a non-zero 64-bit candidate index hash (FNV-1a-32 high | CRC32C low).
+/// Compute a non-zero 64-bit candidate index hash from CRC32C and exact byte length.
 ///
 /// Strictly an acceleration key; callers MUST verify full-byte equality on every match.
 #[must_use]
 fn candidate_path_hash_u64(bytes: &[u8]) -> u64 {
     let lo = crc32c_abi(bytes);
-    let mut fnv = 0x811C_9DC5u32;
-    for &b in bytes {
-        fnv ^= u32::from(b);
-        fnv = fnv.wrapping_mul(0x0100_0193);
-    }
-    let combined = (u64::from(fnv) << 32) | u64::from(lo);
+    let hi = lo.rotate_left(13) ^ (bytes.len() as u32);
+    let combined = (u64::from(hi) << 32) | u64::from(lo);
     if combined == 0 { 1 } else { combined }
 }
 
@@ -84,31 +102,44 @@ impl MountTargetPath {
     };
 
     /// Parse and strictly validate an absolute mount target path without truncation or rewriting.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn parse_strict(raw: &str) -> Result<Self, KernelErrorCode> {
-        if raw.is_empty() {
+        let b = raw.as_bytes();
+        if b.is_empty() {
             return Err(KernelErrorCode::InvalidField);
         }
-        if raw.len() > MOUNT_TARGET_PATH_MAX_BYTES {
+        if b.len() > MOUNT_TARGET_PATH_MAX_BYTES {
             return Err(KernelErrorCode::InvalidLength);
         }
-        let b = raw.as_bytes();
         if b[0] != b'/' || b.len() < 2 || b[b.len() - 1] == b'/' {
             return Err(KernelErrorCode::InvalidUri);
         }
         if contains_forbidden_control_or_bidi(b) {
             return Err(KernelErrorCode::InvalidUri);
         }
-        if b.iter().any(|&c| c == b'\\' || c == b':') {
-            return Err(KernelErrorCode::InvalidUri);
-        }
-        for seg in raw[1..].split('/') {
-            if seg.is_empty() {
-                return Err(KernelErrorCode::InvalidUri);
+        let mut seg_start = 1usize;
+        let mut i = 1usize;
+        while i <= b.len() {
+            if i == b.len() || b[i] == b'/' {
+                let seg = &b[seg_start..i];
+                if seg.is_empty() {
+                    return Err(KernelErrorCode::InvalidUri);
+                }
+                validate_entry_name_verified_utf8(seg)?;
+                seg_start = i + 1;
             }
-            validate_entry_name_strict(seg)?;
+            i += 1;
         }
-        let (bytes, len) = try_copy_fixed_utf8::<MOUNT_TARGET_PATH_MAX_BYTES>(raw)?;
-        Ok(Self { bytes, len })
+        let mut bytes = [0u8; MOUNT_TARGET_PATH_MAX_BYTES];
+        let mut k = 0usize;
+        while k < b.len() {
+            bytes[k] = b[k];
+            k += 1;
+        }
+        Ok(Self {
+            bytes,
+            len: b.len() as u8,
+        })
     }
 
     #[inline]
@@ -171,6 +202,7 @@ impl VolumeAlias {
     };
 
     /// Parse and strictly validate a volume alias without truncation or normalization.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn parse_strict(raw: &str) -> Result<Self, KernelErrorCode> {
         if raw.is_empty() {
             return Err(KernelErrorCode::InvalidField);
@@ -182,8 +214,17 @@ impl VolumeAlias {
         if raw.bytes().any(|b| b == b' ') {
             return Err(KernelErrorCode::InvalidUri);
         }
-        let (bytes, len) = try_copy_fixed_utf8::<VOLUME_ALIAS_MAX_BYTES>(raw)?;
-        Ok(Self { bytes, len })
+        let b = raw.as_bytes();
+        let mut bytes = [0u8; VOLUME_ALIAS_MAX_BYTES];
+        let mut k = 0usize;
+        while k < b.len() {
+            bytes[k] = b[k];
+            k += 1;
+        }
+        Ok(Self {
+            bytes,
+            len: b.len() as u8,
+        })
     }
 
     #[inline]

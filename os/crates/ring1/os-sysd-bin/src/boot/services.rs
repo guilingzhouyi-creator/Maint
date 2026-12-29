@@ -271,11 +271,7 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
             OP_STORAGE_MOUNT => {
                 let vid = read_req_u64(ctx.wire_args, 1)?;
                 let target_str = read_arg_str(ctx.wire_args, 2)?.unwrap_or("");
-                let target_hash = if target_str.is_empty() {
-                    0
-                } else {
-                    u64::from(os_abi::codec::crc32c_abi(target_str.as_bytes()))
-                };
+                let parsed_target = os_abi::path_name::MountTargetPath::parse_strict(target_str)?;
                 let mode =
                     match crate::providers::telemetry::read_choice_arg(ctx.wire_args, 3, "ro|rw")
                         .map_err(|_| KernelErrorCode::InvalidMountFlags)?
@@ -306,9 +302,10 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                     .find_volume_by_id(vid)
                     .copied()
                     .ok_or(KernelErrorCode::ResourceNotFound)?;
-                let plan = self.volumes.preview_mount(
+                let plan = self.volumes.preview_mount_path(
                     vol.alias_str(),
-                    target_hash.max(1),
+                    0,
+                    &parsed_target,
                     mode,
                     lifetime,
                     ctx.peer.session_id.max(1),
@@ -333,11 +330,7 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                                 ctx.policy_epoch,
                             )
                         });
-                    let mref = self.volumes.commit_mount(&plan, rw_approved)?;
-                    if !target_str.is_empty() {
-                        self.volumes
-                            .set_mount_target_path(mref.resource_id, target_str);
-                    }
+                    let _mref = self.volumes.commit_mount(&plan, rw_approved)?;
                 }
                 w.ss(
                     if preview {
@@ -374,10 +367,8 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                     .s(")");
                 } else {
                     let target = target_str.ok_or(KernelErrorCode::InvalidField)?;
-                    let target_hash =
-                        u64::from(os_abi::codec::crc32c_abi(target.as_bytes())).max(1);
                     let (vol_id, was_rw) = self.volumes.unmount_by_target_path(
-                        target_hash,
+                        0,
                         target,
                         ctx.peer.session_id.max(1),
                     )?;

@@ -1,4 +1,4 @@
-//! BlockPoolStore V3 bitmap block allocator and CRC32C-sealed on-disk multi-extent manifest
+//! Multi-extent bitmap block allocator and CRC32C-sealed on-disk extent manifest
 //! codec (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, 0 B `.data`, `<= 450` lines).
 
 use os_abi::codec::{crc32c_abi, read_u32_le, read_u64_le, write_bytes};
@@ -7,9 +7,9 @@ use os_abi::error::KernelErrorCode;
 /// 4 KiB allocation unit (`8 × 512 B` sectors).
 pub const EXTENT_BLOCK_BYTES: usize = 4_096;
 pub const EXTENT_BLOCK_SECTORS: u64 = 8;
-/// Maximum extents tracked per V3 multi-extent object (`16` extents -> multi-MiB runs).
+/// Maximum extents tracked per multi-extent object (`16` extents -> multi-MiB runs).
 pub const EXTENT_POOL_MAX_EXTENTS: usize = 16;
-/// On-disk V3 manifest record magic (`"GMX3"`).
+/// On-disk multi-extent manifest record magic (`"GMX3"`).
 pub(crate) const EXTENT_MANIFEST_MAGIC: u32 = 0x474D_5833;
 pub(crate) const EXTENT_MANIFEST_BYTES: usize = 352;
 /// Manifest flag indicating a CoW soft-delete tombstone record.
@@ -152,7 +152,7 @@ impl ExtentDesc {
     };
 }
 
-/// Hash-chained, CRC32C-sealed on-disk V3 multi-extent object or tombstone record (`352 B`).
+/// Hash-chained, CRC32C-sealed on-disk multi-extent object or tombstone record (`352 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtentManifestRecord {
     pub magic: u32,

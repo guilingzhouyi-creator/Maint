@@ -7,7 +7,9 @@ use crate::ascii_fmt::{
 use crate::constants::{IDL_MAX_TABLE_COLS, IDL_MAX_TABLE_ROWS};
 use crate::error::KernelErrorCode;
 use crate::idl::types::copy_fixed_ascii;
-use crate::utf8::{copy_bytes_at, floor_char_boundary, is_ascii_swar, str_from_fixed};
+use crate::utf8::{
+    copy_bytes_at, floor_char_boundary, is_ascii_swar, sanitize_display_utf8, str_from_fixed,
+};
 
 /// Compact typed cell stored inside [`IdlResultTable`] (zero heap, Copy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,11 +31,21 @@ impl IdlCell {
         Self::Text(buf, len)
     }
 
-    /// Outlined runtime constructor avoiding per-call-site 32-byte `copy_fixed_ascii` inlining on bare-metal.
+    /// Outlined runtime constructor producing a display-safe UTF-8 text cell (`<= 32 B`).
     #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn from_str_trunc(s: &str) -> Self {
-        Self::text(s)
+        Self::from_display_sanitized(s).0
+    }
+
+    /// Display-safe text cell replacing forbidden control/Bidi scalars with `'?'` and reporting
+    /// any alteration or truncation explicitly (never used for authoritative identity write-back).
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub fn from_display_sanitized(s: &str) -> (Self, bool) {
+        let mut buf = [0u8; 32];
+        let (n, altered) = sanitize_display_utf8(s, &mut buf);
+        (Self::Text(buf, n as u8), altered)
     }
 
     #[inline(always)]
@@ -354,5 +366,13 @@ impl IdlRowWriter<'_> {
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn str(&mut self, s: &str) -> &mut Self {
         self.cell(IdlCell::from_str_trunc(s))
+    }
+
+    /// Write a display-sanitized UTF-8 text cell and OR any alteration/truncation into `truncated`.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn str_sanitized(&mut self, s: &str, truncated: &mut bool) -> &mut Self {
+        let (cell, altered) = IdlCell::from_display_sanitized(s);
+        *truncated |= altered;
+        self.cell(cell)
     }
 }

@@ -109,7 +109,11 @@ fn push_kv_packed_slice(t: &mut IdlResultTable, doms: u64, keys: &str, vals: KvS
             }
         }
         let cell = match vals {
-            KvSlice::Text(s) => IdlCell::from_str_trunc(s[idx]),
+            KvSlice::Text(s) => {
+                let (c, altered) = IdlCell::from_display_sanitized(s[idx]);
+                t.truncated |= altered;
+                c
+            }
             KvSlice::Bool(s) => IdlCell::Bool(s[idx]),
             KvSlice::U64(s, as_bytes) => {
                 if as_bytes {

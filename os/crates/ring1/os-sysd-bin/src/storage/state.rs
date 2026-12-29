@@ -5,8 +5,8 @@ use os_abi::constants::{ABI_PAGE_BYTES, DOMAIN_STORAGE, OP_STORAGE_MOUNT, OP_STO
 use os_abi::crypto::sha256;
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageEntryKind, StorageWatchKind};
 use os_svc_storage::{
-    BlockMediaProfileId, BlockPoolStore, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex,
-    GrowthPurposeKind, PhysicalDevice, PoolCapacitySummary, StorageGrowthLedger,
+    BlockMediaProfileId, BlockPoolStore, CATALOG_ROOT_ENTRY_ID, CatalogRecoveryState,
+    CatalogTreeIndex, GrowthPurposeKind, PhysicalDevice, PoolCapacitySummary, StorageGrowthLedger,
 };
 use os_user_rt::Ring1PortalView;
 
@@ -36,6 +36,7 @@ pub struct SysdStorageState {
     pub blk_handle: BlkDrvHandle,
     pub blk_store: BlockPoolStore<16>,
     pub catalog: CatalogTreeIndex<64>,
+    pub catalog_state: CatalogRecoveryState,
     pub growth_ledger: StorageGrowthLedger<8>,
     pub partitions: [PartitionDesc; 8],
     pub partition_count: u8,
@@ -63,6 +64,7 @@ impl SysdStorageState {
         blk_handle: BlkDrvHandle::ZERO,
         blk_store: BlockPoolStore::ZERO,
         catalog: CatalogTreeIndex::ZERO,
+        catalog_state: CatalogRecoveryState::Uninitialized,
         growth_ledger: StorageGrowthLedger::ZERO,
         partitions: [PartitionDesc::ZERO; 8],
         partition_count: 0,
@@ -95,6 +97,7 @@ impl SysdStorageState {
             self.catalog.init_zeroed();
             self.catalog.seed_default_hierarchy(1);
             self.seed_system_projection(1);
+            self.catalog_state = CatalogRecoveryState::FreshSeeded;
         }
     }
 
