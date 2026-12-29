@@ -8,7 +8,8 @@ use crate::constants::{
     KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
 };
 use crate::error::KernelErrorCode;
-use crate::utf8::{floor_char_boundary, str_from_fixed};
+use crate::path_name::validate_entry_name_strict;
+use crate::utf8::{floor_char_boundary, str_from_fixed, try_str_from_fixed};
 
 /// Hierarchical storage catalog entry classification (`StorageDirEntry::entry_kind`).
 #[repr(u8)]
@@ -127,10 +128,25 @@ impl StorageDirEntry {
         }
     }
 
+    /// Strictly decode `entry_kind`, rejecting unknown discriminants instead of falling back.
+    #[inline(always)]
+    pub const fn try_kind(&self) -> Result<StorageEntryKind, KernelErrorCode> {
+        match StorageEntryKind::from_u8(self.entry_kind) {
+            Some(k) => Ok(k),
+            None => Err(KernelErrorCode::InvalidObjectKind),
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn name_str(&self) -> &str {
         str_from_fixed(&self.name, usize::from(self.name_len))
+    }
+
+    /// Strictly borrow the entry name, rejecting out-of-bounds `name_len` or invalid UTF-8.
+    #[inline]
+    pub fn try_name_str(&self) -> Result<&str, KernelErrorCode> {
+        try_str_from_fixed(&self.name, usize::from(self.name_len))
     }
 
     /// Copy UTF-8 `label` into the bounded 43-byte display name slot on a valid char boundary.
@@ -139,6 +155,24 @@ impl StorageDirEntry {
         let n = floor_char_boundary(label.as_bytes(), self.name.len());
         self.name[..n].copy_from_slice(&label.as_bytes()[..n]);
         self.name_len = n as u8;
+    }
+
+    /// Strictly validate and store an authoritative single-component UTF-8 entry name (`1..=43 B`).
+    pub fn try_set_name(&mut self, label: &str) -> Result<(), KernelErrorCode> {
+        validate_entry_name_strict(label)?;
+        let bytes = label.as_bytes();
+        self.name = [0; 43];
+        self.name[..bytes.len()].copy_from_slice(bytes);
+        self.name_len = bytes.len() as u8;
+        Ok(())
+    }
+
+    /// Set the internal catalog root name (`"/"`); only for catalog root initialization/recovery.
+    #[inline]
+    pub fn set_root_name(&mut self) {
+        self.name = [0; 43];
+        self.name[0] = b'/';
+        self.name_len = 1;
     }
 }
 

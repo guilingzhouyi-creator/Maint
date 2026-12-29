@@ -15,6 +15,7 @@ use os_abi::idl::{
 };
 use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::native_bus::{ApprovalAuthority, NativeCapRef};
+use os_abi::text_ref::{FixedStringPool, TextRef};
 use os_alloc::{
     ArenaTag, BoundedMockTreasury, SIZE_CLASS_BYTES, ShardedSlabCore, size_to_class_idx,
 };
@@ -463,4 +464,92 @@ pub fn proof_console_approval_overlay_anti_stale_enter() {
         ApprovalKeyOutcome::IgnoredEnterForbidden
     );
     assert!(overlay.is_active());
+}
+
+// 16. Cross-domain TextRef bounds & zero-length non-exemption + FixedStringPool anti-ABA & retirement.
+#[kani::proof]
+#[kani::unwind(10)]
+// ALLOW_REASON: structural bounds and anti-ABA proof stubs Castagnoli CRC32C table loop with deterministic stub_idl_crc32c; exact CRC32C parity is verified separately by unit golden vectors.
+#[kani::stub(os_abi::codec::crc32c_abi, stub_idl_crc32c)]
+pub fn proof_text_ref_bounds_and_fixed_string_pool_no_aba() {
+    let region = [b'a', b'b', b'c', 0xFF];
+    let tref = TextRef {
+        region_id: kani::any(),
+        generation: kani::any(),
+        offset: kani::any(),
+        length: kani::any(),
+    };
+    let expected_region: u32 = kani::any();
+    let active_gen: u32 = kani::any();
+    match tref.validate_bytes_in_region(expected_region, active_gen, &region) {
+        Ok(s) => {
+            assert!(expected_region != 0 && tref.region_id == expected_region);
+            assert!(active_gen != 0 && tref.generation == active_gen);
+            assert!((tref.offset as usize) <= region.len());
+            assert!((tref.length as usize) <= region.len() - (tref.offset as usize));
+            assert_eq!(s.len(), tref.length as usize);
+        }
+        Err(_) => {
+            // Mismatched/zero region or generation or OOB always fails closed, even when length == 0.
+            let valid = expected_region != 0
+                && tref.region_id == expected_region
+                && active_gen != 0
+                && tref.generation == active_gen
+                && (tref.offset as usize) <= region.len()
+                && (tref.length as usize) <= region.len() - (tref.offset as usize);
+            assert!(!valid);
+        }
+    }
+    // UTF-8 validation fails closed on invalid byte while succeeding on valid prefix.
+    let bad_utf8 = TextRef {
+        region_id: 1,
+        generation: 1,
+        offset: 3,
+        length: 1,
+    };
+    assert_eq!(
+        bad_utf8.validate_in_region(1, 1, &region),
+        Err(KernelErrorCode::InvalidField)
+    );
+    let ok_utf8 = TextRef {
+        region_id: 1,
+        generation: 1,
+        offset: 0,
+        length: 3,
+    };
+    assert_eq!(ok_utf8.validate_in_region(1, 1, &region), Ok("abc"));
+
+    // Generational pool rejects cross-pool reuse, post-clear offset-reuse ABA, and u16::MAX wrap.
+    let id_a: u16 = kani::any();
+    let id_b: u16 = kani::any();
+    kani::assume(id_a != 0 && id_b != 0 && id_a != id_b);
+    let mut pool_a: FixedStringPool<8, 2> = FixedStringPool::ZERO;
+    let mut pool_b: FixedStringPool<8, 2> = FixedStringPool::ZERO;
+    assert!(pool_a.init_zeroed(id_a).is_ok());
+    assert!(pool_b.init_zeroed(id_b).is_ok());
+
+    let h1 = match pool_a.intern("ab1") {
+        Ok(h) => h,
+        Err(_) => unreachable!(),
+    };
+    assert_eq!(pool_b.get(h1), Err(KernelErrorCode::OwnerMismatch));
+    pool_a.clear();
+    let h2 = match pool_a.intern("ab2") {
+        Ok(h) => h,
+        Err(_) => unreachable!(),
+    };
+    assert_eq!(h1.offset, h2.offset);
+    assert_eq!(h1.len, h2.len);
+    assert_eq!(pool_a.get(h1), Err(KernelErrorCode::InvalidGeneration));
+    assert_eq!(pool_a.get(h2), Ok("ab2"));
+
+    assert!(pool_a.init_with_generation(id_a, u16::MAX).is_ok());
+    let h_last = match pool_a.intern("ok") {
+        Ok(h) => h,
+        Err(_) => unreachable!(),
+    };
+    pool_a.clear();
+    assert!(pool_a.is_retired());
+    assert_eq!(pool_a.get(h_last), Err(KernelErrorCode::CapRetired));
+    assert_eq!(pool_a.intern("no"), Err(KernelErrorCode::CapRetired));
 }

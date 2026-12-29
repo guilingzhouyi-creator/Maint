@@ -4,6 +4,8 @@
 //! Used by both `CatalogProjectionView` (Ring 2 read-only projection) and `IdlSchemaRegistry`
 //! (Ring 1 authoritative IDL contract registry).
 
+use crate::error::KernelErrorCode;
+
 /// Sentinel marking an unoccupied bucket in [`NameBucketIndex128`].
 pub const NAME_BUCKET_EMPTY: u8 = u8::MAX;
 
@@ -118,11 +120,11 @@ impl NameBucketIndex128 {
         self.buckets = [NAME_BUCKET_EMPTY; 128];
     }
 
-    /// Insert `slot` (`< 255`) under `name` (idempotent if `slot` is already in its probe chain).
+    /// Fallibly insert `slot` (`< 255`) under `name`, failing closed on invalid input or full table.
     #[inline]
-    pub fn insert(&mut self, slot: usize, name: &[u8]) {
+    pub fn try_insert(&mut self, slot: usize, name: &[u8]) -> Result<(), KernelErrorCode> {
         if slot >= usize::from(NAME_BUCKET_EMPTY) || name.is_empty() {
-            return;
+            return Err(KernelErrorCode::InvalidField);
         }
         let mut b = fnv1a32_bucket_128(name);
         let mut probes = 0usize;
@@ -130,10 +132,19 @@ impl NameBucketIndex128 {
             let cur = self.buckets[b];
             if cur == NAME_BUCKET_EMPTY || usize::from(cur) == slot {
                 self.buckets[b] = slot as u8;
-                return;
+                return Ok(());
             }
             b = (b + 1) & 127;
             probes += 1;
+        }
+        Err(KernelErrorCode::QuotaExceeded)
+    }
+
+    /// Insert `slot` (`< 255`) under `name` (idempotent if `slot` is already in its probe chain).
+    #[inline]
+    pub fn insert(&mut self, slot: usize, name: &[u8]) {
+        if self.try_insert(slot, name).is_err() {
+            // Bounded capacity callers use `try_insert` to observe saturation explicitly.
         }
     }
 
