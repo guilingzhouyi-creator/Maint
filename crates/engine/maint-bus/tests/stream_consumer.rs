@@ -155,4 +155,40 @@ fn consume_pages_using_discovery_and_resume_only_after_summary() {
     assert!(invalid.contains("E_INVALID_CURSOR"));
     let logs = get("/v1/streams/logs?limit=1", media);
     assert!(read_frames(&logs).is_some());
+    // Verify CORS exposes X-Stream-Schema for browser/webview clients.
+    if let Ok(mut cors_conn) = TcpStream::connect(addr) {
+        let _ = cors_conn.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = write!(
+            cors_conn,
+            "GET /v1/streams/logs?limit=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nAccept: {media}\r\nAuthorization: Bearer example-only\r\n\r\n"
+        );
+        let mut cors_raw = String::new();
+        let _ = cors_conn.read_to_string(&mut cors_raw);
+        let (hdrs, _) = cors_raw.split_once("\r\n\r\n").unwrap_or(("", ""));
+        let expose = hdrs
+            .lines()
+            .find_map(|s| s.strip_prefix("Access-Control-Expose-Headers: "))
+            .unwrap_or("");
+        assert!(expose.contains(maint_core::open_bus::STREAM_SCHEMA_HEADER));
+    }
+    let openapi = json("/v1/telemetry/openapi.json");
+    let log_hdrs = &openapi["paths"]["/v1/streams/logs"]["get"]["responses"]["200"]["headers"];
+    assert!(log_hdrs["X-Op-Id"].is_object());
+    assert_eq!(
+        log_hdrs["X-Stream-Schema"]["schema"]["enum"][0],
+        STREAM_SCHEMA_V1
+    );
+    let overrun_json = maint_core::to_json_value(maint_core::open_bus::TelemetryOverrunEvent::new(
+        "2026-12-29T00:00:00Z",
+        10,
+        12,
+    ))
+    .unwrap_or_default();
+    assert_eq!(
+        overrun_json["type"],
+        maint_core::open_bus::CLOUD_EVENT_OVERRUN
+    );
+    assert_eq!(overrun_json["expectedSeq"], 10);
+    assert_eq!(overrun_json["observedSeq"], 12);
+    assert_eq!(overrun_json["time"], "2026-12-29T00:00:00Z");
 }

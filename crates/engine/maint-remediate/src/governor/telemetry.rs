@@ -116,8 +116,8 @@ struct RuntimeTrendEntry<'a> {
     system_free_gb: Option<f64>,
     #[serde(rename = "devFreeGib")]
     dev_free_gb: Option<f64>,
-    #[serde(rename = "dataDriveFreeGb")]
-    data_drive_free_gb: Option<f64>,
+    #[serde(rename = "dataDriveFreeGib")]
+    data_drive_free_gib: Option<f64>,
     #[serde(rename = "dataWatermark")]
     data_watermark: &'a str,
     #[serde(rename = "diskWatermark")]
@@ -263,7 +263,7 @@ pub(super) fn persist_boot_trend_and_periodic_jobs(
         ms_mp_priv_mb: round_n(ctx.msmp_priv_mb, 1),
         system_free_gb: ctx.c_free,
         dev_free_gb: ctx.r_free,
-        data_drive_free_gb: ctx.data_free_gb,
+        data_drive_free_gib: ctx.data_free_gb,
         data_watermark: ctx.data_watermark,
         disk_watermark: maint_observe::json_extract::evaluate_dev_watermark(
             ctx.r_free,

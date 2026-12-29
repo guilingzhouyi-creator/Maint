@@ -44,7 +44,7 @@ pub(super) struct AutoGcActiveLock<'a> {
 pub(super) struct AutoGcDeferredDrives {
     pub(super) system_free_gib: f64,
     pub(super) dev_free_gib: f64,
-    pub(super) dev_used_gb: f64,
+    pub(super) dev_used_gib: f64,
 }
 
 #[derive(Serialize)]
@@ -68,13 +68,13 @@ pub(super) struct AutoGcActiveProcesses {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AutoGcDrives<'a> {
-    pub(super) system_free_before_gb: f64,
+    pub(super) system_free_before_gib: f64,
     pub(super) system_free_gib: f64,
-    pub(super) dev_free_before_gb: f64,
+    pub(super) dev_free_before_gib: f64,
     pub(super) dev_free_gib: f64,
-    pub(super) dev_used_gb: f64,
-    pub(super) dev_size_gb: f64,
-    pub(super) data_drive_free_gb: Option<f64>,
+    pub(super) dev_used_gib: f64,
+    pub(super) dev_size_gib: f64,
+    pub(super) data_drive_free_gib: Option<f64>,
     pub(super) data_watermark: &'a str,
     pub(super) watermark_mode: &'a str,
     pub(super) watermark_before: &'a str,

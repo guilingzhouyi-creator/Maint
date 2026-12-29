@@ -170,8 +170,17 @@ pub fn serialize_redacted_items<S: serde::Serializer, T: Serialize>(
 ) -> std::result::Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
     let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    let mut scratch = crate::pool::global_io_buffer_pool().acquire();
     for item in items {
-        let value = crate::to_json_value(item).map_err(serde::ser::Error::custom)?;
+        scratch.clear();
+        serde_json::to_writer(&mut *scratch, item).map_err(serde::ser::Error::custom)?;
+        if !json_bytes_need_dom_redaction(&scratch)
+            && let Ok(raw_val) = crate::from_json_bytes::<&serde_json::value::RawValue>(&scratch)
+        {
+            seq.serialize_element(raw_val)?;
+            continue;
+        }
+        let value: Value = crate::from_json_bytes(&scratch).map_err(serde::ser::Error::custom)?;
         seq.serialize_element(&RedactedJsonValue(&value))?;
     }
     seq.end()

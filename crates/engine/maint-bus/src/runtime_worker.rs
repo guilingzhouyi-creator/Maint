@@ -311,25 +311,14 @@ pub(crate) fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicB
                         let missed = read_push_stream_since(&shared.out_dir, sess.last_seq, 64);
                         if let Some(first_ev) = missed.first()
                             && first_ev.maintseq > sess.last_seq + 1
+                            && let Ok(overrun_line) = serde_json::to_string(
+                                &maint_core::open_bus::TelemetryOverrunEvent::new(
+                                    &now_iso_utc(),
+                                    sess.last_seq + 1,
+                                    first_ev.maintseq,
+                                ),
+                            )
                         {
-                            #[derive(serde::Serialize)]
-                            #[serde(rename_all = "camelCase")]
-                            struct OverrunEvent {
-                                specversion: &'static str,
-                                #[serde(rename = "type")]
-                                event_type: &'static str,
-                                expected_next_seq: u64,
-                                actual_seq: u64,
-                                ts: String,
-                            }
-                            let overrun_line = serde_json::to_string(&OverrunEvent {
-                                specversion: "1.0",
-                                event_type: "dev.maint.telemetry.overrun.v1",
-                                expected_next_seq: sess.last_seq + 1,
-                                actual_seq: first_ev.maintseq,
-                                ts: now_iso_utc(),
-                            })
-                            .unwrap_or_default();
                             let _ = ps.try_push_to_client(cid, &overrun_line);
                         }
                         for ev in missed {
