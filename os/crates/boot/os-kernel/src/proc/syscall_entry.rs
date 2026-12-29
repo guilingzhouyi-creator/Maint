@@ -100,18 +100,23 @@ fn pick_post_wait(
     st: &Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     fallback: usize,
     force_sysd: bool,
-) -> usize {
-    if force_sysd || console_bridge::has_pending_ring1_work(true) {
+) -> (usize, u64) {
+    let tgt = if force_sysd || console_bridge::has_pending_ring1_work(true) {
         SLOT_SYSD
-    } else if console_bridge::take_desktop_pointer_pending()
-        && st.is_workload_runnable(SLOT_CONSOLE)
+    } else if console_bridge::has_desktop_pointer_pending() && st.is_workload_runnable(SLOT_CONSOLE)
     {
         SLOT_CONSOLE
     } else if fallback != 0 && st.is_workload_runnable(fallback) {
         fallback
     } else {
         SLOT_SYSD
-    }
+    };
+    let wake = if tgt == SLOT_SYSD {
+        SYSD_WAKE_WATCHDOG_TICK
+    } else {
+        WAKE_KEEP_RAX
+    };
+    (tgt, wake)
 }
 
 #[inline(never)]
@@ -322,16 +327,11 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                     if ret == SLOT_SYSD {
                         wake = inp_pushed;
                     } else {
-                        target = pick_post_wait(
+                        (target, wake) = pick_post_wait(
                             st,
                             ret,
                             inp_pushed == 0 && (st.timer_irq_count & 3) == 0,
                         );
-                        wake = if target == SLOT_SYSD {
-                            SYSD_WAKE_WATCHDOG_TICK
-                        } else {
-                            WAKE_KEEP_RAX
-                        };
                     }
                 } else if is_drv {
                     if st.active_slot == SLOT_BLKDRV {
@@ -357,7 +357,9 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                     );
                 }
                 maybe_log_watchdog_rerender(st);
+                st.hot[active & (MAX_CPL3_SLOTS - 1)].slice_ticks = 0;
                 if active != st.focused_user_slot && st.is_workload_runnable(st.focused_user_slot) {
+                    console_bridge::set_desktop_pointer_pending(false);
                     frame.rax = 0;
                     next_switch = Some((st.focused_user_slot, WAKE_KEEP_RAX));
                 } else {
@@ -366,24 +368,16 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                         .union(WaitInterestMask::STORAGE_WATCH)
                         .union(WaitInterestMask::TIMER);
                     let (pushed, act) = wait_and_account(st, active, USER_WAIT);
-                    st.hot[active & (MAX_CPL3_SLOTS - 1)].slice_ticks = 0;
                     frame.rax = pushed;
                     if act == 1 {
                         next_switch = Some((SLOT_INPUTDRV, WAKE_KEEP_RAX));
                     } else {
-                        let tgt = pick_post_wait(st, active, act == 2);
+                        let (tgt, wake) = pick_post_wait(st, active, act == 2);
                         if tgt == SLOT_SYSD {
                             frame.rax = 0;
                         }
                         if tgt != active {
-                            next_switch = Some((
-                                tgt,
-                                if tgt == SLOT_SYSD {
-                                    SYSD_WAKE_WATCHDOG_TICK
-                                } else {
-                                    WAKE_KEEP_RAX
-                                },
-                            ));
+                            next_switch = Some((tgt, wake));
                         }
                     }
                 }

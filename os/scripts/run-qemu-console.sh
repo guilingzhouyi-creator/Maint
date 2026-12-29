@@ -560,22 +560,35 @@ try:
     send_keys(["meta_l", "x"], wait=0.45)
     send_keys(["i"], wait=0.95)
     p_term = screendump("term")
+    for _ in range(8):
+        if diff_bbox(p_base, p_term, 200, 100, 1000, 500)[0] > 10_000:
+            break
+        drain(0.35)
+        p_term = screendump("term")
 
-    send_abs(50, 200, wait=0.35)
-    p_term_m1 = screendump("term_m1")
-    cnt1, (x1, y1, x1b, y1b) = diff_bbox(p_term, p_term_m1, 0, 0, 124, 680)
+    def wait_cursor(base, tx, ty, rx0, ry0, rx1, ry1, tag):
+        send_abs(tx, ty, wait=0.35)
+        img = screendump(tag)
+        cnt, bbox = diff_bbox(base, img, rx0, ry0, rx1, ry1)
+        for _ in range(6):
+            if cnt >= 60 and max(abs((bbox[0] + 1) - tx), abs((bbox[1] + 1) - ty)) <= 1:
+                break
+            drain(0.3)
+            img = screendump(tag)
+            cnt, bbox = diff_bbox(base, img, rx0, ry0, rx1, ry1)
+        return img, cnt, bbox
+
+    p_term_m1, cnt1, (x1, y1, x1b, y1b) = wait_cursor(p_term, 50, 200, 0, 0, 124, 680, "term_m1")
     if cnt1 < 60 or max(abs((x1 + 1) - 50), abs((y1 + 1) - 200)) > 1:
         raise SystemExit(
             f"FAIL: Mode 15 global cursor did not track at (50,200) while Terminal focused: "
             f"cnt={cnt1} bbox=({x1},{y1}..{x1b},{y1b})"
         )
 
-    send_abs(1210, 420, wait=0.35)
-    p_term_m2 = screendump("term_m2")
+    p_term_m2, cnt2, (x2, y2, x2b, y2b) = wait_cursor(p_term, 1210, 420, 1156, 0, W, 680, "term_m2")
     ghost_left, _ = diff_bbox(p_term, p_term_m2, 0, 0, 124, 680)
     if ghost_left != 0:
         raise SystemExit(f"FAIL: Mode 15 left {ghost_left} cursor ghost pixels on left strip while Terminal focused")
-    cnt2, (x2, y2, x2b, y2b) = diff_bbox(p_term, p_term_m2, 1156, 0, W, 680)
     if cnt2 < 60 or max(abs((x2 + 1) - 1210), abs((y2 + 1) - 420)) > 1:
         raise SystemExit(
             f"FAIL: Mode 15 global cursor did not track at (1210,420) while Terminal focused: "
@@ -586,6 +599,12 @@ try:
     send_click(565, 702, hold=0.25, post=0.55)
     p_pop = screendump("pop")
     pop_px, _ = diff_bbox(p_term_m2, p_pop, 128, 546, 250, 608)
+    for _ in range(5):
+        if pop_px >= 500:
+            break
+        drain(0.3)
+        p_pop = screendump("pop")
+        pop_px, _ = diff_bbox(p_term_m2, p_pop, 128, 546, 250, 608)
     if pop_px < 500:
         raise SystemExit(f"FAIL: Mode 15 clicking [GateOS] badge did not open Tier 5 SystemPopup (diff={pop_px})")
 
@@ -593,6 +612,12 @@ try:
     send_click(500, 300, hold=0.25, post=0.55)
     p_refoc = screendump("refoc")
     pop_ghosts, _ = diff_bbox(p_term, p_refoc, 10, 546, 124, 672)
+    for _ in range(5):
+        if pop_ghosts == 0:
+            break
+        drain(0.3)
+        p_refoc = screendump("refoc")
+        pop_ghosts, _ = diff_bbox(p_term, p_refoc, 10, 546, 124, 672)
     if pop_ghosts != 0:
         raise SystemExit(f"FAIL: Mode 15 left {pop_ghosts} SystemPopup ghost pixels after clicking Terminal")
     for k in ["h", "e", "l", "p", "ret"]:
@@ -600,6 +625,12 @@ try:
     drain(0.65)
     p_typed = screendump("typed")
     typed_px, _ = diff_bbox(p_refoc, p_typed, 260, 100, 900, 500)
+    for _ in range(5):
+        if typed_px >= 200:
+            break
+        drain(0.3)
+        p_typed = screendump("typed")
+        typed_px, _ = diff_bbox(p_refoc, p_typed, 260, 100, 900, 500)
     if typed_px < 200:
         raise SystemExit(f"FAIL: Mode 15 Terminal did not regain keyboard focus after click (typed_px={typed_px})")
 

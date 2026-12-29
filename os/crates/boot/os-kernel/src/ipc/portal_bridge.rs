@@ -45,7 +45,6 @@ pub(crate) struct ConsoleBridgeState {
     pub(crate) display_epoch: u32,
     pub(crate) pending_click_xy: u32,
     pub(crate) surface_lease_count: u8,
-    pub(crate) desktop_pointer_pending: bool,
     pub(crate) ptr_left_down: bool,
     pub(crate) decoder: InputDecoderState,
     pub(crate) stats: FastStatusDyn,
@@ -57,6 +56,7 @@ pub(crate) struct ConsoleBridgeState {
 }
 
 static BRIDGE_READY: AtomicBool = AtomicBool::new(false);
+static DESKTOP_PTR_PENDING: AtomicBool = AtomicBool::new(false);
 static mut BRIDGE: MaybeUninit<ConsoleBridgeState> = MaybeUninit::zeroed();
 
 #[inline(never)]
@@ -341,8 +341,13 @@ pub(crate) fn lease_sync_slot(portal_hhdm_va: u64) -> &'static SurfaceLeaseSyncS
     // SAFETY: Domain B Page 1 (`6144..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
     unsafe { &*(va as *const SurfaceLeaseSyncSlot) }
 }
-pub fn take_desktop_pointer_pending() -> bool {
-    bridge_mut().is_some_and(|st| core::mem::replace(&mut st.desktop_pointer_pending, false))
+#[inline]
+pub fn has_desktop_pointer_pending() -> bool {
+    DESKTOP_PTR_PENDING.load(Ordering::Relaxed)
+}
+#[inline]
+pub fn set_desktop_pointer_pending(v: bool) {
+    DESKTOP_PTR_PENDING.store(v, Ordering::Relaxed);
 }
 pub fn has_pending_ring1_work(include_modal: bool) -> bool {
     let va = portal_hhdm_va();

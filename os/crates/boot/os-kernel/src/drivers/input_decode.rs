@@ -52,7 +52,7 @@ unsafe fn dispatch_ptr_event(
     // SAFETY: `desk_base_va`/`key_base_va` are validated HHDM portal bases; `PointerEvent` is 32 B.
     let pushed = u64::from(unsafe { push_portal_event(desk_base_va, true, src) });
     if key_base_va != desk_base_va {
-        st.desktop_pointer_pending = true;
+        crate::ipc::portal_bridge::set_desktop_pointer_pending(true);
         // SAFETY: `key_base_va` is validated HHDM portal base for focused client.
         let _ = unsafe { push_portal_event(key_base_va, true, src) };
     }
