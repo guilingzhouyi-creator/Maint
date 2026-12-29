@@ -27,7 +27,7 @@ jobs:
           days-before-issue-stale: 21
           days-before-issue-close: 7
           only-issue-labels: "status: needs-info"
-          exempt-issue-labels: "bug,security,priority: P0-critical,priority: P1-high,status: confirmed"
+          exempt-issue-labels: "bug,security,priority: P0-critical,priority: P1-high,status: confirmed,type: tracking,documentation"
           days-before-pr-stale: 45
           days-before-pr-close: 14
           exempt-pr-labels: "security,dependencies,priority: P0-critical"

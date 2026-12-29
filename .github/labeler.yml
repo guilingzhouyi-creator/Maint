@@ -69,6 +69,11 @@
           - "deny.toml"
           - "osv-scanner.toml"
 
+"area: os":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "os/**"
+
 "domain: open-bus":
   - changed-files:
       - any-glob-to-any-file:
@@ -113,10 +118,14 @@
 "domain: governance":
   - changed-files:
       - any-glob-to-any-file:
+          - "crates/core/maint-governance-core/**"
+          - "crates/domain/maint-governance/**"
+          - "crates/dev/maint-formal-proofs/**"
           - "crates/dev/maint-dev/src/compat/**"
           - "crates/engine/maint-observe/src/audit/rules.rs"
           - "crates/engine/maint-observe/tests/ssot_drift.rs"
           - "crates/domain/maint-core/src/config/governance_cfg.rs"
+          - ".ast-grep/**"
           - "clippy.toml"
           - "osv-scanner.toml"
           - "deny.toml"
@@ -140,7 +149,21 @@
 "security-boundary":
   - changed-files:
       - any-glob-to-any-file:
+          - "crates/core/maint-governance-core/**"
+          - "crates/domain/maint-governance/**"
           - "crates/platform/maint-win32/**"
           - "**/uac_worker/**"
           - "crates/engine/maint-observe/src/audit/rules.rs"
           - "crates/domain/maint-core/src/config/prefix_trie.rs"
+
+"gate-touched":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - ".githooks/**"
+          - ".ast-grep/**"
+          - "crates/dev/maint-dev/src/compat/**"
+          - "crates/dev/maint-dev/src/commit_spec/**"
+          - "justfile"
+          - "clippy.toml"
+          - "rustfmt.toml"

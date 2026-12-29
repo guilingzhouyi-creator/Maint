@@ -1,0 +1,107 @@
+name: "OS 工作区 (中文)"
+description: "提交独立 os/ 工作区的缺陷、契约变更、里程碑任务、性能/体积或形式化/VOPR 问题（简体中文）"
+title: "[OS][<子域>]: "
+labels: ["area: os", "lang: zh-CN", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本表单仅适用于 **独立 `os/` 工作区**（与宿主 Maint 独立版本化，严禁宿主依赖 `os/`）。
+        - 涉及 **可利用的安全或隔离绕过** 时，请走 **Security Advisories** 私密上报，勿发公开 Issue。
+        - 请勿粘贴令牌、凭据、本地 `file:///` URI 或未脱敏的敏感路径。
+        - 精确 crate 映射与复制用 Markdown 模板请查阅置顶的 OS 区规范 Issue。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      description: 选择本条 OS 工作区 Issue 的主要类别。
+      options:
+        - Bug / Regression (缺陷或回归)
+        - Feature / Milestone (新特性或里程碑)
+        - Contract / ABI Change (契约或 ABI 变更)
+        - Performance / Image Size (性能或镜像体积)
+        - Formal / VOPR / Testing (形式化、VOPR 或测试)
+        - Tracking / Spec (跟踪或规范)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: OS 层级与子系统
+      description: 选择中性层级分类（完整 crate 映射见置顶 OS 区规范帖）。
+      options:
+        - Kernel Core / ABI & TCB (内核核心、ABI 与 TCB)
+        - Architecture & Bootloader (架构与引导加载器)
+        - User Runtime & Graphics Raster (用户运行时与光栅渲染)
+        - System Services (sysd / storaged / logd / compd / procmgr / rescue / devmgr)
+        - Device Drivers (block / display / input / accel / platform)
+        - Desktop / Console / Explorer / Wire & MCP Bridge (桌面、终端与桥接)
+        - Dev Gates / Bench / Formal Proofs / IDL / Diff Tests (门禁、基准、证明与差分)
+        - Internal Specs / Cross-Layer / Unsure (内部规范、跨层或不确定)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 严重程度
+      default: 2
+      options:
+        - P0 - Critical (引导失败、数据丢失、Panic 或隔离突破)
+        - P1 - High (核心子系统、守护进程或 CI 门禁失效)
+        - P2 - Medium (回退异常、边界缺陷或行为降级)
+        - P3 - Low (文档、细节体验或清理)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_profile
+    attributes:
+      label: 目标平台与构建配置
+      options:
+        - Bare-metal (release-baremetal)
+        - Bare-metal (dev-mode)
+        - UEFI Bootloader
+        - Hosted Unit Tests
+        - QEMU / OVMF
+        - Real Hardware
+        - Multiple / Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述与预期行为
+      description: 按 `caller -> validation -> state transition -> observable effect -> cleanup` 描述意图或故障。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 基准修订、复现步骤与日志
+      description: 填写 Git commit SHA、精确命令/随机种子与脱敏后的串口/Panic/基准输出。
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: boundary
+    attributes:
+      label: 信任边界与非目标
+      description: 可选：特权级/所有权、unsafe `SAFETY:` 不变量、最坏内存/栈/ELF 体积影响及明确非目标。
+
+  - type: checkboxes
+    id: evidence
+    attributes:
+      label: OS 验证证据计划
+      options:
+        - label: "`cargo fmt --manifest-path os/Cargo.toml --all -- --check`"
+        - label: "`just os-gates`（结构门禁 + `ast-grep`）"
+        - label: "裸金属 / UEFI 目标 Clippy 与 ELF 构建（`os-baremetal-ci.yml`）"
+        - label: "`zero_alloc_trap` 测试（核心热路径）"
+        - label: "Miri / VOPR DST（记录 seed）/ Kani（显式 unwind）/ `just qemu-smoke`"
+        - label: "`just os-bench <base>`（同机重跑并注明 batch-average `p99` 口径）"

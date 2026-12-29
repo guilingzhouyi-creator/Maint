@@ -68,6 +68,28 @@
   color: "bfd4f2"
   description: "GitHub Actions workflows, hooks, supply-chain gates, and templates"
 
+- name: "area: os"
+  color: "0e8a16"
+  description: "Independent bare-metal workspace under os/ (separate versioning from host Maint)"
+
+# --- Language Scope ---
+- name: "lang: en"
+  color: "c5def5"
+  description: "English-language issue report or proposal"
+
+- name: "lang: zh-CN"
+  color: "bfdadc"
+  description: "Simplified Chinese issue report or proposal"
+
+# --- Issue Type & Tracking ---
+- name: "type: tracking"
+  color: "5319e7"
+  description: "Long-lived tracking issue, milestone hub, or pinned specification"
+
+- name: "type: rfc"
+  color: "a2eeef"
+  description: "Intent-first architectural proposal or contract change awaiting alignment"
+
 # --- Functional Domain Scope ---
 - name: "domain: open-bus"
   color: "0052cc"
@@ -109,6 +131,18 @@
 - name: "status: blocked"
   color: "b60205"
   description: "Blocked by external dependency, platform constraint, or design gate"
+
+- name: "status: pr-open"
+  color: "1d76db"
+  description: "Linked fix or feature PR is open and awaiting review or merge"
+
+- name: "status: pr-merged"
+  color: "6f42c1"
+  description: "Linked PR merged to main; pending release (host) or next milestone (os/)"
+
+- name: "status: fix-released"
+  color: "0e8a16"
+  description: "Fix shipped in a published vX.Y.Z release tag"
 
 - name: "duplicate"
   color: "cfd3d7"

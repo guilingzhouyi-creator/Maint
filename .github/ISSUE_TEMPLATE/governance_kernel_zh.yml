@@ -1,0 +1,112 @@
+name: "治理内核区 (中文)"
+description: "提交 Maint 治理内核的权限/策略缺陷、误报、SSOT/Schema 漂移、门禁/证明增强或 RFC（简体中文）"
+title: "[Gov][<模块>]: "
+labels: ["domain: governance", "area: core", "lang: zh-CN", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本表单覆盖 Maint 的 **治理内核、OCap PDP、SSOT 规则、线协议/配置 Schema 与开发门禁**。
+        - **强制红线**：可利用的绕过、提权或凭据泄露漏洞 **严禁** 发公开 Issue，请走 **Security Advisories（私密 GHSA）**。
+        - 提交前请移除所有令牌、密钥、本地隐私路径及 `file:///` URI。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      options:
+        - Bug / False Positive (缺陷或误拦误报)
+        - Safety / Boundary Defect (非可利用的边界缺陷)
+        - SSOT / Schema / Wire Contract Drift (SSOT、Schema 或线协议漂移)
+        - Gate / Compat / Formal Proof Enhancement (门禁、兼容性或形式化增强)
+        - Intent-First RFC / Architecture Proposal (意图优先 RFC 或架构提案)
+        - Tracking / Spec (跟踪或规范)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 治理层级与 Crate
+      options:
+        - maint-primitives (Layer 0 no_std ports / URI radix / AccessTier)
+        - maint-governance-core (OCap PDP / KernelPermit / anti-downgrade / Merkle ledger)
+        - maint-governance (host ledger / rollback generations / Cedar export)
+        - maint-core (Policy / PathPrefixTrie / protected_prefixes / ProbeIR)
+        - maint-protocol (MCP 2026-07-28 / 8-target Draft 2020-12 config schema / OPERATION_REGISTRY)
+        - maint-dev (CompatGate / ModuleSizeGate / commit_spec / review / HARM001-006)
+        - maint-formal-proofs (Kani proofs / 200-seed DST / Miri)
+        - CON-* SSOT Rules (audit/rules.rs <-> GovernanceMatrix)
+        - Cross-Cutting / Unknown (跨层或不确定)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 严重程度
+      default: 2
+      options:
+        - P0 - Critical (安全失效、不可逆变更或门禁绕过)
+        - P1 - High (核心治理流程或合法操作受阻)
+        - P2 - Medium (误报、漂移或边界校验缺失)
+        - P3 - Low (诊断提示、文档或可维护性)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: tier_il
+    attributes:
+      label: 权限层与完整性级别
+      options:
+        - T0 Read-Only (Medium IL)
+        - T1 Reversible Local (Medium IL)
+        - T2 Approval-Gated Plan (Medium IL)
+        - T3 Elevated Batch (High IL / UAC)
+        - T4 Manual Exclusive
+        - Multiple / Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 当前行为与预期契约
+      description: 说明精确错误码、规则/约束 ID、违反的契约及预期行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现命令与脱敏输出
+      description: 粘贴精确复现命令及脱敏后的 JSON `MaintErrorEnvelope` 或 `compat gate` 输出。
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: invariants
+    attributes:
+      label: 不变量、失败边界与恢复语义
+      description: 说明对 fail-closed、线性 Permit 防重放与 `dry_run` 拒绝、`protected_prefixes`（Deny > Allow）、anti-downgrade、`no_std`/零 unsafe、幂等/回滚及破坏性变更迁移（`!` + `BREAKING CHANGE:`）的影响。
+    validations:
+      required: true
+
+  - type: textarea
+    id: references
+    attributes:
+      label: 非目标与参考资料
+      description: 可选：明确非目标、关联 PR/Issue 或相关 `docs/*.md` 契约。
+
+  - type: checkboxes
+    id: verification
+    attributes:
+      label: 路由与验证门禁计划
+      options:
+        - label: "走 `pull_request` 合入（治理 / `security-boundary` / `gate-touched` 禁止走 `local_main`）"
+        - label: "`just contracts`（`ssot_drift` / `ssot_remediate_drift`）"
+        - label: "`just isolation-audit`（`ast-grep` + crate 隔离）"
+        - label: "`maint-dev compat gate` 与 `compat diff --base origin/main`"
+        - label: "`formal-and-dst.yml`（Kani 显式 `#[kani::unwind]` + 分片注册 + DST + Miri）"
+        - label: "同步中英文 `*.md` / `*.zh-CN.md` 文档与 `CHANGELOG*.md [Unreleased]`"

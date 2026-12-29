@@ -1,8 +1,14 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
+  - name: OS Workspace Spec & Templates (Pinned) / OS 区置顶规范
+    url: https://github.com/guilingzhouyi-creator/Maint/issues?q=is%3Aissue+is%3Aopen+label%3A%22area%3A+os%22+label%3A%22type%3A+tracking%22
+    about: Exact subsystem mapping, copyable Markdown templates, and verification matrix for the independent os/ workspace.
+  - name: Governance Kernel Spec & Templates (Pinned) / 治理内核置顶规范
+    url: https://github.com/guilingzhouyi-creator/Maint/issues?q=is%3Aissue+is%3Aopen+label%3A%22domain%3A+governance%22+label%3A%22type%3A+tracking%22
+    about: Invariants, SSOT matrix, copyable templates, and PR routing rules for the governance kernel.
   - name: Architecture Q&A & Usage Support (Discussions)
     url: https://github.com/guilingzhouyi-creator/Maint/discussions
     about: Ask questions, share host benchmarks, or discuss Windows/NT telemetry patterns.
-  - name: Security Vulnerability Disclosure
+  - name: Security Vulnerability Disclosure (Private GHSA)
     url: https://github.com/guilingzhouyi-creator/Maint/security/advisories/new
-    about: Privately report security vulnerabilities, PathPrefixTrie bypasses, or privilege flaws.
+    about: Privately report exploitable vulnerabilities, boundary bypasses, secret leaks, or privilege flaws.

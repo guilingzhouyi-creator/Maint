@@ -1,0 +1,130 @@
+name: PR Issue Lifecycle Linker
+
+on:
+  # zizmor: ignore[dangerous-triggers] -- Never checks out or executes PR code; reads only REST API metadata and applies allowlisted lifecycle labels.
+  workflow_run:
+    workflows: ["PR Issue Lifecycle Signal"]
+    types: [completed]
+
+permissions: read-all
+
+concurrency:
+  group: pr-issue-linker-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  reconcile-linked-issues:
+    name: Reconcile Linked Issue Lifecycle Labels
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - name: Reconcile CS010 issue references from PR metadata
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const wr = context.payload.workflow_run;
+            const prs = Array.isArray(wr.pull_requests) ? wr.pull_requests : [];
+            if (prs.length === 0) {
+              core.info('No pull_requests metadata attached to workflow_run; exiting cleanly.');
+              return;
+            }
+
+            // Strict label allowlist for scope propagation (never trusts arbitrary strings).
+            const PROPAGATABLE_LABELS = new Set([
+              'area: os',
+              'domain: governance',
+              'security-boundary',
+              'breaking-change',
+            ]);
+
+            for (const prRef of prs) {
+              const pull_number = prRef.number;
+              if (!Number.isInteger(pull_number) || pull_number <= 0) continue;
+
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+              const body = String(pr.body || '');
+              const title = String(pr.title || '');
+              const combined = `${title}\n${body}`;
+
+              // Parse CS010 issue trailers only: Fixes #N, Closes #N, Refs #N.
+              const closingIssues = new Set();
+              const refOnlyIssues = new Set();
+              const re = /\b(Fixes|Closes|Refs)\s+#(\d+)\b/gi;
+              let m;
+              while ((m = re.exec(combined)) !== null) {
+                const verb = m[1].toLowerCase();
+                const num = Number.parseInt(m[2], 10);
+                if (!Number.isInteger(num) || num <= 0 || num === pull_number) continue;
+                if (verb === 'fixes' || verb === 'closes') {
+                  closingIssues.add(num);
+                } else {
+                  refOnlyIssues.add(num);
+                }
+              }
+
+              const allTargets = new Set([...closingIssues, ...refOnlyIssues]);
+              if (allTargets.size === 0) {
+                core.info(`PR #${pull_number} references no issues via CS010 trailers.`);
+                continue;
+              }
+
+              const prLabels = (pr.labels || []).map(l => l.name);
+              const inherited = prLabels.filter(l => PROPAGATABLE_LABELS.has(l));
+              const isOpen = pr.state === 'open';
+              const isMerged = Boolean(pr.merged);
+
+              for (const issue_number of allTargets) {
+                let issue;
+                try {
+                  ({ data: issue } = await github.rest.issues.get({ owner, repo, issue_number }));
+                } catch (err) {
+                  core.warning(`Skipping inaccessible issue #${issue_number}: ${err.message}`);
+                  continue;
+                }
+                if (issue.pull_request) continue;
+
+                const curLabels = new Set((issue.labels || []).map(l => l.name));
+                const toAdd = new Set();
+                const toRemove = new Set();
+
+                // Propagate allowlisted scope/risk labels (apache/magpie pattern).
+                for (const lbl of inherited) {
+                  if (!curLabels.has(lbl)) toAdd.add(lbl);
+                }
+
+                // Transition lifecycle labels only for closing trailers (Fixes/Closes).
+                if (closingIssues.has(issue_number)) {
+                  if (isMerged) {
+                    if (curLabels.has('status: pr-open')) toRemove.add('status: pr-open');
+                    if (curLabels.has('status: needs-triage')) toRemove.add('status: needs-triage');
+                    if (!curLabels.has('status: pr-merged')) toAdd.add('status: pr-merged');
+                  } else if (isOpen) {
+                    if (curLabels.has('status: needs-triage')) toRemove.add('status: needs-triage');
+                    if (!curLabels.has('status: pr-open')) toAdd.add('status: pr-open');
+                  } else {
+                    if (curLabels.has('status: pr-open')) toRemove.add('status: pr-open');
+                  }
+                }
+
+                for (const rem of toRemove) {
+                  try {
+                    await github.rest.issues.removeLabel({ owner, repo, issue_number, name: rem });
+                  } catch (err) {
+                    core.info(`Label ${rem} already absent on #${issue_number}: ${err.message}`);
+                  }
+                }
+                if (toAdd.size > 0) {
+                  await github.rest.issues.addLabels({
+                    owner, repo, issue_number, labels: Array.from(toAdd)
+                  });
+                }
+
+                core.info(`Reconciled #${issue_number} from PR #${pull_number} (open=${isOpen}, merged=${isMerged}): +[${Array.from(toAdd).join(',')}] -[${Array.from(toRemove).join(',')}]`);
+              }
+            }
