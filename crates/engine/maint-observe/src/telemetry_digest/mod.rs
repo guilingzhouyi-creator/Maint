@@ -16,7 +16,8 @@ pub use discovery::{
     build_open_bus_discovery_json, build_open_bus_discovery_payload, filter_curves_by_domain,
 };
 pub use report::{
-    build_telemetry_digest_report, build_telemetry_digest_report_arc, format_digest_agent_summary,
+    build_telemetry_digest_report, build_telemetry_digest_report_arc, digest_inputs_stat_sig,
+    format_digest_agent_summary,
 };
 pub use types::{
     BuiltTelemetryDigest, CurvePoint, CurveSummaryStats, CurveThreshold, DigestAiAgentSlice,

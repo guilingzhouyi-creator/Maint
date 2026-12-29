@@ -5,7 +5,8 @@ mod worker;
 
 pub use types::{
     CompanionLivenessSlot, CompanionSlot, CompanionTickCtx, CompanionWatchSlot, CompanionWatchSnap,
-    LivenessStepOutcome, PendingCompanionOp, collect_companion_snaps, evaluate_liveness_step,
+    LivenessStepOutcome, PendingCompanionOp, collect_companion_snaps,
+    effective_companion_probe_interval_sec, evaluate_liveness_step,
 };
 
 use liveness::run_liveness_checks;
@@ -70,18 +71,28 @@ pub fn tick_companions(
         HashSet::new()
     };
 
-    let any_probe_due = specs.iter().any(|s| {
-        s.enabled
-            && slots.get(&s.id).is_none_or(|sl| {
-                sl.last_pending_down
-                    || sl.managed.unhealthy_streak > 0
-                    || sl.last_probe_at.is_none_or(|t| {
-                        now.saturating_duration_since(t)
-                            >= Duration::from_secs(s.resolved_probe_interval_sec())
-                    })
-            })
-    });
-    let probe_ctx = any_probe_due.then(|| CompanionProbeContext::capture_for(specs));
+    let due_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| {
+            s.enabled
+                && slots.get(&s.id).is_none_or(|sl| {
+                    let eff_iv = effective_companion_probe_interval_sec(
+                        s.resolved_probe_interval_sec(),
+                        sl.managed.phase,
+                        sl.steady_streak,
+                        sl.managed.unhealthy_streak,
+                        sl.last_pending_down,
+                    );
+                    sl.last_pending_down
+                        || sl.managed.unhealthy_streak > 0
+                        || sl.last_probe_at.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= Duration::from_secs(eff_iv)
+                        })
+                })
+        })
+        .cloned()
+        .collect();
+    let probe_ctx = (!due_specs.is_empty()).then(|| CompanionProbeContext::capture_for(&due_specs));
 
     for spec in specs {
         let slot = slots
@@ -138,12 +149,18 @@ pub fn tick_companions(
             continue;
         }
 
+        let eff_iv = effective_companion_probe_interval_sec(
+            spec.resolved_probe_interval_sec(),
+            slot.managed.phase,
+            slot.steady_streak,
+            slot.managed.unhealthy_streak,
+            slot.last_pending_down,
+        );
         let probe_due = slot.last_pending_down
             || slot.managed.unhealthy_streak > 0
-            || slot.last_probe_at.is_none_or(|t| {
-                now.saturating_duration_since(t)
-                    >= Duration::from_secs(spec.resolved_probe_interval_sec())
-            });
+            || slot
+                .last_probe_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(eff_iv));
         if !probe_due {
             let paused_externally = slot.last_paused && !slot.watch.auto_paused;
             tick_watch_reload(slot, spec, ctx, paused_externally, now, state_changed);
@@ -230,13 +247,23 @@ pub fn tick_companions(
             circuit_policy: spec.circuit_breaker,
             now_sec,
         });
-        if slot.managed.phase != prev_phase {
-            *state_changed = true;
-        }
-
         let is_down_grace = slot.managed.dep_down_since_sec.is_some()
             && live.any_companion_up
             && spec.stop_on_dependency_down;
+        if slot.managed.phase != prev_phase {
+            slot.steady_streak = 0;
+            *state_changed = true;
+        } else if matches!(
+            slot.managed.phase,
+            LifecyclePhase::Healthy | LifecyclePhase::Stopped
+        ) && slot.managed.unhealthy_streak == 0
+            && !is_down_grace
+        {
+            slot.steady_streak = slot.steady_streak.saturating_add(1);
+        } else {
+            slot.steady_streak = 0;
+        }
+
         slot.last_pending_down = is_down_grace;
         if is_down_grace {
             *pending_down_grace = true;

@@ -377,8 +377,14 @@ impl DaemonRuntimeState {
             last_sup_poke: None,
             last_tz_reconcile: None,
             last_tz_reconcile_iana: None,
-            next_gov_at: Instant::now(),
-            wall_next_gov_at: maint_core::UtcTimestamp::now(),
+            next_gov_at: Instant::now()
+                + std::time::Duration::from_secs(
+                    maint_core::config::catalog::DEFAULT_USER_BOOT_GOV_DELAY_SEC,
+                ),
+            wall_next_gov_at: maint_core::UtcTimestamp::now()
+                + maint_core::TimeDelta::seconds(
+                    maint_core::config::catalog::DEFAULT_USER_BOOT_GOV_DELAY_SEC as i64,
+                ),
             last_loop_wall: maint_core::UtcTimestamp::now(),
             active_gov_iv_sec: gov_interval_sec,
             last_hb: Instant::now(),
@@ -427,7 +433,7 @@ impl DaemonRuntimeState {
             monitored_task_slots: HashMap::new(),
             monitored_task_snaps: Vec::new(),
             task_watch_iv_sec,
-            next_task_watch_at: Instant::now(),
+            next_task_watch_at: Instant::now() + std::time::Duration::from_secs(20),
             third_party_sig,
             network_stacks,
             extension_dag,

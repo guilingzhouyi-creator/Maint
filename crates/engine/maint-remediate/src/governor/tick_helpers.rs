@@ -363,13 +363,15 @@ pub(super) fn compute_recommended_next_sec(
     let normal_iv = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
     let idle_iv = or_pos_u64(policy.daemon_schedule.governor_idle_interval_sec, 600);
     let pressure_iv = or_pos_u64(policy.daemon_schedule.governor_pressure_interval_sec, 120);
+    let non_leak_spike = spike_triggers.iter().any(|t| !t.starts_with("PID_GROWTH("));
     if !pwr_idle.on_ac_power
         || pwr_idle.power_saver
-        || (pwr_idle.foreground_fullscreen && os_mem.commit_pct < 75.0 && spike_triggers.is_empty())
+        || (pwr_idle.foreground_fullscreen && os_mem.commit_pct < 75.0 && !non_leak_spike)
     {
         idle_iv
     } else if os_mem.commit_pct >= 75.0
-        || !spike_triggers.is_empty()
+        || non_leak_spike
+        || (!spike_triggers.is_empty() && os_mem.commit_pct >= 70.0)
         || inf_action == "active_busy"
         || matches!(
             delta.cache_regime.as_str(),

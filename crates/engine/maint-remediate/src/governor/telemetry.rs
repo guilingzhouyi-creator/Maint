@@ -344,55 +344,73 @@ pub(super) fn persist_boot_trend_and_periodic_jobs(
         }
     }
 
-    let mc_path = ctx.outp.memory_file_cache_trend_latest();
-    let mc_iv_m = if ctx
-        .policy
-        .runtime_monitoring
-        .memory_file_cache_report_interval_minutes
-        > 0.0
-    {
-        ctx.policy
+    #[cfg(feature = "memcache-report")]
+    let memory_file_cache_rebuilt = {
+        let mc_path = ctx.outp.memory_file_cache_trend_latest();
+        let mc_iv_m = if ctx
+            .policy
             .runtime_monitoring
             .memory_file_cache_report_interval_minutes
-    } else {
-        15.0
-    };
-    let need_mc = ctx.opts.force_memory_file_cache_report
-        || !mc_path.is_file()
-        || fs::metadata(&mc_path)
-            .and_then(|m| m.modified())
-            .is_ok_and(|mt| {
-                (UtcTimestamp::now() - UtcTimestamp::from(mt)).num_minutes() as f64 >= mc_iv_m
-            });
-    #[cfg(feature = "memcache-report")]
-    let memory_file_cache_rebuilt = if !ctx.opts.dry_run
-        && need_mc
-        && let Ok(ref tv) = trend_val
-    {
-        build_maint_memory_file_cache_report(ctx.out_dir, ctx.opts.main_dir, 48, Some(tv)).is_ok()
-    } else {
-        false
+            > 0.0
+        {
+            ctx.policy
+                .runtime_monitoring
+                .memory_file_cache_report_interval_minutes
+        } else {
+            15.0
+        };
+        let need_mc = ctx.opts.force_memory_file_cache_report
+            || !mc_path.is_file()
+            || fs::metadata(&mc_path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mt| {
+                    (UtcTimestamp::now() - UtcTimestamp::from(mt)).num_minutes() as f64 >= mc_iv_m
+                });
+        if !ctx.opts.dry_run
+            && need_mc
+            && let Ok(ref tv) = trend_val
+        {
+            build_maint_memory_file_cache_report(ctx.out_dir, ctx.opts.main_dir, 48, Some(tv))
+                .is_ok()
+        } else {
+            false
+        }
     };
     #[cfg(not(feature = "memcache-report"))]
-    let memory_file_cache_rebuilt = {
-        let _ = (need_mc, &mc_path, mc_iv_m);
-        false
-    };
+    let memory_file_cache_rebuilt = false;
 
-    let inc_idx = ctx.outp.incidents_index();
+    static LAST_DISTILL_STAT: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
     let ld_iv_h = if ctx.policy.runtime_monitoring.log_distill_interval_hours > 0.0 {
         ctx.policy.runtime_monitoring.log_distill_interval_hours
     } else {
         6.0
     };
-    let need_ld = ctx.opts.force_log_distill
-        || !inc_idx.is_file()
-        || fs::metadata(&inc_idx)
-            .and_then(|m| m.modified())
-            .is_ok_and(|mt| {
-                (UtcTimestamp::now() - UtcTimestamp::from(mt)).num_minutes() as f64
-                    >= ld_iv_h * 60.0
-            });
+    let check_distill_stat = ctx.opts.force_log_distill
+        || LAST_DISTILL_STAT
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .ok()
+            .is_none_or(|g| g.is_none_or(|t| t.elapsed().as_secs() >= 900));
+    let need_ld = if check_distill_stat {
+        if let Ok(mut g) = LAST_DISTILL_STAT
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        {
+            *g = Some(std::time::Instant::now());
+        }
+        let inc_idx = ctx.outp.incidents_index();
+        ctx.opts.force_log_distill
+            || !inc_idx.is_file()
+            || fs::metadata(&inc_idx)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mt| {
+                    (UtcTimestamp::now() - UtcTimestamp::from(mt)).num_minutes() as f64
+                        >= ld_iv_h * 60.0
+                })
+    } else {
+        false
+    };
     let log_distill_ran = if !ctx.opts.dry_run && need_ld {
         let _ = invoke_maint_log_retention(Some(ctx.out_dir), ctx.opts.main_dir, false);
         true

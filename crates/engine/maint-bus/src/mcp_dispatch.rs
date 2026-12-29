@@ -79,6 +79,7 @@ pub fn dispatch_open_bus_mcp_with_bridge(
         http_rejected_total: AtomicU64::new(0),
         digest_refresh_in_flight: AtomicBool::new(false),
         last_digest_refresh: Mutex::new(None),
+        last_digest_stat_sig: Mutex::new(None),
         push_wake: (Mutex::new(0), Condvar::new()),
         snapshot_cache: Mutex::new(None),
         openapi_cache: OnceLock::new(),

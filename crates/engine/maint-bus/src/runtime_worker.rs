@@ -7,7 +7,8 @@ use crate::{MAX_HTTP_CONNS, PushBusRuntime, PushRuntimeState, try_acquire_slot};
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::{FastHashMap, OutPaths, now_iso_utc};
 use maint_observe::telemetry_digest::{
-    DigestWindowQuery, build_telemetry_digest_report, read_latest_push_seq, read_push_stream_since,
+    DigestWindowQuery, build_telemetry_digest_report, digest_inputs_stat_sig, read_latest_push_seq,
+    read_push_stream_since,
 };
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -71,12 +72,27 @@ impl PushBusRuntime {
         {
             return true;
         }
-        let json_p = OutPaths::new(&shared.out_dir).telemetry_digest_latest_json();
-        json_p
-            .metadata()
-            .and_then(|m| m.modified())
-            .and_then(|t| t.elapsed().map_err(std::io::Error::other))
-            .is_ok_and(|age| age.as_secs() < min_interval)
+        let out_paths = OutPaths::new(&shared.out_dir);
+        let path_is_fresh = |p: &std::path::Path| {
+            p.metadata()
+                .and_then(|m| m.modified())
+                .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+                .is_ok_and(|age| age.as_secs() < min_interval)
+        };
+        // Check both the snapshot JSON and `push-stream.jsonl` so daemon restarts do not
+        // unconditionally re-scan multi-megabyte trend logs when a recent digest event exists.
+        if path_is_fresh(&out_paths.telemetry_digest_latest_json())
+            || (cfg.push.jsonl_stream_enabled
+                && path_is_fresh(&out_paths.telemetry_push_stream_jsonl()))
+        {
+            if let Ok(mut guard) = shared.last_digest_refresh.lock()
+                && guard.is_none()
+            {
+                *guard = Some(std::time::Instant::now());
+            }
+            return true;
+        }
+        false
     }
 
     fn refresh_digest_shared(
@@ -86,6 +102,16 @@ impl PushBusRuntime {
         reason: &str,
     ) {
         if !cfg.enabled || (!force && Self::is_digest_fresh(shared, cfg)) {
+            return;
+        }
+        let cur_sig = digest_inputs_stat_sig(&shared.out_dir, &shared.main_dir);
+        if !force
+            && let Ok(sig_g) = shared.last_digest_stat_sig.lock()
+            && *sig_g == Some(cur_sig)
+        {
+            if let Ok(mut guard) = shared.last_digest_refresh.lock() {
+                *guard = Some(std::time::Instant::now());
+            }
             return;
         }
         if let Ok(mut guard) = shared.last_digest_refresh.lock() {
@@ -105,6 +131,9 @@ impl PushBusRuntime {
             cfg,
         ) && outcome.emitted
         {
+            if let Ok(mut sig_g) = shared.last_digest_stat_sig.lock() {
+                *sig_g = Some(cur_sig);
+            }
             shared.latest_seq.fetch_max(outcome.seq, Ordering::AcqRel);
             if let Ok(mut wake_gen) = shared.push_wake.0.lock() {
                 *wake_gen = wake_gen.wrapping_add(1);
@@ -329,9 +358,9 @@ pub(crate) fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicB
         } else if has_sse {
             Duration::from_millis(1500)
         } else if pipe_srv.is_some() {
-            Duration::from_millis(2000)
+            Duration::from_secs(10)
         } else {
-            Duration::from_secs(5)
+            Duration::from_secs(15)
         };
         if let Ok(guard) = shared.push_wake.0.lock() {
             let _ = shared.push_wake.1.wait_timeout(guard, wait_dur);
