@@ -113,6 +113,63 @@ pub(crate) fn check_jargon_secrets_and_color_isolation(
         }
     }
     check_no_versioned_type_suffix_or_phase_files(os_root, crates, out);
+    check_catalog_and_mount_string_hygiene(os_root, crates, out);
+}
+
+/// Gate #22b `OS_CATALOG_AND_MOUNT_STRING_HYGIENE`: prevents regressions to silent 26 B catalog
+/// name truncation, swallowed `deserialize_journal` errors, or lossy `copy_fixed_ascii` mount paths.
+fn check_catalog_and_mount_string_hygiene(
+    os_root: &Path,
+    crates: &[(String, String, std::path::PathBuf)],
+    out: &mut Vec<GateViolation>,
+) {
+    for (tier, _pkg, dir) in crates {
+        if tier == "dev" {
+            continue;
+        }
+        let src_dir = dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        for file in collect_rs_files(&src_dir) {
+            let rel = rel_path(os_root, &file);
+            let Ok(raw) = fs::read_to_string(&file) else {
+                continue;
+            };
+            for (idx, line) in raw.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("").trim();
+                if code.is_empty() {
+                    continue;
+                }
+                if code.contains("let _ =") && code.contains("deserialize_journal") {
+                    out.push(GateViolation {
+                        code: "OS_CATALOG_AND_MOUNT_STRING_HYGIENE",
+                        file: rel.clone(),
+                        line: idx + 1,
+                        message: "Swallowing `deserialize_journal` with `let _ =` is forbidden; propagate orthogonal `CatalogRecoveryState`.".to_owned(),
+                    });
+                }
+                if rel.ends_with("catalog/journal.rs") && code.contains(".min(26)") {
+                    out.push(GateViolation {
+                        code: "OS_CATALOG_AND_MOUNT_STRING_HYGIENE",
+                        file: rel.clone(),
+                        line: idx + 1,
+                        message:
+                            "Silent 26-byte catalog filename truncation `.min(26)` is forbidden."
+                                .to_owned(),
+                    });
+                }
+                if rel.ends_with("catalog/mount_table.rs") && code.contains("copy_fixed_ascii") {
+                    out.push(GateViolation {
+                        code: "OS_CATALOG_AND_MOUNT_STRING_HYGIENE",
+                        file: rel.clone(),
+                        line: idx + 1,
+                        message: "Lossy `copy_fixed_ascii` in `mount_table.rs` is forbidden; use `MountTargetPath` / `VolumeAlias`.".to_owned(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn is_phase_prefixed_filename(name: &str) -> bool {

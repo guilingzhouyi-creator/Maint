@@ -58,6 +58,25 @@ fn strict_fixed_utf8_boundaries_and_invalid_sequences() {
         try_copy_fixed_utf8::<7>(mixed),
         Err(KernelErrorCode::InvalidLength)
     );
+
+    // Pure-byte RFC 3629 UTF-8 validator matches core::str::from_utf8 on all boundary classes.
+    for sample in [
+        &b""[..],
+        b"ascii",
+        mixed.as_bytes(),
+        &[0xC0, 0xAF],             // overlong 2-byte
+        &[0xE0, 0x9F, 0x80],       // overlong 3-byte
+        &[0xED, 0xA0, 0x80],       // UTF-16 high surrogate U+D800
+        &[0xF0, 0x8F, 0xBF, 0xBF], // overlong 4-byte
+        &[0xF4, 0x90, 0x80, 0x80], // > U+10FFFF
+        &[0xF4, 0x8F, 0xBF, 0xBF], // valid U+10FFFF
+        &[0xE4, 0xB8],             // truncated 3-byte
+    ] {
+        assert_eq!(
+            os_abi::utf8::is_valid_utf8_bytes(sample),
+            core::str::from_utf8(sample).is_ok()
+        );
+    }
 }
 
 #[test]

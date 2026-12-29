@@ -67,44 +67,8 @@ pub const fn contains_forbidden_locale_bytes(bytes: &[u8]) -> bool {
 }
 
 fn validate_safe_locale_utf8(bytes: &[u8]) -> Result<(), KernelErrorCode> {
-    if contains_forbidden_locale_bytes(bytes) {
+    if contains_forbidden_locale_bytes(bytes) || !crate::utf8::is_valid_utf8_bytes(bytes) {
         return Err(KernelErrorCode::InvalidField);
-    }
-    // Check UTF-8 structural validity byte-by-byte without SWAR pointer casts (fast in Kani & bare-metal).
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        if b0 < 0x80 {
-            i += 1;
-        } else if (0xC2..=0xDF).contains(&b0) {
-            if i + 1 >= bytes.len() || (bytes[i + 1] & 0xC0) != 0x80 {
-                return Err(KernelErrorCode::InvalidField);
-            }
-            i += 2;
-        } else if (0xE0..=0xEF).contains(&b0) {
-            if i + 2 >= bytes.len()
-                || (bytes[i + 1] & 0xC0) != 0x80
-                || (bytes[i + 2] & 0xC0) != 0x80
-                || (b0 == 0xE0 && bytes[i + 1] < 0xA0)
-                || (b0 == 0xED && bytes[i + 1] >= 0xA0)
-            {
-                return Err(KernelErrorCode::InvalidField);
-            }
-            i += 3;
-        } else if (0xF0..=0xF4).contains(&b0) {
-            if i + 3 >= bytes.len()
-                || (bytes[i + 1] & 0xC0) != 0x80
-                || (bytes[i + 2] & 0xC0) != 0x80
-                || (bytes[i + 3] & 0xC0) != 0x80
-                || (b0 == 0xF0 && bytes[i + 1] < 0x90)
-                || (b0 == 0xF4 && bytes[i + 1] >= 0x90)
-            {
-                return Err(KernelErrorCode::InvalidField);
-            }
-            i += 4;
-        } else {
-            return Err(KernelErrorCode::InvalidField);
-        }
     }
     Ok(())
 }

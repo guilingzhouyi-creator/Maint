@@ -11,8 +11,8 @@
 use os_abi::constants::ABI_DOM_STORAGE_MOUNT_PLAN_V1;
 use os_abi::crypto::Sha256;
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::copy_fixed_ascii;
 use os_abi::operation_abi::{MountAccessMode, MountLifetime, ResourceKind, TypedResourceRef};
+use os_abi::path_name::{MountTargetPath, VolumeAlias};
 
 pub use crate::catalog::mount_types::{ActiveMount, MemoryVolume, MountPlan};
 
@@ -85,14 +85,17 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             .any(|m| m.occupied && !m.draining && m.mount_id == mount_id)
     }
 
-    /// Verify that `volume_id` currently has an active, non-draining `ReadWrite` mount
-    /// (scoped to `session_id` when `session_id != 0`) and that the underlying volume is online
-    /// and writable. Fails closed with `PermissionDenied` on RO-only or missing mounts.
+    /// Verify that `volume_id` currently has an active, non-draining `ReadWrite` mount owned by
+    /// non-zero `session_id` and that the underlying volume is online and writable.
+    /// Fails closed on zero identity, RO-only, cross-session, or missing mounts.
     pub fn verify_rw_mount_active(
         &self,
         volume_id: u64,
         session_id: u32,
     ) -> Result<u64, KernelErrorCode> {
+        if volume_id == 0 || session_id == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
         let Some(vol) = self.find_volume_by_id(volume_id) else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
@@ -107,7 +110,7 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
                     && m.volume_ref.resource_id == volume_id
                     && m.volume_ref.generation == vol.generation
                     && m.mode == MountAccessMode::ReadWrite
-                    && (session_id == 0 || m.session_id == session_id)
+                    && m.session_id == session_id
             })
             .map(|m| m.mount_id)
             .ok_or(KernelErrorCode::PermissionDenied)
@@ -121,13 +124,24 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         read_only_media: bool,
         needs_journal_replay: bool,
     ) -> Result<usize, KernelErrorCode> {
-        if volume_id == 0 || generation == 0 || alias.is_empty() {
+        if volume_id == 0 || generation == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        let Some(free) = self.volumes.iter().position(|v| !v.occupied) else {
+        let parsed_alias = VolumeAlias::parse_strict(alias)?;
+        let mut free = None;
+        for (i, v) in self.volumes.iter().enumerate() {
+            if v.occupied {
+                if v.volume_id == volume_id {
+                    return Err(KernelErrorCode::ProviderConflict);
+                }
+            } else if free.is_none() {
+                free = Some(i);
+            }
+        }
+        let Some(free) = free else {
             return Err(KernelErrorCode::QuotaExceeded);
         };
-        let (abuf, alen) = copy_fixed_ascii::<24>(alias);
+        let (abuf, alen) = parsed_alias.to_fixed_parts();
         let rec = MemoryVolume {
             occupied: true,
             volume_id,
@@ -188,6 +202,76 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         session_id: u32,
         storage_domain_id: u16,
     ) -> Result<MountPlan, KernelErrorCode> {
+        self.preview_mount_inner(
+            alias,
+            target_ns_id,
+            None,
+            mode,
+            lifetime,
+            session_id,
+            storage_domain_id,
+        )
+    }
+
+    /// Preview a strictly path-bound mount plan embedding full [`MountTargetPath`] bytes into both
+    /// conflict verification and the SHA-256 `plan_digest`.
+    // ALLOW_REASON: bare-metal zero-heap preview passes scalar mount parameters directly without heap structs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_mount_path(
+        &self,
+        alias: &str,
+        target_ns_id: u64,
+        target: &MountTargetPath,
+        mode: MountAccessMode,
+        lifetime: MountLifetime,
+        session_id: u32,
+        storage_domain_id: u16,
+    ) -> Result<MountPlan, KernelErrorCode> {
+        if target.is_empty() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let ns_id = if target_ns_id != 0 {
+            target_ns_id
+        } else {
+            target.candidate_hash_u64()
+        };
+        self.preview_mount_inner(
+            alias,
+            ns_id,
+            Some(target),
+            mode,
+            lifetime,
+            session_id,
+            storage_domain_id,
+        )
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn has_mount_conflict(&self, target_ns_id: u64, target_bytes: &[u8]) -> bool {
+        self.mounts.iter().any(|m| {
+            m.occupied
+                && if !target_bytes.is_empty() {
+                    m.target_bytes() == target_bytes
+                        || (m.target_len == 0 && m.namespace_ref.resource_id == target_ns_id)
+                } else {
+                    m.namespace_ref.resource_id == target_ns_id
+                }
+        })
+    }
+
+    // ALLOW_REASON: shared zero-heap preview helper keeps scalar args without stack-allocating a request struct.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn preview_mount_inner(
+        &self,
+        alias: &str,
+        target_ns_id: u64,
+        target: Option<&MountTargetPath>,
+        mode: MountAccessMode,
+        lifetime: MountLifetime,
+        session_id: u32,
+        storage_domain_id: u16,
+    ) -> Result<MountPlan, KernelErrorCode> {
         if target_ns_id == 0 || session_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -210,11 +294,8 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             // Read-only mount must NEVER silently trigger journal-replay writes.
             return Err(KernelErrorCode::InvalidMountFlags);
         }
-        if self
-            .mounts
-            .iter()
-            .any(|m| m.occupied && m.namespace_ref.resource_id == target_ns_id)
-        {
+        let tbytes = target.map_or(&[][..], MountTargetPath::as_bytes);
+        if self.has_mount_conflict(target_ns_id, tbytes) {
             return Err(KernelErrorCode::ProviderConflict);
         }
         let vol_ref = vol.to_ref(storage_domain_id);
@@ -224,46 +305,52 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             target_ns_id,
             self.ns_version,
         );
+        let (target_path, target_len) =
+            target.map_or(([0u8; 48], 0u8), MountTargetPath::to_fixed_parts);
         let mut h = Sha256::new();
         h.update(ABI_DOM_STORAGE_MOUNT_PLAN_V1);
-        let a = vol_ref.resource_id.to_le_bytes();
-        let b = vol_ref.generation.to_le_bytes();
-        let c = ns_ref.resource_id.to_le_bytes();
-        let d = self.ns_version.to_le_bytes();
-        let e = session_id.to_le_bytes();
+        let v_id = vol_ref.resource_id.to_le_bytes();
+        let v_gen = vol_ref.generation.to_le_bytes();
+        let n_id = ns_ref.resource_id.to_le_bytes();
+        let n_ver = self.ns_version.to_le_bytes();
+        let sid = session_id.to_le_bytes();
         let raw = [
-            a[0],
-            a[1],
-            a[2],
-            a[3],
-            a[4],
-            a[5],
-            a[6],
-            a[7],
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            c[0],
-            c[1],
-            c[2],
-            c[3],
-            c[4],
-            c[5],
-            c[6],
-            c[7],
-            d[0],
-            d[1],
-            d[2],
-            d[3],
+            v_id[0],
+            v_id[1],
+            v_id[2],
+            v_id[3],
+            v_id[4],
+            v_id[5],
+            v_id[6],
+            v_id[7],
+            v_gen[0],
+            v_gen[1],
+            v_gen[2],
+            v_gen[3],
+            n_id[0],
+            n_id[1],
+            n_id[2],
+            n_id[3],
+            n_id[4],
+            n_id[5],
+            n_id[6],
+            n_id[7],
+            n_ver[0],
+            n_ver[1],
+            n_ver[2],
+            n_ver[3],
             mode as u8,
             lifetime as u8,
-            e[0],
-            e[1],
-            e[2],
-            e[3],
+            sid[0],
+            sid[1],
+            sid[2],
+            sid[3],
         ];
         h.update(&raw);
+        if target_len > 0 {
+            h.update(&[target_len]);
+            h.update(&target_path[..usize::from(target_len)]);
+        }
         Ok(MountPlan {
             volume_ref: vol_ref,
             namespace_ref: ns_ref,
@@ -272,12 +359,15 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             lifetime,
             session_id,
             requires_rw_approval: mode == MountAccessMode::ReadWrite,
+            target_path,
+            target_len,
             plan_digest: h.finalize(),
         })
     }
 
     /// Atomically commit a previously previewed [`MountPlan`], re-verifying volume generation,
-    /// namespace CAS version, and approval (for `ReadWrite`).
+    /// namespace CAS version, exact target path uniqueness, and approval (for `ReadWrite`).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn commit_mount(
         &mut self,
         plan: &MountPlan,
@@ -300,11 +390,7 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             return Err(KernelErrorCode::StalePolicyEpoch);
         }
         let backing_dev = vol.backing_device_id;
-        if self
-            .mounts
-            .iter()
-            .any(|m| m.occupied && m.namespace_ref.resource_id == plan.namespace_ref.resource_id)
-        {
+        if self.has_mount_conflict(plan.namespace_ref.resource_id, plan.target_bytes()) {
             return Err(KernelErrorCode::ProviderConflict);
         }
         let Some(free) = self.mounts.iter().position(|m| !m.occupied) else {
@@ -324,8 +410,8 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             active_refs: 0,
             backing_device_id: backing_dev,
             draining: false,
-            target_path: [0; 48],
-            target_len: 0,
+            target_path: plan.target_path,
+            target_len: plan.target_len,
         };
         Ok(TypedResourceRef::new(
             ResourceKind::Mount,
@@ -375,17 +461,24 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         removed
     }
 
-    /// Record the human-readable UTF-8 target path (up to 48 B) for a committed mount slot.
-    pub fn set_mount_target_path(&mut self, mount_id: u64, target: &str) {
-        if let Some(m) = self
+    /// Strictly validate and record the UTF-8 target path (`<= 48 B`) for a committed mount slot.
+    pub fn set_mount_target_path(
+        &mut self,
+        mount_id: u64,
+        target: &str,
+    ) -> Result<(), KernelErrorCode> {
+        let parsed = MountTargetPath::parse_strict(target)?;
+        let Some(m) = self
             .mounts
             .iter_mut()
             .find(|m| m.occupied && m.mount_id == mount_id)
-        {
-            let (buf, len) = copy_fixed_ascii::<48>(target);
-            m.target_path = buf;
-            m.target_len = len;
-        }
+        else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
+        let (buf, len) = parsed.to_fixed_parts();
+        m.target_path = buf;
+        m.target_len = len;
+        Ok(())
     }
 
     /// Orderly unmount matching an exact namespace target ID for `session_id`, returning
@@ -416,20 +509,25 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         Ok((vol_id, was_rw))
     }
 
-    /// Orderly unmount verifying BOTH namespace target ID AND exact 48 B target path.
+    /// Orderly unmount verifying BOTH namespace target ID AND exact full-byte target path.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn unmount_by_target_path(
         &mut self,
         target_ns_id: u64,
         target_path: &str,
         session_id: u32,
     ) -> Result<(u64, bool), KernelErrorCode> {
+        if session_id == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let parsed = MountTargetPath::parse_strict(target_path)?;
         let m = self
             .mounts
             .iter_mut()
             .find(|m| {
                 m.occupied
-                    && m.namespace_ref.resource_id == target_ns_id
-                    && (m.target_len == 0 || m.target_str() == target_path)
+                    && m.target_bytes() == parsed.as_bytes()
+                    && (target_ns_id == 0 || m.namespace_ref.resource_id == target_ns_id)
             })
             .ok_or(KernelErrorCode::ResourceNotFound)?;
         if m.session_id != session_id {

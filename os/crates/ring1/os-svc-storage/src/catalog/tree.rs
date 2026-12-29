@@ -18,20 +18,10 @@ pub struct CatalogTreeSizeSummary {
     pub shared_snapshot_bytes: u64,
 }
 
-/// Validate a single collection/object display name (forbids path traversal, slashes, C0/DEL).
+/// Validate a single collection/object display name (forbids path traversal, slashes, C0/C1/DEL, Bidi).
 #[cfg_attr(target_os = "none", inline(never))]
 pub fn validate_entry_name(name: &str) -> Result<(), KernelErrorCode> {
-    if name.is_empty()
-        || name.len() > 43
-        || name == "."
-        || name == ".."
-        || name
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7F || b == b'/' || b == b'\\' || b == b':')
-    {
-        return Err(KernelErrorCode::InvalidUri);
-    }
-    Ok(())
+    os_abi::path_name::validate_entry_name_strict(name)
 }
 
 enum CatalogSlotQuery<'a> {
@@ -91,7 +81,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             version: 1,
             ..StorageDirEntry::ZERO
         };
-        root.set_name("/");
+        root.set_root_name();
         self.entries[0] = root;
         self.prev_kind[0] = StorageEntryKind::Collection as u8;
         self.next_entry_id = 2;
@@ -157,7 +147,8 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         sub_phys: u64,
         bump_ver: bool,
     ) {
-        for _ in 0..16 {
+        let max_hops = if CAP < 16 { CAP } else { 16 };
+        for _ in 0..max_hops {
             let Some(p_idx) = (cur != 0).then(|| self.find_slot_by_id(cur)).flatten() else {
                 break;
             };
@@ -173,6 +164,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             cur = self.entries[p_idx].parent_id;
         }
     }
+    #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn rebuild_subtree_totals(&mut self) {
         self.subtree_logical_bytes = [0; CAP];
         self.subtree_physical_bytes = [0; CAP];
@@ -216,9 +208,13 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         let words = if CAP <= 64 { 1 } else { 2 };
         let mut word = 0usize;
         while word < words {
-            let mut m = mask[word];
             let base = word * 64;
-            while m != 0 {
+            let rem = CAP.saturating_sub(base).min(64);
+            let mut m = mask[word];
+            for _ in 0..rem {
+                if m == 0 {
+                    break;
+                }
                 let bit = m.trailing_zeros() as usize;
                 m &= m - 1;
                 let idx = base + bit;
@@ -329,27 +325,29 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         if self.has_live_sibling_name(parent_id, name, 0) {
             return Err(KernelErrorCode::ProviderConflict);
         }
+        if CAP > 64 && !self.can_fit_journal_delta(1, name.len()) {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
         let slot = self.alloc_slot().ok_or(KernelErrorCode::QuotaExceeded)?;
         let eid = self.next_entry_id;
         self.next_entry_id = self.next_entry_id.wrapping_add(1);
-        let mut entry = StorageDirEntry {
-            entry_id: eid,
-            parent_id,
-            logical_bytes,
-            physical_bytes,
-            version: 1,
-            modified_tick: now_tick,
-            purpose_id,
-            entry_kind: kind as u8,
-            flags: if kind == StorageEntryKind::Snapshot {
-                STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT
-            } else {
-                0
-            },
-            ..StorageDirEntry::ZERO
+        let entry = &mut self.entries[slot];
+        *entry = StorageDirEntry::ZERO;
+        entry.entry_id = eid;
+        entry.parent_id = parent_id;
+        entry.logical_bytes = logical_bytes;
+        entry.physical_bytes = physical_bytes;
+        entry.version = 1;
+        entry.modified_tick = now_tick;
+        entry.purpose_id = purpose_id;
+        entry.entry_kind = kind as u8;
+        entry.flags = if kind == StorageEntryKind::Snapshot {
+            STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT
+        } else {
+            0
         };
-        entry.set_name(name);
-        self.entries[slot] = entry;
+        let _ = os_abi::codec::write_bytes(&mut entry.name, 0, name.as_bytes());
+        entry.name_len = name.len() as u8;
         self.prev_kind[slot] = kind as u8;
         self.subtree_logical_bytes[slot] = logical_bytes;
         self.subtree_physical_bytes[slot] = physical_bytes;
@@ -373,7 +371,17 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         if self.has_live_sibling_name(self.entries[idx].parent_id, new_name, entry_id) {
             return Err(KernelErrorCode::ProviderConflict);
         }
-        self.entries[idx].set_name(new_name);
+        if CAP > 64 {
+            let old_len = usize::from(self.entries[idx].name_len);
+            let extra = new_name.len().saturating_sub(old_len);
+            if !self.can_fit_journal_delta(0, extra) {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+        }
+        let e = &mut self.entries[idx];
+        e.name = [0; 43];
+        let _ = os_abi::codec::write_bytes(&mut e.name, 0, new_name.as_bytes());
+        e.name_len = new_name.len() as u8;
         self.entries[idx].modified_tick = now_tick;
         self.entries[idx].version = self.entries[idx].version.wrapping_add(1);
         self.catalog_epoch = self.catalog_epoch.wrapping_add(1);

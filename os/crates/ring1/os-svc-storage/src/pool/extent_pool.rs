@@ -1,4 +1,4 @@
-//! BlockPoolStore V3 multi-extent CoW engine (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//! Multi-extent CoW block pool engine (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
 use os_abi::block_abi::BlockTransportPort;
 use os_abi::crypto::{Sha256, ct_eq};
@@ -33,9 +33,8 @@ impl PoolSnapshotPin {
     };
 }
 
-/// Multi-extent CoW durable storage pool (`BlockPoolStore V3`) supporting objects `> 64 KiB`
-/// with 4 KiB streaming I/O, bitmap block allocation, tombstones, fixed-generation RO snapshots,
-/// and Ping-Pong superblocks.
+/// Multi-extent CoW durable storage pool supporting objects `> 64 KiB` with 4 KiB streaming I/O,
+/// bitmap block allocation, tombstones, fixed-generation RO snapshots, and Ping-Pong superblocks.
 #[derive(Debug, Clone)]
 pub struct MultiExtentPool<const MAX_LOGS: usize = 32> {
     pool_uuid: u64,
@@ -50,6 +49,19 @@ pub struct MultiExtentPool<const MAX_LOGS: usize = 32> {
 }
 
 impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
+    /// All-zero sentinel ensuring `SHT_NOBITS` `.bss` placement (`0 B` ELF `.data`).
+    pub const ZERO: Self = Self {
+        pool_uuid: 0,
+        gen_epoch: 0,
+        live_physical_bytes: 0,
+        last_log_crc: 0,
+        log_count: 0,
+        allocator: BlockBitmapAllocator::ZERO,
+        records: [ExtentManifestRecord::ZERO; MAX_LOGS],
+        snapshots: [PoolSnapshotPin::ZERO; 8],
+        next_snapshot_id: 0,
+    };
+
     #[must_use]
     pub const fn new(pool_uuid: u64) -> Self {
         Self {
@@ -63,6 +75,24 @@ impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
             snapshots: [PoolSnapshotPin::ZERO; 8],
             next_snapshot_id: 1,
         }
+    }
+
+    /// Initialize an all-zero `.bss` pool in-place without constructing a large stack temporary.
+    pub fn init_zeroed(&mut self, pool_uuid: u64) {
+        self.pool_uuid = pool_uuid;
+        self.gen_epoch = 0;
+        self.live_physical_bytes = 0;
+        self.last_log_crc = 0;
+        self.log_count = 0;
+        self.allocator = BlockBitmapAllocator::ZERO;
+        self.records = [ExtentManifestRecord::ZERO; MAX_LOGS];
+        self.snapshots = [PoolSnapshotPin::ZERO; 8];
+        self.next_snapshot_id = 1;
+    }
+
+    #[must_use]
+    pub fn active_snapshot_count(&self) -> usize {
+        self.snapshots.iter().filter(|s| s.active).count()
     }
 
     #[must_use]
@@ -106,7 +136,7 @@ impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
         transport.write_sectors(lba, &sec, true)
     }
 
-    /// Format disk for V3 multi-extent CoW operation (`gen_epoch = 1`, zeroed log & bitmap).
+    /// Format disk for multi-extent CoW operation (`gen_epoch = 1`, zeroed log & bitmap).
     pub fn format_fresh<B: BlockTransportPort>(
         &mut self,
         transport: &mut B,
@@ -217,7 +247,7 @@ impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
         }
         let digest = h.finalize();
 
-        // 2. Append hash-chained V3 manifest record + FLUSH barrier.
+        // 2. Append hash-chained extent manifest record + FLUSH barrier.
         let next_epoch = self.gen_epoch.saturating_add(1);
         let slot_idx = self.log_count;
         let rec = ExtentManifestRecord {
@@ -295,7 +325,7 @@ impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
         Ok(sealed)
     }
 
-    /// Cold-reboot recovery: replay valid V3 manifest chain up to Ping-Pong `sb.gen_epoch` and
+    /// Cold-reboot recovery: replay valid extent manifest chain up to Ping-Pong `sb.gen_epoch` and
     /// rebuild the bitmap block allocator while truncating any torn tail records.
     pub fn recover_from_disk<B: BlockTransportPort>(
         &mut self,
@@ -324,6 +354,8 @@ impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
         self.last_log_crc = 0;
         self.log_count = 0;
         self.records = [ExtentManifestRecord::ZERO; MAX_LOGS];
+        self.snapshots = [PoolSnapshotPin::ZERO; 8];
+        self.next_snapshot_id = 1;
 
         let max_slots = MAX_LOGS.min(48);
         let mut truncated = 0usize;

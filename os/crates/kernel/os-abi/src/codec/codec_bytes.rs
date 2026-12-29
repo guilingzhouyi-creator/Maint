@@ -4,10 +4,10 @@
 #[inline]
 #[must_use]
 pub const fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    if let Some((_, rest)) = buf.split_at_checked(off)
-        && let Some((chunk, _)) = rest.split_first_chunk::<2>()
+    if let Some(end) = off.checked_add(2)
+        && end <= buf.len()
     {
-        return u16::from_le_bytes(*chunk);
+        return u16::from_le_bytes([buf[off], buf[off + 1]]);
     }
     0
 }
@@ -16,10 +16,10 @@ pub const fn read_u16_le(buf: &[u8], off: usize) -> u16 {
 #[inline]
 #[must_use]
 pub const fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    if let Some((_, rest)) = buf.split_at_checked(off)
-        && let Some((chunk, _)) = rest.split_first_chunk::<4>()
+    if let Some(end) = off.checked_add(4)
+        && end <= buf.len()
     {
-        return u32::from_le_bytes(*chunk);
+        return u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
     }
     0
 }
@@ -28,10 +28,19 @@ pub const fn read_u32_le(buf: &[u8], off: usize) -> u32 {
 #[inline]
 #[must_use]
 pub const fn read_u64_le(buf: &[u8], off: usize) -> u64 {
-    if let Some((_, rest)) = buf.split_at_checked(off)
-        && let Some((chunk, _)) = rest.split_first_chunk::<8>()
+    if let Some(end) = off.checked_add(8)
+        && end <= buf.len()
     {
-        return u64::from_le_bytes(*chunk);
+        return u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ]);
     }
     0
 }

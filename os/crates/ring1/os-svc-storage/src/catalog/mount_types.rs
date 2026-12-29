@@ -64,10 +64,24 @@ pub struct MountPlan {
     pub lifetime: MountLifetime,
     pub session_id: u32,
     pub requires_rw_approval: bool,
+    pub target_path: [u8; 48],
+    pub target_len: u8,
     pub plan_digest: [u8; 32],
 }
 
 impl MountPlan {
+    #[inline(always)]
+    #[must_use]
+    pub fn target_bytes(&self) -> &[u8] {
+        let end = usize::from(self.target_len).min(self.target_path.len());
+        &self.target_path[..end]
+    }
+
+    #[must_use]
+    pub fn target_str(&self) -> &str {
+        core::str::from_utf8(self.target_bytes()).unwrap_or("")
+    }
+
     /// Compact little-endian 64-bit prefix of the SHA-256 plan digest for RPC commit verification.
     #[inline]
     #[must_use]
@@ -132,9 +146,15 @@ impl ActiveMount {
         }
     }
 
+    #[inline(always)]
+    #[must_use]
+    pub fn target_bytes(&self) -> &[u8] {
+        let end = usize::from(self.target_len).min(self.target_path.len());
+        &self.target_path[..end]
+    }
+
     #[must_use]
     pub fn target_str(&self) -> &str {
-        let end = usize::from(self.target_len).min(self.target_path.len());
-        core::str::from_utf8(&self.target_path[..end]).unwrap_or("")
+        core::str::from_utf8(self.target_bytes()).unwrap_or("")
     }
 }

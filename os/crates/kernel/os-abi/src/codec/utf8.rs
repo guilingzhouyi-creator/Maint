@@ -118,6 +118,88 @@ pub fn str_from_fixed(buf: &[u8], len: usize) -> &str {
     core::str::from_utf8(&buf[..end]).unwrap_or("")
 }
 
+/// Pure-byte RFC 3629 UTF-8 structural DFA validator (`i += 1` linear scan, zero pointer casts,
+/// `const fn`, compact in bare-metal and linear in Kani symbolic execution).
+///
+/// Rejects overlong encodings, UTF-16 surrogates (`U+D800..=U+DFFF`), code points `> U+10FFFF`,
+/// and truncated or stray continuation bytes identically to `core::str::from_utf8`.
+#[must_use]
+pub const fn is_valid_utf8_bytes(bytes: &[u8]) -> bool {
+    let mut state = 0u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        state = match state {
+            0 => {
+                if b < 0x80 {
+                    0
+                } else if b >= 0xC2 && b <= 0xDF {
+                    1
+                } else if b == 0xE0 {
+                    4
+                } else if (b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF) {
+                    2
+                } else if b == 0xED {
+                    5
+                } else if b == 0xF0 {
+                    6
+                } else if b >= 0xF1 && b <= 0xF3 {
+                    3
+                } else if b == 0xF4 {
+                    7
+                } else {
+                    return false;
+                }
+            }
+            1 => {
+                if (b & 0xC0) != 0x80 {
+                    return false;
+                }
+                0
+            }
+            2 => {
+                if (b & 0xC0) != 0x80 {
+                    return false;
+                }
+                1
+            }
+            3 => {
+                if (b & 0xC0) != 0x80 {
+                    return false;
+                }
+                2
+            }
+            4 => {
+                if b < 0xA0 || b > 0xBF {
+                    return false;
+                }
+                1
+            }
+            5 => {
+                if b < 0x80 || b > 0x9F {
+                    return false;
+                }
+                1
+            }
+            6 => {
+                if b < 0x90 || b > 0xBF {
+                    return false;
+                }
+                2
+            }
+            7 => {
+                if b < 0x80 || b > 0x8F {
+                    return false;
+                }
+                2
+            }
+            _ => return false,
+        };
+        i += 1;
+    }
+    state == 0
+}
+
 /// Strictly borrow a UTF-8 `&str` from `buf[..len]`, rejecting out-of-bounds lengths or invalid UTF-8.
 #[inline]
 pub fn try_str_from_fixed(buf: &[u8], len: usize) -> Result<&str, KernelErrorCode> {
@@ -156,33 +238,42 @@ pub const fn is_forbidden_control_or_bidi_char(ch: char) -> bool {
         || (cp >= 0x2066 && cp <= 0x2069)
 }
 
+/// Return the byte length (`1..=3`) of a forbidden C0/DEL/C1/ALM/Bidi sequence starting at
+/// `bytes[i]`, or `0` if `bytes[i]` starts an allowed scalar.
+#[cfg_attr(target_os = "none", inline(never))]
+const fn forbidden_seq_len_at(bytes: &[u8], i: usize) -> usize {
+    let b = bytes[i];
+    if b < 0x20 || b == 0x7F {
+        return 1;
+    }
+    if i + 1 < bytes.len() {
+        let b1 = bytes[i + 1];
+        if (b == 0xC2 && b1 >= 0x80 && b1 <= 0x9F) || (b == 0xD8 && b1 == 0x9C) {
+            return 2;
+        }
+    }
+    if b == 0xE2 && i + 2 < bytes.len() {
+        let b1 = bytes[i + 1];
+        let b2 = bytes[i + 2];
+        if (b1 == 0x80 && ((b2 >= 0x8E && b2 <= 0x8F) || (b2 >= 0xAA && b2 <= 0xAE)))
+            || (b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9)
+        {
+            return 3;
+        }
+    }
+    0
+}
+
 /// Reject ASCII C0/DEL/ESC, UTF-8 C1 controls (`U+0080..=U+009F`), ALM (`U+061C`), and
 /// Unicode Bidi controls/overrides/isolates (`U+200E..=U+200F`, `U+202A..=U+202E`,
 /// `U+2066..=U+2069`) in a single pure-byte `O(N)` pass.
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn contains_forbidden_control_or_bidi(bytes: &[u8]) -> bool {
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x20 || b == 0x7F {
+        if forbidden_seq_len_at(bytes, i) != 0 {
             return true;
-        }
-        // C1 controls U+0080..=U+009F = C2 80..=9F; ALM U+061C = D8 9C.
-        if i + 1 < bytes.len() {
-            let b1 = bytes[i + 1];
-            if (b == 0xC2 && b1 >= 0x80 && b1 <= 0x9F) || (b == 0xD8 && b1 == 0x9C) {
-                return true;
-            }
-        }
-        // LRM/RLM = E2 80 8E..8F; LRE..RLO = E2 80 AA..AE; LRI..PDI = E2 81 A6..A9.
-        if b == 0xE2 && i + 2 < bytes.len() {
-            let b1 = bytes[i + 1];
-            let b2 = bytes[i + 2];
-            if (b1 == 0x80 && ((b2 >= 0x8E && b2 <= 0x8F) || (b2 >= 0xAA && b2 <= 0xAE)))
-                || (b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9)
-            {
-                return true;
-            }
         }
         i += 1;
     }
@@ -192,27 +283,46 @@ pub const fn contains_forbidden_control_or_bidi(bytes: &[u8]) -> bool {
 /// Sanitize `src` into `dst` for terminal/UI display ONLY, replacing forbidden control/Bidi
 /// scalars with `'?'` and stopping on a valid UTF-8 char boundary.
 ///
-/// Returns `(written_bytes, altered_or_truncated)`. Never write sanitized output back as an
-/// authoritative object identity.
+/// Never write sanitized output back as an authoritative object identity.
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub fn sanitize_display_utf8(src: &str, dst: &mut [u8]) -> (usize, bool) {
-    let mut pos = 0usize;
-    let mut altered = false;
-    let mut enc = [0u8; 4];
-    for ch in src.chars() {
-        let safe_ch = if is_forbidden_control_or_bidi_char(ch) {
+    let b = src.as_bytes();
+    let (mut i, mut pos, mut altered) = (0usize, 0usize, false);
+    while i < b.len() {
+        let flen = forbidden_seq_len_at(b, i);
+        if flen != 0 {
             altered = true;
-            '?'
+            if pos >= dst.len() {
+                break;
+            }
+            dst[pos] = b'?';
+            pos += 1;
+            i += flen;
+            continue;
+        }
+        let b0 = b[i];
+        let step = if b0 < 0x80 {
+            1
+        } else if b0 < 0xE0 {
+            2
+        } else if b0 < 0xF0 {
+            3
         } else {
-            ch
-        };
-        let encoded = safe_ch.encode_utf8(&mut enc).as_bytes();
-        if encoded.len() > dst.len().saturating_sub(pos) {
+            4
+        }
+        .min(b.len() - i);
+        if step > dst.len().saturating_sub(pos) {
             altered = true;
             break;
         }
-        dst[pos..pos + encoded.len()].copy_from_slice(encoded);
-        pos += encoded.len();
+        let mut k = 0usize;
+        while k < step {
+            dst[pos + k] = b[i + k];
+            k += 1;
+        }
+        pos += step;
+        i += step;
     }
     (pos, altered)
 }
