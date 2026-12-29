@@ -82,6 +82,7 @@ pub fn collect_cargo_profile_dirs(target_root: &Path) -> Vec<PathBuf> {
         }
         if p.join(".fingerprint").is_dir()
             || p.join("deps").is_dir()
+            || p.join("build").is_dir()
             || p.join("incremental").is_dir()
         {
             profiles.push(p);
@@ -92,6 +93,7 @@ pub fn collect_cargo_profile_dirs(target_root: &Path) -> Vec<PathBuf> {
                 if sub.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
                     && (sp.join(".fingerprint").is_dir()
                         || sp.join("deps").is_dir()
+                        || sp.join("build").is_dir()
                         || sp.join("incremental").is_dir())
                 {
                     profiles.push(sp);

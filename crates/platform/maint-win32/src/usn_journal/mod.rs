@@ -13,7 +13,7 @@ pub use maint_core::platform_dto::VolumeScanBackend;
 pub use mft_arena::{MftArenaEntry, MftArenaIndex};
 pub use mft_enum::{MftEnumOptions, enum_ntfs_mft_arena_with_opts, peek_cached_ntfs_mft_arena};
 pub use refs_watcher::RefsDirWatcher;
-pub use tracker::{UsnDirtyTracker, UsnTelemetryBatch};
+pub use tracker::{UsnDirtyTracker, UsnTelemetryBatch, collapse_transient_dirty_prefix};
 pub use usn_reader::UsnDirtySummary;
 
 use crate::os_env::to_wide_nul;

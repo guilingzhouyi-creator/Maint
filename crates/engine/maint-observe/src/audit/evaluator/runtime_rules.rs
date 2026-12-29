@@ -26,16 +26,26 @@ pub(super) fn evaluate_agent_and_runtime_constraints(
     let ag_ok = input.agent_phys_gb.unwrap_or(0.0) <= ag_disk_lim
         && input.uncomp_cold_mb <= ag_uncomp_lim
         && input.safe_recl_mb <= ag_recl_lim;
-    let phy_disp = input
-        .agent_phys_gb
-        .map(|g| format!("{g:.2}"))
-        .unwrap_or_else(|| "n/a".to_owned());
+    let agents_unscanned = input.agent_phys_gb.is_none_or(|g| g == 0.0)
+        && input
+            .sess_v
+            .as_ref()
+            .and_then(|v| v.get("agents").and_then(Value::as_array))
+            .is_some_and(Vec::is_empty);
+    let phy_disp = if agents_unscanned {
+        "n/a (unscanned)".to_owned()
+    } else {
+        input
+            .agent_phys_gb
+            .map(|g| format!("{g:.2} GiB"))
+            .unwrap_or_else(|| "n/a".to_owned())
+    };
     emit(
         "agents.storage_bounded",
         ag_ok,
         None,
         format!(
-            "phy={phy_disp} GiB, safeReclaim={} MiB, uncompCold={} MiB",
+            "phy={phy_disp}, safeReclaim={} MiB, uncompCold={} MiB",
             input.safe_recl_mb, input.uncomp_cold_mb
         ),
     );

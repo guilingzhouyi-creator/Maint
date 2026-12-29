@@ -265,7 +265,7 @@ fn cap_one_line_summary(raw: &str) -> String {
 
 fn summarize_ok_payload(payload: &Value, truncated: bool) -> String {
     let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
-    let mut parts = String::with_capacity(96);
+    let mut parts = String::with_capacity(120);
     parts.push_str(if ok { "ok" } else { "attention" });
     for key in ["action", "kind", "target", "verdict", "scope", "preset"] {
         if let Some(val) = payload.get(key).and_then(Value::as_str)
@@ -277,9 +277,66 @@ fn summarize_ok_payload(payload: &Value, truncated: bool) -> String {
             parts.push_str(val);
         }
     }
+    if let Some(wm) = payload.get("watermark").and_then(Value::as_str)
+        && !wm.is_empty()
+    {
+        parts.push_str(" wm=");
+        parts.push_str(wm);
+    }
+    if let (Some(pass), Some(tot)) = (
+        payload
+            .pointer("/triage/constraintsPass")
+            .and_then(Value::as_u64),
+        payload
+            .pointer("/triage/constraintsTot")
+            .and_then(Value::as_u64),
+    ) {
+        parts.push_str(&format!(" pass={pass}/{tot}"));
+    }
+    if let Some(anom) = payload
+        .pointer("/triage/anomalyCounts")
+        .and_then(Value::as_object)
+    {
+        let cnt: u64 = anom.values().filter_map(Value::as_u64).sum();
+        if cnt > 0 {
+            parts.push_str(&format!(" anom={cnt}"));
+        }
+    }
+    if let Some(dev_gb) = payload.pointer("/drives/devFreeGb").and_then(Value::as_f64) {
+        parts.push_str(&format!(" dev={dev_gb:.1}G"));
+    }
+    if let Some(safe_gb) = payload
+        .pointer("/triage/safeNowGb")
+        .or_else(|| payload.pointer("/preScanSummary/safeImmediateGb"))
+        .or_else(|| payload.pointer("/summary/safeImmediateGb"))
+        .and_then(Value::as_f64)
+    {
+        parts.push_str(&format!(" safe={safe_gb:.1}G"));
+    }
+    if let Some(exec_cnt) = payload.get("executedCount").and_then(Value::as_u64) {
+        parts.push_str(&format!(" exec={exec_cnt}"));
+    }
+    if let Some(items) = payload
+        .pointer("/summary/totalItems")
+        .and_then(Value::as_u64)
+    {
+        parts.push_str(&format!(" items={items}"));
+    }
     if let Some(steps) = payload.get("stepCount").and_then(Value::as_u64) {
-        parts.push_str(" steps=");
-        parts.push_str(&steps.to_string());
+        parts.push_str(&format!(" steps={steps}"));
+    }
+    if let Some(sys_on) = payload
+        .pointer("/sysDaemon/mutexAlive")
+        .and_then(Value::as_bool)
+        && let Some(usr_on) = payload
+            .pointer("/userDaemon/mutexAlive")
+            .and_then(Value::as_bool)
+    {
+        parts.push_str(&format!(
+            " sys={} usr={}",
+            if sys_on { "on" } else { "off" },
+            if usr_on { "on" } else { "off" }
+        ));
     }
     if truncated {
         parts.push_str(" [truncated]");

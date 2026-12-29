@@ -69,17 +69,28 @@ pub(super) fn collect_memory_bridge_summary(policy: Option<&Policy>) -> MemoryBr
                         |r| r.get::<_, i64>(0),
                     )
                 {
-                    let vec_cnt: i64 = con
+                    let vec_raw_cnt: i64 = con
                         .query_row("SELECT COUNT(*) FROM memories_vec_rowids", [], |r| r.get(0))
                         .unwrap_or(0);
-                    let unindexed = act_cnt.saturating_sub(vec_cnt);
+                    // Count only vectors linked to currently active memories so superseded/archived
+                    // vector rows never yield negative `unindexed` counts.
+                    let active_vec_cnt: i64 = con
+                        .query_row(
+                            "SELECT COUNT(*) FROM memories m JOIN memories_vec_rowids v ON v.rowid = m.id WHERE m.status='active'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| vec_raw_cnt.min(act_cnt));
+                    let active_vec_clamped = active_vec_cnt.clamp(0, act_cnt);
+                    let unindexed = act_cnt.saturating_sub(active_vec_clamped);
+                    let non_active_vectors = vec_raw_cnt.saturating_sub(active_vec_clamped);
                     let unindexed_ratio = if act_cnt > 0 {
                         round_n(unindexed as f64 / act_cnt as f64, 3)
                     } else {
                         0.0
                     };
                     bridge_total_active += act_cnt;
-                    bridge_total_vec += vec_cnt;
+                    bridge_total_vec += active_vec_clamped;
                     let proj_root = reg_map
                         .get(db_name)
                         .and_then(|v| v.get("project_root"))
@@ -89,7 +100,9 @@ pub(super) fn collect_memory_bridge_summary(policy: Option<&Policy>) -> MemoryBr
                         "db": db_name,
                         "projectRoot": proj_root,
                         "active": act_cnt,
-                        "vectorIndexed": vec_cnt,
+                        "vectorIndexed": active_vec_clamped,
+                        "vectorTotalRows": vec_raw_cnt,
+                        "nonActiveVectors": non_active_vectors,
                         "unindexed": unindexed,
                         "unindexedRatio": unindexed_ratio,
                     }));

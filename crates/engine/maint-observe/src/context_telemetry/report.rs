@@ -104,11 +104,13 @@ pub fn invoke_context_audit(
         ),
     };
 
-    let con02_pass = cand.cold_skills.is_empty()
-        && cand.cold_subagents.is_empty()
-        && cand.cold_mcp_servers.is_empty();
     let steps_30d = tel.steps_30d;
     let hit_pct = tel.cache_hit_ratio_pct_30d;
+    let has_telemetry = steps_30d > 0;
+    let con02_pass = !has_telemetry
+        || (cand.cold_skills.is_empty()
+            && cand.cold_subagents.is_empty()
+            && cand.cold_mcp_servers.is_empty());
     let con02 = ContextConstraint {
         id: "context.cache_hit_trend".to_owned(),
         pass: con02_pass,
@@ -120,12 +122,17 @@ pub fn invoke_context_audit(
         .as_str()
         .to_owned(),
         tier: AccessTier::ReadOnly.as_str().to_owned(),
-        detail: format!(
-            "steps30d={steps_30d}, cacheHit={hit_pct}%, coldSkills={}, coldSubagents={}, coldMcp={}",
-            cand.cold_skills.len(),
-            cand.cold_subagents.len(),
-            cand.cold_mcp_servers.len()
-        ),
+        detail: if has_telemetry {
+            format!(
+                "steps30d={steps_30d}, cacheHit={hit_pct}%, coldSkills={}, coldSubagents={}, coldMcp={}",
+                cand.cold_skills.len(),
+                cand.cold_subagents.len(),
+                cand.cold_mcp_servers.len()
+            )
+        } else {
+            "steps30d=0 (insufficient_data), cacheHit=n/a, coldSkills=n/a, coldSubagents=n/a, coldMcp=n/a"
+                .to_owned()
+        },
     };
 
     let drift = &g.plugin_drift;

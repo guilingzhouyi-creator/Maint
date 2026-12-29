@@ -270,8 +270,8 @@ pub use tz_lookup::{
 pub use usn_journal::{
     DirChildMeta, MftArenaEntry, MftArenaIndex, MftEnumOptions, RefsDirWatcher, UsnDirtySummary,
     UsnDirtyTracker, UsnJournalHead, UsnTelemetryBatch, VolumeScanBackend,
-    enum_ntfs_mft_arena_with_opts, peek_cached_ntfs_mft_arena, query_dir_children_meta_batch,
-    query_ntfs_usn_head, stat_mft_parent_dirs_batch,
+    collapse_transient_dirty_prefix, enum_ntfs_mft_arena_with_opts, peek_cached_ntfs_mft_arena,
+    query_dir_children_meta_batch, query_ntfs_usn_head, stat_mft_parent_dirs_batch,
 };
 pub use vhd_compact::{VhdCompactResult, compact_vhdx_native};
 pub use win11_perception_ext::{
