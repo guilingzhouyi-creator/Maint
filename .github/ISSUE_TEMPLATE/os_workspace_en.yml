@@ -1,0 +1,107 @@
+name: "OS Workspace (EN)"
+description: "Report a bug, contract change, milestone task, perf/size issue, or formal/VOPR gap in the independent os/ workspace (English)"
+title: "[OS][<Subdomain>]: "
+labels: ["area: os", "lang: en", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form is strictly for the **independent `os/` workspace** (separate versioning from host Maint; zero host dependency on `os/`).
+        - For **exploitable security/isolation bypasses**, report privately via **Security Advisories** instead of a public issue.
+        - Do **not** include personal tokens, credentials, local `file:///` URIs, or unredacted secrets.
+        - Need exact crate mappings or Chinese copyable templates? See the pinned OS Workspace Spec issue.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Issue Category
+      description: Primary classification of this OS workspace issue.
+      options:
+        - Bug / Regression
+        - Feature / Milestone
+        - Contract / ABI Change
+        - Performance / Image Size
+        - Formal / VOPR / Testing
+        - Tracking / Spec
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: OS Layer / Subsystem
+      description: Select the neutral architectural layer (exact crate mapping is documented in the pinned OS Spec issue).
+      options:
+        - Kernel Core / ABI & TCB
+        - Architecture & Bootloader
+        - User Runtime & Graphics Raster
+        - System Services (sysd / storaged / logd / compd / procmgr / rescue / devmgr)
+        - Device Drivers (block / display / input / accel / platform)
+        - Desktop / Console / Explorer / Wire & MCP Bridge
+        - Dev Gates / Bench / Formal Proofs / IDL / Diff Tests
+        - Internal Specs / Cross-Layer / Unsure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      default: 2
+      options:
+        - P0 - Critical (Boot failure, data loss, panic, or isolation breach)
+        - P1 - High (Core subsystem, daemon, or CI gate broken)
+        - P2 - Medium (Incorrect fallback, edge case, or degraded behavior)
+        - P3 - Low (Documentation, minor UX, or cleanup)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_profile
+    attributes:
+      label: Target / Build Profile
+      options:
+        - Bare-metal (release-baremetal)
+        - Bare-metal (dev-mode)
+        - UEFI Bootloader
+        - Hosted Unit Tests
+        - QEMU / OVMF
+        - Real Hardware
+        - Multiple / Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary & Expected Behavior
+      description: Describe the intent or failure along `caller -> validation -> state transition -> observable effect -> cleanup`.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Revision, Reproduction & Logs
+      description: Include Git commit SHA, exact command/seed, and redacted serial/panic/bench output.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Trust Boundary & Out of Scope
+      description: Optional notes on privilege/ownership, unsafe `SAFETY:` invariants, worst-case memory/stack/ELF size, and explicit non-goals.
+
+  - type: checkboxes
+    id: evidence
+    attributes:
+      label: OS Verification Evidence Plan
+      options:
+        - label: "`cargo fmt --manifest-path os/Cargo.toml --all -- --check`"
+        - label: "`just os-gates` (structural checks + `ast-grep`)"
+        - label: "Bare-metal / UEFI target Clippy & ELF build (`os-baremetal-ci.yml`)"
+        - label: "`zero_alloc_trap` test (for core hot paths)"
+        - label: "Miri / VOPR DST (with seed) / Kani (explicit unwind) / `just qemu-smoke`"
+        - label: "`just os-bench <base>` (same-host rerun; disclose batch-average `p99`)"

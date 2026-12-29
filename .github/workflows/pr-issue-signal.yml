@@ -1,0 +1,21 @@
+name: PR Issue Lifecycle Signal
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, edited, ready_for_review, closed]
+
+permissions: {}
+
+concurrency:
+  group: pr-issue-signal-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  signal:
+    name: Emit Zero-Privilege Doorbell for Issue Linker
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Signal privileged Issue lifecycle reconciler
+        run: echo "PR issue lifecycle linker runs via workflow_run with zero PR code checkout"

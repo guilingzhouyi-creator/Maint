@@ -2,7 +2,7 @@ name: Issue Automated Triage
 
 on:
   issues:
-    types: [opened, reopened, labeled, unlabeled]
+    types: [opened, reopened, edited, labeled, unlabeled]
 
 permissions: read-all
 
@@ -12,13 +12,13 @@ concurrency:
 
 jobs:
   triage:
-    name: Auto-Classify Issue Area, Priority & Triage State
+    name: Auto-Classify Issue Area, Language, Priority & Triage State
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       issues: write
     steps:
-      - name: Classify structured issue fields & reconcile triage status
+      - name: Classify structured issue fields, language & reconcile triage status
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
@@ -34,43 +34,147 @@ jobs:
             const text = `${title}\n${body}`;
             const lowText = text.toLowerCase();
 
-            // 1. State transition: once a maintainer applies a triage decision/priority label, clear `status: needs-triage`.
-            const resolvedPrefixes = ['priority:', 'status: confirmed', 'status: blocked', 'status: needs-info', 'duplicate', 'invalid', 'wontfix'];
-            const hasDecisionLabel = Array.from(currentLabels).some(l =>
+            // Strict label allowlist matching .github/labels.yml (defense-in-depth).
+            const ALLOWED_LABELS = new Set([
+              'bug', 'enhancement', 'documentation', 'performance', 'security', 'refactor',
+              'area: core', 'area: win32', 'area: analytics', 'area: cli', 'area: daemons',
+              'area: bench', 'area: docs', 'area: ci', 'area: os',
+              'lang: en', 'lang: zh-CN',
+              'type: tracking', 'type: rfc',
+              'domain: open-bus', 'domain: logging', 'domain: mcp',
+              'domain: storage-gc', 'domain: network-tz', 'domain: governance',
+              'status: needs-triage',
+              'priority: P0-critical', 'priority: P1-high', 'priority: P2-medium', 'priority: P3-low',
+              'security-boundary', 'unsafe-review', 'gate-touched', 'breaking-change', 'benchmark',
+            ]);
+
+            function extractSection(...headings) {
+              for (const heading of headings) {
+                const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const re = new RegExp(`^###\\s+${escaped}\\s*\\n+([^\\n#]+)`, 'm');
+                const m = body.match(re);
+                if (m && m[1].trim() !== '_No response_') return m[1].trim();
+              }
+              return '';
+            }
+
+            // 1. State transition: once decided, tracking/spec, or prioritized, clear `status: needs-triage`.
+            const isSpecOrTracking = currentLabels.has('type: tracking') || /^\[spec\]/i.test(title);
+            const resolvedPrefixes = ['priority:', 'status: confirmed', 'status: blocked', 'status: needs-info', 'status: pr-open', 'status: pr-merged', 'status: fix-released', 'duplicate', 'invalid', 'wontfix'];
+            const hasDecisionLabel = isSpecOrTracking || Array.from(currentLabels).some(l =>
               resolvedPrefixes.some(pfx => l === pfx || l.startsWith(pfx))
             );
             if (hasDecisionLabel && currentLabels.has('status: needs-triage')) {
               await github.rest.issues.removeLabel({
                 owner, repo, issue_number, name: 'status: needs-triage'
               });
+              currentLabels.delete('status: needs-triage');
               core.info(`Cleared status: needs-triage on #${issue_number} after triage decision.`);
             }
 
-            if (action !== 'opened' && action !== 'reopened') {
+            if (action !== 'opened' && action !== 'reopened' && action !== 'edited') {
               return;
             }
 
             const toAdd = new Set();
 
-            // 2. Ensure `status: needs-triage` on newly opened/reopened issues without priority/decision.
-            if (!hasDecisionLabel && !currentLabels.has('status: needs-triage')) {
+            // 2. Ensure `status: needs-triage` on newly opened/reopened issues without decision/spec exemption.
+            if (!hasDecisionLabel && (action === 'opened' || action === 'reopened') && !currentLabels.has('status: needs-triage')) {
               toAdd.add('status: needs-triage');
             }
 
-            // 3. Parse structured Issue Form dropdown sections first (`### Heading\n\nValue`)
-            function extractSection(heading) {
-              const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              const re = new RegExp(`^###\\s+${escaped}\\s*\\n+([^\\n#]+)`, 'm');
-              const m = body.match(re);
-              return m ? m[1].trim() : '';
+            // 3. Language classification (`lang: zh-CN` vs `lang: en`, mutually exclusive when inferred).
+            //    Explicit form label takes priority; otherwise detect from prose (stripping code blocks/inline code/URLs).
+            const hasExplicitLang = currentLabels.has('lang: en') || currentLabels.has('lang: zh-CN');
+            if (!hasExplicitLang) {
+              const prose = text
+                .replace(/```[\s\S]*?```/g, ' ')
+                .replace(/`[^`\n]+`/g, ' ')
+                .replace(/https?:\/\/\S+/g, ' ');
+              const cjkMatches = prose.match(/[\u4e00-\u9fff]/g) || [];
+              const cjkCount = cjkMatches.length;
+              const latinMatches = prose.match(/[A-Za-z]+/g) || [];
+              const latinCount = latinMatches.length;
+              if (cjkCount >= 4 || (cjkCount > 0 && cjkCount * 3 >= latinCount)) {
+                toAdd.add('lang: zh-CN');
+              } else if (latinCount >= 3) {
+                toAdd.add('lang: en');
+              }
             }
 
-            const compRaw = (
-              extractSection('Affected Component / Crate') ||
-              extractSection('Target Component / Crate') ||
-              extractSection('Affected Layer / Crate')
+            // 4. Parse structured Issue Form dropdown headings (EN & ZH lock-step with .github/ISSUE_TEMPLATE/*.yml).
+            const catRaw = extractSection('Issue Category', '问题类型').toLowerCase();
+            const osLayerRaw = extractSection('OS Layer / Subsystem', 'OS 层级与子系统').toLowerCase();
+            const govModRaw = extractSection('Governance Layer / Crate', '治理层级与 Crate').toLowerCase();
+            const tierIlRaw = extractSection('Access Tier & Integrity Level', '权限层与完整性级别').toLowerCase();
+            const compRaw = extractSection(
+              'Affected Component / Crate',
+              'Target Component / Crate',
+              'Affected Layer / Crate'
             ).toLowerCase();
+            const sevRaw = extractSection('Severity', '严重程度').toLowerCase();
 
+            // Category mapping
+            if (catRaw) {
+              if (catRaw.includes('bug') || catRaw.includes('false positive') || catRaw.includes('缺陷') || catRaw.includes('误')) {
+                toAdd.add('bug');
+              }
+              if (catRaw.includes('feature') || catRaw.includes('milestone') || catRaw.includes('特性') || catRaw.includes('里程碑')) {
+                toAdd.add('enhancement');
+              }
+              if (catRaw.includes('performance') || catRaw.includes('image size') || catRaw.includes('性能') || catRaw.includes('体积')) {
+                toAdd.add('performance');
+                toAdd.add('benchmark');
+              }
+              if (catRaw.includes('rfc') || catRaw.includes('proposal') || catRaw.includes('提案')) {
+                toAdd.add('type: rfc');
+              }
+              if (catRaw.includes('tracking') || catRaw.includes('spec') || catRaw.includes('跟踪') || catRaw.includes('规范')) {
+                toAdd.add('type: tracking');
+              }
+              if (catRaw.includes('boundary') || catRaw.includes('safety') || catRaw.includes('边界')) {
+                toAdd.add('security-boundary');
+              }
+              if (catRaw.includes('gate') || catRaw.includes('compat') || catRaw.includes('formal') || catRaw.includes('门禁') || catRaw.includes('形式化')) {
+                toAdd.add('gate-touched');
+              }
+            }
+
+            // OS Workspace mapping
+            if (osLayerRaw || /^\[os\]/i.test(title)) {
+              toAdd.add('area: os');
+              if (osLayerRaw.includes('bench') || osLayerRaw.includes('gates') || osLayerRaw.includes('基准') || osLayerRaw.includes('门禁')) {
+                toAdd.add('area: bench');
+              }
+              if (osLayerRaw.includes('internal specs') || osLayerRaw.includes('内部规范')) {
+                toAdd.add('documentation');
+              }
+            }
+
+            // Governance Kernel mapping
+            if (govModRaw || /^\[gov\]/i.test(title)) {
+              toAdd.add('domain: governance');
+              if (govModRaw.includes('maint-dev')) {
+                toAdd.add('area: cli');
+                toAdd.add('gate-touched');
+              } else if (govModRaw.includes('maint-formal-proofs')) {
+                toAdd.add('area: cli');
+                toAdd.add('gate-touched');
+              } else if (govModRaw.includes('maint-protocol')) {
+                toAdd.add('area: core');
+                toAdd.add('domain: mcp');
+              } else if (govModRaw.includes('con-*')) {
+                toAdd.add('area: analytics');
+              } else {
+                toAdd.add('area: core');
+              }
+            }
+
+            if (tierIlRaw.includes('t3') || tierIlRaw.includes('t4') || tierIlRaw.includes('high il') || tierIlRaw.includes('elevated')) {
+              toAdd.add('security-boundary');
+            }
+
+            // Legacy/host form component mapping
             if (compRaw.includes('maint-core')) toAdd.add('area: core');
             if (compRaw.includes('maint-win32') || compRaw.includes('defender') || compRaw.includes('wmi')) toAdd.add('area: win32');
             if (compRaw.includes('maint-observe') || compRaw.includes('maint-remediate') || compRaw.includes('maint-sessions') || compRaw.includes('autogc') || compRaw.includes('audit')) toAdd.add('area: analytics');
@@ -82,7 +186,7 @@ jobs:
             if (compRaw.includes('docs')) toAdd.add('area: docs');
             if (compRaw.includes('ci')) toAdd.add('area: ci');
 
-            // 4. Fallback keyword inference for blank/untemplated or cross-cutting issues
+            // 5. Fallback keyword inference for cross-cutting issues
             if (/\b(maint-win32|msft_mppreference|win32|ioctl|usn_journal|mft|wmi|pdh|wof|defender)\b/.test(lowText)) toAdd.add('area: win32');
             if (/\b(maint-observe|maint-remediate|autogc|kondo|lzx|dedup|governor|clean_catalog|dev drive)\b/.test(lowText)) toAdd.add('area: analytics');
             if (/\b(maint-core|pathprefixtrie|probeir|ssot|policy\.json|configsnapshotcache)\b/.test(lowText)) toAdd.add('area: core');
@@ -96,7 +200,7 @@ jobs:
             if (/\b(doh|tz-probe|icu\.dll|normalizedportmap|socks5|adapters_routes)\b/.test(lowText)) toAdd.add('domain: network-tz');
             if (/\b(compatgate|ssot_drift|osv-scanner|codeql|scorecard|con-)\b/.test(lowText)) toAdd.add('domain: governance');
 
-            const sevRaw = extractSection('Severity').toLowerCase();
+            // 6. Priority mapping (do not override an existing priority:* label).
             const hasPriority = Array.from(currentLabels).some(l => l.startsWith('priority:'));
             if (!hasPriority) {
               if (sevRaw.startsWith('p0')) toAdd.add('priority: P0-critical');
@@ -115,39 +219,53 @@ jobs:
             if (/\b(uac|privilege|elevation|access denied|pathprefixtrie|protected_prefixes|bypass)\b/.test(lowText)) {
               toAdd.add('security-boundary');
             }
+            if (/\b(unsafe|safety:|raw-dylib|extern "c")\b/.test(lowText)) {
+              toAdd.add('unsafe-review');
+            }
+            if (/breaking change/i.test(text)) {
+              toAdd.add('breaking-change');
+            }
 
-            // Remove any already-present labels before calling API
-            const newLabels = Array.from(toAdd).filter(l => !currentLabels.has(l));
+            // Reconcile strictly through allowlist
+            const newLabels = Array.from(toAdd).filter(l => ALLOWED_LABELS.has(l) && !currentLabels.has(l));
             if (newLabels.length > 0) {
               await github.rest.issues.addLabels({
                 owner, repo, issue_number, labels: newLabels
               });
             }
 
-            // 5. Post friendly triage guidance once on `opened` when info is sparse or touches security boundary
-            if (action === 'opened') {
-              const isSparse = body.trim().length < 120;
-              const isSecurityMention = /\b(vulnerability|privilege escalation|sandbox escape|security advisory|cve-)\b/.test(lowText);
-              if (isSparse || isSecurityMention) {
-                const marker = '<!-- maint-issue-triage-bot -->';
-                const comments = await github.paginate(github.rest.issues.listComments, {
-                  owner, repo, issue_number, per_page: 100
-                });
-                if (!comments.some(c => c.body && c.body.includes(marker))) {
-                  const lines = [
-                    marker,
-                    'Thanks for opening this issue! Automated triage applied initial labels based on your report.',
-                    '',
-                  ];
-                  if (isSecurityMention) {
-                    lines.push('- :shield: **Security notice**: If this involves an exploitable privilege-boundary or sandbox bypass, please report it privately via **Security Advisories** instead of public issues.');
-                  }
-                  if (isSparse) {
-                    lines.push('- :mag: **Helpful diagnostics**: Please include redacted `maint audit --scope Quick --no-wsl --format json` (or `maint.exe --version` + OS Integrity Level) so maintainers can reproduce quickly.');
-                  }
-                  await github.rest.issues.createComment({
-                    owner, repo, issue_number, body: lines.join('\n')
-                  });
+            // 7. Sticky triage guidance comment (update-in-place, zero spam).
+            const isSparse = body.trim().length < 120;
+            const isSecurityMention = /\b(vulnerability|privilege escalation|sandbox escape|security advisory|cve-|exploit)\b/.test(lowText);
+            if (!isSpecOrTracking && (isSparse || isSecurityMention)) {
+              const marker = '<!-- maint-issue-triage-bot -->';
+              const isZh = currentLabels.has('lang: zh-CN') || toAdd.has('lang: zh-CN');
+              const lines = [marker];
+              if (isZh) {
+                lines.push('感谢提交 Issue！自动分拣已根据表单字段与语言完成初始打标。', '');
+                if (isSecurityMention) {
+                  lines.push('- :shield: **安全提醒**：若涉及可利用的权限绕过、提权或沙盒逃逸漏洞，请立即改用 **Security Advisories（私密 GHSA）** 上报，勿在公开 Issue 中披露细节。');
                 }
+                if (isSparse) {
+                  lines.push('- :mag: **建议补充**：请提供基准修订/版本、最小复现命令及脱敏输出（宿主侧可用 `maint audit --scope Quick --no-wsl --format json`），以便快速定位。');
+                }
+              } else {
+                lines.push('Thanks for opening this issue! Automated triage applied initial area, language, and status labels.', '');
+                if (isSecurityMention) {
+                  lines.push('- :shield: **Security notice**: If this involves an exploitable privilege-boundary or sandbox bypass, please report it privately via **Security Advisories (GHSA)** instead of public issues.');
+                }
+                if (isSparse) {
+                  lines.push('- :mag: **Helpful diagnostics**: Please include revision/version, minimal reproduction command, and redacted output (e.g. `maint audit --scope Quick --no-wsl --format json`).');
+                }
+              }
+              const commentBody = lines.join('\n');
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number, per_page: 100
+              });
+              const existing = comments.find(c => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body: commentBody });
+              } else if (action === 'opened') {
+                await github.rest.issues.createComment({ owner, repo, issue_number, body: commentBody });
               }
             }

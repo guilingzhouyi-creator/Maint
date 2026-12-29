@@ -1,0 +1,112 @@
+name: "Governance Kernel (EN)"
+description: "Report a permission/policy bug, false positive, SSOT/schema drift, gate/proof gap, or RFC in Maint's governance kernel (English)"
+title: "[Gov][<Module>]: "
+labels: ["domain: governance", "area: core", "lang: en", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form covers Maint's **Governance Kernel, OCap PDP, SSOT rules, Wire/Config schemas, and Dev Gates**.
+        - **STOP**: Exploitable bypasses, privilege escalation, or credential leaks must **NOT** be filed publicly — use **Security Advisories (Private GHSA)**.
+        - Remove all tokens, keys, local secrets, and `file:///` URIs before submitting.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Issue Category
+      options:
+        - Bug / False Positive (Over-Blocking)
+        - Safety / Boundary Defect (Non-Exploitable)
+        - SSOT / Schema / Wire Contract Drift
+        - Gate / Compat / Formal Proof Enhancement
+        - Intent-First RFC / Architecture Proposal
+        - Tracking / Spec
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: Governance Layer / Crate
+      options:
+        - maint-primitives (Layer 0 no_std ports / URI radix / AccessTier)
+        - maint-governance-core (OCap PDP / KernelPermit / anti-downgrade / Merkle ledger)
+        - maint-governance (host ledger / rollback generations / Cedar export)
+        - maint-core (Policy / PathPrefixTrie / protected_prefixes / ProbeIR)
+        - maint-protocol (MCP 2026-07-28 / 8-target Draft 2020-12 config schema / OPERATION_REGISTRY)
+        - maint-dev (CompatGate / ModuleSizeGate / commit_spec / review / HARM001-006)
+        - maint-formal-proofs (Kani proofs / 200-seed DST / Miri)
+        - CON-* SSOT Rules (audit/rules.rs <-> GovernanceMatrix)
+        - Cross-Cutting / Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      default: 2
+      options:
+        - P0 - Critical (Safety failure, irreversible mutation, or gate bypass)
+        - P1 - High (Core governance flow or legitimate operation broken)
+        - P2 - Medium (False positive, drift, or missing validation edge case)
+        - P3 - Low (Diagnostics, documentation, or maintainability)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: tier_il
+    attributes:
+      label: Access Tier & Integrity Level
+      options:
+        - T0 Read-Only (Medium IL)
+        - T1 Reversible Local (Medium IL)
+        - T2 Approval-Gated Plan (Medium IL)
+        - T3 Elevated Batch (High IL / UAC)
+        - T4 Manual Exclusive
+        - Multiple / Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Current Behavior vs Expected Contract
+      description: State exact error code, rule/constraint ID, contract violated, and expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction & Redacted Envelope
+      description: Paste exact command and redacted JSON `MaintErrorEnvelope` or `compat gate` output.
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Invariants, Failure & Recovery Semantics
+      description: Impact on fail-closed, linear permit single-use / `dry_run` rejection, `protected_prefixes` (Deny > Allow), anti-downgrade, `no_std`/zero-unsafe, idempotency/rollback, and breaking-change migration (`!` + `BREAKING CHANGE:`).
+    validations:
+      required: true
+
+  - type: textarea
+    id: references
+    attributes:
+      label: Out of Scope / References
+      description: Optional non-goals, related PRs/issues, or relevant `docs/*.md` contracts.
+
+  - type: checkboxes
+    id: verification
+    attributes:
+      label: Routing & Verification Gate Plan
+      options:
+        - label: "Lands via `pull_request` (governance / `security-boundary` / `gate-touched` never use `local_main`)"
+        - label: "`just contracts` (`ssot_drift` / `ssot_remediate_drift`)"
+        - label: "`just isolation-audit` (`ast-grep` + crate isolation)"
+        - label: "`maint-dev compat gate` & `compat diff --base origin/main`"
+        - label: "`formal-and-dst.yml` (Kani explicit `#[kani::unwind]` + shard registration + DST + Miri)"
+        - label: "Bilingual `*.md` / `*.zh-CN.md` docs & `CHANGELOG*.md [Unreleased]`"
