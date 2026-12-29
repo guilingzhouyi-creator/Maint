@@ -285,15 +285,13 @@ impl DirtyRect {
 }
 
 /// Canonical 24-bit `0x00RRGGBB` -> framebuffer `u32` pixel encoder (SSOT for display & compositor).
-#[inline(always)]
+#[cfg_attr(not(target_os = "none"), inline(always))]
+#[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 pub const fn encode_pixel(rgb: u32, pixel_format: u16) -> u32 {
-    let r = (rgb >> 16) & 0xFF;
-    let g = (rgb >> 8) & 0xFF;
-    let b = rgb & 0xFF;
     if pixel_format == UI_PIXEL_FMT_RGBX8888 {
-        r | (g << 8) | (b << 16)
+        rgb.swap_bytes() >> 8
     } else {
-        b | (g << 8) | (r << 16)
+        rgb & 0x00FF_FFFF
     }
 }

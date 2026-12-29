@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+pub mod asset_pool;
 pub mod chrome;
 pub mod cursor_art;
 pub mod display_packed_raster;
@@ -16,6 +17,7 @@ pub mod glyph_font;
 pub mod icons;
 pub mod input_ux;
 pub mod layout_geom;
+pub mod linear_color;
 pub mod palettes;
 pub mod rounded;
 pub mod scaled_raster;
@@ -24,6 +26,11 @@ pub mod tokens;
 pub mod viewport;
 pub mod wallpaper;
 pub mod widgets;
+
+pub use asset_pool::{
+    AssetOutputKey, LocalVisualAssetPool, OPTICAL_A8_CACHE_SLOTS, OPTICAL_A8_MAX_DIM,
+    OpticalA8MaskCache, PoolReuseTelemetry, blit_a8_mask_tinted_band, rasterize_optical_icon_a8,
+};
 
 pub use chrome::{
     blend_or_fill_rect_band, draw_ascii_bytes_scaled_band, draw_ascii_scaled_band,
@@ -57,6 +64,11 @@ pub use layout_geom::{
     BreakpointClass, COMMAND_TABLE_MAX_COLS, CaptureCancelReason, ChromeSizeMetrics, FocusIdentity,
     PointerCaptureFsm, RectI32, WindowEdgeMode, anchor_popover_rect, compute_shared_edges,
 };
+pub use linear_color::{
+    SWAR_LIN12_MASK, avg16_swar_lin12, bayer4x4_threshold_q4, blend_linear_rgb_q8,
+    blend_swar_lin12_q8, lin12_to_rgb, lin12_to_rgb_dithered, lin12_to_srgb8, rgb_to_lin12,
+    rgb_to_swar_lin12, srgb8_to_lin12, swar_lin12_to_rgb_biased,
+};
 pub use palettes::{
     claude_dark_palette, client_palette_by_preset, high_contrast_palette, midnight_blue_palette,
     obsidian_glass_palette, slate_dark_palette, trusted_palette_by_preset, verify_preset_isolation,
@@ -72,13 +84,16 @@ pub use swar_pixel::{
     dim_scanline_50pct_swar, fade_scanline_7stop_swar,
 };
 pub use tokens::{
-    THEME_TOKENS, ThemeTokenRecord, resolve_accessible_fg, theme_tokens_by_id,
-    theme_tokens_by_preset, verify_token_isolation,
+    THEME_TOKENS, ThemeTokenRecord, resolve_accessible_fg, resolve_accessible_fg_rgb,
+    theme_tokens_by_id, theme_tokens_by_preset, verify_token_isolation, wcag_contrast_ratio_x10,
+    wcag_relative_luminance_q12,
 };
 pub use viewport::{viewport_pad_x, viewport_row_y_bounds};
 pub use wallpaper::{
-    WALLPAPER_RIDGE_STOPS, WALLPAPER_SILK_STOPS, WALLPAPER_SKY_STOPS, WALLPAPER_WAVE_STOPS,
-    WallpaperVariant, draw_silk_wallpaper_band, draw_silk_wallpaper_band_clipped,
+    WALLPAPER_CACHE_MAX_COLS, WALLPAPER_CURVE_COUNT, WALLPAPER_RIDGE_STOPS, WALLPAPER_SILK_STOPS,
+    WALLPAPER_SKY_STOPS, WALLPAPER_WAVE_STOPS, WallpaperColumnCache, WallpaperColumnEdges,
+    WallpaperVariant, draw_silk_wallpaper_band, draw_silk_wallpaper_band_cached,
+    draw_silk_wallpaper_band_clipped, eval_column_edges, inv_hypot_from_slope_q5,
 };
 pub use widgets::{
     BadgeKind, BadgeSpec, ButtonSpec, FocusRingSpec, ProgressBarSpec, StatusBannerSpec,

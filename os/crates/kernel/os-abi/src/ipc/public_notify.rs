@@ -233,6 +233,31 @@ impl<const N: usize> PublicNotificationRing<N> {
         self.active_count.store(active, Ordering::Relaxed);
     }
 
+    /// Fast O(1)-when-unchanged newest active toast poll for lightweight Ring 2 shells.
+    /// Returns `Some(msg_len)` when `seq` advanced (`0` if cleared), or `None` when unchanged.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn poll_latest_msg(&self, last_seq: &mut u32, dst: &mut [u8; 32]) -> Option<u8> {
+        let s = self.seq.load(Ordering::Acquire);
+        if s == *last_seq {
+            return None;
+        }
+        *last_seq = s;
+        let mut best_id = 0u32;
+        let mut best: Option<&SystemNotificationRecord> = None;
+        for slot in &self.slots {
+            if slot.is_active() && (best.is_none() || slot.id > best_id) {
+                best_id = slot.id;
+                best = Some(slot);
+            }
+        }
+        if let Some(rec) = best {
+            *dst = rec.msg;
+            Some(rec.msg_len)
+        } else {
+            Some(0)
+        }
+    }
+
     /// Ring 2 / Ring 1 lock-free snapshot of active notifications (newest first by `id`).
     pub fn snapshot_active(&self, out: &mut [SystemNotificationRecord]) -> (usize, u32) {
         let s = self.seq.load(Ordering::Acquire);

@@ -96,28 +96,25 @@ impl PointerBallisticsQ16 {
     ) -> (u16, u16) {
         self.ensure_init(fb_w, fb_h);
         let g = if relative { self.gain_q8(dx, dy) } else { 0 };
-        let mut q = [self.x_q16, self.y_q16];
-        let d = [dx, dy];
-        let dim = [fb_w, fb_h];
-        let mut i = 0usize;
-        while i < 2 {
-            let hi = i32::from(dim[i].saturating_sub(1)) << 16;
-            let next = if relative {
-                q[i].saturating_add((i32::from(d[i]) * g) << 8)
-            } else {
-                // Exact 0..=32767 -> 0..=(dim-1) Q16.16 mapping with symmetric half-pixel rounding
-                // (0 px drift across full viewport, bypassing SmoothEpp acceleration).
-                let clamped = u64::from(d[i].max(0) as u16).min(32_767);
-                let max_px = u64::from(dim[i].saturating_sub(1));
-                ((((clamped * max_px) << 16) + (32_767u64 << 15)) / 32_767) as i32
-            };
-            q[i] = next.clamp(0, hi);
-            i += 1;
-        }
-        self.x_q16 = q[0];
-        self.y_q16 = q[1];
+        self.x_q16 = integrate_axis_q16(self.x_q16, dx, fb_w, g, relative);
+        self.y_q16 = integrate_axis_q16(self.y_q16, dy, fb_h, g, relative);
         self.pixel_pos()
     }
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn integrate_axis_q16(q: i32, d: i16, dim: u16, g: i32, relative: bool) -> i32 {
+    let max_px = u64::from(dim.saturating_sub(1));
+    let hi = (max_px as i32) << 16;
+    let next = if relative {
+        q.saturating_add((i32::from(d) * g) << 8)
+    } else {
+        // Exact 0..=32767 -> 0..=(dim-1) Q16.16 mapping with symmetric half-pixel rounding
+        // (0 px drift across full viewport, bypassing SmoothEpp acceleration).
+        let clamped = u64::from(d.max(0) as u16);
+        ((((clamped * max_px) << 16) + (32_767u64 << 15)) / 32_767) as i32
+    };
+    next.clamp(0, hi)
 }
 
 /// Canonical polymorphic desktop/compositor cursor shapes.
@@ -158,7 +155,7 @@ impl CursorShape {
     #[must_use]
     pub const fn hotspot(self) -> (u16, u16) {
         const HOT: [(u8, u8); 5] = [(1, 1), (7, 10), (5, 2), (7, 10), (7, 9)];
-        let (hx, hy) = HOT[(self as usize) % 5];
+        let (hx, hy) = HOT[self as usize];
         (hx as u16, hy as u16)
     }
 
@@ -268,6 +265,8 @@ const TONE_ALPHA: [u8; 16] = [
     0, 32, 66, 108, 76, 166, 255, 64, 128, 192, 255, 0, 0, 0, 0, 0,
 ];
 
+const CURSOR_SCALE_INV: [u32; 4] = [0, 256, 128, 86];
+
 /// Render a polymorphic AA soft-shadowed cursor directly into a `64x64` RGBA8888 hardware
 /// cursor tile (VirtIO-GPU `UPDATE_CURSOR`, zero heap, zero FPU).
 /// Returns `(hotspot_x, hotspot_y)` in tile coordinates.
@@ -281,7 +280,7 @@ pub fn rasterize_hw_cursor_rgba64(
 ) -> (u16, u16) {
     tile_out.fill(0);
     let s = u32::from(scale.clamp(1, 3));
-    let inv = [0u32, 256, 128, 86][s as usize];
+    let inv = CURSOR_SCALE_INV[s as usize];
     let (bx, by) = shape.hotspot();
     let (hx, hy) = (
         bx.saturating_mul(s as u16).min(63),
@@ -289,7 +288,7 @@ pub fn rasterize_hw_cursor_rgba64(
     );
     let w = (16 * s).min(64);
     let h = (20 * s).min(64);
-    let sprite = &CURSOR_SPRITES[(shape as usize) % 5];
+    let sprite = &CURSOR_SPRITES[shape as usize];
     let mut py = 0u32;
     while py < h {
         let row = ((py * inv) >> 8).min(19) as usize;
@@ -336,7 +335,7 @@ pub fn draw_cursor_aa_band(
     fill_px: u32,
 ) {
     let s = u32::from(scale.clamp(1, 3));
-    let inv = [0u32, 256, 128, 86][s as usize];
+    let inv = CURSOR_SCALE_INV[s as usize];
     let rect = shape.bounds_rect(cursor_x, cursor_y, s as u16);
     let b0 = u32::from(band_y_origin);
     let ry0 = u32::from(rect.y);
@@ -347,13 +346,11 @@ pub fn draw_cursor_aa_band(
     if y0 >= y1 || rx0 >= x1 {
         return;
     }
-    let sprite = &CURSOR_SPRITES[(shape as usize) % 5];
-    let mut py = y0;
-    while py < y1 {
+    let sprite = &CURSOR_SPRITES[shape as usize];
+    let mut row_off = ((y0 - b0) as usize) * fb_stride;
+    for py in y0..y1 {
         let row = (((py - ry0) * inv) >> 8).min(19) as usize;
-        let row_off = ((py - b0) as usize) * fb_stride;
-        let mut px = rx0;
-        while px < x1 {
+        for px in rx0..x1 {
             let col = (((px - rx0) * inv) >> 8).min(15) as usize;
             let tone = usize::from((sprite[row * 8 + (col >> 1)] >> ((col & 1) << 2)) & 0xF);
             let a = TONE_ALPHA[tone];
@@ -370,8 +367,7 @@ pub fn draw_cursor_aa_band(
                 };
                 *dst = blend_argb32_scalar(d, over, a);
             }
-            px += 1;
         }
-        py += 1;
+        row_off += fb_stride;
     }
 }

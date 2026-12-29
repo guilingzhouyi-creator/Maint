@@ -9,12 +9,12 @@ use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::DesktopViewportLayout;
 use os_abi::input_abi::{KeyAction, KeyEvent};
 use os_abi::pointer_abi::{PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent};
-use os_abi::{UiActionIntent, UiActionSource, UiLayoutEpoch, UiNodeId};
+use os_abi::{UiActionIntent, UiActionSource, UiNodeId};
 use os_gfx_raster::{
     BreakpointClass, CaptureCancelReason, CursorShape, PointerBallisticsQ16, PointerCaptureFsm,
 };
 
-use crate::{QUICK_MENU_ITEM_COUNT, QuickMenuAction};
+use crate::{DesktopShellApp, QUICK_MENU_ITEM_COUNT, QuickMenuAction};
 
 /// Shared hit-test target identifier (`1`=badge, `2`=terminal pill, `10+i`=quick menu item).
 pub(crate) fn hit_test_desktop_target(
@@ -57,28 +57,22 @@ pub(crate) fn compute_bottom_bar_zones(
 ) -> BottomBarHitZones {
     let s = layout.scale_factor.clamp(1, 2);
     let br = layout.bottom_bar_rect;
-    let badge_w = 108u16.saturating_mul(s);
-    let pill_w = if active_console_count > 0 {
-        140u16.saturating_mul(s)
+    let badge_w = 108 * s;
+    let (pill_w, gap) = if active_console_count > 0 {
+        (140 * s, 10 * s)
     } else {
-        0
+        (0, 0)
     };
-    let gap = if pill_w > 0 {
-        10u16.saturating_mul(s)
+    let total_w = badge_w + gap + pill_w;
+    let start_x = if BreakpointClass::from_width(br.width).dock_align_left() {
+        br.x + 8 * s
     } else {
-        0
+        br.x + br.width.saturating_sub(total_w) / 2
     };
-    let total_w = badge_w.saturating_add(gap).saturating_add(pill_w);
-    let bp = BreakpointClass::from_width(br.width);
-    let start_x = if bp.dock_align_left() {
-        br.x.saturating_add(8u16.saturating_mul(s))
-    } else {
-        br.x.saturating_add(br.width.saturating_sub(total_w) / 2)
-    };
-    let pad_v = 5u16.saturating_mul(s);
-    let btn_h = br.height.saturating_sub(pad_v.saturating_mul(2)).max(16);
-    let btn_y = br.y.saturating_add(pad_v);
-    let text_y = btn_y.saturating_add(btn_h.saturating_sub(16u16.saturating_mul(s)) / 2);
+    let pad_v = 5 * s;
+    let btn_h = br.height.saturating_sub(pad_v * 2).max(16);
+    let btn_y = br.y + pad_v;
+    let text_y = btn_y + btn_h.saturating_sub(16 * s) / 2;
     let badge_rect = DirtyRect {
         x: start_x,
         y: btn_y,
@@ -87,7 +81,7 @@ pub(crate) fn compute_bottom_bar_zones(
     };
     let pill_rect = if pill_w > 0 {
         DirtyRect {
-            x: start_x.saturating_add(badge_w).saturating_add(gap),
+            x: start_x + badge_w + gap,
             y: btn_y,
             width: pill_w,
             height: btn_h,
@@ -116,14 +110,12 @@ pub(crate) fn hit_test_menu_item(layout: &DesktopViewportLayout, px: u16, py: u1
     if !rect_contains(mr, px, py) {
         return None;
     }
-    let s = layout.scale_factor.clamp(1, 2);
-    let pad = 8u16.saturating_mul(s);
-    let inner_y = py.saturating_sub(mr.y.saturating_add(pad));
-    let row_h = (mr.height.saturating_sub(pad.saturating_mul(2))) / (QUICK_MENU_ITEM_COUNT as u16);
+    let pad = 8 * layout.scale_factor.clamp(1, 2);
+    let row_h = mr.height.saturating_sub(pad * 2) / (QUICK_MENU_ITEM_COUNT as u16);
     if row_h == 0 {
         return None;
     }
-    let idx = inner_y / row_h;
+    let idx = py.saturating_sub(mr.y + pad) / row_h;
     (usize::from(idx) < QUICK_MENU_ITEM_COUNT).then_some(idx as u8)
 }
 
@@ -157,101 +149,103 @@ impl DesktopPointerState {
         let (x, y) = self.ballistics.pixel_pos();
         self.shape.bounds_rect(x, y, scale)
     }
+}
 
-    /// Update pointer position via Q16.16 ballistics and return `(old_rect, left_click_edge)`.
-    fn apply_event(
-        &mut self,
-        ev: PointerEvent,
-        fb_w: u16,
-        fb_h: u16,
-        scale: u16,
-    ) -> (DirtyRect, bool) {
-        let old_rect = if self.visible {
-            self.cursor_rect(scale)
+impl DesktopShellApp {
+    /// Process one pointer event (global cursor plane, menu hover, and capture-safe click).
+    /// Remains live even when an app window holds keyboard focus so Tier 3/5 shell chrome stays responsive.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn handle_pointer_event(&mut self, ev: PointerEvent) -> QuickMenuAction {
+        let scale = self.metrics.pointer_scale_px();
+        let old_r = if self.pointer.visible && !self.hw_cursor_active {
+            self.pointer.cursor_rect(scale)
         } else {
             DirtyRect::default()
         };
-        self.visible = true;
-        let rel = (ev.flags & PTR_FLAG_RELATIVE) != 0;
-        let _ = self.ballistics.apply_delta(ev.dx, ev.dy, rel, fb_w, fb_h);
+        self.pointer.visible = true;
+        let _ = self.pointer.ballistics.apply_delta(
+            ev.dx,
+            ev.dy,
+            (ev.flags & PTR_FLAG_RELATIVE) != 0,
+            self.metrics.fb_width,
+            self.metrics.fb_height,
+        );
+        let left_prev = (self.pointer.prev_buttons & PTR_BTN_LEFT) != 0;
         let left_now = (ev.buttons & PTR_BTN_LEFT) != 0;
-        let left_prev = (self.prev_buttons & PTR_BTN_LEFT) != 0;
-        self.prev_buttons = ev.buttons;
-        (old_rect, left_now && !left_prev)
-    }
-
-    /// Full capture-aware pointer step (`flags`: bit0=menu_open, bit1=bar_vis, bit2=focused, bit3=enabled).
-    // ALLOW_REASON: zero-alloc desktop pointer step avoids wrapper struct.
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_pointer_fsm(
-        &mut self,
-        ev: PointerEvent,
-        layout: &DesktopViewportLayout,
-        fb_w: u16,
-        fb_h: u16,
-        scale: u16,
-        active_console_count: u8,
-        flags: u8,
-        layout_epoch: UiLayoutEpoch,
-        pending_intent: &mut UiActionIntent,
-    ) -> (DirtyRect, DirtyRect, Option<u8>, bool, QuickMenuAction) {
-        let quick_menu_open = (flags & 1) != 0;
-        let bottom_bar_visible = (flags & 2) != 0;
-        let session_active = (flags & 4) != 0;
-        let target_enabled = (flags & 8) != 0;
-        let left_prev = (self.prev_buttons & PTR_BTN_LEFT) != 0;
-        let (old_r, pressed_edge) = self.apply_event(ev, fb_w, fb_h, scale);
-        let released_edge = left_prev && (self.prev_buttons & PTR_BTN_LEFT) == 0;
-        let (px, py) = self.ballistics.pixel_pos();
+        self.pointer.prev_buttons = ev.buttons;
+        let (px, py) = self.pointer.ballistics.pixel_pos();
         let hit = hit_test_desktop_target(
-            layout,
-            quick_menu_open,
-            bottom_bar_visible,
-            active_console_count,
+            &self.layout,
+            self.quick_menu_open,
+            self.bottom_bar_visible,
+            self.active_console_count,
             px,
             py,
         );
-        self.shape = if hit.is_some() {
+        self.pointer.shape = if hit.is_some() {
             CursorShape::PointerHand
         } else {
             CursorShape::Arrow
         };
-        let new_r = self.cursor_rect(scale);
-        let hover = hit.and_then(|t| (t >= 10).then_some((t - 10) as u8));
-        let (mut toggle, mut act) = (false, QuickMenuAction::None);
-        if pressed_edge {
-            *pending_intent = UiActionIntent::ZERO;
+        if !self.hw_cursor_active {
+            self.union_dirty(old_r);
+            self.union_dirty(self.pointer.cursor_rect(scale));
+        }
+        if let Some(tid) = hit
+            && tid >= 10
+        {
+            let idx = (tid - 10) as u8;
+            if idx != self.menu_selected {
+                self.menu_selected = idx;
+                self.union_dirty(self.layout.quick_menu_rect);
+            }
+        }
+        let mut action = QuickMenuAction::None;
+        if left_now && !left_prev {
+            self.pending_intent = UiActionIntent::ZERO;
             if let Some(tid) = hit {
                 if self
+                    .pointer
                     .capture
-                    .on_press(tid, false, session_active, target_enabled)
+                    .on_press(tid, false, true, !self.launch_inflight)
                 {
-                    *pending_intent = UiActionIntent::new(
+                    self.pending_intent = UiActionIntent::new(
                         UiNodeId(tid),
-                        layout_epoch,
+                        self.layout_epoch,
                         tid as u16,
                         UiActionSource::Pointer,
                         0,
                     );
                 }
-            } else {
-                toggle = quick_menu_open;
+            } else if self.quick_menu_open {
+                self.toggle_quick_menu();
             }
-        } else if released_edge {
-            let intent = core::mem::replace(pending_intent, UiActionIntent::ZERO);
+        } else if left_prev && !left_now {
+            let intent = core::mem::replace(&mut self.pending_intent, UiActionIntent::ZERO);
             let tid = self
+                .pointer
                 .capture
                 .on_release(hit)
-                .filter(|_| intent.matches_layout(layout_epoch))
+                .filter(|_| intent.matches_layout(self.layout_epoch))
                 .unwrap_or(0);
-            toggle = tid == 1;
-            act = match tid {
-                2 => QuickMenuAction::FocusConsole,
-                10..=12 => menu_idx_to_action((tid - 10) as u8),
-                _ => QuickMenuAction::None,
-            };
+            if tid == 1 {
+                self.toggle_quick_menu();
+            } else if tid == 2 {
+                action = QuickMenuAction::FocusConsole;
+            } else if tid >= 10 {
+                action = menu_idx_to_action((tid - 10) as u8);
+            }
         }
-        (old_r, new_r, hover, toggle, act)
+        if action != QuickMenuAction::None
+            && (self.quick_menu_open
+                || matches!(
+                    action,
+                    QuickMenuAction::LeaveDesktop | QuickMenuAction::PowerHalt
+                ))
+        {
+            self.close_menu_dirty();
+        }
+        action
     }
 }
 

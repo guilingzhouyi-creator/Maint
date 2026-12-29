@@ -138,7 +138,7 @@ impl DesktopShellApp {
         self.dirty_menu_and_bar();
     }
 
-    fn close_menu_dirty(&mut self) {
+    pub(crate) fn close_menu_dirty(&mut self) {
         self.set_menu_open(false, false);
     }
 
@@ -148,6 +148,7 @@ impl DesktopShellApp {
     }
 
     /// Pure keyboard handler for the 3-item `Win+X` / `Alt+X` quick-link menu.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn handle_menu_key(&mut self, ev: KeyEvent) -> QuickMenuAction {
         match decode_menu_key(self.quick_menu_open, self.menu_selected, ev) {
             MenuKeyEffect::None => QuickMenuAction::None,
@@ -167,58 +168,23 @@ impl DesktopShellApp {
         }
     }
 
-    /// Process one pointer event (global cursor plane, menu hover, and capture-safe click).
-    /// Remains live even when an app window holds keyboard focus so Tier 3/5 shell chrome stays responsive.
-    #[cfg_attr(target_os = "none", inline(never))]
-    pub fn handle_pointer_event(&mut self, ev: PointerEvent) -> QuickMenuAction {
-        let scale = self.metrics.pointer_scale_px();
-        let ptr_flags = u8::from(self.quick_menu_open)
-            | (u8::from(self.bottom_bar_visible) << 1)
-            | (1u8 << 2)
-            | (u8::from(!self.launch_inflight) << 3);
-        let (old_r, new_r, hover, toggle, action) = self.pointer.step_pointer_fsm(
-            ev,
-            &self.layout,
-            self.metrics.fb_width,
-            self.metrics.fb_height,
-            scale,
-            self.active_console_count,
-            ptr_flags,
-            self.layout_epoch,
-            &mut self.pending_intent,
-        );
-        if !self.hw_cursor_active {
-            self.union_dirty(old_r);
-            self.union_dirty(new_r);
-        }
-        if let Some(idx) = hover
-            && idx != self.menu_selected
-        {
-            self.menu_selected = idx;
-            self.union_dirty(self.layout.quick_menu_rect);
-        }
-        if toggle {
-            self.toggle_quick_menu();
-        }
-        if action != QuickMenuAction::None
-            && (self.quick_menu_open
-                || matches!(
-                    action,
-                    QuickMenuAction::LeaveDesktop | QuickMenuAction::PowerHalt
-                ))
-        {
-            self.close_menu_dirty();
-        }
-        action
-    }
-
     /// Rasterize desktop gradient canvas + optional zero-telemetry bottom bar + optional 3-item menu.
     pub fn rasterize_desktop_band(&self, ctx: &mut FrameBandContext<'_>) -> usize {
         render::rasterize_desktop_band(self, ctx)
     }
+
+    /// Rasterize one desktop band backed by a caller-owned [`os_gfx_raster::LocalVisualAssetPool`].
+    pub fn rasterize_desktop_band_with_pool(
+        &self,
+        ctx: &mut FrameBandContext<'_>,
+        pool: &mut os_gfx_raster::LocalVisualAssetPool,
+    ) -> usize {
+        render::rasterize_desktop_band_with_pool(self, ctx, pool)
+    }
 }
 
 impl Ring2AppCore for DesktopShellApp {
+    #[cfg_attr(target_os = "none", inline(never))]
     fn init(
         &mut self,
         hdr: ConsoleShmPortalHeader,
@@ -236,25 +202,15 @@ impl Ring2AppCore for DesktopShellApp {
         self.hw_cursor_active = sh.hw_cursor_active;
         self.shell_menu_epoch = sh.menu_state_epoch;
         let cat = regions.catalog;
-        let ops = [
-            (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE),
-            (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP),
-            (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT),
-        ];
-        let mut fps = [0u64; 3];
-        let mut i = 0usize;
-        while i < 3 {
-            let (d, op) = ops[i];
-            if let Some(e) = cat.lookup_by_id(d, op) {
-                fps[i] = e.schema_fingerprint;
-            }
-            i += 1;
-        }
-        [
-            self.fp_launch_console,
-            self.fp_leave_desktop,
-            self.fp_power_halt,
-        ] = fps;
+        self.fp_launch_console = cat
+            .lookup_by_id(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE)
+            .map_or(0, |e| e.schema_fingerprint);
+        self.fp_leave_desktop = cat
+            .lookup_by_id(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP)
+            .map_or(0, |e| e.schema_fingerprint);
+        self.fp_power_halt = cat
+            .lookup_by_id(DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT)
+            .map_or(0, |e| e.schema_fingerprint);
         self.recompute_layout();
         Ok(())
     }

@@ -2,67 +2,56 @@
 //! `os-desktop-bin` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 
 use os_gfx_raster::OpticalIconKind;
-use os_user_rt::app::FrameBandContext;
 
 use crate::DesktopShellApp;
 use crate::pointer::compute_bottom_bar_zones;
-use crate::render::{DesktopPx, blend_ctx, fill_ctx, fill_xywh, icon_ctx, stroke_ctx, text_ctx};
+use crate::render::{DrawEnv, PX_ACCENT, PX_BAR, PX_BORDER, PX_FG, PX_NO_BORDER, PX_SEL};
 
-pub(crate) fn draw_bottom_bar_band(
-    view: &DesktopShellApp,
-    ctx: &mut FrameBandContext<'_>,
-    s: u16,
-    p: &DesktopPx,
-) {
+#[cfg_attr(target_os = "none", inline(never))]
+pub(crate) fn draw_bottom_bar_band(view: &DesktopShellApp, env: &mut DrawEnv<'_, '_>) {
+    let s = env.s;
     let br = view.layout.bottom_bar_rect;
-    blend_ctx(ctx, br, p.bar, p);
-    fill_xywh(ctx, br.x, br.y, br.width, 1, p.border);
+    env.panel(br, PX_BAR, PX_BAR, PX_NO_BORDER);
+    env.fill_xywh(br.x, br.y, br.width, 1, PX_BORDER);
     let zones = compute_bottom_bar_zones(&view.layout, view.active_console_count);
     let badge_rect = zones.badge_rect;
-    let badge_bg = if view.quick_menu_open { p.sel } else { p.bar };
-    fill_ctx(ctx, badge_rect, badge_bg);
-    stroke_ctx(
-        ctx,
+    let open = view.quick_menu_open;
+    let badge_bg = if open { PX_SEL } else { PX_BAR };
+    env.box_rect(
         badge_rect,
-        1,
-        if view.quick_menu_open {
-            p.accent
-        } else {
-            p.border
-        },
+        badge_bg,
+        if open { PX_ACCENT } else { PX_BORDER },
     );
-    let icon_sz = os_gfx_raster::snap_optical_icon_size(20 * s);
-    let badge_y = badge_rect.y + badge_rect.height.saturating_sub(icon_sz) / 2;
-    icon_ctx(
-        ctx,
+    let icon_sz = if s > 1 { 32 } else { 20 };
+    if badge_rect.height < icon_sz {
+        return;
+    }
+    let badge_y = badge_rect.y + ((badge_rect.height - icon_sz) >> 1);
+    env.icon(
         badge_rect.x + 8 * s,
         badge_y,
         icon_sz,
         OpticalIconKind::DesktopBadge,
-        view.quick_menu_open,
-        p,
+        open,
     );
-    text_ctx(
-        ctx,
+    env.text(
         badge_rect.x + 32 * s,
         zones.text_y,
         badge_rect.x + badge_rect.width,
         b"GateOS",
-        if view.quick_menu_open { p.accent } else { p.fg },
+        if open { PX_ACCENT } else { PX_FG },
         badge_bg,
-        s,
     );
 
-    if !zones.pill_rect.is_empty() {
+    if !zones.pill_rect.is_empty() && zones.pill_rect.height >= 2 * s {
         let pr = zones.pill_rect;
-        fill_ctx(ctx, pr, p.sel);
-        fill_xywh(
-            ctx,
-            pr.x + pr.width / 4,
-            pr.y + pr.height.saturating_sub(2 * s),
-            pr.width / 2,
+        env.fill(pr, PX_SEL);
+        env.fill_xywh(
+            pr.x + (pr.width >> 2),
+            pr.y + pr.height - 2 * s,
+            pr.width >> 1,
             2 * s,
-            p.accent,
+            PX_ACCENT,
         );
         let mut tbuf = *b"Terminal x0";
         let tlen = if view.active_console_count > 1 {
@@ -71,24 +60,20 @@ pub(crate) fn draw_bottom_bar_band(
         } else {
             8
         };
-        icon_ctx(
-            ctx,
+        env.icon(
             pr.x + 8 * s,
             badge_y,
             icon_sz,
             OpticalIconKind::Terminal,
             false,
-            p,
         );
-        text_ctx(
-            ctx,
+        env.text(
             pr.x + 32 * s,
             zones.text_y,
             pr.x + pr.width,
             &tbuf[..tlen],
-            p.fg,
-            p.sel,
-            s,
+            PX_FG,
+            PX_SEL,
         );
     }
 }

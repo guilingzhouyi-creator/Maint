@@ -342,11 +342,18 @@ impl ClientControlMailbox {
         self.reserved[2].store(word, Ordering::Release);
     }
 
+    /// Ring 2 lock-free raw load of the absolute shell state word (`reserved[2]`).
+    #[inline(always)]
+    #[must_use]
+    pub fn read_shell_state_raw(&self) -> u64 {
+        self.reserved[2].load(Ordering::Acquire)
+    }
+
     /// Ring 2 lock-free read of the absolute shell state word (`reserved[2]`).
     #[inline(always)]
     #[must_use]
     pub fn read_shell_state(&self) -> ClientShellState {
-        ClientShellState::from_raw(self.reserved[2].load(Ordering::Acquire))
+        ClientShellState::from_raw(self.read_shell_state_raw())
     }
 
     /// Ring 2 reads current viewport geometry as a strongly typed [`ClientViewportSnapshot`]

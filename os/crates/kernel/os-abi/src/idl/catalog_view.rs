@@ -364,6 +364,7 @@ impl<const CAP: usize, const PARAMS: usize, const HINTS: usize>
         Some(&self.entries[idx])
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn lookup_by_id(&self, domain_id: u16, op_id: u32) -> Option<&CatalogProjectionEntry> {
         for i in 0..self.count {

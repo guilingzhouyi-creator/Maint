@@ -528,6 +528,29 @@ try:
     drain(0.9)
     p_base = screendump("base")
 
+    # 0. M8-C analytical AA SVG wallpaper verification on live 1280x720 desktop screendump:
+    #    confirm smooth intermediate anti-aliased luma steps across curved silk-arc fold seams
+    #    and rich palette continuity (rejects flat solid or binary stairstep regressions).
+    aa_smooth_steps = 0
+    seen_lumas = set()
+    for sx in range(360, 1160, 32):
+        prev_lum = None
+        for sy in range(120, 620):
+            p = (sy * W + sx) * 3
+            r, g, b = p_base[p], p_base[p + 1], p_base[p + 2]
+            lum = (r * 213 + g * 715 + b * 72) // 1000
+            seen_lumas.add(lum)
+            if prev_lum is not None:
+                d = abs(lum - prev_lum)
+                if 3 <= d <= 42:
+                    aa_smooth_steps += 1
+            prev_lum = lum
+    if aa_smooth_steps < 20 or len(seen_lumas) < 35:
+        raise SystemExit(
+            f"FAIL: Mode 15 M8-C wallpaper AA check failed: aa_smooth_steps={aa_smooth_steps}, "
+            f"distinct_lumas={len(seen_lumas)}"
+        )
+
     # A. 9-point 1:1 absolute pointer accuracy (<= 1 px) + zero ghosting across full 1280x720 desktop.
     grid_pts = [
         (40, 40), (640, 40), (1230, 40),
@@ -1081,8 +1104,19 @@ try:
     mon_cmd(f"screendump {ppm_win}.post_deny", 0.4)
     # Restore prod profile & compact off, then close ONLY the windowed console.
     send_ser("settings.set --profile prod --compact off\n", 0.45)
-    send_ser("exit\n", 0.9)
-    mon_cmd(f"screendump {ppm_win}.after_exit", 0.4)
+    send_ser("exit\n", 1.2)
+    # Wait up to 4.5s for 1920x1080 TCG desktop full-frame repaint to finish clearing the [Terminal] pill.
+    with open(ppm_desk, "rb") as _fd1:
+        _d1_ref = _fd1.read()
+    _he = _d1_ref.find(b"\n255\n") + 5
+    _po = _he + (1058 * 1920 + 1010) * 3
+    for _ in range(9):
+        mon_cmd(f"screendump {ppm_win}.after_exit", 0.45)
+        with open(f"{ppm_win}.after_exit", "rb") as _fe:
+            _de = _fe.read()
+        if _de[_po:_po + 3] == _d1_ref[_po:_po + 3]:
+            break
+        drain(0.35)
 
     # 3. Desktop survives! Re-open Win+X -> Exit Desktop [E] -> fullscreen System Console fallback
     mon_cmd("sendkey meta_l-x", 0.4)

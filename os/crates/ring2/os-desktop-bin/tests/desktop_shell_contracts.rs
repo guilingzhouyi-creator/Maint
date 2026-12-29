@@ -362,3 +362,106 @@ fn desktop_pointer_release_rejected_when_layout_epoch_changes_mid_click() {
         "stale UiActionIntent across layout_epoch change MUST be cancelled on release"
     );
 }
+
+#[test]
+fn desktop_m8c_pooled_wallpaper_and_menu_chrome_reuse_and_partial_dirty_parity() {
+    use os_abi::constants::{KERN_CONSOLE_SHM_LOCALE_BYTES, UI_PIXEL_FMT_BGRX8888};
+    use os_abi::display_abi::DirtyRect;
+    use os_abi::fast_status::KernelFastStatusSnapshot;
+    use os_gfx_raster::LocalVisualAssetPool;
+    use os_user_rt::app::{FrameBandContext, Ring2AppCore, Ring2RenderSurface};
+
+    let (w, h) = (1280u16, 720u16);
+    let mut app = DesktopShellApp::new_for_resolution(w, h);
+    let snap = KernelFastStatusSnapshot {
+        session_mode: 1,
+        active_console_count: 1,
+        ..KernelFastStatusSnapshot::EMPTY
+    };
+    let locale = [0u8; KERN_CONSOLE_SHM_LOCALE_BYTES];
+    app.on_fast_status(1, snap, &locale);
+    app.toggle_quick_menu();
+    assert!(app.quick_menu_open());
+    assert!(app.prepare_dirty_frame(w, h, true));
+
+    let mut pool = LocalVisualAssetPool::ZERO;
+    let mut full_fb = vec![0u32; usize::from(w) * usize::from(h)];
+    let band_h = 64u16;
+    let mut y = 0u16;
+    while y < h {
+        let ch = band_h.min(h - y);
+        let off = usize::from(y) * usize::from(w);
+        let len = usize::from(ch) * usize::from(w);
+        let mut out_rects = [DirtyRect::ZERO; 4];
+        let mut ctx = FrameBandContext {
+            fb_width: w,
+            fb_height: h,
+            fb_stride: usize::from(w),
+            band_y_origin: y,
+            band_height_px: ch,
+            pixel_format: UI_PIXEL_FMT_BGRX8888,
+            appearance_word: 0,
+            appearance_meta: 0,
+            backdrop_pixels: None,
+            surface: &mut full_fb[off..off + len],
+            out_rects: &mut out_rects,
+        };
+        let n = app.rasterize_desktop_band_with_pool(&mut ctx, &mut pool);
+        assert!(n >= 1);
+        y += ch;
+    }
+
+    let telem = pool.telemetry();
+    assert_eq!(telem.wallpaper_misses, 1, "wallpaper cache must build once");
+    assert!(
+        telem.wallpaper_hits >= 10,
+        "11 subsequent 64px bands must hit wallpaper cache, got {}",
+        telem.wallpaper_hits
+    );
+    assert!(
+        telem.icon_hits >= 1,
+        "taskbar + menu Terminal/badge A8 masks must reuse cached masks, got {}",
+        telem.icon_hits
+    );
+
+    // Quick menu must show vertical gradient + distinct icons/labels/bordered keycaps.
+    let mr = app.layout().quick_menu_rect;
+    let top_row_px =
+        full_fb[usize::from(mr.y + 2) * usize::from(w) + usize::from(mr.x + mr.width - 6)];
+    let bot_row_px = full_fb
+        [usize::from(mr.y + mr.height - 3) * usize::from(w) + usize::from(mr.x + mr.width - 6)];
+    assert_ne!(
+        top_row_px, bot_row_px,
+        "quick menu panel must render smooth vertical gradient (#30334b -> #222238)"
+    );
+
+    // Partial dirty rect inside quick menu band must match full-frame pixels bit-for-bit.
+    let dirty_y = mr.y;
+    let dirty_h = band_h.min(h - dirty_y);
+    let mut band_surf = vec![0xDEAD_BEEFu32; usize::from(w) * usize::from(dirty_h)];
+    let mut out_rects = [DirtyRect::ZERO; 4];
+    let mut ctx = FrameBandContext {
+        fb_width: w,
+        fb_height: h,
+        fb_stride: usize::from(w),
+        band_y_origin: dirty_y,
+        band_height_px: dirty_h,
+        pixel_format: UI_PIXEL_FMT_BGRX8888,
+        appearance_word: 0,
+        appearance_meta: 0,
+        backdrop_pixels: None,
+        surface: &mut band_surf,
+        out_rects: &mut out_rects,
+    };
+    let _ = app.rasterize_desktop_band_with_pool(&mut ctx, &mut pool);
+    for dy in 0..usize::from(dirty_h) {
+        let gy = usize::from(dirty_y) + dy;
+        for x in usize::from(mr.x)..usize::from(mr.x + mr.width) {
+            assert_eq!(
+                band_surf[dy * usize::from(w) + x],
+                full_fb[gy * usize::from(w) + x],
+                "partial menu band mismatch at ({x},{gy})"
+            );
+        }
+    }
+}
