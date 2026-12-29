@@ -13,4 +13,8 @@ pub use guard::ensure_doh_tick_for_network;
 pub use resolver::{
     DohApplyOpts, DohRestoreOpts, restore_dns_baseline_with, set_doh_resolver_with,
 };
-pub use verify::{PortCheckItem, PortsVerifyReport, verify_ports_contract_for_cfg_with_tcp};
+pub(crate) use verify::query_excluded_port_ranges;
+pub use verify::{
+    PortCheckItem, PortsVerifyReport, find_excluded_port_range,
+    verify_ports_contract_for_cfg_with_tcp,
+};

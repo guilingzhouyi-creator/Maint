@@ -28,6 +28,22 @@ pub struct PortsVerifyReport {
 
 /// Query dynamic/Hyper-V excluded ephemeral port ranges via the supported `netsh` CLI
 /// (backing `\Device\Nsi` state has no documented Win32 API).
+pub(crate) fn query_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
+    parse_excluded_port_ranges(proto)
+}
+
+/// Return the matching `(start, end)` excluded range if `port` falls inside any Windows reserved range.
+#[must_use]
+pub fn find_excluded_port_range(port: u16, ranges: &[(u16, u16)]) -> Option<(u16, u16)> {
+    if port == 0 {
+        return None;
+    }
+    ranges
+        .iter()
+        .copied()
+        .find(|&(start, end)| port >= start && port <= end)
+}
+
 fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
     let Some((_ok, stdout)) = crate::os_env::run_command_capture_bounded(
         maint_core::config::catalog::EXE_NETSH,

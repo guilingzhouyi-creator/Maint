@@ -207,6 +207,9 @@ pub fn upsert_companion_spec(
     };
 
     let probe = probe_companion_health_in(None, &spec, Some(out_dir));
+    let port_warnings = maint_win32::format_excluded_port_warnings(
+        &maint_win32::check_readiness_ports_excluded(&spec.readiness_ports),
+    );
     if dry_run {
         let mut rep = CompanionReport::base(
             true,
@@ -223,6 +226,7 @@ pub fn upsert_companion_spec(
         rep.persisted = Some(false);
         rep.storage_path = Some(storage_path);
         rep.hot_reload_signaled = Some(json!({ "user": false, "sys": false }));
+        rep.warnings = port_warnings;
         return Ok(rep);
     }
 
@@ -268,6 +272,7 @@ pub fn upsert_companion_spec(
     rep.persisted = Some(true);
     rep.storage_path = Some(final_path);
     rep.hot_reload_signaled = Some(reload);
+    rep.warnings = port_warnings;
     Ok(rep)
 }
 

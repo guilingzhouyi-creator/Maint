@@ -7,7 +7,9 @@ use maint_core::lifecycle::{CircuitStateKind, LifecyclePhase, ReconcileAction};
 use maint_core::logging::LogLevel;
 use maint_win32::constants::DEFAULT_COMPANION_SYNC_MUTEX_PREFIX;
 use maint_win32::sync::NamedMutex;
-use maint_win32::{CompanionExecOpts, ensure_process_aliases, exec_companion_command_isolated};
+use maint_win32::{
+    CompanionExecOpts, ensure_process_aliases, exec_companion_command_isolated_with_stderr,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,15 +31,34 @@ pub(super) fn handle_completed_worker(
     slot.managed.in_flight = false;
     let seed = now_sec ^ (spec_fp & 0xFFFF_FFFF);
     let pending = slot.pending_op.take();
+    let stderr_tail = slot.last_stderr_tail.lock().ok().and_then(|mut g| g.take());
     if matches!(pending, Some(PendingCompanionOp::LifecycleStop)) {
-        slot.managed.last_error = (rc != 0).then(|| format!("stop_rc={rc}"));
+        slot.start_verify_deadline_sec = None;
+        slot.managed.last_error = (rc != 0).then(|| match stderr_tail.as_deref() {
+            Some(t) => format!("stop_rc={rc}; stderr={t}"),
+            None => format!("stop_rc={rc}"),
+        });
         if rc == 0 {
             slot.managed.phase = LifecyclePhase::WaitingDeps;
             slot.managed.mark_observed();
         }
+    } else if matches!(pending, Some(PendingCompanionOp::LifecycleStart)) && rc == 0 {
+        // Do NOT reset circuit_breaker until readiness is actually observed within startup_grace_sec.
+        slot.managed.mark_observed();
+        slot.start_verify_deadline_sec =
+            Some(now_sec.saturating_add(spec.startup_grace_sec.max(2)));
+        slot.managed.phase = LifecyclePhase::Starting;
     } else {
+        if matches!(pending, Some(PendingCompanionOp::LifecycleStart)) {
+            slot.start_verify_deadline_sec = None;
+        }
         slot.managed
             .record_action_exit(&spec.circuit_breaker, rc, now_sec, seed);
+        if rc != 0
+            && let Some(ref t) = stderr_tail
+        {
+            slot.managed.last_error = Some(format!("exit_code={rc}; stderr={t}"));
+        }
     }
     if slot.managed.circuit.state == CircuitStateKind::Open {
         emit_companion_log(
@@ -123,12 +144,16 @@ pub(super) fn handle_completed_worker(
             } else {
                 LogLevel::Warn
             };
+            let tail_suffix = match stderr_tail.as_deref() {
+                Some(t) if rc != 0 => format!(" stderr={t}"),
+                _ => String::new(),
+            };
             emit_companion_log(
                 ctx,
                 spec,
                 lvl,
                 ev_name,
-                &format!("companion={} op={} rc={rc}", spec.id, op_label),
+                &format!("companion={} op={} rc={rc}{tail_suffix}", spec.id, op_label),
             );
         }
     }
@@ -185,6 +210,7 @@ pub(super) fn spawn_lifecycle_worker(
     slot.pending_op = Some(pending_op);
     let flag = Arc::clone(&slot.in_flight);
     let res_out = Arc::clone(&slot.result_code);
+    let stderr_out = Arc::clone(&slot.last_stderr_tail);
     let cmd_owned = cmd_s.clone();
     let args_owned = args_s.clone();
     let wd_owned = spec.working_dir.clone();
@@ -215,17 +241,23 @@ pub(super) fn spawn_lifecycle_worker(
             if is_start && !aliases.is_empty() {
                 let _ = ensure_process_aliases(&aliases, false);
             }
-            let code = exec_companion_command_isolated(&CompanionExecOpts {
-                raw_cmd: &cmd_owned,
-                raw_args: &args_owned,
-                raw_work_dir: &wd_owned,
-                env_cfg: &spawn_env,
-                isolation: &isolation_cfg,
-                stop_on_daemon_exit: stop_on_exit,
-                job_name: None,
-                cancel_flag: None,
-            })
-            .map_or(-1, |(c, _)| c);
+            let (code, tail) =
+                match exec_companion_command_isolated_with_stderr(&CompanionExecOpts {
+                    raw_cmd: &cmd_owned,
+                    raw_args: &args_owned,
+                    raw_work_dir: &wd_owned,
+                    env_cfg: &spawn_env,
+                    isolation: &isolation_cfg,
+                    stop_on_daemon_exit: stop_on_exit,
+                    job_name: None,
+                    cancel_flag: None,
+                }) {
+                    Ok(out) => (out.exit_code, out.stderr_tail),
+                    Err(e) => (-1, Some(e.to_string())),
+                };
+            if let Ok(mut g) = stderr_out.lock() {
+                *g = tail;
+            }
             res_out.store(code, std::sync::atomic::Ordering::Release);
             flag.store(false, std::sync::atomic::Ordering::Release);
         });

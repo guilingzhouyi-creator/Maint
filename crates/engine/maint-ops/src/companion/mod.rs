@@ -125,6 +125,8 @@ pub struct CompanionReport {
     pub topology: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub circuit_reset: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl CompanionReport {
@@ -147,6 +149,7 @@ impl CompanionReport {
             prune_report: None,
             topology: None,
             circuit_reset: None,
+            warnings: Vec::new(),
         }
     }
 }
