@@ -4,9 +4,9 @@
 
 ## 1. 按版本取证与交付
 
-**引导和守护服务增量**　先读 [`0ab5e3a6` 取证](SYSTEM_IMPLEMENTATION_DELTA.md)。从[组件建设表](SYSTEM_COMPONENT_ROADMAP.md)挑一条调用链，先补实际撤权、损失回读与回收证据，再决定是否引入[外部候选](UPSTREAM_SOURCE_INDEX.md)。复测时绑定当前构建、设备、输入与拒绝路径。
+**主线与下一批交付**　先读 [`218c6afc` 取证](SYSTEM_IMPLEMENTATION_DELTA.md)与[工作包依赖](DELIVERY_PLAN.md)。已具备的守护进程、NVMe、快照和节拍机制先复核消费者。桌面先比较[整带和局部恢复](DAMAGE_AND_HIT_TESTING.md)，按[分块样本](TEXTURE_REUSE.md)挑选真实负载。从[组件建设表](SYSTEM_COMPONENT_ROADMAP.md)挑一条调用链，先补实际撤权、损失回读与回收证据，再决定是否引入[外部候选](UPSTREAM_SOURCE_INDEX.md)。复测时绑定当前构建、设备、输入与拒绝路径。
 
-`0ab5e3a6` 相对 `9f29d475` 已将 OS 锁中三个共享 core 版本从 5.1.1 对齐到 5.3.1。本次以该提交原锁复核 7 套 17 项宿主契约。下方 `3372912b` 的历史锁问题和桌面测试结果单列。
+**历史 M1**　`0ab5e3a6` 相对 `9f29d475` 已将 OS 锁中三个共享 core 版本从 5.1.1 对齐到 5.3.1。本次以该提交原锁复核 7 套 17 项宿主契约。下方 `3372912b` 的历史锁问题和桌面测试结果单列。
 
 **桌面光栅增量**　`3372912b` 的 `os` 树为 `d67df7e894dd8e767df08e0522ddbc9ba0c724cc`。先复现[条带成本和曲线量化](RASTER_REFERENCE_IMPLEMENTATIONS.md)，再验证[局部恢复和覆盖率](DESKTOP_RASTER_PIPELINE.md)，最后按[资产池](VISUAL_ASSET_POOL.md)准入热点。分别测无缓存、边界表、热点块和完整底图。不得从宿主复制耗时推导整机帧率。跨域共享、外部资产和设备驻留另行评审。
 

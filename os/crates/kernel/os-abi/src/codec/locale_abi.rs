@@ -59,28 +59,11 @@ pub struct BinaryLocalePackView<'a> {
     str_pool_start: usize,
 }
 
-/// Reject ASCII C0/DEL/ESC and UTF-8 Bidi overrides (`U+202A..U+202E`, `U+2066..U+2069`)
-/// in one pure-byte O(N) pass.
+/// Reject ASCII C0/DEL/ESC, UTF-8 C1 controls, and Bidi overrides/isolates in one pure-byte pass.
+#[inline]
 #[must_use]
 pub const fn contains_forbidden_locale_bytes(bytes: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x20 || b == 0x7F {
-            return true;
-        }
-        // UTF-8 encoding of U+202A..U+202E = E2 80 AA..AE; U+2066..U+2069 = E2 81 A6..A9.
-        if b == 0xE2 && i + 2 < bytes.len() {
-            let b1 = bytes[i + 1];
-            let b2 = bytes[i + 2];
-            if (b1 == 0x80 && b2 >= 0xAA && b2 <= 0xAE) || (b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9)
-            {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
+    crate::utf8::contains_forbidden_control_or_bidi(bytes)
 }
 
 fn validate_safe_locale_utf8(bytes: &[u8]) -> Result<(), KernelErrorCode> {

@@ -2,7 +2,14 @@
 
 适用于卷进入会话命名空间的全过程。设备绑定由[硬件契约](HARDWARE_OPTIMIZATION.md)负责，服务挂接由[组件边界](MODULE_BOUNDARIES.md)负责。三者只交换可撤销引用，各自保留权限根。文件与设置继续只开放已有的受权服务、显式文本调用和 SDK，不新增 Ring2 图形入口、搜索项或后台订阅。
 
+**重挂前提**　按[目录日志反例](CATALOG_NAME_RECOVERY.md)区分块池恢复、完整目录发布及可写授权。未确认名称可逆、目录无冲突和旧代已排空时禁止开放新写者。区分空卷、目录缺失、版本不支持与记录损坏，拒绝隐式格式化。
+
 ## 1. 生产路径取证
+
+**`218c6afc`**　`os-storaged-bin/src/rpc.rs` 的 `STORAGED_OP_PERSIST_JOURNAL` 先验写者代与已恢复介质，带 `STORAGED_FLAG_REQUIRE_RW_MOUNT` 才走 `verify_rw_mount_active`。该分支用 `args[2].max(1)` 取卷，`args[3] as u32` 取会话。卷表中会话零不限定会话。`storaged_cutover.rs` 的 Mode 9 自检有显式带标志拒绝。常规 `storaged_persist_object` 调 `rpc_daemon`，后者传零标志。两条路径必须分开签收。
+
+- 会话写从服务端已授权的挂载实例推导卷、会话、命名空间代和有效模式。缺标志、零身份、超宽截断、跨会话借 RW、同卷两个不同模式的挂载、卸载后旧句柄都要验证。任何受限写到块层前须被阻断，并核设备写计数和重挂内容。
+- 系统对象写按专用受信角色、对象范围、介质代和独立策略审核。证明普通请求无法选择该路径。分别报告只读挂载范围和整设备写保护，后者同样禁止系统日志回写、恢复性修复和空盘格式化。
 
 `1209596a` 的 `StorageMountHandler` 先执行 `unmount_by_target`，设置 `PendingBlkOp::FlushBlk0` 时已在响应中写入 `flushed`。后续处理才调用 `persist_journal_on_blk`，并以 `let _ = blk.flush()` 丢弃刷写结果。该响应不能作为设备确认或数据耐久的证据。名称解除、最后一笔写入完成、介质确认与重新挂载后可恢复必须分别报告。新增 `os-storaged-bin` 可构造独立卷表，不构成对这条写路径的替换。若拆分，按[所有权切换](SERVICE_OWNERSHIP.md)核对唯一卷表写者、最后确认序、旧代拒绝及只读回退。授权与注销路径沿用下表作为待复验清单。
 

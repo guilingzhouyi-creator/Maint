@@ -4,7 +4,7 @@
 
 从下表定位已有包后，按[裸机内部职责拆分](BAREMETAL_DOMAINS.md)选择私有模块、复用库或独立映像。每次新增构建目标要对照[实际介质与加载清单](BOOT_HANDOFF.md)及[分项预算](IMAGE_BUDGETS.md)。
 
-服务独立接管详见 [`0ab5e3a6` 的版本证据](SYSTEM_IMPLEMENTATION_DELTA.md)。从[系统组件建设表](SYSTEM_COMPONENT_ROADMAP.md)选择尚缺能力。逻辑模块按现有包归属扩展，分包、进程和权限分别决策。
+`218c6afc` 原锁有 41 个工作区成员。相对下表增加的 `os-diff-tests` 在 `crates/dev/`，仅供宿主 ELF、VirtIO 和存储差分，禁止进入镜像或充当提供者。三服务接管详见[版本证据](SYSTEM_IMPLEMENTATION_DELTA.md)。从[系统组件建设表](SYSTEM_COMPONENT_ROADMAP.md)选择尚缺能力。逻辑模块按现有包归属扩展，分包、进程和权限分别决策。
 
 ## 1. 三张清单分开审核
 

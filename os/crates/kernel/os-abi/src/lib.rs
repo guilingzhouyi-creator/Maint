@@ -29,8 +29,8 @@ pub mod sync;
 // ── Layered Submodule Aliases ───────────────────────────────────────────────
 // Exposed at crate root for concise downstream paths across Ring 0/1/2/driver crates.
 pub use codec::{
-    ascii_fmt, audit, crc32c, crypto, error, locale_abi, name_index, policy, policy_desc, tlv,
-    units, uri, utf8,
+    ascii_fmt, audit, crc32c, crypto, error, locale_abi, name_index, path_name, policy,
+    policy_desc, text_ref, tlv, units, uri, utf8,
 };
 pub(crate) use codec::{codec_bytes, locale_messages};
 pub use display::{
@@ -277,6 +277,10 @@ pub use operation_abi::{
 };
 pub use page_grant::{PageGrantDesc, UntypedDesc};
 pub use passthrough_abi::{DmaWindowTable, DriverPassthroughGrant, PassthroughMode};
+pub use path_name::{
+    ENTRY_NAME_MAX_BYTES, MOUNT_TARGET_PATH_MAX_BYTES, MountTargetPath, VOLUME_ALIAS_MAX_BYTES,
+    VolumeAlias, validate_entry_name_strict,
+};
 pub use pipe_stage_abi::{MAX_SELECT_COLS, PipeStageList, PipeStageSpec};
 pub use pipeline_abi::{PipeCmpOp, PipeStageOpKind, UserJobState, UserSessionScope};
 pub use pointer_abi::{
@@ -361,6 +365,7 @@ pub use syscall_abi::{
     KERN_SYS_THREAD_SCHED_OP, KERN_SYS_TOPOLOGY_QUERY, KERN_SYS_USER_WAIT_NOTIFY,
     RingInteractionClass, SyscallFastFrame, pack_dirty_rect_u64, unpack_dirty_rect_u64,
 };
+pub use text_ref::{FixedStringPool, GenStringHandle, TextRef};
 pub use thread_abi::{SchedBand, TaskPlacementClass, ThreadSpawnDesc, ThreadState};
 pub use topology::{
     CPU_CORE_FLAG_ALL, CPU_CORE_FLAG_HAS_HFI, CPU_CORE_FLAG_HAS_WAITPKG, CPU_CORE_FLAG_ONLINE,
@@ -381,6 +386,8 @@ pub use uri::{
     rewrite_uri_for_binding, uri_matches_prefix,
 };
 pub use utf8::{
-    contains_ascii_ci, copy_bytes_at, copy_fixed_utf8, copy_utf8_at, floor_char_boundary,
-    is_ascii_swar, str_from_fixed, trim_nul_swar,
+    BoundedStrWriter, contains_ascii_ci, contains_forbidden_control_or_bidi, copy_bytes_at,
+    copy_fixed_utf8, copy_utf8_at, floor_char_boundary, is_ascii_swar,
+    is_forbidden_control_or_bidi_char, sanitize_display_utf8, str_from_fixed, trim_nul_swar,
+    try_copy_fixed_utf8, try_str_from_fixed,
 };
