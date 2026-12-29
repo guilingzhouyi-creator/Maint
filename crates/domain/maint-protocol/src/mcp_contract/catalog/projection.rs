@@ -133,8 +133,8 @@ pub fn project_open_bus_tools_arc() -> &'static std::sync::Arc<Value> {
         ];
         let mut obs = assemble_tool_value(
             &MCP_TOOL_CATALOG[0],
-            "Read-only host audit (`audit`) and subsystem inspector (`inspect`).",
-            tool_defs::observe_input_schema(&["audit", "inspect"], &obs_targets),
+            "Read-only audit, inspect or collect selected host probes.",
+            tool_defs::observe_input_schema(MCP_TOOL_CATALOG[0].action_subgroups, &obs_targets),
             None,
             Some(ACCESS_TIER_READ_ONLY),
             Some(&["stdio", "http"]),
@@ -198,11 +198,15 @@ pub fn project_mcp_tools(projection: McpToolProjection<'_>) -> Value {
             let obs_actions: &[&str] = if is_core_profile {
                 &["audit"]
             } else {
-                &["audit", "inspect"]
+                MCP_TOOL_CATALOG[0].action_subgroups
             };
             let observe = assemble_tool_value(
                 &MCP_TOOL_CATALOG[0],
-                "Read-only host audit (`audit`) and dynamic subsystem inspector (`inspect`).",
+                if is_core_profile {
+                    "Read-only audit of host state."
+                } else {
+                    "Read-only audit, inspect or collect selected host probes."
+                },
                 tool_defs::observe_input_schema(obs_actions, inspect_targets),
                 None,
                 None,

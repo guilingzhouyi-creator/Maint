@@ -2,6 +2,7 @@
 //! Must compile cleanly under `--no-default-features --features telemetry-digest` (`maintd-user.exe`) with zero SQLite coupling.
 
 pub mod capabilities;
+pub mod collect;
 pub mod config_read;
 pub mod host_tables;
 pub mod net_compiled;

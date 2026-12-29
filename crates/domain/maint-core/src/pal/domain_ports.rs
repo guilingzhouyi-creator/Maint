@@ -211,6 +211,13 @@ pub trait HostTelemetryPort: Send + Sync {
     fn is_supported(&self) -> bool {
         false
     }
+    fn physical_memory(&self) -> PortOutcome<crate::probes::PhysicalMemory> {
+        PortOutcome::Unsupported(CapabilityUnavailable {
+            capability: "host_telemetry.physical_memory",
+            platform_id: super::platform_ports().identity.id,
+            reason: "exact physical memory counters unavailable".into(),
+        })
+    }
     fn query_os_memory_quick(&self) -> PortOutcome<crate::platform_dto::OsMemoryQuick> {
         PortOutcome::Unsupported(CapabilityUnavailable {
             capability: "host_telemetry.memory",

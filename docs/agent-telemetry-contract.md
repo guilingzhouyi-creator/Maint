@@ -92,6 +92,29 @@ Emitted when `--format json|jsonl` or `--agent-summary` encounters an error:
 
 ---
 
+### Collecting probes and discovering the action
+
+`maint.observe.collect.v1` is a Maint read-only contract over MCP and JSON-RPC 2.0. The two stdio messages below are independent. Use standard or full profiles. The read-only Open Bus supports synchronous collection.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"cluster":"observe","action":"collect","compact":true}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"name":"maint_observe","arguments":{"action":"collect","probes":["memory","uptime","logs_health","digest"]}}}
+```
+
+| Stage | Consumer rule |
+| --- | --- |
+| Discovery | Maint extends `tools/list` with `cluster=observe` plus `action=collect`. Compact discovery retains all input constraints. Omit `compact` for the output schema. Cache separately per transport and profile. |
+| Dispatch | Only `action` and `probes` are valid. Request 1–4 unique case-sensitive names. Response order matches selection. Duplicates, nested calls, paths and approval flags fail with -32602 before execution. |
+| Async | On task-capable stdio add `"task":{"ttl":30000}` beside `arguments`. Store `result.task.taskId`. Use `tasks/get`, `tasks/result` or `tasks/cancel` in the same server process. Give concurrent requests distinct IDs. |
+| Partial results | Inspect `structuredContent.results` by `probe`. Only status `ok` carries `data`. Other statuses are `missing`, `invalid`, `unsupported`, `disabled` and `unavailable`. Successful items remain usable when top-level `ok` is false. |
+| Timing | `sampledAtUtc` marks collection start. `elapsedUs` uses monotonic time. At most one helper overlaps reads with sequential fallback. Cancellation is cooperative between probes. Samples are independent. |
+| memory | `totalBytes` and `availableBytes` are decimal integer strings. Validate Linux /proc/meminfo units, presence and overflow. Windows returns GlobalMemoryStatusEx bytes directly. |
+| uptime | `seconds` counts completed seconds. Linux validates fractional digits before truncation. |
+| logs_health | `centralJsonlBytes` is the central log size as a decimal string. Only inspect file metadata, avoiding a directory walk. |
+| digest | Read a bounded cache only. Check `generatedAtUtc` before using `aiRequests` and nullable `auditHealthyPct`. Turning off telemetry disables both logs and digest. |
+
+This operation accepts a fixed read-only set. Keep configuration preview and approval on `maint_control_plane`. For continuous GUI updates use the telemetry SSE resume and gap contract.
+
 ### Stream contracts for agents and GUI clients
 
 Read `streamContracts` and `routes` from `GET /v1/telemetry/discovery`. Routes describe capabilities. Check `enabled`, `sseEnabled` and `auth` before use. Keep tokens out of URLs.

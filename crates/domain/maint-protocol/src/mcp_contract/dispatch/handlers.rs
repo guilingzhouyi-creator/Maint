@@ -61,7 +61,21 @@ pub(super) fn handle_tools_list(
         .get("pageSize")
         .and_then(Value::as_u64)
         .map_or(64usize, |n| (n as usize).clamp(1, 64));
-    let filtered_res = if let Some(arc_tools) = backend.list_tools_arc() {
+    let filtered_res = if let Some(action) = params.get("action") {
+        if cluster != Some("observe") || action != "collect" {
+            return build_rpc_protocol_err(
+                id,
+                -32602,
+                "expected cluster=observe and action=collect",
+                ctx,
+            );
+        }
+        if let Some(tools) = backend.list_tools_arc() {
+            super::super::collect::project(&tools, compact)
+        } else {
+            super::super::collect::project(&backend.list_tools(), compact)
+        }
+    } else if let Some(arc_tools) = backend.list_tools_arc() {
         filter_mcp_tools_ref(&arc_tools, cluster, compact)
     } else {
         filter_mcp_tools(backend.list_tools(), cluster, compact)

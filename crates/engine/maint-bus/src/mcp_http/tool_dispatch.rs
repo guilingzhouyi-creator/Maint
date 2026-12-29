@@ -49,6 +49,19 @@ pub(super) fn call_tool(
                         "audit"
                     }
                 });
+            if act == "collect" || args.get("probes").is_some() {
+                let ids = maint_protocol::mcp_contract::collect_probes(args)
+                    .map_err(|msg| McpToolCallErr::Protocol(-32602, msg))?;
+                let payload = maint_observe::facade::collect::collect(
+                    &ids,
+                    main_dir,
+                    out_dir,
+                    ctx,
+                    cfg.enabled,
+                )
+                .map_err(|err| McpToolCallErr::envelope(err.to_envelope()))?;
+                return Ok((payload, None));
+            }
             if act == "audit" {
                 if args.get("cachedOnly").and_then(Value::as_bool) == Some(false) {
                     return Err(McpToolCallErr::Protocol(

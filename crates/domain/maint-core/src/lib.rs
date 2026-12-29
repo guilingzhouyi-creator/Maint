@@ -58,6 +58,7 @@ pub mod pal;
 pub mod platform_dto;
 pub mod pool;
 pub mod probe_ir;
+pub mod probes;
 pub mod redaction;
 pub mod release_report;
 pub mod rules;

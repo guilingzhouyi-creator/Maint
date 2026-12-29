@@ -258,6 +258,13 @@ impl McpBackendEngine for McpControlBackend<'_> {
         ttl_ms: Option<u64>,
     ) -> std::result::Result<Value, (i64, String)> {
         let ctx = *self.get_ctx();
+        if name == "maint_observe" && (args.get("probes").is_some() || args["action"] == "collect")
+        {
+            if ctx.profile == McpExposureProfile::Core {
+                return Err((-32601, "collect requires standard or full".into()));
+            }
+            maint_protocol::mcp_contract::collect_probes(args).map_err(|msg| (-32602, msg))?;
+        }
         tasks::spawn_mcp_tool_task(name, args, self.main_dir, self.out_dir, ctx, ttl_ms)
     }
 

@@ -67,6 +67,7 @@ fn canonical_tool_output_schema_uncached(name: &str) -> Value {
         "maint_observe" => build_output_schema(
             &[
                 ("schemaVersion", "string"),
+                ("results", "array"),
                 ("verdict", "string"),
                 ("scope", "string"),
                 ("constraints", "object"),

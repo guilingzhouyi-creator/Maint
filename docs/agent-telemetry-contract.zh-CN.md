@@ -92,6 +92,29 @@
 
 ---
 
+### 组合采集与按动作发现
+
+`maint.observe.collect.v1` 是 Maint 自研只读契约。沿用 MCP 的 `tools/list`、`tools/call` 和 JSON-RPC 2.0。下面是两条独立的 stdio 消息。标准或完整配置可用，核心配置不开放。只读 Open Bus 支持同步采集。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"cluster":"observe","action":"collect","compact":true}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"name":"maint_observe","arguments":{"action":"collect","probes":["memory","uptime","logs_health","digest"]}}}
+```
+
+| 阶段 | 消费规则 |
+| --- | --- |
+| 发现 | `cluster=observe` 配合 `action=collect` 是 Maint 的发现扩展。精简模式保留完整输入约束。去掉 `compact` 可取得输出 JSON Schema。按权限和传输分别缓存。 |
+| 调用 | 参数仅含 `action` 和 `probes`。选择 1 至 4 个不同枚举，顺序即返回顺序。名称区分大小写。重复、嵌套调用、路径和审批参数在采集前以 -32602 拒绝。 |
+| 异步 | 支持任务的 stdio 会话可在 `params` 下与 `arguments` 同级添加 `"task":{"ttl":30000}`。保存 `result.task.taskId`，同一服务进程内使用 `tasks/get`、`tasks/result`，必要时用 `tasks/cancel`。并发任务用独立请求 ID。 |
+| 局部失败 | 读取 `structuredContent.results`。每项含 `probe` 和 `status`，仅 `ok` 有 `data`。其余状态为 `missing`、`invalid`、`unsupported`、`disabled`、`unavailable`。整体 `ok=false` 时可使用已成功项。 |
+| 时序 | `sampledAtUtc` 为本批开始时间，`elapsedUs` 为单调耗时。最多一个辅助线程，创建失败则顺序执行。在探针之间检查取消。独立观测没有事务快照保证。 |
+| memory | 物理内存总量与可用量为十进制整数字符串 `totalBytes`、`availableBytes`。Linux 校验 /proc/meminfo 单位、缺项和溢出。Windows 直接读取 GlobalMemoryStatusEx 字节值。 |
+| uptime | `seconds` 为已完成的整秒。Linux 先校验小数部分再取整数。 |
+| logs_health | `centralJsonlBytes` 是当前中央日志文件大小的十进制字符串。只读元数据，跳过目录遍历。 |
+| digest | 只读有界缓存，返回 `generatedAtUtc`、`aiRequests` 和可空的 `auditHealthyPct`。检查生成时间后再使用。关闭遥测时，日志和摘要均返回 `disabled`。 |
+
+组合采集不接受任意工具名或写入操作。配置修改仍由 `maint_control_plane` 独立预演和审批。持续更新使用遥测 SSE，GUI 按现有游标与缺口契约消费。
+
 ### Agent 与 GUI 的流式消费契约
 
 从 `GET /v1/telemetry/discovery` 读取 `streamContracts` 与 `routes`。路由描述的是能力。调用前检查 `enabled`、`sseEnabled` 和 `auth`。客户端不得把令牌放进 URL。

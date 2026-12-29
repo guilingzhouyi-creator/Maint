@@ -78,7 +78,13 @@ pub fn compute_exposure_context(
     let obs = snap_opt
         .as_ref()
         .map(|s| std::sync::Arc::clone(&s.observability))
-        .unwrap_or_else(|| std::sync::Arc::new(maint_core::config::LoggingPolicy::default()));
+        // An unrelated missing policy or network file must not re-enable
+        // explicitly disabled telemetry on a partially initialized host.
+        .or_else(|| {
+            maint_core::config::LoggingPolicy::load_from_main_dir(main_dir)
+                .ok()
+                .map(std::sync::Arc::new)
+        });
     let profile = profile_override
         .unwrap_or_else(|| McpExposureProfile::from_str_opt(Some(&pol.mcp.profile)));
     let proxy_configured = net.profile.enabled && net.is_ports_configured();
@@ -118,8 +124,10 @@ pub fn compute_exposure_context(
         manual_present,
         extensions_configured,
         extensions_exposure,
-        telemetry_enabled: obs.telemetry_digest.enabled,
-        schema_discovery_enabled: obs.telemetry_digest.schema_discovery_enabled,
+        telemetry_enabled: obs.as_ref().is_some_and(|p| p.telemetry_digest.enabled),
+        schema_discovery_enabled: obs
+            .as_ref()
+            .is_some_and(|p| p.telemetry_digest.schema_discovery_enabled),
     }
 }
 

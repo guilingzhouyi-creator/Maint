@@ -436,3 +436,6 @@ pub fn parse_proc_net_tcp(text: &str, ipv6: bool) -> Vec<TcpListenerRow> {
     }
     rows
 }
+
+mod physical;
+pub use physical::{parse_physical_memory, parse_uptime_seconds};
