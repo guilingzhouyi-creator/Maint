@@ -39,6 +39,29 @@ impl Default for UsnDirtyTracker {
     }
 }
 
+/// Collapse ephemeral numeric leaf folders (e.g. `...\steps\4089`) to their parent directory
+/// so `systemUsnDirtyPrefixes` stays compact and avoids flooding snapshots with transient IDs.
+#[must_use]
+pub fn collapse_transient_dirty_prefix(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let Some((parent, leaf)) = trimmed.rsplit_once(['\\', '/']) else {
+        return raw.to_owned();
+    };
+    let leaf_is_digits = !leaf.is_empty() && leaf.bytes().all(|b| b.is_ascii_digit());
+    if !leaf_is_digits {
+        return trimmed.to_owned();
+    }
+    let parent_leaf = parent
+        .rsplit_once(['\\', '/'])
+        .map_or(parent, |(_, s)| s)
+        .to_ascii_lowercase();
+    if matches!(parent_leaf.as_str(), "steps" | "chunks" | "cache") {
+        parent.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 impl UsnDirtyTracker {
     #[must_use]
     pub fn new() -> Self {
@@ -98,7 +121,8 @@ impl UsnDirtyTracker {
 
     #[doc(hidden)]
     pub fn push_dirty_prefix(&mut self, prefix: String) -> bool {
-        let p_low = prefix.to_ascii_lowercase();
+        let collapsed = collapse_transient_dirty_prefix(&prefix);
+        let p_low = collapsed.to_ascii_lowercase();
         if self.is_transient_noise_path(&p_low) {
             return false;
         }
@@ -106,19 +130,38 @@ impl UsnDirtyTracker {
             if let Some((_, ttl)) = self
                 .sticky_dirty_prefixes
                 .iter_mut()
-                .find(|(x, _)| x.eq_ignore_ascii_case(&prefix))
+                .find(|(x, _)| x.eq_ignore_ascii_case(&collapsed))
             {
                 *ttl = 4;
             }
-        } else {
-            if self.sticky_dirty_prefixes.len() >= 64
-                && let Some((old_p, _)) = self.sticky_dirty_prefixes.pop_front()
-            {
-                self.sticky_dirty_set.remove(&old_p.to_ascii_lowercase());
-            }
-            self.sticky_dirty_set.insert(p_low);
-            self.sticky_dirty_prefixes.push_back((prefix, 4));
+            return true;
         }
+        // Skip child prefixes already covered by a tracked parent directory.
+        let p_bytes = p_low.as_bytes();
+        if self.sticky_dirty_set.iter().any(|parent| {
+            let par = parent.trim_end_matches('\\');
+            p_low.starts_with(par) && p_bytes.get(par.len()) == Some(&b'\\')
+        }) {
+            return false;
+        }
+        // Evict more-specific children when a broader parent directory becomes dirty.
+        let child_pfx = format!("{}\\", p_low.trim_end_matches('\\'));
+        self.sticky_dirty_prefixes.retain(|(existing, _)| {
+            let e_low = existing.to_ascii_lowercase();
+            if e_low.starts_with(&child_pfx) {
+                self.sticky_dirty_set.remove(&e_low);
+                false
+            } else {
+                true
+            }
+        });
+        if self.sticky_dirty_prefixes.len() >= 64
+            && let Some((old_p, _)) = self.sticky_dirty_prefixes.pop_front()
+        {
+            self.sticky_dirty_set.remove(&old_p.to_ascii_lowercase());
+        }
+        self.sticky_dirty_set.insert(p_low);
+        self.sticky_dirty_prefixes.push_back((collapsed, 4));
         true
     }
 

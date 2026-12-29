@@ -81,6 +81,19 @@ fn collect_crates_from_profile_dir(profile_dir: &Path, seen: &mut FastHashSet<St
             }
         }
     }
+    // Cargo's newer `build-dir` layout places crate folders directly under `<profile>/build/<crate>/<hash>/`.
+    let build_dir = profile_dir.join("build");
+    if let Ok(rd) = fs::read_dir(&build_dir) {
+        for ent in rd.flatten() {
+            if !ent.path().is_dir() {
+                continue;
+            }
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if !nm.is_empty() {
+                seen.insert(nm);
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -97,6 +110,7 @@ pub fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
 fn is_cargo_profile_marker_dir(dir: &Path) -> bool {
     dir.join(".fingerprint").is_dir()
         || dir.join("deps").is_dir()
+        || dir.join("build").is_dir()
         || dir.join("incremental").is_dir()
 }
 
@@ -178,18 +192,58 @@ fn match_root_from_dep_files(
         }
     }
     for prof_dir in profile_dirs {
+        let mut dep_files: Vec<PathBuf> = Vec::new();
         let deps_dir = prof_dir.join("deps");
-        let Ok(rd) = fs::read_dir(&deps_dir) else {
-            continue;
-        };
-        for ent in rd.flatten() {
+        if let Ok(rd) = fs::read_dir(&deps_dir) {
+            for ent in rd.flatten() {
+                if dep_files.len() >= 64 {
+                    break;
+                }
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("d") {
+                    dep_files.push(p);
+                }
+            }
+        }
+        // Fallback for Cargo's newer `build-dir` layout (`<profile>/build/<crate>/<hash>/out/*.d`).
+        if dep_files.is_empty()
+            && let Ok(crates_rd) = fs::read_dir(prof_dir.join("build"))
+        {
+            for crate_ent in crates_rd.flatten() {
+                if dep_files.len() >= 64 {
+                    break;
+                }
+                let crate_dir = crate_ent.path();
+                if !crate_dir.is_dir() {
+                    continue;
+                }
+                let Ok(hash_rd) = fs::read_dir(&crate_dir) else {
+                    continue;
+                };
+                for hash_ent in hash_rd.flatten() {
+                    if dep_files.len() >= 64 {
+                        break;
+                    }
+                    let out_dir = hash_ent.path().join("out");
+                    let Ok(out_rd) = fs::read_dir(&out_dir) else {
+                        continue;
+                    };
+                    for out_ent in out_rd.flatten() {
+                        let p = out_ent.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("d") {
+                            dep_files.push(p);
+                            if dep_files.len() >= 64 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for p in dep_files {
             visited += 1;
             if visited >= 400 || checked >= 32 {
                 break;
-            }
-            let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("d") {
-                continue;
             }
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if fname.starts_with("build_script_") {

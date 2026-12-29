@@ -164,14 +164,16 @@ fn evaluate_system_constraints(
         wsl_ok,
         None,
         format!(
-            "vhdx={} GiB (<={vhdx_lim}), wslGuest={} GiB (<={guest_lim}), wslDev={} GiB (<={dev_lim})",
+            "vhdx={} GiB (<={vhdx_lim}), wslGuest={}, wslDev={}",
             vhdx_phys.map_or_else(|| "n/a".to_owned(), |v| v.to_string()),
-            input
-                .wsl_guest_used
-                .map_or_else(|| "stopped".to_owned(), |v| v.to_string()),
-            input
-                .wsl_dev_used
-                .map_or_else(|| "stopped".to_owned(), |v| v.to_string())
+            input.wsl_guest_used.map_or_else(
+                || format!("stopped (<={guest_lim} GiB)"),
+                |v| format!("{v} GiB (<={guest_lim})")
+            ),
+            input.wsl_dev_used.map_or_else(
+                || format!("stopped (<={dev_lim} GiB)"),
+                |v| format!("{v} GiB (<={dev_lim})")
+            )
         ),
     );
 
@@ -367,9 +369,10 @@ fn evaluate_compute_and_disk_constraints(
         .filter_map(|d| d.temperature_c)
         .max();
     let disk_thermal_bad = max_disk_c.is_some_and(|temp| temp >= disk_hot_c);
+    // Physical disk health tracks hardware/controller health only; logical volume free-space
+    // pressure is reported by dedicated volume watermark checks (`LowVol` remains informational).
     let disk3_ok = bad_disks == 0
         && !disk_thermal_bad
-        && !low_vol
         && input.max_q < disk_q_lim
         && input.max_lat < disk_lat_lim
         && input.max_busy <= disk_busy_lim;
