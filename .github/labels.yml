@@ -238,3 +238,24 @@
 - name: "size/XL"
   color: "b60205"
   description: "Extra-large PR (> 1000 changed lines); consider splitting"
+
+# --- PR Routing Tracks & Cross-Zone Exemption ---
+- name: "track: host"
+  color: "1d76db"
+  description: "Host Maint PR (runtime, observe, remediate, ops, cli, daemons, docs)"
+
+- name: "track: os"
+  color: "0e8a16"
+  description: "Independent os/ workspace PR (excluded from host vX.Y.Z releases)"
+
+- name: "track: gov"
+  color: "5319e7"
+  description: "Governance kernel, security-boundary, formal proof, gate, or breaking-change PR"
+
+- name: "track: mixed"
+  color: "b60205"
+  description: "Cross-zone PR touching both os/ and host crates/ (blocked unless exempted)"
+
+- name: "allow-cross-zone"
+  color: "d93f0b"
+  description: "Maintainer-approved exemption permitting a single PR to span os/ and host crates/"

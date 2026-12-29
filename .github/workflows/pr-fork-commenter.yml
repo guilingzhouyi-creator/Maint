@@ -71,9 +71,11 @@ jobs:
               return;
             }
 
-            // Reconcile size/* and derived governance labels strictly against known allowlist.
+            // Reconcile size/*, track:*, and derived governance labels strictly against known allowlist.
             const KNOWN_LABELS = new Set([
-              'enhancement', 'bug', 'performance', 'documentation', 'refactor',
+              'enhancement', 'bug', 'performance', 'documentation', 'refactor', 'benchmark',
+              'area: os', 'domain: governance', 'lang: en', 'lang: zh-CN',
+              'track: host', 'track: os', 'track: gov', 'track: mixed', 'allow-cross-zone',
               'security-boundary', 'unsafe-review', 'gate-touched', 'harm-stop', 'breaking-change',
               'size/XS', 'size/S', 'size/M', 'size/L', 'size/XL'
             ]);
@@ -83,8 +85,9 @@ jobs:
             if (allowedLabels.length > 0) {
               const prData = (await github.rest.pulls.get({ owner, repo, pull_number })).data;
               const sizeLabel = allowedLabels.find(l => l.startsWith('size/'));
+              const trackLabel = allowedLabels.find(l => l.startsWith('track:'));
               for (const cur of (prData.labels || []).map(l => l.name)) {
-                if (cur.startsWith('size/') && sizeLabel && cur !== sizeLabel) {
+                if ((cur.startsWith('size/') && sizeLabel && cur !== sizeLabel) || (cur.startsWith('track:') && trackLabel && cur !== trackLabel)) {
                   await github.rest.issues.removeLabel({ owner, repo, issue_number: pull_number, name: cur });
                 }
               }

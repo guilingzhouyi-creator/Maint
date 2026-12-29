@@ -6,7 +6,7 @@
 pub mod pr_and_tag;
 pub mod rules;
 
-pub use pr_and_tag::{validate_pr_body, validate_release_tag_message};
+pub use pr_and_tag::{validate_pr_body, validate_pr_body_for_track, validate_release_tag_message};
 pub use rules::split_conventional_header;
 pub(crate) use rules::{
     check_encoding_and_uris, check_jargon, has_verification_status, inspect_trailer_line,

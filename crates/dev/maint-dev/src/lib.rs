@@ -17,6 +17,7 @@ pub mod compat_ops;
 pub mod git;
 pub mod git_integrate;
 pub mod git_merge_pr;
+pub mod git_merge_pr_policy;
 pub mod git_util;
 pub mod hotspot;
 pub mod pr_digest;

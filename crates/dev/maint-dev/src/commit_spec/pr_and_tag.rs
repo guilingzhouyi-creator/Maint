@@ -190,6 +190,35 @@ pub fn validate_pr_body(title: &str, body: &str) -> CommitSpecReport {
     rep
 }
 
+/// Validate a Pull Request body with additional track-specific governance checks.
+#[must_use]
+pub fn validate_pr_body_for_track(
+    title: &str,
+    body: &str,
+    track: &str,
+    has_allow_cross_zone: bool,
+) -> CommitSpecReport {
+    let mut rep = validate_pr_body(title, body);
+    if track == crate::git_merge_pr_policy::TRACK_MIXED {
+        if !has_allow_cross_zone {
+            rep.push(
+                "CS013",
+                1,
+                "cross-zone PR mixes `os/` and host `crates/` without `allow-cross-zone` label",
+                "Split into separate OS and Host PRs, or add `allow-cross-zone` with justification.",
+            );
+        } else if !crate::git_merge_pr_policy::has_cross_zone_justification(body) {
+            rep.push(
+                "CS013",
+                1,
+                "cross-zone PR lacks non-empty `Cross-Zone Justification: <reason>`",
+                "Explain why splitting is impossible and include a dual-side rollback plan.",
+            );
+        }
+    }
+    rep
+}
+
 /// Validate an annotated release tag message (`vX.Y.Z`) against release provenance rules.
 #[must_use]
 pub fn validate_release_tag_message(version: &str, raw_msg: &str) -> CommitSpecReport {

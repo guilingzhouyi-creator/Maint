@@ -149,8 +149,10 @@
 "security-boundary":
   - changed-files:
       - any-glob-to-any-file:
+          - "crates/core/maint-primitives/src/governance_port.rs"
           - "crates/core/maint-governance-core/**"
           - "crates/domain/maint-governance/**"
+          - "crates/domain/maint-protocol/**"
           - "crates/platform/maint-win32/**"
           - "**/uac_worker/**"
           - "crates/engine/maint-observe/src/audit/rules.rs"

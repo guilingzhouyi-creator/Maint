@@ -87,20 +87,48 @@ use crate::git_util::is_safe_git_ref;
 
 /// Shared path-based governance risk classification reused by `review` and `git route`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PathRiskSignals {
+pub struct PathRiskSignals {
     pub security_boundary: bool,
     pub ssot: bool,
     pub benches: bool,
     pub baseline_json: bool,
     pub cargo_lock: bool,
     pub os_or_fuzz: bool,
+    pub touches_os: bool,
+    pub touches_host_crates: bool,
+    pub is_cross_zone: bool,
+    pub touches_governance_kernel: bool,
     pub governance_tooling: bool,
 }
 
 #[must_use]
 pub(crate) fn detect_path_risk_signals(touched_files: &[String]) -> PathRiskSignals {
     let mut s = PathRiskSignals::default();
-    for f in touched_files {
+    for raw in touched_files {
+        let f = raw.replace('\\', "/");
+        if f.starts_with("os/") {
+            s.touches_os = true;
+            s.os_or_fuzz = true;
+        }
+        if f.starts_with("fuzz/") {
+            s.os_or_fuzz = true;
+        }
+        if f.starts_with("crates/core/")
+            || f.starts_with("crates/domain/")
+            || f.starts_with("crates/platform/")
+            || f.starts_with("crates/engine/")
+            || f.starts_with("crates/apps/")
+        {
+            s.touches_host_crates = true;
+        }
+        if f.starts_with("crates/core/maint-governance-core/")
+            || f.starts_with("crates/domain/maint-governance/")
+            || f.starts_with("crates/domain/maint-protocol/")
+            || f == "crates/core/maint-primitives/src/governance_port.rs"
+        {
+            s.touches_governance_kernel = true;
+            s.security_boundary = true;
+        }
         if f.starts_with("crates/platform/maint-win32/")
             || f.contains("uac_worker")
             || f.ends_with("rules.rs")
@@ -125,9 +153,6 @@ pub(crate) fn detect_path_risk_signals(touched_files: &[String]) -> PathRiskSign
         if f == "Cargo.lock" || f.ends_with("/Cargo.lock") {
             s.cargo_lock = true;
         }
-        if f.starts_with("os/") || f.starts_with("fuzz/") {
-            s.os_or_fuzz = true;
-        }
         if f.starts_with(".github/")
             || f.starts_with(".githooks/")
             || f.starts_with(".ast-grep/")
@@ -136,6 +161,7 @@ pub(crate) fn detect_path_risk_signals(touched_files: &[String]) -> PathRiskSign
             || f.starts_with("crates/dev/maint-dev/src/review")
             || f.starts_with("crates/dev/maint-dev/src/commit_spec/")
             || f == "crates/dev/maint-dev/src/git_integrate.rs"
+            || f.starts_with("crates/dev/maint-dev/src/git_merge_pr")
             || f == "crates/dev/maint-dev/src/release_tag.rs"
             || f == "justfile"
             || f == "clippy.toml"
@@ -144,6 +170,7 @@ pub(crate) fn detect_path_risk_signals(touched_files: &[String]) -> PathRiskSign
             s.governance_tooling = true;
         }
     }
+    s.is_cross_zone = s.touches_os && s.touches_host_crates;
     s
 }
 

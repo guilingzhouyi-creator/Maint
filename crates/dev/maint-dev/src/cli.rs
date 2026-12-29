@@ -582,6 +582,8 @@ fn run_git_cmd(
     let mut pr_number: Option<u64> = None;
     let mut match_head: Option<String> = None;
     let mut review_note: Option<PathBuf> = None;
+    let mut auto_receipt = false;
+    let mut agent_actor: Option<String> = None;
     let mut harm_cleared = false;
     let mut i = 1;
     while i < args.len() {
@@ -612,6 +614,8 @@ fn run_git_cmd(
             "--review-note" => {
                 review_note = Some(PathBuf::from(take_val(args, &mut i, "--review-note")?))
             }
+            "--auto-receipt" => auto_receipt = true,
+            "--agent-actor" => agent_actor = Some(take_val(args, &mut i, "--agent-actor")?),
             "--harm-cleared" => harm_cleared = true,
             other => anyhow::bail!("unknown `git {action}` arg `{other}`"),
         }
@@ -685,6 +689,8 @@ fn run_git_cmd(
                 pr_number: pr,
                 match_head_sha: mh,
                 review_note_file: review_note,
+                auto_receipt,
+                agent_actor,
                 harm_cleared,
                 dry_run,
                 approve,
