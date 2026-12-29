@@ -107,5 +107,15 @@ fn spawn_companion_detached_returns_pid_without_blocking() {
     if let Ok(h) = res {
         assert!(h.pid > 0);
         assert!(t0.elapsed() < Duration::from_secs(5));
+        // Wait for the short-lived child to exit so `nextest --profile ci` never observes a leaked handle.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while maint_win32::is_pid_alive_fast(h.pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !maint_win32::is_pid_alive_fast(h.pid),
+            "short-lived detached child pid {} stayed alive past 10s",
+            h.pid
+        );
     }
 }
