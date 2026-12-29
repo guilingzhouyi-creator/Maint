@@ -92,7 +92,21 @@ pub const fn match_global_hotkey_ext(
 #[inline]
 #[must_use]
 pub const fn match_global_hotkey(keycode: u16, modifiers: u8, enabled_mask: u32) -> Option<u32> {
-    match_global_hotkey_ext(keycode, modifiers, enabled_mask, 0, 0)
+    let m = KeyModifiers(modifiers);
+    if keycode == KEY_X
+        && !m.has_ctrl()
+        && (((enabled_mask & GLOBAL_HOTKEY_BIT_SUPER_X) != 0 && m.has_super())
+            || ((enabled_mask & GLOBAL_HOTKEY_BIT_ALT_X) != 0 && m.has_alt()))
+    {
+        return Some(HOTKEY_ID_QUICK_MENU);
+    }
+    if keycode == KEY_TAB
+        && (enabled_mask & GLOBAL_HOTKEY_BIT_ALT_TAB) != 0
+        && (modifiers & (KEY_MOD_ALT | KEY_MOD_CTRL | KEY_MOD_SUPER)) == KEY_MOD_ALT
+    {
+        return Some(HOTKEY_ID_FOCUS_CYCLE);
+    }
+    None
 }
 
 /// Key event transition action.
@@ -295,23 +309,31 @@ impl InputQueueGrant {
 #[inline]
 #[must_use]
 pub const fn serial_byte_to_key_tuple(byte: u8) -> Option<(u16, u8, u8)> {
-    const CTRL_MAP: [(u8, u16, u8, u8); 8] = [
-        (b'\r', KEY_ENTER, 0, b'\n'),
-        (b'\n', KEY_ENTER, 0, b'\n'),
-        (0x08, KEY_BACKSPACE, 0, 0),
-        (0x7F, KEY_BACKSPACE, 0, 0),
-        (b'\t', KEY_TAB, 0, b'\t'),
-        (0x03, KEY_C, KEY_MOD_CTRL, b'c'),
-        (0x0C, KEY_L, KEY_MOD_CTRL, b'l'),
-        (0x1B, KEY_ESC, 0, 0),
+    const fn pk(b: u8, kc: u16, m: u8, ch: u8) -> u32 {
+        (b as u32) | ((kc as u32) << 8) | ((m as u32) << 20) | ((ch as u32) << 24)
+    }
+    const CTRL_MAP: [u32; 8] = [
+        pk(b'\r', KEY_ENTER, 0, b'\n'),
+        pk(b'\n', KEY_ENTER, 0, b'\n'),
+        pk(0x08, KEY_BACKSPACE, 0, 0),
+        pk(0x7F, KEY_BACKSPACE, 0, 0),
+        pk(b'\t', KEY_TAB, 0, b'\t'),
+        pk(0x03, KEY_C, KEY_MOD_CTRL, b'c'),
+        pk(0x0C, KEY_L, KEY_MOD_CTRL, b'l'),
+        pk(0x1B, KEY_ESC, 0, 0),
     ];
     if byte >= 0x20 && byte <= 0x7E {
         return Some((KEY_NONE, 0, byte));
     }
     let mut i = 0usize;
     while i < CTRL_MAP.len() {
-        if CTRL_MAP[i].0 == byte {
-            return Some((CTRL_MAP[i].1, CTRL_MAP[i].2, CTRL_MAP[i].3));
+        let e = CTRL_MAP[i];
+        if (e as u8) == byte {
+            return Some((
+                ((e >> 8) & 0xFFF) as u16,
+                ((e >> 20) & 0xF) as u8,
+                (e >> 24) as u8,
+            ));
         }
         i += 1;
     }

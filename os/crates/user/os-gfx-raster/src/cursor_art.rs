@@ -105,7 +105,11 @@ impl PointerBallisticsQ16 {
             let next = if relative {
                 q[i].saturating_add((i32::from(d[i]) * g) << 8)
             } else {
-                ((u32::from(d[i].max(0) as u16) * u32::from(dim[i])) << 1) as i32
+                // Exact 0..=32767 -> 0..=(dim-1) Q16.16 mapping with symmetric half-pixel rounding
+                // (0 px drift across full viewport, bypassing SmoothEpp acceleration).
+                let clamped = u64::from(d[i].max(0) as u16).min(32_767);
+                let max_px = u64::from(dim[i].saturating_sub(1));
+                ((((clamped * max_px) << 16) + (32_767u64 << 15)) / 32_767) as i32
             };
             q[i] = next.clamp(0, hi);
             i += 1;

@@ -14,9 +14,8 @@ pub use super::compaction::{
 };
 
 /// Dynamic multi-zone physical frame allocator with self-hosted external bitmaps.
+#[repr(C)]
 pub struct DynamicZonePool<const MAX_ZONES: usize = MAX_PHYS_ZONES, const MAX_DOMAINS: usize = 16> {
-    zones: [PhysZoneMeta; MAX_ZONES],
-    zone_count: u8,
     total_pages: u32,
     used_pages: u32,
     quarantined_pages: u32,
@@ -24,6 +23,8 @@ pub struct DynamicZonePool<const MAX_ZONES: usize = MAX_PHYS_ZONES, const MAX_DO
     default_domain_quota: u32,
     double_free_rejects: u32,
     quota_rejects: u32,
+    zone_count: u8,
+    zones: [PhysZoneMeta; MAX_ZONES],
     dom_ids: [u16; MAX_DOMAINS],
     dom_used: [u32; MAX_DOMAINS],
     dom_quota: [u32; MAX_DOMAINS],

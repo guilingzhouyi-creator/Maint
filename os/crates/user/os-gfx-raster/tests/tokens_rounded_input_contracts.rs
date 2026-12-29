@@ -223,3 +223,31 @@ fn resolve_accessible_fg_enforces_wcag_22_aa_across_all_five_presets() {
     // Unhighlighted base background preserves exact semantic token slot unchanged.
     assert_eq!(resolve_accessible_fg(PAL_TOK_MUTED, PAL_BG), PAL_TOK_MUTED);
 }
+
+#[test]
+fn pointer_ballistics_absolute_mapping_zero_drift_across_viewports() {
+    use os_gfx_raster::PointerBallisticsQ16;
+
+    for (fb_w, fb_h) in [(1280u16, 720u16), (1920u16, 1080u16), (3840u16, 2160u16)] {
+        let mut b = PointerBallisticsQ16::ZERO;
+        // Every screen X coordinate must round-trip with 0 px error through 0..=32767.
+        let mw = u64::from(fb_w - 1);
+        let mh = u64::from(fb_h - 1);
+        for px in (0..fb_w).step_by(if fb_w > 2000 { 3 } else { 1 }) {
+            let ax = (((u64::from(px) * 32_767) + (mw / 2)) / mw) as i16;
+            let (rx, _) = b.apply_delta(ax, 0, false, fb_w, fb_h);
+            assert_eq!(rx, px, "abs X drift at fb_w={fb_w} px={px} ax={ax}");
+        }
+        for py in (0..fb_h).step_by(if fb_h > 1200 { 3 } else { 1 }) {
+            let ay = (((u64::from(py) * 32_767) + (mh / 2)) / mh) as i16;
+            let (_, ry) = b.apply_delta(0, ay, false, fb_w, fb_h);
+            assert_eq!(ry, py, "abs Y drift at fb_h={fb_h} py={py} ay={ay}");
+        }
+        // Extreme jump corner-to-corner must bypass SmoothEpp acceleration completely.
+        assert_eq!(b.apply_delta(0, 0, false, fb_w, fb_h), (0, 0));
+        assert_eq!(
+            b.apply_delta(32_767, 32_767, false, fb_w, fb_h),
+            (fb_w - 1, fb_h - 1)
+        );
+    }
+}

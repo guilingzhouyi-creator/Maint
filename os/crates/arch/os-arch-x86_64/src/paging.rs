@@ -140,20 +140,18 @@ fn pt_index(vaddr: u64) -> usize {
 #[inline(always)]
 fn pte_ptr_checked(hhdm_offset: u64, table_phys: u64, index: usize) -> *mut u64 {
     hhdm_offset
-        .wrapping_add(table_phys & PTE_ADDR_MASK)
+        .wrapping_add(table_phys)
         .wrapping_add(((index & 0x1FF) as u64) * 8) as *mut u64
 }
 
-#[cold]
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn read_pte(hhdm: u64, table_phys: u64, index: usize) -> u64 {
     let ptr = pte_ptr_checked(hhdm, table_phys, index);
     // SAFETY: Caller validated `hhdm` and `table_phys` page-table frame; `index & 0x1FF < 512` is 8-byte aligned.
     unsafe { core::ptr::read_volatile(ptr) }
 }
 
-#[cold]
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn write_pte(hhdm: u64, table_phys: u64, index: usize, value: u64) {
     let ptr = pte_ptr_checked(hhdm, table_phys, index);
     // SAFETY: Caller validated `hhdm` and `table_phys` page-table frame; `index & 0x1FF < 512` is 8-byte aligned.
@@ -163,7 +161,7 @@ pub(crate) fn write_pte(hhdm: u64, table_phys: u64, index: usize, value: u64) {
 /// Walk PML4 -> PDPT -> PD -> PT and return the physical address of the leaf PTE page.
 #[cold]
 fn walk_pt_phys(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<u64, KernelErrorCode> {
-    let mut table = pml4_phys;
+    let mut table = pml4_phys & PTE_ADDR_MASK;
     let mut sh = 39u8;
     while sh >= 21 {
         let e = read_pte(hhdm_offset, table, ((vaddr >> sh) & 0x1FF) as usize);
@@ -265,7 +263,7 @@ pub fn map_page_4k_dyn(
         leaf |= PTE_USER;
     }
     let user_mid = (leaf & PTE_USER) != 0;
-    let mut table = pml4_phys;
+    let mut table = pml4_phys & PTE_ADDR_MASK;
     let mut sh = 39u8;
     while sh >= 21 {
         let i = ((vaddr >> sh) & 0x1FF) as usize;
@@ -309,14 +307,16 @@ pub fn copy_kernel_upper_half_pml4(
     }
     let src = phys_to_hhdm(hhdm, kernel_pml4)? as *const u64;
     let dst = phys_to_hhdm(hhdm, dst_pml4)? as *mut u64;
-    for idx in 256..512usize {
-        // SAFETY: Both `src` and `dst` are validated 4 KiB-aligned HHDM PML4 pages (`idx < 512`).
+    let mut i = 0usize;
+    while i < 256 {
+        // SAFETY: Both `src` and `dst` are validated 4 KiB-aligned HHDM PML4 pages (`256 + i < 512`).
         unsafe {
-            let e = core::ptr::read_volatile(src.add(idx));
+            let e = core::ptr::read_volatile(src.add(256 + i));
             if (e & PTE_PRESENT) != 0 {
-                core::ptr::write_volatile(dst.add(idx), e);
+                core::ptr::write_volatile(dst.add(256 + i), e);
             }
         }
+        i += 1;
     }
     Ok(())
 }

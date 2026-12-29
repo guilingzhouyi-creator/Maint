@@ -15,7 +15,7 @@ use os_tcb::sched::ProcessSlotState;
 
 use crate::drivers::vtd_blk;
 use crate::proc::cpl3_table::{
-    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_SYSD, WAKE_KEEP_RAX,
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_INPUTDRV, SLOT_SYSD, WAKE_KEEP_RAX,
 };
 
 /// Record boot-installed isolated `BLKDRV.ELF` driver slot registration.
@@ -30,7 +30,8 @@ pub fn register_boot_drivers(table: &Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
 /// Revoke all active hardware grants during orderly Ring 0 teardown.
 #[cold]
 pub fn revoke_all_drivers() {
-    vtd_blk::quiesce_and_revoke_driver_grant();
+    vtd_blk::quiesce_driver_grant(false, false);
+    vtd_blk::quiesce_driver_grant(true, false);
     vtd_blk::set_blkdrv_registered(false);
 }
 
@@ -52,6 +53,9 @@ pub fn crash_driver_slot(
             ProcessSlotState::Crashed
         }
     } else {
+        if slot == SLOT_INPUTDRV {
+            vtd_blk::quiesce_driver_grant(true, true);
+        }
         ProcessSlotState::Quarantined
     };
     st.reset_slot_frame(slot, next_cpl3_state);
@@ -67,12 +71,15 @@ pub fn handle_driver_grant_bind(
     let slot_idx = frame.rdi as usize;
     let cmd = frame.rsi;
     frame.rax = u64::MAX;
-    if slot_idx != SLOT_BLKDRV {
+    if slot_idx != SLOT_BLKDRV && slot_idx != SLOT_INPUTDRV {
         return;
     }
-    let slot = st.hot[SLOT_BLKDRV];
-    let pml4 = slot.root_table_phys;
-    if pml4 == 0 || slot.realm != ProcessRealm::DriverHost as u8 {
+    let slot = st.hot[slot_idx];
+    if slot.root_table_phys == 0 || slot.realm != ProcessRealm::DriverHost as u8 {
+        return;
+    }
+    let is_gov = percpu.active_realm == ProcessRealm::GovernanceControl as u8;
+    if slot_idx == SLOT_INPUTDRV && (!is_gov || cmd != DRV_GRANT_CMD_STEP) {
         return;
     }
     let caller_slot = st.active_slot;
@@ -81,7 +88,7 @@ pub fn handle_driver_grant_bind(
     } else {
         st.exit_latch.slot_generation(caller_slot)
     };
-    let owned = vtd_blk::is_blk_owner(caller_slot, caller_gen);
+    let owned = slot_idx == SLOT_INPUTDRV || vtd_blk::is_blk_owner(caller_slot, caller_gen);
     if !owned && cmd != DRV_GRANT_CMD_QUERY && cmd != DRV_GRANT_CMD_TRANSFER_OWNER {
         crate::ipc::portal_bridge::record_security_violation(
             percpu.active_domain_id,
@@ -106,14 +113,14 @@ pub fn handle_driver_grant_bind(
         }
         DRV_GRANT_CMD_STEP if slot.state == ProcessSlotState::Runnable => {
             frame.rax = 0;
-            st.switch_to_slot(frame, SLOT_BLKDRV, WAKE_KEEP_RAX, percpu);
+            st.switch_to_slot(frame, slot_idx, WAKE_KEEP_RAX, percpu);
         }
         DRV_GRANT_CMD_REVOKE | DRV_GRANT_CMD_TRANSFER_OWNER => {
             if cmd == DRV_GRANT_CMD_TRANSFER_OWNER {
                 let target_slot = (frame.rdx & 0xFFFF) as usize;
                 let target_gen = (frame.rdx >> 16) as u32;
                 let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
-                if percpu.active_realm != ProcessRealm::GovernanceControl as u8
+                if !is_gov
                     || !st.is_system_daemon_slot(target_slot)
                     || st.hot[target_slot].domain_id != u32::from(DOMAIN_STORAGE)
                     || st.hot[target_slot].state != ProcessSlotState::Runnable
@@ -130,7 +137,7 @@ pub fn handle_driver_grant_bind(
                 st.flush_slot_mask |= (1u64 << (SLOT_SYSD as u32)) | (1u64 << (target_slot as u32));
                 crate::proc::proc_lifecycle::flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
             } else {
-                vtd_blk::quiesce_and_revoke_driver_grant();
+                vtd_blk::quiesce_driver_grant(false, false);
             }
             st.reset_slot_frame(SLOT_BLKDRV, ProcessSlotState::Empty);
             frame.rax = 0;

@@ -10,7 +10,18 @@ use os_abi::block_abi::{DmaRegionPort, MmioWidth, MmioWindowPort};
 use os_abi::codec::read_u16_le;
 use os_abi::error::KernelErrorCode;
 
-use crate::virtio_input::{DecodedInputEvent, VirtioInputDecoder};
+use crate::virtio_input::{
+    DecodedInputEvent, VIRTIO_ABS_X, VIRTIO_ABS_Y, VIRTIO_EV_ABS, VIRTIO_EV_KEY, VIRTIO_EV_REL,
+    VirtioInputDecoder,
+};
+
+const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
+const VIRTIO_INPUT_CFG_ABS_INFO: u8 = 0x12;
+const CFG_OFF_SELECT: usize = 0;
+const CFG_OFF_SUBSEL: usize = 1;
+const CFG_OFF_SIZE: usize = 2;
+const CFG_OFF_ABS_MIN: usize = 8;
+const CFG_OFF_ABS_MAX: usize = 12;
 
 const COMMON_DEV_FEATURE_SELECT: usize = 0x00;
 const COMMON_DEV_FEATURE: usize = 0x04;
@@ -57,12 +68,37 @@ pub struct VirtioInputBarLayout {
     pub device_off: usize,
 }
 
+/// Probed OASIS VirtIO 1.2 Input capabilities & `EV_ABS` axis bounds (`VIRTIO_INPUT_CFG_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioInputDeviceCaps {
+    pub has_key: bool,
+    pub has_rel: bool,
+    pub has_abs: bool,
+    pub abs_x_min: u32,
+    pub abs_x_max: u32,
+    pub abs_y_min: u32,
+    pub abs_y_max: u32,
+}
+
+impl VirtioInputDeviceCaps {
+    pub const DEFAULT: Self = Self {
+        has_key: false,
+        has_rel: false,
+        has_abs: false,
+        abs_x_min: 0,
+        abs_x_max: 32_767,
+        abs_y_min: 0,
+        abs_y_max: 32_767,
+    };
+}
+
 /// Zero-unsafe Modern VirtIO 1.2 Input `eventq #0` non-blocking polling transport.
 pub struct VirtioInputModernTransport<M: MmioWindowPort, D: DmaRegionPort> {
     mmio: M,
     dma: D,
     layout: VirtioInputBarLayout,
     decoder: VirtioInputDecoder,
+    caps: VirtioInputDeviceCaps,
     notify_reg_off: usize,
     avail_idx: u16,
     last_used_idx: u16,
@@ -198,11 +234,60 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
             mmio.write(layout.common_off + hi_reg, MmioWidth::U32, addr >> 32)?;
         }
 
+        let mut caps = VirtioInputDeviceCaps::DEFAULT;
+        if let Some(sz) = Self::probe_cfg_select(
+            &mmio,
+            layout.device_off,
+            VIRTIO_INPUT_CFG_EV_BITS,
+            VIRTIO_EV_KEY as u8,
+        ) {
+            caps.has_key = sz > 0;
+        }
+        if let Some(sz) = Self::probe_cfg_select(
+            &mmio,
+            layout.device_off,
+            VIRTIO_INPUT_CFG_EV_BITS,
+            VIRTIO_EV_REL as u8,
+        ) {
+            caps.has_rel = sz > 0;
+        }
+        if let Some(sz) = Self::probe_cfg_select(
+            &mmio,
+            layout.device_off,
+            VIRTIO_INPUT_CFG_EV_BITS,
+            VIRTIO_EV_ABS as u8,
+        ) && sz > 0
+        {
+            caps.has_abs = true;
+            if let Some((mn, mx)) =
+                Self::probe_abs_axis(&mmio, layout.device_off, VIRTIO_ABS_X as u8)
+            {
+                caps.abs_x_min = mn;
+                caps.abs_x_max = mx;
+            }
+            if let Some((mn, mx)) =
+                Self::probe_abs_axis(&mmio, layout.device_off, VIRTIO_ABS_Y as u8)
+            {
+                caps.abs_y_min = mn;
+                caps.abs_y_max = mx;
+            }
+        }
+        let mut decoder = VirtioInputDecoder::new(device_uid, pointer_slot);
+        if caps.has_abs {
+            decoder.configure_abs_bounds(
+                caps.abs_x_min,
+                caps.abs_x_max,
+                caps.abs_y_min,
+                caps.abs_y_max,
+            );
+        }
+
         let mut this = Self {
             mmio,
             dma,
             layout,
-            decoder: VirtioInputDecoder::new(device_uid, pointer_slot),
+            decoder,
+            caps,
             notify_reg_off,
             avail_idx: 0,
             last_used_idx: 0,
@@ -224,6 +309,25 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
         Ok(this)
     }
 
+    fn probe_cfg_select(mmio: &M, dev_off: usize, select: u8, subsel: u8) -> Option<u8> {
+        mmio.write(dev_off + CFG_OFF_SELECT, MmioWidth::U8, u64::from(select))
+            .ok()?;
+        mmio.write(dev_off + CFG_OFF_SUBSEL, MmioWidth::U8, u64::from(subsel))
+            .ok()?;
+        let sz = mmio.read(dev_off + CFG_OFF_SIZE, MmioWidth::U8).ok()? as u8;
+        Some(sz)
+    }
+
+    fn probe_abs_axis(mmio: &M, dev_off: usize, axis: u8) -> Option<(u32, u32)> {
+        let sz = Self::probe_cfg_select(mmio, dev_off, VIRTIO_INPUT_CFG_ABS_INFO, axis)?;
+        if sz < 8 {
+            return None;
+        }
+        let min = mmio.read(dev_off + CFG_OFF_ABS_MIN, MmioWidth::U32).ok()? as u32;
+        let max = mmio.read(dev_off + CFG_OFF_ABS_MAX, MmioWidth::U32).ok()? as u32;
+        (max > min).then_some((min, max))
+    }
+
     fn post_rx_desc(&mut self, desc_idx: u16) -> Result<(), KernelErrorCode> {
         let buf_addr = self.dma.iova_base() + (EVENT_BUFS_OFF + usize::from(desc_idx) * 8) as u64;
         let mut raw = [0u8; 16];
@@ -240,7 +344,9 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
             .write_bytes(AVAIL_RING_OFF + 2, &self.avail_idx.to_le_bytes())
     }
 
-    /// Non-blocking drain of up to `out.len()` decoded `KeyEvent`/`PointerEvent` frames.
+    /// Non-blocking drain of decoded `KeyEvent`/`PointerEvent` frames with in-batch pure-move
+    /// `EV_ABS` coalescing (retains latest absolute coordinates while preserving every button,
+    /// wheel, relative, and key edge without loss).
     pub fn poll_decoded(
         &mut self,
         focus_generation: u64,
@@ -256,21 +362,47 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
         let used_idx = read_u16_le(&used_hdr, 2);
         let mut emitted = 0usize;
         let mut reposted = false;
-        while self.last_used_idx != used_idx && emitted < out.len() {
+        let mut steps = 0usize;
+        let max_steps = usize::from(VIRTIO_INPUT_QUEUE_SIZE) * 4;
+        while self.last_used_idx != used_idx && steps < max_steps {
             let slot = usize::from(self.last_used_idx % VIRTIO_INPUT_QUEUE_SIZE);
             let mut elem = [0u8; 8];
             self.dma
                 .read_bytes(USED_RING_OFF + 4 + slot * 8, &mut elem)?;
             let desc_id = u32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]) as u16;
             self.last_used_idx = self.last_used_idx.wrapping_add(1);
+            steps += 1;
             if desc_id < VIRTIO_INPUT_QUEUE_SIZE {
                 let mut pkt = [0u8; 8];
                 self.dma
                     .read_bytes(EVENT_BUFS_OFF + usize::from(desc_id) * 8, &mut pkt)?;
                 let raw = VirtioInputDecoder::parse_raw_bytes(pkt);
                 if let Some(decoded) = self.decoder.feed_raw(raw, focus_generation, now_tick) {
-                    out[emitted] = Some(decoded);
-                    emitted += 1;
+                    let coalesced = if let DecodedInputEvent::Pointer(ev) = decoded
+                        && VirtioInputDecoder::is_pure_abs_move(&ev)
+                        && emitted > 0
+                        && let Some(DecodedInputEvent::Pointer(prev)) = out[emitted - 1]
+                        && VirtioInputDecoder::is_pure_abs_move(&prev)
+                        && prev.buttons == ev.buttons
+                        && prev.device_uid == ev.device_uid
+                        && prev.focus_generation == ev.focus_generation
+                    {
+                        out[emitted - 1] = Some(DecodedInputEvent::Pointer(ev));
+                        true
+                    } else {
+                        false
+                    };
+                    if !coalesced {
+                        if emitted < out.len() {
+                            out[emitted] = Some(decoded);
+                            emitted += 1;
+                        } else {
+                            // Output buffer saturated by non-coalesceable edges; re-post desc and yield.
+                            self.post_rx_desc(desc_id)?;
+                            reposted = true;
+                            break;
+                        }
+                    }
                 }
                 self.post_rx_desc(desc_id)?;
                 reposted = true;
@@ -281,6 +413,16 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
             self.mmio.write(self.notify_reg_off, MmioWidth::U16, 0)?;
         }
         Ok(emitted)
+    }
+
+    #[must_use]
+    pub const fn caps(&self) -> VirtioInputDeviceCaps {
+        self.caps
+    }
+
+    #[must_use]
+    pub const fn supports_abs_pointer(&self) -> bool {
+        self.caps.has_abs
     }
 
     #[must_use]

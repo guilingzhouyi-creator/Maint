@@ -91,12 +91,13 @@ impl ContextFrame {
 #[allow(clippy::unnecessary_safety_comment)]
 // SAFETY: Caller executes at CPL0 with a W^X-audited PML4 root and valid PCIDE state.
 #[cfg(target_os = "none")]
+#[inline(never)]
 pub unsafe fn write_cr3_with_pcid(pml4_phys: u64, pcid: u16, no_flush: bool) {
+    let masked = pml4_phys & os_abi::constants::ABI_PAGE_FRAME_MASK_52;
     let encoded = if pcid == 0 {
-        pml4_phys & os_abi::constants::ABI_PAGE_FRAME_MASK_52
+        masked
     } else {
-        crate::mm::encode_cr3_with_pcid(pml4_phys, pcid, no_flush)
-            .unwrap_or(pml4_phys & os_abi::constants::ABI_PAGE_FRAME_MASK_52)
+        crate::mm::encode_cr3_with_pcid(masked, pcid, no_flush).unwrap_or(masked)
     };
     // SAFETY: `encoded` packs validated 4 KiB-aligned `pml4_phys` and optional PCID/NOFLUSH bits.
     unsafe {

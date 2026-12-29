@@ -26,6 +26,7 @@ pub enum KernelUpcallKind {
     CapRevoked = 8,
     SecurityViolation = 9,
     GlobalHotkey = 10,
+    PointerClick = 11,
 }
 
 impl KernelUpcallKind {
@@ -43,6 +44,7 @@ impl KernelUpcallKind {
             8 => Some(Self::CapRevoked),
             9 => Some(Self::SecurityViolation),
             10 => Some(Self::GlobalHotkey),
+            11 => Some(Self::PointerClick),
             _ => None,
         }
     }

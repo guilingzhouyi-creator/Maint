@@ -122,21 +122,17 @@ fn send_ps2_aux(val: u8) -> u8 {
 pub fn init_ps2_intellimouse_nonblocking() -> bool {
     #[cfg(target_os = "none")]
     {
-        static PROBE_SEQ: [u8; 7] = [0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2];
+        static SEQ: [u8; 10] = [0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2, 0xF3, 200, 0xF4];
         let mut has_wheel = false;
         if ps2_io_wait(true, Some(0xA8)) != 0 {
-            let mut last_ack = 0u8;
-            for &cmd_byte in &PROBE_SEQ {
-                last_ack = send_ps2_aux(cmd_byte);
-            }
-            if last_ack == 0xFA {
-                let mouse_id = ps2_io_wait(false, None);
-                has_wheel = mouse_id == 3 || mouse_id == 4;
-            }
-            // Restore 200 Hz reporting (probe leaves controller at 80 Hz) before enabling stream.
-            static POST_SEQ: [u8; 3] = [0xF3, 200, 0xF4];
-            for &b in &POST_SEQ {
-                let _ = send_ps2_aux(b);
+            let mut i = 0usize;
+            while i < SEQ.len() {
+                let ack = send_ps2_aux(SEQ[i]);
+                if i == 6 && ack == 0xFA {
+                    let id = ps2_io_wait(false, None);
+                    has_wheel = id == 3 || id == 4;
+                }
+                i += 1;
             }
         }
         has_wheel

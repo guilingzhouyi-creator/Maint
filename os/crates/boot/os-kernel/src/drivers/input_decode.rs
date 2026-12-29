@@ -10,27 +10,124 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use os_abi::console_shm::{SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF};
 use os_abi::constants::{
     INPUT_TRANSPORT_FLAG_COM1_SERIAL, INPUT_TRANSPORT_FLAG_PS2_TIER0,
-    KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF,
+    INPUT_TRANSPORT_FLAG_VIRTIO_KBD, INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE,
+    KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
     KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
     KERN_CONSOLE_SHM_POINTER_SLOTS,
 };
 use os_abi::input_abi::{
     KeyAction, KeyCode, KeyEvent, KeyModifiers, match_global_hotkey, serial_byte_to_key_tuple,
 };
+use os_abi::inputdrv_shm::{
+    INPUTDRV_KEY_RING_SLOTS, INPUTDRV_PTR_RING_SLOTS, INPUTPORTAL_OFF_DRIVER_READY,
+    INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_KEY_CONS_TAIL, INPUTPORTAL_OFF_KEY_PROD_HEAD,
+    INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD,
+    INPUTPORTAL_OFF_PTR_RING,
+};
 use os_abi::pointer_abi::{
-    PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_FLAG_RELATIVE, PointerEvent, PointerSeatRole,
+    PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent, PointerSeatRole,
 };
 use os_abi::ps2_emergency::Ps2EmergencyDecoder;
 use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::ps2_port::{Ps2PortByte, init_ps2_intellimouse_nonblocking, try_read_ps2_byte};
 
-const PTR_RING_REL_OFF: usize =
-    KERN_CONSOLE_SHM_POINTER_RING_OFF - KERN_CONSOLE_SHM_INPUT_RING_OFF as usize;
-const PTR_CONS_REL_OFF: usize = KERN_CONSOLE_SHM_POINTER_CONS_OFF - KERN_CONSOLE_SHM_INPUT_CONS_OFF;
+use crate::ipc::portal_bridge::ConsoleBridgeState;
 
 /// Bare-metal wrapper around `os_abi::ps2_emergency::Ps2EmergencyDecoder`.
 pub struct InputDecoderState {
     decoder: Ps2EmergencyDecoder,
+}
+
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+#[allow(clippy::unnecessary_safety_comment)]
+#[inline(never)]
+// SAFETY: Caller guarantees `key_base_va` and `desk_base_va` are validated HHDM portal bases.
+unsafe fn dispatch_ptr_event(
+    ptr_ev: &PointerEvent,
+    st: &mut ConsoleBridgeState,
+    key_base_va: u64,
+    desk_base_va: u64,
+) -> u64 {
+    let src = core::ptr::from_ref(ptr_ev).cast::<u64>();
+    // SAFETY: `desk_base_va`/`key_base_va` are validated HHDM portal bases; `PointerEvent` is 32 B.
+    let pushed = u64::from(unsafe { push_portal_event(desk_base_va, true, src) });
+    if key_base_va != desk_base_va {
+        st.desktop_pointer_pending = true;
+        // SAFETY: `key_base_va` is validated HHDM portal base for focused client.
+        let _ = unsafe { push_portal_event(key_base_va, true, src) };
+    }
+    let left_now = (ptr_ev.buttons & PTR_BTN_LEFT) != 0;
+    let left_prev = core::mem::replace(&mut st.ptr_left_down, left_now);
+    if left_now && !left_prev && (ptr_ev.flags & PTR_FLAG_RELATIVE) == 0 {
+        let ax = ptr_ev.dx.max(0) as u32;
+        let ay = ptr_ev.dy.max(0) as u32;
+        st.pending_click_xy = ax | (ay << 16) | 0x8000_0000;
+    }
+    pushed
+}
+
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: Caller guarantees `key_base_va` and `desk_base_va` are validated HHDM portal bases.
+unsafe fn drain_inputdrv_shm(
+    st: &mut ConsoleBridgeState,
+    key_base_va: u64,
+    desk_base_va: u64,
+    hk_mask: u32,
+) -> (u64, u32, u16) {
+    let shm = crate::drivers::vtd_blk::inputdrv_shm_hhdm();
+    if shm == 0 {
+        return (0, 0, 0);
+    }
+    // SAFETY: `shm` is the Ring 0-validated 4 KiB HHDM alias of `InputDrvPortal`.
+    unsafe {
+        if core::ptr::read_volatile((shm + INPUTPORTAL_OFF_DRIVER_READY as u64) as *const u8) == 0 {
+            return (0, 0, 0);
+        }
+        core::ptr::write_volatile(
+            (shm + INPUTPORTAL_OFF_FOCUS_GEN as u64) as *mut u64,
+            st.focus_generation,
+        );
+        let (mut pushed, mut hk_hit, mut flags) = (0u64, 0u32, 0u16);
+        let k_head = (*((shm + INPUTPORTAL_OFF_KEY_PROD_HEAD as u64) as *const AtomicU32))
+            .load(Ordering::Acquire);
+        let k_cons = &*((shm + INPUTPORTAL_OFF_KEY_CONS_TAIL as u64) as *const AtomicU32);
+        let mut k_tail = k_cons.load(Ordering::Relaxed);
+        while k_tail != k_head {
+            let off =
+                INPUTPORTAL_OFF_KEY_RING + ((k_tail as usize) & (INPUTDRV_KEY_RING_SLOTS - 1)) * 32;
+            let ev = &*((shm + off as u64) as *const KeyEvent);
+            k_tail = k_tail.wrapping_add(1);
+            flags |= INPUT_TRANSPORT_FLAG_VIRTIO_KBD;
+            if ev.action == KeyAction::Press as u8
+                && let Some(hk) = match_global_hotkey(ev.keycode, ev.modifiers, hk_mask)
+            {
+                hk_hit = hk;
+                break;
+            }
+            pushed += u64::from(push_portal_event(
+                key_base_va,
+                false,
+                core::ptr::from_ref(ev).cast::<u64>(),
+            ));
+        }
+        k_cons.store(k_tail, Ordering::Release);
+
+        let p_head = (*((shm + INPUTPORTAL_OFF_PTR_PROD_HEAD as u64) as *const AtomicU32))
+            .load(Ordering::Acquire);
+        let p_cons = &*((shm + INPUTPORTAL_OFF_PTR_CONS_TAIL as u64) as *const AtomicU32);
+        let mut p_tail = p_cons.load(Ordering::Relaxed);
+        while p_tail != p_head {
+            let off =
+                INPUTPORTAL_OFF_PTR_RING + ((p_tail as usize) & (INPUTDRV_PTR_RING_SLOTS - 1)) * 32;
+            let ev = &*((shm + off as u64) as *const PointerEvent);
+            p_tail = p_tail.wrapping_add(1);
+            flags |= INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE;
+            pushed += dispatch_ptr_event(ev, st, key_base_va, desk_base_va);
+        }
+        p_cons.store(p_tail, Ordering::Release);
+        (pushed, hk_hit, flags)
+    }
 }
 
 impl InputDecoderState {
@@ -45,10 +142,24 @@ impl InputDecoderState {
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
 #[inline(never)]
-// SAFETY: Caller guarantees `ring_va` (Page 2), `cons_va` (Page 3) are valid SPSC endpoints and `src` points to 32 aligned bytes.
-unsafe fn push_spsc_event32(ring_va: usize, cons_va: usize, slots: u32, src: *const u64) -> bool {
-    let mask = slots - 1;
-    // SAFETY: Caller guarantees `ring_va` (Page 2) and `cons_va` (Page 3) are validated HHDM SPSC ring regions.
+// SAFETY: Caller guarantees `base_va` is a validated HHDM portal base and `src` points to 32 aligned bytes.
+unsafe fn push_portal_event(base_va: u64, is_ptr: bool, src: *const u64) -> bool {
+    static RING_SPEC: [(u32, u32, u32); 2] = [
+        (
+            KERN_CONSOLE_SHM_INPUT_RING_OFF,
+            KERN_CONSOLE_SHM_INPUT_CONS_OFF as u32,
+            KERN_CONSOLE_SHM_INPUT_SLOTS as u32,
+        ),
+        (
+            KERN_CONSOLE_SHM_POINTER_RING_OFF as u32,
+            KERN_CONSOLE_SHM_POINTER_CONS_OFF as u32,
+            KERN_CONSOLE_SHM_POINTER_SLOTS as u32,
+        ),
+    ];
+    let (ring_off, cons_off, slots) = RING_SPEC[usize::from(is_ptr)];
+    let ring_va = base_va.wrapping_add(u64::from(ring_off)) as usize;
+    let cons_va = base_va.wrapping_add(u64::from(cons_off)) as usize;
+    // SAFETY: Caller guarantees `base_va` is a validated HHDM portal base with canonical key/pointer SPSC rings.
     unsafe {
         let prod = &*((ring_va + SHM_INPUT_RING_PROD_HEAD_OFF) as *const AtomicU32);
         let cons = &*(cons_va as *const AtomicU32);
@@ -57,7 +168,7 @@ unsafe fn push_spsc_event32(ring_va: usize, cons_va: usize, slots: u32, src: *co
         if head.wrapping_sub(tail) >= slots {
             return false;
         }
-        let idx = (head & mask) as usize;
+        let idx = (head & (slots - 1)) as usize;
         let dst = ((ring_va + SHM_INPUT_RING_SLOTS_OFF) as *mut [u64; 4]).add(idx);
         core::ptr::write_volatile(dst, *(src as *const [u64; 4]));
         prod.store(head.wrapping_add(1), Ordering::Release);
@@ -66,53 +177,49 @@ unsafe fn push_spsc_event32(ring_va: usize, cons_va: usize, slots: u32, src: *co
 }
 
 #[cold]
-fn push_key_kma(
-    ring_va: usize,
-    cons_va: usize,
-    slots: u32,
-    kma: u32,
-    focus_generation: u64,
-    tick_seq: u64,
+#[inline(never)]
+fn push_key_tuple(
+    st: &ConsoleBridgeState,
+    key_base_va: u64,
+    keycode: u16,
+    modifiers: u8,
+    ascii: u8,
 ) -> u64 {
     let event = KeyEvent::new(
-        KeyCode(kma as u16),
+        KeyCode(keycode),
         KeyAction::Press,
-        KeyModifiers((kma >> 16) as u8),
-        (kma >> 24) & 0xFF,
-        focus_generation,
-        tick_seq,
+        KeyModifiers(modifiers),
+        u32::from(ascii),
+        st.focus_generation,
+        st.stats.tick_seq,
     );
     // SAFETY: `KeyEvent` is `#[repr(C, align(8))]` exact 32 bytes matching `[u64; 4]`.
     u64::from(unsafe {
-        push_spsc_event32(
-            ring_va,
-            cons_va,
-            slots,
+        push_portal_event(
+            key_base_va,
+            false,
             core::ptr::from_ref(&event).cast::<u64>(),
         )
     })
 }
 
-/// Pump COM1 + PS/2 keyboard & AUX mouse wheel events into Domain C1 `InputRing`/`PointerRing`.
-/// Returns `(pushed_events, intercepted_global_hotkey_id)`.
+/// Pump `drv.input` + COM1 + PS/2 keyboard & AUX mouse events into Domain C1 rings.
+/// Returns `(pushed_events, intercepted_global_hotkey_id, seen_transport_flags)`.
 ///
 /// # Safety
-/// `ring_va` and `cons_va` must point to validated HHDM-mapped Page 2/3 SHM bases with power-of-two `slots`.
-// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+/// `key_base_va` and `desk_base_va` must point to validated HHDM-mapped client portal bases.
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
 #[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: Caller guarantees `ring_va` and `cons_va` point to validated HHDM-mapped Page 2/3 SHM bases.
-pub unsafe fn pump_shm_input_events(
-    ring_va: usize,
-    cons_va: usize,
-    slots: u32,
-    focus_generation: u64,
-    tick_seq: u64,
+// SAFETY: Caller guarantees `key_base_va` and `desk_base_va` point to validated HHDM portal bases.
+pub(crate) unsafe fn pump_all_inputs(
+    st: &mut ConsoleBridgeState,
+    key_base_va: u64,
+    desk_base_va: u64,
     hotkey_mask: u32,
-    state: &mut InputDecoderState,
 ) -> (u64, u32, u16) {
-    let mut pushed = 0u64;
-    let mut hotkey_hit = 0u32;
-    let mut seen_transports = 0u16;
+    // SAFETY: Caller validated `key_base_va` and `desk_base_va` under HHDM.
+    let (mut pushed, mut hotkey_hit, mut seen_transports) =
+        unsafe { drain_inputdrv_shm(st, key_base_va, desk_base_va, hotkey_mask) };
     let serial = Uart16550::com1();
     for _ in 0..8 {
         let Some(byte) = serial.try_read_byte() else {
@@ -120,57 +227,48 @@ pub unsafe fn pump_shm_input_events(
         };
         seen_transports |= INPUT_TRANSPORT_FLAG_COM1_SERIAL;
         if let Some((keycode, modifiers, ascii)) = serial_byte_to_key_tuple(byte) {
-            let kma = u32::from(keycode) | (u32::from(modifiers) << 16) | (u32::from(ascii) << 24);
-            pushed += push_key_kma(ring_va, cons_va, slots, kma, focus_generation, tick_seq);
+            pushed += push_key_tuple(st, key_base_va, keycode, modifiers, ascii);
         }
     }
-    for _ in 0..64 {
-        let Some(port_byte) = try_read_ps2_byte() else {
-            break;
-        };
-        seen_transports |= INPUT_TRANSPORT_FLAG_PS2_TIER0;
-        match port_byte {
-            Ps2PortByte::Keyboard(scancode) => {
-                if let Some((keycode, modifiers, ascii)) =
-                    state.decoder.decode_set1_scancode(scancode)
-                {
-                    if let Some(hk) = match_global_hotkey(keycode, modifiers, hotkey_mask) {
-                        hotkey_hit = hk;
-                        break;
+    if hotkey_hit == 0 {
+        for _ in 0..64 {
+            let Some(port_byte) = try_read_ps2_byte() else {
+                break;
+            };
+            seen_transports |= INPUT_TRANSPORT_FLAG_PS2_TIER0;
+            match port_byte {
+                Ps2PortByte::Keyboard(scancode) => {
+                    if let Some((keycode, modifiers, ascii)) =
+                        st.decoder.decoder.decode_set1_scancode(scancode)
+                    {
+                        if let Some(hk) = match_global_hotkey(keycode, modifiers, hotkey_mask) {
+                            hotkey_hit = hk;
+                            break;
+                        }
+                        pushed += push_key_tuple(st, key_base_va, keycode, modifiers, ascii);
                     }
-                    let kma = u32::from(keycode)
-                        | (u32::from(modifiers) << 16)
-                        | (u32::from(ascii) << 24);
-                    pushed +=
-                        push_key_kma(ring_va, cons_va, slots, kma, focus_generation, tick_seq);
                 }
-            }
-            Ps2PortByte::AuxMouse(aux_byte) => {
-                if let Some((kind, buttons, dx, dy, wheel_vertical)) =
-                    state.decoder.decode_aux_byte(aux_byte)
-                {
-                    let ptr_ev = PointerEvent::new(
-                        kind,
-                        PTR_FLAG_RELATIVE,
-                        PS2_MOUSE_DEFAULT_DEVICE_UID,
-                        buttons,
-                        0,
-                        dx,
-                        dy,
-                        wheel_vertical,
-                        0,
-                        PointerSeatRole::Primary,
-                        focus_generation,
-                    );
-                    // SAFETY: `PointerEvent` is `#[repr(C, align(8))]` exact 32 bytes matching `[u64; 4]`.
-                    pushed += u64::from(unsafe {
-                        push_spsc_event32(
-                            ring_va + PTR_RING_REL_OFF,
-                            cons_va + PTR_CONS_REL_OFF,
-                            KERN_CONSOLE_SHM_POINTER_SLOTS as u32,
-                            core::ptr::from_ref(&ptr_ev).cast::<u64>(),
-                        )
-                    });
+                Ps2PortByte::AuxMouse(aux_byte) => {
+                    if let Some((kind, buttons, dx, dy, wheel_vertical)) =
+                        st.decoder.decoder.decode_aux_byte(aux_byte)
+                    {
+                        let ptr_ev = PointerEvent::new(
+                            kind,
+                            PTR_FLAG_RELATIVE,
+                            PS2_MOUSE_DEFAULT_DEVICE_UID,
+                            buttons,
+                            0,
+                            dx,
+                            dy,
+                            wheel_vertical,
+                            0,
+                            PointerSeatRole::Primary,
+                            st.focus_generation,
+                        );
+                        // SAFETY: `key_base_va`/`desk_base_va` are validated HHDM portal bases.
+                        pushed +=
+                            unsafe { dispatch_ptr_event(&ptr_ev, st, key_base_va, desk_base_va) };
+                    }
                 }
             }
         }

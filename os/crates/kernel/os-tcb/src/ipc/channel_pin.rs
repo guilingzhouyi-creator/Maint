@@ -145,54 +145,33 @@ pub struct ChannelPinSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PinnedChannelEntry {
-    channel_id: u32,
-    client_pid: u16,
-    client_proc_gen: u32,
-    client_domain_id: u16,
-    client_realm: ProcessRealm,
     service_domain_id: u16,
-    session_id: u32,
-    session_rights_mask: u32,
-    session_max_tier: u8,
-    principal_kind: u8,
-    focus_generation: u64,
+    peer: AuthenticatedPeer,
 }
 
 impl PinnedChannelEntry {
     const fn empty() -> Self {
         Self {
-            channel_id: 0,
-            client_pid: 0,
-            client_proc_gen: 0,
-            client_domain_id: 0,
-            client_realm: ProcessRealm::UserApplication,
             service_domain_id: 0,
-            session_id: 0,
-            session_rights_mask: 0,
-            session_max_tier: 0,
-            principal_kind: 0,
-            focus_generation: 0,
+            peer: AuthenticatedPeer {
+                caller_pid: 0,
+                caller_domain_id: 0,
+                caller_realm: 0,
+                principal_kind: 0,
+                session_max_tier: 0,
+                reserved0: 0,
+                caller_proc_gen: 0,
+                session_id: 0,
+                session_rights_mask: 0,
+                channel_id: 0,
+                focus_generation: 0,
+            },
         }
     }
 
-    #[inline]
+    #[inline(always)]
     const fn to_peer(self) -> (u16, AuthenticatedPeer) {
-        (
-            self.service_domain_id,
-            AuthenticatedPeer {
-                caller_pid: self.client_pid,
-                caller_domain_id: self.client_domain_id,
-                caller_realm: self.client_realm as u8,
-                principal_kind: self.principal_kind,
-                session_max_tier: self.session_max_tier,
-                reserved0: 0,
-                caller_proc_gen: self.client_proc_gen,
-                session_id: self.session_id,
-                session_rights_mask: self.session_rights_mask,
-                channel_id: self.channel_id,
-                focus_generation: self.focus_generation,
-            },
-        )
+        (self.service_domain_id, self.peer)
     }
 }
 
@@ -257,17 +236,20 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         self.next_gen = gen_id + 1;
         let cid = (gen_id << 8) | ((slot as u32) + 1);
         self.slots[slot] = PinnedChannelEntry {
-            channel_id: cid,
-            client_pid: spec.client_pid,
-            client_proc_gen: spec.client_proc_gen,
-            client_domain_id: spec.client_domain_id,
-            client_realm: spec.client_realm,
             service_domain_id: spec.service_domain_id,
-            session_id: spec.session_id,
-            session_rights_mask: spec.session_rights_mask,
-            session_max_tier: spec.session_max_tier,
-            principal_kind: spec.principal_kind,
-            focus_generation: spec.focus_generation,
+            peer: AuthenticatedPeer {
+                caller_pid: spec.client_pid,
+                caller_domain_id: spec.client_domain_id,
+                caller_realm: spec.client_realm as u8,
+                principal_kind: spec.principal_kind,
+                session_max_tier: spec.session_max_tier,
+                reserved0: 0,
+                caller_proc_gen: spec.client_proc_gen,
+                session_id: spec.session_id,
+                session_rights_mask: spec.session_rights_mask,
+                channel_id: cid,
+                focus_generation: spec.focus_generation,
+            },
         };
         Ok(cid)
     }
@@ -286,13 +268,13 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
             return Err(KernelErrorCode::ResourceNotFound);
         }
         let i = slot_1 - 1;
-        if !self.active.is_occupied(i) || self.slots[i].channel_id != channel_id {
+        if !self.active.is_occupied(i) || self.slots[i].peer.channel_id != channel_id {
             return Err(KernelErrorCode::ResourceNotFound);
         }
         let e = &self.slots[i];
-        if e.client_pid != caller_pid
-            || e.client_proc_gen != caller_proc_gen
-            || e.client_realm != caller_realm
+        if e.peer.caller_pid != caller_pid
+            || e.peer.caller_proc_gen != caller_proc_gen
+            || e.peer.caller_realm != caller_realm as u8
         {
             return Err(KernelErrorCode::IdentityMismatch);
         }
@@ -309,7 +291,7 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
     ) -> Result<(u16, AuthenticatedPeer), KernelErrorCode> {
         for i in self.active.iter() {
             let e = &self.slots[i];
-            if e.client_pid == caller_pid && e.client_realm == caller_realm {
+            if e.peer.caller_pid == caller_pid && e.peer.caller_realm == caller_realm as u8 {
                 return Ok(e.to_peer());
             }
         }
@@ -321,9 +303,11 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
     pub fn revoke_by_process(&mut self, pid: u16, proc_gen: u32) -> usize {
         let mut revoked = 0usize;
         for i in self.active.iter() {
-            if self.slots[i].client_pid == pid && self.slots[i].client_proc_gen == proc_gen {
+            if self.slots[i].peer.caller_pid == pid
+                && (proc_gen == 0 || self.slots[i].peer.caller_proc_gen == proc_gen)
+            {
                 self.active.clear(i);
-                self.slots[i].channel_id = 0;
+                self.slots[i].peer.channel_id = 0;
                 revoked += 1;
             }
         }

@@ -74,6 +74,19 @@ impl CpuFeatures {
         Self(stored)
     }
 
+    /// Compact shared `CPUID(leaf, subleaf)` wrapper returning `(eax | (ebx<<32), ecx | (edx<<32))`
+    /// in two registers (`rax:rdx`, zero stack `sret` across callers).
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cold]
+    #[inline(never)]
+    pub fn cpuid_leaf(leaf: u32, subleaf: u32) -> (u64, u64) {
+        let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+        (
+            u64::from(r.eax) | (u64::from(r.ebx) << 32),
+            u64::from(r.ecx) | (u64::from(r.edx) << 32),
+        )
+    }
+
     #[cold]
     fn detect_uncached() -> Self {
         const ALL_BITS: [(u8, u8); 30] = [
@@ -111,26 +124,26 @@ impl CpuFeatures {
         ];
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
-            let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+            let max_leaf = Self::cpuid_leaf(0, 0).0 as u32;
             let mut regs = [0u32; 8];
             let mut osxsave = false;
             if max_leaf >= 1 {
-                let l1 = core::arch::x86_64::__cpuid(1);
-                (regs[0], regs[1]) = (l1.ecx, l1.edx);
-                osxsave = (l1.ecx & (1 << 27)) != 0;
+                let (_, cd) = Self::cpuid_leaf(1, 0);
+                (regs[0], regs[1]) = (cd as u32, (cd >> 32) as u32);
+                osxsave = (regs[0] & (1 << 27)) != 0;
             }
             if max_leaf >= 6 {
-                regs[2] = core::arch::x86_64::__cpuid(6).eax;
+                regs[2] = Self::cpuid_leaf(6, 0).0 as u32;
             }
             if max_leaf >= 7 {
-                let l7 = core::arch::x86_64::__cpuid_count(7, 0);
-                (regs[3], regs[4], regs[5]) = (l7.ebx, l7.ecx, l7.edx);
+                let (ab, cd) = Self::cpuid_leaf(7, 0);
+                (regs[3], regs[4], regs[5]) = ((ab >> 32) as u32, cd as u32, (cd >> 32) as u32);
             }
             if max_leaf >= 0x0D && (regs[0] & (1 << 26)) != 0 {
-                regs[6] = core::arch::x86_64::__cpuid_count(0x0D, 1).eax;
+                regs[6] = Self::cpuid_leaf(0x0D, 1).0 as u32;
             }
-            if core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007 {
-                regs[7] = core::arch::x86_64::__cpuid(0x8000_0007).edx;
+            if (Self::cpuid_leaf(0x8000_0000, 0).0 as u32) >= 0x8000_0007 {
+                regs[7] = (Self::cpuid_leaf(0x8000_0007, 0).1 >> 32) as u32;
             }
             let mut bits = 0u64;
             for &(rs, dst) in &ALL_BITS {

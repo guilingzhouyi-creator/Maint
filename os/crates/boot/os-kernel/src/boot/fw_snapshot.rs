@@ -58,8 +58,8 @@ pub fn populate_firmware_snapshot(
     const fn pk(bit: u8, uid: u8, kind: FirmwareNodeKind) -> u32 {
         (bit as u32) | ((uid as u32) << 8) | ((kind.0 as u32) << 16)
     }
-    let mut flags = u8::from(acpi.rsdp_valid) * RT_ACPI_FLAG_RSDP
-        | u8::from(acpi.xsdt_valid) * RT_ACPI_FLAG_XSDT;
+    let mut flags = (u8::from(acpi.rsdp_valid) * RT_ACPI_FLAG_RSDP)
+        | (u8::from(acpi.xsdt_valid) * RT_ACPI_FLAG_XSDT);
     if acpi.lapic_phys_base != 0 || acpi.lapic_count > 0 {
         push_fw_node(
             fw_out,

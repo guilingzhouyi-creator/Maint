@@ -17,6 +17,19 @@ const EXT_NAV_LUT: [u16; 13] = [
     KEY_DELETE,
 ];
 
+#[inline(never)]
+pub(crate) const fn lookup_packed_key(table: &[u32], tag: u8) -> u32 {
+    let mut i = 0usize;
+    while i < table.len() {
+        let e = table[i];
+        if (e as u8) == tag {
+            return e >> 8;
+        }
+        i += 1;
+    }
+    0
+}
+
 /// Canonical PS/2 Set-1 `0xE0` extended make-code -> logical keycode mapping (SSOT shared by
 /// Ring 0 emergency recovery and Tier 1 `os-drv-input`).
 #[inline]
@@ -25,22 +38,15 @@ pub const fn ps2_e0_scancode_to_keycode(make: u8) -> u16 {
     if make >= 0x47 && make <= 0x53 {
         return EXT_NAV_LUT[(make - 0x47) as usize];
     }
-    const E0_EXTRA: [(u8, u16); 6] = [
-        (0x1C, KEY_ENTER),
-        (0x1D, KEY_LCTRL),
-        (0x38, KEY_RALT),
-        (0x5B, KEY_LSUPER),
-        (0x5C, KEY_RSUPER),
-        (0x5D, KEY_MENU),
+    static E0_EXTRA: [u32; 6] = [
+        0x1C | ((KEY_ENTER as u32) << 8),
+        0x1D | ((KEY_LCTRL as u32) << 8),
+        0x38 | ((KEY_RALT as u32) << 8),
+        0x5B | ((KEY_LSUPER as u32) << 8),
+        0x5C | ((KEY_RSUPER as u32) << 8),
+        0x5D | ((KEY_MENU as u32) << 8),
     ];
-    let mut i = 0usize;
-    while i < E0_EXTRA.len() {
-        if E0_EXTRA[i].0 == make {
-            return E0_EXTRA[i].1;
-        }
-        i += 1;
-    }
-    0
+    lookup_packed_key(&E0_EXTRA, make) as u16
 }
 
 /// Validate PS/2 AUX packet byte 0 framing (sync bit 3 set, X/Y overflow bits 6..7 clear).
@@ -77,14 +83,14 @@ pub const fn ps2_aux_decode_wheel(byte3: u8, has_5btn_ext: bool) -> (i16, i16, u
     }
 }
 
-/// Compact Set-1 non-printable / control keys (`(scancode, keycode, ascii)`).
-static SPECIAL_KEYS: [(u8, u16, u8); 6] = [
-    (0x01, KEY_ESC, 0),
-    (0x0E, KEY_BACKSPACE, 0),
-    (0x0F, KEY_TAB, b'\t'),
-    (0x1C, KEY_ENTER, b'\n'),
-    (0x3B, KEY_F1, 0),
-    (0x3C, KEY_F2, 0),
+/// Compact Set-1 non-printable / control keys (`scan | keycode<<8 | ascii<<24`).
+static SPECIAL_KEYS: [u32; 6] = [
+    0x01 | ((KEY_ESC as u32) << 8),
+    0x0E | ((KEY_BACKSPACE as u32) << 8),
+    0x0F | ((KEY_TAB as u32) << 8) | ((b'\t' as u32) << 24),
+    0x1C | ((KEY_ENTER as u32) << 8) | ((b'\n' as u32) << 24),
+    0x3B | ((KEY_F1 as u32) << 8),
+    0x3C | ((KEY_F2 as u32) << 8),
 ];
 
 /// All-zero `.bss`-compatible stateful PS/2 Set-1 + AUX IntelliMouse decoder.
@@ -136,7 +142,7 @@ impl Ps2EmergencyDecoder {
         let raw_dy = i16::from(self.aux_buf[2]) - ((i16::from(b0) & 0x20) << 3);
         let dy = -raw_dy;
         let wheel_vertical = if self.aux_has_wheel {
-            ps2_aux_decode_wheel(self.aux_buf[3], false).0
+            -(self.aux_buf[3] as i8 as i16)
         } else {
             0
         };
@@ -176,17 +182,17 @@ impl Ps2EmergencyDecoder {
         self.e0_prefix = false;
         let released = (scancode & 0x80) != 0;
         let code = scancode & 0x7F;
-        let mod_bit = if !extended && (code == 0x2A || code == 0x36) {
-            KEY_MOD_SHIFT
-        } else if code == 0x1D {
-            KEY_MOD_CTRL
-        } else if code == 0x38 {
-            KEY_MOD_ALT
-        } else if extended && (code == 0x5B || code == 0x5C) {
-            KEY_MOD_SUPER
-        } else {
-            0
-        };
+        static MOD_KEYS: [u32; 8] = [
+            0x2A | ((KEY_MOD_SHIFT as u32) << 8),
+            0x36 | ((KEY_MOD_SHIFT as u32) << 8),
+            0x1D | ((KEY_MOD_CTRL as u32) << 8),
+            0x9D | ((KEY_MOD_CTRL as u32) << 8),
+            0x38 | ((KEY_MOD_ALT as u32) << 8),
+            0xB8 | ((KEY_MOD_ALT as u32) << 8),
+            0xDB | ((KEY_MOD_SUPER as u32) << 8),
+            0xDC | ((KEY_MOD_SUPER as u32) << 8),
+        ];
+        let mod_bit = lookup_packed_key(&MOD_KEYS, code | (u8::from(extended) << 7)) as u8;
         if mod_bit != 0 {
             if released {
                 self.mods &= !mod_bit;
@@ -209,19 +215,14 @@ impl Ps2EmergencyDecoder {
                 (mapped, 0u8)
             }
         } else {
-            let mut special_match = None;
-            for &(scan_key, keycode_val, ascii_val) in &SPECIAL_KEYS {
-                if code == scan_key {
-                    special_match = Some((keycode_val, ascii_val));
-                    break;
-                }
-            }
-            match special_match {
-                Some(pair) => pair,
-                None => (
+            let v = lookup_packed_key(&SPECIAL_KEYS, code);
+            if v != 0 {
+                (v as u16, (v >> 16) as u8)
+            } else {
+                (
                     u16::from(code),
                     ps2_set1_to_ascii(code, (modifiers & KEY_MOD_SHIFT) != 0)?,
-                ),
+                )
             }
         };
         Some((keycode, modifiers, ascii))

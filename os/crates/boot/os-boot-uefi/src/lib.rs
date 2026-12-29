@@ -19,7 +19,8 @@ pub mod slot_select;
 pub use chain_verify::{BootChainInput, BootChainVerifier, VerifiedBootArtifacts};
 pub use elf64::{
     Elf64ParsedImage, parse_and_validate_blkdrv_elf64, parse_and_validate_daemon_elf64,
-    parse_and_validate_elf64, parse_and_validate_sysd_elf64, parse_and_validate_user_elf64,
+    parse_and_validate_elf64, parse_and_validate_inputdrv_elf64, parse_and_validate_sysd_elf64,
+    parse_and_validate_user_elf64,
 };
 pub use handoff_validate::{
     parse_bootmode_cfg_strict, parse_efi_memmap_raw, validate_template_segments,

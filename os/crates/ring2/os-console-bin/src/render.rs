@@ -7,6 +7,11 @@ use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
 
 use crate::ConsoleApp;
 
+#[cfg_attr(target_os = "none", inline(never))]
+fn enc_px(rgb: u32, pf: u16) -> u32 {
+    encode_pixel(rgb, pf)
+}
+
 impl Ring2RenderSurface for ConsoleApp {
     fn backdrop_color_rgb(&self) -> u32 {
         self.console.theme.color(PAL_BG)
@@ -66,8 +71,8 @@ impl Ring2RenderSurface for ConsoleApp {
         if self.windowed {
             let app = ctx.appearance();
             let tok = os_console::theme_tokens_by_id(u16::from(app.theme_preset_id));
-            let bar_px = encode_pixel(tok.surface2, ctx.pixel_format);
-            let border_px = encode_pixel(
+            let bar_px = enc_px(tok.surface2, ctx.pixel_format);
+            let border_px = enc_px(
                 if self.focused {
                     tok.border_focus
                 } else {
@@ -75,7 +80,7 @@ impl Ring2RenderSurface for ConsoleApp {
                 },
                 ctx.pixel_format,
             );
-            let fg_px = encode_pixel(tok.fg_primary, ctx.pixel_format);
+            let fg_px = enc_px(tok.fg_primary, ctx.pixel_format);
             let _ = os_console::draw_window_chrome_band(
                 ctx.surface,
                 ctx.fb_stride,
@@ -92,23 +97,23 @@ impl Ring2RenderSurface for ConsoleApp {
             // C0 / GUI_DESIGN_SYSTEM §2: keep outer window rectangular (radius=0) and paint
             // focused/unfocused 1px top specular rim using shared SWAR row blender.
             let bpx = usize::from(self.ui_scale.clamp(1, 2));
-            let rim_y = bpx;
-            let b0 = usize::from(ctx.band_y_origin);
-            let b1 = b0.saturating_add(usize::from(ctx.band_height_px));
-            if rim_y >= b0 && rim_y < b1 && rim_y < usize::from(ctx.fb_height) {
+            if let Some(ly) = bpx.checked_sub(usize::from(ctx.band_y_origin))
+                && ly < usize::from(ctx.band_height_px)
+                && bpx < usize::from(ctx.fb_height)
+            {
                 let x0 = bpx.min(ctx.fb_stride);
                 let x1 = usize::from(ctx.fb_width)
                     .saturating_sub(bpx)
                     .min(ctx.fb_stride);
-                if x0 < x1 {
-                    let off = (rim_y - b0).saturating_mul(ctx.fb_stride);
-                    if let Some(row) = ctx.surface.get_mut(off + x0..off + x1) {
-                        os_console::blend_argb32_row_solid_swar(
-                            row,
-                            border_px,
-                            if self.focused { 72 } else { 26 },
-                        );
-                    }
+                let off = ly.saturating_mul(ctx.fb_stride);
+                if x0 < x1
+                    && let Some(row) = ctx.surface.get_mut(off + x0..off + x1)
+                {
+                    os_console::blend_argb32_row_solid_swar(
+                        row,
+                        border_px,
+                        if self.focused { 72 } else { 26 },
+                    );
                 }
             }
         }

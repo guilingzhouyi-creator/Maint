@@ -7,8 +7,9 @@
 
 use os_abi::constants::{
     KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_LALT, KEY_LCTRL,
-    KEY_LEFT, KEY_LSHIFT, KEY_LSUPER, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT,
-    KEY_MOD_SUPER, KEY_PGDN, KEY_PGUP, KEY_RALT, KEY_RIGHT, KEY_RSHIFT, KEY_RSUPER, KEY_UP,
+    KEY_LEFT, KEY_LSHIFT, KEY_LSUPER, KEY_MENU, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL,
+    KEY_MOD_SHIFT, KEY_MOD_SUPER, KEY_PGDN, KEY_PGUP, KEY_RALT, KEY_RIGHT, KEY_RSHIFT, KEY_RSUPER,
+    KEY_UP,
 };
 use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::pointer_abi::{
@@ -60,6 +61,11 @@ pub struct VirtioInputDecoder {
     acc_wheel_h: i16,
     abs_x: i16,
     abs_y: i16,
+    abs_x_min: u32,
+    abs_x_max: u32,
+    abs_y_min: u32,
+    abs_y_max: u32,
+    has_abs_device: bool,
     has_rel_pending: bool,
     has_abs_pending: bool,
     has_btn_pending: bool,
@@ -87,12 +93,64 @@ impl VirtioInputDecoder {
             acc_wheel_h: 0,
             abs_x: 0,
             abs_y: 0,
+            abs_x_min: 0,
+            abs_x_max: 32_767,
+            abs_y_min: 0,
+            abs_y_max: 32_767,
+            has_abs_device: false,
             has_rel_pending: false,
             has_abs_pending: false,
             has_btn_pending: false,
             has_hi_res_wheel: false,
             malformed_drops: 0,
         }
+    }
+
+    /// Configure hardware `VIRTIO_INPUT_CFG_ABS_INFO` axis bounds for lossless normalization to `0..=32767`.
+    pub fn configure_abs_bounds(&mut self, x_min: u32, x_max: u32, y_min: u32, y_max: u32) {
+        if x_max > x_min {
+            self.abs_x_min = x_min;
+            self.abs_x_max = x_max;
+            self.has_abs_device = true;
+        }
+        if y_max > y_min {
+            self.abs_y_min = y_min;
+            self.abs_y_max = y_max;
+            self.has_abs_device = true;
+        }
+    }
+
+    /// Normalize a raw `EV_ABS` axis value `[min..=max]` to canonical `0..=32767` with half-step rounding.
+    #[inline]
+    #[must_use]
+    pub const fn normalize_abs_axis(raw: u32, min: u32, max: u32) -> i16 {
+        if max <= min || (min == 0 && max == 32_767) {
+            return if raw > 32_767 { 32_767 } else { raw as i16 };
+        }
+        let clamped = if raw < min {
+            0
+        } else if raw > max {
+            max - min
+        } else {
+            raw - min
+        };
+        let span = (max - min) as u64;
+        let scaled = (((clamped as u64) * 32_767u64) + (span >> 1)) / span;
+        if scaled > 32_767 {
+            32_767
+        } else {
+            scaled as i16
+        }
+    }
+
+    /// Returns `true` iff `ev` is a pure absolute coordinate move with zero wheel deltas (safe to coalesce).
+    #[inline]
+    #[must_use]
+    pub const fn is_pure_abs_move(ev: &PointerEvent) -> bool {
+        ev.event_kind == PointerEventKind::Move as u8
+            && (ev.flags & PTR_FLAG_RELATIVE) == 0
+            && ev.wheel_v == 0
+            && ev.wheel_h == 0
     }
 
     #[must_use]
@@ -163,14 +221,17 @@ impl VirtioInputDecoder {
                 None
             }
             VIRTIO_EV_ABS => {
-                let clamped = raw.value.min(32_767) as i16;
                 match raw.code {
                     VIRTIO_ABS_X => {
-                        self.abs_x = clamped;
+                        self.abs_x =
+                            Self::normalize_abs_axis(raw.value, self.abs_x_min, self.abs_x_max);
+                        self.has_abs_device = true;
                         self.has_abs_pending = true;
                     }
                     VIRTIO_ABS_Y => {
-                        self.abs_y = clamped;
+                        self.abs_y =
+                            Self::normalize_abs_axis(raw.value, self.abs_y_min, self.abs_y_max);
+                        self.has_abs_device = true;
                         self.has_abs_pending = true;
                     }
                     _ => {
@@ -248,10 +309,11 @@ impl VirtioInputDecoder {
         if !self.has_rel_pending && !self.has_abs_pending && !self.has_btn_pending {
             return None;
         }
-        let is_abs = self.has_abs_pending && !self.has_rel_pending;
+        let is_abs = (self.has_abs_pending || (self.has_abs_device && self.has_btn_pending))
+            && !self.has_rel_pending;
         let kind = if self.acc_wheel_v != 0 || self.acc_wheel_h != 0 {
             PointerEventKind::Wheel
-        } else if self.has_btn_pending && self.acc_dx == 0 && self.acc_dy == 0 && !is_abs {
+        } else if self.has_btn_pending {
             PointerEventKind::Button
         } else {
             PointerEventKind::Move
@@ -329,6 +391,9 @@ pub const fn map_evdev_to_keycode(code: u16) -> u16 {
         108 => KEY_DOWN,
         109 => KEY_PGDN,
         111 => KEY_DELETE,
+        125 => KEY_LSUPER,
+        126 => KEY_RSUPER,
+        127 => KEY_MENU,
         _ => 0,
     }
 }

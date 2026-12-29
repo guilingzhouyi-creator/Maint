@@ -12,7 +12,8 @@ use os_abi::constants::{
     BUS_KIND_ACPI_PLATFORM, BUS_KIND_PCIE_ECAM, KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
     KERN_MEM_TYPE_USABLE, PCI_SPEC_HEADER_MULTIFUNC, PCI_SPEC_HEADER_TYPE_BRIDGE,
     PCI_SPEC_VENDOR_INVALID, SVC_DEV_FLAG_ACS_ISOLATED, SVC_DEV_FLAG_IOMMU_PROTECTED,
-    VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL, VIRTIO_SPEC_PCI_VENDOR_ID,
+    VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL, VIRTIO_SPEC_DEV_INPUT,
+    VIRTIO_SPEC_PCI_VENDOR_ID,
 };
 use os_abi::device_abi::DeviceDesc;
 use os_abi::display_abi::BootFramebufferDesc;
@@ -61,16 +62,14 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfo, out_zones: &mut UsableZoneTab
     let min_zone = BOOT_MIN_USABLE_ZONE_PAGES * page_bytes;
     let (mut ext_phys, mut ext_end, mut ext_pages) = (0u64, 0u64, 0u8);
     if let Some((ep, mp, pv, fl)) = boot_info.ext_catalog_desc()
-        && pv == 1
-        && fl == 0
+        && (u16::from(pv ^ 1) | fl) == 0
         && ep != 0
         && (ep & 0xFFF) == 0
         && mp > 0
         && mp <= 4
-        && let Some(ee) = ep.checked_add((u64::from(mp)) << 12)
-        && ee <= HHDM_MAPPED_PHYS_LIMIT
+        && ep <= HHDM_MAPPED_PHYS_LIMIT - ((u64::from(mp)) << 12)
     {
-        (ext_phys, ext_end, ext_pages) = (ep, ee, mp);
+        (ext_phys, ext_end, ext_pages) = (ep, ep + ((u64::from(mp)) << 12), mp);
     }
     let mut ext_ok = 0u8;
     let mut i = 0usize;
@@ -185,7 +184,6 @@ fn emit_hw_desc(
         let irq = ((bus_seg_irq_flags >> 32) & 0xFFFF) as u16;
         let bdf = bdf_barlen as u32;
         let (vid, did, rev) = (vid_did as u16, (vid_did >> 16) as u16, cls_rev as u8);
-        *d = DeviceDesc::empty();
         (d.magic, d.abi_version, d.flags) = (
             ABI_DEVICE_DESC_MAGIC,
             ABI_VERSION,
@@ -225,7 +223,7 @@ const fn pack_hw_meta(bus: u16, seg: u16, irq: u16, flags: u16) -> u64 {
 
 /// Scan platform devices + live ACPI MCFG PCIe ECAM inventory, optionally populating Domain A
 /// `HardwareInventorySnapshot<24>` directly in one pass (`+0 B` RAM, zero duplicate walk).
-/// Returns `(total_devices, online_platform_devices, pcie_devices_found, virtio_blk_bdf, hw_epoch)`.
+/// Returns `(total_devices, online_platform_devices, pcie_devices_found, hw_epoch)`.
 #[cold]
 #[inline(never)]
 pub fn discover_platform_and_pcie(
@@ -233,11 +231,9 @@ pub fn discover_platform_and_pcie(
     fb_desc: Option<&BootFramebufferDesc>,
     acpi: &BootAcpiSummary,
     hw_out: *mut HardwareInventorySnapshot<KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS>,
-) -> (u16, u16, usize, Option<u16>, u32) {
+) -> (u16, u16, usize, u32) {
     let base_devs = 1u16 + u16::from(fb_desc.is_some());
     let mut dev_count = usize::from(base_devs);
-    let mut pcie_found = 0usize;
-    let mut virtio_blk_bdf = None;
     let iommu_units = acpi.dmar_unit_count;
     emit_hw_desc(
         hw_out,
@@ -290,14 +286,17 @@ pub fn discover_platform_and_pcie(
                         | ((VIRTIO_SPEC_DEV_BLK_MODERN as u32) << 16);
                     const VBLK_TRN: u32 = (VIRTIO_SPEC_PCI_VENDOR_ID as u32)
                         | ((VIRTIO_SPEC_DEV_BLK_TRANSITIONAL as u32) << 16);
+                    const VINP_MOD: u32 =
+                        (VIRTIO_SPEC_PCI_VENDOR_ID as u32) | ((VIRTIO_SPEC_DEV_INPUT as u32) << 16);
                     let class_rev = ecam_cfg_u32(cfg_va, 0x08);
                     let is_blk = id == VBLK_MOD || id == VBLK_TRN || (class_rev >> 8) == 0x01_0802;
-                    if virtio_blk_bdf.is_none() && is_blk {
-                        virtio_blk_bdf = Some(bdf);
+                    let is_inp = id == VINP_MOD;
+                    if is_blk || is_inp {
+                        crate::drivers::vtd_blk::record_pcie_dev(is_inp, bdf, cfg_va);
                     }
                     let dflags = if acpi.dmar_present {
                         SVC_DEV_FLAG_IOMMU_PROTECTED
-                            | if is_blk { SVC_DEV_FLAG_ACS_ISOLATED } else { 0 }
+                            | (u16::from(is_blk | is_inp) * SVC_DEV_FLAG_ACS_ISOLATED)
                     } else {
                         0
                     };
@@ -322,7 +321,6 @@ pub fn discover_platform_and_pcie(
                         }
                     }
                     dev_count += 1;
-                    pcie_found += 1;
                     df += if func == 0 && (hdr_raw & PCI_SPEC_HEADER_MULTIFUNC) == 0 {
                         8
                     } else {
@@ -345,34 +343,34 @@ pub fn discover_platform_and_pcie(
     (
         dev_count as u16,
         base_devs,
-        pcie_found,
-        virtio_blk_bdf,
+        dev_count.saturating_sub(usize::from(base_devs)),
         hw_epoch,
     )
 }
 
 /// Extract Modern VirtIO 1.2 or NVMe PCIe BAR physical base and optional VirtIO capability
 /// offsets `[common, notify, notify_mult, device]` directly from validated ECAM `cfg_va`.
-/// Returns `(bar_phys, is_nvme)`.
+/// Returns packed `bar_phys | bar_pages (1..=16) | (is_nvme << 5)`, or `0` on failure.
 #[cold]
-pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> Option<(u64, bool)> {
+#[inline(never)]
+pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> u64 {
     let rd = |off: u16| -> u32 { ecam_cfg_u32(cfg_va, off) };
     let is_nvme = (rd(0x08) >> 8) == 0x01_0802;
-    let bar_idx = if is_nvme {
-        0u8
+    let (mut bar_idx, mut mask, mut hops) = (0xFFu8, 0u8, 0u8);
+    if is_nvme {
+        bar_idx = 0;
     } else {
         if ((rd(0x04) >> 16) as u16 & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST) == 0 {
-            return None;
+            return 0;
         }
         let mut ptr = (rd(0x34) & 0xFC) as u16;
-        let (mut bar_idx, mut mask, mut hops) = (0xFFu8, 0u8, 0u8);
         while ptr >= 0x40 && ptr <= 0xF0 && hops < 48 {
             let w0 = rd(ptr);
-            let cap_id = (w0 & 0xFF) as u8;
             let next = ((w0 >> 8) & 0xFC) as u16;
             let cap_len = ((w0 >> 16) & 0xFF) as u8;
             let cfg_type = (w0 >> 24) as u8;
-            if cap_id == os_abi::constants::PCI_SPEC_CAP_ID_VENDOR && cap_len >= 16 {
+            if (w0 & 0xFF) == u32::from(os_abi::constants::PCI_SPEC_CAP_ID_VENDOR) && cap_len >= 16
+            {
                 let bar = (rd(ptr + 4) & 0xFF) as u8;
                 let bar_off = rd(ptr + 8);
                 if cfg_type == 1 {
@@ -397,14 +395,13 @@ pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> Option<(u64, bool
             hops += 1;
         }
         if mask != 0x7 || bar_idx >= 6 {
-            return None;
+            return 0;
         }
-        bar_idx
-    };
+    }
     let bar_reg = 0x10u16 + u16::from(bar_idx) * 4;
     let lo = rd(bar_reg);
     if (lo & 1) != 0 {
-        return None;
+        return 0;
     }
     let hi = if (lo & 0x6) == 0x4 && bar_idx < 5 {
         rd(bar_reg + 4)
@@ -412,5 +409,14 @@ pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> Option<(u64, bool
         0
     };
     let bar_phys = (u64::from(hi) << 32) | u64::from(lo & !0xF);
-    (bar_phys != 0 && (bar_phys & 0xFFF) == 0).then_some((bar_phys, is_nvme))
+    if bar_phys == 0 || (bar_phys & 0xFFF) != 0 {
+        return 0;
+    }
+    let bar_pages = if is_nvme {
+        4u64
+    } else {
+        let [c, n, _, d] = *out;
+        (((c.max(n).max(d) as u64) + 0x1FFF) >> 12).clamp(1, 16)
+    };
+    bar_phys | bar_pages | if is_nvme { 32 } else { 0 }
 }

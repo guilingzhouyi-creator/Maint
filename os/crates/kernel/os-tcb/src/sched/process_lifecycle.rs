@@ -165,11 +165,12 @@ pub const fn is_system_daemon_realm(raw_realm: u8) -> bool {
 
 /// Per-slot authoritative `ProcExitNotify` latch preventing slot reuse before supervisor ack
 /// and preventing `u32::MAX` generation wraparound.
+#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct SlotExitLatch<const SLOTS: usize = MAX_PROCESS_SLOTS> {
-    pub records: [ProcExitNotify; SLOTS],
-    pub generations: [u32; SLOTS],
     pub pending_mask: u64,
+    pub generations: [u32; SLOTS],
+    pub records: [ProcExitNotify; SLOTS],
 }
 
 impl<const SLOTS: usize> Default for SlotExitLatch<SLOTS> {

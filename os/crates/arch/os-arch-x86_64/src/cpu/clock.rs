@@ -40,29 +40,27 @@ impl CpuClockInfo {
         };
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
-            let max_leaf = core::arch::x86_64::__cpuid(0).eax;
-            if max_leaf >= 1 {
-                info.hypervisor_present = (core::arch::x86_64::__cpuid(1).ecx & (1 << 31)) != 0;
-            }
-            if info.hypervisor_present
-                && core::arch::x86_64::__cpuid(0x4000_0000).eax >= 0x4000_0010
-            {
-                let hv_time = core::arch::x86_64::__cpuid(0x4000_0010);
-                info.tsc_khz = hv_time.eax;
-                info.apic_bus_khz = hv_time.ebx;
+            let max_leaf = CpuFeatures::cpuid_leaf(0, 0).0 as u32;
+            if max_leaf >= 1 && ((CpuFeatures::cpuid_leaf(1, 0).1 as u32) & (1 << 31)) != 0 {
+                info.hypervisor_present = true;
+                if (CpuFeatures::cpuid_leaf(0x4000_0000, 0).0 as u32) >= 0x4000_0010 {
+                    let ab = CpuFeatures::cpuid_leaf(0x4000_0010, 0).0;
+                    info.tsc_khz = ab as u32;
+                    info.apic_bus_khz = (ab >> 32) as u32;
+                }
             }
             if info.tsc_khz == 0 && max_leaf >= 0x15 {
-                let leaf15 = core::arch::x86_64::__cpuid(0x15);
-                if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
-                    let khz = (u64::from(leaf15.ecx) * u64::from(leaf15.ebx))
-                        / (u64::from(leaf15.eax) * 1000);
-                    if khz > 0 && khz <= u64::from(u32::MAX) {
+                let (ab, cd) = CpuFeatures::cpuid_leaf(0x15, 0);
+                let (eax, ebx, ecx) = (ab as u32, (ab >> 32) as u32, cd as u32);
+                if eax != 0 && ebx != 0 && ecx != 0 {
+                    let khz = (u64::from(ecx) * u64::from(ebx)) / (u64::from(eax) * 1000);
+                    if khz != 0 && (khz >> 32) == 0 {
                         info.tsc_khz = khz as u32;
                     }
                 }
             }
             if info.tsc_khz == 0 && max_leaf >= 0x16 {
-                let base_mhz = core::arch::x86_64::__cpuid(0x16).eax & 0xFFFF;
+                let base_mhz = (CpuFeatures::cpuid_leaf(0x16, 0).0 as u32) & 0xFFFF;
                 if base_mhz != 0 {
                     info.tsc_khz = base_mhz * 1000;
                 }

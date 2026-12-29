@@ -111,7 +111,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             .latch_exit(slot_idx, pid, domain_id, reason_code, exit_code, tick)
     }
 
-    #[inline]
+    #[inline(never)]
     #[must_use]
     pub fn is_workload_runnable(&self, slot_idx: usize) -> bool {
         self.hot.get(slot_idx).is_some_and(|slot| {
@@ -327,17 +327,19 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         waitset_blocked_mask: u64,
         dst: &KernelProcessTableSnapshot,
     ) -> (u64, u32) {
-        let odd_seq = dst.begin_publish();
-        let mut w = [
+        static KERNEL_SLOT0: [u64; 8] = [
             0u64,
-            u64::from(ProcessSnapshotState::Running as u8) | (0xFFu64 << 16) | (11u64 << 24),
+            (ProcessSnapshotState::Running as u64) | (0xFFu64 << 16) | (11u64 << 24),
             KERN_KERNEL_STACK_PAGES as u64,
-            kernel_ticks,
+            0,
             u64::from_le_bytes(*b"core.ker"),
             u64::from_le_bytes(*b"nel\0\0\0\0\0"),
             0,
             ProcessSnapshotEntry::pack_identity_word(1, 0, CanonicalUnitId::CoreKernel, 0),
         ];
+        let odd_seq = dst.begin_publish();
+        let mut w = KERNEL_SLOT0;
+        w[3] = kernel_ticks;
         dst.write_slot_words(0, &w);
         let (mut count, mut rt, mut fair) = (1usize, 0u8, 0u8);
         // Branchless packed per-state counters: byte k = count of slots with ProcessSnapshotState == k.
@@ -379,6 +381,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                     | (u64::from(parent_pid) << 32)
                     | (u64::from(cold.unit_id) << 48)
                     | (u64::from(cold.health_flags) << 56);
+                let (chunks, _) = cold.name.as_chunks::<8>();
                 w = [
                     u64::from(hot.pid)
                         | (u64::from(hot.asid) << 16)
@@ -393,17 +396,11 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                         | (u64::from(res0) << 48),
                     u64::from(cold.committed_pages) | (u64::from(cold.quota_pages) << 32),
                     hot.vtime_ticks,
-                    0,
-                    0,
-                    0,
+                    u64::from_le_bytes(chunks[0]),
+                    u64::from_le_bytes(chunks[1]),
+                    u64::from_le_bytes(chunks[2]),
                     id_w7,
                 ];
-                let (chunks, _) = cold.name.as_chunks::<8>();
-                let mut ni = 0usize;
-                while ni < 3 {
-                    w[4 + ni] = u64::from_le_bytes(chunks[ni]);
-                    ni += 1;
-                }
                 dst.write_slot_words(count, &w);
                 count += 1;
             }
@@ -416,21 +413,14 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             self.focused_user_slot as u8,
             kernel_ticks,
         );
-        let (running, runnable, blocked, quarantined) = (
-            ((st_packed >> 8) & 0xFF) as u8,
-            ((st_packed >> 16) & 0xFF) as u8,
-            ((st_packed >> 24) & 0xFF) as u8,
-            ((st_packed >> 40) & 0xFF) as u8,
-        );
         let counts = u64::from(count as u8)
             | (u64::from(rt) << 8)
             | (u64::from(fair) << 16)
-            | (u64::from(blocked) << 24)
-            | (u64::from(quarantined) << 32);
+            | u64::from((st_packed as u32) & 0xFF00_0000)
+            | (u64::from((st_packed >> 40) as u8) << 32);
         let slot_meta = u32::from(self.active_slot as u8)
             | (u32::from(self.focused_user_slot as u8) << 8)
-            | (u32::from(running) << 16)
-            | (u32::from(runnable) << 24);
+            | (((st_packed as u32) << 8) & 0xFFFF_0000);
         (counts, slot_meta)
     }
 }

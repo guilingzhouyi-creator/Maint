@@ -79,19 +79,18 @@ os_arch_syscall_entry:
 
     mov rdi, rsp
     call os_arch_syscall_rust_entry
-    mov r12, rax
 
     cmp byte ptr gs:[43], 0
     jne .Lselftest_resume
 
-    test r12, r12
-    jz .Lsyscall_iret_fallback
+    test eax, eax
+    jz .Lcommon_pop_iret
 
     pop r15
     pop r14
     pop r13
     pop r12
-    add rsp, 8
+    pop r11
     pop r10
     pop r9
     pop r8
@@ -99,7 +98,7 @@ os_arch_syscall_entry:
     pop rdi
     pop rsi
     pop rdx
-    add rsp, 8
+    pop rcx
     pop rbx
     pop rax
     mov rcx, qword ptr [rsp + 16]
@@ -107,9 +106,6 @@ os_arch_syscall_entry:
     mov rsp, qword ptr [rsp + 40]
     swapgs
     sysretq
-
-.Lsyscall_iret_fallback:
-    jmp .Lcommon_pop_iret
 
 .Lselftest_resume:
     mov byte ptr gs:[43], 0
@@ -141,19 +137,19 @@ os_arch_enter_cpl3_selftest:
 
     mov rdi, rcx
     xor eax, eax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor edx, edx
-    xor esi, esi
-    xor ebp, ebp
+    mov ebx, eax
+    mov ecx, eax
+    mov edx, eax
+    mov esi, eax
+    mov ebp, eax
     xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
+    mov r9d, eax
+    mov r10d, eax
+    mov r11d, eax
+    mov r12d, eax
+    mov r13d, eax
+    mov r14d, eax
+    mov r15d, eax
     swapgs
     iretq
 
@@ -247,35 +243,35 @@ os_arch_common_isr:
     iretq
 
 .section .rodata
-.align 4
+.align 2
 os_arch_isr_offsets:
-    .long isr_stub_0 - os_arch_isr_base
-    .long isr_stub_1 - os_arch_isr_base
-    .long isr_stub_2 - os_arch_isr_base
-    .long isr_stub_3 - os_arch_isr_base
-    .long isr_stub_4 - os_arch_isr_base
-    .long isr_stub_5 - os_arch_isr_base
-    .long isr_stub_6 - os_arch_isr_base
-    .long isr_stub_7 - os_arch_isr_base
-    .long isr_stub_8 - os_arch_isr_base
-    .long isr_stub_9 - os_arch_isr_base
-    .long isr_stub_10 - os_arch_isr_base
-    .long isr_stub_11 - os_arch_isr_base
-    .long isr_stub_12 - os_arch_isr_base
-    .long isr_stub_13 - os_arch_isr_base
-    .long isr_stub_14 - os_arch_isr_base
-    .long isr_stub_15 - os_arch_isr_base
-    .long isr_stub_16 - os_arch_isr_base
-    .long isr_stub_17 - os_arch_isr_base
-    .long isr_stub_18 - os_arch_isr_base
-    .long isr_stub_19 - os_arch_isr_base
-    .long isr_stub_20 - os_arch_isr_base
-    .long isr_stub_21 - os_arch_isr_base
-    .long isr_stub_32 - os_arch_isr_base
-    .long isr_stub_33 - os_arch_isr_base
-    .long isr_stub_36 - os_arch_isr_base
-    .long isr_stub_254 - os_arch_isr_base
-    .long isr_stub_255 - os_arch_isr_base
+    .short isr_stub_0 - os_arch_isr_base
+    .short isr_stub_1 - os_arch_isr_base
+    .short isr_stub_2 - os_arch_isr_base
+    .short isr_stub_3 - os_arch_isr_base
+    .short isr_stub_4 - os_arch_isr_base
+    .short isr_stub_5 - os_arch_isr_base
+    .short isr_stub_6 - os_arch_isr_base
+    .short isr_stub_7 - os_arch_isr_base
+    .short isr_stub_8 - os_arch_isr_base
+    .short isr_stub_9 - os_arch_isr_base
+    .short isr_stub_10 - os_arch_isr_base
+    .short isr_stub_11 - os_arch_isr_base
+    .short isr_stub_12 - os_arch_isr_base
+    .short isr_stub_13 - os_arch_isr_base
+    .short isr_stub_14 - os_arch_isr_base
+    .short isr_stub_15 - os_arch_isr_base
+    .short isr_stub_16 - os_arch_isr_base
+    .short isr_stub_17 - os_arch_isr_base
+    .short isr_stub_18 - os_arch_isr_base
+    .short isr_stub_19 - os_arch_isr_base
+    .short isr_stub_20 - os_arch_isr_base
+    .short isr_stub_21 - os_arch_isr_base
+    .short isr_stub_32 - os_arch_isr_base
+    .short isr_stub_33 - os_arch_isr_base
+    .short isr_stub_36 - os_arch_isr_base
+    .short isr_stub_254 - os_arch_isr_base
+    .short isr_stub_255 - os_arch_isr_base
 "#
 );
 
@@ -289,7 +285,7 @@ unsafe extern "C" {
         user_arg0_rdi: u64,
     ) -> u64;
     fn os_arch_isr_base();
-    static os_arch_isr_offsets: [u32; 27];
+    static os_arch_isr_offsets: [u16; 27];
 }
 
 /// Virtual address of the naked `SYSCALL` entry trampoline for `IA32_LSTAR`.
@@ -303,15 +299,17 @@ pub fn syscall_entry_addr() -> u64 {
 #[cold]
 #[cfg(target_os = "none")]
 pub fn install_default_isr_stubs(idt: &mut crate::cpu::IdtTable256) {
-    const ISR_VECS: [u8; 27] = [
+    static ISR_VECS: [u8; 27] = [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 32, 33, 36,
         254, 255,
     ];
     let base = os_arch_isr_base as *const () as usize as u64;
     // SAFETY: `os_arch_isr_offsets` is a relocation-free PIE `.rodata` array of 27 offsets from `base`.
     let offsets = unsafe { &os_arch_isr_offsets };
-    for (idx, &vec) in ISR_VECS.iter().enumerate() {
-        let _ = idt.set_handler(vec, base + u64::from(offsets[idx]));
+    let mut idx = 0usize;
+    while idx < 27 {
+        let _ = idt.set_handler(ISR_VECS[idx], base + u64::from(offsets[idx]));
+        idx += 1;
     }
 }
 

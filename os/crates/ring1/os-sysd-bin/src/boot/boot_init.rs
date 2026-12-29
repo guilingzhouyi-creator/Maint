@@ -65,5 +65,24 @@ pub(crate) fn init_sysd_boot(
         state.hydrate_runtime_from_storaged(portal, hdr);
     }
     let _ = state.try_cutover_compd_boot(portal, hdr, selfcheck_mode);
+    // Bring up isolated CPL3 `drv.input` (`INPUTDRV.ELF`, ASID=5) when VirtIO-Input hardware
+    // is present on PCIe ECAM; silently stays on Ring 0 Tier-0 PS/2 when absent or selfcheck.
+    if !selfcheck_mode {
+        let spawned = os_user_rt::sys_proc_spawn_image(
+            os_abi::boot_image_catalog::BOOT_IMAGE_ID_INPUTDRV,
+            os_abi::operation_abi::ProcessRealm::DriverHost as u8,
+            4,
+            os_abi::display_abi::DirtyRect::ZERO,
+        );
+        if spawned != u64::MAX {
+            let slot = (spawned >> 16) & 0xFFFF;
+            let _ = os_user_rt::sys_driver_grant_bind(
+                slot,
+                os_abi::blkdrv_shm::DRV_GRANT_CMD_STEP,
+                0,
+                0,
+            );
+        }
+    }
     (selfcheck_mode, desktop_boot)
 }

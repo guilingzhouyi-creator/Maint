@@ -138,7 +138,6 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
     /// Compact raw slot lifecycle update (`packed_meta == 0` clears slot; otherwise
     /// `pid | (realm << 16) | (generation << 32)` arms tracking).
     #[cfg_attr(target_os = "none", cold)]
-    #[cfg_attr(target_os = "none", inline(never))]
     pub fn track_slot_raw(
         &mut self,
         slot_idx: usize,
@@ -207,7 +206,6 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
 
     /// Observe one periodic sample `(current_pages, reclaimed_pages)` for `slot_idx`.
     #[cfg_attr(target_os = "none", cold)]
-    #[cfg_attr(target_os = "none", inline(never))]
     pub fn observe_sample(
         &mut self,
         slot_idx: usize,

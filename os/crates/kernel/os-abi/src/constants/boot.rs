@@ -140,6 +140,11 @@ pub const KERN_DRV_INPUT_STACK_TOP_VA: u64 =
     KERN_DRV_INPUT_STACK_BASE_VA + (KERN_DRV_INPUT_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
 /// Dedicated 4 KiB SHM portal mapped ONLY into Ring 0/1 and `INPUTDRV.ELF` (unmapped in Ring 2).
 pub const KERN_DRV_INPUT_SHM_VA: u64 = 0x0000_0080_0088_0000;
+/// Ring 0-granted UC+NX VirtIO-Input BAR MMIO aperture base mapped ONLY into `INPUTDRV.ELF` (`64 KiB` stride/device).
+pub const KERN_DRV_INPUT_BAR_VA: u64 = 0x0000_0080_0089_0000;
+pub const KERN_DRV_INPUT_BAR_STRIDE: u64 = 0x0000_0000_0001_0000;
+/// Ring 0-granted RW+NX DMA `eventq #0` aperture mapped ONLY into `INPUTDRV.ELF` (`4 KiB` per device).
+pub const KERN_DRV_INPUT_DMA_VA: u64 = 0x0000_0080_008C_0000;
 
 /// Lower-half isolated CPL3 GPU/Accel driver layout (`\EFI\OS\GPUDRV.ELF`, `CR3 #6 / ASID=6`).
 pub const KERN_DRV_GPU_BASE_VA: u64 = 0x0000_0080_00E0_0000;

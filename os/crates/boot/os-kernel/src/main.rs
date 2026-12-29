@@ -131,9 +131,7 @@ mod baremetal_entry {
         }
     }
 
-    const BOOT_LOGS: [&str; 9] = [
-        KERN_TAG_KERNEL_HW_SELFCHECK_OK,
-        KERN_TAG_KERNEL_HIGHER_HALF_OK,
+    const BOOT_LOGS: [&str; 7] = [
         KERN_TAG_KERNEL_CPL3_SYSCALL_OK,
         KERN_TAG_KERNEL_GOP_READY,
         KERN_TAG_KERNEL_ACPI_PCIE_OK,
@@ -189,6 +187,7 @@ mod baremetal_entry {
         ((cr0 as u32 & X86_CR0_WP as u32) != 0) && ((efer_lo & X86_EFER_NXE as u32) != 0)
     }
 
+    /// Compact bare-metal 16-bit `boot_flags` & descriptor helper (`-40 B` in `_start`).
     #[cold]
     #[inline(never)]
     fn read_opt_user_desc(flags: u64, bit: u64, va: u64) -> Option<&'static InitUserProcessDesc> {
@@ -250,8 +249,8 @@ mod baremetal_entry {
         // SAFETY: Two consecutive RDTSC reads verify real hardware monotonic TSC progression.
         let (r0, r1) = unsafe { (core::arch::x86_64::_rdtsc(), core::arch::x86_64::_rdtsc()) };
         fail_if(r1 < r0, 5);
-        log_if(true, 0);
-        log_if(true, 1);
+        log_com1(KERN_TAG_KERNEL_HW_SELFCHECK_OK);
+        log_com1(KERN_TAG_KERNEL_HIGHER_HALF_OK);
         (boot_info, features)
     }
 
@@ -285,8 +284,8 @@ mod baremetal_entry {
         // Bring up real GDT/TSS/IST/IDT/PAT-WC/SMEP/SMAP/APIC/SYSCALL + verify real CPL3 roundtrip!
         let (fb_desc, cpl3_tick) = bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys);
         fail_if(cpl3_tick == 0, 6);
-        log_if(true, 2);
-        log_if(fb_desc.is_some(), 3);
+        log_if(true, 0);
+        log_if(fb_desc.is_some(), 1);
 
         // Read validated init console descriptor early so PCIe/ACPI discovery populates Domain A Page 0 in 1 pass.
         let init_desc_opt = read_opt_user_desc(
@@ -317,7 +316,7 @@ mod baremetal_entry {
             ),
             None => (core::ptr::null_mut(), core::ptr::null_mut()),
         };
-        let (verified_devs, online_devs, pcie_found, virtio_blk_bdf, hw_topology_epoch) =
+        let (verified_devs, online_devs, pcie_found, hw_topology_epoch) =
             crate::boot::boot_discovery::discover_platform_and_pcie(
                 boot_info.hhdm_offset,
                 fb_desc,
@@ -325,7 +324,7 @@ mod baremetal_entry {
                 hw_ptr,
             );
         let acpi_flags = crate::boot::fw_snapshot::populate_firmware_snapshot(acpi, fw_ptr);
-        log_if(acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0, 4);
+        log_if(acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0, 2);
 
         // Seed reusable Ring 0 buddy memory domains and bring up real SMP AP cores (`-smp N`).
         let mut usable_zones = crate::boot::boot_discovery::UsableZoneTable::EMPTY;
@@ -341,7 +340,6 @@ mod baremetal_entry {
             features,
             acpi,
         );
-        let boot_ticks = u64::from(KERN_SELFCHECK_LOOP_TICKS);
 
         // Handoff to measured Ring 2 CPL3 fullscreen console (`\EFI\OS\CONSOLE.ELF`) if staged!
         if let (Some(init_desc), Some(portal_hhdm)) = (init_desc_opt, portal_hhdm_opt) {
@@ -373,7 +371,6 @@ mod baremetal_entry {
                 blkdrv_desc.map_or(0, |d| d.page_table_root_phys),
                 blk_shm_hhdm,
                 acpi,
-                virtio_blk_bdf,
             );
             let fb = features.bits() as u32;
             let cpu_sec_flags =
@@ -384,9 +381,12 @@ mod baremetal_entry {
             // SAFETY: Single-BSP initialization prior to `init_bridge` and CPL3 launch.
             let bridge_ok = unsafe {
                 let f = &mut *init_facts_ptr();
-                (f.fb_desc, f.portal_hhdm_va, f.multi_cpl3_active) =
-                    (fb_desc, portal_hhdm, dual_active);
-                (f.ticks_executed, f.active_procs, f.active_timers) = (boot_ticks, live_procs, 1);
+                (
+                    f.fb_desc,
+                    f.portal_hhdm_va,
+                    f.multi_cpl3_active,
+                    f.active_procs,
+                ) = (fb_desc, portal_hhdm, dual_active, live_procs);
                 (f.devices_discovered, f.devices_online, f.fw_nodes_verified) = (
                     verified_devs,
                     online_devs.wrapping_add(disks_online),
@@ -396,18 +396,21 @@ mod baremetal_entry {
                     (disks_online, pcie_found as u16, online_cpus);
                 (f.iommu_units, f.acpi_flags, f.cpu_sec_flags) =
                     (acpi.dmar_unit_count, acpi_flags, cpu_sec_flags);
-                (f.hw_topology_epoch, f.mem_committed_pages) = (hw_topology_epoch, committed_pages);
-                (f.mem_total_pages, f.policy_epoch) = (usable_pages, 1);
+                (
+                    f.hw_topology_epoch,
+                    f.mem_committed_pages,
+                    f.mem_total_pages,
+                ) = (hw_topology_epoch, committed_pages, usable_pages);
                 init_bridge()
             };
             if !bridge_ok {
                 qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
             }
-            log_if(dual_active, 5);
-            log_if(true, 6);
+            log_if(dual_active, 3);
+            log_if(true, 4);
             log_if(
                 (boot_info.boot_flags & KERN_BOOT_FLAG_INTERACTIVE_CONSOLE) != 0,
-                7,
+                5,
             );
             let exit_reason = match sysd_desc {
                 // SAFETY: `sysd`, `init_desc`, and optional `blkdrv_desc` were W^X audited by UEFI.
@@ -415,7 +418,7 @@ mod baremetal_entry {
                 None => u64::MAX,
             };
             if exit_reason == KERN_USER_EXIT_SELFCHECK_OK {
-                log_if(true, 8);
+                log_if(true, 6);
                 fail_boot(KERN_TAG_KERNEL_LOOP_OK, KERN_EXIT_CODE_OK);
             }
             if exit_reason == KERN_USER_EXIT_POWER_HALT {

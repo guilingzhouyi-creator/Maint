@@ -27,9 +27,7 @@ pub struct BridgeInitFacts {
     pub fb_desc: Option<&'static BootFramebufferDesc>,
     pub portal_hhdm_va: u64,
     pub multi_cpl3_active: bool,
-    pub ticks_executed: u64,
     pub active_procs: u16,
-    pub active_timers: u16,
     pub devices_discovered: u16,
     pub devices_online: u16,
     pub fw_nodes_verified: u16,
@@ -42,7 +40,6 @@ pub struct BridgeInitFacts {
     pub hw_topology_epoch: u32,
     pub mem_committed_pages: u64,
     pub mem_total_pages: u64,
-    pub policy_epoch: u64,
 }
 
 /// Compact bare-metal 32-bit CRC32C over raw struct bytes (`#[repr(C)]` no-padding descriptors).
@@ -110,7 +107,8 @@ pub fn blit_dirty_batch_from_shm(
     trusted_overlay_va: u64,
     hdr: &ConsoleShmPortalHeader,
     fb: &BootFramebufferDesc,
-    leases: &[SurfaceLease],
+    leases: &[SurfaceLease; 8],
+    lease_n: usize,
     caller_pid: u16,
     caller_gen: u32,
     requested_count: u64,
@@ -146,15 +144,13 @@ pub fn blit_dirty_batch_from_shm(
     // SAFETY: HHDM WB-RAM surface validated by `hdr.validate()` or Ring 1 overlay; PAT-WC `fb` validated at boot.
     let src_pixels = unsafe { core::slice::from_raw_parts(src_va as *const u32, src_len_u32) };
     let (mut pid_has_lease, mut matched_mask) = (false, 0u8);
-    let max_l = leases.len().min(8);
+    let max_l = lease_n.min(8);
     let mut li = 0usize;
     while li < max_l {
-        if let Some(l) = leases.get(li)
-            && l.is_active()
-            && l.owner_pid == caller_pid
-        {
+        let l = &leases[li & 7];
+        if l.is_active() && l.owner_pid == caller_pid {
             pid_has_lease = true;
-            if l.matches_owner(caller_pid, caller_gen) {
+            if l.owner_gen == 0 || caller_gen == 0 || l.owner_gen == caller_gen {
                 matched_mask |= 1u8 << li;
             }
         }
@@ -182,14 +178,15 @@ pub fn blit_dirty_batch_from_shm(
         // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
         let raw_rect =
             unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).rects[i])) };
-        let mut m = if matched_mask == 0 { 1u8 } else { matched_mask };
+        let mut m = matched_mask.max(1);
         while m != 0 && !err {
             let idx = m.trailing_zeros() as usize;
             m &= m - 1;
             let strip_n = if matched_mask == 0 {
                 strips[0] = raw_rect;
                 1
-            } else if let Some(l) = leases.get(idx) {
+            } else {
+                let l = &leases[idx & 7];
                 let (ox, oy) = if l.is_window_local() {
                     (l.clip_rect.x, l.clip_rect.y)
                 } else {
@@ -202,8 +199,6 @@ pub fn blit_dirty_batch_from_shm(
                 rect.y = rect.y.saturating_add(oy);
                 clip_rect_against_lease(l, fb.width as u16, fb.height as u16, rect, &mut strips)
                     .min(strips.len())
-            } else {
-                0
             };
             let mut si = 0usize;
             while si < strip_n {

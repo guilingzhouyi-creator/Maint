@@ -247,9 +247,7 @@ impl<const MAX_SLOTS: usize, const MAX_VMAS: usize, const MAX_PAGES: usize>
                 let bad_w = (err_code & PF_ERR_WRITE) != 0 && !allow_w;
                 let bad_x = (err_code & PF_ERR_INSTR_FETCH) != 0 && !allow_x;
                 if !bad_w && !bad_x {
-                    if st.committed_pages < st.effective_quota()
-                        && (st.committed_pages as usize) < MAX_PAGES
-                    {
+                    if st.committed_pages < st.effective_quota() {
                         return Ok(DemandPageAction {
                             page_va,
                             perms: vma.perms,

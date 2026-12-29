@@ -23,7 +23,7 @@ pub use pointer_monitor::{DualPointerArbitrator, PointerDeviceSlot};
 pub use scancode_fsm::{ScancodeSet1Fsm, VirtioInputEventRaw, keycode_to_ascii};
 pub use virtio_input::{DecodedInputEvent, VirtioInputDecoder, map_evdev_to_keycode};
 pub use virtio_mmio::{
-    VIRTIO_INPUT_DMA_BYTES, VIRTIO_INPUT_QUEUE_SIZE, VirtioInputBarLayout,
+    VIRTIO_INPUT_DMA_BYTES, VIRTIO_INPUT_QUEUE_SIZE, VirtioInputBarLayout, VirtioInputDeviceCaps,
     VirtioInputModernTransport,
 };
 pub use xhci_hid::{

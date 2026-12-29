@@ -108,6 +108,7 @@ const TRAMP_TEMPLATE: [u8; 0x130] = {
         buf[0x90 + i] = LM_STUB[i];
         i += 1;
     }
+    buf[AP_TRAMP_OFF_GDTR] = 31;
     i = 0;
     while i < 4 {
         let bytes = TEMP_GDT[i].to_le_bytes();
@@ -132,14 +133,13 @@ pub fn build_ap_trampoline_page(
     cpu_id: u32,
     out_page: &mut [u8; 4096],
 ) -> Result<u8, KernelErrorCode> {
+    const _: () = assert!((HIGHER_HALF_MIN >> 47) == 0x1_FFFF);
     if !(0x1000..0x0010_0000).contains(&tramp_phys)
-        || !tramp_phys.is_multiple_of(ABI_PAGE_BYTES_U64)
         || cr3_phys == 0
-        || cr3_phys >= (1u64 << 32)
-        || !cr3_phys.is_multiple_of(ABI_PAGE_BYTES_U64)
-        || stack_top < HIGHER_HALF_MIN
+        || (cr3_phys >> 32) != 0
+        || ((tramp_phys | cr3_phys) & (ABI_PAGE_BYTES_U64 - 1)) != 0
+        || ((stack_top & entry_rip) >> 47) != 0x1_FFFF
         || (stack_top & 0xF) != 0
-        || entry_rip < HIGHER_HALF_MIN
     {
         return Err(KernelErrorCode::InvalidField);
     }
@@ -148,19 +148,33 @@ pub fn build_ap_trampoline_page(
     out_page[..TRAMP_TEMPLATE.len()].copy_from_slice(&TRAMP_TEMPLATE);
     let b = tramp_phys as u32;
     let params = u64::from(b + (AP_TRAMP_OFF_PARAMS as u32));
-    out_page[0x001A..0x001E].copy_from_slice(&(b + 0x0040).to_le_bytes());
-    out_page[0x0054..0x0058].copy_from_slice(&(params as u32).to_le_bytes());
-    out_page[0x0075..0x0079].copy_from_slice(&(b + 0x0090).to_le_bytes());
-    out_page[0x00A2..0x00AA].copy_from_slice(&params.to_le_bytes());
-    out_page[AP_TRAMP_OFF_GDTR..AP_TRAMP_OFF_GDTR + 2].copy_from_slice(&31u16.to_le_bytes());
-    out_page[AP_TRAMP_OFF_GDTR + 2..AP_TRAMP_OFF_GDTR + 6]
-        .copy_from_slice(&(b + AP_TRAMP_OFF_GDT as u32).to_le_bytes());
-    out_page[AP_TRAMP_OFF_PARAMS..AP_TRAMP_OFF_PARAMS + 8].copy_from_slice(&cr3_phys.to_le_bytes());
-    out_page[AP_TRAMP_OFF_PARAMS + 8..AP_TRAMP_OFF_PARAMS + 16]
-        .copy_from_slice(&stack_top.to_le_bytes());
-    out_page[AP_TRAMP_OFF_PARAMS + 16..AP_TRAMP_OFF_PARAMS + 24]
-        .copy_from_slice(&entry_rip.to_le_bytes());
-    out_page[AP_TRAMP_OFF_PARAMS + 24..AP_TRAMP_OFF_PARAMS + 32]
-        .copy_from_slice(&u64::from(cpu_id).to_le_bytes());
+    static PATCH_U32: [(u16, u16); 4] = [
+        (0x001A, 0x0040),
+        (0x0054, AP_TRAMP_OFF_PARAMS as u16),
+        (0x0075, 0x0090),
+        (AP_TRAMP_OFF_GDTR as u16 + 2, AP_TRAMP_OFF_GDT as u16),
+    ];
+    for &(off, add) in &PATCH_U32 {
+        let o = usize::from(off);
+        if let Some(dst) = out_page.get_mut(o..o + 4) {
+            dst.copy_from_slice(&(b + u32::from(add)).to_le_bytes());
+        }
+    }
+    let u64_vals = [params, cr3_phys, stack_top, entry_rip, u64::from(cpu_id)];
+    static PATCH_U64: [u16; 5] = [
+        0x00A2,
+        AP_TRAMP_OFF_PARAMS as u16,
+        (AP_TRAMP_OFF_PARAMS + 8) as u16,
+        (AP_TRAMP_OFF_PARAMS + 16) as u16,
+        (AP_TRAMP_OFF_PARAMS + 24) as u16,
+    ];
+    let mut i = 0usize;
+    while i < 5 {
+        let o = usize::from(PATCH_U64[i]);
+        if let Some(dst) = out_page.get_mut(o..o + 8) {
+            dst.copy_from_slice(&u64_vals[i].to_le_bytes());
+        }
+        i += 1;
+    }
     Ok((tramp_phys >> 12) as u8)
 }
