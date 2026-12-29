@@ -2,16 +2,17 @@
 
 > [English](SUPPORT.md) · [简体中文](SUPPORT.zh-CN.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-29 (`v5.3.1`)
 
 Use the channel below that matches your issue so maintainers and contributors can triage quickly.
 
 | Topic | Where to Go | What to Include |
 | :--- | :--- | :--- |
 | **Questions, Architecture & Tuning** | **GitHub Discussions** (`Architecture & Win32 Q&A` / `Benchmarks & Ideas`) | `maint.exe --version`, `maint.exe capabilities` summary, redacted `policy.local.json` snippet |
-| **Bugs & Win32 / Probe Failures** | **GitHub Issues** (`Bug Report` template) | Exact command, exit code, `MaintErrorEnvelope` JSON, Windows build, Integrity Level (`Medium`/`High`) |
-| **Performance or Binary Size Regressions** | **GitHub Issues** (`Performance Regression` template) | `maint-dev.exe bench --sandbox-only` diff vs `benches/baseline.json` (112-metric Schema v4) |
-| **Feature Proposals & New Adapters** | **GitHub Issues** (`Feature Request` template) | Target crate, canonical rule ID parity impact, neutral default behavior, dry-run/rollback design |
+| **Bugs & Win32 / Probe Failures** | **GitHub Issues** (`bug_report.yml` / `bug_report_zh.yml`) | Exact command, exit code, `MaintErrorEnvelope` JSON, Windows build, Integrity Level (`Medium`/`High`) |
+| **Performance or Binary Size Regressions** | **GitHub Issues** (`perf_regression.yml` / `perf_regression_zh.yml`) | `maint-dev.exe bench --sandbox-only` diff vs `benches/baseline.json` (112-metric Schema v4) |
+| **Feature Proposals & New Adapters** | **GitHub Issues** (`feature_request.yml` / `feature_request_zh.yml`) | Target crate, canonical rule ID parity impact, neutral default behavior, dry-run/rollback design |
+| **OS Workspace & Governance Kernel Specs** | **Pinned Issues** ([`#101` OS](https://github.com/guilingzhouyi-creator/Maint/issues/101) · [`#102` Gov](https://github.com/guilingzhouyi-creator/Maint/issues/102) · [`#107` PR](https://github.com/guilingzhouyi-creator/Maint/issues/107)) | Use matching EN/zh-CN zone form (`blank_issues_enabled: false`) |
 | **Security Vulnerabilities & Guard Bypasses** | **GitHub Security Advisories** *(private — never open public issues)* | See [`SECURITY.md`](SECURITY.md) |
 
 ## Self-Diagnosis Commands Before Asking

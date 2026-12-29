@@ -2,7 +2,7 @@
 
 > [English](contributors.md) · [简体中文](contributors.zh-CN.md) · [文档中心](README.zh-CN.md) · [贡献指南](../CONTRIBUTING.zh-CN.md) · [子系统索引](subsystems/README.zh-CN.md) · [复盘台账](lessons.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-29（`v5.3.1`）
 
 `Maint` 欢迎符合 [`LICENSE`](../LICENSE)（`MITNC-1.0`）条款的外部贡献。由于本仓同时承担双权限 Windows 维护内核与 AI Agent 控制平面职责，且由人类与 Agent 协同审查，所有 PR 在本地执行或深度审查前均须通过 **Harm-First 前置静态筛查**。
 
@@ -53,4 +53,5 @@
 | `Extra Care` | 首次 Fork PR、命中 `security-boundary` / `unsafe-review` / `gate-touched` 或既往出现低质量 PR | 逐行审查描述之外的全部变更、排查兄弟路径、在隔离沙箱基于最新 `main` 复验 |
 | `Blocked` | 反复隐藏越界改动、伪造验证结果或持续违背仓库红线 | Agent **仅整理客观证据提案**（PR 号、日期、规则 ID），由维护者最终决定 |
 
-外部 PR 自动化注释通过只读 `workflow_run` 消费纯 JSON artifact，**绝不** checkout 或执行 Fork PR 代码。
+- 外部 PR 自动化注释通过只读 `workflow_run` 消费纯 JSON artifact，**绝不** checkout 或执行 Fork PR 代码。
+- 四轨道分区路由、中英分表表单、stale `harm-stop` 提示及 SHA 锁定回执合入详见 [`commit-and-release-standard.zh-CN.md`](commit-and-release-standard.zh-CN.md) 与置顶规范 [Issue #107](https://github.com/guilingzhouyi-creator/Maint/issues/107)。

@@ -2,7 +2,7 @@
 
 > [English](contributors.md) · [简体中文](contributors.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md) · [Subsystems](subsystems/README.md) · [Lessons](lessons.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-29 (`v5.3.1`)
 
 - `Maint` welcomes external contributions (subject to [`LICENSE`](../LICENSE), `MITNC-1.0`).
 - Every PR passes a **harm-first static check** before local execution or full behavioral review.
@@ -55,4 +55,5 @@ Prose thanks alone do **not** credit contributors in GitHub's commit graph. When
 | `Extra Care` | First-time fork PR, `security-boundary`, `unsafe-review`, `gate-touched`, or prior low-signal history | Inspect every changed line beyond the summary, verify sibling code paths, run on latest `main` in an isolated sandbox |
 | `Blocked` | Repeated deceptive changes, hidden out-of-scope edits, fake verification claims, or persistent policy breaches | Agent **only compiles factual evidence** (PR numbers, dates, rule IDs) and proposes blocking; the maintainer decides |
 
-External PR automation uses a read-only `workflow_run` commenter that **never** checks out or executes fork PR code.
+- External PR automation uses a read-only `workflow_run` commenter that **never** checks out or executes fork PR code.
+- See [`commit-and-release-standard.md`](commit-and-release-standard.md) and pinned [Issue #107](https://github.com/guilingzhouyi-creator/Maint/issues/107) for 4-track routing, bilingual forms, stale `harm-stop` hints, and `maint-dev git merge-pr --auto-receipt`.
