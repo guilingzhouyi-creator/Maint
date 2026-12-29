@@ -258,8 +258,8 @@ pub(super) fn dispatch_remediate(
                 });
             #[cfg(windows)]
             {
-                let rep = maint_remediate::plan_engine::purge_expired_plan_quarantines(
-                    out_dir, ttl_days, eff_dry,
+                let rep = maint_remediate::plan_engine::purge_expired_plan_quarantines_for_home(
+                    main_dir, out_dir, ttl_days, eff_dry,
                 )?;
                 Ok(maint_core::to_json_value(rep).map_err(MaintError::from)?)
             }

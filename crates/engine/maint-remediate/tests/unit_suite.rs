@@ -2288,6 +2288,119 @@ mod plan_engine {
     }
 
     #[test]
+    fn purge_expired_plan_quarantines_for_home_uses_caller_policy_and_dry_run_matches_approve() {
+        use std::time::{Duration, SystemTime};
+
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let primary_home = td.path().join("primary-home");
+        let secondary_home = td.path().join("secondary-home");
+        let out_dir = td.path().join("out");
+        let q_base = OutPaths::new(&out_dir).quarantine_dir();
+        let expired = q_base.join("plan-expired-1");
+        assert!(fs::create_dir_all(primary_home.join("config")).is_ok());
+        assert!(fs::create_dir_all(secondary_home.join("config")).is_ok());
+        assert!(fs::create_dir_all(&expired).is_ok());
+
+        let receipt = expired.join(maint_core::config::catalog::FILE_ROLLBACK_JSON);
+        let Ok(f) = fs::File::create(&receipt) else {
+            return;
+        };
+        let _ = f.set_modified(SystemTime::now() - Duration::from_secs(10 * 86_400));
+        drop(f);
+        assert!(fs::write(expired.join("payload.bin"), vec![1u8; 2048]).is_ok());
+
+        // Primary home protects an unrelated dir (allows purging `out_dir/quarantine`);
+        // secondary home protects `out_dir/quarantine`.
+        let unrelated = td.path().join("unrelated-protected");
+        let primary_policy = serde_json::json!({
+            "protected_prefixes": [unrelated.to_string_lossy()]
+        });
+        let secondary_policy = serde_json::json!({
+            "protected_prefixes": [q_base.to_string_lossy()]
+        });
+        assert!(
+            fs::write(
+                primary_home.join("config").join("policy.json"),
+                primary_policy.to_string()
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                secondary_home.join("config").join("policy.json"),
+                secondary_policy.to_string()
+            )
+            .is_ok()
+        );
+
+        // Under secondary home, BOTH dry-run and approve must fail-closed with ERROR:.
+        let sec_dry = maint_remediate::plan_engine::purge_expired_plan_quarantines_for_home(
+            &secondary_home,
+            &out_dir,
+            7,
+            true,
+        );
+        assert!(sec_dry.is_ok(), "secondary dry-run failed: {sec_dry:?}");
+        if let Ok(r) = sec_dry {
+            assert_eq!(r.eligible_plans, 1);
+            assert_eq!(r.reclaimed_bytes, 0);
+            assert_eq!(r.items.len(), 1);
+            assert!(
+                r.items[0].status.starts_with("ERROR:"),
+                "dry-run must match protected refusal, got {:?}",
+                r.items[0].status
+            );
+        }
+        let sec_app = maint_remediate::plan_engine::purge_expired_plan_quarantines_for_home(
+            &secondary_home,
+            &out_dir,
+            7,
+            false,
+        );
+        assert!(sec_app.is_ok(), "secondary approve failed: {sec_app:?}");
+        if let Ok(r) = sec_app {
+            assert_eq!(r.purged_plans, 0);
+            assert_eq!(r.items.len(), 1);
+            assert!(
+                r.items[0].status.starts_with("ERROR:"),
+                "approve must refuse protected path, got {:?}",
+                r.items[0].status
+            );
+        }
+        assert!(expired.is_dir());
+
+        // Under primary home, caller policy applies -> dry-run predicts purge and approve succeeds.
+        let pri_dry = maint_remediate::plan_engine::purge_expired_plan_quarantines_for_home(
+            &primary_home,
+            &out_dir,
+            7,
+            true,
+        );
+        assert!(pri_dry.is_ok(), "primary dry-run failed: {pri_dry:?}");
+        if let Ok(r) = pri_dry {
+            assert_eq!(r.eligible_plans, 1);
+            assert!(r.reclaimed_bytes >= 2048);
+            assert_eq!(r.items.len(), 1);
+            assert_eq!(r.items[0].status, "DRYRUN_WOULD_PURGE");
+        }
+        let pri_app = maint_remediate::plan_engine::purge_expired_plan_quarantines_for_home(
+            &primary_home,
+            &out_dir,
+            7,
+            false,
+        );
+        assert!(pri_app.is_ok(), "primary approve failed: {pri_app:?}");
+        if let Ok(r) = pri_app {
+            assert_eq!(r.purged_plans, 1);
+            assert_eq!(r.items.len(), 1);
+            assert_eq!(r.items[0].status, "PURGED");
+        }
+        assert!(!expired.exists());
+    }
+
+    #[test]
     fn load_and_validate_plan_rejects_legacy_v0_and_checks_streamed_fingerprint() {
         let Ok(td) = tempfile::tempdir() else {
             return;

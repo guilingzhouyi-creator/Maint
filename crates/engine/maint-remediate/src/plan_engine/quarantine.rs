@@ -129,20 +129,33 @@ pub fn purge_quarantine_dir_with_permit(
     remove_quarantine_dir_checked(plan_dir)
 }
 
-/// Inspect or purge expired `plan-*` quarantine directories older than `ttl_days` (min 1 day).
+/// Inspect or purge expired `plan-*` quarantine directories older than `ttl_days` (min 1 day),
+/// loading host [`Policy`] strictly from the caller-provided `main_dir`.
 /// Never removes directories younger than `ttl_days` or with an active rollback receipt younger than 30 minutes.
+pub fn purge_expired_plan_quarantines_for_home(
+    main_dir: &Path,
+    out_dir: &Path,
+    ttl_days: u32,
+    dry_run: bool,
+) -> Result<QuarantinePurgeReport> {
+    let host_policy_arc = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .ok()
+        .map(|s| s.policy)
+        .unwrap_or_else(|| std::sync::Arc::new(Policy::default()));
+    purge_expired_plan_quarantines_with_policy(out_dir, &host_policy_arc, ttl_days, dry_run)
+}
+
+/// Inspect or purge expired `plan-*` quarantine directories older than `ttl_days` (min 1 day).
+/// Resolves `main_dir` from `MAINT_HOME` / platform default; callers with an explicit `--home`
+/// should prefer [`purge_expired_plan_quarantines_for_home`] or [`purge_expired_plan_quarantines_with_policy`].
 pub fn purge_expired_plan_quarantines(
     out_dir: &Path,
     ttl_days: u32,
     dry_run: bool,
 ) -> Result<QuarantinePurgeReport> {
     let resolved_home = maint_core::resolve_maint_home(None, None).main_dir;
-    let host_policy_arc = maint_core::pool::global_policy_pool()
-        .snapshot_for(&resolved_home)
-        .ok()
-        .map(|s| s.policy)
-        .unwrap_or_else(|| std::sync::Arc::new(Policy::default()));
-    purge_expired_plan_quarantines_with_policy(out_dir, &host_policy_arc, ttl_days, dry_run)
+    purge_expired_plan_quarantines_for_home(&resolved_home, out_dir, ttl_days, dry_run)
 }
 
 /// Inspect or purge expired `plan-*` quarantine directories against an explicit host [`Policy`].
@@ -254,13 +267,17 @@ pub fn purge_expired_plan_quarantines_with_policy(
         if dry_run {
             for item in eligible_plans {
                 remaining_bytes = remaining_bytes.saturating_add(item.bytes);
+                let status = match policy.ensure_safe_to_delete_tree(&item.path) {
+                    Ok(()) => "DRYRUN_WOULD_PURGE".to_owned(),
+                    Err(e) => format!("ERROR:{e}"),
+                };
                 items.push(QuarantinePurgeItem {
                     plan_id: item.name,
                     path: item.path.display().to_string(),
                     age_days: item.age_days,
                     bytes: item.bytes,
                     mb: maint_core::math::round_n(item.bytes as f64 / 1_048_576.0, 2),
-                    status: "DRYRUN_WOULD_PURGE".to_owned(),
+                    status,
                 });
             }
         } else if !eligible_plans.is_empty() {
@@ -329,6 +346,15 @@ pub fn purge_expired_plan_quarantines_with_policy(
         }
     }
 
+    let dry_run_reclaim_bytes: u64 = if dry_run {
+        items
+            .iter()
+            .filter(|i| i.status == "DRYRUN_WOULD_PURGE")
+            .map(|i| i.bytes)
+            .sum()
+    } else {
+        reclaimed_bytes
+    };
     Ok(QuarantinePurgeReport {
         ok: true,
         dry_run,
@@ -337,20 +363,8 @@ pub fn purge_expired_plan_quarantines_with_policy(
         eligible_plans: eligible,
         purged_plans: purged,
         skipped_active_plans: skipped_active,
-        reclaimed_bytes: if dry_run {
-            items.iter().map(|i| i.bytes).sum()
-        } else {
-            reclaimed_bytes
-        },
-        reclaimed_mb: maint_core::math::round_n(
-            (if dry_run {
-                items.iter().map(|i| i.bytes).sum::<u64>()
-            } else {
-                reclaimed_bytes
-            }) as f64
-                / 1_048_576.0,
-            2,
-        ),
+        reclaimed_bytes: dry_run_reclaim_bytes,
+        reclaimed_mb: maint_core::math::round_n(dry_run_reclaim_bytes as f64 / 1_048_576.0, 2),
         remaining_bytes,
         remaining_mb: maint_core::math::round_n(remaining_bytes as f64 / 1_048_576.0, 2),
         items,

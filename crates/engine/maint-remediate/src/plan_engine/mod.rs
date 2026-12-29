@@ -23,8 +23,8 @@ pub use builder::{
 };
 pub use quarantine::{
     QuarantinePurgeItem, QuarantinePurgeReport, measure_quarantine_usage,
-    purge_expired_plan_quarantines, purge_expired_plan_quarantines_with_policy,
-    purge_quarantine_dir_with_permit,
+    purge_expired_plan_quarantines, purge_expired_plan_quarantines_for_home,
+    purge_expired_plan_quarantines_with_policy, purge_quarantine_dir_with_permit,
 };
 pub use rollback::rollback_plan_file;
 pub use sessions::{SessionLifecyclePlanOpts, run_session_lifecycle_op};
