@@ -30,6 +30,31 @@ pub const CLOUD_EVENT_CONFIG_RELOADED: &str = "dev.maint.telemetry.config.reload
 pub const CLOUD_EVENT_LOG_ALERT: &str = "dev.maint.telemetry.log.alert.v1";
 pub const CLOUD_EVENT_OVERRUN: &str = "dev.maint.telemetry.overrun.v1";
 
+/// Canonical CloudEvents v1.0 payload emitted when a subscriber observes a telemetry sequence gap.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryOverrunEvent<'a> {
+    pub specversion: &'static str,
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    pub time: &'a str,
+    pub expected_seq: u64,
+    pub observed_seq: u64,
+}
+
+impl<'a> TelemetryOverrunEvent<'a> {
+    #[must_use]
+    pub const fn new(time: &'a str, expected_seq: u64, observed_seq: u64) -> Self {
+        Self {
+            specversion: "1.0",
+            event_type: CLOUD_EVENT_OVERRUN,
+            time,
+            expected_seq,
+            observed_seq,
+        }
+    }
+}
+
 /// Canonical CloudEvents v1.0 type identifiers emitted on SSE and local IPC push streams.
 pub const OPEN_BUS_CLOUD_EVENT_TYPES: [&str; 7] = [
     CLOUD_EVENT_CONNECTED,

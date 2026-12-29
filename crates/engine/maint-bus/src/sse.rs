@@ -1,7 +1,7 @@
 use crate::cors::push_cors_headers;
 use crate::http_io::write_http_err_json;
 use crate::{PushRuntimeState, read_stream_file_sig, try_acquire_slot};
-use maint_core::open_bus::{CLOUD_EVENT_CONNECTED, CLOUD_EVENT_OVERRUN};
+use maint_core::open_bus::{CLOUD_EVENT_CONNECTED, CLOUD_EVENT_OVERRUN, TelemetryOverrunEvent};
 use maint_core::sync::read_json_no_bom;
 use maint_core::{OutPaths, now_iso_utc};
 use maint_observe::telemetry_digest::{MaintTelemetryDigestV1, read_push_stream_since};
@@ -24,17 +24,6 @@ struct SseConnectedEvent<'a, K: Serialize> {
     pipe_name: Option<String>,
     type_filters: &'a [String],
     latest_kpis: Option<K>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SseOverrunEvent {
-    specversion: &'static str,
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    time: String,
-    expected_seq: u64,
-    observed_seq: u64,
 }
 
 const MAX_SSE_CLIENTS: usize = 8;
@@ -116,6 +105,8 @@ pub(super) fn serve_sse_stream(
     let mut last_stream_sig: Option<(u64, u128)> = None;
     let mut first_pass = true;
     let mut seen_wake_gen = shared.push_wake.0.lock().map(|g| *g).unwrap_or(0);
+    let mut frame_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut ts_buf = [0u8; 20];
     while !stop.load(Ordering::Acquire) {
         let cur_sig = read_stream_file_sig(&shared.out_dir);
         let cur_gen = shared
@@ -128,43 +119,46 @@ pub(super) fn serve_sse_stream(
             first_pass = false;
             last_stream_sig = cur_sig;
             seen_wake_gen = cur_gen;
-            // Drain all backlogged batches (>64 events) cleanly instead of stalling until the next write.
+            // Drain all backlogged batches (>64 events) cleanly and flush once per batch.
             loop {
                 let frames = read_push_stream_since(&shared.out_dir, cursor, SSE_BATCH_LIMIT);
                 let count = frames.len();
                 let prev_cursor = cursor;
+                frame_buf.clear();
                 for ev in frames {
                     if ev.maintseq <= cursor {
                         continue;
                     }
                     // Inspect the unfiltered stream so excluded types never look like lost events.
                     if cursor > 0 && ev.maintseq > cursor.saturating_add(1) {
-                        let overrun = serde_json::to_string(&SseOverrunEvent {
-                            specversion: "1.0",
-                            event_type: CLOUD_EVENT_OVERRUN,
-                            time: now_iso_utc(),
-                            expected_seq: cursor.saturating_add(1),
-                            observed_seq: ev.maintseq,
-                        })
-                        .unwrap_or_default();
-                        let overrun_frame =
-                            format!("event: {CLOUD_EVENT_OVERRUN}\ndata: {overrun}\n\n");
-                        if stream.write_all(overrun_frame.as_bytes()).is_err()
-                            || stream.flush().is_err()
-                        {
-                            return;
+                        let ts = maint_core::now_iso_utc_stack(&mut ts_buf);
+                        let ev_gap =
+                            TelemetryOverrunEvent::new(ts, cursor.saturating_add(1), ev.maintseq);
+                        if let Ok(overrun) = serde_json::to_vec(&ev_gap) {
+                            frame_buf.extend_from_slice(b"event: ");
+                            frame_buf.extend_from_slice(CLOUD_EVENT_OVERRUN.as_bytes());
+                            frame_buf.extend_from_slice(b"\ndata: ");
+                            frame_buf.extend_from_slice(&overrun);
+                            frame_buf.extend_from_slice(b"\n\n");
                         }
                     }
                     cursor = ev.maintseq;
                     if !sse_type_matches(type_filters, &ev.event_type) {
                         continue;
                     }
-                    let data = serde_json::to_string(&ev).unwrap_or_default();
-                    let frame = format!(
-                        "id: {}\nevent: {}\ndata: {}\n\n",
-                        ev.maintseq, ev.event_type, data
-                    );
-                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    if let Ok(data) = serde_json::to_vec(&ev) {
+                        use std::io::Write as _;
+                        let _ = write!(
+                            frame_buf,
+                            "id: {}\nevent: {}\ndata: ",
+                            ev.maintseq, ev.event_type
+                        );
+                        frame_buf.extend_from_slice(&data);
+                        frame_buf.extend_from_slice(b"\n\n");
+                    }
+                }
+                if !frame_buf.is_empty() {
+                    if stream.write_all(&frame_buf).is_err() || stream.flush().is_err() {
                         return;
                     }
                     last_hb = Instant::now();

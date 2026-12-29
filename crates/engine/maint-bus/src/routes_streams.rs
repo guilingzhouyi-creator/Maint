@@ -5,12 +5,13 @@ use crate::cors::push_cors_headers;
 use crate::http_io::{
     parse_query_bool, parse_query_param, write_http_err_json, write_json_response,
 };
-use maint_core::format_ndjson_frame_redacted;
 use maint_core::open_bus::{
     STREAM_HISTORY_CURSOR, STREAM_LOGS_CURSOR, STREAM_PAGE_DEFAULT_ITEMS, STREAM_PAGE_MAX_ITEMS,
 };
 use maint_core::store::RollingStore;
-use maint_core::{OutPaths, StreamFrameKind, StreamPageSummary, new_op_id};
+use maint_core::{
+    NdjsonWriterSink, OutPaths, StreamFrameKind, StreamPageSummary, emit_typed_frame, new_op_id,
+};
 use serde::Serialize;
 use std::io::Write;
 use std::net::TcpStream;
@@ -72,6 +73,28 @@ fn page_cursor(
     None
 }
 
+struct ChunkedHttpWriter<'a>(&'a mut TcpStream);
+
+impl Write for ChunkedHttpWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut hdr = [0u8; 20];
+        let mut cursor = std::io::Cursor::new(&mut hdr[..]);
+        write!(cursor, "{:x}\r\n", buf.len())?;
+        let n = cursor.position() as usize;
+        self.0.write_all(&hdr[..n])?;
+        self.0.write_all(buf)?;
+        self.0.write_all(b"\r\n")?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 fn write_page<T: Serialize, M: Serialize>(
     stream: &mut TcpStream,
     origin: Option<&str>,
@@ -81,14 +104,15 @@ fn write_page<T: Serialize, M: Serialize>(
     next_cursor: Option<&str>,
 ) {
     let op_id = new_op_id(prefix);
-    let mut seq = 0;
-    if !write_chunked_ndjson_head(stream, origin, &op_id)
-        || !write_ndjson_frame_chunk(stream, &op_id, &mut seq, StreamFrameKind::Meta, meta)
-    {
+    if !write_chunked_ndjson_head(stream, origin, &op_id) {
+        return;
+    }
+    let mut sink = NdjsonWriterSink::new(ChunkedHttpWriter(stream), op_id);
+    if emit_typed_frame(&mut sink, StreamFrameKind::Meta, meta).is_err() {
         return;
     }
     for item in items {
-        if !write_ndjson_frame_chunk(stream, &op_id, &mut seq, StreamFrameKind::Item, item) {
+        if emit_typed_frame(&mut sink, StreamFrameKind::Item, item).is_err() {
             return;
         }
     }
@@ -98,9 +122,12 @@ fn write_page<T: Serialize, M: Serialize>(
         has_more: next_cursor.is_some(),
         next_cursor,
     };
-    if write_ndjson_frame_chunk(stream, &op_id, &mut seq, StreamFrameKind::Summary, &summary) {
-        let _ = stream.write_all(b"0\r\n\r\n");
-        let _ = stream.flush();
+    if emit_typed_frame(&mut sink, StreamFrameKind::Summary, &summary).is_err() {
+        return;
+    }
+    if let Ok(w) = sink.into_inner() {
+        let _ = w.0.write_all(b"0\r\n\r\n");
+        let _ = w.0.flush();
     }
 }
 
@@ -266,31 +293,4 @@ fn write_chunked_ndjson_head(
     push_cors_headers(&mut hdr, cors_origin);
     hdr.push_str("\r\n");
     stream.write_all(hdr.as_bytes()).is_ok()
-}
-
-fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> bool {
-    if data.is_empty() {
-        return true;
-    }
-    let prefix = format!("{:x}\r\n", data.len());
-    stream.write_all(prefix.as_bytes()).is_ok()
-        && stream.write_all(data).is_ok()
-        && stream.write_all(b"\r\n").is_ok()
-}
-
-fn write_ndjson_frame_chunk<T: serde::Serialize>(
-    stream: &mut TcpStream,
-    op_id: &str,
-    seq: &mut u64,
-    kind: StreamFrameKind,
-    payload: &T,
-) -> bool {
-    *seq = seq.saturating_add(1);
-    let Ok(val) = maint_core::to_json_value(payload) else {
-        return false;
-    };
-    let Ok(line) = format_ndjson_frame_redacted(kind, *seq, op_id, &val, true) else {
-        return false;
-    };
-    write_http_chunk(stream, line.as_bytes())
 }

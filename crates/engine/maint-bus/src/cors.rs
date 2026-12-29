@@ -4,7 +4,8 @@ use maint_core::config::DigestPushCfg;
 
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID, Idempotency-Key, X-Maint-Audience, X-Trace-Id, Traceparent";
-const CORS_EXPOSE_HEADERS: &str = "MCP-Protocol-Version, X-Trace-Id, X-Op-Id, X-Idempotent-Replay";
+const CORS_EXPOSE_HEADERS: &str =
+    "MCP-Protocol-Version, X-Trace-Id, X-Op-Id, X-Stream-Schema, X-Idempotent-Replay";
 
 pub(crate) fn is_loopback_host_header(host: &str) -> bool {
     let low = host.trim().to_ascii_lowercase();

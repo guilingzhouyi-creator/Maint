@@ -104,10 +104,39 @@ pub(super) struct TypedParam<'a> {
 }
 
 #[derive(Serialize)]
+pub(super) struct ResponseHeaderSpec {
+    pub(super) description: &'static str,
+    pub(super) schema: SchemaKind<'static>,
+}
+
+#[derive(Serialize)]
 pub(super) struct SimpleResponse {
     pub(super) description: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) headers: Option<BTreeMap<&'static str, ResponseHeaderSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) content: Option<BTreeMap<&'static str, MediaContent<SchemaKind<'static>>>>,
+}
+
+impl SimpleResponse {
+    pub(super) const fn empty(description: &'static str) -> Self {
+        Self {
+            description,
+            headers: None,
+            content: None,
+        }
+    }
+
+    pub(super) const fn with_content(
+        description: &'static str,
+        content: BTreeMap<&'static str, MediaContent<SchemaKind<'static>>>,
+    ) -> Self {
+        Self {
+            description,
+            headers: None,
+            content: Some(content),
+        }
+    }
 }
 
 #[derive(Serialize)]

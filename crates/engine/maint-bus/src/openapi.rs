@@ -4,8 +4,8 @@ use super::openapi_schema::{
     AnyProp, BearerScheme, ConstVal, EnumStringSchema, ErrorEnvelopeProps, ErrorEnvelopeSchema,
     FrameKinds, FrameProperties, FrameSchema, GenericOp, McpReqProps, McpReqSchema, McpRespProps,
     McpRespSchema, MediaContent, OpenApiComponents, OpenApiDoc, OpenApiInfo, OpenApiSchemas,
-    OpenApiServer, PropType, RequestBodySpec, SchemaKind, SchemaRef, SecurityReq, SecuritySchemes,
-    SequenceNumber, SimpleResponse, TypeSchema, TypedParam,
+    OpenApiServer, PropType, RequestBodySpec, ResponseHeaderSpec, SchemaKind, SchemaRef,
+    SecurityReq, SecuritySchemes, SequenceNumber, SimpleResponse, TypeSchema, TypedParam,
 };
 use crate::PushRuntimeState;
 use maint_protocol::strings::{MCP_HEADER_METHOD, MCP_HEADER_NAME, MCP_HEADER_PROTOCOL_VERSION};
@@ -67,10 +67,10 @@ fn json_ref_content(
 }
 
 fn error_401_response() -> SimpleResponse {
-    SimpleResponse {
-        description: "Unauthorized",
-        content: Some(json_ref_content("#/components/schemas/MaintErrorEnvelope")),
-    }
+    SimpleResponse::with_content(
+        "Unauthorized",
+        json_ref_content("#/components/schemas/MaintErrorEnvelope"),
+    )
 }
 
 const OPENAPI_VERSION: &str = "3.2.1";
@@ -94,23 +94,20 @@ fn mcp_post_op(summary: &str) -> GenericOp<'_> {
     let responses = BTreeMap::from([
         (
             "200",
-            SimpleResponse {
-                description: "JSON-RPC response or Streamable HTTP SSE stream",
-                content: Some(success),
-            },
+            SimpleResponse::with_content(
+                "JSON-RPC response or Streamable HTTP SSE stream",
+                success,
+            ),
         ),
         (
             "202",
-            SimpleResponse {
-                description: "JSON-RPC notification accepted",
-                content: None,
-            },
+            SimpleResponse::empty("JSON-RPC notification accepted"),
         ),
         (
             "400",
-            SimpleResponse {
-                description: "Invalid JSON-RPC, header mismatch (-32020), or unsupported protocol version (-32022)",
-                content: Some(BTreeMap::from([(
+            SimpleResponse::with_content(
+                "Invalid JSON-RPC, header mismatch (-32020), or unsupported protocol version (-32022)",
+                BTreeMap::from([(
                     MIME_APPLICATION_JSON,
                     MediaContent::Complete {
                         schema: SchemaKind::ErrorAlternatives {
@@ -124,16 +121,13 @@ fn mcp_post_op(summary: &str) -> GenericOp<'_> {
                             ],
                         },
                     },
-                )])),
-            },
+                )]),
+            ),
         ),
         ("401", error_401_response()),
         (
             "403",
-            SimpleResponse {
-                description: "Forbidden Host, Origin, or Audience",
-                content: None,
-            },
+            SimpleResponse::empty("Forbidden Host, Origin, or Audience"),
         ),
     ]);
     GenericOp {
@@ -188,10 +182,10 @@ fn simple_get_op<'a>(
             );
             responses.insert(
                 "400",
-                SimpleResponse {
-                    description: "Invalid page cursor",
-                    content: Some(json_ref_content("#/components/schemas/MaintErrorEnvelope")),
-                },
+                SimpleResponse::with_content(
+                    "Invalid page cursor",
+                    json_ref_content("#/components/schemas/MaintErrorEnvelope"),
+                ),
             );
         }
         MIME_TEXT_EVENT_STREAM => {
@@ -211,10 +205,32 @@ fn simple_get_op<'a>(
             );
         }
     }
+    let headers = (content_type == MIME_APPLICATION_NDJSON).then(|| {
+        BTreeMap::from([
+            (
+                maint_core::open_bus::STREAM_OPERATION_HEADER,
+                ResponseHeaderSpec {
+                    description: "Operation identifier echoed on every NDJSON frame",
+                    schema: type_schema("string"),
+                },
+            ),
+            (
+                maint_core::open_bus::STREAM_SCHEMA_HEADER,
+                ResponseHeaderSpec {
+                    description: "Canonical NDJSON frame schema identifier",
+                    schema: SchemaKind::EnumStr(EnumStringSchema {
+                        schema_type: "string",
+                        values: &[maint_core::STREAM_SCHEMA_V1],
+                    }),
+                },
+            ),
+        ])
+    });
     responses.insert(
         "200",
         SimpleResponse {
             description: "OK",
+            headers,
             content: Some(ok_content),
         },
     );
@@ -253,13 +269,10 @@ fn traffic_op(operation_id: &'static str, summary: &'static str) -> GenericOp<'s
     });
     op.responses.insert(
         "200",
-        SimpleResponse {
-            description: "Non-loopback byte counters, including virtual interfaces",
-            content: Some(BTreeMap::from([(
-                MIME_APPLICATION_JSON,
-                MediaContent::Complete { schema },
-            )])),
-        },
+        SimpleResponse::with_content(
+            "Non-loopback byte counters, including virtual interfaces",
+            BTreeMap::from([(MIME_APPLICATION_JSON, MediaContent::Complete { schema })]),
+        ),
     );
     for (status, description) in [
         ("403", "Forbidden host, origin or audience"),
@@ -269,10 +282,10 @@ fn traffic_op(operation_id: &'static str, summary: &'static str) -> GenericOp<'s
     ] {
         op.responses.insert(
             status,
-            SimpleResponse {
+            SimpleResponse::with_content(
                 description,
-                content: Some(json_ref_content("#/components/schemas/MaintErrorEnvelope")),
-            },
+                json_ref_content("#/components/schemas/MaintErrorEnvelope"),
+            ),
         );
     }
     op

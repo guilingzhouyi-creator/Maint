@@ -162,7 +162,7 @@ pub(super) fn check_boot_quiet_or_hw_guard(
                     drives: to_val(&AutoGcDeferredDrives {
                         system_free_gib: c_free,
                         dev_free_gib: r_free.unwrap_or(0.0),
-                        dev_used_gb: r_used,
+                        dev_used_gib: r_used,
                     }),
                     dev_drive_breakdown_gb: BTreeMap::new(),
                     total_reclaimable_gb: 0.0,
