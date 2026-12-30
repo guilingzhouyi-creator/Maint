@@ -430,6 +430,8 @@ impl KernelProcessTableSnapshot {
     }
 
     /// Complete a Ring 0 seqlock write transaction, publishing header counters and even `seq`.
+    /// Stores up to `16` (`PROC_SNAPSHOT_EXT_ENTRIES`) so Ring 1 reads extended Domain B slots
+    /// while Domain A callers clamp safely to `PROC_SNAPSHOT_MAX_ENTRIES`.
     #[inline]
     pub fn finish_publish(
         &self,
@@ -439,7 +441,7 @@ impl KernelProcessTableSnapshot {
         focused_slot: u8,
         total_ticks: u64,
     ) {
-        let n = usize::from(entry_count).min(PROC_SNAPSHOT_MAX_ENTRIES);
+        let n = usize::from(entry_count).min(crate::proc_snapshot_ext::PROC_SNAPSHOT_EXT_ENTRIES);
         self.entry_count.store(n as u32, Ordering::Relaxed);
         self.active_slot
             .store(u32::from(active_slot), Ordering::Relaxed);
@@ -447,6 +449,32 @@ impl KernelProcessTableSnapshot {
             .store(u32::from(focused_slot), Ordering::Relaxed);
         self.total_ticks.store(total_ticks, Ordering::Relaxed);
         self.seq.store(odd_seq.wrapping_add(1), Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn seq_acquire(&self) -> u32 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn read_header_relaxed(&self) -> (usize, u8, u8, u64) {
+        (
+            self.entry_count.load(Ordering::Relaxed) as usize,
+            self.active_slot.load(Ordering::Relaxed) as u8,
+            self.focused_slot.load(Ordering::Relaxed) as u8,
+            self.total_ticks.load(Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn read_base_slot_relaxed(&self, idx: usize) -> ProcessSnapshotEntry {
+        let mut words = [0u64; 8];
+        let mut wi = 0usize;
+        while wi < 8 {
+            words[wi] = self.slots[idx].words[wi].load(Ordering::Relaxed);
+            wi += 1;
+        }
+        ProcessSnapshotEntry::from_words(words)
     }
 
     /// Zero-syscall bounded seqlock reader directly into `dst` (zero 536 B stack return copy).

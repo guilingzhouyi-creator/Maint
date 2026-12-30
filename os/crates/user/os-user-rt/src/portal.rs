@@ -37,9 +37,10 @@ use os_abi::constants::{
     KERN_CONSOLE_SHM_DIAG_RING_OFF, KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES,
     KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF, KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
     KERN_CONSOLE_SHM_HW_INVENTORY_OFF, KERN_CONSOLE_SHM_MEM_MONITOR_OFF, KERN_CONSOLE_SHM_PEER_OFF,
-    KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF, KERN_CONSOLE_SHM_SURFACE_LEASES_OFF,
-    KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
-    KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES, KERN_RING1_TRUSTED_OVERLAY_PIXELS_OFF,
+    KERN_CONSOLE_SHM_PROC_TABLE_EXT_OFF, KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF,
+    KERN_CONSOLE_SHM_SURFACE_LEASES_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    KERN_CONSOLE_SHM_UPCALL_SLOTS, KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES,
+    KERN_RING1_TRUSTED_OVERLAY_PIXELS_OFF,
 };
 use os_abi::daemon_portal::{DaemonCallFrame, DaemonReplyFrame};
 use os_abi::error::KernelErrorCode;
@@ -57,6 +58,8 @@ use os_abi::mem_monitor::KernelMemMonitorRing;
 use os_abi::operation_abi::AuthenticatedPeer;
 use os_abi::pointer_abi::PointerEvent;
 use os_abi::proc_snapshot::KernelProcessTableSnapshot;
+#[cfg(feature = "ring1-broker")]
+use os_abi::proc_snapshot_ext::KernelProcessTableExtSlots;
 use os_abi::public_notify::PublicNotificationRing;
 use os_abi::render_partition::ClientAnimStateSlot;
 use os_abi::rescue_diag::RescueDiagnosticRing;
@@ -95,6 +98,7 @@ pub struct Ring1PortalRegions<'a> {
     pub fast_status: &'a KernelFastStatus,
     pub runtime_telem: &'a KernelRuntimeTelemetry,
     pub proc_table: &'a KernelProcessTableSnapshot,
+    pub proc_table_ext: &'a KernelProcessTableExtSlots,
     pub rescue_diag: &'a RescueDiagnosticRing,
     pub hw_inventory: &'a HardwareInventorySnapshot<KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS>,
     pub fw_snapshot: &'a KernelFirmwareSnapshot<KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES>,
@@ -163,6 +167,8 @@ pub(crate) enum PortalMode {
     DaemonClient,
 }
 
+// ALLOW_REASON: bare-metal no_std portal enum cannot Box variants without heap allocation.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ProjectedPortal<'a> {
     Header(ConsoleShmPortalHeader),
     #[cfg(feature = "ring1-broker")]
@@ -245,6 +251,8 @@ impl PortalInner {
                             as *const KernelRuntimeTelemetry),
                         proc_table: &*((base + KERN_CONSOLE_SHM_PROC_TABLE_OFF)
                             as *const KernelProcessTableSnapshot),
+                        proc_table_ext: &*((base + KERN_CONSOLE_SHM_PROC_TABLE_EXT_OFF)
+                            as *const KernelProcessTableExtSlots),
                         rescue_diag: &*((base + KERN_CONSOLE_SHM_RESCUE_DIAG_OFF)
                             as *const RescueDiagnosticRing),
                         hw_inventory: &*((base + KERN_CONSOLE_SHM_HW_INVENTORY_OFF)

@@ -79,6 +79,10 @@ mod baremetal_entry {
     #[cold]
     #[inline(never)]
     fn qemu_debug_exit(code: u32) -> ! {
+        os_arch_x86_64::Uart16550::com1().flush_tx();
+        if crate::boot::arch_bringup::is_com2_ready() {
+            os_arch_x86_64::Uart16550::com2().flush_tx();
+        }
         // SAFETY: QEMU `isa-debug-exit` (`iobase=0xf4,iosize=0x04`) exits headless VM cleanly.
         unsafe {
             asm!(

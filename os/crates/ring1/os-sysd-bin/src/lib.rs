@@ -51,7 +51,9 @@ pub struct SysdHotLoopState {
     pub expose_restore_slot: u16,
     pub quick_menu_epoch: u32,
     pub pending_click_xy: u32,
-    pub _reserved: [u8; 12],
+    pub last_input_transport_flags: u16,
+    pub inputdrv_pid: u16,
+    pub _reserved: [u8; 8],
 }
 
 const _: () = {
@@ -71,7 +73,9 @@ impl SysdHotLoopState {
         expose_restore_slot: 0,
         quick_menu_epoch: 0,
         pending_click_xy: 0,
-        _reserved: [0u8; 12],
+        last_input_transport_flags: 0,
+        inputdrv_pid: 0,
+        _reserved: [0u8; 8],
     };
 }
 
@@ -110,7 +114,7 @@ pub struct SysdRuntimeState {
     pub focus_gen: u64,
     pub frame_seq: u64,
     pub nonce_counter: u64,
-    pub proc_snapshot: os_abi::proc_snapshot::ProcessTableView,
+    pub proc_snapshot: os_abi::proc_snapshot_ext::ProcessTableView16,
     pub runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot,
     pub hw_devices:
         [os_abi::device_abi::DeviceDesc; os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
@@ -243,7 +247,7 @@ impl SysdRuntimeState {
             focus_gen: 1,
             frame_seq: 0,
             nonce_counter: 1,
-            proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
+            proc_snapshot: os_abi::proc_snapshot_ext::ProcessTableView16::EMPTY,
             runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
             hw_devices: [os_abi::device_abi::DeviceDesc::empty();
                 os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
@@ -335,6 +339,7 @@ fn run_sysd_loop(
         while let Some(ev) = portal.poll_upcall_event() {
             let _ = state.route_kernel_upcall(&ev);
         }
+        state.poll_input_transport_telemetry(portal);
         let mut handled_hotkey = false;
         while let Some(hk) = state.pending_hotkeys.pop() {
             handled_hotkey = true;

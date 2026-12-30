@@ -22,7 +22,8 @@ mod render;
 mod toast;
 
 pub use actions::{
-    QuickMenuAction, WIRE_ARGS_MODE_FOCUS, WIRE_ARGS_MODE_REPLACE, wire_args_for_action,
+    QuickMenuAction, WIRE_ARGS_MENU_CLOSE, WIRE_ARGS_MENU_TOGGLE, WIRE_ARGS_MODE_FOCUS,
+    WIRE_ARGS_MODE_REPLACE, wire_args_for_action,
 };
 pub use dirty::{DirtyRectSet, PendingActionQueue};
 
@@ -34,9 +35,9 @@ use os_abi::client_mailbox::{
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
 use os_abi::constants::{
-    DOMAIN_CONSOLE, DOMAIN_PROCMGR, KERN_CONSOLE_SHM_LOCALE_BYTES, OP_CONSOLE_POWER_HALT,
-    OP_PROCMGR_SESSION_LAUNCH_CONSOLE, OP_PROCMGR_SESSION_LEAVE_DESKTOP, UI_FB_MIN_HEIGHT_PX,
-    UI_FB_MIN_WIDTH_PX,
+    DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_PROCMGR, KERN_CONSOLE_SHM_LOCALE_BYTES,
+    OP_COMPOSITOR_DESKTOP_MENU, OP_CONSOLE_POWER_HALT, OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
+    OP_PROCMGR_SESSION_LEAVE_DESKTOP, UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::{DesktopViewportLayout, DisplayScaleMetrics};
@@ -80,6 +81,7 @@ pub struct DesktopShellApp {
     pub(crate) fp_launch_console: u64,
     pub(crate) fp_leave_desktop: u64,
     pub(crate) fp_power_halt: u64,
+    pub(crate) fp_desktop_menu: u64,
     pub(crate) last_notify_seq: u32,
     pub(crate) toast_expire_tick: u64,
     pub(crate) toast_len: u8,
@@ -110,6 +112,7 @@ impl DesktopShellApp {
         fp_launch_console: 0,
         fp_leave_desktop: 0,
         fp_power_halt: 0,
+        fp_desktop_menu: 0,
         last_notify_seq: 0,
         toast_expire_tick: 0,
         toast_len: 0,
@@ -152,9 +155,21 @@ impl DesktopShellApp {
     pub fn handle_menu_key(&mut self, ev: KeyEvent) -> QuickMenuAction {
         match decode_menu_key(self.quick_menu_open, self.menu_selected, ev) {
             MenuKeyEffect::None => QuickMenuAction::None,
+            MenuKeyEffect::CloseMenu => {
+                if self.fp_desktop_menu != 0 {
+                    QuickMenuAction::CloseMenu
+                } else {
+                    self.close_menu_dirty();
+                    QuickMenuAction::None
+                }
+            }
             MenuKeyEffect::ToggleMenu => {
-                self.toggle_quick_menu();
-                QuickMenuAction::None
+                if self.fp_desktop_menu != 0 {
+                    QuickMenuAction::ToggleMenu
+                } else {
+                    self.toggle_quick_menu();
+                    QuickMenuAction::None
+                }
             }
             MenuKeyEffect::Select(next) => {
                 self.menu_selected = next;
@@ -210,6 +225,9 @@ impl Ring2AppCore for DesktopShellApp {
             .map_or(0, |e| e.schema_fingerprint);
         self.fp_power_halt = cat
             .lookup_by_id(DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT)
+            .map_or(0, |e| e.schema_fingerprint);
+        self.fp_desktop_menu = cat
+            .lookup_by_id(DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_MENU)
             .map_or(0, |e| e.schema_fingerprint);
         self.recompute_layout();
         Ok(())

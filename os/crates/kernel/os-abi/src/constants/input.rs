@@ -77,6 +77,8 @@ pub const INPUT_TRANSPORT_FLAG_PS2_TIER0: u16 = 1 << 0;
 pub const INPUT_TRANSPORT_FLAG_COM1_SERIAL: u16 = 1 << 1;
 pub const INPUT_TRANSPORT_FLAG_VIRTIO_KBD: u16 = 1 << 2;
 pub const INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE: u16 = 1 << 3;
+/// Dedicated flag distinguishing 1:1 `EV_ABS` `virtio-tablet-pci` from relative mice.
+pub const INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS: u16 = 1 << 4;
 
 /// Input queue grant flags (`InputQueueGrant::flags`).
 pub const UI_INPUT_FLAG_PS2_LEGACY: u16 = 1 << 0;

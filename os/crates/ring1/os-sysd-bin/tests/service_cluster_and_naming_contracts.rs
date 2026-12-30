@@ -125,7 +125,7 @@ fn build_clustered_state() -> Box<SysdRuntimeState> {
         .with_identity(5, 2, CanonicalUnitId::AppTerminal, UNIT_HEALTH_LEAK_SUSPECT),
     ];
     pt.publish(1, 2, 1000, &entries);
-    state.proc_snapshot = pt.read_consistent().unwrap_or_default();
+    state.proc_snapshot = pt.read_consistent().unwrap_or_default().into();
     state
 }
 

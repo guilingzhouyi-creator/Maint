@@ -232,7 +232,7 @@ fn build_populated_state() -> Box<SysdRuntimeState> {
         .with_name("CONSOLE.ELF"),
     ];
     pt.publish(1, 1, 512, &entries);
-    state.proc_snapshot = pt.read_consistent().unwrap_or_default();
+    state.proc_snapshot = pt.read_consistent().unwrap_or_default().into();
     state
 }
 

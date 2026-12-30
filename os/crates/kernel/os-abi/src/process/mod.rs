@@ -16,6 +16,7 @@ pub mod mem_monitor;
 pub mod op_dag;
 pub mod page_grant;
 pub mod proc_snapshot;
+pub mod proc_snapshot_ext;
 pub mod procmgr_abi;
 pub mod pt_xray;
 pub mod rescue_diag;

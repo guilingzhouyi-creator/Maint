@@ -7,13 +7,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use os_abi::compositor_abi::{ConsoleShmPortalHeader, SurfaceLeaseSyncSlot};
 use os_abi::console_shm::SHM_UPCALL_RING_DROPPED_OFF;
 use os_abi::constants::{
-    KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
-    KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF, KERN_CONSOLE_SHM_SURFACE_LEASES_OFF,
-    KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_PROC_TABLE_EXT_OFF,
+    KERN_CONSOLE_SHM_PROC_TABLE_OFF, KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF,
+    KERN_CONSOLE_SHM_SURFACE_LEASES_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
 };
 use os_abi::fast_status::KernelFastStatus;
 use os_abi::operation_abi::DataFreshness;
 use os_abi::proc_snapshot::KernelProcessTableSnapshot;
+use os_abi::proc_snapshot_ext::KernelProcessTableExtSlots;
 use os_abi::runtime_telemetry::KernelRuntimeTelemetry;
 
 use crate::ipc::shm_io::BridgeInitFacts;
@@ -61,11 +62,14 @@ pub fn publish_fast_status(
     let base = facts.portal_hhdm_va;
     let rt_va = base.wrapping_add(KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF as u64);
     let pt_va = base.wrapping_add(KERN_CONSOLE_SHM_PROC_TABLE_OFF as u64);
-    // SAFETY: Domain A Page 0 (`256..1088`) holds `KernelRuntimeTelemetry` + `KernelProcessTableSnapshot`.
-    let (rt, pt) = unsafe {
+    let pt_ext_va = base.wrapping_add(KERN_CONSOLE_SHM_PROC_TABLE_EXT_OFF as u64);
+    // SAFETY: Domain A (`256..1088`) holds `KernelRuntimeTelemetry` + `KernelProcessTableSnapshot`
+    // and Domain B (`5312..5824`) holds `KernelProcessTableExtSlots` (entries `8..16`).
+    let (rt, pt, pt_ext) = unsafe {
         (
             &*(rt_va as *const KernelRuntimeTelemetry),
             &*(pt_va as *const KernelProcessTableSnapshot),
+            &*(pt_ext_va as *const KernelProcessTableExtSlots),
         )
     };
     let rt_odd = rt.begin_publish();
@@ -73,6 +77,7 @@ pub fn publish_fast_status(
         dyn_vals.tick_seq,
         blocked_mask,
         pt,
+        Some(pt_ext),
         rt,
     );
     let counts = if raw_counts != 0 {

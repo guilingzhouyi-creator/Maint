@@ -62,7 +62,7 @@ impl SysdRuntimeState {
         focus_gen: 0,
         frame_seq: 0,
         nonce_counter: 0,
-        proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
+        proc_snapshot: os_abi::proc_snapshot_ext::ProcessTableView16::EMPTY,
         runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
         hw_devices: [os_abi::device_abi::DeviceDesc::empty();
             os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
@@ -171,7 +171,11 @@ impl SysdRuntimeState {
     /// Refresh all Domain A snapshots with per-source validity tracking (`Live`/`Stale`/`Unavailable`).
     #[inline(never)]
     pub(crate) fn refresh_domain_a_snapshots(&mut self, r: &os_user_rt::Ring1PortalRegions<'_>) {
-        let proc_ok = r.proc_table.read_consistent_into(&mut self.proc_snapshot);
+        let proc_ok = os_abi::proc_snapshot_ext::read_consistent_into_16(
+            r.proc_table,
+            r.proc_table_ext,
+            &mut self.proc_snapshot,
+        );
         self.source_freshness.proc_table.record(proc_ok);
         let rt_ok = r
             .runtime_telem
@@ -198,6 +202,59 @@ impl SysdRuntimeState {
         self.drain_diag_ring(r.diag_ring);
         let (ncnt, _) = r.public_notify.snapshot_active(&mut self.notify_snapshot);
         self.notify_snapshot_count = ncnt as u8;
+    }
+
+    /// Detect `input_transport_flags` edge transitions and emit `InputTransportSwitch` on COM2.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn poll_input_transport_telemetry(
+        &mut self,
+        portal: &mut os_user_rt::Ring1PortalView,
+    ) {
+        let rt_ok = portal.with_regions(|r| {
+            r.runtime_telem
+                .read_consistent_into(&mut self.runtime_telem)
+        });
+        if !rt_ok {
+            return;
+        }
+        let next = self.runtime_telem.input_transport_flags;
+        let prev = self.hot.last_input_transport_flags;
+        if next == prev || next == 0 {
+            return;
+        }
+        self.hot.last_input_transport_flags = next;
+        let abs_bit = os_abi::constants::INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS;
+        let (sev, site) = if (prev & abs_bit) != 0 && (next & abs_bit) == 0 {
+            (
+                os_abi::ports::LogSeverity::Warn,
+                os_abi::diag_site::DiagSiteId::R1DriverInputFallback,
+            )
+        } else if prev == 0 && (next & abs_bit) != 0 {
+            (
+                os_abi::ports::LogSeverity::Info,
+                os_abi::diag_site::DiagSiteId::R1DriverInputBoot,
+            )
+        } else {
+            (
+                os_abi::ports::LogSeverity::Info,
+                os_abi::diag_site::DiagSiteId::R1DriverInputSwitch,
+            )
+        };
+        let _ = self.emit_trace_with_site(
+            crate::storage::trace_sink::trace_meta(
+                os_abi::trace_log::TraceEventKind::InputTransportSwitch,
+                sev,
+                4,
+            ),
+            crate::storage::trace_sink::trace_pid_code(self.hot.inputdrv_pid, next),
+            crate::storage::trace_sink::trace_u64_pair(u32::from(prev), u32::from(next)),
+            0,
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::DrvInput,
+                site,
+            ),
+        );
     }
 
     /// Initialize an all-zero `.bss` `SysdRuntimeState` in-place (zero stack copy).

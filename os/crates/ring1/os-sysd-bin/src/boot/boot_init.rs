@@ -75,6 +75,7 @@ pub(crate) fn init_sysd_boot(
             os_abi::display_abi::DirtyRect::ZERO,
         );
         if spawned != u64::MAX {
+            state.hot.inputdrv_pid = (spawned & 0xFFFF) as u16;
             let slot = (spawned >> 16) & 0xFFFF;
             let _ = os_user_rt::sys_driver_grant_bind(
                 slot,
@@ -83,6 +84,7 @@ pub(crate) fn init_sysd_boot(
                 0,
             );
         }
+        state.poll_input_transport_telemetry(portal);
     }
     (selfcheck_mode, desktop_boot)
 }

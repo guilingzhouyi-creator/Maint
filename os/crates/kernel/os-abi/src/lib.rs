@@ -54,9 +54,9 @@ pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, diag_site,
     fast_status, firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant, proc_snapshot,
-    procmgr_abi, pt_xray, rescue_diag, rescue_port, runtime_telemetry, service_identity,
-    session_mux, sys_config, sys_log, syscall_abi, system_settings, thread_abi, topology,
-    trace_log,
+    proc_snapshot_ext, procmgr_abi, pt_xray, rescue_diag, rescue_port, runtime_telemetry,
+    service_identity, session_mux, sys_config, sys_log, syscall_abi, system_settings, thread_abi,
+    topology, trace_log,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -180,7 +180,9 @@ pub use device_abi::{
     DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 pub use diag_site::{
-    DiagSiteId, MemLedgerWire, TelemetryOriginId, pack_telem_aux_word, unpack_telem_aux_word,
+    DiagSiteId, FocusSwitchReason, MemLedgerWire, MenuSyncSource, PointerClickOutcome,
+    TelemetryOriginId, UiHitTargetKind, pack_pointer_click_code, pack_telem_aux_word,
+    unpack_pointer_click_code, unpack_telem_aux_word,
 };
 pub use display::focus_lease::FocusLeaseTable;
 pub use display::ui_contract::{
@@ -306,6 +308,10 @@ pub use ports::{
 pub use proc_snapshot::{
     KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
     ProcessSnapshotState, ProcessTableView,
+};
+pub use proc_snapshot_ext::{
+    KernelProcessTableExtSlots, PROC_SNAPSHOT_EXT_ENTRIES, ProcessTableView16,
+    read_consistent_into_16, write_slot_words_16,
 };
 pub use procmgr_abi::{
     DeviceAdmissionReq, DeviceAdmissionVerdict, DomainTeardownHookPort, HeartbeatFrame,

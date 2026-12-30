@@ -22,7 +22,7 @@ fn full_catalog() -> CatalogProjectionView {
     let mut view = CatalogProjectionView::new();
     let n = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);
     assert_eq!(n, os_svc_bus::CORE_DOMAIN_CONTRACT_COUNT);
-    assert_eq!(n, 67);
+    assert_eq!(n, 68);
     view
 }
 

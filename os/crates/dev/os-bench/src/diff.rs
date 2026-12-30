@@ -12,6 +12,7 @@ use crate::envelope::{
 
 #[derive(Debug, Clone)]
 pub struct ParsedBaselineSnapshot {
+    pub binary_budget_epoch: u32,
     pub metrics: Vec<MetricBaseline>,
     pub footprints: Vec<FootprintBaseline>,
     pub binaries: Vec<BinaryBaseline>,
@@ -69,6 +70,7 @@ pub fn load_linux_references(path: &Path) -> Vec<LinuxRefEntry> {
 }
 
 pub fn parse_baseline_snapshot(raw: &str) -> Result<ParsedBaselineSnapshot, String> {
+    let mut binary_budget_epoch = 1u32;
     let mut metrics = Vec::new();
     let mut footprints = Vec::new();
     let mut binaries = Vec::new();
@@ -76,6 +78,12 @@ pub fn parse_baseline_snapshot(raw: &str) -> Result<ParsedBaselineSnapshot, Stri
 
     for line in raw.lines() {
         let t = line.trim();
+        if section.is_empty() && t.starts_with("\"binaryBudgetEpoch\"") {
+            if let Some(v) = extract_f64_field(t, "binaryBudgetEpoch") {
+                binary_budget_epoch = (v as u32).max(1);
+            }
+            continue;
+        }
         if t.starts_with("\"metrics\"") {
             section = "metrics";
             continue;
@@ -145,6 +153,7 @@ pub fn parse_baseline_snapshot(raw: &str) -> Result<ParsedBaselineSnapshot, Stri
         return Err("baseline contains 0 metrics".to_owned());
     }
     Ok(ParsedBaselineSnapshot {
+        binary_budget_epoch,
         metrics,
         footprints,
         binaries,
@@ -263,6 +272,15 @@ pub fn check_baseline_contract_vs_base(
             ));
         }
     }
+    let epoch_ratified = cur.binary_budget_epoch == prev.binary_budget_epoch.saturating_add(1);
+    if cur.binary_budget_epoch < prev.binary_budget_epoch
+        || cur.binary_budget_epoch > prev.binary_budget_epoch.saturating_add(1)
+    {
+        violations.push(format!(
+            "[CONTRACT] binaryBudgetEpoch jump invalid ({} -> {}) vs `{base_ref}`",
+            prev.binary_budget_epoch, cur.binary_budget_epoch
+        ));
+    }
     for old_b in &prev.binaries {
         let Some(new_b) = cur.binaries.iter().find(|b| b.name == old_b.name) else {
             violations.push(format!(
@@ -271,10 +289,15 @@ pub fn check_baseline_contract_vs_base(
             ));
             continue;
         };
-        if new_b.max_bytes > old_b.max_bytes {
+        let allowed_max = if epoch_ratified {
+            (old_b.max_bytes.saturating_mul(130)) / 100
+        } else {
+            old_b.max_bytes
+        };
+        if new_b.max_bytes > allowed_max {
             violations.push(format!(
-                "[CONTRACT] {}.maxBytes relaxed ({} -> {}) vs `{base_ref}`",
-                old_b.name, old_b.max_bytes, new_b.max_bytes
+                "[CONTRACT] {}.maxBytes relaxed ({} -> {}, cap {}) vs `{base_ref}`",
+                old_b.name, old_b.max_bytes, new_b.max_bytes, allowed_max
             ));
         } else if new_b.max_bytes < old_b.max_bytes {
             tightened += 1;

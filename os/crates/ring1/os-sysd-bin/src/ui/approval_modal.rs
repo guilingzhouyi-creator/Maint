@@ -262,6 +262,16 @@ impl SysdRuntimeState {
         ) else {
             return false;
         };
+        if self.session.quick_menu_open {
+            let _ = self.set_quick_menu_open(
+                portal,
+                hdr,
+                false,
+                os_abi::diag_site::MenuSyncSource::ModalPreempt,
+                0,
+                false,
+            );
+        }
         let full = DirtyRect {
             x: 0,
             y: 0,

@@ -25,20 +25,19 @@ pub(crate) fn hit_test_desktop_target(
     px: u16,
     py: u16,
 ) -> Option<u32> {
-    if quick_menu_open {
-        hit_test_menu_item(layout, px, py).map(|idx| 10 + u32::from(idx))
-    } else if bottom_bar_visible {
+    if quick_menu_open && let Some(idx) = hit_test_menu_item(layout, px, py) {
+        return Some(10 + u32::from(idx));
+    }
+    if bottom_bar_visible {
         let zones = compute_bottom_bar_zones(layout, active_console_count);
         if rect_contains(zones.badge_rect, px, py) {
-            Some(1)
-        } else if rect_contains(zones.pill_rect, px, py) {
-            Some(2)
-        } else {
-            None
+            return Some(1);
         }
-    } else {
-        None
+        if rect_contains(zones.pill_rect, px, py) {
+            return Some(2);
+        }
     }
+    None
 }
 
 /// Shared bottom-bar button geometry (`[GateOS]` badge + optional `[Terminal]` pill).
@@ -217,7 +216,9 @@ impl DesktopShellApp {
                         0,
                     );
                 }
-            } else if self.quick_menu_open {
+            } else if self.quick_menu_open && self.fp_desktop_menu == 0 {
+                // Under live Ring 1 supervision (`fp_desktop_menu != 0`), Ring 1 `PointerClick`
+                // upcall dismisses `SystemPopup` authoritatively on outside clicks.
                 self.toggle_quick_menu();
             }
         } else if left_prev && !left_now {
@@ -229,7 +230,11 @@ impl DesktopShellApp {
                 .filter(|_| intent.matches_layout(self.layout_epoch))
                 .unwrap_or(0);
             if tid == 1 {
-                self.toggle_quick_menu();
+                // Under live Ring 1 supervision (`fp_desktop_menu != 0`), Ring 1 `PointerClick`
+                // upcall toggles `[GateOS]` menu authoritatively — never double-toggle locally.
+                if self.fp_desktop_menu == 0 {
+                    self.toggle_quick_menu();
+                }
             } else if tid == 2 {
                 action = QuickMenuAction::FocusConsole;
             } else if tid >= 10 {
@@ -237,6 +242,10 @@ impl DesktopShellApp {
             }
         }
         if action != QuickMenuAction::None
+            && !matches!(
+                action,
+                QuickMenuAction::CloseMenu | QuickMenuAction::ToggleMenu
+            )
             && (self.quick_menu_open
                 || matches!(
                     action,
@@ -262,6 +271,7 @@ pub(crate) const fn menu_idx_to_action(idx: u8) -> QuickMenuAction {
 
 pub(crate) enum MenuKeyEffect {
     None,
+    CloseMenu,
     ToggleMenu,
     Select(u8),
     Activate(u8),
@@ -286,7 +296,7 @@ pub(crate) fn decode_menu_key(
         return MenuKeyEffect::None;
     }
     match ev.keycode {
-        KEY_ESC => MenuKeyEffect::ToggleMenu,
+        KEY_ESC => MenuKeyEffect::CloseMenu,
         KEY_UP => MenuKeyEffect::Select((menu_selected + 2) % 3),
         KEY_DOWN => MenuKeyEffect::Select((menu_selected + 1) % 3),
         KEY_I => MenuKeyEffect::Activate(0),

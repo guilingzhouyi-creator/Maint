@@ -99,8 +99,23 @@ if [[ "${MODE}" == "gui" ]]; then
     else
         stage_esp "${ESP_DIR}" "${GUI_BOOT_MODE}" "no" "${GUI_RES}" "yes"
     fi
-    GUI_FULLSCREEN="${GUI_FULLSCREEN:-1}"
-    GUI_DISPLAY_BACKEND="${GUI_DISPLAY_BACKEND:-gtk}"
+    IS_WSLG=0
+    if [[ -n "${WSL_DISTRO_NAME:-}" || -d /mnt/wslg ]]; then
+        IS_WSLG=1
+    fi
+    if [[ "${IS_WSLG}" == "1" ]]; then
+        # WSLg: default SDL2 (aspect-safe native fullscreen, zero GTK Wayland Error 71 & zero X11 2.25x stretch).
+        GUI_DISPLAY_BACKEND="${GUI_DISPLAY_BACKEND:-sdl}"
+        if [[ "${GUI_DISPLAY_BACKEND}" == "gtk" ]]; then
+            export GDK_BACKEND="${GDK_BACKEND:-x11}"
+            GUI_FULLSCREEN="${GUI_FULLSCREEN:-0}"
+        else
+            GUI_FULLSCREEN="${GUI_FULLSCREEN:-1}"
+        fi
+    else
+        GUI_FULLSCREEN="${GUI_FULLSCREEN:-1}"
+        GUI_DISPLAY_BACKEND="${GUI_DISPLAY_BACKEND:-gtk}"
+    fi
     if [[ "${GUI_DISPLAY_BACKEND}" == "sdl" ]] || ! qemu-system-x86_64 -display help 2>/dev/null | grep -q "^gtk"; then
         DISPLAY_OPT="sdl,show-cursor=off"
         if [[ "${GUI_FULLSCREEN}" == "1" ]]; then
@@ -680,10 +695,24 @@ try:
     telem_report = trace_replay.analyze_log(telem_text)
     if telem_report["anomaly_count"] != 0:
         raise SystemExit(f"FAIL: Mode 15 COM2 telemetry anomalies: {telem_report['anomalies']}")
+    telem_evs = telem_report["events"]
+    if not any(e["kind"] == "InputTransportSwitch" and (e["code"] & 0x10) != 0 for e in telem_evs):
+        raise SystemExit("FAIL: Mode 15 COM2 missing InputTransportSwitch(virtio-tablet-abs)")
+    if not any(e["kind"] == "PointerClickHit" and ((e["code"] >> 8) & 0xFF) == 2 and e["arg1"] == 3 for e in telem_evs):
+        raise SystemExit("FAIL: Mode 15 COM2 missing PointerClickHit(GateOSBadge, MenuToggled)")
+    if not any(e["kind"] == "MenuStateSync" and ((e["code"] >> 8) & 0xFF) == 2 for e in telem_evs):
+        raise SystemExit("FAIL: Mode 15 COM2 missing MenuStateSync(PointerBadgeClick)")
+    if not any(e["kind"] == "ConsoleFocusSwitch" for e in telem_evs):
+        raise SystemExit("FAIL: Mode 15 COM2 missing ConsoleFocusSwitch")
+    if not any(e["kind"] == "UiActionDispatch" for e in telem_evs):
+        raise SystemExit("FAIL: Mode 15 COM2 missing UiActionDispatch")
+    if "help" in telem_text.lower():
+        raise SystemExit("FAIL: Mode 15 COM2 leaked raw typed keystrokes ('help')")
     print(
         f"[MODE 15 VERIFIED] 9-pt virtio-tablet-pci 1:1 max_err={max_err_px}px (<=1px), "
         f"global cursor live over focused Terminal (c1={cnt1}, c2={cnt2}, ghosts=0), "
-        f"badge click Tier 5 popup={pop_px}px, Terminal click refocus typed={typed_px}px, anomalies=0!"
+        f"badge click Tier 5 popup={pop_px}px, Terminal click refocus typed={typed_px}px, "
+        f"COM2 UI/Input steps={len(telem_evs)}, anomalies=0!"
     )
 finally:
     if proc.poll() is None:
@@ -777,21 +806,34 @@ try:
     mon.connect(mon_sock)
     mon.setblocking(False)
 
-    buf = b""
+    buf = bytearray()
+    def drain(dur=0.0):
+        end = time.time() + dur
+        while True:
+            got = False
+            try:
+                while True:
+                    chunk = ser.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    got = True
+            except BlockingIOError:
+                pass
+            if time.time() >= end:
+                break
+            if not got:
+                time.sleep(0.01)
+
     deadline = time.time() + 15.0
     while time.time() < deadline:
-        try:
-            chunk = ser.recv(4096)
-            if chunk:
-                buf += chunk
-                if b"OS_KERNEL_INTERACTIVE_READY" in buf:
-                    break
-        except BlockingIOError:
-            time.sleep(0.05)
+        drain(0.05)
+        if b"OS_KERNEL_INTERACTIVE_READY" in buf:
+            break
     assert b"OS_KERNEL_INTERACTIVE_READY" in buf, f"Never reached interactive ready: {buf!r}"
 
     # Wait briefly for Dual-CPL3 initial SlateDark fullscreen paint, then run real zero-mock production IDL workflows!
-    time.sleep(0.8)
+    drain(0.8)
     for line in [
         b"sys.status\n",
         b"dev.list\n",
@@ -813,47 +855,40 @@ try:
     ]:
         for ch in line:
             ser.sendall(bytes([ch]))
-            time.sleep(0.010)
-        time.sleep(0.18)
+            drain(0.010)
+        drain(0.18)
 
     # Verify non-blocking T2 approval modal: deny first ('d'), then approve ('a'), OS stays alive!
     for ch in b"storage.disk.format --device-id 1\n":
         ser.sendall(bytes([ch]))
-        time.sleep(0.015)
-    time.sleep(0.25)
+        drain(0.015)
+    drain(0.25)
     ser.sendall(b"d")
-    time.sleep(0.25)
+    drain(0.25)
     assert proc.poll() is None, "Denied T2 approval (`storage.disk.format`) erroneously exited the OS!"
 
     for ch in b"storage.disk.format --device-id 1\n":
         ser.sendall(bytes([ch]))
-        time.sleep(0.015)
-    time.sleep(0.25)
+        drain(0.015)
+    drain(0.25)
     ser.sendall(b"a")
-    time.sleep(0.35)
+    drain(0.35)
     assert proc.poll() is None, "Non-halt T2 approval (`storage.disk.format`) erroneously halted the OS!"
 
     # Capture live UEFI GOP framebuffer via QEMU monitor screendump.
     mon.sendall(f"screendump {ppm_p}\n".encode("ascii"))
-    time.sleep(0.6)
+    drain(0.6)
     assert os.path.exists(ppm_p) and os.path.getsize(ppm_p) > 100_000, "GOP screendump missing"
 
     # Trigger T2 `power.halt` -> Ring 1 Layer 2 approval card -> press 'a' -> OS_SYSD_HALT_AUTHORIZED!
     for ch in b"power.halt\n":
         ser.sendall(bytes([ch]))
-        time.sleep(0.015)
-    time.sleep(0.25)
+        drain(0.015)
+    drain(0.25)
     ser.sendall(b"a")
 
     rc = proc.wait(timeout=10)
-    try:
-        while True:
-            chunk = ser.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-    except BlockingIOError:
-        pass
+    drain(0.1)
     with open(log_p, "wb") as f:
         f.write(buf)
     print(f"=== MODE 2 SERIAL LOG (rc={rc}) ===")

@@ -148,7 +148,7 @@ fn process_page_ledger_chains_overflow_beyond_384_and_reclaims_all_frames_and_me
         );
     }
     assert_eq!(meta_pages_allocated, 2);
-    assert_eq!(ledger.len(), total_dynamic + 16);
+    assert_eq!(ledger.len(), total_dynamic + 16 + meta_pages_allocated);
 
     let mut freed_set = std::collections::BTreeSet::new();
     let freed = ledger.drain_all_chained(&acc, |dom, f| {

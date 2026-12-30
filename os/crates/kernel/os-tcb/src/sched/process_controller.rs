@@ -14,13 +14,16 @@ use os_abi::proc_snapshot::{
     KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
     ProcessSnapshotState,
 };
+use os_abi::proc_snapshot_ext::{
+    KernelProcessTableExtSlots, PROC_SNAPSHOT_EXT_ENTRIES, write_slot_words_16,
+};
 use os_abi::procmgr_abi::ProcExitNotify;
 use os_abi::service_identity::CanonicalUnitId;
 
 pub use super::process_lifecycle::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotHot, ProcessSlotState, SLOT_BLKDRV,
-    SLOT_CONSOLE, SLOT_DESKTOP, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD, default_slot_label,
-    default_slot_unit, realm_to_ring,
+    SLOT_CONSOLE, SLOT_DESKTOP, SLOT_EXPLORER, SLOT_GPUDRV, SLOT_INPUTDRV, SLOT_SYSD,
+    default_slot_label, default_slot_unit, realm_to_ring,
 };
 use super::process_lifecycle::{SlotExitLatch, is_system_daemon_realm, is_user_workload_realm};
 
@@ -317,15 +320,29 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         let _ = self.publish_process_snapshot_with_waitset(kernel_ticks, 0, dst);
     }
 
-    /// Publish live Domain A process table with real waitset `Blocked` state and `(slice, quantum)`,
-    /// returning packed `(counts_u64, slot_meta_u32)`:
-    /// - `counts_u64` bytes `[0..6]` = `[count, rt, fair, blocked, quarantined, 0]`
-    /// - `slot_meta_u32` = `active_slot | (focused_user_slot << 8) | (running << 16) | (runnable << 24)`.
+    /// Publish live Domain A process table (up to 8 entries) with real waitset `Blocked` state.
     pub fn publish_process_snapshot_with_waitset(
         &self,
         kernel_ticks: u64,
         waitset_blocked_mask: u64,
         dst: &KernelProcessTableSnapshot,
+    ) -> (u64, u32) {
+        self.publish_process_snapshot_with_waitset_ext(
+            kernel_ticks,
+            waitset_blocked_mask,
+            dst,
+            None,
+        )
+    }
+
+    /// Publish live Domain A (`0..8`) + optional Domain B extension (`8..16`) process table
+    /// atomically under one seqlock, returning packed `(counts_u64, slot_meta_u32)`.
+    pub fn publish_process_snapshot_with_waitset_ext(
+        &self,
+        kernel_ticks: u64,
+        waitset_blocked_mask: u64,
+        dst: &KernelProcessTableSnapshot,
+        ext: Option<&KernelProcessTableExtSlots>,
     ) -> (u64, u32) {
         static KERNEL_SLOT0: [u64; 8] = [
             0u64,
@@ -337,6 +354,11 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             0,
             ProcessSnapshotEntry::pack_identity_word(1, 0, CanonicalUnitId::CoreKernel, 0),
         ];
+        let cap = if ext.is_some() {
+            PROC_SNAPSHOT_EXT_ENTRIES
+        } else {
+            PROC_SNAPSHOT_MAX_ENTRIES
+        };
         let odd_seq = dst.begin_publish();
         let mut w = KERNEL_SLOT0;
         w[3] = kernel_ticks;
@@ -345,7 +367,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         // Branchless packed per-state counters: byte k = count of slots with ProcessSnapshotState == k.
         let mut st_packed = 1u64 << ((ProcessSnapshotState::Running as u32) * 8);
         let mut slot_idx = 0usize;
-        while slot_idx < SLOTS && count < PROC_SNAPSHOT_MAX_ENTRIES {
+        while slot_idx < SLOTS && count < cap {
             let hot = &self.hot[slot_idx];
             if hot.root_table_phys != 0 && hot.state != ProcessSlotState::Empty {
                 let is_blk = slot_idx != self.active_slot
@@ -401,7 +423,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                     u64::from_le_bytes(chunks[2]),
                     id_w7,
                 ];
-                dst.write_slot_words(count, &w);
+                write_slot_words_16(dst, ext, count, &w);
                 count += 1;
             }
             slot_idx += 1;

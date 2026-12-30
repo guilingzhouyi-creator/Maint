@@ -7,6 +7,7 @@ use os_abi::console_shm::SYSD_WAKE_WATCHDOG_TICK;
 use os_abi::constants::KERN_TAG_KERNEL_TIMER_PREEMPT_OK;
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::proc_snapshot::KernelProcessTableSnapshot;
+use os_abi::proc_snapshot_ext::KernelProcessTableExtSlots;
 use os_arch_x86_64::cpu::{CpuFeatures, PerCpuArea, write_cr3_with_pcid};
 use os_arch_x86_64::trap::TrapFrame;
 use os_tcb::sched::ProcessSlotState;
@@ -200,12 +201,13 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
     }
 }
 
-/// Publish installed Ring 0 + CPL3 slots into Domain A `KernelProcessTableSnapshot` and `rt[0..3]`.
+/// Publish installed Ring 0 + CPL3 slots (`0..16`) into Domain A + Domain B process snapshot and `rt[0..3]`.
 #[inline(never)]
 pub fn publish_process_table_snapshot(
     tick_seq: u64,
     blocked_mask: u64,
     dst: &KernelProcessTableSnapshot,
+    ext: Option<&KernelProcessTableExtSlots>,
     rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry,
 ) -> (u64, u32) {
     // SAFETY: Single-core BSP read of `.bss` `PROC_TABLE` inside Ring 0 telemetry publication.
@@ -224,7 +226,7 @@ pub fn publish_process_table_snapshot(
         | (u64::from(st.sched_profile) << 40)
         | (u64::from(st.idle_hlt_cycles) << 48);
     rt.store_word(22, w22);
-    st.publish_process_snapshot_with_waitset(tick_seq, blocked_mask, dst)
+    st.publish_process_snapshot_with_waitset_ext(tick_seq, blocked_mask, dst, ext)
 }
 
 #[cold]

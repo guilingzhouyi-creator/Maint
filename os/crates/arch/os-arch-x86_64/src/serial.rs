@@ -99,12 +99,23 @@ impl Uart16550 {
     }
 
     pub fn write_byte(&self, byte: u8) {
-        for _ in 0..8192 {
+        for _ in 0..131_072 {
             if (self.inb(5) & 0x20) != 0 {
                 break;
             }
+            core::hint::spin_loop();
         }
         self.outb(0, byte);
+    }
+
+    /// Wait (bounded) until both TX holding and shift registers are empty (`LSR.TEMT = 1`).
+    pub fn flush_tx(&self) {
+        for _ in 0..131_072 {
+            if (self.inb(5) & 0x40) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
     }
 
     #[inline(never)]

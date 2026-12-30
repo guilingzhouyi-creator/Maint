@@ -130,7 +130,7 @@ fn setup_state() -> SysdRuntimeState {
     ];
     snap.publish(1, 1, 4200, &entries);
     if let Some(view) = snap.read_consistent() {
-        state.proc_snapshot = view;
+        state.proc_snapshot = view.into();
     }
     state
 }

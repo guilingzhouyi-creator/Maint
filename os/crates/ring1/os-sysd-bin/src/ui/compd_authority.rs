@@ -6,12 +6,19 @@ use os_abi::client_mailbox::{
 };
 use os_abi::compositor_abi::{CompositorZTier, ConsoleShmPortalHeader};
 use os_abi::daemon_portal::{COMPD_OP_HIT_TEST, COMPD_OP_SET_SHELL_LAYER};
+use os_abi::diag_site::{
+    DiagSiteId, FocusSwitchReason, MenuSyncSource, PointerClickOutcome, TelemetryOriginId,
+    UiHitTargetKind, pack_pointer_click_code,
+};
 use os_abi::display_abi::DirtyRect;
+use os_abi::ports::LogSeverity;
 use os_abi::syscall_abi::pack_dirty_rect_u64;
+use os_abi::trace_log::TraceEventKind;
 use os_svc_compositor::LayerHitResult;
 use os_user_rt::Ring1PortalView;
 
 use crate::SysdRuntimeState;
+use crate::storage::trace_sink::{trace_meta, trace_origin_site, trace_pid_code, trace_u64_pair};
 
 impl SysdRuntimeState {
     /// Authoritative Z-order topmost spatial hit-test (`T7/T8` modal -> `COMPD` -> local fallback).
@@ -83,6 +90,46 @@ impl SysdRuntimeState {
         (!open && !rect.is_empty()).then_some(rect)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn emit_pointer_click_trace(
+        &mut self,
+        hit: &LayerHitResult,
+        target: UiHitTargetKind,
+        outcome: PointerClickOutcome,
+        px: u16,
+        py: u16,
+        blocked: bool,
+    ) -> u32 {
+        let slot = self
+            .session
+            .find_client_by_pid(hit.owner_pid)
+            .map_or(0u8, |c| c.slot_idx as u8);
+        let site = if blocked {
+            DiagSiteId::R1PointerClickBlockedModal
+        } else {
+            DiagSiteId::R1PointerClickHit
+        };
+        self.emit_trace_with_site(
+            trace_meta(
+                TraceEventKind::PointerClickHit,
+                if blocked {
+                    LogSeverity::Warn
+                } else {
+                    LogSeverity::Info
+                },
+                slot,
+            ),
+            trace_pid_code(
+                hit.owner_pid,
+                pack_pointer_click_code(hit.z_tier as u8, target),
+            ),
+            trace_u64_pair(u32::from(px) | (u32::from(py) << 16), outcome as u32),
+            u64::from(hit.owner_gen),
+            trace_origin_site(TelemetryOriginId::SvcCompd, site),
+        )
+    }
+
     /// Unified Z-order pointer click arbitration: `T7/T8` modal exclusive -> `T5/T4/T3` system shell
     /// -> clicking an app window outside an open `SystemPopup` dismisses popup + restores damage.
     #[cold]
@@ -96,9 +143,22 @@ impl SysdRuntimeState {
     ) -> Option<LayerHitResult> {
         let hit = self.hit_test_pointer_topmost(px, py)?;
         if hit.z_tier.is_trusted_tcb_tier() {
+            let _ = self.emit_pointer_click_trace(
+                &hit,
+                UiHitTargetKind::TrustedModal,
+                PointerClickOutcome::ModalBlocked,
+                px,
+                py,
+                true,
+            );
             return Some(hit);
         }
-        let mut exposed = None;
+        let mut target = if hit.z_tier.is_app_tier() {
+            UiHitTargetKind::AppWindow
+        } else {
+            UiHitTargetKind::DesktopBackdrop
+        };
+        let mut dismiss_menu = false;
         let mut focus_target: Option<(u16, u16)> = None;
         if hit.z_tier.is_system_shell_tier() {
             if hit.z_tier == CompositorZTier::SystemBarDock && self.session.desktop.active {
@@ -106,25 +166,65 @@ impl SysdRuntimeState {
                 let s = lay.scale_factor.clamp(1, 2);
                 let br = lay.bottom_bar_rect;
                 let bw = 108u16.saturating_mul(s);
-                let tw =
-                    bw.saturating_add(u16::from(self.session.active_console().is_some()) * 150 * s);
+                let has_term = self.session.active_console().is_some();
+                let gap = u16::from(has_term) * 10 * s;
+                let pw = u16::from(has_term) * 140 * s;
+                let tw = bw.saturating_add(gap).saturating_add(pw);
                 let bx = br.x.saturating_add(if br.width <= 640 {
                     8 * s
                 } else {
                     br.width.saturating_sub(tw) / 2
                 });
                 if px >= bx && px < bx.saturating_add(bw) {
-                    self.handle_global_hotkey(portal, hdr, os_abi::constants::HOTKEY_ID_QUICK_MENU);
+                    let click_seq = self.emit_pointer_click_trace(
+                        &hit,
+                        UiHitTargetKind::GateOSBadge,
+                        PointerClickOutcome::MenuToggled,
+                        px,
+                        py,
+                        false,
+                    );
+                    let _ = self.set_quick_menu_open(
+                        portal,
+                        hdr,
+                        !self.session.quick_menu_open,
+                        MenuSyncSource::PointerBadgeClick,
+                        click_seq,
+                        true,
+                    );
                     return Some(hit);
                 }
+                if has_term
+                    && px >= bx.saturating_add(bw).saturating_add(gap)
+                    && px < bx.saturating_add(tw)
+                {
+                    target = UiHitTargetKind::TerminalPill;
+                }
+                if self.session.quick_menu_open {
+                    dismiss_menu = true;
+                }
+            } else if hit.z_tier == CompositorZTier::SystemPopup && self.session.desktop.active {
+                let lay = self.current_layout(hdr);
+                let mr = lay.quick_menu_rect;
+                let pad = 8 * lay.scale_factor.clamp(1, 2);
+                let row_h = mr.height.saturating_sub(pad * 2) / 3;
+                let idx = py
+                    .saturating_sub(mr.y.saturating_add(pad))
+                    .checked_div(row_h)
+                    .unwrap_or(3);
+                target = match idx {
+                    0 => UiHitTargetKind::QuickMenuItem0,
+                    1 => UiHitTargetKind::QuickMenuItem1,
+                    2 => UiHitTargetKind::QuickMenuItem2,
+                    _ => UiHitTargetKind::DesktopBackdrop,
+                };
             }
             if self.session.desktop.active && self.session.focused_pid != self.session.desktop.pid {
                 focus_target = Some((self.session.desktop.slot_idx, self.session.desktop.pid));
             }
         } else {
             if self.session.quick_menu_open {
-                self.session.quick_menu_open = false;
-                exposed = self.sync_quick_menu_layer(portal, hdr, false);
+                dismiss_menu = true;
             }
             if hit.z_tier.is_app_tier()
                 && let Some(c) = self.session.find_client_by_pid(hit.owner_pid)
@@ -138,6 +238,26 @@ impl SysdRuntimeState {
                 focus_target = Some((self.session.desktop.slot_idx, self.session.desktop.pid));
             }
         }
+        let outcome = if dismiss_menu {
+            PointerClickOutcome::MenuDismissed
+        } else if focus_target.is_some_and(|(_, pid)| pid != self.session.focused_pid) {
+            PointerClickOutcome::FocusSwitched
+        } else {
+            PointerClickOutcome::FocusKept
+        };
+        let click_seq = self.emit_pointer_click_trace(&hit, target, outcome, px, py, false);
+        let exposed = if dismiss_menu {
+            self.set_quick_menu_open(
+                portal,
+                hdr,
+                false,
+                MenuSyncSource::OutsideClickDismiss,
+                click_seq,
+                false,
+            )
+        } else {
+            None
+        };
         if let Some((slot, pid)) = focus_target {
             self.apply_single_focus(
                 portal,
@@ -147,6 +267,8 @@ impl SysdRuntimeState {
                 MAILBOX_EVENT_FOCUS_CHANGED | MAILBOX_EVENT_CONFIG_SYNC,
                 exposed,
                 true,
+                FocusSwitchReason::PointerClick,
+                click_seq,
             );
         } else if exposed.is_some() {
             self.sync_desktop_and_mirror(
