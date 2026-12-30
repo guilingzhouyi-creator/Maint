@@ -8,8 +8,9 @@
 
 ### 新增
 
-- 通过原生 MCP 在 Linux 上探测伴生服务并受控执行启停命令。批量网络环境改为单次遍历，组件日志使用纳秒格式的 UTC 时间，尾读限量并脱敏。
-- 注册使用 `start_command`，暂停到期字段使用 `expiresAt`。手动同步需要就绪信号。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)。
+- 通过原生 MCP 在 Linux 上探测伴生服务并受控执行启停命令。批量网络环境改为单次遍历（同步与停止仅解析引用到的栈 ID），组件日志使用纳秒格式的 UTC 时间，尾读限量并脱敏。
+- Linux 监听探测兼容双栈与 IPv4 映射的 IPv6 地址，剥离 `/proc/<pid>/exe` 末尾的 ` (deleted)` 后缀，并在非 `detached` 命令失败时采集有界脱敏 `stderr` 尾部。已禁用服务与空 `stop_command` 不受缺失网络栈阻断。
+- 注册使用 `start_command`，暂停到期字段使用 `expiresAt`，`heartbeat_file.max_age_sec` 严格校验为 `5..=3600`。手动同步需要就绪信号。`tools/list` 输出紧凑 `CompanionSpec` 摘要（守住 36 KiB 预算），调用期仍按完整闭对象校验字段。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)。
 
 ## [5.5.0] - 2026-12-30
 
