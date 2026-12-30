@@ -24,6 +24,7 @@ use os_abi::constants::{
     CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_ANIM_STATE_OFF, KERN_CONSOLE_SHM_CATALOG_OFF,
     KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
     KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
+    KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS, KERN_CONSOLE_SHM_HW_INVENTORY_OFF,
     KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES,
     KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_NOTIFY_RING_OFF,
     KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
@@ -35,8 +36,7 @@ use os_abi::constants::{
 #[cfg(feature = "ring1-broker")]
 use os_abi::constants::{
     KERN_CONSOLE_SHM_DIAG_RING_OFF, KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES,
-    KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF, KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
-    KERN_CONSOLE_SHM_HW_INVENTORY_OFF, KERN_CONSOLE_SHM_MEM_MONITOR_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+    KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF, KERN_CONSOLE_SHM_MEM_MONITOR_OFF, KERN_CONSOLE_SHM_PEER_OFF,
     KERN_CONSOLE_SHM_PROC_TABLE_EXT_OFF, KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF,
     KERN_CONSOLE_SHM_SURFACE_LEASES_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     KERN_CONSOLE_SHM_UPCALL_SLOTS, KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES,
@@ -47,7 +47,6 @@ use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatus;
 #[cfg(feature = "ring1-broker")]
 use os_abi::firmware_abi::KernelFirmwareSnapshot;
-#[cfg(feature = "ring1-broker")]
 use os_abi::hw_inventory_snapshot::HardwareInventorySnapshot;
 use os_abi::input_abi::KeyEvent;
 #[cfg(feature = "ring1-broker")]
@@ -74,9 +73,10 @@ use os_abi::upcall_abi::KernelUpcallEvent;
 pub use crate::portal_views::{DaemonPortalClientView, Ring1PortalView};
 pub use crate::portal_views::{DaemonPortalServerView, Ring2PortalView};
 
-/// Isolated `SystemDaemon` (`LOGD`/`STORAGED`/`COMPD`) 4-page headless portal projection.
+/// Isolated `SystemDaemon` (`LOGD`/`STORAGED`/`COMPD`/`DEVMGRD`/`FONTD`) 4-page headless portal projection.
 pub struct DaemonServerRegions<'a> {
     pub fast_status: &'a KernelFastStatus,
+    pub hw_inventory: &'a HardwareInventorySnapshot<KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS>,
     pub call: &'a DaemonCallFrame,
     pub reply: &'a mut DaemonReplyFrame,
     pub payload: &'a mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
@@ -397,6 +397,10 @@ impl PortalInner {
                 PortalMode::DaemonServer => ProjectedPortal::DaemonServer(DaemonServerRegions {
                     fast_status: &*((base + KERN_CONSOLE_SHM_FAST_STATUS_OFF)
                         as *const KernelFastStatus),
+                    hw_inventory: &*((base + KERN_CONSOLE_SHM_HW_INVENTORY_OFF)
+                        as *const HardwareInventorySnapshot<
+                            KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
+                        >),
                     call: &*((base + KERN_DAEMON_PORTAL_CALL_OFF) as *const DaemonCallFrame),
                     reply: &mut *((base + KERN_DAEMON_PORTAL_REPLY_OFF) as *mut DaemonReplyFrame),
                     payload: &mut *((base + KERN_DAEMON_PORTAL_PAYLOAD_OFF)

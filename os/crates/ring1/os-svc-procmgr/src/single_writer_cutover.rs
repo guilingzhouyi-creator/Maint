@@ -28,6 +28,10 @@ pub const REVOKE_MASK_STORAGED: u8 =
     REVOKE_BIT_CAP | REVOKE_BIT_CHANNEL | REVOKE_BIT_MAPPING | REVOKE_BIT_DEVICE;
 /// Required revocation confirmation bitmask for `COMPD.ELF` (cap + channel + surface mapping).
 pub const REVOKE_MASK_COMPD: u8 = REVOKE_BIT_CAP | REVOKE_BIT_CHANNEL | REVOKE_BIT_MAPPING;
+/// Required revocation confirmation bitmask for `DEVMGRD.ELF` (device tree cap + channel).
+pub const REVOKE_MASK_DEVMGRD: u8 = REVOKE_BIT_CAP | REVOKE_BIT_CHANNEL;
+/// Required revocation confirmation bitmask for `FONTD.ELF` (read-only asset cap + channel).
+pub const REVOKE_MASK_FONTD: u8 = REVOKE_BIT_CAP | REVOKE_BIT_CHANNEL;
 
 /// Target isolated Ring 1 service daemon kind governed by [`SingleWriterCutoverFsm`].
 #[repr(u8)]
@@ -36,6 +40,8 @@ pub enum CutoverServiceKind {
     Logd = 1,
     Storaged = 2,
     Compd = 3,
+    Devmgrd = 4,
+    Fontd = 5,
 }
 
 impl CutoverServiceKind {
@@ -46,6 +52,8 @@ impl CutoverServiceKind {
             Self::Logd => REVOKE_MASK_LOGD,
             Self::Storaged => REVOKE_MASK_STORAGED,
             Self::Compd => REVOKE_MASK_COMPD,
+            Self::Devmgrd => REVOKE_MASK_DEVMGRD,
+            Self::Fontd => REVOKE_MASK_FONTD,
         }
     }
 }

@@ -3,6 +3,7 @@
 pub mod boot_init;
 pub mod client_wake;
 pub mod mem_pressure;
+pub mod modular_daemons_cutover;
 pub mod route_registry;
 pub mod services;
 pub mod session_focus;

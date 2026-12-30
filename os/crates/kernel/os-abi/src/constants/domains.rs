@@ -20,6 +20,7 @@ pub const DOMAIN_USER_PROCMGR: u16 = 16;
 pub const DOMAIN_MEMORY: u16 = 17;
 pub const DOMAIN_SCHED: u16 = 18;
 pub const DOMAIN_LOGD: u16 = 19;
+pub const DOMAIN_FONT: u16 = 20;
 
 /// Canonical typed native operation IDs (`u32`, clustered by domain high byte).
 // Domain 0x01: VFS operations.

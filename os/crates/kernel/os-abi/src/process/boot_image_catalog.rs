@@ -38,6 +38,8 @@ pub const BOOT_IMAGE_ID_STORAGED: u16 = 5;
 pub const BOOT_IMAGE_ID_LOGD: u16 = 6;
 pub const BOOT_IMAGE_ID_COMPD: u16 = 7;
 pub const BOOT_IMAGE_ID_EXPLORER: u16 = 8;
+pub const BOOT_IMAGE_ID_DEVMGRD: u16 = 9;
+pub const BOOT_IMAGE_ID_FONTD: u16 = 10;
 
 /// 80-byte pre-verified immutable segment template (`.rodata` R + `.text` RX shared zero-copy,
 /// `.bss` RW + user stack freshly allocated zeroed per dynamic process instance).

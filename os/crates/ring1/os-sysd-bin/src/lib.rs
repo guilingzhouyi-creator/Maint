@@ -152,6 +152,12 @@ pub struct SysdRuntimeState {
     pub compd_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
     pub compd_req_seq: u32,
     pub compd_digest: [u32; 4],
+    pub devmgrd_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
+    pub devmgrd_req_seq: u32,
+    pub devmgrd_digest: [u32; 4],
+    pub fontd_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
+    pub fontd_req_seq: u32,
+    pub fontd_digest: [u32; 4],
 }
 
 impl Default for SysdRuntimeState {
@@ -294,6 +300,18 @@ impl SysdRuntimeState {
             ),
             compd_req_seq: 0,
             compd_digest: [0; 4],
+            devmgrd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_for(
+                os_svc_procmgr::CutoverServiceKind::Devmgrd,
+                1,
+            ),
+            devmgrd_req_seq: 0,
+            devmgrd_digest: [0; 4],
+            fontd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_for(
+                os_svc_procmgr::CutoverServiceKind::Fontd,
+                1,
+            ),
+            fontd_req_seq: 0,
+            fontd_digest: [0; 4],
         }
     }
 }

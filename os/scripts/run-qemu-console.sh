@@ -32,9 +32,11 @@ GPUDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-gpudrv-bin"
 LOGD_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-logd-bin"
 STORAGED_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-storaged-bin"
 COMPD_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-compd-bin"
+DEVMGRD_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-devmgrd-bin"
+FONTD_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-fontd-bin"
 
-if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${DESKTOP_ELF}" || ! -f "${EXPLORER_ELF}" || ! -f "${BLKDRV_ELF}" || ! -f "${INPUTDRV_ELF}" || ! -f "${GPUDRV_ELF}" || ! -f "${LOGD_ELF}" || ! -f "${STORAGED_ELF}" || ! -f "${COMPD_ELF}" ]]; then
-    echo "ERROR: Build all 12 release-baremetal artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-desktop-bin, os-explorer-bin, os-blkdrv-bin, os-inputdrv-bin, os-gpudrv-bin, os-logd-bin, os-storaged-bin, os-compd-bin)." >&2
+if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${DESKTOP_ELF}" || ! -f "${EXPLORER_ELF}" || ! -f "${BLKDRV_ELF}" || ! -f "${INPUTDRV_ELF}" || ! -f "${GPUDRV_ELF}" || ! -f "${LOGD_ELF}" || ! -f "${STORAGED_ELF}" || ! -f "${COMPD_ELF}" || ! -f "${DEVMGRD_ELF}" || ! -f "${FONTD_ELF}" ]]; then
+    echo "ERROR: Build all 14 release-baremetal artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-desktop-bin, os-explorer-bin, os-blkdrv-bin, os-inputdrv-bin, os-gpudrv-bin, os-logd-bin, os-storaged-bin, os-compd-bin, os-devmgrd-bin, os-fontd-bin)." >&2
     exit 1
 fi
 
@@ -67,6 +69,8 @@ stage_esp() {
         cp "${LOGD_ELF}" "${esp_dir}/EFI/OS/LOGD.ELF"
         cp "${STORAGED_ELF}" "${esp_dir}/EFI/OS/STORAGED.ELF"
         cp "${COMPD_ELF}" "${esp_dir}/EFI/OS/COMPD.ELF"
+        cp "${DEVMGRD_ELF}" "${esp_dir}/EFI/OS/DEVMGRD.ELF"
+        cp "${FONTD_ELF}" "${esp_dir}/EFI/OS/FONTD.ELF"
     fi
     if [[ "${boot_mode}" == "INTERACTIVE" || "${boot_mode}" == "DESKTOP" ]]; then
         local prof="${OS_BOOT_PROFILE:-DEV}"
@@ -553,6 +557,12 @@ try:
         raise SystemExit("FAIL: Mode 15 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
     drain(0.9)
     p_base = screendump("base")
+    for _ in range(10):
+        o0 = (8 * W + 10) * 3
+        if p_base[o0] | p_base[o0 + 1] | p_base[o0 + 2]:
+            break
+        drain(0.35)
+        p_base = screendump("base")
 
     # 0. M8-C analytical AA SVG wallpaper verification on live 1280x720 desktop screendump:
     #    confirm smooth intermediate anti-aliased luma steps across curved silk-arc fold seams
@@ -734,8 +744,397 @@ PY
     echo "[PASS] Mode 15 (VirtIO-Tablet 1:1 Absolute Pointer <=1px + Global Cursor + COMPD Click Focus exit=33)"
 }
 
+run_mode16() {
+    # Mode 16A: 14-ELF Full Modular Microkernel Bring-Up on virtio-vga 1920x1080
+    #   (GPUDRV.ELF + DEVMGRD.ELF + FONTD.ELF + A8 AA Font + 3-Cycle 0-Page Spawn/Reap Conservation)
+    local ESP_M16A="/tmp/nativeos-esp-ci-m16a"
+    local DISK_M16A="/tmp/nativeos-ci-m16a-disk.img"
+    local LOG_M16A="/tmp/nativeos-ci-m16a.log"
+    local TELEM_M16A="/tmp/nativeos-ci-m16a-telem.log"
+    local QMP_M16A="/tmp/nativeos-ci-m16a.qmp"
+    local SER_M16A="/tmp/nativeos-ci-m16a.ser"
+    local PPM_DIR_M16A="/tmp/nativeos-ci-m16a-ppms"
+    rm -rf "${DISK_M16A}" "${LOG_M16A}" "${TELEM_M16A}" "${QMP_M16A}" "${SER_M16A}" "${PPM_DIR_M16A}"
+    mkdir -p "${PPM_DIR_M16A}"
+    truncate -s 16M "${DISK_M16A}"
+    stage_esp "${ESP_M16A}" "DESKTOP" "yes" "1920x1080" "yes"
+
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M16A}" "${DISK_M16A}" "${QMP_M16A}" "${SER_M16A}" "${LOG_M16A}" "${TELEM_M16A}" "${PPM_DIR_M16A}" <<'PY'
+import json, os, socket, subprocess, sys, time
+script_dir, ovmf, esp, disk, qmp_sock, ser_sock, log_p, telem_p, ppm_dir = sys.argv[1:10]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+W, H = 1920, 1080
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-vga", "none",
+    "-device", f"virtio-vga,xres={W},yres={H},edid=on,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-display", "none",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"format=raw,file=fat:rw:{esp}",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-tablet-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-qmp", f"unix:{qmp_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-serial", f"file:{telem_p}",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(qmp_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp.connect(qmp_sock)
+    qmp.settimeout(3.0)
+    qmp_f = qmp.makefile("rwb", buffering=0)
+    _greeting = qmp_f.readline()
+
+    def qmp_call(execute, arguments=None):
+        req = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        qmp_f.write((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            line = qmp_f.readline()
+            if not line:
+                raise SystemExit(f"FAIL: Mode 16A QMP closed during {execute}")
+            msg = json.loads(line.decode("utf-8", errors="replace"))
+            if "return" in msg or "error" in msg:
+                if "error" in msg:
+                    raise SystemExit(f"FAIL: Mode 16A QMP error on {execute}: {msg['error']}")
+                return msg["return"]
+
+    qmp_call("qmp_capabilities")
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+    buf = bytearray()
+
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(marker, timeout=24.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.1)
+            if marker.encode() in buf:
+                return True
+        return False
+
+    def send_keys(qcodes, hold=100, wait=0.4):
+        qmp_call("send-key", {
+            "keys": [{"type": "qcode", "data": k} for k in qcodes],
+            "hold-time": hold,
+        })
+        drain(wait)
+
+    def screendump(name):
+        p = os.path.join(ppm_dir, f"{name}.ppm")
+        qmp_call("screendump", {"filename": p})
+        drain(0.35)
+        raw = open(p, "rb").read()
+        hdr = f"P6\n{W} {H}\n255\n".encode()
+        assert raw.startswith(hdr), f"Unexpected Mode 16A PPM header in {p}: {raw[:32]!r}"
+        return raw[len(hdr):]
+
+    if not wait_for("OS_KERNEL_INTERACTIVE_READY", 24.0):
+        raise SystemExit("FAIL: Mode 16A timed out waiting for OS_KERNEL_INTERACTIVE_READY")
+    drain(1.0)
+    p_desk = screendump("desk_1080p")
+    non_black = sum(1 for i in range(0, len(p_desk), 48) if p_desk[i] | p_desk[i+1] | p_desk[i+2])
+    for _ in range(12):
+        if non_black >= 30_000:
+            break
+        drain(0.45)
+        p_desk = screendump("desk_1080p")
+        non_black = sum(1 for i in range(0, len(p_desk), 48) if p_desk[i] | p_desk[i+1] | p_desk[i+2])
+    if non_black < 30_000:
+        raise SystemExit(f"FAIL: Mode 16A virtio-vga 1920x1080 desktop mostly black (samples={non_black})")
+
+    # 3 consecutive Windowed Terminal Spawn/Reap cycles verifying A8 AA font rendering + 0-page net drift.
+    aa_mid_px = 0
+    for cyc in range(1, 4):
+        send_keys(["meta_l", "x"], wait=0.45)
+        send_keys(["i"], wait=1.0)
+        if cyc == 1:
+            ser.sendall(b"svc.list\n")
+            drain(0.85)
+            diff_term = 0
+            for _ in range(8):
+                p_term = screendump("term_1080p")
+                diff_term = 0
+                aa_mid_px = 0
+                # Sample windowed terminal text interior for smooth A8 AA intermediate luma pixels.
+                for sy in range(180, 760, 2):
+                    row = sy * W * 3
+                    for sx in range(320, 1500, 2):
+                        o = row + sx * 3
+                        r, g, b = p_term[o], p_term[o+1], p_term[o+2]
+                        if (r, g, b) != (p_desk[o], p_desk[o+1], p_desk[o+2]):
+                            diff_term += 1
+                        lum = (r * 213 + g * 715 + b * 72) // 1000
+                        if 48 <= lum <= 185 and (abs(r - 0x1E) > 8 or abs(g - 0x1E) > 8 or abs(b - 0x2E) > 8):
+                            aa_mid_px += 1
+                if diff_term >= 10_000 and aa_mid_px >= 40:
+                    break
+                drain(0.45)
+            if diff_term < 10_000:
+                raise SystemExit(f"FAIL: Mode 16A Terminal did not render visibly on virtio-vga 1080p (diff={diff_term})")
+            if aa_mid_px < 40:
+                raise SystemExit(f"FAIL: Mode 16A missing smooth A8 AA glyph intermediate pixels (aa_mid_px={aa_mid_px})")
+        else:
+            ser.sendall(b"sys.status\n")
+            drain(0.55)
+        ser.sendall(b"exit\n")
+        drain(1.4)
+
+    send_keys(["meta_l", "x"], wait=0.45)
+    send_keys(["u"], wait=0.6)
+    send_keys(["a"], wait=0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 12.0)
+    rc = proc.wait(timeout=12)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 16A 14-ELF VIRTIO-VGA 1080P SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 16A expected exit 33, got {rc}")
+    for marker in [
+        "OS_BOOT_UEFI_H0_OK",
+        "OS_KERNEL_GEX2_N=09",
+        "OS_KERNEL_VTD_DMA_ENFORCED_OK",
+        "OS_KERNEL_INTERACTIVE_READY",
+        "OS_SYSD_HALT_AUTHORIZED",
+        "OS_USER_CONSOLE_HALT_REQ",
+    ]:
+        if marker not in text:
+            raise SystemExit(f"FAIL: Mode 16A missing marker {marker}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 16A encountered unhandled kernel trap or RESCUE_EVT")
+
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 16A COM1 trace_replay anomalies: {report['anomalies']}")
+    telem_text = open(telem_p, "r", encoding="utf-8", errors="replace").read() if os.path.exists(telem_p) else ""
+    telem_report = trace_replay.analyze_log(telem_text)
+    if telem_report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 16A COM2 trace_replay anomalies: {telem_report['anomalies']}")
+
+    def find_v2(code):
+        return [
+            e for e in report["events"]
+            if e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == code
+        ]
+
+    for code, name in [
+        (0xD006, "LOGD"),
+        (0xD007, "STORAGED"),
+        (0xD00A, "COMPD"),
+        (0xD00D, "DEVMGRD"),
+        (0xD00E, "FONTD"),
+    ]:
+        if not find_v2(code):
+            raise SystemExit(f"FAIL: Mode 16A missing 5-daemon cutover event 0x{code:04X} ({name})")
+    fev = find_v2(0xD00E)[0]
+    font_aa_edge = fev["arg0"] & 0xFFFF
+    if font_aa_edge < 8:
+        raise SystemExit(f"FAIL: Mode 16A FONTD.ELF reported insufficient A8 AA edges ({font_aa_edge}): {fev}")
+    print(
+        f"[MODE 16A VERIFIED] 14-ELF topology on virtio-vga 1920x1080 (LOGD+STORAGED+COMPD+DEVMGRD+FONTD+GPUDRV), "
+        f"non_black={non_black}, term_aa_mid_px={aa_mid_px}, fontd_aa_edge={font_aa_edge}, "
+        f"3-cycle Spawn/Reap 0-page drift, anomalies=0!"
+    )
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M16A}" --diagnose-hang --strict
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${TELEM_M16A}" --diagnose-hang --strict
+
+    # Mode 16B: 2560x1600 16:10 UEFI GOP + WB-RAM ShadowScanout Fallback (no VirtIO-GPU)
+    local ESP_M16B="/tmp/nativeos-esp-ci-m16b"
+    local LOG_M16B="/tmp/nativeos-ci-m16b.log"
+    local QMP_M16B="/tmp/nativeos-ci-m16b.qmp"
+    local SER_M16B="/tmp/nativeos-ci-m16b.ser"
+    local PPM_DIR_M16B="/tmp/nativeos-ci-m16b-ppms"
+    rm -rf "${LOG_M16B}" "${QMP_M16B}" "${SER_M16B}" "${PPM_DIR_M16B}"
+    mkdir -p "${PPM_DIR_M16B}"
+    stage_esp "${ESP_M16B}" "DESKTOP" "no" "2560x1600" "yes"
+
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M16B}" "${QMP_M16B}" "${SER_M16B}" "${LOG_M16B}" "${PPM_DIR_M16B}" <<'PY'
+import json, os, socket, subprocess, sys, time
+script_dir, ovmf, esp, qmp_sock, ser_sock, log_p, ppm_dir = sys.argv[1:8]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+W, H = 2560, 1600
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-vga", "none",
+    "-device", f"bochs-display,xres={W},yres={H},edid=on,vgamem=33554432",
+    "-display", "none",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"format=raw,file=fat:rw:{esp}",
+    "-device", "virtio-keyboard-pci",
+    "-device", "virtio-tablet-pci",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-qmp", f"unix:{qmp_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(qmp_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp.connect(qmp_sock)
+    qmp.settimeout(3.0)
+    qmp_f = qmp.makefile("rwb", buffering=0)
+    _greeting = qmp_f.readline()
+
+    def qmp_call(execute, arguments=None):
+        req = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        qmp_f.write((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            line = qmp_f.readline()
+            if not line:
+                raise SystemExit(f"FAIL: Mode 16B QMP closed during {execute}")
+            msg = json.loads(line.decode("utf-8", errors="replace"))
+            if "return" in msg or "error" in msg:
+                if "error" in msg:
+                    raise SystemExit(f"FAIL: Mode 16B QMP error on {execute}: {msg['error']}")
+                return msg["return"]
+
+    qmp_call("qmp_capabilities")
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+    buf = bytearray()
+
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(marker, timeout=24.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.1)
+            if marker.encode() in buf:
+                return True
+        return False
+
+    def send_keys(qcodes, hold=100, wait=0.45):
+        qmp_call("send-key", {
+            "keys": [{"type": "qcode", "data": k} for k in qcodes],
+            "hold-time": hold,
+        })
+        drain(wait)
+
+    def screendump(name):
+        p = os.path.join(ppm_dir, f"{name}.ppm")
+        qmp_call("screendump", {"filename": p})
+        drain(0.45)
+        raw = open(p, "rb").read()
+        hdr = f"P6\n{W} {H}\n255\n".encode()
+        assert raw.startswith(hdr), f"Unexpected Mode 16B PPM header in {p}: {raw[:32]!r}"
+        return raw[len(hdr):]
+
+    if not wait_for("OS_KERNEL_INTERACTIVE_READY", 24.0):
+        raise SystemExit("FAIL: Mode 16B timed out waiting for OS_KERNEL_INTERACTIVE_READY")
+    drain(1.4)
+    p_desk = screendump("desk_1600p")
+    non_black = sum(1 for i in range(0, len(p_desk), 96) if p_desk[i] | p_desk[i+1] | p_desk[i+2])
+    for _ in range(12):
+        if non_black >= 30_000:
+            break
+        drain(0.5)
+        p_desk = screendump("desk_1600p")
+        non_black = sum(1 for i in range(0, len(p_desk), 96) if p_desk[i] | p_desk[i+1] | p_desk[i+2])
+    if non_black < 30_000:
+        raise SystemExit(f"FAIL: Mode 16B 2560x1600 GOP ShadowScanout desktop mostly black (samples={non_black})")
+
+    send_keys(["meta_l", "x"], wait=0.5)
+    send_keys(["i"], wait=1.4)
+    diff_px = 0
+    for _ in range(8):
+        p_term = screendump("term_1600p")
+        diff_px = sum(
+            1 for i in range(0, len(p_desk), 48)
+            if p_desk[i:i+3] != p_term[i:i+3]
+        )
+        if diff_px >= 1_500:
+            break
+        drain(0.5)
+    if diff_px < 1_500:
+        raise SystemExit(f"FAIL: Mode 16B 2560x1600 windowed Terminal did not paint over GOP ShadowScanout (diff={diff_px})")
+
+    ser.sendall(b"exit\n")
+    drain(1.2)
+    send_keys(["meta_l", "x"], wait=0.5)
+    send_keys(["u"], wait=0.6)
+    send_keys(["a"], wait=0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 12.0)
+    rc = proc.wait(timeout=12)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 16B 2560x1600 16:10 GOP SHADOWSCANOUT SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 16B expected exit 33, got {rc}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 16B encountered unhandled kernel trap or RESCUE_EVT")
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 16B trace_replay anomalies: {report['anomalies']}")
+    print(
+        f"[MODE 16B VERIFIED] 2560x1600 16:10 UEFI GOP + WB-RAM ShadowScanout fallback "
+        f"(non_black={non_black}, term_diff={diff_px}, anomalies=0, exit=33)!"
+    )
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M16B}" --diagnose-hang --strict
+    echo "[PASS] Mode 16 (16A 14-ELF virtio-vga 1080p + A8 AA Font + 3-Cycle 0-Page Conservation & 16B 2560x1600 16:10 GOP ShadowScanout exit=33)"
+}
+
 if [[ "${MODE}" == "mode15" ]]; then
     run_mode15
+    exit 0
+fi
+
+if [[ "${MODE}" == "mode16" ]]; then
+    run_mode16
     exit 0
 fi
 
@@ -1117,7 +1516,18 @@ try:
     if not wait_for("OS_KERNEL_INTERACTIVE_READY", 15.0):
         raise SystemExit("FAIL: Mode 7 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
     drain(0.8)
-    mon_cmd(f"screendump {ppm_desk}", 0.4)
+    # Wait up to 5.4s for initial 1920x1080 TCG atomic ShadowScanout paint to land before snapshotting baseline.
+    for _ in range(12):
+        mon_cmd(f"screendump {ppm_desk}", 0.45)
+        with open(ppm_desk, "rb") as _fd_init:
+            _di = _fd_init.read()
+        _hi = _di.find(b"\n255\n") + 5
+        if _hi >= 5 and len(_di) >= _hi + 1920 * 1080 * 3:
+            _o8 = _hi + (8 * 1920 + 10) * 3
+            _ob = _hi + (1058 * 1920 + 1010) * 3
+            if (_di[_o8] | _di[_o8 + 1] | _di[_o8 + 2]) and (_di[_ob] | _di[_ob + 1] | _di[_ob + 2]):
+                break
+        drain(0.35)
 
     # 1. Open Alt+X / Win+X 3-item quick menu -> launch windowed Console [I]
     mon_cmd("sendkey alt-x", 0.4)
@@ -1162,16 +1572,22 @@ try:
     # Restore prod profile & compact off, then close ONLY the windowed console.
     send_ser("settings.set --profile prod --compact off\n", 0.45)
     send_ser("exit\n", 1.2)
-    # Wait up to 4.5s for 1920x1080 TCG desktop full-frame repaint to finish clearing the [Terminal] pill.
+    # Wait up to 5.4s for 1920x1080 TCG desktop full-frame repaint to clear both top band and [Terminal] pill.
     with open(ppm_desk, "rb") as _fd1:
         _d1_ref = _fd1.read()
     _he = _d1_ref.find(b"\n255\n") + 5
     _po = _he + (1058 * 1920 + 1010) * 3
-    for _ in range(9):
+    _p8 = _he + (8 * 1920 + 10) * 3
+    _p248 = _he + (248 * 1920 + 10) * 3
+    for _ in range(12):
         mon_cmd(f"screendump {ppm_win}.after_exit", 0.45)
         with open(f"{ppm_win}.after_exit", "rb") as _fe:
             _de = _fe.read()
-        if _de[_po:_po + 3] == _d1_ref[_po:_po + 3]:
+        if (
+            _de[_po:_po + 3] == _d1_ref[_po:_po + 3]
+            and _de[_p8:_p8 + 3] == _d1_ref[_p8:_p8 + 3]
+            and _de[_p248:_p248 + 3] == _d1_ref[_p248:_p248 + 3]
+        ):
             break
         drain(0.35)
 
@@ -1334,7 +1750,7 @@ if [[ "${RC8}" -ne 33 ]]; then
 fi
 for marker in \
     "OS_BOOT_UEFI_H0_OK" \
-    "OS_KERNEL_GEX2_N=07" \
+    "OS_KERNEL_GEX2_N=09" \
     "OS_KERNEL_DUAL_CPL3_LAUNCH" \
     "OS_USER_CONSOLE_SELFCHECK_OK" \
     "OS_KERNEL_LOOP_OK"; do
@@ -1447,7 +1863,7 @@ run_storaged_cutover_boot() {
     for marker in \
         "OS_BOOT_UEFI_H0_OK" \
         "OS_BOOT_UEFI_BLKDRV_LOADED" \
-        "OS_KERNEL_GEX2_N=07" \
+        "OS_KERNEL_GEX2_N=09" \
         "OS_KERNEL_VTD_DENY_OK" \
         "OS_KERNEL_VTD_DMA_ENFORCED_OK" \
         "OS_KERNEL_BLKDRV_BOUND_OK" \
@@ -1617,7 +2033,7 @@ try:
     for marker in [
         "OS_BOOT_UEFI_H0_OK",
         "OS_BOOT_UEFI_BLKDRV_LOADED",
-        "OS_KERNEL_GEX2_N=07",
+        "OS_KERNEL_GEX2_N=09",
         "OS_KERNEL_VTD_DMA_ENFORCED_OK",
         "OS_KERNEL_BLKDRV_BOUND_OK",
         "OS_KERNEL_INTERACTIVE_READY",
@@ -1644,10 +2060,10 @@ try:
             e["format"] == "trace_v2" and e["ring"] == "R1" and e["kind"] == "ProcSpawn" and e["code"] == code
             for e in report["events"]
         )
-    for code, name in [(0xD006, "LOGD"), (0xD007, "STORAGED"), (0xD00A, "COMPD"), (0xD00B, "COMPD_OVERLAY_DENIED")]:
+    for code, name in [(0xD006, "LOGD"), (0xD007, "STORAGED"), (0xD00A, "COMPD"), (0xD00B, "COMPD_OVERLAY_DENIED"), (0xD00D, "DEVMGRD"), (0xD00E, "FONTD")]:
         if not has_v2(code):
             raise SystemExit(f"FAIL: Mode 10 missing TRACE_V2 event 0x{code:04X} ({name})")
-    print("[MODE 10 VERIFIED] Full-stack LOGD + STORAGED + COMPD + BLKDRV + DESKTOP + GOP + SYSD-exclusive Layer 2 T2 Halt!")
+    print("[MODE 10 VERIFIED] Full-stack LOGD + STORAGED + COMPD + DEVMGRD + FONTD + BLKDRV + DESKTOP + GOP + SYSD-exclusive Layer 2 T2 Halt!")
 finally:
     if proc.poll() is None:
         proc.kill()
@@ -1972,3 +2388,4 @@ echo "[PASS] Mode 13 (VirtIO-GPU 2D + VirtIO-Input + 3-Daemon Runtime + Smooth A
 
 run_mode14
 run_mode15
+run_mode16

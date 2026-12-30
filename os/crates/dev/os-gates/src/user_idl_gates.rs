@@ -82,6 +82,8 @@ fn check_user_alloc_isolation(
                             | "os-storaged-bin"
                             | "os-logd-bin"
                             | "os-compd-bin"
+                            | "os-devmgrd-bin"
+                            | "os-fontd-bin"
                             | "os-blkdrv-bin"
                             | "os-inputdrv-bin"
                             | "os-gpudrv-bin"

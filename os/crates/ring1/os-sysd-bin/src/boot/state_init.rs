@@ -98,6 +98,12 @@ impl SysdRuntimeState {
         compd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
         compd_req_seq: 0,
         compd_digest: [0; 4],
+        devmgrd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
+        devmgrd_req_seq: 0,
+        devmgrd_digest: [0; 4],
+        fontd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
+        fontd_req_seq: 0,
+        fontd_digest: [0; 4],
     };
 
     /// Record a Ring 1 causal DAG node and mark the vault dirty for async flush.
@@ -288,6 +294,16 @@ impl SysdRuntimeState {
                 &mut self.compd_cutover,
                 os_svc_procmgr::CutoverServiceKind::Compd,
                 os_svc_procmgr::REVOKE_MASK_COMPD,
+            ),
+            (
+                &mut self.devmgrd_cutover,
+                os_svc_procmgr::CutoverServiceKind::Devmgrd,
+                os_svc_procmgr::REVOKE_MASK_DEVMGRD,
+            ),
+            (
+                &mut self.fontd_cutover,
+                os_svc_procmgr::CutoverServiceKind::Fontd,
+                os_svc_procmgr::REVOKE_MASK_FONTD,
             ),
         ] {
             fsm.service_kind = kind as u8;

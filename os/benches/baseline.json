@@ -184,6 +184,8 @@
     {"name": "os-gpudrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin", "maxBytes": 20480, "recordedBytes": 6368},
     {"name": "os-storaged-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-storaged-bin", "maxBytes": 63488, "recordedBytes": 33120},
     {"name": "os-logd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-logd-bin", "maxBytes": 40960, "recordedBytes": 12640},
-    {"name": "os-compd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-compd-bin", "maxBytes": 40960, "recordedBytes": 16736}
+    {"name": "os-compd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-compd-bin", "maxBytes": 40960, "recordedBytes": 16736},
+    {"name": "os-devmgrd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-devmgrd-bin", "maxBytes": 28672, "recordedBytes": 12640},
+    {"name": "os-fontd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-fontd-bin", "maxBytes": 32768, "recordedBytes": 12640}
   ]
 }

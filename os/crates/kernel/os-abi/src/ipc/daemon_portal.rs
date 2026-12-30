@@ -22,6 +22,8 @@ pub const ABI_DAEMON_PORTAL_MAGIC: u32 = u32::from_le_bytes(*b"GDM1");
 pub const DAEMON_SERVICE_LOGD: u8 = 1;
 pub const DAEMON_SERVICE_STORAGED: u8 = 2;
 pub const DAEMON_SERVICE_COMPD: u8 = 3;
+pub const DAEMON_SERVICE_DEVMGRD: u8 = 4;
+pub const DAEMON_SERVICE_FONTD: u8 = 5;
 
 /// Common single-writer cutover & liveness opcodes shared by all Ring 1 daemons.
 pub const DAEMON_OP_PING: u16 = 0x0001;
@@ -67,6 +69,16 @@ pub const COMPD_OP_MOVE_CURSOR: u16 = 0x0309;
 pub const COMPD_OP_SET_REFRESH_HZ: u16 = 0x030A;
 pub const COMPD_OP_SET_SHELL_LAYER: u16 = 0x030B;
 pub const COMPD_OP_HIT_TEST: u16 = 0x030C;
+
+/// Typed `DEVMGRD.ELF` (`svc.devmgr`) service opcodes (`service_kind == DAEMON_SERVICE_DEVMGRD`).
+pub const DEVMGRD_OP_SYNC_INVENTORY: u16 = 0x0401;
+pub const DEVMGRD_OP_RECORD_DRV_HEALTH: u16 = 0x0402;
+pub const DEVMGRD_OP_QUERY_DIGEST: u16 = 0x0403;
+
+/// Typed `FONTD.ELF` (`svc.font`) read-only A8 glyph & optical icon mask service opcodes.
+pub const FONTD_OP_BAKE_GLYPH_A8: u16 = 0x0501;
+pub const FONTD_OP_BAKE_ICON_A8: u16 = 0x0502;
+pub const FONTD_OP_QUERY_DIGEST: u16 = 0x0503;
 
 /// Exact wire size of one full 64 B `SurfaceLease` record inside Page 3 (`8 x 64 B = 512 B`).
 pub const SURFACE_LEASE_WIRE_BYTES: usize = 64;
