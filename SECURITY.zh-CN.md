@@ -2,7 +2,7 @@
 
 > [English](SECURITY.md) · [简体中文](SECURITY.zh-CN.md) · [文档中心](docs/README.zh-CN.md) · [参与贡献](CONTRIBUTING.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 
 ## 架构安全信任边界
 

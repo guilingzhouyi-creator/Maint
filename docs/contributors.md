@@ -2,7 +2,7 @@
 
 > [English](contributors.md) · [简体中文](contributors.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md) · [Subsystems](subsystems/README.md) · [Lessons](lessons.md)
 >
-> Last Verified: 2026-12-29 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.5.0`)
 
 - `Maint` welcomes external contributions (subject to [`LICENSE`](../LICENSE), `MITNC-1.0`).
 - Every PR passes a **harm-first static check** before local execution or full behavioral review.

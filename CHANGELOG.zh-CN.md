@@ -6,12 +6,17 @@
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-30
+
 ### 新增
-- 统一 MCP 双端遥测分页，修复突发推送漏读，拆分端点与发现资源。SSE、IPC 与 Webhook 按事件全名精确匹配，旧短名、子串与大小写折叠已移除。
-- 新增只读 MCP 工作流、按权限发现探针、任务帧增量回放和带版本检查的摘要刷新配置。
-- MCP 分页与响应封装直接复用已有 JSON 数据，避免重复复制嵌套内容。
-- 新增只读组合采集 `maint_observe(action=collect)`，支持按动作发现、异步任务、分项状态和精确物理内存字节数。
-- Agent 可通过 `GET /v1/network/traffic/sample` 无损读取带时间的网络计数、预演采样配置并监控探针失败。中央日志保留毫秒以下的事件时间。实时网络计数无效或溢出时返回 503。
+- 统一 MCP 双端遥测分页，修复突发推送漏读，拆分端点与发现资源。SSE、IPC 与 Webhook 按事件全名精确匹配，旧短名、子串与大小写折叠已移除（`#99`、`#100`）。
+- 新增只读 MCP 工作流、按权限发现探针、任务帧增量回放和带版本检查的摘要刷新配置（`#126`）。
+- MCP 分页与响应封装直接复用已有 JSON 数据，避免重复复制嵌套内容（`#126`）。
+- 新增只读组合采集 `maint_observe(action=collect)`，支持按动作发现、异步任务、分项状态和精确物理内存字节数（`#126`）。
+- Agent 可通过 `GET /v1/network/traffic/sample` 无损读取带时间的网络计数、预演采样配置并监控探针失败。中央日志保留毫秒以下的事件时间。实时网络计数无效或溢出时返回 503（`#126`）。
+- `maint-win32` 与 `maint-core`：吸纳 Argus `v0.10.0` 命名管道鉴权、NVML 护栏、Hyper-V 时钟校准与显式 NPU 缺失语义（`#94`）；伴生就绪探测新增无端口检查、脱离启动、`stderr` 尾部采样与 `start_unready` 诊断（`#114`、`#115`）。
+- `maint-dev` 与 `.github/workflows/`：新增四轨道 PR 路由（`host`/`os`/`gov`/`mixed`）、跨区隔离门禁、SHA 锁定 AI 审查回执（`maint.review_receipt.v1`）、顺序合入校验（`mergeStateStatus`、`--match-base`、`--auto`）及双语 Issue/PR 表单（`#105`、`#106`、`#113`、`#118`、`#123`）。
+- `maint-remediate`：新增 `maint.distill.v1` 结构化 JSON 摘要、零适配器护栏（保留既有非空 `sessions-index.jsonl`）以及隔离与提纯报告的逐因 `skippedByReason` 归因（`#135`）。
 
 ### 修复
 - 本地订阅能持续补读积压，回放返回本页实际游标。遥测 SSE 拒绝无效续传序号。Linux 与 Windows 统一限制控制帧大小，写入不完整时断开连接。
@@ -23,13 +28,19 @@
 - 治理账本拒绝更改已占用幂等键的会话、主体或操作。拒绝写入后保留原回执、会话配额与先进先出顺序。
 - MCP 标准输入和 HTTP 的版本错误响应同时返回支持的版本列表和脱敏后的请求版本，按 UTF-8 字符边界截断至最多 64 字节（截断时附加 `...`），并忽略空白值。
 - Windows 文档校验同步拒绝符号链接 `docs/` 根目录，与 Unix 行为一致；`winres_embed.rs` 优先按候选工具顺序而非 `PATH` 目录顺序查找资源编译器。
+- `maint-observe`、`maint-remediate` 与 `maint-win32`：修复 P1–P8 遥测精度、USN 前缀折叠、MCP 摘要、`plan purge` 遵守 `--home` 策略及 `orphanAudit` 中 `PermissionDenied` ACL 分类（`#97`、`#111`、`#112`）。
+- `maint-bus` 与 `maint-dev`：畸形分块 HTTP 请求体严格返回 `400 E_INVALID_REQUEST`；`/v1/streams/*` OpenAPI JSON 响应补齐 `MaintStreamPageReply` 类型并校验正整数 `hours`/`limit`（`400 E_INVALID_PARAM`）；上调 `unit_suite` 读取超时并补齐分阶段诊断；在 `HARM002` 中豁免非路由 `.local` schema URI（`#134`）。
+- `.github/workflows/` 与仓库卫生：同步 PR 语言标签、避免 Issue 分拣相互取消、缩短 `harm-stop` 描述以满足 GitHub 100 字符限制、修复已关闭 PR 关联查询、忽略 Python 字节码并移除已跟踪的 `os/scripts/__pycache__/*.pyc`（`#110`、`#117`、`#118`、`#133`）。
+
+### 性能
+- `maintd-user`：压降启动突发、重复摘要重建与稳态后台 I/O（`#95`）。
+- 优化 Unix Markdown 文档扫描以减少重复 `PathBuf` 分配，将 `usn_watch_prefixes` 归一化移出脏区匹配循环，并清理 `.githooks/pre-commit` 中已过时的 `clean.rs` 正则条目。
 
 ### 变更
-- Open Bus 通过发现清单和 OpenAPI 3.2.1 描述 Maint 自研流式帧与分页。无效游标返回 400。MCP HTTP 使用 POST，原 GET 消费者需迁移至遥测 SSE。内部 Rust 构建函数更名为 `build_open_bus_openapi_json`。
+- Open Bus 通过发现清单和 OpenAPI 3.2.1 描述 Maint 自研流式帧与分页。无效游标返回 400。MCP HTTP 使用 POST，原 GET 消费者需迁移至遥测 SSE。内部 Rust 构建函数更名为 `build_open_bus_openapi_json`。（**破坏性变更**：`#99`、`#100`、`#126`。）
 - Open Bus 新增只读接口 `GET /v1/network/traffic`，汇总非回环接口收发字节数，明确区分平台不支持和采样失败。
 - 新增借用式回放和写入接口（`lookup_ref`、`record_for_session_ref`、`record_ref`），方便调用方复用已有缓冲区。MCP 分发读取协议版本时跳过无关元数据的复制。
-- Linux 开发环境可运行跨平台审查、兼容性与目录一致性检查。原生 Windows 基准执行和发布操作仍依赖 Windows。
-- 优化 Unix Markdown 文档扫描以减少重复 `PathBuf` 分配，将 `usn_watch_prefixes` 归一化移出脏区匹配循环，并清理 `.githooks/pre-commit` 中已过时的 `clean.rs` 正则条目。
+- Linux 开发环境可运行跨平台审查、兼容性与目录一致性检查。原生 Windows 基准执行和发布操作仍依赖 Windows（`#83`）。
 
 ## [5.3.1] - 2026-12-27
 

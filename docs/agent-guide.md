@@ -2,7 +2,7 @@
 
 > [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [Docs Hub](README.md) · [Root `AGENTS.md`](../AGENTS.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.5.0`)
 >
 > Practical playbook for coding agents and stateless MCP (`2026-07-28`) clients working inside **`Maint`**: binary boundaries, accurate 21-crate DAG, safe read-only discovery, and OCap-guarded remediation.
 
@@ -104,4 +104,4 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 | How do split-privilege daemons, MFT FRN, USN, WOF, VHDX, and SIMD work? | [`win32-kernel-internals.md`](win32-kernel-internals.md) |
 | What are exact CLI flags, exit codes, stateless MCP `2026-07-28`, and 22 constraints? | [`agent-telemetry-contract.md`](agent-telemetry-contract.md) |
 | What does `v5.0.0-strict-governance` enforce in `CompatGate`? | [`compat-policy.md`](compat-policy.md) |
-| How are 112-metric 6D Schema v4 benchmarks and `v0.1.0 -> v5.3.1` milestones verified? | [`benchmarking.md`](benchmarking.md) · [`evolution-and-architecture.md`](evolution-and-architecture.md) |
+| How are 112-metric 6D Schema v4 benchmarks and `v0.1.0 -> v5.5.0` milestones verified? | [`benchmarking.md`](benchmarking.md) · [`evolution-and-architecture.md`](evolution-and-architecture.md) |

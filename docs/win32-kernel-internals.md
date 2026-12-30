@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.5.0`)
 >
 > All Windows-specific syscalls and integrity-level boundaries in **`Maint`** live inside `crates/platform/maint-win32`, keeping core business, data, and governance crates cleanly decoupled while binding directly to NT Native APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, `icu.dll`, IP Helper, and AVX2/SSE4.2/SSE2 intrinsics.
 

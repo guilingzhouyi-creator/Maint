@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 >
 > **`Maint`** 的全部平台相关系统调用与完整性级别边界严格收敛于 `crates/platform/maint-win32`，保持核心业务、数据与治理模块纯净解耦，并直连 NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk、`icu.dll`、IP Helper 与 AVX2/SSE4.2/SSE2 内联指令。
 

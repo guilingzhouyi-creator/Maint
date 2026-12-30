@@ -1,8 +1,8 @@
-# 架构与工程演进编年史（`v0.1.0 → v5.3.1`）
+# 架构与工程演进编年史（`v0.1.0 → v5.5.0`）
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 >
 > 记录 `Maint` 如何从早期散落的 PowerShell 维护脚本，演进为零兼容壳、分权隔离、OCap 线性持证治理、自动化存储回收、第三方伴生托管与声明式网络栈、`MCP 2026-07-28` 严格无状态系统内核。
 
@@ -234,6 +234,7 @@ flowchart TB
 | 24 · v4.0.0 治理内核统一与分层工作区 | `v4.0.0` | 将工作区 Crate 重排为 `crates/{core,domain,platform,engine,apps,dev}/`；统一升级 OCap 治理契约至 v4（`SecurityGovernanceProfileV4` `schemaVersion = 4`、`maint.control.gov.*.v4`、`AgentSubprocessDenied`、`numeric_pdp.rs`、`authorize_with_runtime`、`no-spawn-in-non-interactive.yml`）；收口单版本 `MCP 2026-07-28`，清零 `legacy-v1-zstd` 与 `companion_cfg` `dep_*`；上线零分配 DOD 原语与 Rigtorp 影子缓存 `SpscRingCursor`、SSE4.2 硬件 CRC32C、`MAINT_COL1` 列式遥测、`MAINTPK3` 流式归档、`MCB1` 解析缓存、`OperationId` $O(1)$ 分发、`FlatMerkleTree`、零分配 `authorize_numeric` 与加固版 `KernelPermit::consume_for_execution_checked` + `check_anti_downgrade` + `&mut` 账本；扩至 **112** 项六维 Schema v3 基准与 `ModuleSizeGate`（`<= 450` 行） | `open_bus_discovery_and_mcp_ro` `92.55 us`；`crc32c_hw_sse42_1mb_throughput` `> 10 GB/s`；`112` 项基准全绿 |
 | 25 · v5.0.0 宿主治理重构与无状态 MCP | `v5.0.0` | 清除运行时双读兼容壳（`docs/migrations/v4-to-v5.zh-CN.md`）；强制严格无状态 `MCP 2026-07-28`（`server/discover`、`params._meta`、`-32020..-32022`、`tasks/update`、MRTR `input_required`、单行 `content[0].text`）；落地 `8` 目标 Draft 2020-12 配置体系（`config_schema`）、编译期中立默认值 + `examples/presets/`、100% 纯只读 `maint-observe` + `maint-cli/src/formatters/` + `maint-bus/src/outbound_push.rs` + `maint-remediate/src/reclaim_ledger.rs`、纯 `MAINTPK3` 流式 Zlib（`flate2`/`zlib-rs`，零 `ruzstd`）、规范 `AccessTier`/`Severity`/`22` 条分层约束/`25` 项 `DATASET_CATALOG`、单趟 `DOM_TAG_GOV_*_V5` + `dry_run` 持证守护、分权守护标志、OpenMetrics/OTLP/CloudEvents/AsyncAPI 3.1.0 修复、7 项基准重命名（零阈值放宽）、`v5.0.0-strict-governance` 兼容/AST 门禁及 **27** 项 Kani 证明（**3** 个并行 CI 分片） | 零运行时双读兼容；`14` 项 Linux CI 跨平台 Crate + `19/21` `#![forbid(unsafe_code)]`；`112` 项基准与 `27` 项 Kani 全绿 |
 | 26 · v5.1–v5.3.1 体积瘦身、Schema v4 与稳态 I/O 压降 | `v5.1.0–v5.3.1` | 彻底隔离开发测试并压降剥离体积（`maint.exe` `9.30 MB`、`maintd-user.exe` `3.73 MB` `-10.0%`、`maintd-sys.exe` `1.89 MB` `-17.8%`）；新增纯 `#![no_std]` `robust.rs`（`MAD`/`IQR`/截尾均值/CV）、`benches/baseline.json` Schema `4` 与三合取噪声地板护栏；集中化 `maint-protocol::strings`、热路径单态化并移除遗留 `config_migrate_v4_to_v5` / `maint config migrate` / `0x042C`；通过复用懒启动 `256 KiB` `"https-probe"` 线程、仅跃迁置脏、接通 `ReadDirectoryChangesW` `180s` 兜底、稳态 TCP 快路径及 `60s` 伴生重置节流压降稳态 `Other I/O`；新增 `BootSnapshotRow.lastSampleAt` 幂等字段与独立 `alert-release-failure` job（`issues: write`） | `boot_snapshot_envelope_merge` `4,684.6 -> 226.1 us`（`-95.2%`）；现网 `maintd-user.exe` `Other I/O` `20.6 -> 4.47 ops/s`（`-78.3%`）；`maintd-sys.exe` `14.5 -> 4.20 ops/s`（`-71.0%`） |
+| 27 · v5.5.0 流式遥测统一、四轨道治理与稳健加固 | `v5.5.0` | 吸纳 Argus `v0.10.0` 管道鉴权、NVML 护栏、Hyper-V 时钟与 NPU 显式缺失语义（`#94`）；统一 MCP 双端遥测分页、精确事件过滤、`maint_observe(action=collect)`、OpenAPI 3.2.1 `build_open_bus_openapi_json` 与无损 `/v1/network/traffic/sample`（`#99`、`#100`、`#126`，破坏性变更）；压降启动与稳态守护 I/O（`#95`）并修复 P1–P8 探针（`#97`）；上线四轨道 PR 路由、SHA 锁定 `maint.review_receipt.v1`、顺序合入校验（`--match-base`、`--auto`）与双语表单（`#105`–`#123`）；畸形分块 HTTP 返回 `400`、补齐 `MaintStreamPageReply` OpenAPI 类型、在 `HARM002` 中豁免 `.local` URI（`#134`）；新增 `maint.distill.v1`、零适配器索引护栏与逐因 `skippedByReason` 归因（`#135`）；清除已跟踪 `.pyc`（`#133`，Scorecard 告警 `#36` 已 `fixed`） | 现网 `maintd-sys` `Other I/O` `1.00 ops/s`、`maintd-user` `3.00 ops/s`（`#132`）；`#134` 与 `#135` 均 `24/24` CI 全绿；告警 `#36` 已 `fixed` |
 
 ## 不可退化的五大核心架构不变式
 

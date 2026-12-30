@@ -2,7 +2,7 @@
 
 > [English](SUPPORT.md) · [简体中文](SUPPORT.zh-CN.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 >
-> Last Verified: 2026-12-29 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.5.0`)
 
 Use the channel below that matches your issue so maintainers and contributors can triage quickly.
 
@@ -19,7 +19,7 @@ Use the channel below that matches your issue so maintainers and contributors ca
 
 ```powershell
 # 1. Verify release provenance and deployed production integrity
-gh attestation verify maint-v5.3.1-win64.zip -R guilingzhouyi-creator/Maint
+gh attestation verify maint-v5.5.0-win64.zip -R guilingzhouyi-creator/Maint
 .\maint.exe verify-prod --home <MAINT_HOME>
 
 # 2. Gather redacted machine-readable diagnostics

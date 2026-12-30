@@ -2,7 +2,7 @@
 
 > [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md)
 >
-> 最后验证：2026-12-29（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 >
 > 历史别名、双读兼容壳、无理由 lint 抑制、热路径重复编译正则、生产源码测试/剖析残留、模块膨胀与 Crate 依赖越界会持续制造架构熵增。**`Maint`** 通过 `crates/dev/maint-dev/src/compat/mod.rs`（`scanners.rs`、`repo_hygiene.rs`、`module_size_gate.rs`）、`.ast-grep/rules/`、`maint-dev compat`、`maint-dev review`、`cargo test`、`.githooks` 与 CI（`trusted-gate-overlay.yml` 独立运行 Fail-Closed 的 `compat gate`）强制实施只降不升的 **`v5.0.0-strict-governance`** 门禁。
 

@@ -7,12 +7,17 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-30
+
 ### Added
-- Unified MCP telemetry pages and fixed skipped push events during bursts. Endpoint discovery now has a compact projection. SSE, IPC and webhook filters use exact names. Migrate shorthand and substring filters to full event names.
-- Added bounded read-only MCP workflows, scoped probe discovery, replayable task frames and revision-checked digest cadence control.
-- MCP pagination now transfers owned JSON values into response envelopes without copying nested payloads.
-- Added read-only `maint_observe(action=collect)` with action-scoped discovery, asynchronous tasks, per-probe status and exact physical memory byte counters.
-- Agents can read lossless timed network counters at `GET /v1/network/traffic/sample`, preview sampling policy changes and monitor probe failures. Central logs retain sub-millisecond event time. Invalid or overflowing live network totals return 503.
+- Unified MCP telemetry pages and fixed skipped push events during bursts. Endpoint discovery now has a compact projection. SSE, IPC and webhook filters use exact names. Migrate shorthand and substring filters to full event names (`#99`, `#100`).
+- Added bounded read-only MCP workflows, scoped probe discovery, replayable task frames and revision-checked digest cadence control (`#126`).
+- MCP pagination now transfers owned JSON values into response envelopes without copying nested payloads (`#126`).
+- Added read-only `maint_observe(action=collect)` with action-scoped discovery, asynchronous tasks, per-probe status and exact physical memory byte counters (`#126`).
+- Agents can read lossless timed network counters at `GET /v1/network/traffic/sample`, preview sampling policy changes and monitor probe failures. Central logs retain sub-millisecond event time. Invalid or overflowing live network totals return 503 (`#126`).
+- `maint-win32` & `maint-core`: Absorbed Argus `v0.10.0` pipe authentication, NVML GPU guard, Hyper-V clock calibration, and explicit NPU gap semantics (`#94`); enriched companion readiness checks with portless checks, detached spawn, stderr tail, and `start_unready` diagnostics (`#114`, `#115`).
+- `maint-dev` & `.github/workflows/`: Added 4-track PR routing (`host`/`os`/`gov`/`mixed`), cross-zone isolation gate, SHA-locked AI review receipts (`maint.review_receipt.v1`), sequential merge guard (`mergeStateStatus`, `--match-base`, `--auto`), and bilingual Issue/PR forms (`#105`, `#106`, `#113`, `#118`, `#123`).
+- `maint-remediate`: Added `maint.distill.v1` structured JSON summary, zero-adapter guard preserving existing non-empty `sessions-index.jsonl`, and per-reason `skippedByReason` attribution across quarantine & distill reports (`#135`).
 
 ### Fixed
 - IPC subscriptions drain retained events and report the scanned page cursor. SSE rejects invalid resume IDs. Linux and Windows bound control frames and disconnect on incomplete writes.
@@ -24,13 +29,19 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The governance ledger rejects updates that change the session, principal or action of a live idempotency key. Rejected writes preserve the original receipt, session quotas and FIFO order.
 - MCP stdio and HTTP version errors now include the redacted requested version alongside the supported versions, bounded to 64 UTF-8 bytes (`...` suffix when truncated) and omitting blank values.
 - Windows documentation verification rejects symlinked `docs/` roots to match Unix behavior, and `winres_embed.rs` prioritizes tool candidate order over `PATH` directory order.
+- `maint-observe`, `maint-remediate`, & `maint-win32`: Fixed P1–P8 telemetry accuracy, USN prefix collapse, MCP summaries, `--home` policy honoring in `plan purge`, and `PermissionDenied` ACL classification in `orphanAudit` (`#97`, `#111`, `#112`).
+- `maint-bus` & `maint-dev`: Fail-closed malformed chunked HTTP bodies with `400 E_INVALID_REQUEST`, typed `/v1/streams/*` OpenAPI JSON responses as `MaintStreamPageReply` with strict positive `hours`/`limit` validation (`400 E_INVALID_PARAM`), raised the `unit_suite` read timeout with explicit stage diagnostics, and exempted non-routable `.local` schema URIs from `HARM002` (`#134`).
+- `.github/workflows/` & repo hygiene: Synced PR language labels, prevented issue-triage cancellation, shortened `harm-stop` description to satisfy GitHub's 100-char limit, fixed closed-PR linker lookup, ignored Python bytecode, and removed tracked `os/scripts/__pycache__/*.pyc` (`#110`, `#117`, `#118`, `#133`).
+
+### Performance
+- `maintd-user`: Reduced startup burst, redundant digest rebuilds, and steady-state background I/O (`#95`).
+- Optimized Unix markdown directory scans to avoid duplicate `PathBuf` allocations, hoisted `usn_watch_prefixes` normalization out of the dirty-zone matching loop, and removed the stale `clean.rs` entry from `.githooks/pre-commit`.
 
 ### Changed
-- Discovery and OpenAPI 3.2.1 describe Maint frames and pagination. Invalid cursors return 400. Move GET MCP listeners to telemetry SSE. MCP uses POST. The internal Rust builder is now `build_open_bus_openapi_json`.
+- Discovery and OpenAPI 3.2.1 describe Maint frames and pagination. Invalid cursors return 400. Move GET MCP listeners to telemetry SSE. MCP uses POST. The internal Rust builder is now `build_open_bus_openapi_json`. (**Breaking**: `#99`, `#100`, `#126`.)
 - Open Bus exposes aggregate non-loopback byte counters at `GET /v1/network/traffic`. Unsupported platforms and unavailable samples return explicit errors.
 - Added borrowed replay and write APIs (`lookup_ref`, `record_for_session_ref`, `record_ref`) for callers that retain their buffers. MCP dispatch reads the version without copying unrelated metadata.
-- Linux developers can run the portable review, compatibility and catalog checks. Native Windows benchmark execution and release operations remain platform-specific.
-- Optimized Unix markdown directory scans to avoid duplicate `PathBuf` allocations, hoisted `usn_watch_prefixes` normalization out of the dirty-zone matching loop, and removed the stale `clean.rs` entry from `.githooks/pre-commit`.
+- Linux developers can run the portable review, compatibility and catalog checks. Native Windows benchmark execution and release operations remain platform-specific (`#83`).
 
 ## [5.3.1] - 2026-12-27
 

@@ -2,9 +2,9 @@
 
 > [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-30（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 
-本契约定义 **`Maint`**（`v5.3.1`）的命令行、无状态 MCP 接口、错误口径、OCap 治理规则与落盘格式。
+本契约定义 **`Maint`**（`v5.5.0`）的命令行、无状态 MCP 接口、错误口径、OCap 治理规则与落盘格式。
 
 ---
 
