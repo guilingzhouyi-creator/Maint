@@ -810,6 +810,102 @@ mod config {
     }
 
     #[test]
+    fn traffic_policy_validates_before_preview_and_requires_explicit_approval() {
+        fn setup() -> Result<(tempfile::TempDir, Vec<u8>)> {
+            let sandbox = tempfile::tempdir()?;
+            let home = sandbox.path();
+            let dir = home.join("config");
+            std::fs::create_dir(&dir)?;
+            let policy = Policy {
+                output_dir: home.join("out").display().to_string(),
+                ..Default::default()
+            };
+            std::fs::write(dir.join("policy.json"), serde_json::to_vec(&policy)?)?;
+            let original = serde_json::to_vec(&LoggingPolicy::default())?;
+            let base = dir.join("logging-policy.json");
+            std::fs::write(&base, &original)?;
+            Ok((sandbox, original))
+        }
+        let fixture = setup();
+        assert!(fixture.is_ok(), "{:?}", fixture.as_ref().err());
+        let Ok((sandbox, original)) = fixture else {
+            return;
+        };
+        let home = sandbox.path();
+        let base = home.join("config/logging-policy.json");
+        let overlay = home.join("config/logging-policy.local.json");
+        let pointer = "/telemetryDigest/push/traffic";
+        let patch = |value, dry_run, approve| {
+            config_patch_or_set(ConfigPatchReq {
+                main_dir: home,
+                target_opt: None,
+                domain_opt: Some("observability_logs"),
+                pointer_opt: Some(pointer),
+                value,
+                merge_objects: true,
+                dry_run,
+                approve,
+            })
+        };
+        for invalid in [
+            json!({"max_age_ms": 1001}),
+            json!({"max_interval_ms": 300001}),
+            json!({"max_age_ms": 12,"max_interval_ms": 12}),
+            json!({"max_interval_ms": 0}),
+            json!({"enabled":1}),
+            json!({"enable":true}),
+        ] {
+            assert!(patch(invalid.clone(), true, false).is_err(), "{invalid}");
+            assert!(patch(invalid, false, true).is_err());
+            assert!(!overlay.exists());
+        }
+        let valid = json!({"max_age_ms":20,"max_interval_ms":5000});
+        for (dry, approve) in [(true, false), (true, true), (false, false)] {
+            let preview = patch(valid.clone(), dry, approve).unwrap_or_default();
+            assert_eq!(preview["persisted"], false);
+            assert_eq!(preview["dryRun"], true);
+            assert!(!overlay.exists());
+        }
+        let applied = patch(valid, false, true).unwrap_or_default();
+        assert_eq!(applied["persisted"], true);
+        let saved = std::fs::read(&overlay).unwrap_or_default();
+        let local: Value = serde_json::from_slice(&saved).unwrap_or_default();
+        assert_eq!(
+            local.pointer(pointer).map(|v| &v["max_age_ms"]),
+            Some(&json!(20))
+        );
+        assert!(patch(json!({"max_interval_ms":10}), false, true).is_err());
+        assert_eq!(std::fs::read(&overlay).ok().as_ref(), Some(&saved));
+        let current_age = || {
+            config_get(
+                home,
+                None,
+                Some("observability_logs"),
+                Some(pointer),
+                "effective",
+            )
+            .ok()
+            .and_then(|v| v["value"]["max_age_ms"].as_u64())
+        };
+        assert_eq!(current_age(), Some(20));
+        let reset = |dry, approve| {
+            config_reset_overlay(
+                home,
+                None,
+                Some("observability_logs"),
+                Some(pointer),
+                dry,
+                approve,
+            )
+        };
+        assert!(reset(true, true).is_ok());
+        assert_eq!(std::fs::read(&overlay).ok(), Some(saved));
+        assert_eq!(reset(false, true).unwrap_or_default()["persisted"], true);
+        assert_eq!(current_age(), Some(0));
+        assert_eq!(std::fs::read(base).ok(), Some(original));
+    }
+
+    #[test]
     fn config_patch_validates_https_probe_before_persisting() -> Result<()> {
         let sandbox = tempfile::tempdir()?;
         let home = sandbox.path();

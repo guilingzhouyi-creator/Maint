@@ -1,0 +1,260 @@
+{
+  "input": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "const": "collect",
+        "type": "string"
+      },
+      "probes": {
+        "description": "Ordered read-only probes. Digest reads cached data only.",
+        "items": {
+          "enum": [
+            "memory",
+            "uptime",
+            "logs_health",
+            "digest"
+          ],
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "type": "array",
+        "uniqueItems": true
+      }
+    },
+    "required": [
+      "action",
+      "probes"
+    ],
+    "type": "object"
+  },
+  "output": {
+    "additionalProperties": false,
+    "properties": {
+      "elapsedUs": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "ok": {
+        "description": "True only when every probe succeeded.",
+        "type": "boolean"
+      },
+      "results": {
+        "items": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "data": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "availableBytes": {
+                      "pattern": "^[0-9]+$",
+                      "type": "string"
+                    },
+                    "totalBytes": {
+                      "pattern": "^[0-9]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "availableBytes",
+                    "totalBytes"
+                  ],
+                  "type": "object"
+                },
+                "probe": {
+                  "const": "memory"
+                },
+                "status": {
+                  "const": "ok"
+                }
+              },
+              "required": [
+                "probe",
+                "status",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "data": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "seconds": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "seconds"
+                  ],
+                  "type": "object"
+                },
+                "probe": {
+                  "const": "uptime"
+                },
+                "status": {
+                  "const": "ok"
+                }
+              },
+              "required": [
+                "probe",
+                "status",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "data": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "centralJsonlBytes": {
+                      "pattern": "^[0-9]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "centralJsonlBytes"
+                  ],
+                  "type": "object"
+                },
+                "probe": {
+                  "const": "logs_health"
+                },
+                "status": {
+                  "const": "ok"
+                }
+              },
+              "required": [
+                "probe",
+                "status",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "data": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "aiRequests": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "auditHealthyPct": {
+                      "maximum": 100,
+                      "minimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "generatedAtUtc": {
+                      "format": "date-time",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "aiRequests",
+                    "auditHealthyPct",
+                    "generatedAtUtc"
+                  ],
+                  "type": "object"
+                },
+                "probe": {
+                  "const": "digest"
+                },
+                "status": {
+                  "const": "ok"
+                }
+              },
+              "required": [
+                "probe",
+                "status",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "probe": {
+                  "enum": [
+                    "memory",
+                    "uptime",
+                    "logs_health",
+                    "digest"
+                  ]
+                },
+                "status": {
+                  "enum": [
+                    "missing",
+                    "unsupported",
+                    "unavailable",
+                    "invalid",
+                    "disabled"
+                  ]
+                }
+              },
+              "required": [
+                "probe",
+                "status"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "type": "array"
+      },
+      "sampledAtUtc": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "schemaVersion": {
+        "const": "maint.observe.collect.v1"
+      }
+    },
+    "required": [
+      "ok",
+      "schemaVersion",
+      "sampledAtUtc",
+      "elapsedUs",
+      "results"
+    ],
+    "type": "object"
+  },
+  "condition": {
+    "if": {
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "const": "collect"
+        }
+      }
+    },
+    "then": {
+      "required": [
+        "probes"
+      ],
+      "maxProperties": 2
+    },
+    "else": {
+      "not": {
+        "required": [
+          "probes"
+        ]
+      }
+    }
+  }
+}

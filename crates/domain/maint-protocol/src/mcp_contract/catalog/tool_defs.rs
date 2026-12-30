@@ -110,6 +110,18 @@ pub(super) fn observe_input_schema(actions: &[&str], targets: &[&str]) -> Value 
         .clone();
     set_prop_enum(&mut schema, "action", actions);
     set_prop_enum(&mut schema, "target", targets);
+    if actions.contains(&"collect") {
+        let spec = super::super::collect::schema();
+        schema["properties"]["probes"] = spec["input"]["properties"]["probes"].clone();
+        for keyword in ["if", "then", "else"] {
+            schema[keyword] = spec["condition"][keyword].clone();
+        }
+    }
+    for action in ["workflow", "capabilities"] {
+        if actions.contains(&action) {
+            super::super::collect::extend(&mut schema, action);
+        }
+    }
     schema
 }
 

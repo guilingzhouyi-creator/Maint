@@ -1,10 +1,13 @@
 //! Pipe control protocol (`ping`, `subscribe`, `replay`, `query`) for Open Telemetry Bus IPC listeners.
 
 use maint_core::{OutPaths, now_iso_utc};
-use maint_observe::telemetry_digest::read_push_stream_since;
+use maint_observe::telemetry_digest::PushReplay;
 use serde::Serialize;
 use std::path::Path;
 
+use maint_core::open_bus::{TELEMETRY_PAGE_SIZE, TelemetryOverrunEvent, ipc::*};
+
+#[derive(Clone)]
 pub struct PipeClientSession {
     pub filter_types: Vec<String>,
     pub last_seq: u64,
@@ -69,10 +72,10 @@ struct PipeQueryResultFrame<'a> {
     ts: String,
 }
 
-fn pipe_error_frame(code: &str, msg: &str) -> String {
+pub(crate) fn pipe_error_frame(code: &str, msg: &str) -> String {
     let clean = maint_core::redact_text_cow(msg);
     serde_json::to_string(&PipeErrorFrame {
-        schema: "maint.pipe.ctrl.v1",
+        schema: CONTROL_SCHEMA,
         op: "error",
         ok: false,
         error_code: code,
@@ -100,6 +103,28 @@ pub fn handle_pipe_inbound_command(
             "missing `op` in pipe control frame",
         )];
     };
+    if val
+        .get("schema")
+        .is_some_and(|v| v.as_str() != Some(CONTROL_SCHEMA))
+    {
+        return vec![pipe_error_frame("E_INVALID_SCHEMA", "unknown IPC schema")];
+    }
+    if matches!(op, "subscribe" | "replay")
+        && val.as_object().is_some_and(|obj| {
+            obj.keys().any(|key| {
+                !matches!(key.as_str(), "op" | "schema" | "traceId" | "since")
+                    && !matches!(
+                        (op, key.as_str()),
+                        ("subscribe", "types") | ("replay", "limit")
+                    )
+            })
+        })
+    {
+        return vec![pipe_error_frame(
+            "E_INVALID_PARAMS",
+            "unsupported subscription or replay field",
+        )];
+    }
     let trace_id = val
         .get("traceId")
         .and_then(serde_json::Value::as_str)
@@ -110,7 +135,7 @@ pub fn handle_pipe_inbound_command(
     match op {
         "ping" => vec![
             serde_json::to_string(&PipePongFrame {
-                schema: "maint.pipe.ctrl.v1",
+                schema: CONTROL_SCHEMA,
                 op: "pong",
                 ok: true,
                 trace_id: &trace_id,
@@ -120,20 +145,30 @@ pub fn handle_pipe_inbound_command(
             .unwrap_or_default(),
         ],
         "subscribe" => {
-            sess.filter_types.clear();
-            if let Some(arr) = val.get("types").and_then(serde_json::Value::as_array) {
-                for t in arr.iter().take(32) {
-                    if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        sess.filter_types.push(s.to_owned());
-                    }
+            let Some(filters) = (match val.get("types") {
+                None => Some(Vec::new()),
+                Some(serde_json::Value::Array(values)) if values.len() <= MAX_FILTERS => {
+                    maint_core::open_bus::event_filters(
+                        values.iter().map(|v| v.as_str().unwrap_or_default()),
+                    )
                 }
-            }
-            if let Some(since) = val.get("since").and_then(serde_json::Value::as_u64) {
+                _ => None,
+            }) else {
+                return vec![pipe_error_frame(
+                    "E_INVALID_FILTER",
+                    "invalid subscription types",
+                )];
+            };
+            if let Some(since) = val.get("since") {
+                let Some(since) = since.as_u64() else {
+                    return invalid_cursor();
+                };
                 sess.last_seq = since.min(latest_seq);
             }
+            sess.filter_types = filters;
             vec![
                 serde_json::to_string(&PipeSubscribedFrame {
-                    schema: "maint.pipe.ctrl.v1",
+                    schema: CONTROL_SCHEMA,
                     op: "subscribed",
                     ok: true,
                     trace_id: &trace_id,
@@ -149,33 +184,43 @@ pub fn handle_pipe_inbound_command(
             let Some((_, out_dir)) = shared_dirs else {
                 return vec![pipe_error_frame("E_UNAVAILABLE", "replay dirs unavailable")];
             };
-            let since = val
+            let Some(since) = val
                 .get("since")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(sess.last_seq);
-            let limit = val
+                .map_or(Some(sess.last_seq), serde_json::Value::as_u64)
+            else {
+                return invalid_cursor();
+            };
+            let Some(limit) = val
                 .get("limit")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(64)
-                .clamp(1, 256) as usize;
-            let events = read_push_stream_since(out_dir, since, limit);
-            let mut out = Vec::with_capacity(events.len() + 1);
-            for ev in events {
-                if (sess.filter_types.is_empty()
-                    || sess.filter_types.iter().any(|t| t == &ev.event_type))
-                    && let Ok(line) = serde_json::to_string(&ev)
-                {
-                    out.push(line);
-                }
-                sess.last_seq = sess.last_seq.max(ev.maintseq);
+                .map_or(Some(TELEMETRY_PAGE_SIZE as u64), serde_json::Value::as_u64)
+            else {
+                return vec![pipe_error_frame("E_INVALID_LIMIT", "invalid replay limit")];
+            };
+            if !(1..=MAX_REPLAY_ITEMS as u64).contains(&limit) {
+                return vec![pipe_error_frame("E_INVALID_LIMIT", "invalid replay limit")];
             }
+            let limit = limit as usize;
+            let mut out = Vec::new();
+            let mut cursor = since;
+            if send_page(out_dir, &sess.filter_types, &mut cursor, limit, |line| {
+                out.push(line);
+                true
+            })
+            .is_none()
+            {
+                return vec![pipe_error_frame(
+                    "E_UNAVAILABLE",
+                    "could not serialize replay",
+                )];
+            }
+            sess.last_seq = sess.last_seq.max(cursor);
             out.push(
                 serde_json::to_string(&PipeReplayedFrame {
-                    schema: "maint.pipe.ctrl.v1",
+                    schema: CONTROL_SCHEMA,
                     op: "replayed",
                     ok: true,
                     trace_id: &trace_id,
-                    last_seq: sess.last_seq,
+                    last_seq: cursor,
                     latest_seq,
                     ts: now_iso_utc(),
                 })
@@ -268,7 +313,7 @@ pub fn handle_pipe_inbound_command(
             };
             vec![
                 serde_json::to_string(&PipeQueryResultFrame {
-                    schema: "maint.pipe.ctrl.v1",
+                    schema: CONTROL_SCHEMA,
                     op: "queryResult",
                     ok: true,
                     target,
@@ -295,4 +340,46 @@ pub(crate) fn read_stream_file_sig(out_dir: &Path) -> Option<(u64, u128)> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
     Some((meta.len(), mtime_ns))
+}
+
+fn invalid_cursor() -> Vec<String> {
+    vec![pipe_error_frame(
+        "E_INVALID_CURSOR",
+        "expected unsigned sequence number",
+    )]
+}
+
+/// Advance only past delivered or intentionally filtered records. Inspect
+/// sequence gaps before filtering so a sparse subscription reports real loss.
+pub(crate) fn send_page(
+    dir: &Path,
+    filters: &[String],
+    cursor: &mut u64,
+    limit: usize,
+    mut send: impl FnMut(String) -> bool,
+) -> Option<usize> {
+    let Some(mut replay) = PushReplay::open(dir, *cursor).ok()? else {
+        return Some(0);
+    };
+    let mut count = 0;
+    while count < limit {
+        let Some(ev) = replay.next_event().ok()? else {
+            break;
+        };
+        count += 1;
+        if *cursor != 0 && ev.maintseq > *cursor + 1 {
+            let now = now_iso_utc();
+            let gap = TelemetryOverrunEvent::new(&now, *cursor + 1, ev.maintseq);
+            if !send(serde_json::to_string(&gap).ok()?) {
+                return None;
+            }
+        }
+        if maint_core::open_bus::matches_event_type(filters, &ev.event_type)
+            && !send(serde_json::to_string(&ev).ok()?)
+        {
+            return None;
+        }
+        *cursor = ev.maintseq;
+    }
+    Some(count)
 }

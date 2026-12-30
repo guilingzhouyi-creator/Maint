@@ -2,7 +2,7 @@
 
 > [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-29（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.3.1`）
 
 本契约定义 **`Maint`**（`v5.3.1`）的命令行、无状态 MCP 接口、错误口径、OCap 治理规则与落盘格式。
 
@@ -88,9 +88,66 @@
 
 ### MCP Resources、模板与标准开放传输总线（无头纯数据平面）
 - **Resources 与模板（`resources/templates/list`）**：开放总线注册 `16` 个规范 URI（`maint://protocol/catalog`、`maint://runtime/daemons`、`maint://config/{capabilities,domains}`、`maint://logs/health`、`maint://reports/audit-latest`、`maint://telemetry/{discovery,endpoints,snapshot,series,openmetrics,otlp-metrics,otlp-logs,push-stream,schema,asyncapi}`），stdio 另附配置与报告 URI（`maint://config/target/{policy,network,logging_policy,catalog_overrides,third_party_extensions,governance_profile,docs_contract,integrations}`、`maint://reports/{audit-history,autogc-latest,memory-file-cache,storage-reclaim}`、`maint://analytics/{sessions,sessions-ir,session-lifecycle}`）。Open Bus HTTP 使用 `POST /mcp`，保留 `resources.subscribe = false`。
-- **标准化开放推送与抓取总线（`maintd-user`、`crates/engine/maint-bus` + `maint-observe::telemetry_digest`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0.2** `specversion="1.0"`、严格 RFC 3986 绝对 URI `dataschema`，发射 `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1`）、可选回环 `127.0.0.1` HTTP/1.1（免鉴权 `/.well-known/{mcp,mcp.json,agent-card.json}`、无状态 `POST /mcp`）、`/metrics` **OpenMetrics 1.0**（规范 SI 单位 `bytes`/`seconds`/`ratio`/`usd`、`# EOF\n`、拆分 `maint_ai_cost_usd` 与 `maint_ai_cache_hit_ratio`、`maint_telemetry_push_last_latency_seconds`）、`/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON**（动态 `os.type`、统一 `service.name: "maint"`、UCUM `By`/`s`/`1`、`system.filesystem.mountpoint`、无真实追踪数据时返回空 `resourceSpans`）、`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}`（**AsyncAPI 3.1.0** 仅含异步流、缓存 OpenAPI 3.2.1）、`/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`、`/v1/streams/{logs,audit-history}`、Windows 命名管道（`\\.\pipe\MaintTelemetryV1`）与 Fail-Closed `outbound_push.rs` Webhook/OTLP 推送。
+- **标准化开放推送与抓取总线（`maintd-user`、`crates/engine/maint-bus` + `maint-observe::telemetry_digest`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0.2** `specversion="1.0"`、严格 RFC 3986 绝对 URI `dataschema`，发射 `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1` / `dev.maint.peer.wake.v1`）、可选回环 `127.0.0.1` HTTP/1.1（免鉴权 `/.well-known/{mcp,mcp.json,agent-card.json}`、无状态 `POST /mcp`）、`/metrics` **OpenMetrics 1.0**（规范 SI 单位 `bytes`/`seconds`/`ratio`/`usd`、`# EOF\n`、拆分 `maint_ai_cost_usd` 与 `maint_ai_cache_hit_ratio`、`maint_telemetry_push_last_latency_seconds`）、`/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON**（动态 `os.type`、统一 `service.name: "maint"`、UCUM `By`/`s`/`1`、`system.filesystem.mountpoint`、无真实追踪数据时返回空 `resourceSpans`）、`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}`（**AsyncAPI 3.1.0** 仅含异步流、缓存 OpenAPI 3.2.1）、`/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`、`/v1/streams/{logs,audit-history}`、Windows 命名管道（`\\.\pipe\MaintTelemetryV1`）与 Fail-Closed `outbound_push.rs` Webhook/OTLP 推送。
 
 ---
+
+### 遥测回放与迁移
+
+| 调用方 | 约定 |
+| --- | --- |
+| MCP stdio 与 HTTP | 使用 `resources/read` 读取 `maint://telemetry/push-stream?afterSeq=41&limit=16`。仅返回 `maintseq > 41` 的完整 NDJSON 行。省略游标时从 0 开始，默认 64 条，允许 1 至 500 条，每页最多 2 MiB。 |
+| 分页与错误 | 以上一页最后一行的 `maintseq` 续读。短页也可能触及字节上限，空页表示当前已读完。未知、重复、溢出或非十进制参数返回 `-32602`。单条超限或读取失败返回 `-32603`。 |
+| stdio 实时通知 | 从连接建立时的末尾开始，每批最多 16 条。写出并刷新成功后确认游标。遇到非零游标后的缺口，先发含 `expectedSeq` 和 `observedSeq` 的警告。跨连接恢复请持久化已处理序号并主动回放。 |
+| SSE 与 IPC | SSE 用 `Last-Event-ID` 或 `lastEventId`，`types` 为逗号分隔列表。IPC 的 `subscribe` 用数组。两端最多 32 个不重复的名字，每个最多 255 字节，大小写敏感。省略过滤条件可接收全部类型。 |
+| 本地 IPC | `maint.pipe.ctrl.v1` 的 `replay` 请求传 `since` 和可选的 `limit`（1 至 256），按回复的 `lastSeq` 续读。过滤掉的记录也计入扫描位置。误用 `afterSeq` 会被拒绝。 |
+| 事件与发现 | 发布时传完整名称，如 `dev.maint.telemetry.digest.ready.v1`。Webhook 可用单独的 `*`。默认数据模式 URI 对齐 `https://maint.local/schemas/telemetry-v1.schema.json`。从 `maint://telemetry/discovery` 获取完整目录和 `streamContracts`，从 `maint://telemetry/endpoints` 获取连接、认证与路由信息。 |
+| 操作编号 | `control.config.sampling` 使用 `0x042D`。已退役的 `0x042C` 保留为空，不进行旧编号转换。 |
+
+### Agent 工作流、探针发现和受控配置
+
+以下为独立的 `tools/call` 参数。完整请求需加上会话使用的 MCP 版本元数据。先用 `tools/list` 的 `cluster=observe` 或 `cluster=control_plane` 和对应的 `action` 发现输入，使用 `compact=true` 省略输出规范。以上过滤与下述游标均为 Maint 扩展。
+
+```json
+{"name":"maint_observe","arguments":{"action":"capabilities"}}
+{"name":"maint_observe","arguments":{"action":"workflow","steps":[{"op":"collect","probes":["memory","uptime"],"samples":3,"intervalMs":250},{"op":"config.generations"},{"op":"capabilities","after":"collect"}]},"task":{"ttl":30000}}
+{"name":"maint_control_plane","arguments":{"action":"config.sampling"}}
+```
+
+| 契约 | 客户端行为 |
+| --- | --- |
+| `maint.capabilities.v1` | 标准或完整配置下读取当前角色、平台、传输和可用功能。只读 Open Bus 仅提供发现与单批采集，不开放工作流和采样配置。按主目录、输出目录、角色、权限和传输隔离缓存。 |
+| `maint.probe.v1` | 读取 `probeSchema` 与 `probes`，只列出适配器支持且策略允许的项。名称、单位和来源稳定。发现不触发实际采样，也不保证文件存在。宿主字节数按十进制字符串处理，运行时间取整秒。 |
+| `maint.workflow.v1` | stdio 的 `steps` 含 1 至 3 项。每种 `op` 最多一次，操作名即步骤 ID。`after` 可引用一个已排在前面的步骤，只有其状态为 `ok` 才执行。整组预检通过后才入队。 |
+| 并发与预算 | `config.generations` 读取配置清单的四个代际计数，十进制字符串仅用于同一实例内比较。它可与独立的 `collect` 并行，各最多使用一个辅助线程。每个进程最多 4 个任务工作线程。多次采样要求异步任务，`samples` 为 2 至 8 时必须提供 50 至 1000 的 `intervalMs`。单次采集省略间隔。间隔按相邻开始时间计算，不保证实时调度。 |
+| 结果与恢复 | 按请求顺序读取 `results`。采集 `data` 是按时间排列的批次数组。部分探针失败返回 `partial`，配置不可用返回 `unavailable`，依赖未满足返回 `skipped`。仅重提失败项及必要依赖，成功数据可保留。禁止嵌套、任意命令和写操作。 |
+| `maint.stream.v1` | 在同一进程调用 `tasks/get` 时传入 `taskId`、`afterSeq=0` 和可选 `limit`（默认 1，最大 6）。响应的 `_meta["maint.stream.v1"]` 含 `frames`、`nextSeq`、`hasMore`、`gap`。以任务 ID 和序号去重。每个任务保留最近 6 帧，慢消费者不会阻塞生产者。游标超前返回 -32602。 |
+| GUI 增量消费 | `item` 为一批读数，`progress` 含 `op` 和 `status`，`summary` 含 `ok`。用 `nextSeq` 继续。有缺口时以完成后的 `tasks/result` 补齐。没有更多帧仍须检查任务状态。取消用 `tasks/cancel`，取消和失败可无结束帧。进程退出或任务失效后需重新提交。 |
+| `maint.config.v1` | `config.sampling` 仅同步开放给允许变更且角色为 full 的有效配置。仅修改日志本地覆盖中 `/telemetryDigest/refresh_interval_sec`，不会改变工作流采样间隔。先只传动作读 `revision`。再传 `expectedRevision` 和 `refreshSeconds`（60 至 86400，或 null 继承）预演。提交须显式传 `dryRun=false` 和 `approve=true`。 |
+| 冲突与回滚 | 冲突 -32009 时重新读取并预演。回滚时用提交返回的 `revision` 和 `previous` 作为新的 `expectedRevision` 与 `refreshSeconds`，再次预演和审批。版本涵盖基础配置和覆盖内容，同一进程的此接口串行比较与写入。外部编辑器和其他写入路径没有共享事务锁，提交后应复读。 |
+
+### 组合采集与按动作发现
+
+`maint.observe.collect.v1` 是 Maint 自研只读契约。沿用 MCP 的 `tools/list`、`tools/call` 和 JSON-RPC 2.0。下面是两条独立的 stdio 消息。标准或完整配置可用，核心配置不开放。只读 Open Bus 支持同步采集。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"cluster":"observe","action":"collect","compact":true}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"name":"maint_observe","arguments":{"action":"collect","probes":["memory","uptime","logs_health","digest"]}}}
+```
+
+| 阶段 | 消费规则 |
+| --- | --- |
+| 发现 | `cluster=observe` 配合 `action=collect` 是 Maint 的发现扩展。精简模式保留完整输入约束。去掉 `compact` 可取得输出 JSON Schema。按权限和传输分别缓存。 |
+| 调用 | 参数仅含 `action` 和 `probes`。选择 1 至 4 个不同枚举，顺序即返回顺序。名称区分大小写。重复、嵌套调用、路径和审批参数在采集前以 -32602 拒绝。 |
+| 异步 | 支持任务的 stdio 会话可在 `params` 下与 `arguments` 同级添加 `"task":{"ttl":30000}`。保存 `result.task.taskId`，同一服务进程内使用 `tasks/get`、`tasks/result`，必要时用 `tasks/cancel`。并发任务用独立请求 ID。 |
+| 局部失败 | 读取 `structuredContent.results`。每项含 `probe` 和 `status`，仅 `ok` 有 `data`。其余状态为 `missing`、`invalid`、`unsupported`、`disabled`、`unavailable`。整体 `ok=false` 时可使用已成功项。 |
+| 时序 | `sampledAtUtc` 为本批开始时间，`elapsedUs` 为单调耗时。最多一个辅助线程，创建失败则顺序执行。在探针之间检查取消。独立观测没有事务快照保证。 |
+| memory | 物理内存总量与可用量为十进制整数字符串 `totalBytes`、`availableBytes`。Linux 校验 /proc/meminfo 单位、缺项和溢出。Windows 直接读取 GlobalMemoryStatusEx 字节值。 |
+| uptime | `seconds` 为已完成的整秒。Linux 先校验小数部分再取整数。 |
+| logs_health | `centralJsonlBytes` 是当前中央日志文件大小的十进制字符串。只读元数据，跳过目录遍历。 |
+| digest | 只读有界缓存，返回 `generatedAtUtc`、`aiRequests` 和可空的 `auditHealthyPct`。检查生成时间后再使用。关闭遥测时，日志和摘要均返回 `disabled`。 |
+
+组合采集不接受任意工具名或写入操作。配置修改仍由 `maint_control_plane` 独立预演和审批。持续更新使用遥测 SSE，GUI 按现有游标与缺口契约消费。
 
 ### Agent 与 GUI 的流式消费契约
 
@@ -117,6 +174,20 @@ HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload
 
 另见 [OpenAPI 3.2.1](https://spec.openapis.org/oas/v3.2.1.html#complete-vs-streaming-content) 与 [AsyncAPI 3.1.0](https://github.com/asyncapi/spec/releases/tag/v3.1.0)。
 
+### 订阅、回放与恢复
+
+| 通道 | 客户端约定 |
+| --- | --- |
+| 遥测 SSE | `Last-Event-ID` 优先，缺省才读 `lastEventId`。按十进制无符号 64 位整数原文处理。所选来源为空、重复、带符号或越界时，鉴权后返回 400 和 `E_INVALID_CURSOR`。游标 0 从保留的首条开始。 |
+| 本地 IPC | 从 `streamContracts.ipc` 读取 `maint.pipe.ctrl.v1` 限制，另行检查端点是否可用。每条 UTF-8 控制命令以 LF 结束，LF 前最多 32768 字节。无效编码、超长或写入不完整将断开连接。 |
+| `subscribe` | 传 `since` 从指定序号之后补读，每轮最多 64 条，无需等待下一次写入。服务端把超前游标限制到当前最新序号。`types` 为最多 32 个非空字符串，精确匹配，省略或空数组接收全部。无效命令保留原订阅。 |
+| `replay` | 每次读取一页，`limit` 默认 64，限制在 1 至 256。提供独立 `traceId`。确认收到同一 `traceId` 的 `replayed` 后，用其 `lastSeq` 作为下一页 `since`。它包含被过滤的记录，即使实时订阅更靠前也不跳页。空页保持原游标。 |
+| 缺口和重连 | 按未过滤的序列检查缺口。非零游标后发现缺口会先发 `overrun`，应更新快照。只保存已处理的游标，断线后重订并按 `maintseq` 去重。 |
+| 控制限流 | 每个 IPC 会话单独使用 `push.rate_limit_rps`，发现字段为 `ipcControlRps`，突发上限为两秒额度。超额返回 `E_RATE_LIMITED`，按退避策略重试。实时事件不消耗控制额度。计数器为 `maint_openbus_ipc_rate_limited_total`。 |
+| 监控 | `/metrics` 提供 `maint_openbus_ipc_write_failures_total` 和 `maint_openbus_sse_invalid_cursors_total`。计数按进程内总线实例累计，无客户端身份标签。 |
+
+Linux 使用受信任的私有目录。已有套接字、符号链接或普通文件会阻止绑定。异常退出后，先确认旧监听器已停止，再由运维人员处理遗留套接字。
+
 ### 网络流量计数器
 
 只读接口 `GET /v1/network/traffic` 在服务发现和 OpenAPI 中名为 `networkTraffic`。它沿用主机、来源、Bearer 和受众校验配置。
@@ -127,7 +198,7 @@ HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload
 {"ok":true,"schemaVersion":"maint.network.traffic.v1","rxBytes":1200,"txBytes":3400}
 ```
 
-两个字节计数器均为无符号 64 位整数。请用无损 JSON 解码器读取。累计值在整数上限饱和，包含虚拟接口、排除回环。
+两个字节计数器均为无符号 64 位整数。请用无损 JSON 解码器读取。累计值包含虚拟接口、排除回环，溢出时返回 503。
 
 设备变更可能使计数重置，同一流量可能在多层计入。此数据不能直接表示速率或去重后的有效载荷。接口不返回网卡标识和地址。
 
@@ -139,9 +210,50 @@ HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload
 | 501 | 平台不支持时返回 `E_NETWORK_TRAFFIC_UNSUPPORTED` |
 | 503 | 采样失败返回 `E_NETWORK_TRAFFIC_UNAVAILABLE`，遥测停用返回 `E_SERVICE_DISABLED` |
 
-- Linux 从当前网络命名空间读取[内核计数器](https://docs.kernel.org/networking/statistics.html)，样本超过 1 MiB、收发计数对无效或缺少回环行时拒绝返回总数。
+- Linux 从当前网络命名空间读取[内核计数器](https://docs.kernel.org/networking/statistics.html)，样本超过 1 MiB、任一行的 16 列计数不完整或格式错误、回环行缺失或重复时拒绝返回总数。
 - Windows 使用 [GetIfTable2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getiftable2) 并调用 `FreeMibTable` 释放表。
 - 原有硬件摘要保留尽力采集的行为。
+
+### 定时信息与受控配置
+
+在服务发现中查找 `networkTrafficSample`，调用 `GET /v1/network/traffic/sample`。它与原始计数接口共用采样限额和授权校验。每个运行实例只保留最近一次带时间的样本，供所有调用方共享。读取原始计数不会推进该序列，也不会启动后台定时采集。
+
+```json
+{"ok":true,"schemaVersion":"maint.network.traffic.sample.v1","capturedAtUtc":"2026-12-29T08:00:01.000000001Z","probeDurationNs":40000,"ageNs":0,"reused":false,"rxBytes":"1200","txBytes":"3400","state":"delta","intervalNs":1000000000,"rxDeltaBytes":"200","txDeltaBytes":"400"}
+```
+
+| 状态 | 消费方式 |
+| --- | --- |
+| `baseline` | 启动、重新配置或原生采样失败后的首个样本，用作新基线。 |
+| `delta` | 按十进制整数读取字节数字符串。字节增量除以 `intervalNs / 1e9`，得到单调时钟两次采样完成之间的每秒速率。 |
+| `gap` | 间隔为零或超过上限。从当前样本重新计算。 |
+| `counterDecrease` | 至少一个累计值下降，两个方向的增量均无效。其他接口的增长可能掩盖单个接口的重置。 |
+
+仅 `delta` 包含间隔与增量。`reused=true` 时不重复计入序列。`ageNs` 是选取时的样本年龄，`probeDurationNs` 是原生调用耗时。已有采样在进行时可能收到 503 和 `E_NETWORK_TRAFFIC_BUSY`，应退避后重试。
+
+在授权且已开放变更工具的 stdio MCP 会话内用 `maint_control_plane` 预演配置变更。只读 HTTP 配置不提供此写入权限。
+
+```json
+{"action":"config.patch","domain":"observability_logs","pointer":"/telemetryDigest/push/traffic","value":{"enabled":true,"max_age_ms":50,"max_interval_ms":30000},"dryRun":true,"approve":false}
+```
+
+默认启用，复用时间为 0，间隔上限为 30,000 毫秒。复用时间范围为 0–1,000 毫秒，必须小于间隔上限，间隔上限最大为 300,000 毫秒。停用时两个接口均返回 403。先核对生效配置和变更差异，授权写入还需显式传递 `dryRun=false` 和 `approve=true`。恢复原值也走同一流程。运行时重新加载时，单独修改这组参数会清空历史基线并保留监听端口。
+
+OpenMetrics 提供 `maint_network_traffic_{reads,failures,reused,decreases}_total`。读取与失败次数覆盖两个接口的原生采集，复用和计数下降次数仅统计带时间的接口。
+
+### 日志事件排序
+
+中央 JSONL 与文本日志共用保留 9 位小数的 UTC 时间戳，读取端仍兼容旧的毫秒时间戳。有效分辨率取决于宿主时钟。
+
+| 视图 | 排序与保留规则 |
+| --- | --- |
+| `recentWarnErrors` 与 `/v1/streams/logs` | 在扫描到的文件中按事件时间保留最新 25 条告警与错误。时间相同时优先展示后读到的记录。 |
+| `lastByComponent` | 按事件时间选取每个组件的最新记录，兼容晚到记录和轮转文件。 |
+| `warnErrorClusters` | 先按严重程度，其次按最新事件时间和签名排序，最多展示 15 个聚类。计数包含最近 25 条之外的匹配事件。 |
+| `opTrace` | 按扫描顺序保留最多 40 条匹配记录。 |
+| OTLP 日志 | `timeUnixNano` 以十进制字符串表示事件时刻。 |
+
+JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧的时间表示传递时刻。读取端先解码转义消息再脱敏。
 
 ## 4. `22` 项规范治理约束与状态存储清单
 

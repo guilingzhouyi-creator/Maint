@@ -49,7 +49,11 @@ pub(crate) fn read_traffic() -> io::Result<maint_core::NetworkTrafficCounters> {
     let mut totals = maint_core::NetworkTrafficCounters::default();
     for row in table.rows()? {
         if row.Type != IF_TYPE_SOFTWARE_LOOPBACK {
-            totals.add_interface(row.InOctets, row.OutOctets);
+            totals = totals
+                .checked_add_interface(row.InOctets, row.OutOctets)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "interface octets overflow")
+                })?;
         }
     }
     Ok(totals)

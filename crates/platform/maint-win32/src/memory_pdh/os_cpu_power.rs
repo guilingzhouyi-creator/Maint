@@ -21,7 +21,7 @@ use winreg::enums::HKEY_LOCAL_MACHINE;
 
 pub use maint_core::platform_dto::OsMemoryQuick;
 
-pub fn query_os_memory_quick() -> Result<OsMemoryQuick> {
+fn memory_status() -> Result<MEMORYSTATUSEX> {
     let mut ms = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -37,6 +37,19 @@ pub fn query_os_memory_quick() -> Result<OsMemoryQuick> {
         });
     }
 
+    Ok(ms)
+}
+
+pub fn physical_memory() -> Result<maint_core::probes::PhysicalMemory> {
+    let ms = memory_status()?;
+    Ok(maint_core::probes::PhysicalMemory::checked(
+        ms.ullTotalPhys,
+        ms.ullAvailPhys,
+    )?)
+}
+
+pub fn query_os_memory_quick() -> Result<OsMemoryQuick> {
+    let ms = memory_status()?;
     let mut pi = PERFORMANCE_INFORMATION {
         cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()

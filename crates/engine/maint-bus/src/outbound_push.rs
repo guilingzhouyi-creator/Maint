@@ -11,8 +11,7 @@ use maint_observe::telemetry_digest::{
     DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI, DigestKpis, MaintTelemetryDigestV1,
     TelemetryCloudEventDataV1, TelemetryCloudEventV1, build_cloud_event_dataschema,
     build_cloud_event_envelope, build_digest_cloud_event_data, build_otlp_metrics_json,
-    normalize_cloud_event_type, read_latest_push_seq, read_push_stream_since,
-    serialize_cloud_event_json,
+    read_latest_push_seq, serialize_cloud_event_json,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -123,11 +122,6 @@ fn next_push_seq(out_dir: &Path) -> u64 {
         .saturating_add(1)
 }
 
-fn webhook_event_matches(configured: &str, raw_event: &str, ce_type: &str) -> bool {
-    let c = configured.trim();
-    c == "*" || c.eq_ignore_ascii_case(raw_event) || c.eq_ignore_ascii_case(ce_type)
-}
-
 /// Serialize any outbound payload fail-closed (returns error on `serde_json` failure or empty JSON).
 pub fn serialize_outbound_json<T: Serialize>(value: &T) -> Result<String> {
     let body = serde_json::to_string(value)?;
@@ -180,7 +174,7 @@ fn dispatch_cloud_event_and_sinks(
     }
 
     let _ = build_cloud_event_dataschema(Some(DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI), None)?;
-    let ce_type = normalize_cloud_event_type(event_type);
+
     let (seq, env) = if cfg.push.jsonl_stream_enabled {
         let max_entries = cfg.push.jsonl_max_entries.max(16);
         let slack = (max_entries / 8).clamp(8, 128);
@@ -193,7 +187,7 @@ fn dispatch_cloud_event_and_sinks(
             let s = next_push_seq(out_dir);
             let env = build_cloud_event_envelope(
                 s,
-                &ce_type,
+                event_type,
                 subject,
                 data.clone(),
                 Some(DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI),
@@ -209,7 +203,7 @@ fn dispatch_cloud_event_and_sinks(
                     let s = next_push_seq(out_dir);
                     let env = build_cloud_event_envelope(
                         s,
-                        &ce_type,
+                        event_type,
                         subject,
                         data,
                         Some(DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI),
@@ -222,7 +216,7 @@ fn dispatch_cloud_event_and_sinks(
                 let s = next_push_seq(out_dir);
                 let env = build_cloud_event_envelope(
                     s,
-                    &ce_type,
+                    event_type,
                     subject,
                     data,
                     Some(DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI),
@@ -237,7 +231,7 @@ fn dispatch_cloud_event_and_sinks(
         let s = next_push_seq(out_dir);
         let env = build_cloud_event_envelope(
             s,
-            &ce_type,
+            event_type,
             subject,
             data,
             Some(DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI),
@@ -270,11 +264,8 @@ fn dispatch_cloud_event_and_sinks(
                 if !wh.enabled {
                     continue;
                 }
-                let event_matched = wh.events.is_empty()
-                    || wh
-                        .events
-                        .iter()
-                        .any(|e| webhook_event_matches(e, event_type, &ce_type));
+                let event_matched =
+                    wh.events.is_empty() || wh.events.iter().any(|e| e == "*" || e == event_type);
                 if !event_matched {
                     continue;
                 }
@@ -292,7 +283,14 @@ fn dispatch_cloud_event_and_sinks(
                     }
                     Err(reason) => {
                         record_push_dropped();
-                        append_push_dlq(out_dir, "webhook", wh.url.trim(), &ce_type, seq, &reason);
+                        append_push_dlq(
+                            out_dir,
+                            "webhook",
+                            wh.url.trim(),
+                            event_type,
+                            seq,
+                            &reason,
+                        );
                     }
                 }
             }
@@ -328,14 +326,13 @@ fn dispatch_cloud_event_and_sinks(
                     }
                     Err(reason) => {
                         record_push_dropped();
-                        append_push_dlq(out_dir, "otlp", ep.url.trim(), &ce_type, seq, &reason);
+                        append_push_dlq(out_dir, "otlp", ep.url.trim(), event_type, seq, &reason);
                     }
                 }
             }
         }
     }
 
-    let _ = read_push_stream_since;
     Ok(PushDispatchOutcome {
         emitted: true,
         seq,

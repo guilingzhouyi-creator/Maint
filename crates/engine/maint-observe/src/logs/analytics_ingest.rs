@@ -18,7 +18,8 @@ pub(crate) struct MaintLogRow<'a> {
     pub domain: Option<&'a str>,
     pub component: Option<&'a str>,
     pub event: Option<&'a str>,
-    pub message: Option<&'a str>,
+    #[serde(borrow)]
+    message: Option<LogMessage<'a>>,
     #[serde(rename = "traceId")]
     pub trace_id: Option<&'a str>,
     #[serde(rename = "spanId")]
@@ -40,27 +41,17 @@ pub(crate) struct MaintLogRow<'a> {
     pub duration_ms: Option<u64>,
 }
 
-pub(super) struct LastCompSlot {
-    pub ts_ms: i64,
-    pub event: SymId,
-    pub level: SymId,
-    pub domain: SymId,
-    pub op_id: String,
-    pub source_scope: SymId,
-    pub msg: String,
+// Borrow plain messages from the line and allocate only for JSON escapes.
+#[derive(Deserialize)]
+struct LogMessage<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl MaintLogRow<'_> {
+    pub(crate) fn message(&self) -> &str {
+        self.message.as_ref().map_or("", |text| text.0.as_ref())
+    }
 }
 
-pub(super) struct WarnErrSlot {
-    pub ts_ms: i64,
-    pub level: SymId,
-    pub domain: SymId,
-    pub component: SymId,
-    pub event: SymId,
-    pub op_id: String,
-    pub suppressed_count: Option<u64>,
-    pub source_scope: SymId,
-    pub message: Box<str>,
-}
+use super::recent::{LastCompSlot, RecentWarnings, WarnErrSlot, display_time};
 
 pub(super) struct ClusterAccum {
     pub sig_id: Box<str>,
@@ -72,8 +63,8 @@ pub(super) struct ClusterAccum {
     pub level_rank: u8,
     pub count: usize,
     pub suppressed_total: u64,
-    pub first_ts_ms: i64,
-    pub last_ts_ms: i64,
+    pub first_ts: UtcTimestamp,
+    pub last_ts: UtcTimestamp,
     pub latest_op_id: String,
     pub op_ids: maint_core::FastHashSet<String>,
     pub sample_msg: String,
@@ -88,7 +79,7 @@ pub(super) struct LogIngestAcc<'a> {
     pub by_scope_id: maint_core::FastHashMap<SymId, usize>,
     pub last_by_comp_id: maint_core::FastHashMap<SymId, LastCompSlot>,
     pub cluster_map: maint_core::FastHashMap<String, ClusterAccum>,
-    pub warn_err: maint_core::BoundedRing<WarnErrSlot, 25>,
+    pub warn_err: RecentWarnings,
     pub op_trace_list: Vec<super::types::OpTraceEntry>,
     pub matched_lines: usize,
     pub opts: &'a LogFilterOpts,
@@ -126,7 +117,7 @@ impl<'a> LogIngestAcc<'a> {
         let lv = row.level.unwrap_or("");
         let cp = row.component.unwrap_or("");
         let ev = row.event.unwrap_or("");
-        let msg_raw = row.message.unwrap_or("");
+        let msg_raw = row.message();
         if (!self.lv_filters.is_empty()
             && !self.lv_filters.iter().any(|f| f.eq_ignore_ascii_case(lv)))
             || (!self.cp_filters.is_empty() && !self.cp_filters.contains(cp))
@@ -172,40 +163,36 @@ impl<'a> LogIngestAcc<'a> {
         dc.total += 1;
         let need_warn = matches!(lv, "WARN" | "ERROR" | "FATAL");
         let need_trace = !self.opts.op_id.is_empty() || !self.opts.trace_id.is_empty();
-        let lu_ms = lu.timestamp_millis();
 
-        if let Some(slot) = self.last_by_comp_id.get_mut(&cp_id) {
-            slot.ts_ms = lu_ms;
+        let slot = self
+            .last_by_comp_id
+            .entry(cp_id)
+            .or_insert_with(|| LastCompSlot {
+                ts: lu,
+                event: ev_id,
+                level: lv_id,
+                domain: dom_id,
+                source_scope: sc_id,
+                op_id: String::new(),
+                msg: String::new(),
+            });
+        if lu >= slot.ts {
+            slot.ts = lu;
             slot.event = ev_id;
             slot.level = lv_id;
             slot.domain = dom_id;
             slot.source_scope = sc_id;
-            slot.op_id.clear();
-            slot.op_id.push_str(oid);
-            slot.msg.clear();
-            slot.msg.push_str(red_msg_cow.as_ref());
-        } else {
-            self.last_by_comp_id.insert(
-                cp_id,
-                LastCompSlot {
-                    ts_ms: lu_ms,
-                    event: ev_id,
-                    level: lv_id,
-                    domain: dom_id,
-                    op_id: oid.to_owned(),
-                    source_scope: sc_id,
-                    msg: red_msg_cow.as_ref().to_owned(),
-                },
-            );
+            oid.clone_into(&mut slot.op_id);
+            red_msg_cow.as_ref().clone_into(&mut slot.msg);
         }
         if !need_warn && !need_trace {
             return;
         }
         let sup_cnt = row.suppressed_count;
-        let red_msg = red_msg_cow.into_owned();
+        let red_msg = red_msg_cow.as_ref();
         if need_trace && self.op_trace_list.len() < 40 {
             self.op_trace_list.push(super::types::OpTraceEntry {
-                ts: lu.to_iso_millis_z().into_boxed_str(),
+                ts: display_time(lu),
                 source: src_name.to_owned().into_boxed_str(),
                 level: lv.to_owned().into_boxed_str(),
                 domain: dom.as_ref().to_owned().into_boxed_str(),
@@ -224,24 +211,27 @@ impl<'a> LogIngestAcc<'a> {
                 duration_ms: row.duration_ms,
                 suppressed_count: sup_cnt,
                 source_scope: src_scope.to_owned().into_boxed_str(),
-                message: analytics::truncate_chars(&red_msg, 240).into_boxed_str(),
+                message: analytics::truncate_chars(red_msg, 240).into_boxed_str(),
             });
         }
         if need_warn {
             dc.warn_error += 1;
             let extra_sup = sup_cnt.unwrap_or(0);
-            let msg_w = analytics::truncate_chars(&red_msg, 260).into_boxed_str();
-            self.warn_err.push(WarnErrSlot {
-                ts_ms: lu_ms,
-                level: lv_id,
-                domain: dom_id,
-                component: cp_id,
-                event: ev_id,
-                op_id: oid.to_owned(),
-                suppressed_count: sup_cnt,
-                source_scope: sc_id,
-                message: msg_w,
-            });
+            self.warn_err.record(
+                WarnErrSlot {
+                    ts: lu,
+                    level: lv_id,
+                    domain: dom_id,
+                    component: cp_id,
+                    event: ev_id,
+                    op_id: String::new(),
+                    suppressed_count: sup_cnt,
+                    source_scope: sc_id,
+                    message: String::new(),
+                },
+                oid,
+                red_msg,
+            );
             let lv_rank = match lv {
                 "FATAL" => 4,
                 "ERROR" => 3,
@@ -249,50 +239,55 @@ impl<'a> LogIngestAcc<'a> {
                 _ => 1,
             };
             let pre_sig_id = row.sig_id.filter(|s| !s.is_empty());
-            let cluster_key = pre_sig_id
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| analytics::event_signature(cp, ev, &red_msg));
-            let sig_id_val = pre_sig_id.map(Into::into).unwrap_or_else(|| {
-                format!("{dom}-{}", analytics::sha1_hex8(&cluster_key)).into_boxed_str()
-            });
-            let cl = self
-                .cluster_map
-                .entry(cluster_key)
-                .or_insert_with(|| ClusterAccum {
-                    sig_id: sig_id_val,
-                    domain: dom_id,
-                    level: lv_id,
-                    component: cp_id,
-                    event: ev_id,
-                    source_scope: sc_id,
-                    level_rank: lv_rank,
-                    count: 0,
-                    suppressed_total: 0,
-                    first_ts_ms: lu_ms,
-                    last_ts_ms: lu_ms,
-                    latest_op_id: oid.to_owned(),
-                    op_ids: maint_core::FastHashSet::default(),
-                    sample_msg: red_msg.clone(),
-                    hint_cmd: row
-                        .hint_cmd
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| analytics::domain_hint_cmd(&dom)),
+            let key = pre_sig_id
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(analytics::event_signature(cp, ev, red_msg)));
+            // Use borrowed IDs on hits. Only a new cluster needs an owned key,
+            // a display signature and a command hint.
+            let cl = if let Some(existing) = self.cluster_map.get_mut(key.as_ref()) {
+                existing
+            } else {
+                let sig_id = pre_sig_id.map(Into::into).unwrap_or_else(|| {
+                    format!("{dom}-{}", analytics::sha1_hex8(key.as_ref())).into_boxed_str()
                 });
+                self.cluster_map
+                    .entry(key.into_owned())
+                    .or_insert_with(|| ClusterAccum {
+                        sig_id,
+                        domain: dom_id,
+                        level: lv_id,
+                        component: cp_id,
+                        event: ev_id,
+                        source_scope: sc_id,
+                        level_rank: lv_rank,
+                        count: 0,
+                        suppressed_total: 0,
+                        first_ts: lu,
+                        last_ts: lu,
+                        latest_op_id: String::new(),
+                        op_ids: maint_core::FastHashSet::default(),
+                        sample_msg: String::new(),
+                        hint_cmd: row
+                            .hint_cmd
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| analytics::domain_hint_cmd(&dom)),
+                    })
+            };
             cl.count += 1;
             cl.suppressed_total = cl.suppressed_total.saturating_add(extra_sup);
             if lv_rank >= cl.level_rank && matches!(lv, "ERROR" | "FATAL") {
                 cl.level = lv_id;
                 cl.level_rank = lv_rank;
             }
-            if lu_ms < cl.first_ts_ms {
-                cl.first_ts_ms = lu_ms;
+            if lu < cl.first_ts {
+                cl.first_ts = lu;
             }
-            if lu_ms >= cl.last_ts_ms {
-                cl.last_ts_ms = lu_ms;
+            if lu >= cl.last_ts {
+                cl.last_ts = lu;
                 cl.latest_op_id.clear();
                 cl.latest_op_id.push_str(oid);
-                cl.sample_msg = red_msg;
+                red_msg.clone_into(&mut cl.sample_msg);
             }
             if !oid.is_empty() && !cl.op_ids.contains(oid) {
                 cl.op_ids.insert(oid.to_owned());
@@ -339,9 +334,7 @@ impl<'a> LogIngestAcc<'a> {
             .last_by_comp_id
             .into_iter()
             .map(|(id, s)| {
-                let ts = UtcTimestamp::from_timestamp_millis(s.ts_ms)
-                    .map(|dt| dt.to_iso_millis_z())
-                    .unwrap_or_default();
+                let ts = display_time(s.ts).into_string();
                 (
                     arena.resolve(id).to_owned(),
                     LastByComponentEntry {
@@ -356,17 +349,12 @@ impl<'a> LogIngestAcc<'a> {
                 )
             })
             .collect();
-        let fmt_ts_ms = |ms: i64| -> Box<str> {
-            UtcTimestamp::from_timestamp_millis(ms)
-                .map(|dt| dt.to_iso_millis_z().into_boxed_str())
-                .unwrap_or_default()
-        };
         let latest_warn_errs: Vec<RecentWarnErr> = self
             .warn_err
-            .into_vec_rev()
+            .into_sorted()
             .into_iter()
             .map(|w| RecentWarnErr {
-                ts: fmt_ts_ms(w.ts_ms),
+                ts: display_time(w.ts),
                 level: arena.resolve(w.level).into(),
                 domain: arena.resolve(w.domain).into(),
                 component: arena.resolve(w.component).into(),
@@ -374,19 +362,23 @@ impl<'a> LogIngestAcc<'a> {
                 op_id: w.op_id.into_boxed_str(),
                 suppressed_count: w.suppressed_count,
                 source_scope: arena.resolve(w.source_scope).into(),
-                message: w.message,
+                message: w.message.into_boxed_str(),
             })
             .collect();
         let uniq_clusters_count = self.cluster_map.len();
-        let mut sorted_clusters: Vec<_> = self.cluster_map.into_values().collect();
-        sorted_clusters.sort_unstable_by(|a, b| {
-            b.level_rank
-                .cmp(&a.level_rank)
-                .then_with(|| b.last_ts_ms.cmp(&a.last_ts_ms))
-        });
+        const MAX_CLUSTERS: usize = 15;
+        let sorted_clusters = maint_core::select_top_k_unstable_by(
+            self.cluster_map.into_values(),
+            MAX_CLUSTERS,
+            |a, b| {
+                b.level_rank
+                    .cmp(&a.level_rank)
+                    .then_with(|| b.last_ts.cmp(&a.last_ts))
+                    .then_with(|| a.sig_id.cmp(&b.sig_id))
+            },
+        );
         let clusters: Vec<LogCluster> = sorted_clusters
             .into_iter()
-            .take(15)
             .map(|c| LogCluster {
                 sig_id: c.sig_id,
                 domain: arena.resolve(c.domain).into(),
@@ -395,8 +387,8 @@ impl<'a> LogIngestAcc<'a> {
                 event: arena.resolve(c.event).into(),
                 count: c.count,
                 suppressed_total: c.suppressed_total,
-                first_ts: fmt_ts_ms(c.first_ts_ms),
-                last_ts: fmt_ts_ms(c.last_ts_ms),
+                first_ts: display_time(c.first_ts),
+                last_ts: display_time(c.last_ts),
                 latest_op_id: c.latest_op_id.into_boxed_str(),
                 op_count: c.op_ids.len(),
                 sample_msg: c.sample_msg.into_boxed_str(),

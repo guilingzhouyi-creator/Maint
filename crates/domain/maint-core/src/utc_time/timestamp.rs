@@ -183,6 +183,23 @@ impl UtcTimestamp {
         std::str::from_utf8(out).unwrap_or("")
     }
 
+    /// UTC event stamp with nine fractional digits. The clock determines actual
+    /// resolution. As with format_iso_z_stack, the year is bounded to four digits.
+    #[must_use]
+    pub fn format_iso_nanos_z_stack(self, out: &mut [u8; 30]) -> &str {
+        let mut seconds = [0; 20];
+        let _ = self.format_iso_z_stack(&mut seconds);
+        out[..19].copy_from_slice(&seconds[..19]);
+        out[19] = b'.';
+        let mut fraction = self.nanos;
+        for digit in out[20..29].iter_mut().rev() {
+            *digit = b'0' + (fraction % 10) as u8;
+            fraction /= 10;
+        }
+        out[29] = b'Z';
+        std::str::from_utf8(out).unwrap_or("")
+    }
+
     #[must_use]
     pub fn to_iso_z(self) -> String {
         let c = self.civil_utc();

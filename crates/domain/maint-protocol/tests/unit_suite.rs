@@ -276,3 +276,13 @@ mod parse_error_redaction {
         assert!(env2.message.contains("sk-***"));
     }
 }
+
+#[test]
+fn retired_config_migration_opcode_stays_unassigned() {
+    use maint_protocol::operation_ir::{OperationId, lookup_operation_by_id};
+    assert!(lookup_operation_by_id(OperationId(0x042C)).is_none());
+    assert_eq!(
+        lookup_operation_by_id(OperationId(0x042D)).map(|op| op.id),
+        Some("control.config.sampling")
+    );
+}

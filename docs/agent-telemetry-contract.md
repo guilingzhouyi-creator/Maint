@@ -2,7 +2,7 @@
 
 > [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-29 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.3.1`)
 
 Canonical protocol specification for **`Maint`** (`v5.3.1`).
 
@@ -88,9 +88,68 @@ Emitted when `--format json|jsonl` or `--agent-summary` encounters an error:
 
 ### MCP Resources, Templates & Open Wire Transports (`Headless Data Plane`)
 - **Resources & Templates (`resources/templates/list`)**: `16` canonical Open Bus URIs (`maint://protocol/catalog`, `maint://runtime/daemons`, `maint://config/{capabilities,domains}`, `maint://logs/health`, `maint://reports/audit-latest`, `maint://telemetry/{discovery,endpoints,snapshot,series,openmetrics,otlp-metrics,otlp-logs,push-stream,schema,asyncapi}`) plus stdio config/report URIs (`maint://config/target/{policy,network,logging_policy,catalog_overrides,third_party_extensions,governance_profile,docs_contract,integrations}`, `maint://reports/{audit-history,autogc-latest,memory-file-cache,storage-reclaim}`, `maint://analytics/{sessions,sessions-ir,session-lifecycle}`). Open Bus HTTP uses `POST /mcp` with `resources.subscribe = false`.
-- **Standardized Open Push & Scrape Bus (`maintd-user`, `crates/engine/maint-bus` + `maint-observe::telemetry_digest`)**: Bounded `analytics/push-stream.jsonl` (CNCF **CloudEvents v1.0.2** `specversion="1.0"`, strict RFC 3986 absolute URI `dataschema`, emitting `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1`), opt-in loopback `127.0.0.1` HTTP/1.1 (`GET`/`OPTIONS`, unauthenticated `/.well-known/{mcp,mcp.json,agent-card.json}`, stateless `POST /mcp`), `/metrics` **OpenMetrics 1.0** (canonical SI `bytes`/`seconds`/`ratio`/`usd` units, `# EOF\n`, split `maint_ai_cost_usd` + `maint_ai_cache_hit_ratio`, `maint_telemetry_push_last_latency_seconds`), `/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON** (dynamic `os.type`, `service.name: "maint"`, UCUM `By`/`s`/`1`, `system.filesystem.mountpoint`, empty `resourceSpans` if none), `/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}` (**AsyncAPI 3.1.0** async-only channels, cached OpenAPI 3.2.1), `/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`, `/v1/streams/{logs,audit-history}`, Windows Named Pipe (`\\.\pipe\MaintTelemetryV1`), and fail-closed `outbound_push.rs` CloudEvents/OTLP webhooks.
+- **Standardized Open Push & Scrape Bus (`maintd-user`, `crates/engine/maint-bus` + `maint-observe::telemetry_digest`)**: Bounded `analytics/push-stream.jsonl` (CNCF **CloudEvents v1.0.2** `specversion="1.0"`, strict RFC 3986 absolute URI `dataschema`, emitting `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1` / `dev.maint.peer.wake.v1`), opt-in loopback `127.0.0.1` HTTP/1.1 (`GET`/`OPTIONS`, unauthenticated `/.well-known/{mcp,mcp.json,agent-card.json}`, stateless `POST /mcp`), `/metrics` **OpenMetrics 1.0** (canonical SI `bytes`/`seconds`/`ratio`/`usd` units, `# EOF\n`, split `maint_ai_cost_usd` + `maint_ai_cache_hit_ratio`, `maint_telemetry_push_last_latency_seconds`), `/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON** (dynamic `os.type`, `service.name: "maint"`, UCUM `By`/`s`/`1`, `system.filesystem.mountpoint`, empty `resourceSpans` if none), `/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}` (**AsyncAPI 3.1.0** async-only channels, cached OpenAPI 3.2.1), `/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`, `/v1/streams/{logs,audit-history}`, Windows Named Pipe (`\\.\pipe\MaintTelemetryV1`), and fail-closed `outbound_push.rs` CloudEvents/OTLP webhooks.
 
 ---
+
+### Telemetry replay and migration
+
+| Consumer | Contract |
+| --- | --- |
+| MCP stdio and HTTP | Read `maint://telemetry/push-stream?afterSeq=41&limit=16` with `resources/read`. Only complete NDJSON rows with `maintseq > 41` are returned. Defaults are cursor 0 and 64 rows. Request 1 to 500 rows with a 2 MiB page cap. |
+| Paging and errors | Resume from the last returned `maintseq`. A short page can reach the byte cap. An empty page means caught up. Unknown, duplicate, overflowing or nondecimal parameters return `-32602`. Oversized rows or read errors return `-32603`. |
+| Live stdio | Start at the connection's initial tail. Flush at most 16 events per batch before committing the cursor. A gap after a nonzero cursor emits a warning with `expectedSeq` and `observedSeq`. Persist processed sequences and replay after reconnecting. |
+| SSE and IPC | Resume SSE via `Last-Event-ID` or `lastEventId`. Supply `types` as a comma-separated SSE list or IPC `subscribe` array. Use up to 32 unique case-sensitive names of at most 255 bytes each. Omit filters for all types. |
+| Local IPC | For `maint.pipe.ctrl.v1` send `replay` with `since` and optional `limit` (1 to 256). Continue at the returned `lastSeq`, which counts filtered rows. Sending `afterSeq` fails. |
+| Events and discovery | Publish full names such as `dev.maint.telemetry.digest.ready.v1`. Webhooks also accept a standalone `*`. The default schema URI follows `https://maint.local/schemas/telemetry-v1.schema.json`. Read `maint://telemetry/discovery` for catalogs and `streamContracts` or `maint://telemetry/endpoints` for connections, authentication and routes. |
+| Operation ID | Use `0x042D` for `control.config.sampling`. Retired `0x042C` remains unassigned. |
+
+### Agent workflows, probe discovery and controlled configuration
+
+Each line supplies separate `tools/call` parameters. Include the session's MCP version metadata in the actual request.
+
+Use `tools/list` with `cluster` (`observe` or `control_plane`) and `action`. Set `compact=true` to omit the output contract. Filters and task cursors are Maint extensions.
+
+```json
+{"name":"maint_observe","arguments":{"action":"capabilities"}}
+{"name":"maint_observe","arguments":{"action":"workflow","steps":[{"op":"collect","probes":["memory","uptime"],"samples":3,"intervalMs":250},{"op":"config.generations"},{"op":"capabilities","after":"collect"}]},"task":{"ttl":30000}}
+{"name":"maint_control_plane","arguments":{"action":"config.sampling"}}
+```
+
+| Contract | Consumer behavior |
+| --- | --- |
+| `maint.capabilities.v1` | Standard and full profiles expose the role, platform, transport and allowed features. Read-only Open Bus supports discovery and single-batch collection. Workflow and sampling control require stdio. Partition caches by home, output directory, role, permissions and transport. |
+| `maint.probe.v1` | Read `probeSchema` and `probes` for adapter and policy availability, names, units and sources. Discovery does not sample or guarantee that files exist. Decode byte counts as decimal strings and uptime as completed seconds. |
+| `maint.workflow.v1` | Use 1 to 3 steps with distinct operation names as step IDs. An optional `after` names one earlier operation which must succeed with `ok`. Validate the entire request before enqueueing. |
+| Limits | `config.generations` projects four decimal generation counters from configuration inventory. Compare only within a single instance. It may overlap independent collection, each with at most one helper thread. At most four task workers run per process. Repeated collection requires a task and 2 to 8 samples spaced 50 to 1000 ms apart. Omit `intervalMs` for one sample. Start-to-start scheduling is best effort. |
+| Results | Read `results` in request order. Collection data contains a time-ordered array of batches. Inspect `partial` for probe failures, `unavailable` for missing configuration and `skipped` for unmet dependencies. Retry failed steps with their prerequisites. Nested workflows, arbitrary commands and writes are rejected. |
+| `maint.stream.v1` | In the same process send `taskId`, `afterSeq=0` and optional `limit` (default 1, maximum 6) to `tasks/get`. Read `frames`, `nextSeq`, `hasMore` and `gap` in `_meta["maint.stream.v1"]`. Deduplicate by task and sequence. Each task retains six frames independently of consumer speed. A future cursor returns -32602. |
+| GUI consumption | Each `item` is a batch, `progress` carries `op` and `status`, and `summary` carries `ok`. Continue with `nextSeq`. Resolve gaps from `tasks/result` after completion. Check status even if no more frames are buffered. Use `tasks/cancel` to stop. Failed or cancelled jobs may lack a summary. Resubmit after process exit or expiry. |
+| `maint.config.v1` | Synchronous `config.sampling` requires a valid configuration with mutations exposed and the full role. It edits only the local logging overlay at `/telemetryDigest/refresh_interval_sec`. Workflow cadence is independent. Read `revision` with just the action. Preview with `expectedRevision` and `refreshSeconds` (60 to 86400, or null to inherit). Commit with explicit `dryRun=false` and `approve=true`. |
+| Conflict and rollback | On -32009 read again and preview. To undo, supply the committed `revision` and `previous` as the next `expectedRevision` and `refreshSeconds`, then preview and approve. Revision covers base and overlay contents. This action serializes compare and write in one server process. External editors and other write paths do not share a transaction lock. Verify by reading back. |
+
+### Collecting probes and discovering the action
+
+`maint.observe.collect.v1` is a Maint read-only contract over MCP and JSON-RPC 2.0. The two stdio messages below are independent. Use standard or full profiles. The read-only Open Bus supports synchronous collection.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"cluster":"observe","action":"collect","compact":true}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"name":"maint_observe","arguments":{"action":"collect","probes":["memory","uptime","logs_health","digest"]}}}
+```
+
+| Stage | Consumer rule |
+| --- | --- |
+| Discovery | Maint extends `tools/list` with `cluster=observe` plus `action=collect`. Compact discovery retains all input constraints. Omit `compact` for the output schema. Cache separately per transport and profile. |
+| Dispatch | Only `action` and `probes` are valid. Request 1–4 unique case-sensitive names. Response order matches selection. Duplicates, nested calls, paths and approval flags fail with -32602 before execution. |
+| Async | On task-capable stdio add `"task":{"ttl":30000}` beside `arguments`. Store `result.task.taskId`. Use `tasks/get`, `tasks/result` or `tasks/cancel` in the same server process. Give concurrent requests distinct IDs. |
+| Partial results | Inspect `structuredContent.results` by `probe`. Only status `ok` carries `data`. Other statuses are `missing`, `invalid`, `unsupported`, `disabled` and `unavailable`. Successful items remain usable when top-level `ok` is false. |
+| Timing | `sampledAtUtc` marks collection start. `elapsedUs` uses monotonic time. At most one helper overlaps reads with sequential fallback. Cancellation is cooperative between probes. Samples are independent. |
+| memory | `totalBytes` and `availableBytes` are decimal integer strings. Validate Linux /proc/meminfo units, presence and overflow. Windows returns GlobalMemoryStatusEx bytes directly. |
+| uptime | `seconds` counts completed seconds. Linux validates fractional digits before truncation. |
+| logs_health | `centralJsonlBytes` is the central log size as a decimal string. Only inspect file metadata, avoiding a directory walk. |
+| digest | Read a bounded cache only. Check `generatedAtUtc` before using `aiRequests` and nullable `auditHealthyPct`. Turning off telemetry disables both logs and digest. |
+
+This operation accepts a fixed read-only set. Keep configuration preview and approval on `maint_control_plane`. For continuous GUI updates use the telemetry SSE resume and gap contract.
 
 ### Stream contracts for agents and GUI clients
 
@@ -117,6 +176,20 @@ See [MCP versioning](https://modelcontextprotocol.io/specification/versioning) a
 
 See [OpenAPI 3.2.1 streaming](https://spec.openapis.org/oas/v3.2.1.html#complete-vs-streaming-content) and [AsyncAPI 3.1.0](https://github.com/asyncapi/spec/releases/tag/v3.1.0).
 
+### Subscription, replay and recovery
+
+| Channel | Consumer contract |
+| --- | --- |
+| Telemetry SSE | Use unsigned decimal 64-bit text. The header wins, including zero. An empty, repeated, signed or overflowing selected cursor returns 400 and `E_INVALID_CURSOR` after authentication. Zero starts at the oldest retained event. |
+| Local IPC | Inspect `streamContracts.ipc` for `maint.pipe.ctrl.v1` limits and check endpoint availability separately. Use UTF-8 with at most 32768 bytes before LF. Invalid encoding, oversized commands or incomplete writes close the connection. |
+| `subscribe` | Supply `since` to drain up to 64 events per tick without new writes. Future cursors clamp to the latest sequence. Supply up to 32 nonempty exact `types`. Omit or send [] for all. Invalid controls preserve the session. |
+| `replay` | One page per request. `limit` defaults to 64 and clamps to 1–256. Match `replayed` by a unique `traceId`. Use `lastSeq` as the next `since`. It includes filtered rows even when live delivery is ahead. Empty pages keep the cursor. |
+| Recovery | Gaps after a nonzero cursor trigger an overrun before type filtering. Refresh the snapshot. Persist processed cursors, resubscribe after disconnect and deduplicate by `maintseq`. |
+| Control budget | Each IPC session gets `push.rate_limit_rps` (`ipcControlRps`) with a two-second burst. Back off on `E_RATE_LIMITED`. Live delivery is independent. Track `maint_openbus_ipc_rate_limited_total`. |
+| Monitoring | `/metrics` reports `maint_openbus_ipc_write_failures_total` and `maint_openbus_sse_invalid_cursors_total` per bus instance without client labels. |
+
+Use a trusted private Linux directory. Existing sockets, symlinks and regular files block binding. After a crash, operators should verify the old listener has stopped before removing a stale socket.
+
 ### Network traffic counters
 
 Find read-only `GET /v1/network/traffic` under `networkTraffic` in discovery and OpenAPI. It uses the configured host, origin, bearer and audience checks.
@@ -127,7 +200,7 @@ Polling uses an independent bucket at the configured push rate. Sampling and thr
 {"ok":true,"schemaVersion":"maint.network.traffic.v1","rxBytes":1200,"txBytes":3400}
 ```
 
-Use a lossless JSON decoder for these unsigned 64-bit counters. Sums saturate at the integer maximum and include virtual links. Loopback is excluded.
+Use a lossless JSON decoder for these unsigned 64-bit counters. Sums include virtual links. An overflowing aggregate returns 503. Loopback is excluded.
 
 Counters can reset. A packet may contribute to several links, so the totals measure neither rates nor unique payload bytes. Adapter identifiers and addresses stay local.
 
@@ -139,9 +212,66 @@ Counters can reset. A packet may contribute to several links, so the totals meas
 | 501 | `E_NETWORK_TRAFFIC_UNSUPPORTED` on an unsupported platform |
 | 503 | `E_NETWORK_TRAFFIC_UNAVAILABLE` on sample failure, or `E_SERVICE_DISABLED` when telemetry is disabled |
 
-- Linux reads [kernel counters](https://docs.kernel.org/networking/statistics.html) in the current network namespace. It rejects samples over 1 MiB, invalid counter pairs and missing loopback rows.
+- Linux reads [kernel counters](https://docs.kernel.org/networking/statistics.html) in the current network namespace. It rejects samples over 1 MiB, incomplete or malformed 16-counter rows and missing or duplicate loopback rows.
 - Windows reads [GetIfTable2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getiftable2) and releases the table with `FreeMibTable`.
 - The existing hardware summary retains its best-effort behavior.
+
+### Timed samples and controlled configuration
+
+Use the discovery key `networkTrafficSample` for `GET /v1/network/traffic/sample`. It shares the traffic bucket and authorization checks with the raw route.
+
+Each runtime keeps one completed timed sample across callers. Raw GETs do not advance it. No periodic sampler runs.
+
+```json
+{"ok":true,"schemaVersion":"maint.network.traffic.sample.v1","capturedAtUtc":"2026-12-29T08:00:01.000000001Z","probeDurationNs":40000,"ageNs":0,"reused":false,"rxBytes":"1200","txBytes":"3400","state":"delta","intervalNs":1000000000,"rxDeltaBytes":"200","txDeltaBytes":"400"}
+```
+
+| State | Consumer action |
+| --- | --- |
+| `baseline` | Start a series after startup, reconfiguration or a failed native read. |
+| `delta` | Decode octets as decimal integers. Divide byte deltas by `intervalNs / 1e9` for the rate between monotonic read completions. |
+| `gap` | A zero or excessive interval invalidated the delta. Start again with this sample. |
+| `counterDecrease` | At least one total decreased. Discard both deltas. A reset hidden by another interface's growth cannot be detected. |
+
+Only `delta` includes the interval and byte deltas. Ignore repeat observations with `reused=true`. `ageNs` is the age at selection.
+
+`probeDurationNs` measures the native call.
+
+Sampling during a pending timed read can return 503 with `E_NETWORK_TRAFFIC_BUSY`. Back off before retrying.
+
+Preview a `maint_control_plane` patch via an authorized stdio MCP profile with mutation tools exposed. The read-only HTTP profile cannot change configuration.
+
+```json
+{"action":"config.patch","domain":"observability_logs","pointer":"/telemetryDigest/push/traffic","value":{"enabled":true,"max_age_ms":50,"max_interval_ms":30000},"dryRun":true,"approve":false}
+```
+
+Defaults are enabled, no reuse and a 30,000 ms interval ceiling.
+
+The reuse bound is 0–1,000 ms and must be less than the interval ceiling (maximum 300,000 ms).
+
+Disabling the group returns 403 on both routes. Review the effective overlay and diff before requesting approval.
+
+Only a permitted write with `dryRun=false` and `approve=true` can persist changes. Restore prior values through the same flow.
+
+On reconciliation, a traffic-only change preserves the listener and invalidates the history.
+
+OpenMetrics exposes `maint_network_traffic_{reads,failures,reused,decreases}_total`.
+
+Reads and failures cover native attempts on both routes. Reuse and decreases refer to the timed route.
+
+### Log event ordering
+
+Central JSONL and text logs share a UTC timestamp with nine fractional digits. The log reader accepts older millisecond stamps. The host clock determines resolution.
+
+| View | Ordering and retention |
+| --- | --- |
+| `recentWarnErrors` and `/v1/streams/logs` | The newest 25 warnings and errors by event time across scanned files. Equal timestamps prefer the last row read. |
+| `lastByComponent` | The newest event for each component, including late or rotated files. |
+| `warnErrorClusters` | Up to 15 clusters by severity, then latest event time and signature. Counts include matching events outside the recent window. |
+| `opTrace` | Up to 40 matches in scan order. |
+| OTLP logs | `timeUnixNano` carries the event instant as a decimal string. |
+
+JSON and NDJSON consumers use the item's `ts` for event time. The envelope timestamp describes delivery. Escaped JSON messages are decoded before redaction.
 
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 

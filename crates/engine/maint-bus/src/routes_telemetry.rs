@@ -1,8 +1,8 @@
 //! Open Telemetry Bus GET routes for metrics, snapshots, runtime diagnostics, and reports.
 
 use crate::http_io::{
-    parse_digest_window_query, parse_query_bool, parse_query_param, parse_sse_type_filters,
-    write_http_err_json, write_http_response, write_json_response,
+    parse_digest_window_query, parse_query_bool, parse_query_param, write_http_err_json,
+    write_http_response, write_json_response,
 };
 use crate::outbound_push::push_telemetry_snapshot;
 use crate::routes_streams::{handle_audit_history_stream, handle_logs_stream};
@@ -141,10 +141,23 @@ pub(crate) fn handle_telemetry_and_report_route(
                         shared.active_sse_clients.load(Ordering::Relaxed),
                     );
                     if let Some(stripped) = body.strip_suffix("# EOF\n") {
-                        body = format!("{stripped}{extra}# EOF\n");
-                    } else {
-                        body.push_str(&extra);
+                        body.truncate(stripped.len());
                     }
+                    body.push_str(&extra);
+                    shared.traffic.append_metrics(&mut body);
+                    for (metric, counter) in [
+                        ("ipc_rate_limited", &shared.ipc_rate_limited),
+                        ("ipc_write_failures", &shared.ipc_write_failures),
+                        ("sse_invalid_cursors", &shared.sse_invalid_cursors),
+                    ] {
+                        use std::fmt::Write as _;
+                        let _ = writeln!(
+                            body,
+                            "# TYPE maint_openbus_{metric} counter\nmaint_openbus_{metric}_total {}",
+                            counter.load(Ordering::Relaxed)
+                        );
+                    }
+                    body.push_str("# EOF\n");
                     write_http_response(
                         &mut stream,
                         "200 OK",
@@ -239,11 +252,12 @@ pub(crate) fn handle_telemetry_and_report_route(
             let payload = build_extensions_topology_payload(&shared.main_dir, &shared.out_dir);
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
-        maint_core::open_bus::NETWORK_TRAFFIC_PATH => {
+        maint_core::open_bus::NETWORK_TRAFFIC_PATH | maint_core::open_bus::NETWORK_SAMPLE_PATH => {
             crate::routes_traffic::handle_network_traffic(
                 &mut stream,
                 &shared,
-                cfg_snap.push.rate_limit_rps,
+                &cfg_snap.push,
+                path == maint_core::open_bus::NETWORK_SAMPLE_PATH,
                 cors_origin,
             );
         }
@@ -410,17 +424,7 @@ pub(crate) fn handle_telemetry_and_report_route(
             handle_audit_history_stream(&mut stream, &shared, target, accept_header, cors_origin)
         }
         "/v1/telemetry/stream" => {
-            let type_filters = parse_sse_type_filters(target);
-            let include_snapshot = parse_query_bool(target, "includeSnapshot").unwrap_or(true);
-            serve_sse_stream(
-                stream,
-                shared,
-                stop,
-                req.last_event_id,
-                cors_origin,
-                &type_filters,
-                include_snapshot,
-            );
+            serve_sse_stream(stream, shared, stop, req.last_event_id, cors_origin, target)
         }
         _ => write_http_err_json(
             &mut stream,

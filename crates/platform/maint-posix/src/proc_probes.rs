@@ -319,13 +319,37 @@ pub fn checked_network_traffic(
     loopback: &str,
 ) -> Option<maint_core::NetworkTrafficCounters> {
     let mut totals = maint_core::NetworkTrafficCounters::default();
+    if !text.ends_with('\n') {
+        return None;
+    }
     let mut saw_loopback = false;
     for line in net_dev_lines(text) {
-        let (name, rx, tx) = net_dev_row(line)?;
+        let (name, stats) = line.rsplit_once(':')?;
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        // /proc/net/dev has two groups of eight counters. Validate the entire
+        // record, including the tail after tx_bytes, before accepting a row.
+        let mut fields = stats.split_ascii_whitespace();
+        let mut group = || {
+            let bytes = fields.next()?.parse::<u64>().ok()?;
+            for _ in 1..8 {
+                fields.next()?.parse::<u64>().ok()?;
+            }
+            Some(bytes)
+        };
+        let (rx, tx) = (group()?, group()?);
+        if fields.next().is_some() {
+            return None;
+        }
         if name == loopback {
+            if saw_loopback {
+                return None;
+            }
             saw_loopback = true;
         } else {
-            totals.add_interface(rx, tx);
+            totals = totals.checked_add_interface(rx, tx)?;
         }
     }
     saw_loopback.then_some(totals)
@@ -412,3 +436,6 @@ pub fn parse_proc_net_tcp(text: &str, ipv6: bool) -> Vec<TcpListenerRow> {
     }
     rows
 }
+
+mod physical;
+pub use physical::{parse_physical_memory, parse_uptime_seconds};

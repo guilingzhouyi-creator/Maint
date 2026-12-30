@@ -15,7 +15,7 @@ use maint_core::config::OutPaths;
 use maint_core::sync::read_json_no_bom;
 #[cfg(feature = "telemetry-digest")]
 use maint_observe::telemetry_digest::{
-    DigestWindowQuery, build_open_bus_discovery_payload, build_otlp_metrics_json,
+    DigestWindowQuery, build_open_bus_discovery_json, build_otlp_metrics_json,
     build_telemetry_asyncapi_3_1_with, build_telemetry_digest_report, filter_curves_by_domain,
     render_openmetrics_1_0,
 };
@@ -124,6 +124,12 @@ pub(super) fn read_telemetry_resource(
             -32002,
             "telemetryDigest is disabled in logging-policy".to_owned(),
         ));
+    }
+    if uri.split('?').next() == Some(maint_core::open_bus::URI_TELEMETRY_PUSH_STREAM) {
+        return maint_protocol::open_bus_contract::push_resource(uri, |after, limit| {
+            maint_observe::telemetry_digest::read_push_resource(out_dir, after, limit)
+        })
+        .map(|(mime, text)| (mime.to_owned(), text));
     }
     let parsed = maint_protocol::parse_maint_resource_uri(uri);
     let base_uri = parsed.base;
@@ -293,14 +299,24 @@ pub(super) fn read_telemetry_resource(
         }
         "maint://telemetry/endpoints" | "maint://telemetry/discovery" => {
             let (live_ep, live_pipe) = crate::agent_ops::read_live_telemetry_binding(out_dir);
-            let payload = build_open_bus_discovery_payload(
-                main_dir,
-                out_dir,
-                &obs.telemetry_digest,
-                live_ep.as_deref(),
-                live_pipe.as_deref(),
-            );
-            json_compact("endpoints", &payload)
+            let text = if base_uri == "maint://telemetry/endpoints" {
+                maint_observe::telemetry_digest::discovery::build_open_bus_endpoints_json(
+                    out_dir,
+                    &obs.telemetry_digest,
+                    live_ep.as_deref(),
+                    live_pipe.as_deref(),
+                )
+                .map_err(|_| (-32603, "endpoint serialization failed".to_owned()))?
+            } else {
+                build_open_bus_discovery_json(
+                    main_dir,
+                    out_dir,
+                    &obs.telemetry_digest,
+                    live_ep.as_deref(),
+                    live_pipe.as_deref(),
+                )
+            };
+            Ok((maint_protocol::strings::MIME_APPLICATION_JSON.into(), text))
         }
         "maint://telemetry/asyncapi" => {
             if !obs.telemetry_digest.schema_discovery_enabled {
@@ -325,16 +341,7 @@ pub(super) fn read_telemetry_resource(
                 build_telemetry_asyncapi_3_1_with(&eff_host, eff_pipe),
             ))
         }
-        "maint://telemetry/push-stream" => {
-            let p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-            let txt = if p.is_file() {
-                read_mcp_resource_bounded(&p, "application/x-ndjson")
-                    .map_err(|e| (-32002, e.to_string()))?
-            } else {
-                String::new()
-            };
-            Ok(("application/x-ndjson".to_owned(), txt))
-        }
+
         _ => Err((-32002, format!("unknown resource URI `{uri}`"))),
     }
 }

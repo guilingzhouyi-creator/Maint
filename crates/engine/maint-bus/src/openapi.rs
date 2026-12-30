@@ -160,7 +160,7 @@ fn simple_get_op<'a>(
     operation_id: &'a str,
     summary: &'a str,
     content_type: &'static str,
-    parameters: Vec<TypedParam<'a>>,
+    mut parameters: Vec<TypedParam<'a>>,
 ) -> GenericOp<'a> {
     let mut ok_content = BTreeMap::new();
     let mut responses = BTreeMap::from([("401", error_401_response())]);
@@ -189,6 +189,19 @@ fn simple_get_op<'a>(
             );
         }
         MIME_TEXT_EVENT_STREAM => {
+            parameters.push(typed_param("Last-Event-ID", "header", false, "string"));
+            for (status, description) in [
+                ("400", "Invalid or repeated resume cursor"),
+                ("503", "Subscriber capacity exhausted"),
+            ] {
+                responses.insert(
+                    status,
+                    SimpleResponse::with_content(
+                        description,
+                        json_ref_content("#/components/schemas/MaintErrorEnvelope"),
+                    ),
+                );
+            }
             ok_content.insert(
                 content_type,
                 MediaContent::Stream {
@@ -243,53 +256,7 @@ fn simple_get_op<'a>(
     }
 }
 
-fn traffic_op(operation_id: &'static str, summary: &'static str) -> GenericOp<'static> {
-    let mut op = simple_get_op(operation_id, summary, MIME_APPLICATION_JSON, Vec::new());
-    let schema = SchemaKind::Traffic(super::openapi_schema::TrafficSchema {
-        schema_type: "object",
-        required: &["ok", "schemaVersion", "rxBytes", "txBytes"],
-        properties: BTreeMap::from([
-            (
-                "ok",
-                PropType {
-                    prop_type: "boolean",
-                    const_val: Some(ConstVal::Bool(true)),
-                },
-            ),
-            (
-                "schemaVersion",
-                PropType {
-                    prop_type: "string",
-                    const_val: Some(ConstVal::Str(maint_core::open_bus::NETWORK_TRAFFIC_SCHEMA)),
-                },
-            ),
-            ("rxBytes", prop("integer")),
-            ("txBytes", prop("integer")),
-        ]),
-    });
-    op.responses.insert(
-        "200",
-        SimpleResponse::with_content(
-            "Non-loopback byte counters, including virtual interfaces",
-            BTreeMap::from([(MIME_APPLICATION_JSON, MediaContent::Complete { schema })]),
-        ),
-    );
-    for (status, description) in [
-        ("403", "Forbidden host, origin or audience"),
-        ("429", "Traffic sampling rate exceeded"),
-        ("501", "Network counters unsupported on the active platform"),
-        ("503", "Telemetry disabled or sample unavailable"),
-    ] {
-        op.responses.insert(
-            status,
-            SimpleResponse::with_content(
-                description,
-                json_ref_content("#/components/schemas/MaintErrorEnvelope"),
-            ),
-        );
-    }
-    op
-}
+mod traffic;
 
 fn build_components() -> OpenApiComponents {
     OpenApiComponents {
@@ -384,10 +351,11 @@ fn build_components() -> OpenApiComponents {
 pub fn build_open_bus_openapi_json(base_ep: &str) -> String {
     let mut paths: BTreeMap<&str, BTreeMap<&'static str, GenericOp<'_>>> = BTreeMap::new();
     for spec in &OPEN_BUS_ROUTES {
-        if spec.path == maint_core::open_bus::NETWORK_TRAFFIC_PATH {
+        let timed = spec.path == maint_core::open_bus::NETWORK_SAMPLE_PATH;
+        if timed || spec.path == maint_core::open_bus::NETWORK_TRAFFIC_PATH {
             paths.insert(
                 spec.path,
-                BTreeMap::from([("get", traffic_op(spec.key, spec.summary))]),
+                BTreeMap::from([("get", traffic::traffic_op(timed, spec.key, spec.summary))]),
             );
             continue;
         }

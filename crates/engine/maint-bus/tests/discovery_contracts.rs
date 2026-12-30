@@ -42,12 +42,41 @@ fn protocol_ssot_parity() {
     );
     assert_eq!(disc["streamContracts"]["telemetry"]["route"], "streamSse");
     assert_eq!(disc["streamContracts"]["mcp"]["method"], "POST");
+    assert_eq!(disc["ipcControlRps"], cfg.push.rate_limit_rps);
+    let resource = &disc["streamContracts"]["mcp"]["pushResource"];
+    assert_eq!(resource["cursor"], "afterSeq");
+    assert_eq!(
+        resource["maxLimit"],
+        maint_core::open_bus::STREAM_PAGE_MAX_ITEMS
+    );
+    assert_eq!(
+        resource["defaultLimit"],
+        maint_core::open_bus::TELEMETRY_PAGE_SIZE
+    );
+    assert_eq!(disc["streamContracts"]["telemetry"]["filterMatch"], "exact");
+    let ipc = &disc["streamContracts"]["ipc"];
+    assert_eq!(
+        ipc["maxControlBytes"],
+        maint_core::open_bus::ipc::MAX_CONTROL_BYTES
+    );
+    assert_eq!(ipc["replayCursor"], "lastSeq");
+    assert_eq!(ipc["requestCursor"], "since");
+    assert_eq!(
+        ipc["overrunEvent"],
+        disc["streamContracts"]["telemetry"]["overrunEvent"]
+    );
     let ssot_routes: BTreeSet<&str> = OPEN_BUS_ROUTES.iter().map(|r| r.path).collect();
     assert!(ssot_routes.contains("/mcp"));
     assert!(ssot_routes.contains("/v1/telemetry/stream"));
     assert!(ssot_routes.contains("/v1/telemetry/discovery"));
     assert!(ssot_routes.contains("/v1/network/compiled"));
     assert!(ssot_routes.contains("/v1/network/traffic"));
+    assert!(ssot_routes.contains(maint_core::open_bus::NETWORK_SAMPLE_PATH));
+    assert!(
+        disc.pointer("/routes/networkTrafficSample")
+            .and_then(Value::as_str)
+            .is_some_and(|url| url.ends_with(maint_core::open_bus::NETWORK_SAMPLE_PATH))
+    );
     assert!(
         disc.pointer("/routes/networkTraffic")
             .and_then(Value::as_str)
@@ -95,6 +124,14 @@ fn protocol_ssot_parity() {
 
     let openapi = maint_bus::build_open_bus_openapi_json("http://127.0.0.1:43118");
     let document: Value = serde_json::from_str(&openapi).unwrap_or_default();
+    let stream = &document["paths"]["/v1/telemetry/stream"]["get"];
+    assert!(stream["parameters"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|p| p["in"] == "header" && p["name"] == "Last-Event-ID")
+    }));
+    for code in ["400", "503"] {
+        assert!(stream["responses"][code].is_object());
+    }
     assert_eq!(
         document["paths"].as_object().map(|paths| paths.len()),
         Some(ssot_routes.len())
@@ -113,6 +150,9 @@ fn protocol_ssot_parity() {
     let asyncapi =
         build_telemetry_asyncapi_3_1_with("127.0.0.1:43118", r"\\.\pipe\maint-telemetry-v1");
     assert!(asyncapi.contains("/v1/telemetry/stream"));
+    assert!(asyncapi.contains("since: { type: integer, minimum: 0 }"));
+    assert!(asyncapi.contains("sendLocalIpcControl:"));
+    assert!(!asyncapi.contains("afterSeq:"));
     assert!(asyncapi.contains("channels:\n  telemetryPushSse:\n    address: /v1/telemetry/stream"));
     assert!(asyncapi.contains("operations:\n  receiveTelemetrySse:\n    action: receive"));
     assert!(!asyncapi.contains("/mcp/notifications"));

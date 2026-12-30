@@ -20,51 +20,56 @@ impl maint_core::HostTelemetryPort for PosixHostTelemetryPort {
         cfg!(unix)
     }
 
-    fn query_os_memory_quick(&self) -> maint_core::PortOutcome<maint_core::OsMemoryQuick> {
+    fn supports_probe(&self, probe: maint_core::probes::Probe) -> bool {
+        cfg!(target_os = "linux")
+            && matches!(
+                probe,
+                maint_core::probes::Probe::Memory | maint_core::probes::Probe::Uptime
+            )
+    }
+    fn physical_memory(&self) -> PortOutcome<maint_core::probes::PhysicalMemory> {
         #[cfg(unix)]
-        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            let mut total_kb = 0u64;
-            let mut avail_kb = 0u64;
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    total_kb = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .unwrap_or(0);
-                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    avail_kb = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .unwrap_or(0);
-                }
+        match std::fs::read_to_string("/proc/meminfo")
+            .and_then(|s| proc_probes::parse_physical_memory(&s))
+        {
+            Ok(m) => return PortOutcome::Ok(m),
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return PortOutcome::Err(err.into());
             }
-            let total_gb = (total_kb as f64) / (1024.0 * 1024.0);
-            let available_gb = (avail_kb as f64) / (1024.0 * 1024.0);
-            return maint_core::PortOutcome::Ok(maint_core::OsMemoryQuick {
-                total_gb,
-                available_gb,
-                used_gb: (total_gb - available_gb).max(0.0),
-                ..Default::default()
-            });
+            Err(_) => {}
         }
-        maint_core::PortOutcome::Unsupported(maint_core::CapabilityUnavailable {
-            capability: "host_telemetry.memory",
+        PortOutcome::Unsupported(maint_core::CapabilityUnavailable {
+            capability: "host_telemetry.physical_memory",
             platform_id: POSIX_PLATFORM_IDENTITY.id,
             reason: "/proc/meminfo not available on this host".to_owned(),
         })
     }
 
+    fn query_os_memory_quick(&self) -> PortOutcome<maint_core::OsMemoryQuick> {
+        let m = match self.physical_memory() {
+            PortOutcome::Ok(m) => m,
+            PortOutcome::Unsupported(reason) => return PortOutcome::Unsupported(reason),
+            PortOutcome::Err(e) => return PortOutcome::Err(e),
+        };
+        const GIB: f64 = (1u64 << 30) as f64;
+        PortOutcome::Ok(maint_core::OsMemoryQuick {
+            total_gb: m.total_bytes as f64 / GIB,
+            available_gb: m.available_bytes as f64 / GIB,
+            used_gb: (m.total_bytes - m.available_bytes) as f64 / GIB,
+            ..Default::default()
+        })
+    }
+
     fn query_uptime_secs(&self) -> maint_core::PortOutcome<u64> {
         #[cfg(unix)]
-        if let Ok(text) = std::fs::read_to_string("/proc/uptime")
-            && let Some(secs) = text
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<f64>().ok())
+        match std::fs::read_to_string("/proc/uptime")
+            .and_then(|s| proc_probes::parse_uptime_seconds(&s))
         {
-            return maint_core::PortOutcome::Ok(secs.max(0.0) as u64);
+            Ok(secs) => return PortOutcome::Ok(secs),
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return PortOutcome::Err(err.into());
+            }
+            Err(_) => {}
         }
         maint_core::PortOutcome::Unsupported(maint_core::CapabilityUnavailable {
             capability: "host_telemetry.uptime",

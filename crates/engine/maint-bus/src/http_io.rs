@@ -16,7 +16,7 @@ pub(crate) struct ParsedHttpRequest {
     pub body: Vec<u8>,
     pub payload_too_large: bool,
     pub auth_header: Option<String>,
-    pub last_event_id: Option<u64>,
+    pub last_event_id: Result<Option<u64>, ()>,
     pub origin_header: Option<String>,
     pub host_header: Option<String>,
     pub accept_header: Option<String>,
@@ -47,17 +47,6 @@ pub(crate) fn parse_query_bool(target: &str, key: &str) -> Option<bool> {
         let low = v.trim().to_ascii_lowercase();
         !matches!(low.as_str(), "" | "0" | "false" | "no" | "off")
     })
-}
-
-pub(crate) fn parse_sse_type_filters(target: &str) -> Vec<String> {
-    let Some(raw) = parse_query_param(target, "types") else {
-        return Vec::new();
-    };
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
 }
 
 /// Parse time-window query parameters from an Open Bus HTTP request target string.
@@ -186,12 +175,12 @@ pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedH
 
     let mut req = ParsedHttpRequest {
         method,
-        target: target.clone(),
+        target,
         path,
         body,
         payload_too_large,
         auth_header: None,
-        last_event_id: None,
+        last_event_id: Ok(None),
         origin_header: None,
         host_header: None,
         accept_header: None,
@@ -215,7 +204,7 @@ pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedH
         if k.eq_ignore_ascii_case("authorization") {
             req.auth_header = Some(val.to_owned());
         } else if k.eq_ignore_ascii_case("last-event-id") {
-            req.last_event_id = val.parse::<u64>().ok();
+            req.last_event_id = add_cursor(req.last_event_id, val);
         } else if k.eq_ignore_ascii_case("origin") {
             req.origin_header = Some(val.to_owned());
         } else if k.eq_ignore_ascii_case("host") {
@@ -249,10 +238,6 @@ pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedH
         {
             req.op_header = Some(val.to_owned());
         }
-    }
-    if req.last_event_id.is_none() {
-        req.last_event_id =
-            parse_query_param(&target, "lastEventId").and_then(|s| s.trim().parse::<u64>().ok());
     }
     Some(req)
 }
@@ -406,4 +391,14 @@ pub(crate) fn write_http_response_with_extra(
         let _ = stream.write_all(body);
     }
     let _ = stream.flush();
+}
+
+pub(super) fn add_cursor(
+    previous: Result<Option<u64>, ()>,
+    value: &str,
+) -> Result<Option<u64>, ()> {
+    if previous != Ok(None) || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    value.parse().map(Some).map_err(|_| ())
 }

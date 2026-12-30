@@ -229,7 +229,7 @@ pub fn get_maint_log_analytics(
         by_scope_id,
         last_by_comp_id: FastHashMap::default(),
         cluster_map: FastHashMap::default(),
-        warn_err: maint_core::BoundedRing::new(),
+        warn_err: Default::default(),
         op_trace_list: Vec::new(),
         matched_lines: 0,
         opts,

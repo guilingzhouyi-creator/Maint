@@ -7,7 +7,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Unified MCP telemetry pages and fixed skipped push events during bursts. Endpoint discovery now has a compact projection. SSE, IPC and webhook filters use exact names. Migrate shorthand and substring filters to full event names.
+- Added bounded read-only MCP workflows, scoped probe discovery, replayable task frames and revision-checked digest cadence control.
+- MCP pagination now transfers owned JSON values into response envelopes without copying nested payloads.
+- Added read-only `maint_observe(action=collect)` with action-scoped discovery, asynchronous tasks, per-probe status and exact physical memory byte counters.
+- Agents can read lossless timed network counters at `GET /v1/network/traffic/sample`, preview sampling policy changes and monitor probe failures. Central logs retain sub-millisecond event time. Invalid or overflowing live network totals return 503.
+
 ### Fixed
+- IPC subscriptions drain retained events and report the scanned page cursor. SSE rejects invalid resume IDs. Linux and Windows bound control frames and disconnect on incomplete writes.
+- Log analytics preserve fractional seconds, retain late events in the correct order and decode escaped messages before redaction.
 - JSON and NDJSON log and audit pages share redaction. Linux plugin probes read both path separators. MCP idempotent retries validate headers before replay.
 - Telemetry SSE bounds retained events per page and reports gaps inside batches. AsyncAPI 3.1.0 preserves YAML nesting and drops an unimplemented notification channel.
 - The compatibility gate scopes migration permissions by category, file and pattern, rejects duplicate or expired registrations and ignores fake dual-read justifications in strings.

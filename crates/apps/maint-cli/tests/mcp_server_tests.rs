@@ -53,7 +53,7 @@ fn process_mcp_request_with_subscriptions(
         profile_override,
         cli_schema_fn: None,
         subscribed_uris,
-        last_push_seq,
+        last_push_seq: Some(last_push_seq),
     };
     process_mcp_request_with_subscriptions_and_ctx(req, &mut sess, &mut exec_ctx)
 }
@@ -1167,7 +1167,7 @@ fn mcp_extensions_readonly_probe_and_resource_notifications_work() {
         &home,
         &out_dir,
         &sub,
-        &mut seq,
+        Some(&mut seq),
     );
     assert!(notifs.iter().any(|n| {
         n.pointer("/params/uri").and_then(Value::as_str) == Some("maint://reports/autogc-latest")

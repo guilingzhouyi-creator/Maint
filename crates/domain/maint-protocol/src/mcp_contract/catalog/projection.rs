@@ -133,8 +133,8 @@ pub fn project_open_bus_tools_arc() -> &'static std::sync::Arc<Value> {
         ];
         let mut obs = assemble_tool_value(
             &MCP_TOOL_CATALOG[0],
-            "Read-only host audit (`audit`) and subsystem inspector (`inspect`).",
-            tool_defs::observe_input_schema(&["audit", "inspect"], &obs_targets),
+            "Read-only audit, inspect or collect selected host probes.",
+            tool_defs::observe_input_schema(&["audit","inspect","collect","capabilities"], &obs_targets),
             None,
             Some(ACCESS_TIER_READ_ONLY),
             Some(&["stdio", "http"]),
@@ -198,11 +198,15 @@ pub fn project_mcp_tools(projection: McpToolProjection<'_>) -> Value {
             let obs_actions: &[&str] = if is_core_profile {
                 &["audit"]
             } else {
-                &["audit", "inspect"]
+                MCP_TOOL_CATALOG[0].action_subgroups
             };
             let observe = assemble_tool_value(
                 &MCP_TOOL_CATALOG[0],
-                "Read-only host audit (`audit`) and dynamic subsystem inspector (`inspect`).",
+                if is_core_profile {
+                    "Read-only audit of host state."
+                } else {
+                    "Read-only audit, inspect, capabilities, collect or workflow."
+                },
                 tool_defs::observe_input_schema(obs_actions, inspect_targets),
                 None,
                 None,
@@ -294,7 +298,7 @@ pub fn project_mcp_tools(projection: McpToolProjection<'_>) -> Value {
                 } else {
                     "Read-only configuration, network diagnostics, daemon/task status, and governance inspection."
                 };
-                let cp = assemble_tool_value(
+                let mut cp = assemble_tool_value(
                     &MCP_TOOL_CATALOG[4],
                     cp_desc,
                     control_ext_defs::control_plane_input_schema(
@@ -308,6 +312,9 @@ pub fn project_mcp_tools(projection: McpToolProjection<'_>) -> Value {
                     None,
                     true,
                 );
+                if expose_mutations {
+                    super::super::collect::extend(&mut cp["inputSchema"], "config.sampling");
+                }
                 tools.push(cp);
 
                 if expose_extensions {

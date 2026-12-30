@@ -4,7 +4,7 @@ use crate::{PushRuntimeState, read_stream_file_sig, try_acquire_slot};
 use maint_core::open_bus::{CLOUD_EVENT_CONNECTED, CLOUD_EVENT_OVERRUN, TelemetryOverrunEvent};
 use maint_core::sync::read_json_no_bom;
 use maint_core::{OutPaths, now_iso_utc};
-use maint_observe::telemetry_digest::{MaintTelemetryDigestV1, read_push_stream_since};
+use maint_observe::telemetry_digest::{MaintTelemetryDigestV1, PushReplay};
 use serde::Serialize;
 use std::io::Write;
 use std::net::TcpStream;
@@ -27,27 +27,89 @@ struct SseConnectedEvent<'a, K: Serialize> {
 }
 
 const MAX_SSE_CLIENTS: usize = 8;
-const SSE_BATCH_LIMIT: usize = 64;
+use maint_core::open_bus::TELEMETRY_PAGE_SIZE as SSE_BATCH_LIMIT;
 
-fn sse_type_matches(filters: &[String], ev_type: &str) -> bool {
-    if filters.is_empty() {
-        return true;
+#[derive(Default)]
+struct Subscription {
+    cursor: Option<u64>,
+    filters: Option<Vec<String>>,
+    snapshot: Option<bool>,
+}
+
+enum Invalid {
+    Cursor,
+    Filter,
+    Parameter,
+}
+
+fn subscription(target: &str, header: Result<Option<u64>, ()>) -> Result<Subscription, Invalid> {
+    let mut sub = Subscription {
+        cursor: header.map_err(|()| Invalid::Cursor)?,
+        ..Subscription::default()
+    };
+    if let Some((_, query)) = target.split_once('?') {
+        for param in query.split('&') {
+            let (k, v) = param.split_once('=').unwrap_or((param, ""));
+            match maint_core::percent_decode(k).as_str() {
+                "lastEventId" => {
+                    if header == Ok(None) {
+                        sub.cursor = crate::http_io::add_cursor(
+                            Ok(sub.cursor),
+                            &maint_core::percent_decode(v),
+                        )
+                        .map_err(|()| Invalid::Cursor)?;
+                    }
+                }
+                "types" if sub.filters.is_none() => {
+                    sub.filters = Some(
+                        maint_core::open_bus::event_filters(
+                            maint_core::percent_decode(v).split(','),
+                        )
+                        .ok_or(Invalid::Filter)?,
+                    );
+                }
+                "includeSnapshot" if sub.snapshot.is_none() => {
+                    sub.snapshot = Some(
+                        maint_core::percent_decode(v)
+                            .parse::<bool>()
+                            .map_err(|_| Invalid::Parameter)?,
+                    );
+                }
+                _ => return Err(Invalid::Parameter),
+            }
+        }
     }
-    let low = ev_type.to_ascii_lowercase();
-    filters
-        .iter()
-        .any(|f| low == *f || low.contains(f.as_str()))
+    Ok(sub)
 }
 
 pub(super) fn serve_sse_stream(
     mut stream: TcpStream,
     shared: Arc<PushRuntimeState>,
     stop: Arc<AtomicBool>,
-    last_event_id: Option<u64>,
+    last_event_id: Result<Option<u64>, ()>,
     cors_origin: Option<&str>,
-    type_filters: &[String],
-    include_snapshot: bool,
+    target: &str,
 ) {
+    let sub = match subscription(target, last_event_id) {
+        Ok(sub) => sub,
+        Err(error) => {
+            let (code, message) = match error {
+                Invalid::Cursor => {
+                    shared.sse_invalid_cursors.fetch_add(1, Ordering::Relaxed);
+                    (
+                        "E_INVALID_CURSOR",
+                        "expected one unsigned decimal event cursor",
+                    )
+                }
+                Invalid::Filter => ("E_INVALID_FILTER", "invalid subscription types"),
+                Invalid::Parameter => ("E_INVALID_PARAMS", "invalid or duplicate stream parameter"),
+            };
+            return write_http_err_json(&mut stream, "400 Bad Request", code, message, cors_origin);
+        }
+    };
+    let type_filters = sub.filters.as_deref().unwrap_or_default();
+    let include_snapshot = sub.snapshot.unwrap_or(true);
+    let cursor = sub.cursor;
     struct ClientGuard(Arc<PushRuntimeState>);
     impl Drop for ClientGuard {
         fn drop(&mut self) {
@@ -71,7 +133,7 @@ pub(super) fn serve_sse_stream(
     );
     push_cors_headers(&mut hdr, cors_origin);
     hdr.push_str("\r\nretry: 3000\n\n");
-    if stream.write_all(hdr.as_bytes()).is_err() {
+    if stop.load(Ordering::Acquire) || stream.write_all(hdr.as_bytes()).is_err() {
         return;
     }
     if include_snapshot {
@@ -94,13 +156,13 @@ pub(super) fn serve_sse_stream(
         })
         .unwrap_or_default();
         let frame = format!("event: {CLOUD_EVENT_CONNECTED}\ndata: {handshake}\n\n");
-        if stream.write_all(frame.as_bytes()).is_err() {
+        if stop.load(Ordering::Acquire) || stream.write_all(frame.as_bytes()).is_err() {
             return;
         }
     }
     let _ = stream.flush();
 
-    let mut cursor = last_event_id.unwrap_or(0);
+    let mut cursor = cursor.unwrap_or(0);
     let mut last_hb = Instant::now();
     let mut last_stream_sig: Option<(u64, u128)> = None;
     let mut first_pass = true;
@@ -119,53 +181,66 @@ pub(super) fn serve_sse_stream(
             first_pass = false;
             last_stream_sig = cur_sig;
             seen_wake_gen = cur_gen;
-            // Drain all backlogged batches (>64 events) cleanly and flush once per batch.
-            loop {
-                let frames = read_push_stream_since(&shared.out_dir, cursor, SSE_BATCH_LIMIT);
-                let count = frames.len();
-                let prev_cursor = cursor;
-                frame_buf.clear();
-                for ev in frames {
-                    if ev.maintseq <= cursor {
-                        continue;
-                    }
-                    // Inspect the unfiltered stream so excluded types never look like lost events.
-                    if cursor > 0 && ev.maintseq > cursor.saturating_add(1) {
-                        let ts = maint_core::now_iso_utc_stack(&mut ts_buf);
-                        let ev_gap =
-                            TelemetryOverrunEvent::new(ts, cursor.saturating_add(1), ev.maintseq);
-                        if let Ok(overrun) = serde_json::to_vec(&ev_gap) {
-                            frame_buf.extend_from_slice(b"event: ");
-                            frame_buf.extend_from_slice(CLOUD_EVENT_OVERRUN.as_bytes());
-                            frame_buf.extend_from_slice(b"\ndata: ");
-                            frame_buf.extend_from_slice(&overrun);
+            // One descriptor and one seek per changed snapshot, even for slow subscribers.
+            let Ok(mut replay) = PushReplay::open(&shared.out_dir, cursor) else {
+                return;
+            };
+            if let Some(input) = &mut replay {
+                loop {
+                    let mut count = 0;
+                    frame_buf.clear();
+                    while count < SSE_BATCH_LIMIT
+                        && frame_buf.len() < maint_core::config::catalog::MAX_MCP_RESOURCE_BYTES
+                    {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let ev = match input.next_event() {
+                            Ok(Some(ev)) => ev,
+                            Ok(None) => break,
+                            Err(_) => return,
+                        };
+                        count += 1;
+                        // Inspect the unfiltered stream so excluded types never look like lost events.
+                        if cursor > 0 && ev.maintseq > cursor.saturating_add(1) {
+                            let ts = maint_core::now_iso_utc_stack(&mut ts_buf);
+                            let ev_gap = TelemetryOverrunEvent::new(
+                                ts,
+                                cursor.saturating_add(1),
+                                ev.maintseq,
+                            );
+                            let _ = write!(frame_buf, "event: {CLOUD_EVENT_OVERRUN}\ndata: ");
+                            if serde_json::to_writer(&mut frame_buf, &ev_gap).is_err() {
+                                return;
+                            }
                             frame_buf.extend_from_slice(b"\n\n");
                         }
-                    }
-                    cursor = ev.maintseq;
-                    if !sse_type_matches(type_filters, &ev.event_type) {
-                        continue;
-                    }
-                    if let Ok(data) = serde_json::to_vec(&ev) {
-                        use std::io::Write as _;
+                        cursor = ev.maintseq;
+                        if !maint_core::open_bus::matches_event_type(type_filters, &ev.event_type) {
+                            continue;
+                        }
                         let _ = write!(
                             frame_buf,
                             "id: {}\nevent: {}\ndata: ",
                             ev.maintseq, ev.event_type
                         );
-                        frame_buf.extend_from_slice(&data);
+                        if serde_json::to_writer(&mut frame_buf, &ev).is_err() {
+                            return;
+                        }
                         frame_buf.extend_from_slice(b"\n\n");
                     }
-                }
-                if !frame_buf.is_empty() {
-                    if stream.write_all(&frame_buf).is_err() || stream.flush().is_err() {
+                    if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    last_hb = Instant::now();
-                }
-                if count < SSE_BATCH_LIMIT || cursor == prev_cursor || stop.load(Ordering::Acquire)
-                {
-                    break;
+                    if !frame_buf.is_empty() {
+                        if stream.write_all(&frame_buf).is_err() || stream.flush().is_err() {
+                            return;
+                        }
+                        last_hb = Instant::now();
+                    }
+                    if count == 0 {
+                        break;
+                    }
                 }
             }
         }

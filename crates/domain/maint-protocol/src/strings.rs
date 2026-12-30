@@ -11,7 +11,7 @@ pub use maint_core::config::catalog::{
 pub use maint_core::strings::{EMPTY_JSON_OBJECT, OUTCOME_ALLOW, OUTCOME_DENY};
 
 pub const URI_MCP_PROTOCOL_CATALOG: &str = "maint://protocol/catalog";
-pub const URI_TELEMETRY_PUSH_STREAM: &str = "maint://telemetry/push-stream";
+pub use maint_core::open_bus::URI_TELEMETRY_PUSH_STREAM;
 pub const MIME_APPLICATION_JSON: &str = "application/json";
 pub const MIME_APPLICATION_SCHEMA_JSON: &str = "application/schema+json";
 pub const MIME_APPLICATION_NDJSON: &str = maint_core::open_bus::STREAM_NDJSON_MEDIA;

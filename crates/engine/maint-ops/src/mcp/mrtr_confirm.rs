@@ -72,6 +72,7 @@ fn is_mutating_call_unapproved(ctx: &McpExposureContext, tool_name: &str, args: 
             action,
             "config.set"
                 | "config.patch"
+                | "config.sampling"
                 | "config.reset_overlay"
                 | "net.apply_preset"
                 | "net.set_config"

@@ -28,6 +28,18 @@ pub(super) fn dispatch_tool_call(
         ));
     }
     let act = resolve_tool_action(name, args);
+    if name == "maint_observe" && args.get("steps").is_some() && act != "workflow" {
+        return Err(DispatchErr::Protocol(
+            -32602,
+            "steps requires workflow".into(),
+        ));
+    }
+    if name == "maint_observe" && act != "collect" && args.get("probes").is_some() {
+        return Err(DispatchErr::Protocol(
+            -32602,
+            "probes requires action=collect".into(),
+        ));
+    }
     if !act.is_empty()
         && let Err(msg) = maint_protocol::validate_clustered_action_args(name, act, args)
     {
@@ -179,6 +191,30 @@ fn dispatch_tool_call_inner(
                         "hostTelemetry": hw,
                     }))
                 }
+            }
+            "workflow" | "capabilities" if ctx.profile == McpExposureProfile::Core => Err(
+                DispatchErr::Protocol(-32601, "requires standard or full".into()),
+            ),
+            "capabilities" if args.as_object().is_some_and(|o| o.len() == 1) => {
+                Ok(super::workflow::capabilities(ctx, exec_ctx)?)
+            }
+            "workflow" => super::workflow::run(args, main_dir, out_dir, ctx, exec_ctx),
+            "collect" => {
+                if ctx.profile == McpExposureProfile::Core {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "collect requires standard or full".into(),
+                    ));
+                }
+                let ids = maint_protocol::mcp_contract::collect_probes(args)
+                    .map_err(|msg| DispatchErr::Protocol(-32602, msg))?;
+                Ok(maint_observe::facade::collect::collect(
+                    &ids,
+                    main_dir,
+                    out_dir,
+                    exec_ctx,
+                    ctx.telemetry_enabled,
+                )?)
             }
             "inspect" => {
                 if ctx.profile == McpExposureProfile::Core {

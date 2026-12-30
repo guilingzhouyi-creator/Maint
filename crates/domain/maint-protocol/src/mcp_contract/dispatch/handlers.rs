@@ -22,18 +22,16 @@ fn paginated_list_response(
 ) -> Value {
     match paginate_mcp_array(items, cursor, page_size) {
         Ok((page, next_cursor)) => {
-            let mut out = json!({
-                key: page,
-                "_meta": {
-                    "ttlMs": MCP_CATALOG_TTL_MS,
-                    "cacheScope": cache_scope
-                }
-            });
-            if let Some(nc) = next_cursor
-                && let Some(m) = out.as_object_mut()
-            {
-                m.insert("nextCursor".to_owned(), Value::String(nc));
+            let mut meta = serde_json::Map::with_capacity(2);
+            meta.insert("ttlMs".into(), Value::from(MCP_CATALOG_TTL_MS));
+            meta.insert("cacheScope".into(), Value::from(cache_scope));
+            let mut fields = serde_json::Map::with_capacity(2 + usize::from(next_cursor.is_some()));
+            fields.insert(key.into(), page);
+            fields.insert("_meta".into(), Value::Object(meta));
+            if let Some(cursor) = next_cursor {
+                fields.insert("nextCursor".into(), Value::String(cursor));
             }
+            let out = Value::Object(fields);
             rpc_ok(id, out)
         }
         Err(msg) => build_rpc_protocol_err(id, -32602, &msg, ctx),
@@ -61,7 +59,21 @@ pub(super) fn handle_tools_list(
         .get("pageSize")
         .and_then(Value::as_u64)
         .map_or(64usize, |n| (n as usize).clamp(1, 64));
-    let filtered_res = if let Some(arc_tools) = backend.list_tools_arc() {
+    let filtered_res = if let Some(action) = params.get("action") {
+        let project = |tools: &Value| {
+            super::super::collect::project(
+                tools,
+                cluster,
+                action.as_str().unwrap_or_default(),
+                compact,
+            )
+        };
+        if let Some(tools) = backend.list_tools_arc() {
+            project(&tools)
+        } else {
+            project(&backend.list_tools())
+        }
+    } else if let Some(arc_tools) = backend.list_tools_arc() {
         filter_mcp_tools_ref(&arc_tools, cluster, compact)
     } else {
         filter_mcp_tools(backend.list_tools(), cluster, compact)
@@ -98,6 +110,22 @@ pub(super) fn handle_tasks_method(
                 return build_rpc_protocol_err(id, -32602, "missing params.taskId", ctx);
             };
             let res = match method {
+                "tasks/get"
+                    if req.pointer("/params/afterSeq").is_some()
+                        || req.pointer("/params/limit").is_some() =>
+                {
+                    let limit = req
+                        .pointer("/params/limit")
+                        .map_or(Some(1), Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok());
+                    match (
+                        req.pointer("/params/afterSeq").and_then(Value::as_u64),
+                        limit,
+                    ) {
+                        (Some(after), Some(n)) => backend.task_page(tid, after, n),
+                        _ => Err((-32602, "expected afterSeq and optional limit".into())),
+                    }
+                }
                 "tasks/get" => backend.task_get(tid),
                 "tasks/result" => backend.task_result(tid),
                 "tasks/cancel" => backend.task_cancel(tid),

@@ -140,3 +140,28 @@ fn live_counters_reject_partial_tables_and_accept_loopback_only() {
         })
     );
 }
+
+#[test]
+fn live_counters_reject_short_rows_and_aggregate_overflow() {
+    use maint_posix::proc_probes::checked_network_traffic;
+    let valid = [
+        HEADER,
+        &counters("lo", "7", "1"),
+        &counters("eth0", "1", "1"),
+    ]
+    .concat();
+    for row in [
+        "eth1: 1 0 0 0 0 0 0 0 2\n",
+        "eth1: 1 0 0 0 0 0 0 0 2 0 0 0 0 0 0 x\n",
+        &counters("eth1", "18446744073709551615", "0"),
+        &counters("eth1", "0", "18446744073709551615"),
+        &counters("lo", "0", "0"),
+    ] {
+        assert_eq!(
+            checked_network_traffic(&format!("{valid}{row}"), "lo"),
+            None,
+            "{row}"
+        );
+    }
+    assert_eq!(checked_network_traffic(valid.trim_end(), "lo"), None);
+}

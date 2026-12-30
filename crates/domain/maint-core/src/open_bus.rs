@@ -2,6 +2,8 @@
 //! and telemetry report section validator (SSOT shared across `maint-observe` and `maint-protocol`).
 
 use serde::Serialize;
+pub mod ipc;
+pub const TELEMETRY_PAGE_SIZE: usize = 64;
 
 /// Canonical static prefix / schema version for Open Bus discovery payloads.
 pub const OPEN_BUS_DISCOVERY_SCHEMA_VERSION: &str = "1.0";
@@ -56,7 +58,7 @@ impl<'a> TelemetryOverrunEvent<'a> {
 }
 
 /// Canonical CloudEvents v1.0 type identifiers emitted on SSE and local IPC push streams.
-pub const OPEN_BUS_CLOUD_EVENT_TYPES: [&str; 7] = [
+pub const OPEN_BUS_CLOUD_EVENT_TYPES: [&str; 8] = [
     CLOUD_EVENT_CONNECTED,
     CLOUD_EVENT_DIGEST_READY,
     CLOUD_EVENT_AUDIT_COMPLETED,
@@ -64,10 +66,41 @@ pub const OPEN_BUS_CLOUD_EVENT_TYPES: [&str; 7] = [
     CLOUD_EVENT_CONFIG_RELOADED,
     CLOUD_EVENT_LOG_ALERT,
     CLOUD_EVENT_OVERRUN,
+    CLOUD_EVENT_PEER_WAKE,
 ];
 
-/// Alias for consumers expecting `CLOUD_EVENT_TYPES`.
-pub const CLOUD_EVENT_TYPES: [&str; 7] = OPEN_BUS_CLOUD_EVENT_TYPES;
+/// The same bounded filter set is used by all subscription transports.
+pub const MAX_EVENT_FILTERS: usize = 32;
+pub const MAX_EVENT_TYPE_BYTES: usize = 255;
+pub const MCP_EVENT_BATCH: usize = 16;
+pub const URI_TELEMETRY_PUSH_STREAM: &str = "maint://telemetry/push-stream";
+pub const PUSH_CURSOR: &str = "afterSeq";
+pub const CLOUD_EVENT_PEER_WAKE: &str = "dev.maint.peer.wake.v1";
+
+pub fn valid_event_type(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_EVENT_TYPE_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+pub fn event_filters<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Vec<String>> {
+    let mut filters = Vec::new();
+    for name in names {
+        if filters.len() >= MAX_EVENT_FILTERS
+            || !valid_event_type(name)
+            || filters.iter().any(|v| v == name)
+        {
+            return None;
+        }
+        filters.push(name.to_owned());
+    }
+    Some(filters)
+}
+
+pub fn matches_event_type(filters: &[String], name: &str) -> bool {
+    valid_event_type(name) && (filters.is_empty() || filters.iter().any(|f| f == name))
+}
 
 /// Canonical list of all 16 Open Bus T0 MCP resource URIs (SSOT shared across observe & protocol).
 #[must_use]
@@ -86,7 +119,7 @@ pub const fn canonical_open_bus_resource_uris() -> [&'static str; 16] {
         "maint://telemetry/openmetrics",
         "maint://telemetry/otlp-metrics",
         "maint://telemetry/otlp-logs",
-        "maint://telemetry/push-stream",
+        URI_TELEMETRY_PUSH_STREAM,
         "maint://telemetry/schema",
         "maint://telemetry/asyncapi",
     ]
@@ -107,6 +140,8 @@ pub struct OpenBusRouteSpec {
     pub summary: &'static str,
 }
 
+pub const NETWORK_SAMPLE_PATH: &str = "/v1/network/traffic/sample";
+pub const NETWORK_SAMPLE_SCHEMA: &str = "maint.network.traffic.sample.v1";
 pub const NETWORK_TRAFFIC_PATH: &str = "/v1/network/traffic";
 pub const NETWORK_TRAFFIC_SCHEMA: &str = "maint.network.traffic.v1";
 
@@ -120,7 +155,7 @@ pub const STREAM_HISTORY_CURSOR: &str = "afterSeq";
 pub const STREAM_NDJSON_MEDIA: &str = "application/x-ndjson";
 
 /// Complete Open Telemetry Bus HTTP route table.
-pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 30] = [
+pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 31] = [
     OpenBusRouteSpec {
         key: "wellKnownMcp",
         template: WELL_KNOWN_MCP_PATH,
@@ -352,6 +387,14 @@ pub const OPEN_BUS_ROUTES: [OpenBusRouteSpec; 30] = [
         method: "GET",
         content_type: "application/json",
         summary: "Compiled network stack rules and LKG shadow diagnostics",
+    },
+    OpenBusRouteSpec {
+        key: "networkTrafficSample",
+        template: NETWORK_SAMPLE_PATH,
+        path: NETWORK_SAMPLE_PATH,
+        method: "GET",
+        content_type: "application/json",
+        summary: "Timed aggregate byte counters and valid deltas between consecutive samples",
     },
     OpenBusRouteSpec {
         key: "networkTraffic",

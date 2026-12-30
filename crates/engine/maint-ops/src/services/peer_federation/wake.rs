@@ -76,7 +76,7 @@ pub fn emit_local_wake_event(
         crate::persist::append_lifecycle_push_event(
             out_dir,
             main_dir,
-            "dev.maint.peer.wake.v1",
+            maint_core::open_bus::CLOUD_EVENT_PEER_WAKE,
             clean_topic,
             highlights,
             &cfg,
@@ -98,7 +98,7 @@ pub fn emit_local_wake_event(
     Ok(json!({
         "ok": true,
         "woken": true,
-        "eventType": "dev.maint.peer.wake.v1",
+        "eventType": maint_core::open_bus::CLOUD_EVENT_PEER_WAKE,
         "source": source.trim(),
         "topic": clean_topic,
         "reason": clean_reason,

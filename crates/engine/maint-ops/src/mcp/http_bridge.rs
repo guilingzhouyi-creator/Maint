@@ -52,14 +52,14 @@ impl maint_bus::McpOpsBridge for MaintOpsHttpBridge {
             sink,
         );
         let mut subs = BTreeSet::new();
-        let mut last_seq = 0u64;
+
         let mut sess = McpRequestSession {
             main_dir: call.main_dir,
             out_dir: call.out_dir,
             profile_override: self.profile_override,
             cli_schema_fn: self.cli_schema_fn.as_deref().map(|f| f as &CliSchemaFn),
             subscribed_uris: &mut subs,
-            last_push_seq: &mut last_seq,
+            last_push_seq: None,
         };
         let (resp, _notifs) = process_mcp_request_with_role_and_ctx(
             call.req,

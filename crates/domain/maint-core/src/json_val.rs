@@ -2,7 +2,12 @@ use serde_json::{Value, json};
 
 #[must_use]
 pub fn rpc_ok(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    // Move the already serialized result tree directly into the envelope.
+    let mut fields = serde_json::Map::with_capacity(3);
+    fields.insert("jsonrpc".into(), Value::from("2.0"));
+    fields.insert("id".into(), id);
+    fields.insert("result".into(), result);
+    Value::Object(fields)
 }
 
 #[must_use]

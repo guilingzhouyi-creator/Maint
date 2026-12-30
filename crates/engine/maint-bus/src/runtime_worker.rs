@@ -2,13 +2,14 @@
 
 use crate::http_router::handle_http_conn;
 use crate::outbound_push::{emit_lifecycle_cloud_event, emit_telemetry_push_event};
-use crate::pipe_control::{PipeClientSession, handle_pipe_inbound_command, read_stream_file_sig};
+use crate::pipe_control::{
+    PipeClientSession, handle_pipe_inbound_command, read_stream_file_sig, send_page,
+};
 use crate::{MAX_HTTP_CONNS, PushBusRuntime, PushRuntimeState, try_acquire_slot};
 use maint_core::config::TelemetryDigestCfg;
-use maint_core::{FastHashMap, OutPaths, now_iso_utc};
+use maint_core::{FastHashMap, OutPaths, open_bus::TELEMETRY_PAGE_SIZE};
 use maint_observe::telemetry_digest::{
     DigestWindowQuery, build_telemetry_digest_report, digest_inputs_stat_sig, read_latest_push_seq,
-    read_push_stream_since,
 };
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -260,99 +261,52 @@ pub(crate) fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicB
         None
     };
 
-    let initial_seq = shared.latest_seq.load(Ordering::Relaxed);
-    let mut last_stream_sig = read_stream_file_sig(&shared.out_dir);
-    let mut pipe_sessions: FastHashMap<u64, PipeClientSession> = FastHashMap::default();
+    // Recheck the disk after binding: a producer may have written during startup.
+    let mut last_stream_sig = None;
+    let mut sessions: FastHashMap<u64, Subscription> = FastHashMap::default();
     while !stop.load(Ordering::Acquire) {
-        if let Some(ref mut ps) = pipe_srv {
-            let latest = shared.latest_seq.load(Ordering::Relaxed).max(initial_seq);
-            for cid in ps.poll_accept_all() {
-                pipe_sessions.insert(
-                    cid,
-                    PipeClientSession {
-                        filter_types: Vec::new(),
-                        last_seq: latest,
-                    },
-                );
-            }
-            for (cid, cmd_line) in ps.poll_inbound_client_lines() {
-                let sess = pipe_sessions
-                    .entry(cid)
-                    .or_insert_with(|| PipeClientSession {
-                        filter_types: Vec::new(),
-                        last_seq: latest,
-                    });
-                let replies = handle_pipe_inbound_command(
-                    &cmd_line,
-                    sess,
-                    Some((&shared.main_dir, &shared.out_dir)),
-                    latest,
-                );
-                for rep in replies {
-                    let _ = ps.try_push_to_client(cid, &rep);
-                }
-            }
-            let live_ids = ps.client_ids();
-            pipe_sessions.retain(|cid, _| live_ids.contains(cid));
-        }
+        let seen = shared.push_wake.0.lock().map_or(0, |g| *g);
         let cur_sig = read_stream_file_sig(&shared.out_dir);
-        if cur_sig != last_stream_sig {
+        let changed = cur_sig != last_stream_sig;
+        if changed {
             last_stream_sig = cur_sig;
-            let cur_seq = read_latest_push_seq(&shared.out_dir);
-            shared.latest_seq.fetch_max(cur_seq, Ordering::AcqRel);
-            if let Some(ref mut ps) = pipe_srv {
-                let _ = ps.poll_accept_all();
-                let cids = ps.client_ids();
-                for cid in cids {
-                    let Some(sess) = pipe_sessions.get_mut(&cid) else {
-                        continue;
-                    };
-                    if cur_seq > sess.last_seq {
-                        let missed = read_push_stream_since(&shared.out_dir, sess.last_seq, 64);
-                        if let Some(first_ev) = missed.first()
-                            && first_ev.maintseq > sess.last_seq + 1
-                            && let Ok(overrun_line) = serde_json::to_string(
-                                &maint_core::open_bus::TelemetryOverrunEvent::new(
-                                    &now_iso_utc(),
-                                    sess.last_seq + 1,
-                                    first_ev.maintseq,
-                                ),
-                            )
-                        {
-                            let _ = ps.try_push_to_client(cid, &overrun_line);
-                        }
-                        for ev in missed {
-                            if (sess.filter_types.is_empty()
-                                || sess.filter_types.iter().any(|t| t == &ev.event_type))
-                                && let Ok(line) = serde_json::to_string(&ev)
-                            {
-                                let _ = ps.try_push_to_client(cid, &line);
-                            }
-                            sess.last_seq = sess.last_seq.max(ev.maintseq);
-                        }
-                    }
-                }
-            }
+            shared
+                .latest_seq
+                .fetch_max(read_latest_push_seq(&shared.out_dir), Ordering::AcqRel);
             if let Ok(mut wake_gen) = shared.push_wake.0.lock() {
                 *wake_gen = wake_gen.wrapping_add(1);
                 shared.push_wake.1.notify_all();
             }
         }
+        let backlog = pipe_srv.as_deref_mut().is_some_and(|ps| {
+            poll_subscriptions(
+                ps,
+                &mut sessions,
+                &shared,
+                changed,
+                &stop,
+                cfg.push.rate_limit_rps,
+            )
+        });
         let has_sse = shared.active_sse_clients.load(Ordering::Relaxed) > 0;
         let has_pipe_client = pipe_srv
             .as_ref()
             .is_some_and(|srv| srv.is_client_connected());
-        let wait_dur = if has_pipe_client {
+        let wait_dur = if backlog {
+            Duration::from_millis(10)
+        } else if has_pipe_client {
             Duration::from_millis(500)
         } else if has_sse {
             Duration::from_millis(1500)
         } else if pipe_srv.is_some() {
-            Duration::from_secs(10)
+            Duration::from_millis(500)
         } else {
             Duration::from_secs(15)
         };
         if let Ok(guard) = shared.push_wake.0.lock() {
-            let _ = shared.push_wake.1.wait_timeout(guard, wait_dur);
+            if !stop.load(Ordering::Acquire) && *guard == seen {
+                let _ = shared.push_wake.1.wait_timeout(guard, wait_dur);
+            }
         } else {
             std::thread::sleep(wait_dur);
         }
@@ -360,4 +314,97 @@ pub(crate) fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicB
     if let Some(ah) = accept_thread {
         let _ = ah.join();
     }
+}
+
+struct Subscription {
+    session: PipeClientSession,
+    pending: bool,
+    budget: crate::TokenBucketLimiter,
+}
+
+fn poll_subscriptions(
+    ps: &mut dyn maint_core::IpcBusListener,
+    sessions: &mut FastHashMap<u64, Subscription>,
+    shared: &PushRuntimeState,
+    changed: bool,
+    stop: &AtomicBool,
+    rps: u32,
+) -> bool {
+    let latest = shared.latest_seq.load(Ordering::Acquire);
+    let _ = ps.poll_accept_all();
+    let commands = ps.poll_inbound_client_lines();
+    let ids = ps.client_ids();
+    sessions.retain(|id, _| ids.contains(id));
+    for id in ids {
+        sessions.entry(id).or_insert_with(|| Subscription {
+            session: PipeClientSession {
+                last_seq: latest,
+                filter_types: Vec::new(),
+            },
+            pending: false,
+            budget: crate::TokenBucketLimiter::new(rps),
+        });
+    }
+    let mut send = |id, line: &str| {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let ok = ps.try_push_to_client(id, line);
+        if !ok {
+            shared.ipc_write_failures.fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    };
+    let now = std::time::Instant::now();
+    let mut busy = None;
+    for (id, line) in commands {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(sub) = sessions.get_mut(&id) else {
+            continue;
+        };
+        if !sub.budget.try_consume(rps, now) {
+            shared.ipc_rate_limited.fetch_add(1, Ordering::Relaxed);
+            let err = busy.get_or_insert_with(|| {
+                crate::pipe_control::pipe_error_frame("E_RATE_LIMITED", "IPC control rate exceeded")
+            });
+            send(id, err);
+            continue;
+        }
+        let mut candidate = sub.session.clone();
+        let replies = handle_pipe_inbound_command(
+            &line,
+            &mut candidate,
+            Some((&shared.main_dir, &shared.out_dir)),
+            latest,
+        );
+        if replies.iter().all(|r| send(id, r)) {
+            sub.pending |= candidate.last_seq < sub.session.last_seq;
+            sub.session = candidate;
+        }
+    }
+    let mut more = false;
+    for (&id, sub) in sessions {
+        let s = &mut sub.session;
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if !(changed || sub.pending) || s.last_seq >= latest {
+            continue;
+        }
+        let start = s.last_seq;
+        let delivered = send_page(
+            &shared.out_dir,
+            &s.filter_types,
+            &mut s.last_seq,
+            TELEMETRY_PAGE_SIZE,
+            |line| send(id, &line),
+        );
+        let full =
+            delivered == Some(TELEMETRY_PAGE_SIZE) && s.last_seq > start && s.last_seq < latest;
+        sub.pending = full || delivered.is_none();
+        more |= full;
+    }
+    more
 }

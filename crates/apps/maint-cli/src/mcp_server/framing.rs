@@ -62,13 +62,9 @@ pub(super) fn write_stdio_json_line<T: serde::Serialize>(
     out: &Arc<Mutex<BufWriter<Stdout>>>,
     val: &T,
 ) -> io::Result<()> {
-    let mut guard = out
-        .lock()
-        .map_err(|_| io::Error::other("stdout lock poisoned"))?;
     let mut line = serde_json::to_vec(val).map_err(io::Error::other)?;
     line.push(b'\n');
-    guard.write_all(&line)?;
-    Ok(())
+    write_stdio_raw_line(out, &line)
 }
 
 pub(super) fn write_stdio_raw_line(

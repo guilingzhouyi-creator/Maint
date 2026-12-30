@@ -79,6 +79,9 @@ servers:
 channels:
   telemetryPushSse:
     address: /v1/telemetry/stream
+    x-resume-header: Last-Event-ID
+    x-resume-param: lastEventId
+    x-type-filter: {{ name: types, match: exact, maxItems: {max_filters}, maxLength: {max_bytes} }}
     servers:
       - $ref: '#/servers/loopbackSse'
     messages:
@@ -91,6 +94,8 @@ channels:
     messages:
       cloudEventNdjson:
         $ref: '#/components/messages/TelemetryCloudEventV1'
+      ipcStreamReply:
+        $ref: '#/components/messages/IpcStreamReplyV1'
       ipcStreamControl:
         $ref: '#/components/messages/IpcStreamControlV1'
 operations:
@@ -102,6 +107,15 @@ operations:
     action: receive
     channel:
       $ref: '#/channels/localIpcStream'
+    messages:
+      - $ref: '#/channels/localIpcStream/messages/cloudEventNdjson'
+      - $ref: '#/channels/localIpcStream/messages/ipcStreamReply'
+  sendLocalIpcControl:
+    action: send
+    channel:
+      $ref: '#/channels/localIpcStream'
+    messages:
+      - $ref: '#/channels/localIpcStream/messages/ipcStreamControl'
 components:
   securitySchemes:
     bearerAuth:
@@ -119,6 +133,10 @@ components:
       contentType: text/event-stream
       payload:
         $ref: '#/components/schemas/TelemetryCloudEventV1'
+    IpcStreamReplyV1:
+      contentType: application/x-ndjson
+      payload:
+        $ref: '#/components/schemas/IpcStreamReplyV1'
     IpcStreamControlV1:
       contentType: application/x-ndjson
       payload:
@@ -171,10 +189,34 @@ components:
       type: object
       required: [op]
       properties:
-        op: {{ type: string, enum: [ping, subscribe, replay, query, error] }}
-        afterSeq: {{ type: integer, minimum: 0 }}
+        op: {{ type: string, enum: [ping, subscribe, replay, query] }}
+        schema: {{ type: string, const: '{control_schema}' }}
+        traceId: {{ type: string }}
+        since: {{ type: integer, minimum: 0 }}
+        limit: {{ type: integer, minimum: 1, maximum: {max_items}, default: {batch} }}
+        types:
+          type: array
+          uniqueItems: true
+          maxItems: {max_filters}
+          items: {{ type: string, maxLength: {max_bytes}, pattern: '^[a-zA-Z0-9._-]+$' }}
+        target: {{ type: string }}
+    IpcStreamReplyV1:
+      type: object
+      required: [schema, op, ok, ts]
+      properties:
+        schema: {{ type: string, const: '{control_schema}' }}
+        op: {{ type: string, enum: [pong, subscribed, replayed, queryResult, error] }}
+        ok: {{ type: boolean }}
+        ts: {{ type: string, format: date-time }}
+        lastSeq: {{ type: integer, minimum: 0 }}
+        latestSeq: {{ type: integer, minimum: 0 }}
 ",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        max_items=maint_core::open_bus::ipc::MAX_REPLAY_ITEMS,
+        batch=maint_core::open_bus::TELEMETRY_PAGE_SIZE,
+        max_filters=maint_core::open_bus::MAX_EVENT_FILTERS,
+        max_bytes=maint_core::open_bus::MAX_EVENT_TYPE_BYTES,
+        control_schema=maint_core::open_bus::ipc::CONTROL_SCHEMA
     )
 }
 

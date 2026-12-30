@@ -38,6 +38,9 @@ pub(crate) fn handle_http_conn(
         return;
     };
 
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
     shared.http_requests_total.fetch_add(1, Ordering::Relaxed);
     let http_op_id = req.op_header.clone().unwrap_or_else(|| new_op_id("http"));
     let http_trace_id = req

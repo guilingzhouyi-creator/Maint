@@ -3,6 +3,9 @@
 //! secret-safe error envelopes, and JSON-RPC 2.0 dispatch.
 
 pub mod catalog;
+mod collect;
+pub use collect::{collect_probes, parse_probes};
+mod discovery;
 pub mod dispatch;
 pub mod envelope;
 pub mod output_schema;

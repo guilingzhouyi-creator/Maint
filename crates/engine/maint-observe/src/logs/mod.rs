@@ -2,6 +2,7 @@ pub mod analytics;
 mod analytics_extra;
 pub(crate) mod analytics_ingest;
 pub mod format;
+mod recent;
 pub mod tail_reader;
 pub mod types;
 

@@ -26,29 +26,31 @@ pub fn handle_jsonrpc_value_with_ctx(
 }
 
 #[must_use]
+pub fn push_notifications_enabled(main_dir: &Path) -> bool {
+    let allowed = |policy: &maint_core::config::LoggingPolicy| {
+        let cfg = &policy.telemetry_digest;
+        cfg.enabled && cfg.push.enabled && cfg.push.mcp_subscribe_enabled
+    };
+    match maint_core::config_plane::global_config_plane_pool().snapshot_for(main_dir) {
+        Ok(s) => !s.loaded_from_lkg && allowed(&s.observability),
+        Err(_) => maint_core::config::LoggingPolicy::load_from_main_dir(main_dir)
+            .is_ok_and(|p| allowed(&p)),
+    }
+}
+
+#[must_use]
 pub fn collect_updated_resource_notifications(
     req: &Value,
     resp: Option<&Value>,
     main_dir: &Path,
     out_dir: &Path,
     subscribed_uris: &BTreeSet<String>,
-    last_push_seq: &mut u64,
+    last_push_seq: Option<&mut u64>,
 ) -> Vec<Value> {
     if subscribed_uris.is_empty() {
-        #[cfg(feature = "telemetry-digest")]
-        {
-            *last_push_seq = crate::services::read_latest_push_seq(out_dir);
-        }
-        #[cfg(not(feature = "telemetry-digest"))]
-        let _ = (main_dir, out_dir);
         return Vec::new();
     }
-    let telemetry_notify_allowed = maint_core::config_plane::global_config_plane_pool()
-        .snapshot_for(main_dir)
-        .is_ok_and(|s| {
-            s.observability.telemetry_digest.enabled
-                && s.observability.telemetry_digest.push.mcp_subscribe_enabled
-        });
+    let telemetry_notify_allowed = push_notifications_enabled(main_dir);
     let mut notify_uris: BTreeSet<String> = BTreeSet::new();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "tools/call" {
@@ -140,17 +142,21 @@ pub fn collect_updated_resource_notifications(
         }
     }
     #[cfg(feature = "telemetry-digest")]
-    if !subscribed_uris.is_empty() {
+    if let Some(cursor) = last_push_seq
+        && telemetry_notify_allowed
+        && subscribed_uris
+            .iter()
+            .any(|u| u.starts_with("maint://telemetry/"))
+    {
         let cur_seq = crate::services::read_latest_push_seq(out_dir);
-        if cur_seq > *last_push_seq {
-            *last_push_seq = cur_seq;
-            if telemetry_notify_allowed {
-                for u in subscribed_uris {
-                    if u.starts_with("maint://telemetry/") {
-                        notify_uris.insert(u.clone());
-                    }
-                }
-            }
+        if cur_seq > *cursor {
+            *cursor = cur_seq;
+            notify_uris.extend(
+                subscribed_uris
+                    .iter()
+                    .filter(|u| u.starts_with("maint://telemetry/"))
+                    .cloned(),
+            );
         }
     }
     #[cfg(not(feature = "telemetry-digest"))]
@@ -260,59 +266,6 @@ fn collect_persisted_config_notifications(
     }
 }
 
-/// Drain asynchronous push-stream updates while stdio MCP is idle, emitting `notifications/message`
-/// and `notifications/resources/updated` for subscribed telemetry URIs.
-#[must_use]
-pub fn drain_async_push_notifications(
-    out_dir: &Path,
-    subscribed_uris: &BTreeSet<String>,
-    last_push_seq: &mut u64,
-) -> Vec<Value> {
-    #[cfg(feature = "telemetry-digest")]
-    {
-        let cur_seq = crate::services::read_latest_push_seq(out_dir);
-        if cur_seq <= *last_push_seq {
-            return Vec::new();
-        }
-        let prev = *last_push_seq;
-        *last_push_seq = cur_seq;
-        let events = maint_observe::telemetry_digest::read_push_stream_since(out_dir, prev, 16);
-        let mut out = Vec::new();
-        for ev in events {
-            out.push(json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/message",
-                "params": {
-                    "level": "info",
-                    "logger": "maint.async_wake",
-                    "data": {
-                        "eventType": ev.event_type,
-                        "seq": ev.maintseq,
-                        "subject": ev.subject,
-                        "time": ev.time,
-                        "highlights": ev.data.delta_highlights,
-                    }
-                }
-            }));
-        }
-        for uri in subscribed_uris {
-            if uri.starts_with("maint://telemetry/") {
-                out.push(json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/resources/updated",
-                    "params": { "uri": uri }
-                }));
-            }
-        }
-        out
-    }
-    #[cfg(not(feature = "telemetry-digest"))]
-    {
-        let _ = (out_dir, subscribed_uris, last_push_seq);
-        Vec::new()
-    }
-}
-
 /// Process one JSON-RPC request while updating resource subscriptions and generating change notifications.
 pub fn process_mcp_request_with_subscriptions_and_ctx(
     req: &Value,
@@ -362,7 +315,7 @@ pub fn process_mcp_request_with_role_and_ctx(
         sess.main_dir,
         sess.out_dir,
         sess.subscribed_uris,
-        sess.last_push_seq,
+        sess.last_push_seq.as_deref_mut(),
     );
     (resp, notifs)
 }

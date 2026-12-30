@@ -58,6 +58,44 @@ impl Default for OtlpEndpointSpec {
     }
 }
 
+/// Policy for aggregate-only host traffic sensing. No independent authority or listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrafficProbeCfg {
+    pub enabled: bool,
+    pub max_age_ms: u32,
+    pub max_interval_ms: u32,
+}
+
+impl Default for TrafficProbeCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_age_ms: 0,
+            max_interval_ms: 30_000,
+        }
+    }
+}
+
+impl TrafficProbeCfg {
+    pub const MAX_AGE_MS: u32 = 1_000;
+    pub const MAX_INTERVAL_MS: u32 = 300_000;
+
+    pub fn validate(&self) -> Result<()> {
+        if self.max_age_ms > Self::MAX_AGE_MS
+            || self.max_interval_ms <= self.max_age_ms
+            || self.max_interval_ms > Self::MAX_INTERVAL_MS
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "telemetryDigest.push.traffic requires max_age_ms <= {} and max_age_ms < max_interval_ms <= {}",
+                Self::MAX_AGE_MS,
+                Self::MAX_INTERVAL_MS
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DigestPushCfg {
@@ -75,8 +113,9 @@ pub struct DigestPushCfg {
     pub require_audience: Option<String>,
     /// Bounded concurrent HTTP `/mcp` request slots (protects low-memory nodes from saturation).
     pub max_concurrent_mcp_requests: usize,
-    /// Integer Token Bucket rate limit (requests/sec) for `/mcp` ingress.
+    /// Independent token buckets (requests/sec) for MCP, traffic reads and each IPC session.
     pub rate_limit_rps: u32,
+    pub traffic: TrafficProbeCfg,
     pub named_pipe_enabled: bool,
     pub pipe_name: String,
     pub webhooks: Vec<DigestWebhookSpec>,
@@ -98,6 +137,7 @@ impl Default for DigestPushCfg {
             require_audience: None,
             max_concurrent_mcp_requests: 4,
             rate_limit_rps: 20,
+            traffic: TrafficProbeCfg::default(),
             named_pipe_enabled: false,
             pipe_name: crate::config::catalog::default_digest_ipc_endpoint().to_owned(),
             webhooks: Vec::new(),
@@ -128,6 +168,7 @@ impl DigestPushCfg {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.traffic.validate()?;
         if self.jsonl_max_entries == 0 || self.jsonl_max_entries > 20_000 {
             return Err(MaintError::InvalidConfig(format!(
                 "telemetry_digest.push.jsonl_max_entries must be 1..=20000 (got {})",
@@ -282,6 +323,7 @@ impl Default for TelemetryDigestCfg {
 }
 
 impl TelemetryDigestCfg {
+    pub const REFRESH_SECONDS: std::ops::RangeInclusive<u64> = 60..=86_400;
     #[must_use]
     pub fn resolved_digest_task_name(&self) -> &str {
         let s = self.task_name.trim();
@@ -337,7 +379,7 @@ impl TelemetryDigestCfg {
                 "telemetry_digest.tz_offset_minutes out of range -720..=840 (got {off})"
             )));
         }
-        if self.refresh_interval_sec < 60 || self.refresh_interval_sec > 86_400 {
+        if !Self::REFRESH_SECONDS.contains(&self.refresh_interval_sec) {
             return Err(MaintError::InvalidConfig(format!(
                 "telemetry_digest.refresh_interval_sec must be 60..=86400 (got {})",
                 self.refresh_interval_sec

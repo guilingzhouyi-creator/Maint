@@ -89,6 +89,27 @@ fn consume_pages_using_discovery_and_resume_only_after_summary() {
         "{\"row\":2,\"password\":\"private-fixture\"}\n"
     );
     assert!(std::fs::write(OutPaths::new(&out).history_metrics(), rows).is_ok());
+    let log_dir = OutPaths::new(&out).logs_dir();
+    assert!(std::fs::create_dir_all(&log_dir).is_ok());
+    let now = maint_core::UtcTimestamp::now();
+    let mut buf = [0; 30];
+    let stamp = now.format_iso_nanos_z_stack(&mut buf);
+    let record = serde_json::json!({
+        "ts":stamp,"component":"network","opId":"test","level":"WARN",
+        "event":"probe","message":"path=a\\b \"value\" Bearer private-fixture"
+    });
+    assert!(std::fs::write(log_dir.join(&policy.central_jsonl), format!("{record}\n")).is_ok());
+    let otlp = maint_observe::telemetry_digest::wire_standards::build_otlp_logs_json(
+        &out,
+        root.path(),
+        1,
+        10,
+    );
+    assert_eq!(
+        otlp["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["timeUnixNano"],
+        now.to_unix_nanos().to_string()
+    );
+    assert!(!otlp.to_string().contains("private-fixture"));
     let rt = PushBusRuntime::start_with_bridge_and_token(
         root.path().into(),
         out,
@@ -154,7 +175,14 @@ fn consume_pages_using_discovery_and_resume_only_after_summary() {
     assert!(invalid.starts_with("HTTP/1.1 400 "));
     assert!(invalid.contains("E_INVALID_CURSOR"));
     let logs = get("/v1/streams/logs?limit=1", media);
-    assert!(read_frames(&logs).is_some());
+    assert!(!logs.contains("private-fixture"));
+    let frames = read_frames(&logs).unwrap_or_default();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[1].payload["ts"], stamp);
+    assert_eq!(
+        json("/v1/streams/logs?limit=1")["items"][0],
+        frames[1].payload
+    );
     // Verify CORS exposes X-Stream-Schema for browser/webview clients.
     if let Ok(mut cors_conn) = TcpStream::connect(addr) {
         let _ = cors_conn.set_read_timeout(Some(Duration::from_secs(3)));

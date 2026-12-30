@@ -2,9 +2,9 @@ use crate::os_env::{to_wide_nul as to_wide_null, with_wide_nul};
 use maint_core::error::{MaintError, Result};
 use maint_core::pal::LockPort;
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    LocalFree, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_LISTENING, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -460,7 +460,7 @@ struct PipeClientSlot {
     id: u64,
     handle: HANDLE,
     connected: bool,
-    read_buf: String,
+    read_buf: maint_core::open_bus::ipc::ControlBuffer,
 }
 
 impl PipeClientSlot {
@@ -516,13 +516,16 @@ impl TelemetryPipeListener {
                 std::ptr::null_mut(),
             ) != 0
         };
+        if !sd_ok || sd.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
         let mut sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: if sd_ok { sd } else { std::ptr::null_mut() },
+            lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
         let wide = to_wide_null(&self.pipe_name);
-        // SAFETY: `wide` is NUL-terminated; `sa` points to live SD (or null) during `CreateNamedPipeW`.
+        // SAFETY: `wide` is NUL-terminated; `sa` points to live SD during `CreateNamedPipeW`.
         let h = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
@@ -532,11 +535,7 @@ impl TelemetryPipeListener {
                 64 * 1024,
                 16 * 1024,
                 50,
-                if sd_ok {
-                    &raw mut sa
-                } else {
-                    std::ptr::null_mut()
-                },
+                &raw mut sa,
             )
         };
         let err = if h == INVALID_HANDLE_VALUE || h.is_null() {
@@ -564,7 +563,7 @@ impl TelemetryPipeListener {
             id,
             handle: h,
             connected: false,
-            read_buf: String::new(),
+            read_buf: Default::default(),
         })
     }
 
@@ -676,7 +675,7 @@ impl TelemetryPipeListener {
         self.slots.iter().any(|s| s.connected)
     }
 
-    fn write_slot_line(slot: &mut PipeClientSlot, bytes: &[u8]) -> std::result::Result<(), bool> {
+    fn write_slot_line(slot: &mut PipeClientSlot, bytes: &[u8]) -> bool {
         let mut written = 0u32;
         // SAFETY: `slot.handle` valid outbound handle, `bytes` live across synchronous `WriteFile`.
         let ok = unsafe {
@@ -688,13 +687,8 @@ impl TelemetryPipeListener {
                 std::ptr::null_mut(),
             )
         };
-        if ok != 0 {
-            return Ok(());
-        }
-        // SAFETY: read immediate write error.
-        let err = unsafe { GetLastError() };
-        let broken = matches!(err, ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_BUSY);
-        Err(broken)
+        // PIPE_NOWAIT byte streams can succeed with a partial or zero write.
+        ok != 0 && written as usize == bytes.len()
     }
 
     /// Push a line to a single connected client session by `client_id`.
@@ -709,13 +703,9 @@ impl TelemetryPipeListener {
         let mut pushed = false;
         for slot in &mut self.slots {
             if slot.id == client_id && slot.connected {
-                match Self::write_slot_line(slot, &bytes) {
-                    Ok(()) => pushed = true,
-                    Err(broken) => {
-                        if broken {
-                            drop_id = Some(slot.id);
-                        }
-                    }
+                pushed = Self::write_slot_line(slot, &bytes);
+                if !pushed {
+                    drop_id = Some(slot.id);
                 }
                 break;
             }
@@ -742,13 +732,10 @@ impl TelemetryPipeListener {
             if !slot.connected {
                 continue;
             }
-            match Self::write_slot_line(slot, &bytes) {
-                Ok(()) => any_ok = true,
-                Err(broken) => {
-                    if broken {
-                        dead.push(slot.id);
-                    }
-                }
+            if Self::write_slot_line(slot, &bytes) {
+                any_ok = true;
+            } else {
+                dead.push(slot.id);
             }
         }
         self.disconnect_and_drop_dead_slots(&dead);
@@ -806,16 +793,11 @@ impl TelemetryPipeListener {
                 if read_ok == 0 || n_read == 0 {
                     break;
                 }
-                if slot.read_buf.len() < 32 * 1024 {
-                    slot.read_buf
-                        .push_str(&String::from_utf8_lossy(&chunk[..n_read as usize]));
-                }
-            }
-            while let Some(nl) = slot.read_buf.find('\n') {
-                let line = slot.read_buf[..nl].trim().to_owned();
-                slot.read_buf.drain(..=nl);
-                if !line.is_empty() {
-                    out.push((slot.id, line));
+                if !slot.read_buf.feed(&chunk[..n_read as usize], |line| {
+                    out.push((slot.id, line.to_owned()))
+                }) {
+                    dead.push(slot.id);
+                    break;
                 }
             }
         }

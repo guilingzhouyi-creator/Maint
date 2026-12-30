@@ -182,7 +182,7 @@ mod tests {
             out_dir.path().to_path_buf(),
             obs.telemetry_digest,
         );
-        rt.maybe_refresh_digest(true, "unit_test");
+        rt.maybe_refresh_digest(true, maint_core::open_bus::CLOUD_EVENT_DIGEST_READY);
 
         let ep_opt = wait_endpoint(&rt);
         assert!(ep_opt.is_some(), "endpoint did not start");
@@ -593,6 +593,22 @@ mod tests {
             res_ok.contains("200 OK") && res_ok.contains("dev.maint.telemetry.audit.completed.v1")
         );
 
+        for (query, expected) in [
+            ("?afterSeq=100&limit=2", r#""text":"""#),
+            ("?limit=0", r#""code":-32602"#),
+            ("?limit=2&limit=1", r#""code":-32602"#),
+        ] {
+            let uri = format!("maint://telemetry/push-stream{query}");
+            let body = body_res.replace("maint://telemetry/push-stream", &uri);
+            let res = raw_http_roundtrip(
+                host_port,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: resources/read\r\nMcp-Name: {uri}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert!(res.contains(expected), "{res}");
+        }
         let body_missing_res = r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"maint://nonexistent"}}"#;
         let res_404 = raw_http_roundtrip(
             host_port,
@@ -657,7 +673,7 @@ mod tests {
             None,
             Some("tok-123".to_owned()),
         );
-        rt.maybe_refresh_digest(false, "noop");
+        rt.maybe_refresh_digest(false, maint_core::open_bus::CLOUD_EVENT_DIGEST_READY);
         let Some(ep) = wait_endpoint(&rt) else { return };
         let host_port = ep.trim_start_matches("http://");
 
@@ -737,7 +753,7 @@ mod tests {
         let out1 = emit_lifecycle_cloud_event(
             out_dir.path(),
             main_dir.path(),
-            "audit.completed.v1",
+            maint_core::open_bus::CLOUD_EVENT_AUDIT_COMPLETED,
             "Quick",
             vec!["ok".to_owned()],
             &cfg,
@@ -747,7 +763,7 @@ mod tests {
         let out2 = emit_lifecycle_cloud_event(
             out_dir.path(),
             main_dir.path(),
-            "audit.completed.v1",
+            maint_core::open_bus::CLOUD_EVENT_AUDIT_COMPLETED,
             "Quick",
             vec!["ok2".to_owned()],
             &cfg,
