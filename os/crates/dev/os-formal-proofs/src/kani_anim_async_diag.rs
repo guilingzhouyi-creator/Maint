@@ -386,7 +386,7 @@ pub fn verify_memcg_watermarks_policy_monotonic_and_overflow_safe() {
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(10)]
 pub fn proof_proc_snapshot_identity_and_mem_ledger_roundtrip() {
     use os_abi::diag_site::{
         DiagSiteId, MemLedgerWire, TelemetryOriginId, pack_telem_aux_word, unpack_telem_aux_word,
@@ -437,6 +437,23 @@ pub fn proof_proc_snapshot_identity_and_mem_ledger_roundtrip() {
         leak_verdict: kani::any(),
     };
     assert_eq!(MemLedgerWire::unpack_words(ledger.pack_words()), ledger);
+
+    // M9-A UI click telemetry packing bijection & 16-slot Domain A/B snapshot slot boundary.
+    use os_abi::diag_site::{UiHitTargetKind, pack_pointer_click_code, unpack_pointer_click_code};
+    use os_abi::proc_snapshot::KernelProcessTableSnapshot;
+    use os_abi::proc_snapshot_ext::{KernelProcessTableExtSlots, write_slot_words_16};
+    let z_raw: u8 = kani::any();
+    let tgt_raw: u8 = kani::any();
+    kani::assume(tgt_raw <= 8);
+    let tgt = UiHitTargetKind::from_u8(tgt_raw);
+    let packed_click = pack_pointer_click_code(z_raw, tgt);
+    assert_eq!(unpack_pointer_click_code(packed_click), (z_raw, tgt));
+
+    let base = KernelProcessTableSnapshot::new();
+    let ext = KernelProcessTableExtSlots::new();
+    let slot_i: usize = kani::any();
+    kani::assume(slot_i < 16);
+    write_slot_words_16(&base, Some(&ext), slot_i, &e.to_words());
 }
 
 #[kani::proof]

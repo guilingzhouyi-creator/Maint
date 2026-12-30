@@ -11,7 +11,8 @@ use os_abi::console_shm::{SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF
 use os_abi::constants::{
     INPUT_TRANSPORT_FLAG_COM1_SERIAL, INPUT_TRANSPORT_FLAG_PS2_TIER0,
     INPUT_TRANSPORT_FLAG_VIRTIO_KBD, INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE,
-    KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
+    INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
+    KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
     KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
     KERN_CONSOLE_SHM_POINTER_SLOTS,
 };
@@ -19,10 +20,10 @@ use os_abi::input_abi::{
     KeyAction, KeyCode, KeyEvent, KeyModifiers, match_global_hotkey, serial_byte_to_key_tuple,
 };
 use os_abi::inputdrv_shm::{
-    INPUTDRV_KEY_RING_SLOTS, INPUTDRV_PTR_RING_SLOTS, INPUTPORTAL_OFF_DRIVER_READY,
-    INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_KEY_CONS_TAIL, INPUTPORTAL_OFF_KEY_PROD_HEAD,
-    INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD,
-    INPUTPORTAL_OFF_PTR_RING,
+    INPUTDRV_KEY_RING_SLOTS, INPUTDRV_PTR_RING_SLOTS, INPUTDRV_TRANSPORT_VIRTIO_TABLET,
+    INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_KEY_CONS_TAIL,
+    INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_PTR_CONS_TAIL,
+    INPUTPORTAL_OFF_PTR_PROD_HEAD, INPUTPORTAL_OFF_PTR_RING, INPUTPORTAL_OFF_TRANSPORT_KIND,
 };
 use os_abi::pointer_abi::{
     PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent, PointerSeatRole,
@@ -88,7 +89,14 @@ unsafe fn drain_inputdrv_shm(
             (shm + INPUTPORTAL_OFF_FOCUS_GEN as u64) as *mut u64,
             st.focus_generation,
         );
-        let (mut pushed, mut hk_hit, mut flags) = (0u64, 0u32, 0u16);
+        let tr_kind =
+            core::ptr::read_volatile((shm + INPUTPORTAL_OFF_TRANSPORT_KIND as u64) as *const u16);
+        let mut flags = if tr_kind == INPUTDRV_TRANSPORT_VIRTIO_TABLET {
+            INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS
+        } else {
+            0u16
+        };
+        let (mut pushed, mut hk_hit) = (0u64, 0u32);
         let k_head = (*((shm + INPUTPORTAL_OFF_KEY_PROD_HEAD as u64) as *const AtomicU32))
             .load(Ordering::Acquire);
         let k_cons = &*((shm + INPUTPORTAL_OFF_KEY_CONS_TAIL as u64) as *const AtomicU32);
@@ -122,7 +130,11 @@ unsafe fn drain_inputdrv_shm(
                 INPUTPORTAL_OFF_PTR_RING + ((p_tail as usize) & (INPUTDRV_PTR_RING_SLOTS - 1)) * 32;
             let ev = &*((shm + off as u64) as *const PointerEvent);
             p_tail = p_tail.wrapping_add(1);
-            flags |= INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE;
+            flags |= if (ev.flags & PTR_FLAG_RELATIVE) == 0 {
+                INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS
+            } else {
+                INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE
+            };
             pushed += dispatch_ptr_event(ev, st, key_base_va, desk_base_va);
         }
         p_cons.store(p_tail, Ordering::Release);

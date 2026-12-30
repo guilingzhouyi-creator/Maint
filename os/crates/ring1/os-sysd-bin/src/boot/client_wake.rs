@@ -3,14 +3,20 @@
 
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::{CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW};
-use os_abi::constants::{DOMAIN_GOV, DOMAIN_STORAGE};
+use os_abi::constants::{
+    DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_PROCMGR, DOMAIN_STORAGE,
+    OP_CONSOLE_POWER_HALT,
+};
+use os_abi::diag_site::{DiagSiteId, TelemetryOriginId};
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness};
 use os_abi::ports::LogSeverity;
 use os_abi::stream_abi::STREAM_FLAG_RERENDER_EPOCH;
+use os_abi::trace_log::TraceEventKind;
 use os_user_rt::Ring1PortalView;
 
 use crate::SysdRuntimeState;
+use crate::storage::trace_sink::{trace_meta, trace_origin_site, trace_pid_code, trace_u64_pair};
 
 impl SysdRuntimeState {
     /// Dispatch an incoming `SYSD_WAKE_IDL_REQUEST` strictly from the caller's own isolated portal.
@@ -61,6 +67,7 @@ impl SysdRuntimeState {
             )
             .is_ok()
         {
+            self.emit_ui_action_trace(caller_slot, peer.caller_pid, &req, 0);
             if !self.begin_t2_approval_modal(
                 primary_portal,
                 hdr,
@@ -111,7 +118,7 @@ impl SysdRuntimeState {
             self.refresh_domain_a_snapshots(&r);
         });
         let target = dyn_view.as_mut().unwrap_or(primary_portal);
-        target.with_regions(|r| {
+        let reply_status = target.with_regions(|r| {
             let _ = self.dispatch_request_ref(
                 &req,
                 peer,
@@ -125,7 +132,19 @@ impl SysdRuntimeState {
                 r.typed_table.flags |= u32::from(STREAM_FLAG_RERENDER_EPOCH);
                 r.typed_table.seal_in_place();
             }
+            r.ipc_reply.status
         });
+        if !is_cancel
+            && !is_preview
+            && (matches!(req.domain_id, DOMAIN_PROCMGR | DOMAIN_COMPOSITOR)
+                || (req.domain_id == DOMAIN_CONSOLE && req.operation_id == OP_CONSOLE_POWER_HALT)
+                || self
+                    .handler_routes
+                    .resolve(req.domain_id, req.operation_id)
+                    .is_some())
+        {
+            self.emit_ui_action_trace(caller_slot, peer.caller_pid, &req, reply_status);
+        }
 
         // Drain deferred block I/O, propagate flush errors, persist settings, and publish notices.
         self.drain_runtime_blk_op();
@@ -187,6 +206,37 @@ impl SysdRuntimeState {
         });
 
         self.execute_pending_session_action(primary_portal, hdr);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_ui_action_trace(
+        &mut self,
+        caller_slot: u16,
+        caller_pid: u16,
+        req: &os_abi::console_shm::ConsoleIpcRequest,
+        reply_status: u16,
+    ) {
+        let origin = if self.session.desktop.active && caller_pid == self.session.desktop.pid {
+            TelemetryOriginId::UiDesktop
+        } else {
+            TelemetryOriginId::UiConsole
+        };
+        let sev = if reply_status == 0 {
+            LogSeverity::Info
+        } else {
+            LogSeverity::Warn
+        };
+        let _ = self.emit_trace_with_site(
+            trace_meta(TraceEventKind::UiActionDispatch, sev, caller_slot as u8),
+            trace_pid_code(caller_pid, reply_status),
+            trace_u64_pair(
+                u32::from(req.domain_id) | (req.operation_id << 16),
+                req.req_seq,
+            ),
+            0,
+            trace_origin_site(origin, DiagSiteId::R1UiActionDispatch),
+        );
     }
 
     #[inline(never)]

@@ -114,7 +114,7 @@ fn proc_list_renders_real_per_process_rows_and_distinct_domain_badges() {
         .with_name("BLKDRV.ELF"),
     ];
     pt.publish(1, 1, 1000, &entries);
-    state.proc_snapshot = pt.read_consistent().unwrap_or_default();
+    state.proc_snapshot = pt.read_consistent().unwrap_or_default().into();
 
     let telem = KernelFastStatusSnapshot {
         active_procs: 4,

@@ -5,6 +5,7 @@ use os_abi::boot_image_catalog::BOOT_IMAGE_ID_DESKTOP;
 use os_abi::client_mailbox::*;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::constants::{HOTKEY_ID_FOCUS_CYCLE, HOTKEY_ID_QUICK_MENU};
+use os_abi::diag_site::{DiagSiteId, FocusSwitchReason, MenuSyncSource, TelemetryOriginId};
 use os_abi::display_abi::DirtyRect;
 use os_abi::ports::LogSeverity;
 use os_abi::trace_log::TraceEventKind;
@@ -12,7 +13,7 @@ use os_user_rt::*;
 
 use crate::SysdRuntimeState;
 use crate::providers::session_provider::PendingSessionAction;
-use crate::storage::trace_sink::{trace_meta, trace_pid_code};
+use crate::storage::trace_sink::{trace_meta, trace_origin_site, trace_pid_code, trace_u64_pair};
 
 impl SysdRuntimeState {
     #[cfg_attr(target_os = "none", inline(never))]
@@ -67,6 +68,102 @@ impl SysdRuntimeState {
         });
     }
 
+    /// Single-writer Ring 1 state machine for Desktop `SystemPopup` (`Tier 5`) quick menu.
+    /// Idempotent on redundant open/close requests; syncs `COMPD` Tier 5 occluders, mailbox
+    /// `shell_state_word`, and emits causal `MenuStateSync` telemetry (`R1MenuStateSync`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_quick_menu_open(
+        &mut self,
+        portal: &mut Ring1PortalView,
+        hdr: &ConsoleShmPortalHeader,
+        open: bool,
+        source: MenuSyncSource,
+        parent_seq: u32,
+        sync_focus_and_mailbox: bool,
+    ) -> Option<DirtyRect> {
+        if !self.session.desktop.active || self.session.quick_menu_open == open {
+            return None;
+        }
+        self.session.quick_menu_open = open;
+        let exposed = self.sync_quick_menu_layer(portal, hdr, open);
+        let d = self.session.desktop;
+        let (slot, pid) = if !sync_focus_and_mailbox {
+            (d.slot_idx, self.session.focused_pid)
+        } else if open {
+            self.hot.expose_restore_slot = 0;
+            (d.slot_idx, d.pid)
+        } else if let Some(c) = self.session.active_console() {
+            // Wake Desktop first to erase backdrop outside terminal, then restore focus to terminal.
+            self.hot.expose_restore_slot = c.slot_idx;
+            self.broadcast_clients_mailbox(
+                portal,
+                false,
+                false,
+                MAILBOX_EVENT_EXPOSE_DAMAGE | MAILBOX_EVENT_FOCUS_CHANGED,
+                exposed,
+            );
+            (d.slot_idx, c.pid)
+        } else {
+            (d.slot_idx, d.pid)
+        };
+        let prev_pid = self.session.focused_pid;
+        if sync_focus_and_mailbox {
+            let _ = sys_proc_set_focus(u64::from(slot));
+            self.session.focused_pid = pid;
+        }
+        let mseq = self.emit_trace_with_site(
+            trace_meta(
+                TraceEventKind::MenuStateSync,
+                LogSeverity::Info,
+                d.slot_idx as u8,
+            ),
+            trace_pid_code(d.pid, u16::from(open) | ((source as u16) << 8)),
+            trace_u64_pair(
+                self.hot.quick_menu_epoch,
+                u32::from(self.session.focused_pid),
+            ),
+            trace_u64_pair(parent_seq, 0),
+            trace_origin_site(
+                TelemetryOriginId::SysGovernance,
+                DiagSiteId::R1MenuStateSync,
+            ),
+        );
+        if sync_focus_and_mailbox {
+            if prev_pid != pid {
+                let reason = if open {
+                    FocusSwitchReason::MenuOverlay
+                } else {
+                    FocusSwitchReason::MenuRestore
+                };
+                let _ = self.emit_trace_with_site(
+                    trace_meta(
+                        TraceEventKind::ConsoleFocusSwitch,
+                        LogSeverity::Info,
+                        slot as u8,
+                    ),
+                    trace_pid_code(pid, reason as u16),
+                    trace_u64_pair(u32::from(prev_pid), u32::from(slot)),
+                    trace_u64_pair(mseq, 0),
+                    trace_origin_site(
+                        TelemetryOriginId::SysGovernance,
+                        DiagSiteId::R1FocusArbitrated,
+                    ),
+                );
+            }
+            let ev_bits = MAILBOX_EVENT_TOGGLE_QUICK_MENU
+                | MAILBOX_EVENT_FOCUS_CHANGED
+                | if exposed.is_some() {
+                    MAILBOX_EVENT_EXPOSE_DAMAGE
+                } else {
+                    0
+                };
+            self.reset_focused_watchdog_grace();
+            self.sync_desktop_and_mirror(portal, hdr, ev_bits, exposed);
+        }
+        exposed
+    }
+
     /// Atomically assign Ring 0 + Ring 1 focus to `(slot_idx, pid)` and notify Desktop + consoles.
     // ALLOW_REASON: bare-metal focus arbitrator passes scalar slot/event params without heap wrappers.
     #[allow(clippy::too_many_arguments)]
@@ -80,10 +177,29 @@ impl SysdRuntimeState {
         desktop_ev: u32,
         expose: Option<DirtyRect>,
         notify_consoles: bool,
+        reason: FocusSwitchReason,
+        parent_seq: u32,
     ) {
+        let prev_pid = self.session.focused_pid;
         self.session.focused_pid = pid;
         let _ = sys_proc_set_focus(u64::from(slot_idx));
         self.reset_focused_watchdog_grace();
+        if prev_pid != pid {
+            let _ = self.emit_trace_with_site(
+                trace_meta(
+                    TraceEventKind::ConsoleFocusSwitch,
+                    LogSeverity::Info,
+                    slot_idx as u8,
+                ),
+                trace_pid_code(pid, reason as u16),
+                trace_u64_pair(u32::from(prev_pid), u32::from(slot_idx)),
+                trace_u64_pair(parent_seq, 0),
+                trace_origin_site(
+                    TelemetryOriginId::SysGovernance,
+                    DiagSiteId::R1FocusArbitrated,
+                ),
+            );
+        }
         if notify_consoles {
             let cev = MAILBOX_EVENT_FOCUS_CHANGED
                 | if expose.is_some() {
@@ -146,6 +262,21 @@ impl SysdRuntimeState {
             PendingSessionAction::SyncDesktopConfig => {
                 self.broadcast_appearance_to_clients(portal, hdr);
             }
+            PendingSessionAction::SetQuickMenu(mode) => {
+                let target_open = match mode {
+                    0 => false,
+                    1 => true,
+                    _ => !self.session.quick_menu_open,
+                };
+                let _ = self.set_quick_menu_open(
+                    portal,
+                    hdr,
+                    target_open,
+                    MenuSyncSource::DesktopIdlRequest,
+                    0,
+                    true,
+                );
+            }
         }
     }
 
@@ -160,69 +291,66 @@ impl SysdRuntimeState {
         if !self.session.desktop_alive() {
             return;
         }
-        let (ev, expose, tk, tslot, tpid, tcode) = match hotkey_id {
+        match hotkey_id {
             HOTKEY_ID_QUICK_MENU => {
-                self.session.quick_menu_open = !self.session.quick_menu_open;
-                let exposed = self.sync_quick_menu_layer(portal, hdr, self.session.quick_menu_open);
-                let (slot, pid) = if self.session.quick_menu_open {
-                    self.hot.expose_restore_slot = 0;
-                    (self.session.desktop.slot_idx, self.session.desktop.pid)
-                } else if let Some(c) = self.session.active_console() {
-                    // Wake Desktop first to erase backdrop outside terminal, then restore focus to terminal.
-                    self.hot.expose_restore_slot = c.slot_idx;
-                    self.broadcast_clients_mailbox(
-                        portal,
-                        false,
-                        false,
-                        MAILBOX_EVENT_EXPOSE_DAMAGE | MAILBOX_EVENT_FOCUS_CHANGED,
-                        exposed,
-                    );
-                    (self.session.desktop.slot_idx, c.pid)
-                } else {
-                    (self.session.desktop.slot_idx, self.session.desktop.pid)
-                };
-                let _ = sys_proc_set_focus(u64::from(slot));
-                self.session.focused_pid = pid;
-                let ev_bits = MAILBOX_EVENT_TOGGLE_QUICK_MENU
-                    | MAILBOX_EVENT_FOCUS_CHANGED
-                    | if exposed.is_some() {
-                        MAILBOX_EVENT_EXPOSE_DAMAGE
-                    } else {
-                        0
-                    };
-                (
-                    ev_bits,
-                    exposed,
-                    TraceEventKind::HotkeyToggleMenu,
-                    slot as u8,
-                    pid,
-                    u16::from(self.session.quick_menu_open),
-                )
+                let next_open = !self.session.quick_menu_open;
+                let hk_seq = self.emit_trace_with_site(
+                    trace_meta(
+                        TraceEventKind::HotkeyToggleMenu,
+                        LogSeverity::Info,
+                        self.session.desktop.slot_idx as u8,
+                    ),
+                    trace_pid_code(self.session.focused_pid, u16::from(next_open)),
+                    u64::from(hotkey_id),
+                    0,
+                    trace_origin_site(
+                        TelemetryOriginId::SysGovernance,
+                        DiagSiteId::R1HotkeyDispatch,
+                    ),
+                );
+                let _ = self.set_quick_menu_open(
+                    portal,
+                    hdr,
+                    next_open,
+                    MenuSyncSource::GlobalHotkey,
+                    hk_seq,
+                    true,
+                );
             }
             HOTKEY_ID_FOCUS_CYCLE => {
+                let prev_pid = self.session.focused_pid;
                 let next_pid = sys_proc_set_focus(u64::MAX);
                 if next_pid == 0 || next_pid == u64::MAX {
                     return;
                 }
-                self.session.focused_pid = next_pid as u16;
-                (
-                    MAILBOX_EVENT_FOCUS_CHANGED,
-                    None,
-                    TraceEventKind::HotkeyFocusCycle,
+                let next_u16 = next_pid as u16;
+                self.session.focused_pid = next_u16;
+                let hk_seq = self.emit_trace_with_site(
+                    trace_meta(TraceEventKind::HotkeyFocusCycle, LogSeverity::Info, 0),
+                    trace_pid_code(next_u16, 0),
+                    u64::from(hotkey_id),
                     0,
-                    self.session.focused_pid,
-                    0,
-                )
+                    trace_origin_site(
+                        TelemetryOriginId::SysGovernance,
+                        DiagSiteId::R1HotkeyDispatch,
+                    ),
+                );
+                if prev_pid != next_u16 {
+                    let _ = self.emit_trace_with_site(
+                        trace_meta(TraceEventKind::ConsoleFocusSwitch, LogSeverity::Info, 0),
+                        trace_pid_code(next_u16, FocusSwitchReason::HotkeyCycle as u16),
+                        trace_u64_pair(u32::from(prev_pid), 0),
+                        trace_u64_pair(hk_seq, 0),
+                        trace_origin_site(
+                            TelemetryOriginId::SysGovernance,
+                            DiagSiteId::R1FocusArbitrated,
+                        ),
+                    );
+                }
+                self.reset_focused_watchdog_grace();
+                self.sync_desktop_and_mirror(portal, hdr, MAILBOX_EVENT_FOCUS_CHANGED, None);
             }
-            _ => return,
-        };
-        let _ = self.emit_trace_packed(
-            trace_meta(tk, LogSeverity::Info, tslot),
-            trace_pid_code(tpid, tcode),
-            u64::from(hotkey_id),
-            0,
-        );
-        self.reset_focused_watchdog_grace();
-        self.sync_desktop_and_mirror(portal, hdr, ev, expose);
+            _ => {}
+        }
     }
 }

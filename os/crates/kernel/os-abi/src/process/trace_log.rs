@@ -80,6 +80,8 @@ pub enum TraceEventKind {
     StorageRecoveryState = 25,
     CompositorFenceEvent = 26,
     InputTransportSwitch = 27,
+    PointerClickHit = 28,
+    UiActionDispatch = 29,
 }
 
 impl TraceEventKind {
@@ -114,6 +116,8 @@ impl TraceEventKind {
             25 => Self::StorageRecoveryState,
             26 => Self::CompositorFenceEvent,
             27 => Self::InputTransportSwitch,
+            28 => Self::PointerClickHit,
+            29 => Self::UiActionDispatch,
             _ => Self::Unknown,
         }
     }
@@ -150,6 +154,8 @@ impl TraceEventKind {
             Self::StorageRecoveryState => "storage.recovery",
             Self::CompositorFenceEvent => "compositor.fence",
             Self::InputTransportSwitch => "input.transport",
+            Self::PointerClickHit => "input.pointer.click",
+            Self::UiActionDispatch => "ui.action.dispatch",
         }
     }
 }

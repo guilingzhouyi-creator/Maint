@@ -6,8 +6,8 @@
 //! focuses the active terminal without tearing down its process or state.
 
 use os_abi::constants::{
-    DOMAIN_CONSOLE, DOMAIN_PROCMGR, OP_CONSOLE_POWER_HALT, OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
-    OP_PROCMGR_SESSION_LEAVE_DESKTOP,
+    DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_PROCMGR, OP_COMPOSITOR_DESKTOP_MENU,
+    OP_CONSOLE_POWER_HALT, OP_PROCMGR_SESSION_LAUNCH_CONSOLE, OP_PROCMGR_SESSION_LEAVE_DESKTOP,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::pipe_stage_abi::PipeStageList;
@@ -29,6 +29,10 @@ pub enum QuickMenuAction {
     LeaveDesktop,
     /// `Win+X -> [U]`: enter Ring 1 Layer 2 T2 human-approval shutdown modal.
     PowerHalt,
+    /// `Esc` or outside click while menu open: request Ring 1 single-writer `desktop.menu close`.
+    CloseMenu,
+    /// Explicit keyboard menu-key toggle via Ring 1 single-writer `desktop.menu toggle`.
+    ToggleMenu,
 }
 
 /// Pre-encoded `IdlWireWriter` TLV payload for `fid = 1` (`BoundedUtf8 = 10`, `"replace"`, 8-byte aligned).
@@ -41,6 +45,16 @@ pub const WIRE_ARGS_MODE_FOCUS: [u8; 16] = [
     1, 0, 10, 0, 5, 0, 0, 0, b'f', b'o', b'c', b'u', b's', 0, 0, 0,
 ];
 
+/// Pre-encoded `IdlWireWriter` TLV payload for `fid = 1` (`BoundedUtf8 = 10`, `"close"`, 8-byte aligned).
+pub const WIRE_ARGS_MENU_CLOSE: [u8; 16] = [
+    1, 0, 10, 0, 5, 0, 0, 0, b'c', b'l', b'o', b's', b'e', 0, 0, 0,
+];
+
+/// Pre-encoded `IdlWireWriter` TLV payload for `fid = 1` (`BoundedUtf8 = 10`, `"toggle"`, 8-byte aligned).
+pub const WIRE_ARGS_MENU_TOGGLE: [u8; 16] = [
+    1, 0, 10, 0, 6, 0, 0, 0, b't', b'o', b'g', b'g', b'l', b'e', 0, 0,
+];
+
 /// Return canonical Ring 1 IDL wire arguments for `action`.
 #[inline]
 #[must_use]
@@ -48,6 +62,8 @@ pub const fn wire_args_for_action(action: QuickMenuAction) -> &'static [u8] {
     match action {
         QuickMenuAction::LaunchConsole => &WIRE_ARGS_MODE_REPLACE,
         QuickMenuAction::FocusConsole => &WIRE_ARGS_MODE_FOCUS,
+        QuickMenuAction::CloseMenu => &WIRE_ARGS_MENU_CLOSE,
+        QuickMenuAction::ToggleMenu => &WIRE_ARGS_MENU_TOGGLE,
         QuickMenuAction::None | QuickMenuAction::LeaveDesktop | QuickMenuAction::PowerHalt => &[],
     }
 }
@@ -90,6 +106,16 @@ impl DesktopShellApp {
                     OP_CONSOLE_POWER_HALT,
                     self.fp_power_halt,
                     &[],
+                ),
+                QuickMenuAction::CloseMenu | QuickMenuAction::ToggleMenu => (
+                    DOMAIN_COMPOSITOR,
+                    OP_COMPOSITOR_DESKTOP_MENU,
+                    self.fp_desktop_menu,
+                    if action == QuickMenuAction::CloseMenu {
+                        &WIRE_ARGS_MENU_CLOSE
+                    } else {
+                        &WIRE_ARGS_MENU_TOGGLE
+                    },
                 ),
             };
         let Some(tid) = (schema_fingerprint != 0)

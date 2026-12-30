@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """GateOS 4-ring causal telemetry, 1-page memory conservation & FSM auditor.
 
-Zero external dependencies (Python 3 stdlib only). Decodes:
+Zero external dependencies (Python 3 stdlib only). Shared `LiveAuditEngine` powers both
+offline full-log analysis (`analyze_log`) and real-time AI-Agent streaming (`--follow --ndjson`).
+
+Decodes:
 - 4-word `TELEM_EVT` (dedicated COM2 machine stream) and 3/4-word `LIFECYCLE_EVT` (COM1)
   with lossless `w3` (`tick_lo | origin | site_id | drop_watermark`)
 - 4-word `MEM_LEDGER` physical page-pool conservation & Ring 0 `SlotLeakDetector` verdicts
-- `RESCUE_EVT`, `RESCUE_PT`, `DAG`, `OS_BOOT_UEFI_H0_OK` boot boundaries, `OS_KERNEL_TRAP_UNHANDLED`
+- UI/Input discrete causal steps (`InputTransportSwitch`, `PointerClickHit`, `MenuStateSync`,
+  `ConsoleFocusSwitch`, `HotkeyToggleMenu`, `HotkeyFocusCycle`, `UiActionDispatch`) with 0 raw keystrokes
+- `RESCUE_EVT`, `RESCUE_PT`, `OS_BOOT_UEFI_H0_OK` boot boundaries, `OS_KERNEL_TRAP_UNHANDLED`
 
 Automated AI-Agent Auditors:
-- `MEM_LEAK_CYCLE_DRIFT`: tracks `Spawn -> Reap` physical pool `used_pages` delta to 1-page (4 KiB) precision
-- `MEM_QUARANTINE_GROWTH`: flags any monotonic `quarantined_pages` growth or Ring 0 leak suspect/quarantine verdict
-- `STATE_MACHINE_ILLEGAL_EDGE`: checks unpaired `ConsoleReplaceBegin`, `T2ModalOpen`, `ForwardRecovery` write-after-revoke,
-  and stale/duplicate/cross-boot causal sequence edges
-- `TELEMETRY_DROP_OR_STALL`: tracks monotonic `drop_watermark` increments and non-monotonic `tick_lo`
+- `MEM_LEAK_CYCLE_DRIFT`: checks BOTH per-slot `reap_freed < spawn_committed` AND pool-wide
+  `used_pages` net delta across isolated `Spawn -> Reap` cycles to 1-page (4 KiB) precision
+- `MEM_QUARANTINE_GROWTH`: flags monotonic `quarantined_pages` growth or Ring 0 leak verdicts
+- `INPUT_FALLBACK_TO_PS2`: flags runtime degradation from `virtio-tablet-abs` to PS/2 Tier 0
+- `MENU_STATE_DESYNC`: flags duplicate `(open, epoch)` syncs or conflicting double-toggle bursts
+- `STATE_MACHINE_ILLEGAL_EDGE`: checks unpaired `ConsoleReplaceBegin`, `T2ModalOpen`, and stale/duplicate seqs
+- `TELEMETRY_DROP_OR_STALL`: tracks monotonic `drop_watermark` increments
 
 Usage:
-  python3 os/scripts/trace_replay.py <serial_or_telem.log> [--json] [--ndjson] [--follow] [--diagnose-hang] [--strict]
+  python3 os/scripts/trace_replay.py <serial_or_telem.log> [--json] [--ndjson] [--steps] [--follow] [--diagnose-hang] [--strict]
 """
 
 from __future__ import annotations
@@ -49,7 +56,7 @@ ORIGINS = {
     9: "ui.console",
 }
 DIAG_SITE_MAP = {
-    0x0000: ("unspecified", "-"),
+    0x0000: ("Unspecified", "-"),
     0x0101: ("R0MemLeakSuspected", "os-kernel/src/mm/mem_domain.rs:on_slot_mem_transition"),
     0x0102: ("R0MemLeakQuarantine", "os-kernel/src/mm/mem_domain.rs:on_slot_mem_transition"),
     0x0103: ("R0MemLedgerSpawn", "os-kernel/src/proc/proc_lifecycle.rs:spawn_from_image"),
@@ -68,7 +75,15 @@ DIAG_SITE_MAP = {
     0x0403: ("R1StoragedCutover", "os-sysd-bin/src/storage/storaged_cutover.rs:try_cutover_storaged_boot"),
     0x0501: ("R1CompdCutover", "os-sysd-bin/src/ui/compd_cutover.rs:try_cutover_compd_boot"),
     0x0502: ("R1LogdCutover", "os-sysd-bin/src/storage/logd_cutover.rs:try_cutover_logd_boot"),
-    0x0601: ("R1DriverInputSwitch", "os-kernel/src/ipc/input_pump.rs:pump_input_events"),
+    0x0503: ("R1PointerClickHit", "os-sysd-bin/src/ui/compd_authority.rs:route_pointer_click_focus"),
+    0x0504: ("R1PointerClickBlockedModal", "os-sysd-bin/src/ui/compd_authority.rs:route_pointer_click_focus"),
+    0x0505: ("R1MenuStateSync", "os-sysd-bin/src/boot/session_focus.rs:set_quick_menu_open"),
+    0x0506: ("R1FocusArbitrated", "os-sysd-bin/src/boot/session_focus.rs:apply_single_focus"),
+    0x0507: ("R1HotkeyDispatch", "os-sysd-bin/src/boot/session_focus.rs:handle_global_hotkey"),
+    0x0508: ("R1UiActionDispatch", "os-sysd-bin/src/boot/client_wake.rs:emit_ui_action_trace"),
+    0x0601: ("R1DriverInputSwitch", "os-sysd-bin/src/boot/state_init.rs:poll_input_transport_telemetry"),
+    0x0602: ("R1DriverInputBoot", "os-sysd-bin/src/boot/state_init.rs:poll_input_transport_telemetry"),
+    0x0603: ("R1DriverInputFallback", "os-sysd-bin/src/boot/state_init.rs:poll_input_transport_telemetry"),
     0x0701: ("R1WatchdogL1", "os-sysd-bin/src/boot/watchdog_wake.rs:handle_watchdog_tick_wake"),
     0x0702: ("R1WatchdogL2", "os-sysd-bin/src/boot/watchdog_wake.rs:handle_watchdog_tick_wake"),
     0x0703: ("R1WatchdogL3Kill", "os-sysd-bin/src/boot/watchdog_wake.rs:handle_watchdog_tick_wake"),
@@ -116,7 +131,66 @@ TRACE_KINDS = {
     25: "StorageRecoveryState",
     26: "CompositorFenceEvent",
     27: "InputTransportSwitch",
+    28: "PointerClickHit",
+    29: "UiActionDispatch",
 }
+Z_TIERS = {
+    0: "DesktopBackdrop",
+    1: "AppNormalWindow",
+    2: "AppTransientPopover",
+    3: "SystemBarDock",
+    4: "SystemOverlayNotification",
+    5: "SystemPopup",
+    6: "SystemCursorPlane",
+    7: "TrustedApprovalModal",
+    8: "TrustedLockRescue",
+}
+UI_HIT_TARGETS = {
+    0: "Unknown",
+    1: "DesktopBackdrop",
+    2: "GateOSBadge",
+    3: "TerminalPill",
+    4: "QuickMenuItem0",
+    5: "QuickMenuItem1",
+    6: "QuickMenuItem2",
+    7: "AppWindow",
+    8: "TrustedModal",
+}
+CLICK_OUTCOMES = {
+    0: "NoOp",
+    1: "FocusKept",
+    2: "FocusSwitched",
+    3: "MenuToggled",
+    4: "MenuDismissed",
+    5: "ModalBlocked",
+}
+MENU_SOURCES = {
+    0: "Unknown",
+    1: "GlobalHotkey",
+    2: "PointerBadgeClick",
+    3: "OutsideClickDismiss",
+    4: "LaunchConsoleAutoClose",
+    5: "DesktopIdlRequest",
+    6: "ModalPreempt",
+}
+FOCUS_REASONS = {
+    0: "Unknown",
+    1: "Spawned",
+    2: "PointerClick",
+    3: "HotkeyCycle",
+    4: "MenuOverlay",
+    5: "MenuRestore",
+    6: "LaunchFocusExisting",
+    7: "ClientReaped",
+    8: "ModalRelease",
+}
+INPUT_TRANSPORT_BITS = (
+    (1 << 0, "ps2-tier0"),
+    (1 << 1, "virtio-kbd"),
+    (1 << 2, "virtio-mouse"),
+    (1 << 3, "usb-hid"),
+    (1 << 4, "virtio-tablet-abs"),
+)
 
 RE_TELEM = re.compile(
     r"(?:TELEM_EVT|LIFECYCLE_EVT)\s+(?:meta=)?0x([0-9a-fA-F]+)\s+(?:detail=)?0x([0-9a-fA-F]+)\s+(?:dag=)?0x([0-9a-fA-F]+)(?:\s+0x([0-9a-fA-F]+))?"
@@ -125,9 +199,12 @@ RE_MEM_LEDGER = re.compile(
     r"MEM_LEDGER\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)"
 )
 RE_RESCUE_EVT = re.compile(r"RESCUE_EVT\b.*")
-RE_RESCUE_PT = re.compile(r"RESCUE_PT\b.*")
 RE_TRAP = re.compile(r"OS_KERNEL_TRAP_UNHANDLED\b.*")
 RE_BOOT_BOUNDARY = re.compile(r"OS_BOOT_UEFI_H0_OK\b")
+
+
+def decode_input_flags(bits: int) -> list[str]:
+    return [name for mask, name in INPUT_TRANSPORT_BITS if (bits & mask) != 0]
 
 
 @dataclass
@@ -153,6 +230,7 @@ class DecodedEvent:
     site_name: str
     site_loc: str
     drop_watermark: int
+    step_summary: str
     raw: str
 
 
@@ -174,6 +252,7 @@ class MemLedgerSample:
     site_id: int
     site_name: str
     leak_verdict: str
+    step_summary: str
     raw: str
 
 
@@ -191,6 +270,42 @@ def decode_aux_w3(w3: int) -> tuple[int, str, int, str, str, int]:
         site_loc,
         drop_wm,
     )
+
+
+def format_event_step(kind: str, origin: str, slot: int, pid: int, code: int, gen_id: int, arg0: int, arg1: int) -> str:
+    if kind == "InputTransportSwitch":
+        prev_lbl = ",".join(decode_input_flags(arg0)) or "none"
+        next_lbl = ",".join(decode_input_flags(arg1 or code)) or "none"
+        return f"input transport [{prev_lbl}] -> [{next_lbl}] (pid={pid})"
+    if kind == "PointerClickHit":
+        tier = Z_TIERS.get(code & 0xFF, f"Tier({code & 0xFF})")
+        tgt = UI_HIT_TARGETS.get((code >> 8) & 0xFF, f"Target({(code >> 8) & 0xFF})")
+        px, py = arg0 & 0xFFFF, (arg0 >> 16) & 0xFFFF
+        out = CLICK_OUTCOMES.get(arg1, f"Outcome({arg1})")
+        return f"click ({px},{py}) -> {tier}/{tgt} outcome={out} owner_pid={pid}"
+    if kind == "MenuStateSync":
+        state = "OPEN" if (code & 0xFF) != 0 else "CLOSED"
+        src = MENU_SOURCES.get((code >> 8) & 0xFF, f"Source({(code >> 8) & 0xFF})")
+        return f"menu -> {state} (epoch={arg0}, source={src}, focus_pid={arg1})"
+    if kind == "ConsoleFocusSwitch":
+        reason = FOCUS_REASONS.get(code, f"Reason({code})")
+        return f"focus pid {arg0} -> {pid} (slot={slot}, reason={reason})"
+    if kind == "HotkeyToggleMenu":
+        return f"hotkey QuickMenu -> {'OPEN' if code else 'CLOSED'} (pid={pid})"
+    if kind == "HotkeyFocusCycle":
+        return f"hotkey FocusCycle -> pid={pid}"
+    if kind == "UiActionDispatch":
+        dom, op = arg0 & 0xFFFF, (arg0 >> 16) & 0xFFFF
+        return f"{origin} idl d{dom}:0x{op:04X} req={arg1} status={code} (pid={pid})"
+    if kind == "ProcSpawn":
+        return f"spawn slot={slot} pid={pid} gen={gen_id} img={code} windowed={arg0}"
+    if kind == "ProcReap":
+        return f"reap slot={slot} pid={pid} gen={gen_id} freed={arg0}p"
+    if kind == "ConsoleReplaceBegin":
+        return f"replace.begin old_slot={slot} old_pid={pid} gen={gen_id}"
+    if kind == "ConsoleReplaceDone":
+        return f"replace.done new_slot={slot} new_pid={pid} old_pid={arg1} freed={arg0}p"
+    return f"{kind} origin={origin} slot={slot} pid={pid} code={code} arg0={arg0} arg1={arg1}"
 
 
 def decode_lifecycle(
@@ -218,6 +333,7 @@ def decode_lifecycle(
         gen_id = w1 & 0xFFFFFFFF
         arg0 = (w2 >> 32) & 0xFFFFFFFF
         arg1 = w2 & 0xFFFFFFFF
+        kind = TRACE_KINDS.get(kind_u8, f"Kind({kind_u8})")
         return DecodedEvent(
             line_no=line_no,
             boot_epoch=boot_epoch,
@@ -225,7 +341,7 @@ def decode_lifecycle(
             format="trace_v2",
             ring=RINGS.get(ring_u8, f"R{ring_u8}"),
             severity=SEVS.get(sev_u8, f"S{sev_u8}"),
-            kind=TRACE_KINDS.get(kind_u8, f"Kind({kind_u8})"),
+            kind=kind,
             seq=seq,
             parent_seq=parent_seq,
             slot=slot,
@@ -240,6 +356,7 @@ def decode_lifecycle(
             site_name=site_name,
             site_loc=site_loc,
             drop_watermark=drop_wm,
+            step_summary=format_event_step(kind, origin, slot, pid, code, gen_id, arg0, arg1),
             raw=raw.strip(),
         )
     reason = w0 & 0xFFFF
@@ -247,6 +364,7 @@ def decode_lifecycle(
     slot = (w0 >> 24) & 0xFF
     pid = (w0 >> 32) & 0xFFFF
     parent_pid = (w0 >> 48) & 0xFFFF
+    kind = f"LegacyReason({reason})"
     return DecodedEvent(
         line_no=line_no,
         boot_epoch=boot_epoch,
@@ -254,7 +372,7 @@ def decode_lifecycle(
         format="legacy_lifecycle",
         ring=RINGS.get(ring_u8, f"R{ring_u8}"),
         severity="WRN" if reason != 0 else "INF",
-        kind=f"LegacyReason({reason})",
+        kind=kind,
         seq=w2 & 0xFFFFFFFF,
         parent_seq=0,
         slot=slot,
@@ -269,6 +387,7 @@ def decode_lifecycle(
         site_name=site_name,
         site_loc=site_loc,
         drop_watermark=drop_wm,
+        step_summary=f"{kind} slot={slot} pid={pid}",
         raw=raw.strip(),
     )
 
@@ -296,6 +415,8 @@ def decode_mem_ledger(
     site_id = (w3 >> 40) & 0xFFFF
     verdict_u8 = (w3 >> 56) & 0xFF
     site_name, _ = DIAG_SITE_MAP.get(site_id, (f"Site(0x{site_id:04X})", "-"))
+    ev_kind = MEM_EVENT_KINDS.get(ev_kind_u8, f"Kind({ev_kind_u8})")
+    verdict = LEAK_VERDICTS.get(verdict_u8, f"Verdict({verdict_u8})")
     return MemLedgerSample(
         line_no=line_no,
         boot_epoch=boot_epoch,
@@ -305,14 +426,18 @@ def decode_mem_ledger(
         scrubbed_pages_lo=scrubbed_pages_lo,
         slot_committed_pages=slot_committed,
         slot_idx=slot_idx,
-        event_kind=MEM_EVENT_KINDS.get(ev_kind_u8, f"Kind({ev_kind_u8})"),
+        event_kind=ev_kind,
         pid=pid,
         gen_id=gen_id,
         tick_lo=tick_lo,
         origin=ORIGINS.get(origin_id, f"origin.{origin_id}"),
         site_id=site_id,
         site_name=site_name,
-        leak_verdict=LEAK_VERDICTS.get(verdict_u8, f"Verdict({verdict_u8})"),
+        leak_verdict=verdict,
+        step_summary=(
+            f"mem[{ev_kind}] used={used_pages}p free={free_pages}p quar={quarantined_pages}p "
+            f"slot={slot_idx} pid={pid} gen={gen_id} slot_pages={slot_committed}p verdict={verdict}"
+        ),
         raw=raw.strip(),
     )
 
@@ -321,381 +446,460 @@ def _fmt_key(k: tuple[int, int, int]) -> str:
     return f"b{k[0]}:w{k[1]}:s{k[2]}"
 
 
-def analyze_log(text: str) -> dict[str, Any]:
-    events: list[DecodedEvent] = []
-    mem_ledger: list[MemLedgerSample] = []
-    anomalies: list[dict[str, Any]] = []
-    uncertain_edges: list[dict[str, Any]] = []
-    focus_timeline: list[dict[str, Any]] = []
-    reclaim_ledger: list[dict[str, Any]] = []
-    children_by_parent: dict[str, list[str]] = defaultdict(list)
+class LiveAuditEngine:
+    """Incremental 4-ring causal, 1-page memory conservation & UI/Input FSM auditor."""
 
-    boot_epoch = 0
-    seen_boot_boundary = False
-    wrap_epoch = 0
-    last_v2_seq: int | None = None
-    last_drop_watermark = 0
-    last_quarantined_pages = 0
-    seen_keys: set[tuple[int, int, int]] = set()
-    seqs_in_prior_boots: set[int] = set()
-    seqs_in_current_boot: set[int] = set()
+    def __init__(self) -> None:
+        self.events: list[DecodedEvent] = []
+        self.mem_ledger: list[MemLedgerSample] = []
+        self.anomalies: list[dict[str, Any]] = []
+        self.uncertain_edges: list[dict[str, Any]] = []
+        self.focus_timeline: list[dict[str, Any]] = []
+        self.reclaim_ledger: list[dict[str, Any]] = []
+        self.children_by_parent: dict[str, list[str]] = defaultdict(list)
 
-    open_replaces: dict[tuple[int, int, int], DecodedEvent] = {}
-    open_modals: list[DecodedEvent] = []
-    # Track exact per-slot (boot, slot, pid, gen) Spawn committed_pages vs Reap freed_pages for 1-page leak check.
-    spawn_mem_by_slot: dict[tuple[int, int, int, int], tuple[int, int]] = {}
-    consecutive_denies = 0
-    total_reclaimed_pages = 0
+        self.boot_epoch = 0
+        self.seen_boot_boundary = False
+        self.wrap_epoch = 0
+        self.last_v2_seq: int | None = None
+        self.last_drop_watermark = 0
+        self.last_quarantined_pages = 0
+        self.seen_keys: set[tuple[int, int, int]] = set()
+        self.seqs_in_prior_boots: set[int] = set()
+        self.seqs_in_current_boot: set[int] = set()
 
-    def resolve_parent_key(cur_boot: int, cur_wrap: int, cur_seq: int, pseq: int) -> tuple[int, int, int] | None:
-        if (cur_boot, cur_wrap, pseq) in seen_keys:
+        self.open_replaces: dict[tuple[int, int, int], DecodedEvent] = {}
+        self.open_modals: list[DecodedEvent] = []
+        # (boot, slot, pid, gen) -> (pre_spawn_used_pages, spawn_committed_pages, mem_lifecycle_seq)
+        self.spawn_mem_by_slot: dict[tuple[int, int, int, int], tuple[int, int, int]] = {}
+        self.mem_lifecycle_seq = 0
+        self.consecutive_denies = 0
+        self.total_reclaimed_pages = 0
+        # Menu SSOT desync detector: last (boot_epoch, open_bool, epoch, tick_lo, source)
+        self.last_menu_sync: tuple[int, bool, int, int, int] | None = None
+
+    def _resolve_parent_key(
+        self, cur_boot: int, cur_wrap: int, cur_seq: int, pseq: int
+    ) -> tuple[int, int, int] | None:
+        if (cur_boot, cur_wrap, pseq) in self.seen_keys:
             return (cur_boot, cur_wrap, pseq)
         if cur_wrap > 0 and pseq >= SEQ_WRAP_HIGH and cur_seq < SEQ_WRAP_LOW:
             prev_k = (cur_boot, cur_wrap - 1, pseq)
-            if prev_k in seen_keys:
+            if prev_k in self.seen_keys:
                 return prev_k
         return None
 
-    for idx, line in enumerate(text.splitlines(), start=1):
+    def _push_anomaly(self, new_anomalies: list[dict[str, Any]], cls: str, line_no: int, detail: str) -> None:
+        rec = {"class": cls, "line": line_no, "boot_epoch": self.boot_epoch, "detail": detail}
+        self.anomalies.append(rec)
+        new_anomalies.append(rec)
+
+    def feed_line(self, line_no: int, line: str) -> list[dict[str, Any]]:
+        """Process one raw serial/COM2 line and return all newly emitted NDJSON records."""
+        out: list[dict[str, Any]] = []
+        new_anoms: list[dict[str, Any]] = []
+
         if RE_BOOT_BOUNDARY.search(line):
-            if seen_boot_boundary or events or mem_ledger:
-                seqs_in_prior_boots.update(seqs_in_current_boot)
-                seqs_in_current_boot.clear()
-                boot_epoch += 1
-                wrap_epoch = 0
-                last_v2_seq = None
-                last_drop_watermark = 0
-                last_quarantined_pages = 0
-                consecutive_denies = 0
-            seen_boot_boundary = True
-            continue
+            if self.seen_boot_boundary or self.events or self.mem_ledger:
+                self.seqs_in_prior_boots.update(self.seqs_in_current_boot)
+                self.seqs_in_current_boot.clear()
+                self.boot_epoch += 1
+                self.wrap_epoch = 0
+                self.last_v2_seq = None
+                self.last_drop_watermark = 0
+                self.last_quarantined_pages = 0
+                self.consecutive_denies = 0
+                self.last_menu_sync = None
+            self.seen_boot_boundary = True
+            out.append({"type": "boot_boundary", "line": line_no, "boot_epoch": self.boot_epoch})
+            return out
+
         if RE_TRAP.search(line) or RE_RESCUE_EVT.search(line):
-            anomalies.append(
-                {
-                    "class": "KERNEL_FAULT_OR_WATCHDOG",
-                    "line": idx,
-                    "detail": line.strip(),
-                }
-            )
-            continue
+            self._push_anomaly(new_anoms, "KERNEL_FAULT_OR_WATCHDOG", line_no, line.strip())
+            out.append({"type": "fault", "line": line_no, "boot_epoch": self.boot_epoch, "raw": line.strip()})
+            out.extend({"type": "anomaly", **a} for a in new_anoms)
+            return out
 
         mm = RE_MEM_LEDGER.search(line)
         if mm:
             sample = decode_mem_ledger(
-                idx,
-                boot_epoch,
+                line_no,
+                self.boot_epoch,
                 int(mm.group(1), 16),
                 int(mm.group(2), 16),
                 int(mm.group(3), 16),
                 int(mm.group(4), 16),
                 line,
             )
-            mem_ledger.append(sample)
-            if sample.quarantined_pages > last_quarantined_pages:
-                anomalies.append(
-                    {
-                        "class": "MEM_QUARANTINE_GROWTH",
-                        "line": idx,
-                        "detail": (
-                            f"quarantined_pages grew {last_quarantined_pages} -> {sample.quarantined_pages} "
-                            f"at {sample.site_name} slot={sample.slot_idx} pid={sample.pid}"
-                        ),
-                    }
+            self.mem_ledger.append(sample)
+            if sample.quarantined_pages > self.last_quarantined_pages:
+                self._push_anomaly(
+                    new_anoms,
+                    "MEM_QUARANTINE_GROWTH",
+                    line_no,
+                    (
+                        f"quarantined_pages grew {self.last_quarantined_pages} -> {sample.quarantined_pages} "
+                        f"at {sample.site_name} slot={sample.slot_idx} pid={sample.pid}"
+                    ),
                 )
-            last_quarantined_pages = sample.quarantined_pages
+            self.last_quarantined_pages = sample.quarantined_pages
             if sample.leak_verdict in ("LeakSuspected", "QuarantineRequired"):
-                anomalies.append(
-                    {
-                        "class": "MEM_QUARANTINE_GROWTH",
-                        "line": idx,
-                        "detail": (
-                            f"Ring 0 SlotLeakDetector verdict={sample.leak_verdict} "
-                            f"slot={sample.slot_idx} pid={sample.pid} gen={sample.gen_id} "
-                            f"pages={sample.slot_committed_pages}"
-                        ),
-                    }
+                self._push_anomaly(
+                    new_anoms,
+                    "MEM_QUARANTINE_GROWTH",
+                    line_no,
+                    (
+                        f"Ring 0 SlotLeakDetector verdict={sample.leak_verdict} "
+                        f"slot={sample.slot_idx} pid={sample.pid} gen={sample.gen_id} "
+                        f"pages={sample.slot_committed_pages}"
+                    ),
                 )
-            skey = (boot_epoch, sample.slot_idx, sample.pid, sample.gen_id)
+            skey = (self.boot_epoch, sample.slot_idx, sample.pid, sample.gen_id)
             if sample.event_kind == "Spawn":
-                spawn_mem_by_slot[skey] = (sample.used_pages, sample.slot_committed_pages)
+                self.mem_lifecycle_seq += 1
+                pre_used = max(0, sample.used_pages - sample.slot_committed_pages)
+                self.spawn_mem_by_slot[skey] = (pre_used, sample.slot_committed_pages, self.mem_lifecycle_seq)
             elif sample.event_kind == "Reap":
-                prev = spawn_mem_by_slot.pop(skey, None)
+                prev = self.spawn_mem_by_slot.pop(skey, None)
+                self.mem_lifecycle_seq += 1
                 if prev is not None:
-                    _, committed_at_spawn = prev
-                    # Note: demand-paged frames may also be freed, so freed >= committed_at_spawn;
-                    # strictly flag if freed < committed_at_spawn (exact 1-page leak detection!).
+                    pre_used, committed_at_spawn, spawn_lseq = prev
                     if sample.slot_committed_pages < committed_at_spawn:
                         drift = committed_at_spawn - sample.slot_committed_pages
-                        anomalies.append(
-                            {
-                                "class": "MEM_LEAK_CYCLE_DRIFT",
-                                "line": idx,
-                                "detail": (
-                                    f"Slot {sample.slot_idx} pid={sample.pid} gen={sample.gen_id} "
-                                    f"spawn_committed={committed_at_spawn} > reap_freed={sample.slot_committed_pages} "
-                                    f"(leaked {drift} page(s) = {drift * 4} KiB)"
-                                ),
-                            }
+                        self._push_anomaly(
+                            new_anoms,
+                            "MEM_LEAK_CYCLE_DRIFT",
+                            line_no,
+                            (
+                                f"Slot {sample.slot_idx} pid={sample.pid} gen={sample.gen_id} "
+                                f"spawn_committed={committed_at_spawn} > reap_freed={sample.slot_committed_pages} "
+                                f"(leaked {drift} page(s) = {drift * 4} KiB)"
+                            ),
                         )
-            continue
+                    elif self.mem_lifecycle_seq == spawn_lseq + 1 and sample.used_pages > pre_used:
+                        drift = sample.used_pages - pre_used
+                        self._push_anomaly(
+                            new_anoms,
+                            "MEM_LEAK_CYCLE_DRIFT",
+                            line_no,
+                            (
+                                f"Pool used_pages drifted {pre_used} -> {sample.used_pages} "
+                                f"(+{drift} page(s) = {drift * 4} KiB outside slot ledger) across isolated "
+                                f"Spawn->Reap of slot={sample.slot_idx} pid={sample.pid} gen={sample.gen_id}"
+                            ),
+                        )
+            out.append({"type": "mem_ledger", **asdict(sample)})
+            out.extend({"type": "anomaly", **a} for a in new_anoms)
+            return out
 
         m = RE_TELEM.search(line)
         if not m:
-            continue
+            return out
         w0 = int(m.group(1), 16)
         w1 = int(m.group(2), 16)
         w2 = int(m.group(3), 16)
         w3 = int(m.group(4), 16) if m.group(4) is not None else 0
-        is_v2 = (w0 & TRACE_V2_MARKER_BIT) != 0
-        if is_v2:
+        if (w0 & TRACE_V2_MARKER_BIT) != 0:
             raw_seq = (w0 >> 20) & 0xFFFFF
-            if last_v2_seq is not None and raw_seq < last_v2_seq:
-                if last_v2_seq >= SEQ_WRAP_HIGH and raw_seq < SEQ_WRAP_LOW:
-                    wrap_epoch += 1
+            if self.last_v2_seq is not None and raw_seq < self.last_v2_seq:
+                if self.last_v2_seq >= SEQ_WRAP_HIGH and raw_seq < SEQ_WRAP_LOW:
+                    self.wrap_epoch += 1
                 else:
-                    uncertain_edges.append(
+                    self.uncertain_edges.append(
                         {
-                            "line": idx,
-                            "boot_epoch": boot_epoch,
-                            "wrap_epoch": wrap_epoch,
+                            "line": line_no,
+                            "boot_epoch": self.boot_epoch,
+                            "wrap_epoch": self.wrap_epoch,
                             "seq": raw_seq,
                             "parent_seq": w0 & 0xFFFFF,
                             "reason": "NON_MONOTONIC_SEQ",
                         }
                     )
-                    anomalies.append(
-                        {
-                            "class": "CAUSAL_UNCERTAINTY",
-                            "line": idx,
-                            "detail": f"Non-monotonic TRACE_V2 seq={raw_seq} after prev={last_v2_seq} in boot={boot_epoch}",
-                        }
+                    self._push_anomaly(
+                        new_anoms,
+                        "CAUSAL_UNCERTAINTY",
+                        line_no,
+                        f"Non-monotonic TRACE_V2 seq={raw_seq} after prev={self.last_v2_seq} in boot={self.boot_epoch}",
                     )
-            last_v2_seq = raw_seq
+            self.last_v2_seq = raw_seq
 
-        ev = decode_lifecycle(idx, boot_epoch, wrap_epoch, w0, w1, w2, w3, line)
-        events.append(ev)
+        ev = decode_lifecycle(line_no, self.boot_epoch, self.wrap_epoch, w0, w1, w2, w3, line)
+        self.events.append(ev)
 
-        if ev.drop_watermark > last_drop_watermark:
-            anomalies.append(
-                {
-                    "class": "TELEMETRY_DROP_OR_STALL",
-                    "line": idx,
-                    "detail": (
-                        f"Telemetry drop_watermark increased {last_drop_watermark} -> {ev.drop_watermark} "
-                        f"origin={ev.origin} site={ev.site_name}"
-                    ),
-                }
+        if ev.drop_watermark > self.last_drop_watermark:
+            self._push_anomaly(
+                new_anoms,
+                "TELEMETRY_DROP_OR_STALL",
+                line_no,
+                (
+                    f"Telemetry drop_watermark increased {self.last_drop_watermark} -> {ev.drop_watermark} "
+                    f"origin={ev.origin} site={ev.site_name}"
+                ),
             )
-            last_drop_watermark = ev.drop_watermark
+            self.last_drop_watermark = ev.drop_watermark
 
         if ev.format == "trace_v2":
-            ev_key = (ev.boot_epoch, ev.wrap_epoch, ev.seq)
-            if ev_key in seen_keys:
-                uncertain_edges.append(
+            self._audit_trace_v2_event(ev, new_anoms)
+        elif ev.code in (3, 7, 8):
+            self._push_anomaly(
+                new_anoms,
+                "KERNEL_FAULT_OR_WATCHDOG",
+                line_no,
+                f"Legacy lifecycle failure reason={ev.code} slot={ev.slot} pid={ev.pid}",
+            )
+
+        out.append({"type": "telemetry", **asdict(ev)})
+        out.extend({"type": "anomaly", **a} for a in new_anoms)
+        return out
+
+    def _audit_trace_v2_event(self, ev: DecodedEvent, new_anoms: list[dict[str, Any]]) -> None:
+        ev_key = (ev.boot_epoch, ev.wrap_epoch, ev.seq)
+        if ev_key in self.seen_keys:
+            self.uncertain_edges.append(
+                {
+                    "line": ev.line_no,
+                    "boot_epoch": ev.boot_epoch,
+                    "wrap_epoch": ev.wrap_epoch,
+                    "seq": ev.seq,
+                    "parent_seq": ev.parent_seq,
+                    "reason": "DUPLICATE_SEQ",
+                }
+            )
+            self._push_anomaly(new_anoms, "CAUSAL_UNCERTAINTY", ev.line_no, f"Duplicate TRACE_V2 key {_fmt_key(ev_key)}")
+        self.seen_keys.add(ev_key)
+        self.seqs_in_current_boot.add(ev.seq)
+
+        resolved_parent: tuple[int, int, int] | None = None
+        if ev.parent_seq != 0:
+            resolved_parent = self._resolve_parent_key(ev.boot_epoch, ev.wrap_epoch, ev.seq, ev.parent_seq)
+            if resolved_parent is not None:
+                self.children_by_parent[_fmt_key(resolved_parent)].append(_fmt_key(ev_key))
+            else:
+                reason = (
+                    "CROSS_BOOT_PARENT_COLLISION"
+                    if ev.parent_seq in self.seqs_in_prior_boots
+                    else "MISSING_PARENT_SEQ"
+                )
+                self.uncertain_edges.append(
                     {
-                        "line": idx,
+                        "line": ev.line_no,
                         "boot_epoch": ev.boot_epoch,
                         "wrap_epoch": ev.wrap_epoch,
                         "seq": ev.seq,
                         "parent_seq": ev.parent_seq,
-                        "reason": "DUPLICATE_SEQ",
+                        "reason": reason,
                     }
                 )
-                anomalies.append(
-                    {
-                        "class": "CAUSAL_UNCERTAINTY",
-                        "line": idx,
-                        "detail": f"Duplicate TRACE_V2 key {_fmt_key(ev_key)}",
-                    }
+                self._push_anomaly(
+                    new_anoms,
+                    "CAUSAL_UNCERTAINTY",
+                    ev.line_no,
+                    f"{reason}: {_fmt_key(ev_key)} references unresolved parent_seq={ev.parent_seq}",
                 )
-            seen_keys.add(ev_key)
-            seqs_in_current_boot.add(ev.seq)
 
-            resolved_parent: tuple[int, int, int] | None = None
-            if ev.parent_seq != 0:
-                resolved_parent = resolve_parent_key(
-                    ev.boot_epoch, ev.wrap_epoch, ev.seq, ev.parent_seq
-                )
-                if resolved_parent is not None:
-                    children_by_parent[_fmt_key(resolved_parent)].append(_fmt_key(ev_key))
-                else:
-                    reason = (
-                        "CROSS_BOOT_PARENT_COLLISION"
-                        if ev.parent_seq in seqs_in_prior_boots
-                        else "MISSING_PARENT_SEQ"
-                    )
-                    uncertain_edges.append(
-                        {
-                            "line": idx,
-                            "boot_epoch": ev.boot_epoch,
-                            "wrap_epoch": ev.wrap_epoch,
-                            "seq": ev.seq,
-                            "parent_seq": ev.parent_seq,
-                            "reason": reason,
-                        }
-                    )
-                    anomalies.append(
-                        {
-                            "class": "CAUSAL_UNCERTAINTY",
-                            "line": idx,
-                            "detail": f"{reason}: {_fmt_key(ev_key)} references unresolved parent_seq={ev.parent_seq}",
-                        }
-                    )
+        if ev.kind in (
+            "ConsoleFocusSwitch",
+            "HotkeyToggleMenu",
+            "HotkeyFocusCycle",
+            "MenuStateSync",
+            "PointerClickHit",
+        ):
+            self.focus_timeline.append(
+                {
+                    "boot_epoch": ev.boot_epoch,
+                    "seq": ev.seq,
+                    "kind": ev.kind,
+                    "slot": ev.slot,
+                    "pid": ev.pid,
+                    "code": ev.code,
+                    "step": ev.step_summary,
+                }
+            )
 
-            if ev.kind in ("ConsoleFocusSwitch", "HotkeyToggleMenu", "HotkeyFocusCycle", "MenuStateSync"):
-                focus_timeline.append(
+        if ev.kind == "InputTransportSwitch" and ev.site_name == "R1DriverInputFallback":
+            self._push_anomaly(
+                new_anoms,
+                "INPUT_FALLBACK_TO_PS2",
+                ev.line_no,
+                f"Input transport degraded from virtio-tablet-abs: {ev.step_summary}",
+            )
+        elif ev.kind == "MenuStateSync":
+            cur_open = (ev.code & 0xFF) != 0
+            cur_src = (ev.code >> 8) & 0xFF
+            cur_ep = ev.arg0
+            if self.last_menu_sync is not None:
+                p_boot, p_open, p_ep, p_tick, p_src = self.last_menu_sync
+                if p_boot == ev.boot_epoch and p_open == cur_open and p_ep == cur_ep:
+                    self._push_anomaly(
+                        new_anoms,
+                        "MENU_STATE_DESYNC",
+                        ev.line_no,
+                        f"Duplicate MenuStateSync open={cur_open} epoch={cur_ep} source={MENU_SOURCES.get(cur_src, cur_src)}",
+                    )
+                elif (
+                    p_boot == ev.boot_epoch
+                    and p_open != cur_open
+                    and p_src == 2
+                    and cur_src == 5
+                    and abs(ev.tick_lo - p_tick) <= 5
+                ):
+                    self._push_anomaly(
+                        new_anoms,
+                        "MENU_STATE_DESYNC",
+                        ev.line_no,
+                        f"Conflicting badge-click + desktop IDL menu double-toggle within {abs(ev.tick_lo - p_tick)} ticks",
+                    )
+            self.last_menu_sync = (ev.boot_epoch, cur_open, cur_ep, ev.tick_lo, cur_src)
+        elif ev.kind == "ConsoleReplaceBegin":
+            self.open_replaces[ev_key] = ev
+        elif ev.kind == "ConsoleReplaceDone":
+            if resolved_parent is not None and resolved_parent in self.open_replaces:
+                self.open_replaces.pop(resolved_parent, None)
+            else:
+                self.uncertain_edges.append(
                     {
+                        "line": ev.line_no,
                         "boot_epoch": ev.boot_epoch,
+                        "wrap_epoch": ev.wrap_epoch,
                         "seq": ev.seq,
-                        "kind": ev.kind,
-                        "slot": ev.slot,
-                        "pid": ev.pid,
-                        "code": ev.code,
+                        "parent_seq": ev.parent_seq,
+                        "reason": "UNRESOLVED_REPLACE_PARENT",
                     }
                 )
-            if ev.kind == "ConsoleReplaceBegin":
-                open_replaces[ev_key] = ev
-            elif ev.kind == "ConsoleReplaceDone":
-                p_ref = resolved_parent
-                if p_ref is not None and p_ref in open_replaces:
-                    open_replaces.pop(p_ref, None)
-                else:
-                    uncertain_edges.append(
-                        {
-                            "line": idx,
-                            "boot_epoch": ev.boot_epoch,
-                            "wrap_epoch": ev.wrap_epoch,
-                            "seq": ev.seq,
-                            "parent_seq": ev.parent_seq,
-                            "reason": "UNRESOLVED_REPLACE_PARENT",
-                        }
-                    )
-                    anomalies.append(
-                        {
-                            "class": "CAUSAL_UNCERTAINTY",
-                            "line": idx,
-                            "detail": f"ConsoleReplaceDone {_fmt_key(ev_key)} lacks resolved ConsoleReplaceBegin parent",
-                        }
-                    )
-                total_reclaimed_pages += ev.arg0
-                reclaim_ledger.append(
-                    {
-                        "boot_epoch": ev.boot_epoch,
-                        "seq": ev.seq,
-                        "kind": ev.kind,
-                        "old_pid": ev.arg1,
-                        "new_pid": ev.pid,
-                        "freed_pages": ev.arg0,
-                    }
+                self._push_anomaly(
+                    new_anoms,
+                    "CAUSAL_UNCERTAINTY",
+                    ev.line_no,
+                    f"ConsoleReplaceDone {_fmt_key(ev_key)} lacks resolved ConsoleReplaceBegin parent",
                 )
-                if ev.arg0 == 0:
-                    anomalies.append(
-                        {
-                            "class": "MISSING_MEMORY_RECLAIM",
-                            "line": idx,
-                            "detail": f"ConsoleReplaceDone {_fmt_key(ev_key)} reported 0 freed pages",
-                        }
-                    )
-            elif ev.kind == "ProcReap":
-                total_reclaimed_pages += ev.arg0
-                reclaim_ledger.append(
-                    {
-                        "boot_epoch": ev.boot_epoch,
-                        "seq": ev.seq,
-                        "kind": ev.kind,
-                        "pid": ev.pid,
-                        "freed_pages": ev.arg0,
-                    }
+            self.total_reclaimed_pages += ev.arg0
+            self.reclaim_ledger.append(
+                {
+                    "boot_epoch": ev.boot_epoch,
+                    "seq": ev.seq,
+                    "kind": ev.kind,
+                    "old_pid": ev.arg1,
+                    "new_pid": ev.pid,
+                    "freed_pages": ev.arg0,
+                }
+            )
+            if ev.arg0 == 0:
+                self._push_anomaly(
+                    new_anoms,
+                    "MISSING_MEMORY_RECLAIM",
+                    ev.line_no,
+                    f"ConsoleReplaceDone {_fmt_key(ev_key)} reported 0 freed pages",
                 )
-            elif ev.kind == "T2ModalOpen":
-                open_modals.append(ev)
-            elif ev.kind == "T2ModalDecide":
-                if open_modals:
-                    open_modals.pop()
-                else:
-                    anomalies.append(
-                        {
-                            "class": "STATE_MACHINE_ILLEGAL_EDGE",
-                            "line": idx,
-                            "detail": f"T2ModalDecide {_fmt_key(ev_key)} without matching T2ModalOpen",
-                        }
-                    )
-            elif ev.kind in ("ConsoleLaunchDenied", "IdlCallReject"):
-                consecutive_denies += 1
-                if resolved_parent is not None and resolved_parent in open_replaces:
-                    open_replaces.pop(resolved_parent, None)
-                if consecutive_denies >= 3:
-                    anomalies.append(
-                        {
-                            "class": "DENIED_LAUNCH_STORM",
-                            "line": idx,
-                            "detail": f"{consecutive_denies} consecutive {ev.kind} (code={ev.code}, site={ev.site_name})",
-                        }
-                    )
-            elif ev.kind in ("WatchdogL3Kill", "Ring2Fault", "DriverFault", "LeakVerdictChanged"):
-                anomalies.append(
-                    {
-                        "class": "KERNEL_FAULT_OR_WATCHDOG",
-                        "line": idx,
-                        "detail": (
-                            f"{ev.kind} on slot={ev.slot} pid={ev.pid} code={ev.code} "
-                            f"site={ev.site_name} ({ev.site_loc})"
-                        ),
-                    }
+        elif ev.kind == "ProcReap":
+            self.total_reclaimed_pages += ev.arg0
+            self.reclaim_ledger.append(
+                {
+                    "boot_epoch": ev.boot_epoch,
+                    "seq": ev.seq,
+                    "kind": ev.kind,
+                    "pid": ev.pid,
+                    "freed_pages": ev.arg0,
+                }
+            )
+        elif ev.kind == "T2ModalOpen":
+            self.open_modals.append(ev)
+        elif ev.kind == "T2ModalDecide":
+            if self.open_modals:
+                self.open_modals.pop()
+            else:
+                self._push_anomaly(
+                    new_anoms,
+                    "STATE_MACHINE_ILLEGAL_EDGE",
+                    ev.line_no,
+                    f"T2ModalDecide {_fmt_key(ev_key)} without matching T2ModalOpen",
                 )
-            if ev.kind not in ("ConsoleLaunchDenied", "IdlCallReject"):
-                consecutive_denies = 0
-        else:
-            if ev.code in (3, 7, 8):
-                anomalies.append(
-                    {
-                        "class": "KERNEL_FAULT_OR_WATCHDOG",
-                        "line": idx,
-                        "detail": f"Legacy lifecycle failure reason={ev.code} slot={ev.slot} pid={ev.pid}",
-                    }
+        elif ev.kind in ("ConsoleLaunchDenied", "IdlCallReject"):
+            self.consecutive_denies += 1
+            if resolved_parent is not None and resolved_parent in self.open_replaces:
+                self.open_replaces.pop(resolved_parent, None)
+            if self.consecutive_denies >= 3:
+                self._push_anomaly(
+                    new_anoms,
+                    "DENIED_LAUNCH_STORM",
+                    ev.line_no,
+                    f"{self.consecutive_denies} consecutive {ev.kind} (code={ev.code}, site={ev.site_name})",
                 )
+        elif ev.kind in ("WatchdogL3Kill", "Ring2Fault", "DriverFault", "LeakVerdictChanged"):
+            self._push_anomaly(
+                new_anoms,
+                "KERNEL_FAULT_OR_WATCHDOG",
+                ev.line_no,
+                f"{ev.kind} on slot={ev.slot} pid={ev.pid} code={ev.code} site={ev.site_name} ({ev.site_loc})",
+            )
+        if ev.kind not in ("ConsoleLaunchDenied", "IdlCallReject"):
+            self.consecutive_denies = 0
 
-    for ev_key, ev in open_replaces.items():
-        anomalies.append(
-            {
-                "class": "UNPAIRED_CONSOLE_REPLACE",
-                "line": ev.line_no,
-                "detail": f"ConsoleReplaceBegin {_fmt_key(ev_key)} slot={ev.slot} pid={ev.pid} never completed",
-            }
-        )
-    for ev in open_modals:
-        anomalies.append(
-            {
-                "class": "UNPAIRED_T2_MODAL",
-                "line": ev.line_no,
-                "detail": f"T2ModalOpen boot={ev.boot_epoch} seq={ev.seq} never closed",
-            }
-        )
-
-    return {
-        "boot_epochs": boot_epoch + 1,
-        "total_events": len(events),
-        "trace_v2_events": sum(1 for e in events if e.format == "trace_v2"),
-        "legacy_events": sum(1 for e in events if e.format == "legacy_lifecycle"),
-        "mem_ledger_events": len(mem_ledger),
-        "total_reclaimed_pages": total_reclaimed_pages,
-        "focus_transitions": len(focus_timeline),
-        "uncertain_edge_count": len(uncertain_edges),
-        "uncertain_edges": uncertain_edges,
-        "anomaly_count": len(anomalies),
-        "anomalies": anomalies,
-        "causal_children": dict(children_by_parent),
-        "focus_timeline": focus_timeline,
-        "reclaim_ledger": reclaim_ledger,
-        "mem_ledger": [asdict(m) for m in mem_ledger],
-        "events": [asdict(e) for e in events],
-    }
+    def finalize(self) -> dict[str, Any]:
+        for ev_key, ev in self.open_replaces.items():
+            self.anomalies.append(
+                {
+                    "class": "UNPAIRED_CONSOLE_REPLACE",
+                    "line": ev.line_no,
+                    "boot_epoch": ev.boot_epoch,
+                    "detail": f"ConsoleReplaceBegin {_fmt_key(ev_key)} slot={ev.slot} pid={ev.pid} never completed",
+                }
+            )
+        for ev in self.open_modals:
+            self.anomalies.append(
+                {
+                    "class": "UNPAIRED_T2_MODAL",
+                    "line": ev.line_no,
+                    "boot_epoch": ev.boot_epoch,
+                    "detail": f"T2ModalOpen boot={ev.boot_epoch} seq={ev.seq} never closed",
+                }
+            )
+        return {
+            "boot_epochs": self.boot_epoch + 1,
+            "total_events": len(self.events),
+            "trace_v2_events": sum(1 for e in self.events if e.format == "trace_v2"),
+            "legacy_events": sum(1 for e in self.events if e.format == "legacy_lifecycle"),
+            "mem_ledger_events": len(self.mem_ledger),
+            "total_reclaimed_pages": self.total_reclaimed_pages,
+            "focus_transitions": len(self.focus_timeline),
+            "uncertain_edge_count": len(self.uncertain_edges),
+            "uncertain_edges": self.uncertain_edges,
+            "anomaly_count": len(self.anomalies),
+            "anomalies": self.anomalies,
+            "causal_children": dict(self.children_by_parent),
+            "focus_timeline": self.focus_timeline,
+            "reclaim_ledger": self.reclaim_ledger,
+            "mem_ledger": [asdict(m) for m in self.mem_ledger],
+            "events": [asdict(e) for e in self.events],
+        }
 
 
-def follow_stream(path: str, ndjson: bool) -> int:
-    """Real-time AI-Agent stream follower for live COM2/COM1 telemetry files."""
+def analyze_log(text: str) -> dict[str, Any]:
+    engine = LiveAuditEngine()
+    for idx, line in enumerate(text.splitlines(), start=1):
+        engine.feed_line(idx, line)
+    return engine.finalize()
+
+
+def _format_step_line(rec: dict[str, Any]) -> str:
+    rtype = rec["type"]
+    if rtype == "boot_boundary":
+        return f"[L{rec['line']:04d} b{rec['boot_epoch']}] === BOOT BOUNDARY ==="
+    if rtype == "anomaly":
+        return f"[L{rec['line']:04d} b{rec.get('boot_epoch', 0)}] [ANOMALY:{rec['class']}] {rec['detail']}"
+    if rtype == "fault":
+        return f"[L{rec['line']:04d} b{rec['boot_epoch']}] [FAULT] {rec['raw']}"
+    if rtype == "mem_ledger":
+        return f"[L{rec['line_no']:04d} b{rec['boot_epoch']} t={rec['tick_lo']}] {rec['step_summary']}"
+    return (
+        f"[L{rec['line_no']:04d} b{rec['boot_epoch']} t={rec['tick_lo']}] "
+        f"[{rec['ring']}/{rec['severity']}] seq={rec['seq']} pseq={rec['parent_seq']} {rec['step_summary']}"
+    )
+
+
+def follow_stream(path: str, ndjson: bool, steps: bool) -> int:
+    """Real-time AI-Agent stream follower with live incremental anomaly alerts."""
+    engine = LiveAuditEngine()
     line_no = 0
-    boot_epoch = 0
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         try:
             while True:
@@ -704,40 +908,13 @@ def follow_stream(path: str, ndjson: bool) -> int:
                     time.sleep(0.05)
                     continue
                 line_no += 1
-                if RE_BOOT_BOUNDARY.search(line):
-                    boot_epoch += 1
-                    rec: dict[str, Any] = {"type": "boot_boundary", "line": line_no, "boot_epoch": boot_epoch}
-                elif (mm := RE_MEM_LEDGER.search(line)) is not None:
-                    sample = decode_mem_ledger(
-                        line_no,
-                        boot_epoch,
-                        int(mm.group(1), 16),
-                        int(mm.group(2), 16),
-                        int(mm.group(3), 16),
-                        int(mm.group(4), 16),
-                        line,
-                    )
-                    rec = {"type": "mem_ledger", **asdict(sample)}
-                elif (m := RE_TELEM.search(line)) is not None:
-                    ev = decode_lifecycle(
-                        line_no,
-                        boot_epoch,
-                        0,
-                        int(m.group(1), 16),
-                        int(m.group(2), 16),
-                        int(m.group(3), 16),
-                        int(m.group(4), 16) if m.group(4) is not None else 0,
-                        line,
-                    )
-                    rec = {"type": "telemetry", **asdict(ev)}
-                elif RE_TRAP.search(line) or RE_RESCUE_EVT.search(line):
-                    rec = {"type": "fault", "line": line_no, "boot_epoch": boot_epoch, "raw": line.strip()}
-                else:
-                    continue
-                if ndjson:
-                    print(json.dumps(rec, separators=(",", ":")), flush=True)
-                else:
-                    print(f"[L{line_no:04d} b{boot_epoch}] {rec['type']}: {rec}", flush=True)
+                for rec in engine.feed_line(line_no, line):
+                    if ndjson:
+                        print(json.dumps(rec, separators=(",", ":")), flush=True)
+                    elif steps:
+                        print(_format_step_line(rec), flush=True)
+                    else:
+                        print(f"[L{line_no:04d} b{engine.boot_epoch}] {rec['type']}: {_format_step_line(rec)}", flush=True)
         except KeyboardInterrupt:
             return 0
 
@@ -747,6 +924,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("log_path", help="Path to COM1/COM2 log file (or '-' for stdin)")
     ap.add_argument("--json", action="store_true", help="Emit full machine-readable JSON report")
     ap.add_argument("--ndjson", action="store_true", help="Emit one JSON object per event/mem_ledger/anomaly")
+    ap.add_argument("--steps", action="store_true", help="Print concise 1-line-per-step semantic trace")
     ap.add_argument("--follow", action="store_true", help="Continuously tail live telemetry file for AI Agents")
     ap.add_argument("--diagnose-hang", action="store_true", help="Print structured hang/leak diagnostic summary")
     ap.add_argument("--strict", action="store_true", help="Exit 1 if any hang/leak/fault anomaly is found")
@@ -758,7 +936,7 @@ def main(argv: list[str]) -> int:
             return 2
         while not os.path.exists(args.log_path):
             time.sleep(0.05)
-        return follow_stream(args.log_path, args.ndjson)
+        return follow_stream(args.log_path, args.ndjson, args.steps)
 
     if args.log_path == "-":
         text = sys.stdin.read()
@@ -790,6 +968,17 @@ def main(argv: list[str]) -> int:
         )
     elif args.json:
         print(json.dumps(report, indent=2))
+    elif args.steps:
+        merged: list[tuple[int, dict[str, Any]]] = []
+        for e in report["events"]:
+            merged.append((e["line_no"], {"type": "telemetry", **e}))
+        for m in report["mem_ledger"]:
+            merged.append((m["line_no"], {"type": "mem_ledger", **m}))
+        for a in report["anomalies"]:
+            merged.append((a["line"], {"type": "anomaly", **a}))
+        merged.sort(key=lambda item: item[0])
+        for _, rec in merged:
+            print(_format_step_line(rec))
     else:
         print(
             f"[trace_replay] boots={report['boot_epochs']} events={report['total_events']} "
@@ -806,16 +995,10 @@ def main(argv: list[str]) -> int:
                     f"  L{e['line_no']:04d} b{e['boot_epoch']}:w{e['wrap_epoch']} [{e['ring']}/{e['severity']}] "
                     f"seq={e['seq']} pseq={e['parent_seq']} {e['kind']} "
                     f"origin={e['origin']} site={e['site_name']} tick={e['tick_lo']} drop={e['drop_watermark']} "
-                    f"slot={e['slot']} pid={e['pid']} code={e['code']} "
-                    f"gen={e['gen_id']} arg0={e['arg0']} arg1={e['arg1']}"
+                    f"| {e['step_summary']}"
                 )
             for m in report["mem_ledger"]:
-                print(
-                    f"  L{m['line_no']:04d} b{m['boot_epoch']} [MEM_LEDGER/{m['event_kind']}] "
-                    f"used={m['used_pages']}p free={m['free_pages']}p quar={m['quarantined_pages']}p "
-                    f"slot={m['slot_idx']} pid={m['pid']} gen={m['gen_id']} "
-                    f"slot_pages={m['slot_committed_pages']} verdict={m['leak_verdict']} site={m['site_name']}"
-                )
+                print(f"  L{m['line_no']:04d} b{m['boot_epoch']} t={m['tick_lo']} {m['step_summary']}")
             for a in report["anomalies"]:
                 print(f"  [ANOMALY:{a['class']}] L{a['line']}: {a['detail']}")
 

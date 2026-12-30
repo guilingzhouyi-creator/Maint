@@ -68,7 +68,8 @@ pub fn build_baseline_json(
     binaries: &[BinaryCheck],
     prev_metrics: Option<&[MetricBaseline]>,
 ) -> String {
-    let mut out = String::from("{\n  \"schemaVersion\": 2,\n  \"metrics\": [\n");
+    let mut out =
+        String::from("{\n  \"schemaVersion\": 2,\n  \"binaryBudgetEpoch\": 2,\n  \"metrics\": [\n");
     for (i, s) in samples.iter().enumerate() {
         let mut baseline_ns = s.p50_ns;
         let mut warn_ns = (s.p50_ns * 1.45).max(s.p50_ns + 6.0).min(s.target_max_ns);

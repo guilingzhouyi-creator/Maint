@@ -147,6 +147,8 @@ impl SysdRuntimeState {
                         | MAILBOX_EVENT_FOCUS_CHANGED,
                     exposed,
                     false,
+                    os_abi::diag_site::FocusSwitchReason::ClientReaped,
+                    0,
                 );
             }
             SessionExitDirective::CascadeDesktopToSystemConsole {

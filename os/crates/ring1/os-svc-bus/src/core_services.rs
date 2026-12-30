@@ -12,10 +12,11 @@ use os_abi::constants::{
     IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE,
     KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE, KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT,
     KERN_OBJ_GOV_ADMIN, KERN_OBJ_NAMESPACE, KERN_OBJ_TCB, OP_COMPOSITOR_DESKTOP_BAR,
-    OP_COMPOSITOR_DESKTOP_CONFIG, OP_COMPOSITOR_DISPLAY_INFO, OP_COMPOSITOR_FOCUS_SWITCH,
-    OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR, OP_CONSOLE_EXIT, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT,
-    OP_CONSOLE_STATUS, OP_CONSOLE_THEME, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST,
-    SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
+    OP_COMPOSITOR_DESKTOP_CONFIG, OP_COMPOSITOR_DESKTOP_MENU, OP_COMPOSITOR_DISPLAY_INFO,
+    OP_COMPOSITOR_FOCUS_SWITCH, OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR, OP_CONSOLE_EXIT,
+    OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_CONSOLE_THEME,
+    OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE,
+    SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
@@ -289,6 +290,26 @@ pub const COMPOSITOR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
                 param_spec(2, "menu-key", T::BoundedUtf8, 0, 0, 16),
             ],
             value_hints: "\x011000|900|800\x1FRatio\x02super+x|alt+x\x1FKey",
+        },
+        OpDef {
+            name: "desktop.menu",
+            summary: "Set or toggle quick menu",
+            domain_id: DOMAIN_COMPOSITOR as u8,
+            operation_id: OP_COMPOSITOR_DESKTOP_MENU as u16,
+            op_kind: NativeOpKind::Execute,
+            required_tier: SVC_TIER_T1_REVERSIBLE,
+            effect_bits: IDL_EFFECT_WRITE_EPHEMERAL as u8,
+            contract_flags: F_T1 | IDL_CONTRACT_DESKTOP_PRESENT_ONLY,
+            required_rights: KERN_CAP_RIGHT_CONFIGURE as u16,
+            params: &[param_spec(
+                1,
+                "state",
+                T::BoundedUtf8,
+                IDL_PARAM_REQUIRED,
+                2,
+                8,
+            )],
+            value_hints: "\x01open|close|toggle\x1FState",
         },
     ],
 };

@@ -150,8 +150,14 @@ impl SysdRuntimeState {
         let plan = self.session.plan_console_launch(mode);
         self.session.launch_in_progress = true;
         if self.session.quick_menu_open {
-            self.session.quick_menu_open = false;
-            let _ = self.sync_quick_menu_layer(portal, hdr, false);
+            let _ = self.set_quick_menu_open(
+                portal,
+                hdr,
+                false,
+                os_abi::diag_site::MenuSyncSource::LaunchConsoleAutoClose,
+                0,
+                false,
+            );
         }
         let (mut mode, mut err_code) = (0u8, 0u16);
         let mut diag_site = os_abi::diag_site::DiagSiteId::Unspecified;
@@ -166,13 +172,6 @@ impl SysdRuntimeState {
                     old.pid,
                     Some(self.current_layout(hdr).console_window_rect),
                 ));
-                t_meta = trace_meta(
-                    TraceEventKind::ConsoleFocusSwitch,
-                    LogSeverity::Info,
-                    old.slot_idx as u8,
-                );
-                t_pc = trace_pid_code(old.pid, 0);
-                t_b = u64::from(old.generation);
                 mode = 1;
             }
             ConsoleLaunchPlan::ReplaceExisting { old, target_idx } => {
@@ -259,6 +258,8 @@ impl SysdRuntimeState {
                 MAILBOX_EVENT_FOCUS_CHANGED | MAILBOX_EVENT_CONFIG_SYNC,
                 expose,
                 true,
+                os_abi::diag_site::FocusSwitchReason::LaunchFocusExisting,
+                pseq,
             );
         }
         if t_meta != 0 {

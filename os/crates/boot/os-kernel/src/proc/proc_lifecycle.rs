@@ -202,6 +202,22 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
     ) {
         console_bridge::register_trusted_overlay(hhdm.wrapping_add(base_phys));
     }
+    // Pre-wire all 16 per-slot Ring 1 client-portal alias leaf PT pages once at cold boot so
+    // runtime Spawn -> Reap cycles incur 0 lazy sysd_pml4 PT allocations (exact 0-page drift).
+    let mut slot = 0usize;
+    while slot < MAX_CPL3_SLOTS {
+        let alias_va = KERN_RING1_CLIENT_PORTAL_BASE_VA
+            .wrapping_add((slot as u64).wrapping_mul(KERN_RING1_CLIENT_PORTAL_STRIDE));
+        if crate::drivers::vtd_blk::map_run_kernel(
+            sysd_pml4,
+            alias_va,
+            base_phys,
+            1u32 | (rw << 16),
+        ) {
+            crate::drivers::vtd_blk::unmap_pages_kernel(sysd_pml4, alias_va, 1);
+        }
+        slot += 1;
+    }
 }
 
 /// Immediately invalidate `SLOT_SYSD`'s TLB after mutating `sysd_pml4` while executing in `SYSD`.
@@ -506,8 +522,11 @@ pub fn handle_proc_lifecycle_op(
             )
         }
         PROC_LIFECYCLE_SUBOP_EMIT_LOG => {
+            // Stamp Ring 0's strictly monotonic `timer_irq_count` into `aux_w3` low 32 bits so
+            // all TELEM_EVT and MEM_LEDGER frames across all rings share one non-wrapping timebase.
+            let tick_lo = u64::from(st.timer_irq_count as u32);
             let aux = if frame.r8 != 0 {
-                frame.r8
+                (frame.r8 & !0xFFFF_FFFF) | tick_lo
             } else {
                 os_abi::diag_site::pack_telem_aux_word(
                     st.timer_irq_count as u32,

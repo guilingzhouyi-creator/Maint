@@ -4,7 +4,7 @@
 
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_PROCMGR, IDL_MSG_FLAG_PREVIEW, OP_COMPOSITOR_DESKTOP_BAR,
-    OP_COMPOSITOR_DESKTOP_CONFIG, OP_PROCMGR_SESSION_CLOSE_CLIENT,
+    OP_COMPOSITOR_DESKTOP_CONFIG, OP_COMPOSITOR_DESKTOP_MENU, OP_PROCMGR_SESSION_CLOSE_CLIENT,
     OP_PROCMGR_SESSION_ENTER_DESKTOP, OP_PROCMGR_SESSION_LAUNCH_CONSOLE,
     OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS,
 };
@@ -37,6 +37,7 @@ pub enum PendingSessionAction {
     LeaveDesktop,
     EnterDesktop,
     SyncDesktopConfig,
+    SetQuickMenu(u8),
 }
 
 /// Read-only `session.status` query provider (`provider_idx = 5`).
@@ -220,6 +221,21 @@ impl ServiceHandlerPort for SessionAndDesktopHandler<'_> {
                 (
                     PendingSessionAction::SyncDesktopConfig,
                     "desktop config updated",
+                )
+            }
+            (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_MENU) => {
+                if !alive {
+                    return Err(KernelErrorCode::InvalidRequest);
+                }
+                let mode = read_choice_arg(ctx.wire_args, 1, "close|open|toggle")?
+                    .ok_or(KernelErrorCode::InvalidField)? as u8;
+                (
+                    PendingSessionAction::SetQuickMenu(mode),
+                    match mode {
+                        0 => "quick menu: CLOSED",
+                        1 => "quick menu: OPEN",
+                        _ => "quick menu: TOGGLED",
+                    },
                 )
             }
             _ => return Ok(None),

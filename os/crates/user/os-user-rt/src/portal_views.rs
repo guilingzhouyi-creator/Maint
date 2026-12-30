@@ -24,6 +24,8 @@ use os_abi::pointer_abi::PointerEvent;
 #[cfg(feature = "ring1-broker")]
 use os_abi::proc_snapshot::ProcessTableView;
 #[cfg(feature = "ring1-broker")]
+use os_abi::proc_snapshot_ext::{ProcessTableView16, read_consistent_into_16};
+#[cfg(feature = "ring1-broker")]
 use os_abi::rescue_diag::RescueDiagnosticRecord;
 #[cfg(feature = "ring1-broker")]
 use os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot;
@@ -102,6 +104,13 @@ impl Ring1PortalView {
 
     pub fn read_process_table(&mut self) -> Option<ProcessTableView> {
         self.with_regions(|r| r.proc_table.read_consistent())
+    }
+
+    pub fn read_process_table_16(&mut self) -> Option<ProcessTableView16> {
+        self.with_regions(|r| {
+            let mut view = ProcessTableView16::EMPTY;
+            read_consistent_into_16(r.proc_table, r.proc_table_ext, &mut view).then_some(view)
+        })
     }
 
     pub fn read_rescue_diagnostics(&mut self, out: &mut [RescueDiagnosticRecord]) -> usize {

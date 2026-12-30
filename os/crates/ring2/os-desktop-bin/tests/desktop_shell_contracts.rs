@@ -300,6 +300,32 @@ fn desktop_wire_args_match_idl_wire_writer_and_split_replace_vs_focus() {
     );
     assert!(wire_args_for_action(QuickMenuAction::LeaveDesktop).is_empty());
     assert!(wire_args_for_action(QuickMenuAction::PowerHalt).is_empty());
+
+    let mut close_buf = [0u8; 32];
+    let mut w_close = IdlWireWriter::new(&mut close_buf);
+    assert!(
+        w_close
+            .write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"close")
+            .is_ok()
+    );
+    let close_len = w_close.bytes_written();
+    assert_eq!(
+        &close_buf[..close_len],
+        wire_args_for_action(QuickMenuAction::CloseMenu)
+    );
+
+    let mut tog_buf = [0u8; 32];
+    let mut w_tog = IdlWireWriter::new(&mut tog_buf);
+    assert!(
+        w_tog
+            .write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"toggle")
+            .is_ok()
+    );
+    let tog_len = w_tog.bytes_written();
+    assert_eq!(
+        &tog_buf[..tog_len],
+        wire_args_for_action(QuickMenuAction::ToggleMenu)
+    );
 }
 
 #[test]

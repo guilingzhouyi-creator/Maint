@@ -30,6 +30,7 @@ pub struct ProcessPageLedger<const CAP: usize = PROC_PAGE_LEDGER_CAP> {
     pub priv_base_phys: u64,
     pub overflow_head_phys: u64,
     pub overflow_frame_count: u32,
+    pub overflow_meta_pages: u16,
     pub frames: [u64; CAP],
 }
 
@@ -52,6 +53,7 @@ impl<const CAP: usize> ProcessPageLedger<CAP> {
             priv_base_phys: 0,
             overflow_head_phys: 0,
             overflow_frame_count: 0,
+            overflow_meta_pages: 0,
             frames: [0; CAP],
         }
     }
@@ -62,12 +64,16 @@ impl<const CAP: usize> ProcessPageLedger<CAP> {
         (self.count as usize)
             + (self.priv_page_count as usize)
             + (self.overflow_frame_count as usize)
+            + (self.overflow_meta_pages as usize)
     }
 
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.count == 0 && self.priv_page_count == 0 && self.overflow_frame_count == 0
+        self.count == 0
+            && self.priv_page_count == 0
+            && self.overflow_frame_count == 0
+            && self.overflow_meta_pages == 0
     }
 
     /// Record ownership of a contiguous private SHM portal run (`[base, base + pages * 4096)`).
@@ -133,6 +139,7 @@ impl<const CAP: usize> ProcessPageLedger<CAP> {
             access.write_word(meta.0, 0, head);
             head = meta.0;
             self.overflow_head_phys = head;
+            self.overflow_meta_pages = self.overflow_meta_pages.saturating_add(1);
             used = 0;
         }
         access.write_word(head, 2 + used, frame.0);

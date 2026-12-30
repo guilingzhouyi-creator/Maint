@@ -15,6 +15,7 @@ pub const SLOT_BLKDRV: usize = 2;
 pub const SLOT_EXPLORER: usize = 3;
 pub const SLOT_INPUTDRV: usize = 4;
 pub const SLOT_DESKTOP: usize = 5;
+pub const SLOT_GPUDRV: usize = 8;
 
 /// Lifecycle state of an installed Ring 1 / Ring 2 / Tier 1 process slot.
 #[repr(u8)]

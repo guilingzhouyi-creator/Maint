@@ -14,6 +14,7 @@ use os_abi::daemon_portal::{
     DAEMON_SERVICE_COMPD, DaemonCallFrame, DaemonReplyFrame, SURFACE_LEASE_WIRE_BYTES,
     encode_surface_lease_64,
 };
+use os_abi::diag_site::UiHitTargetKind;
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
@@ -388,6 +389,7 @@ pub(crate) fn dispatch_portal_call(
             }),
 
         // Authoritative Z-order topmost pointer hit-test (`T7/T8` modal exclusive intercept first).
+        // `results[2]` packs `z_tier:8 | (sub_order:8 << 8) | (UiHitTargetKind:8 << 16)`.
         COMPD_OP_HIT_TEST => svc.require_active_gen(call.write_gen, true).map(|()| {
             let px = call.args[0] as u16;
             let py = (call.args[0] >> 16) as u16;
@@ -395,14 +397,26 @@ pub(crate) fn dispatch_portal_call(
                 rep.results = [
                     2,
                     0,
-                    u64::from(CompositorZTier::TrustedApprovalModal as u8),
+                    u64::from(CompositorZTier::TrustedApprovalModal as u8)
+                        | (u64::from(UiHitTargetKind::TrustedModal as u8) << 16),
                     u64::from(px) | (u64::from(py) << 16),
                 ];
             } else if let Some(hit) = svc.engine.scene().hit_test_topmost(px, py) {
+                let target_kind = if hit.z_tier == CompositorZTier::DesktopBackdrop {
+                    UiHitTargetKind::DesktopBackdrop
+                } else if hit.z_tier.is_app_tier() {
+                    UiHitTargetKind::AppWindow
+                } else if hit.z_tier.is_trusted_tcb_tier() {
+                    UiHitTargetKind::TrustedModal
+                } else {
+                    UiHitTargetKind::Unknown
+                };
                 rep.results = [
                     u64::from(hit.surface_id),
                     u64::from(hit.owner_pid) | (u64::from(hit.owner_gen) << 32),
-                    u64::from(hit.z_tier as u8) | (u64::from(hit.sub_order) << 8),
+                    u64::from(hit.z_tier as u8)
+                        | (u64::from(hit.sub_order) << 8)
+                        | (u64::from(target_kind as u8) << 16),
                     u64::from(hit.local_x) | (u64::from(hit.local_y) << 16),
                 ];
             } else {
