@@ -235,6 +235,7 @@ struct KondoWalkHits {
 
 #[derive(Default)]
 struct KondoLocal {
+    matched: Vec<usize>,
     leaf_memo: maint_core::FastHashMap<u64, bool>,
     found: Vec<MarkerHit>,
     custom_found: Vec<CustomMarkerHit>,
@@ -243,7 +244,7 @@ struct KondoLocal {
 
 struct KondoProjectSink<'a> {
     toolchain_trie: &'a maint_core::PathPrefixTrie,
-    custom_markers: &'a [maint_core::config::CustomProjectMarkerSpec],
+    index: &'a crate::marker_index::MarkerIndex<'a>,
     include_nested_artifacts: bool,
     out: std::sync::Mutex<KondoWalkHits>,
 }
@@ -284,24 +285,14 @@ impl DirVisitSink for KondoProjectSink<'_> {
                 .get_or_insert_with(|| entry.full_path())
                 .clone()
         };
-        for spec in PROJECT_MARKERS {
-            let name_hit = spec
-                .manifest_names
-                .iter()
-                .any(|m| entry.name_eq_ascii_icase(m));
-            let ext_hit = spec
-                .manifest_exts
-                .iter()
-                .any(|e| entry.ext_eq_ascii_icase(e));
-            if name_hit || ext_hit {
+        self.index.resolve(entry.name_u16, &mut local.matched);
+        for &id in &local.matched {
+            if let Some(spec) = PROJECT_MARKERS.get(id) {
                 local.found.push((materialize(), spec));
-            }
-        }
-        for (c_idx, cm) in self.custom_markers.iter().enumerate() {
-            let mf = cm.marker_file.trim();
-            if !mf.is_empty() && !cm.artifact_dir.trim().is_empty() && entry.name_eq_ascii_icase(mf)
-            {
-                local.custom_found.push((materialize(), c_idx));
+            } else {
+                local
+                    .custom_found
+                    .push((materialize(), id - PROJECT_MARKERS.len()));
             }
         }
     }
@@ -392,6 +383,20 @@ pub fn discover_dev_projects_in_roots(
         }
     }
 
+    let mut index = crate::marker_index::MarkerIndex::default();
+    for (id, spec) in PROJECT_MARKERS.iter().enumerate() {
+        for name in spec.manifest_names {
+            index.add_name(name, id);
+        }
+        for ext in spec.manifest_exts {
+            index.add_extension(ext, id);
+        }
+    }
+    for (id, marker) in custom_markers.iter().enumerate() {
+        if !marker.artifact_dir.trim().is_empty() {
+            index.add_name(marker.marker_file.trim(), PROJECT_MARKERS.len() + id);
+        }
+    }
     let KondoWalkHits {
         found: parallel_hits,
         custom_found: custom_parallel_hits,
@@ -405,7 +410,7 @@ pub fn discover_dev_projects_in_roots(
                 }
                 let sink = KondoProjectSink {
                     toolchain_trie: &toolchain_trie,
-                    custom_markers,
+                    index: &index,
                     include_nested_artifacts,
                     out: std::sync::Mutex::new(KondoWalkHits::default()),
                 };

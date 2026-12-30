@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 新增可选的 MCP 项目缓存只读探测，支持配置文件证据、扫描预算和分单元未写入时间。Windows 项目标记匹配改用索引。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)。
+
 ## [5.5.1] - 2026-12-30
 
 ### 新增

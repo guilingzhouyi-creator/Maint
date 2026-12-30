@@ -7,6 +7,10 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in MCP inspection of project caches with configurable evidence, bounded scans and per-unit idle time. Indexed Windows project marker matching. See the [agent contract](docs/agent-telemetry-contract.md).
+
 ## [5.5.1] - 2026-12-30
 
 ### Added

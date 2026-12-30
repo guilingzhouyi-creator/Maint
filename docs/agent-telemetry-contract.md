@@ -309,6 +309,41 @@ Use `tools/list` on the current connection to check exposure. Send these `tools/
 - Linux probes match dual-stack/IPv4-mapped IPv6 listeners, strip trailing ` (deleted)` from `/proc/<pid>/exe`, and accept query-without-slash loopback HTTP URLs with bounded responses. Redirects are never followed. TLS and transfer coding are unsupported. Diagnostic environment values are masked.
 - `companion_logs` accepts 1–500 lines per file and `clusterErrors`. One scan uses at most 32 canonical-deduplicated paths, a 256 KiB suffix per file and 2 MiB of tail text before JSON encoding. Clustering uses up to 500 recent rows per file. Oversized single lines (`> 256 KiB` without newline) or concurrent read/truncation failures emit a scan-limit warning.
 
+### Inspect project caches
+
+Use the Standard or Full profile. Merge only `targets.policy.project_cache_probe` from the [optional example](../examples/presets/project-caches.json) into the policy overlay.
+Choose an existing local absolute path in `code_roots`. Adding a root can also change the scope of other maintenance features. The probe has no built-in tool names or default roots.
+
+Send these `tools/call` parameters. `rootIndex` selects one configured root, starting at zero. `limit` defaults to 100 and accepts 1–500. Paths, inline rules and approval flags are rejected.
+
+```json
+{
+  "name": "maint_observe",
+  "arguments": {
+    "action": "inspect",
+    "target": "project_caches",
+    "rootIndex": 0,
+    "limit": 10
+  }
+}
+```
+
+1. Require any regular file in `markers` beside `artifact_dir`. Require every regular file in `evidence_files` directly inside it. Matching is by exact name. File contents are never parsed.
+2. Without `partition_dir`, evaluate the entire artifact. Otherwise evaluate each direct child directory of that relative path separately. The sample targets Cargo debug incremental units and CMake generated subdirectories.
+3. Apply `idle_days` to the newest file or directory modification in each unit, including the directory itself. Future timestamps count as recent. Reject empty units and totals below `min_bytes`.
+4. `protect_if_present` names block a project, partition ancestor or individual unit. Guards and `exclude_dirs` ignore ASCII case. Discovery prunes configured output names and excluded directories.
+5. Protected prefixes, protected GC roots and links are excluded. A candidate cannot include a protected descendant. Use distinct rule IDs and output names. Use at most 64 rules and 16 names per rule list.
+
+Read `complete` before interpreting empty results.
+Entry and cooperative time budgets default to 50,000 and 2,000 ms. `max_depth` defaults to 8 project levels. One filesystem call can outlast the deadline.
+A stopped scan sets `stoppedBy` to `maxEntries` or `deadline`. I/O failures increment `skipped.incomplete`. Partial trees contribute no totals. `truncated` means the row limit omitted eligible units.
+Each item includes a root-relative path, matching marker, evidence files, rule ID, file count, idle days and logical bytes.
+Results rank by descending bytes and then idle days. Hard links can count the same storage twice.
+An old modification time cannot establish disuse. Recheck current workloads and ownership before any separate cleanup decision. This operation submits no deletion plan and cannot authorize AutoGC.
+
+Design references include [Kondo](https://github.com/tbillington/kondo) for project artifacts and [cargo-sweep](https://github.com/holmgr/cargo-sweep) for age selection.
+Neither tool runs during inspection.
+
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 
 - **SSOT Parity**: `CONSTRAINT_SPECS` (`crates/engine/maint-observe/src/audit/rules.rs`) stays 1:1 with `GovernanceMatrix::default_baseline()` (`ssot_drift`; sparse overrides in `catalog-overrides.local.json`), using `AccessTier` (`read_only`, `reversible_local`, `elevated_system`, `elevated_batch`) and `Severity` (`info`, `low`, `medium`, `high`, `critical`).

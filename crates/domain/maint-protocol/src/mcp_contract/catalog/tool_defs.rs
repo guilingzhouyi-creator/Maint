@@ -50,6 +50,7 @@ pub(super) fn observe_input_schema(actions: &[&str], targets: &[&str]) -> Value 
                     "includeContext": { "type": "boolean", "default": false, "description": "Include instruction context budget scan" },
                     "allZones": { "type": "boolean", "default": false, "description": "Scan every configured zone depth" },
                     "target": { "type": "string", "description": "Subsystem target to inspect dynamically" },
+                    "rootIndex":{"type":"integer","minimum":0,"default":0,"description":"Select policy code_roots entry for project_caches inspection"},
                     "path": { "type": "string", "description": "Filesystem path for rule probe" },
                     "mode": { "type": "string", "enum": ["audit", "storage_reclaim"], "default": "audit", "description": "Candidate rule probe evaluation mode" },
                     "rule": { "$ref": "#/$defs/RecognitionRule", "description": "Inline recognition rule specification object" },
@@ -110,6 +111,11 @@ pub(super) fn observe_input_schema(actions: &[&str], targets: &[&str]) -> Value 
         .clone();
     set_prop_enum(&mut schema, "action", actions);
     set_prop_enum(&mut schema, "target", targets);
+    if !targets.contains(&"project_caches")
+        && let Some(props) = schema["properties"].as_object_mut()
+    {
+        props.remove("rootIndex");
+    }
     if actions.contains(&"collect") {
         let spec = super::super::collect::schema();
         schema["properties"]["probes"] = spec["input"]["properties"]["probes"].clone();

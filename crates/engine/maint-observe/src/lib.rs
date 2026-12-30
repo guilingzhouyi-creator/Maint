@@ -26,11 +26,13 @@ pub mod discovery;
 pub mod facade;
 pub mod json_extract;
 pub mod logs;
+pub mod marker_index;
 pub mod memory_file_cache;
 #[cfg(feature = "rayon-pool")]
 pub mod pool;
 #[cfg(all(windows, feature = "full-scanners"))]
 pub mod probe_engine;
+pub mod project_cache;
 #[cfg(all(windows, feature = "full-scanners"))]
 pub mod scan_zones;
 #[cfg(all(not(windows), feature = "full-scanners"))]

@@ -180,8 +180,11 @@ pub trait FsVolumePort: Send + Sync {
                 .to_owned(),
         })
     }
+    fn metadata_is_link(&self, metadata: &std::fs::Metadata) -> bool {
+        metadata.file_type().is_symlink()
+    }
     fn is_reparse_or_symlink(&self, path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        std::fs::symlink_metadata(path).is_ok_and(|m| self.metadata_is_link(&m))
     }
 }
 

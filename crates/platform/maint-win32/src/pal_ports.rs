@@ -353,6 +353,9 @@ impl maint_core::FsVolumePort for Win32FsVolumePort {
         maint_core::PortOutcome::Ok(true)
     }
 
+    fn metadata_is_link(&self, metadata: &std::fs::Metadata) -> bool {
+        crate::metadata_is_reparse_or_symlink(metadata)
+    }
     fn is_reparse_or_symlink(&self, path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_ok_and(|m| crate::metadata_is_reparse_or_symlink(&m))
     }

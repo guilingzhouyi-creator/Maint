@@ -99,6 +99,30 @@ pub(super) fn handle_observe_inspect(
             format!("inspect target `{target}` is unavailable in current host context"),
         ));
     }
+    if target == "project_caches" {
+        let params = JsonArgs::parse(args)?;
+        let root_index = params.opt_usize("rootIndex")?.unwrap_or_default();
+        let limit = params
+            .opt_usize("limit")?
+            .unwrap_or(maint_core::config::policy::project_cache::DEFAULT_CACHE_ROWS);
+        let snapshot =
+            maint_core::config_plane::global_config_plane_pool().snapshot_for(main_dir)?;
+        if snapshot.loaded_from_lkg {
+            return Err(DispatchErr::Protocol(
+                -32603,
+                "current project cache policy unavailable".into(),
+            ));
+        }
+        if root_index >= snapshot.policy.code_roots.len() {
+            return Err(DispatchErr::Protocol(
+                -32602,
+                "rootIndex must select an entry in policy.code_roots".into(),
+            ));
+        }
+        let report =
+            maint_observe::project_cache::inspect(&snapshot.policy, root_index, limit, exec_ctx)?;
+        return Ok(maint_core::to_json_value(report)?);
+    }
     if target == "probe_candidate" {
         let pol = maint_core::config_plane::global_config_plane_pool()
             .snapshot_for(main_dir)?

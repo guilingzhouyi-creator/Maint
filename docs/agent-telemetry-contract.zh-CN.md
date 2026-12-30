@@ -291,6 +291,38 @@ JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧�
 - Linux 探测兼容双栈与 IPv4 映射的 IPv6 监听，剥离 `/proc/<pid>/exe` 末尾的 ` (deleted)` 后缀，支持无斜杠 query 的回环 HTTP URL 并限制响应大小，不跟随重定向，暂不支持 TLS 与传输编码。编译诊断隐藏解析后的环境变量值。
 - `companion_logs` 每文件可选 1 至 500 行，支持 `clusterErrors`。单次最多扫描 32 条规范化去重后的路径，每文件最多取末尾 256 KiB，编码前尾读文本总量上限为 2 MiB。聚类每文件最多使用最近 500 行。遇超长无换行单行（`> 256 KiB`）或并发读取截断时输出扫描受限告警。
 
+### 只读探测项目缓存
+
+使用 Standard 或 Full 配置。把[可选示例](../examples/presets/project-caches.json)中的 `targets.policy.project_cache_probe` 合入策略覆盖文件。
+选择 `code_roots` 中已有的本机绝对路径。增加根目录可能改变其他维护功能的作用范围。探测器默认关闭，工具名和目录布局由配置提供。
+
+以下是 `tools/call` 的参数。`rootIndex` 从 0 开始，每次只选一个已配置的根目录。`limit` 默认 100，范围 1 至 500。接口拒绝传入路径、临时规则或审批标志。
+
+```json
+{
+  "name": "maint_observe",
+  "arguments": {
+    "action": "inspect",
+    "target": "project_caches",
+    "rootIndex": 0,
+    "limit": 10
+  }
+}
+```
+
+1. 项目目录中须存在 `markers` 列出的至少一个普通文件，以及同级的 `artifact_dir` 目录。产物根下必须有 `evidence_files` 列出的全部普通文件。按名称精确匹配，不读取文件内容。
+2. 省略 `partition_dir` 时评估整个产物目录。指定相对路径后，分别评估该路径下的每个直接子目录。示例覆盖 Cargo 调试构建的增量编译单元与 CMake 生成目录。
+3. 按单元内文件和目录（含单元自身）的最新修改时间计算 `idle_days`。未来时间视为近期写入。空单元或逻辑字节数低于 `min_bytes` 的单元跳过。
+4. `protect_if_present` 指定的名称可阻止项目、分区父目录或单一单元进入候选。保护标志和 `exclude_dirs` 忽略 ASCII 大小写。发现阶段不会继续进入配置的产物目录或排除目录搜索项目。
+5. 排除保护前缀、GC 保护根和链接，候选不能包含受保护的后代路径。规则标识和产物目录名分别唯一。最多 64 条规则，每个规则名称列表最多 16 项。
+
+判断空结果前先看 `complete`。目录项预算默认 50,000，协作式超时默认 2,000 毫秒，项目搜索深度 `max_depth` 默认 8 层。单次文件系统调用可能超过截止时间。
+预算中断会设置 `stoppedBy` 为 `maxEntries` 或 `deadline`。读取失败计入 `skipped.incomplete`。未完成的单元不计入总量。`truncated` 表示行数上限截去了部分合格结果。
+每条结果含根目录相对路径、命中的项目标记、证据文件、规则 ID、文件数、未写入天数与逻辑字节数，按字节数和未写入天数降序排列。硬链接可重复计数。
+修改时间不能证明文件已无人使用。清理前仍需核实当前构建活动和所有权。此接口不提交删除计划，也不授予 AutoGC 清理权限。
+
+项目产物识别参考 [Kondo](https://github.com/tbillington/kondo)，按龄筛选参考 [cargo-sweep](https://github.com/holmgr/cargo-sweep)。探测时不执行这两种工具。
+
 ## 4. `22` 项规范治理约束与状态存储清单
 
 - **SSOT 双向同步**：`CONSTRAINT_SPECS`（`crates/engine/maint-observe/src/audit/rules.rs`）与 `GovernanceMatrix::default_baseline()`（支持 `catalog-overrides.local.json` 稀疏覆写）通过 `ssot_drift` 强制 1:1 同步，统一采用 `AccessTier`（`read_only`、`reversible_local`、`elevated_system`、`elevated_batch`）与 `Severity`（`info`、`low`、`medium`、`high`、`critical`）。
