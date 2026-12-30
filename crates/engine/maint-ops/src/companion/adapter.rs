@@ -34,9 +34,10 @@ mod native {
         network: Option<&ResolvedCompanionNetwork>,
         start: bool,
     ) -> anyhow::Result<Exit> {
+        let exit = maint_posix::companion::execute(spec, network, start)?;
         Ok(Exit {
-            code: maint_posix::companion::execute(spec, network, start)?,
-            diagnostic: None,
+            code: exit.code,
+            diagnostic: exit.diagnostic,
         })
     }
 }

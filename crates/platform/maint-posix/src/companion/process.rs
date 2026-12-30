@@ -10,6 +10,12 @@ use std::{
 };
 
 const POLL: Duration = Duration::from_millis(20);
+const MAX_STDERR_TAIL: usize = 4096;
+
+pub struct CommandExit {
+    pub code: i32,
+    pub diagnostic: Option<String>,
+}
 
 pub fn lock_service(out: &Path, id: &str) -> io::Result<File> {
     if !maint_core::rules::is_valid_registry_id(id) {
@@ -57,12 +63,35 @@ fn arguments(text: &str) -> io::Result<Vec<String>> {
     Ok(text.split_ascii_whitespace().map(str::to_owned).collect())
 }
 
+fn spawn_stderr_tail(stderr: std::process::ChildStderr) -> Option<std::thread::JoinHandle<String>> {
+    use std::io::Read;
+    std::thread::Builder::new()
+        .name("companion-stderr".into())
+        .spawn(move || {
+            let mut reader = stderr;
+            let mut tail = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                tail.extend_from_slice(&chunk[..n]);
+                if tail.len() > MAX_STDERR_TAIL {
+                    let drop_len = tail.len() - MAX_STDERR_TAIL;
+                    tail.drain(..drop_len);
+                }
+            }
+            String::from_utf8_lossy(&tail).trim().to_owned()
+        })
+        .ok()
+}
+
 /// Do not silently drop isolation or alias requirements on unsupported hosts.
 pub fn execute(
     spec: &CompanionSupervisorSpec,
     network: Option<&ResolvedCompanionNetwork>,
     start: bool,
-) -> io::Result<i32> {
+) -> io::Result<CommandExit> {
     let isolation = &spec.isolation;
     if !supports_isolation(spec) {
         return Err(io::Error::other(
@@ -87,11 +116,16 @@ pub fn execute(
             "service requires an absolute executable path",
         ));
     }
+    let detached = start && spec.resolved_spawn_mode() == "detached";
     let mut cmd = Command::new(executable);
     cmd.args(arguments(raw)?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(if detached {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .process_group(0);
     if !spec.working_dir.trim().is_empty() {
         let dir = Path::new(spec.working_dir.trim());
@@ -117,7 +151,7 @@ pub fn execute(
         }
     }
     let mut child = cmd.spawn()?;
-    if start && spec.resolved_spawn_mode() == "detached" {
+    if detached {
         // Reap children while the MCP host remains alive. Retain ownership
         // on thread startup failure so the operation can be rolled back.
         let (tx, rx) = std::sync::mpsc::sync_channel::<std::process::Child>(1);
@@ -138,16 +172,27 @@ pub fn execute(
             let _ = e.0.wait();
             return Err(io::Error::other("service reaper unavailable"));
         }
-        return Ok(0);
+        return Ok(CommandExit {
+            code: 0,
+            diagnostic: None,
+        });
     }
+    let stderr_handle = child.stderr.take().and_then(spawn_stderr_tail);
     let deadline = Instant::now() + Duration::from_secs(isolation.resolved_execution_timeout_sec());
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(status.code().unwrap_or(-1));
+            let code = status.code().unwrap_or(-1);
+            let diagnostic = stderr_handle
+                .and_then(|h| h.join().ok())
+                .filter(|s| code != 0 && !s.is_empty());
+            return Ok(CommandExit { code, diagnostic });
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "service command timed out",

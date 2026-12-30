@@ -71,3 +71,67 @@ fn probe_url_validation_handles_non_ascii_boundaries() {
         assert!(!maint_core::net_url::is_loopback_url(url, true));
     }
 }
+
+#[test]
+fn selected_network_resolution_matches_single_lookup() {
+    let mut doc = NetworkStacksDoc::default();
+    for index in 0..64 {
+        let mut stack = NetworkStackSpec {
+            id: format!("stack-{index}"),
+            enabled: index % 5 != 0,
+            ..Default::default()
+        };
+        stack
+            .env_policy
+            .extra_env
+            .insert("IDX".into(), index.to_string());
+        doc.stacks.push(stack);
+    }
+    let selected = maint_core::network_stacks::resolve_companion_network_envs_for(
+        ["STACK-1", "stack-12", "stack-0", "missing"],
+        0,
+        &doc,
+    );
+    assert_eq!(selected.len(), 2);
+    assert_eq!(
+        selected.get("stack-1"),
+        resolve_companion_network_env("stack-1", 0, &doc).as_ref()
+    );
+    assert_eq!(
+        selected.get("stack-12"),
+        resolve_companion_network_env("stack-12", 0, &doc).as_ref()
+    );
+    assert!(!selected.contains_key("stack-0"));
+}
+
+#[test]
+fn http_url_parses_query_without_slash_and_heartbeat_validates_bounds() {
+    let parts = maint_core::net_url::parse_http_url("http://127.0.0.1:8080?ready=1", true, false);
+    assert!(parts.is_ok(), "{parts:?}");
+    if let Ok(p) = parts {
+        assert_eq!(p.host, "127.0.0.1");
+        assert_eq!(p.port, 8080);
+        assert_eq!(p.path, "?ready=1");
+    }
+    use maint_core::config::CompanionReadinessCheckSpec::HeartbeatFile;
+    for bad in [0, 4, 3601] {
+        assert!(
+            HeartbeatFile {
+                path: "/run/worker.hb".into(),
+                max_age_sec: bad,
+            }
+            .validate("worker")
+            .is_err()
+        );
+    }
+    for ok in [5, 60, 3600] {
+        assert!(
+            HeartbeatFile {
+                path: "/run/worker.hb".into(),
+                max_age_sec: ok,
+            }
+            .validate("worker")
+            .is_ok()
+        );
+    }
+}

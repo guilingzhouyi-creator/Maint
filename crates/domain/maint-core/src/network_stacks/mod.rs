@@ -17,7 +17,8 @@ mod validate;
 pub use compile::{compile_network_stacks, merge_network_stacks};
 pub use env_resolve::{
     compile_network_snapshot, load_admin_network_stacks, resolve_all_companion_network_envs,
-    resolve_companion_network_env, save_admin_network_stacks_local,
+    resolve_companion_network_env, resolve_companion_network_envs_for,
+    save_admin_network_stacks_local,
 };
 pub use lkg_ring::{
     DEFAULT_NETWORK_LKG_KEEP, LkgCompileRing, NetworkCompileSnapshot, NetworkLkgEntry,

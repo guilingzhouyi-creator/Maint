@@ -30,9 +30,14 @@ pub struct CompanionProbeContext {
     processes_available: bool,
 }
 
+fn strip_deleted_suffix(name: &str) -> &str {
+    name.strip_suffix(" (deleted)").unwrap_or(name)
+}
+
 fn image_name(pid: u32) -> Option<String> {
     let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    path.file_name()?.to_str().map(str::to_owned)
+    let raw = path.file_name()?.to_str()?;
+    Some(strip_deleted_suffix(raw).to_owned())
 }
 
 fn small_text(path: &Path, max: u64) -> Option<String> {
@@ -137,6 +142,25 @@ impl CompanionProbeContext {
             } => self.process(image, cmdline_contains.as_deref()),
         }
     }
+    fn port_listening(&self, addr: IpAddr, port: u16) -> bool {
+        let any = if addr.is_ipv4() {
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        };
+        if self.listeners.contains(&SocketAddr::new(addr, port))
+            || self.listeners.contains(&SocketAddr::new(any, port))
+        {
+            return true;
+        }
+        if let IpAddr::V4(v4) = addr {
+            let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+            let any6 = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+            return self.listeners.contains(&SocketAddr::new(mapped, port))
+                || self.listeners.contains(&SocketAddr::new(any6, port));
+        }
+        false
+    }
     fn port(&self, host: &str, port: u16, mode: &str) -> bool {
         if port == 0 {
             return false;
@@ -153,13 +177,7 @@ impl CompanionProbeContext {
             return false;
         }
         if mode != "tcp_connect" && self.ports_available {
-            let any = if addr.is_ipv4() {
-                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-            } else {
-                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-            };
-            return self.listeners.contains(&SocketAddr::new(addr, port))
-                || self.listeners.contains(&SocketAddr::new(any, port));
+            return self.port_listening(addr, port);
         }
         mode != "listen_socket"
             && TcpStream::connect_timeout(&SocketAddr::new(addr, port), TCP_TIMEOUT).is_ok()
@@ -198,6 +216,22 @@ pub fn probe_companion_health_in(
     };
     let now = maint_core::UtcTimestamp::now().timestamp();
     let paused_by = pause_sources(spec, out, now);
+    if !spec.enabled {
+        return CompanionLiveProbe {
+            id: spec.id.clone(),
+            enabled: false,
+            dependency_up: false,
+            dependency_port_open: false,
+            dependency_proc_alive: false,
+            all_companions_up: false,
+            any_companion_up: false,
+            semantic_healthy: true,
+            listening_ports: Vec::new(),
+            paused: !paused_by.is_empty(),
+            paused_by,
+            liveness: Vec::new(),
+        };
+    }
     let mut tcp = None;
     let mut process = None;
     let mode = spec.resolved_probe_mode();
@@ -251,7 +285,13 @@ pub fn probe_companion_health_with_liveness_in(
     out: Option<&Path>,
 ) -> CompanionLiveProbe {
     let mut result = probe_companion_health_in(ctx, spec, out);
-    if result.dependency_up && !result.paused {
+    let has_readiness = !spec.readiness_ports.is_empty() || !spec.readiness_checks.is_empty();
+    if spec.enabled
+        && result.dependency_up
+        && !result.paused
+        && !spec.liveness_checks.is_empty()
+        && (!has_readiness || result.any_companion_up)
+    {
         result.liveness = spec.liveness_checks.iter().map(http::probe).collect();
         result.semantic_healthy = result.liveness.iter().all(|check| check.ok);
     }

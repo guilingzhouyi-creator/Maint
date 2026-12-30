@@ -51,10 +51,14 @@ fn request(spec: &CompanionLivenessProbeSpec) -> Option<(u16, Vec<u8>)> {
     socket
         .set_write_timeout(Some(deadline.checked_duration_since(Instant::now())?))
         .ok()?;
+    let target = if url.path.starts_with('?') {
+        format!("/{}", url.path)
+    } else {
+        url.path.to_owned()
+    };
     let request = format!(
-        "{} {} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\nContent-Length: 0\r\n\r\n",
-        spec.resolved_method(),
-        url.path
+        "{} {target} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\nContent-Length: 0\r\n\r\n",
+        spec.resolved_method()
     );
     socket.write_all(request.as_bytes()).ok()?;
     let mut bytes = Vec::new();

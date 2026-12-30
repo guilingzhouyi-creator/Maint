@@ -516,6 +516,38 @@ mod companion {
     }
 
     #[test]
+    fn disabled_spec_skips_active_tcp_probe() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0");
+        let Ok(sock) = listener else {
+            return;
+        };
+        let Ok(addr) = sock.local_addr() else {
+            return;
+        };
+        let spec = maint_core::config::CompanionSupervisorSpec {
+            id: "disabled_worker".to_owned(),
+            enabled: false,
+            probe_mode: "auto".to_owned(),
+            readiness_ports: vec![addr.port()],
+            depends_on: vec![maint_core::DependencySpec {
+                target: maint_core::DependencyKind::TcpPortOpen {
+                    host: "127.0.0.1".to_owned(),
+                    port: addr.port(),
+                },
+                required: true,
+                startup_only: false,
+            }],
+            ..Default::default()
+        };
+        let probe = probe_companion_health_in(None, &spec, None);
+        assert!(!probe.enabled);
+        assert!(!probe.dependency_up);
+        assert!(!probe.any_companion_up);
+        assert!(!probe.all_companions_up);
+        assert!(probe.listening_ports.is_empty());
+    }
+
+    #[test]
     fn watch_tree_snapshot_and_json_validation_work_and_ignore_caches() {
         let Ok(td) = tempfile::tempdir() else {
             return;

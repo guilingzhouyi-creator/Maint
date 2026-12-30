@@ -266,3 +266,67 @@ fn pid_and_image_checks_distinguish_partial_readiness() {
     let partial = probe();
     assert!(partial.any_companion_up && !partial.all_companions_up);
 }
+
+#[test]
+fn disabled_service_and_empty_stop_ignore_missing_network_stack() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let mut policy = configured(1);
+    let spec = &mut policy.companion_supervisors[0];
+    spec.enabled = false;
+    spec.stop_command.clear();
+    spec.network_stack_id = Some("deleted-stack".into());
+    let sync = run(
+        dir.path(),
+        &policy,
+        CompanionOp::Sync {
+            id: Some("worker".into()),
+            wait_sec: 0,
+            stop_if_dep_down: false,
+        },
+        true,
+        false,
+    );
+    assert_eq!(sync["items"][0]["outcome"], "disabled", "{sync}");
+    assert_eq!(sync["ok"], true);
+    let stop = run(
+        dir.path(),
+        &policy,
+        CompanionOp::Stop {
+            id: Some("worker".into()),
+        },
+        true,
+        false,
+    );
+    assert_eq!(stop["items"][0]["outcome"], "no_stop_command", "{stop}");
+    assert_eq!(stop["ok"], true);
+}
+
+#[test]
+fn oversized_single_line_log_reports_truncation_warning() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let path = OutPaths::new(dir.path()).companion_log_file("worker");
+    assert!(std::fs::create_dir_all(path.parent().unwrap_or(dir.path())).is_ok());
+    assert!(std::fs::write(&path, "x".repeat(300 * 1024)).is_ok());
+    let policy = configured(1);
+    let result = run(
+        dir.path(),
+        &policy,
+        CompanionOp::Logs {
+            id: Some("worker".into()),
+            lines: 10,
+            include_app_logs: false,
+            cluster_errors: false,
+            prune_app_logs: false,
+        },
+        true,
+        false,
+    );
+    assert_eq!(
+        result["logTails"][0]["lines"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert!(
+        result["warnings"].as_array().is_some_and(|w| !w.is_empty()),
+        "{result}"
+    );
+}

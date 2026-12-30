@@ -60,7 +60,7 @@ pub fn parse_http_url<'a>(
         )));
     };
 
-    let (host_port, path) = match rest.find('/') {
+    let (host_port, path) = match rest.find(['/', '?']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };

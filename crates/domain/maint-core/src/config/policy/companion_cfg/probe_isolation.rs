@@ -349,7 +349,7 @@ pub enum CompanionReadinessCheckSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect_image: Option<String>,
     },
-    /// Verify a heartbeat file exists and its mtime is within `max_age_sec` (clamped `5..=3600`).
+    /// Verify a heartbeat file exists and its mtime is within `max_age_sec` (`5..=3600`).
     HeartbeatFile {
         path: String,
         #[serde(default = "default_heartbeat_max_age_sec")]
@@ -391,8 +391,13 @@ impl CompanionReadinessCheckSpec {
                     )));
                 }
             }
-            Self::HeartbeatFile { path, .. } => {
+            Self::HeartbeatFile { path, max_age_sec } => {
                 check_path(path, "path")?;
+                if !(5..=3600).contains(max_age_sec) {
+                    return Err(MaintError::InvalidConfig(format!(
+                        "companion_supervisors[`{comp_id}`].readiness_checks[].max_age_sec must be 5..=3600 (got {max_age_sec})"
+                    )));
+                }
             }
             Self::ProcessMatch {
                 image,

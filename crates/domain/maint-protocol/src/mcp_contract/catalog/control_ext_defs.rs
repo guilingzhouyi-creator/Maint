@@ -277,7 +277,7 @@ pub(super) fn extensions_input_schema(
                             "markers": { "type": "array", "items": { "type": "string" } }
                         }
                     },
-                    "CompanionSpec": super::companion_schema::registration(),
+                    "CompanionSpec": super::companion_schema::wire_summary(),
                     "SessionPolicySpec": {
                         "type": "object",
                         "additionalProperties": true,

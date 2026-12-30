@@ -76,15 +76,23 @@ const MAX_FILES: usize = 32;
 const MAX_LINES: usize = 500;
 const MAX_SAMPLE: usize = 1024;
 
+struct TailResult {
+    rows: Vec<String>,
+    truncated: bool,
+}
+
 /// Only decode complete lines at the end of a pinned file. Never return
 /// a suffix whose omitted prefix could contain the sensitive field name.
 fn tail(
     path: &Path,
     lines: usize,
     policy: &maint_core::config::LoggingPolicy,
-) -> std::io::Result<Vec<String>> {
+) -> std::io::Result<TailResult> {
     if !std::fs::symlink_metadata(path)?.is_file() {
-        return Ok(Vec::new());
+        return Ok(TailResult {
+            rows: Vec::new(),
+            truncated: false,
+        });
     }
     let mut file = File::open(path)?;
     let end = file.metadata()?.len();
@@ -99,8 +107,15 @@ fn tail(
         let raw = String::from_utf8_lossy(&buf);
         if start == 0 || len == MAX_FILE_BYTES || raw.lines().rev().nth(cap).is_some() {
             let mut text = raw.as_ref();
+            let mut truncated = false;
             if start != 0 {
-                text = text.split_once('\n').map_or("", |(_, tail)| tail);
+                match text.split_once('\n') {
+                    Some((_, rest)) => text = rest,
+                    None => {
+                        text = "";
+                        truncated = true;
+                    }
+                }
             }
             let mut rows: Vec<_> = text
                 .lines()
@@ -116,7 +131,7 @@ fn tail(
                 })
                 .collect();
             rows.reverse();
-            return Ok(rows);
+            return Ok(TailResult { rows, truncated });
         }
         len = (len * 2).min(end).min(MAX_FILE_BYTES);
     }
@@ -151,16 +166,22 @@ impl<'a> LogCollector<'a> {
             self.limited = true;
             return;
         }
-        if !self.seen.insert(path.clone()) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !self.seen.insert(canonical) {
             return;
         }
-        let Ok(mut rows) = tail(
+        let Ok(result) = tail(
             &path,
             if self.cluster { MAX_LINES } else { self.lines },
             self.policy,
         ) else {
+            self.limited = true;
             return;
         };
+        if result.truncated {
+            self.limited = true;
+        }
+        let mut rows = result.rows;
         if self.cluster {
             for raw in &rows {
                 if let Some(sig) = normalize_error_signature(raw) {

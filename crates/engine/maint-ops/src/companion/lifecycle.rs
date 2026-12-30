@@ -8,7 +8,9 @@ use crate::net_stacks::resolve_policy_upstream_port;
 use maint_core::{
     companion::CompanionLiveProbe,
     config::{CompanionSupervisorSpec, Policy},
-    network_stacks::{ResolvedCompanionNetwork, resolve_all_companion_network_envs},
+    network_stacks::{
+        ResolvedCompanionNetwork, resolve_companion_network_env, resolve_companion_network_envs_for,
+    },
 };
 use std::{
     path::Path,
@@ -82,6 +84,12 @@ impl Batch<'_> {
         network: Option<&ResolvedCompanionNetwork>,
         row: &mut CompanionSyncRow,
     ) -> anyhow::Result<&'static str> {
+        if matches!(self.intent, Intent::Sync { .. }) && !spec.enabled {
+            return Ok("disabled");
+        }
+        if matches!(self.intent, Intent::Stop) && spec.stop_command.trim().is_empty() {
+            return Ok("no_stop_command");
+        }
         spec.validate()?;
         if spec
             .network_stack_id
@@ -92,9 +100,6 @@ impl Batch<'_> {
             anyhow::bail!("configured network stack missing or disabled");
         }
         if matches!(self.intent, Intent::Sync { .. }) {
-            if !spec.enabled {
-                return Ok("disabled");
-            }
             if spec.startup_probe.is_some() || !spec.readiness_probes.is_empty() {
                 anyhow::bail!(
                     "manual sync requires readiness_checks or readiness_ports, not daemon probes"
@@ -230,7 +235,20 @@ pub(super) fn execute(
     if id.is_some() && selected.is_empty() {
         anyhow::bail!("unknown companion id");
     }
-    let environments = if selected.iter().any(|s| s.network_stack_id.is_some()) {
+    let wanted_stacks: Vec<&str> = selected
+        .iter()
+        .filter(|s| match intent {
+            Intent::Sync { .. } => s.enabled,
+            Intent::Stop => !s.stop_command.trim().is_empty(),
+        })
+        .filter_map(|s| {
+            s.network_stack_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
+        .collect();
+    let environments = if !wanted_stacks.is_empty() {
         let snap = maint_core::config_plane::global_config_plane_pool().snapshot_for(main)?;
         if snap.loaded_from_lkg {
             anyhow::bail!("current network policy unavailable");
@@ -248,19 +266,14 @@ pub(super) fn execute(
             &merged
         };
         let upstream = resolve_policy_upstream_port(&snap.network);
-        if let [spec] = selected.as_slice() {
-            let key = spec
-                .network_stack_id
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            maint_core::network_stacks::resolve_companion_network_env(&key, upstream, doc)
+        if wanted_stacks.len() == 1 {
+            let key = wanted_stacks[0].to_ascii_lowercase();
+            resolve_companion_network_env(&key, upstream, doc)
                 .map(|env| (key, env))
                 .into_iter()
                 .collect()
         } else {
-            resolve_all_companion_network_envs(upstream, doc)
+            resolve_companion_network_envs_for(wanted_stacks, upstream, doc)
         }
     } else {
         Default::default()

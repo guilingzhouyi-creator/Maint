@@ -97,10 +97,21 @@ const REGISTRATION: &str = r##"{
   }
 }"##;
 
+const WIRE_SUMMARY: &str = r#"{"type":"object","additionalProperties":true,"required":["id","start_command"],"properties":{"id":{"type":"string","minLength":1},"enabled":{"type":"boolean"},"start_command":{"type":"string","minLength":1},"stop_command":{"type":"string"},"network_stack_id":{"type":"string"},"depends_on":{"type":"array"},"readiness_ports":{"type":"array"},"readiness_checks":{"type":"array"},"isolation":{"type":"object","additionalProperties":true}}}"#;
+
 pub(super) fn registration() -> &'static Value {
     static SCHEMA: OnceLock<Value> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         maint_core::from_json_bytes(REGISTRATION.as_bytes()).unwrap_or(Value::Bool(false))
+    })
+}
+
+/// Compact discovery projection keeping `tools/list` within the 36 KiB v5 budget
+/// while `validate` continues enforcing the full closed `REGISTRATION` schema.
+pub(super) fn wire_summary() -> &'static Value {
+    static SUMMARY: OnceLock<Value> = OnceLock::new();
+    SUMMARY.get_or_init(|| {
+        maint_core::from_json_bytes(WIRE_SUMMARY.as_bytes()).unwrap_or(Value::Bool(false))
     })
 }
 
@@ -145,7 +156,18 @@ pub(in crate::mcp_contract) fn validate(action: &str, args: &Value) -> Result<()
     if args.get("noLiveness").is_some_and(|v| !v.is_boolean()) {
         return Err("noLiveness must be boolean".into());
     }
-    if action.contains("companion")
+    let consumes_top_id = matches!(
+        action,
+        "list_companions"
+            | "pause_companion"
+            | "resume_companion"
+            | "sync_companion"
+            | "stop_companion"
+            | "companion_logs"
+            | "remove_companion"
+            | "circuit_reset"
+    );
+    if consumes_top_id
         && args.get("id").is_some_and(|v| {
             !v.as_str()
                 .is_some_and(maint_core::rules::is_valid_registry_id)
