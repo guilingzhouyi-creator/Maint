@@ -29,9 +29,38 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const wr = context.payload.workflow_run;
-            const prs = Array.isArray(wr.pull_requests) ? wr.pull_requests : [];
-            if (prs.length === 0) {
-              core.info('No pull_requests metadata attached to workflow_run; exiting cleanly.');
+            let prNumbers = (Array.isArray(wr.pull_requests) ? wr.pull_requests : [])
+              .map(p => p && p.number)
+              .filter(n => Number.isInteger(n) && n > 0);
+            // GitHub sends `workflow_run.pull_requests: []` on closed/merged PRs; resolve via REST API.
+            if (prNumbers.length === 0 && wr.head_sha) {
+              try {
+                const assoc = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                  owner, repo, commit_sha: wr.head_sha
+                });
+                prNumbers = (assoc.data || [])
+                  .map(p => p && p.number)
+                  .filter(n => Number.isInteger(n) && n > 0);
+              } catch (err) {
+                core.info(`Commit-to-PR lookup failed for ${wr.head_sha}: ${err.message}`);
+              }
+            }
+            if (prNumbers.length === 0 && wr.head_branch) {
+              try {
+                const headOwner = (wr.head_repository && wr.head_repository.owner && wr.head_repository.owner.login) || owner;
+                const listed = await github.rest.pulls.list({
+                  owner, repo, state: 'all', head: `${headOwner}:${wr.head_branch}`, per_page: 5
+                });
+                prNumbers = (listed.data || [])
+                  .map(p => p && p.number)
+                  .filter(n => Number.isInteger(n) && n > 0);
+              } catch (err) {
+                core.info(`Branch-to-PR lookup failed for ${wr.head_branch}: ${err.message}`);
+              }
+            }
+            prNumbers = Array.from(new Set(prNumbers));
+            if (prNumbers.length === 0) {
+              core.info('No pull_requests metadata attached to workflow_run (and fallback lookups empty); exiting cleanly.');
               return;
             }
 
@@ -43,8 +72,7 @@ jobs:
               'breaking-change',
             ]);
 
-            for (const prRef of prs) {
-              const pull_number = prRef.number;
+            for (const pull_number of prNumbers) {
               if (!Number.isInteger(pull_number) || pull_number <= 0) continue;
 
               const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });

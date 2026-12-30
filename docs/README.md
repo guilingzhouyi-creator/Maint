@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [Project Root](../README.md) · [Changelog](../CHANGELOG.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-29 (`v5.3.1`)
 >
 > Unified map for **Maint**: a Pure-Rust Windows 10/11 x64 workstation governance kernel, 8-target Draft 2020-12 config plane (`maint config` + `maint gov` + `SecurityGovernanceProfile`), OCap-verified remediation & 25-dataset data engine, silent split-privilege daemon suite, hosted companion & network stack orchestrator, and stateless MCP (`2026-07-28`) control plane.
 
@@ -26,6 +26,7 @@
 | **AI Coding Agents & MCP Clients** | [`../AGENTS.md`](../AGENTS.md) · [`agent-guide.md`](agent-guide.md) · [`subsystems/README.md`](subsystems/README.md) | [`interface-contract-standard.md`](interface-contract-standard.md) · [`agent-telemetry-contract.md`](agent-telemetry-contract.md) · [`lessons.md`](lessons.md) |
 | **Systems & Win32 Contributors** | [`config-driven-architecture.md`](config-driven-architecture.md) · [`contributors.md`](contributors.md) | [`win32-kernel-internals.md`](win32-kernel-internals.md) · [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
 | **Release, Compat & Perf Maintainers** | [`benchmarking.md`](benchmarking.md) · [`compat-policy.md`](compat-policy.md) | [`evolution-and-architecture.md`](evolution-and-architecture.md) · [`releases/v4.x/v4.0.0.md`](releases/v4.x/v4.0.0.md) |
+| **Pinned Issue & PR Specs (GitHub)** | [`#101` (OS)](https://github.com/guilingzhouyi-creator/Maint/issues/101) · [`#102` (Governance)](https://github.com/guilingzhouyi-creator/Maint/issues/102) · [`#107` (4-Track PR)](https://github.com/guilingzhouyi-creator/Maint/issues/107) | [`commit-and-release-standard.md`](commit-and-release-standard.md) · [`../SUPPORT.md`](../SUPPORT.md) |
 
 ---
 
@@ -42,6 +43,10 @@ Maint/
 ├── SECURITY.{md,zh-CN.md}                      # Split-privilege trust wall, OCap governance & vulnerability policy
 ├── SUPPORT.{md,zh-CN.md}                       # Issue routing & read-only self-diagnosis commands
 ├── CODE_OF_CONDUCT.{md,zh-CN.md}               # Contributor Covenant v2.1 standards
+├── .github/
+│   ├── ISSUE_TEMPLATE/                         # Strict bilingual Issue forms (blank_issues_enabled: false)
+│   ├── PULL_REQUEST_TEMPLATE/                  # Zone-specific EN/zh-CN PR templates (?template=...)
+│   └── workflows/                              # CI, CodeQL, Kani, Miri, triage & 4-track PR automation
 ├── examples/presets/                           # Optional neutral/workstation/server/integrations overlay packs
 └── docs/
     ├── README.{md,zh-CN.md}                    # This bilingual documentation index

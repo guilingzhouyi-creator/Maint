@@ -2,7 +2,7 @@
 
 > [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-29（`v5.3.1`）
 >
 > **Maint** 无需重编译即可在便携笔记本、CI Runner、单盘虚拟机与 ReFS Dev Drive 工作站之间迁移运行。本文说明其 8 目标 Draft 2020-12 配置平面、中立内建默认、可选外部预设包、声明式网络栈、25 项数据集管控与可复用纯 Rust 原语。
 
@@ -66,6 +66,18 @@ flowchart LR
 - **声明式网络栈与进程别名（`crates/domain/maint-core/src/network_stacks/`）**：
   - 通过 `NetworkStackSpec` 声明 `NetworkRouteMode`、`NetworkNoProxyMode`、`NetworkEnvCaseMode`、`NetworkRuleSpec`、`NetworkProcessAliasSpec` 与 `NetworkEnvPolicySpec`；`maint net-stacks sync --approve` 运行 CIDR/域名/端口阴影冲突分析（`CidrRadixSet`、`DomainSuffixTrie`、`PortRangeSet`），写入 `.base`/`.lkg` 与代际环形历史库 `SnapshotRingStore`（`state/network-lkg-ring/`），并支持 `maint net-stacks diff` / `rollback --gen <N>` 及硬链接别名同步。
   - **严格权限边界**：高权限 `maintd-sys.exe` **绝不加载**用户可写的 `third-party-extensions.json`，仅在管理员批准编译的网络配置制品 SHA-256 校验变更时触发重载。
+
+### 伴生服务监督扩展（`third_party_extensions` Schema）
+
+`maint config schema --target third_party_extensions` 完整导出 `third_party_companions[]` 的 Draft 2020-12 定义，与 `CompanionSupervisorSpec::validate()` 严格对齐：
+
+| 字段 / 能力 | 默认值与契约 |
+| :--- | :--- |
+| `depends_on` / `network_stack_id` | 至少必填其一（Schema `anyOf` 约束） |
+| `spawn_mode` | `"wait"`（默认）\| `"detached"`（`CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP`；当 `kill_on_daemon_exit && stop_on_daemon_exit` 时由 `maintd-user` 持有 `Win32JobGuard`） |
+| `readiness_checks` | 可选无端口判活（`pid_file`、`heartbeat_file`（`max_age_sec` `5..=3600`）、`process_match`）；与 `readiness_ports` 按 AND 语义组合（两者均空时 fail-closed） |
+| 失败诊断（`stderr_diag`） | 仅在非零退出/超时捕获 `<= 2 KiB` 脱敏 `stderr` 尾部写入隔离 `EXT` 日志；`register`/`sync` 执行只读 Hyper-V/WSL 保留端口冲突提示 |
+| 就绪验证熔断 | `LifecycleStart` 返回 `rc=0` 后延迟 `circuit.record_success` 至 `startup_grace_sec` 内真实就绪；超时发射 `op=start_unready` 并计入熔断失败 |
 
 ### 可选 HTTPS 连通性探测
 

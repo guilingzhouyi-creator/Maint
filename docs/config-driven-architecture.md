@@ -2,7 +2,7 @@
 
 > [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-29 (`v5.3.1`)
 >
 > `Maint` runs identically across laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide covers the 8-target Draft 2020-12 config plane, neutral compiled defaults, optional external preset packs, declarative network stacks, the 25-dataset data domain, and reusable kernel primitives.
 
@@ -67,6 +67,18 @@ flowchart LR
   - `NetworkStackSpec` lets hosts declare per-tool `NetworkRouteMode` (`DirectFirst`, `ProxyFirst`, `DirectOnly`, `Custom`), `NetworkNoProxyMode`, `NetworkEnvCaseMode`, `NetworkRuleSpec`, `NetworkProcessAliasSpec`, and `NetworkEnvPolicySpec`.
   - `maint net-stacks sync --approve` compiles rules via CIDR/domain/port shadow analysis (`CidrRadixSet`, `DomainSuffixTrie`, `PortRangeSet`), records bounded `SnapshotRingStore` snapshots (`state/network-lkg-ring/`) alongside `.base`/`.lkg` backups, supports `maint net-stacks diff` / `rollback --gen <N>`, and syncs SHA-256-verified executable aliases via NTFS hardlinks.
   - **Strict privilege trust wall**: Elevated `maintd-sys.exe` **never reads** user-writable `third-party-extensions.json`; it only reloads validated admin-approved compiled profile artifacts when their SHA-256 changes.
+
+### Companion Supervisor Extensions (`third_party_extensions` Schema)
+
+`third_party_companions[]` in `maint config schema --target third_party_extensions` exposes full Draft 2020-12 definitions aligned with `CompanionSupervisorSpec::validate()`:
+
+| Field / Capability | Default & Contract |
+| :--- | :--- |
+| `depends_on` / `network_stack_id` | At least one required (`anyOf` schema constraint) |
+| `spawn_mode` | `"wait"` (default) \| `"detached"` (`CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP`; `maintd-user` holds `Win32JobGuard` when `kill_on_daemon_exit && stop_on_daemon_exit`) |
+| `readiness_checks` | Optional portless probes (`pid_file`, `heartbeat_file` with `max_age_sec` `5..=3600`, `process_match`); combined with `readiness_ports` using AND semantics (fail-closed if neither configured) |
+| Failure Diagnostics (`stderr_diag`) | Bounded redacted `stderr` tail (`<= 2 KiB`) written to isolated `EXT` logs only on non-zero exit/timeout; read-only Hyper-V/WSL excluded TCP port warnings on `register`/`sync` |
+| Readiness-Verified Circuit Breaker | `LifecycleStart` `rc=0` defers `circuit.record_success` until readiness converges within `startup_grace_sec`; expiry emits `op=start_unready` and records a circuit failure |
 
 ### Optional HTTPS Connectivity Probe
 

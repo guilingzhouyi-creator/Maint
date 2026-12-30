@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [项目主页 README](../README.zh-CN.md) · [更新日志](../CHANGELOG.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-29（`v5.3.1`）
 >
 > **Maint** 全量技术文档导航：涵盖 Windows 10/11 x64 产品定位、OCap 线性持证与声明式治理预设（`maint gov` / `SecurityGovernanceProfile` / `GovernanceRuntimeCfg`）、8 目标 Draft 2020-12 配置平面、25 项磁盘数据集管控、普通/高权限分离架构、配置驱动中立设计、Win32/NT 内核原语、无状态 MCP（`2026-07-28`）协议契约与历代版本档案。
 
@@ -26,6 +26,7 @@
 | **AI Coding Agent 与 MCP 客户端** | [`../AGENTS.md`](../AGENTS.md) · [`agent-guide.zh-CN.md`](agent-guide.zh-CN.md) · [`subsystems/README.zh-CN.md`](subsystems/README.zh-CN.md) | [`interface-contract-standard.zh-CN.md`](interface-contract-standard.zh-CN.md) · [`agent-telemetry-contract.zh-CN.md`](agent-telemetry-contract.zh-CN.md) · [`lessons.zh-CN.md`](lessons.zh-CN.md) |
 | **核心贡献者与 Win32 研发** | [`config-driven-architecture.zh-CN.md`](config-driven-architecture.zh-CN.md) · [`contributors.zh-CN.md`](contributors.zh-CN.md) | [`win32-kernel-internals.zh-CN.md`](win32-kernel-internals.zh-CN.md) · [`../CONTRIBUTING.zh-CN.md`](../CONTRIBUTING.zh-CN.md) |
 | **性能、兼容性与发版维护者** | [`benchmarking.zh-CN.md`](benchmarking.zh-CN.md) · [`compat-policy.zh-CN.md`](compat-policy.zh-CN.md) | [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) · [`releases/v4.x/v4.0.0.md`](releases/v4.x/v4.0.0.md) |
+| **置顶 Issue 与 PR 规范（GitHub）** | [`#101`（OS 区）](https://github.com/guilingzhouyi-creator/Maint/issues/101) · [`#102`（治理内核）](https://github.com/guilingzhouyi-creator/Maint/issues/102) · [`#107`（四轨道 PR）](https://github.com/guilingzhouyi-creator/Maint/issues/107) | [`commit-and-release-standard.zh-CN.md`](commit-and-release-standard.zh-CN.md) · [`../SUPPORT.zh-CN.md`](../SUPPORT.zh-CN.md) |
 
 ---
 
@@ -42,6 +43,10 @@ Maint/
 ├── SECURITY.{md,zh-CN.md}                       # 分权信任边界、OCap 治理与漏洞上报
 ├── SUPPORT.{md,zh-CN.md}                        # 问题分诊与只读自检命令
 ├── CODE_OF_CONDUCT.{md,zh-CN.md}                # 社区行为准则（Contributor Covenant v2.1）
+├── .github/
+│   ├── ISSUE_TEMPLATE/                          # 严格中英分表 Issue 表单（blank_issues_enabled: false）
+│   ├── PULL_REQUEST_TEMPLATE/                   # 分区双语 PR 模板（?template=...）
+│   └── workflows/                               # CI、CodeQL、Kani、Miri、自动分拣与四轨道 PR 门禁
 ├── examples/presets/                            # 可选外部中立/工作站/服务端/集成配置预设包
 └── docs/
     ├── README.{md,zh-CN.md}                     # 本双语文档中心总索引
