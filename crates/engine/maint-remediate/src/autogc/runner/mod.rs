@@ -137,6 +137,8 @@ pub struct AutoGcReport {
     pub sidecar_paths: String,
     #[serde(rename = "timingsMs")]
     pub timings_ms: Value,
+    #[serde(rename = "reconcile", skip_serializing_if = "Option::is_none")]
+    pub reconcile: Option<Value>,
     #[serde(rename = "deferredReason", skip_serializing_if = "Option::is_none")]
     pub deferred_reason: Option<String>,
     pub candidates: Vec<AutoGcCandidate>,

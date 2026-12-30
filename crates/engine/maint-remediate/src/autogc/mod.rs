@@ -1,4 +1,5 @@
 pub mod cargo_buckets;
+pub mod cargo_buckets_budget;
 pub mod cargo_pruner;
 pub mod executors;
 pub mod runner;

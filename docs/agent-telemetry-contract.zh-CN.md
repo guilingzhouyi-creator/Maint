@@ -162,7 +162,8 @@
 HTTP 分页的每一帧含 `schema`、`frame`、`seq`、`ts`、`opId`、`payload`。以 `meta` 开始，随后是零个或多个 `item`，最后是 `summary`。序号从 1 连续递增。CLI 另可使用 `progress` 与 `error`，且 `stream_ndjson_batch` 摘要同样输出 `emitted`。
 
 - **规范化体检摘要**：`schemaVersion: "maint.audit.summary.v1"`（嵌套 `triage.{constraintsPass,constraintsTot,anomalyCounts,anomalies,nextActions}` 与 `drives.{systemFreeGib,devFreeGib}`）。
-- **零旧别名**：`autogc`、`runtime-trend` 与 `history-metrics` 统一为 `systemFreeGib` / `devFreeGib` 及 `constraintsPass` / `constraintsTot`。
+- **零旧别名**：`autogc`、`runtime-trend` 与 `history-metrics` 统一为 `systemFreeGib` / `devFreeGib` 及 `constraintsPass` / `constraintsTot`。历史 `autogc` `*Gb` 摘要键（`totalReclaimableGb`、`reclaimableGb`、`dormantTotalGb`）按二进制 GiB（`1024^3`）计算并将 `-0.0` 归零为 `0.0`。
+- **`autogc` 执行精度与卷对账（`v5.5.x`）**：`executed[].status` 区分 `EXECUTED`（`reclaimedMb > 0`）与 `NO_OP`（零字节回收且保留 `reclaimable*` 元数据）；`reconcile` 对比 `claimedReclaimedMib` 与 `devFreeDeltaMib` / `systemFreeDeltaMib`（大偏差时给出 `hint: "refs_deferred_or_concurrent_write"`）；`timingsMs` 补齐 `contextAuditMs` 与 `unattributedMs`；可选 `policy.autogc.cargo_build_total_cap_gb` 启用全局 `cargo-build` LRU 总预算裁枝。
 
 仅在响应完整、`summary.payload.ok` 为真且 `emitted` 与条数相符时提交该页。若 `hasMore` 为真，将 `nextCursor` 作为日志的 `cursor` 或历史的 `afterSeq`。每页默认 100 条，最多 500 条。无效游标返回 400。
 

@@ -116,7 +116,20 @@ pub(super) struct AutoGcTimingsMs {
     pub(super) scan_zone_ms: u64,
     pub(super) probe_sessions_ms: u64,
     pub(super) execute_ms: u64,
+    pub(super) context_audit_ms: u64,
+    pub(super) unattributed_ms: u64,
     pub(super) total_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AutoGcReconcile {
+    pub(super) claimed_reclaimed_mib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) dev_free_delta_mib: Option<f64>,
+    pub(super) system_free_delta_mib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) hint: Option<&'static str>,
 }
 
 #[derive(Serialize)]

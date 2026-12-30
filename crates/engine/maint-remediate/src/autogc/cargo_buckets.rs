@@ -1,3 +1,7 @@
+use super::cargo_buckets_budget::{
+    IncrementalPruneInput, compute_total_budget_excess, format_cargo_sweep_title,
+    push_incremental_prune_candidate,
+};
 use super::rules::{CandidateSpec, build_candidate};
 use super::runner::{AutoGcCandidate, AutoGcOpts};
 use super::scanners::{
@@ -7,7 +11,6 @@ use super::scanners::{
 };
 use maint_core::config::catalog::{
     ACTION_KIND_CARGO_SWEEP, ACTION_KIND_NONE, ACTION_KIND_REMOVE_DIR,
-    ACTION_KIND_REMOVE_PATHS_SIDECAR,
 };
 use maint_core::config::{AutoGcCfg, Policy};
 use maint_core::math::{
@@ -252,7 +255,25 @@ pub(super) fn scan_cargo_buckets_into(
         base_cap_mb
     };
 
-    for (_, entry_opt) in scanned_buckets {
+    let cap_bytes = cap_mb * BYTES_PER_MIB_U64;
+    let total_cap_b = autogc
+        .cargo_build_total_cap_gb
+        .filter(|&g| g > 0)
+        .map(|g| g.saturating_mul(BYTES_PER_GIB_U64));
+    let combined_excess = compute_total_budget_excess(
+        &scanned_buckets
+            .iter()
+            .map(|(_, e_opt)| match e_opt {
+                Some((_, bs, lck, _, m, _, inc, _)) if m.is_some() => {
+                    let post = bs.physical_bytes.saturating_sub(inc.0);
+                    (post.saturating_sub(cap_bytes), post, *lck, bs.max_write_ft)
+                }
+                _ => (0, 0, true, u64::MAX),
+            })
+            .collect::<Vec<_>>(),
+        total_cap_b,
+    );
+    for (bkt_idx, (_, entry_opt)) in scanned_buckets.into_iter().enumerate() {
         let Some((bkt, b_stats, locked, rel_tag, matched_owned, age_days, inc_res, crates_list)) =
             entry_opt
         else {
@@ -279,15 +300,14 @@ pub(super) fn scan_cargo_buckets_into(
                 sidecar,
                 alloc_id,
             );
-            let cap_bytes = cap_mb * BYTES_PER_MIB_U64;
-            let post_inc_bytes = b_stats.physical_bytes.saturating_sub(inc_recl_b);
-            let excess_bytes = post_inc_bytes.saturating_sub(cap_bytes);
+            let _ = inc_recl_b;
+            let excess_bytes = combined_excess[bkt_idx];
             if excess_bytes > 0 || opts.force_cargo_sweep {
                 let id = alloc_id();
                 candidates.push(AutoGcCandidate {
                     id,
                     category: "CargoSweep".to_owned(),
-                    title: format!("Cargo构建裁枝: {pkg} [{dev_tag}]"),
+                    title: format_cargo_sweep_title(pkg, dev_tag, &rel_tag),
                     path: bkt.display().to_string(),
                     total_bytes: None,
                     total_gb: tot_gb,
@@ -381,68 +401,4 @@ pub(super) fn scan_cargo_buckets_into(
         "cargo-build".to_owned(),
         round_n(cargo_build_tot_bytes as f64 / BYTES_PER_GIB, 3),
     );
-}
-
-struct IncrementalPruneInput<'a> {
-    bkt: &'a Path,
-    label: &'a str,
-    total_bytes: u64,
-    locked: bool,
-    inc_res: (u64, Vec<PathBuf>),
-    inc_window_h: f64,
-}
-
-fn push_incremental_prune_candidate(
-    spec: IncrementalPruneInput<'_>,
-    candidates: &mut Vec<AutoGcCandidate>,
-    sidecar: &mut BTreeMap<String, Vec<String>>,
-    alloc_id: &mut impl FnMut() -> String,
-) {
-    let IncrementalPruneInput {
-        bkt,
-        label,
-        total_bytes,
-        locked,
-        inc_res,
-        inc_window_h,
-    } = spec;
-    let (inc_recl, inc_victims) = inc_res;
-    if inc_recl < maint_core::config::catalog::DEFAULT_CARGO_INC_PRUNE_MIN_BYTES
-        || inc_victims.is_empty()
-    {
-        return;
-    }
-    let id = alloc_id();
-    let samples: Vec<String> = inc_victims
-        .iter()
-        .take(3)
-        .map(|p| p.display().to_string())
-        .collect();
-    sidecar.insert(
-        id.clone(),
-        inc_victims
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect(),
-    );
-    candidates.push(build_candidate(CandidateSpec {
-        id: id.clone(),
-        category: "IncrementalPrune",
-        title: format!("Rust冗余增量会话裁枝: {label}"),
-        path: bkt,
-        total_bytes_for_display: total_bytes,
-        reclaimable_bytes: inc_recl,
-        safe_auto: !locked,
-        locked,
-        reason: format!(
-            "保留每crate最新增量会话及<{inc_window_h:.0}h活跃分片，安全裁枝 {} 个历史副本",
-            inc_victims.len()
-        ),
-        action_kind: ACTION_KIND_REMOVE_PATHS_SIDECAR,
-        action_meta: json!({
-            "pathCount": inc_victims.len(),
-            "samplePaths": samples,
-            "sidecarRef": format!("autogc-paths.json#{id}"),
-        }),
-    }));
 }
