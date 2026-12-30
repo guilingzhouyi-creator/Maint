@@ -125,14 +125,28 @@ if [ "${PRE_PUSH_FORCE_RUN:-0}" != "1" ] && [ -n "$MAINT_DEV_EXE" ]; then
 fi
 
 REPORT_TMP="$(mktemp 2>/dev/null || printf '%s/.git/pre-push-report.json' "$REPO_ROOT")"
-trap 'rm -f "$REPORT_TMP"' EXIT INT TERM
+SHADOW_EXE=""
+trap 'rm -f "$REPORT_TMP" ${SHADOW_EXE:+"$SHADOW_EXE"}' EXIT INT TERM
+
+# Shadow-copy target/*/maint-dev.exe outside target/ so Windows `cargo nextest`
+# cannot hit `os error 5` trying to overwrite the running hook binary.
+PREFLIGHT_BIN="$MAINT_DEV_EXE"
+if [ -n "$MAINT_DEV_EXE" ]; then
+    SHADOW_EXE="$(mktemp "${TMPDIR:-/tmp}/maint-dev-hook-XXXXXX.exe" 2>/dev/null || true)"
+    if [ -n "$SHADOW_EXE" ] && cp -f "$MAINT_DEV_EXE" "$SHADOW_EXE" 2>/dev/null; then
+        chmod +x "$SHADOW_EXE" 2>/dev/null || true
+        PREFLIGHT_BIN="$SHADOW_EXE"
+    else
+        SHADOW_EXE=""
+    fi
+fi
 
 set +e
 # Unset hook-inherited Git repository-location variables so preflight tests cannot leak into the parent repo.
 (
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX GIT_QUARANTINE_PATH
-    if [ -n "$MAINT_DEV_EXE" ]; then
-        "$MAINT_DEV_EXE" $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
+    if [ -n "$PREFLIGHT_BIN" ]; then
+        "$PREFLIGHT_BIN" $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
     else
         cargo run --locked -p maint-dev --bin maint-dev -- $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
     fi

@@ -6,7 +6,8 @@ dir = "target/nextest"
 retries = 0
 status-level = "pass"
 failure-output = "immediate-final"
-slow-timeout = { period = "20s" }
+slow-timeout = { period = "20s", terminate-after = 3 }
+leak-timeout = { period = "10s", result = "fail" }
 
 [profile.ci]
 retries = 0

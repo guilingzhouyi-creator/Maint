@@ -3,6 +3,8 @@ name: Benchmarks
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -34,14 +36,19 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:EVENT_NAME -ne 'pull_request' -or [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
+          if ($env:EVENT_NAME -eq 'pull_request' -and -not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
+            git fetch --no-tags origin $env:BASE_REF
+            $changed = @(git diff --name-only "origin/$($env:BASE_REF)...HEAD" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          } elseif ($env:EVENT_NAME -eq 'push' -and -not [string]::IsNullOrWhiteSpace($env:BEFORE_SHA) -and $env:BEFORE_SHA -notmatch '^0+$') {
+            $changed = @(git diff --name-only "$($env:BEFORE_SHA)..$($env:HEAD_SHA)" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          } else {
             "run_bench=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             exit 0
           }
-          git fetch --no-tags origin $env:BASE_REF
-          $changed = @(git diff --name-only "origin/$($env:BASE_REF)...HEAD" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
           if ($LASTEXITCODE -ne 0 -or $changed.Count -eq 0) {
             "run_bench=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             exit 0
