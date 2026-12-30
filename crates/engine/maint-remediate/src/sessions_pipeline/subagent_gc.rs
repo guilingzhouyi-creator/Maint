@@ -167,13 +167,22 @@ pub fn execute_subagent_gc_items(
         }
     }
 
-    let (q_cnt, q_mb, mut exec_items, receipt_path) = quarantine_selected_items(
+    let out_q = quarantine_selected_items(
         out_dir,
         main_dir,
         "subagent-gc-",
         Some(policy),
         &to_quarantine,
     );
+    let (q_cnt, q_mb, mut exec_items, receipt_path) = (
+        out_q.executed_count,
+        out_q.executed_mb,
+        out_q.executed_items,
+        out_q.receipt_path,
+    );
+    if let Some(msg) = super::quarantine::format_skipped_summary(&out_q.skipped_by_reason) {
+        warnings.push(msg);
+    }
 
     let exec_paths: FastHashSet<&str> = exec_items.iter().map(|e| e.path.as_str()).collect();
     let mut reclaimed_pairs: Vec<(String, String)> = Vec::new();

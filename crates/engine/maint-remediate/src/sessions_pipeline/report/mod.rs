@@ -42,6 +42,8 @@ pub(in crate::sessions_pipeline) struct ReportBuildInput<'a> {
     pub reclaim_executed_count: usize,
     pub reclaim_executed_mb: f64,
     pub reclaim_executed_items: Vec<super::UnifiedReclaimExecItem>,
+    pub skipped_by_reason: std::collections::BTreeMap<String, usize>,
+    pub warnings: Vec<String>,
     pub fts_indexed_count: usize,
     pub fts_backfilled_count: usize,
     pub fts_total_count: usize,
@@ -309,6 +311,8 @@ pub(in crate::sessions_pipeline) fn build_unified_reports_and_summary(
         },
         "subagentSummary": subagent_summary_json,
         "reclaimCandidates": inp.reclaim_candidates,
+        "skippedByReason": inp.skipped_by_reason,
+        "warnings": inp.warnings,
         "topWorkspaces": top_ws,
     });
 
@@ -346,6 +350,7 @@ pub(in crate::sessions_pipeline) fn build_unified_reports_and_summary(
     let ta = &inp.tok_res.report.all_time;
     Ok(UnifiedCliSummary {
         ok: true,
+        schema_version: super::DISTILL_SUMMARY_SCHEMA_V1.to_owned(),
         mode: inp.mode.to_owned(),
         agents_detected: inp.agent_stats.len(),
         sessions_total: tot_sess,
@@ -376,5 +381,7 @@ pub(in crate::sessions_pipeline) fn build_unified_reports_and_summary(
         fts_backfilled_count: inp.fts_backfilled_count,
         fts_total_count: inp.fts_total_count,
         ir_exported_count: inp.ir_exported_count,
+        skipped_by_reason: inp.skipped_by_reason,
+        warnings: inp.warnings,
     })
 }

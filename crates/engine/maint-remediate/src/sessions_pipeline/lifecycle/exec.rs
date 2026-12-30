@@ -28,6 +28,7 @@ pub(super) fn skipped_lifecycle_report(
 ) -> SessionLifecycleReport {
     SessionLifecycleReport {
         ok: true,
+        schema_version: crate::sessions_pipeline::DISTILL_SUMMARY_SCHEMA_V1.to_owned(),
         dry_run,
         persisted: false,
         skipped: true,
@@ -35,11 +36,15 @@ pub(super) fn skipped_lifecycle_report(
         status: status.to_owned(),
         mode: mode.to_owned(),
         preset,
+        agents_detected: 0,
         sessions_total: 0,
         distilled_total: 0,
         newly_distilled: 0,
         fts_backfilled_count: 0,
         fts_total_count: 0,
+        reclaim_executed_count: 0,
+        reclaim_executed_mb: 0.0,
+        skipped_by_reason: BTreeMap::new(),
         l1_candidate_files: 0,
         l1_compressed_files: 0,
         l1_saved_mb: 0.0,
@@ -64,6 +69,93 @@ pub(super) fn skipped_lifecycle_report(
         preview_subagent_items: Vec::new(),
         executed_items: Vec::new(),
         warnings: Vec::new(),
+    }
+}
+
+pub(super) struct DryRunReportInput<'a> {
+    pub opts: &'a SessionLifecycleOpts<'a>,
+    pub summary: &'a crate::sessions_pipeline::UnifiedCliSummary,
+    pub eff_mode: &'a str,
+    pub preset: String,
+    pub eff_sg_mode: &'a str,
+    pub want_l1: bool,
+    pub l1_candidate_files: usize,
+    pub want_bridge: bool,
+    pub preview_l2: Vec<ReclaimCandidateItem>,
+    pub preview_l4: Vec<ReclaimCandidateItem>,
+    pub preview_subagent: Vec<ReclaimCandidateItem>,
+    pub warnings: Vec<String>,
+}
+
+pub(super) fn build_dry_run_lifecycle_report(inp: DryRunReportInput<'_>) -> SessionLifecycleReport {
+    let DryRunReportInput {
+        opts,
+        summary,
+        eff_mode,
+        preset,
+        eff_sg_mode,
+        want_l1,
+        l1_candidate_files,
+        want_bridge,
+        preview_l2,
+        preview_l4,
+        preview_subagent,
+        warnings,
+    } = inp;
+    let l2_mb = round_n(preview_l2.iter().map(|i| i.mb).sum::<f64>(), 2);
+    let l4_mb = round_n(preview_l4.iter().map(|i| i.mb).sum::<f64>(), 2);
+    let sub_mb = round_n(preview_subagent.iter().map(|i| i.mb).sum::<f64>(), 2);
+    SessionLifecycleReport {
+        ok: true,
+        schema_version: crate::sessions_pipeline::DISTILL_SUMMARY_SCHEMA_V1.to_owned(),
+        dry_run: true,
+        persisted: false,
+        skipped: false,
+        skipped_reason: None,
+        status: "DRY_RUN".to_owned(),
+        mode: eff_mode.to_owned(),
+        preset,
+        agents_detected: summary.agents_detected,
+        sessions_total: summary.sessions_total,
+        distilled_total: summary.distilled_total,
+        newly_distilled: summary.newly_distilled,
+        fts_backfilled_count: summary.fts_backfilled_count,
+        fts_total_count: summary.fts_total_count,
+        reclaim_executed_count: 0,
+        reclaim_executed_mb: 0.0,
+        skipped_by_reason: summary.skipped_by_reason.clone(),
+        l1_candidate_files: if want_l1 { l1_candidate_files } else { 0 },
+        l1_compressed_files: 0,
+        l1_saved_mb: if want_l1 {
+            summary.lzx_est_saved_mb
+        } else {
+            0.0
+        },
+        l2_candidate_count: preview_l2.len(),
+        l2_candidate_mb: l2_mb,
+        l2_reclaimed_count: 0,
+        l2_reclaimed_mb: 0.0,
+        l4_candidate_count: preview_l4.len(),
+        l4_candidate_mb: l4_mb,
+        l4_sealed_count: 0,
+        l4_saved_mb: 0.0,
+        subagent_gc_mode: eff_sg_mode.to_owned(),
+        subagent_candidate_count: preview_subagent.len(),
+        subagent_candidate_mb: sub_mb,
+        subagent_reclaimed_count: 0,
+        subagent_reclaimed_mb: 0.0,
+        memory_bridge_synced: false,
+        memory_bridge_status: if want_bridge && opts.policy.memory_bridge_active() {
+            "WOULD_SYNC".to_owned()
+        } else {
+            "SKIPPED".to_owned()
+        },
+        rollback_receipt: None,
+        preview_l2_items: preview_l2,
+        preview_l4_items: preview_l4,
+        preview_subagent_items: preview_subagent,
+        executed_items: Vec::new(),
+        warnings,
     }
 }
 
