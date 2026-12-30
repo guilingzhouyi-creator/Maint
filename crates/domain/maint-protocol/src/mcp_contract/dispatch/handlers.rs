@@ -22,18 +22,16 @@ fn paginated_list_response(
 ) -> Value {
     match paginate_mcp_array(items, cursor, page_size) {
         Ok((page, next_cursor)) => {
-            let mut out = json!({
-                key: page,
-                "_meta": {
-                    "ttlMs": MCP_CATALOG_TTL_MS,
-                    "cacheScope": cache_scope
-                }
-            });
-            if let Some(nc) = next_cursor
-                && let Some(m) = out.as_object_mut()
-            {
-                m.insert("nextCursor".to_owned(), Value::String(nc));
+            let mut meta = serde_json::Map::with_capacity(2);
+            meta.insert("ttlMs".into(), Value::from(MCP_CATALOG_TTL_MS));
+            meta.insert("cacheScope".into(), Value::from(cache_scope));
+            let mut fields = serde_json::Map::with_capacity(2 + usize::from(next_cursor.is_some()));
+            fields.insert(key.into(), page);
+            fields.insert("_meta".into(), Value::Object(meta));
+            if let Some(cursor) = next_cursor {
+                fields.insert("nextCursor".into(), Value::String(cursor));
             }
+            let out = Value::Object(fields);
             rpc_ok(id, out)
         }
         Err(msg) => build_rpc_protocol_err(id, -32602, &msg, ctx),

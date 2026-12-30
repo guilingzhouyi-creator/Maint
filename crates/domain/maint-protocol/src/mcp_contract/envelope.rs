@@ -146,7 +146,10 @@ pub fn paginate_mcp_array(
     let end = offset.saturating_add(eff_page).min(vec.len());
     let next =
         (end < vec.len()).then(|| format!("{}{end}", crate::strings::MCP_CURSOR_OFFSET_PREFIX));
-    Ok((Value::Array(vec[offset..end].to_vec()), next))
+    Ok((
+        Value::Array(vec.into_iter().skip(offset).take(end - offset).collect()),
+        next,
+    ))
 }
 
 pub use super::discovery::{filter_mcp_tools, filter_mcp_tools_ref};

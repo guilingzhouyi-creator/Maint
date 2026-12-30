@@ -9,6 +9,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - Added bounded read-only MCP workflows, scoped probe discovery, replayable task frames and revision-checked digest cadence control.
+- MCP pagination now transfers owned JSON values into response envelopes without copying nested payloads.
 - Added read-only `maint_observe(action=collect)` with action-scoped discovery, asynchronous tasks, per-probe status and exact physical memory byte counters.
 - Agents can read lossless timed network counters at `GET /v1/network/traffic/sample`, preview sampling policy changes and monitor probe failures. Central logs retain sub-millisecond event time. Invalid or overflowing live network totals return 503.
 

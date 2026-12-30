@@ -47,7 +47,11 @@ pub fn filter_mcp_tools_ref(
     let mut out = Vec::with_capacity(if cluster.is_some() { 1 } else { items.len() });
     for item in items {
         if let Some(target_cluster) = cluster
-            && item.pointer("/_meta/cluster").and_then(Value::as_str) != Some(target_cluster)
+            && item
+                .get("_meta")
+                .and_then(|meta| meta.get("cluster"))
+                .and_then(Value::as_str)
+                != Some(target_cluster)
         {
             continue;
         }
@@ -86,7 +90,11 @@ pub fn filter_mcp_tools(
     let mut out = Vec::with_capacity(if cluster.is_some() { 1 } else { items.len() });
     for mut item in items {
         if let Some(target_cluster) = cluster
-            && item.pointer("/_meta/cluster").and_then(Value::as_str) != Some(target_cluster)
+            && item
+                .get("_meta")
+                .and_then(|meta| meta.get("cluster"))
+                .and_then(Value::as_str)
+                != Some(target_cluster)
         {
             continue;
         }

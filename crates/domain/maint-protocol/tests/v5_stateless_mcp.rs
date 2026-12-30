@@ -750,3 +750,31 @@ fn limited_string_writer_buffers_bytes_and_validates_utf8_once() {
     assert!(raw.write_all(&[0x98, 0x80]).is_ok());
     assert_eq!(raw.into_string(), "😀");
 }
+
+#[test]
+fn owned_pages_preserve_nested_values_and_string_storage() {
+    let large = "采样".repeat(2048);
+    let page = json!([null, {"payload":large,"bytes":u64::MAX}, false]);
+    let original = page[1]["payload"].as_str().map(str::as_ptr);
+    assert!(original.is_some());
+    let (_, next) = maint_protocol::paginate_mcp_array(page.clone(), None, 1).unwrap_or_default();
+    assert!(next.is_some());
+    let (items, more) =
+        maint_protocol::paginate_mcp_array(page, next.as_deref(), 1).unwrap_or_default();
+    assert!(more.is_some());
+    let response = maint_core::json_val::rpc_ok(json!("id-中文"), items);
+    assert_eq!(
+        response["result"][0]["payload"].as_str().map(str::as_ptr),
+        original
+    );
+    assert_eq!(
+        response,
+        json!({"jsonrpc":"2.0","id":"id-中文","result":[{"payload":large,"bytes":u64::MAX}]})
+    );
+    for id in [Value::Null, json!(0), json!(u64::MAX)] {
+        assert_eq!(
+            maint_core::json_val::rpc_ok(id.clone(), Value::Null),
+            json!({"jsonrpc":"2.0","id":id,"result":null})
+        );
+    }
+}
