@@ -28,6 +28,9 @@ pub struct SessionGovernanceCfg {
     pub capsule_max_chars: usize,
     pub parse_cache_max_entries: usize,
     pub reclaim_quarantine_ttl_days: u32,
+    /// Opt-in allowlist of orphan sidecar rule IDs permitted for reversible quarantine inside
+    /// `protected_prefixes` (empty by default). Only `session.orphan_wal` is accepted.
+    pub protected_prefix_orphan_rules: Vec<String>,
     pub ledger_retain_days: u32,
     pub noise_keywords: Vec<String>,
     pub boilerplate_patterns: Vec<String>,
@@ -49,6 +52,7 @@ impl Default for SessionGovernanceCfg {
             capsule_max_chars: 24_000,
             parse_cache_max_entries: 16_384,
             reclaim_quarantine_ttl_days: 14,
+            protected_prefix_orphan_rules: Vec::new(),
             ledger_retain_days: 30,
             noise_keywords: cat.default_noise_keywords.clone(),
             boilerplate_patterns: cat.default_boilerplate_markers.clone(),
@@ -207,6 +211,15 @@ impl SessionGovernanceCfg {
                         "extra_reclaim_rules in adapter_overrides.{ad_id} requires non-empty id and rel_globs"
                     )));
                 }
+            }
+        }
+        for raw_rule in &self.protected_prefix_orphan_rules {
+            let trimmed = raw_rule.trim();
+            if trimmed != crate::config::catalog::RULE_SESSION_ORPHAN_WAL {
+                return Err(MaintError::InvalidConfig(format!(
+                    "invalid session_governance.protected_prefix_orphan_rules entry `{trimmed}` (only `{}` is permitted)",
+                    crate::config::catalog::RULE_SESSION_ORPHAN_WAL
+                )));
             }
         }
         Ok(())

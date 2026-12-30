@@ -1,7 +1,8 @@
 use super::UnifiedReclaimExecItem;
 use super::adapters::ReclaimCandidateItem;
-use maint_core::config::catalog::ACTION_KIND_QUARANTINE_CLEAN;
+use maint_core::config::catalog::{ACTION_KIND_QUARANTINE_CLEAN, RULE_SESSION_ORPHAN_WAL};
 use maint_core::config::{OutPaths, Policy};
+use maint_core::logging::{LogLevel, MaintEvent, write_maint_event};
 use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
 use std::collections::BTreeMap;
@@ -85,6 +86,54 @@ pub(super) fn matches_session_filters(
     true
 }
 
+/// Verify `src` is a regular, non-symlink SQLite `-wal`/`-shm` sidecar whose parent DB is confirmed absent.
+#[must_use]
+pub fn is_verified_orphan_wal_sidecar(src: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let suffix_len = if lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".sqlite-wal")
+        || lower.ends_with(".sqlite-shm")
+        || lower.ends_with(".sqlite3-wal")
+        || lower.ends_with(".sqlite3-shm")
+    {
+        4
+    } else {
+        return false;
+    };
+    let parent_name = &name[..name.len() - suffix_len];
+    let parent_db = src.with_file_name(parent_name);
+    matches!(parent_db.try_exists(), Ok(false))
+}
+
+/// Narrow opt-in check allowing reversible quarantine of verified orphan SQLite WAL/SHM sidecars
+/// inside `protected_prefixes` when `session_governance.protected_prefix_orphan_rules` includes
+/// `session.orphan_wal`.
+#[must_use]
+pub fn allows_protected_orphan_wal_quarantine(policy: &Policy, rule_id: &str, src: &Path) -> bool {
+    if rule_id != RULE_SESSION_ORPHAN_WAL {
+        return false;
+    }
+    let opted_in = policy
+        .session_governance
+        .protected_prefix_orphan_rules
+        .iter()
+        .any(|r| r.trim() == RULE_SESSION_ORPHAN_WAL);
+    if !opted_in {
+        return false;
+    }
+    is_verified_orphan_wal_sidecar(src) && !maint_win32::is_file_locked(src)
+}
+
 pub(super) fn quarantine_selected_items(
     out_dir: &Path,
     main_dir: Option<&Path>,
@@ -121,11 +170,16 @@ pub(super) fn quarantine_selected_items(
             bump_skip(&mut skipped_by_reason, "missing_source");
             continue;
         }
+        let mut opt_in_orphan_bypass = false;
         if let Some(pol) = policy
             && pol.ensure_safe_to_delete_tree(src).is_err()
         {
-            bump_skip(&mut skipped_by_reason, "protected_prefix");
-            continue;
+            if allows_protected_orphan_wal_quarantine(pol, &item.rule_id, src) {
+                opt_in_orphan_bypass = true;
+            } else {
+                bump_skip(&mut skipped_by_reason, "protected_prefix");
+                continue;
+            }
         }
         if src.is_file() && maint_win32::is_file_locked(src) {
             bump_skip(&mut skipped_by_reason, "file_locked");
@@ -158,13 +212,42 @@ pub(super) fn quarantine_selected_items(
                 action_kind: item.action_kind.clone(),
                 archive_id: String::new(),
             });
-            receipt_items.push(serde_json::json!({
+            let mut r_item = serde_json::json!({
                 "stepId": format!("R{idx:03}"),
                 "itemKind": "quarantine",
                 "originalPath": item.path,
                 "quarantinedPath": dst.display().to_string(),
                 "actionKind": ACTION_KIND_QUARANTINE_CLEAN,
-            }));
+            });
+            if opt_in_orphan_bypass {
+                if let Some(obj) = r_item.as_object_mut() {
+                    obj.insert(
+                        "orphanWalOptInBypass".to_owned(),
+                        serde_json::Value::Bool(true),
+                    );
+                    obj.insert(
+                        "ruleId".to_owned(),
+                        serde_json::Value::String(item.rule_id.clone()),
+                    );
+                }
+                if let Some(md) = main_dir {
+                    let msg = format!(
+                        "opt-in quarantine bypassed protected_prefixes for verified orphan sidecar: {}",
+                        item.path
+                    );
+                    let _ = write_maint_event(MaintEvent {
+                        out_dir: Some(out_dir),
+                        main_dir: md,
+                        component: "sessions_pipeline",
+                        event: "orphan_wal_opt_in_quarantined",
+                        message: &msg,
+                        level: LogLevel::Info,
+                        op_id: &run_id,
+                        data: None,
+                    });
+                }
+            }
+            receipt_items.push(r_item);
         } else {
             bump_skip(&mut skipped_by_reason, "fs_error");
         }
