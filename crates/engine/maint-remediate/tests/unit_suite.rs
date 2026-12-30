@@ -2764,10 +2764,55 @@ mod sessions_pipeline {
             backfill_fts_limit: None,
         })
         .ok();
-        assert!(
-            dry.as_ref()
-                .is_some_and(|r| r.dry_run && r.status == "DRY_RUN")
+        assert!(dry.as_ref().is_some_and(|r| {
+            r.dry_run
+                && r.status == "DRY_RUN"
+                && r.schema_version == "maint.distill.v1"
+                && r.reclaim_executed_count == 0
+        }));
+        // Zero-adapter guard: preserve existing non-empty sessions-index.jsonl and emit warning.
+        let idx_p = maint_core::config::OutPaths::new(&out_dir).sessions_index();
+        if let Some(parent) = idx_p.parent() {
+            assert!(std::fs::create_dir_all(parent).is_ok());
+        }
+        assert!(std::fs::write(&idx_p, b"{\"sessionId\":\"keep-me\"}\n").is_ok());
+        let empty_pol = Policy {
+            session_governance: maint_core::config::SessionGovernanceCfg {
+                adapter_discovery_mode: "explicit_only".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let zero_rep = maint_remediate::sessions_pipeline::run_unified_pipeline(
+            &maint_remediate::sessions_pipeline::UnifiedPipelineOpts {
+                mode: "audit",
+                home: &user_home,
+                out_dir: &out_dir,
+                policy_cfg: &empty_pol.agent_storage_governance,
+                main_dir: Some(&main_dir),
+                policy: Some(&empty_pol),
+                skip_gateway: true,
+                usage_csv_file: None,
+                full_ledger_sync: false,
+            },
         );
+        assert!(zero_rep.is_ok(), "zero-adapter audit failed: {zero_rep:?}");
+        if let Ok(rep) = zero_rep {
+            assert_eq!(rep.schema_version, "maint.distill.v1");
+            assert_eq!(rep.agents_detected, 0);
+            assert!(
+                rep.warnings
+                    .iter()
+                    .any(|w| w.contains("no agent adapters configured"))
+            );
+            assert!(
+                rep.warnings
+                    .iter()
+                    .any(|w| w.contains("preserved existing non-empty"))
+            );
+        }
+        let kept = std::fs::read_to_string(&idx_p).unwrap_or_default();
+        assert!(kept.contains("keep-me"));
     }
 
     #[test]

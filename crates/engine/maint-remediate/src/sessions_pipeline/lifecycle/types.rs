@@ -31,6 +31,7 @@ pub struct SessionLifecycleOpts<'a> {
 #[serde(rename_all = "camelCase")]
 pub struct SessionLifecycleReport {
     pub ok: bool,
+    pub schema_version: String,
     pub dry_run: bool,
     pub persisted: bool,
     pub skipped: bool,
@@ -39,11 +40,15 @@ pub struct SessionLifecycleReport {
     pub status: String,
     pub mode: String,
     pub preset: String,
+    pub agents_detected: usize,
     pub sessions_total: usize,
     pub distilled_total: usize,
     pub newly_distilled: usize,
     pub fts_backfilled_count: usize,
     pub fts_total_count: usize,
+    pub reclaim_executed_count: usize,
+    pub reclaim_executed_mb: f64,
+    pub skipped_by_reason: std::collections::BTreeMap<String, usize>,
     pub l1_candidate_files: usize,
     pub l1_compressed_files: u64,
     pub l1_saved_mb: f64,

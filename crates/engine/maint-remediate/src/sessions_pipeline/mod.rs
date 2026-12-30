@@ -16,7 +16,7 @@ use adapters::{
     load_gateway_tracking, scan_agent_archive_dirs,
 };
 use backfill::{build_session_rollup_inputs, probe_wof_and_sync_catalog};
-use quarantine::quarantine_safe_reclaim_candidates;
+use quarantine::{format_skipped_summary, quarantine_safe_reclaim_candidates};
 use report::{ReportBuildInput, build_unified_reports_and_summary};
 
 use maint_core::FastHashMap;
@@ -58,9 +58,13 @@ pub struct UnifiedPipelineOpts<'a> {
     pub full_ledger_sync: bool,
 }
 
+pub const DISTILL_SUMMARY_SCHEMA_V1: &str = "maint.distill.v1";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UnifiedCliSummary {
     pub ok: bool,
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: String,
     pub mode: String,
     #[serde(rename = "agentsDetected")]
     pub agents_detected: usize,
@@ -124,6 +128,10 @@ pub struct UnifiedCliSummary {
     pub fts_total_count: usize,
     #[serde(rename = "irExportedCount")]
     pub ir_exported_count: usize,
+    #[serde(rename = "skippedByReason", default)]
+    pub skipped_by_reason: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Unified multi-agent session governance, V3 distillation, SQLite token ledger & report generator.
@@ -317,8 +325,25 @@ pub(crate) fn run_unified_pipeline_with_backfill(
         &db_cache,
         parse_cache_cap,
     );
+    let mut warnings: Vec<String> = Vec::new();
+    if adapters.is_empty() {
+        warnings.push(
+            "no agent adapters configured (agentsDetected=0); configure catalog-overrides.local.json via examples/presets/ or `maint config set --target catalog_overrides --pointer /agentCatalog ...`"
+                .to_owned(),
+        );
+    }
     let idx_path = OutPaths::new(opts.out_dir).sessions_index();
-    let _ = maint_core::RollingStore::new(&idx_path, 4000).write_capped(&all_rows)?;
+    let preserve_existing_idx = adapters.is_empty()
+        && all_rows.is_empty()
+        && std::fs::metadata(&idx_path).is_ok_and(|m| m.len() > 0);
+    if preserve_existing_idx {
+        warnings.push(format!(
+            "preserved existing non-empty {} because agentsDetected=0",
+            idx_path.display()
+        ));
+    } else {
+        let _ = maint_core::RollingStore::new(&idx_path, 4000).write_capped(&all_rows)?;
+    }
 
     let ra_cands = scan_agent_archive_dirs(
         &adapters,
@@ -357,9 +382,9 @@ pub(crate) fn run_unified_pipeline_with_backfill(
         &agent_stats,
         &ra_cands,
     );
-    let (reclaim_executed_count, reclaim_executed_mb, reclaim_executed_items, _) =
+    let (reclaim_executed_count, reclaim_executed_mb, reclaim_executed_items, skipped_by_reason) =
         if opts.mode == "clean" {
-            quarantine_safe_reclaim_candidates(
+            let out_q = quarantine_safe_reclaim_candidates(
                 opts.out_dir,
                 opts.main_dir,
                 opts.policy,
@@ -367,9 +392,18 @@ pub(crate) fn run_unified_pipeline_with_backfill(
                 target_agents,
                 include_rules,
                 exclude_rules,
+            );
+            if let Some(msg) = format_skipped_summary(&out_q.skipped_by_reason) {
+                warnings.push(msg);
+            }
+            (
+                out_q.executed_count,
+                out_q.executed_mb,
+                out_q.executed_items,
+                out_q.skipped_by_reason,
             )
         } else {
-            (0, 0.0, Vec::new(), None)
+            (0, 0.0, Vec::new(), std::collections::BTreeMap::new())
         };
 
     build_unified_reports_and_summary(ReportBuildInput {
@@ -389,6 +423,8 @@ pub(crate) fn run_unified_pipeline_with_backfill(
         reclaim_executed_count,
         reclaim_executed_mb,
         reclaim_executed_items,
+        skipped_by_reason,
+        warnings,
         fts_indexed_count: cat_sync.fts_indexed_count,
         fts_backfilled_count: cat_sync.fts_backfilled_count,
         fts_total_count: cat_sync.fts_total_count,

@@ -4,7 +4,32 @@ use maint_core::config::catalog::ACTION_KIND_QUARANTINE_CLEAN;
 use maint_core::config::{OutPaths, Policy};
 use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+pub(super) struct QuarantineOutcome {
+    pub executed_count: usize,
+    pub executed_mb: f64,
+    pub executed_items: Vec<UnifiedReclaimExecItem>,
+    pub receipt_path: Option<PathBuf>,
+    pub skipped_by_reason: BTreeMap<String, usize>,
+}
+
+fn bump_skip(map: &mut BTreeMap<String, usize>, reason: &str) {
+    *map.entry(reason.to_owned()).or_insert(0) += 1;
+}
+
+pub(super) fn format_skipped_summary(skipped: &BTreeMap<String, usize>) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let total: usize = skipped.values().sum();
+    let parts: Vec<String> = skipped.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    Some(format!(
+        "skipped {total} reclaim candidate(s): {}",
+        parts.join(", ")
+    ))
+}
 
 fn purge_expired_session_quarantines(q_base: &Path, ttl_days: u32) {
     let keep_secs = u64::from(ttl_days.max(1)) * 86_400;
@@ -66,9 +91,16 @@ pub(super) fn quarantine_selected_items(
     run_prefix: &str,
     policy: Option<&Policy>,
     selected: &[&ReclaimCandidateItem],
-) -> (usize, f64, Vec<UnifiedReclaimExecItem>, Option<PathBuf>) {
+) -> QuarantineOutcome {
+    let mut skipped_by_reason = BTreeMap::new();
     if selected.is_empty() {
-        return (0, 0.0, Vec::new(), None);
+        return QuarantineOutcome {
+            executed_count: 0,
+            executed_mb: 0.0,
+            executed_items: Vec::new(),
+            receipt_path: None,
+            skipped_by_reason,
+        };
     }
     let q_base = OutPaths::new(out_dir).quarantine_dir();
     if let Some(pol) = policy {
@@ -86,20 +118,24 @@ pub(super) fn quarantine_selected_items(
     for (idx, item) in selected.iter().enumerate() {
         let src = Path::new(&item.path);
         if !src.exists() {
+            bump_skip(&mut skipped_by_reason, "missing_source");
             continue;
         }
         if let Some(pol) = policy
             && pol.ensure_safe_to_delete_tree(src).is_err()
         {
+            bump_skip(&mut skipped_by_reason, "protected_prefix");
             continue;
         }
         if src.is_file() && maint_win32::is_file_locked(src) {
+            bump_skip(&mut skipped_by_reason, "file_locked");
             continue;
         }
         let q_sub = q_root.join("items").join(format!("R{idx:03}"));
         if let Some(parent) = q_sub.parent()
             && std::fs::create_dir_all(parent).is_err()
         {
+            bump_skip(&mut skipped_by_reason, "fs_error");
             continue;
         }
         let leaf_name = src
@@ -108,6 +144,7 @@ pub(super) fn quarantine_selected_items(
             .unwrap_or_else(|| format!("item_{idx}"));
         let dst = q_sub.join(leaf_name);
         if std::fs::create_dir_all(&q_sub).is_err() {
+            bump_skip(&mut skipped_by_reason, "fs_error");
             continue;
         }
         if maint_win32::move_cross_volume_safe(src, &dst, true).is_ok() {
@@ -128,6 +165,8 @@ pub(super) fn quarantine_selected_items(
                 "quarantinedPath": dst.display().to_string(),
                 "actionKind": ACTION_KIND_QUARANTINE_CLEAN,
             }));
+        } else {
+            bump_skip(&mut skipped_by_reason, "fs_error");
         }
     }
     let receipt_path = if !receipt_items.is_empty() {
@@ -153,12 +192,13 @@ pub(super) fn quarantine_selected_items(
     } else {
         None
     };
-    (
-        count,
-        round_n(bytes as f64 / 1_048_576.0, 2),
-        exec_items,
+    QuarantineOutcome {
+        executed_count: count,
+        executed_mb: round_n(bytes as f64 / 1_048_576.0, 2),
+        executed_items: exec_items,
         receipt_path,
-    )
+        skipped_by_reason,
+    }
 }
 
 pub(super) fn quarantine_safe_reclaim_candidates(
@@ -169,21 +209,36 @@ pub(super) fn quarantine_safe_reclaim_candidates(
     target_agents: &[String],
     include_rules: &[String],
     exclude_rules: &[String],
-) -> (usize, f64, Vec<UnifiedReclaimExecItem>, Option<PathBuf>) {
-    let selected: Vec<&ReclaimCandidateItem> = candidates
-        .iter()
-        .filter(|item| {
-            item.safe_auto
-                && item.action_kind == ACTION_KIND_QUARANTINE_CLEAN
-                && (!item.require_distilled || item.distilled_verified)
-                && matches_session_filters(
-                    &item.agent,
-                    &item.rule_id,
-                    target_agents,
-                    include_rules,
-                    exclude_rules,
-                )
-        })
-        .collect();
-    quarantine_selected_items(out_dir, main_dir, "session-clean-", policy, &selected)
+) -> QuarantineOutcome {
+    let mut filter_skips = BTreeMap::new();
+    let mut selected: Vec<&ReclaimCandidateItem> = Vec::new();
+    for item in candidates {
+        if !matches_session_filters(
+            &item.agent,
+            &item.rule_id,
+            target_agents,
+            include_rules,
+            exclude_rules,
+        ) {
+            continue;
+        }
+        if !item.safe_auto {
+            bump_skip(&mut filter_skips, "safe_auto_false");
+            continue;
+        }
+        if item.action_kind != ACTION_KIND_QUARANTINE_CLEAN {
+            bump_skip(&mut filter_skips, "action_not_quarantine");
+            continue;
+        }
+        if item.require_distilled && !item.distilled_verified {
+            bump_skip(&mut filter_skips, "missing_distilled_backup");
+            continue;
+        }
+        selected.push(item);
+    }
+    let mut out = quarantine_selected_items(out_dir, main_dir, "session-clean-", policy, &selected);
+    for (k, v) in filter_skips {
+        *out.skipped_by_reason.entry(k).or_insert(0) += v;
+    }
+    out
 }

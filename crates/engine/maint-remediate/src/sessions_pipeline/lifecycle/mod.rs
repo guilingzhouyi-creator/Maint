@@ -16,8 +16,8 @@ use super::subagent_gc::{
 use super::{UnifiedPipelineOpts, run_unified_pipeline_with_backfill};
 use crate::autogc::executors::{LzxCompactStats, compact_paths_lzx_detailed};
 use exec::{
-    compact_idle_analytics_dbs, execute_l4_seals, filter_effective_lists,
-    record_lifecycle_gc_ledger, skipped_lifecycle_report,
+    DryRunReportInput, build_dry_run_lifecycle_report, compact_idle_analytics_dbs,
+    execute_l4_seals, filter_effective_lists, record_lifecycle_gc_ledger, skipped_lifecycle_report,
 };
 use maint_core::FastHashSet;
 use maint_core::config::OutPaths;
@@ -134,7 +134,7 @@ pub fn run_session_lifecycle_tick(
             opts.backfill_fts_limit,
         )?;
 
-        let mut warnings = Vec::new();
+        let mut warnings = summary.warnings.clone();
         let l1_cap = lc.resolved_l1_compact_max_files_per_run();
         let l1_paths: Vec<String> = summary
             .lzx_pending_paths
@@ -193,56 +193,20 @@ pub fn run_session_lifecycle_tick(
         };
 
         if effective_dry_run {
-            let l2_mb = round_n(preview_l2.iter().map(|i| i.mb).sum::<f64>(), 2);
-            let l4_mb = round_n(preview_l4.iter().map(|i| i.mb).sum::<f64>(), 2);
-            let sub_mb = round_n(preview_subagent.iter().map(|i| i.mb).sum::<f64>(), 2);
-            return Ok(SessionLifecycleReport {
-                ok: true,
-                dry_run: true,
-                persisted: false,
-                skipped: false,
-                skipped_reason: None,
-                status: "DRY_RUN".to_owned(),
-                mode: eff_mode.to_owned(),
+            return Ok(build_dry_run_lifecycle_report(DryRunReportInput {
+                opts,
+                summary: &summary,
+                eff_mode,
                 preset,
-                sessions_total: summary.sessions_total,
-                distilled_total: summary.distilled_total,
-                newly_distilled: summary.newly_distilled,
-                fts_backfilled_count: summary.fts_backfilled_count,
-                fts_total_count: summary.fts_total_count,
-                l1_candidate_files: if want_l1 { l1_paths.len() } else { 0 },
-                l1_compressed_files: 0,
-                l1_saved_mb: if want_l1 {
-                    summary.lzx_est_saved_mb
-                } else {
-                    0.0
-                },
-                l2_candidate_count: preview_l2.len(),
-                l2_candidate_mb: l2_mb,
-                l2_reclaimed_count: 0,
-                l2_reclaimed_mb: 0.0,
-                l4_candidate_count: preview_l4.len(),
-                l4_candidate_mb: l4_mb,
-                l4_sealed_count: 0,
-                l4_saved_mb: 0.0,
-                subagent_gc_mode: eff_sg_mode.to_owned(),
-                subagent_candidate_count: preview_subagent.len(),
-                subagent_candidate_mb: sub_mb,
-                subagent_reclaimed_count: 0,
-                subagent_reclaimed_mb: 0.0,
-                memory_bridge_synced: false,
-                memory_bridge_status: if want_bridge && opts.policy.memory_bridge_active() {
-                    "WOULD_SYNC".to_owned()
-                } else {
-                    "SKIPPED".to_owned()
-                },
-                rollback_receipt: None,
-                preview_l2_items: preview_l2,
-                preview_l4_items: preview_l4,
-                preview_subagent_items: preview_subagent,
-                executed_items: Vec::new(),
+                eff_sg_mode,
+                want_l1,
+                l1_candidate_files: l1_paths.len(),
+                want_bridge,
+                preview_l2,
+                preview_l4,
+                preview_subagent,
                 warnings,
-            });
+            }));
         }
 
         let mut executed_items = summary.reclaim_executed_items.clone();
@@ -399,6 +363,7 @@ pub fn run_session_lifecycle_tick(
 
         Ok(SessionLifecycleReport {
             ok: true,
+            schema_version: super::DISTILL_SUMMARY_SCHEMA_V1.to_owned(),
             dry_run: false,
             persisted: true,
             skipped: false,
@@ -406,11 +371,15 @@ pub fn run_session_lifecycle_tick(
             status: next_state.last_status,
             mode: eff_mode.to_owned(),
             preset,
+            agents_detected: summary.agents_detected,
             sessions_total: summary.sessions_total,
             distilled_total: summary.distilled_total,
             newly_distilled: summary.newly_distilled,
             fts_backfilled_count: summary.fts_backfilled_count,
             fts_total_count: summary.fts_total_count,
+            reclaim_executed_count: summary.reclaim_executed_count + sub_reclaimed_count,
+            reclaim_executed_mb: round_n(summary.reclaim_executed_mb + sub_reclaimed_mb, 2),
+            skipped_by_reason: summary.skipped_by_reason,
             l1_candidate_files: if want_l1 { l1_paths.len() } else { 0 },
             l1_compressed_files: l1_stats.compressed_files,
             l1_saved_mb: eff_l1_saved_mb,
