@@ -557,6 +557,12 @@ try:
         raise SystemExit("FAIL: Mode 15 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
     drain(0.9)
     p_base = screendump("base")
+    for _ in range(10):
+        o0 = (8 * W + 10) * 3
+        if p_base[o0] | p_base[o0 + 1] | p_base[o0 + 2]:
+            break
+        drain(0.35)
+        p_base = screendump("base")
 
     # 0. M8-C analytical AA SVG wallpaper verification on live 1280x720 desktop screendump:
     #    confirm smooth intermediate anti-aliased luma steps across curved silk-arc fold seams
@@ -852,6 +858,12 @@ try:
     drain(1.0)
     p_desk = screendump("desk_1080p")
     non_black = sum(1 for i in range(0, len(p_desk), 48) if p_desk[i] | p_desk[i+1] | p_desk[i+2])
+    for _ in range(12):
+        if non_black >= 30_000:
+            break
+        drain(0.45)
+        p_desk = screendump("desk_1080p")
+        non_black = sum(1 for i in range(0, len(p_desk), 48) if p_desk[i] | p_desk[i+1] | p_desk[i+2])
     if non_black < 30_000:
         raise SystemExit(f"FAIL: Mode 16A virtio-vga 1920x1080 desktop mostly black (samples={non_black})")
 
@@ -863,19 +875,25 @@ try:
         if cyc == 1:
             ser.sendall(b"svc.list\n")
             drain(0.85)
-            p_term = screendump("term_1080p")
-            # Sample windowed terminal text interior for smooth A8 AA intermediate luma pixels.
             diff_term = 0
-            for sy in range(180, 760, 2):
-                row = sy * W * 3
-                for sx in range(320, 1500, 2):
-                    o = row + sx * 3
-                    r, g, b = p_term[o], p_term[o+1], p_term[o+2]
-                    if (r, g, b) != (p_desk[o], p_desk[o+1], p_desk[o+2]):
-                        diff_term += 1
-                    lum = (r * 213 + g * 715 + b * 72) // 1000
-                    if 48 <= lum <= 185 and (abs(r - 0x1E) > 8 or abs(g - 0x1E) > 8 or abs(b - 0x2E) > 8):
-                        aa_mid_px += 1
+            for _ in range(8):
+                p_term = screendump("term_1080p")
+                diff_term = 0
+                aa_mid_px = 0
+                # Sample windowed terminal text interior for smooth A8 AA intermediate luma pixels.
+                for sy in range(180, 760, 2):
+                    row = sy * W * 3
+                    for sx in range(320, 1500, 2):
+                        o = row + sx * 3
+                        r, g, b = p_term[o], p_term[o+1], p_term[o+2]
+                        if (r, g, b) != (p_desk[o], p_desk[o+1], p_desk[o+2]):
+                            diff_term += 1
+                        lum = (r * 213 + g * 715 + b * 72) // 1000
+                        if 48 <= lum <= 185 and (abs(r - 0x1E) > 8 or abs(g - 0x1E) > 8 or abs(b - 0x2E) > 8):
+                            aa_mid_px += 1
+                if diff_term >= 10_000 and aa_mid_px >= 40:
+                    break
+                drain(0.45)
             if diff_term < 10_000:
                 raise SystemExit(f"FAIL: Mode 16A Terminal did not render visibly on virtio-vga 1080p (diff={diff_term})")
             if aa_mid_px < 40:
@@ -1055,16 +1073,27 @@ try:
     drain(1.4)
     p_desk = screendump("desk_1600p")
     non_black = sum(1 for i in range(0, len(p_desk), 96) if p_desk[i] | p_desk[i+1] | p_desk[i+2])
+    for _ in range(12):
+        if non_black >= 30_000:
+            break
+        drain(0.5)
+        p_desk = screendump("desk_1600p")
+        non_black = sum(1 for i in range(0, len(p_desk), 96) if p_desk[i] | p_desk[i+1] | p_desk[i+2])
     if non_black < 30_000:
         raise SystemExit(f"FAIL: Mode 16B 2560x1600 GOP ShadowScanout desktop mostly black (samples={non_black})")
 
     send_keys(["meta_l", "x"], wait=0.5)
     send_keys(["i"], wait=1.4)
-    p_term = screendump("term_1600p")
-    diff_px = sum(
-        1 for i in range(0, len(p_desk), 48)
-        if p_desk[i:i+3] != p_term[i:i+3]
-    )
+    diff_px = 0
+    for _ in range(8):
+        p_term = screendump("term_1600p")
+        diff_px = sum(
+            1 for i in range(0, len(p_desk), 48)
+            if p_desk[i:i+3] != p_term[i:i+3]
+        )
+        if diff_px >= 1_500:
+            break
+        drain(0.5)
     if diff_px < 1_500:
         raise SystemExit(f"FAIL: Mode 16B 2560x1600 windowed Terminal did not paint over GOP ShadowScanout (diff={diff_px})")
 
@@ -1487,7 +1516,18 @@ try:
     if not wait_for("OS_KERNEL_INTERACTIVE_READY", 15.0):
         raise SystemExit("FAIL: Mode 7 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
     drain(0.8)
-    mon_cmd(f"screendump {ppm_desk}", 0.4)
+    # Wait up to 5.4s for initial 1920x1080 TCG atomic ShadowScanout paint to land before snapshotting baseline.
+    for _ in range(12):
+        mon_cmd(f"screendump {ppm_desk}", 0.45)
+        with open(ppm_desk, "rb") as _fd_init:
+            _di = _fd_init.read()
+        _hi = _di.find(b"\n255\n") + 5
+        if _hi >= 5 and len(_di) >= _hi + 1920 * 1080 * 3:
+            _o8 = _hi + (8 * 1920 + 10) * 3
+            _ob = _hi + (1058 * 1920 + 1010) * 3
+            if (_di[_o8] | _di[_o8 + 1] | _di[_o8 + 2]) and (_di[_ob] | _di[_ob + 1] | _di[_ob + 2]):
+                break
+        drain(0.35)
 
     # 1. Open Alt+X / Win+X 3-item quick menu -> launch windowed Console [I]
     mon_cmd("sendkey alt-x", 0.4)
@@ -1532,16 +1572,22 @@ try:
     # Restore prod profile & compact off, then close ONLY the windowed console.
     send_ser("settings.set --profile prod --compact off\n", 0.45)
     send_ser("exit\n", 1.2)
-    # Wait up to 4.5s for 1920x1080 TCG desktop full-frame repaint to finish clearing the [Terminal] pill.
+    # Wait up to 5.4s for 1920x1080 TCG desktop full-frame repaint to clear both top band and [Terminal] pill.
     with open(ppm_desk, "rb") as _fd1:
         _d1_ref = _fd1.read()
     _he = _d1_ref.find(b"\n255\n") + 5
     _po = _he + (1058 * 1920 + 1010) * 3
-    for _ in range(9):
+    _p8 = _he + (8 * 1920 + 10) * 3
+    _p248 = _he + (248 * 1920 + 10) * 3
+    for _ in range(12):
         mon_cmd(f"screendump {ppm_win}.after_exit", 0.45)
         with open(f"{ppm_win}.after_exit", "rb") as _fe:
             _de = _fe.read()
-        if _de[_po:_po + 3] == _d1_ref[_po:_po + 3]:
+        if (
+            _de[_po:_po + 3] == _d1_ref[_po:_po + 3]
+            and _de[_p8:_p8 + 3] == _d1_ref[_p8:_p8 + 3]
+            and _de[_p248:_p248 + 3] == _d1_ref[_p248:_p248 + 3]
+        ):
             break
         drain(0.35)
 
