@@ -82,6 +82,8 @@ pub(crate) fn fill_blank_cell_scaled(
 }
 
 /// Rasterize one clipped or scaled glyph `[y_start..y_end)` of size `cell_w x cell_h`.
+/// Uses exact 1:1 bit-accurate monochrome rows at `1x` (`8x16`) and smooth linear-light A8
+/// anti-aliased supersampling at `>= 1.25x` (`10x20`, `12x24`, `16x32`, `24x48`).
 #[cfg_attr(not(target_os = "none"), inline(always))]
 #[cfg_attr(target_os = "none", inline(never))]
 // ALLOW_REASON: bare-metal scaled rasterizer accepts scalar geometry without heap wrapper structs.
@@ -100,16 +102,14 @@ pub(crate) fn raster_glyph_scaled_band(
     bg: u32,
     fg: u32,
 ) -> u64 {
+    if scale_x2 >= 3 && cell_w > 8 && cell_h > 16 {
+        return crate::aa_font::raster_glyph_aa_band(
+            pixels, stride, px, rel_y, y_start, y_end, cell_w, cell_h, bits, bg, fg,
+        );
+    }
     let mut drawn = 0u64;
     for r in y_start..y_end {
-        let src_r = if cell_h == 16 {
-            r
-        } else if cell_h == 32 {
-            r >> 1
-        } else {
-            (r * 16) / cell_h
-        }
-        .min(15);
+        let src_r = r.min(15);
         let off = (rel_y + (r - y_start)) * stride + px;
         if let Some(dst) = pixels.get_mut(off..off + cell_w) {
             write_glyph_row_scaled(dst, bits[src_r], scale_x2, bg, fg);

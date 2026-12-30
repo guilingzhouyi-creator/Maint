@@ -53,7 +53,8 @@ pub struct SysdHotLoopState {
     pub pending_click_xy: u32,
     pub last_input_transport_flags: u16,
     pub inputdrv_pid: u16,
-    pub _reserved: [u8; 8],
+    pub gpudrv_pid: u16,
+    pub _reserved: [u8; 6],
 }
 
 const _: () = {
@@ -75,7 +76,8 @@ impl SysdHotLoopState {
         pending_click_xy: 0,
         last_input_transport_flags: 0,
         inputdrv_pid: 0,
-        _reserved: [0u8; 8],
+        gpudrv_pid: 0,
+        _reserved: [0u8; 6],
     };
 }
 

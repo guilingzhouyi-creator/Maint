@@ -135,7 +135,7 @@ pub fn blit_dirty_batch_from_shm(
             core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).band_y_origin)),
         )
     };
-    let n = (requested_count as usize)
+    let n = ((requested_count & os_abi::constants::SURFACE_COMMIT_COUNT_MASK) as usize)
         .min(usize::from(staged_count))
         .min(KERN_CONSOLE_SHM_MAX_DIRTY_RECTS);
     if n == 0 {
@@ -172,7 +172,11 @@ pub fn blit_dirty_batch_from_shm(
     };
     let mut total_px = 0u64;
     let mut err = false;
+    let mut used_shadow = false;
     let mut strips = [os_abi::display_abi::DirtyRect::default(); 8];
+    let stage_only = (requested_count & os_abi::constants::SURFACE_COMMIT_FLAG_STAGE_ONLY) != 0;
+    let atomic_present =
+        (requested_count & os_abi::constants::SURFACE_COMMIT_FLAG_ATOMIC_PRESENT) != 0;
     let mut i = 0usize;
     while i < n && !err {
         // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
@@ -202,15 +206,28 @@ pub fn blit_dirty_batch_from_shm(
             };
             let mut si = 0usize;
             while si < strip_n {
-                // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
-                match unsafe {
-                    blit_dirty_rect_wc_nofence(
-                        &target,
-                        src_pixels,
-                        hdr.fb_stride_pixels as usize,
-                        strips[si & 7],
-                    )
-                } {
+                let res = if let Some(sres) = crate::ipc::shadow_scanout::stage_rect_into_shadow(
+                    src_pixels,
+                    hdr.fb_stride_pixels as usize,
+                    target.band_y_origin,
+                    target.src_origin_x,
+                    target.src_origin_y,
+                    strips[si & 7],
+                ) {
+                    used_shadow = true;
+                    sres
+                } else {
+                    // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
+                    unsafe {
+                        blit_dirty_rect_wc_nofence(
+                            &target,
+                            src_pixels,
+                            hdr.fb_stride_pixels as usize,
+                            strips[si & 7],
+                        )
+                    }
+                };
+                match res {
                     Ok(px) => total_px = total_px.wrapping_add(px as u64),
                     Err(_) => {
                         err = true;
@@ -228,7 +245,11 @@ pub fn blit_dirty_batch_from_shm(
             core::ptr::write_volatile(core::ptr::addr_of_mut!((*batch_ptr).count), 0);
         }
     }
-    if err || total_px > 0 {
+    if used_shadow || (!stage_only && atomic_present) {
+        if !err && !stage_only {
+            let _ = crate::ipc::shadow_scanout::present_shadow_dirty_to_fb(fb, atomic_present);
+        }
+    } else if err || total_px > 0 {
         flush_wc_write_buffers();
     }
     if err { u64::MAX } else { total_px }

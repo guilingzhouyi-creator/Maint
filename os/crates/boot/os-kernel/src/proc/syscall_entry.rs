@@ -21,8 +21,8 @@ use crate::drivers::driver_slots::{crash_driver_slot, handle_driver_grant_bind};
 use crate::ipc::portal_bridge as console_bridge;
 use crate::proc::context_switch::proc_table_ptr;
 use crate::proc::cpl3_table::{
-    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_INPUTDRV, SLOT_SYSD,
-    WAKE_KEEP_RAX, exit_to_kernel_start, reject_escalation,
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_GPUDRV, SLOT_INPUTDRV,
+    SLOT_SYSD, WAKE_KEEP_RAX, exit_to_kernel_start, reject_escalation,
 };
 use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
 
@@ -216,6 +216,13 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 caller_realm,
                 frame.rdi,
             );
+            if crate::drivers::vtd_gpu::take_pending_gpu_work()
+                && st.hot[SLOT_GPUDRV].state == ProcessSlotState::Runnable
+            {
+                st.gpu_return_slot = st.active_slot;
+                st.gpu_return_rax = frame.rax;
+                next_switch = Some((SLOT_GPUDRV, WAKE_KEEP_RAX));
+            }
         }
 
         ClosedSyscallOp::InputQueueOp => {
@@ -333,6 +340,18 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                             inp_pushed == 0 && (st.timer_irq_count & 3) == 0,
                         );
                     }
+                } else if st.active_slot == SLOT_GPUDRV {
+                    let ret = core::mem::take(&mut st.gpu_return_slot);
+                    let ret_rax = core::mem::take(&mut st.gpu_return_rax);
+                    if ret < MAX_CPL3_SLOTS
+                        && st.hot[ret & (MAX_CPL3_SLOTS - 1)].state == ProcessSlotState::Runnable
+                    {
+                        target = ret;
+                        wake = ret_rax;
+                    } else {
+                        target = SLOT_SYSD;
+                        wake = 0;
+                    }
                 } else if is_drv {
                     if st.active_slot == SLOT_BLKDRV {
                         let owner = crate::drivers::vtd_blk::blk_owner_slot();
@@ -355,6 +374,15 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                         caller_realm,
                         os_abi::constants::KERN_CONSOLE_SHM_MAX_DIRTY_RECTS as u64,
                     );
+                    if crate::drivers::vtd_gpu::take_pending_gpu_work()
+                        && st.hot[SLOT_GPUDRV].state == ProcessSlotState::Runnable
+                    {
+                        st.gpu_return_slot = active;
+                        st.gpu_return_rax = 0;
+                        frame.rax = 0;
+                        st.switch_to_slot(frame, SLOT_GPUDRV, WAKE_KEEP_RAX, percpu);
+                        return true;
+                    }
                 }
                 maybe_log_watchdog_rerender(st);
                 st.hot[active & (MAX_CPL3_SLOTS - 1)].slice_ticks = 0;

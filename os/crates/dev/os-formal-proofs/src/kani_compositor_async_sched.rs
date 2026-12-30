@@ -626,3 +626,47 @@ pub fn proof_init_user_process_rejects_higher_half_and_zero_sha() {
     .seal();
     assert_eq!(zero_sha.validate(), Err(KernelErrorCode::InvalidField));
 }
+
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_dpr_scale_and_damage_tracker_invariants() {
+    use os_abi::display_scale_spec::{DPR_X120_100, DPR_X120_300, DisplayScaleSpec, scale_px_120};
+    use os_svc_compositor::OutputDamageTracker;
+
+    let w: u16 = kani::any();
+    let h: u16 = kani::any();
+    kani::assume((320..=7680).contains(&w) && (200..=4320).contains(&h));
+    let spec = DisplayScaleSpec::from_resolution(w, h, 0);
+    assert!(spec.dpr_x120 >= DPR_X120_100 && spec.dpr_x120 <= DPR_X120_300);
+    assert!(spec.console_scale_x2() >= 2 && spec.console_scale_x2() <= 4);
+    let px: u16 = kani::any();
+    kani::assume(px <= 1024);
+    let scaled = scale_px_120(px, spec.dpr_x120);
+    assert!(scaled >= px);
+
+    let mut tracker: OutputDamageTracker<2, 4> = OutputDamageTracker::new(1280, 720);
+    let dmg = DirtyRect {
+        x: kani::any(),
+        y: kani::any(),
+        width: kani::any(),
+        height: kani::any(),
+    };
+    let occ = DirtyRect {
+        x: kani::any(),
+        y: kani::any(),
+        width: kani::any(),
+        height: kani::any(),
+    };
+    kani::assume(dmg.right() <= 1280 && dmg.bottom() <= 720);
+    kani::assume(occ.right() <= 1280 && occ.bottom() <= 720);
+    let out = tracker.plan_damage(1, &[dmg], &[occ]);
+    assert!(out.len() <= 4);
+    let s = out.as_slice();
+    let mut i = 0usize;
+    while i < s.len() {
+        assert!(!s[i].is_empty());
+        assert!(s[i].right() <= 1280 && s[i].bottom() <= 720);
+        assert!(intersect_rect(s[i], occ).is_empty());
+        i += 1;
+    }
+}

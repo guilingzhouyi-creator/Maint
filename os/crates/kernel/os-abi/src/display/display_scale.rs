@@ -5,6 +5,10 @@
 //! GUIs so NO layer ever hardcodes `1280x720` or `1920x1080` pixel geometry.
 
 use crate::display_geom::DirtyRect;
+pub use crate::display_scale_spec::{
+    AspectClass, DPR_X120_100, DPR_X120_125, DPR_X120_150, DPR_X120_200, DPR_X120_300,
+    DisplayScaleSpec, scale_px_120,
+};
 
 /// Default full-screen canvas occupancy (`1000‰ = 100.0%`).
 pub const CANVAS_RATIO_DEFAULT_PERMILLE: u16 = 1000;
@@ -99,6 +103,14 @@ impl DisplayScaleMetrics {
         }
     }
 
+    /// Resolve unified fractional DPR & aspect specification (`DisplayScaleSpec`).
+    #[inline]
+    #[must_use]
+    pub const fn scale_spec(self) -> DisplayScaleSpec {
+        let n = self.normalized();
+        DisplayScaleSpec::from_resolution(n.fb_width, n.fb_height, n.ui_scale_x100)
+    }
+
     /// Resolve effective integer UI scale factor (`1` for <= 2K, `2` for >= 3200w / 1800h 4K).
     #[inline]
     #[must_use]
@@ -186,10 +198,12 @@ impl DisplayScaleMetrics {
             height: work_h,
         };
 
-        let win_w = max_u16(
+        let spec = n.scale_spec();
+        let raw_win_w = max_u16(
             scale_permille(cw, n.window_w_permille),
             min_u16(320 * scale, cw),
         );
+        let win_w = spec.clamp_window_width(raw_win_w, work_h);
         let win_h = max_u16(
             scale_permille(work_h, n.window_h_permille),
             min_u16(200 * scale, work_h),

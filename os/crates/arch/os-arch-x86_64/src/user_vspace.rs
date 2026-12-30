@@ -3,8 +3,8 @@
 use os_abi::arch_port::{FrameId, PagePerms};
 use os_abi::boot_image_catalog::BootImageEntry;
 use os_abi::constants::{
-    ABI_PAGE_BYTES_U64, KERN_DRV_INPUT_SHM_VA, KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_EXEC,
-    KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, KERN_USER_CONSOLE_SHM_VA,
+    ABI_PAGE_BYTES_U64, KERN_DRV_GPU_SHM_VA, KERN_DRV_INPUT_SHM_VA, KERN_PAGE_PERM_DEVICE,
+    KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, KERN_USER_CONSOLE_SHM_VA,
 };
 use os_abi::error::KernelErrorCode;
 
@@ -115,6 +115,8 @@ pub enum PortalMapLayout {
     HeadlessDaemon = 1,
     /// Isolated CPL3 `DriverHost` (`INPUTDRV.ELF`, 1 private `InputDrvPortal` page).
     DriverInput = 2,
+    /// Isolated CPL3 `DriverHost` (`GPUDRV.ELF`, 1 private `GpuDrvPortal` page).
+    DriverGpu = 3,
 }
 
 /// Zero-overhead typed private portal specification packing `(layout, priv_pages)` into one register.
@@ -150,12 +152,20 @@ impl PortalPrivSpec {
         Self(1usize | ((PortalMapLayout::DriverInput as usize) << Self::LAYOUT_SHIFT))
     }
 
+    /// Build a typed isolated `GPUDRV.ELF` 1-page `GpuDrvPortal` specification.
+    #[inline(always)]
+    #[must_use]
+    pub const fn driver_gpu() -> Self {
+        Self(1usize | ((PortalMapLayout::DriverGpu as usize) << Self::LAYOUT_SHIFT))
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn layout(self) -> PortalMapLayout {
         match self.0 >> Self::LAYOUT_SHIFT {
             1 => PortalMapLayout::HeadlessDaemon,
             2 => PortalMapLayout::DriverInput,
+            3 => PortalMapLayout::DriverGpu,
             _ => PortalMapLayout::GuiClient,
         }
     }
@@ -198,7 +208,7 @@ pub fn spawn_user_image_vspace_raw(
     let ok_pages = match layout {
         PortalMapLayout::GuiClient => priv_pages >= 14,
         PortalMapLayout::HeadlessDaemon => priv_pages == 3,
-        PortalMapLayout::DriverInput => priv_pages == 1,
+        PortalMapLayout::DriverInput | PortalMapLayout::DriverGpu => priv_pages == 1,
     };
     if e.ro_pages == 0 || e.rx_pages == 0 || e.stack_pages == 0 || !ok_pages {
         return 0;
@@ -243,6 +253,7 @@ pub fn spawn_user_image_vspace_raw(
     let (table, dom_a_pgs, user_shm_va): (&[_], u8, u64) = match layout {
         PortalMapLayout::HeadlessDaemon => (&DAEMON_MAP, 1, KERN_USER_CONSOLE_SHM_VA),
         PortalMapLayout::DriverInput => (&DRIVER_INPUT_MAP, 0, KERN_DRV_INPUT_SHM_VA),
+        PortalMapLayout::DriverGpu => (&DRIVER_INPUT_MAP, 0, KERN_DRV_GPU_SHM_VA),
         PortalMapLayout::GuiClient => (&PORTAL_MAP, 2, KERN_USER_CONSOLE_SHM_VA),
     };
     let surf_pages = priv_pages.saturating_sub(14) as u32;
@@ -309,7 +320,7 @@ fn spawn_user_image_vspace_dyn(
     let ok_pages = match layout {
         PortalMapLayout::GuiClient => priv_pages >= 14,
         PortalMapLayout::HeadlessDaemon => priv_pages == 3,
-        PortalMapLayout::DriverInput => priv_pages == 1,
+        PortalMapLayout::DriverInput | PortalMapLayout::DriverGpu => priv_pages == 1,
     };
     if e.ro_pages == 0 || e.rx_pages == 0 || e.stack_pages == 0 || !ok_pages {
         return 0;
@@ -362,6 +373,7 @@ fn spawn_user_image_vspace_dyn(
     let (table, dom_a_pgs, user_shm_va): (&[_], u8, u64) = match layout {
         PortalMapLayout::HeadlessDaemon => (&DAEMON_MAP, 1, KERN_USER_CONSOLE_SHM_VA),
         PortalMapLayout::DriverInput => (&DRIVER_INPUT_MAP, 0, KERN_DRV_INPUT_SHM_VA),
+        PortalMapLayout::DriverGpu => (&DRIVER_INPUT_MAP, 0, KERN_DRV_GPU_SHM_VA),
         PortalMapLayout::GuiClient => (&PORTAL_MAP, 2, KERN_USER_CONSOLE_SHM_VA),
     };
     let surf_pages = priv_pages.saturating_sub(14) as u32;

@@ -10,7 +10,9 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use os_abi::arch_port::FrameId;
-use os_abi::constants::{DOMAIN_CONSOLE, DOMAIN_GOV, MEM_POOL_MIN_DOMAIN_QUOTA_PAGES};
+use os_abi::constants::{
+    DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_GOV, MEM_POOL_MIN_DOMAIN_QUOTA_PAGES,
+};
 use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::paging::zero_frame_ok;
 use os_tcb::mm::{
@@ -133,6 +135,10 @@ pub fn init_kernel_memory_domains(hhdm: u64, zones: &UsableZoneTable, _total_usa
                 .pool_mut()
                 .set_domain_quota(DOMAIN_CONSOLE, q0);
             let _ = state.controller.pool_mut().set_domain_quota(DOMAIN_GOV, q1);
+            let _ = state
+                .controller
+                .pool_mut()
+                .set_domain_quota(DOMAIN_COMPOSITOR, q1);
         }
     }
 }

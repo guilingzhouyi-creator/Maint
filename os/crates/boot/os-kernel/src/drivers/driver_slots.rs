@@ -4,18 +4,23 @@
 #![cfg(target_os = "none")]
 
 use os_abi::blkdrv_shm::{
+    BLKDRV_MARKER_DRIVER_RESTART, BLKDRV_MARKER_PERSIST_RECOVER, BLKDRV_MARKER_PERSIST_WRITE,
     DRV_GRANT_CMD_BIND, DRV_GRANT_CMD_LOG_MARKER, DRV_GRANT_CMD_QUERY, DRV_GRANT_CMD_REVOKE,
     DRV_GRANT_CMD_STEP, DRV_GRANT_CMD_TRANSFER_OWNER,
 };
-use os_abi::constants::DOMAIN_STORAGE;
+use os_abi::constants::{
+    DOMAIN_STORAGE, KERN_TAG_BLK_PERSIST_RECOVER_OK, KERN_TAG_BLK_PERSIST_WRITE_OK,
+    KERN_TAG_SYSD_DRIVER_RESTART_OK,
+};
 use os_abi::operation_abi::ProcessRealm;
 use os_arch_x86_64::cpu::PerCpuArea;
 use os_arch_x86_64::trap::TrapFrame;
 use os_tcb::sched::ProcessSlotState;
 
-use crate::drivers::vtd_blk;
+use crate::drivers::{vtd_blk, vtd_gpu};
 use crate::proc::cpl3_table::{
-    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_INPUTDRV, SLOT_SYSD, WAKE_KEEP_RAX,
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_GPUDRV, SLOT_INPUTDRV, SLOT_SYSD,
+    WAKE_KEEP_RAX,
 };
 
 /// Record boot-installed isolated `BLKDRV.ELF` driver slot registration.
@@ -32,6 +37,7 @@ pub fn register_boot_drivers(table: &Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
 pub fn revoke_all_drivers() {
     vtd_blk::quiesce_driver_grant(false, false);
     vtd_blk::quiesce_driver_grant(true, false);
+    vtd_gpu::quiesce_gpudrv_grant(false);
     vtd_blk::set_blkdrv_registered(false);
 }
 
@@ -55,6 +61,8 @@ pub fn crash_driver_slot(
     } else {
         if slot == SLOT_INPUTDRV {
             vtd_blk::quiesce_driver_grant(true, true);
+        } else if slot == SLOT_GPUDRV {
+            vtd_gpu::quiesce_gpudrv_grant(true);
         }
         ProcessSlotState::Quarantined
     };
@@ -71,7 +79,7 @@ pub fn handle_driver_grant_bind(
     let slot_idx = frame.rdi as usize;
     let cmd = frame.rsi;
     frame.rax = u64::MAX;
-    if slot_idx != SLOT_BLKDRV && slot_idx != SLOT_INPUTDRV {
+    if slot_idx != SLOT_BLKDRV && slot_idx != SLOT_INPUTDRV && slot_idx != SLOT_GPUDRV {
         return;
     }
     let slot = st.hot[slot_idx];
@@ -79,7 +87,8 @@ pub fn handle_driver_grant_bind(
         return;
     }
     let is_gov = percpu.active_realm == ProcessRealm::GovernanceControl as u8;
-    if slot_idx == SLOT_INPUTDRV && (!is_gov || cmd != DRV_GRANT_CMD_STEP) {
+    let is_aux_drv = slot_idx == SLOT_INPUTDRV || slot_idx == SLOT_GPUDRV;
+    if is_aux_drv && (!is_gov || cmd != DRV_GRANT_CMD_STEP) {
         return;
     }
     let caller_slot = st.active_slot;
@@ -88,7 +97,7 @@ pub fn handle_driver_grant_bind(
     } else {
         st.exit_latch.slot_generation(caller_slot)
     };
-    let owned = slot_idx == SLOT_INPUTDRV || vtd_blk::is_blk_owner(caller_slot, caller_gen);
+    let owned = is_aux_drv || vtd_blk::is_blk_owner(caller_slot, caller_gen);
     if !owned && cmd != DRV_GRANT_CMD_QUERY && cmd != DRV_GRANT_CMD_TRANSFER_OWNER {
         crate::ipc::portal_bridge::record_security_violation(
             percpu.active_domain_id,
@@ -112,6 +121,10 @@ pub fn handle_driver_grant_bind(
             }
         }
         DRV_GRANT_CMD_STEP if slot.state == ProcessSlotState::Runnable => {
+            if slot_idx == SLOT_GPUDRV {
+                st.gpu_return_slot = caller_slot;
+                st.gpu_return_rax = 0;
+            }
             frame.rax = 0;
             st.switch_to_slot(frame, slot_idx, WAKE_KEEP_RAX, percpu);
         }
@@ -143,7 +156,16 @@ pub fn handle_driver_grant_bind(
             frame.rax = 0;
         }
         DRV_GRANT_CMD_LOG_MARKER => {
-            frame.rax = vtd_blk::log_blkdrv_marker(frame.rdx);
+            let tag = match frame.rdx {
+                BLKDRV_MARKER_PERSIST_WRITE => Some(KERN_TAG_BLK_PERSIST_WRITE_OK),
+                BLKDRV_MARKER_PERSIST_RECOVER => Some(KERN_TAG_BLK_PERSIST_RECOVER_OK),
+                BLKDRV_MARKER_DRIVER_RESTART => Some(KERN_TAG_SYSD_DRIVER_RESTART_OK),
+                _ => None,
+            };
+            if let Some(t) = tag {
+                crate::boot::arch_bringup::log_com1(t);
+                frame.rax = 0;
+            }
         }
         _ => {}
     }

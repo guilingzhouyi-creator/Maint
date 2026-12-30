@@ -8,17 +8,14 @@ use core::sync::atomic::Ordering;
 
 use os_abi::arch_port::FrameId;
 use os_abi::blkdrv_shm::{
-    BLKDRV_MARKER_DRIVER_RESTART, BLKDRV_MARKER_PERSIST_RECOVER, BLKDRV_MARKER_PERSIST_WRITE,
     BLKDRV_PORTAL_MAGIC, BLKDRV_STATE_FAULTED, BLKDRV_STATE_QUARANTINED,
     BLKDRV_TRANSPORT_NVME_PCIE, BLKDRV_TRANSPORT_VIRTIO_MODERN, BlkDrvPortal, MAX_DRIVER_RESTARTS,
 };
 use os_abi::constants::{
     ABI_VERSION, DOMAIN_INPUT, DOMAIN_STORAGE, KERN_DRV_BLK_BAR_VA, KERN_DRV_BLK_DMA_VA,
     KERN_DRV_BLK_SHM_VA, KERN_DRV_INPUT_BAR_STRIDE, KERN_DRV_INPUT_BAR_VA, KERN_DRV_INPUT_DMA_VA,
-    KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
-    KERN_TAG_BLK_PERSIST_RECOVER_OK, KERN_TAG_BLK_PERSIST_WRITE_OK, KERN_TAG_KERNEL_BLKDRV_BOUND,
-    KERN_TAG_SYSD_DRIVER_RESTART_OK, PCI_SPEC_CMD_BUS_MASTER, PCI_SPEC_CMD_INTX_DISABLE,
-    PCI_SPEC_CMD_MEM_SPACE,
+    KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, KERN_TAG_KERNEL_BLKDRV_BOUND,
+    PCI_SPEC_CMD_BUS_MASTER, PCI_SPEC_CMD_INTX_DISABLE, PCI_SPEC_CMD_MEM_SPACE,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::inputdrv_shm::{
@@ -80,6 +77,7 @@ struct VtdBlkAuthorityState {
     bar_phys: u64,
     virtio_caps: [u32; 4],
     drv: [DrvGrantSlot; 2],
+    gpu_auth: crate::drivers::vtd_gpu::VtdGpuAuthorityState,
     vtd: VtdHwController,
 }
 
@@ -97,6 +95,7 @@ impl VtdBlkAuthorityState {
         bar_phys: 0,
         virtio_caps: [0; 4],
         drv: [DrvGrantSlot::ZERO; 2],
+        gpu_auth: crate::drivers::vtd_gpu::VtdGpuAuthorityState::ZERO,
         vtd: VtdHwController::new_zeroed(),
     };
 }
@@ -218,25 +217,28 @@ pub fn record_blkdrv_fault() -> bool {
 
 /// Returns `true` iff VT-d + PCIe Modern VirtIO-blk + staged `BLKDRV.ELF` are ready for Ring 1 bind.
 pub fn is_blkdrv_available() -> bool {
-    let p = &raw const AUTH_STATE;
     // SAFETY: Single-BSP CPL0 read of `.bss` authority state.
-    unsafe { (*p).vtd_ready && !(*p).drv[0].quarantined }
+    unsafe {
+        let s = &*(&raw const AUTH_STATE);
+        s.vtd_ready && !s.drv[0].quarantined
+    }
 }
 
 /// Current exclusive `BLKDRV` owner slot index (`0` = `SLOT_SYSD`, `u16::MAX` = quarantined/revoked).
 #[inline]
 pub fn blk_owner_slot() -> usize {
-    let p = &raw const AUTH_STATE;
     // SAFETY: Single-BSP CPL0 read of `.bss` authority state.
-    unsafe { usize::from((*p).owner_slot) }
+    unsafe { usize::from((*(&raw const AUTH_STATE)).owner_slot) }
 }
 
 /// Returns `true` iff `(slot, gen)` is the sole active physical owner of `BLKDRV` + `KERN_DRV_BLK_SHM_VA`.
 #[inline]
 pub fn is_blk_owner(slot: usize, slot_gen: u32) -> bool {
-    let p = &raw const AUTH_STATE;
     // SAFETY: Single-BSP CPL0 read of `.bss` authority state.
-    unsafe { usize::from((*p).owner_slot) == slot && (*p).owner_gen == slot_gen }
+    unsafe {
+        let s = &*(&raw const AUTH_STATE);
+        usize::from(s.owner_slot) == slot && s.owner_gen == slot_gen
+    }
 }
 
 /// Atomically quiesce `BLKDRV`, unmap `KERN_DRV_BLK_SHM_VA` from `sysd_pml4`, and map it RW+NX
@@ -365,7 +367,7 @@ static DRV_CFG: [(u32, u64, u64); 2] = [
 ];
 
 #[cold]
-fn set_pci_cmd_va(pci_cmd_va: u64, set: u16, clear: u16) -> bool {
+pub(crate) fn set_pci_cmd_va(pci_cmd_va: u64, set: u16, clear: u16) -> bool {
     if pci_cmd_va == 0 {
         return false;
     }
@@ -377,9 +379,18 @@ fn set_pci_cmd_va(pci_cmd_va: u64, set: u16, clear: u16) -> bool {
     true
 }
 
+pub(crate) fn auth_vtd_and_gpu() -> (
+    Option<&'static mut VtdHwController>,
+    &'static mut crate::drivers::vtd_gpu::VtdGpuAuthorityState,
+) {
+    // SAFETY: Single-BSP Ring 0 driver grant/syscall path (`IF=0`).
+    let st = unsafe { &mut *(&raw mut AUTH_STATE) };
+    (st.vtd_ready.then_some(&mut st.vtd), &mut st.gpu_auth)
+}
+
 #[cold]
 #[inline(never)]
-fn map_bar_and_enable_pci(
+pub(crate) fn map_bar_and_enable_pci(
     pml4: u64,
     bar_va: u64,
     bar_phys: u64,
@@ -592,18 +603,6 @@ pub fn telemetry() -> (u32, u32, u32) {
             | (u32::from(st.vtd_ready) << 24);
         (flags, st.grant_epoch, st.restart_count)
     }
-}
-
-/// Emit Ring 1 authorized block persistence / driver restart telemetry marker.
-pub fn log_blkdrv_marker(code: u64) -> u64 {
-    let tag = match code {
-        BLKDRV_MARKER_PERSIST_WRITE => KERN_TAG_BLK_PERSIST_WRITE_OK,
-        BLKDRV_MARKER_PERSIST_RECOVER => KERN_TAG_BLK_PERSIST_RECOVER_OK,
-        BLKDRV_MARKER_DRIVER_RESTART => KERN_TAG_SYSD_DRIVER_RESTART_OK,
-        _ => return u64::MAX,
-    };
-    log_com1(tag);
-    0
 }
 
 #[inline]

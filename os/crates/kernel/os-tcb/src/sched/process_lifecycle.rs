@@ -115,6 +115,7 @@ pub const fn default_slot_unit(slot_idx: usize, ring: u8) -> CanonicalUnitId {
         SLOT_EXPLORER => CanonicalUnitId::AppExplorer,
         SLOT_INPUTDRV => CanonicalUnitId::DrvInput,
         SLOT_DESKTOP => CanonicalUnitId::UiDesktop,
+        SLOT_GPUDRV => CanonicalUnitId::DrvGpu,
         _ if ring == 3 => CanonicalUnitId::DrvGpu,
         _ => CanonicalUnitId::AppTerminal,
     }
@@ -316,6 +317,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             if slot_idx == SLOT_SYSD
                 || slot_idx == SLOT_BLKDRV
                 || slot_idx == SLOT_INPUTDRV
+                || slot_idx == SLOT_GPUDRV
                 || slot_idx >= SLOTS
             {
                 continue;

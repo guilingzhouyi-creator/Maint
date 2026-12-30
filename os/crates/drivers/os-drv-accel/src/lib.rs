@@ -12,10 +12,14 @@
 pub mod class_mgr;
 pub mod gpu_sched;
 pub mod host_loop;
+pub mod virtio_gpu_modern;
 
 pub use class_mgr::{AccelClassManager, default_accel_match_rules};
 pub use gpu_sched::{GpuContextSlot, MultiEngineGpuScheduler, VirtioGpu2dEncoder};
 pub use host_loop::{AccelDriverHost, AccelJobReq};
+pub use virtio_gpu_modern::{
+    VIRTIO_GPU_DMA_BYTES, VirtioGpuBarLayout, VirtioGpuDisplayInfo, VirtioGpuModernTransport,
+};
 
 /// Declarative capability manifest for the Tier 1 isolated GPU/accelerator driver domain.
 pub const ACCEL_DRIVER_MANIFEST: os_drv_core::DriverCapabilityManifest =

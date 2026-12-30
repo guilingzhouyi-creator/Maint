@@ -84,6 +84,24 @@ pub(crate) fn init_sysd_boot(
                 0,
             );
         }
+        // Bring up isolated CPL3 `drv.gpu` (`GPUDRV.ELF`, ASID=9) when VirtIO-GPU hardware
+        // (`virtio-vga` or `virtio-gpu-pci`) is present; seamlessly stays on GOP ShadowScanout if absent.
+        let gpu_spawned = os_user_rt::sys_proc_spawn_image(
+            os_abi::boot_image_catalog::BOOT_IMAGE_ID_GPUDRV,
+            os_abi::operation_abi::ProcessRealm::DriverHost as u8,
+            8,
+            os_abi::display_abi::DirtyRect::ZERO,
+        );
+        if gpu_spawned != u64::MAX {
+            state.hot.gpudrv_pid = (gpu_spawned & 0xFFFF) as u16;
+            let slot = (gpu_spawned >> 16) & 0xFFFF;
+            let _ = os_user_rt::sys_driver_grant_bind(
+                slot,
+                os_abi::blkdrv_shm::DRV_GRANT_CMD_STEP,
+                0,
+                0,
+            );
+        }
         state.poll_input_transport_telemetry(portal);
     }
     (selfcheck_mode, desktop_boot)

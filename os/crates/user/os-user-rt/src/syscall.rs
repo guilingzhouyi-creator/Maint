@@ -79,18 +79,26 @@ pub fn user_monotonic_ticks() -> u64 {
 }
 
 /// Commit a batched list of up to 48 dirty rectangles staged in SHM `ConsoleDirtyBatch` in
-/// ONE Ring 0 `ClosedSyscallOp::SurfaceCommitOp` (21) trap.
+/// ONE Ring 0 `ClosedSyscallOp::SurfaceCommitOp` (21) trap with explicit staging/present flags.
 #[inline]
 #[must_use]
-pub fn sys_surface_commit_batch(rect_count: u16, frame_seq: u64) -> u64 {
+pub fn sys_surface_commit_batch_flags(rect_count: u16, flags: u64, frame_seq: u64) -> u64 {
     raw_syscall5(
         KERN_SYS_SURFACE_COMMIT_OP,
-        u64::from(rect_count),
+        u64::from(rect_count) | flags,
         frame_seq,
         0,
         0,
         0,
     )
+}
+
+/// Commit a batched list of up to 48 dirty rectangles staged in SHM `ConsoleDirtyBatch` in
+/// ONE Ring 0 `ClosedSyscallOp::SurfaceCommitOp` (21) trap.
+#[inline]
+#[must_use]
+pub fn sys_surface_commit_batch(rect_count: u16, frame_seq: u64) -> u64 {
+    sys_surface_commit_batch_flags(rect_count, 0, frame_seq)
 }
 
 /// Ring 1-only: commit dirty rectangles from hardware-isolated `TrustedOverlaySurface`.

@@ -16,6 +16,7 @@ mod drivers {
     pub mod driver_slots;
     pub mod input_decode;
     pub mod vtd_blk;
+    pub mod vtd_gpu;
 }
 #[cfg(target_os = "none")]
 mod ipc {
@@ -23,6 +24,7 @@ mod ipc {
     pub mod input_pump;
     pub mod portal_bridge;
     pub mod rescue_io;
+    pub mod shadow_scanout;
     pub mod shm_io;
     pub mod status_pub;
 }

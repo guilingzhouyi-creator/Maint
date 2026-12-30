@@ -355,12 +355,13 @@ impl VtdHwController {
 
     #[cold]
     #[inline(never)]
-    fn update_domain_4k<A: VtdAlloc>(
+    fn update_domain_4k_opt_flush<A: VtdAlloc>(
         &mut self,
         domain_id: u16,
         iova: u64,
         leaf_val: u64,
         mut alloc_frame: Option<&mut A>,
+        flush_iotlb: bool,
     ) -> bool {
         let max_shift = if self.aw_is_48 { 48u32 } else { 39u32 };
         if domain_id == 0 || iova == 0 || (iova & (PAGE_BYTES - 1)) != 0 || (iova >> max_shift) != 0
@@ -401,7 +402,92 @@ impl VtdHwController {
             return false;
         }
         slpt_write_u64(self.hhdm_offset, table, i1, leaf_val);
-        !self.enabled || self.invalidate_domain_iotlb(domain_id).is_ok()
+        !flush_iotlb || !self.enabled || self.invalidate_domain_iotlb(domain_id).is_ok()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_domain_4k<A: VtdAlloc>(
+        &mut self,
+        domain_id: u16,
+        iova: u64,
+        leaf_val: u64,
+        alloc_frame: Option<&mut A>,
+    ) -> bool {
+        self.update_domain_4k_opt_flush(domain_id, iova, leaf_val, alloc_frame, true)
+    }
+
+    /// Map a contiguous `pages`-page physical run into `domain_id` with ONE batched IOTLB flush.
+    #[cold]
+    #[inline(never)]
+    pub fn map_domain_range_4k_fn(
+        &mut self,
+        domain_id: u16,
+        base_iova: u64,
+        base_phys: u64,
+        pages: usize,
+        writable: bool,
+        mut alloc_frame: VtdFrameAllocFn,
+    ) -> Result<(), KernelErrorCode> {
+        if pages == 0
+            || base_phys == 0
+            || !base_phys.is_multiple_of(PAGE_BYTES)
+            || !base_iova.is_multiple_of(PAGE_BYTES)
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let perm = VTD_SL_READ | if writable { VTD_SL_WRITE } else { 0 };
+        let mut i = 0usize;
+        while i < pages {
+            let off = (i as u64) << 12;
+            let leaf = ((base_phys + off) & VTD_ADDR_MASK) | perm;
+            if !self.update_domain_4k_opt_flush(
+                domain_id,
+                base_iova + off,
+                leaf,
+                Some(&mut alloc_frame),
+                false,
+            ) {
+                let _ = self.unmap_domain_range_4k(domain_id, base_iova, i);
+                return Err(KernelErrorCode::InvalidField);
+            }
+            i += 1;
+        }
+        if self.enabled {
+            self.invalidate_domain_iotlb(domain_id)?;
+        }
+        Ok(())
+    }
+
+    /// Unmap `pages` contiguous 4 KiB IOVA pages from `domain_id` with ONE batched IOTLB flush.
+    #[cold]
+    #[inline(never)]
+    pub fn unmap_domain_range_4k(
+        &mut self,
+        domain_id: u16,
+        base_iova: u64,
+        pages: usize,
+    ) -> Result<(), KernelErrorCode> {
+        let mut ok = true;
+        let mut i = 0usize;
+        while i < pages {
+            ok &= self.update_domain_4k_opt_flush::<VtdFrameAllocFn>(
+                domain_id,
+                base_iova + ((i as u64) << 12),
+                0,
+                None,
+                false,
+            );
+            i += 1;
+        }
+        if self.enabled {
+            self.invalidate_domain_iotlb(domain_id)?;
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(KernelErrorCode::ResourceNotFound)
+        }
     }
 
     /// Map one 4 KiB IOVA page -> `frame_phys` inside `domain_id` using a plain function pointer.

@@ -49,8 +49,24 @@ pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 pub const VIRTIO_GPU_CMD_UPDATE_CURSOR: u32 = 0x0300;
 pub const VIRTIO_GPU_CMD_MOVE_CURSOR: u32 = 0x0301;
 pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
+pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+/// VirtIO-GPU 2D canonical pixel formats (VirtIO 1.2 §5.7.6.8).
+pub const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
+pub const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;
+pub const VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM: u32 = 68;
 /// Canonical VirtIO-GPU hardware cursor tile dimension (`64 x 64` RGBA8888 = 16 KiB).
 pub const VIRTIO_GPU_CURSOR_DIM_PX: u16 = 64;
+
+/// Active display backend kind reported by `GPUDRV.ELF` at `GPUPORTAL_OFF_BACKEND_KIND`.
+pub const GPUDRV_BACKEND_NONE: u8 = 0;
+pub const GPUDRV_BACKEND_VIRTIO_GPU_2D: u8 = 1;
+
+/// Hardware grant flags stored at `GPUPORTAL_OFF_HW_GRANT + GPUHW_OFF_FLAGS`.
+pub const GPUDRV_HW_FLAG_IOMMU_REQUIRED: u32 = 1 << 0;
+pub const GPUDRV_HW_FLAG_HW_CURSOR: u32 = 1 << 1;
+
+/// Per-command flag inside `GpuCommandDesc::flags` requesting double-buffered ping-pong `SET_SCANOUT`.
+pub const GPUDRV_CMD_FLAG_FULL_FLIP: u8 = 1 << 0;
 
 /// Portal header field byte offsets inside the 4 KiB `GpuDrvPortal` page.
 pub const GPUPORTAL_OFF_MAGIC: usize = 0;
@@ -64,6 +80,27 @@ pub const GPUPORTAL_OFF_COMPLETED_FENCE: usize = 24;
 pub const GPUPORTAL_OFF_TDR_RESETS: usize = 32;
 pub const GPUPORTAL_OFF_FRAMES_FLUSHED: usize = 40;
 pub const GPUPORTAL_OFF_CMD_RING: usize = 64;
+
+/// Ring 0 hardware BAR/DMA/scanout grant block inside `GpuDrvPortal` (`2112..2208`, 96 B).
+pub const GPUPORTAL_OFF_HW_GRANT: usize = 2112;
+pub const GPUHW_OFF_BAR_VA: usize = 0;
+pub const GPUHW_OFF_CTRL_DMA_VA: usize = 8;
+pub const GPUHW_OFF_CTRL_DMA_IOVA: usize = 16;
+pub const GPUHW_OFF_SCANOUT_IOVA: usize = 24;
+pub const GPUHW_OFF_CURSOR_DMA_VA: usize = 32;
+pub const GPUHW_OFF_CURSOR_DMA_IOVA: usize = 40;
+pub const GPUHW_OFF_BAR_LEN_BYTES: usize = 48;
+pub const GPUHW_OFF_COMMON_OFF: usize = 52;
+pub const GPUHW_OFF_NOTIFY_OFF: usize = 56;
+pub const GPUHW_OFF_NOTIFY_MULT: usize = 60;
+pub const GPUHW_OFF_DEVICE_OFF: usize = 64;
+pub const GPUHW_OFF_SCANOUT_BYTES: usize = 68;
+pub const GPUHW_OFF_SCANOUT_W: usize = 72;
+pub const GPUHW_OFF_SCANOUT_H: usize = 74;
+pub const GPUHW_OFF_SCANOUT_STRIDE_PX: usize = 76;
+pub const GPUHW_OFF_PIXEL_FMT: usize = 78;
+pub const GPUHW_OFF_FLAGS: usize = 80;
+pub const GPUHW_GRANT_BYTES: usize = 96;
 
 /// 64-byte cache-line-aligned GPU submission command entry (`32 slots = 2,048 B`).
 #[repr(C, align(64))]
@@ -90,7 +127,8 @@ pub struct GpuCommandDesc {
 const _: () = {
     assert!(core::mem::size_of::<GpuCommandDesc>() == 64);
     assert!(core::mem::align_of::<GpuCommandDesc>() == 64);
-    assert!(GPUPORTAL_OFF_CMD_RING + GPUDRV_CMD_RING_SLOTS * 64 <= GPUDRV_SHM_BYTES);
+    assert!(GPUPORTAL_OFF_CMD_RING + GPUDRV_CMD_RING_SLOTS * 64 == GPUPORTAL_OFF_HW_GRANT);
+    assert!(GPUPORTAL_OFF_HW_GRANT + GPUHW_GRANT_BYTES <= GPUDRV_SHM_BYTES);
 };
 
 impl GpuCommandDesc {

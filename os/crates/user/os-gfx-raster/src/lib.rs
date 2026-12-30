@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+pub mod aa_font;
 pub mod asset_pool;
 pub mod chrome;
 pub mod cursor_art;
@@ -32,6 +33,7 @@ pub use asset_pool::{
     OpticalA8MaskCache, PoolReuseTelemetry, blit_a8_mask_tinted_band, rasterize_optical_icon_a8,
 };
 
+pub use aa_font::{rasterize_glyph_a8_mask, sample_glyph_a8};
 pub use chrome::{
     blend_or_fill_rect_band, draw_ascii_bytes_scaled_band, draw_ascii_scaled_band,
     draw_desktop_gradient_band, draw_window_chrome_band, fill_rect_band, stroke_rect_band,

@@ -12,8 +12,8 @@ use os_abi::constants::{
     BUS_KIND_ACPI_PLATFORM, BUS_KIND_PCIE_ECAM, KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
     KERN_MEM_TYPE_USABLE, PCI_SPEC_HEADER_MULTIFUNC, PCI_SPEC_HEADER_TYPE_BRIDGE,
     PCI_SPEC_VENDOR_INVALID, SVC_DEV_FLAG_ACS_ISOLATED, SVC_DEV_FLAG_IOMMU_PROTECTED,
-    VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL, VIRTIO_SPEC_DEV_INPUT,
-    VIRTIO_SPEC_PCI_VENDOR_ID,
+    VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL, VIRTIO_SPEC_DEV_GPU,
+    VIRTIO_SPEC_DEV_INPUT, VIRTIO_SPEC_PCI_VENDOR_ID,
 };
 use os_abi::device_abi::DeviceDesc;
 use os_abi::display_abi::BootFramebufferDesc;
@@ -288,15 +288,20 @@ pub fn discover_platform_and_pcie(
                         | ((VIRTIO_SPEC_DEV_BLK_TRANSITIONAL as u32) << 16);
                     const VINP_MOD: u32 =
                         (VIRTIO_SPEC_PCI_VENDOR_ID as u32) | ((VIRTIO_SPEC_DEV_INPUT as u32) << 16);
+                    const VGPU_MOD: u32 =
+                        (VIRTIO_SPEC_PCI_VENDOR_ID as u32) | ((VIRTIO_SPEC_DEV_GPU as u32) << 16);
                     let class_rev = ecam_cfg_u32(cfg_va, 0x08);
                     let is_blk = id == VBLK_MOD || id == VBLK_TRN || (class_rev >> 8) == 0x01_0802;
                     let is_inp = id == VINP_MOD;
+                    let is_gpu = id == VGPU_MOD;
                     if is_blk || is_inp {
                         crate::drivers::vtd_blk::record_pcie_dev(is_inp, bdf, cfg_va);
+                    } else if is_gpu {
+                        crate::drivers::vtd_gpu::record_gpu_pcie_dev(bdf, cfg_va);
                     }
                     let dflags = if acpi.dmar_present {
                         SVC_DEV_FLAG_IOMMU_PROTECTED
-                            | (u16::from(is_blk | is_inp) * SVC_DEV_FLAG_ACS_ISOLATED)
+                            | (u16::from(is_blk | is_inp | is_gpu) * SVC_DEV_FLAG_ACS_ISOLATED)
                     } else {
                         0
                     };

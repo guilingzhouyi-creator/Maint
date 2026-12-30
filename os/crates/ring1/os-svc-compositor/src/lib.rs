@@ -16,6 +16,7 @@ pub mod animation;
 pub mod clip;
 pub mod color_pipeline;
 pub mod cursor_plane;
+pub mod damage_tracker;
 pub use os_abi::display::focus_lease;
 pub mod frame_pacer;
 pub mod glyph_atlas;
@@ -34,6 +35,7 @@ pub use cursor_plane::{
     CURSOR_SAVE_MAX_H, CURSOR_SAVE_MAX_PIXELS, CURSOR_SAVE_MAX_W, CursorPlaneState, CursorShape,
     PointerBallisticsProfile, PointerBallisticsQ16, coalesce_pointer_batch,
 };
+pub use damage_tracker::{DamageRectList, OutputDamageTracker};
 pub use frame_pacer::{
     FRAME_STAGE_FLUSH_ACKED, FRAME_STAGE_PRESENTED, FRAME_STAGE_RELEASED, FRAME_STAGE_SUBMITTED,
     FramePaceDecision, FramePacer,

@@ -25,7 +25,7 @@ use os_tcb::sched::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
 };
 
-pub use os_tcb::sched::{SLOT_BLKDRV, SLOT_CONSOLE, SLOT_INPUTDRV, SLOT_SYSD};
+pub use os_tcb::sched::{SLOT_BLKDRV, SLOT_CONSOLE, SLOT_GPUDRV, SLOT_INPUTDRV, SLOT_SYSD};
 
 pub const MAX_CPL3_SLOTS: usize = MAX_PROCESS_SLOTS;
 pub const WAKE_KEEP_RAX: u64 = u64::MAX;
@@ -41,6 +41,8 @@ pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub kernel_pml4_phys: u64,
     pub input_poll_tick: u64,
     pub input_return_slot: usize,
+    pub gpu_return_slot: usize,
+    pub gpu_return_rax: u64,
     pub saved_frames: [TrapFrame; N],
 }
 
@@ -70,6 +72,8 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             saved_frames: [TrapFrame::ZERO; N],
             input_poll_tick: 0,
             input_return_slot: 0,
+            gpu_return_slot: 0,
+            gpu_return_rax: 0,
             logged_escalation_blocked: false,
             logged_watchdog_ok: false,
             logged_timer_preempt_ok: false,
