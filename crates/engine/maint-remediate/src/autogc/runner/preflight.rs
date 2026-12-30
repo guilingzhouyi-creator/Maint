@@ -174,6 +174,7 @@ pub(super) fn check_boot_quiet_or_hw_guard(
                     timings_ms: to_val(&AutoGcTotalMs {
                         total_ms: sw.elapsed().as_millis() as u64,
                     }),
+                    reconcile: None,
                     deferred_reason: Some(reason_str),
                     candidates: Vec::new(),
                     executed: Vec::new(),

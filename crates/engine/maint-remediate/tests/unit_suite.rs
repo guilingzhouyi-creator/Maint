@@ -23,6 +23,33 @@ mod autogc_tests {
     }
 
     #[test]
+    fn cargo_buckets_budget_titles_neg_zero_and_lru_cap() {
+        use maint_remediate::autogc::cargo_buckets_budget::{
+            compute_total_budget_excess, format_cargo_sweep_title, normalize_zero,
+        };
+        let t1 = format_cargo_sweep_title("WinRust", "R:", r"2c\263618a02c675d");
+        let t2 = format_cargo_sweep_title("WinRust", "R:", r"7b\d7c9309f256f7d");
+        assert_ne!(t1, t2);
+        assert!(t1.ends_with("#263618a0"));
+        assert!(t2.ends_with("#d7c9309f"));
+
+        assert_eq!(normalize_zero(-0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(normalize_zero(1.25), 1.25);
+
+        // 3 buckets each 4 GiB post-inc (12 GiB total), total cap = 6 GiB -> oldest unlocked loses 4,
+        // middle locked is skipped, newest loses 2 GiB so remaining == 6 GiB.
+        let gib = 1024 * 1024 * 1024_u64;
+        let entries = [
+            (0, 4 * gib, false, 100),
+            (0, 4 * gib, true, 50),
+            (0, 4 * gib, false, 200),
+        ];
+        let ex = compute_total_budget_excess(&entries, Some(6 * gib));
+        assert_eq!(ex, vec![4 * gib, 0, 2 * gib]);
+        assert_eq!(compute_total_budget_excess(&entries, None), vec![0, 0, 0]);
+    }
+
+    #[test]
     fn watermark_pct_mode_and_unified_red_fallback_behave_consistently() {
         let mut cfg = AutoGcCfg {
             watermark_red_gb: 0.0,

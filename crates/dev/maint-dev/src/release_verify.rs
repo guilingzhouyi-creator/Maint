@@ -61,6 +61,9 @@ pub fn pick_highest_semver_tag(published_tags: &[String]) -> Option<String> {
 }
 
 /// Evaluate whether `main` workflow run rows satisfy all [`REQUIRED_MAIN_WORKFLOWS`].
+///
+/// Non-required workflows (such as `issues`-event triage runs cancelled by concurrency)
+/// do not block release readiness.
 #[must_use]
 pub fn evaluate_required_main_runs(runs: &[Value]) -> String {
     if runs.is_empty() {
@@ -71,6 +74,9 @@ pub fn evaluate_required_main_runs(runs: &[Value]) -> String {
     let mut green_names = std::collections::BTreeSet::new();
     for run in runs {
         let name = run.get("name").and_then(Value::as_str).unwrap_or("run");
+        if !REQUIRED_MAIN_WORKFLOWS.contains(&name) {
+            continue;
+        }
         let status = run.get("status").and_then(Value::as_str).unwrap_or("");
         let conclusion = run.get("conclusion").and_then(Value::as_str).unwrap_or("");
         if status != "completed" {

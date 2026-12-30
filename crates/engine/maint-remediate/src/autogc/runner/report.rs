@@ -20,9 +20,10 @@ pub(super) fn dev_vol_free_from_list(vols: &[VolumeSpaceInfo], drv: &str) -> Opt
         .map(|v| v.free_gb)
 }
 use super::report_types::{
-    AutoGcActiveProcesses, AutoGcDrives, AutoGcPreScanSummary, AutoGcSummary, AutoGcTimingsMs,
-    AutoGcTriage, CustomMeasureMeta, WslActionMeta, to_val,
+    AutoGcActiveProcesses, AutoGcDrives, AutoGcPreScanSummary, AutoGcReconcile, AutoGcSummary,
+    AutoGcTimingsMs, AutoGcTriage, CustomMeasureMeta, WslActionMeta, to_val,
 };
+use crate::autogc::cargo_buckets_budget::normalize_zero;
 use crate::autogc::executors::ExecOutcome;
 use crate::autogc::scanners::evaluate_dev_watermark;
 use maint_core::OutPaths;
@@ -214,6 +215,8 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
         acc,
     } = input;
     #[cfg(feature = "sqlite-sessions")]
+    let ctx_sw = Instant::now();
+    #[cfg(feature = "sqlite-sessions")]
     let ctx_summary = if !opts.skip_context_audit {
         if let Ok(ca) = invoke_context_audit(&ctx.home, out_dir, opts.main_dir, policy, false) {
             maint_core::from_json_bytes::<Value>(ca.agent_summary_json.as_bytes()).ok()
@@ -223,10 +226,14 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
     } else {
         None
     };
+    #[cfg(feature = "sqlite-sessions")]
+    let context_audit_ms = ctx_sw.elapsed().as_millis() as u64;
     #[cfg(not(feature = "sqlite-sessions"))]
     let _ = policy;
     #[cfg(not(feature = "sqlite-sessions"))]
     let ctx_summary: Option<Value> = None;
+    #[cfg(not(feature = "sqlite-sessions"))]
+    let context_audit_ms = 0u64;
 
     let vols_after = query_fixed_volumes();
     let c_after = dev_vol_free_from_list(&vols_after, &ctx.sys_drv)
@@ -269,7 +276,7 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
         .iter()
         .filter(|c| c.category == "DormantTool")
         .collect();
-    let dormant_gb = round_n(dormant_items.iter().map(|c| c.total_gb).sum(), 2);
+    let dormant_gb = normalize_zero(round_n(dormant_items.iter().map(|c| c.total_gb).sum(), 2));
     let unindexed_cnt = candidates
         .iter()
         .filter(|c| matches!(c.category.as_str(), "UnindexedProject" | "OrphanBucket"))
@@ -302,28 +309,28 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
             watermark_after: &watermark_after,
         }),
         dev_drive_breakdown_gb: dev_breakdown,
-        total_reclaimable_gb: round_n(pending_bytes as f64 / 1_073_741_824.0, 2),
+        total_reclaimable_gb: normalize_zero(round_n(pending_bytes as f64 / 1_073_741_824.0, 2)),
         pre_scan_summary: to_val(&AutoGcPreScanSummary {
-            reclaimable_gb: round_n(
+            reclaimable_gb: normalize_zero(round_n(
                 (pending_bytes as f64 / 1_073_741_824.0) + acc.total_reclaimed_mb / 1024.0,
                 2,
-            ),
-            safe_immediate_gb: round_n(
+            )),
+            safe_immediate_gb: normalize_zero(round_n(
                 (safe_bytes as f64 / 1_073_741_824.0) + acc.total_reclaimed_mb / 1024.0,
                 2,
-            ),
+            )),
         }),
         triage: to_val(&AutoGcTriage {
             safe_now_ids: &safe_now_ids,
             soft_locked_ids: &[],
-            safe_now_gb: round_n(safe_bytes as f64 / 1_073_741_824.0, 2),
+            safe_now_gb: normalize_zero(round_n(safe_bytes as f64 / 1_073_741_824.0, 2)),
             dormant_count: dormant_items.len(),
             dormant_total_gb: dormant_gb,
         }),
         summary: to_val(&AutoGcSummary {
             total_items: candidates.len(),
-            reclaimable_gb: round_n(pending_bytes as f64 / 1_073_741_824.0, 2),
-            safe_immediate_gb: round_n(safe_bytes as f64 / 1_073_741_824.0, 2),
+            reclaimable_gb: normalize_zero(round_n(pending_bytes as f64 / 1_073_741_824.0, 2)),
+            safe_immediate_gb: normalize_zero(round_n(safe_bytes as f64 / 1_073_741_824.0, 2)),
             orphan_count: candidates
                 .iter()
                 .filter(|c| c.category == "OrphanBucket")
@@ -333,13 +340,59 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
         }),
         context_audit: ctx_summary,
         sidecar_paths: FILE_AUTOGC_PATHS_JSON.to_owned(),
-        timings_ms: to_val(&AutoGcTimingsMs {
-            lock_wait_ms,
-            scan_zone_ms,
-            probe_sessions_ms: acc.probe_sessions_ms,
-            execute_ms: acc.execute_ms,
-            total_ms: sw.elapsed().as_millis() as u64,
-        }),
+        timings_ms: {
+            let total_ms = sw.elapsed().as_millis() as u64;
+            let accounted = lock_wait_ms
+                .saturating_add(scan_zone_ms)
+                .saturating_add(acc.probe_sessions_ms)
+                .saturating_add(acc.execute_ms)
+                .saturating_add(context_audit_ms);
+            to_val(&AutoGcTimingsMs {
+                lock_wait_ms,
+                scan_zone_ms,
+                probe_sessions_ms: acc.probe_sessions_ms,
+                execute_ms: acc.execute_ms,
+                context_audit_ms,
+                unattributed_ms: total_ms.saturating_sub(accounted),
+                total_ms,
+            })
+        },
+        reconcile: {
+            let claimed_mib = normalize_zero(round_n(acc.total_reclaimed_mb, 2));
+            let dev_delta_mib = ctx.dev_drv_opt.as_ref().map(|_| {
+                normalize_zero(round_n(
+                    (r_after.unwrap_or(0.0) - ctx.r_free.unwrap_or(0.0)) * 1024.0,
+                    1,
+                ))
+            });
+            let sys_delta_mib = normalize_zero(round_n((c_after - ctx.c_free) * 1024.0, 1));
+            let hint = if !opts.dry_run && claimed_mib >= 100.0 {
+                let dev_key = ctx
+                    .dev_drv_opt
+                    .as_deref()
+                    .map(|d| d.trim_end_matches(['\\', '/']).trim_end_matches(':'));
+                let dev_claimed = dev_key
+                    .and_then(|k| acc.by_drive.get(k))
+                    .copied()
+                    .unwrap_or(0.0);
+                if let Some(d_mib) = dev_delta_mib
+                    && dev_claimed >= 100.0
+                    && d_mib < dev_claimed * 0.5 - 128.0
+                {
+                    Some("refs_deferred_or_concurrent_write")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some(to_val(&AutoGcReconcile {
+                claimed_reclaimed_mib: claimed_mib,
+                dev_free_delta_mib: dev_delta_mib,
+                system_free_delta_mib: sys_delta_mib,
+                hint,
+            }))
+        },
         deferred_reason: None,
         candidates,
         executed: acc.executed,

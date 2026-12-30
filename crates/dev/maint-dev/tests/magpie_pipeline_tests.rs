@@ -224,6 +224,7 @@ fn release_verify_checks_highest_semver_and_required_main_runs() {
         json!({"name": "Benchmarks", "status": "completed", "conclusion": "success"}),
         json!({"name": "CodeQL SAST", "status": "completed", "conclusion": "success"}),
         json!({"name": "Security & Repo Hygiene", "status": "completed", "conclusion": "success"}),
+        json!({"name": "Issue Automated Triage", "status": "completed", "conclusion": "cancelled"}),
     ];
     assert_eq!(evaluate_required_main_runs(&ok_runs), "success");
 }

@@ -77,6 +77,7 @@ pub(super) fn execute_candidates_and_lzx(
             continue;
         }
         let action = AutoGcAction::from_candidate(cand, policy);
+        let action_is_vhdx = matches!(action, AutoGcAction::VhdxCompact);
         let recl_mb: f64 = match action {
             AutoGcAction::CargoSweep(cs) => {
                 let maint_observe::autogc_scan::rules::CargoSweepAction {
@@ -307,19 +308,33 @@ pub(super) fn execute_candidates_and_lzx(
             }
             AutoGcAction::None => continue,
         };
-        cand.executed = true;
-        cand.reclaimable_bytes = 0;
-        cand.reclaimable_mb = 0.0;
-        cand.reclaimable_gb = 0.0;
+        let status = if recl_mb > 0.0 {
+            cand.executed = true;
+            cand.reclaimable_bytes = 0;
+            cand.reclaimable_mb = 0.0;
+            cand.reclaimable_gb = 0.0;
+            "EXECUTED"
+        } else {
+            cand.executed = false;
+            let note = if action_is_vhdx {
+                " [no-op: sparse punch freed 0 MB; run Optimize-VHD after wsl --shutdown]"
+            } else {
+                " [no-op: 0 MB reclaimed]"
+            };
+            if !cand.reason.contains("[no-op:") {
+                cand.reason.push_str(note);
+            }
+            "NO_OP"
+        };
         executed.push(AutoGcExecutedEntry {
             id: cand.id.clone(),
-            status: "EXECUTED".to_owned(),
+            status: status.to_owned(),
             reclaimed_mb: recl_mb,
         });
         append_gc_log(
             log_file,
             &format!(
-                "EXECUTED [{}] {} | {:.1} -> {:.1} MB (reclaimed={:.1} MB)",
+                "{status} [{}] {} | {:.1} -> {:.1} MB (reclaimed={:.1} MB)",
                 cand.id,
                 cand.title,
                 cand.total_mb,

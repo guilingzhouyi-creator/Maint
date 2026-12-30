@@ -164,7 +164,8 @@ Read `streamContracts` and `routes` from `GET /v1/telemetry/discovery`. Routes d
 HTTP pages carry `schema`, `frame`, `seq`, `ts`, `opId` and `payload` (`meta`, `item*`, `summary`). Sequence numbers start at 1. CLI adds `progress`/`error` and `emitted` in summaries.
 
 - **Canonical Audit Summary**: `schemaVersion: "maint.audit.summary.v1"` (`triage.{constraintsPass,constraintsTot,anomalyCounts,anomalies,nextActions}`, `drives.{systemFreeGib,devFreeGib}`).
-- **Zero Aliases**: `autogc`, `runtime-trend`, and `history-metrics` standardize on `systemFreeGib` / `devFreeGib` and `constraintsPass` / `constraintsTot`.
+- **Zero Aliases**: `autogc`, `runtime-trend`, and `history-metrics` standardize on `systemFreeGib` / `devFreeGib` and `constraintsPass` / `constraintsTot`. Legacy `autogc` `*Gb` summary keys (`totalReclaimableGb`, `reclaimableGb`, `dormantTotalGb`) compute binary GiB (`1024^3`) and normalize `-0.0` to `0.0`.
+- **`autogc` Precision & Reconciliation (`v5.5.x`)**: `executed[].status` distinguishes `EXECUTED` (`reclaimedMb > 0`) from `NO_OP` (`0` bytes reclaimed; preserves `reclaimable*` metadata); `reconcile` compares `claimedReclaimedMib` against `devFreeDeltaMib` / `systemFreeDeltaMib` (emitting `hint: "refs_deferred_or_concurrent_write"` on large divergence); `timingsMs` includes `contextAuditMs` and `unattributedMs`; optional `policy.autogc.cargo_build_total_cap_gb` enables global LRU pruning across `cargo-build` buckets.
 
 Commit a complete page only if `summary.payload.ok` is true and `emitted` matches the item count. If `hasMore` is true, pass `nextCursor` as `cursor` for logs or `afterSeq` for history. Invalid cursors return 400.
 

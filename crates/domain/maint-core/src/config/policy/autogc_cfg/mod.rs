@@ -30,6 +30,8 @@ pub struct AutoGcCfg {
     pub cargo_cap_green_mb: u64,
     pub cargo_cap_yellow_mb: u64,
     pub cargo_cap_red_mb: u64,
+    /// Optional global budget (GiB) across the entire `cargo-build` root; oldest unlocked buckets are pruned first.
+    pub cargo_build_total_cap_gb: Option<u64>,
     pub cargo_sweep_days_green: u64,
     pub cargo_sweep_days_pressure: u64,
     pub cargo_bucket_min_report_mb: u64,
@@ -124,6 +126,7 @@ impl AutoGcCfg {
                 "cargo_cap_green_mb" => assign_field(&mut out.cargo_cap_green_mb, v),
                 "cargo_cap_yellow_mb" => assign_field(&mut out.cargo_cap_yellow_mb, v),
                 "cargo_cap_red_mb" => assign_field(&mut out.cargo_cap_red_mb, v),
+                "cargo_build_total_cap_gb" => assign_field(&mut out.cargo_build_total_cap_gb, v),
                 "cargo_sweep_days_green" => assign_field(&mut out.cargo_sweep_days_green, v),
                 "cargo_sweep_days_pressure" => assign_field(&mut out.cargo_sweep_days_pressure, v),
                 "cargo_bucket_min_report_mb" => {
@@ -260,6 +263,7 @@ impl Default for AutoGcCfg {
             cargo_cap_green_mb: DEFAULT_CARGO_CAP_GREEN_MB,
             cargo_cap_yellow_mb: DEFAULT_CARGO_CAP_YELLOW_MB,
             cargo_cap_red_mb: DEFAULT_CARGO_CAP_RED_MB,
+            cargo_build_total_cap_gb: None,
             cargo_sweep_days_green: DEFAULT_CARGO_SWEEP_DAYS_GREEN,
             cargo_sweep_days_pressure: DEFAULT_CARGO_SWEEP_DAYS_PRESSURE,
             cargo_bucket_min_report_mb: DEFAULT_CARGO_BUCKET_MIN_REPORT_MB,
