@@ -47,6 +47,7 @@ pub(crate) struct ConsoleBridgeState {
     pub(crate) surface_lease_count: u8,
     pub(crate) ptr_left_down: bool,
     pub(crate) decoder: InputDecoderState,
+    pub(crate) shadow: crate::ipc::shadow_scanout::ShadowScanoutState,
     pub(crate) stats: FastStatusDyn,
     pub(crate) facts: BridgeInitFacts,
     pub(crate) portal_hdr: ConsoleShmPortalHeader,
@@ -108,6 +109,9 @@ pub unsafe fn init_bridge() -> bool {
         s.stats.input_transport_flags = os_abi::constants::INPUT_TRANSPORT_FLAG_PS2_TIER0
             | os_abi::constants::INPUT_TRANSPORT_FLAG_COM1_SERIAL;
         s.decoder.init_ps2_mouse();
+        if let Some(fb) = s.facts.fb_desc {
+            let _ = crate::ipc::shadow_scanout::init_shadow_scanout_in(&mut s.shadow, fb);
+        }
         BRIDGE_READY.store(true, Ordering::Release);
         publish_bridge_status(
             s,
@@ -195,8 +199,9 @@ pub fn handle_surface_commit(
     } else {
         0
     };
-    let cnt = (rect_count << 1) >> 1;
-    if caller_realm == ProcessRealm::SystemDaemon && cnt == 0 {
+    let cnt_and_flags = rect_count & !os_abi::constants::SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY;
+    let raw_cnt = cnt_and_flags & os_abi::constants::SURFACE_COMMIT_COUNT_MASK;
+    if caller_realm == ProcessRealm::SystemDaemon && raw_cnt == 0 {
         st.display_epoch = st.display_epoch.wrapping_add(1).max(1);
         return u64::from(st.display_epoch);
     }
@@ -222,7 +227,7 @@ pub fn handle_surface_commit(
         lease_n,
         caller_pid,
         caller_gen,
-        cnt,
+        cnt_and_flags,
     )
 }
 

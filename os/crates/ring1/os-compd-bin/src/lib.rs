@@ -29,7 +29,7 @@ use os_abi::render_partition::{AnimEasingCurve, AnimIntentKind};
 use os_abi::sys_config::OsSystemConfigBlob;
 use os_svc_compositor::{
     AnimationScheduler, CompositorEngine, CompositorPartitionTable, CursorPlaneState, FramePacer,
-    PartitionKind, TrustedColorPipeline,
+    OutputDamageTracker, PartitionKind, TrustedColorPipeline,
 };
 use os_user_rt::{
     DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_surface_commit_batch,
@@ -88,6 +88,7 @@ pub struct CompositorDaemonService {
     pub frame_pacer: FramePacer,
     pub color_pipeline: TrustedColorPipeline,
     pub cursor_plane: CursorPlaneState,
+    pub damage_tracker: OutputDamageTracker<4, 8>,
     pub active_write_gen: u32,
     pub frozen: bool,
     pub last_req_seq: u32,
@@ -107,6 +108,7 @@ impl CompositorDaemonService {
         frame_pacer: FramePacer::ZERO,
         color_pipeline: TrustedColorPipeline::ZERO,
         cursor_plane: CursorPlaneState::ZERO,
+        damage_tracker: OutputDamageTracker::ZERO,
         active_write_gen: 0,
         frozen: false,
         last_req_seq: 0,

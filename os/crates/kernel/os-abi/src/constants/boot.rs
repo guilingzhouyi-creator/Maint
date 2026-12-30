@@ -102,6 +102,12 @@ pub const KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES: usize =
     (KERN_RING1_TRUSTED_OVERLAY_PAGES - 1) * ABI_PAGE_BYTES;
 /// High-bit flag in `SurfaceCommitOp` `rect_count` selecting Ring 1 `TrustedOverlaySurface`.
 pub const SURFACE_COMMIT_FLAG_TRUSTED_OVERLAY: u64 = 1 << 63;
+/// High-bit flag in `SurfaceCommitOp` staging dirty rects into offscreen `ShadowScanout` without present.
+pub const SURFACE_COMMIT_FLAG_STAGE_ONLY: u64 = 1 << 62;
+/// High-bit flag in `SurfaceCommitOp` presenting the accumulated `ShadowScanout` frame atomically.
+pub const SURFACE_COMMIT_FLAG_ATOMIC_PRESENT: u64 = 1 << 61;
+/// Mask extracting raw dirty rectangle count from `SurfaceCommitOp` `rect_count`.
+pub const SURFACE_COMMIT_COUNT_MASK: u64 = 0xFFFF;
 
 /// Lower-half user virtual layout for the measured Ring 2 CPL3 console (`\EFI\OS\CONSOLE.ELF`).
 pub const KERN_USER_CONSOLE_BASE_VA: u64 = 0x0000_0080_0040_0000;
@@ -156,6 +162,9 @@ pub const KERN_DRV_GPU_STACK_TOP_VA: u64 =
     KERN_DRV_GPU_STACK_BASE_VA + (KERN_DRV_GPU_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
 /// Dedicated 4 KiB SHM portal mapped ONLY into Ring 0/1 and `GPUDRV.ELF` (unmapped in Ring 2).
 pub const KERN_DRV_GPU_SHM_VA: u64 = 0x0000_0080_00F0_0000;
+pub const KERN_DRV_GPU_BAR_VA: u64 = 0x0000_0080_00F2_0000;
+pub const KERN_DRV_GPU_DMA_VA: u64 = 0x0000_0080_00F4_0000;
+pub const KERN_DRV_GPU_CURSOR_VA: u64 = 0x0000_0080_00F6_0000;
 
 /// Lower-half isolated Ring 1 `SystemDaemon` virtual address window (`[0x80_00A0_0000, 0x80_00E0_0000)`).
 pub const KERN_DAEMON_MIN_BASE_VA: u64 = 0x0000_0080_00A0_0000;

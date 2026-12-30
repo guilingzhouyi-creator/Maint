@@ -35,7 +35,7 @@ pub use codec::{
 pub(crate) use codec::{codec_bytes, locale_messages};
 pub use display::{
     anim_curve, appearance_abi, color_abi, compositor_abi, display_abi, display_geom,
-    display_scale, focus_lease, render_partition, stream_abi, surface_lease,
+    display_scale, display_scale_spec, focus_lease, render_partition, stream_abi, surface_lease,
 };
 pub(crate) use driver::driver_id;
 pub use driver::{
@@ -193,9 +193,10 @@ pub use display_abi::{
     RasterGridParams, ScrollbarMetrics, SurfaceCommitReq, encode_pixel,
 };
 pub use display_scale::{
-    CANVAS_RATIO_DEFAULT_PERMILLE, CANVAS_RATIO_MIN_PERMILLE, ConsoleCellMetrics,
-    DesktopViewportLayout, DisplayScaleMetrics, WINDOW_HEIGHT_DEFAULT_PERMILLE,
-    WINDOW_RATIO_MIN_PERMILLE, WINDOW_WIDTH_DEFAULT_PERMILLE, safe_band_height_px,
+    AspectClass, CANVAS_RATIO_DEFAULT_PERMILLE, CANVAS_RATIO_MIN_PERMILLE, ConsoleCellMetrics,
+    DPR_X120_100, DPR_X120_125, DPR_X120_150, DPR_X120_200, DPR_X120_300, DesktopViewportLayout,
+    DisplayScaleMetrics, DisplayScaleSpec, WINDOW_HEIGHT_DEFAULT_PERMILLE,
+    WINDOW_RATIO_MIN_PERMILLE, WINDOW_WIDTH_DEFAULT_PERMILLE, safe_band_height_px, scale_px_120,
 };
 pub use dma_nvme::{DmaSgEntry, IommuMapDesc};
 pub use driver_grant::{

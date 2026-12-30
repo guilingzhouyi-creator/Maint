@@ -29,7 +29,9 @@ use os_arch_x86_64::cpu::write_cr3_with_pcid;
 use os_arch_x86_64::trap::TrapFrame;
 use os_arch_x86_64::user_vspace::{PortalPrivSpec, spawn_user_image_vspace_raw};
 use os_tcb::mm::{LedgerOverflowAccess, ProcessPageLedger};
-use os_tcb::sched::{ProcessSlotCold, ProcessSlotHot, ProcessSlotState, SLOT_INPUTDRV, SLOT_SYSD};
+use os_tcb::sched::{
+    ProcessSlotCold, ProcessSlotHot, ProcessSlotState, SLOT_GPUDRV, SLOT_INPUTDRV, SLOT_SYSD,
+};
 
 use crate::ipc::portal_bridge as console_bridge;
 use crate::mm::{demand_paging, mem_domain};
@@ -280,11 +282,12 @@ fn spawn_from_image(
     frame: &TrapFrame,
 ) -> u64 {
     let image_id = frame.rsi as u16;
+    let is_drv_gpu_img = image_id == os_abi::boot_image_catalog::BOOT_IMAGE_ID_GPUDRV;
+    let is_drv_inp_img = image_id == os_abi::boot_image_catalog::BOOT_IMAGE_ID_INPUTDRV;
     let Some(realm) = ProcessRealm::from_u8((frame.rsi >> 16) as u8).filter(|r| {
         r.is_ring2_user()
             || *r == ProcessRealm::SystemDaemon
-            || (*r == ProcessRealm::DriverHost
-                && image_id == os_abi::boot_image_catalog::BOOT_IMAGE_ID_INPUTDRV)
+            || (*r == ProcessRealm::DriverHost && (is_drv_inp_img || is_drv_gpu_img))
     }) else {
         return u64::MAX;
     };
@@ -292,15 +295,21 @@ fn spawn_from_image(
         return u64::MAX;
     };
     let is_daemon = realm == ProcessRealm::SystemDaemon;
-    let is_drv_in = realm == ProcessRealm::DriverHost;
-    let is_gui = !is_daemon && !is_drv_in;
+    let is_drv = realm == ProcessRealm::DriverHost;
+    let is_drv_gpu = is_drv && is_drv_gpu_img;
+    let is_gui = !is_daemon && !is_drv;
     if (entry.default_realm == ProcessRealm::SystemDaemon as u8) != is_daemon
-        || (entry.default_realm == ProcessRealm::DriverHost as u8) != is_drv_in
+        || (entry.default_realm == ProcessRealm::DriverHost as u8) != is_drv
     {
         return u64::MAX;
     }
-    let Some(slot_idx) = (if is_drv_in {
-        (st.hot[SLOT_INPUTDRV].root_table_phys == 0).then_some(SLOT_INPUTDRV)
+    let Some(slot_idx) = (if is_drv {
+        let tgt = if is_drv_gpu {
+            SLOT_GPUDRV
+        } else {
+            SLOT_INPUTDRV
+        };
+        (st.hot[tgt].root_table_phys == 0).then_some(tgt)
     } else {
         st.find_free_user_slot(((frame.rdx >> 16) & 0xFFFF) as usize)
     }) else {
@@ -312,8 +321,16 @@ fn spawn_from_image(
     if hhdm == 0 || domain_a_phys == 0 {
         return u64::MAX;
     }
-    let (priv_pages, r1_pages, priv_spec) = if is_drv_in {
-        (1usize, 0u16, PortalPrivSpec::driver_input())
+    let (priv_pages, r1_pages, priv_spec) = if is_drv {
+        (
+            1usize,
+            0u16,
+            if is_drv_gpu {
+                PortalPrivSpec::driver_gpu()
+            } else {
+                PortalPrivSpec::driver_input()
+            },
+        )
     } else if is_daemon {
         (
             KERN_DAEMON_PORTAL_PAGES - 1,
@@ -339,7 +356,7 @@ fn spawn_from_image(
         return u64::MAX;
     }
     let priv_base = FrameId(priv_base_phys);
-    let r1_va = if is_drv_in {
+    let r1_va = if is_drv {
         0
     } else {
         KERN_RING1_CLIENT_PORTAL_BASE_VA
@@ -369,8 +386,15 @@ fn spawn_from_image(
         spawn_child_alloc_frame,
         crate::drivers::vtd_blk::alloc_kernel_frame,
     );
+    let drv_bound = if is_drv_gpu {
+        crate::drivers::vtd_gpu::bind_gpudrv_grant(pml4, priv_hhdm_va)
+    } else if is_drv {
+        crate::drivers::vtd_blk::bind_inputdrv_grant(pml4, priv_hhdm_va) != 0
+    } else {
+        true
+    };
     let instance_gen = if pml4 != 0
-        && (!is_drv_in || crate::drivers::vtd_blk::bind_inputdrv_grant(pml4, priv_hhdm_va) != 0)
+        && drv_bound
         && (!is_gui || console_bridge::register_client_portal(pid, priv_hhdm_va))
     {
         st.exit_latch.arm_slot_generation(slot_idx).unwrap_or(0)
@@ -399,7 +423,9 @@ fn spawn_from_image(
     };
     let c = &mut st.cold[slot_idx];
     *c = ProcessSlotCold::EMPTY;
-    let portal_va = if is_drv_in {
+    let portal_va = if is_drv_gpu {
+        os_abi::constants::KERN_DRV_GPU_SHM_VA
+    } else if is_drv {
         os_abi::constants::KERN_DRV_INPUT_SHM_VA
     } else {
         KERN_USER_CONSOLE_SHM_VA

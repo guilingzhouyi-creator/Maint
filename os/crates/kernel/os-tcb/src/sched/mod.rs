@@ -39,7 +39,7 @@ pub use process::{
 };
 pub use process_controller::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
-    SLOT_BLKDRV, SLOT_CONSOLE, SLOT_DESKTOP, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD,
+    SLOT_BLKDRV, SLOT_CONSOLE, SLOT_DESKTOP, SLOT_EXPLORER, SLOT_GPUDRV, SLOT_INPUTDRV, SLOT_SYSD,
     default_slot_label, realm_to_ring,
 };
 pub use process_lifecycle::{

@@ -13,6 +13,10 @@ use os_abi::constants::{
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::display_scale::{DisplayScaleMetrics, safe_band_height_px};
+use os_abi::display_scale_spec::{
+    AspectClass, DPR_X120_100, DPR_X120_125, DPR_X120_150, DPR_X120_200, DisplayScaleSpec,
+    scale_px_120,
+};
 use os_abi::idl::{
     CatalogProjectionView, IdlEffectMask, IdlOpContract, complete_with_lcp_in_session,
     is_contract_visible_in_session,
@@ -215,4 +219,46 @@ fn context_aware_idl_catalog_filters_enter_desktop_and_desktop_bar() {
     };
     assert!(lease.is_active());
     assert!(lease.is_window_local());
+}
+
+#[test]
+fn display_scale_spec_unifies_dpr_x120_and_ultrawide_window_clamp() {
+    let s720 = DisplayScaleSpec::from_resolution(1280, 720, 0);
+    assert_eq!(s720.dpr_x120, DPR_X120_100);
+    assert_eq!(s720.aspect_class, AspectClass::Widescreen16x9);
+    assert_eq!(s720.console_scale_x2(), 2);
+
+    let s1080 = DisplayScaleSpec::from_resolution(1920, 1080, 0);
+    assert_eq!(s1080.dpr_x120, DPR_X120_125);
+    assert_eq!(s1080.aspect_class, AspectClass::Widescreen16x9);
+    assert_eq!(s1080.console_scale_x2(), 3);
+    assert_eq!(scale_px_120(40, s1080.dpr_x120), 50);
+
+    let s1200 = DisplayScaleSpec::from_resolution(1920, 1200, 0);
+    assert_eq!(s1200.dpr_x120, DPR_X120_125);
+    assert_eq!(s1200.aspect_class, AspectClass::TallWide16x10);
+
+    let s1600 = DisplayScaleSpec::from_resolution(2560, 1600, 0);
+    assert_eq!(s1600.dpr_x120, DPR_X120_150);
+    assert_eq!(s1600.aspect_class, AspectClass::TallWide16x10);
+    assert_eq!(s1600.console_scale_x2(), 3);
+
+    let s4k = DisplayScaleSpec::from_resolution(3840, 2160, 0);
+    assert_eq!(s4k.dpr_x120, DPR_X120_200);
+    assert_eq!(s4k.console_scale_x2(), 4);
+
+    // Explicit 100% override honors user scale cleanly.
+    assert_eq!(
+        DisplayScaleSpec::from_resolution(1920, 1080, 100).dpr_x120,
+        DPR_X120_100
+    );
+
+    // 21:9 ultrawide (3440x1440) clamps terminal window width below 75% raw width so lines stay ergonomic.
+    let uw = DisplayScaleMetrics::new(3440, 1440);
+    assert_eq!(uw.scale_spec().aspect_class, AspectClass::UltraWide21x9);
+    let lay = uw.compute_layout(true);
+    assert!(lay.console_window_rect.width <= 2600);
+    assert!(lay.console_window_rect.width < ((3440u32 * 75) / 100) as u16);
+    assert!(lay.console_window_rect.right() <= lay.work_area_rect.right());
+    assert!(lay.console_window_rect.bottom() <= lay.work_area_rect.bottom());
 }

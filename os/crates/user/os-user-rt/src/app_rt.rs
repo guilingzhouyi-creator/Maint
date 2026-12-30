@@ -338,10 +338,15 @@ impl<'a> Ring2LoopHost<'a> {
                 self.frame_seq = self.frame_seq.wrapping_add(1);
                 let mut cur_band = next_band_step(app, full_backdrop, 0, band_h, fb_h);
                 let mut deferred_last = false;
+                let mut staged_multi = full_backdrop;
+                let mut any_staged_only = false;
                 while let Some((y, cur_h)) = cur_band {
                     let next_band =
                         next_band_step(app, full_backdrop, y.saturating_add(cur_h), band_h, fb_h);
                     let is_last = next_band.is_none();
+                    if !is_last {
+                        staged_multi = true;
+                    }
                     let (staged, first_rect) = self.portal.with_regions(|mut r| {
                         if full_backdrop {
                             let lim = usize::from(cur_h)
@@ -370,8 +375,20 @@ impl<'a> Ring2LoopHost<'a> {
                         (cnt, r.dirty_batch.rects[0])
                     });
                     if staged > 0 {
-                        let defer = is_last && defer_commit;
-                        if defer || sys_surface_commit_batch(staged, self.frame_seq) == u64::MAX {
+                        let defer = is_last && defer_commit && !staged_multi;
+                        let commit_flags = if !is_last {
+                            any_staged_only = true;
+                            os_abi::constants::SURFACE_COMMIT_FLAG_STAGE_ONLY
+                        } else if staged_multi {
+                            any_staged_only = false;
+                            os_abi::constants::SURFACE_COMMIT_FLAG_ATOMIC_PRESENT
+                        } else {
+                            0
+                        };
+                        if defer
+                            || sys_surface_commit_batch_flags(staged, commit_flags, self.frame_seq)
+                                == u64::MAX
+                        {
                             self.pending_dirty = staged;
                             self.pending_commit_seq = self.frame_seq;
                             self.pending_dirty_rect = first_rect;
@@ -380,6 +397,13 @@ impl<'a> Ring2LoopHost<'a> {
                             }
                             deferred_last = true;
                         }
+                    } else if is_last && any_staged_only {
+                        any_staged_only = false;
+                        let _ = sys_surface_commit_batch_flags(
+                            0,
+                            os_abi::constants::SURFACE_COMMIT_FLAG_ATOMIC_PRESENT,
+                            self.frame_seq,
+                        );
                     }
                     cur_band = next_band;
                 }

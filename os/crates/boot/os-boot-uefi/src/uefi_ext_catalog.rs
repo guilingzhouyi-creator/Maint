@@ -4,8 +4,8 @@ use core::ffi::c_void;
 
 use os_abi::boot_image_catalog::{
     ABI_EXT_CATALOG_MAGIC, BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP,
-    BOOT_IMAGE_ID_INPUTDRV, BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED, BootImageEntry,
-    EXT_CATALOG_ENTRY_STRIDE, EXT_CATALOG_HEADER_BYTES, EXT_CATALOG_PROTO_V1,
+    BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV, BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED,
+    BootImageEntry, EXT_CATALOG_ENTRY_STRIDE, EXT_CATALOG_HEADER_BYTES, EXT_CATALOG_PROTO_V1,
     ExternalBootCatalogHeader,
 };
 use os_abi::codec::crc32c_update;
@@ -15,7 +15,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
 use os_boot_uefi::{
     PageFrameSink, PageTableBuilder, parse_and_validate_daemon_elf64,
-    parse_and_validate_inputdrv_elf64,
+    parse_and_validate_gpudrv_elf64, parse_and_validate_inputdrv_elf64,
 };
 
 use super::uefi_cpl3::{LoadedEspElf, load_and_parse_esp_elf};
@@ -32,7 +32,7 @@ const EXT_TEMPLATE_SPECS: [(
     usize,
     u16,
     ElfValidatorFn,
-); 4] = [
+); 5] = [
     (
         b"LOGD.ELF",
         BOOT_IMAGE_ID_LOGD,
@@ -72,6 +72,16 @@ const EXT_TEMPLATE_SPECS: [(
         KERN_DRV_INPUT_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
         KERN_DRV_INPUT_STACK_PAGES as u16,
         parse_and_validate_inputdrv_elf64,
+    ),
+    (
+        b"GPUDRV.ELF",
+        BOOT_IMAGE_ID_GPUDRV,
+        ProcessRealm::DriverHost,
+        DOMAIN_COMPOSITOR,
+        KERN_DRV_GPU_STACK_GUARD_VA,
+        KERN_DRV_GPU_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
+        KERN_DRV_GPU_STACK_PAGES as u16,
+        parse_and_validate_gpudrv_elf64,
     ),
 ];
 

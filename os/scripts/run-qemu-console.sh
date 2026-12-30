@@ -145,9 +145,19 @@ if [[ "${MODE}" == "gui" ]]; then
             )
         fi
     fi
+    GUI_GPU_DEVICE="${GUI_GPU_DEVICE:-virtio-vga}"
+    if [[ "${GUI_GPU_DEVICE}" == "virtio-vga" ]]; then
+        if [[ "${GUI_NO_DISK:-0}" != "1" ]]; then
+            QEMU_GPU_ARG="virtio-vga,xres=${GUI_W},yres=${GUI_H},edid=on,iommu_platform=on,disable-legacy=on,disable-modern=off"
+        else
+            QEMU_GPU_ARG="virtio-vga,xres=${GUI_W},yres=${GUI_H},edid=on,disable-legacy=on,disable-modern=off"
+        fi
+    else
+        QEMU_GPU_ARG="bochs-display,xres=${GUI_W},yres=${GUI_H},edid=on,vgamem=33554432"
+    fi
     GUI_SERIAL_LOG="${GUI_SERIAL_LOG:-/tmp/nativeos-gui-serial.log}"
     GUI_TELEM_LOG="${GUI_TELEM_LOG:-/tmp/nativeos-gui-telem.log}"
-    echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}: sys.governance CR3#1 + ui.desktop/ui.console.sys CR3#2 + drv.block CR3#3) in QEMU (${DISPLAY_OPT})..."
+    echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}, gpu=${GUI_GPU_DEVICE}: sys.governance CR3#1 + ui.desktop/ui.console.sys CR3#2 + drv.block/drv.input/drv.gpu) in QEMU (${DISPLAY_OPT})..."
     echo "[NativeOS] Persistent COM1 serial log: ${GUI_SERIAL_LOG}"
     echo "[NativeOS] Dedicated COM2 AI-Agent telemetry stream: ${GUI_TELEM_LOG}"
     echo "[NativeOS] Live audit: python3 os/scripts/trace_replay.py ${GUI_TELEM_LOG} --follow --ndjson"
@@ -157,7 +167,8 @@ if [[ "${MODE}" == "gui" ]]; then
         -machine q35 \
         -cpu max \
         -m 256M \
-        -device "bochs-display,xres=${GUI_W},yres=${GUI_H},edid=on,vgamem=33554432" \
+        -vga none \
+        -device "${QEMU_GPU_ARG}" \
         -display "${DISPLAY_OPT}" \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
@@ -1136,7 +1147,18 @@ try:
     drain(3.2)
     mon_cmd(f"screendump {ppm_win}.t2_still", 0.4)
     mon_cmd("sendkey d", 0.7)
-    mon_cmd(f"screendump {ppm_win}.post_deny", 0.4)
+    # Wait up to 4.5s for 1920x1080 TCG atomic ShadowScanout repaint after T2 Deny.
+    with open(f"{ppm_win}.pre_t2", "rb") as _fp0:
+        _pre0 = _fp0.read()
+    _hd0 = _pre0.find(b"\n255\n") + 5
+    _px0 = _hd0 + (12 * 1920 + 12) * 3
+    for _ in range(9):
+        mon_cmd(f"screendump {ppm_win}.post_deny", 0.45)
+        with open(f"{ppm_win}.post_deny", "rb") as _fd0:
+            _dp0 = _fd0.read()
+        if _dp0[_px0:_px0 + 3] == _pre0[_px0:_px0 + 3]:
+            break
+        drain(0.35)
     # Restore prod profile & compact off, then close ONLY the windowed console.
     send_ser("settings.set --profile prod --compact off\n", 0.45)
     send_ser("exit\n", 1.2)
@@ -1312,7 +1334,7 @@ if [[ "${RC8}" -ne 33 ]]; then
 fi
 for marker in \
     "OS_BOOT_UEFI_H0_OK" \
-    "OS_KERNEL_GEX2_N=06" \
+    "OS_KERNEL_GEX2_N=07" \
     "OS_KERNEL_DUAL_CPL3_LAUNCH" \
     "OS_USER_CONSOLE_SELFCHECK_OK" \
     "OS_KERNEL_LOOP_OK"; do
@@ -1425,7 +1447,7 @@ run_storaged_cutover_boot() {
     for marker in \
         "OS_BOOT_UEFI_H0_OK" \
         "OS_BOOT_UEFI_BLKDRV_LOADED" \
-        "OS_KERNEL_GEX2_N=06" \
+        "OS_KERNEL_GEX2_N=07" \
         "OS_KERNEL_VTD_DENY_OK" \
         "OS_KERNEL_VTD_DMA_ENFORCED_OK" \
         "OS_KERNEL_BLKDRV_BOUND_OK" \
@@ -1595,7 +1617,7 @@ try:
     for marker in [
         "OS_BOOT_UEFI_H0_OK",
         "OS_BOOT_UEFI_BLKDRV_LOADED",
-        "OS_KERNEL_GEX2_N=06",
+        "OS_KERNEL_GEX2_N=07",
         "OS_KERNEL_VTD_DMA_ENFORCED_OK",
         "OS_KERNEL_BLKDRV_BOUND_OK",
         "OS_KERNEL_INTERACTIVE_READY",
@@ -1842,7 +1864,7 @@ cmd = [
     "-machine", "q35", "-cpu", "max", "-m", "256M",
     "-vga", "none",
     "-device", "bochs-display,xres=1280,yres=720,edid=on,vgamem=33554432",
-    "-device", "virtio-gpu-pci",
+    "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
     "-device", "virtio-keyboard-pci",
     "-device", "virtio-mouse-pci",
     "-display", "none",

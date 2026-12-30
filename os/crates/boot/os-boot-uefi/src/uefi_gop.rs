@@ -40,10 +40,13 @@ const GOP_SCORES_CI: [(u16, u16, u8); 5] = [
     (1024, 768, 60),
 ];
 
-const GOP_SCORES_DESKTOP: [(u16, u16, u8); 6] = [
-    (1920, 1080, 100), // 1080p native widescreen fallback when firmware lacks EDID mode
-    (2560, 1440, 96),  // 2K QHD native widescreen (14.7 MiB <= 32 MiB)
-    (3840, 2160, 92),  // 4K UHD native widescreen (31.6 MiB <= 32 MiB)
+const GOP_SCORES_DESKTOP: [(u16, u16, u8); 9] = [
+    (1920, 1080, 100), // 1080p 16:9 native widescreen
+    (1920, 1200, 99),  // 1200p 16:10 workstation widescreen
+    (2560, 1600, 97),  // 1600p 16:10 HiDPI laptop/monitor (16.4 MiB <= 32 MiB)
+    (2560, 1440, 96),  // 2K QHD 16:9 native widescreen (14.7 MiB <= 32 MiB)
+    (3840, 2160, 92),  // 4K UHD 16:9 native widescreen (31.6 MiB <= 32 MiB)
+    (1680, 1050, 88),  // 16:10 mid-resolution
     (1600, 900, 85),
     (1366, 768, 80),
     (KERN_FB_PREF_WIDTH as u16, KERN_FB_PREF_HEIGHT as u16, 75),
