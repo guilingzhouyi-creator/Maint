@@ -330,6 +330,7 @@ compact_json_struct!(SessionGovernanceCfg {
     "capsule_max_chars" => capsule_max_chars,
     "parse_cache_max_entries" => parse_cache_max_entries,
     "reclaim_quarantine_ttl_days" => reclaim_quarantine_ttl_days,
+    "protected_prefix_orphan_rules" => protected_prefix_orphan_rules,
     "ledger_retain_days" => ledger_retain_days,
     "noise_keywords" => noise_keywords,
     "boilerplate_patterns" => boilerplate_patterns,

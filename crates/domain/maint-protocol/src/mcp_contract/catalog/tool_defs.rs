@@ -229,7 +229,7 @@ pub(super) fn remediate_input_schema(
                 "dedupMinKb": { "type": "integer", "minimum": 1, "default": 256, "description": "Minimum plan dedup size KiB" },
                 "categories": { "type": "array", "items": { "type": "string" }, "description": "Filter cleanup rules by category" },
                 "onlyZones": { "type": "array", "items": { "type": "string" }, "description": "Restrict scan to listed zones" },
-                "allZones": { "type": "boolean", "default": false, "description": "Scan every configured zone depth" },
+                "allZones": { "type": "boolean", "default": false, "description": "Scan every configured zone depth (plan/storage_reclaim; ignored by clean)" },
                 "allSafe": { "type": "boolean", "default": true, "description": "Apply all reversible cleanup rules" },
                 "autoCompactCold": { "type": "boolean", "default": false, "description": "Transparently compress stale build artifacts" },
                 "includeDormantScan": { "type": "boolean", "default": false, "description": "Include dormant workspace artifact scan" },

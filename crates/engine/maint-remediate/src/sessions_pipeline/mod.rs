@@ -3,6 +3,7 @@ mod backfill;
 #[doc(hidden)]
 pub mod lifecycle;
 mod quarantine;
+pub use quarantine::{allows_protected_orphan_wal_quarantine, is_verified_orphan_wal_sidecar};
 pub mod report;
 #[doc(hidden)]
 pub mod subagent_gc;

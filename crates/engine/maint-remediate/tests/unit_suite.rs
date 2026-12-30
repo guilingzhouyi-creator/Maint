@@ -3045,3 +3045,72 @@ mod wsl_clean {
         assert!((parsed.total_freed_mb - 50.0).abs() < 0.01);
     }
 }
+
+#[cfg(all(windows, feature = "full-scanners"))]
+mod orphan_wal_opt_in_tests {
+    use maint_core::config::Policy;
+    use maint_core::config::catalog::RULE_SESSION_ORPHAN_WAL;
+    use maint_remediate::sessions_pipeline::{
+        allows_protected_orphan_wal_quarantine, is_verified_orphan_wal_sidecar,
+    };
+
+    #[test]
+    fn orphan_wal_opt_in_is_default_off_strictly_validated_and_checks_parent_db() {
+        let Ok(tmp) = maint_core::TempStageDir::create("maint_orphan_wal_opt_in") else {
+            return;
+        };
+        let root = tmp.path();
+        let active_db = root.join("active.db");
+        let active_wal = root.join("active.db-wal");
+        let orphan_wal = root.join("gone.db-wal");
+        let orphan_shm = root.join("gone.sqlite-shm");
+        let unrelated = root.join("notes.txt");
+        assert!(std::fs::write(&active_db, b"db").is_ok());
+        assert!(std::fs::write(&active_wal, b"wal").is_ok());
+        assert!(std::fs::write(&orphan_wal, b"wal").is_ok());
+        assert!(std::fs::write(&orphan_shm, b"shm").is_ok());
+        assert!(std::fs::write(&unrelated, b"txt").is_ok());
+
+        assert!(!is_verified_orphan_wal_sidecar(&active_wal));
+        assert!(!is_verified_orphan_wal_sidecar(&unrelated));
+        assert!(is_verified_orphan_wal_sidecar(&orphan_wal));
+        assert!(is_verified_orphan_wal_sidecar(&orphan_shm));
+
+        let mut pol = Policy::default();
+        // Default OFF even when sidecar is verified orphan.
+        assert!(!allows_protected_orphan_wal_quarantine(
+            &pol,
+            RULE_SESSION_ORPHAN_WAL,
+            &orphan_wal
+        ));
+
+        // Validation rejects arbitrary rule IDs.
+        pol.session_governance.protected_prefix_orphan_rules = vec!["session.other".to_owned()];
+        assert!(pol.session_governance.validate().is_err());
+
+        // Opt-in allows verified orphan WAL only (rejects wrong rule, active DB WAL, non-WAL file).
+        pol.session_governance.protected_prefix_orphan_rules =
+            vec![RULE_SESSION_ORPHAN_WAL.to_owned()];
+        assert!(pol.session_governance.validate().is_ok());
+        assert!(allows_protected_orphan_wal_quarantine(
+            &pol,
+            RULE_SESSION_ORPHAN_WAL,
+            &orphan_wal
+        ));
+        assert!(!allows_protected_orphan_wal_quarantine(
+            &pol,
+            RULE_SESSION_ORPHAN_WAL,
+            &active_wal
+        ));
+        assert!(!allows_protected_orphan_wal_quarantine(
+            &pol,
+            RULE_SESSION_ORPHAN_WAL,
+            &unrelated
+        ));
+        assert!(!allows_protected_orphan_wal_quarantine(
+            &pol,
+            "session.other",
+            &orphan_wal
+        ));
+    }
+}
