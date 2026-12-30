@@ -41,6 +41,12 @@ jobs:
           ruby -ryaml -rjson -e '
             raw = YAML.load_file(".github/labels.yml")
             raise "expected array in .github/labels.yml" unless raw.is_a?(Array)
+            raw.each do |entry|
+              name = entry["name"].to_s.strip
+              desc = entry["description"].to_s.strip
+              raise "label #{name.inspect} exceeds 50 chars" if name.length > 50
+              raise "label #{name.inspect} description exceeds 100 chars (#{desc.length})" if desc.length > 100
+            end
             File.write(File.join(ENV.fetch("RUNNER_TEMP"), "labels.json"), JSON.generate(raw))
           '
 

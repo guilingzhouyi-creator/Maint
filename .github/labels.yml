@@ -200,7 +200,7 @@
 
 - name: "harm-stop"
   color: "b60205"
-  description: "Harm-First static check flagged high-risk changes; requires explicit maintainer clearance before running/merging"
+  description: "Harm-First flagged high-risk changes; requires maintainer clearance before merging."
 
 - name: "breaking-change"
   color: "d93f0b"

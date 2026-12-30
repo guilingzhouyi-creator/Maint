@@ -5,6 +5,8 @@ dist/
 fuzz/target/
 fuzz/corpus/
 fuzz/artifacts/
+__pycache__/
+*.py[cod]
 **/*.rs.bk
 *.pdb
 *.exe
