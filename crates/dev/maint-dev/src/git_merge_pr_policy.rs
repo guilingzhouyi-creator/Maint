@@ -56,6 +56,8 @@ pub struct ReviewReceipt {
     pub schema: String,
     pub pr: u64,
     pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     pub track: String,
     pub is_cross_zone: bool,
     pub actor: String,
@@ -241,6 +243,79 @@ pub fn has_cross_zone_justification(body: &str) -> bool {
     false
 }
 
+/// Evaluate GitHub `mergeStateStatus` into a sequential-merge blocker before posting receipts.
+#[must_use]
+pub fn evaluate_merge_state_blocker(
+    pr_number: u64,
+    merge_state_status: &str,
+) -> Option<MergeBlocker> {
+    let rebase_cmd = format!("gh pr update-branch {pr_number} --rebase");
+    match merge_state_status.trim().to_ascii_uppercase().as_str() {
+        "BEHIND" => Some(MergeBlocker::new(
+            "E_BASE_BEHIND",
+            "PR head is behind the base branch under strict required status checks; rebase before merging",
+            "rebase",
+            Some(rebase_cmd),
+        )),
+        "DIRTY" => Some(MergeBlocker::new(
+            "E_MERGE_CONFLICT",
+            "PR has merge conflicts with the base branch; rebase and resolve conflicts before merging",
+            "rebase",
+            None,
+        )),
+        "UNKNOWN" => Some(MergeBlocker::new(
+            "E_MERGE_STATE_UNKNOWN",
+            "GitHub has not finished computing mergeStateStatus; retry once mergeability settles",
+            "wait_ci",
+            None,
+        )),
+        _ => None,
+    }
+}
+
+/// Validate an optional expected base-branch SHA prefix to detect concurrent base movement.
+#[must_use]
+pub fn validate_base_sha_match(
+    pr_number: u64,
+    expected_base_prefix: &str,
+    actual_base_sha: &str,
+) -> Option<MergeBlocker> {
+    let exp = expected_base_prefix.trim().to_ascii_lowercase();
+    if exp.is_empty() {
+        return None;
+    }
+    let got = actual_base_sha.trim().to_ascii_lowercase();
+    if exp.len() < 7 || !got.starts_with(&exp) {
+        return Some(MergeBlocker::new(
+            "E_BASE_MOVED",
+            format!("base branch SHA moved: expected prefix `{exp}`, remote base is `{got}`"),
+            "rebase",
+            Some(format!("gh pr update-branch {pr_number} --rebase")),
+        ));
+    }
+    None
+}
+
+/// Return whether a blocker may be deferred when queuing GitHub Auto-Merge (`--auto`).
+/// Only genuinely pending CI checks are deferrable; `SKIPPED`, `FAILURE`, `CANCELLED`,
+/// `BEHIND`, `DIRTY`, cross-zone, thread, harm, receipt, and spec blockers always fail closed.
+#[must_use]
+pub fn is_blocker_deferrable_for_auto_merge(
+    blocker: &MergeBlocker,
+    required_checks_missing: &[String],
+) -> bool {
+    match blocker.code.as_str() {
+        "E_CI_PENDING" | "E_NO_CI_CHECKS" => true,
+        "E_ZONE_CHECK_MISSING" => {
+            !required_checks_missing.is_empty()
+                && required_checks_missing
+                    .iter()
+                    .all(|m| m.ends_with("(PENDING)") || m.ends_with("(MISSING)"))
+        }
+        _ => false,
+    }
+}
+
 /// Render a human-readable + machine-parseable Review Receipt Markdown comment.
 #[must_use]
 pub fn render_review_receipt_markdown(receipt: &ReviewReceipt) -> String {
@@ -258,6 +333,12 @@ pub fn render_review_receipt_markdown(receipt: &ReviewReceipt) -> String {
         "### Review Receipt (`{}` · `{short_sha}`)",
         receipt.track
     );
+    if let Some(ref base) = receipt.base_sha
+        && !base.is_empty()
+    {
+        let short_base = &base[..base.len().min(8)];
+        let _ = writeln!(out, "- **Base**: `{short_base}`");
+    }
     let _ = writeln!(
         out,
         "- **Actor**: `{}` | **Verified**: `{}` | **Unresolved Threads**: `{}` | **Harm Cleared**: `{}`",

@@ -39,6 +39,8 @@ fn base_snap(files: Vec<String>) -> PrMergeSnapshot {
         is_draft: false,
         is_cross_repo: false,
         mergeable: "MERGEABLE".to_owned(),
+        merge_state_status: "CLEAN".to_owned(),
+        base_sha: "8d05e97b00000000".to_owned(),
         title: "fix(maint-core): tighten policy home lookup".to_owned(),
         body: valid_body(),
         head_sha: "1234567890abcdef".to_owned(),
@@ -178,6 +180,7 @@ fn review_receipt_language_detection_and_cs010_refs_work() {
         schema: REVIEW_RECEIPT_SCHEMA.to_owned(),
         pr: 106,
         head_sha: "1234567890abcdef".to_owned(),
+        base_sha: Some("8d05e97b00000000".to_owned()),
         track: TRACK_GOV.to_owned(),
         is_cross_zone: false,
         actor: "antigravity".to_owned(),
@@ -191,6 +194,7 @@ fn review_receipt_language_detection_and_cs010_refs_work() {
     assert!(md.contains(REVIEW_RECEIPT_MARKER));
     assert!(md.contains("maint.review_receipt.v1"));
     assert!(md.contains("#103"));
+    assert!(md.contains("- **Base**: `8d05e97b`"));
     let _ = (
         classify_pr_track,
         required_checks_for_track,
@@ -261,4 +265,63 @@ fn pr_templates_and_fork_commenter_allowlist_exist_and_stay_clean() {
         pr_rev.contains("cur.startsWith('lang:')"),
         "pr-review.yml must mutually exclude opposite lang:* labels"
     );
+}
+
+#[test]
+fn sequential_merge_state_base_sha_and_auto_merge_deferral_are_enforced() {
+    use maint_dev::git_merge_pr_policy::{
+        MergeBlocker, evaluate_merge_state_blocker, is_blocker_deferrable_for_auto_merge,
+        validate_base_sha_match,
+    };
+
+    let behind = evaluate_merge_state_blocker(117, "BEHIND");
+    assert_eq!(
+        behind.as_ref().map(|b| b.code.as_str()),
+        Some("E_BASE_BEHIND")
+    );
+    assert_eq!(
+        behind.as_ref().and_then(|b| b.command.as_deref()),
+        Some("gh pr update-branch 117 --rebase")
+    );
+    assert_eq!(
+        evaluate_merge_state_blocker(117, "DIRTY")
+            .as_ref()
+            .map(|b| b.code.as_str()),
+        Some("E_MERGE_CONFLICT")
+    );
+    assert_eq!(
+        evaluate_merge_state_blocker(117, "UNKNOWN")
+            .as_ref()
+            .map(|b| b.code.as_str()),
+        Some("E_MERGE_STATE_UNKNOWN")
+    );
+    assert!(evaluate_merge_state_blocker(117, "CLEAN").is_none());
+    assert!(evaluate_merge_state_blocker(117, "BLOCKED").is_none());
+
+    assert!(validate_base_sha_match(117, "8d05e97b", "8d05e97b12345678").is_none());
+    let moved = validate_base_sha_match(117, "8d05e97b", "a6b7581812345678");
+    assert_eq!(
+        moved.as_ref().map(|b| b.code.as_str()),
+        Some("E_BASE_MOVED")
+    );
+
+    let pending = MergeBlocker::new("E_CI_PENDING", "pending", "wait_ci", None);
+    assert!(is_blocker_deferrable_for_auto_merge(&pending, &[]));
+    let zone = MergeBlocker::new("E_ZONE_CHECK_MISSING", "missing", "wait_ci", None);
+    assert!(is_blocker_deferrable_for_auto_merge(
+        &zone,
+        &["Analyze Rust Workspace (PENDING)".to_owned()]
+    ));
+    assert!(!is_blocker_deferrable_for_auto_merge(
+        &zone,
+        &["Bare-Metal Targets, Clippy, Tests & os-gates (SKIPPED)".to_owned()]
+    ));
+    assert!(!is_blocker_deferrable_for_auto_merge(
+        &MergeBlocker::new("E_BASE_BEHIND", "behind", "rebase", None),
+        &[]
+    ));
+    assert!(!is_blocker_deferrable_for_auto_merge(
+        &MergeBlocker::new("E_CI_FAILED", "failed", "fix_ci", None),
+        &[]
+    ));
 }

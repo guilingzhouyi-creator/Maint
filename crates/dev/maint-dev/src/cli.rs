@@ -581,8 +581,10 @@ fn run_git_cmd(
     let mut push = false;
     let mut pr_number: Option<u64> = None;
     let mut match_head: Option<String> = None;
+    let mut match_base: Option<String> = None;
     let mut review_note: Option<PathBuf> = None;
     let mut auto_receipt = false;
+    let mut auto_merge = false;
     let mut agent_actor: Option<String> = None;
     let mut harm_cleared = false;
     let mut i = 1;
@@ -611,10 +613,12 @@ fn run_git_cmd(
             "--push" => push = true,
             "--pr" => pr_number = Some(take_val(args, &mut i, "--pr")?.parse()?),
             "--match-head" => match_head = Some(take_val(args, &mut i, "--match-head")?),
+            "--match-base" => match_base = Some(take_val(args, &mut i, "--match-base")?),
             "--review-note" => {
                 review_note = Some(PathBuf::from(take_val(args, &mut i, "--review-note")?))
             }
             "--auto-receipt" => auto_receipt = true,
+            "--auto" => auto_merge = true,
             "--agent-actor" => agent_actor = Some(take_val(args, &mut i, "--agent-actor")?),
             "--harm-cleared" => harm_cleared = true,
             other => anyhow::bail!("unknown `git {action}` arg `{other}`"),
@@ -688,8 +692,10 @@ fn run_git_cmd(
             let rep = crate::git_merge_pr::run_git_merge_pr(&crate::git_merge_pr::MergePrOpts {
                 pr_number: pr,
                 match_head_sha: mh,
+                match_base_sha: match_base,
                 review_note_file: review_note,
                 auto_receipt,
+                auto_merge,
                 agent_actor,
                 harm_cleared,
                 dry_run,
