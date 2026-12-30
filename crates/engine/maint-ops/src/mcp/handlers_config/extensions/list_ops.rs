@@ -16,7 +16,7 @@ pub(super) fn handle_companion_action(
             let rep = crate::companion::execute_companion_report(
                 crate::companion::CompanionOp::Status {
                     id: parsed.id.clone(),
-                    no_liveness: false,
+                    no_liveness: parsed.no_liveness.unwrap_or(false),
                 },
                 main_dir,
                 out_dir,

@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 通过原生 MCP 在 Linux 上探测伴生服务并受控执行启停命令。批量网络环境改为单次遍历，组件日志使用纳秒格式的 UTC 时间，尾读限量并脱敏。
+- 注册使用 `start_command`，暂停到期字段使用 `expiresAt`。手动同步需要就绪信号。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)。
+
 ## [5.5.0] - 2026-12-30
 
 ### 新增

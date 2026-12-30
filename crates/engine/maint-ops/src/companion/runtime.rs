@@ -2,22 +2,16 @@ use super::control::{
     pause_companion_spec, remove_companion_spec, reset_companion_circuit, resume_companion_spec,
     upsert_companion_spec,
 };
-use super::logs::{
-    collect_error_clusters, expand_safe_app_log_glob, prune_app_logs_for_specs, read_redacted_tail,
-};
-use super::sync::{SyncOneOpts, build_topology_report_value, resolve_spawn_ctx_for_spec, sync_one};
-use super::{
-    CompanionLogTailRow, CompanionOp, CompanionReport, CompanionSyncRow, effective_companions,
-    select_specs,
-};
+use super::logs::{LogCollector, expand_safe_app_log_glob, prune_app_logs_for_specs};
+use super::{CompanionOp, CompanionReport, CompanionSyncRow, effective_companions, select_specs};
+use super::{build_topology_report_value, lifecycle};
 use crate::governance_gate::{OpsMutationGateReq, authorize_ops_mutation_with_policy_req};
-use crate::net_stacks::{load_merged_network_stacks, resolve_policy_upstream_port};
+
+use super::adapter::{
+    CompanionProbeContext, probe_companion_health_in, probe_companion_health_with_liveness_in,
+};
 use maint_core::AccessTier;
 use maint_core::config::{CompanionSupervisorSpec, OutPaths, Policy};
-use maint_win32::{
-    CompanionProbeContext, exec_companion_command_with_env, probe_companion_health_in,
-    probe_companion_health_with_liveness_in,
-};
 use std::path::{Path, PathBuf};
 
 #[inline(never)]
@@ -29,8 +23,8 @@ fn handle_status(
     dry_run: bool,
 ) -> CompanionReport {
     let selected = select_specs(specs, id);
-    let probe_ctx = CompanionProbeContext::capture_for(specs);
-    let items = selected
+    let probe_ctx = CompanionProbeContext::capture_selected(selected.iter().copied());
+    let items: Vec<_> = selected
         .into_iter()
         .map(|s| {
             let probe = if no_liveness {
@@ -40,6 +34,8 @@ fn handle_status(
             };
             let outcome = if !s.enabled {
                 "disabled"
+            } else if !super::adapter::supported(&probe_ctx, s) {
+                "probe_unavailable"
             } else if probe.paused {
                 "paused"
             } else if probe.dependency_up && probe.all_companions_up && !probe.semantic_healthy {
@@ -57,12 +53,18 @@ fn handle_status(
                 id: s.id.clone(),
                 outcome: outcome.to_owned(),
                 exit_code: None,
-                error: None,
+                error: (outcome == "probe_unavailable")
+                    .then(|| "required probe unavailable on this host".into()),
                 probe,
             }
         })
         .collect();
-    CompanionReport::base(true, "status", dry_run, items)
+    CompanionReport::base(
+        items.iter().all(|row| row.error.is_none()),
+        "status",
+        dry_run,
+        items,
+    )
 }
 
 struct LogsReq<'a> {
@@ -99,150 +101,28 @@ fn handle_logs(
     let prune_report = req.prune_app_logs.then(|| {
         prune_app_logs_for_specs(main_dir, out_dir, &selected, req.dry_run || !req.approve)
     });
-    let mut tails = Vec::new();
-    let mut scan_paths: Vec<PathBuf> = Vec::new();
-    for s in &selected {
-        let comp_log = op_paths.companion_log_file(&s.resolved_log_file_stem());
-        if comp_log.is_file() {
-            scan_paths.push(comp_log.clone());
-            tails.push(CompanionLogTailRow {
-                id: s.id.clone(),
-                path: comp_log.display().to_string(),
-                source: "companion_stream".to_owned(),
-                lines: read_redacted_tail(&comp_log, req.lines, log_cfg.redact_user_paths),
-            });
+    let mut logs = LogCollector::new(log_cfg, req.lines, req.cluster_errors);
+    for spec in selected {
+        let path = op_paths.companion_log_file(&spec.resolved_log_file_stem());
+        if path.is_file() {
+            logs.scan(&spec.id, path, "companion_stream", true);
         }
         if req.include_app_logs || req.cluster_errors {
-            for g in &s.app_log_globs {
-                for fp in expand_safe_app_log_glob(g) {
-                    scan_paths.push(fp.clone());
-                    if req.include_app_logs {
-                        tails.push(CompanionLogTailRow {
-                            id: s.id.clone(),
-                            path: fp.display().to_string(),
-                            source: "app_log_glob".to_owned(),
-                            lines: read_redacted_tail(&fp, req.lines, log_cfg.redact_user_paths),
-                        });
-                    }
+            for pattern in &spec.app_log_globs {
+                for path in expand_safe_app_log_glob(pattern) {
+                    logs.scan(&spec.id, path, "app_log_glob", req.include_app_logs);
                 }
             }
         }
     }
-    let error_clusters = if req.cluster_errors {
-        collect_error_clusters(&scan_paths, log_cfg.redact_user_paths)
-    } else {
-        Vec::new()
-    };
     let mut rep = CompanionReport::base(true, "logs", req.dry_run, Vec::new());
-    rep.log_tails = tails;
-    rep.error_clusters = error_clusters;
+    if logs.limited {
+        rep.warnings.push("log scan budget reached".into());
+    }
+    rep.log_tails = std::mem::take(&mut logs.tails);
+    rep.error_clusters = logs.clusters();
     rep.prune_report = prune_report;
     rep
-}
-
-#[inline(never)]
-fn handle_sync(
-    specs: &[CompanionSupervisorSpec],
-    main_dir: &Path,
-    out_dir: &Path,
-    id: Option<&str>,
-    wait_sec: u64,
-    stop_if_dep_down: bool,
-    dry_run: bool,
-) -> CompanionReport {
-    let (stacks, _, _) = load_merged_network_stacks(main_dir, out_dir);
-    let net_cfg = maint_core::config_plane::global_config_plane_pool()
-        .snapshot_for(main_dir)
-        .map(|s| (*s.network).clone())
-        .unwrap_or_default();
-    let upstream_port = resolve_policy_upstream_port(&net_cfg);
-    let selected = select_specs(specs, id);
-    let probe_ctx = CompanionProbeContext::capture_for(specs);
-    let sync_opts = SyncOneOpts {
-        ctx_probe: &probe_ctx,
-        out_dir,
-        wait_sec,
-        stop_if_dep_down,
-        dry_run,
-        upstream_port,
-        stacks: &stacks,
-    };
-    let items: Vec<CompanionSyncRow> = selected
-        .into_iter()
-        .map(|s| sync_one(s, &sync_opts))
-        .collect();
-    let ok = items.iter().all(|r| r.error.is_none());
-    CompanionReport::base(ok, "sync", dry_run, items)
-}
-
-#[inline(never)]
-fn handle_stop(
-    specs: &[CompanionSupervisorSpec],
-    main_dir: &Path,
-    out_dir: &Path,
-    id: Option<&str>,
-    dry_run: bool,
-) -> CompanionReport {
-    let (stacks, _, _) = load_merged_network_stacks(main_dir, out_dir);
-    let net_cfg = maint_core::config_plane::global_config_plane_pool()
-        .snapshot_for(main_dir)
-        .map(|s| (*s.network).clone())
-        .unwrap_or_default();
-    let upstream_port = resolve_policy_upstream_port(&net_cfg);
-    let selected = select_specs(specs, id);
-    let probe_ctx = CompanionProbeContext::capture_for(specs);
-    let items: Vec<CompanionSyncRow> = selected
-        .into_iter()
-        .map(|s| {
-            let probe = probe_companion_health_in(Some(&probe_ctx), s, Some(out_dir));
-            if s.stop_command.trim().is_empty() {
-                return CompanionSyncRow {
-                    id: s.id.clone(),
-                    outcome: "no_stop_command".to_owned(),
-                    exit_code: None,
-                    error: None,
-                    probe,
-                };
-            }
-            if dry_run {
-                return CompanionSyncRow {
-                    id: s.id.clone(),
-                    outcome: "would_stop".to_owned(),
-                    exit_code: None,
-                    error: None,
-                    probe,
-                };
-            }
-            let spawn_env = resolve_spawn_ctx_for_spec(s, upstream_port, &stacks, true);
-            match exec_companion_command_with_env(
-                &s.stop_command,
-                &s.stop_arguments,
-                &s.working_dir,
-                &spawn_env,
-            ) {
-                Ok(code) => CompanionSyncRow {
-                    id: s.id.clone(),
-                    outcome: if code == 0 {
-                        "stopped".to_owned()
-                    } else {
-                        "stop_failed".to_owned()
-                    },
-                    exit_code: Some(code),
-                    error: (code != 0).then(|| format!("stop command exited with code {code}")),
-                    probe: probe_companion_health_in(None, s, Some(out_dir)),
-                },
-                Err(e) => CompanionSyncRow {
-                    id: s.id.clone(),
-                    outcome: "stop_error".to_owned(),
-                    exit_code: None,
-                    error: Some(e.to_string()),
-                    probe,
-                },
-            }
-        })
-        .collect();
-    let ok = items.iter().all(|r| r.error.is_none());
-    CompanionReport::base(ok, "stop", dry_run, items)
 }
 
 struct RegisterReq {
@@ -293,8 +173,19 @@ pub fn execute_companion_report(
     dry_run: bool,
     approve: bool,
 ) -> anyhow::Result<CompanionReport> {
-    let specs = effective_companions(out_dir, policy);
-    if !matches!(action, CompanionOp::Status { .. }) && !dry_run && approve {
+    // The application boundary owns approval even for direct, non-CLI callers.
+    let dry_run = dry_run || !approve;
+    if !dry_run
+        && matches!(
+            action,
+            CompanionOp::Sync { .. }
+                | CompanionOp::Stop { .. }
+                | CompanionOp::Logs {
+                    prune_app_logs: true,
+                    ..
+                }
+        )
+    {
         let _receipt = authorize_ops_mutation_with_policy_req(
             policy,
             Some(out_dir),
@@ -310,7 +201,7 @@ pub fn execute_companion_report(
     }
     match action {
         CompanionOp::Status { id, no_liveness } => Ok(handle_status(
-            &specs,
+            &effective_companions(out_dir, policy),
             out_dir,
             id.as_deref(),
             no_liveness,
@@ -352,7 +243,7 @@ pub fn execute_companion_report(
             cluster_errors,
             prune_app_logs,
         } => Ok(handle_logs(
-            &specs,
+            &effective_companions(out_dir, policy),
             main_dir,
             out_dir,
             &LogsReq {
@@ -387,22 +278,25 @@ pub fn execute_companion_report(
             id,
             wait_sec,
             stop_if_dep_down,
-        } => Ok(handle_sync(
-            &specs,
+        } => lifecycle::execute(
             main_dir,
             out_dir,
+            policy,
             id.as_deref(),
-            wait_sec,
-            stop_if_dep_down,
+            lifecycle::Intent::Sync {
+                wait_sec,
+                stop_if_dep_down,
+            },
             dry_run,
-        )),
-        CompanionOp::Stop { id } => Ok(handle_stop(
-            &specs,
+        ),
+        CompanionOp::Stop { id } => lifecycle::execute(
             main_dir,
             out_dir,
+            policy,
             id.as_deref(),
+            lifecycle::Intent::Stop,
             dry_run,
-        )),
+        ),
         CompanionOp::Topology => {
             let topo = build_topology_report_value(main_dir, out_dir, policy)?;
             let mut rep = CompanionReport::base(true, "topology", true, Vec::new());

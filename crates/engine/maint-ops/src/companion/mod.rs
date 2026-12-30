@@ -1,17 +1,19 @@
+mod adapter;
 mod control;
+mod lifecycle;
 mod logs;
 mod runtime;
-mod sync;
+mod topology;
 
 pub use control::{
     pause_companion_spec, remove_companion_spec, reset_companion_circuit, resume_companion_spec,
     upsert_companion_spec,
 };
 pub use runtime::execute_companion_report;
-pub use sync::build_topology_report_value;
+pub use topology::build_topology_report_value;
 
+use maint_core::companion::CompanionLiveProbe;
 use maint_core::config::{CompanionSupervisorSpec, Policy};
-use maint_win32::CompanionLiveProbe;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -107,6 +109,8 @@ pub struct AppLogPruneReport {
 pub struct CompanionReport {
     pub ok: bool,
     pub action: String,
+    pub observed_at_utc: String,
+    pub platform: &'static str,
     pub dry_run: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persisted: Option<bool>,
@@ -139,6 +143,10 @@ impl CompanionReport {
         Self {
             ok,
             action: action.to_owned(),
+            observed_at_utc: maint_core::UtcTimestamp::now()
+                .format_iso_nanos_z_stack(&mut [0; 30])
+                .to_owned(),
+            platform: maint_core::platform_ports().identity.id,
             dry_run,
             persisted: None,
             storage_path: None,
@@ -158,7 +166,7 @@ pub(super) fn select_specs<'a>(
     specs: &'a [CompanionSupervisorSpec],
     id_filter: Option<&str>,
 ) -> Vec<&'a CompanionSupervisorSpec> {
-    match id_filter.map(str::trim).filter(|s| !s.is_empty()) {
+    match id_filter.map(str::trim) {
         Some(target) => specs
             .iter()
             .filter(|s| s.id.eq_ignore_ascii_case(target))
@@ -171,11 +179,41 @@ pub(super) fn signal_companion_reload(main_dir: &Path, policy: &Policy) -> Value
     crate::config::signal_daemons_reload_json(main_dir, policy)
 }
 
-pub(super) fn effective_companions(
+pub(super) fn effective_companions<'a>(
     out_dir: &Path,
-    policy: &Policy,
-) -> Vec<CompanionSupervisorSpec> {
-    maint_core::effective_policy_with_user_extensions(out_dir, policy)
-        .0
-        .companion_supervisors
+    policy: &'a Policy,
+) -> std::borrow::Cow<'a, [CompanionSupervisorSpec]> {
+    let mut services = std::borrow::Cow::Borrowed(policy.companion_supervisors.as_slice());
+    // An elevated reader must never follow a user-supplied log glob or
+    // forward a host credential to an untrusted liveness endpoint.
+    if !maint_core::platform_ports().privilege.is_elevated() {
+        let user =
+            maint_core::third_party::load_third_party_extensions(out_dir).third_party_companions;
+        if !user.is_empty() {
+            maint_core::third_party::merge_user_companions(services.to_mut(), &user);
+        }
+    }
+    services
+}
+
+fn write_component_log(
+    main_dir: &Path,
+    out_dir: &Path,
+    stem: &str,
+    component: &str,
+    level: &str,
+    msg: &str,
+) {
+    let ports = maint_core::platform_ports();
+    maint_core::append_third_party_component_log(maint_core::ThirdPartyComponentLog {
+        main_dir,
+        out_dir,
+        stem,
+        component,
+        level,
+        msg,
+        lock: ports.lock,
+        elevated: ports.privilege.is_elevated(),
+        mirror_central: false,
+    });
 }

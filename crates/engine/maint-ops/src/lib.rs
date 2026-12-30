@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_ops;
-#[cfg(windows)]
 pub mod companion;
 pub mod config;
 pub mod config_doctor;
@@ -28,4 +27,4 @@ pub mod uac_worker;
 pub mod verify;
 
 #[cfg(not(windows))]
-pub use portable_facades::{companion, deploy, tasks, uac_worker, verify};
+pub use portable_facades::{deploy, tasks, uac_worker, verify};

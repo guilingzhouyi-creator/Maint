@@ -7,6 +7,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added Linux companion probes and controlled service execution through native MCP. Network environments resolve in a single pass. Component logs use UTC nanoseconds and bounded, redacted tails.
+- Use `start_command` for registration and `expiresAt` for pause expiry. Manual sync requires a readiness signal. See the [agent contract](docs/agent-telemetry-contract.md).
+
 ## [5.5.0] - 2026-12-30
 
 ### Added

@@ -255,6 +255,41 @@ OpenMetrics 提供 `maint_network_traffic_{reads,failures,reused,decreases}_tota
 
 JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧的时间表示传递时刻。读取端先解码转义消息再脱敏。
 
+### 通过原生 MCP 管理伴生服务
+
+先用 `tools/list` 确认当前连接可用的工具。下面的 `tools/call` 参数用于预演 Linux 服务注册。请替换为真实的绝对路径，并先配置和启用引用的网络栈。
+
+```json
+{
+  "name": "maint_extensions",
+  "arguments": {
+    "action": "upsert_companion",
+    "dryRun": true,
+    "companion": {
+      "id": "worker",
+      "start_command": "/opt/worker/bin/start",
+      "stop_command": "/opt/worker/bin/stop",
+      "network_stack_id": "internal",
+      "readiness_checks": [
+        {"kind":"heartbeat_file","path":"/run/worker/heartbeat","max_age_sec":30}
+      ],
+      "isolation": {"use_job_object":false}
+    }
+  }
+}
+```
+
+- MCP 参数使用小驼峰命名，内嵌策略使用下划线命名。旧字段 `exe` 改用 `start_command`。提供 `network_stack_id` 或至少一条 `depends_on`。
+- 本机 TCP 依赖可写为 `{"target":{"kind":"tcp_port_open","host":"127.0.0.1","port":8080},"required":true,"startup_only":false}`。进程依赖使用 `process_running` 和 `image`。
+- `list_companions` 可传 `id` 和 `noLiveness:true` 跳过 HTTP 检查。结合 `platform`、`observedAtUtc`、`items[].outcome` 与 `probe` 判断状态。跳过 HTTP 时无法证明业务健康。
+- 用 `id` 和 0 至 60 秒的依赖等待时间 `waitSec` 预演 `sync_companion`。检查结果后，在现有策略和角色允许的范围内显式传入 `dryRun:false` 与 `approve:true` 才能执行。
+- `pause_companion` 支持 `ttlSec`，可用 `resume_companion` 提前恢复。暂停文件使用 Unix 秒字段 `expiresAt`。仅有旧字段 `expires_at` 时保持暂停，需重新设置或显式恢复。
+- 手动同步需要就绪端口、PID 文件、心跳或进程检查。部分就绪会阻止重复启动。配置了守护进程专用探针或平台不支持的必选依赖时，手动同步会拒绝执行。
+- `stop_companion` 运行已配置的停止命令。命令成功退出后仍需复查服务状态。提权运行时仅使用管理员定义的服务与网络栈。
+- Linux 直接执行绝对路径。带空格的参数用 JSON 字符串数组编码后写入 `start_arguments` 或 `stop_arguments`。Windows 作业对象、随守护进程退出、CPU 或内存限制、进程别名会阻止 Linux 执行。
+- Linux 支持本机 TCP 和回环 HTTP 探测，限制响应大小，不跟随重定向，暂不支持 TLS 与传输编码。编译诊断隐藏解析后的环境变量值。
+- `companion_logs` 每文件可选 1 至 500 行，支持 `clusterErrors`。单次最多扫描 32 条路径，每文件最多取末尾 256 KiB，编码前尾读文本总量上限为 2 MiB。聚类每文件最多使用最近 500 行。
+
 ## 4. `22` 项规范治理约束与状态存储清单
 
 - **SSOT 双向同步**：`CONSTRAINT_SPECS`（`crates/engine/maint-observe/src/audit/rules.rs`）与 `GovernanceMatrix::default_baseline()`（支持 `catalog-overrides.local.json` 稀疏覆写）通过 `ssot_drift` 强制 1:1 同步，统一采用 `AccessTier`（`read_only`、`reversible_local`、`elevated_system`、`elevated_batch`）与 `Severity`（`info`、`low`、`medium`、`high`、`critical`）。

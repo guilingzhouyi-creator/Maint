@@ -183,7 +183,8 @@ fn append_component_lines_inner<'a, I>(
         redact_user_paths,
     } = policy;
     use std::fmt::Write;
-    let ts = UtcTimestamp::now().to_space_hms_z();
+    let mut timestamp = [0; 30];
+    let ts = UtcTimestamp::now().format_iso_nanos_z_stack(&mut timestamp);
     let pid = std::process::id();
     let mirror_needed = mirror_warn_err && parsed_lvl.rank() >= LogLevel::Warn.rank();
     let mut buf = String::new();
@@ -343,7 +344,8 @@ pub fn append_rotating_component_lines_locked<'a, I>(
     I: IntoIterator<Item = &'a str>,
 {
     use std::fmt::Write;
-    let ts = UtcTimestamp::now().to_space_hms_z();
+    let mut timestamp = [0; 30];
+    let ts = UtcTimestamp::now().format_iso_nanos_z_stack(&mut timestamp);
     let pid = std::process::id();
     let mut buf = String::new();
     for raw in msgs {

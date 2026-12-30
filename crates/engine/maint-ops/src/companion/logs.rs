@@ -1,9 +1,9 @@
+use super::write_component_log;
 use super::{AppLogPruneReport, CompanionLogClusterRow};
 use maint_core::config::{CompanionSupervisorSpec, Policy};
-use maint_win32::write_third_party_component_log_file_only;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -57,7 +57,7 @@ pub(super) fn expand_safe_app_log_glob(pattern: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for ent in rd.flatten().take(128) {
         let ep = ent.path();
-        if !ep.is_file() {
+        if !ent.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         if let Some(name) = ep.file_name().and_then(|s| s.to_str())
@@ -71,31 +71,143 @@ pub(super) fn expand_safe_app_log_glob(pattern: &str) -> Vec<PathBuf> {
     out
 }
 
-pub(super) fn read_redacted_tail(
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+const MAX_FILES: usize = 32;
+const MAX_LINES: usize = 500;
+const MAX_SAMPLE: usize = 1024;
+
+/// Only decode complete lines at the end of a pinned file. Never return
+/// a suffix whose omitted prefix could contain the sensitive field name.
+fn tail(
     path: &Path,
-    max_lines: usize,
-    redact_user_paths: bool,
-) -> Vec<String> {
-    let Ok(f) = File::open(path) else {
-        return Vec::new();
-    };
-    let cap = max_lines.clamp(1, 500);
-    let mut ring: VecDeque<String> = VecDeque::with_capacity(cap);
-    let reader = BufReader::new(f);
-    for line in reader.lines().map_while(std::result::Result::ok) {
-        if ring.len() >= cap {
-            ring.pop_front();
-        }
-        ring.push_back(
-            maint_core::logging::clean_log_message(&line, redact_user_paths).into_owned(),
-        );
+    lines: usize,
+    policy: &maint_core::config::LoggingPolicy,
+) -> std::io::Result<Vec<String>> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(Vec::new());
     }
-    ring.into_iter().collect()
+    let mut file = File::open(path)?;
+    let end = file.metadata()?.len();
+    let mut len = end.min(16 * 1024);
+    let mut buf = Vec::new();
+    let cap = lines.clamp(1, MAX_LINES);
+    loop {
+        let start = end - len;
+        file.seek(SeekFrom::Start(start))?;
+        buf.resize(len as usize, 0);
+        file.read_exact(&mut buf)?;
+        let raw = String::from_utf8_lossy(&buf);
+        if start == 0 || len == MAX_FILE_BYTES || raw.lines().rev().nth(cap).is_some() {
+            let mut text = raw.as_ref();
+            if start != 0 {
+                text = text.split_once('\n').map_or("", |(_, tail)| tail);
+            }
+            let mut rows: Vec<_> = text
+                .lines()
+                .rev()
+                .take(cap)
+                .map(|raw| {
+                    maint_core::logging::clean_log_message_with_custom(
+                        raw,
+                        policy.redact_user_paths,
+                        &policy.custom_secret_prefixes,
+                    )
+                    .into_owned()
+                })
+                .collect();
+            rows.reverse();
+            return Ok(rows);
+        }
+        len = (len * 2).min(end).min(MAX_FILE_BYTES);
+    }
+}
+
+pub(super) struct LogCollector<'a> {
+    policy: &'a maint_core::config::LoggingPolicy,
+    lines: usize,
+    cluster: bool,
+    seen: HashSet<PathBuf>,
+    counts: HashMap<String, (usize, String)>,
+    remaining: usize,
+    pub tails: Vec<super::CompanionLogTailRow>,
+    pub limited: bool,
+}
+impl<'a> LogCollector<'a> {
+    pub fn new(policy: &'a maint_core::config::LoggingPolicy, lines: usize, cluster: bool) -> Self {
+        Self {
+            policy,
+            lines: lines.clamp(1, MAX_LINES),
+            cluster,
+            seen: HashSet::new(),
+            counts: HashMap::new(),
+            remaining: maint_core::config::catalog::MAX_MCP_RESOURCE_BYTES,
+            tails: Vec::new(),
+            limited: false,
+        }
+    }
+
+    pub fn scan(&mut self, id: &str, path: PathBuf, source: &str, include: bool) {
+        if self.seen.len() >= MAX_FILES || self.remaining == 0 {
+            self.limited = true;
+            return;
+        }
+        if !self.seen.insert(path.clone()) {
+            return;
+        }
+        let Ok(mut rows) = tail(
+            &path,
+            if self.cluster { MAX_LINES } else { self.lines },
+            self.policy,
+        ) else {
+            return;
+        };
+        if self.cluster {
+            for raw in &rows {
+                if let Some(sig) = normalize_error_signature(raw) {
+                    let entry = self.counts.entry(sig).or_default();
+                    entry.0 += 1;
+                    entry.1.clear();
+                    let mut end = MAX_SAMPLE.min(raw.len());
+                    while !raw.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    entry.1.push_str(&raw[..end]);
+                }
+            }
+        }
+        if include {
+            let mut keep = 0;
+            for row in rows.iter().rev().take(self.lines) {
+                if row.len() + 1 > self.remaining {
+                    self.limited = true;
+                    break;
+                }
+                self.remaining -= row.len() + 1;
+                keep += 1;
+            }
+            rows.drain(..rows.len() - keep);
+            self.tails.push(super::CompanionLogTailRow {
+                id: id.to_owned(),
+                path: maint_core::logging::clean_log_message(
+                    &path.display().to_string(),
+                    self.policy.redact_user_paths,
+                )
+                .into_owned(),
+                source: source.into(),
+                lines: rows,
+            });
+        }
+    }
+    pub fn clusters(self) -> Vec<CompanionLogClusterRow> {
+        rank_clusters(self.counts)
+    }
 }
 
 fn normalize_error_signature(line: &str) -> Option<String> {
     let trimmed = line.trim();
-    let is_alert = trimmed.contains("[ERROR]")
+    let is_alert = trimmed.starts_with("ERROR ")
+        || trimmed.starts_with("WARN ")
+        || trimmed.contains("[ERROR]")
         || trimmed.contains("[WARN")
         || trimmed.contains("[CRITICAL]")
         || trimmed.contains(" [E] ")
@@ -140,20 +252,7 @@ fn normalize_error_signature(line: &str) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn collect_error_clusters(
-    paths: &[PathBuf],
-    redact_user_paths: bool,
-) -> Vec<CompanionLogClusterRow> {
-    let mut counts: HashMap<String, (usize, String)> = HashMap::new();
-    for path in paths {
-        for raw in read_redacted_tail(path, 500, redact_user_paths) {
-            if let Some(sig) = normalize_error_signature(&raw) {
-                let entry = counts.entry(sig).or_insert((0, raw.clone()));
-                entry.0 += 1;
-                entry.1 = raw;
-            }
-        }
-    }
+fn rank_clusters(counts: HashMap<String, (usize, String)>) -> Vec<CompanionLogClusterRow> {
     let mut rows: Vec<CompanionLogClusterRow> = counts
         .into_iter()
         .map(
@@ -174,7 +273,7 @@ pub(super) fn collect_error_clusters(
 }
 
 fn is_safe_prunable_app_log(path: &Path, main_dir: &Path, out_dir: &Path, policy: &Policy) -> bool {
-    if !path.is_file() {
+    if !path.is_absolute() || !path.is_file() || !super::adapter::prunable_location(path) {
         return false;
     }
     if policy.is_protected_path(path) || maint_core::rules::is_shallow_system_root(path) {
@@ -243,14 +342,11 @@ pub(super) fn prune_app_logs_for_specs(
     let plane = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
         .ok();
-    let fallback_policy = Policy::default();
-    let policy_ref = plane
-        .as_ref()
-        .map_or(&fallback_policy, |s| s.policy.as_ref());
-    let global_ret = plane
-        .as_ref()
-        .map(|s| s.observability.app_log_retention.clone())
-        .unwrap_or_default();
+    let Some(snapshot) = plane.filter(|s| !s.loaded_from_lkg) else {
+        return rep;
+    };
+    let policy_ref = snapshot.policy.as_ref();
+    let global_ret = &snapshot.observability.app_log_retention;
     for spec in specs {
         let ret = match spec.app_log_retention {
             Some(ref r) => r.clone(),
@@ -299,7 +395,7 @@ pub(super) fn prune_app_logs_for_specs(
             }
         }
         if !dry_run && spec_pruned > 0 {
-            write_third_party_component_log_file_only(
+            write_component_log(
                 main_dir,
                 out_dir,
                 &spec.resolved_log_file_stem(),

@@ -1,5 +1,6 @@
 //! Single Source of Truth (SSOT) registry and profile-scoped projection exports for all 6 MCP tools.
 
+pub(super) mod companion_schema;
 mod control_ext_defs;
 mod projection;
 mod resources;

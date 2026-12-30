@@ -415,11 +415,14 @@ fn decode_proc_ip(hex_ip: &str, ipv6: bool) -> Option<String> {
 pub fn parse_proc_net_tcp(text: &str, ipv6: bool) -> Vec<TcpListenerRow> {
     let mut rows = Vec::new();
     for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 || cols[3] != "0A" {
+        let mut cols = line.split_whitespace();
+        let Some(endpoint) = cols.nth(1) else {
+            continue;
+        };
+        if cols.nth(1) != Some("0A") {
             continue;
         }
-        let Some((hex_ip, hex_port)) = cols[1].split_once(':') else {
+        let Some((hex_ip, hex_port)) = endpoint.split_once(':') else {
             continue;
         };
         let Ok(local_port) = u16::from_str_radix(hex_port, 16) else {

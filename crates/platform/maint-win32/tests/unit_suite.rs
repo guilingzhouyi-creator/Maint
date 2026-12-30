@@ -479,7 +479,7 @@ mod companion {
         assert!(!check_pause_flag_active(&mj));
         let _ = std::fs::write(&mj, r#"{"enabled":true}"#);
         assert!(check_pause_flag_active(&mj));
-        let _ = std::fs::write(&mj, r#"{"enabled":true,"expires_at":1700000000}"#);
+        let _ = std::fs::write(&mj, r#"{"enabled":true,"expiresAt":1700000000}"#);
         assert!(!check_pause_flag_active_at(&mj, 1_700_000_010));
         assert!(check_pause_flag_active_at(&mj, 1_699_999_990));
 
@@ -510,7 +510,7 @@ mod companion {
         let logged_out = br#"{"status":"ok","retcode":0,"data":{"online":false,"good":true}}"#;
         let res_bad = evaluate_liveness_response(&chk, 200, logged_out);
         assert!(!res_bad.0);
-        assert!(res_bad.1.contains("/data/online"));
+        assert_eq!(res_bad.1, "json_assertion_failed");
 
         assert!(!evaluate_liveness_response(&chk, 503, good).0);
     }

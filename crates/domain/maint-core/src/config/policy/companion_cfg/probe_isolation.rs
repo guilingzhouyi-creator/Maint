@@ -101,8 +101,12 @@ impl CompanionLivenessProbeSpec {
             )));
         }
         let u = self.url.trim();
-        let starts_http = (u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://"))
-            || (u.len() >= 8 && u[..8].eq_ignore_ascii_case("https://"));
+        let starts_http = (u
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://")))
+            || (u
+                .get(..8)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")));
         if !starts_http {
             return Err(MaintError::InvalidConfig(format!(
                 "companion_supervisors[`{comp_id}`].liveness_checks[`{}`].url must start with http:// or https://",

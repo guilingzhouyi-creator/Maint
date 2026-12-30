@@ -22,8 +22,14 @@ pub(super) fn handle_net_stacks_action(
                 .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
             let (merged, _, _) = crate::net_stacks::load_merged_network_stacks(main_dir, out_dir);
             let upstream = crate::net_stacks::resolve_policy_upstream_port(current_network);
-            let envs =
+            let mut envs =
                 maint_core::network_stacks::resolve_all_companion_network_envs(upstream, &merged);
+            for network in envs.values_mut() {
+                for value in network.set_vars.values_mut() {
+                    value.clear();
+                    value.push_str("[REDACTED]");
+                }
+            }
             Ok(json!({
                 "ok": rep.ok,
                 "action": "compile_diagnostics",

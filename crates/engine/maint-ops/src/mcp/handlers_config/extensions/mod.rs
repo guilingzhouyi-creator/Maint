@@ -37,6 +37,7 @@ pub(super) struct ExtensionsArgs {
     pub stop_if_dep_down: Option<bool>,
     pub ttl_sec: Option<u64>,
     pub reason: Option<String>,
+    pub no_liveness: Option<bool>,
     pub include_app_logs: Option<bool>,
     pub cluster_errors: Option<bool>,
     pub lines: Option<usize>,
@@ -84,6 +85,7 @@ impl FromJsonArgs for ExtensionsArgs {
             stop_if_dep_down: a.opt_bool("stopIfDepDown")?,
             ttl_sec: a.opt_u64("ttlSec")?,
             reason: a.opt_str("reason")?,
+            no_liveness: a.opt_bool("noLiveness")?,
             include_app_logs: a.opt_bool("includeAppLogs")?,
             cluster_errors: a.opt_bool("clusterErrors")?,
             lines: a.opt_usize("lines")?,
@@ -136,6 +138,12 @@ pub(crate) fn handle_maint_extensions(
     let snap_opt = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
         .ok();
+    if action.contains("companion") && snap_opt.as_ref().is_none_or(|s| s.loaded_from_lkg) {
+        return Err(DispatchErr::Protocol(
+            -32603,
+            "current companion configuration unavailable".into(),
+        ));
+    }
     let current_pol = snap_opt
         .as_ref()
         .map(|s| std::sync::Arc::clone(&s.policy))

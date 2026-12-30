@@ -273,6 +273,41 @@ Central JSONL and text logs share a UTC timestamp with nine fractional digits. T
 
 JSON and NDJSON consumers use the item's `ts` for event time. The envelope timestamp describes delivery. Escaped JSON messages are decoded before redaction.
 
+### Companion control over native MCP
+
+Use `tools/list` on the current connection to check exposure. Send these `tools/call` parameters to preview a Linux worker. Replace both absolute paths and provision the enabled network stack first.
+
+```json
+{
+  "name": "maint_extensions",
+  "arguments": {
+    "action": "upsert_companion",
+    "dryRun": true,
+    "companion": {
+      "id": "worker",
+      "start_command": "/opt/worker/bin/start",
+      "stop_command": "/opt/worker/bin/stop",
+      "network_stack_id": "internal",
+      "readiness_checks": [
+        {"kind":"heartbeat_file","path":"/run/worker/heartbeat","max_age_sec":30}
+      ],
+      "isolation": {"use_job_object":false}
+    }
+  }
+}
+```
+
+- MCP arguments use camelCase. The embedded policy uses snake_case. Replace the obsolete `exe` field with `start_command`. Supply `network_stack_id` or at least one `depends_on` entry.
+- For a local TCP dependency use `{"target":{"kind":"tcp_port_open","host":"127.0.0.1","port":8080},"required":true,"startup_only":false}`. Process dependencies use `process_running` with `image`.
+- Call `list_companions` with `id` and `noLiveness:true` to omit HTTP checks. Read `platform`, `observedAtUtc`, `items[].outcome` and `probe` together. Skipped HTTP checks provide no semantic health evidence.
+- Preview `sync_companion` with `id` and `waitSec` from 0 to 60 for dependency waiting. Inspect the result before requesting `dryRun:false` and `approve:true` under the existing policy and role gates.
+- Use `pause_companion` with `ttlSec`, then `resume_companion` to release early. Pause JSON uses `expiresAt` in Unix seconds. An old `expires_at` alone leaves the service paused. Reissue or explicitly resume it.
+- Manual sync requires readiness ports or PID file, heartbeat or process checks. Partial readiness blocks duplicate starts. Daemon-specific probes and unsupported required dependencies block manual sync.
+- `stop_companion` runs the configured stop command. A successful command exit does not prove termination. Recheck readiness. An elevated runtime only reads administrator services and network stacks.
+- Linux executes an absolute path directly. Use a JSON string array encoded in `start_arguments` or `stop_arguments` for whitespace. Windows job controls, exit coupling, CPU or memory limits and aliases block Linux execution.
+- Linux probes use local TCP and loopback HTTP with bounded responses. Redirects are never followed. TLS and transfer coding are unsupported. Diagnostic environment values are masked.
+- `companion_logs` accepts 1–500 lines per file and `clusterErrors`. One scan uses at most 32 paths, a 256 KiB suffix per file and 2 MiB of tail text before JSON encoding. Clustering uses up to 500 recent rows per file.
+
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 
 - **SSOT Parity**: `CONSTRAINT_SPECS` (`crates/engine/maint-observe/src/audit/rules.rs`) stays 1:1 with `GovernanceMatrix::default_baseline()` (`ssot_drift`; sparse overrides in `catalog-overrides.local.json`), using `AccessTier` (`read_only`, `reversible_local`, `elevated_system`, `elevated_batch`) and `Severity` (`info`, `low`, `medium`, `high`, `critical`).

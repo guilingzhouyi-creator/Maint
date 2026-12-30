@@ -184,6 +184,7 @@ pub(super) fn extensions_input_schema(
             "action": { "type": "string", "default": "list", "description": "Extension or companion lifecycle action" },
             "id": { "type": "string", "description": "Extension or companion identifier string" },
             "userScope": { "type": "boolean", "default": false, "description": "Target user-scoped extensions store" },
+            "noLiveness": { "type": "boolean", "default": false, "description": "Skip HTTP liveness during list_companions" },
             "includeAppLogs": { "type": "boolean", "default": false, "description": "Include companion application stderr logs" },
             "clusterErrors": { "type": "boolean", "default": false, "description": "Group repeated log error entries" },
             "lines": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum log lines to return" },
@@ -221,7 +222,7 @@ pub(super) fn extensions_input_schema(
                 "measure": { "$ref": "#/$defs/CustomMeasureSpec", "description": "Allowlisted custom command measure spec" },
                 "customMarker": { "$ref": "#/$defs/ProjectMarkerSpec", "description": "Custom project marker discovery spec" },
                 "companion": { "$ref": "#/$defs/CompanionSpec", "description": "Background companion supervisor specification object" },
-                "waitSec": { "type": "integer", "minimum": 0, "description": "Seconds to wait for transition" },
+                "waitSec": { "type": "integer", "maximum": maint_core::companion::MAX_WAIT_SECONDS, "minimum": 0, "description": "Seconds to wait for transition" },
                 "stopIfDepDown": { "type": "boolean", "default": false, "description": "Stop companion if dependency fails" },
                 "ttlSec": { "type": "integer", "minimum": 0, "description": "Temporary pause duration in seconds" },
                 "reason": { "type": "string", "description": "Audit trail reason for mutation" },
@@ -276,16 +277,7 @@ pub(super) fn extensions_input_schema(
                             "markers": { "type": "array", "items": { "type": "string" } }
                         }
                     },
-                    "CompanionSpec": {
-                        "type": "object",
-                        "additionalProperties": true,
-                        "required": ["id"],
-                        "properties": {
-                            "id": { "type": "string", "minLength": 1 },
-                            "enabled": { "type": "boolean" },
-                            "exe": { "type": "string" }
-                        }
-                    },
+                    "CompanionSpec": super::companion_schema::registration(),
                     "SessionPolicySpec": {
                         "type": "object",
                         "additionalProperties": true,

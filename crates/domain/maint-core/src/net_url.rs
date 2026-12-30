@@ -34,14 +34,20 @@ pub fn parse_http_url<'a>(
     allow_https: bool,
 ) -> Result<HttpUrlParts<'a>> {
     let trimmed = url.trim();
-    let (https, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let (https, rest) = if trimmed
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
         if !allow_https {
             return Err(MaintError::InvalidConfig(format!(
                 "HTTPS URL scheme disabled for: {trimmed}"
             )));
         }
         (true, &trimmed[8..])
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    {
         if !allow_http {
             return Err(MaintError::InvalidConfig(format!(
                 "HTTP URL scheme disabled for: {trimmed}"
@@ -143,7 +149,11 @@ pub fn parse_loopback_host_port_str(
 #[must_use]
 pub fn parse_loopback_url_host_port(url: &str, allow_socks5: bool) -> Option<(&str, u16)> {
     let trimmed = url.trim();
-    if allow_socks5 && trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("socks5://") {
+    if allow_socks5
+        && trimmed
+            .get(..9)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("socks5://"))
+    {
         let rest = &trimmed[9..];
         let host_port = rest.split('/').next().unwrap_or("");
         return parse_loopback_host_port_str(host_port, Some(1080));
