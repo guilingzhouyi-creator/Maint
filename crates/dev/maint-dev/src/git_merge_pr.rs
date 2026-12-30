@@ -8,8 +8,9 @@
 use crate::commit_spec::{format_violations_summary, validate_pr_body};
 use crate::git_merge_pr_policy::{
     LABEL_ALLOW_CROSS_ZONE, MergeBlocker, REVIEW_RECEIPT_SCHEMA, ReviewReceipt, classify_pr_track,
-    extract_cs010_issue_refs, has_cross_zone_justification, is_receipt_required,
-    render_review_receipt_markdown, required_checks_for_track,
+    evaluate_merge_state_blocker, extract_cs010_issue_refs, has_cross_zone_justification,
+    is_blocker_deferrable_for_auto_merge, is_receipt_required, render_review_receipt_markdown,
+    required_checks_for_track, validate_base_sha_match,
 };
 use crate::hidden_command;
 use crate::review::detect_path_risk_signals;
@@ -24,8 +25,10 @@ use std::path::Path;
 pub struct MergePrOpts {
     pub pr_number: u64,
     pub match_head_sha: String,
+    pub match_base_sha: Option<String>,
     pub review_note_file: Option<std::path::PathBuf>,
     pub auto_receipt: bool,
+    pub auto_merge: bool,
     pub agent_actor: Option<String>,
     pub harm_cleared: bool,
     pub dry_run: bool,
@@ -39,8 +42,14 @@ pub struct MergePrReport {
     pub ok: bool,
     pub dry_run: bool,
     pub merged: bool,
+    #[serde(default)]
+    pub auto_merge_queued: bool,
     pub pr_number: u64,
     pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub merge_state_status: String,
     pub is_cross_repo: bool,
     #[serde(default)]
     pub track: String,
@@ -75,6 +84,8 @@ pub struct PrMergeSnapshot {
     pub is_draft: bool,
     pub is_cross_repo: bool,
     pub mergeable: String,
+    pub merge_state_status: String,
+    pub base_sha: String,
     pub title: String,
     pub body: String,
     pub head_sha: String,
@@ -595,7 +606,7 @@ fn fetch_pr_snapshot(repo_root: &Path, pr_number: u64) -> anyhow::Result<PrMerge
             "view",
             &pr_number.to_string(),
             "--json",
-            "state,isDraft,isCrossRepository,mergeable,title,body,headRefOid,labels,files,commits,statusCheckRollup",
+            "state,isDraft,isCrossRepository,mergeable,mergeStateStatus,baseRefOid,title,body,headRefOid,labels,files,commits,statusCheckRollup",
         ])
         .output()?;
     if !out.status.success() {
@@ -657,6 +668,16 @@ fn fetch_pr_snapshot(repo_root: &Path, pr_number: u64) -> anyhow::Result<PrMerge
             .and_then(Value::as_str)
             .unwrap_or("UNKNOWN")
             .to_owned(),
+        merge_state_status: v
+            .get("mergeStateStatus")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        base_sha: v
+            .get("baseRefOid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
         title: v
             .get("title")
             .and_then(Value::as_str)
@@ -690,14 +711,24 @@ pub fn run_git_merge_pr(opts: &MergePrOpts) -> anyhow::Result<MergePrReport> {
     let root = resolve_repo_root()?;
     let snap = fetch_pr_snapshot(&root, opts.pr_number)?;
     let has_receipt = opts.review_note_file.is_some() || opts.auto_receipt;
-    let (structured_blockers, track, is_cross_zone, receipt_required, required_checks_missing) =
+    let (mut structured_blockers, track, is_cross_zone, receipt_required, required_checks_missing) =
         evaluate_merge_pr_structured(&snap, &opts.match_head_sha, opts.harm_cleared, has_receipt);
+    if let Some(state_blk) = evaluate_merge_state_blocker(opts.pr_number, &snap.merge_state_status)
+    {
+        structured_blockers.push(state_blk);
+    }
+    if let Some(ref exp_base) = opts.match_base_sha
+        && let Some(base_blk) = validate_base_sha_match(opts.pr_number, exp_base, &snap.base_sha)
+    {
+        structured_blockers.push(base_blk);
+    }
     let blockers: Vec<String> = structured_blockers
         .iter()
         .map(|b| format!("[{}] {}", b.code, b.detail))
         .collect();
     let next_action = structured_blockers.first().map(|b| b.next_action.clone());
     let eff_dry = opts.dry_run || !opts.approve;
+    let base_sha_opt = (!snap.base_sha.is_empty()).then(|| snap.base_sha.clone());
     let receipt_mode = if opts.review_note_file.is_some() {
         Some("file".to_owned())
     } else if opts.auto_receipt {
@@ -719,6 +750,7 @@ pub fn run_git_merge_pr(opts: &MergePrOpts) -> anyhow::Result<MergePrReport> {
             schema: REVIEW_RECEIPT_SCHEMA.to_owned(),
             pr: opts.pr_number,
             head_sha: snap.head_sha.clone(),
+            base_sha: base_sha_opt.clone(),
             track: track.clone(),
             is_cross_zone,
             actor: opts
@@ -733,13 +765,23 @@ pub fn run_git_merge_pr(opts: &MergePrOpts) -> anyhow::Result<MergePrReport> {
         }
     });
 
-    if !structured_blockers.is_empty() {
+    let all_deferrable_for_auto = opts.auto_merge
+        && !structured_blockers.is_empty()
+        && structured_blockers
+            .iter()
+            .all(|b| is_blocker_deferrable_for_auto_merge(b, &required_checks_missing));
+    let queue_auto_merge = opts.auto_merge && all_deferrable_for_auto;
+
+    if !structured_blockers.is_empty() && !queue_auto_merge {
         return Ok(MergePrReport {
             ok: false,
             dry_run: eff_dry,
             merged: false,
+            auto_merge_queued: false,
             pr_number: opts.pr_number,
             head_sha: snap.head_sha,
+            base_sha: base_sha_opt,
+            merge_state_status: snap.merge_state_status,
             is_cross_repo: snap.is_cross_repo,
             track,
             is_cross_zone,
@@ -759,31 +801,54 @@ pub fn run_git_merge_pr(opts: &MergePrOpts) -> anyhow::Result<MergePrReport> {
     }
 
     if eff_dry {
+        let (next, detail) = if queue_auto_merge {
+            (
+                "approve_auto_merge",
+                "dry-run passed for --auto (only pending checks remain; pass --approve to queue GitHub Auto-Merge locked to head SHA)",
+            )
+        } else {
+            (
+                "approve_merge",
+                "dry-run passed (pass --approve to post review receipt and squash-merge with --match-head-commit)",
+            )
+        };
         return Ok(MergePrReport {
             ok: true,
             dry_run: true,
             merged: false,
+            auto_merge_queued: false,
             pr_number: opts.pr_number,
             head_sha: snap.head_sha,
+            base_sha: base_sha_opt,
+            merge_state_status: snap.merge_state_status,
             is_cross_repo: snap.is_cross_repo,
             track,
             is_cross_zone,
             unresolved_threads: snap.unresolved_threads,
             receipt_required,
             receipt_mode,
-            next_action: Some("approve_merge".to_owned()),
+            next_action: Some(next.to_owned()),
             checks_passed: snap.checks_passed,
             checks_failed: snap.checks_failed,
             checks_pending: snap.checks_pending,
             required_checks_missing,
-            blockers: Vec::new(),
-            structured_blockers: Vec::new(),
+            blockers: if queue_auto_merge {
+                blockers
+            } else {
+                Vec::new()
+            },
+            structured_blockers: if queue_auto_merge {
+                structured_blockers
+            } else {
+                Vec::new()
+            },
             receipt_preview: auto_receipt_obj,
-            detail: "dry-run passed (pass --approve to post review receipt and squash-merge with --match-head-commit)".to_owned(),
+            detail: detail.to_owned(),
         });
     }
 
-    if let Some(ref note_path) = opts.review_note_file {
+    // Do not post a receipt asserting SUCCESS checks while checks are still pending under --auto.
+    if !queue_auto_merge && let Some(ref note_path) = opts.review_note_file {
         let out = hidden_command("gh")
             .current_dir(&root)
             .args([
@@ -802,7 +867,7 @@ pub fn run_git_merge_pr(opts: &MergePrOpts) -> anyhow::Result<MergePrReport> {
             ))
             .into());
         }
-    } else if let Some(ref receipt) = auto_receipt_obj {
+    } else if !queue_auto_merge && let Some(ref receipt) = auto_receipt_obj {
         let md = render_review_receipt_markdown(receipt);
         let out = hidden_command("gh")
             .current_dir(&root)
@@ -826,6 +891,9 @@ pub fn run_git_merge_pr(opts: &MergePrOpts) -> anyhow::Result<MergePrReport> {
         "--match-head-commit".to_owned(),
         snap.head_sha.clone(),
     ];
+    if queue_auto_merge {
+        args.push("--auto".to_owned());
+    }
     if !snap.is_cross_repo {
         args.push("--delete-branch".to_owned());
     }
@@ -845,23 +913,45 @@ pub fn run_git_merge_pr(opts: &MergePrOpts) -> anyhow::Result<MergePrReport> {
     Ok(MergePrReport {
         ok: true,
         dry_run: false,
-        merged: true,
+        merged: !queue_auto_merge,
+        auto_merge_queued: queue_auto_merge,
         pr_number: opts.pr_number,
         head_sha: snap.head_sha,
+        base_sha: base_sha_opt,
+        merge_state_status: snap.merge_state_status,
         is_cross_repo: snap.is_cross_repo,
         track,
         is_cross_zone,
         unresolved_threads: snap.unresolved_threads,
         receipt_required,
         receipt_mode,
-        next_action: Some("done".to_owned()),
+        next_action: Some(
+            if queue_auto_merge {
+                "wait_auto_merge"
+            } else {
+                "done"
+            }
+            .to_owned(),
+        ),
         checks_passed: snap.checks_passed,
         checks_failed: snap.checks_failed,
         checks_pending: snap.checks_pending,
         required_checks_missing,
-        blockers: Vec::new(),
-        structured_blockers: Vec::new(),
+        blockers: if queue_auto_merge {
+            blockers
+        } else {
+            Vec::new()
+        },
+        structured_blockers: if queue_auto_merge {
+            structured_blockers
+        } else {
+            Vec::new()
+        },
         receipt_preview: auto_receipt_obj,
-        detail: "squash-merged PR locked to reviewed head SHA".to_owned(),
+        detail: if queue_auto_merge {
+            "queued GitHub Auto-Merge locked to reviewed head SHA".to_owned()
+        } else {
+            "squash-merged PR locked to reviewed head SHA".to_owned()
+        },
     })
 }

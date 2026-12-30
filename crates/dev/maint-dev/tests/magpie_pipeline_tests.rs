@@ -145,6 +145,8 @@ fn git_merge_pr_enforces_head_sha_cancelled_harm_and_co_authored_trailers() {
         is_draft: false,
         is_cross_repo: true,
         mergeable: "MERGEABLE".to_owned(),
+        merge_state_status: "CLEAN".to_owned(),
+        base_sha: "8d05e97b00000000".to_owned(),
         title: "fix(maint-dev): handle edge case".to_owned(),
         body: valid_body.to_owned(),
         head_sha: "abcdef1234567890".to_owned(),
