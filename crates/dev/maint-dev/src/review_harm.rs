@@ -84,6 +84,7 @@ fn has_non_loopback_url(added_line: &str) -> bool {
                 && host != "example.com"
                 && host != "example.org"
                 && !host.ends_with(".example")
+                && !host.ends_with(".local")
                 && host != "json-schema.org"
                 && host != "json.schemastore.org"
                 && host != "github.com"

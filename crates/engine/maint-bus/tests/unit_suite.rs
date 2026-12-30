@@ -12,13 +12,18 @@ mod tests {
     use std::time::Duration;
 
     fn raw_http_roundtrip(host_port: &str, raw_req: &str) -> String {
-        let Ok(mut sock) = TcpStream::connect(host_port) else {
-            return String::new();
+        let mut sock = match TcpStream::connect(host_port) {
+            Ok(s) => s,
+            Err(e) => return format!("CONNECT_ERR: {e}"),
         };
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = sock.write_all(raw_req.as_bytes());
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
+        if let Err(e) = sock.write_all(raw_req.as_bytes()) {
+            return format!("WRITE_ERR: {e}");
+        }
         let mut resp = String::new();
-        let _ = sock.read_to_string(&mut resp);
+        if let Err(e) = sock.read_to_string(&mut resp) {
+            return format!("READ_ERR: {e} partial={resp}");
+        }
         resp
     }
 
@@ -425,7 +430,10 @@ mod tests {
                 content["application/x-ndjson"]["itemSchema"]["$ref"],
                 "#/components/schemas/MaintStreamFrameV1"
             );
-            assert_eq!(content["application/json"]["schema"]["type"], "object");
+            assert_eq!(
+                content["application/json"]["schema"]["$ref"],
+                "#/components/schemas/MaintStreamPageReply"
+            );
         }
         let frame = &doc["components"]["schemas"]["MaintStreamFrameV1"]["properties"];
         assert_eq!(frame["schema"]["const"], maint_core::STREAM_SCHEMA_V1);

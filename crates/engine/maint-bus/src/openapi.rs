@@ -5,7 +5,8 @@ use super::openapi_schema::{
     FrameKinds, FrameProperties, FrameSchema, GenericOp, McpReqProps, McpReqSchema, McpRespProps,
     McpRespSchema, MediaContent, OpenApiComponents, OpenApiDoc, OpenApiInfo, OpenApiSchemas,
     OpenApiServer, PropType, RequestBodySpec, ResponseHeaderSpec, SchemaKind, SchemaRef,
-    SecurityReq, SecuritySchemes, SequenceNumber, SimpleResponse, TypeSchema, TypedParam,
+    SecurityReq, SecuritySchemes, SequenceNumber, SimpleResponse, StreamPageProps,
+    StreamPageSchema, TypeSchema, TypedParam,
 };
 use crate::PushRuntimeState;
 use maint_protocol::strings::{MCP_HEADER_METHOD, MCP_HEADER_NAME, MCP_HEADER_PROTOCOL_VERSION};
@@ -177,13 +178,15 @@ fn simple_get_op<'a>(
             ok_content.insert(
                 MIME_APPLICATION_JSON,
                 MediaContent::Complete {
-                    schema: type_schema("object"),
+                    schema: SchemaKind::Ref(SchemaRef {
+                        ref_path: "#/components/schemas/MaintStreamPageReply",
+                    }),
                 },
             );
             responses.insert(
                 "400",
                 SimpleResponse::with_content(
-                    "Invalid page cursor",
+                    "Invalid page cursor or query parameter",
                     json_ref_content("#/components/schemas/MaintErrorEnvelope"),
                 ),
             );
@@ -290,6 +293,23 @@ fn build_components() -> OpenApiComponents {
                     ts: prop("string"),
                     op_id: prop("string"),
                     payload: AnyProp,
+                },
+            },
+            stream_page: StreamPageSchema {
+                schema_type: "object",
+                required: &["ok", "count", "total", "limit", "hasMore", "items"],
+                properties: StreamPageProps {
+                    ok: PropType {
+                        prop_type: "boolean",
+                        const_val: Some(ConstVal::Bool(true)),
+                    },
+                    verdict: prop("string"),
+                    count: prop("integer"),
+                    total: prop("integer"),
+                    limit: prop("integer"),
+                    has_more: prop("boolean"),
+                    next_cursor: AnyProp,
+                    items: prop("array"),
                 },
             },
             maint_error_envelope: ErrorEnvelopeSchema {

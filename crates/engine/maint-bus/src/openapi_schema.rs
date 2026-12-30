@@ -282,9 +282,32 @@ pub(super) struct McpRespProps {
 }
 
 #[derive(Serialize)]
+pub(super) struct StreamPageSchema {
+    #[serde(rename = "type")]
+    pub(super) schema_type: &'static str,
+    pub(super) required: &'static [&'static str],
+    pub(super) properties: StreamPageProps,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StreamPageProps {
+    pub(super) ok: PropType,
+    pub(super) verdict: PropType,
+    pub(super) count: PropType,
+    pub(super) total: PropType,
+    pub(super) limit: PropType,
+    pub(super) has_more: PropType,
+    pub(super) next_cursor: AnyProp,
+    pub(super) items: PropType,
+}
+
+#[derive(Serialize)]
 pub(super) struct OpenApiSchemas {
     #[serde(rename = "MaintStreamFrameV1")]
     pub(super) stream_frame: FrameSchema,
+    #[serde(rename = "MaintStreamPageReply")]
+    pub(super) stream_page: StreamPageSchema,
     #[serde(rename = "MaintErrorEnvelope")]
     pub(super) maint_error_envelope: ErrorEnvelopeSchema,
     #[serde(rename = "McpJsonRpcRequest")]
