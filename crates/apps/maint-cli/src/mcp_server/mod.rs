@@ -1,5 +1,6 @@
 mod framing;
 mod progress;
+mod push;
 
 pub use framing::read_bounded_stdio_line;
 pub(crate) use maint_ops::mcp::{
@@ -12,8 +13,7 @@ use framing::{
 };
 use maint_core::{AccessTier, ExecutionContext, logging::LogLevel, rpc_err};
 use maint_ops::mcp::{
-    McpRequestSession, drain_async_push_notifications, exposure_policy_from_rpc,
-    process_mcp_request_with_role_and_ctx,
+    McpRequestSession, exposure_policy_from_rpc, process_mcp_request_with_role_and_ctx,
 };
 use progress::McpStdioProgressSink;
 use serde_json::Value;
@@ -22,6 +22,11 @@ use std::io::{self, BufWriter};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+struct SharedStdioSession {
+    last_ctx: McpExposureContext,
+    subscribed_uris: BTreeSet<String>,
+}
 
 fn exe_visibility_key(ctx: &McpExposureContext) -> (bool, bool, bool, bool) {
     (
@@ -85,15 +90,10 @@ pub(crate) fn run_mcp_serve_with_role(
 
     let reader_handle = spawn_stdin_reader(tx, Arc::clone(&inflight_cancels))?;
 
-    struct SharedStdioSession {
-        last_ctx: McpExposureContext,
-        subscribed_uris: BTreeSet<String>,
-        last_push_seq: u64,
-    }
+    let initial_seq = maint_ops::services::read_latest_push_seq(out_dir);
     let shared_session = Arc::new(Mutex::new(SharedStdioSession {
         last_ctx: compute_exposure_context(main_dir, profile_override),
         subscribed_uris: BTreeSet::new(),
-        last_push_seq: maint_ops::services::read_latest_push_seq(out_dir),
     }));
     let shared_rx = Arc::new(Mutex::new(rx));
     let stop_async = Arc::new(AtomicBool::new(false));
@@ -145,45 +145,19 @@ pub(crate) fn run_mcp_serve_with_role(
             let wake_a = Arc::clone(&async_wake);
             let out_a = Arc::clone(&out);
             let sess_a = Arc::clone(&shared_session);
-            let a_out_dir = out_dir.to_path_buf();
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("mcp-stdio-async-pump".to_owned())
                 .stack_size(256 * 1024)
                 .spawn_scoped(scope, move || {
-                    let mut seen_gen = wake_a.0.lock().map(|g| *g).unwrap_or(0);
-                    let wait_slice = std::time::Duration::from_millis(500);
-                    while !stop_a.load(Ordering::Acquire) {
-                        if let Ok(guard) = wake_a.0.lock()
-                            && *guard == seen_gen
-                            && !stop_a.load(Ordering::Acquire)
-                        {
-                            let _ = wake_a.1.wait_timeout(guard, wait_slice);
-                        }
-                        if let Ok(g) = wake_a.0.lock() {
-                            seen_gen = *g;
-                        }
-                        if stop_a.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let (subs, mut last_seq) = sess_a
-                            .lock()
-                            .map(|g| (g.subscribed_uris.clone(), g.last_push_seq))
-                            .unwrap_or_else(|_| (BTreeSet::new(), 0));
-                        let async_notifs =
-                            drain_async_push_notifications(&a_out_dir, &subs, &mut last_seq);
-                        if !async_notifs.is_empty() {
-                            if let Ok(mut g) = sess_a.lock()
-                                && last_seq > g.last_push_seq
-                            {
-                                g.last_push_seq = last_seq;
-                            }
-                            for n in async_notifs {
-                                let _ = write_stdio_json_line(&out_a, &n);
-                            }
-                            let _ = flush_stdio(&out_a);
-                        }
-                    }
-                });
+                    push::run(
+                        (main_dir, out_dir),
+                        initial_seq,
+                        &sess_a,
+                        &out_a,
+                        &stop_a,
+                        &wake_a,
+                    );
+                })?;
         }
 
         let mut worker_handles = Vec::with_capacity(STDIO_MCP_WORKERS);
@@ -261,24 +235,23 @@ pub(crate) fn run_mcp_serve_with_role(
                                 method,
                                 Some("resources/subscribe" | "resources/unsubscribe")
                             );
-                            let (mut local_subs, mut local_seq) = sess_w
+                            let mut local_subs = sess_w
                                 .lock()
                                 .map(|g| {
-                                    let subs = if is_sub_method {
+                                    if is_sub_method {
                                         BTreeSet::new()
                                     } else {
                                         g.subscribed_uris.clone()
-                                    };
-                                    (subs, g.last_push_seq)
+                                    }
                                 })
-                                .unwrap_or_else(|_| (BTreeSet::new(), 0));
+                                .unwrap_or_default();
                             let mut sess = McpRequestSession {
                                 main_dir,
                                 out_dir,
                                 profile_override,
                                 cli_schema_fn: Some(&crate::protocol::build_cli_schema),
                                 subscribed_uris: &mut local_subs,
-                                last_push_seq: &mut local_seq,
+                                last_push_seq: None,
                             };
                             let (resp, resource_notifs) = process_mcp_request_with_role_and_ctx(
                                 &req,
@@ -295,19 +268,9 @@ pub(crate) fn run_mcp_serve_with_role(
                             let handler_ok = resp
                                 .as_ref()
                                 .is_some_and(|v| v.get("error").is_none());
-                            if let Ok(mut g) = sess_w.lock() {
-                                if let Some(m) = method {
-                                    let uri = req.pointer("/params/uri").and_then(Value::as_str);
-                                    apply_subscription_delta(
-                                        &mut g.subscribed_uris,
-                                        m,
-                                        uri,
-                                        handler_ok,
-                                    );
-                                }
-                                if local_seq > g.last_push_seq {
-                                    g.last_push_seq = local_seq;
-                                }
+                            if is_sub_method && let Some(m)=method && let Ok(mut g)=sess_w.lock() {
+                                let uri=req.pointer("/params/uri").and_then(Value::as_str);
+                                apply_subscription_delta(&mut g.subscribed_uris,m,uri,handler_ok);
                             }
 
                             if let Some(tok) = progress_tok
@@ -381,7 +344,8 @@ pub(crate) fn run_mcp_serve_with_role(
             *g = g.wrapping_add(1);
         }
         async_wake.1.notify_all();
-    });
+        Ok::<(), io::Error>(())
+    })?;
     let _ = reader_handle.join();
     Ok(0)
 }

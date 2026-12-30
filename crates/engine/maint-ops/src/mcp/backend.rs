@@ -337,6 +337,9 @@ impl McpBackendEngine for McpControlBackend<'_> {
     }
 
     fn read_resource(&mut self, uri: &str) -> std::result::Result<(String, String), (i64, String)> {
+        if uri.starts_with("maint://telemetry/") && !self.get_ctx().telemetry_enabled {
+            return Err((-32002, "telemetry unavailable".to_owned()));
+        }
         resources::read_mcp_resource(uri, self.main_dir, self.out_dir, self.cli_schema_fn)
     }
 

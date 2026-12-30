@@ -4,7 +4,7 @@ use crate::{PushRuntimeState, read_stream_file_sig, try_acquire_slot};
 use maint_core::open_bus::{CLOUD_EVENT_CONNECTED, CLOUD_EVENT_OVERRUN, TelemetryOverrunEvent};
 use maint_core::sync::read_json_no_bom;
 use maint_core::{OutPaths, now_iso_utc};
-use maint_observe::telemetry_digest::{MaintTelemetryDigestV1, read_push_stream_since};
+use maint_observe::telemetry_digest::{MaintTelemetryDigestV1, PushReplay};
 use serde::Serialize;
 use std::io::Write;
 use std::net::TcpStream;
@@ -29,18 +29,57 @@ struct SseConnectedEvent<'a, K: Serialize> {
 const MAX_SSE_CLIENTS: usize = 8;
 use maint_core::open_bus::TELEMETRY_PAGE_SIZE as SSE_BATCH_LIMIT;
 
-fn sse_type_matches(filters: &[String], ev_type: &str) -> bool {
-    if filters.is_empty() {
-        return true;
-    }
-    let lower;
-    let low = if ev_type.bytes().any(|b| b.is_ascii_uppercase()) {
-        lower = ev_type.to_ascii_lowercase();
-        lower.as_str()
-    } else {
-        ev_type
+#[derive(Default)]
+struct Subscription {
+    cursor: Option<u64>,
+    filters: Option<Vec<String>>,
+    snapshot: Option<bool>,
+}
+
+enum Invalid {
+    Cursor,
+    Filter,
+    Parameter,
+}
+
+fn subscription(target: &str, header: Result<Option<u64>, ()>) -> Result<Subscription, Invalid> {
+    let mut sub = Subscription {
+        cursor: header.map_err(|()| Invalid::Cursor)?,
+        ..Subscription::default()
     };
-    filters.iter().any(|f| low.contains(f.as_str()))
+    if let Some((_, query)) = target.split_once('?') {
+        for param in query.split('&') {
+            let (k, v) = param.split_once('=').unwrap_or((param, ""));
+            match maint_core::percent_decode(k).as_str() {
+                "lastEventId" => {
+                    if header == Ok(None) {
+                        sub.cursor = crate::http_io::add_cursor(
+                            Ok(sub.cursor),
+                            &maint_core::percent_decode(v),
+                        )
+                        .map_err(|()| Invalid::Cursor)?;
+                    }
+                }
+                "types" if sub.filters.is_none() => {
+                    sub.filters = Some(
+                        maint_core::open_bus::event_filters(
+                            maint_core::percent_decode(v).split(','),
+                        )
+                        .ok_or(Invalid::Filter)?,
+                    );
+                }
+                "includeSnapshot" if sub.snapshot.is_none() => {
+                    sub.snapshot = Some(
+                        maint_core::percent_decode(v)
+                            .parse::<bool>()
+                            .map_err(|_| Invalid::Parameter)?,
+                    );
+                }
+                _ => return Err(Invalid::Parameter),
+            }
+        }
+    }
+    Ok(sub)
 }
 
 pub(super) fn serve_sse_stream(
@@ -49,20 +88,28 @@ pub(super) fn serve_sse_stream(
     stop: Arc<AtomicBool>,
     last_event_id: Result<Option<u64>, ()>,
     cors_origin: Option<&str>,
-    type_filters: &[String],
-    include_snapshot: bool,
+    target: &str,
 ) {
-    let Ok(cursor) = last_event_id else {
-        shared.sse_invalid_cursors.fetch_add(1, Ordering::Relaxed);
-        write_http_err_json(
-            &mut stream,
-            "400 Bad Request",
-            "E_INVALID_CURSOR",
-            "expected one unsigned decimal event cursor",
-            cors_origin,
-        );
-        return;
+    let sub = match subscription(target, last_event_id) {
+        Ok(sub) => sub,
+        Err(error) => {
+            let (code, message) = match error {
+                Invalid::Cursor => {
+                    shared.sse_invalid_cursors.fetch_add(1, Ordering::Relaxed);
+                    (
+                        "E_INVALID_CURSOR",
+                        "expected one unsigned decimal event cursor",
+                    )
+                }
+                Invalid::Filter => ("E_INVALID_FILTER", "invalid subscription types"),
+                Invalid::Parameter => ("E_INVALID_PARAMS", "invalid or duplicate stream parameter"),
+            };
+            return write_http_err_json(&mut stream, "400 Bad Request", code, message, cors_origin);
+        }
     };
+    let type_filters = sub.filters.as_deref().unwrap_or_default();
+    let include_snapshot = sub.snapshot.unwrap_or(true);
+    let cursor = sub.cursor;
     struct ClientGuard(Arc<PushRuntimeState>);
     impl Drop for ClientGuard {
         fn drop(&mut self) {
@@ -134,55 +181,66 @@ pub(super) fn serve_sse_stream(
             first_pass = false;
             last_stream_sig = cur_sig;
             seen_wake_gen = cur_gen;
-            // Drain all backlogged batches (>64 events) cleanly and flush once per batch.
-            loop {
-                let frames = read_push_stream_since(&shared.out_dir, cursor, SSE_BATCH_LIMIT);
-                let count = frames.len();
-                let prev_cursor = cursor;
-                frame_buf.clear();
-                for ev in frames {
-                    if ev.maintseq <= cursor {
-                        continue;
-                    }
-                    // Inspect the unfiltered stream so excluded types never look like lost events.
-                    if cursor > 0 && ev.maintseq > cursor.saturating_add(1) {
-                        let ts = maint_core::now_iso_utc_stack(&mut ts_buf);
-                        let ev_gap =
-                            TelemetryOverrunEvent::new(ts, cursor.saturating_add(1), ev.maintseq);
-                        let _ = write!(frame_buf, "event: {CLOUD_EVENT_OVERRUN}\ndata: ");
-                        if serde_json::to_writer(&mut frame_buf, &ev_gap).is_err() {
+            // One descriptor and one seek per changed snapshot, even for slow subscribers.
+            let Ok(mut replay) = PushReplay::open(&shared.out_dir, cursor) else {
+                return;
+            };
+            if let Some(input) = &mut replay {
+                loop {
+                    let mut count = 0;
+                    frame_buf.clear();
+                    while count < SSE_BATCH_LIMIT
+                        && frame_buf.len() < maint_core::config::catalog::MAX_MCP_RESOURCE_BYTES
+                    {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let ev = match input.next_event() {
+                            Ok(Some(ev)) => ev,
+                            Ok(None) => break,
+                            Err(_) => return,
+                        };
+                        count += 1;
+                        // Inspect the unfiltered stream so excluded types never look like lost events.
+                        if cursor > 0 && ev.maintseq > cursor.saturating_add(1) {
+                            let ts = maint_core::now_iso_utc_stack(&mut ts_buf);
+                            let ev_gap = TelemetryOverrunEvent::new(
+                                ts,
+                                cursor.saturating_add(1),
+                                ev.maintseq,
+                            );
+                            let _ = write!(frame_buf, "event: {CLOUD_EVENT_OVERRUN}\ndata: ");
+                            if serde_json::to_writer(&mut frame_buf, &ev_gap).is_err() {
+                                return;
+                            }
+                            frame_buf.extend_from_slice(b"\n\n");
+                        }
+                        cursor = ev.maintseq;
+                        if !maint_core::open_bus::matches_event_type(type_filters, &ev.event_type) {
+                            continue;
+                        }
+                        let _ = write!(
+                            frame_buf,
+                            "id: {}\nevent: {}\ndata: ",
+                            ev.maintseq, ev.event_type
+                        );
+                        if serde_json::to_writer(&mut frame_buf, &ev).is_err() {
                             return;
                         }
                         frame_buf.extend_from_slice(b"\n\n");
                     }
-                    cursor = ev.maintseq;
-                    if ev.event_type.contains(['\r', '\n', '\0'])
-                        || !sse_type_matches(type_filters, &ev.event_type)
-                    {
-                        continue;
-                    }
-                    let _ = write!(
-                        frame_buf,
-                        "id: {}\nevent: {}\ndata: ",
-                        ev.maintseq, ev.event_type
-                    );
-                    if serde_json::to_writer(&mut frame_buf, &ev).is_err() {
+                    if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    frame_buf.extend_from_slice(b"\n\n");
-                }
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if !frame_buf.is_empty() {
-                    if stream.write_all(&frame_buf).is_err() || stream.flush().is_err() {
-                        return;
+                    if !frame_buf.is_empty() {
+                        if stream.write_all(&frame_buf).is_err() || stream.flush().is_err() {
+                            return;
+                        }
+                        last_hb = Instant::now();
                     }
-                    last_hb = Instant::now();
-                }
-                if count < SSE_BATCH_LIMIT || cursor == prev_cursor || stop.load(Ordering::Acquire)
-                {
-                    break;
+                    if count == 0 {
+                        break;
+                    }
                 }
             }
         }

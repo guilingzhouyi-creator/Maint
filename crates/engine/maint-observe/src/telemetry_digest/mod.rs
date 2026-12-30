@@ -1,6 +1,8 @@
 pub mod aggregator;
 pub mod cloud_event;
 pub mod discovery;
+mod replay;
+pub use replay::{PushReplay, read_latest_push_seq, read_push_resource, read_push_stream_since};
 pub mod report;
 pub mod types;
 pub mod window;
@@ -9,8 +11,7 @@ pub mod wire_standards;
 pub use aggregator::compute_telemetry_digest;
 pub use cloud_event::{
     DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI, build_cloud_event_dataschema, build_cloud_event_envelope,
-    build_digest_cloud_event_data, normalize_cloud_event_type, read_latest_push_seq,
-    read_push_stream_since, serialize_cloud_event_json,
+    build_digest_cloud_event_data, serialize_cloud_event_json,
 };
 pub use discovery::{
     build_open_bus_discovery_json, build_open_bus_discovery_payload, filter_curves_by_domain,

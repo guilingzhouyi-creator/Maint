@@ -49,17 +49,6 @@ pub(crate) fn parse_query_bool(target: &str, key: &str) -> Option<bool> {
     })
 }
 
-pub(crate) fn parse_sse_type_filters(target: &str) -> Vec<String> {
-    let Some(raw) = parse_query_param(target, "types") else {
-        return Vec::new();
-    };
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
-}
-
 /// Parse time-window query parameters from an Open Bus HTTP request target string.
 #[must_use]
 pub fn parse_digest_window_query(target: &str) -> DigestWindowQuery {
@@ -186,7 +175,7 @@ pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedH
 
     let mut req = ParsedHttpRequest {
         method,
-        target: target.clone(),
+        target,
         path,
         body,
         payload_too_large,
@@ -248,17 +237,6 @@ pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedH
             && !val.is_empty()
         {
             req.op_header = Some(val.to_owned());
-        }
-    }
-    if req.last_event_id == Ok(None)
-        && let Some((_, qs)) = target.split_once('?')
-    {
-        for pair in qs.split('&') {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            if key == "lastEventId" {
-                req.last_event_id =
-                    add_cursor(req.last_event_id, &maint_core::percent_decode(value));
-            }
         }
     }
     Some(req)
@@ -415,7 +393,10 @@ pub(crate) fn write_http_response_with_extra(
     let _ = stream.flush();
 }
 
-fn add_cursor(previous: Result<Option<u64>, ()>, value: &str) -> Result<Option<u64>, ()> {
+pub(super) fn add_cursor(
+    previous: Result<Option<u64>, ()>,
+    value: &str,
+) -> Result<Option<u64>, ()> {
     if previous != Ok(None) || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(());
     }

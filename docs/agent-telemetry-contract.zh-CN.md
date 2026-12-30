@@ -2,7 +2,7 @@
 
 > [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-29（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.3.1`）
 
 本契约定义 **`Maint`**（`v5.3.1`）的命令行、无状态 MCP 接口、错误口径、OCap 治理规则与落盘格式。
 
@@ -88,9 +88,21 @@
 
 ### MCP Resources、模板与标准开放传输总线（无头纯数据平面）
 - **Resources 与模板（`resources/templates/list`）**：开放总线注册 `16` 个规范 URI（`maint://protocol/catalog`、`maint://runtime/daemons`、`maint://config/{capabilities,domains}`、`maint://logs/health`、`maint://reports/audit-latest`、`maint://telemetry/{discovery,endpoints,snapshot,series,openmetrics,otlp-metrics,otlp-logs,push-stream,schema,asyncapi}`），stdio 另附配置与报告 URI（`maint://config/target/{policy,network,logging_policy,catalog_overrides,third_party_extensions,governance_profile,docs_contract,integrations}`、`maint://reports/{audit-history,autogc-latest,memory-file-cache,storage-reclaim}`、`maint://analytics/{sessions,sessions-ir,session-lifecycle}`）。Open Bus HTTP 使用 `POST /mcp`，保留 `resources.subscribe = false`。
-- **标准化开放推送与抓取总线（`maintd-user`、`crates/engine/maint-bus` + `maint-observe::telemetry_digest`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0.2** `specversion="1.0"`、严格 RFC 3986 绝对 URI `dataschema`，发射 `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1`）、可选回环 `127.0.0.1` HTTP/1.1（免鉴权 `/.well-known/{mcp,mcp.json,agent-card.json}`、无状态 `POST /mcp`）、`/metrics` **OpenMetrics 1.0**（规范 SI 单位 `bytes`/`seconds`/`ratio`/`usd`、`# EOF\n`、拆分 `maint_ai_cost_usd` 与 `maint_ai_cache_hit_ratio`、`maint_telemetry_push_last_latency_seconds`）、`/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON**（动态 `os.type`、统一 `service.name: "maint"`、UCUM `By`/`s`/`1`、`system.filesystem.mountpoint`、无真实追踪数据时返回空 `resourceSpans`）、`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}`（**AsyncAPI 3.1.0** 仅含异步流、缓存 OpenAPI 3.2.1）、`/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`、`/v1/streams/{logs,audit-history}`、Windows 命名管道（`\\.\pipe\MaintTelemetryV1`）与 Fail-Closed `outbound_push.rs` Webhook/OTLP 推送。
+- **标准化开放推送与抓取总线（`maintd-user`、`crates/engine/maint-bus` + `maint-observe::telemetry_digest`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0.2** `specversion="1.0"`、严格 RFC 3986 绝对 URI `dataschema`，发射 `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1` / `dev.maint.peer.wake.v1`）、可选回环 `127.0.0.1` HTTP/1.1（免鉴权 `/.well-known/{mcp,mcp.json,agent-card.json}`、无状态 `POST /mcp`）、`/metrics` **OpenMetrics 1.0**（规范 SI 单位 `bytes`/`seconds`/`ratio`/`usd`、`# EOF\n`、拆分 `maint_ai_cost_usd` 与 `maint_ai_cache_hit_ratio`、`maint_telemetry_push_last_latency_seconds`）、`/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON**（动态 `os.type`、统一 `service.name: "maint"`、UCUM `By`/`s`/`1`、`system.filesystem.mountpoint`、无真实追踪数据时返回空 `resourceSpans`）、`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}`（**AsyncAPI 3.1.0** 仅含异步流、缓存 OpenAPI 3.2.1）、`/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`、`/v1/streams/{logs,audit-history}`、Windows 命名管道（`\\.\pipe\MaintTelemetryV1`）与 Fail-Closed `outbound_push.rs` Webhook/OTLP 推送。
 
 ---
+
+### 遥测回放与迁移
+
+| 调用方 | 约定 |
+| --- | --- |
+| MCP stdio 与 HTTP | 使用 `resources/read` 读取 `maint://telemetry/push-stream?afterSeq=41&limit=16`。仅返回 `maintseq > 41` 的完整 NDJSON 行。省略游标时从 0 开始，默认 64 条，允许 1 至 500 条，每页最多 2 MiB。 |
+| 分页与错误 | 以上一页最后一行的 `maintseq` 续读。短页也可能触及字节上限，空页表示当前已读完。未知、重复、溢出或非十进制参数返回 `-32602`。单条超限或读取失败返回 `-32603`。 |
+| stdio 实时通知 | 从连接建立时的末尾开始，每批最多 16 条。写出并刷新成功后确认游标。遇到非零游标后的缺口，先发含 `expectedSeq` 和 `observedSeq` 的警告。跨连接恢复请持久化已处理序号并主动回放。 |
+| SSE 与 IPC | SSE 用 `Last-Event-ID` 或 `lastEventId`，`types` 为逗号分隔列表。IPC 的 `subscribe` 用数组。两端最多 32 个不重复的名字，每个最多 255 字节，大小写敏感。省略过滤条件可接收全部类型。 |
+| 本地 IPC | `maint.pipe.ctrl.v1` 的 `replay` 请求传 `since` 和可选的 `limit`（1 至 256），按回复的 `lastSeq` 续读。过滤掉的记录也计入扫描位置。误用 `afterSeq` 会被拒绝。 |
+| 事件与发现 | 发布时传完整名称，如 `dev.maint.telemetry.digest.ready.v1`。Webhook 可用单独的 `*`。默认数据模式 URI 对齐 `https://maint.local/schemas/telemetry-v1.schema.json`。从 `maint://telemetry/discovery` 获取完整目录和 `streamContracts`，从 `maint://telemetry/endpoints` 获取连接、认证与路由信息。 |
+| 操作编号 | `control.config.sampling` 使用 `0x042D`。已退役的 `0x042C` 保留为空，不进行旧编号转换。 |
 
 ### Agent 工作流、探针发现和受控配置
 

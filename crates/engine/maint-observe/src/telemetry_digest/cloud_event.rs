@@ -1,27 +1,12 @@
-//! Pure read-only CloudEvents v1.0.2 DTO builders and push-stream tail readers (zero I/O writes or HTTP sockets).
+//! Pure read-only CloudEvents v1.0.2 DTO builders (zero I/O writes or HTTP sockets).
 
 use super::types::{MaintTelemetryDigestV1, TelemetryCloudEventDataV1, TelemetryCloudEventV1};
 use maint_core::error::{MaintError, Result};
-use maint_core::store::RollingStore;
-use maint_core::{OutPaths, UtcTimestamp, new_op_id};
-use std::path::Path;
+use maint_core::{UtcTimestamp, new_op_id};
 
 /// Default RFC 3986 absolute schema base URI used when no explicit `schema_base_uri` is configured.
 pub const DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI: &str =
-    "https://maint.local/schemas/telemetry-v1.json";
-
-/// Normalize a CloudEvents `type` identifier into the `dev.maint.*` namespace.
-#[must_use]
-pub fn normalize_cloud_event_type(raw: &str) -> String {
-    let t = raw.trim();
-    if t.starts_with("dev.maint.") {
-        t.to_owned()
-    } else if t.is_empty() {
-        "dev.maint.telemetry.digest.ready.v1".to_owned()
-    } else {
-        format!("dev.maint.{t}")
-    }
-}
+    "https://maint.local/schemas/telemetry-v1.schema.json";
 
 /// Validate and construct a strict RFC 3986 absolute URI for CloudEvents v1.0.2 `dataschema`.
 pub fn build_cloud_event_dataschema(
@@ -102,15 +87,28 @@ pub fn build_cloud_event_envelope(
     schema_base_uri: Option<&str>,
     timestamp: Option<UtcTimestamp>,
 ) -> Result<TelemetryCloudEventV1> {
+    if seq == 0 {
+        return Err(MaintError::InvalidConfig(
+            "expected a positive maintseq".into(),
+        ));
+    }
+    if !event_type.starts_with("dev.maint.")
+        || !maint_core::open_bus::valid_event_type(event_type)
+        || event_type.split('.').any(str::is_empty)
+    {
+        return Err(MaintError::InvalidConfig(
+            "expected a fully qualified dev.maint CloudEvent type".into(),
+        ));
+    }
     let dataschema = build_cloud_event_dataschema(schema_base_uri, None)?;
     let ts = timestamp.unwrap_or_else(UtcTimestamp::now);
     Ok(TelemetryCloudEventV1 {
         specversion: "1.0".to_owned(),
         id: new_op_id("ce"),
         source: "urn:maint:host-kernel".to_owned(),
-        event_type: normalize_cloud_event_type(event_type),
+        event_type: event_type.to_owned(),
         subject: subject.to_owned(),
-        time: ts.to_iso_z(),
+        time: ts.format_iso_nanos_z_stack(&mut [0; 30]).to_owned(),
         datacontenttype: "application/json".to_owned(),
         dataschema,
         maintseq: seq,
@@ -121,83 +119,4 @@ pub fn build_cloud_event_envelope(
 /// Serialize a [`TelemetryCloudEventV1`] fail-closed (never emits silent empty string on serialization error).
 pub fn serialize_cloud_event_json(event: &TelemetryCloudEventV1) -> Result<String> {
     Ok(serde_json::to_string(event)?)
-}
-
-/// Read the latest monotonic sequence number recorded in `push-stream.jsonl` (pure read-only).
-#[must_use]
-pub fn read_latest_push_seq(out_dir: &Path) -> u64 {
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct PushSeqRow {
-        maintseq: u64,
-    }
-    let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-    RollingStore::<PushSeqRow>::new(&stream_p, 1)
-        .read_tail(1)
-        .first()
-        .map_or(0, |r| r.maintseq)
-}
-
-/// Read CloudEvents v1.0.2 frames with `maintseq > after_seq` (capped at `limit`) for SSE/IPC replay (pure read-only).
-#[must_use]
-pub fn read_push_stream_since(
-    out_dir: &Path,
-    after_seq: u64,
-    limit: usize,
-) -> Vec<TelemetryCloudEventV1> {
-    let max_items = limit.clamp(1, 500);
-    let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
-    // The common case is a near-live subscriber. Bound reverse decoding
-    // to one page and a lookahead, even if lag grows to the entire store.
-    if after_seq != 0 {
-        let tail = RollingStore::<TelemetryCloudEventV1>::new(&stream_p, 1)
-            .read_tail_until(max_items + 1, |ev| ev.maintseq <= after_seq);
-        if tail.len() <= max_items {
-            return tail;
-        }
-    }
-    seek_page(&stream_p, after_seq, max_items).unwrap_or_default()
-}
-
-// The writer appends increasing sequence numbers. Seek by byte offsets,
-// advancing the lower bound only past a complete, decoded record. Unknown
-// probes narrow the search to the left without excluding the right suffix.
-fn seek_page(path: &Path, after: u64, limit: usize) -> std::io::Result<Vec<TelemetryCloudEventV1>> {
-    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-    let file = std::fs::File::open(path)?;
-    let end = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    let (mut lo, mut hi) = (0, end);
-    while after != 0 && hi - lo > reader.capacity() as u64 {
-        let mid = lo + (hi - lo) / 2;
-        reader.seek(SeekFrom::Start(mid))?;
-        let mut probe = reader.by_ref().take(end - mid);
-        probe.skip_until(b'\n')?;
-        line.clear();
-        probe.read_until(b'\n', &mut line)?;
-        if maint_core::from_json_bytes::<TelemetryCloudEventV1>(&line)
-            .is_ok_and(|ev| ev.maintseq <= after)
-        {
-            lo = end - probe.limit();
-            hi = hi.max(lo);
-        } else {
-            hi = mid;
-        }
-    }
-    reader.seek(SeekFrom::Start(lo))?;
-    let mut input = reader.take(end - lo);
-    let mut page = Vec::with_capacity(limit);
-    while page.len() < limit {
-        line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        let bytes = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line);
-        if let Ok(ev) = maint_core::from_json_bytes::<TelemetryCloudEventV1>(bytes)
-            && ev.maintseq > after
-        {
-            page.push(ev);
-        }
-    }
-    Ok(page)
 }

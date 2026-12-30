@@ -1,8 +1,8 @@
 //! Pull-only workflow frames. Each task owns a bounded replay window.
 use super::{McpExposureContext, TaskRecord, global_task_registry};
 use maint_core::stream::{NdjsonFrameV1, STREAM_SCHEMA_V1, StreamFrameKind, StreamSink};
-use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
 use std::{collections::VecDeque, path::Path};
 
 use maint_core::probes::REPLAY_FRAMES as RETAINED;
@@ -22,7 +22,7 @@ impl TaskRecord {
 #[derive(Default)]
 pub(super) struct Journal {
     seq: u64,
-    frames: VecDeque<Value>,
+    frames: VecDeque<Arc<Value>>,
 }
 pub(super) struct Sink<'a>(pub &'a str, pub u64);
 impl StreamSink for Sink<'_> {
@@ -38,6 +38,17 @@ impl StreamSink for Sink<'_> {
         frame: StreamFrameKind,
         payload: &Value,
     ) -> maint_core::Result<()> {
+        let seq = self.next_seq();
+        let mut buf = [0; 30];
+        let ts = maint_core::UtcTimestamp::now().format_iso_nanos_z_stack(&mut buf);
+        let value = Arc::new(maint_core::to_json_value(NdjsonFrameV1 {
+            schema: STREAM_SCHEMA_V1,
+            frame,
+            seq,
+            ts,
+            op_id: self.0,
+            payload,
+        })?);
         let mut map = global_task_registry().tasks.lock().map_err(|_| {
             maint_core::MaintError::InvalidConfig("task registry unavailable".into())
         })?;
@@ -47,17 +58,6 @@ impl StreamSink for Sink<'_> {
         let Some(journal) = &mut record.journal else {
             return Ok(());
         };
-        let seq = self.next_seq();
-        let mut buf = [0; 30];
-        let ts = maint_core::UtcTimestamp::now().format_iso_nanos_z_stack(&mut buf);
-        let value = maint_core::to_json_value(NdjsonFrameV1 {
-            schema: STREAM_SCHEMA_V1,
-            frame,
-            seq,
-            ts,
-            op_id: self.0,
-            payload,
-        })?;
         if journal.frames.len() >= RETAINED {
             journal.frames.pop_front();
         }
@@ -66,15 +66,6 @@ impl StreamSink for Sink<'_> {
         record.last_updated_at = ts.to_owned();
         Ok(())
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Page<'a> {
-    frames: Vec<&'a Value>,
-    next_seq: u64,
-    gap: bool,
-    has_more: bool,
 }
 
 pub(crate) fn page(
@@ -104,15 +95,16 @@ pub(crate) fn page(
         .iter()
         .skip((start - base) as usize)
         .take(limit)
+        .cloned()
         .collect();
     let next_seq = start + frames.len() as u64;
     let mut response = record.to_wire_json();
-    response["_meta"]["maint.stream.v1"] = maint_core::to_json_value(Page {
-        frames,
-        next_seq,
-        gap: after < base,
-        has_more: next_seq < journal.seq,
-    })
-    .map_err(|_| (-32603, "frame projection failed".into()))?;
+    let has_more = next_seq < journal.seq;
+    drop(map);
+    let page = &mut response["_meta"]["maint.stream.v1"];
+    page["frames"] = Value::Array(frames.into_iter().map(Arc::unwrap_or_clone).collect());
+    page["nextSeq"] = next_seq.into();
+    page["gap"] = (after < base).into();
+    page["hasMore"] = has_more.into();
     Ok(response)
 }

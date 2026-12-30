@@ -90,7 +90,7 @@ pub fn canonical_open_bus_resources(
                 "uri": crate::strings::URI_TELEMETRY_PUSH_STREAM,
                 "name": "telemetry_push_stream",
                 "title": "Open Bus Event Push Stream Log",
-                "mimeType": "application/x-ndjson"
+                "mimeType": crate::strings::MIME_APPLICATION_NDJSON
             }));
             if schema_discovery_enabled {
                 out.extend(
@@ -120,6 +120,17 @@ pub fn canonical_open_bus_resource_templates(telemetry_enabled: bool) -> Value {
                 maint_core::from_json_bytes::<Vec<Value>>(TPL_TEL_JSON.as_bytes())
                     .unwrap_or_default(),
             );
+            let mut push = Value::Object(Default::default());
+            push["uriTemplate"] = format!(
+                "{}{{?{},limit}}",
+                crate::strings::URI_TELEMETRY_PUSH_STREAM,
+                maint_core::open_bus::PUSH_CURSOR
+            )
+            .into();
+            push["name"] = "telemetry_push_page".into();
+            push["title"] = "Telemetry events after an exclusive sequence".into();
+            push["mimeType"] = crate::strings::MIME_APPLICATION_NDJSON.into();
+            out.push(push);
         }
         Value::Array(out)
     })

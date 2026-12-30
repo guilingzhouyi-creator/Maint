@@ -93,9 +93,16 @@ fn invalid_controls_preserve_session() {
     };
     for cmd in [
         r#"{"op":"subscribe","types":[4],"since":1}"#,
+        r#"{"op":"subscribe","types":["even","even"],"since":1}"#,
+        r#"{"op":"subscribe","types":[" even"],"since":1}"#,
+        r#"{"op":"subscribe","types":["even*"],"since":1}"#,
         r#"{"op":"subscribe","since":-2}"#,
         r#"{"op":"replay","since":"2"}"#,
         r#"{"op":"replay","limit":null}"#,
+        r#"{"op":"replay","limit":0}"#,
+        r#"{"op":"replay","limit":257}"#,
+        r#"{"op":"replay","afterSeq":1}"#,
+        r#"{"op":"subscribe","schema":"maint.pipe.ctrl.v0"}"#,
     ] {
         let out = replay(Path::new(""), &mut s, cmd);
         assert_eq!(out[0]["ok"], false);
@@ -264,6 +271,14 @@ fn sse_resume_is_strict_after_auth_and_header_wins() {
     let mut rt = PushBusRuntime::start(d.path().into(), d.path().into(), cfg.clone());
     let ep = endpoint(&rt);
     for (q, h) in [
+        ("?types=alpha,,beta", ""),
+        ("?afterSeq=42", ""),
+        ("?includeSnapshot=off", ""),
+        ("?includeSnapshot=true&includeSnapshot=false", ""),
+        ("?lastEventId=1&%6castEventId=2", ""),
+        ("?types=one&%74ypes=two", ""),
+        ("?types=one%0A", ""),
+        ("?types=one,one", ""),
         ("?lastEventId=-1", ""),
         ("?lastEventId", ""),
         ("?lastEventId=2&lastEventId=3", ""),
@@ -321,4 +336,95 @@ fn old_connection_cannot_enter_replacement_listener_generation() {
                 ))
         );
     }
+}
+
+#[test]
+fn replay_pages_scan_exactly_once_across_backlog_and_live_tail() {
+    let dir = tempfile::tempdir();
+    assert!(dir.is_ok());
+    let Ok(d) = dir else { return };
+    assert!(seed(d.path(), 2048).is_ok());
+    let mut measures = [Vec::new(), Vec::new()];
+    for n in 0..8 {
+        let start = std::time::Instant::now();
+        let mut cursor = 0;
+        let mut seen = 0usize;
+        loop {
+            let events = read_push_stream_since(d.path(), cursor, 64);
+            for event in &events {
+                assert_eq!(event.maintseq, if cursor == 2 { 4 } else { cursor + 1 });
+                cursor = event.maintseq;
+                seen += 1;
+            }
+            if events.len() < 64 {
+                break;
+            }
+        }
+        assert_eq!((cursor, seen), (2048, 2047));
+        let backlog = start.elapsed().as_micros();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let page = read_push_stream_since(d.path(), 2047, 64);
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].maintseq, 2048);
+        }
+        if n > 0 {
+            measures[0].push(backlog);
+            measures[1].push(start.elapsed().as_micros());
+        }
+    }
+    println!("backlog_us {:?} live_100_us {:?}", measures[0], measures[1]);
+}
+
+#[test]
+fn event_filters_match_exactly_with_shared_bounds() {
+    use maint_core::open_bus::{
+        MAX_EVENT_FILTERS, MAX_EVENT_TYPE_BYTES, event_filters, matches_event_type,
+    };
+    let f = event_filters(["audit"]).unwrap_or_default();
+    assert!(matches_event_type(&f, "audit"));
+    assert!(!matches_event_type(&f, "Audit"));
+    assert!(!matches_event_type(&f, "audit.completed"));
+    assert!(!matches_event_type(&[], "even\n"));
+    assert!(event_filters(["a".repeat(MAX_EVENT_TYPE_BYTES + 1).as_str()]).is_none());
+    let names = (0..=MAX_EVENT_FILTERS)
+        .map(|i| format!("item{i}"))
+        .collect::<Vec<_>>();
+    assert!(event_filters(names.iter().map(String::as_str)).is_none());
+}
+
+#[test]
+fn snapshot_stops_before_concurrent_append() {
+    use maint_observe::telemetry_digest::PushReplay;
+    let dir = tempfile::tempdir();
+    assert!(dir.is_ok());
+    let Ok(d) = dir else { return };
+    assert!(seed(d.path(), 140).is_ok());
+    let snapshot = PushReplay::open(d.path(), 139);
+    assert!(snapshot.is_ok());
+    let Ok(Some(mut reader)) = snapshot else {
+        return;
+    };
+    let Some(mut last) = read_push_stream_since(d.path(), 139, 1).pop() else {
+        assert_eq!(read_push_stream_since(d.path(), 139, 1).len(), 1);
+        return;
+    };
+    last.maintseq = 141;
+    let f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(OutPaths::new(d.path()).telemetry_push_stream_jsonl());
+    assert!(f.is_ok());
+    let Ok(mut f) = f else { return };
+    assert!(writeln!(f, "\n{}", serde_json::to_string(&last).unwrap_or_default()).is_ok());
+    assert_eq!(
+        reader.next_event().ok().flatten().map(|v| v.maintseq),
+        Some(140)
+    );
+    assert!(matches!(reader.next_event(), Ok(None)));
+    assert_eq!(
+        read_push_stream_since(d.path(), 140, 1)
+            .first()
+            .map(|v| v.maintseq),
+        Some(141)
+    );
 }

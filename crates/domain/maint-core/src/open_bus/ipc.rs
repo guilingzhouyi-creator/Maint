@@ -2,7 +2,7 @@
 
 pub const CONTROL_SCHEMA: &str = "maint.pipe.ctrl.v1";
 pub const MAX_CONTROL_BYTES: usize = 32 * 1024;
-pub const MAX_FILTERS: usize = 32;
+pub const MAX_FILTERS: usize = super::MAX_EVENT_FILTERS;
 pub const MAX_REPLAY_ITEMS: usize = 256;
 
 #[derive(Default)]

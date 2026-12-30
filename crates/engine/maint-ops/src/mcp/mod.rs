@@ -16,6 +16,8 @@ mod handlers_ops;
 mod http_bridge;
 mod mrtr_confirm;
 mod notifications;
+mod push_batch;
+pub use push_batch::drain_async_push_notifications;
 mod resources;
 mod sampling;
 mod surface;
@@ -30,9 +32,9 @@ pub use backend::McpControlBackend;
 pub use http_bridge::MaintOpsHttpBridge;
 pub use http_bridge::{HttpMcpServeOpts, run_http_mcp_serve_loop};
 pub use notifications::{
-    collect_updated_resource_notifications, drain_async_push_notifications,
-    handle_jsonrpc_value_with_ctx, process_mcp_request_with_role_and_ctx,
-    process_mcp_request_with_subscriptions_and_ctx,
+    collect_updated_resource_notifications, handle_jsonrpc_value_with_ctx,
+    process_mcp_request_with_role_and_ctx, process_mcp_request_with_subscriptions_and_ctx,
+    push_notifications_enabled,
 };
 pub use surface::{McpExposureContext, McpExposureProfile, compute_exposure_context, tool_defs};
 
@@ -208,7 +210,8 @@ pub struct McpRequestSession<'a> {
     pub profile_override: Option<McpExposureProfile>,
     pub cli_schema_fn: Option<&'a CliSchemaFn>,
     pub subscribed_uris: &'a mut BTreeSet<String>,
-    pub last_push_seq: &'a mut u64,
+    /// Only synchronous sessions poll for push changes on request.
+    pub last_push_seq: Option<&'a mut u64>,
 }
 
 /// Derive conservative fail-closed [`maint_core::ExposurePolicy`] flags from JSON-RPC `tools/call` arguments.

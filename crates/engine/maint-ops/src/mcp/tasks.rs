@@ -33,7 +33,7 @@ struct TaskRecord {
     ttl_ms: u64,
     created_instant: Instant,
     cancel_flag: Arc<AtomicBool>,
-    result_payload: Option<Value>,
+    result_payload: Option<Arc<Value>>,
 }
 
 impl TaskRecord {
@@ -218,32 +218,14 @@ pub(super) fn spawn_mcp_tool_task(
                 &mut exec_ctx,
             );
             let done_iso = maint_core::now_iso_utc();
-            if let Ok(mut map) = reg_worker.tasks.lock()
-                && let Some(rec) = map.get_mut(&tid_worker)
-            {
-                rec.last_updated_at = done_iso.clone();
-                if cancel_flag.load(Ordering::Acquire) || rec.status == "cancelled" {
-                    rec.status = "cancelled".to_owned();
-                    rec.status_message = "Task cancelled by client".to_owned();
-                } else {
-                    match call_res {
-                        Ok(raw) => {
-                            let link = tool_resource_link(&tname_owned, &args_owned);
-                            rec.status = "completed".to_owned();
-                            rec.status_message = "Completed".to_owned();
-                            rec.result_payload =
-                                Some(format_mcp_tool_call_ok(raw, link, &done_iso));
-                        }
-                        Err(DispatchErr::Tool(env)) => {
-                            rec.status = "completed".to_owned();
-                            rec.status_message = "Completed with tool error envelope".to_owned();
-                            rec.result_payload = Some(format_mcp_tool_call_err(*env.0));
-                        }
-                        Err(DispatchErr::Protocol(code, msg)) => {
-                            let tc = maint_core::current_trace_context();
-                            rec.status = "failed".to_owned();
-                            rec.status_message = format!("RPC {code}: {msg}");
-                            rec.result_payload = Some(format_mcp_tool_call_err(
+            // Formatting can traverse an entire workflow. Keep the global lock
+            // for publishing the result and checking cancellation only.
+            let (status,message,payload)=match call_res {
+                Ok(raw)=>("completed","Completed".to_owned(),format_mcp_tool_call_ok(raw,tool_resource_link(&tname_owned,&args_owned),&done_iso)),
+                Err(DispatchErr::Tool(env))=>("completed","Completed with tool error envelope".to_owned(),format_mcp_tool_call_err(*env.0)),
+                Err(DispatchErr::Protocol(code,msg))=>{
+                    let tc=maint_core::current_trace_context();
+                    ("failed",format!("RPC {code}: {msg}"),format_mcp_tool_call_err(
                                 maint_core::error::MaintErrorEnvelope {
                                     ok: false,
                                     exit_code: if code == -32602 { 30 } else { 1 },
@@ -255,9 +237,19 @@ pub(super) fn spawn_mcp_tool_task(
                                     trace_id: tc.trace_id,
                                     op_id: tc.parent_op_id,
                                 },
-                            ));
-                        }
-                    }
+                    ))
+                }
+            };
+            let payload=Arc::new(payload);
+            if let Ok(mut map)=reg_worker.tasks.lock() && let Some(rec)=map.get_mut(&tid_worker){
+                rec.last_updated_at=done_iso;
+                if cancel_flag.load(Ordering::Acquire) || rec.status=="cancelled"{
+                    rec.status="cancelled".to_owned();
+                    rec.status_message="Task cancelled by client".to_owned();
+                }else{
+                    rec.status=status.to_owned();
+                    rec.status_message=message;
+                    rec.result_payload=Some(payload);
                 }
             }
             reg_worker.active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -313,9 +305,10 @@ pub(super) fn get_mcp_task_result(
     if rec.status == "cancelled" {
         return Err((-32003, format!("task `{task_id}` was cancelled")));
     }
-    let mut payload = rec
-        .result_payload
-        .clone()
+    let result = rec.result_payload.clone();
+    drop(map);
+    let mut payload = result
+        .map(Arc::unwrap_or_clone)
         .unwrap_or_else(|| Value::Object(Default::default()));
     if let Some(obj) = payload.as_object_mut()
         && let Ok(meta) = maint_core::to_json_value(RelatedTaskMeta {

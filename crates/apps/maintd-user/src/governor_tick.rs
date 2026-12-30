@@ -127,7 +127,7 @@ pub fn tick_background_workers(
         *state_changed = true;
         #[cfg(feature = "telemetry-digest")]
         st.push_bus.emit_lifecycle_event(
-            "dev.maint.peer.wake.v1",
+            maint_core::open_bus::CLOUD_EVENT_PEER_WAKE,
             "maintd-user",
             vec!["source=named_event_wake".to_owned()],
         );

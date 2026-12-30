@@ -81,6 +81,10 @@ struct TelemetryContract {
     route: &'static str,
     resume_header: &'static str,
     resume_param: &'static str,
+    filter_param: &'static str,
+    filter_match: &'static str,
+    max_filters: usize,
+    max_type_bytes: usize,
     overrun_event: &'static str,
 }
 
@@ -89,6 +93,19 @@ struct McpContract {
     route: &'static str,
     method: &'static str,
     resumable: bool,
+    #[serde(rename = "pushResource")]
+    push_resource: PushResourceContract,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushResourceContract {
+    uri: &'static str,
+    cursor: &'static str,
+    default_limit: usize,
+    max_limit: usize,
+    max_bytes: usize,
+    async_batch: usize,
 }
 
 #[derive(Serialize)]
@@ -100,6 +117,7 @@ struct IpcContract {
     max_replay_items: usize,
     batch_items: usize,
     replay_cursor: &'static str,
+    request_cursor: &'static str,
     overrun_event: &'static str,
 }
 
@@ -122,6 +140,10 @@ const STREAM_CONTRACTS: StreamContracts = StreamContracts {
         route: "streamSse",
         resume_header: "Last-Event-ID",
         resume_param: "lastEventId",
+        filter_param: "types",
+        filter_match: "exact",
+        max_filters: maint_core::open_bus::MAX_EVENT_FILTERS,
+        max_type_bytes: maint_core::open_bus::MAX_EVENT_TYPE_BYTES,
         overrun_event: CLOUD_EVENT_OVERRUN,
     },
     ipc: IpcContract {
@@ -131,12 +153,21 @@ const STREAM_CONTRACTS: StreamContracts = StreamContracts {
         max_replay_items: ipc::MAX_REPLAY_ITEMS,
         batch_items: TELEMETRY_PAGE_SIZE,
         replay_cursor: "lastSeq",
+        request_cursor: "since",
         overrun_event: CLOUD_EVENT_OVERRUN,
     },
     mcp: McpContract {
         route: "mcp",
         method: "POST",
         resumable: false,
+        push_resource: PushResourceContract {
+            uri: maint_core::open_bus::URI_TELEMETRY_PUSH_STREAM,
+            cursor: maint_core::open_bus::PUSH_CURSOR,
+            default_limit: TELEMETRY_PAGE_SIZE,
+            max_limit: STREAM_PAGE_MAX_ITEMS,
+            max_bytes: maint_core::config::catalog::MAX_MCP_RESOURCE_BYTES,
+            async_batch: maint_core::open_bus::MCP_EVENT_BATCH,
+        },
     },
 };
 
@@ -153,14 +184,23 @@ struct OpenBusAuthPayload {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OpenBusDiscoveryPayload<'a> {
-    ok: bool,
-    schema_version: &'static str,
+    #[serde(flatten)]
+    endpoints: EndpointPayload<'a>,
+    latest_seq: u64,
     protocols: &'static [&'static str],
     mcp_resources: &'static [&'static str],
     cloud_event_types: &'static [&'static str],
     enable_hint: &'static str,
     maint_home: String,
     out_dir: String,
+    stream_contracts: &'static StreamContracts,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointPayload<'a> {
+    ok: bool,
+    schema_version: &'static str,
     enabled: bool,
     sse_enabled: bool,
     named_pipe_enabled: bool,
@@ -169,10 +209,19 @@ struct OpenBusDiscoveryPayload<'a> {
     configured_endpoint: String,
     pipe_name: Option<&'a str>,
     configured_pipe_name: &'a str,
-    latest_seq: u64,
+
     auth: OpenBusAuthPayload,
     routes: RouteTemplates<'a>,
-    stream_contracts: &'static StreamContracts,
+}
+
+/// Route and authentication metadata without journal I/O or capability catalogs.
+pub fn build_open_bus_endpoints_json(
+    out_dir: &Path,
+    cfg: &TelemetryDigestCfg,
+    live_endpoint: Option<&str>,
+    live_pipe: Option<&str>,
+) -> serde_json::Result<String> {
+    serde_json::to_string(&endpoints(out_dir, cfg, live_endpoint, live_pipe))
 }
 
 /// Build the canonical headless Open Bus discovery payload (`OpenBusDiscoveryV1`) without exposing raw Bearer secrets.
@@ -208,29 +257,41 @@ fn discovery<'a>(
     live_endpoint: Option<&'a str>,
     live_pipe: Option<&'a str>,
 ) -> OpenBusDiscoveryPayload<'a> {
-    let outp = OutPaths::new(out_dir);
-    let configured_ep = format!(
-        "http://{}:{}",
-        cfg.push.resolved_bind_addr(),
-        cfg.push.sse_port
-    );
-    let seq = read_latest_push_seq(out_dir);
-    let token_p = outp.telemetry_push_token_file();
-    let routes = RouteTemplates(
-        live_endpoint.map_or_else(|| Cow::Owned(configured_ep.clone()), Cow::Borrowed),
-    );
-    let sse_on = cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled;
-    let pipe_on = cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled;
     OpenBusDiscoveryPayload {
         stream_contracts: &STREAM_CONTRACTS,
-        ok: true,
-        schema_version: OPEN_BUS_DISCOVERY_SCHEMA_VERSION,
+        endpoints: endpoints(out_dir, cfg, live_endpoint, live_pipe),
+        latest_seq: read_latest_push_seq(out_dir),
         protocols: &OPEN_BUS_PROTOCOLS,
         mcp_resources: &OPEN_BUS_DISCOVERY_MCP_RESOURCES,
         cloud_event_types: &OPEN_BUS_CLOUD_EVENT_TYPES,
         enable_hint: "maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve",
         maint_home: main_dir.display().to_string(),
         out_dir: out_dir.display().to_string(),
+    }
+}
+
+fn endpoints<'a>(
+    out_dir: &Path,
+    cfg: &'a TelemetryDigestCfg,
+    live_endpoint: Option<&'a str>,
+    live_pipe: Option<&'a str>,
+) -> EndpointPayload<'a> {
+    let outp = OutPaths::new(out_dir);
+    let configured_ep = format!(
+        "http://{}:{}",
+        cfg.push.resolved_bind_addr(),
+        cfg.push.sse_port
+    );
+
+    let token_p = outp.telemetry_push_token_file();
+    let routes = RouteTemplates(
+        live_endpoint.map_or_else(|| Cow::Owned(configured_ep.clone()), Cow::Borrowed),
+    );
+    let sse_on = cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled;
+    let pipe_on = cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled;
+    EndpointPayload {
+        ok: true,
+        schema_version: OPEN_BUS_DISCOVERY_SCHEMA_VERSION,
         enabled: cfg.enabled,
         sse_enabled: sse_on,
         named_pipe_enabled: pipe_on,
@@ -239,7 +300,7 @@ fn discovery<'a>(
         configured_endpoint: configured_ep,
         pipe_name: live_pipe,
         configured_pipe_name: cfg.push.resolved_pipe_name(),
-        latest_seq: seq,
+
         auth: OpenBusAuthPayload {
             bearer_required: cfg.push.sse_require_bearer,
             token_file: token_p.display().to_string(),

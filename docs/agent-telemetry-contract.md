@@ -2,7 +2,7 @@
 
 > [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-29 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.3.1`)
 
 Canonical protocol specification for **`Maint`** (`v5.3.1`).
 
@@ -88,9 +88,21 @@ Emitted when `--format json|jsonl` or `--agent-summary` encounters an error:
 
 ### MCP Resources, Templates & Open Wire Transports (`Headless Data Plane`)
 - **Resources & Templates (`resources/templates/list`)**: `16` canonical Open Bus URIs (`maint://protocol/catalog`, `maint://runtime/daemons`, `maint://config/{capabilities,domains}`, `maint://logs/health`, `maint://reports/audit-latest`, `maint://telemetry/{discovery,endpoints,snapshot,series,openmetrics,otlp-metrics,otlp-logs,push-stream,schema,asyncapi}`) plus stdio config/report URIs (`maint://config/target/{policy,network,logging_policy,catalog_overrides,third_party_extensions,governance_profile,docs_contract,integrations}`, `maint://reports/{audit-history,autogc-latest,memory-file-cache,storage-reclaim}`, `maint://analytics/{sessions,sessions-ir,session-lifecycle}`). Open Bus HTTP uses `POST /mcp` with `resources.subscribe = false`.
-- **Standardized Open Push & Scrape Bus (`maintd-user`, `crates/engine/maint-bus` + `maint-observe::telemetry_digest`)**: Bounded `analytics/push-stream.jsonl` (CNCF **CloudEvents v1.0.2** `specversion="1.0"`, strict RFC 3986 absolute URI `dataschema`, emitting `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1`), opt-in loopback `127.0.0.1` HTTP/1.1 (`GET`/`OPTIONS`, unauthenticated `/.well-known/{mcp,mcp.json,agent-card.json}`, stateless `POST /mcp`), `/metrics` **OpenMetrics 1.0** (canonical SI `bytes`/`seconds`/`ratio`/`usd` units, `# EOF\n`, split `maint_ai_cost_usd` + `maint_ai_cache_hit_ratio`, `maint_telemetry_push_last_latency_seconds`), `/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON** (dynamic `os.type`, `service.name: "maint"`, UCUM `By`/`s`/`1`, `system.filesystem.mountpoint`, empty `resourceSpans` if none), `/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}` (**AsyncAPI 3.1.0** async-only channels, cached OpenAPI 3.2.1), `/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`, `/v1/streams/{logs,audit-history}`, Windows Named Pipe (`\\.\pipe\MaintTelemetryV1`), and fail-closed `outbound_push.rs` CloudEvents/OTLP webhooks.
+- **Standardized Open Push & Scrape Bus (`maintd-user`, `crates/engine/maint-bus` + `maint-observe::telemetry_digest`)**: Bounded `analytics/push-stream.jsonl` (CNCF **CloudEvents v1.0.2** `specversion="1.0"`, strict RFC 3986 absolute URI `dataschema`, emitting `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1` / `dev.maint.peer.wake.v1`), opt-in loopback `127.0.0.1` HTTP/1.1 (`GET`/`OPTIONS`, unauthenticated `/.well-known/{mcp,mcp.json,agent-card.json}`, stateless `POST /mcp`), `/metrics` **OpenMetrics 1.0** (canonical SI `bytes`/`seconds`/`ratio`/`usd` units, `# EOF\n`, split `maint_ai_cost_usd` + `maint_ai_cache_hit_ratio`, `maint_telemetry_push_last_latency_seconds`), `/v1/otlp/{metrics,logs,traces}` **OTLP 1.x JSON** (dynamic `os.type`, `service.name: "maint"`, UCUM `By`/`s`/`1`, `system.filesystem.mountpoint`, empty `resourceSpans` if none), `/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}` (**AsyncAPI 3.1.0** async-only channels, cached OpenAPI 3.2.1), `/v1/reports/{audit-latest,memory-file-cache,storage-reclaim,digest,audit-history,logs}`, `/v1/streams/{logs,audit-history}`, Windows Named Pipe (`\\.\pipe\MaintTelemetryV1`), and fail-closed `outbound_push.rs` CloudEvents/OTLP webhooks.
 
 ---
+
+### Telemetry replay and migration
+
+| Consumer | Contract |
+| --- | --- |
+| MCP stdio and HTTP | Read `maint://telemetry/push-stream?afterSeq=41&limit=16` with `resources/read`. Only complete NDJSON rows with `maintseq > 41` are returned. Defaults are cursor 0 and 64 rows. Request 1 to 500 rows with a 2 MiB page cap. |
+| Paging and errors | Resume from the last returned `maintseq`. A short page can reach the byte cap. An empty page means caught up. Unknown, duplicate, overflowing or nondecimal parameters return `-32602`. Oversized rows or read errors return `-32603`. |
+| Live stdio | Start at the connection's initial tail. Flush at most 16 events per batch before committing the cursor. A gap after a nonzero cursor emits a warning with `expectedSeq` and `observedSeq`. Persist processed sequences and replay after reconnecting. |
+| SSE and IPC | Resume SSE via `Last-Event-ID` or `lastEventId`. Supply `types` as a comma-separated SSE list or IPC `subscribe` array. Use up to 32 unique case-sensitive names of at most 255 bytes each. Omit filters for all types. |
+| Local IPC | For `maint.pipe.ctrl.v1` send `replay` with `since` and optional `limit` (1 to 256). Continue at the returned `lastSeq`, which counts filtered rows. Sending `afterSeq` fails. |
+| Events and discovery | Publish full names such as `dev.maint.telemetry.digest.ready.v1`. Webhooks also accept a standalone `*`. The default schema URI follows `https://maint.local/schemas/telemetry-v1.schema.json`. Read `maint://telemetry/discovery` for catalogs and `streamContracts` or `maint://telemetry/endpoints` for connections, authentication and routes. |
+| Operation ID | Use `0x042D` for `control.config.sampling`. Retired `0x042C` remains unassigned. |
 
 ### Agent workflows, probe discovery and controlled configuration
 

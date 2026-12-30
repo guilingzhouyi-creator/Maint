@@ -113,10 +113,16 @@ pub(super) fn read_mcp_resource(
         .as_ref()
         .map(|s| std::sync::Arc::clone(&s.policy))
         .unwrap_or_else(|| std::sync::Arc::new(Policy::default()));
-    let obs = snap_opt
-        .as_ref()
-        .map(|s| std::sync::Arc::clone(&s.observability))
-        .unwrap_or_else(|| std::sync::Arc::new(maint_core::config::LoggingPolicy::default()));
+    let obs = match &snap_opt {
+        Some(s) if !s.loaded_from_lkg || !uri.starts_with("maint://telemetry/") => {
+            std::sync::Arc::clone(&s.observability)
+        }
+        _ if uri.starts_with("maint://telemetry/") => std::sync::Arc::new(
+            maint_core::config::LoggingPolicy::load_from_main_dir(main_dir)
+                .map_err(|_| (-32002, "telemetry policy unavailable".to_owned()))?,
+        ),
+        _ => std::sync::Arc::new(maint_core::config::LoggingPolicy::default()),
+    };
     match uri {
         "maint://protocol/catalog" => {
             let prof_lbl = match pol.mcp.profile.trim() {

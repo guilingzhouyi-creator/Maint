@@ -1,8 +1,8 @@
 //! Open Telemetry Bus GET routes for metrics, snapshots, runtime diagnostics, and reports.
 
 use crate::http_io::{
-    parse_digest_window_query, parse_query_bool, parse_query_param, parse_sse_type_filters,
-    write_http_err_json, write_http_response, write_json_response,
+    parse_digest_window_query, parse_query_bool, parse_query_param, write_http_err_json,
+    write_http_response, write_json_response,
 };
 use crate::outbound_push::push_telemetry_snapshot;
 use crate::routes_streams::{handle_audit_history_stream, handle_logs_stream};
@@ -424,17 +424,7 @@ pub(crate) fn handle_telemetry_and_report_route(
             handle_audit_history_stream(&mut stream, &shared, target, accept_header, cors_origin)
         }
         "/v1/telemetry/stream" => {
-            let type_filters = parse_sse_type_filters(target);
-            let include_snapshot = parse_query_bool(target, "includeSnapshot").unwrap_or(true);
-            serve_sse_stream(
-                stream,
-                shared,
-                stop,
-                req.last_event_id,
-                cors_origin,
-                &type_filters,
-                include_snapshot,
-            );
+            serve_sse_stream(stream, shared, stop, req.last_event_id, cors_origin, target)
         }
         _ => write_http_err_json(
             &mut stream,

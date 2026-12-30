@@ -8,6 +8,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Unified MCP telemetry pages and fixed skipped push events during bursts. Endpoint discovery now has a compact projection. SSE, IPC and webhook filters use exact names. Migrate shorthand and substring filters to full event names.
 - Added bounded read-only MCP workflows, scoped probe discovery, replayable task frames and revision-checked digest cadence control.
 - MCP pagination now transfers owned JSON values into response envelopes without copying nested payloads.
 - Added read-only `maint_observe(action=collect)` with action-scoped discovery, asynchronous tasks, per-probe status and exact physical memory byte counters.

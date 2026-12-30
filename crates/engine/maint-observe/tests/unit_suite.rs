@@ -2319,7 +2319,7 @@ mod telemetry_digest {
         let ce_data = build_digest_cloud_event_data(&built.digest);
         let ce_res = build_cloud_event_envelope(
             1,
-            "digest_ready",
+            maint_core::open_bus::CLOUD_EVENT_DIGEST_READY,
             &built.digest.window.kind,
             ce_data,
             None,
@@ -2331,8 +2331,18 @@ mod telemetry_digest {
             ce_res.err()
         );
         let Ok(ce) = ce_res else { return };
+        for invalid in ["", "digest_ready", "dev.maint..v1", "dev.maint.bad\nname"] {
+            assert!(
+                build_cloud_event_envelope(1, invalid, "fixture", ce.data.clone(), None, None)
+                    .is_err()
+            );
+        }
+        assert_eq!(ce.time, now_dt.format_iso_nanos_z_stack(&mut [0; 30]));
         assert_eq!(ce.specversion, "1.0");
-        assert_eq!(ce.event_type, "dev.maint.digest_ready");
+        assert_eq!(
+            ce.event_type,
+            maint_core::open_bus::CLOUD_EVENT_DIGEST_READY
+        );
         assert_eq!(ce.datacontenttype, "application/json");
         assert_eq!(
             ce.dataschema,

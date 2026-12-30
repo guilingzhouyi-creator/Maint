@@ -1,7 +1,7 @@
 //! Pipe control protocol (`ping`, `subscribe`, `replay`, `query`) for Open Telemetry Bus IPC listeners.
 
 use maint_core::{OutPaths, now_iso_utc};
-use maint_observe::telemetry_digest::read_push_stream_since;
+use maint_observe::telemetry_digest::PushReplay;
 use serde::Serialize;
 use std::path::Path;
 
@@ -103,6 +103,28 @@ pub fn handle_pipe_inbound_command(
             "missing `op` in pipe control frame",
         )];
     };
+    if val
+        .get("schema")
+        .is_some_and(|v| v.as_str() != Some(CONTROL_SCHEMA))
+    {
+        return vec![pipe_error_frame("E_INVALID_SCHEMA", "unknown IPC schema")];
+    }
+    if matches!(op, "subscribe" | "replay")
+        && val.as_object().is_some_and(|obj| {
+            obj.keys().any(|key| {
+                !matches!(key.as_str(), "op" | "schema" | "traceId" | "since")
+                    && !matches!(
+                        (op, key.as_str()),
+                        ("subscribe", "types") | ("replay", "limit")
+                    )
+            })
+        })
+    {
+        return vec![pipe_error_frame(
+            "E_INVALID_PARAMS",
+            "unsupported subscription or replay field",
+        )];
+    }
     let trace_id = val
         .get("traceId")
         .and_then(serde_json::Value::as_str)
@@ -123,26 +145,19 @@ pub fn handle_pipe_inbound_command(
             .unwrap_or_default(),
         ],
         "subscribe" => {
-            let filters = match val.get("types") {
-                None => Vec::new(),
-                Some(serde_json::Value::Array(values))
-                    if values.len() <= MAX_FILTERS
-                        && values
-                            .iter()
-                            .all(|v| v.as_str().is_some_and(|t| !t.trim().is_empty())) =>
-                {
-                    values
-                        .iter()
-                        .filter_map(|v| v.as_str())
-                        .map(|t| t.trim().to_owned())
-                        .collect()
+            let Some(filters) = (match val.get("types") {
+                None => Some(Vec::new()),
+                Some(serde_json::Value::Array(values)) if values.len() <= MAX_FILTERS => {
+                    maint_core::open_bus::event_filters(
+                        values.iter().map(|v| v.as_str().unwrap_or_default()),
+                    )
                 }
-                _ => {
-                    return vec![pipe_error_frame(
-                        "E_INVALID_FILTER",
-                        "invalid subscription types",
-                    )];
-                }
+                _ => None,
+            }) else {
+                return vec![pipe_error_frame(
+                    "E_INVALID_FILTER",
+                    "invalid subscription types",
+                )];
             };
             if let Some(since) = val.get("since") {
                 let Some(since) = since.as_u64() else {
@@ -181,7 +196,10 @@ pub fn handle_pipe_inbound_command(
             else {
                 return vec![pipe_error_frame("E_INVALID_LIMIT", "invalid replay limit")];
             };
-            let limit = limit.clamp(1, MAX_REPLAY_ITEMS as u64) as usize;
+            if !(1..=MAX_REPLAY_ITEMS as u64).contains(&limit) {
+                return vec![pipe_error_frame("E_INVALID_LIMIT", "invalid replay limit")];
+            }
+            let limit = limit as usize;
             let mut out = Vec::new();
             let mut cursor = since;
             if send_page(out_dir, &sess.filter_types, &mut cursor, limit, |line| {
@@ -340,12 +358,15 @@ pub(crate) fn send_page(
     limit: usize,
     mut send: impl FnMut(String) -> bool,
 ) -> Option<usize> {
-    let events = read_push_stream_since(dir, *cursor, limit);
-    let count = events.len();
-    for ev in events {
-        if ev.maintseq <= *cursor {
-            continue;
-        }
+    let Some(mut replay) = PushReplay::open(dir, *cursor).ok()? else {
+        return Some(0);
+    };
+    let mut count = 0;
+    while count < limit {
+        let Some(ev) = replay.next_event().ok()? else {
+            break;
+        };
+        count += 1;
         if *cursor != 0 && ev.maintseq > *cursor + 1 {
             let now = now_iso_utc();
             let gap = TelemetryOverrunEvent::new(&now, *cursor + 1, ev.maintseq);
@@ -353,7 +374,7 @@ pub(crate) fn send_page(
                 return None;
             }
         }
-        if (filters.is_empty() || filters.contains(&ev.event_type))
+        if maint_core::open_bus::matches_event_type(filters, &ev.event_type)
             && !send(serde_json::to_string(&ev).ok()?)
         {
             return None;
