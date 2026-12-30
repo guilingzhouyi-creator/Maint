@@ -3,7 +3,7 @@
 
 > [English](lessons.md) · [简体中文](lessons.zh-CN.md) · [Docs Hub](README.md) · [Contributors](contributors.md) · [Commit & Release Standard](commit-and-release-standard.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.5.0`)
 
 Concrete failures caught during PR reviews, hooks, and releases. **Promotion rule:** any lesson seen **3 times** promotes into a permanent CI gate, `ast-grep` rule, unit test, or `AGENTS.md` invariant.
 

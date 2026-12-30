@@ -2,7 +2,7 @@
 
 > [English](commit-and-release-standard.md) · [简体中文](commit-and-release-standard.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md) · [AI Agent 总纲](../AGENTS.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 
 `Maint` 对本地提交、本地主干 `main` 压缩合入、远端 Pull Request 与注解发布标签（`vX.Y.Z`）执行**同一套单一权威规范**。本地钩子（`.githooks/`）与 CI（`.github/workflows/`）共同调用 `maint-dev`（`crates/dev/maint-dev/src/commit_spec/`），杜绝本地与远端规则漂移。
 

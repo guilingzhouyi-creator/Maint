@@ -2,7 +2,7 @@
 
 > [English](SUPPORT.md) · [简体中文](SUPPORT.zh-CN.md) · [贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md)
 >
-> 最后验证：2026-12-29（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 
 请按问题类型选择下方对应渠道，以便维护者与社区更快定位并跟进：
 
@@ -19,7 +19,7 @@
 
 ```powershell
 # 1. 核验发行包 SLSA 溯源签名与本机生产完整性
-gh attestation verify maint-v5.3.1-win64.zip -R guilingzhouyi-creator/Maint
+gh attestation verify maint-v5.5.0-win64.zip -R guilingzhouyi-creator/Maint
 .\maint.exe verify-prod --home <MAINT_HOME>
 
 # 2. 导出脱敏只读诊断摘要

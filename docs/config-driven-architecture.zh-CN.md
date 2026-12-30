@@ -2,7 +2,7 @@
 
 > [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-29（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 >
 > **Maint** 无需重编译即可在便携笔记本、CI Runner、单盘虚拟机与 ReFS Dev Drive 工作站之间迁移运行。本文说明其 8 目标 Draft 2020-12 配置平面、中立内建默认、可选外部预设包、声明式网络栈、25 项数据集管控与可复用纯 Rust 原语。
 

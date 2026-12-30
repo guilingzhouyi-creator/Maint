@@ -2,7 +2,7 @@
 
 > [English](agent-guide.md) · [简体中文](agent-guide.zh-CN.md) · [文档中心](README.zh-CN.md) · [根目录 `AGENTS.md`](../AGENTS.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 >
 > 帮助首次接入 **`Maint`** 的 AI Coding Agent 与无状态 MCP（`2026-07-28`）客户端快速摸清：**产品定位、21 Crate 依赖 DAG、安全只读探测路径，以及必须遵循的工程红线**。
 
@@ -104,4 +104,4 @@ maint-governance-core     │        ├── maint-sessions <── maint-data
 | 分权守护进程、MFT FRN、USN、WOF、VHDX 与 SIMD 实现细节？ | [`win32-kernel-internals.zh-CN.md`](win32-kernel-internals.zh-CN.md) |
 | CLI 全参数、退出码、开放总线、无状态 MCP `2026-07-28` 与 `22` 项约束清单？ | [`agent-telemetry-contract.zh-CN.md`](agent-telemetry-contract.zh-CN.md) |
 | `v5.0.0-strict-governance` 兼容与隔离门禁规则？ | [`compat-policy.zh-CN.md`](compat-policy.zh-CN.md) |
-| 112 项六维 Schema v4 基准门禁与 `v0.1.0 -> v5.3.1` 架构演进历程？ | [`benchmarking.zh-CN.md`](benchmarking.zh-CN.md) · [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) |
+| 112 项六维 Schema v4 基准门禁与 `v0.1.0 -> v5.5.0` 架构演进历程？ | [`benchmarking.zh-CN.md`](benchmarking.zh-CN.md) · [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) |

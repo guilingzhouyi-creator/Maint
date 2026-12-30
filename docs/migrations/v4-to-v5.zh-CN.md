@@ -2,7 +2,7 @@
 
 > [English](v4-to-v5.md) · [简体中文](v4-to-v5.zh-CN.md) · [文档中心](../README.zh-CN.md) · [配置驱动架构](../config-driven-architecture.zh-CN.md) · [遥测与 MCP 契约](../agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 
 > `Maint v5.0.0` 全面废除历史缩略简称、运行时双读兼容层、有状态 MCP 会话表与内建第三方硬编码目录，统一收口为中立、无歧义、可机器校验的标准化契约。**`maint config migrate` / `config.migrate` / `0x042C` 已于 `v5.3.0` 彻底移除**；现行手工升级请对照下文映射表（如需一次性自动转换可临时使用 `v5.2.0` 发行版）。
 
@@ -11,7 +11,7 @@
 ## 1. 运行时零双读策略与一次性迁移 CLI
 
 - **运行时零回退解析**：`v5.0.0` 不再静默兼容 `m1_*`、`a1_*`、`r_healthy_gb`、`mcp.exposure_profile`（`minimal`/`all`）、`lkg_generations`、`.docs-contract.json` 或 `logging-policy.json` 废弃影子字段。
-- **历史转换工具（仅 `v5.0.0 – v5.2.0` 提供）**：`maint config migrate` 已于 `v5.3.0` 移除；如需对旧 `v4.x` 配置执行自动转换，请先使用 `v5.2.0` 发行版转换并校验后，再升级至 `v5.3.1`：
+- **历史转换工具（仅 `v5.0.0 – v5.2.0` 提供）**：`maint config migrate` 已于 `v5.3.0` 移除；如需对旧 `v4.x` 配置执行自动转换，请先使用 `v5.2.0` 发行版转换并校验后，再升级至 `v5.5.0`：
 
 ```powershell
 # 预览 v4 -> v5 配置键名与文件重写（默认干跑，不修改磁盘）

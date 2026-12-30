@@ -2,7 +2,7 @@
 
 > [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md)
 >
-> Last Verified: 2026-12-29 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.5.0`)
 >
 > Legacy aliases, dual-read fallbacks, undocumented lint suppressions, eager hot-path regexes, test/profiling leaks in production code, oversized modules, and crate boundary leaks accumulate asymmetric complexity over time. **`Maint`** enforces a fail-closed, monotonically ratcheted **`v5.0.0-strict-governance`** gate via `crates/dev/maint-dev/src/compat/mod.rs` (`scanners.rs`, `repo_hygiene.rs`, `module_size_gate.rs`), `.ast-grep/rules/`, `maint-dev compat`, `maint-dev review`, `cargo test`, `.githooks`, and CI (`trusted-gate-overlay.yml` runs standalone `compat gate` with fail-closed exit status).
 

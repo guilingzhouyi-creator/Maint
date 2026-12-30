@@ -2,7 +2,7 @@
 
 > [English](commit-and-release-standard.md) · [简体中文](commit-and-release-standard.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md) · [AI Agent Guide](../AGENTS.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.5.0`)
 
 `Maint` enforces **one unified specification** across local commits, local `main` squash integrations, Pull Requests, and annotated release tags (`vX.Y.Z`).
 Local hooks (`.githooks/`) and CI (`.github/workflows/`) both delegate to `maint-dev` (`commit_spec/`) to prevent drift.

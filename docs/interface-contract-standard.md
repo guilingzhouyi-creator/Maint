@@ -2,7 +2,7 @@
 
 > [English](interface-contract-standard.md) · [简体中文](interface-contract-standard.zh-CN.md) · [Docs Hub](README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-27 (`v5.3.1` / Rust Edition 2024)
+> Last Verified: 2026-12-30 (`v5.5.0` / Rust Edition 2024)
 
 > Architectural layers, service trait boundaries, Operation IR, PAL initialization, and error envelope parity across `Maint` (`21` crates: `17` non-dev + `4` dev).
 

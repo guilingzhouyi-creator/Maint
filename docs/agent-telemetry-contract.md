@@ -2,9 +2,9 @@
 
 > [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [AI Agent Guide](agent-guide.md) · [v4→v5 Migration](migrations/v4-to-v5.md)
 >
-> Last Verified: 2026-12-30 (`v5.3.1`)
+> Last Verified: 2026-12-30 (`v5.5.0`)
 
-Canonical protocol specification for **`Maint`** (`v5.3.1`).
+Canonical protocol specification for **`Maint`** (`v5.5.0`).
 
 ---
 

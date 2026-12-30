@@ -13,7 +13,7 @@ Read-only by default, reversible on disk, and built to work natively with statel
 
 **[Docs](docs/README.md)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[v4→v5 Migration](docs/migrations/v4-to-v5.md)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **[For AI Agents](AGENTS.md)** &nbsp;·&nbsp; **[Security](SECURITY.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
-<sub>Last Verified: 2026-12-27 (`v5.3.1`) · Release: [`v5.3.1`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v5.3.1) · [Download `maint-v5.3.1-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/maint-v5.3.1-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/SHA256SUMS-v5.3.1.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/maint-v5.3.1-sbom.cdx.json)</sub>
+<sub>Last Verified: 2026-12-30 (`v5.5.0`) · Release: [`v5.5.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v5.5.0) · [Download `maint-v5.5.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.5.0/maint-v5.5.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.5.0/SHA256SUMS-v5.5.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.5.0/maint-v5.5.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -70,9 +70,9 @@ If you develop software, run WSL, host local models, or use AI coding agents on 
 
 **1 · Download & extract**
 
-Download [`maint-v5.3.1-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/maint-v5.3.1-win64.zip) and [`SHA256SUMS-v5.3.1.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.3.1/SHA256SUMS-v5.3.1.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a folder such as `C:\Maintenance`.
+Download [`maint-v5.5.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.5.0/maint-v5.5.0-win64.zip) and [`SHA256SUMS-v5.5.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v5.5.0/SHA256SUMS-v5.5.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a folder such as `C:\Maintenance`.
 
-<sub>Optional provenance check: `gh attestation verify maint-v5.3.1-win64.zip -R guilingzhouyi-creator/Maint`. All machine-specific settings live strictly inside `<MAINT_HOME>\config\*.local.json`, so upgrades never overwrite your preferences. Upgrading from `v4.x`? See [`docs/migrations/v4-to-v5.md`](docs/migrations/v4-to-v5.md) (`maint config migrate` was removed in `v5.3.0`).</sub>
+<sub>Optional provenance check: `gh attestation verify maint-v5.5.0-win64.zip -R guilingzhouyi-creator/Maint`. All machine-specific settings live strictly inside `<MAINT_HOME>\config\*.local.json`, so upgrades never overwrite your preferences. Upgrading from `v4.x`? See [`docs/migrations/v4-to-v5.md`](docs/migrations/v4-to-v5.md) (`maint config migrate` was removed in `v5.3.0`).</sub>
 
 **2 · Check your workstation (100% read-only)**
 
@@ -147,7 +147,7 @@ cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --featur
 # Verify governance contracts, benchmarks, and deploy atomically
 .\target\release-dev\maint-dev.exe git install-hooks --approve
 .\target\release-dev\maint-dev.exe compat gate --format json
-.\target\release\maint.exe deploy --source-bin-dir dist\maint-v5.3.1-win64\bin --target C:\Maintenance --approve
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-v5.5.0-win64\bin --target C:\Maintenance --approve
 ```
 
 </details>
@@ -192,7 +192,7 @@ flowchart LR
 
 ## Built with Engineering Discipline
 
-Maint is built in **Pure Rust** with strict runtime guarantees—zero panics on production paths, zero hidden network calls, and automated regression checks covering binary size ceilings (current `v5.3.1` stripped sizes: `9.30 / 3.73 / 1.89 MB`; `baseline.json` `9.22 / 4.14 / 2.29 MB`), storage compression, formal safety proofs, and reference latency figures (e.g. `~23 ms` CLI / `~29 ms` MCP cold start on the maintainer's reference host).
+Maint is built in **Pure Rust** with strict runtime guarantees—zero panics on production paths, zero hidden network calls, and automated regression checks covering binary size ceilings (v5.3.1 reference stripped sizes: `9.30 / 3.73 / 1.89 MB`; `baseline.json` `9.22 / 4.14 / 2.29 MB`), storage compression, formal safety proofs, and reference latency figures (e.g. `~23 ms` CLI / `~29 ms` MCP cold start on the maintainer's reference host).
 
 > **Local Benchmark Reference Note**: Latency and throughput figures quoted above and in [`docs/benchmarking.md`](docs/benchmarking.md) come from single-host reference runs and are provided for scale orientation and local regression tracking. Actual timings on your machine vary naturally with CPU model, NVMe/Dev Drive hardware, background load, thermal state, and Windows power plan.
 
@@ -208,6 +208,6 @@ For deep architectural internals, Windows APIs, schemas, and all 112 benchmark b
 | [`docs/interface-contract-standard.md`](docs/interface-contract-standard.md) | Contributors | **Layer Boundaries, Platform Ports & Wire Contracts** ([中文版](docs/interface-contract-standard.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | Integrators | **CLI Reference, Stateless MCP `2026-07-28` & 22 Constraints** ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |
 | [`docs/compat-policy.md`](docs/compat-policy.md) · [`docs/benchmarking.md`](docs/benchmarking.md) | Maintainers | **Compatibility Policy & Full 112-Metric Benchmarks** ([兼容性](docs/compat-policy.zh-CN.md) · [基准指南](docs/benchmarking.zh-CN.md)) |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Maintainers | **Architecture Evolution (`v0.1.0 – v5.3.1`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | Maintainers | **Architecture Evolution (`v0.1.0 – v5.5.0`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) | Everyone | **Release Notes & Version History** |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`SUPPORT.md`](SUPPORT.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Community | **Contributing, Security Reporting & Support** ([贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md) · [支持与交流](SUPPORT.zh-CN.md)) |

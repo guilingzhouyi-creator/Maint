@@ -2,7 +2,7 @@
 
 > [English](interface-contract-standard.md) · [简体中文](interface-contract-standard.zh-CN.md) · [文档中心](README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md) · [v4→v5 迁移指南](migrations/v4-to-v5.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1` / Rust Edition 2024）
+> 最后验证：2026-12-30（`v5.5.0` / Rust Edition 2024）
 
 本规范定义 `Maint` 工作区（共 `21` 个 Crate：`17` 个非开发 Crate + `4` 个开发 Crate）的严格分层依赖 DAG、原生 PAL 启动契约、OCap 线性持证门禁、强类型服务门面、`Operation IR` 单一事实源与跨协议错误信封标准。
 

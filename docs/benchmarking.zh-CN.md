@@ -2,7 +2,7 @@
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-27（`v5.3.1`）
+> 最后验证：2026-12-30（`v5.5.0`）
 >
 > **`Maint`** 通过锚定于 [`benches/baseline.json`](../benches/baseline.json)（Schema `4`，新增纯 `#![no_std]` `robust.rs` 的 `MAD`/`IQR`/截尾均值/CV 统计、三合取噪声地板护栏、自适应采样与 `hostFactor`/`runnerClass` 包络）的 **112 项指标六维五级梯度基准体系**守护延迟、堆分配、私有内存、句柄增量、磁盘压缩率、结构体布局与产物体积不退化。全部基准校验由独立开发端 **`maint-dev.exe`**（`crates/dev/maint-dev`）驱动，直接检验剥离态生产 `maint.exe`。
 >
@@ -33,7 +33,7 @@
 
 ---
 
-## 2. 当前 `v5.3.1` 梯度基线总览（`benches/baseline.json`）
+## 2. 当前 `v5.5.0` 梯度基线总览（`benches/baseline.json`）
 
 - **Schema `4`**（`2026-12-26T00:00:00Z`、`runnerClass: local_ref`、相对 `v5.0.0` 零上限放宽，剥离态 PE32+ `LTO = fat` / `opt-level = "z"`，六维全量 `112` 项）。
 - **`v5.3.1` 关键实测**：剥离体积 **`9.30 / 3.73 / 1.89 MB`**（`maintd-sys.exe` `-17.8% OPTIMIZED`、`maintd-user.exe` `-10.0% NOMINAL`）；Azure `windows-latest` 上 `boot_snapshot_envelope_merge` 从 **`4,684.6 us` 降至 `226.1 us`（`-95.2% OPTIMIZED`）**。
