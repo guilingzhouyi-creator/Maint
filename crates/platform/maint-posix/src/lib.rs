@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+pub mod companion;
 mod host_ports;
 mod ipc_uds;
 pub mod proc_probes;

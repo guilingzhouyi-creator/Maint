@@ -94,7 +94,8 @@ pub fn compute_exposure_context(
     let manual_raw = pol.manual_path.trim();
     let manual_present =
         !manual_raw.is_empty() && Path::new(&expand_env_vars(manual_raw)).is_file();
-    let extensions_configured = !pol.agent_adapters.is_empty()
+    let extensions_configured = !pol.companion_supervisors.is_empty()
+        || !pol.agent_adapters.is_empty()
         || !pol.custom_measures.is_empty()
         || !pol.custom_project_markers.is_empty()
         || !pol.blindspot_vendor_safelist_extra.is_empty()

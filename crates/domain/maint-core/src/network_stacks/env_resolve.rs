@@ -10,6 +10,40 @@ use crate::error::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// Pre-resolve deterministic runtime environments only for the requested stack IDs (single pass, early exit).
+#[must_use]
+pub fn resolve_companion_network_envs_for<'a>(
+    stack_ids: impl IntoIterator<Item = &'a str>,
+    upstream_port: u16,
+    doc: &NetworkStacksDoc,
+) -> BTreeMap<String, ResolvedCompanionNetwork> {
+    let wanted: BTreeSet<String> = stack_ids
+        .into_iter()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut map = BTreeMap::new();
+    if wanted.is_empty() {
+        return map;
+    }
+    for stack in &doc.stacks {
+        let id = stack.id.trim();
+        if !stack.enabled || id.is_empty() {
+            continue;
+        }
+        let key = id.to_ascii_lowercase();
+        if wanted.contains(&key) {
+            map.entry(key)
+                .or_insert_with(|| resolve_stack(stack, upstream_port));
+            if map.len() == wanted.len() {
+                break;
+            }
+        }
+    }
+    map
+}
+
 /// Pre-resolve deterministic runtime environments for every enabled stack keyed by lowercase `id`.
 #[must_use]
 pub fn resolve_all_companion_network_envs(
@@ -17,11 +51,13 @@ pub fn resolve_all_companion_network_envs(
     doc: &NetworkStacksDoc,
 ) -> BTreeMap<String, ResolvedCompanionNetwork> {
     let mut map = BTreeMap::new();
-    for s in &doc.stacks {
-        if s.enabled
-            && let Some(env) = resolve_companion_network_env(&s.id, upstream_port, doc)
-        {
-            map.insert(s.id.trim().to_ascii_lowercase(), env);
+    // Match the single lookup's first enabled entry even for unvalidated
+    // documents. Never rescan the full stack list for each active row.
+    for stack in &doc.stacks {
+        let id = stack.id.trim();
+        if stack.enabled && !id.is_empty() {
+            map.entry(id.to_ascii_lowercase())
+                .or_insert_with(|| resolve_stack(stack, upstream_port));
         }
     }
     map
@@ -79,6 +115,13 @@ pub fn resolve_companion_network_env(
         .iter()
         .find(|s| s.enabled && s.id.trim().eq_ignore_ascii_case(target))?;
 
+    Some(resolve_stack(stack, upstream_port))
+}
+
+fn resolve_stack(
+    stack: &super::types::NetworkStackSpec,
+    upstream_port: u16,
+) -> ResolvedCompanionNetwork {
     let mut unset_vars: Vec<String> = Vec::new();
     let mut set_vars: BTreeMap<String, String> = BTreeMap::new();
 
@@ -221,7 +264,7 @@ pub fn resolve_companion_network_env(
         set_vars.insert(k.trim().to_owned(), expanded);
     }
 
-    Some(ResolvedCompanionNetwork {
+    ResolvedCompanionNetwork {
         stack_id: stack.id.clone(),
         mode: match stack.mode {
             NetworkRouteMode::DirectFirst => "direct_first",
@@ -233,7 +276,7 @@ pub fn resolve_companion_network_env(
         unset_vars,
         set_vars,
         process_aliases: stack.process_aliases.clone(),
-    })
+    }
 }
 
 /// Load admin network stacks from consolidated `<main_dir>\config\network(.local).json`.

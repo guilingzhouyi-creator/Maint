@@ -333,6 +333,9 @@ pub fn validate_clustered_action_args(
     action: &str,
     args: &Value,
 ) -> std::result::Result<(), String> {
+    if tool_name == "maint_extensions" {
+        super::catalog::companion_schema::validate(action, args)?;
+    }
     if tool_name == "maint_control_plane" {
         if matches!(
             action,

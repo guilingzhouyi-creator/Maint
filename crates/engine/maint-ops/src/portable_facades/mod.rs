@@ -1,8 +1,7 @@
 //! Non-Windows portable facades for Windows-specific admin/elevation/COM modules (`deploy`, `tasks`,
-//! `uac_worker`, `verify`, `companion`) so `maint-ops` and `maint-cli` compile and pass Clippy/tests
+//! `uac_worker`, `verify`) so `maint-ops` and `maint-cli` compile and pass Clippy/tests
 //! cleanly on Linux, POSIX, and future custom Rust OSes while preserving full Windows API parity.
 
-pub mod companion;
 mod deploy_tasks;
 
 pub use deploy_tasks::{deploy, tasks};

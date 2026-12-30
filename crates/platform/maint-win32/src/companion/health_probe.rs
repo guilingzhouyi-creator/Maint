@@ -1,13 +1,8 @@
-use super::liveness::{
-    CompanionLiveProbe, CompanionLivenessLive, check_pause_flag_active,
-    probe_companion_liveness_check,
-};
+use super::liveness::{CompanionLiveProbe, CompanionLivenessLive, probe_companion_liveness_check};
 use super::watch_spawn::exec_companion_command;
 use crate::memory_pdh::{ProcessTableSoA, any_process_matches_ci, snapshot_processes_soa};
 use crate::network_win::{query_listening_port_set, tcp_connect_probe};
-use maint_core::config::{
-    CompanionLivenessProbeSpec, CompanionSupervisorSpec, OutPaths, expand_env_vars,
-};
+use maint_core::config::{CompanionLivenessProbeSpec, CompanionSupervisorSpec};
 use maint_core::lifecycle::{ProbePhaseRole, ProbeRunner, ProbeTargetKind, ProbeVerdict};
 use std::collections::HashSet;
 use std::path::Path;
@@ -24,21 +19,15 @@ impl CompanionProbeContext {
     /// Capture only the kernel tables actually referenced by enabled `specs`.
     #[must_use]
     pub fn capture_for(specs: &[CompanionSupervisorSpec]) -> Self {
-        let need_ports = specs
-            .iter()
-            .any(|s| s.enabled && s.resolved_probe_mode() != "tcp_connect");
-        let need_procs =
-            specs.iter().any(|s| {
-                s.enabled
-                    && (s.depends_on.iter().any(|d| {
-                        matches!(d.target, maint_core::DependencyKind::ProcessRunning { .. })
-                    }) || s.readiness_checks.iter().any(|c| {
-                        matches!(
-                            c,
-                            maint_core::config::CompanionReadinessCheckSpec::ProcessMatch { .. }
-                        )
-                    }))
-            });
+        Self::capture_selected(specs.iter())
+    }
+
+    pub fn capture_selected<'a>(
+        specs: impl IntoIterator<Item = &'a CompanionSupervisorSpec>,
+    ) -> Self {
+        let plan = maint_core::companion::ProbePlan::for_specs(specs);
+        let need_ports = plan.ports;
+        let need_procs = plan.processes;
         let listen_ports = need_ports.then(query_listening_port_set);
         let proc_names_soa = need_procs.then(snapshot_processes_soa);
         Self {
@@ -178,9 +167,27 @@ pub fn probe_companion_health_in(
     spec: &CompanionSupervisorSpec,
     out_dir: Option<&Path>,
 ) -> CompanionLiveProbe {
+    let now_unix = maint_core::UtcTimestamp::now().timestamp();
+    let paused_by = maint_core::companion::pause_sources(spec, out_dir, now_unix);
+    if !spec.enabled {
+        return CompanionLiveProbe {
+            id: spec.id.clone(),
+            enabled: false,
+            dependency_up: false,
+            dependency_port_open: false,
+            dependency_proc_alive: false,
+            all_companions_up: false,
+            any_companion_up: false,
+            semantic_healthy: true,
+            listening_ports: Vec::new(),
+            paused: !paused_by.is_empty(),
+            paused_by,
+            liveness: Vec::new(),
+        };
+    }
     let timeout_ms = 400_u64;
     let probe_mode = spec.resolved_probe_mode();
-    let use_listen_table = probe_mode != "tcp_connect";
+    let use_listen_table = maint_core::companion::ProbePlan::for_specs([spec]).ports;
     let owned_ports;
     let listen_ports = if use_listen_table {
         if let Some(c) = ctx.and_then(|c| c.listen_ports.as_ref()) {
@@ -215,6 +222,8 @@ pub fn probe_companion_health_in(
                     } else {
                         tcp_connect_probe(h, *port, timeout_ms).0
                     }
+                } else if probe_mode == "listen_socket" {
+                    false
                 } else {
                     tcp_connect_probe(h, *port, timeout_ms).0
                 };
@@ -253,6 +262,7 @@ pub fn probe_companion_health_in(
         }
         let open = match listen_ports {
             Some(set) => set.contains(&p),
+            None if probe_mode == "listen_socket" => false,
             None => tcp_connect_probe(maint_core::config::catalog::LOOPBACK_IPV4, p, 250).0,
         };
         if open {
@@ -268,24 +278,6 @@ pub fn probe_companion_health_in(
     let any_companion_up = !listening_ports.is_empty() || portless.any_up;
     let all_companions_up =
         (configured_ports > 0 || portless.configured > 0) && ports_all_up && portless_all_up;
-
-    let mut paused_by = Vec::new();
-    if let Some(od) = out_dir {
-        let managed_flag = OutPaths::new(od).companion_pause_file(&spec.id);
-        if check_pause_flag_active(&managed_flag) {
-            paused_by.push(managed_flag.display().to_string());
-        }
-    }
-    for raw_flag in &spec.pause_flag_files {
-        let trimmed = raw_flag.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let expanded = expand_env_vars(trimmed);
-        if check_pause_flag_active(Path::new(&expanded)) {
-            paused_by.push(expanded);
-        }
-    }
 
     CompanionLiveProbe {
         id: spec.id.clone(),
@@ -311,7 +303,13 @@ pub fn probe_companion_health_with_liveness_in(
     out_dir: Option<&Path>,
 ) -> CompanionLiveProbe {
     let mut base = probe_companion_health_in(ctx, spec, out_dir);
-    if !spec.enabled || base.paused || !base.dependency_up || spec.liveness_checks.is_empty() {
+    let has_readiness = !spec.readiness_ports.is_empty() || !spec.readiness_checks.is_empty();
+    if !spec.enabled
+        || base.paused
+        || !base.dependency_up
+        || spec.liveness_checks.is_empty()
+        || (has_readiness && !base.any_companion_up)
+    {
         return base;
     }
     let checks: Vec<CompanionLivenessLive> = spec

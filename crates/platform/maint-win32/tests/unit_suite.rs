@@ -479,7 +479,7 @@ mod companion {
         assert!(!check_pause_flag_active(&mj));
         let _ = std::fs::write(&mj, r#"{"enabled":true}"#);
         assert!(check_pause_flag_active(&mj));
-        let _ = std::fs::write(&mj, r#"{"enabled":true,"expires_at":1700000000}"#);
+        let _ = std::fs::write(&mj, r#"{"enabled":true,"expiresAt":1700000000}"#);
         assert!(!check_pause_flag_active_at(&mj, 1_700_000_010));
         assert!(check_pause_flag_active_at(&mj, 1_699_999_990));
 
@@ -510,9 +510,41 @@ mod companion {
         let logged_out = br#"{"status":"ok","retcode":0,"data":{"online":false,"good":true}}"#;
         let res_bad = evaluate_liveness_response(&chk, 200, logged_out);
         assert!(!res_bad.0);
-        assert!(res_bad.1.contains("/data/online"));
+        assert_eq!(res_bad.1, "json_assertion_failed");
 
         assert!(!evaluate_liveness_response(&chk, 503, good).0);
+    }
+
+    #[test]
+    fn disabled_spec_skips_active_tcp_probe() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0");
+        let Ok(sock) = listener else {
+            return;
+        };
+        let Ok(addr) = sock.local_addr() else {
+            return;
+        };
+        let spec = maint_core::config::CompanionSupervisorSpec {
+            id: "disabled_worker".to_owned(),
+            enabled: false,
+            probe_mode: "auto".to_owned(),
+            readiness_ports: vec![addr.port()],
+            depends_on: vec![maint_core::DependencySpec {
+                target: maint_core::DependencyKind::TcpPortOpen {
+                    host: "127.0.0.1".to_owned(),
+                    port: addr.port(),
+                },
+                required: true,
+                startup_only: false,
+            }],
+            ..Default::default()
+        };
+        let probe = probe_companion_health_in(None, &spec, None);
+        assert!(!probe.enabled);
+        assert!(!probe.dependency_up);
+        assert!(!probe.any_companion_up);
+        assert!(!probe.all_companions_up);
+        assert!(probe.listening_ports.is_empty());
     }
 
     #[test]

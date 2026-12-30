@@ -463,39 +463,48 @@ pub fn save_third_party_extensions(out_dir: &Path, doc: &ThirdPartyExtensionsDoc
     write_atomic_utf8(&path, &json)
 }
 
-/// Merge validated Medium-IL third-party extensions into a cloned/live [`Policy`] for `maint.exe` / `maintd-user.exe`.
-/// Returns skipped rejection warnings without mutating existing core/admin-defined entries on collision.
-pub fn merge_user_extensions_into_policy(
-    policy: &mut Policy,
-    doc: &ThirdPartyExtensionsDoc,
+/// Merge only the service registry when no task or policy snapshot is needed.
+pub fn merge_user_companions(
+    companions: &mut Vec<CompanionSupervisorSpec>,
+    user: &[CompanionSupervisorSpec],
 ) -> Vec<String> {
+    if user.is_empty() {
+        return Vec::new();
+    }
     let mut warnings = Vec::new();
-    let existing_comp_ids: BTreeSet<String> = policy
-        .companion_supervisors
+    let mut existing_comp_ids: BTreeSet<String> = companions
         .iter()
         .map(|c| c.id.trim().to_ascii_lowercase())
         .collect();
-    for raw in &doc.third_party_companions {
+    for raw in user {
         if let Err(e) = validate_third_party_safe_companion(raw) {
             warnings.push(format!("rejected third_party companion `{}`: {e}", raw.id));
             continue;
         }
         let low = raw.id.trim().to_ascii_lowercase();
-        if existing_comp_ids.contains(&low)
-            || policy
-                .companion_supervisors
-                .iter()
-                .any(|c| c.id.trim().eq_ignore_ascii_case(&raw.id))
-        {
+        if !existing_comp_ids.insert(low) {
             warnings.push(format!(
                 "skipped third_party companion `{}`: admin policy already defines id",
                 raw.id
             ));
             continue;
         }
-        policy.companion_supervisors.push(raw.clone());
+        companions.push(raw.clone());
     }
 
+    warnings
+}
+
+/// Merge validated Medium-IL third-party extensions into a cloned/live [`Policy`] for `maint.exe` / `maintd-user.exe`.
+/// Returns skipped rejection warnings without mutating existing core/admin-defined entries on collision.
+pub fn merge_user_extensions_into_policy(
+    policy: &mut Policy,
+    doc: &ThirdPartyExtensionsDoc,
+) -> Vec<String> {
+    let mut warnings = merge_user_companions(
+        &mut policy.companion_supervisors,
+        &doc.third_party_companions,
+    );
     let existing_task_paths: BTreeSet<String> = policy
         .tasks_catalog
         .specs

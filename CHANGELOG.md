@@ -7,6 +7,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added Linux companion probes and controlled service execution through native MCP. Network environments resolve in a single pass (or strictly for referenced stack IDs during sync/stop). Component logs use UTC nanoseconds and bounded, redacted tails.
+- Linux matches dual-stack/IPv4-mapped IPv6 listeners, strips trailing ` (deleted)` from `/proc/<pid>/exe`, and captures bounded redacted `stderr` tails for non-detached command failures. Disabled services and empty `stop_command` calls ignore missing network stacks.
+- Use `start_command` for registration, `expiresAt` for pause expiry, and `heartbeat_file.max_age_sec` in `5..=3600`. Manual sync requires a readiness signal. `tools/list` projects a compact `CompanionSpec` summary (36 KiB budget) while call-time validation enforces the full closed field set. See the [agent contract](docs/agent-telemetry-contract.md).
+
 ## [5.5.0] - 2026-12-30
 
 ### Added

@@ -1,4 +1,5 @@
 use super::{CompanionReport, CompanionSyncRow, effective_companions, signal_companion_reload};
+use super::{adapter::probe_companion_health_in, write_component_log};
 use crate::governance_gate::{OpsMutationGateReq, authorize_ops_mutation_with_policy_req};
 use maint_core::AccessTier;
 use maint_core::config::{CompanionSupervisorSpec, OutPaths, Policy};
@@ -6,7 +7,6 @@ use maint_core::third_party::{
     clear_companion_pause_flag, load_third_party_extensions, save_third_party_extensions,
     validate_third_party_safe_companion, write_companion_pause_flag,
 };
-use maint_win32::{probe_companion_health_in, write_third_party_component_log_file_only};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -57,8 +57,9 @@ pub fn pause_companion_spec(
             requires_safelist: false,
         },
     )?;
+    let _guard = super::adapter::lock(out_dir, &spec.id)?;
     let (written_path, _st) = write_companion_pause_flag(out_dir, &spec.id, ttl_sec, reason)?;
-    write_third_party_component_log_file_only(
+    write_component_log(
         main_dir,
         out_dir,
         &spec.resolved_log_file_stem(),
@@ -134,9 +135,10 @@ pub fn resume_companion_spec(
             requires_safelist: false,
         },
     )?;
+    let _guard = super::adapter::lock(out_dir, &spec.id)?;
     let cleared = clear_companion_pause_flag(out_dir, &spec.id)?;
     if cleared {
-        write_third_party_component_log_file_only(
+        write_component_log(
             main_dir,
             out_dir,
             &spec.resolved_log_file_stem(),
@@ -207,9 +209,7 @@ pub fn upsert_companion_spec(
     };
 
     let probe = probe_companion_health_in(None, &spec, Some(out_dir));
-    let port_warnings = maint_win32::format_excluded_port_warnings(
-        &maint_win32::check_readiness_ports_excluded(&spec.readiness_ports),
-    );
+    let port_warnings = super::adapter::warnings(&spec);
     if dry_run {
         let mut rep = CompanionReport::base(
             true,

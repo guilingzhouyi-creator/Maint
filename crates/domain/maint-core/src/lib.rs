@@ -41,6 +41,7 @@ macro_rules! static_regex {
     }};
 }
 pub mod capabilities;
+pub mod companion;
 pub mod config;
 pub mod config_plane;
 pub mod discovery;

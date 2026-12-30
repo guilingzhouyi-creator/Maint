@@ -3,18 +3,9 @@ use crate::memory_pdh::{
     find_matching_process_pids_ci, is_pid_alive_fast, query_pid_exe_path,
     query_process_command_line,
 };
+pub use maint_core::companion::{PortlessReadinessOutcome, check_heartbeat_file_at};
 use maint_core::config::{CompanionReadinessCheckSpec, expand_env_vars};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
-
-/// Aggregated result from evaluating portless [`CompanionReadinessCheckSpec`] entries.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PortlessReadinessOutcome {
-    pub configured: usize,
-    pub passed: usize,
-    pub any_up: bool,
-    pub all_up: bool,
-}
 
 /// Parse the first positive integer PID from a PID file (`> 4` to skip System/Idle pseudo-PIDs).
 #[must_use]
@@ -25,32 +16,6 @@ pub fn parse_pid_file_text(raw: &str) -> Option<u32> {
         .find(|l| !l.is_empty() && !l.starts_with('#'))?;
     let pid = tok.parse::<u32>().ok()?;
     (pid > 4).then_some(pid)
-}
-
-/// Check whether a heartbeat file exists and its modification time is within `max_age_sec`.
-#[must_use]
-pub fn check_heartbeat_file_at(path: &Path, max_age_sec: u64, now_unix: i64) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    let Ok(mtime) = meta.modified() else {
-        return false;
-    };
-    let Ok(dur) = mtime.duration_since(UNIX_EPOCH) else {
-        return false;
-    };
-    let Ok(mtime_sec) = i64::try_from(dur.as_secs()) else {
-        return false;
-    };
-    let age_sec = now_unix.saturating_sub(mtime_sec);
-    let eff_max = i64::try_from(CompanionReadinessCheckSpec::resolved_max_age_sec(
-        max_age_sec,
-    ))
-    .unwrap_or(60);
-    age_sec <= eff_max
 }
 
 fn check_pid_file(path: &Path, expect_image: Option<&str>) -> bool {
