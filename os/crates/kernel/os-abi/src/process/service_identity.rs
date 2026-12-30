@@ -7,8 +7,9 @@
 //! [`crate::proc_snapshot::ProcessSnapshotEntry`] with `+0 B` ABI growth.
 
 use crate::boot_image_catalog::{
-    BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_EXPLORER,
-    BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV, BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED,
+    BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_DEVMGRD,
+    BOOT_IMAGE_ID_EXPLORER, BOOT_IMAGE_ID_FONTD, BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV,
+    BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED,
 };
 use crate::operation_abi::ProcessRealm;
 
@@ -96,6 +97,8 @@ pub enum CanonicalUnitId {
     UiConsoleSys = 10,
     AppTerminal = 11,
     AppExplorer = 12,
+    SvcDevmgr = 13,
+    SvcFont = 14,
 }
 
 impl CanonicalUnitId {
@@ -115,6 +118,8 @@ impl CanonicalUnitId {
             10 => Self::UiConsoleSys,
             11 => Self::AppTerminal,
             12 => Self::AppExplorer,
+            13 => Self::SvcDevmgr,
+            14 => Self::SvcFont,
             _ => Self::Unknown,
         }
     }
@@ -123,8 +128,8 @@ impl CanonicalUnitId {
     #[inline]
     #[must_use]
     pub const fn from_boot_image_and_realm(image_id: u16, realm: ProcessRealm) -> Self {
-        const BY_IMG: [CanonicalUnitId; 9] = {
-            let mut t = [CanonicalUnitId::Unknown; 9];
+        const BY_IMG: [CanonicalUnitId; 11] = {
+            let mut t = [CanonicalUnitId::Unknown; 11];
             t[BOOT_IMAGE_ID_CONSOLE as usize] = CanonicalUnitId::AppTerminal;
             t[BOOT_IMAGE_ID_DESKTOP as usize] = CanonicalUnitId::UiDesktop;
             t[BOOT_IMAGE_ID_INPUTDRV as usize] = CanonicalUnitId::DrvInput;
@@ -133,6 +138,8 @@ impl CanonicalUnitId {
             t[BOOT_IMAGE_ID_LOGD as usize] = CanonicalUnitId::SvcLogd;
             t[BOOT_IMAGE_ID_COMPD as usize] = CanonicalUnitId::SvcCompd;
             t[BOOT_IMAGE_ID_EXPLORER as usize] = CanonicalUnitId::AppExplorer;
+            t[BOOT_IMAGE_ID_DEVMGRD as usize] = CanonicalUnitId::SvcDevmgr;
+            t[BOOT_IMAGE_ID_FONTD as usize] = CanonicalUnitId::SvcFont;
             t
         };
         if image_id == BOOT_IMAGE_ID_CONSOLE && matches!(realm, ProcessRealm::UserSession) {
@@ -174,14 +181,16 @@ impl CanonicalUnitId {
             Self::UiConsoleSys => "ui.console.sys",
             Self::AppTerminal => "app.terminal",
             Self::AppExplorer => "app.explorer",
+            Self::SvcDevmgr => "svc.devmgr",
+            Self::SvcFont => "svc.font",
         }
     }
 
-    /// Cluster bucket for console/Agent grouping (compact 13-byte `.rodata` LUT, zero jump table).
+    /// Cluster bucket for console/Agent grouping (compact 15-byte `.rodata` LUT, zero jump table).
     #[inline]
     #[must_use]
     pub const fn cluster(self) -> ServiceCluster {
-        const CLUSTERS: [ServiceCluster; 13] = [
+        const CLUSTERS: [ServiceCluster; 15] = [
             ServiceCluster::Unknown,
             ServiceCluster::Core,
             ServiceCluster::Core,
@@ -195,6 +204,8 @@ impl CanonicalUnitId {
             ServiceCluster::Session,
             ServiceCluster::App,
             ServiceCluster::App,
+            ServiceCluster::Daemon,
+            ServiceCluster::Daemon,
         ];
         CLUSTERS[self as usize]
     }
@@ -206,7 +217,11 @@ impl CanonicalUnitId {
         match self {
             Self::CoreKernel => ProcessRealm::KernelCore,
             Self::SysGovernance => ProcessRealm::GovernanceControl,
-            Self::SvcLogd | Self::SvcStoraged | Self::SvcCompd => ProcessRealm::SystemDaemon,
+            Self::SvcLogd
+            | Self::SvcStoraged
+            | Self::SvcCompd
+            | Self::SvcDevmgr
+            | Self::SvcFont => ProcessRealm::SystemDaemon,
             Self::DrvBlock | Self::DrvInput | Self::DrvGpu => ProcessRealm::DriverHost,
             Self::UiDesktop | Self::UiConsoleSys => ProcessRealm::UserSession,
             Self::Unknown | Self::AppTerminal | Self::AppExplorer => ProcessRealm::UserApplication,
@@ -217,10 +232,12 @@ impl CanonicalUnitId {
     #[inline]
     #[must_use]
     pub fn boot_image_name(self) -> &'static str {
-        const DATA: &str = "-KERNEL.ELFSYSD.ELFLOGD.ELFSTORAGED.ELFCOMPD.ELFBLKDRV.ELFINPUTDRV.ELFGPUDRV.ELFDESKTOP.ELFCONSOLE.ELFEXPLORER.ELF";
-        const STARTS: [u8; 13] = [0, 1, 11, 19, 27, 39, 48, 58, 70, 80, 91, 91, 102];
-        const ENDS: [u8; 13] = [1, 11, 19, 27, 39, 48, 58, 70, 80, 91, 102, 102, 114];
-        let i = (self as usize).min(12);
+        const DATA: &str = "-KERNEL.ELFSYSD.ELFLOGD.ELFSTORAGED.ELFCOMPD.ELFBLKDRV.ELFINPUTDRV.ELFGPUDRV.ELFDESKTOP.ELFCONSOLE.ELFEXPLORER.ELFDEVMGRD.ELFFONTD.ELF";
+        const STARTS: [u8; 15] = [0, 1, 11, 19, 27, 39, 48, 58, 70, 80, 91, 91, 102, 114, 125];
+        const ENDS: [u8; 15] = [
+            1, 11, 19, 27, 39, 48, 58, 70, 80, 91, 102, 102, 114, 125, 134,
+        ];
+        let i = (self as usize).min(14);
         DATA.get(usize::from(STARTS[i])..usize::from(ENDS[i]))
             .unwrap_or("-")
     }

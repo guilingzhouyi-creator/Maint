@@ -50,7 +50,7 @@ jobs:
       - name: Check bare-metal x86_64-unknown-none compilation and ELF64 W^X link
         run: |
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
-            -p os-abi -p os-tcb -p os-arch-x86_64 -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-rescue -p os-boot-uefi -p os-kernel -p os-sysd-bin -p os-storaged-bin -p os-logd-bin -p os-compd-bin -p os-console-bin -p os-blkdrv-bin --lib -- -D warnings
+            -p os-abi -p os-tcb -p os-arch-x86_64 -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-rescue -p os-boot-uefi -p os-kernel -p os-sysd-bin -p os-storaged-bin -p os-logd-bin -p os-compd-bin -p os-devmgrd-bin -p os-fontd-bin -p os-console-bin -p os-blkdrv-bin --lib -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-sysd-bin --bin os-sysd-bin -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
@@ -59,6 +59,10 @@ jobs:
             -p os-logd-bin --bin os-logd-bin -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-compd-bin --bin os-compd-bin -- -D warnings
+          cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
+            -p os-devmgrd-bin --bin os-devmgrd-bin -- -D warnings
+          cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
+            -p os-fontd-bin --bin os-fontd-bin -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-console-bin --bin os-console-bin -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
@@ -75,6 +79,10 @@ jobs:
             -p os-logd-bin --bin os-logd-bin
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-compd-bin --bin os-compd-bin
+          cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
+            -p os-devmgrd-bin --bin os-devmgrd-bin
+          cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
+            -p os-fontd-bin --bin os-fontd-bin
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-console-bin --bin os-console-bin
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \

@@ -54,6 +54,8 @@ ORIGINS = {
     7: "drv.gpu",
     8: "ui.desktop",
     9: "ui.console",
+    10: "svc.devmgr",
+    11: "svc.font",
 }
 DIAG_SITE_MAP = {
     0x0000: ("Unspecified", "-"),
@@ -81,9 +83,11 @@ DIAG_SITE_MAP = {
     0x0506: ("R1FocusArbitrated", "os-sysd-bin/src/boot/session_focus.rs:apply_single_focus"),
     0x0507: ("R1HotkeyDispatch", "os-sysd-bin/src/boot/session_focus.rs:handle_global_hotkey"),
     0x0508: ("R1UiActionDispatch", "os-sysd-bin/src/boot/client_wake.rs:emit_ui_action_trace"),
+    0x0509: ("R1FontdCutover", "os-sysd-bin/src/boot/modular_daemons_cutover.rs:try_cutover_fontd_boot"),
     0x0601: ("R1DriverInputSwitch", "os-sysd-bin/src/boot/state_init.rs:poll_input_transport_telemetry"),
     0x0602: ("R1DriverInputBoot", "os-sysd-bin/src/boot/state_init.rs:poll_input_transport_telemetry"),
     0x0603: ("R1DriverInputFallback", "os-sysd-bin/src/boot/state_init.rs:poll_input_transport_telemetry"),
+    0x0604: ("R1DevmgrCutover", "os-sysd-bin/src/boot/modular_daemons_cutover.rs:try_cutover_devmgrd_boot"),
     0x0701: ("R1WatchdogL1", "os-sysd-bin/src/boot/watchdog_wake.rs:handle_watchdog_tick_wake"),
     0x0702: ("R1WatchdogL2", "os-sysd-bin/src/boot/watchdog_wake.rs:handle_watchdog_tick_wake"),
     0x0703: ("R1WatchdogL3Kill", "os-sysd-bin/src/boot/watchdog_wake.rs:handle_watchdog_tick_wake"),

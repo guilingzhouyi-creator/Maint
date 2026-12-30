@@ -194,6 +194,8 @@ os-bench base="HEAD":
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-storaged-bin --bin os-storaged-bin
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-logd-bin --bin os-logd-bin
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-compd-bin --bin os-compd-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-devmgrd-bin --bin os-devmgrd-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-fontd-bin --bin os-fontd-bin
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-console-bin --bin os-console-bin
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-desktop-bin --bin os-desktop-bin
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-explorer-bin --bin os-explorer-bin
@@ -210,6 +212,8 @@ os-build-prod:
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-storaged-bin --bin os-storaged-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-logd-bin --bin os-logd-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-compd-bin --bin os-compd-bin --no-default-features
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-devmgrd-bin --bin os-devmgrd-bin --no-default-features
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-fontd-bin --bin os-fontd-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-console-bin --bin os-console-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-desktop-bin --bin os-desktop-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-explorer-bin --bin os-explorer-bin --no-default-features

@@ -184,6 +184,16 @@ pub const KERN_DAEMON_COMPD_BASE_VA: u64 = 0x0000_0080_00C0_0000;
 pub const KERN_DAEMON_COMPD_MAX_IMAGE_BYTES: usize = 128 * 1024;
 pub const KERN_DAEMON_COMPD_STACK_GUARD_VA: u64 = 0x0000_0080_00C8_0000;
 pub const KERN_DAEMON_COMPD_STACK_PAGES: usize = 8;
+/// Lower-half isolated Ring 1 device manager daemon layout (`\EFI\OS\DEVMGRD.ELF`).
+pub const KERN_DAEMON_DEVMGRD_BASE_VA: u64 = 0x0000_0080_00D0_0000;
+pub const KERN_DAEMON_DEVMGRD_MAX_IMAGE_BYTES: usize = 128 * 1024;
+pub const KERN_DAEMON_DEVMGRD_STACK_GUARD_VA: u64 = 0x0000_0080_00D4_0000;
+pub const KERN_DAEMON_DEVMGRD_STACK_PAGES: usize = 8;
+/// Lower-half isolated Ring 1 read-only font/asset daemon layout (`\EFI\OS\FONTD.ELF`).
+pub const KERN_DAEMON_FONTD_BASE_VA: u64 = 0x0000_0080_00D8_0000;
+pub const KERN_DAEMON_FONTD_MAX_IMAGE_BYTES: usize = 128 * 1024;
+pub const KERN_DAEMON_FONTD_STACK_GUARD_VA: u64 = 0x0000_0080_00DC_0000;
+pub const KERN_DAEMON_FONTD_STACK_PAGES: usize = 8;
 /// Headless 4-page (16 KiB) `DaemonServicePortal` VA inside each isolated `SystemDaemon` PML4.
 pub const KERN_DAEMON_PORTAL_VA: u64 = 0x0000_0080_0100_0000;
 pub const KERN_DAEMON_PORTAL_PAGES: usize = 4;

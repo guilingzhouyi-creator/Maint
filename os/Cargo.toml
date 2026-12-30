@@ -20,6 +20,8 @@ members = [
     "crates/ring1/os-storaged-bin",
     "crates/ring1/os-logd-bin",
     "crates/ring1/os-compd-bin",
+    "crates/ring1/os-devmgrd-bin",
+    "crates/ring1/os-fontd-bin",
     "crates/drivers/os-drv-core",
     "crates/drivers/os-drv-block",
     "crates/drivers/os-blkdrv-bin",
@@ -161,6 +163,12 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.os-compd-bin]
+opt-level = "z"
+
+[profile.release.package.os-devmgrd-bin]
+opt-level = "z"
+
+[profile.release.package.os-fontd-bin]
 opt-level = "z"
 
 [profile.release.package.os-blkdrv-bin]

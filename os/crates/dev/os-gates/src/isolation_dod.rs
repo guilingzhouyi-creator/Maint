@@ -74,6 +74,8 @@ const STRICT_ZERO_HEAP_RING1_CRATES: &[&str] = &[
     "os-storaged-bin",
     "os-logd-bin",
     "os-compd-bin",
+    "os-devmgrd-bin",
+    "os-fontd-bin",
 ];
 
 /// Opt-in host-only `alloc-bridge` / `pkg-txn` adapter files excluded from bare-metal zero-heap scan.
@@ -134,6 +136,8 @@ const BAREMETAL_ELF_BUILD_SCRIPTS: &[&str] = &[
     "crates/ring1/os-storaged-bin/build.rs",
     "crates/ring1/os-logd-bin/build.rs",
     "crates/ring1/os-compd-bin/build.rs",
+    "crates/ring1/os-devmgrd-bin/build.rs",
+    "crates/ring1/os-fontd-bin/build.rs",
     "crates/ring2/os-console-bin/build.rs",
     "crates/ring2/os-desktop-bin/build.rs",
     "crates/ring2/os-explorer-bin/build.rs",

@@ -65,6 +65,8 @@ pub(crate) fn init_sysd_boot(
         state.hydrate_runtime_from_storaged(portal, hdr);
     }
     let _ = state.try_cutover_compd_boot(portal, hdr, selfcheck_mode);
+    let _ = state.try_cutover_devmgrd_boot();
+    let _ = state.try_cutover_fontd_boot();
     // Bring up isolated CPL3 `drv.input` (`INPUTDRV.ELF`, ASID=5) when VirtIO-Input hardware
     // is present on PCIe ECAM; silently stays on Ring 0 Tier-0 PS/2 when absent or selfcheck.
     if !selfcheck_mode {
@@ -83,6 +85,7 @@ pub(crate) fn init_sysd_boot(
                 0,
                 0,
             );
+            state.notify_devmgrd_driver_health(slot as u16, state.hot.inputdrv_pid, 0x01, 0);
         }
         // Bring up isolated CPL3 `drv.gpu` (`GPUDRV.ELF`, ASID=9) when VirtIO-GPU hardware
         // (`virtio-vga` or `virtio-gpu-pci`) is present; seamlessly stays on GOP ShadowScanout if absent.
@@ -101,6 +104,7 @@ pub(crate) fn init_sysd_boot(
                 0,
                 0,
             );
+            state.notify_devmgrd_driver_health(slot as u16, state.hot.gpudrv_pid, 0x01, 0);
         }
         state.poll_input_transport_telemetry(portal);
     }

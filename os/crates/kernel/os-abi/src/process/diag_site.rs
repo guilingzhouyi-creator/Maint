@@ -19,6 +19,8 @@ pub enum TelemetryOriginId {
     DrvGpu = 7,
     UiDesktop = 8,
     UiConsole = 9,
+    SvcDevmgr = 10,
+    SvcFont = 11,
 }
 
 impl TelemetryOriginId {
@@ -35,6 +37,8 @@ impl TelemetryOriginId {
             7 => Self::DrvGpu,
             8 => Self::UiDesktop,
             9 => Self::UiConsole,
+            10 => Self::SvcDevmgr,
+            11 => Self::SvcFont,
             _ => Self::Kernel,
         }
     }
@@ -53,6 +57,8 @@ impl TelemetryOriginId {
             Self::DrvGpu => "drv.gpu",
             Self::UiDesktop => "ui.desktop",
             Self::UiConsole => "ui.console",
+            Self::SvcDevmgr => "svc.devmgr",
+            Self::SvcFont => "svc.font",
         }
     }
 }
@@ -89,9 +95,11 @@ pub enum DiagSiteId {
     R1FocusArbitrated = 0x0506,
     R1HotkeyDispatch = 0x0507,
     R1UiActionDispatch = 0x0508,
+    R1FontdCutover = 0x0509,
     R1DriverInputSwitch = 0x0601,
     R1DriverInputBoot = 0x0602,
     R1DriverInputFallback = 0x0603,
+    R1DevmgrCutover = 0x0604,
     R1WatchdogL1 = 0x0701,
     R1WatchdogL2 = 0x0702,
     R1WatchdogL3Kill = 0x0703,
@@ -127,9 +135,11 @@ impl DiagSiteId {
             0x0506 => Self::R1FocusArbitrated,
             0x0507 => Self::R1HotkeyDispatch,
             0x0508 => Self::R1UiActionDispatch,
+            0x0509 => Self::R1FontdCutover,
             0x0601 => Self::R1DriverInputSwitch,
             0x0602 => Self::R1DriverInputBoot,
             0x0603 => Self::R1DriverInputFallback,
+            0x0604 => Self::R1DevmgrCutover,
             0x0701 => Self::R1WatchdogL1,
             0x0702 => Self::R1WatchdogL2,
             0x0703 => Self::R1WatchdogL3Kill,

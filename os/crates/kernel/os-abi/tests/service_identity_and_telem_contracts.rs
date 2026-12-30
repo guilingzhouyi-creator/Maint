@@ -4,8 +4,9 @@
 //! wire lossless roundtrip.
 
 use os_abi::boot_image_catalog::{
-    BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_EXPLORER,
-    BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV, BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED,
+    BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_DEVMGRD,
+    BOOT_IMAGE_ID_EXPLORER, BOOT_IMAGE_ID_FONTD, BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV,
+    BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED,
 };
 use os_abi::diag_site::{
     DiagSiteId, MemLedgerWire, TelemetryOriginId, pack_telem_aux_word, unpack_telem_aux_word,
@@ -51,6 +52,18 @@ fn canonical_unit_names_decouple_from_elf_filenames_and_map_clusters() {
             "svc.compd",
             ServiceCluster::Daemon,
             "COMPD.ELF",
+        ),
+        (
+            CanonicalUnitId::SvcDevmgr,
+            "svc.devmgr",
+            ServiceCluster::Daemon,
+            "DEVMGRD.ELF",
+        ),
+        (
+            CanonicalUnitId::SvcFont,
+            "svc.font",
+            ServiceCluster::Daemon,
+            "FONTD.ELF",
         ),
         (
             CanonicalUnitId::DrvBlock,
@@ -145,6 +158,17 @@ fn canonical_unit_names_decouple_from_elf_filenames_and_map_clusters() {
     assert_eq!(
         CanonicalUnitId::from_boot_image_and_realm(BOOT_IMAGE_ID_COMPD, ProcessRealm::SystemDaemon),
         CanonicalUnitId::SvcCompd
+    );
+    assert_eq!(
+        CanonicalUnitId::from_boot_image_and_realm(
+            BOOT_IMAGE_ID_DEVMGRD,
+            ProcessRealm::SystemDaemon
+        ),
+        CanonicalUnitId::SvcDevmgr
+    );
+    assert_eq!(
+        CanonicalUnitId::from_boot_image_and_realm(BOOT_IMAGE_ID_FONTD, ProcessRealm::SystemDaemon),
+        CanonicalUnitId::SvcFont
     );
     assert_eq!(
         CanonicalUnitId::from_boot_image_and_realm(

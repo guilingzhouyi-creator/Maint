@@ -40,6 +40,6 @@ pub use session_mode::{
 };
 pub use single_writer_cutover::{
     CutoverServiceKind, CutoverState, REVOKE_BIT_CAP, REVOKE_BIT_CHANNEL, REVOKE_BIT_DEVICE,
-    REVOKE_BIT_MAPPING, REVOKE_MASK_COMPD, REVOKE_MASK_LOGD, REVOKE_MASK_STORAGED,
-    SingleWriterCutoverFsm,
+    REVOKE_BIT_MAPPING, REVOKE_MASK_COMPD, REVOKE_MASK_DEVMGRD, REVOKE_MASK_FONTD,
+    REVOKE_MASK_LOGD, REVOKE_MASK_STORAGED, SingleWriterCutoverFsm,
 };

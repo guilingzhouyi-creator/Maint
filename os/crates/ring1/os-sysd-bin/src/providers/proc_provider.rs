@@ -161,6 +161,11 @@ impl ProcAndRescueQueryProvider<'_> {
                         )
                     }
                     CanonicalUnitId::SvcCompd => daemon_cutover_health(&st.compd_cutover),
+                    CanonicalUnitId::SvcDevmgr => daemon_cutover_health(&st.devmgrd_cutover),
+                    CanonicalUnitId::SvcFont => {
+                        let (f, g) = daemon_cutover_health(&st.fontd_cutover);
+                        (f | UNIT_HEALTH_READ_ONLY, g)
+                    }
                     CanonicalUnitId::DrvBlock => (
                         u8::from(st.runtime_telem.drivers_quarantined != 0) * UNIT_HEALTH_DEGRADED,
                         st.runtime_telem.blk_grant_epoch,

@@ -1,0 +1,101 @@
+//! Contract tests for isolated Ring 1 read-only `FONTD.ELF` (`svc.font`) A8 glyph & icon bakery.
+
+use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
+use os_abi::daemon_portal::{
+    DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_PING, DAEMON_SERVICE_FONTD, DaemonCallFrame,
+    FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8, FONTD_OP_QUERY_DIGEST,
+};
+use os_abi::error::KernelErrorCode;
+use os_fontd_bin::FontDaemonService;
+
+fn call_fontd(op: u16, wg: u32, seq: u32, args: [u64; 8]) -> DaemonCallFrame {
+    DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_FONTD,
+        op_code: op,
+        write_gen: wg,
+        req_seq: seq,
+        args,
+        ..DaemonCallFrame::empty()
+    }
+    .seal()
+}
+
+#[test]
+fn fontd_bakes_smooth_a8_glyph_and_optical_icon_masks_with_cache_hits() {
+    let mut svc = FontDaemonService::ZERO;
+    let mut payload = [0u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES];
+
+    assert_eq!(
+        svc.handle_portal_call(&call_fontd(DAEMON_OP_PING, 0, 1, [0; 8]), &mut payload)
+            .status,
+        0
+    );
+    assert_eq!(
+        svc.handle_portal_call(
+            &call_fontd(
+                FONTD_OP_BAKE_GLYPH_A8,
+                1,
+                2,
+                [u64::from(b'A'), 12, 24, 150, 0, 0, 0, 0]
+            ),
+            &mut payload
+        )
+        .status,
+        KernelErrorCode::InvalidGeneration.as_u16()
+    );
+
+    // Activate generation 2.
+    let act = svc.handle_portal_call(
+        &call_fontd(DAEMON_OP_ACTIVATE_GEN, 2, 3, [0; 8]),
+        &mut payload,
+    );
+    assert_eq!(act.status, 0);
+
+    // First bake of 'A' @ 12x24 -> smooth AA intermediate pixels + solid strokes.
+    let g1 = svc.handle_portal_call(
+        &call_fontd(
+            FONTD_OP_BAKE_GLYPH_A8,
+            2,
+            4,
+            [u64::from(b'A'), 12, 24, 150, 0, 0, 0, 0],
+        ),
+        &mut payload,
+    );
+    assert_eq!(g1.status, 0);
+    assert_eq!(g1.payload_len, 12 * 24);
+    assert!(g1.results[1] >= 16, "Expected solid core strokes");
+    assert!(g1.results[2] >= 8, "Expected smooth AA edge pixels");
+    assert_eq!(g1.results[3] & 1, 0, "First request should be cache miss");
+
+    // Second bake of identical 'A' @ 12x24 -> cache hit!
+    let g2 = svc.handle_portal_call(
+        &call_fontd(
+            FONTD_OP_BAKE_GLYPH_A8,
+            2,
+            5,
+            [u64::from(b'A'), 12, 24, 150, 0, 0, 0, 0],
+        ),
+        &mut payload,
+    );
+    assert_eq!(g2.status, 0);
+    assert_eq!(g2.results[3] & 1, 1, "Second request should be cache hit");
+
+    // Bake Terminal optical icon @ 20px.
+    let ic = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_BAKE_ICON_A8, 2, 6, [1, 20, 1, 1, 0, 0, 0, 0]),
+        &mut payload,
+    );
+    assert_eq!(ic.status, 0);
+    assert_eq!(ic.payload_len, 20 * 20);
+    assert_eq!(ic.results[1], 20);
+
+    let q = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_QUERY_DIGEST, 2, 7, [0; 8]),
+        &mut payload,
+    );
+    assert_eq!(q.status, 0);
+    assert_eq!(
+        (q.results[0], q.results[1], q.results[2], q.results[3]),
+        (1, 1, 1, 1)
+    );
+}

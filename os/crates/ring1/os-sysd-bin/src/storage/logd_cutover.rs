@@ -6,9 +6,9 @@ use os_abi::codec::{read_u32_le, write_bytes};
 use os_abi::console_shm::SYSD_WAKE_DAEMON_REPLY;
 use os_abi::constants::DOMAIN_GOV;
 use os_abi::daemon_portal::{
-    DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DAEMON_SERVICE_LOGD,
-    DAEMON_SERVICE_STORAGED, LOGD_FLAG_AUDIT_CRITICAL, LOGD_OP_QUERY_DIGEST_AND_TAIL,
-    LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_TRACE_V2,
+    DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DAEMON_SERVICE_DEVMGRD,
+    DAEMON_SERVICE_FONTD, DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED, LOGD_FLAG_AUDIT_CRITICAL,
+    LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_TRACE_V2,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
@@ -51,6 +51,16 @@ impl SysdRuntimeState {
                 &mut self.compd_cutover,
                 &mut self.compd_req_seq,
                 &mut self.compd_digest,
+            ),
+            DAEMON_SERVICE_DEVMGRD => (
+                &mut self.devmgrd_cutover,
+                &mut self.devmgrd_req_seq,
+                &mut self.devmgrd_digest,
+            ),
+            DAEMON_SERVICE_FONTD => (
+                &mut self.fontd_cutover,
+                &mut self.fontd_req_seq,
+                &mut self.fontd_digest,
             ),
             _ => (
                 &mut self.logd_cutover,
@@ -271,6 +281,14 @@ impl SysdRuntimeState {
             0xD00A..=0xD00C => (
                 os_abi::diag_site::TelemetryOriginId::SvcCompd,
                 os_abi::diag_site::DiagSiteId::R1CompdCutover,
+            ),
+            0xD00D => (
+                os_abi::diag_site::TelemetryOriginId::SvcDevmgr,
+                os_abi::diag_site::DiagSiteId::R1DevmgrCutover,
+            ),
+            0xD00E => (
+                os_abi::diag_site::TelemetryOriginId::SvcFont,
+                os_abi::diag_site::DiagSiteId::R1FontdCutover,
             ),
             _ => (
                 os_abi::diag_site::TelemetryOriginId::SysGovernance,

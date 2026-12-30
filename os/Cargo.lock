@@ -208,6 +208,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-devmgrd-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-svc-devmgr",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-diff-tests"
 version = "0.1.0"
 dependencies = [
@@ -273,6 +282,15 @@ dependencies = [
 
 [[package]]
 name = "os-explorer-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-gfx-raster",
+ "os-user-rt",
+]
+
+[[package]]
+name = "os-fontd-bin"
 version = "0.1.0"
 dependencies = [
  "os-abi",

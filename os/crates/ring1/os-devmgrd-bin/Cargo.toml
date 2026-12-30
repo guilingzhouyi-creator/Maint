@@ -1,0 +1,15 @@
+[package]
+name = "os-devmgrd-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated Ring 1 CPL3 Device Topology & Driver Supervision Daemon ELF64 (EFI/OS/DEVMGRD.ELF)"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi = { workspace = true, features = ["compact-crc"] }
+os-svc-devmgr = { workspace = true }
+os-user-rt = { workspace = true, default-features = false }

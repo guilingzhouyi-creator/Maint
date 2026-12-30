@@ -778,6 +778,18 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
             40_960u64,
             true,
         ),
+        (
+            "os-devmgrd-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-devmgrd-bin",
+            28_672u64,
+            true,
+        ),
+        (
+            "os-fontd-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-fontd-bin",
+            32_768u64,
+            true,
+        ),
     ];
     defs.into_iter()
         .map(|(name, rel_path, max_bytes, is_elf)| {

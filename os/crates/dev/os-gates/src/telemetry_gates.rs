@@ -223,6 +223,8 @@ pub(crate) fn check_dev_prod_isolation_strict(os_root: &Path, out: &mut Vec<Gate
         "crates/ring1/os-storaged-bin/Cargo.toml",
         "crates/ring1/os-logd-bin/Cargo.toml",
         "crates/ring1/os-compd-bin/Cargo.toml",
+        "crates/ring1/os-devmgrd-bin/Cargo.toml",
+        "crates/ring1/os-fontd-bin/Cargo.toml",
         "crates/ring2/os-console-bin/Cargo.toml",
         "crates/ring2/os-desktop-bin/Cargo.toml",
         "crates/ring2/os-explorer-bin/Cargo.toml",

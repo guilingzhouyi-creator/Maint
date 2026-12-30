@@ -1,0 +1,15 @@
+[package]
+name = "os-fontd-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated Ring 1 CPL3 Read-Only Smooth A8 Font & Optical Icon Asset Baking Daemon ELF64 (EFI/OS/FONTD.ELF)"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi = { workspace = true, features = ["compact-crc"] }
+os-gfx-raster = { workspace = true }
+os-user-rt = { workspace = true, default-features = false }
