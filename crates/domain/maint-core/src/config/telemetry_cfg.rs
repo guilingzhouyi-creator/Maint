@@ -323,6 +323,7 @@ impl Default for TelemetryDigestCfg {
 }
 
 impl TelemetryDigestCfg {
+    pub const REFRESH_SECONDS: std::ops::RangeInclusive<u64> = 60..=86_400;
     #[must_use]
     pub fn resolved_digest_task_name(&self) -> &str {
         let s = self.task_name.trim();
@@ -378,7 +379,7 @@ impl TelemetryDigestCfg {
                 "telemetry_digest.tz_offset_minutes out of range -720..=840 (got {off})"
             )));
         }
-        if self.refresh_interval_sec < 60 || self.refresh_interval_sec > 86_400 {
+        if !Self::REFRESH_SECONDS.contains(&self.refresh_interval_sec) {
             return Err(MaintError::InvalidConfig(format!(
                 "telemetry_digest.refresh_interval_sec must be 60..=86400 (got {})",
                 self.refresh_interval_sec

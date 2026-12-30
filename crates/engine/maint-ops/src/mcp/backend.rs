@@ -258,6 +258,21 @@ impl McpBackendEngine for McpControlBackend<'_> {
         ttl_ms: Option<u64>,
     ) -> std::result::Result<Value, (i64, String)> {
         let ctx = *self.get_ctx();
+        if name == "maint_control_plane" && args["action"] == "config.sampling" {
+            return Err((-32602, "sampling configuration is synchronous".into()));
+        }
+        if name == "maint_observe"
+            && (args["action"] == "workflow"
+                || args.get("steps").is_some()
+                || args["action"] == "capabilities")
+        {
+            if ctx.profile == McpExposureProfile::Core {
+                return Err((-32601, "requires standard or full".into()));
+            }
+            if args["action"] != "capabilities" || args.as_object().is_none_or(|o| o.len() != 1) {
+                super::workflow::plan(args)?;
+            }
+        }
         if name == "maint_observe" && (args.get("probes").is_some() || args["action"] == "collect")
         {
             if ctx.profile == McpExposureProfile::Core {
@@ -269,19 +284,27 @@ impl McpBackendEngine for McpControlBackend<'_> {
     }
 
     fn task_get(&mut self, task_id: &str) -> std::result::Result<Value, (i64, String)> {
-        tasks::get_mcp_task(task_id)
+        tasks::get_mcp_task((self.main_dir, self.out_dir, self.get_ctx()), task_id)
     }
 
+    fn task_page(&mut self, id: &str, after: u64, limit: usize) -> Result<Value, (i64, String)> {
+        tasks::events::page(
+            id,
+            (self.main_dir, self.out_dir, self.get_ctx()),
+            after,
+            limit,
+        )
+    }
     fn task_result(&mut self, task_id: &str) -> std::result::Result<Value, (i64, String)> {
-        tasks::get_mcp_task_result(task_id)
+        tasks::get_mcp_task_result((self.main_dir, self.out_dir, self.get_ctx()), task_id)
     }
 
     fn task_list(&mut self, cursor: Option<&str>) -> std::result::Result<Value, (i64, String)> {
-        tasks::list_mcp_tasks(cursor)
+        tasks::list_mcp_tasks((self.main_dir, self.out_dir, self.get_ctx()), cursor)
     }
 
     fn task_cancel(&mut self, task_id: &str) -> std::result::Result<Value, (i64, String)> {
-        tasks::cancel_mcp_task(task_id)
+        tasks::cancel_mcp_task((self.main_dir, self.out_dir, self.get_ctx()), task_id)
     }
 
     fn task_update(
@@ -289,7 +312,11 @@ impl McpBackendEngine for McpControlBackend<'_> {
         task_id: &str,
         patch: &Value,
     ) -> std::result::Result<Value, (i64, String)> {
-        tasks::update_mcp_task(task_id, patch)
+        tasks::update_mcp_task(
+            (self.main_dir, self.out_dir, self.get_ctx()),
+            task_id,
+            patch,
+        )
     }
 
     fn complete(

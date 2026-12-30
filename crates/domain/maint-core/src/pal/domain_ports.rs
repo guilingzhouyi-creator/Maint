@@ -211,6 +211,9 @@ pub trait HostTelemetryPort: Send + Sync {
     fn is_supported(&self) -> bool {
         false
     }
+    fn supports_probe(&self, _probe: crate::probes::Probe) -> bool {
+        false
+    }
     fn physical_memory(&self) -> PortOutcome<crate::probes::PhysicalMemory> {
         PortOutcome::Unsupported(CapabilityUnavailable {
             capability: "host_telemetry.physical_memory",

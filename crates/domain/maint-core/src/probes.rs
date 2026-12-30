@@ -39,3 +39,33 @@ impl Probe {
         }
     }
 }
+
+#[derive(serde::Serialize)]
+pub struct ProbeDescriptor {
+    name: &'static str,
+    unit: &'static str,
+    source: &'static str,
+}
+
+impl Probe {
+    pub fn descriptor(self, telemetry: bool) -> Option<ProbeDescriptor> {
+        let (unit, source) = match self {
+            Self::Digest | Self::LogsHealth if !telemetry => return None,
+            Self::Digest => ("snapshot", "cache"),
+            Self::LogsHealth => ("bytes", "metadata"),
+            _ if !crate::platform_ports().host_telemetry.supports_probe(self) => return None,
+            Self::Memory => ("bytes", "host"),
+            Self::Uptime => ("seconds", "host"),
+        };
+        Some(ProbeDescriptor {
+            name: self.name(),
+            unit,
+            source,
+        })
+    }
+}
+
+/// Bounded per-task cadence, independent of persistent digest refresh.
+pub const MAX_SAMPLES: u64 = 8;
+pub const INTERVAL_MS: std::ops::RangeInclusive<u64> = 50..=1000;
+pub const REPLAY_FRAMES: usize = 6;

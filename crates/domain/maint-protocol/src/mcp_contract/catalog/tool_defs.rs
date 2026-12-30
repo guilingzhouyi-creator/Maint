@@ -117,6 +117,11 @@ pub(super) fn observe_input_schema(actions: &[&str], targets: &[&str]) -> Value 
             schema[keyword] = spec["condition"][keyword].clone();
         }
     }
+    for action in ["workflow", "capabilities"] {
+        if actions.contains(&action) {
+            super::super::collect::extend(&mut schema, action);
+        }
+    }
     schema
 }
 

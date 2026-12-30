@@ -4,7 +4,7 @@
 
 pub mod catalog;
 mod collect;
-pub use collect::collect_probes;
+pub use collect::{collect_probes, parse_probes};
 mod discovery;
 pub mod dispatch;
 pub mod envelope;

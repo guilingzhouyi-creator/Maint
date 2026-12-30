@@ -20,6 +20,13 @@ impl maint_core::HostTelemetryPort for PosixHostTelemetryPort {
         cfg!(unix)
     }
 
+    fn supports_probe(&self, probe: maint_core::probes::Probe) -> bool {
+        cfg!(target_os = "linux")
+            && matches!(
+                probe,
+                maint_core::probes::Probe::Memory | maint_core::probes::Probe::Uptime
+            )
+    }
     fn physical_memory(&self) -> PortOutcome<maint_core::probes::PhysicalMemory> {
         #[cfg(unix)]
         match std::fs::read_to_string("/proc/meminfo")

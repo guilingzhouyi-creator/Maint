@@ -218,3 +218,61 @@ pub fn collect(
         results,
     })?)
 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SamplingLimits {
+    max_samples: u64,
+    min_interval_ms: u64,
+    max_interval_ms: u64,
+    replay_frames: usize,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Capabilities<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<SamplingLimits>,
+    ok: bool,
+    schema_version: &'static str,
+    probe_schema: &'static str,
+    platform: &'static str,
+    role: &'a str,
+    profile: &'a str,
+    transport: &'static str,
+    workflow: bool,
+    tasks: bool,
+    sampling_config: bool,
+    probes: Vec<maint_core::probes::ProbeDescriptor>,
+}
+
+/// Transport adapters supply the authenticated session, never user arguments.
+pub fn capabilities(
+    profile: &str,
+    role: &str,
+    stdio: bool,
+    telemetry: bool,
+    sampling_config: bool,
+) -> maint_core::Result<serde_json::Value> {
+    Ok(maint_core::to_json_value(Capabilities {
+        ok: true,
+        schema_version: "maint.capabilities.v1",
+        probe_schema: "maint.probe.v1",
+        platform: maint_core::platform_ports().identity.id,
+        role,
+        profile,
+        transport: if stdio { "stdio" } else { "http" },
+        sampling: stdio.then_some(SamplingLimits {
+            max_samples: maint_core::probes::MAX_SAMPLES,
+            min_interval_ms: *maint_core::probes::INTERVAL_MS.start(),
+            max_interval_ms: *maint_core::probes::INTERVAL_MS.end(),
+            replay_frames: maint_core::probes::REPLAY_FRAMES,
+        }),
+        workflow: stdio,
+        tasks: stdio,
+        sampling_config: stdio && sampling_config,
+        probes: Probe::ALL
+            .into_iter()
+            .filter_map(|p| p.descriptor(telemetry))
+            .collect(),
+    })?)
+}

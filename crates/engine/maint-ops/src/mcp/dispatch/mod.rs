@@ -28,6 +28,12 @@ pub(super) fn dispatch_tool_call(
         ));
     }
     let act = resolve_tool_action(name, args);
+    if name == "maint_observe" && args.get("steps").is_some() && act != "workflow" {
+        return Err(DispatchErr::Protocol(
+            -32602,
+            "steps requires workflow".into(),
+        ));
+    }
     if name == "maint_observe" && act != "collect" && args.get("probes").is_some() {
         return Err(DispatchErr::Protocol(
             -32602,
@@ -186,6 +192,13 @@ fn dispatch_tool_call_inner(
                     }))
                 }
             }
+            "workflow" | "capabilities" if ctx.profile == McpExposureProfile::Core => Err(
+                DispatchErr::Protocol(-32601, "requires standard or full".into()),
+            ),
+            "capabilities" if args.as_object().is_some_and(|o| o.len() == 1) => {
+                Ok(super::workflow::capabilities(ctx, exec_ctx)?)
+            }
+            "workflow" => super::workflow::run(args, main_dir, out_dir, ctx, exec_ctx),
             "collect" => {
                 if ctx.profile == McpExposureProfile::Core {
                     return Err(DispatchErr::Protocol(

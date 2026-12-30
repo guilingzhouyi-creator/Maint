@@ -92,6 +92,28 @@
 
 ---
 
+### Agent 工作流、探针发现和受控配置
+
+以下为独立的 `tools/call` 参数。完整请求需加上会话使用的 MCP 版本元数据。先用 `tools/list` 的 `cluster=observe` 或 `cluster=control_plane` 和对应的 `action` 发现输入，使用 `compact=true` 省略输出规范。以上过滤与下述游标均为 Maint 扩展。
+
+```json
+{"name":"maint_observe","arguments":{"action":"capabilities"}}
+{"name":"maint_observe","arguments":{"action":"workflow","steps":[{"op":"collect","probes":["memory","uptime"],"samples":3,"intervalMs":250},{"op":"config.generations"},{"op":"capabilities","after":"collect"}]},"task":{"ttl":30000}}
+{"name":"maint_control_plane","arguments":{"action":"config.sampling"}}
+```
+
+| 契约 | 客户端行为 |
+| --- | --- |
+| `maint.capabilities.v1` | 标准或完整配置下读取当前角色、平台、传输和可用功能。只读 Open Bus 仅提供发现与单批采集，不开放工作流和采样配置。按主目录、输出目录、角色、权限和传输隔离缓存。 |
+| `maint.probe.v1` | 读取 `probeSchema` 与 `probes`，只列出适配器支持且策略允许的项。名称、单位和来源稳定。发现不触发实际采样，也不保证文件存在。宿主字节数按十进制字符串处理，运行时间取整秒。 |
+| `maint.workflow.v1` | stdio 的 `steps` 含 1 至 3 项。每种 `op` 最多一次，操作名即步骤 ID。`after` 可引用一个已排在前面的步骤，只有其状态为 `ok` 才执行。整组预检通过后才入队。 |
+| 并发与预算 | `config.generations` 读取配置清单的四个代际计数，十进制字符串仅用于同一实例内比较。它可与独立的 `collect` 并行，各最多使用一个辅助线程。每个进程最多 4 个任务工作线程。多次采样要求异步任务，`samples` 为 2 至 8 时必须提供 50 至 1000 的 `intervalMs`。单次采集省略间隔。间隔按相邻开始时间计算，不保证实时调度。 |
+| 结果与恢复 | 按请求顺序读取 `results`。采集 `data` 是按时间排列的批次数组。部分探针失败返回 `partial`，配置不可用返回 `unavailable`，依赖未满足返回 `skipped`。仅重提失败项及必要依赖，成功数据可保留。禁止嵌套、任意命令和写操作。 |
+| `maint.stream.v1` | 在同一进程调用 `tasks/get` 时传入 `taskId`、`afterSeq=0` 和可选 `limit`（默认 1，最大 6）。响应的 `_meta["maint.stream.v1"]` 含 `frames`、`nextSeq`、`hasMore`、`gap`。以任务 ID 和序号去重。每个任务保留最近 6 帧，慢消费者不会阻塞生产者。游标超前返回 -32602。 |
+| GUI 增量消费 | `item` 为一批读数，`progress` 含 `op` 和 `status`，`summary` 含 `ok`。用 `nextSeq` 继续。有缺口时以完成后的 `tasks/result` 补齐。没有更多帧仍须检查任务状态。取消用 `tasks/cancel`，取消和失败可无结束帧。进程退出或任务失效后需重新提交。 |
+| `maint.config.v1` | `config.sampling` 仅同步开放给允许变更且角色为 full 的有效配置。仅修改日志本地覆盖中 `/telemetryDigest/refresh_interval_sec`，不会改变工作流采样间隔。先只传动作读 `revision`。再传 `expectedRevision` 和 `refreshSeconds`（60 至 86400，或 null 继承）预演。提交须显式传 `dryRun=false` 和 `approve=true`。 |
+| 冲突与回滚 | 冲突 -32009 时重新读取并预演。回滚时用提交返回的 `revision` 和 `previous` 作为新的 `expectedRevision` 与 `refreshSeconds`，再次预演和审批。版本涵盖基础配置和覆盖内容，同一进程的此接口串行比较与写入。外部编辑器和其他写入路径没有共享事务锁，提交后应复读。 |
+
 ### 组合采集与按动作发现
 
 `maint.observe.collect.v1` 是 Maint 自研只读契约。沿用 MCP 的 `tools/list`、`tools/call` 和 JSON-RPC 2.0。下面是两条独立的 stdio 消息。标准或完整配置可用，核心配置不开放。只读 Open Bus 支持同步采集。

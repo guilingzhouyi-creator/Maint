@@ -92,6 +92,30 @@ Emitted when `--format json|jsonl` or `--agent-summary` encounters an error:
 
 ---
 
+### Agent workflows, probe discovery and controlled configuration
+
+Each line supplies separate `tools/call` parameters. Include the session's MCP version metadata in the actual request.
+
+Use `tools/list` with `cluster` (`observe` or `control_plane`) and `action`. Set `compact=true` to omit the output contract. Filters and task cursors are Maint extensions.
+
+```json
+{"name":"maint_observe","arguments":{"action":"capabilities"}}
+{"name":"maint_observe","arguments":{"action":"workflow","steps":[{"op":"collect","probes":["memory","uptime"],"samples":3,"intervalMs":250},{"op":"config.generations"},{"op":"capabilities","after":"collect"}]},"task":{"ttl":30000}}
+{"name":"maint_control_plane","arguments":{"action":"config.sampling"}}
+```
+
+| Contract | Consumer behavior |
+| --- | --- |
+| `maint.capabilities.v1` | Standard and full profiles expose the role, platform, transport and allowed features. Read-only Open Bus supports discovery and single-batch collection. Workflow and sampling control require stdio. Partition caches by home, output directory, role, permissions and transport. |
+| `maint.probe.v1` | Read `probeSchema` and `probes` for adapter and policy availability, names, units and sources. Discovery does not sample or guarantee that files exist. Decode byte counts as decimal strings and uptime as completed seconds. |
+| `maint.workflow.v1` | Use 1 to 3 steps with distinct operation names as step IDs. An optional `after` names one earlier operation which must succeed with `ok`. Validate the entire request before enqueueing. |
+| Limits | `config.generations` projects four decimal generation counters from configuration inventory. Compare only within a single instance. It may overlap independent collection, each with at most one helper thread. At most four task workers run per process. Repeated collection requires a task and 2 to 8 samples spaced 50 to 1000 ms apart. Omit `intervalMs` for one sample. Start-to-start scheduling is best effort. |
+| Results | Read `results` in request order. Collection data contains a time-ordered array of batches. Inspect `partial` for probe failures, `unavailable` for missing configuration and `skipped` for unmet dependencies. Retry failed steps with their prerequisites. Nested workflows, arbitrary commands and writes are rejected. |
+| `maint.stream.v1` | In the same process send `taskId`, `afterSeq=0` and optional `limit` (default 1, maximum 6) to `tasks/get`. Read `frames`, `nextSeq`, `hasMore` and `gap` in `_meta["maint.stream.v1"]`. Deduplicate by task and sequence. Each task retains six frames independently of consumer speed. A future cursor returns -32602. |
+| GUI consumption | Each `item` is a batch, `progress` carries `op` and `status`, and `summary` carries `ok`. Continue with `nextSeq`. Resolve gaps from `tasks/result` after completion. Check status even if no more frames are buffered. Use `tasks/cancel` to stop. Failed or cancelled jobs may lack a summary. Resubmit after process exit or expiry. |
+| `maint.config.v1` | Synchronous `config.sampling` requires a valid configuration with mutations exposed and the full role. It edits only the local logging overlay at `/telemetryDigest/refresh_interval_sec`. Workflow cadence is independent. Read `revision` with just the action. Preview with `expectedRevision` and `refreshSeconds` (60 to 86400, or null to inherit). Commit with explicit `dryRun=false` and `approve=true`. |
+| Conflict and rollback | On -32009 read again and preview. To undo, supply the committed `revision` and `previous` as the next `expectedRevision` and `refreshSeconds`, then preview and approve. Revision covers base and overlay contents. This action serializes compare and write in one server process. External editors and other write paths do not share a transaction lock. Verify by reading back. |
+
 ### Collecting probes and discovering the action
 
 `maint.observe.collect.v1` is a Maint read-only contract over MCP and JSON-RPC 2.0. The two stdio messages below are independent. Use standard or full profiles. The read-only Open Bus supports synchronous collection.

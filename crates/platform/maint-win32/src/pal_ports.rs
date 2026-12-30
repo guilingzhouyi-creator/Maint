@@ -398,6 +398,12 @@ impl maint_core::HostTelemetryPort for Win32HostTelemetryPort {
         true
     }
 
+    fn supports_probe(&self, probe: maint_core::probes::Probe) -> bool {
+        matches!(
+            probe,
+            maint_core::probes::Probe::Memory | maint_core::probes::Probe::Uptime
+        )
+    }
     fn physical_memory(&self) -> maint_core::PortOutcome<maint_core::probes::PhysicalMemory> {
         match crate::memory_pdh::os_cpu_power::physical_memory() {
             Ok(value) => maint_core::PortOutcome::Ok(value),

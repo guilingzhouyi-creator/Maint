@@ -62,18 +62,18 @@ pub(super) fn handle_tools_list(
         .and_then(Value::as_u64)
         .map_or(64usize, |n| (n as usize).clamp(1, 64));
     let filtered_res = if let Some(action) = params.get("action") {
-        if cluster != Some("observe") || action != "collect" {
-            return build_rpc_protocol_err(
-                id,
-                -32602,
-                "expected cluster=observe and action=collect",
-                ctx,
-            );
-        }
+        let project = |tools: &Value| {
+            super::super::collect::project(
+                tools,
+                cluster,
+                action.as_str().unwrap_or_default(),
+                compact,
+            )
+        };
         if let Some(tools) = backend.list_tools_arc() {
-            super::super::collect::project(&tools, compact)
+            project(&tools)
         } else {
-            super::super::collect::project(&backend.list_tools(), compact)
+            project(&backend.list_tools())
         }
     } else if let Some(arc_tools) = backend.list_tools_arc() {
         filter_mcp_tools_ref(&arc_tools, cluster, compact)
@@ -112,6 +112,22 @@ pub(super) fn handle_tasks_method(
                 return build_rpc_protocol_err(id, -32602, "missing params.taskId", ctx);
             };
             let res = match method {
+                "tasks/get"
+                    if req.pointer("/params/afterSeq").is_some()
+                        || req.pointer("/params/limit").is_some() =>
+                {
+                    let limit = req
+                        .pointer("/params/limit")
+                        .map_or(Some(1), Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok());
+                    match (
+                        req.pointer("/params/afterSeq").and_then(Value::as_u64),
+                        limit,
+                    ) {
+                        (Some(after), Some(n)) => backend.task_page(tid, after, n),
+                        _ => Err((-32602, "expected afterSeq and optional limit".into())),
+                    }
+                }
                 "tasks/get" => backend.task_get(tid),
                 "tasks/result" => backend.task_result(tid),
                 "tasks/cancel" => backend.task_cancel(tid),

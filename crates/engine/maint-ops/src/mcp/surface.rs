@@ -32,6 +32,7 @@ pub struct McpExposureContext {
     pub profile: McpExposureProfile,
     pub workspace_role: maint_core::WorkspaceRoleScope,
     pub expose_mutations: bool,
+    pub sampling_allowed: bool,
     pub default_dry_run: bool,
     pub summary_only_plans: bool,
     pub proxy_configured: bool,
@@ -117,6 +118,10 @@ pub fn compute_exposure_context(
         profile,
         workspace_role: pol.mcp.workspace_role,
         expose_mutations: pol.mcp.expose_mutation_tools,
+        sampling_allowed: snap_opt.as_ref().is_some_and(|s| {
+            !s.loaded_from_lkg
+                && s.policy.mcp.workspace_role == maint_core::WorkspaceRoleScope::Full
+        }),
         default_dry_run: pol.mcp.default_dry_run,
         summary_only_plans: pol.mcp.summary_only_plans,
         proxy_configured,
@@ -162,14 +167,48 @@ pub(crate) fn dynamic_inspect_targets(ctx: &McpExposureContext) -> Vec<&'static 
 
 pub fn tool_defs(ctx: &McpExposureContext) -> Value {
     let targets = dynamic_inspect_targets(ctx);
-    maint_protocol::project_mcp_tools(maint_protocol::McpToolProjection::Stdio {
+    let mut tools = maint_protocol::project_mcp_tools(maint_protocol::McpToolProjection::Stdio {
         is_core_profile: ctx.profile == McpExposureProfile::Core,
         expose_mutations: ctx.expose_mutations,
         expose_extensions: ctx.should_expose_extensions(),
         default_dry_run: ctx.default_dry_run,
         summary_only_plans: ctx.summary_only_plans,
         inspect_targets: &targets,
-    })
+    });
+    if !super::workflow::permits_sampling(ctx)
+        && let Some(cp) = tools.as_array_mut().and_then(|items| {
+            items
+                .iter_mut()
+                .find(|v| v["name"] == "maint_control_plane")
+        })
+        && let Some(actions) = cp
+            .pointer_mut("/inputSchema/properties/action/enum")
+            .and_then(Value::as_array_mut)
+    {
+        actions.retain(|v| v != "config.sampling");
+        if let Some(props) = cp
+            .pointer_mut("/inputSchema/properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.remove("refreshSeconds");
+            props.remove("expectedRevision");
+        }
+        if let Some(rules) = cp
+            .pointer_mut("/inputSchema/allOf")
+            .and_then(Value::as_array_mut)
+        {
+            rules.retain(|r| {
+                r.pointer("/if/properties/action/const")
+                    .is_none_or(|v| v != "config.sampling")
+            });
+            if rules.is_empty()
+                && let Some(input) = cp["inputSchema"].as_object_mut()
+            {
+                input.remove("allOf");
+            }
+        }
+    }
+    tools
 }
 
 fn parse_val(raw: &str) -> Value {

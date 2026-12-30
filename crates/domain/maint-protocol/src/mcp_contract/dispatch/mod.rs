@@ -69,6 +69,9 @@ pub trait McpBackendEngine {
         ))
     }
 
+    fn task_page(&mut self, _id: &str, _after: u64, _limit: usize) -> Result<Value, (i64, String)> {
+        Err((-32601, "task streams unavailable".into()))
+    }
     fn task_get(&mut self, _task_id: &str) -> std::result::Result<Value, (i64, String)> {
         Err((
             -32601,

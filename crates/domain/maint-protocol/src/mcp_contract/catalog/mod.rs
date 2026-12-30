@@ -40,7 +40,7 @@ pub const MCP_TOOL_CATALOG: [McpToolCatalogEntry; 6] = [
         min_profile: "core",
         http_open_bus: true,
         title: "Host Audit & Subsystem Inspector",
-        action_subgroups: &["audit", "inspect", "collect"],
+        action_subgroups: &["audit", "inspect", "collect", "capabilities", "workflow"],
     },
     McpToolCatalogEntry {
         name: "maint_telemetry",
@@ -119,6 +119,7 @@ pub const MCP_TOOL_CATALOG: [McpToolCatalogEntry; 6] = [
             "config.doctor",
             "config.set",
             "config.patch",
+            "config.sampling",
             "config.reset_overlay",
             "net.get",
             "net.list_presets",

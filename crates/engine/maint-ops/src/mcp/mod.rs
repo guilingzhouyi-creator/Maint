@@ -17,8 +17,10 @@ mod http_bridge;
 mod mrtr_confirm;
 mod notifications;
 mod resources;
+mod sampling;
 mod surface;
 mod tasks;
+mod workflow;
 
 use arg_extract::{FromJsonArgs, JsonArgs};
 use dispatch::dispatch_tool_call;
@@ -71,7 +73,14 @@ pub(crate) fn cached_policy_or_default(main_dir: &Path) -> std::sync::Arc<Policy
 
 fn tool_resource_link(name: &str, args: &Value) -> Option<(&'static str, &'static str)> {
     match name {
-        "maint_observe" if args.get("action").and_then(Value::as_str) == Some("collect") => None,
+        "maint_observe"
+            if matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("collect" | "workflow" | "capabilities")
+            ) =>
+        {
+            None
+        }
         "maint_observe" => {
             if let Some(t) = args.get("target").and_then(Value::as_str) {
                 match t {

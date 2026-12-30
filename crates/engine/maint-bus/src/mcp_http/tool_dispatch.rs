@@ -49,6 +49,23 @@ pub(super) fn call_tool(
                         "audit"
                     }
                 });
+            if act == "capabilities" && args.as_object().is_some_and(|o| o.len() == 1) {
+                let value = maint_observe::facade::collect::capabilities(
+                    "standard",
+                    "read_only",
+                    false,
+                    cfg.enabled && ctx.exposure.telemetry_enabled,
+                    false,
+                )
+                .map_err(|err| McpToolCallErr::envelope(err.to_envelope()))?;
+                return Ok((value, None));
+            }
+            if args.get("steps").is_some() || act == "workflow" || act == "capabilities" {
+                return Err(McpToolCallErr::Protocol(
+                    -32602,
+                    "invalid read-only action".into(),
+                ));
+            }
             if act == "collect" || args.get("probes").is_some() {
                 let ids = maint_protocol::mcp_contract::collect_probes(args)
                     .map_err(|msg| McpToolCallErr::Protocol(-32602, msg))?;

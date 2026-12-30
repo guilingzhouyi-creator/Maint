@@ -46,6 +46,26 @@ fn bus_honors_preflight_cancellation_and_exact_values() {
         )
         .1
     };
+    let capabilities = http(
+        "tools/call",
+        json!({"name":"maint_observe","arguments":{"action":"capabilities"}}),
+    );
+    let active = &capabilities["result"]["structuredContent"];
+    assert_eq!(active["transport"], "http", "{capabilities}");
+    assert_eq!(active["samplingConfig"], false);
+    assert_eq!(active["workflow"], false);
+    assert_eq!(active["tasks"], false);
+    assert!(active.get("sampling").is_none());
+    let denied = http(
+        "tools/list",
+        json!({"cluster":"observe","action":"workflow"}),
+    );
+    assert_eq!(denied["error"]["code"], -32602);
+    let rejected = http(
+        "tools/call",
+        json!({"name":"maint_observe","arguments":{"action":"workflow","steps":[{"op":"capabilities"}]}}),
+    );
+    assert_eq!(rejected["error"]["code"], -32602);
     let schema = http(
         "tools/list",
         json!({"cluster":"observe","action":"collect"}),

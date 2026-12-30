@@ -59,6 +59,15 @@ pub(super) fn dispatch_control_plane(
     ctx: &McpExposureContext,
     exec_ctx: &ExecutionContext<'_>,
 ) -> std::result::Result<Value, DispatchErr> {
+    if action == "config.sampling" {
+        return super::super::sampling::dispatch(main_dir, args, ctx);
+    }
+    if args.get("refreshSeconds").is_some() || args.get("expectedRevision").is_some() {
+        return Err(DispatchErr::Protocol(
+            -32602,
+            "sampling fields require config.sampling".into(),
+        ));
+    }
     if let Some(sub) = action.strip_prefix("config.") {
         let doctor_fix =
             sub == "doctor" && args.get("fix").and_then(Value::as_bool).unwrap_or(false);
