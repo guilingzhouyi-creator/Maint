@@ -70,19 +70,19 @@ impl VtdGpuAuthorityState {
 }
 
 #[inline(always)]
-unsafe fn write_u16(base: u64, off: usize, v: u16) {
+fn write_u16(base: u64, off: usize, v: u16) {
     // SAFETY: Caller guarantees `base + off` is within Ring 0 HHDM `GpuDrvPortal` page.
     unsafe { core::ptr::write_volatile((base as usize + off) as *mut u16, v) };
 }
 
 #[inline(always)]
-unsafe fn write_u32(base: u64, off: usize, v: u32) {
+fn write_u32(base: u64, off: usize, v: u32) {
     // SAFETY: Caller guarantees `base + off` is within Ring 0 HHDM `GpuDrvPortal` page.
     unsafe { core::ptr::write_volatile((base as usize + off) as *mut u32, v) };
 }
 
 #[inline(always)]
-unsafe fn write_u64(base: u64, off: usize, v: u64) {
+fn write_u64(base: u64, off: usize, v: u64) {
     // SAFETY: Caller guarantees `base + off` is within Ring 0 HHDM `GpuDrvPortal` page.
     unsafe { core::ptr::write_volatile((base as usize + off) as *mut u64, v) };
 }
@@ -247,36 +247,34 @@ pub fn bind_gpudrv_grant(gpu_pml4: u64, gpu_shm_hhdm: u64) -> bool {
             0
         };
     let g = GPUPORTAL_OFF_HW_GRANT;
-    // SAFETY: `gpu_shm_hhdm` is a validated zeroed 4 KiB HHDM WB-RAM page for `GpuDrvPortal`.
-    unsafe {
-        write_u32(gpu_shm_hhdm, GPUPORTAL_OFF_MAGIC, GPUDRV_PORTAL_MAGIC);
-        write_u16(gpu_shm_hhdm, GPUPORTAL_OFF_ABI_VER, ABI_VERSION);
-        write_u64(gpu_shm_hhdm, g + GPUHW_OFF_BAR_VA, KERN_DRV_GPU_BAR_VA);
-        write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CTRL_DMA_VA, KERN_DRV_GPU_DMA_VA);
-        write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CTRL_DMA_IOVA, ctrl_iova);
-        write_u64(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_IOVA, scanout_iova);
-        write_u64(
-            gpu_shm_hhdm,
-            g + GPUHW_OFF_CURSOR_DMA_VA,
-            KERN_DRV_GPU_CURSOR_VA,
-        );
-        write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CURSOR_DMA_IOVA, cursor_iova);
-        write_u32(gpu_shm_hhdm, g + GPUHW_OFF_BAR_LEN_BYTES, bar_pgs << 12);
-        write_u32(gpu_shm_hhdm, g + GPUHW_OFF_COMMON_OFF, caps[0]);
-        write_u32(gpu_shm_hhdm, g + GPUHW_OFF_NOTIFY_OFF, caps[1]);
-        write_u32(gpu_shm_hhdm, g + GPUHW_OFF_NOTIFY_MULT, caps[2]);
-        write_u32(gpu_shm_hhdm, g + GPUHW_OFF_DEVICE_OFF, caps[3]);
-        write_u32(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_BYTES, scan_bytes as u32);
-        write_u16(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_W, scan_w);
-        write_u16(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_H, scan_h);
-        write_u16(
-            gpu_shm_hhdm,
-            g + GPUHW_OFF_SCANOUT_STRIDE_PX,
-            scan_stride as u16,
-        );
-        write_u16(gpu_shm_hhdm, g + GPUHW_OFF_PIXEL_FMT, pixel_fmt);
-        write_u32(gpu_shm_hhdm, g + GPUHW_OFF_FLAGS, hw_flags);
-    }
+    // `gpu_shm_hhdm` is a validated zeroed 4 KiB HHDM WB-RAM page for `GpuDrvPortal`.
+    write_u32(gpu_shm_hhdm, GPUPORTAL_OFF_MAGIC, GPUDRV_PORTAL_MAGIC);
+    write_u16(gpu_shm_hhdm, GPUPORTAL_OFF_ABI_VER, ABI_VERSION);
+    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_BAR_VA, KERN_DRV_GPU_BAR_VA);
+    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CTRL_DMA_VA, KERN_DRV_GPU_DMA_VA);
+    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CTRL_DMA_IOVA, ctrl_iova);
+    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_IOVA, scanout_iova);
+    write_u64(
+        gpu_shm_hhdm,
+        g + GPUHW_OFF_CURSOR_DMA_VA,
+        KERN_DRV_GPU_CURSOR_VA,
+    );
+    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CURSOR_DMA_IOVA, cursor_iova);
+    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_BAR_LEN_BYTES, bar_pgs << 12);
+    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_COMMON_OFF, caps[0]);
+    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_NOTIFY_OFF, caps[1]);
+    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_NOTIFY_MULT, caps[2]);
+    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_DEVICE_OFF, caps[3]);
+    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_BYTES, scan_bytes as u32);
+    write_u16(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_W, scan_w);
+    write_u16(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_H, scan_h);
+    write_u16(
+        gpu_shm_hhdm,
+        g + GPUHW_OFF_SCANOUT_STRIDE_PX,
+        scan_stride as u16,
+    );
+    write_u16(gpu_shm_hhdm, g + GPUHW_OFF_PIXEL_FMT, pixel_fmt);
+    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_FLAGS, hw_flags);
     fence(Ordering::Release);
     true
 }
@@ -311,21 +309,15 @@ pub fn submit_gpudrv_present(rect: DirtyRect, full_flip: bool, fence_seq: u64) -
     } else {
         0
     }) << 8;
-    // SAFETY: `slot_off..slot_off+64` is inside validated 4 KiB `GpuDrvPortal`.
-    unsafe {
-        write_u32(shm, slot_off, VIRTIO_GPU_CMD_RESOURCE_FLUSH);
-        write_u16(shm, slot_off + 16, rect.x);
-        write_u16(shm, slot_off + 18, rect.y);
-        write_u16(shm, slot_off + 20, rect.width);
-        write_u16(shm, slot_off + 22, rect.height);
-        write_u16(shm, slot_off + 24, flags);
-        write_u64(shm, slot_off + 40, fence_seq);
-    }
+    write_u32(shm, slot_off, VIRTIO_GPU_CMD_RESOURCE_FLUSH);
+    write_u16(shm, slot_off + 16, rect.x);
+    write_u16(shm, slot_off + 18, rect.y);
+    write_u16(shm, slot_off + 20, rect.width);
+    write_u16(shm, slot_off + 22, rect.height);
+    write_u16(shm, slot_off + 24, flags);
+    write_u64(shm, slot_off + 40, fence_seq);
     fence(Ordering::Release);
-    // SAFETY: Publish producer head after descriptor writes.
-    unsafe {
-        write_u32(shm, GPUPORTAL_OFF_CMD_PROD_HEAD, head.wrapping_add(1));
-    }
+    write_u32(shm, GPUPORTAL_OFF_CMD_PROD_HEAD, head.wrapping_add(1));
     st.pending_work = true;
     true
 }
@@ -387,8 +379,8 @@ pub fn quiesce_gpudrv_grant(quarantine: bool) {
                 (st.shm_hhdm as usize + GPUPORTAL_OFF_DRIVER_READY) as *mut u8,
                 0,
             );
-            write_u16(st.shm_hhdm, GPUPORTAL_OFF_STATE, GPUDRV_STATE_QUARANTINED);
         }
+        write_u16(st.shm_hhdm, GPUPORTAL_OFF_STATE, GPUDRV_STATE_QUARANTINED);
         fence(Ordering::Release);
     }
 }

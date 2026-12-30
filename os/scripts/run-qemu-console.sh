@@ -1147,7 +1147,18 @@ try:
     drain(3.2)
     mon_cmd(f"screendump {ppm_win}.t2_still", 0.4)
     mon_cmd("sendkey d", 0.7)
-    mon_cmd(f"screendump {ppm_win}.post_deny", 0.4)
+    # Wait up to 4.5s for 1920x1080 TCG atomic ShadowScanout repaint after T2 Deny.
+    with open(f"{ppm_win}.pre_t2", "rb") as _fp0:
+        _pre0 = _fp0.read()
+    _hd0 = _pre0.find(b"\n255\n") + 5
+    _px0 = _hd0 + (12 * 1920 + 12) * 3
+    for _ in range(9):
+        mon_cmd(f"screendump {ppm_win}.post_deny", 0.45)
+        with open(f"{ppm_win}.post_deny", "rb") as _fd0:
+            _dp0 = _fd0.read()
+        if _dp0[_px0:_px0 + 3] == _pre0[_px0:_px0 + 3]:
+            break
+        drain(0.35)
     # Restore prod profile & compact off, then close ONLY the windowed console.
     send_ser("settings.set --profile prod --compact off\n", 0.45)
     send_ser("exit\n", 1.2)
