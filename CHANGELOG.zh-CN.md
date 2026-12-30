@@ -6,11 +6,17 @@
 
 ## [Unreleased]
 
+## [5.5.1] - 2026-12-30
+
 ### 新增
 
-- 通过原生 MCP 在 Linux 上探测伴生服务并受控执行启停命令。批量网络环境改为单次遍历（同步与停止仅解析引用到的栈 ID），组件日志使用纳秒格式的 UTC 时间，尾读限量并脱敏。
-- Linux 监听探测兼容双栈与 IPv4 映射的 IPv6 地址，剥离 `/proc/<pid>/exe` 末尾的 ` (deleted)` 后缀，并在非 `detached` 命令失败时采集有界脱敏 `stderr` 尾部。已禁用服务与空 `stop_command` 不受缺失网络栈阻断。
-- 注册使用 `start_command`，暂停到期字段使用 `expiresAt`，`heartbeat_file.max_age_sec` 严格校验为 `5..=3600`。手动同步需要就绪信号。`tools/list` 输出紧凑 `CompanionSpec` 摘要（守住 36 KiB 预算），调用期仍按完整闭对象校验字段。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)。
+- 通过原生 MCP 在 Linux 上探测伴生服务并受控执行启停命令。批量网络环境改为单次遍历（同步与停止仅解析引用到的栈 ID），组件日志使用纳秒格式的 UTC 时间，尾读限量并脱敏（`#137`）。
+- Linux 监听探测兼容双栈与 IPv4 映射的 IPv6 地址，剥离 `/proc/<pid>/exe` 末尾的 ` (deleted)` 后缀，并在非 `detached` 命令失败时采集有界脱敏 `stderr` 尾部。已禁用服务与空 `stop_command` 不受缺失网络栈阻断（`#137`）。
+- **破坏性变更**：注册使用 `start_command`，暂停到期字段使用 `expiresAt`，`heartbeat_file.max_age_sec` 严格校验为 `5..=3600`。手动同步需要就绪信号。`tools/list` 输出紧凑 `CompanionSpec` 摘要（守住 36 KiB 预算），调用期仍按完整闭对象校验字段。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)（`#137`）。
+
+### 修复
+
+- 修复 `verify-live` 的 `gh` CLI 调用、Windows `pre-push` 自我锁定以及基准与测试超时问题（`#138`）。
 
 ## [5.5.0] - 2026-12-30
 
