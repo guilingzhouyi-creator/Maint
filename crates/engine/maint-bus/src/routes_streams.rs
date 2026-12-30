@@ -73,6 +73,35 @@ fn page_cursor(
     None
 }
 
+fn parse_positive_usize_param(
+    stream: &mut TcpStream,
+    target: &str,
+    key: &str,
+    default: usize,
+    max: usize,
+    origin: Option<&str>,
+) -> Option<usize> {
+    let Some(raw) = parse_query_param(target, key) else {
+        return Some(default);
+    };
+    let value = raw.trim();
+    if !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(parsed) = value.parse::<usize>()
+        && parsed >= 1
+    {
+        return Some(parsed.min(max));
+    }
+    write_http_err_json(
+        stream,
+        "400 Bad Request",
+        "E_INVALID_PARAM",
+        &format!("invalid_stream_param:{key}"),
+        origin,
+    );
+    None
+}
+
 struct ChunkedHttpWriter<'a>(&'a mut TcpStream);
 
 impl Write for ChunkedHttpWriter<'_> {
@@ -138,14 +167,22 @@ pub(crate) fn handle_logs_stream(
     accept_header: Option<&str>,
     cors_origin: Option<&str>,
 ) {
-    let hours = parse_query_param(target, "hours")
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(24)
-        .clamp(1, 24 * 30);
-    let limit = parse_query_param(target, "limit")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(STREAM_PAGE_DEFAULT_ITEMS)
-        .clamp(1, STREAM_PAGE_MAX_ITEMS);
+    let Some(hours_u) =
+        parse_positive_usize_param(stream, target, "hours", 24, 24 * 30, cors_origin)
+    else {
+        return;
+    };
+    let hours = hours_u as i64;
+    let Some(limit) = parse_positive_usize_param(
+        stream,
+        target,
+        "limit",
+        STREAM_PAGE_DEFAULT_ITEMS,
+        STREAM_PAGE_MAX_ITEMS,
+        cors_origin,
+    ) else {
+        return;
+    };
     let Some(cursor_idx) = page_cursor(stream, target, STREAM_LOGS_CURSOR, cors_origin) else {
         return;
     };
@@ -223,10 +260,16 @@ pub(crate) fn handle_audit_history_stream(
     accept_header: Option<&str>,
     cors_origin: Option<&str>,
 ) {
-    let limit = parse_query_param(target, "limit")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(STREAM_PAGE_DEFAULT_ITEMS)
-        .clamp(1, STREAM_PAGE_MAX_ITEMS);
+    let Some(limit) = parse_positive_usize_param(
+        stream,
+        target,
+        "limit",
+        STREAM_PAGE_DEFAULT_ITEMS,
+        STREAM_PAGE_MAX_ITEMS,
+        cors_origin,
+    ) else {
+        return;
+    };
     let Some(after_seq) = page_cursor(stream, target, STREAM_HISTORY_CURSOR, cors_origin) else {
         return;
     };

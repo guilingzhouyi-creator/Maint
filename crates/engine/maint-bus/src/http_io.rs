@@ -15,6 +15,7 @@ pub(crate) struct ParsedHttpRequest {
     pub path: String,
     pub body: Vec<u8>,
     pub payload_too_large: bool,
+    pub malformed_body: bool,
     pub auth_header: Option<String>,
     pub last_event_id: Result<Option<u64>, ()>,
     pub origin_header: Option<String>,
@@ -65,7 +66,13 @@ pub fn parse_digest_window_query(target: &str) -> DigestWindowQuery {
     }
 }
 
-fn read_raw_http_frame(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)> {
+enum FrameReadStatus {
+    Ok,
+    TooLarge,
+    Malformed,
+}
+
+fn read_raw_http_frame(stream: &mut TcpStream) -> Option<(String, Vec<u8>, FrameReadStatus)> {
     let mut acc = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
@@ -124,30 +131,46 @@ fn read_raw_http_frame(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)
         }
         let mut decoded = Vec::new();
         let mut pos = 0usize;
+        let mut saw_terminator = false;
         while pos < raw.len() {
             let Some(crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-                break;
+                return Some((head_txt, Vec::new(), FrameReadStatus::Malformed));
             };
             let size_line = String::from_utf8_lossy(&raw[pos..pos + crlf]);
             let hex_part = size_line.split(';').next().unwrap_or("").trim();
+            if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some((head_txt, Vec::new(), FrameReadStatus::Malformed));
+            }
             let Ok(chunk_sz) = usize::from_str_radix(hex_part, 16) else {
-                break;
+                return Some((head_txt, Vec::new(), FrameReadStatus::Malformed));
             };
             pos += crlf + 2;
             if chunk_sz == 0 {
+                if raw.get(pos..pos + 2) != Some(b"\r\n") {
+                    return Some((head_txt, Vec::new(), FrameReadStatus::Malformed));
+                }
+                saw_terminator = true;
                 break;
             }
             if decoded.len().saturating_add(chunk_sz) > MAX_MCP_BODY_BYTES {
-                return Some((head_txt, Vec::new(), true));
+                return Some((head_txt, Vec::new(), FrameReadStatus::TooLarge));
             }
-            let end = pos.saturating_add(chunk_sz).min(raw.len());
+            let Some(end) = pos.checked_add(chunk_sz) else {
+                return Some((head_txt, Vec::new(), FrameReadStatus::Malformed));
+            };
+            if raw.len() < end.saturating_add(2) || raw.get(end..end + 2) != Some(b"\r\n") {
+                return Some((head_txt, Vec::new(), FrameReadStatus::Malformed));
+            }
             decoded.extend_from_slice(&raw[pos..end]);
-            pos = end.saturating_add(2);
+            pos = end + 2;
         }
-        return Some((head_txt, decoded, false));
+        if !saw_terminator {
+            return Some((head_txt, Vec::new(), FrameReadStatus::Malformed));
+        }
+        return Some((head_txt, decoded, FrameReadStatus::Ok));
     }
     if content_len > MAX_MCP_BODY_BYTES {
-        return Some((head_txt, Vec::new(), true));
+        return Some((head_txt, Vec::new(), FrameReadStatus::TooLarge));
     }
     let mut body = Vec::with_capacity(content_len);
     if split_at < acc.len() {
@@ -161,11 +184,13 @@ fn read_raw_http_frame(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }
-    Some((head_txt, body, false))
+    Some((head_txt, body, FrameReadStatus::Ok))
 }
 
 pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
-    let (req_txt, body, payload_too_large) = read_raw_http_frame(stream)?;
+    let (req_txt, body, status) = read_raw_http_frame(stream)?;
+    let payload_too_large = matches!(status, FrameReadStatus::TooLarge);
+    let malformed_body = matches!(status, FrameReadStatus::Malformed);
     let mut lines = req_txt.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
@@ -179,6 +204,7 @@ pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedH
         path,
         body,
         payload_too_large,
+        malformed_body,
         auth_header: None,
         last_event_id: Ok(None),
         origin_header: None,

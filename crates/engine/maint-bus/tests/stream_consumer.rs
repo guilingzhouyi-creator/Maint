@@ -174,6 +174,26 @@ fn consume_pages_using_discovery_and_resume_only_after_summary() {
     let invalid = get(&format!("{path}?{param}=bad"), media);
     assert!(invalid.starts_with("HTTP/1.1 400 "));
     assert!(invalid.contains("E_INVALID_CURSOR"));
+    for bad_q in ["/v1/streams/logs?hours=0", "/v1/streams/logs?limit=abc"] {
+        let bad = get(bad_q, media);
+        assert!(bad.starts_with("HTTP/1.1 400 "), "{bad_q}: {bad}");
+        assert!(bad.contains("E_INVALID_PARAM"), "{bad_q}: {bad}");
+    }
+    // Malformed chunked request bodies must fail closed with 400 E_INVALID_REQUEST.
+    for bad_body in ["zz\r\nhello\r\n0\r\n\r\n", "5\r\nhello\r\n"] {
+        if let Ok(mut sock) = TcpStream::connect(addr) {
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = write!(
+                sock,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nAuthorization: Bearer example-only\r\n\r\n{bad_body}"
+            );
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            let mut raw = String::new();
+            let _ = sock.read_to_string(&mut raw);
+            assert!(raw.starts_with("HTTP/1.1 400 "), "bad chunked: {raw}");
+            assert!(raw.contains("E_INVALID_REQUEST"), "bad chunked: {raw}");
+        }
+    }
     let logs = get("/v1/streams/logs?limit=1", media);
     assert!(!logs.contains("private-fixture"));
     let frames = read_frames(&logs).unwrap_or_default();
@@ -205,6 +225,14 @@ fn consume_pages_using_discovery_and_resume_only_after_summary() {
     assert_eq!(
         log_hdrs["X-Stream-Schema"]["schema"]["enum"][0],
         STREAM_SCHEMA_V1
+    );
+    assert_eq!(
+        openapi["paths"]["/v1/streams/logs"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/MaintStreamPageReply"
+    );
+    assert!(
+        openapi["components"]["schemas"]["MaintStreamPageReply"]["properties"]["items"].is_object()
     );
     let overrun_json = maint_core::to_json_value(maint_core::open_bus::TelemetryOverrunEvent::new(
         "2026-12-29T00:00:00Z",

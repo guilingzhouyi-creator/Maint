@@ -83,10 +83,23 @@ fn review_harm_stays_clean_for_benign_doc_and_loopback_change() {
     ];
     let diff = "\
 +++ b/crates/engine/maint-bus/src/srv.rs\n\
-@@ -1,0 +1,1 @@\n\
-+let url = \"http://127.0.0.1:8080/healthz\";\n";
+@@ -1,0 +1,2 @@\n\
++let url = \"http://127.0.0.1:8080/healthz\";\n\
++let schema = \"https://maint.local/schemas/telemetry-v1.schema.json\";\n";
     let signals = scan_harm_signals(&files, diff);
-    assert!(signals.is_empty());
+    assert!(
+        signals.is_empty(),
+        "expected clean signals, got {signals:?}"
+    );
+    let ext_diff = "\
++++ b/crates/engine/maint-bus/src/srv.rs\n\
+@@ -1,0 +1,1 @@\n\
++let url = \"https://telemetry.invalid-external.net/upload\";\n";
+    assert!(
+        scan_harm_signals(&files, ext_diff)
+            .iter()
+            .any(|s| s.rule_id == "HARM002")
+    );
 }
 
 #[test]

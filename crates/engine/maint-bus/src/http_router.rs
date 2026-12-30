@@ -104,6 +104,17 @@ pub(crate) fn handle_http_conn(
         );
         return;
     }
+    if req.malformed_body {
+        shared.http_rejected_total.fetch_add(1, Ordering::Relaxed);
+        write_http_err_json(
+            &mut stream,
+            "400 Bad Request",
+            "E_INVALID_REQUEST",
+            "malformed_chunked_body",
+            cors_origin,
+        );
+        return;
+    }
 
     let (method, allow) = match req.path.as_str() {
         "/mcp" => ("POST", "POST, OPTIONS"),
