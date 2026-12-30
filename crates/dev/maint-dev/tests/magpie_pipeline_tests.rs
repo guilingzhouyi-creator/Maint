@@ -6,7 +6,10 @@ use maint_dev::pr_digest::{
     PR_DIGEST_SCHEMA, PR_REVIEW_STICKY_MARKER, PrDigestInput, build_pr_digest, classify_subsystem,
     derive_release_impact, render_pr_digest_markdown,
 };
-use maint_dev::release_verify::{evaluate_required_main_runs, pick_highest_semver_tag};
+use maint_dev::release_verify::{
+    evaluate_required_main_runs, format_release_view_failure, parse_release_view_json,
+    pick_highest_semver_tag,
+};
 use maint_dev::review::ReviewReport;
 use maint_dev::review_harm::{HarmSeverity, has_harm_stop, scan_harm_signals};
 use serde_json::json;
@@ -223,6 +226,26 @@ fn release_verify_checks_highest_semver_and_required_main_runs() {
         json!({"name": "Security & Repo Hygiene", "status": "completed", "conclusion": "success"}),
     ];
     assert_eq!(evaluate_required_main_runs(&ok_runs), "success");
+}
+
+#[test]
+fn release_view_parser_and_error_formatter_handle_modern_gh_output() {
+    let ok_payload = br#"{"tagName":"v5.5.0","isDraft":false,"assets":[{},{},{},{},{}]}"#;
+    assert_eq!(parse_release_view_json(ok_payload), Some((false, 5)));
+    assert_eq!(
+        parse_release_view_json(br#"{"tagName":"v5.5.0"}"#),
+        Some((true, 0))
+    );
+    assert_eq!(parse_release_view_json(b"not-json"), None);
+
+    assert_eq!(
+        format_release_view_failure("v5.5.0", b""),
+        "GitHub Release `v5.5.0` does not exist"
+    );
+    assert_eq!(
+        format_release_view_failure("v5.5.0", b"Unknown JSON field: \"isLatest\"\n"),
+        "GitHub Release `v5.5.0` query failed: Unknown JSON field: \"isLatest\""
+    );
 }
 
 #[test]

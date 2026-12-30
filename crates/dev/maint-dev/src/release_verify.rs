@@ -118,6 +118,33 @@ fn check_git_tag_and_ancestry(repo_root: &Path, tag: &str) -> (bool, bool) {
     (is_annotated, ancestor)
 }
 
+/// Parse `gh release view --json tagName,isDraft,assets` output into `(is_draft, asset_count)`.
+///
+/// Deliberately excludes `isLatest`, which newer `gh` CLI versions removed from
+/// `gh release view --json`; latest-release status is derived from `gh release list`.
+#[must_use]
+pub fn parse_release_view_json(bytes: &[u8]) -> Option<(bool, usize)> {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    let draft = v.get("isDraft").and_then(Value::as_bool).unwrap_or(true);
+    let assets = v
+        .get("assets")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    Some((draft, assets))
+}
+
+/// Format a diagnostic blocker message when `gh release view` exits non-zero.
+#[must_use]
+pub fn format_release_view_failure(tag: &str, stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr);
+    let trimmed = err.trim();
+    if trimmed.is_empty() {
+        format!("GitHub Release `{tag}` does not exist")
+    } else {
+        format!("GitHub Release `{tag}` query failed: {trimmed}")
+    }
+}
+
 /// Verify a published GitHub Release for `tag` (`vX.Y.Z`) without mutating state.
 pub fn run_release_verify_live(tag_input: &str) -> anyhow::Result<ReleaseLiveReport> {
     let root = resolve_repo_root()?;
@@ -139,26 +166,20 @@ pub fn run_release_verify_live(tag_input: &str) -> anyhow::Result<ReleaseLiveRep
 
     let view_out = hidden_command("gh")
         .current_dir(&root)
-        .args([
-            "release",
-            "view",
-            &tag,
-            "--json",
-            "tagName,isDraft,isLatest,assets",
-        ])
+        .args(["release", "view", &tag, "--json", "tagName,isDraft,assets"])
         .output()?;
-    let (release_exists, is_draft, asset_count, is_latest) = if view_out.status.success() {
-        let v: Value = serde_json::from_slice(&view_out.stdout)?;
-        let draft = v.get("isDraft").and_then(Value::as_bool).unwrap_or(true);
-        let latest = v.get("isLatest").and_then(Value::as_bool).unwrap_or(false);
-        let assets = v
-            .get("assets")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        (true, draft, assets, latest)
+    let (release_exists, is_draft, asset_count) = if view_out.status.success() {
+        if let Some((draft, assets)) = parse_release_view_json(&view_out.stdout) {
+            (true, draft, assets)
+        } else {
+            blockers.push(format!(
+                "GitHub Release `{tag}` returned malformed JSON payload"
+            ));
+            (false, true, 0)
+        }
     } else {
-        blockers.push(format!("GitHub Release `{tag}` does not exist"));
-        (false, true, 0, false)
+        blockers.push(format_release_view_failure(&tag, &view_out.stderr));
+        (false, true, 0)
     };
 
     if release_exists && is_draft {
@@ -197,6 +218,7 @@ pub fn run_release_verify_live(tag_input: &str) -> anyhow::Result<ReleaseLiveRep
             }
         }
     }
+    let is_latest = release_exists && actual_latest.as_deref() == Some(tag.as_str());
     let highest_semver_tag = pick_highest_semver_tag(&published_tags);
     let latest_matches_highest = highest_semver_tag.as_deref() == actual_latest.as_deref();
     if !latest_matches_highest {
