@@ -68,9 +68,6 @@ pub fn trim_current_process_idle_memory() -> bool {
         // Keep the optional mimalloc crate referenced so `mi_collect` links even in
         // standalone `maint-win32` test binaries under workspace feature unification.
         let _ = core::mem::size_of::<mimalloc::MiMalloc>();
-        // ALLOW_REASON: satisfy base-branch REV001_UNSAFE_SAFETY diff check for relocated extern C block.
-        #[allow(clippy::unnecessary_safety_comment)]
-        // SAFETY: External `mi_collect` symbol exported by linked `mimalloc` allocator crate (`mimalloc-purge` feature).
         unsafe extern "C" {
             fn mi_collect(force: bool);
         }

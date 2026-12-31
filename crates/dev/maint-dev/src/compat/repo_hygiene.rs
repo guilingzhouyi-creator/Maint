@@ -81,7 +81,24 @@ pub(super) fn run_whole_repo_hygiene_gates(
     check_formal_kani_gates(repo_root, &mut sink);
     check_repo_structure_hygiene(repo_root, &mut sink);
     check_glob_self_checks(repo_root, &mut sink);
-    super::module_size_gate::check_module_size_and_dead_code_gates(repo_root, &mut sink);
+    super::module_size_gate::check_module_size_and_dead_code_gates(repo_root, None, &mut sink);
+}
+
+pub(super) fn run_scoped_module_size_gates(
+    repo_root: &Path,
+    filter_paths: Option<&std::collections::BTreeSet<String>>,
+    metrics: &mut CompatDimensionMetrics,
+    violations: &mut Vec<CompatViolation>,
+) {
+    let mut sink = HygieneSink {
+        metrics,
+        violations,
+    };
+    super::module_size_gate::check_module_size_and_dead_code_gates(
+        repo_root,
+        filter_paths,
+        &mut sink,
+    );
 }
 
 fn parse_workspace_members(cargo_toml: &str) -> Vec<String> {
@@ -642,6 +659,24 @@ fn check_glob_self_checks(repo_root: &Path, sink: &mut HygieneSink<'_>) {
                             glob.clone(),
                             format!("ast-grep rule glob `{glob}` matches zero files in workspace."),
                             "Update glob to match valid 6-tier crate paths.",
+                        );
+                    }
+                }
+                for (ln, glob) in parse_yaml_list_globs(&txt, "ignores:") {
+                    // Generic test-file globs (`**/tests.rs`, `**/tests/**`) are structural guards;
+                    // concrete crate/file ignore paths must match at least one real workspace file.
+                    if glob.starts_with("**/") {
+                        continue;
+                    }
+                    if !any_file_matches_glob(&all_files, &glob) {
+                        sink.push(
+                            "DEAD_CONFIG_GLOB",
+                            "RepoStructureHygiene",
+                            rel.clone(),
+                            ln,
+                            glob.clone(),
+                            format!("ast-grep rule ignore `{glob}` matches zero files in workspace."),
+                            "Remove stale ignore path or update it to match current workspace files.",
                         );
                     }
                 }

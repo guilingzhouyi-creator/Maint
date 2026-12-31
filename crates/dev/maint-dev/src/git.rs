@@ -1143,479 +1143,8 @@ pub fn run_git_preflight(
         checks.push(bl_c);
     }
 
-    let sw_tree = Instant::now();
-    let tree_rules: &[(&str, &[&str], &[&str])] = &[
-        (
-            "maint-core",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-core",
-                "--all-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "windows ",
-                "windows-sys ",
-                "winreg ",
-                "maint-protocol ",
-                "maint-data ",
-                "maint-governance ",
-                "maint-bus ",
-                "parking_lot ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maint-primitives",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-primitives",
-                "--all-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "windows ",
-                "windows-sys ",
-                "winreg ",
-                "maint-core ",
-                "maint-win32 ",
-                "rusqlite ",
-                "rayon ",
-                "parking_lot ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maint-data",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-data",
-                "--all-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "windows ",
-                "windows-sys ",
-                "winreg ",
-                "maint-win32 ",
-                "maint-observe ",
-                "maint-bus ",
-                "maint-remediate ",
-                "maint-ops ",
-                "rusqlite ",
-                "rayon ",
-                "parking_lot ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maint-governance",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-governance",
-                "--all-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "windows ",
-                "windows-sys ",
-                "winreg ",
-                "maint-win32 ",
-                "maint-observe ",
-                "maint-bus ",
-                "maint-remediate ",
-                "maint-ops ",
-                "rusqlite ",
-                "rayon ",
-                "parking_lot ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maint-sessions",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-sessions",
-                "--all-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "windows ",
-                "windows-sys ",
-                "winreg ",
-                "maint-win32 ",
-                "maint-observe ",
-                "maint-bus ",
-                "maint-remediate ",
-                "maint-ops ",
-                "parking_lot ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maint-bus(no-default-features)",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-bus",
-                "--no-default-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "maint-remediate ",
-                "maint-ops ",
-                "maint-sessions ",
-                "rusqlite ",
-                "libsqlite3-sys ",
-                "zstd ",
-                "ruzstd ",
-                "blake3 ",
-                "fastcdc ",
-                "rayon ",
-                "parking_lot ",
-                "regex ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maint-observe(no-default-features)",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-observe",
-                "--no-default-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "maint-remediate ",
-                "maint-sessions ",
-                "rusqlite ",
-                "libsqlite3-sys ",
-                "zstd ",
-                "ruzstd ",
-                "blake3 ",
-                "fastcdc ",
-                "parking_lot ",
-                "regex ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maintd-user(no-default-features)",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maintd-user",
-                "--no-default-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "maint-sessions ",
-                "rusqlite ",
-                "libsqlite3-sys ",
-                "zstd ",
-                "ruzstd ",
-                "blake3 ",
-                "fastcdc ",
-                "parking_lot ",
-                "regex ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maintd-user",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maintd-user",
-                "--features",
-                "mimalloc-alloc",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "maint-sessions ",
-                "rusqlite ",
-                "libsqlite3-sys ",
-                "zstd ",
-                "ruzstd ",
-                "blake3 ",
-                "fastcdc ",
-                "parking_lot ",
-                "regex ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maintd-sys(all-features)",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maintd-sys",
-                "--all-features",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "maint-protocol ",
-                "maint-observe ",
-                "maint-remediate ",
-                "maint-sessions ",
-                "rusqlite ",
-                "rayon ",
-                "zstd ",
-                "ruzstd ",
-                "blake3 ",
-                "parking_lot ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maintd-sys(mimalloc-alloc)",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maintd-sys",
-                "--features",
-                "mimalloc-alloc",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "maint-protocol ",
-                "maint-observe ",
-                "maint-remediate ",
-                "maint-sessions ",
-                "rusqlite ",
-                "rayon ",
-                "zstd ",
-                "ruzstd ",
-                "blake3 ",
-                "regex ",
-                "parking_lot ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maint-ops",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-ops",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "maint-cli ",
-                "maint-dev ",
-                "parking_lot ",
-                "ruzstd ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-        (
-            "maint-cli",
-            &[
-                "tree",
-                "--locked",
-                "-p",
-                "maint-cli",
-                "--features",
-                "mimalloc-alloc",
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ],
-            &[
-                "maint-dev ",
-                "parking_lot ",
-                "ruzstd ",
-                "tempfile ",
-                "chrono ",
-            ],
-        ),
-    ];
-    let mut tree_violations = Vec::new();
-    for (pkg, args, banned) in tree_rules {
-        match hidden_command("cargo")
-            .current_dir(&root)
-            .args(*args)
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                let txt = String::from_utf8_lossy(&out.stdout);
-                for b in *banned {
-                    let needle = b.trim();
-                    if txt
-                        .lines()
-                        .any(|ln| ln.split_whitespace().next() == Some(needle))
-                    {
-                        tree_violations.push(format!("{pkg} leaked forbidden dep `{needle}`"));
-                    }
-                }
-            }
-            Ok(out) => tree_violations.push(format!(
-                "cargo tree {pkg} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
-            Err(err) => tree_violations.push(format!("cargo tree {pkg} error: {err}")),
-        }
-    }
-    checks.push(GitGateCheck {
-        name: "crate-isolation-tree".to_owned(),
-        ok: tree_violations.is_empty(),
-        skipped: false,
-        duration_ms: sw_tree.elapsed().as_millis() as u64,
-        detail: if tree_violations.is_empty() {
-            "maint-core/maint-protocol/maint-observe/maint-remediate/maint-ops/maintd-user/maintd-sys/maint-cli isolation verified"
-                .to_owned()
-        } else {
-            tree_violations.join("; ")
-        },
-    });
-
-    let sw_dup = Instant::now();
-    match hidden_command("cargo")
-        .current_dir(&root)
-        .args([
-            "tree", "-d", "--locked", "--edges", "normal", "--depth", "0", "--prefix", "none",
-            "--format", "{p}",
-        ])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            let mut unexpected = Vec::new();
-            for line in txt.lines() {
-                let Some(pkg) = line.split_whitespace().next() else {
-                    continue;
-                };
-                if pkg != "windows-link" && !unexpected.iter().any(|p| p == pkg) {
-                    unexpected.push(pkg.to_owned());
-                }
-            }
-            checks.push(GitGateCheck {
-                name: "duplicate-crates-audit".to_owned(),
-                ok: unexpected.is_empty(),
-                skipped: false,
-                duration_ms: sw_dup.elapsed().as_millis() as u64,
-                detail: if unexpected.is_empty() {
-                    "no unexpected duplicate crate versions in Cargo.lock".to_owned()
-                } else {
-                    format!("unexpected duplicate crates: {}", unexpected.join(", "))
-                },
-            });
-        }
-        Ok(out) => {
-            checks.push(GitGateCheck {
-                name: "duplicate-crates-audit".to_owned(),
-                ok: false,
-                skipped: false,
-                duration_ms: sw_dup.elapsed().as_millis() as u64,
-                detail: format!(
-                    "cargo tree -d failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-            });
-        }
-        Err(err) => {
-            checks.push(GitGateCheck {
-                name: "duplicate-crates-audit".to_owned(),
-                ok: false,
-                skipped: false,
-                duration_ms: sw_dup.elapsed().as_millis() as u64,
-                detail: format!("cargo tree -d error: {err}"),
-            });
-        }
-    }
+    checks.push(run_crate_isolation_tree(&root));
+    checks.push(run_duplicate_crates_audit(&root));
 
     checks.push(check_advisory_ignore_parity(&root));
     checks.push(check_repo_lf_line_endings(&root));
@@ -2022,6 +1551,636 @@ pub fn check_advisory_ignore_parity(repo_root: &Path) -> GitGateCheck {
 }
 
 #[doc(hidden)]
+/// Single-SSOT transitive `cargo tree` isolation gate across all workspace crates & profiles.
+#[must_use]
+pub fn run_crate_isolation_tree(root: &Path) -> GitGateCheck {
+    let sw_tree = Instant::now();
+    let tree_rules: &[(&str, &[&str], &[&str])] = &[
+        (
+            "maint-primitives",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-primitives",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "windows",
+                "windows-sys",
+                "winreg",
+                "maint-core",
+                "maint-protocol",
+                "maint-data",
+                "maint-governance",
+                "maint-bus",
+                "maint-win32",
+                "rusqlite",
+                "rayon",
+                "regex",
+                "flate2",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-core",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-core",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "windows",
+                "windows-sys",
+                "winreg",
+                "maint-protocol",
+                "maint-data",
+                "maint-governance",
+                "maint-bus",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-data",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-data",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "windows",
+                "windows-sys",
+                "winreg",
+                "maint-win32",
+                "maint-observe",
+                "maint-bus",
+                "maint-remediate",
+                "maint-ops",
+                "rusqlite",
+                "rayon",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-governance-core",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-governance-core",
+                "--no-default-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "windows",
+                "windows-sys",
+                "winreg",
+                "maint-core",
+                "maint-win32",
+                "maint-observe",
+                "maint-bus",
+                "maint-remediate",
+                "maint-ops",
+                "rusqlite",
+                "rayon",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-governance",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-governance",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "windows",
+                "windows-sys",
+                "winreg",
+                "maint-win32",
+                "maint-observe",
+                "maint-bus",
+                "maint-remediate",
+                "maint-ops",
+                "rusqlite",
+                "rayon",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-protocol",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-protocol",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "windows",
+                "windows-sys",
+                "winreg",
+                "maint-win32",
+                "maint-sessions",
+                "maint-observe",
+                "maint-bus",
+                "maint-remediate",
+                "maint-ops",
+                "rusqlite",
+                "rayon",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-sessions",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-sessions",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "windows",
+                "windows-sys",
+                "winreg",
+                "maint-win32",
+                "maint-observe",
+                "maint-bus",
+                "maint-remediate",
+                "maint-ops",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-posix",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-posix",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "windows",
+                "windows-sys",
+                "winreg",
+                "maint-win32",
+                "maint-observe",
+                "maint-bus",
+                "maint-remediate",
+                "maint-ops",
+                "rusqlite",
+                "rayon",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-observe(no-default-features)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-observe",
+                "--no-default-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-bus",
+                "maint-remediate",
+                "maint-sessions",
+                "rusqlite",
+                "libsqlite3-sys",
+                "zstd",
+                "ruzstd",
+                "blake3",
+                "fastcdc",
+                "rayon",
+                "flate2",
+                "zlib-rs",
+                "windows",
+                "parking_lot",
+                "regex",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-bus(no-default-features)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-bus",
+                "--no-default-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-remediate",
+                "maint-ops",
+                "maint-sessions",
+                "rusqlite",
+                "libsqlite3-sys",
+                "zstd",
+                "ruzstd",
+                "blake3",
+                "fastcdc",
+                "rayon",
+                "flate2",
+                "zlib-rs",
+                "windows",
+                "parking_lot",
+                "regex",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-remediate(no-default-features)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-remediate",
+                "--no-default-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-sessions",
+                "rusqlite",
+                "libsqlite3-sys",
+                "zstd",
+                "ruzstd",
+                "blake3",
+                "fastcdc",
+                "rayon",
+                "flate2",
+                "zlib-rs",
+                "windows",
+                "parking_lot",
+                "regex",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maintd-user(no-default-features)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maintd-user",
+                "--no-default-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-sessions",
+                "rusqlite",
+                "libsqlite3-sys",
+                "zstd",
+                "ruzstd",
+                "blake3",
+                "fastcdc",
+                "rayon",
+                "flate2",
+                "zlib-rs",
+                "windows",
+                "parking_lot",
+                "regex",
+                "tempfile",
+                "chrono",
+                "crossbeam-deque",
+            ],
+        ),
+        (
+            "maintd-user(mimalloc-alloc)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maintd-user",
+                "--features",
+                "mimalloc-alloc",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-sessions",
+                "rusqlite",
+                "libsqlite3-sys",
+                "zstd",
+                "ruzstd",
+                "blake3",
+                "fastcdc",
+                "rayon",
+                "flate2",
+                "zlib-rs",
+                "windows",
+                "parking_lot",
+                "regex",
+                "tempfile",
+                "chrono",
+                "crossbeam-deque",
+            ],
+        ),
+        (
+            "maintd-sys(all-features)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maintd-sys",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-protocol",
+                "maint-observe",
+                "maint-remediate",
+                "maint-sessions",
+                "rusqlite",
+                "rayon",
+                "zstd",
+                "ruzstd",
+                "blake3",
+                "flate2",
+                "zlib-rs",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+                "crossbeam-deque",
+            ],
+        ),
+        (
+            "maintd-sys(mimalloc-alloc)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maintd-sys",
+                "--features",
+                "mimalloc-alloc",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-protocol",
+                "maint-observe",
+                "maint-remediate",
+                "maint-sessions",
+                "rusqlite",
+                "rayon",
+                "zstd",
+                "ruzstd",
+                "blake3",
+                "regex",
+                "flate2",
+                "zlib-rs",
+                "parking_lot",
+                "tempfile",
+                "chrono",
+                "crossbeam-deque",
+            ],
+        ),
+        (
+            "maint-ops",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-ops",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-cli",
+                "maint-dev",
+                "parking_lot",
+                "ruzstd",
+                "tempfile",
+                "chrono",
+            ],
+        ),
+        (
+            "maint-cli",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-cli",
+                "--features",
+                "mimalloc-alloc",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &["maint-dev", "parking_lot", "ruzstd", "tempfile", "chrono"],
+        ),
+    ];
+    let mut tree_violations = Vec::new();
+    for (pkg, args, banned) in tree_rules {
+        match hidden_command("cargo")
+            .current_dir(root)
+            .args(*args)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                for needle in *banned {
+                    if txt
+                        .lines()
+                        .any(|ln| ln.split_whitespace().next() == Some(*needle))
+                    {
+                        tree_violations.push(format!("{pkg} leaked forbidden dep `{needle}`"));
+                    }
+                }
+            }
+            Ok(out) => tree_violations.push(format!(
+                "cargo tree {pkg} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(err) => tree_violations.push(format!("cargo tree {pkg} error: {err}")),
+        }
+    }
+    GitGateCheck {
+        name: "crate-isolation-tree".to_owned(),
+        ok: tree_violations.is_empty(),
+        skipped: false,
+        duration_ms: sw_tree.elapsed().as_millis() as u64,
+        detail: if tree_violations.is_empty() {
+            format!(
+                "{} crate isolation profiles verified cleanly",
+                tree_rules.len()
+            )
+        } else {
+            tree_violations.join("; ")
+        },
+    }
+}
+
+/// Audit `Cargo.lock` for unexpected duplicate normal crate versions.
+#[must_use]
+pub fn run_duplicate_crates_audit(root: &Path) -> GitGateCheck {
+    let sw_dup = Instant::now();
+    match hidden_command("cargo")
+        .current_dir(root)
+        .args([
+            "tree", "-d", "--locked", "--edges", "normal", "--depth", "0", "--prefix", "none",
+            "--format", "{p}",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut unexpected = Vec::new();
+            for line in txt.lines() {
+                let Some(pkg) = line.split_whitespace().next() else {
+                    continue;
+                };
+                if pkg != "windows-link" && !unexpected.iter().any(|p| p == pkg) {
+                    unexpected.push(pkg.to_owned());
+                }
+            }
+            GitGateCheck {
+                name: "duplicate-crates-audit".to_owned(),
+                ok: unexpected.is_empty(),
+                skipped: false,
+                duration_ms: sw_dup.elapsed().as_millis() as u64,
+                detail: if unexpected.is_empty() {
+                    "no unexpected duplicate crate versions in Cargo.lock".to_owned()
+                } else {
+                    format!("unexpected duplicate crates: {}", unexpected.join(", "))
+                },
+            }
+        }
+        Ok(out) => GitGateCheck {
+            name: "duplicate-crates-audit".to_owned(),
+            ok: false,
+            skipped: false,
+            duration_ms: sw_dup.elapsed().as_millis() as u64,
+            detail: format!(
+                "cargo tree -d failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        },
+        Err(err) => GitGateCheck {
+            name: "duplicate-crates-audit".to_owned(),
+            ok: false,
+            skipped: false,
+            duration_ms: sw_dup.elapsed().as_millis() as u64,
+            detail: format!("cargo tree -d error: {err}"),
+        },
+    }
+}
+
 pub fn check_repo_lf_line_endings(repo_root: &Path) -> GitGateCheck {
     let sw = Instant::now();
     let mut stack = vec![repo_root.to_path_buf()];

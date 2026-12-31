@@ -2,7 +2,7 @@ id: no-redundant-utf8-before-serde
 language: Rust
 severity: error
 message: "Redundant `std::str::from_utf8(...)?` before `serde_json::from_str`; parse bytes directly in a single pass."
-note: "Use `serde_json::from_slice` / `maint_core::from_json_bytes` instead of validating UTF-8 twice."
+note: "Use `maint_core::from_json_bytes` instead of validating UTF-8 twice."
 files:
   - "crates/core/maint-primitives/src/**/*.rs"
   - "crates/core/maint-data-core/src/**/*.rs"

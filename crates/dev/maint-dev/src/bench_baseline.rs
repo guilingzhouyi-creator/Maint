@@ -242,25 +242,6 @@ fn median(values: &[f64]) -> f64 {
     maint_core::math::quantile(values, 0.5).unwrap_or(0.0)
 }
 
-pub fn measure_cmd_median_ms(
-    exe: &Path,
-    args: &[&str],
-    stdin_payload: Option<&str>,
-    allowed_exits: &[i32],
-    runs: usize,
-    before_each: Option<&dyn Fn()>,
-) -> anyhow::Result<f64> {
-    measure_cmd_median_ms_with_env(
-        exe,
-        args,
-        stdin_payload,
-        allowed_exits,
-        runs,
-        before_each,
-        &[],
-    )
-}
-
 pub fn measure_cmd_median_ms_with_env(
     exe: &Path,
     args: &[&str],
@@ -343,7 +324,6 @@ pub struct BenchRecord<'a> {
     pub min_delta: f64,
     pub p95: Option<f64>,
     pub mad: Option<f64>,
-    pub ref_mad: Option<f64>,
     pub iqr: Option<f64>,
     pub cv_pct: Option<f64>,
     pub samples: Option<usize>,
@@ -441,7 +421,7 @@ impl BenchAccumulator {
         // prevents tiny sub-5us metrics or noisy shared CI runners from false-warning
         // when `explicit_warn` sits inside the absolute noise floor or MAD band.
         // Hard `max_sla` is NEVER bypassed by this guard.
-        let eff_mad = rec.mad.unwrap_or(0.0).max(rec.ref_mad.unwrap_or(0.0));
+        let eff_mad = rec.mad.unwrap_or(0.0);
         let warn_mad_ok = eff_mad <= 0.0 || abs_delta > eff_mad * self.mad_multiplier_warn;
         let drift_mad_ok = eff_mad <= 0.0 || abs_delta > eff_mad * self.mad_multiplier_drift;
         let warn_exceeds_noise = rec.base_val <= 0.0
@@ -920,6 +900,11 @@ pub fn check_baseline_contract(
 
         let tol_checks = [
             (
+                "microDriftPct",
+                prev.tolerance.micro_drift_pct,
+                cur.tolerance.micro_drift_pct,
+            ),
+            (
                 "microRegressionPct",
                 prev.tolerance.micro_regression_pct,
                 cur.tolerance.micro_regression_pct,
@@ -930,6 +915,11 @@ pub fn check_baseline_contract(
                 cur.tolerance.micro_min_delta_us,
             ),
             (
+                "cliDriftPct",
+                prev.tolerance.cli_drift_pct,
+                cur.tolerance.cli_drift_pct,
+            ),
+            (
                 "cliRegressionPct",
                 prev.tolerance.cli_regression_pct,
                 cur.tolerance.cli_regression_pct,
@@ -938,6 +928,11 @@ pub fn check_baseline_contract(
                 "cliMinDeltaMs",
                 prev.tolerance.cli_min_delta_ms,
                 cur.tolerance.cli_min_delta_ms,
+            ),
+            (
+                "binaryDriftPct",
+                prev.tolerance.binary_drift_pct,
+                cur.tolerance.binary_drift_pct,
             ),
             (
                 "binaryRegressionPct",
@@ -981,6 +976,19 @@ pub fn check_baseline_contract(
                     ));
                     continue;
                 };
+                if let (Some(old_base), Some(new_base)) = (
+                    prev_val.get(lk.base_key).and_then(Value::as_f64),
+                    cur_val.get(lk.base_key).and_then(Value::as_f64),
+                ) {
+                    if new_base > old_base + 1e-9 {
+                        violations.push(format!(
+                            "{}.{}.{}: baseline inflated ({old_base} -> {new_base}) vs `{ref_name}`",
+                            lk.name, metric, lk.base_key
+                        ));
+                    } else if new_base + 1e-9 < old_base {
+                        tightened_count += 1;
+                    }
+                }
                 if let (Some(old_max), Some(new_max)) = (
                     prev_val.get(lk.max_key).and_then(Value::as_f64),
                     cur_val.get(lk.max_key).and_then(Value::as_f64),

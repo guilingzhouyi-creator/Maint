@@ -49,17 +49,21 @@ jobs:
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # Overlay trusted base `.ast-grep/` and `sgconfig.yml` onto PR workspace copy before scanning.
+          # Overlay trusted base `.ast-grep/`, `sgconfig.yml`, `clippy.toml`, and `deny.toml` onto PR workspace copy before scanning.
           if [ -d trusted-base/.ast-grep ] && [ -f trusted-base/sgconfig.yml ]; then
             rm -rf pr-head/.ast-grep
             cp -R trusted-base/.ast-grep pr-head/.ast-grep
             cp trusted-base/sgconfig.yml pr-head/sgconfig.yml
           fi
+          for gate_cfg in clippy.toml deny.toml; do
+            if [ -f "trusted-base/$gate_cfg" ]; then
+              cp "trusted-base/$gate_cfg" "pr-head/$gate_cfg"
+            fi
+          done
 
-          # Build trusted base `maint-dev` on Windows (depends on `maint-win32`), then run `review` and standalone `compat gate` inside `pr-head`.
+          # Build trusted base `maint-dev` on Windows (depends on `maint-win32`), then run `review` (which enforces AG001–AG004), `compat gate`, and baseline anti-relaxation lock inside `pr-head`.
           cd trusted-base
           cargo build --locked -p maint-dev --bin maint-dev
           TRUSTED_BIN="$PWD/target/debug/maint-dev.exe"
@@ -67,23 +71,4 @@ jobs:
           cd ../pr-head
           "$TRUSTED_BIN" --home "$RUNNER_TEMP/maint_home" review --base "$BASE_SHA"
           "$TRUSTED_BIN" --home "$RUNNER_TEMP/maint_home" compat gate --format json
-          # Fail closed if PR removes symbolic inputs/assertions or adds undocumented #[kani::stub] in formal proofs.
-          FORMAL_DIFF_PATH="$RUNNER_TEMP/formal.diff"
-          export FORMAL_DIFF_PATH
-          git diff -U3 "$BASE_SHA".."$HEAD_SHA" -- crates/dev/maint-formal-proofs/ > "$FORMAL_DIFF_PATH" || true
-          PY_BIN="$(command -v python3 || command -v python)"
-          "$PY_BIN" - <<'PY'
-          import os, pathlib, sys
-          diff = pathlib.Path(os.environ['FORMAL_DIFF_PATH']).read_text(encoding='utf-8', errors='replace')
-          rem_any = sum(1 for l in diff.splitlines() if l.startswith('-') and not l.startswith('---') and 'kani::any' in l)
-          add_any = sum(1 for l in diff.splitlines() if l.startswith('+') and not l.startswith('+++') and 'kani::any' in l)
-          rem_assert = sum(1 for l in diff.splitlines() if l.startswith('-') and not l.startswith('---') and ('assert!(' in l or 'assert_eq!(' in l))
-          add_assert = sum(1 for l in diff.splitlines() if l.startswith('+') and not l.startswith('+++') and ('assert!(' in l or 'assert_eq!(' in l))
-          print(f'formal diff delta: kani::any (-{rem_any}/+{add_any}), asserts (-{rem_assert}/+{add_assert})')
-          if rem_any > add_any:
-              print('ERROR: net reduction in symbolic kani::any() inputs in formal proof diff', file=sys.stderr)
-              sys.exit(1)
-          if rem_assert > add_assert:
-              print('ERROR: net reduction in assertions in formal proof diff', file=sys.stderr)
-              sys.exit(1)
-          PY
+          "$TRUSTED_BIN" --home "$RUNNER_TEMP/maint_home" bench --check-baseline --base "$BASE_SHA" --format json

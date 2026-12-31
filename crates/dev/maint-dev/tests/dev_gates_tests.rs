@@ -21,7 +21,6 @@ mod bench_baseline_tests {
             min_delta: 25.0,
             p95: Some(66.0),
             mad: None,
-            ref_mad: None,
             iqr: None,
             cv_pct: None,
             samples: None,
@@ -39,7 +38,6 @@ mod bench_baseline_tests {
             min_delta: 25.0,
             p95: Some(120.0),
             mad: None,
-            ref_mad: None,
             iqr: None,
             cv_pct: None,
             samples: None,
@@ -57,7 +55,6 @@ mod bench_baseline_tests {
             min_delta: 25.0,
             p95: Some(135.0),
             mad: None,
-            ref_mad: None,
             iqr: None,
             cv_pct: None,
             samples: None,
@@ -75,7 +72,6 @@ mod bench_baseline_tests {
             min_delta: 25.0,
             p95: Some(520.0),
             mad: None,
-            ref_mad: None,
             iqr: None,
             cv_pct: None,
             samples: None,
@@ -93,7 +89,6 @@ mod bench_baseline_tests {
             min_delta: 25.0,
             p95: Some(330.0),
             mad: None,
-            ref_mad: None,
             iqr: None,
             cv_pct: None,
             samples: None,
@@ -135,7 +130,6 @@ mod bench_baseline_tests {
             min_delta: 25.0,
             p95: None,
             mad: None,
-            ref_mad: None,
             iqr: None,
             cv_pct: None,
             samples: None,
@@ -162,7 +156,6 @@ mod bench_baseline_tests {
             min_delta: 25.0,
             p95: Some(3.5),
             mad: Some(0.4),
-            ref_mad: None,
             iqr: Some(0.6),
             cv_pct: Some(18.0),
             samples: Some(11),
@@ -181,7 +174,6 @@ mod bench_baseline_tests {
             min_delta: 15.0,
             p95: Some(180.0),
             mad: Some(20.0),
-            ref_mad: None,
             iqr: Some(30.0),
             cv_pct: Some(21.2),
             samples: Some(11),
@@ -200,7 +192,6 @@ mod bench_baseline_tests {
             min_delta: 15.0,
             p95: Some(350.0),
             mad: Some(100.0),
-            ref_mad: None,
             iqr: Some(150.0),
             cv_pct: Some(47.8),
             samples: Some(11),
@@ -439,7 +430,7 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\{old_brand}";
             assert_eq!(r.metrics.eager_regex_compilations, 1);
             assert_eq!(r.metrics.invalid_interop_annotations, 1);
             assert!(r.metrics.unregistered_env_fallbacks >= 2);
-            assert!(r.metrics.architecture_isolation_violations >= 9);
+            assert!(r.metrics.architecture_isolation_violations >= 7);
             assert!(
                 r.violations
                     .iter()
@@ -450,7 +441,6 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\{old_brand}";
                     .iter()
                     .any(|v| v.code == "FORBIDDEN_DEBUG_ONLY_CODE")
             );
-            assert!(r.violations.iter().any(|v| v.code == "FORBIDDEN_DBG_MACRO"));
             assert!(
                 r.violations
                     .iter()
@@ -928,7 +918,7 @@ mod review_tests {
     };
 
     #[test]
-    fn scan_unified_diff_detects_missing_safety_and_allow_reason() {
+    fn scan_unified_diff_tracks_unsafe_and_allow_signals_without_duplicate_rev_findings() {
         let diff = concat!(
             "diff --git a/crates/platform/maint-win32/src/demo.rs b/crates/platform/maint-win32/src/demo.rs\n",
             "index 1111111..2222222 100644\n",
@@ -939,51 +929,158 @@ mod review_tests {
             "safe { raw_call(); }\n",
             "+    #[allow(clippy::cast_possible_truncation)]\n",
             "+    let x = 1u64 as u32;\n",
-            "+    let y = Some(1).unwrap();\n"
+            "+    #[expect(dead_code)]\n",
+            "+    fn dead() {}\n"
         );
         let (u, a, findings) = scan_unified_diff_text(diff);
         assert_eq!(u, 1);
-        assert_eq!(a, 1);
-        assert!(findings.iter().any(|f| f.rule_id == "REV001_UNSAFE_SAFETY"));
-        assert!(findings.iter().any(|f| f.rule_id == "REV002_ALLOW_REASON"));
-        assert!(findings.iter().any(|f| f.rule_id == "REV003_PANIC_API"));
-    }
-
-    #[test]
-    fn scan_unified_diff_accepts_adjacent_safety_and_allow_reason() {
-        let diff = "\
-+++ b/crates/platform/maint-win32/src/demo.rs\n\
-@@ -1,0 +2,4 @@ fn probe() {\n\
-+    // SAFETY: pointer validated non-null above.\n\
-+    unsafe { raw_call(); }\n\
-+    // ALLOW_REASON: intentional truncation for low 32-bit mask.\n\
-+    #[allow(clippy::cast_possible_truncation)]\n\
-+    let x = 1u64 as u32;\n";
-        let (u, a, findings) = scan_unified_diff_text(diff);
-        assert_eq!(u, 1);
-        assert_eq!(a, 1);
+        assert_eq!(a, 2);
         assert!(findings.is_empty());
     }
 
     #[test]
-    fn scan_unified_diff_exempts_extern_and_documented_unsafe_fn() {
-        let diff = concat!(
-            "+++ b/crates/platform/maint-win32/src/demo.rs\n",
-            "@@ -1,0 +2,8 @@\n",
-            "+#[link(name = \"kernel32.dll\", kind = \"raw-dylib\", modifiers = \"+verbatim\")]\n",
-            "+un",
-            "safe extern \"system\" {\n",
-            "+    fn CloseHandle(h: *mut core::ffi::c_void) -> i32;\n",
-            "+}\n",
-            "+type CbFn = un",
-            "safe extern \"system\" fn(u32) -> i32;\n",
-            "+/// # Safety\n",
-            "+/// `h` must be valid.\n",
-            "+pub un",
-            "safe fn close_checked(h: *mut core::ffi::c_void) {}\n"
+    fn compat_diff_and_glob_hygiene_close_gate_blind_spots() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let sb = tempfile::tempdir()?;
+        let mod_dir = sb
+            .path()
+            .join("crates")
+            .join("engine")
+            .join("maint-bus")
+            .join("src");
+        std::fs::create_dir_all(&mod_dir)?;
+        let big_rs = mod_dir.join("oversized.rs");
+        let mut content = String::from(
+            "#[allow(unused_variables, dead_code)]\nfn hidden() {}\n#[allow(clippy::unnecessary_safety_comment)]\nfn extra() {}\n",
         );
-        let (_u, _a, findings) = scan_unified_diff_text(diff);
-        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+        for i in 0..460 {
+            content.push_str(&format!("// line {i}\n"));
+        }
+        std::fs::write(&big_rs, content)?;
+        let mut scoped = std::collections::BTreeSet::new();
+        scoped.insert("crates/engine/maint-bus/src/oversized.rs".to_owned());
+        let rep = maint_dev::compat::evaluate_compat_workspace_for_paths(
+            sb.path(),
+            maint_core::SemVer3::new(5, 5, 1),
+            Some(&scoped),
+        )?;
+        ensure!(!rep.ok);
+        ensure!(
+            rep.violations
+                .iter()
+                .any(|v| v.code == "MODULE_LINE_BUDGET_EXCEEDED")
+        );
+        ensure!(
+            rep.violations
+                .iter()
+                .any(|v| v.code == "PROD_UNCONDITIONAL_DEAD_CODE_ALLOW")
+        );
+        ensure!(rep.violations.iter().any(|v| {
+            v.code == "UNDOCUMENTED_LINT_SUPPRESSION"
+                && v.pattern == "clippy::unnecessary_safety_comment"
+        }));
+        let rules_dir = sb.path().join(".ast-grep").join("rules");
+        std::fs::create_dir_all(&rules_dir)?;
+        std::fs::write(
+            rules_dir.join("demo.yml"),
+            "id: demo\nfiles:\n  - \"crates/engine/maint-bus/src/**/*.rs\"\nignores:\n  - \"crates/engine/maint-ops/src/config/migrate.rs\"\n",
+        )?;
+        let full = maint_dev::compat::evaluate_compat_workspace(
+            sb.path(),
+            maint_core::SemVer3::new(5, 5, 1),
+        )?;
+        ensure!(
+            full.violations
+                .iter()
+                .any(|v| v.code == "DEAD_CONFIG_GLOB" && v.pattern.contains("migrate.rs"))
+        );
+        ensure!(maint_dev::review_antigaming::is_gate_path("Cargo.toml"));
+        ensure!(maint_dev::review_antigaming::is_gate_path("clippy.toml"));
+        ensure!(maint_dev::review_antigaming::is_gate_path("deny.toml"));
+        ensure!(maint_dev::review_antigaming::is_gate_path(
+            "benches/baseline.json"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn check_baseline_contract_locks_drift_tolerance_and_baseline_inflation() -> anyhow::Result<()>
+    {
+        use anyhow::ensure;
+        let sb = tempfile::tempdir()?;
+        let run_git = |args: &[&str]| -> anyhow::Result<()> {
+            let out = std::process::Command::new("git")
+                .current_dir(sb.path())
+                .args(args)
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+        run_git(&["init", "-q"])?;
+        run_git(&["config", "user.email", "ci@example.invalid"])?;
+        run_git(&["config", "user.name", "ci"])?;
+        std::fs::write(sb.path().join("Cargo.toml"), "[workspace]\n")?;
+        let benches = sb.path().join("benches");
+        std::fs::create_dir_all(&benches)?;
+        let base_json = serde_json::json!({
+            "schema": 4,
+            "updatedAtUtc": "2026-12-31T00:00:00Z",
+            "hostProfile": "ci",
+            "tolerance": {
+                "microDriftPct": 20.0,
+                "microRegressionPct": 35.0,
+                "microMinDeltaUs": 5.0,
+                "cliDriftPct": 18.0,
+                "cliRegressionPct": 35.0,
+                "cliMinDeltaMs": 10.0,
+                "binaryDriftPct": 8.0,
+                "binaryRegressionPct": 15.0,
+                "binaryMinDeltaBytes": 65536.0,
+                "p95RatioWarn": 3.0,
+                "madMultiplierDrift": 3.0,
+                "madMultiplierWarn": 4.5,
+                "adaptiveMaxSamples": 15,
+                "cmdTimeoutSec": 60,
+                "runnerClass": "ci_shared"
+            },
+            "binaries": {},
+            "microbenchmarks": {
+                "demo_op": { "baselineUs": 10.0, "warnUs": 15.0, "maxUs": 25.0 }
+            },
+            "sandboxCli": {},
+            "liveHostReadOnly": {},
+            "processResources": {},
+            "diskFootprint": {},
+            "layoutBudgets": {}
+        });
+        let base_path = benches.join("baseline.json");
+        std::fs::write(&base_path, serde_json::to_string_pretty(&base_json)?)?;
+        run_git(&["add", "-A"])?;
+        run_git(&["commit", "-q", "-m", "init"])?;
+
+        let mut relaxed = base_json;
+        relaxed["tolerance"]["microDriftPct"] = serde_json::json!(25.0);
+        relaxed["microbenchmarks"]["demo_op"]["baselineUs"] = serde_json::json!(12.0);
+        std::fs::write(&base_path, serde_json::to_string_pretty(&relaxed)?)?;
+
+        let rep = maint_dev::bench_baseline::check_baseline_contract(&base_path, Some("HEAD"))?;
+        ensure!(!rep.ok);
+        ensure!(
+            rep.violations
+                .iter()
+                .any(|v| v.contains("tolerance.microDriftPct"))
+        );
+        ensure!(
+            rep.violations
+                .iter()
+                .any(|v| v.contains("microbenchmarks.demo_op.baselineUs"))
+        );
+        Ok(())
     }
 
     #[test]

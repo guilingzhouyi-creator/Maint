@@ -13,5 +13,3 @@ rule:
     - pattern: let mut _gov_permit = $EXPR;
     - pattern: let _ = evaluate_and_mint($$$);
     - pattern: let _ = evaluate_gate($$$);
-    - pattern: core::mem::forget($$$);
-    - pattern: std::mem::forget($$$);

@@ -21,8 +21,6 @@ files:
   - "crates/apps/maint-cli/src/**/*.rs"
   - "crates/apps/maintd-user/src/**/*.rs"
   - "crates/apps/maintd-sys/src/**/*.rs"
-ignores:
-  - "crates/engine/maint-ops/src/config/migrate.rs"
 rule:
   any:
     - kind: string_literal

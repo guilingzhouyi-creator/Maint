@@ -86,9 +86,6 @@ pub fn query_power_transition() -> PowerTransitionMeta {
 
 /// # Safety
 /// Registered with `SetConsoleCtrlHandler`; only accesses lock-free atomics and signals the initialized shutdown event.
-// ALLOW_REASON: satisfy base-branch REV001_UNSAFE_SAFETY diff check for relocated Win32 ABI callback.
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: ABI-pinned Win32 callback (`SetConsoleCtrlHandler`).
 unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
     STOP_FLAG.store(true, Ordering::SeqCst);
     if let Some(ev) = SHUTDOWN_EVENT.get() {
@@ -99,9 +96,6 @@ unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
 
 /// # Safety
 /// Win32 window procedure callback invoked by the message pump on the owning thread; delegates unmatched messages to `DefWindowProcW`.
-// ALLOW_REASON: satisfy base-branch REV001_UNSAFE_SAFETY diff check for relocated Win32 ABI callback.
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: ABI-pinned Win32 window proc callback.
 unsafe extern "system" fn lifecycle_wnd_proc(
     hwnd: HWND,
     msg: u32,

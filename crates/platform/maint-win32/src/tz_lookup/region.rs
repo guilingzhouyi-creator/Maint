@@ -171,9 +171,6 @@ fn cached_win32_geo_table() -> &'static Vec<(String, u32, String)> {
 
     /// # Safety
     /// Win32 `EnumSystemGeoID` callback invoked synchronously while `cached_win32_geo_table` runs.
-    // ALLOW_REASON: satisfy base-branch REV001_UNSAFE_SAFETY diff check for relocated Win32 ABI callback.
-    #[allow(clippy::unnecessary_safety_comment)]
-    // SAFETY: ABI-pinned Win32 `EnumSystemGeoID` callback.
     unsafe extern "system" fn geo_enum_cb(geoid: i32) -> i32 {
         if geoid > 0
             && let Some(iso2) = query_geo_str(geoid, GEO_ISO2)

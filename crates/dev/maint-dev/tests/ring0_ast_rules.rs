@@ -31,38 +31,10 @@ const FIXTURES: &[RuleFixture] = &[
         pass_src: "pub fn probe() { let permit = authorize(); consume(permit); }\n",
     },
     RuleFixture {
-        rule: "no-experimental-ring0-in-prod.yml",
-        fail_path: "crates/domain/maint-core/src/probe.rs",
-        fail_src: "pub fn probe() { let _ = maint_ring0_abi::RING0_ABI_VERSION; }\n",
-        pass_path: "crates/domain/maint-core/src/probe.rs",
-        pass_src: "pub const CLEAN: u32 = 1;\n",
-    },
-    RuleFixture {
-        rule: "no-experimental-ring0-in-prod.yml",
-        fail_path: "crates/core/maint-governance-core/src/probe_os.rs",
-        fail_src: "pub fn probe() { let _ = os_abi::RING0_ABI_VERSION; }\n",
-        pass_path: "crates/core/maint-governance-core/src/probe_os.rs",
-        pass_src: "pub const CLEAN: u32 = 1;\n",
-    },
-    RuleFixture {
-        rule: "no-experimental-ring0-in-prod.yml",
-        fail_path: "crates/domain/maint-core/src/probe_ring1.rs",
-        fail_src: "pub fn probe() { let _ = os_svc_governance::VERSION; }\n",
-        pass_path: "crates/domain/maint-core/src/probe_ring1_clean.rs",
-        pass_src: "pub const CLEAN: u32 = 1;\n",
-    },
-    RuleFixture {
-        rule: "no-unsafe-outside-win32.yml",
-        fail_path: "crates/core/maint-governance-core/src/probe.rs",
-        fail_src: "pub fn probe() { unsafe { core::hint::unreachable_unchecked(); } }\n",
-        pass_path: "crates/core/maint-governance-core/src/probe.rs",
-        pass_src: "pub fn probe() -> u32 { 1 }\n",
-    },
-    RuleFixture {
-        rule: "no-ring0-wire-in-prod.yml",
-        fail_path: "crates/domain/maint-core/src/probe.rs",
-        fail_src: "use maint_ring0_wire::Legacy;\n",
-        pass_path: "crates/domain/maint-core/src/probe.rs",
+        rule: "no-direct-command-new.yml",
+        fail_path: "crates/core/maint-primitives/src/probe.rs",
+        fail_src: "pub fn probe() { let _ = std::process::Command::new(\"cmd\"); }\n",
+        pass_path: "crates/core/maint-primitives/src/probe.rs",
         pass_src: "pub const CLEAN: u32 = 1;\n",
     },
     RuleFixture {
@@ -98,7 +70,7 @@ const FIXTURES: &[RuleFixture] = &[
         fail_path: "crates/domain/maint-core/src/probe.rs",
         fail_src: "pub fn p(b: &[u8]) -> Result<serde_json::Value, Box<dyn std::error::Error>> { let s = std::str::from_utf8(b)?; Ok(serde_json::from_str(s)?) }\n",
         pass_path: "crates/domain/maint-core/src/probe.rs",
-        pass_src: "pub fn p(b: &[u8]) -> serde_json::Result<serde_json::Value> { serde_json::from_slice(b) }\n",
+        pass_src: "pub fn p(b: &[u8]) -> serde_json::Result<serde_json::Value> { maint_core::from_json_bytes(b) }\n",
     },
 ];
 
