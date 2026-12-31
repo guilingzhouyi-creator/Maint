@@ -3,10 +3,13 @@ use super::DispatchErr;
 use maint_core::{ExecutionContext, StreamFrameKind};
 use serde_json::Value;
 
+pub(super) fn chunk(req: &maint_protocol::mcp_contract::project_cache::Request<'_>) -> usize {
+    req.chunk_size.unwrap_or(32)
+}
 pub(super) fn emit(
     exec: &mut ExecutionContext<'_>,
     page: &Value,
-    size: usize,
+    size: Option<usize>,
 ) -> Result<(), DispatchErr> {
     if !exec.has_sink() {
         return Ok(());
@@ -34,11 +37,18 @@ pub(super) fn emit(
         }
     }
     exec.emit_value(StreamFrameKind::Meta, &header)?;
-    for (i, chunk) in rows.chunks(size).enumerate() {
+    for (i, chunk) in rows.chunks(size.unwrap_or(1)).enumerate() {
         exec.check_cancelled("inventory")?;
+        let Some(size) = size else {
+            // The original unchunked MCP contract emits one bare item per frame.
+            exec.emit_value(StreamFrameKind::Item, &chunk[0])?;
+            continue;
+        };
         let mut body = Value::Object(Default::default());
         body["kind"] = "rows".into();
-        body["rootIndex"] = page["rootIndex"].clone();
+        if let Some(root) = page.get("rootIndex") {
+            body["rootIndex"] = root.clone();
+        }
         body["offset"] = (i * size).into();
         body["items"] = Value::Array(chunk.to_vec());
         exec.emit_value(StreamFrameKind::Item, &body)?;
@@ -48,6 +58,16 @@ pub(super) fn emit(
     for k in [
         "rootIndex",
         "eligibleCount",
+        "matchedProjects",
+        "scanMicros",
+        "complete",
+        "skipped",
+        "entriesVisited",
+        "directoriesRead",
+        "budgetBytes",
+        "elapsedMicros",
+        "source",
+        "digest",
         "changeCount",
         "rowCount",
         "nextCursor",
@@ -59,6 +79,7 @@ pub(super) fn emit(
             body[k] = v.clone();
         }
     }
+    body["emitted"] = rows.len().into();
     exec.emit_value(StreamFrameKind::Summary, &body)?;
     Ok(())
 }

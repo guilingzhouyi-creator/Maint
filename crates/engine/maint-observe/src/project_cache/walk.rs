@@ -218,28 +218,40 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         self.sample(&root_meta, now, rule, &mut total)?;
         let mut evidence = 0;
         // Keep one iterator per depth instead of one owned path per pending file.
-        let mut stack = vec![self.open(dir)?];
+        let stream = self.open(dir)?;
+        // A missing sentinel can reject a wide tree before touching its leaves.
+        // Register the watch first. Positive evidence still requires exact names
+        // and regular files in the enumeration below (including on Windows).
+        if verify
+            && rule.evidence_files.iter().any(|file| {
+                fs::symlink_metadata(dir.join(file))
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+        {
+            self.skipped.missing_evidence += 1;
+            return None;
+        }
+        let fs = platform_ports().fs_volume;
+        let mut stack = vec![stream];
         while let Some(stream) = stack.last_mut() {
             let Some(next) = stream.next() else {
                 stack.pop();
                 continue;
             };
             let entry = self.entry(next)?;
-            let name = entry.file_name();
-            if rule
-                .protect_if_present
-                .iter()
-                .any(|s| name.eq_ignore_ascii_case(std::ffi::OsStr::new(s)))
-            {
+            let need_evidence = verify && stack.len() == 1 && evidence < rule.evidence_files.len();
+            let name =
+                (need_evidence || !rule.protect_if_present.is_empty()).then(|| entry.file_name());
+            if name.as_ref().is_some_and(|n| {
+                rule.protect_if_present
+                    .iter()
+                    .any(|s| n.eq_ignore_ascii_case(std::ffi::OsStr::new(s)))
+            }) {
                 self.skipped.guarded += 1;
                 return None;
             }
             let meta = entry.metadata().ok().or_else(|| self.incomplete())?;
-            let entry_path = entry.path();
-            if platform_ports()
-                .fs_volume
-                .path_metadata_is_link(&entry_path, &meta)
-            {
+            if fs.entry_is_link(&entry, &meta) {
                 self.skipped.links += 1;
                 return None;
             }
@@ -248,16 +260,19 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 if stack.len() > MAX_UNIT_DEPTH {
                     return self.incomplete();
                 }
-                stack.push(self.open(&entry_path)?);
+                stack.push(self.open(&entry.path())?);
             } else if meta.is_file() {
-                if stack.len() == 1
-                    && verify
-                    && rule.evidence_files.iter().any(|s| name == s.as_str())
+                if rule.max_file_bytes.is_some_and(|max| meta.len() > max) {
+                    self.skipped.oversized += 1;
+                    return None;
+                }
+                if need_evidence
+                    && name.is_some_and(|n| rule.evidence_files.iter().any(|s| n == s.as_str()))
                 {
                     evidence += 1;
                 }
                 if self.check_links {
-                    self.account(&entry_path, &meta, &mut links, &mut total)?;
+                    self.account(&entry, &meta, &mut links, &mut total)?;
                 } else {
                     self.check_watch_alias(&meta);
                 }
@@ -278,7 +293,12 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             self.skipped.shared += 1;
             return None;
         }
-        if total.bytes == 0 || total.unique.unwrap_or(total.bytes) < rule.min_bytes {
+        if rule
+            .min_files
+            .is_some_and(|min| total.files < u64::from(min))
+            || total.bytes == 0
+            || total.unique.unwrap_or(total.bytes) < rule.min_bytes
+        {
             self.skipped.below_minimum += 1;
             return None;
         }

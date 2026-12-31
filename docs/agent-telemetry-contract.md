@@ -445,6 +445,49 @@ Set `git_probe.executable` to a trusted absolute Git executable outside the scan
 - Windows Governor forecasts watched data growth (`>= 12 GiB/day`, 12h window) and scopes recovery to the safe cache zone. Worktree removal requires explicit approval and rechecks base (`autogc.git_gc.base_ref`, `git_probe.base_ref`, or unique remote `HEAD`), bidirectional binding, branch and commit before Git status checks.
 - Run `python benches/support/git_inventory.py <maint-binary>` for the shared-tip benchmark.
 
+### Filtered inventories and short-lived agents
+
+Use the Standard or Full profile. Add this fragment to a policy with an approved `code_roots` list. Merge rules by ID before replacing an array.
+Preview edits with `maint config patch --dry-run` or an authorized `maint_control_plane` call to `config.patch` with `dryRun=true`. Review the diff before approval.
+Inspection is read-only. Finding a candidate grants no permission to remove a directory or branch.
+
+```json
+{
+  "project_cache_probe": {
+    "rules": [{
+      "id": "objects", "markers": ["project.info"], "artifact_dir": "build",
+      "evidence_files": ["cache.tag"], "protect_if_present": ["keep.lock"],
+      "idle_days": 14, "min_files": 100, "max_file_bytes": 8388608
+    }]
+  },
+  "resource_gc": {"snapshot_slots": 2, "snapshot_ttl_secs": 15, "snapshot_budget_kib": 4096}
+}
+```
+
+```sh
+maint config validate
+maint inventory caches --describe
+maint inventory caches --rules objects --columnar --limit 50 --chunk-size 16 --stream
+maint inventory git --root-index 0 --include-caches
+```
+
+```json
+{"name":"maint_observe","arguments":{"action":"inspect","target":"project_caches","cacheMode":"rules"}}
+```
+
+```json
+{"name":"maint_observe","arguments":{"action":"inspect","target":"project_caches","cacheMode":"stateless","ruleIds":["objects"],"columnar":true,"limit":50,"chunkSize":16}}
+```
+
+- Rule discovery reads policy without scanning roots. Use distinct exact IDs in `ruleIds` or comma-separated `--rules`. Unselected output trees stay excluded.
+- `min_files` counts regular files in a unit, including any evidence inside it. One file larger than `max_file_bytes` disqualifies that unit. Both bounds are optional and positive.
+- CLI cache pages use `stateless`. Repeat the selection and pass `nextCursor` as `--cursor` or `pageCursor` with the same mode. Every page rescans the root and checks the ranked window digest.
+  Restart on a stale cursor. Check `complete` and `windowTruncated` before assuming full coverage. A digest does not prove file contents or authorize a write.
+- For repeated reads in one MCP process, choose `fresh` or `reuse`. Use the same rule selection and omit the mode on retained page reads.
+  Each home can lower retention to 1–8 slots and 1–60 seconds. Its byte budget and the shared eight-slot ceiling can evict pages earlier. Stateless pages support no deltas.
+- Read `maint.stream.v1` NDJSON payloads or MCP progress metadata in order. Expect `meta`, zero or more `rows` blocks and `summary` with `emitted` and any continuation.
+  For these calls the default block holds 32 rows. Async clients can replay recent frames. Use the final structured page after a gap and avoid counting rows twice.
+
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 
 - **SSOT Parity**: `CONSTRAINT_SPECS` (`crates/engine/maint-observe/src/audit/rules.rs`) stays 1:1 with `GovernanceMatrix::default_baseline()` (`ssot_drift`; sparse overrides in `catalog-overrides.local.json`), using `AccessTier` (`read_only`, `reversible_local`, `elevated_system`, `elevated_batch`) and `Severity` (`info`, `low`, `medium`, `high`, `critical`).

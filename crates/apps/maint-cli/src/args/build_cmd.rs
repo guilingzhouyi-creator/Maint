@@ -28,6 +28,7 @@ pub(super) fn build_cmd(
             without_statistics: a.flag("without-statistics"),
         }),
         ("capabilities", None) => Ok(Cmd::Capabilities),
+        ("inventory", Some(sub)) => super::inventory::parse(sub, a),
         ("schema", None) => Ok(Cmd::Schema {
             command: a.opt_pos(0),
         }),

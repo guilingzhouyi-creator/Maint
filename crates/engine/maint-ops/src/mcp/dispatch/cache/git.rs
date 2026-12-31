@@ -145,6 +145,6 @@ pub(super) fn run(
     }
     page["items"] = Value::Array(rows);
     page["elapsedMicros"] = (started.elapsed().as_micros() as u64).into();
-    super::blocks::emit(exec, &page, req.chunk_size.unwrap_or(32))?;
+    super::blocks::emit(exec, &page, Some(super::blocks::chunk(req)))?;
     Ok(page)
 }

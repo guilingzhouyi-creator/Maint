@@ -416,6 +416,49 @@ Standard 和 Full 可调用只读的 `maint_observe`。先将可信本地目录�
 - Windows Governor 基于受监控数据卷移动平均预测增长（默认日增 `>= 12 GiB`、12 小时窗口）且仅调度安全缓存区回收；工作树移除须明确批准，并在 Git 状态检查前验证基准（`autogc.git_gc.base_ref`、`git_probe.base_ref` 或唯一远端符号 `HEAD`）、双向指针绑定、分支与提交。
 - 可运行 `python benches/support/git_inventory.py <maint-binary>` 复测共享提交场景。
 
+### 规则筛选与短生命周期 Agent
+
+使用 Standard 或 Full 权限档。将下列片段合入已设置 `code_roots` 的策略。替换规则数组前，先按 ID 合并已有规则。
+可用 `maint config patch --dry-run` 或已授权的 `maint_control_plane` 调用 `config.patch` 并设置 `dryRun=true`，检查差异后再审批。
+探测只读，命中规则不会授予目录或分支删除权限。
+
+```json
+{
+  "project_cache_probe": {
+    "rules": [{
+      "id": "objects", "markers": ["project.info"], "artifact_dir": "build",
+      "evidence_files": ["cache.tag"], "protect_if_present": ["keep.lock"],
+      "idle_days": 14, "min_files": 100, "max_file_bytes": 8388608
+    }]
+  },
+  "resource_gc": {"snapshot_slots": 2, "snapshot_ttl_secs": 15, "snapshot_budget_kib": 4096}
+}
+```
+
+```sh
+maint config validate
+maint inventory caches --describe
+maint inventory caches --rules objects --columnar --limit 50 --chunk-size 16 --stream
+maint inventory git --root-index 0 --include-caches
+```
+
+```json
+{"name":"maint_observe","arguments":{"action":"inspect","target":"project_caches","cacheMode":"rules"}}
+```
+
+```json
+{"name":"maint_observe","arguments":{"action":"inspect","target":"project_caches","cacheMode":"stateless","ruleIds":["objects"],"columnar":true,"limit":50,"chunkSize":16}}
+```
+
+- `--describe` 仅读取策略。用 `ruleIds` 或逗号分隔的 `--rules` 指定不重复的精确 ID。未选中规则的输出目录仍然是遍历边界。
+- `min_files` 统计单元内普通文件，含该单元内的证据文件。任一文件超过 `max_file_bytes` 就排除整个单元。两个阈值均可省略，设置时须为正整数。
+- CLI 缓存分页使用 `stateless`。保留筛选参数与模式，将 `nextCursor` 传给 `--cursor` 或 `pageCursor`。每次续页重新扫描并校验排序结果窗口的摘要。
+  游标过期后从第一页重试。检查 `complete` 和 `windowTruncated` 确认覆盖范围。摘要不验证文件内容，也不授予写权限。
+- 同一 MCP 进程重复读取可用 `fresh` 或 `reuse`。已保留快照续页时沿用相同规则选择，省略模式。
+  每个工作目录可将快照保留量设为 1–8 份，时限为 1–60 秒。字节预算和进程共用的 8 个槽位都可能触发提前回收。无状态模式不支持快照差量。
+- 按序消费 `maint.stream.v1` 的 NDJSON 载荷或 MCP 进度元数据。先读 `meta`，再读零或多块 `rows`，最后读 `summary` 的 `emitted` 和可选续页游标。
+  上述调用默认每块 32 行。异步任务可以回放近期帧。遇到回放缺口就使用完整结构化结果，避免重复累计。
+
 ## 4. `22` 项规范治理约束与状态存储清单
 
 - **SSOT 双向同步**：`CONSTRAINT_SPECS`（`crates/engine/maint-observe/src/audit/rules.rs`）与 `GovernanceMatrix::default_baseline()`（支持 `catalog-overrides.local.json` 稀疏覆写）通过 `ssot_drift` 强制 1:1 同步，统一采用 `AccessTier`（`read_only`、`reversible_local`、`elevated_system`、`elevated_batch`）与 `Severity`（`info`、`low`、`medium`、`high`、`critical`）。

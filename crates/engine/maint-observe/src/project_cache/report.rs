@@ -6,6 +6,8 @@ pub struct Skipped {
     pub guarded: usize,
     pub recent: usize,
     pub below_minimum: usize,
+    #[serde(skip_serializing_if = "zero")]
+    pub oversized: usize,
     pub incomplete: usize,
     pub excluded: usize,
     pub links: usize,

@@ -59,6 +59,12 @@ pub struct CacheRule {
     pub idle_days: u32,
     #[serde(default)]
     pub min_bytes: u64,
+    /// Require at least this many regular files, including evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_files: Option<u32>,
+    /// A single larger file disqualifies the whole unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_bytes: Option<u64>,
     #[serde(default)]
     pub protect_if_present: Vec<String>,
     /// Required project files. Recently modified inputs defer the entire artifact.
@@ -113,6 +119,10 @@ impl ProjectCacheProbe {
                 || !names(&rule.evidence_files, MAX_NAMES)
                 || !names(&rule.dependency_files, MAX_NAMES)
                 || !names(&rule.protect_if_present, MAX_NAMES)
+                || rule
+                    .min_files
+                    .is_some_and(|n| n == 0 || n as usize > self.max_entries)
+                || rule.max_file_bytes == Some(0)
                 || !(1..=36500).contains(&rule.idle_days)
                 || rule
                     .partition_dir

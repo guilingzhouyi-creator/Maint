@@ -287,3 +287,51 @@ mod linux {
         assert_eq!(data["frames"][5]["frame"], "summary");
     }
 }
+
+#[test]
+fn selected_inventory_scopes_history_and_reclaims_old_slots() {
+    let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir();
+    assert!(temp.is_ok());
+    let Ok(home) = temp else { return };
+    let dir = home.path();
+    let root = dir.join("work");
+    let cfg = dir.join("config");
+    assert!(std::fs::create_dir_all(root.join("other/out")).is_ok());
+    assert!(std::fs::write(root.join("other/project"), "").is_ok());
+    assert!(std::fs::create_dir(&cfg).is_ok());
+    let rule = |id: &str| json!({"id":id,"artifact_dir":id,"markers":["project"],"evidence_files":["tag"],"idle_days":1});
+    let policy = json!({"code_roots":[root],"resource_gc":{"snapshot_slots":1},"project_cache_probe":{"rules":[rule("out"),rule("other")]}});
+    assert!(std::fs::write(cfg.join("policy.json"), policy.to_string()).is_ok());
+    let fetch = |args| call(dir, args)["result"]["structuredContent"].take();
+    let subset = json!(["out"]);
+    let first = fetch(json!({"ruleIds":subset}));
+    let id = &first["snapshotId"];
+    assert!(id.is_string(), "{first}");
+    assert_eq!(first["directoriesRead"], 1);
+    assert_eq!(first["skipped"]["excluded"], 1);
+    for bad in [
+        json!({"ruleIds":[]}),
+        json!({"ruleIds":["out","out"]}),
+        json!({"ruleIds":["absent"]}),
+        json!({"cacheMode":"stateless","afterSnapshot":id}),
+        json!({"cacheMode":"rules","rootIndex":0}),
+        json!({"afterSnapshot":id}),
+        json!({"ruleIds":["other"],"afterSnapshot":id}),
+    ] {
+        let result = call(dir, bad);
+        assert_eq!(result["error"]["code"], -32602, "{result}");
+    }
+    let rules = fetch(json!({"cacheMode":"rules","ruleIds":subset}));
+    assert_eq!(rules["rowCount"], 1);
+    let page = fetch(json!({"cacheMode":"stateless","ruleIds":subset}));
+    assert!(page.get("snapshotId").is_none() && page["digest"].is_string());
+    assert_eq!(
+        fetch(json!({"afterSnapshot":id,"ruleIds":subset}))["changeCount"],
+        0
+    );
+    assert_eq!(
+        call(dir, json!({"afterSnapshot":id,"ruleIds":subset}))["error"]["code"],
+        -32602
+    );
+}

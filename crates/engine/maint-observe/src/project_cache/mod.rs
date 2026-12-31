@@ -33,13 +33,18 @@ struct Plan<'a> {
     outputs: FastHashMap<&'a str, usize>,
 }
 impl<'a> Plan<'a> {
-    fn compile(cfg: &'a ProjectCacheProbe) -> Self {
+    fn compile(cfg: &'a ProjectCacheProbe, selected: u64) -> Self {
         let mut plan = Self {
             signals: FastHashMap::default(),
             guards: FastHashMap::default(),
             outputs: FastHashMap::default(),
         };
         for (i, r) in cfg.rules.iter().enumerate() {
+            // Unselected output directories remain traversal boundaries.
+            plan.outputs.insert(&r.artifact_dir, i);
+            if selected & (1 << i) == 0 {
+                continue;
+            }
             for name in &r.markers {
                 plan.signals.entry(name).or_default().markers |= 1 << i;
             }
@@ -49,7 +54,6 @@ impl<'a> Plan<'a> {
             for name in &r.protect_if_present {
                 *plan.guards.entry(name.to_ascii_lowercase()).or_default() |= 1 << i;
             }
-            plan.outputs.insert(&r.artifact_dir, i);
         }
         plan
     }
@@ -66,6 +70,7 @@ struct Scan<'a, 'sink> {
     matched: usize,
     eligible: usize,
     ordinal: usize,
+    selected: u64,
 }
 
 pub type Watch = Box<dyn maint_core::pal::cache::DirectoryWatch>;
@@ -95,6 +100,17 @@ pub fn observe(
     ctx: &ExecutionContext<'_>,
     watch: bool,
 ) -> Result<(Report, Option<Watch>)> {
+    observe_selected(policy, root_index, limit, ctx, watch, u64::MAX)
+}
+
+pub fn observe_selected(
+    policy: &Policy,
+    root_index: usize,
+    limit: usize,
+    ctx: &ExecutionContext<'_>,
+    watch: bool,
+    selected: u64,
+) -> Result<(Report, Option<Watch>)> {
     let start = Instant::now();
     ctx.check_cancelled("project_caches")?;
     let cfg = policy
@@ -110,7 +126,8 @@ pub fn observe(
     let mut scan = Scan {
         cfg,
         root: &root,
-        plan: Plan::compile(cfg),
+        plan: Plan::compile(cfg, selected),
+        selected,
         walker,
         now: SystemTime::now(),
         limit,
@@ -285,6 +302,10 @@ impl Scan<'_, '_> {
             }
             let path = dir.join(&name);
             if let Some(&id) = self.plan.outputs.get(name.as_str()) {
+                if self.selected & (1 << id) == 0 {
+                    self.walker.skipped.excluded += 1;
+                    continue;
+                }
                 if guarded & (1 << id) != 0 {
                     self.walker.skipped.guarded += 1;
                     continue;
