@@ -352,9 +352,10 @@ fn handle_apply_discovered(
         );
         let mutated = !dry_run && approve;
         let persisted = if mutated {
+            let resolved_out = maint_core::resolve_out_dir_from_home(main_dir, None);
             let _receipt = authorize_ops_mutation_with_policy_req(
                 current_pol,
-                None,
+                Some(&resolved_out),
                 OpsMutationGateReq {
                     ctx: None,
                     action_name: "extensions.apply_discovered",

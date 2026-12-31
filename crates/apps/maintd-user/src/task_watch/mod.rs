@@ -301,7 +301,18 @@ pub fn tick_monitored_tasks(
         if let Some((ev_name, lvl, msg)) = dec.event {
             emit_task_watch_log(ctx, tpl, lvl, ev_name, &msg, rotate_bytes, keep_files);
         }
-        if dec.should_restart && !ctx.dry_run {
+        if dec.should_restart
+            && !ctx.dry_run
+            && crate::gov_gate::authorize_user_numeric_op(
+                ctx.policy,
+                ctx.main_dir,
+                ctx.out_dir,
+                crate::gov_gate::OP_USER_TASK_RESTART,
+                "user.task_auto_restart",
+                &format!("user://task/{}", tpl.id),
+                false,
+            )
+        {
             let restart_res = run_scheduled_task(&tpl.task_path);
             let (ev_name, lvl, msg) = match restart_res {
                 Ok(()) => (

@@ -151,6 +151,21 @@ pub fn tick_proxy_and_tz(
 }
 
 fn apply_cascade_state(st: &DaemonRuntimeState, enable: bool, upstream_port: u16) {
+    if !crate::gov_gate::authorize_user_numeric_op(
+        &st.policy,
+        &st.main_dir,
+        &st.out_dir,
+        crate::gov_gate::OP_USER_PROXY_CASCADE,
+        if enable {
+            "user.proxy_cascade_enable"
+        } else {
+            "user.proxy_cascade_disable"
+        },
+        &format!("user://proxy/cascade/{upstream_port}"),
+        false,
+    ) {
+        return;
+    }
     let curlrc_refs: Vec<&str> = st
         .network
         .profile

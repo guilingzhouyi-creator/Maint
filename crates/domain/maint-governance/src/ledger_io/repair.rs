@@ -1,11 +1,17 @@
 //! Reversible quarantine rotation for broken or tampered `governance-decisions.jsonl` ledgers.
 
 use super::{
-    GovernanceChainAudit, flush_governance_ledger_for, governance_decisions_path, verify_chain_only,
+    GovernanceChainAudit, GovernanceDecisionReceipt, flush_governance_ledger_for,
+    governance_decisions_path, record_decision_receipt_with_policy, verify_chain_only,
 };
+use crate::permit::{
+    GovernanceKernel, GovernanceRequest, OcapAuthorizationMeta, PrincipalContext, PrincipalKind,
+};
+use maint_core::config::GovernanceRuntimeCfg;
 use maint_core::error::{MaintError, Result};
-use maint_core::now_iso_utc;
 use maint_core::sync::{sha256_hex_file, write_atomic_utf8};
+use maint_core::{AccessTier, ExecutionContext, new_op_id, now_iso_utc};
+use maint_primitives::{GovernancePolicyPort, strings};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -110,6 +116,34 @@ pub fn repair_rotate_governance_ledger(
     let manifest_json = format!("{}\n", maint_core::to_pretty_json(&manifest)?);
     write_atomic_utf8(&manifest_file, &manifest_json)?;
     fs::remove_file(&active_path)?;
+    let _ = record_decision_receipt_with_policy(
+        Some(&active_path),
+        GovernanceDecisionReceipt {
+            schema: maint_primitives::limits::GOV_RECORD_SCHEMA_VERSION,
+            decision_id: new_op_id(strings::OP_PREFIX_GOV),
+            epoch_secs: maint_core::platform_ports().clock.now_utc().timestamp(),
+            ts_utc: now_iso_utc(),
+            op_id: new_op_id("gov"),
+            trace_id: maint_core::current_trace_context()
+                .trace_id
+                .unwrap_or_default(),
+            principal_id: "maint-gov-repair".to_owned(),
+            policy_epoch: 0,
+            domain_id: 0,
+            manifest_id: 0,
+            dry_run: false,
+            action: "gov.repair_ledger".to_owned(),
+            tier: AccessTier::ElevatedSystem.as_str().to_owned(),
+            outcome: strings::OUTCOME_ALLOW.to_owned(),
+            reason: format!("rotated corrupt ledger sha256={sha256} bytes={bytes}"),
+            policy_sha256: sha256.clone(),
+            target_count: 1,
+            prev_hash: String::new(),
+            receipt_hash: String::new(),
+        },
+        &GovernanceRuntimeCfg::default(),
+        true,
+    )?;
     let after = verify_chain_only(out_dir);
     Ok(GovernanceLedgerRepairReport {
         ok: after.ok,
@@ -123,4 +157,49 @@ pub fn repair_rotate_governance_ledger(
         before_audit: before,
         after_audit: Some(after),
     })
+}
+
+/// Permit-gated variant of [`repair_rotate_governance_ledger`] requiring an `ElevatedSystem`
+/// [`crate::GovernancePermit`] before archiving and rotating a broken ledger file.
+pub fn repair_rotate_governance_ledger_governed(
+    exec_ctx: &ExecutionContext<'_>,
+    policy: &dyn GovernancePolicyPort,
+    runtime_cfg: &GovernanceRuntimeCfg,
+    out_dir: &Path,
+    dry_run: bool,
+    approve: bool,
+) -> Result<GovernanceLedgerRepairReport> {
+    if !dry_run && approve {
+        let active_path = governance_decisions_path(out_dir);
+        let targets = vec![active_path];
+        let op_id = new_op_id("gov");
+        let meta = OcapAuthorizationMeta {
+            principal: PrincipalContext {
+                principal_id: "maint-gov-repair".to_owned(),
+                kind: PrincipalKind::HumanCli,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let req = GovernanceRequest {
+            op_id: &op_id,
+            action_name: "gov.repair_ledger",
+            required_tier: AccessTier::ElevatedSystem,
+            dry_run: false,
+            approve: true,
+            target_paths: &targets,
+            requires_safelist: false,
+            requires_delete_tree_guard: false,
+        };
+        let permit = GovernanceKernel::authorize_with_runtime(
+            exec_ctx,
+            policy,
+            None,
+            &req,
+            &meta,
+            runtime_cfg,
+        )?;
+        let _ = permit.consume_once("gov.repair_ledger")?;
+    }
+    repair_rotate_governance_ledger(out_dir, dry_run, approve)
 }

@@ -164,6 +164,9 @@ pub(crate) fn poll_and_reload_policy(
         wd.bridge_retry_not_before = None;
         if prev_en && !wd.bridge_enabled {
             cleanup_wsl_portproxy_for_setup(
+                &cfg.policy,
+                &cfg.main_dir,
+                cfg.cfg_generation,
                 &cfg.network,
                 &cfg.network.profile.supervisor_policy,
                 &cfg.svc_log,

@@ -71,6 +71,28 @@ pub fn repair_governance_ledger(
     maint_governance::repair_rotate_governance_ledger(out_dir, dry_run, approve)
 }
 
+/// Permit-gated variant of [`repair_governance_ledger`] requiring an `ElevatedSystem` permit.
+pub fn repair_governance_ledger_with_ctx(
+    exec_ctx: &ExecutionContext<'_>,
+    main_dir: &Path,
+    out_dir: &Path,
+    dry_run: bool,
+    approve: bool,
+) -> Result<GovernanceLedgerRepairReport> {
+    let policy = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy)
+        .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
+    maint_governance::repair_rotate_governance_ledger_governed(
+        exec_ctx,
+        policy.as_ref(),
+        &policy.governance_runtime,
+        out_dir,
+        dry_run,
+        approve,
+    )
+}
+
 /// Standardized T0 read-only observation service boundary.
 pub trait ObserveService: Send + Sync {
     fn capabilities(

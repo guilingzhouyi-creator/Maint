@@ -49,6 +49,7 @@ pub struct DedupOpts {
     pub execution_mode: DedupExecutionMode,
     pub dry_run: bool,
     pub ignore_hw_guard: bool,
+    pub out_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub scan_backend: VolumeScanBackend,
     pub max_groups_reported: usize,

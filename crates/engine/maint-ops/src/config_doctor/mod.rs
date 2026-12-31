@@ -173,7 +173,13 @@ pub fn config_doctor(main_dir: &Path, out_dir: &Path, fix: bool, approve: bool) 
     let remaining_count = issues.iter().filter(|i| !i.fixed).count();
     let auto_fixable_remaining = issues.iter().filter(|i| !i.fixed && i.auto_fixable).count();
 
-    let gov_summary = maint_governance::audit_governance_ledger_and_merkle(out_dir);
+    let ledger_max_rows = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.policy.governance_runtime.resolved_ledger_max_rows())
+        .unwrap_or(maint_core::config::catalog::MAX_GOVERNANCE_LEDGER_ROWS);
+    let gov_summary =
+        maint_governance::verify_chain_with_merkle_and_max_rows(out_dir, ledger_max_rows);
+    let unconsumed_permits_dropped = maint_governance::unconsumed_dropped_count();
     Ok(json!({
         "ok": remaining_count == 0 && gov_summary.chain.ok,
         "fixRequested": fix,
@@ -186,6 +192,7 @@ pub fn config_doctor(main_dir: &Path, out_dir: &Path, fix: bool, approve: bool) 
         "autoFixableRemaining": auto_fixable_remaining,
         "configBackupsDir": op.config_backups_dir().display().to_string(),
         "governanceLedger": gov_summary,
+        "unconsumedPermitsDropped": unconsumed_permits_dropped,
         "issues": issues,
     }))
 }

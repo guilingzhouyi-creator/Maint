@@ -237,6 +237,30 @@ pub(super) fn dispatch_control_plane(
                 urgency,
             })?);
         }
+        let wake_ctx = ExecutionContext::enter(
+            (!exec_ctx.trace_id.is_empty()).then_some(exec_ctx.trace_id.as_str()),
+            (!exec_ctx.op_id.is_empty()).then_some(exec_ctx.op_id.as_str()),
+            Some(exec_ctx.cancel.clone()),
+            maint_core::ExposurePolicy {
+                tier: maint_core::AccessTier::ReversibleLocal,
+                dry_run: false,
+                approve,
+                ..Default::default()
+            },
+            None,
+        );
+        let _receipt = crate::governance_gate::authorize_ops_mutation_req(
+            main_dir,
+            Some(out_dir),
+            crate::governance_gate::OpsMutationGateReq {
+                ctx: Some(&wake_ctx),
+                action_name: "bus.wake",
+                required_tier: maint_core::AccessTier::ReversibleLocal,
+                approve,
+                target_paths: &[],
+                requires_safelist: false,
+            },
+        )?;
         return Ok(crate::services::emit_local_wake_event(
             main_dir,
             out_dir,
@@ -277,6 +301,7 @@ pub(super) fn dispatch_control_plane(
             main_dir,
             out_dir,
             ctx.default_dry_run,
+            exec_ctx,
         );
     }
     if let Some(sub) = action.strip_prefix("tasks.") {

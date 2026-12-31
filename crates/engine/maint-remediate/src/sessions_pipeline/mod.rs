@@ -156,13 +156,26 @@ pub(crate) fn run_unified_pipeline_with_backfill(
     exclude_rules: &[String],
     backfill_limit_override: Option<usize>,
 ) -> Result<UnifiedCliSummary> {
-    if !opts.mode.eq_ignore_ascii_case("audit")
-        && let Some(policy) = opts.policy
-    {
+    if !opts.mode.eq_ignore_ascii_case("audit") {
+        let pool_snap = if opts.policy.is_none() {
+            opts.main_dir
+                .and_then(|md| maint_core::global_policy_pool().snapshot_for(md).ok())
+        } else {
+            None
+        };
+        let pol = opts
+            .policy
+            .or(pool_snap.as_ref().map(|s| s.policy.as_ref()))
+            .ok_or_else(|| {
+                maint_core::MaintError::InvalidConfig(
+                    "mutating sessions pipeline requires active Policy".to_owned(),
+                )
+            })?;
         let op_id = maint_core::new_op_id("sess");
+        let target_paths = [opts.out_dir.to_path_buf()];
         let _receipt = crate::authorize_remediate_and_consume(
             None,
-            policy,
+            pol,
             Some(opts.out_dir),
             &maint_governance::GovernanceRequest {
                 op_id: &op_id,
@@ -170,7 +183,7 @@ pub(crate) fn run_unified_pipeline_with_backfill(
                 required_tier: maint_core::AccessTier::ReversibleLocal,
                 dry_run: false,
                 approve: true,
-                target_paths: &[],
+                target_paths: &target_paths,
                 requires_safelist: true,
                 requires_delete_tree_guard: false,
             },

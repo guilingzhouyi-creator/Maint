@@ -320,6 +320,7 @@ pub(super) fn dispatch_dedup_cmd(opts: DedupDispatchOpts<'_>) -> anyhow::Result<
         },
         dry_run: eff_dry,
         ignore_hw_guard,
+        out_dir: Some(out_dir.to_path_buf()),
         cache_dir: Some(maint_core::OutPaths::new(out_dir).state_dir()),
         scan_backend: backend,
         max_groups_reported: 50,

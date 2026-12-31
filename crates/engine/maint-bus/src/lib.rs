@@ -6,7 +6,6 @@ use maint_core::config::TelemetryDigestCfg;
 use maint_core::sync::write_atomic_utf8;
 use maint_core::{FastHashMap, OutPaths, now_iso_utc};
 use maint_observe::telemetry_digest::MaintTelemetryDigestV1;
-use std::collections::VecDeque;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -75,15 +74,34 @@ pub trait McpOpsBridge: Send + Sync {
     ) -> McpBridgeReply;
 }
 
-pub(crate) const IDEMPOTENCY_CACHE_CAP: usize = 256;
 pub(crate) const IDEMPOTENCY_TTL_SECS: u64 = 300;
 pub(crate) const MAX_HTTP_CONNS: usize = 32;
 
-#[derive(Clone)]
-pub(crate) struct IdempotencyEntry {
-    pub req_hash: String,
-    pub body: Vec<u8>,
-    pub created_at: Instant,
+pub(crate) struct IdempotencyStore {
+    pub ledger: maint_governance_core::IdempotencyLedger,
+    pub bodies: FastHashMap<String, (Vec<u8>, Instant)>,
+    pub in_flight: std::collections::HashSet<String>,
+}
+
+impl IdempotencyStore {
+    pub(crate) fn new(max_entries: usize, max_per_session: usize) -> Self {
+        Self {
+            ledger: maint_governance_core::IdempotencyLedger::with_quotas(
+                max_entries,
+                max_per_session,
+            ),
+            bodies: FastHashMap::default(),
+            in_flight: std::collections::HashSet::new(),
+        }
+    }
+
+    pub(crate) fn prune_expired(&mut self, now: Instant) -> usize {
+        let before = self.bodies.len();
+        self.bodies.retain(|_, (_, created_at)| {
+            now.saturating_duration_since(*created_at).as_secs() < IDEMPOTENCY_TTL_SECS
+        });
+        before.saturating_sub(self.bodies.len())
+    }
 }
 
 pub(crate) fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
@@ -127,7 +145,7 @@ pub struct PushRuntimeState {
     pub(crate) snapshot_cache: Mutex<Option<CachedOpenBusDigest>>,
     pub(crate) openapi_cache: OnceLock<Arc<str>>,
     pub(crate) ops_bridge: Option<Arc<dyn McpOpsBridge>>,
-    pub(crate) idempotency_cache: Mutex<(VecDeque<String>, FastHashMap<String, IdempotencyEntry>)>,
+    pub(crate) idempotency_cache: Mutex<IdempotencyStore>,
     pub(crate) rate_limiter: Mutex<TokenBucketLimiter>,
     pub(crate) traffic: traffic::TrafficMonitor,
     pub(crate) traffic_limiter: Mutex<TokenBucketLimiter>,
@@ -192,6 +210,12 @@ impl PushBusRuntime {
             outbound_push::init_push_seq_counter(&out_dir);
             0
         };
+        let gov_rt = maint_core::pool::global_policy_pool()
+            .snapshot_for(&main_dir)
+            .map(|s| s.policy.governance_runtime.clone())
+            .unwrap_or_default();
+        let idem_max = gov_rt.resolved_idempotency_max_entries();
+        let idem_per_session = gov_rt.resolved_idempotency_max_per_session();
         let shared = Arc::new(PushRuntimeState {
             main_dir,
             out_dir,
@@ -215,7 +239,7 @@ impl PushBusRuntime {
             snapshot_cache: Mutex::new(None),
             openapi_cache: OnceLock::new(),
             ops_bridge,
-            idempotency_cache: Mutex::new((VecDeque::new(), FastHashMap::default())),
+            idempotency_cache: Mutex::new(IdempotencyStore::new(idem_max, idem_per_session)),
             rate_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
             traffic: crate::traffic::TrafficMonitor::default(),
             traffic_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
@@ -321,14 +345,9 @@ impl PushBusRuntime {
             evicted += 1;
         }
         if let Ok(mut g) = self.shared.idempotency_cache.lock() {
-            let (queue, map) = &mut *g;
-            let before = map.len();
-            map.retain(|_, e| now.duration_since(e.created_at).as_secs() < IDEMPOTENCY_TTL_SECS);
-            queue.retain(|k| map.contains_key(k));
-            evicted = evicted.saturating_add(before.saturating_sub(map.len()));
-            if map.is_empty() && map.capacity() > 32 {
-                map.shrink_to(16);
-                queue.shrink_to(16);
+            evicted = evicted.saturating_add(g.prune_expired(now));
+            if g.bodies.is_empty() && g.bodies.capacity() > 32 {
+                g.bodies.shrink_to(16);
             }
         }
         evicted

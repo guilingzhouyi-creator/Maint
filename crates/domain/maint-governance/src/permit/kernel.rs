@@ -74,14 +74,111 @@ impl GovernanceKernel {
             return Err(err);
         }
 
+        let out_dir_opt = ledger_path.and_then(Path::parent).and_then(Path::parent);
+        let (compiled_opt, compiled_materialized) = if let Some(out_dir) = out_dir_opt {
+            match crate::profile_store::load_compiled_cached(out_dir, runtime_cfg) {
+                Ok((compiled, materialized)) => (Some(compiled), materialized),
+                Err(_) => (
+                    Some(maint_governance_core::CompiledGovernancePolicy::fail_closed_minimal()),
+                    true,
+                ),
+            }
+        } else {
+            (None, false)
+        };
+
+        let effective_policy_epoch = if authorization_meta.policy_epoch > 0 {
+            authorization_meta.policy_epoch
+        } else {
+            compiled_opt.as_ref().map_or(0, |c| c.policy_epoch)
+        };
+        let effective_ttl = compiled_opt.as_ref().map_or(permit_ttl_sec, |c| {
+            permit_ttl_sec.min(c.profile.default_permit_ttl_secs.max(1))
+        });
+        let mut effective_session_max_tier = exec_ctx.exposure.tier;
+        let mut effective_budget = authorization_meta.budget;
+        let mut deny_agent_subprocesses = true;
+        if let Some(ref compiled) = compiled_opt {
+            deny_agent_subprocesses = compiled.profile.deny_agent_subprocesses;
+            if let Some(ceiling) = compiled.principal_ceiling(authorization_meta.principal.kind) {
+                if !ceiling.allow_subprocesses {
+                    effective_budget.max_subprocesses = 0;
+                } else {
+                    effective_budget.max_subprocesses = effective_budget
+                        .max_subprocesses
+                        .min(ceiling.max_budget.max_subprocesses);
+                }
+                if compiled_materialized {
+                    effective_session_max_tier = effective_session_max_tier.min(ceiling.max_tier);
+                    effective_budget.max_targets = effective_budget
+                        .max_targets
+                        .min(ceiling.max_budget.max_targets);
+                    effective_budget.max_bytes =
+                        effective_budget.max_bytes.min(ceiling.max_budget.max_bytes);
+                    effective_budget.max_deletes = effective_budget
+                        .max_deletes
+                        .min(ceiling.max_budget.max_deletes);
+                }
+            }
+        }
+
         let target_strs: Vec<String> = request
             .target_paths
             .iter()
             .map(|p| path_to_kernel_uri(p))
             .collect();
+        if let Some(ref compiled) = compiled_opt {
+            for uri in authorization_meta.target_uris {
+                let verdict = compiled.evaluate_uri(uri);
+                let is_logical = uri.starts_with("kern.") || uri.starts_with("maint://");
+                if verdict == maint_primitives::KleeneVerdict::Deny
+                    || (compiled_materialized
+                        && request.requires_delete_tree_guard
+                        && is_logical
+                        && verdict == maint_primitives::KleeneVerdict::Unmatched)
+                {
+                    let denial = maint_governance_core::KernelGovernanceError::PolicyDenied(
+                        maint_governance_core::KernelPolicyDenial::ProtectedTarget {
+                            uri: uri.clone(),
+                        },
+                    );
+                    let _ = record_decision_receipt_with_policy(
+                        ledger_path,
+                        GovernanceDecisionReceipt {
+                            schema: maint_primitives::limits::GOV_RECORD_SCHEMA_VERSION,
+                            decision_id,
+                            epoch_secs: maint_core::platform_ports().clock.now_utc().timestamp(),
+                            ts_utc,
+                            op_id,
+                            trace_id,
+                            principal_id: authorization_meta.principal.principal_id.clone(),
+                            policy_epoch: effective_policy_epoch,
+                            domain_id: authorization_meta.domain_id,
+                            manifest_id: authorization_meta.manifest_id,
+                            dry_run: eff_dry_run,
+                            action: request.action_name.to_owned(),
+                            tier: request.required_tier.as_str().to_owned(),
+                            outcome: strings::OUTCOME_DENY.to_owned(),
+                            reason: denial.to_string(),
+                            policy_sha256: policy.policy_fingerprint(),
+                            target_count: request.target_paths.len(),
+                            prev_hash: String::new(),
+                            receipt_hash: String::new(),
+                        },
+                        runtime_cfg,
+                        true,
+                    );
+                    return Err(kernel_error_to_maint_error(denial));
+                }
+            }
+        }
         let core_policy = HostPolicyKernelAdapter {
             inner: policy,
-            policy_epoch: authorization_meta.policy_epoch,
+            policy_epoch: effective_policy_epoch,
+            compiled: compiled_opt,
+            compiled_materialized,
+            allow_config_overlay_under_protected: !request.requires_safelist
+                && !request.requires_delete_tree_guard,
         };
         let mut core_ledger = HostRollingLedgerAdapter {
             ledger_path,
@@ -96,7 +193,7 @@ impl GovernanceKernel {
             trace_id: &trace_id,
             action_name: request.action_name,
             required_tier: request.required_tier,
-            session_max_tier: exec_ctx.exposure.tier,
+            session_max_tier: effective_session_max_tier,
             req_flags: ApprovalFlags {
                 dry_run: request.dry_run,
                 approve: request.approve,
@@ -111,7 +208,7 @@ impl GovernanceKernel {
         };
         let core_meta = maint_governance_core::OcapRequestMeta {
             principal: authorization_meta.principal.clone(),
-            budget: authorization_meta.budget,
+            budget: effective_budget,
             args_sha256: authorization_meta.args_sha256,
             precondition_etag: authorization_meta.precondition_etag,
             actual_etag: authorization_meta.actual_etag,
@@ -121,11 +218,11 @@ impl GovernanceKernel {
             } else {
                 0
             },
-            requested_subprocesses: 0,
-            deny_agent_subprocesses: true,
+            requested_subprocesses: authorization_meta.requested_subprocesses,
+            deny_agent_subprocesses,
             allow_empty_targets: !request.requires_delete_tree_guard,
-            cap_binding: None,
-            permit_ttl_secs: Some(permit_ttl_sec),
+            cap_binding: authorization_meta.cap_binding,
+            permit_ttl_secs: Some(effective_ttl),
             domain_id: authorization_meta.domain_id,
             manifest_id: authorization_meta.manifest_id,
         };

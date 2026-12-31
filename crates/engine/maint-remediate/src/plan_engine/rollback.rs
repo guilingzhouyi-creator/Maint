@@ -147,6 +147,16 @@ fn rollback_state_item(item: &RollbackItem, dry_run: bool) -> (RollbackItemResul
 
 /// Restore quarantined, archived, and reversible state-undo items from `rollback.json`.
 pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Result<Value> {
+    rollback_plan_file_with_approval(plan_path, out_dir, dry_run, !dry_run)
+}
+
+/// Restore quarantined, archived, and reversible state-undo items with explicit `--approve` gate.
+pub fn rollback_plan_file_with_approval(
+    plan_path: &Path,
+    out_dir: &Path,
+    dry_run: bool,
+    approve: bool,
+) -> Result<Value> {
     let raw = fs::read_to_string(plan_path).map_err(|source| MaintError::IoPath {
         path: plan_path.to_path_buf(),
         source,
@@ -201,12 +211,19 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
                 .as_ref()
                 .is_some_and(|e| e.requires_elevation())
     });
-    if !dry_run {
+    let effective_dry_run = dry_run || !approve;
+    if !effective_dry_run {
         let required_tier = if needs_elevated {
             maint_core::AccessTier::ElevatedSystem
         } else {
             maint_core::AccessTier::ReversibleLocal
         };
+        let target_paths: Vec<std::path::PathBuf> = receipt
+            .items
+            .iter()
+            .filter(|it| !it.original_path.trim().is_empty())
+            .map(|it| std::path::PathBuf::from(&it.original_path))
+            .collect();
         let _receipt = crate::authorize_remediate_and_consume(
             None,
             &policy,
@@ -216,13 +233,15 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
                 action_name: "plan.rollback",
                 required_tier,
                 dry_run: false,
-                approve: true,
-                target_paths: &[],
+                approve,
+                target_paths: &target_paths,
                 requires_safelist: true,
                 requires_delete_tree_guard: false,
             },
         )?;
     }
+
+    let dry_run = effective_dry_run;
 
     let mut results = Vec::new();
     let mut restored_cnt = 0usize;

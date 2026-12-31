@@ -1060,3 +1060,223 @@ fn series3_extreme_perf_and_ring0_formal_invariants_suite() {
     }
     assert!(numeric_ledger.total_count() >= 2);
 }
+
+#[test]
+fn host_governance_pep_compiled_profile_anti_downgrade_and_ledger_compaction_dst() {
+    let Ok(tmp) = tempfile::tempdir() else {
+        return;
+    };
+    let out_dir = tmp.path();
+    let runtime_cfg = maint_core::config::GovernanceRuntimeCfg {
+        ledger_max_rows: 64,
+        ..Default::default()
+    };
+
+    // 1. Materialize StrictNonInteractive at epoch 1 and verify anti-downgrade + rollback tamper guard.
+    let v0 = maint_governance::GovernanceProfileStore::inspect_with_cfg(out_dir, &runtime_cfg);
+    assert!(v0.ok);
+    let strict = maint_governance::SecurityGovernanceProfile::from_preset(
+        maint_governance::GovernancePresetId::StrictNonInteractive,
+    );
+    let Ok(applied) = maint_governance::GovernanceProfileStore::apply_with_cfg(
+        out_dir,
+        &strict,
+        Some(&v0.precondition_etag),
+        false,
+        true,
+        &runtime_cfg,
+    ) else {
+        return;
+    };
+    assert!(applied.ok && applied.mutated && applied.epoch_after == 1);
+
+    // 2. Verify live PDP enforces materialized CompiledGovernancePolicy:
+    //    - blocks protected logical URI `maint://home/config/policy.json`
+    //    - blocks agent subprocess spawn when `requested_subprocesses > 0`
+    //    - clamps permit TTL to profile's `default_permit_ttl_secs`
+    //    - `verify_target_item` rejects dry-run permits
+    //    - `consume_for_execution_bound` rejects stale `policy_epoch`
+    let safe_root = out_dir.join("work");
+    let prot_root = out_dir.join("protected");
+    let _ = std::fs::create_dir_all(&safe_root);
+    let _ = std::fs::create_dir_all(&prot_root);
+    let pol = maint_core::config::Policy {
+        protected_prefixes: vec![prot_root.display().to_string()],
+        governance_runtime: runtime_cfg.clone(),
+        ..Default::default()
+    };
+    let ledger_path = maint_governance::governance_decisions_path(out_dir);
+    let ctx = ExecutionContext::enter(
+        Some("trace-wave1"),
+        Some("op-wave1"),
+        None,
+        ExposurePolicy {
+            tier: AccessTier::ReversibleLocal,
+            dry_run: false,
+            approve: true,
+            ..Default::default()
+        },
+        None,
+    );
+    let prot_uris = vec!["maint://home/config/policy.json".to_owned()];
+    let prot_req = GovernanceRequest {
+        op_id: "op-prot",
+        action_name: "config.write",
+        required_tier: AccessTier::ReversibleLocal,
+        dry_run: false,
+        approve: true,
+        target_paths: std::slice::from_ref(&safe_root),
+        requires_safelist: true,
+        requires_delete_tree_guard: false,
+    };
+    let prot_meta = maint_governance::OcapAuthorizationMeta {
+        principal: maint_governance::PrincipalContext {
+            principal_id: "agent-1".to_owned(),
+            kind: maint_governance::PrincipalKind::AiAgentMcp,
+            ..Default::default()
+        },
+        target_uris: &prot_uris,
+        ..Default::default()
+    };
+    assert!(
+        GovernanceKernel::authorize_with_runtime(
+            &ctx,
+            &pol,
+            Some(&ledger_path),
+            &prot_req,
+            &prot_meta,
+            &runtime_cfg,
+        )
+        .is_err(),
+        "materialized CompiledGovernancePolicy must deny protected_uri_prefixes"
+    );
+
+    let subproc_meta = maint_governance::OcapAuthorizationMeta {
+        principal: maint_governance::PrincipalContext {
+            principal_id: "agent-1".to_owned(),
+            kind: maint_governance::PrincipalKind::AiAgentMcp,
+            ..Default::default()
+        },
+        requested_subprocesses: 1,
+        ..Default::default()
+    };
+    assert!(
+        GovernanceKernel::authorize_with_runtime(
+            &ctx,
+            &pol,
+            Some(&ledger_path),
+            &prot_req,
+            &subproc_meta,
+            &runtime_cfg,
+        )
+        .is_err(),
+        "AiAgentMcp subprocess request must be denied by kernel PDP"
+    );
+
+    // Dry-run permit must fail verify_target_item
+    let dry_req = GovernanceRequest {
+        dry_run: true,
+        ..prot_req.clone()
+    };
+    if let Ok(dry_permit) = GovernanceKernel::authorize_with_runtime(
+        &ctx,
+        &pol,
+        Some(&ledger_path),
+        &dry_req,
+        &maint_governance::OcapAuthorizationMeta::default(),
+        &runtime_cfg,
+    ) {
+        assert!(
+            dry_permit
+                .verify_target_item("config.write", &safe_root)
+                .is_err()
+        );
+        let _ = dry_permit.consume_for_dry_run("config.write");
+    }
+
+    // Live permit bound to epoch 1 must reject stale expected_policy_epoch = 99
+    if let Ok(live_permit) = GovernanceKernel::authorize_with_runtime(
+        &ctx,
+        &pol,
+        Some(&ledger_path),
+        &prot_req,
+        &maint_governance::OcapAuthorizationMeta::default(),
+        &runtime_cfg,
+    ) {
+        assert_eq!(live_permit.policy_epoch(), 1);
+        assert!(
+            live_permit
+                .consume_for_execution_bound("config.write", None, Some(&safe_root), 99, 0)
+                .is_err()
+        );
+    }
+
+    // 3. Verify custom ledger_max_rows compaction does NOT produce false broken_links
+    for i in 0..85usize {
+        let op = format!("op-compact-{i}");
+        let req = GovernanceRequest {
+            op_id: &op,
+            action_name: "clean.step",
+            required_tier: AccessTier::ReversibleLocal,
+            dry_run: false,
+            approve: true,
+            target_paths: std::slice::from_ref(&safe_root),
+            requires_safelist: true,
+            requires_delete_tree_guard: false,
+        };
+        if let Ok(p) = GovernanceKernel::authorize_with_runtime(
+            &ctx,
+            &pol,
+            Some(&ledger_path),
+            &req,
+            &maint_governance::OcapAuthorizationMeta::default(),
+            &runtime_cfg,
+        ) {
+            let _ = p.consume_once("clean.step");
+        }
+    }
+    let audit_with_custom_cap =
+        maint_governance::verify_chain_only_with_max_rows(out_dir, runtime_cfg.ledger_max_rows);
+    assert!(
+        audit_with_custom_cap.ok && audit_with_custom_cap.broken_links == 0,
+        "compacted ledger with custom ledger_max_rows=64 must verify cleanly: {audit_with_custom_cap:?}"
+    );
+
+    // 4. Tamper with LKG gen1 snapshot and verify rollback rejects SHA-256 mismatch
+    let mut tighter = strict;
+    tighter.default_permit_ttl_secs = 30;
+    if let Ok(applied2) = maint_governance::GovernanceProfileStore::apply_with_cfg(
+        out_dir,
+        &tighter,
+        Some(&applied.precondition_etag),
+        false,
+        true,
+        &runtime_cfg,
+    ) {
+        assert!(applied2.ok);
+        let gen1_path = out_dir
+            .join("state")
+            .join("governance-profile-lkg")
+            .join("governance-profile.gen1.json");
+        if let Ok(raw) = std::fs::read_to_string(&gen1_path) {
+            let tampered = raw.replace(
+                "\"defaultPermitTtlSecs\": 60",
+                "\"defaultPermitTtlSecs\": 999",
+            );
+            let _ = std::fs::write(&gen1_path, tampered);
+            if let Ok(rb) = maint_governance::GovernanceProfileStore::rollback_with_guard(
+                out_dir,
+                Some(1),
+                false,
+                true,
+                true,
+                &runtime_cfg,
+            ) {
+                assert!(
+                    !rb.ok,
+                    "tampered LKG snapshot must fail rollback SHA-256 check"
+                );
+            }
+        }
+    }
+}

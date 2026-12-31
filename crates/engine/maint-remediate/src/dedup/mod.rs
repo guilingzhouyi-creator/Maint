@@ -71,7 +71,7 @@ pub fn run_dedup_with_sink(
         let _receipt = crate::authorize_remediate_and_consume(
             None,
             policy,
-            opts.cache_dir.as_deref(),
+            opts.out_dir.as_deref(),
             &maint_governance::GovernanceRequest {
                 op_id: &op_id,
                 action_name: "dedup.apply",

@@ -103,7 +103,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             g_approve,
         ),
         Cmd::Apply { plan } => cmd_apply_plan(plan, &out_dir, out_fmt, g_dry, g_approve),
-        Cmd::Rollback { plan } => cmd_rollback_plan(plan, &out_dir, out_fmt, g_dry),
+        Cmd::Rollback { plan } => cmd_rollback_plan(plan, &out_dir, out_fmt, g_dry, g_approve),
         Cmd::Daemon { action } => match action {
             DaemonCmd::Status => cmd_daemon_status(main_dir, &out_dir, g_fmt, g_agent),
             DaemonCmd::Reload => cmd_daemon_reload(main_dir, &out_dir, g_fmt, g_agent),

@@ -25,8 +25,10 @@ pub use ledger_io::{
     FILE_GOVERNANCE_DECISIONS_JSONL, GovernanceChainAudit, GovernanceDecisionReceipt,
     GovernanceLedgerRepairReport, GovernanceLedgerSummary, audit_governance_ledger_and_merkle,
     compute_governance_merkle_head, flush_governance_ledger_for, governance_decisions_path,
-    receipt_hash_computations_total, repair_rotate_governance_ledger, shrink_governance_caches,
-    verify_chain_only, verify_chain_with_merkle, verify_governance_ledger_chain,
+    receipt_hash_computations_total, repair_rotate_governance_ledger,
+    repair_rotate_governance_ledger_governed, shrink_governance_caches, verify_chain_only,
+    verify_chain_only_with_max_rows, verify_chain_with_merkle,
+    verify_chain_with_merkle_and_max_rows, verify_governance_ledger_chain,
 };
 pub use maint_governance_core::{
     AccessTier, CompiledGovernancePolicy, GovernanceCompileViolation, GovernanceErrorCode,
@@ -44,8 +46,9 @@ pub use permit::{
     ApprovalFlags, BlastRadiusBudget, ConsumedPermitReceipt, GENESIS_HASH, GovernanceKernel,
     GovernancePermit, GovernanceRequest, MAX_DELEGATION_DEPTH, OcapAuthorizationMeta,
     PrincipalContext, PrincipalKind, canonical_args_sha256, check_precondition_etag_matches,
+    unconsumed_dropped_count,
 };
 pub use profile_store::{
     GovernanceProfileApplyOutcome, GovernanceProfileInspectView, GovernanceProfileStore,
-    StoredGovernanceProfileSnapshot,
+    StoredGovernanceProfileSnapshot, clear_compiled_profile_cache,
 };

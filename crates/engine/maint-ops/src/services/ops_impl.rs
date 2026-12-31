@@ -237,10 +237,12 @@ impl ControlPlaneService for HostOpsRuntime {
             .snapshot_for(main_dir)
             .map(|snapshot| snapshot.policy)
             .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
-        let outcome = GovernanceProfileStore::plan_apply_with_cfg(
+        let allow_downgrade = exec_ctx.exposure.tier >= AccessTier::ElevatedSystem;
+        let outcome = GovernanceProfileStore::plan_apply_with_guard(
             out_dir,
             candidate,
             expected_etag,
+            allow_downgrade,
             &active_policy.governance_runtime,
         );
         let envelope = ServiceEnvelope::ok(
@@ -282,12 +284,14 @@ impl ControlPlaneService for HostOpsRuntime {
                 },
             )?;
         }
-        let outcome = GovernanceProfileStore::apply_with_cfg(
+        let allow_downgrade = exec_ctx.exposure.tier >= AccessTier::ElevatedSystem;
+        let outcome = GovernanceProfileStore::apply_with_guard(
             out_dir,
             candidate,
             expected_etag,
             exec_ctx.exposure.dry_run,
             exec_ctx.exposure.approve,
+            allow_downgrade,
             &active_policy.governance_runtime,
         )?;
         let envelope = ServiceEnvelope::ok(
@@ -328,11 +332,13 @@ impl ControlPlaneService for HostOpsRuntime {
                 },
             )?;
         }
-        let outcome = GovernanceProfileStore::rollback_with_cfg(
+        let allow_downgrade = exec_ctx.exposure.tier >= AccessTier::ElevatedSystem;
+        let outcome = GovernanceProfileStore::rollback_with_guard(
             out_dir,
             generation,
             exec_ctx.exposure.dry_run,
             exec_ctx.exposure.approve,
+            allow_downgrade,
             &active_policy.governance_runtime,
         )?;
         let envelope = ServiceEnvelope::ok(

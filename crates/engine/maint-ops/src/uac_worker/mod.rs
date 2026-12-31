@@ -74,6 +74,14 @@ pub fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
         .iter()
         .find(|p| Path::new(&p.dst) == policy_local_path)
         .map(|p| PathBuf::from(&p.src));
+    let active_auth_policy: Option<Policy> = if policy_path.is_file() {
+        maint_core::config_plane::global_config_plane_pool()
+            .snapshot_for(&main_dir)
+            .ok()
+            .map(|s| (*s.policy).clone())
+    } else {
+        None
+    };
     let (mut policy, mut network) = if staged_policy_src.is_some() || staged_local_src.is_some() {
         // Cross-major upgrades stage replacement policy files in sync_pairs; validate the incoming
         // policy instead of failing on the older on-disk file before sync runs.
@@ -110,12 +118,26 @@ pub fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
             policy_path.display()
         )));
     };
+    // Always authorize the UAC batch against the currently active on-disk policy when present
+    // so an incoming staged policy.json cannot self-authorize relaxed safelists/protections.
+    let auth_policy = active_auth_policy.as_ref().unwrap_or(&policy);
     let has_destructive_pre_sync = plan.sys_temp
         || plan.win_update
         || plan.nvidia_cache
-        || !plan.quarantine_orphan_msi.is_empty();
+        || !plan.quarantine_orphan_msi.is_empty()
+        || !plan.remove_files.is_empty()
+        || !plan.remove_dirs.is_empty()
+        || plan.dism_component_cleanup
+        || !plan.remove_stale_drivers.is_empty();
     if has_destructive_pre_sync {
-        policy.require_mutation_safelist()?;
+        auth_policy.require_mutation_safelist()?;
+    }
+    let mut uac_targets: Vec<PathBuf> = Vec::new();
+    for p in &plan.remove_files {
+        uac_targets.push(PathBuf::from(expand_env_vars(p)));
+    }
+    for p in &plan.remove_dirs {
+        uac_targets.push(PathBuf::from(expand_env_vars(p)));
     }
     let out_for_gov = plan
         .out_dir_override
@@ -124,14 +146,14 @@ pub fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
         .map(PathBuf::from)
         .unwrap_or_else(|| maint_core::resolve_out_dir_from_home(&main_dir, None));
     let _uac_receipt = authorize_ops_mutation_with_policy_req(
-        &policy,
+        auth_policy,
         Some(&out_for_gov),
         OpsMutationGateReq {
             ctx: None,
             action_name: "uac.execute_batch",
             required_tier: AccessTier::ElevatedBatch,
             approve: true,
-            target_paths: &[],
+            target_paths: &uac_targets,
             requires_safelist: has_destructive_pre_sync,
         },
     )?;
