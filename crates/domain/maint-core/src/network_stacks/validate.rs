@@ -46,7 +46,7 @@ pub(super) fn validate_protocol_str(ctx: &str, raw: &str) -> Result<Vec<&'static
     match norm.as_str() {
         "TCP" => Ok(vec!["TCP"]),
         "UDP" => Ok(vec!["UDP"]),
-        "BOTH" | "TCP;UDP" | "ALL" => Ok(vec!["TCP", "UDP"]),
+        "BOTH" => Ok(vec!["TCP", "UDP"]),
         _ => Err(MaintError::InvalidConfig(format!(
             "{ctx}: invalid protocol `{raw}` (expected TCP|UDP|BOTH)"
         ))),

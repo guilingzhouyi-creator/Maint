@@ -218,5 +218,11 @@ pub(super) const CMD_GOV: CmdSpec = CmdSpec {
             args: &[],
             subcommands: &[],
         },
+        CmdSpec {
+            name: "export-cedar",
+            about: "Export the active SecurityGovernanceProfile as read-only Cedar policy text",
+            args: &[],
+            subcommands: &[],
+        },
     ],
 };

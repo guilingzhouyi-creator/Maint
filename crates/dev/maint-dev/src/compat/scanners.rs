@@ -1147,8 +1147,6 @@ pub(super) fn scan_file_contents(
                     || rel.ends_with(".toml")
                     || is_script_sh_ps1)
                     && trimmed.starts_with('#'))
-                || (is_toml && trimmed.contains("memcache-report"))
-                || (rel.starts_with(".github/workflows/") && trimmed.contains("memcache-report"))
         };
         if !in_test_scope && !is_sunset_exempt_file && !is_cfg_or_comment_only {
             let scan_slice = if is_rs {

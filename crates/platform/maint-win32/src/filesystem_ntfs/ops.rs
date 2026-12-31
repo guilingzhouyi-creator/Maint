@@ -483,17 +483,6 @@ pub fn query_recycle_bin_bytes(drive_root: Option<&str>) -> Option<(u64, u64)> {
     }
 }
 
-/// Normalize path list returned from `PathBuf` without panicking.
-#[must_use]
-pub fn join_nonempty_children(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .collect()
-}
-
 /// Detailed lock entry captured during resilient quarantine transfer.
 #[derive(Debug, Clone)]
 pub struct QuarantineLockedItem {

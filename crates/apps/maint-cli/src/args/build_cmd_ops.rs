@@ -119,6 +119,7 @@ pub(super) fn build_ops_cmd(
         ("verify-prod", None) => Ok(Cmd::VerifyProd {
             expect_daemons: a.flag("expect-daemons"),
             expect_network_proxy: a.flag("expect-network-proxy"),
+            verify_signatures: a.flag("verify-signatures"),
         }),
         ("deploy", None) => Ok(Cmd::Deploy {
             source_bin_dir: a.opt_path("source-bin-dir"),
@@ -419,6 +420,9 @@ pub(super) fn build_ops_cmd(
         }),
         ("gov", Some("repair-ledger")) => Ok(Cmd::Gov {
             action: GovCmd::RepairLedger,
+        }),
+        ("gov", Some("export-cedar")) => Ok(Cmd::Gov {
+            action: GovCmd::ExportCedar,
         }),
         _ => Err(CliParseError::error(format!(
             "unrecognized command path '{root}' {sub:?}"

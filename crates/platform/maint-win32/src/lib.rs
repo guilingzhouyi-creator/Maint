@@ -204,6 +204,8 @@ pub use pipe_auth::{
 };
 pub use pnp_watch::{DiskInterfaceWatcher, disk_interface_generation, take_disk_interface_dirty};
 pub use refs_clone::{RefsCloneOutcome, clone_file_extents_refs};
+#[cfg(feature = "win32-tasks")]
+pub use reg_helpers::scan_task_script_orphans;
 pub use reg_helpers::{
     OrphanAuditSummary, OrphanSystemEntry, TargetExistence, apply_memory_mgmt_and_hiberboot_tuning,
     classify_metadata_result, classify_target_existence, enable_win32_long_paths,
@@ -211,8 +213,6 @@ pub use reg_helpers::{
     prune_dead_hklm_uninstall_subkey, reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff,
     reg_set_u64_if_diff, scan_orphan_registry_and_path,
 };
-#[cfg(feature = "win32-tasks")]
-pub use reg_helpers::{scan_orphan_registry_tasks_and_path, scan_task_script_orphans};
 pub use signatures::verify_file_signature_offline;
 pub use simd_utf16::{
     SimdDispatchMode, active_simd_isa, current_simd_mode, set_global_simd_mode,

@@ -190,6 +190,13 @@ pub trait ControlPlaneService: Send + Sync {
         out_dir: &Path,
     ) -> Result<Value>;
 
+    fn gov_export_cedar(
+        &self,
+        ctx: &mut ExecutionContext<'_>,
+        main_dir: &Path,
+        out_dir: &Path,
+    ) -> Result<Value>;
+
     fn gov_plan_apply(
         &self,
         ctx: &mut ExecutionContext<'_>,

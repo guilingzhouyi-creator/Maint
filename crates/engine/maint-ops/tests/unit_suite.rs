@@ -1782,6 +1782,7 @@ mod verify {
             out_dir_override: None,
             expect_daemons: false,
             expect_network_proxy: false,
+            verify_signatures: false,
         });
         assert!(rep.is_ok());
         if let Ok(r) = rep {
@@ -1814,6 +1815,7 @@ mod verify {
             out_dir_override: None,
             expect_daemons: false,
             expect_network_proxy: false,
+            verify_signatures: false,
         });
         assert!(rep.is_ok());
         if let Ok(r) = rep {
@@ -1822,6 +1824,76 @@ mod verify {
                 r.errors.iter().any(
                     |e| e.contains("SHA-256") || e.contains("Missing deployed version dossier")
                 )
+            );
+        }
+    }
+
+    #[test]
+    fn gov_export_cedar_returns_valid_policy_document() {
+        use maint_core::ExecutionContext;
+        use maint_ops::services::{ControlPlaneService, HostOpsRuntime};
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path();
+        let out = home.join("out");
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = fs::create_dir_all(&out);
+        let rt = HostOpsRuntime::bootstrap_with_ports(maint_core::default_std_platform_ports());
+        let mut ctx =
+            ExecutionContext::batch_readonly(Some("trace-cedar-test"), Some("op-cedar-test"));
+        let res = rt.gov_export_cedar(&mut ctx, home, &out);
+        assert!(res.is_ok(), "gov_export_cedar failed: {res:?}");
+        if let Ok(val) = res {
+            let cedar = val
+                .pointer("/data/cedarPolicy")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            assert!(
+                cedar.contains("permit (") || cedar.contains("forbid ("),
+                "unexpected cedar export output: {cedar}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_telemetry_reports_network_kind_dispatches_cleanly() {
+        use maint_core::ExecutionContext;
+        use maint_ops::mcp::{McpExposureProfile, handle_jsonrpc_value_with_ctx};
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path();
+        let out = home.join("out");
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = fs::create_dir_all(&out);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"},
+                "name": "maint_telemetry",
+                "arguments": {"action": "reports", "kind": "network"}
+            }
+        });
+        let mut ctx = ExecutionContext::batch_readonly(None, None);
+        let resp = handle_jsonrpc_value_with_ctx(
+            &req,
+            home,
+            &out,
+            Some(McpExposureProfile::Standard),
+            None,
+            &mut ctx,
+        );
+        assert!(resp.is_some(), "expected jsonrpc response");
+        if let Some(r) = resp {
+            assert!(r.get("error").is_none(), "unexpected error: {r}");
+            assert_eq!(
+                r.pointer("/result/structuredContent/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("network"),
+                "unexpected network report payload: {r}"
             );
         }
     }

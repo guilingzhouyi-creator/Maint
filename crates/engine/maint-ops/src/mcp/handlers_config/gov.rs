@@ -61,7 +61,10 @@ pub(crate) fn handle_gov_control_action(
         .get("dryRun")
         .and_then(Value::as_bool)
         .unwrap_or(!approve || default_dry_run);
-    let is_readonly = matches!(sub_action, "presets" | "inspect" | "plan_apply");
+    let is_readonly = matches!(
+        sub_action,
+        "presets" | "inspect" | "export_cedar" | "plan_apply"
+    );
     let mut exec_ctx = maint_core::ExecutionContext::enter(
         (!parent_ctx.trace_id.is_empty()).then_some(parent_ctx.trace_id.as_str()),
         (!parent_ctx.op_id.is_empty()).then_some(parent_ctx.op_id.as_str()),
@@ -85,6 +88,9 @@ pub(crate) fn handle_gov_control_action(
             .map_err(DispatchErr::from),
         "inspect" => HostOpsRuntime
             .gov_inspect(&mut exec_ctx, main_dir, out_dir)
+            .map_err(DispatchErr::from),
+        "export_cedar" => HostOpsRuntime
+            .gov_export_cedar(&mut exec_ctx, main_dir, out_dir)
             .map_err(DispatchErr::from),
         "plan_apply" => {
             let candidate = resolve_candidate_profile(json_args)?;

@@ -104,14 +104,14 @@ jobs:
           cargo tree --locked -p maint-ops --edges normal | (! grep -E -q '(^| )(maint-win32|windows|windows-sys|winreg) ')
           cargo tree --locked -p maint-cli --edges normal | (! grep -E -q '(^| )(maint-win32|windows|windows-sys|winreg) ')
           cargo clippy --locked -p maint-primitives -p maint-core -p maint-data-core -p maint-data -p maint-governance-core -p maint-governance -p maint-protocol -p maint-sessions -p maint-posix --all-features --all-targets -- -D warnings
-          cargo clippy --locked -p maint-observe --no-default-features --features telemetry-digest,memcache-report --all-targets -- -D warnings
+          cargo clippy --locked -p maint-observe --no-default-features --features telemetry-digest,memory-file-cache-report --all-targets -- -D warnings
           cargo clippy --locked -p maint-bus --all-targets -- -D warnings
-          cargo clippy --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memcache-report --all-targets -- -D warnings
+          cargo clippy --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memory-file-cache-report --all-targets -- -D warnings
           cargo clippy --locked -p maint-ops -p maint-cli --all-targets -- -D warnings
           cargo test --locked -p maint-primitives -p maint-core -p maint-data-core -p maint-data -p maint-governance-core -p maint-governance -p maint-protocol -p maint-sessions -p maint-posix --all-features
-          cargo test --locked -p maint-observe --no-default-features --features telemetry-digest,memcache-report
+          cargo test --locked -p maint-observe --no-default-features --features telemetry-digest,memory-file-cache-report
           cargo test --locked -p maint-bus
-          cargo test --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memcache-report
+          cargo test --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memory-file-cache-report
           cargo test --locked -p maint-ops -p maint-cli
 
       - name: Check portable developer gates, crate isolation SSOT & catalog parity on Linux

@@ -1,10 +1,7 @@
-//! Non-POSIX capability-bound typed submission/completion ring port (`TypedSubmissionRingPort`).
+//! Fixed-width ABI layout structs for typed submission/completion ring contracts.
 //!
-//! Designed for zero-`fd` global uniform addressing (`cap_id` + `object_uri_hash` + numeric `op_code`):
-//! backends may map this port onto Windows `IORing`, Linux `io_uring`, or native Ring 0 SHM/NVMe
-//! hardware queues without leaking OS-specific file descriptors into portable layers.
-
-use crate::pal::{CapabilityUnavailable, PortOutcome, platform_ports};
+//! Retained for `layoutBudgets` ABI stability (`TypedIoSqe` = 48 B, `TypedIoCqe` = 24 B);
+//! host-side execution uses `ExecutionContext` + `StreamSink` rather than an unused PAL port.
 
 /// Fixed-width typed submission queue entry (exact 48 bytes, zero POSIX `fd`).
 #[repr(C)]
@@ -41,35 +38,3 @@ const _: () = {
     assert!(core::mem::size_of::<TypedIoCqe>() == 24);
     assert!(core::mem::align_of::<TypedIoCqe>() == 8);
 };
-
-/// Optional Domain Port 7: Non-POSIX batch typed submission/completion ring port.
-pub trait TypedSubmissionRingPort: Send + Sync {
-    fn is_supported(&self) -> bool {
-        false
-    }
-
-    /// Name of the active ring engine (`"std-unsupported"`, `"win32-ioring"`, `"linux-io-uring"`, `"ring0-shm"`).
-    fn backend_name(&self) -> &'static str {
-        "std-unsupported"
-    }
-
-    /// Maximum entries accepted in a single [`Self::submit_batch`] call.
-    fn max_batch_depth(&self) -> usize {
-        0
-    }
-
-    /// Submit a slice of capability-addressed [`TypedIoSqe`] operations and append completions into `out`.
-    fn submit_batch(&self, _sqes: &[TypedIoSqe], _out: &mut Vec<TypedIoCqe>) -> PortOutcome<usize> {
-        PortOutcome::Unsupported(CapabilityUnavailable {
-            capability: "io_ring.typed_submission_ring",
-            platform_id: platform_ports().identity.id,
-            reason: "typed submission ring not implemented by active platform port".to_owned(),
-        })
-    }
-}
-
-/// Portable std-only fallback [`TypedSubmissionRingPort`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct StdTypedSubmissionRingPort;
-
-impl TypedSubmissionRingPort for StdTypedSubmissionRingPort {}

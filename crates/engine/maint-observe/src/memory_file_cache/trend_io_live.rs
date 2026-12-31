@@ -1,24 +1,24 @@
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use super::trend_classify::{TrendClassInput, classify_trend_pt};
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use super::trend_io::intern_top3_tokens;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use super::trend_types::{
     DriverNameInterner, IsoHour13, McThresholds, OptF32, TrendFlags, TrendPt,
 };
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use crate::json_extract::{val_bool, val_f64, val_str, val_str_arr};
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use maint_core::TimeDelta;
 use maint_core::error::Result;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use maint_core::math::round_n;
 use serde_json::{Value, json};
 use std::path::Path;
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub(super) fn resolve_boot_segment(sorted: &[TrendPt], lookback_hours: i64) -> &[TrendPt] {
     let Some(last) = sorted.last() else {
         return &[];
@@ -47,7 +47,7 @@ pub(super) fn resolve_boot_segment(sorted: &[TrendPt], lookback_hours: i64) -> &
     }
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub(super) fn ols_slope_per_hour<F>(seg: &[TrendPt], pick: F) -> Option<f64>
 where
     F: Fn(&TrendPt) -> Option<f64>,
@@ -82,7 +82,7 @@ where
     Some(round_n(num / den, 3))
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub(crate) fn parse_trend_row_with_interner(
     tr: &Value,
     cfg: &McThresholds,

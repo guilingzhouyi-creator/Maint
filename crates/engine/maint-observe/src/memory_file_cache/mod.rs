@@ -1,14 +1,14 @@
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub mod analytics;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 mod analytics_spikes;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub mod insights;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub mod report;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub mod series;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 mod series_daily;
 mod trend_classify;
 pub mod trend_io;
@@ -16,9 +16,9 @@ pub mod trend_io_live;
 pub mod trend_types;
 pub mod types;
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub use analytics::get_maint_memory_file_cache_analytics;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub use report::{build_maint_memory_file_cache_report, format_memory_file_cache_agent_summary};
 pub use trend_io_live::sample_live_memory_file_cache_value;
 pub use types::{

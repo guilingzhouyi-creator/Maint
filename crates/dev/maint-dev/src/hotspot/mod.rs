@@ -8,7 +8,6 @@ pub mod size_map;
 pub mod timings;
 
 use crate::cli::{DevOutFormat, print_val, take_val};
-use serde::Serialize;
 use std::path::PathBuf;
 
 pub fn help_text() -> &'static str {
@@ -21,13 +20,6 @@ pub fn help_text() -> &'static str {
        alloc    [--input dhat-heap.json] [--bench-json file.jsonl] [--run-cmd <ARGS...>] [--top 20]\n\
        cpu      [--trace trace-chrome.json] [--wperf wperf.json] [--samply profile.json.gz] [--syms profile.syms.json] [--top 20]\n\
        timings  [--input target/cargo-timings/...] [--run-check] [--top 20]\n"
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HotspotCommandMeta {
-    pub schema: u32,
-    pub kind: &'static str,
 }
 
 pub(crate) fn run_hotspot_cmd(args: &[String], out_fmt: DevOutFormat) -> anyhow::Result<i32> {

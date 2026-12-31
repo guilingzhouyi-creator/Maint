@@ -3,62 +3,10 @@ use maint_core::UtcTimestamp;
 use maint_core::config::{LoggingPolicy, expand_env_vars};
 use maint_core::logging::{get_line_utc, parse_utc_datetime as parse_utc_flex};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-pub fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
-    if !path.is_file() || max_lines == 0 {
-        return Vec::new();
-    }
-    let Ok(mut f) = File::open(path) else {
-        return Vec::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len == 0 {
-        return Vec::new();
-    }
-    // Bound tail seek to 512KB so huge logs never blow memory.
-    let seek_back = len.min(524_288);
-    if len > seek_back && f.seek(SeekFrom::End(-(seek_back as i64))).is_err() {
-        return Vec::new();
-    }
-    let mut buf = Vec::with_capacity(seek_back as usize);
-    if f.read_to_end(&mut buf).is_err() {
-        return Vec::new();
-    }
-    // Drop potentially partial first line after mid-file seek; otherwise strip leading UTF-8 BOM.
-    let mut slice = buf.as_slice();
-    if len > seek_back {
-        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-            slice = &slice[pos + 1..];
-        } else {
-            return Vec::new();
-        }
-    } else if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        slice = &slice[3..];
-    }
-    let mut rev_lines: Vec<String> = Vec::with_capacity(max_lines.min(256));
-    let mut cursor = slice.len();
-    while cursor > 0 && rev_lines.len() < max_lines {
-        let (line_start, next_cursor) = match slice[..cursor].iter().rposition(|&b| b == b'\n') {
-            Some(nl) => (nl + 1, nl),
-            None => (0, 0),
-        };
-        let raw_line = slice[line_start..cursor]
-            .strip_suffix(b"\r")
-            .unwrap_or(&slice[line_start..cursor]);
-        cursor = next_cursor;
-        if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        let decoded = maint_core::kernel_probe_port().decode_cli_bytes(raw_line);
-        if !decoded.trim().is_empty() {
-            rev_lines.push(decoded);
-        }
-    }
-    rev_lines.reverse();
-    rev_lines
-}
+pub use maint_core::store::read_tail_lines;
 
 pub fn read_first_lines(path: &Path, count: usize) -> String {
     let Ok(f) = File::open(path) else {

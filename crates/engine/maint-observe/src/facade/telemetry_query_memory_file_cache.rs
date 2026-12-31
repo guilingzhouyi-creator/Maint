@@ -1,16 +1,16 @@
 //! `maint_telemetry(kind="memory_file_cache")` query handler (split to keep `telemetry_query.rs` <= 450 lines).
 
 use super::telemetry_query::TelemetryQueryReq;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use super::telemetry_query::serialize_ok_envelope;
-#[cfg(not(feature = "memcache-report"))]
+#[cfg(not(feature = "memory-file-cache-report"))]
 use super::telemetry_query_types::MemcacheValSection;
-#[cfg(not(feature = "memcache-report"))]
+#[cfg(not(feature = "memory-file-cache-report"))]
 use maint_core::OutPaths;
 use maint_core::error::Result;
-#[cfg(not(feature = "memcache-report"))]
+#[cfg(not(feature = "memory-file-cache-report"))]
 use maint_core::sync::read_json_no_bom;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
@@ -22,7 +22,7 @@ pub(super) fn query_memory_file_cache_section(
 ) -> Result<Value> {
     let limit = req.limit.clamp(1, 500);
     let hours = req.hours.clamp(1, 24 * 30);
-    #[cfg(feature = "memcache-report")]
+    #[cfg(feature = "memory-file-cache-report")]
     {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -120,7 +120,7 @@ pub(super) fn query_memory_file_cache_section(
         };
         Ok(v)
     }
-    #[cfg(not(feature = "memcache-report"))]
+    #[cfg(not(feature = "memory-file-cache-report"))]
     {
         let _ = (main_dir, req.include_live);
         let mut an: Value =

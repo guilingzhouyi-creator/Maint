@@ -309,6 +309,7 @@ pub(crate) enum Cmd {
     VerifyProd {
         expect_daemons: bool,
         expect_network_proxy: bool,
+        verify_signatures: bool,
     },
     Deploy {
         source_bin_dir: Option<PathBuf>,

@@ -242,9 +242,7 @@ pub use stream::{
 pub use strings::{
     ApprovalMode, HEX_PAIRS, Severity, encode_hex_lower, push_hex_lower, push_hex_lower_32,
 };
-pub use submission_ring::{
-    StdTypedSubmissionRingPort, TypedIoCqe, TypedIoSqe, TypedSubmissionRingPort,
-};
+pub use submission_ring::{TypedIoCqe, TypedIoSqe};
 pub use sync::{
     Sha256Writer, TempStageDir, ZipExtractLimits, camel_to_snake_key, contains_ignore_ascii_case,
     contains_local_file_uri, extract_zip_archive_safe, find_repo_root_near, is_safe_op_id,

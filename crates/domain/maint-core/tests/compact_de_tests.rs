@@ -3,10 +3,10 @@
 use maint_core::config::{AutoGcCfg, LoggingPolicy, NetworkProfileCfg, Policy, ThresholdsCfg};
 
 #[test]
-fn compact_de_preserves_defaults_ignores_unknowns_and_coerces_ints_to_f64() {
+fn compact_de_preserves_defaults_rejects_unknowns_and_coerces_ints_to_f64() {
     let raw = br#"{
+        "$schema": "https://maint.local/schemas/policy.json",
         "version": "5.1.1",
-        "unknownTopKey": { "nested": [1, 2, 3] },
         "thresholds": {
             "system_volume_free_healthy_gib": 120,
             "rule_triggers_gib": { "demo": 4 },
@@ -40,6 +40,26 @@ fn compact_de_preserves_defaults_ignores_unknowns_and_coerces_ints_to_f64() {
     assert_eq!(
         parsed.thresholds.handle_warn_user,
         ThresholdsCfg::default().handle_warn_user
+    );
+
+    // Strict Scheme B: unknown keys on Policy, AutoGcCfg, and NetworkProfileCfg fail closed.
+    let bad_policy = br#"{ "version": "5.1.1", "unknownTopKey": 1 }"#;
+    assert!(
+        maint_core::from_json_bytes::<Policy>(bad_policy)
+            .err()
+            .is_some_and(|e| e.to_string().contains("unknownTopKey"))
+    );
+    let bad_autogc = br#"{ "unknownGcField": true }"#;
+    assert!(
+        maint_core::from_json_bytes::<AutoGcCfg>(bad_autogc)
+            .err()
+            .is_some_and(|e| e.to_string().contains("unknownGcField"))
+    );
+    let bad_net = br#"{ "unknownNetField": "x" }"#;
+    assert!(
+        maint_core::from_json_bytes::<NetworkProfileCfg>(bad_net)
+            .err()
+            .is_some_and(|e| e.to_string().contains("unknownNetField"))
     );
 }
 

@@ -14,9 +14,6 @@ bench = false
 [lints]
 workspace = true
 
-[features]
-default = []
-
 [dependencies]
 maint-core.workspace = true
 maint-data-core = { workspace = true, features = ["std"] }

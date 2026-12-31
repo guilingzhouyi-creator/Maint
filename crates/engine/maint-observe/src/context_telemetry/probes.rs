@@ -155,11 +155,6 @@ pub(super) fn dir_files_size(root: &Path) -> u64 {
         .logical_bytes
 }
 
-#[must_use]
-pub fn audit_global_context(home: &Path) -> GlobalContextAudit {
-    audit_global_context_with_cfg(home, &ContextGovCfg::default())
-}
-
 #[derive(Default)]
 pub(super) struct PluginCatalogScan {
     pub(super) disabled_plugins: BTreeSet<String>,

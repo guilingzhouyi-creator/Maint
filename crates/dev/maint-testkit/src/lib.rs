@@ -12,5 +12,5 @@ pub mod stream_sink;
 
 pub use dst::{FaultInjectFs, FaultSchedule, SimFaultStats, SimRng, VirtualClock};
 pub use pal_fakes::{FakeFileSystem, FakeRegistry, FixedClockPort};
-pub use portable_fixture::{FakeTypedSubmissionRingPort, PortableFixtureMode};
+pub use portable_fixture::PortableFixtureMode;
 pub use stream_sink::VecStreamSink;

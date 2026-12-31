@@ -1572,13 +1572,7 @@ mod clean {
         let home = td.path();
         let cfg_dir = home.join("config");
         assert!(fs::create_dir_all(&cfg_dir).is_ok());
-        assert!(
-            fs::write(
-                cfg_dir.join("policy.json"),
-                r#"{"protected_prefixes":[],"output_root":""}"#
-            )
-            .is_ok()
-        );
+        assert!(fs::write(cfg_dir.join("policy.json"), r#"{"protected_prefixes":[]}"#).is_ok());
 
         let dry = run_clean(CleanOpts {
             main_dir: home,

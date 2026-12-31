@@ -249,6 +249,7 @@ pub(super) fn exec_verify_prod(
         out_dir_override: Some(out_dir.to_path_buf()),
         expect_daemons: a.expect_daemons.unwrap_or(false),
         expect_network_proxy: a.expect_network_proxy.unwrap_or(false),
+        verify_signatures: false,
     })?)
 }
 
