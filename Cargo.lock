@@ -409,6 +409,7 @@ version = "5.5.1"
 dependencies = [
  "maint-core",
  "maint-data",
+ "maint-governance-core",
  "maint-protocol",
  "maint-sessions",
  "maint-testkit",

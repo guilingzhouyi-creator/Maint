@@ -38,7 +38,7 @@ struct PromptReply<'a> {
 
 const TELEMETRY_BRIEF_ARGS: &[PromptArgSpec] = &[PromptArgSpec {
     name: "window",
-    description: "Window preset (rolling_24h, rolling_7d)",
+    description: "Window preset (24h, 7d, 14d, 30d)",
     required: false,
 }];
 
@@ -67,7 +67,7 @@ pub(super) fn open_bus_get_prompt(name: &str, args: &Value) -> Result<Value, (i6
             let win = args
                 .get("window")
                 .and_then(Value::as_str)
-                .unwrap_or("rolling_7d");
+                .unwrap_or("7d");
             let text = format!(
                 "Query maint_telemetry(kind='digest', section='summary', window='{win}') and maint_observe(action='inspect', target='logs_health'), then summarize anomalies without proposing unapproved mutations."
             );

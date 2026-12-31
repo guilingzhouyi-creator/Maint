@@ -138,6 +138,26 @@ fn dispatch_inspect_target(
     exec_ctx.check_cancelled("maint_observe:inspect")?;
     match target {
         "capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
+        "logs_health" => Ok(serde_json::json!({
+            "ok": true,
+            "logHealth": maint_observe::logs::build_log_health_snapshot(Some(out_dir), main_dir),
+        })),
+        "telemetry_discovery" => {
+            let obs = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)
+                .map(|s| s.observability.telemetry_digest.clone())
+                .unwrap_or_default();
+            let (live_ep, live_pipe) = crate::agent_ops::read_live_telemetry_binding(out_dir);
+            Ok(
+                maint_observe::telemetry_digest::build_open_bus_discovery_payload(
+                    main_dir,
+                    out_dir,
+                    &obs,
+                    live_ep.as_deref(),
+                    live_pipe.as_deref(),
+                ),
+            )
+        }
         "telemetry" => Ok(maint_observe::facade::build_portable_host_hardware_payload(
             main_dir, out_dir,
         )),

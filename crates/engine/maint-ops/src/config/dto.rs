@@ -184,24 +184,3 @@ pub(super) struct ConfigMutationEventData<'a, G: Serialize> {
     pub(super) pointer: &'a str,
     pub(super) generations: G,
 }
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct CatalogOverridesView<
-    'a,
-    A: Serialize,
-    M: Serialize,
-    E: Serialize,
-    P: Serialize,
-    R: Serialize,
-    T: Serialize,
-> {
-    pub(super) schema: u32,
-    pub(super) updated: &'a str,
-    pub(super) agent_catalog: A,
-    pub(super) governance_matrix: M,
-    pub(super) elevation_registry: E,
-    pub(super) proxy_stacks: P,
-    pub(super) port_app_rules: R,
-    pub(super) toolchain_probes: T,
-}

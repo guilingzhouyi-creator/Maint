@@ -71,7 +71,7 @@ pub mod deploy {
         Ok(json!({
             "ok": true,
             "count": entries.len(),
-            "entries": entries,
+            "deployments": entries,
             "platform": maint_core::platform_ports().identity.id,
         }))
     }

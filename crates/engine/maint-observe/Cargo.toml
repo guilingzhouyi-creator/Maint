@@ -36,6 +36,7 @@ zero-pty = ["maint-core/zero-pty"]
 [dependencies]
 maint-core = { workspace = true, default-features = false }
 maint-data.workspace = true
+maint-governance-core.workspace = true
 maint-sessions = { workspace = true, optional = true }
 memchr.workspace = true
 rayon = { workspace = true, optional = true }
