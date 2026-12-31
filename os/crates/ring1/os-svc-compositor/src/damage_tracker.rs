@@ -175,6 +175,24 @@ impl<const RING: usize, const MAX_RECTS: usize> OutputDamageTracker<RING, MAX_RE
         self.valid_frames = 0;
     }
 
+    /// Argus-inspired exact-once `omit_repair`: subtract a newly painted opaque region from all
+    /// retained historical repair frames so prior-frame damage under it is never re-repaired.
+    pub fn omit_repair(&mut self, covered: DirtyRect) -> u64 {
+        if covered.is_empty() || self.valid_frames == 0 || RING == 0 {
+            return 0;
+        }
+        let mut culled = 0u64;
+        let limit = (self.valid_frames as usize).min(RING);
+        let mut back = 1usize;
+        while back <= limit {
+            let idx = (self.head + RING - back) % RING;
+            culled = culled.saturating_add(self.history[idx].subtract_opaque_occluder(covered));
+            back += 1;
+        }
+        self.rects_culled = self.rects_culled.saturating_add(culled);
+        culled
+    }
+
     /// Compute effective output damage for the current frame given swapchain `buffer_age`
     /// (`0` = fresh/unknown buffer, `1` = single buffer, `2` = double-buffered ping-pong, `3` = triple),
     /// raw `current_damage`, and top-down `opaque_occluders`.

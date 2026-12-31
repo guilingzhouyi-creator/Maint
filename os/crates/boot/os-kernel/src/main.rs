@@ -269,7 +269,7 @@ mod baremetal_entry {
         let (boot_info, features) = verify_boot_and_cpu(boot_info_ptr);
 
         let boot_va = boot_info_ptr as u64;
-        static EMPTY_ACPI: BootAcpiSummary = BootAcpiSummary::empty();
+        let empty_acpi = BootAcpiSummary::empty();
         // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
         let acpi: &BootAcpiSummary = if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_ACPI_SUMMARY)
             != 0
@@ -278,7 +278,7 @@ mod baremetal_entry {
                 &*(boot_va.wrapping_add(KERN_BOOT_INFO_ACPI_SUMMARY_OFF) as *const BootAcpiSummary)
             }
         } else {
-            &EMPTY_ACPI
+            &empty_acpi
         };
         let lapic_phys =
             if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {

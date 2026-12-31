@@ -19,67 +19,17 @@ use os_abi::gpudrv_shm::{
     VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
 };
 
-const COMMON_DEV_FEATURE_SELECT: usize = 0x00;
-const COMMON_DEV_FEATURE: usize = 0x04;
-const COMMON_DRV_FEATURE_SELECT: usize = 0x08;
-const COMMON_DRV_FEATURE: usize = 0x0C;
-const COMMON_DEV_STATUS: usize = 0x14;
-const COMMON_QUEUE_SELECT: usize = 0x16;
-const COMMON_QUEUE_SIZE: usize = 0x18;
-const COMMON_QUEUE_ENABLE: usize = 0x1C;
-const COMMON_QUEUE_NOTIFY_OFF: usize = 0x1E;
-const COMMON_QUEUE_DESC_LO: usize = 0x20;
-const COMMON_QUEUE_DESC_HI: usize = 0x24;
-const COMMON_QUEUE_DRIVER_LO: usize = 0x28;
-const COMMON_QUEUE_DRIVER_HI: usize = 0x2C;
-const COMMON_QUEUE_DEVICE_LO: usize = 0x30;
-const COMMON_QUEUE_DEVICE_HI: usize = 0x34;
-
-const STATUS_ACKNOWLEDGE: u8 = 1;
-const STATUS_DRIVER: u8 = 2;
-const STATUS_DRIVER_OK: u8 = 4;
-const STATUS_FEATURES_OK: u8 = 8;
-
-const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0;
-const VIRTIO_F_ACCESS_PLATFORM_HI: u32 = 1 << 1;
-
-const VRING_DESC_F_NEXT: u16 = 1;
-const VRING_DESC_F_WRITE: u16 = 2;
-
-/// Minimum 2-page DMA aperture (8 KiB) hosting `controlq #0` (page 0) + `cursorq #1` (page 1).
-pub const VIRTIO_GPU_DMA_BYTES: usize = 8192;
-const CTRL_Q_SIZE: u16 = 16;
-const CUR_Q_SIZE: u16 = 8;
-const CTRL_PAGE_OFF: usize = 0x0000;
-const CUR_PAGE_OFF: usize = 0x1000;
-
-const DESC_OFF: usize = 0x000;
-const AVAIL_OFF: usize = 0x200;
-const USED_OFF: usize = 0x400;
-const REQ_BUF_OFF: usize = 0x600;
-const RESP_BUF_OFF: usize = 0x900;
-
-const SCANOUT_RES_A: u32 = 1;
-const SCANOUT_RES_B: u32 = 2;
-const CURSOR_RES_ID: u32 = 3;
-const CMD_POLL_SPINS: usize = 500_000;
-
-/// BAR capability offsets discovered by Ring 0 PCIe ECAM for one VirtIO-GPU function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtioGpuBarLayout {
-    pub common_off: usize,
-    pub notify_off: usize,
-    pub notify_off_multiplier: u32,
-    pub device_off: usize,
-}
-
-/// Probed display geometry returned by `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` for scanout 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct VirtioGpuDisplayInfo {
-    pub width: u32,
-    pub height: u32,
-    pub enabled: bool,
-}
+use crate::virtio_gpu_regs::{
+    AVAIL_OFF, CMD_POLL_SPINS, COMMON_DEV_FEATURE, COMMON_DEV_FEATURE_SELECT, COMMON_DEV_STATUS,
+    COMMON_DRV_FEATURE, COMMON_DRV_FEATURE_SELECT, COMMON_QUEUE_DESC_HI, COMMON_QUEUE_DESC_LO,
+    COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO, COMMON_QUEUE_DRIVER_HI, COMMON_QUEUE_DRIVER_LO,
+    COMMON_QUEUE_ENABLE, COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE,
+    CTRL_PAGE_OFF, CTRL_Q_SIZE, CUR_PAGE_OFF, CUR_Q_SIZE, CURSOR_RES_ID, DESC_OFF, REQ_BUF_OFF,
+    RESP_BUF_OFF, SCANOUT_RES_A, SCANOUT_RES_B, STATUS_ACKNOWLEDGE, STATUS_DRIVER,
+    STATUS_DRIVER_OK, STATUS_FEATURES_OK, USED_OFF, VIRTIO_F_ACCESS_PLATFORM_HI,
+    VIRTIO_F_VERSION_1_HI, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+};
+pub use crate::virtio_gpu_regs::{VIRTIO_GPU_DMA_BYTES, VirtioGpuBarLayout, VirtioGpuDisplayInfo};
 
 #[derive(Debug, Clone, Copy)]
 struct QueueState {
@@ -542,6 +492,51 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         Ok(())
     }
 
+    #[inline]
+    fn clip_scanout_rect(
+        &self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<Option<(u16, u16, u16, u16)>, KernelErrorCode> {
+        if self.active_res_id == 0 || w == 0 || h == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let (cx, cy) = (x.min(self.scanout_w), y.min(self.scanout_h));
+        let (cw, ch) = (w.min(self.scanout_w - cx), h.min(self.scanout_h - cy));
+        Ok((cw > 0 && ch > 0).then_some((cx, cy, cw, ch)))
+    }
+
+    /// Transfer one clipped dirty rectangle to host backing without issuing `RESOURCE_FLUSH`.
+    pub fn transfer_dirty_rect(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<(), KernelErrorCode> {
+        if let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? {
+            self.transfer_rect(self.active_res_id, cx, cy, cw, ch)?;
+        }
+        Ok(())
+    }
+
+    /// Flush one clipped union rectangle after preceding [`transfer_dirty_rect`] batches.
+    pub fn flush_dirty_rect(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<(), KernelErrorCode> {
+        if let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? {
+            self.flush_rect(self.active_res_id, cx, cy, cw, ch)?;
+            self.frames_flushed = self.frames_flushed.saturating_add(1);
+        }
+        Ok(())
+    }
+
     /// Present one clipped rectangle; full-screen flips atomically swap ping-pong scanout resources.
     pub fn present_rect(
         &mut self,
@@ -551,9 +546,9 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         h: u16,
         full_flip: bool,
     ) -> Result<(), KernelErrorCode> {
-        if self.active_res_id == 0 || w == 0 || h == 0 {
-            return Err(KernelErrorCode::InvalidField);
-        }
+        let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? else {
+            return Ok(());
+        };
         if full_flip && x == 0 && y == 0 && w >= self.scanout_w && h >= self.scanout_h {
             let next_res = if self.active_res_id == SCANOUT_RES_A {
                 SCANOUT_RES_B
@@ -566,13 +561,6 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
             self.active_res_id = next_res;
             self.atomic_flips = self.atomic_flips.saturating_add(1);
         } else {
-            let cx = x.min(self.scanout_w);
-            let cy = y.min(self.scanout_h);
-            let cw = w.min(self.scanout_w.saturating_sub(cx));
-            let ch = h.min(self.scanout_h.saturating_sub(cy));
-            if cw == 0 || ch == 0 {
-                return Ok(());
-            }
             let res = self.active_res_id;
             self.transfer_rect(res, cx, cy, cw, ch)?;
             self.flush_rect(res, cx, cy, cw, ch)?;

@@ -54,7 +54,7 @@ pub const THEME_TOKENS: [ThemeTokenRecord; 5] = [
         specular_rim: 0x0058_6380,
         accent: 0x004C_C2FF,
         fg_primary: 0x00EC_EFF4,
-        fg_muted: 0x0093_99B2,
+        fg_muted: 0x00A6_ADC8,
     },
     // 1: MidnightBlue
     ThemeTokenRecord {
@@ -72,7 +72,7 @@ pub const THEME_TOKENS: [ThemeTokenRecord; 5] = [
         specular_rim: 0x004E_5D82,
         accent: 0x0056_B6F7,
         fg_primary: 0x00E6_EDF3,
-        fg_muted: 0x0082_8BB8,
+        fg_muted: 0x009A_A5CE,
     },
     // 2: HighContrast
     ThemeTokenRecord {

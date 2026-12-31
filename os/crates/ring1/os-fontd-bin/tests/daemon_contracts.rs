@@ -3,7 +3,8 @@
 use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_PING, DAEMON_SERVICE_FONTD, DaemonCallFrame,
-    FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8, FONTD_OP_QUERY_DIGEST,
+    FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8,
+    FONTD_OP_QUERY_DIGEST,
 };
 use os_abi::error::KernelErrorCode;
 use os_fontd_bin::FontDaemonService;
@@ -98,4 +99,38 @@ fn fontd_bakes_smooth_a8_glyph_and_optical_icon_masks_with_cache_hits() {
         (q.results[0], q.results[1], q.results[2], q.results[3]),
         (1, 1, 1, 1)
     );
+
+    // Batch-bake 96-ASCII smooth A8 atlas @ 12x24 -> 27,648 B with smooth AA edges.
+    let atlas = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_BAKE_ASCII_ATLAS, 2, 8, [12, 24, 0, 0, 0, 0, 0, 0]),
+        &mut payload,
+    );
+    assert_eq!(atlas.status, 0);
+    assert_eq!(atlas.results[0], 96 * 12 * 24);
+    assert_eq!(atlas.results[1], 96);
+    assert!(atlas.results[2] >= 8, "Expected smooth AA edges in 'A'");
+    let q_after_first = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_QUERY_DIGEST, 2, 9, [0; 8]),
+        &mut payload,
+    );
+    assert_eq!(q_after_first.status, 0);
+
+    // Repeat identical dimensions -> cache hit without re-counting 96 glyph bakes.
+    let atlas_hit = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_BAKE_ASCII_ATLAS, 2, 10, [12, 24, 0, 0, 0, 0, 0, 0]),
+        &mut payload,
+    );
+    assert_eq!(atlas_hit.status, 0);
+    assert_eq!(
+        atlas_hit.results[3] >> 32,
+        1,
+        "Second atlas request must be cache hit"
+    );
+    let q_after_hit = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_QUERY_DIGEST, 2, 11, [0; 8]),
+        &mut payload,
+    );
+    assert_eq!(q_after_hit.status, 0);
+    assert_eq!(q_after_hit.results[0], q_after_first.results[0]);
+    assert_eq!(q_after_hit.results[2], q_after_first.results[2] + 1);
 }

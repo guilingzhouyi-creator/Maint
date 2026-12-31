@@ -69,6 +69,11 @@ pub const GPUDRV_HW_FLAG_HW_CURSOR: u32 = 1 << 1;
 pub const GPUDRV_CMD_FLAG_FULL_FLIP: u8 = 1 << 0;
 /// Per-command flag on `UPDATE_CURSOR` requesting hardware cursor plane hide (`resource_id = 0`, Tier 7 modal).
 pub const GPUDRV_CMD_FLAG_HIDE_CURSOR: u8 = 1 << 1;
+/// Per-command flag requesting `TRANSFER_TO_HOST_2D` only without an immediate `RESOURCE_FLUSH`
+/// (used when submitting 2..=4 disjoint dirty rects followed by one merged flush).
+pub const GPUDRV_CMD_FLAG_NO_FLUSH: u8 = 1 << 2;
+/// Per-command flag requesting `RESOURCE_FLUSH` only (after preceding `NO_FLUSH` transfers).
+pub const GPUDRV_CMD_FLAG_FLUSH_ONLY: u8 = 1 << 3;
 
 /// Portal header field byte offsets inside the 4 KiB `GpuDrvPortal` page.
 pub const GPUPORTAL_OFF_MAGIC: usize = 0;

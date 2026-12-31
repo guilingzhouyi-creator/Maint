@@ -79,6 +79,7 @@ pub const DEVMGRD_OP_QUERY_DIGEST: u16 = 0x0403;
 pub const FONTD_OP_BAKE_GLYPH_A8: u16 = 0x0501;
 pub const FONTD_OP_BAKE_ICON_A8: u16 = 0x0502;
 pub const FONTD_OP_QUERY_DIGEST: u16 = 0x0503;
+pub const FONTD_OP_BAKE_ASCII_ATLAS: u16 = 0x0504;
 
 /// Exact wire size of one full 64 B `SurfaceLease` record inside Page 3 (`8 x 64 B = 512 B`).
 pub const SURFACE_LEASE_WIRE_BYTES: usize = 64;

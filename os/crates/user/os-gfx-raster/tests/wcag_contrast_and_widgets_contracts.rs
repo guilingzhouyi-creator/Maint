@@ -319,3 +319,101 @@ fn stateless_widgets_band_parity_progress_honesty_and_ui_intent_contract() {
     assert!(!UiFreshnessState::Contended.is_computable());
     assert!(!UiFreshnessState::Revoked.is_computable());
 }
+
+#[test]
+fn prebaked_ascii_a8_atlas_matches_direct_aa_raster_bit_exactly_and_checks_1d_dither() {
+    use os_abi::display_abi::encode_pixel;
+    use os_gfx_raster::aa_font::raster_glyph_aa_band;
+    use os_gfx_raster::{
+        ASCII_ATLAS_COUNT, LinearAaRamp17, PrebakedAsciiA8Atlas, dither_1d_row_q4, glyph_8x16,
+        raster_glyph_a8_slice_band,
+    };
+
+    let mut atlas = Box::new(PrebakedAsciiA8Atlas::ZERO);
+    assert!(atlas.ensure_baked(12, 24));
+    assert_eq!(atlas.active_bytes(), ASCII_ATLAS_COUNT * 12 * 24);
+
+    let bg = encode_pixel(0x001E_1E2E, UI_PIXEL_FMT_BGRX8888);
+    let fg = encode_pixel(0x00CD_D6F4, UI_PIXEL_FMT_BGRX8888);
+    let ramp = LinearAaRamp17::build(bg, fg);
+    let mut direct_buf = vec![0u32; 12 * 24];
+    let mut atlas_buf = vec![0u32; 12 * 24];
+    for ch in [b'A', b'W', b'/', b'\\', b'8', b'g', b'~'] {
+        direct_buf.fill(0);
+        atlas_buf.fill(0);
+        let bits = glyph_8x16(u16::from(ch));
+        raster_glyph_aa_band(&mut direct_buf, 12, 0, 0, 0, 24, 12, 24, &bits, bg, fg);
+        let mask = atlas.glyph_mask(u16::from(ch)).expect("ASCII glyph baked");
+        raster_glyph_a8_slice_band(&mut atlas_buf, 12, 0, 0, 0, 24, 12, mask, bg, fg, &ramp);
+        assert_eq!(
+            atlas_buf, direct_buf,
+            "PrebakedAsciiA8Atlas diverged from direct raster_glyph_aa_band for {:?}",
+            ch as char
+        );
+        // Transparent overlay path must also match 12-bit linear-light blend bit-for-bit!
+        direct_buf.fill(bg);
+        atlas_buf.fill(bg);
+        raster_glyph_aa_band(
+            &mut direct_buf,
+            12,
+            0,
+            0,
+            0,
+            24,
+            12,
+            24,
+            &bits,
+            os_gfx_raster::scaled_raster::BG_TRANSPARENT,
+            fg,
+        );
+        raster_glyph_a8_slice_band(
+            &mut atlas_buf,
+            12,
+            0,
+            0,
+            0,
+            24,
+            12,
+            mask,
+            os_gfx_raster::scaled_raster::BG_TRANSPARENT,
+            fg,
+            &ramp,
+        );
+        assert_eq!(
+            atlas_buf, direct_buf,
+            "PrebakedAsciiA8Atlas transparent diverged for {:?}",
+            ch as char
+        );
+    }
+
+    // 1D vertical bit-reversed ordered dither covers all 16 thresholds across 16 consecutive rows.
+    let mut seen = 0u16;
+    for y in 0..16usize {
+        seen |= 1u16 << dither_1d_row_q4(y);
+    }
+    assert_eq!(seen, u16::MAX);
+
+    // SlateDark & MidnightBlue muted & ghost tokens meet WCAG AA >= 4.5:1.
+    for preset in [
+        ConsoleThemePreset::SlateDark,
+        ConsoleThemePreset::MidnightBlue,
+    ] {
+        let pal = client_palette_by_preset(preset);
+        let ghost_c = wcag_contrast(
+            pal.color(os_abi::color_abi::PAL_GHOST_PREDICT),
+            pal.color(PAL_BG),
+        );
+        assert!(
+            ghost_c >= 4.5,
+            "{preset:?} PAL_GHOST_PREDICT/PAL_BG contrast {ghost_c:.3} < 4.5"
+        );
+        let tok = theme_tokens_by_preset(preset);
+        for surf in [tok.surface0, tok.surface1, tok.surface2, tok.surface3] {
+            let c = wcag_contrast(tok.fg_muted, surf);
+            assert!(
+                c >= 4.5,
+                "{preset:?} fg_muted/surface({surf:#08x}) contrast {c:.3} < 4.5"
+            );
+        }
+    }
+}

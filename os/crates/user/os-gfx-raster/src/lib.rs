@@ -33,7 +33,11 @@ pub use asset_pool::{
     OpticalA8MaskCache, PoolReuseTelemetry, blit_a8_mask_tinted_band, rasterize_optical_icon_a8,
 };
 
-pub use aa_font::{rasterize_glyph_a8_mask, sample_glyph_a8};
+pub use aa_font::{
+    ASCII_ATLAS_COUNT, ASCII_ATLAS_FIRST, ASCII_ATLAS_GLYPH_STRIDE_MAX, ASCII_ATLAS_MAX_CELL_H,
+    ASCII_ATLAS_MAX_CELL_W, ASCII_ATLAS_POOL_BYTES, LinearAaRamp17, PrebakedAsciiA8Atlas,
+    raster_glyph_a8_slice_band, rasterize_glyph_a8_mask, sample_glyph_a8,
+};
 pub use chrome::{
     blend_or_fill_rect_band, draw_ascii_bytes_scaled_band, draw_ascii_scaled_band,
     draw_desktop_gradient_band, draw_window_chrome_band, fill_rect_band, stroke_rect_band,
@@ -44,7 +48,8 @@ pub use cursor_art::{
 };
 pub use display_packed_raster::{
     BandPaletteCache, CONTRAST_OK_MASK, ENCODED_CLIENT_PALETTES, encode_palette_lut,
-    rasterize_packed_grid_band, rasterize_packed_grid_band_with_cache,
+    rasterize_packed_grid_band, rasterize_packed_grid_band_with_atlas,
+    rasterize_packed_grid_band_with_cache,
 };
 pub use display_raster::{
     coalesce_dirty_rects, coalesce_dirty_rects_exact, draw_ascii_clipped, draw_ascii_clipped_band,
@@ -68,8 +73,8 @@ pub use layout_geom::{
 };
 pub use linear_color::{
     SWAR_LIN12_MASK, avg16_swar_lin12, bayer4x4_threshold_q4, blend_linear_rgb_q8,
-    blend_swar_lin12_q8, lin12_to_rgb, lin12_to_rgb_dithered, lin12_to_srgb8, rgb_to_lin12,
-    rgb_to_swar_lin12, srgb8_to_lin12, swar_lin12_to_rgb_biased,
+    blend_swar_lin12_q8, dither_1d_row_q4, lin12_to_rgb, lin12_to_rgb_dithered, lin12_to_srgb8,
+    rgb_to_lin12, rgb_to_swar_lin12, srgb8_to_lin12, swar_lin12_to_rgb_biased,
 };
 pub use palettes::{
     claude_dark_palette, client_palette_by_preset, high_contrast_palette, midnight_blue_palette,

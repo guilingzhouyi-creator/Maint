@@ -485,3 +485,22 @@ fn band_portal_validation_and_console_stack_headroom() {
         "band < 64 px must fail closed"
     );
 }
+
+#[test]
+fn scroll_canvas_ring_tracks_wrapped_row_offset_and_deltas_in_20_bytes() {
+    use os_console::ScrollCanvasRing;
+
+    assert_eq!(core::mem::size_of::<ScrollCanvasRing>(), 20);
+    let mut ring = ScrollCanvasRing::ZERO;
+    ring.reset_geometry(10, 720, 24);
+    ring.mark_committed(30);
+    assert_eq!(ring.scroll_by(3, 30), 3);
+    assert_eq!(ring.head_row, 3);
+    assert_eq!(ring.physical_row(0, 30), 3);
+    assert_eq!(ring.physical_row(29, 30), 2);
+    assert_eq!(ring.scroll_by(-5, 30), 5);
+    assert_eq!(ring.head_row, 28);
+    assert_eq!(ring.scroll_by(30, 30), 30);
+    assert_eq!(ring.head_row, 0);
+    assert_eq!(ring.valid_rows, 0);
+}

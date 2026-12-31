@@ -18,10 +18,14 @@ use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_FONTD,
     DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
-    FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8, FONTD_OP_QUERY_DIGEST,
+    FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8,
+    FONTD_OP_QUERY_DIGEST,
 };
 use os_abi::error::KernelErrorCode;
-use os_gfx_raster::{OpticalA8MaskCache, OpticalIconKind, glyph_8x16, rasterize_glyph_a8_mask};
+use os_gfx_raster::{
+    ASCII_ATLAS_COUNT, OpticalA8MaskCache, OpticalIconKind, PrebakedAsciiA8Atlas, glyph_8x16,
+    rasterize_glyph_a8_mask,
+};
 use os_user_rt::{DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_wait_notify};
 
 const GLYPH_CACHE_SLOTS: usize = 12;
@@ -302,6 +306,48 @@ impl FontDaemonService {
                         Ok(())
                     })
             }
+            FONTD_OP_BAKE_ASCII_ATLAS => {
+                self.require_active_gen(call.write_gen, false)
+                    .and_then(|()| {
+                        let cw = call.args[0] as usize;
+                        let ch = call.args[1] as usize;
+                        let baked = FONTD_ASCII_ATLAS
+                            .with_exclusive(|atlas| {
+                                let hit = atlas.is_ready_for(cw, ch);
+                                if !atlas.ensure_baked(cw, ch) {
+                                    return None;
+                                }
+                                let active_bytes = atlas.active_bytes();
+                                let mut aa_edges = 0u32;
+                                if let Some(m) = atlas.glyph_mask(u16::from(b'A')) {
+                                    for &a in m {
+                                        if a > 0 && a < 255 {
+                                            aa_edges = aa_edges.saturating_add(1);
+                                        }
+                                    }
+                                }
+                                Some((active_bytes, aa_edges, hit))
+                            })
+                            .flatten();
+                        let Some((active_bytes, aa_edges, hit)) = baked else {
+                            return Err(KernelErrorCode::InvalidField);
+                        };
+                        if hit {
+                            self.cache_hits = self.cache_hits.saturating_add(1);
+                        } else {
+                            self.glyph_bakes =
+                                self.glyph_bakes.saturating_add(ASCII_ATLAS_COUNT as u32);
+                        }
+                        self.last_req_seq = call.req_seq;
+                        rep.results = [
+                            active_bytes as u64,
+                            ASCII_ATLAS_COUNT as u64,
+                            u64::from(aa_edges),
+                            (cw as u64) | ((ch as u64) << 16) | (u64::from(hit) << 32),
+                        ];
+                        Ok(())
+                    })
+            }
             FONTD_OP_QUERY_DIGEST => {
                 if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
                     self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
@@ -329,6 +375,8 @@ impl FontDaemonService {
 }
 
 static FONTD_STATE: StaticBssSlot<FontDaemonService> = StaticBssSlot::new(FontDaemonService::ZERO);
+static FONTD_ASCII_ATLAS: StaticBssSlot<PrebakedAsciiA8Atlas> =
+    StaticBssSlot::new(PrebakedAsciiA8Atlas::ZERO);
 static PORTAL_STAGE: StaticBssSlot<[u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]> =
     StaticBssSlot::new([0; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
 

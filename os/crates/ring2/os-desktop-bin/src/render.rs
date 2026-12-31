@@ -403,6 +403,14 @@ impl Ring2RenderSurface for DesktopShellApp {
         self.theme_preset_id
     }
 
+    fn covers_full_band(&self) -> bool {
+        let c = self.layout.canvas_rect;
+        c.x == 0
+            && c.y == 0
+            && c.width >= self.metrics.fb_width
+            && c.height >= self.metrics.fb_height
+    }
+
     fn take_needs_backdrop_flush(&mut self) -> bool {
         core::mem::replace(&mut self.needs_backdrop_flush, false)
     }

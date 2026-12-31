@@ -208,7 +208,11 @@ impl Ring2AppCore for DesktopShellApp {
         *self = Self::ZERO;
         let fb_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
         let fb_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;
-        let vp = regions.mailbox.read_viewport();
+        let vp = regions
+            .mailbox
+            .read_viewport_checked()
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| regions.mailbox.read_viewport());
         self.metrics = DisplayScaleMetrics::new(fb_w, fb_h);
         self.theme_preset_id = hdr.theme_preset_id;
         self.bottom_bar_visible = true;

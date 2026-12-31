@@ -25,6 +25,7 @@ pub use completion::syntax_predict::{
     PredictionResult, PredictionViewMode, StyledTokenSpan, compute_predictions,
     format_compact_ns_path, highlight_input_line, is_sensitive_history_line,
 };
+pub use os_gfx_raster::PrebakedAsciiA8Atlas;
 pub use os_gfx_raster::{
     ChromeSizeMetrics, OpticalIconKind, ThemeTokenRecord, WindowEdgeMode,
     apply_rounded_corners_band, blend_argb32_row_solid_swar, blend_or_fill_rect_band,
@@ -64,7 +65,9 @@ pub use render::unit_fmt::{
     format_bytes_fit_for_mode, format_bytes_for_mode, format_dual_parts_for_mode,
     style_for_unit_mode,
 };
-pub use render::viewport_scroll::{DEFAULT_SCROLLBAR_AUTOHIDE_TICKS, ScrollbarVisibility};
+pub use render::viewport_scroll::{
+    DEFAULT_SCROLLBAR_AUTOHIDE_TICKS, ScrollCanvasRing, ScrollbarVisibility,
+};
 pub use session::headless_session::{ConsoleLoopEvent, HeadlessConsoleSession};
 pub use session::interactive_console::InteractiveConsole;
 pub use session::stream_consumer::{StreamConsumeOutcome, StreamOutputConsumer};

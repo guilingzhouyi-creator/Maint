@@ -79,7 +79,11 @@ impl Ring2AppCore for ConsoleApp {
     ) -> Result<(), KernelErrorCode> {
         let preset = ConsoleThemePreset::from_u16(hdr.theme_preset_id)
             .unwrap_or(ConsoleThemePreset::SlateDark);
-        let vp = regions.mailbox.read_viewport();
+        let vp = regions
+            .mailbox
+            .read_viewport_checked()
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| regions.mailbox.read_viewport());
         self.windowed = (vp.win_flags & MAILBOX_WIN_FLAG_WINDOWED) != 0 && !vp.rect.is_empty();
         self.focused = !self.windowed || (vp.win_flags & MAILBOX_WIN_FLAG_FOCUSED) != 0;
         let phys_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
