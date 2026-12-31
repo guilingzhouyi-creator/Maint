@@ -354,6 +354,28 @@ pub const DATASET_CATALOG: &[DatasetContract] = &[
         requires_redaction: false,
         owner_layer: "maint-ops",
     },
+    DatasetContract {
+        id: "quarantine.roots_index",
+        root_scope: DatasetRootScope::OutDir,
+        rel_dir: "quarantine",
+        file_pattern: "roots-index.json",
+        format: DatasetFormat::AtomicJson,
+        default_ttl_days: 365,
+        max_budget_mb: 1,
+        requires_redaction: false,
+        owner_layer: "maint-remediate",
+    },
+    DatasetContract {
+        id: "autogc.deferred_queue",
+        root_scope: DatasetRootScope::OutDir,
+        rel_dir: "state",
+        file_pattern: "deferred-gc-queue.json",
+        format: DatasetFormat::AtomicJson,
+        default_ttl_days: 7,
+        max_budget_mb: 1,
+        requires_redaction: false,
+        owner_layer: "maint-remediate",
+    },
 ];
 
 /// Look up a governed dataset contract by canonical ID.

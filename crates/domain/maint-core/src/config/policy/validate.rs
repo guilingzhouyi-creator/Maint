@@ -17,6 +17,7 @@ pub fn validate_non_neg(name: &str, v: f64) -> Result<()> {
 pub(super) fn validate_policy_body(policy: &Policy) -> Result<()> {
     let t = &policy.thresholds;
     policy.autogc.validate()?;
+    policy.clean_behavior.validate(policy)?;
     if let Some(gc) = &policy.resource_gc {
         gc.validate()?;
     }

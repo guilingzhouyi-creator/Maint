@@ -85,7 +85,7 @@ pub(super) fn collect_all_candidates(
         collect_blindspot_candidates(ctx, policy, eff_autogc, out_dir, &mut state);
     }
 
-    collect_custom_registered_candidates(ctx, policy, &mut state);
+    collect_custom_registered_candidates(ctx, opts, policy, out_dir, &mut state);
 
     state.ai_split_idx = state.candidates.len();
     if ctx.want_zone(maint_core::rules::ZONE_AI_AGENTS) {

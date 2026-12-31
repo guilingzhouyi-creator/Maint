@@ -228,6 +228,8 @@ pub fn tick_background_workers(
         }
     }
 
+    super::deferred_gc_tick::tick_deferred_gc(st);
+
     if Instant::now() >= st.next_task_watch_at {
         st.next_task_watch_at =
             Instant::now() + std::time::Duration::from_secs(st.task_watch_iv_sec);

@@ -42,20 +42,68 @@ pub fn read_json_no_bom<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(crate::json_val::from_json_bytes(&raw)?)
 }
 
-/// Locate the workspace repository root (`Cargo.toml` + `crates/`) near `cwd` or an ancestor of `hint`.
+fn is_valid_git_marker(repo_dir: &Path) -> bool {
+    let git_path = repo_dir.join(".git");
+    if git_path.is_dir() {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(&git_path) else {
+        return false;
+    };
+    let Some(target) = raw
+        .lines()
+        .next()
+        .and_then(|l| l.trim().strip_prefix("gitdir:"))
+    else {
+        return false;
+    };
+    let t = target.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let resolved = if Path::new(t).is_absolute() {
+        PathBuf::from(t)
+    } else {
+        repo_dir.join(t)
+    };
+    resolved.is_dir()
+}
+
+fn is_workspace_layout(dir: &Path) -> bool {
+    dir.join(crate::config::catalog::FILE_CARGO_TOML).is_file() && dir.join("crates").is_dir()
+}
+
+/// Strictly locate a Git repository root (supports normal `.git/` directories and linked worktree
+/// `.git` files with `gitdir:` pointers) among ancestors of `hint` without falling back to `cwd`.
+#[must_use]
+pub fn find_git_repo_root_in_ancestors(hint: &Path) -> Option<PathBuf> {
+    let abs_hint = std::path::absolute(hint).unwrap_or_else(|_| hint.to_path_buf());
+    abs_hint
+        .ancestors()
+        .find(|p| is_workspace_layout(p) && is_valid_git_marker(p))
+        .map(Path::to_path_buf)
+}
+
+/// Locate the workspace repository root (`Cargo.toml` + `crates/`), preferring ancestors of `hint`
+/// (and valid `.git` dir/`gitdir:` worktree markers) before falling back to `current_dir`.
 #[must_use]
 pub fn find_repo_root_near(hint: &Path) -> Option<PathBuf> {
+    let abs_hint = std::path::absolute(hint).unwrap_or_else(|_| hint.to_path_buf());
+    if let Some(found) = abs_hint
+        .ancestors()
+        .find(|p| is_workspace_layout(p) && is_valid_git_marker(p))
+    {
+        return Some(found.to_path_buf());
+    }
+    if let Some(found) = abs_hint.ancestors().find(|p| is_workspace_layout(p)) {
+        return Some(found.to_path_buf());
+    }
     if let Ok(cwd) = std::env::current_dir()
-        && cwd.join(crate::config::catalog::FILE_CARGO_TOML).is_file()
-        && cwd.join("crates").is_dir()
+        && is_workspace_layout(&cwd)
     {
         return Some(cwd);
     }
-    hint.ancestors()
-        .find(|p| {
-            p.join(crate::config::catalog::FILE_CARGO_TOML).is_file() && p.join("crates").is_dir()
-        })
-        .map(Path::to_path_buf)
+    None
 }
 
 /// Self-cleaning staging directory using deterministic unique op-ID suffix.

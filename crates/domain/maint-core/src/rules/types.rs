@@ -293,6 +293,14 @@ pub struct AutoGcPathRuleSpec {
     pub wof_compress_only: bool,
     #[serde(rename = "minAgeDays", default)]
     pub min_age_days: Option<u32>,
+    #[serde(rename = "deferredTrigger", default)]
+    pub deferred_trigger: String,
+    #[serde(rename = "exitDebounceSec", default)]
+    pub exit_debounce_sec: Option<u64>,
+    #[serde(rename = "deferredTtlHours", default)]
+    pub deferred_ttl_hours: Option<u64>,
+    #[serde(rename = "deferredCooldownHours", default)]
+    pub deferred_cooldown_hours: Option<u64>,
     pub note: String,
     pub enabled: bool,
 }
@@ -317,6 +325,10 @@ impl Default for AutoGcPathRuleSpec {
             lock_procs: Vec::new(),
             wof_compress_only: false,
             min_age_days: None,
+            deferred_trigger: String::new(),
+            exit_debounce_sec: None,
+            deferred_ttl_hours: None,
+            deferred_cooldown_hours: None,
             note: String::new(),
             enabled: true,
         }

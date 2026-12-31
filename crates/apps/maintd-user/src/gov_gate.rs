@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) const OP_USER_PROXY_CASCADE: u16 = 0x2001;
 pub(crate) const OP_USER_COMPANION_EXEC: u16 = 0x2002;
 pub(crate) const OP_USER_TASK_RESTART: u16 = 0x2003;
+pub(crate) const OP_USER_DEFERRED_GC: u16 = 0x2004;
 
 const USER_DOMAIN_ID: u32 = 0x5553_5201;
 const USER_PRINCIPAL_HASH: u64 = 0x6D61_696E_7464_5553;

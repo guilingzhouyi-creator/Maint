@@ -105,6 +105,7 @@ pub(super) fn build_cmd(
             include_wsl: a.flag("include-wsl"),
             skip_context_audit: a.flag("skip-context-audit"),
             ids: a.vec("ids"),
+            rule_ids: a.vec("rule-id"),
             categories: a.vec("categories"),
             only_zones: a.vec("only-zones"),
             watermark_mode: a.opt_str("watermark-mode"),

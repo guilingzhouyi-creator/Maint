@@ -306,6 +306,11 @@ pub(super) const CMD_AUTOGC: CmdSpec = CmdSpec {
         ),
         ArgSpec::csv("ids", "IDS", "Filter rules by comma-separated rule IDs"),
         ArgSpec::csv(
+            "rule-id",
+            "RULE_IDS",
+            "Filter registered storage reclaim path rules by stable rule ID",
+        ),
+        ArgSpec::csv(
             "categories",
             "CATEGORIES",
             "Filter rules by comma-separated categories",

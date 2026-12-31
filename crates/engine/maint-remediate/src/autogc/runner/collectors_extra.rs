@@ -69,7 +69,7 @@ pub(super) fn collect_blindspot_candidates(
         }
     }
 
-    collect_cold_wof_and_sparse(ctx, policy, eff_autogc, state);
+    collect_cold_wof_and_sparse(ctx, policy, eff_autogc, out_dir, state);
     collect_dedup_candidates(ctx, policy, eff_autogc, out_dir, state);
     collect_vhdx_candidates(ctx, policy, state);
 }
@@ -227,7 +227,9 @@ fn collect_vhdx_candidates(ctx: &AutoGcScanCtx, policy: &Policy, state: &mut Col
 
 pub(super) fn collect_custom_registered_candidates(
     ctx: &AutoGcScanCtx,
+    opts: &AutoGcOpts<'_>,
     policy: &Policy,
+    out_dir: &Path,
     state: &mut CollectedCandidates,
 ) {
     if policy.registered_autogc_paths.is_empty() {
@@ -239,8 +241,19 @@ pub(super) fn collect_custom_registered_candidates(
     let evaluator = HostRuleEvaluator::default();
     let protected_trie = policy.compiled_protected_trie();
     let live_procs = ctx.procs.collect_running_names_lower();
+    let wof_prefilter = crate::autogc::wof_prefilter::WofDiscoveryPrefilter::new(
+        policy,
+        opts.main_dir,
+        &ctx.home,
+        out_dir,
+    );
     for ar in &policy.registered_autogc_paths {
         if !ar.enabled || ar.id.trim().is_empty() {
+            continue;
+        }
+        if !opts.rule_ids.is_empty()
+            && !opts.rule_ids.iter().any(|w| w.eq_ignore_ascii_case(&ar.id))
+        {
             continue;
         }
         let z_id = if ar.zone_id.trim().is_empty() {
@@ -261,9 +274,20 @@ pub(super) fn collect_custom_registered_candidates(
             .lock_procs
             .iter()
             .any(|lp| live_procs.contains(lp.to_ascii_lowercase().as_str()));
-        if let Ok(eval) = evaluator.evaluate_rule(Some(&ar.origin), &ar.matcher, &host_env, &|p| {
-            protected_trie.contains_or_is_descendant(p)
-        }) {
+        if let Ok(mut eval) =
+            evaluator.evaluate_rule(Some(&ar.origin), &ar.matcher, &host_env, &|p| {
+                protected_trie.contains_or_is_descendant(p)
+            })
+        {
+            let is_wof_rule =
+                ar.wof_compress_only || ar.action_kind == ACTION_KIND_COMPACT_NTFS_PATHS;
+            if is_wof_rule && !eval.victim_paths.is_empty() {
+                let (kept, bytes) =
+                    wof_prefilter.filter_paths_with_bytes(std::mem::take(&mut eval.victim_paths));
+                eval.hit_count = kept.len();
+                eval.matched_physical_bytes = bytes;
+                eval.victim_paths = kept;
+            }
             let min_b = ar.min_reclaim_mb.saturating_mul(1_048_576);
             if eval.matched_physical_bytes >= min_b && eval.hit_count > 0 {
                 let id = state.alloc_id();

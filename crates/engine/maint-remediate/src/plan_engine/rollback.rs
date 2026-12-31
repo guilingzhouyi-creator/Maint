@@ -306,7 +306,26 @@ pub fn rollback_plan_file_with_approval(
         let orig = Path::new(&item.original_path);
         let quar = Path::new(&item.quarantined_path);
         policy.ensure_safe_to_delete_tree(orig)?;
-        if !is_path_within_dir(quar, &q_root) {
+        let item_q_root = item
+            .quarantine_root
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| q_root.clone());
+        let home_path = Path::new(home_dir_str);
+        if !super::placement_roots::is_authorized_plan_quarantine_root(
+            out_dir,
+            Some(home_path),
+            plan_id,
+            &item_q_root,
+        ) {
+            return Err(MaintError::ProtectedPath {
+                path: format!(
+                    "unauthorized quarantineRoot in rollback receipt: {}",
+                    item_q_root.display()
+                ),
+            });
+        }
+        if !is_path_within_dir(quar, &item_q_root) {
             return Err(MaintError::ProtectedPath {
                 path: format!(
                     "quarantinedPath escapes plan quarantine root: {}",
@@ -356,7 +375,12 @@ pub fn rollback_plan_file_with_approval(
 
     if !dry_run {
         if remaining.is_empty() {
-            let _ = fs::remove_dir_all(quarantine_root(out_dir, plan_id));
+            let local_plan = quarantine_root(out_dir, plan_id);
+            let _ = super::placement_roots::remove_plan_with_external_roots(
+                out_dir,
+                &local_plan,
+                plan_id,
+            );
         } else {
             let updated = RollbackReceipt {
                 schema_version: receipt.schema_version,

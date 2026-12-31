@@ -2615,4 +2615,131 @@ mod v5_config_and_ops_contracts {
             "unexpected config_doctor issues after fresh init: {doc:?}"
         );
     }
+
+    #[test]
+    fn config_patch_policy_overlay_omits_updated_and_passes_strict_parse() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path().join("home");
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = maint_core::sync::write_json_atomic(
+            &home.join("config/policy.json"),
+            &Policy::default(),
+        );
+        let patch_val = serde_json::json!({ "auto_safe_tier1": true });
+        let preview = maint_ops::config::preview_overlay_patch_json(
+            &home,
+            maint_ops::config::ConfigTargetKind::Policy,
+            "/autogc",
+            &patch_val,
+            true,
+        );
+        assert!(
+            preview.is_ok(),
+            "preview_overlay_patch_json should succeed: {preview:?}"
+        );
+        let Ok((next_ov, next_eff)) = preview else {
+            return;
+        };
+        assert!(
+            next_ov.get("updated").is_none(),
+            "UAC fallback overlay must not inject deprecated `updated` key: {next_ov}"
+        );
+        assert!(
+            next_eff.get("updated").is_none(),
+            "merged policy must not contain `updated`: {next_eff}"
+        );
+        let parsed = maint_core::from_json_value::<Policy>(next_eff);
+        assert!(
+            parsed.is_ok(),
+            "strict Policy parse must accept patched overlay: {parsed:?}"
+        );
+        assert!(parsed.is_ok_and(|p| p.autogc.auto_safe_tier1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uac_worker_early_failure_writes_sanitized_done_report() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path().join("home");
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = maint_core::sync::write_json_atomic(
+            &home.join("config/policy.json"),
+            &Policy::default(),
+        );
+        let staged_local = td.path().join("0_policy.local.json");
+        let _ = maint_core::sync::write_atomic_utf8(
+            &staged_local,
+            r#"{"updated":"2026-12-31T00:00:00Z"}"#,
+        );
+        let plan_path = td.path().join("uac-plan.json");
+        let plan = maint_ops::uac_worker::UacPlan {
+            schema: 2,
+            op_id: "cfgpatch_test_01".to_owned(),
+            main_dir: home.display().to_string(),
+            sync_pairs: vec![maint_ops::uac_worker::SyncPair {
+                src: staged_local.display().to_string(),
+                dst: home.join("config/policy.local.json").display().to_string(),
+            }],
+            ..Default::default()
+        };
+        let _ = maint_core::sync::write_json_atomic(&plan_path, &plan);
+        let err_res = maint_ops::uac_worker::execute_uac_plan_inner(&plan_path);
+        assert!(
+            err_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("unknown policy field")),
+            "unknown policy field `updated` must fail closed: {err_res:?}"
+        );
+        let Some(err) = err_res.err() else {
+            return;
+        };
+        assert!(maint_ops::uac_worker::write_early_failure_done(&plan_path, &err).is_ok());
+        let done_path = plan_path.with_extension("done");
+        let done_res: maint_core::Result<maint_ops::uac_worker::UacDoneReport> =
+            read_json_no_bom(&done_path);
+        assert!(
+            done_res.is_ok(),
+            "done report should deserialize: {done_res:?}"
+        );
+        if let Ok(done) = done_res {
+            assert!(!done.ok);
+            assert_eq!(done.op_id, "cfgpatch_test_01");
+            assert!(
+                done.errors
+                    .first()
+                    .is_some_and(|m| m.contains("unknown policy field")),
+                "done.errors must preserve validation detail: {:?}",
+                done.errors
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uac_worker_early_failure_refuses_symlink_done_path() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let plan_path = td.path().join("uac-plan.json");
+        let _ = maint_core::sync::write_atomic_utf8(&plan_path, "{}");
+        let target = td.path().join("victim.txt");
+        let _ = maint_core::sync::write_atomic_utf8(&target, "untouched");
+        let done_path = plan_path.with_extension("done");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &done_path).is_ok();
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&target, &done_path).is_ok();
+        if !linked {
+            // Unprivileged Windows without Developer Mode may forbid symlink creation; skip cleanly.
+            return;
+        }
+        let err = maint_core::MaintError::InvalidConfig("boom".to_owned());
+        assert!(maint_ops::uac_worker::write_early_failure_done(&plan_path, &err).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap_or_default(), "untouched");
+    }
 }

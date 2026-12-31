@@ -284,6 +284,7 @@ where
             )));
         }
         validate_matcher_spec(&ar.matcher, &format!("autogc rule `{}`", ar.id))?;
+        crate::config::policy::validate_autogc_rule_deferred_fields(ar)?;
         if origin_has_parent_dir(&ar.origin) {
             return Err(MaintError::InvalidConfig(format!(
                 "registered autogc rule `{}` origin cannot contain '..'",
