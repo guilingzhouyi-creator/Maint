@@ -265,12 +265,24 @@ fn reclaim_slot_alias_and_ledger(
     );
     st.flush_slot_mask |= 1u64 << (SLOT_SYSD as u32);
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
-    let acc = HhdmLedgerAccess(hhdm);
-    let free_fn: fn(u16, FrameId) -> bool = if crate::boot::smp::shootdown_all_online_cpus(0) {
-        mem_domain::free_and_scrub_frame_for
+    let target_cpus =
+        st.vspace_cpu_masks[slot_idx & (MAX_CPL3_SLOTS - 1)] | st.vspace_cpu_masks[SLOT_SYSD];
+    st.vspace_cpu_masks[slot_idx & (MAX_CPL3_SLOTS - 1)] = 0;
+    // If `SLOT_SYSD` ever executed remotely, invalidate all PCIDs (`pcid = 0`) so its unmapped
+    // `ring1_portal_va` alias is also evicted; otherwise target strictly `slot_idx`'s PCID.
+    let slot_pcid = if (st.vspace_cpu_masks[SLOT_SYSD] & !1u64) != 0 || !st.pcid_enabled {
+        0
     } else {
-        quarantine_frame_on_tlb_timeout
+        (slot_idx as u16) + 1
     };
+    let acc = HhdmLedgerAccess(hhdm);
+    let free_fn: fn(u16, FrameId) -> bool =
+        if crate::boot::smp::shootdown_target_cpus(target_cpus, 0, slot_pcid) {
+            mem_domain::free_and_scrub_frame_for
+        } else {
+            quarantine_frame_on_tlb_timeout
+        };
+    crate::boot::smp::dispatch_ap_work_wakeup((slot_idx & 7) as u16);
     ledger.drain_all_chained(&acc, free_fn)
 }
 
@@ -470,6 +482,7 @@ fn spawn_from_image(
         instance_gen,
         st.timer_irq_count as u32,
     );
+    crate::boot::smp::dispatch_ap_work_wakeup((slot_idx & 7) as u16);
     u64::from(pid) | ((slot_idx as u64) << 16) | (u64::from(instance_gen) << 32)
 }
 

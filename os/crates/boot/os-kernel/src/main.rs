@@ -288,7 +288,8 @@ mod baremetal_entry {
             };
 
         // Bring up real GDT/TSS/IST/IDT/PAT-WC/SMEP/SMAP/APIC/SYSCALL + verify real CPL3 roundtrip!
-        let (fb_desc, cpl3_tick) = bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys);
+        let (fb_desc, cpl3_tick) =
+            bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys, acpi.ioapic_phys_base);
         fail_if(cpl3_tick == 0, 6);
         log_if(true, 0);
         log_if(fb_desc.is_some(), 1);

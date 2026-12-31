@@ -23,12 +23,13 @@ use os_abi::inputdrv_shm::{
     INPUTDRV_STATE_QUARANTINED, INPUTDRV_TRANSPORT_VIRTIO_INPUT, InputDrvPortal,
 };
 use os_arch_x86_64::acpi::BootAcpiSummary;
+use os_arch_x86_64::apic::{LAPIC_MSI_BLK_VECTOR, LAPIC_MSI_INPUT_VECTOR};
 use os_arch_x86_64::iommu::VtdHwController;
 use os_arch_x86_64::paging::unmap_page_4k;
 
 use crate::boot::arch_bringup::log_com1;
 
-use crate::boot::boot_discovery::find_blk_device_bar;
+use crate::boot::boot_discovery::{arm_pci_msix, find_blk_device_bar};
 use crate::mm::mem_domain::{
     alloc_contiguous_zeroed_frames_phys, alloc_zeroed_frame_for, free_and_scrub_frame_for,
 };
@@ -462,6 +463,7 @@ pub fn bind_driver_grant() -> u32 {
     ) {
         return 0;
     }
+    let _ = arm_pci_msix(st.drv[0].cfg_addrs[0], st.hhdm, LAPIC_MSI_BLK_VECTOR, 0);
 
     st.grant_epoch = st.grant_epoch.wrapping_add(1);
     st.drv[0].bound = true;
@@ -553,6 +555,7 @@ pub fn quiesce_driver_grant(is_input: bool, quarantine: bool) {
     );
     st.drv[idx].quarantined |= quarantine || !revoke_ok;
     if is_input {
+        crate::proc::waitset::set_input_msi_armed(false);
         if st.drv[1].shm_hhdm != 0 {
             // SAFETY: `shm_hhdm` is the validated 4 KiB HHDM alias of `InputDrvPortal`.
             unsafe {
@@ -642,7 +645,7 @@ pub fn bind_inputdrv_grant(input_pml4: u64, input_shm_hhdm: u64) -> u8 {
     let p = unsafe { &mut *(input_shm_hhdm as *mut InputDrvPortal) };
     let iova_base = if vtd { IOVA_QUEUE_PAGE } else { dma_base };
     let uid_base = 0x0105_2001u32 | if vtd { INPUT_DEV_UID_FLAG_IOMMU } else { 0 };
-    let (mut bound_n, mut i) = (0usize, 0usize);
+    let (mut bound_n, mut i, mut all_msi_ok) = (0usize, 0usize, true);
     while i < bdf_n {
         let bdf = st.drv[1].bdfs[i & 3];
         let cfg_va = st.drv[1].cfg_addrs[i & 3];
@@ -658,6 +661,7 @@ pub fn bind_inputdrv_grant(input_pml4: u64, input_shm_hhdm: u64) -> u8 {
         {
             continue;
         }
+        all_msi_ok &= arm_pci_msix(cfg_va, st.hhdm, LAPIC_MSI_INPUT_VECTOR, 0);
         st.drv[1].bar_pages[bound_n & 3] = bar_pgs as u8;
         let off = (bound_n as u64) << 12;
         if let Some(g) = p.device_grants.get_mut(bound_n) {
@@ -681,6 +685,7 @@ pub fn bind_inputdrv_grant(input_pml4: u64, input_shm_hhdm: u64) -> u8 {
     let inp = &mut st.drv[1];
     (inp.pml4, inp.shm_hhdm, inp.dma_base, inp.bound) =
         (input_pml4, input_shm_hhdm, dma_base, true);
+    crate::proc::waitset::set_input_msi_armed(bound_n > 0 && all_msi_ok);
     (p.magic, p.abi_version, p.grant_epoch) = (INPUTDRV_PORTAL_MAGIC, ABI_VERSION, 1);
     (p.transport_kind, p.device_count, p.focus_generation) =
         (INPUTDRV_TRANSPORT_VIRTIO_INPUT, bound_n as u8, 1);

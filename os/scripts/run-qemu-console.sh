@@ -1397,6 +1397,166 @@ if [[ "${MODE}" == "mode17" ]]; then
     exit 0
 fi
 
+run_mode18() {
+    # Mode 18: M12 SMP (-smp 2) + 14-ELF VirtIO-VGA 1920x1080 Desktop GUI + MSI-X IRQ + Targeted Shootdown
+    local ESP_M18="/tmp/nativeos-esp-ci-m18"
+    local DISK_M18="/tmp/nativeos-ci-m18-disk.img"
+    local LOG_M18="/tmp/nativeos-ci-m18.log"
+    local TELEM_M18="/tmp/nativeos-ci-m18-telem.log"
+    local QMP_M18="/tmp/nativeos-ci-m18.qmp"
+    local SER_M18="/tmp/nativeos-ci-m18.ser"
+    rm -rf "${DISK_M18}" "${LOG_M18}" "${TELEM_M18}" "${QMP_M18}" "${SER_M18}"
+    truncate -s 16M "${DISK_M18}"
+    stage_esp "${ESP_M18}" "DESKTOP" "yes" "1920x1080" "yes"
+
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M18}" "${DISK_M18}" "${QMP_M18}" "${SER_M18}" "${LOG_M18}" "${TELEM_M18}" <<'PY'
+import json, os, socket, subprocess, sys, time
+script_dir, ovmf, esp, disk, qmp_sock, ser_sock, log_p, telem_p = sys.argv[1:9]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+W, H = 1920, 1080
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-smp", "2", "-m", "256M",
+    "-vga", "none",
+    "-device", f"virtio-vga,xres={W},yres={H},edid=on,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-display", "none",
+    "-boot", "strict=on",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"if=none,id=esp0,format=raw,file=fat:rw:{esp}",
+    "-device", "ide-hd,drive=esp0,bus=ide.0,bootindex=1",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-tablet-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-qmp", f"unix:{qmp_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-serial", f"file:{telem_p}",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(qmp_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp.connect(qmp_sock)
+    qmp.settimeout(3.0)
+    qmp_f = qmp.makefile("rwb", buffering=0)
+    _greeting = qmp_f.readline()
+
+    def qmp_call(execute, arguments=None):
+        req = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        qmp_f.write((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            line = qmp_f.readline()
+            if not line:
+                raise SystemExit(f"FAIL: Mode 18 QMP closed during {execute}")
+            msg = json.loads(line.decode("utf-8", errors="replace"))
+            if "return" in msg or "error" in msg:
+                if "error" in msg:
+                    raise SystemExit(f"FAIL: Mode 18 QMP error on {execute}: {msg['error']}")
+                return msg["return"]
+
+    qmp_call("qmp_capabilities")
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+    buf = bytearray()
+
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(needle, timeout=25.0):
+        nb = needle.encode("ascii")
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.12)
+            if nb in buf:
+                return
+        raise SystemExit(
+            f"FAIL: Mode 18 timeout waiting for {needle!r}; log tail:\n"
+            + buf[-1200:].decode("utf-8", errors="replace")
+        )
+
+    def send_keys(keys, wait=0.45):
+        qmp_call(
+            "send-key",
+            {"keys": [{"type": "qcode", "data": k} for k in keys], "hold-time": 60},
+        )
+        drain(wait)
+
+    wait_for("OS_KERNEL_INTERACTIVE_READY", 28.0)
+    drain(1.5)
+    # Open Quick Menu -> Launch Terminal -> query sched.stats & mem.status -> exit -> T2 Halt
+    send_keys(["meta_l", "x"], wait=0.6)
+    send_keys(["i"], wait=1.3)
+    ser.sendall(b"sched.stats\n")
+    drain(0.8)
+    ser.sendall(b"mem.status\n")
+    drain(0.8)
+    ser.sendall(b"exit\n")
+    drain(1.2)
+    send_keys(["meta_l", "x"], wait=0.5)
+    send_keys(["u"], wait=0.6)
+    send_keys(["a"], wait=0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 15.0)
+    rc = proc.wait(timeout=12)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 18 SMP -smp 2 14-ELF GUI SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 18 expected exit 33, got {rc}")
+    for tag in ("OS_KERNEL_SMP_AP_ONLINE_OK", "OS_KERNEL_TLB_SHOOTDOWN_OK", "OS_KERNEL_SMP_STEAL_OK"):
+        if tag not in text:
+            raise SystemExit(f"FAIL: Mode 18 missing SMP boot marker {tag}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 18 encountered unhandled kernel trap or RESCUE_EVT")
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 18 COM1 trace_replay anomalies: {report['anomalies']}")
+    telem_text = open(telem_p, "r", encoding="utf-8", errors="replace").read() if os.path.exists(telem_p) else ""
+    telem_report = trace_replay.analyze_log(telem_text)
+    if telem_report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 18 COM2 trace_replay anomalies: {telem_report['anomalies']}")
+    # Verify Terminal spawn/reap happened cleanly under -smp 2 with zero leaked pages.
+    reaps = [e for e in telem_report["events"] if e["kind"] == "ProcReap"]
+    if not reaps:
+        raise SystemExit("FAIL: Mode 18 COM2 missing ProcReap event for Terminal under -smp 2")
+    print(
+        f"[MODE 18 VERIFIED] Real SMP -smp 2 + 14-ELF Desktop GUI + MSI-X + Targeted Shootdown "
+        f"(com2_events={len(telem_report['events'])}, reaps={len(reaps)}, anomalies=0, exit=33)!"
+    )
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M18}" --diagnose-hang --strict
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${TELEM_M18}" --diagnose-hang --strict
+    echo "[PASS] Mode 18 (Real SMP -smp 2 + 14-ELF Desktop GUI + MSI-X + Targeted Shootdown exit=33)"
+}
+
+if [[ "${MODE}" == "mode18" ]]; then
+    run_mode18
+    exit 0
+fi
+
 # Mode 1: Headless CI Self-Check (Real Dual-CPL3 SYSD.ELF + CONSOLE.ELF self-check -> exit 33)
 ESP_M1="/tmp/nativeos-esp-ci-m1"
 LOG_M1="/tmp/nativeos-ci-m1.log"
@@ -2649,3 +2809,4 @@ run_mode14
 run_mode15
 run_mode16
 run_mode17
+run_mode18

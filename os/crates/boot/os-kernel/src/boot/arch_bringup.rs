@@ -17,7 +17,8 @@ use os_abi::constants::{
 use os_abi::display_abi::BootFramebufferDesc;
 use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::apic::{
-    LAPIC_DIVIDE_BY_16, LapicTimerConfig, LocalApic, remap_and_disable_8259_pic,
+    LAPIC_DIVIDE_BY_16, LAPIC_IRQ_PS2_VECTOR, LapicTimerConfig, LocalApic, ioapic_route_irq,
+    remap_and_disable_8259_pic,
 };
 use os_arch_x86_64::cpu::{
     CpuClockInfo, CpuFeatures, GdtTable, IdtTable256, PerCpuArea, SyscallMsrConfig, Tss64,
@@ -123,6 +124,15 @@ pub fn is_timer_armed() -> bool {
 pub fn set_timer_idle_backoff(idle: bool) {
     // SAFETY: Single-BSP CPL0 write to `.bss` timer backoff toggle.
     unsafe { (*(&raw mut BOOT_TIMER)).idle_backoff = idle };
+}
+
+/// Return calibrated LAPIC periodic initial count for AP active scheduling ticks (~20 ms).
+#[inline]
+pub fn ap_periodic_timer_init() -> u32 {
+    // SAFETY: Read-only after BSP `bringup_x86_64_and_verify_cpl3` initializes `BOOT_TIMER`.
+    unsafe { (*(&raw const BOOT_TIMER)).lapic_periodic_init }
+        .saturating_mul(4)
+        .max(100_000)
 }
 
 /// Read the active CPU's logical ID directly from `GS:[32]` (`PerCpuArea::cpu_id`).
@@ -279,6 +289,7 @@ pub fn bringup_x86_64_and_verify_cpl3(
     boot_info: &KernelBootInfo,
     features: CpuFeatures,
     lapic_phys_base: u64,
+    ioapic_phys_base: u64,
 ) -> (Option<&'static BootFramebufferDesc>, u64) {
     let cr3_phys = read_cr3_phys();
 
@@ -302,6 +313,17 @@ pub fn bringup_x86_64_and_verify_cpl3(
             timer_state.use_tsc_deadline = quantum.use_tsc_deadline;
             timer_state.tsc_delta = quantum.tsc_delta;
             timer_state.lapic_periodic_init = quantum.lapic_periodic_init;
+            // Route IOAPIC IRQ 1 (PS/2) after LAPIC is enabled and drain any stale firmware OBF byte.
+            if ioapic_phys_base != 0
+                && ioapic_phys_base < crate::boot::boot_discovery::HHDM_MAPPED_PHYS_LIMIT
+            {
+                let ioapic_va = boot_info.hhdm_offset.wrapping_add(ioapic_phys_base);
+                let _ = ioapic_route_irq(ioapic_va, 1, LAPIC_IRQ_PS2_VECTOR, 0, false);
+                let mut drain = 0u8;
+                while drain < 16 && os_arch_x86_64::try_read_ps2_scancode().is_some() {
+                    drain += 1;
+                }
+            }
         }
     }
 

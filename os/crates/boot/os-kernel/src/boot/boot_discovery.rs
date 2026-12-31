@@ -426,3 +426,76 @@ pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> u64 {
     };
     bar_phys | bar_pages | if is_nvme { 32 } else { 0 }
 }
+
+/// Program PCIe MSI-X Table Entry 0 (`Cap ID 0x11`) for edge-triggered delivery to `(dest_apic_id, vector)`.
+#[cold]
+#[inline(never)]
+pub fn arm_pci_msix(cfg_va: u64, hhdm: u64, vector: u8, dest_apic_id: u8) -> bool {
+    if cfg_va == 0 || hhdm == 0 {
+        return false;
+    }
+    let Ok((msg_addr, msg_data)) = os_arch_x86_64::apic::encode_x86_msi_msg(dest_apic_id, vector)
+    else {
+        return false;
+    };
+    if ((ecam_cfg_u32(cfg_va, 0x04) >> 16) as u16 & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST)
+        == 0
+    {
+        return false;
+    }
+    let mut ptr = (ecam_cfg_u32(cfg_va, 0x34) & 0xFC) as u16;
+    let mut hops = 0u8;
+    while ptr >= 0x40 && ptr <= 0xF4 && hops < 48 {
+        let w0 = ecam_cfg_u32(cfg_va, ptr);
+        if (w0 & 0xFF) == 0x11 {
+            let tbl_info = ecam_cfg_u32(cfg_va, ptr + 4);
+            let bir = (tbl_info & 7) as u8;
+            let tbl_off = u64::from(tbl_info & !7);
+            if bir >= 6 {
+                return false;
+            }
+            let bar_reg = 0x10u16 + u16::from(bir) * 4;
+            let lo = ecam_cfg_u32(cfg_va, bar_reg);
+            if (lo & 1) != 0 || ((lo & 6) == 4 && bir >= 5) {
+                return false;
+            }
+            let hi = if (lo & 6) == 4 {
+                ecam_cfg_u32(cfg_va, bar_reg + 4)
+            } else {
+                0
+            };
+            let bar_phys = (u64::from(hi) << 32) | u64::from(lo & !0xF);
+            if bar_phys == 0
+                || bar_phys
+                    .checked_add(tbl_off + 16)
+                    .is_none_or(|e| e > HHDM_MAPPED_PHYS_LIMIT)
+            {
+                return false;
+            }
+            let entry_va = hhdm.wrapping_add(bar_phys).wrapping_add(tbl_off);
+            let ctrl_ptr = (cfg_va + u64::from(ptr) + 2) as *mut u16;
+            // SAFETY: PCIe §7.7.2.2 ordering: mask function & Entry 0 before writing MSI-X address/data,
+            // flush posted MMIO writes via readback, then unmask Entry 0 and clear Function Mask.
+            unsafe {
+                let ctrl = core::ptr::read_volatile(ctrl_ptr);
+                core::ptr::write_volatile(ctrl_ptr, ctrl | (1 << 14) | (1 << 15));
+                core::ptr::write_volatile((entry_va + 12) as *mut u32, 1u32);
+                core::ptr::write_volatile(entry_va as *mut u32, msg_addr as u32);
+                core::ptr::write_volatile((entry_va + 4) as *mut u32, (msg_addr >> 32) as u32);
+                core::ptr::write_volatile((entry_va + 8) as *mut u32, msg_data);
+                core::ptr::write_volatile((entry_va + 12) as *mut u32, 0u32);
+                let _ = core::ptr::read_volatile((entry_va + 12) as *const u32);
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                core::ptr::write_volatile(ctrl_ptr, (ctrl & !(1 << 14)) | (1 << 15));
+            }
+            return true;
+        }
+        let next = ((w0 >> 8) & 0xFC) as u16;
+        if next == 0 || next == ptr {
+            break;
+        }
+        ptr = next;
+        hops += 1;
+    }
+    false
+}

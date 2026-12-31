@@ -29,7 +29,7 @@ pub mod user_vspace;
 
 pub use arch::X86_64Arch;
 pub use cpu::CpuFeatures;
-pub use crc_hw::{crc32c_gpr, has_hw_crc32c};
+pub use crc_hw::{crc32c_gpr, crc32c_gpr_compact, has_hw_crc32c};
 pub use fb_blit::{
     WcBlitTarget, blit_dirty_rect_band_slice, blit_dirty_rect_slice, blit_dirty_rect_wc,
 };

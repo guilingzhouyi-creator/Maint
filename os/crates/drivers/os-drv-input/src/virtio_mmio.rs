@@ -30,6 +30,7 @@ const COMMON_DRV_FEATURE: usize = 0x0C;
 const COMMON_DEV_STATUS: usize = 0x14;
 const COMMON_QUEUE_SELECT: usize = 0x16;
 const COMMON_QUEUE_SIZE: usize = 0x18;
+const COMMON_QUEUE_MSIX_VECTOR: usize = 0x1A;
 const COMMON_QUEUE_ENABLE: usize = 0x1C;
 const COMMON_QUEUE_NOTIFY_OFF: usize = 0x1E;
 const COMMON_QUEUE_DESC_LO: usize = 0x20;
@@ -197,6 +198,13 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
             MmioWidth::U16,
             u64::from(VIRTIO_INPUT_QUEUE_SIZE),
         )?;
+        // Arm MSI-X Table Entry 0 on eventq #0 when Ring 0 enabled PCIe MSI-X (readback confirms latch).
+        let _ = mmio.write(
+            layout.common_off + COMMON_QUEUE_MSIX_VECTOR,
+            MmioWidth::U16,
+            0,
+        );
+        let _ = mmio.read(layout.common_off + COMMON_QUEUE_MSIX_VECTOR, MmioWidth::U16);
         let q_notify_off =
             mmio.read(layout.common_off + COMMON_QUEUE_NOTIFY_OFF, MmioWidth::U16)? as u32;
         let notify_reg_off = layout

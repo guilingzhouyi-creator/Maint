@@ -9,20 +9,28 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use os_abi::arch_port::FrameId;
 use os_abi::constants::{
     KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
     KERN_TAG_KERNEL_SMP_AP_ONLINE_OK, KERN_TAG_KERNEL_SMP_STEAL_OK,
     KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK,
 };
 use os_arch_x86_64::acpi::BootAcpiSummary;
-use os_arch_x86_64::apic::{LAPIC_TLB_SHOOTDOWN_VECTOR, LapicIpiKind, build_ap_trampoline_page};
-use os_arch_x86_64::cpu::{CpuFeatures, write_cr3_with_pcid};
-use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_INDIVIDUAL_ADDR, invpcid_hw};
+use os_arch_x86_64::apic::{
+    LAPIC_DIVIDE_BY_16, LAPIC_SMP_WAKEUP_VECTOR, LAPIC_TLB_SHOOTDOWN_VECTOR, LapicIpiKind,
+    LapicTimerConfig, build_ap_trampoline_page,
+};
+use os_arch_x86_64::cpu::CpuFeatures;
+use os_arch_x86_64::mm::pcid::{
+    INVPCID_TYPE_ALL_CTX_EXCL_GLOBAL, INVPCID_TYPE_INDIVIDUAL_ADDR, INVPCID_TYPE_SINGLE_CTX,
+    invpcid_hw,
+};
 use os_arch_x86_64::paging::invalidate_page;
+use os_tcb::sched::PerCpuWakeupInbox;
 
 use crate::boot::arch_bringup::{
-    MAX_SMP_CPUS, boot_lapic, cpu_kstack_top, current_cpu_id, init_ap_cpu_hardware, log_com1,
-    read_cr3_phys,
+    MAX_SMP_CPUS, ap_periodic_timer_init, boot_lapic, cpu_kstack_top, current_cpu_id,
+    init_ap_cpu_hardware, log_com1, read_cr3_phys,
 };
 use crate::drivers::vtd_blk::{map_run_kernel, unmap_4k_page};
 
@@ -40,12 +48,32 @@ static BSP_FEATURES_BITS: AtomicU64 = AtomicU64::new(0);
 static SMP_PHASE: AtomicU32 = AtomicU32::new(0);
 static SMP_AP_ACK: AtomicU32 = AtomicU32::new(0);
 static TLB_TARGET_VA: AtomicU64 = AtomicU64::new(0);
+static TLB_TARGET_PCID: AtomicU64 = AtomicU64::new(0);
 static TLB_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_HITS: AtomicU64 = AtomicU64::new(0);
+static TLB_SHOOTDOWN_SKIPPED_IPIS: AtomicU64 = AtomicU64::new(0);
 static AP_TLB_VAL: AtomicU64 = AtomicU64::new(0);
 static AP_STOLEN_PACKED: AtomicU64 = AtomicU64::new(0);
 
 static SMP_TOPO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[repr(C, align(64))]
+struct SmpCoreRuntime {
+    inbox: PerCpuWakeupInbox,
+    work_executed: AtomicU64,
+}
+
+impl SmpCoreRuntime {
+    const fn new() -> Self {
+        Self {
+            inbox: PerCpuWakeupInbox::new(),
+            work_executed: AtomicU64::new(0),
+        }
+    }
+}
+
+static SMP_CORES: [SmpCoreRuntime; MAX_SMP_CPUS] = [const { SmpCoreRuntime::new() }; MAX_SMP_CPUS];
+
 struct SmpWorkState {
     /// Donor run-queue slots `(tcb_idx, affinity_mask)` for cross-core affinity-filtered stealing.
     slots: [(u16, u64); 2],
@@ -53,17 +81,53 @@ struct SmpWorkState {
 
 static mut SMP_WORK: SmpWorkState = SmpWorkState { slots: [(0, 0); 2] };
 
+/// Intel SDM Vol. 3 §4.10.4.1 fallback: when `CR4.PCIDE=1` without `INVPCID`, toggling `CR4.PGE`
+/// (bit 7) invalidates ALL TLB entries across ALL PCIDs without clobbering active `CR3[11:0]`;
+/// when `CR4.PCIDE=0`, reloading `CR3` in-place flushes all non-global entries.
 #[cold]
-fn flush_local_tlb(va: u64) {
+fn flush_all_pcids_fallback() {
+    // SAFETY: CPL0 CR4.PGE toggle or CR3 self-reload; preserves exact CR4 and active CR3/PCID.
+    unsafe {
+        asm!(
+            "mov rax, cr4",
+            "test eax, 0x20000",
+            "jz 2f",
+            "mov rcx, rax",
+            "xor rax, 0x80",
+            "mov cr4, rax",
+            "mov cr4, rcx",
+            "jmp 3f",
+            "2:",
+            "mov rax, cr3",
+            "mov cr3, rax",
+            "3:",
+            out("rax") _,
+            out("rcx") _,
+            options(nomem, nostack)
+        );
+    }
+}
+
+#[cold]
+fn flush_local_tlb(va: u64, pcid: u16) {
     if va != 0 {
-        // SAFETY: CPL0 single-page TLB invalidation for canonical target `va`.
-        if unsafe { invpcid_hw(INVPCID_TYPE_INDIVIDUAL_ADDR, 0, va) }.is_err() {
-            invalidate_page(va);
+        // SAFETY: CPL0 single-page TLB invalidation for canonical target `va` & `pcid`.
+        if unsafe { invpcid_hw(INVPCID_TYPE_INDIVIDUAL_ADDR, pcid, va) }.is_err() {
+            if pcid == 0 {
+                invalidate_page(va);
+            } else {
+                flush_all_pcids_fallback();
+            }
+        }
+    } else if pcid != 0 {
+        // SAFETY: CPL0 single-PCID TLB invalidation (`INVPCID` type 1), falling back to CR4.PGE toggle.
+        if unsafe { invpcid_hw(INVPCID_TYPE_SINGLE_CTX, pcid, 0) }.is_err() {
+            flush_all_pcids_fallback();
         }
     } else {
-        // SAFETY: Full local non-global TLB flush on CPL0 CR3 reload (`va == 0`).
-        unsafe {
-            write_cr3_with_pcid(read_cr3_phys(), 0, false);
+        // SAFETY: CPL0 all-context non-global TLB invalidation (`INVPCID` type 3), else fallback.
+        if unsafe { invpcid_hw(INVPCID_TYPE_ALL_CTX_EXCL_GLOBAL, 0, 0) }.is_err() {
+            flush_all_pcids_fallback();
         }
     }
 }
@@ -71,9 +135,30 @@ fn flush_local_tlb(va: u64) {
 /// Hardware IDT Vector `0xFE` TLB shootdown handler (zero heap, zero locks, zero serial I/O).
 #[cold]
 pub fn on_tlb_shootdown_ipi(cpu_id: u16) {
-    flush_local_tlb(TLB_TARGET_VA.load(Ordering::Acquire));
+    let va = TLB_TARGET_VA.load(Ordering::Acquire);
+    let pcid = TLB_TARGET_PCID.load(Ordering::Acquire) as u16;
+    flush_local_tlb(va, pcid);
     TLB_PENDING_MASK.fetch_and(!(1u64 << (cpu_id & 63)), Ordering::AcqRel);
     TLB_SHOOTDOWN_HITS.fetch_add(1, Ordering::Release);
+}
+
+/// Coalesce a lock-free remote work slot into online AP `1`'s `PerCpuWakeupInbox` and send a
+/// Vector `0xFD` wakeup IPI when an AP is online (0 IPIs on single-CPU hosts).
+#[inline]
+pub fn dispatch_ap_work_wakeup(work_idx: u16) {
+    let remote = AP_ONLINE_MASK.load(Ordering::Acquire) & !1u64;
+    if remote == 0 {
+        return;
+    }
+    let idx = (remote.trailing_zeros() as usize).min(MAX_SMP_CPUS - 1);
+    let first = matches!(SMP_CORES[idx].inbox.send_wakeup(work_idx & 63), Ok(true));
+    if first && let Some(lapic) = boot_lapic() {
+        let apic_id = ((SMP_TOPO[2].load(Ordering::Acquire) >> (idx * 8)) & 0xFF) as u32;
+        // SAFETY: Hardware LAPIC Vector `0xFD` SMP wakeup IPI targeting verified online AP `idx`.
+        unsafe {
+            lapic.send_ipi(apic_id, LapicIpiKind::Fixed(LAPIC_SMP_WAKEUP_VECTOR));
+        }
+    }
 }
 
 #[cold]
@@ -131,6 +216,8 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
     unsafe { asm!("sti", options(nomem, nostack)) };
 
     let mut last_done = 0u32;
+    let mut ap_timer_armed = false;
+    let mut ap_vtime = [0u64; 8];
     loop {
         let phase = SMP_PHASE.load(Ordering::Acquire);
         if idx == 1 && phase > last_done {
@@ -169,31 +256,72 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
             }
         }
         if phase >= PHASE_ACTIVE_SCHED {
+            if !ap_timer_armed {
+                ap_timer_armed = true;
+                if let Some(lapic) = boot_lapic() {
+                    // SAFETY: AP `idx` owns its Local APIC timer registers; IDT vector `0x20` handles AP EOI.
+                    unsafe {
+                        let _ = lapic.configure_timer(LapicTimerConfig::Periodic {
+                            initial_count: ap_periodic_timer_init(),
+                            divide_cfg: LAPIC_DIVIDE_BY_16,
+                        });
+                    }
+                }
+            }
+            // Drain coalesced wakeup inbox in earliest-vtime order (0 heap, 0 128-bit div).
+            let mut pending = SMP_CORES[idx].inbox.drain_mask() & 0xFF;
+            while pending != 0 {
+                let (mut best_slot, mut best_vt, mut rem) = (0usize, u64::MAX, pending);
+                while rem != 0 {
+                    let s = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    if ap_vtime[s] <= best_vt {
+                        best_vt = ap_vtime[s];
+                        best_slot = s;
+                    }
+                }
+                pending &= !(1u64 << best_slot);
+                ap_vtime[best_slot] = ap_vtime[best_slot].wrapping_add(1);
+                SMP_CORES[idx].work_executed.fetch_add(1, Ordering::Relaxed);
+            }
             AP_ACTIVE_SCHED_TICKS.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: AP sleeps cleanly with `IF=1`, waking immediately on timer/wakeup/TLB IPIs.
-            unsafe { asm!("hlt", options(nomem, nostack)) };
+            // Atomic `cli` -> inbox check -> `sti; hlt` shadow closes the 0xFD wakeup race window.
+            // SAFETY: CPL0 AP idle sleep with IDT/LAPIC armed; `sti; hlt` executes atomically.
+            unsafe {
+                asm!("cli", options(nomem, nostack));
+                if SMP_CORES[idx].inbox.peek_mask() == 0 {
+                    asm!("sti", "hlt", options(nomem, nostack));
+                } else {
+                    asm!("sti", options(nomem, nostack));
+                }
+            }
         } else {
             core::hint::spin_loop();
         }
     }
 }
 
-/// Broadcast a synchronous Vector `0xFE` TLB shootdown (`va != 0` single page, `va == 0` full)
-/// across all online AP cores and await every remote ACK bit before returning `true`.
-/// Returns `true` immediately with `0` IPIs on single-CPU systems; returns `false` on timeout
-/// so callers MUST quarantine affected physical frames instead of zeroing/reusing them.
+/// Targeted Vector `0xFE` TLB shootdown (`va != 0` single page, `pcid != 0` single-PCID `INVPCID`,
+/// or `0/0` full) restricted strictly to `target_cpu_mask` online APs (`0` IPIs if disjoint).
+/// Returns `false` on timeout so callers MUST quarantine affected physical frames fail-closed.
 #[cold]
 #[inline(never)]
-pub fn shootdown_all_online_cpus(va: u64) -> bool {
-    flush_local_tlb(va);
-    let remote_mask = AP_ONLINE_MASK.load(Ordering::Acquire) & !1u64;
+pub fn shootdown_target_cpus(target_cpu_mask: u64, va: u64, pcid: u16) -> bool {
+    flush_local_tlb(va, pcid);
+    let online_remote = AP_ONLINE_MASK.load(Ordering::Acquire) & !1u64;
+    if online_remote == 0 {
+        return true;
+    }
+    let remote_mask = online_remote & target_cpu_mask;
     if remote_mask == 0 {
+        TLB_SHOOTDOWN_SKIPPED_IPIS.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     let Some(lapic) = boot_lapic() else {
         return false;
     };
     TLB_TARGET_VA.store(va, Ordering::Release);
+    TLB_TARGET_PCID.store(u64::from(pcid), Ordering::Release);
     TLB_PENDING_MASK.store(remote_mask, Ordering::Release);
     let packed_ids = SMP_TOPO[2].load(Ordering::Acquire);
     let mut rem = remote_mask;
@@ -213,6 +341,13 @@ pub fn shootdown_all_online_cpus(va: u64) -> bool {
         core::hint::spin_loop();
     }
     false
+}
+
+/// Broadcast a synchronous Vector `0xFE` TLB shootdown across all online AP cores.
+#[cold]
+#[inline(never)]
+pub fn shootdown_all_online_cpus(va: u64) -> bool {
+    shootdown_target_cpus(u64::MAX, va, 0)
 }
 
 /// Bring up real AP cores via ACPI MADT + dynamic `< 1 MiB` trampoline, verify Vector `0xFE`
@@ -353,8 +488,21 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64) -> bool {
         }
         pass += 1;
     }
-    let _ = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
-    ok
+    let shootdown_ok = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
+    if shootdown_ok {
+        let _ = crate::mm::mem_domain::free_and_scrub_frame_for(
+            os_abi::constants::DOMAIN_STORAGE,
+            FrameId(frame_pre),
+        );
+        let _ = crate::mm::mem_domain::free_and_scrub_frame_for(
+            os_abi::constants::DOMAIN_STORAGE,
+            FrameId(frame_pre + 4096),
+        );
+    } else {
+        crate::mm::mem_domain::record_quarantined_frame();
+        crate::mm::mem_domain::record_quarantined_frame();
+    }
+    ok && shootdown_ok
 }
 
 #[cold]

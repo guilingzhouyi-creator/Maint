@@ -5,7 +5,11 @@
 use core::arch::asm;
 
 use os_abi::console_shm::KERN_USER_EXIT_SYSCALL_OP;
-use os_arch_x86_64::apic::{LAPIC_TIMER_VECTOR, LAPIC_TLB_SHOOTDOWN_VECTOR};
+use os_arch_x86_64::apic::{
+    LAPIC_IRQ_COM1_VECTOR, LAPIC_IRQ_PS2_VECTOR, LAPIC_MSI_BLK_VECTOR, LAPIC_MSI_GPU_VECTOR,
+    LAPIC_MSI_INPUT_VECTOR, LAPIC_SMP_WAKEUP_VECTOR, LAPIC_TIMER_VECTOR,
+    LAPIC_TLB_SHOOTDOWN_VECTOR,
+};
 use os_arch_x86_64::trap::{CPL3_SELFTEST_OP_DONE, TrapFrame, signal_cpl3_selftest_complete};
 use os_kernel::ClosedSyscallOp;
 
@@ -50,7 +54,34 @@ pub(crate) fn baremetal_trap_handler(frame: &mut TrapFrame) {
         }
         return;
     }
+    if frame.vector == u64::from(LAPIC_SMP_WAKEUP_VECTOR) {
+        if let Some(lapic) = boot_lapic() {
+            // SAFETY: Hardware LAPIC EOI at CPL0 inside Vector `0xFD` SMP wakeup IPI gate.
+            unsafe { lapic.send_eoi() };
+        }
+        return;
+    }
+    if frame.vector == u64::from(LAPIC_IRQ_PS2_VECTOR)
+        || frame.vector == u64::from(LAPIC_IRQ_COM1_VECTOR)
+        || frame.vector == u64::from(LAPIC_MSI_INPUT_VECTOR)
+        || frame.vector == u64::from(LAPIC_MSI_GPU_VECTOR)
+        || frame.vector == u64::from(LAPIC_MSI_BLK_VECTOR)
+    {
+        crate::proc::waitset::record_hw_irq(frame.vector as u8);
+        if let Some(lapic) = boot_lapic() {
+            // SAFETY: Hardware LAPIC EOI at CPL0 inside edge-triggered IRQ/MSI interrupt gate.
+            unsafe { lapic.send_eoi() };
+        }
+        return;
+    }
     if frame.vector == u64::from(LAPIC_TIMER_VECTOR) {
+        if cpu_idx != 0 {
+            if let Some(lapic) = boot_lapic() {
+                // SAFETY: AP-local LAPIC EOI inside Vector `0x20` periodic timer gate (never touches BSP state).
+                unsafe { lapic.send_eoi() };
+            }
+            return;
+        }
         on_lapic_timer_eoi_and_rearm();
         if frame.from_user_mode() {
             multi_cpl3::on_hardware_timer_irq(frame, percpu);

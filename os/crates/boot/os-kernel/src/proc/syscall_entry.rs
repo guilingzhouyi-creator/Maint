@@ -141,10 +141,11 @@ fn wait_and_account(
         }
     }
     let inp_on = crate::drivers::vtd_blk::is_inputdrv_bound();
+    let irq_woke = outcome.reason == WaitWakeReason::DriverIrq;
     let action = if inp_on
         && (slot != SLOT_SYSD || pushed == 0)
         && st.hot[SLOT_INPUTDRV].state == ProcessSlotState::Runnable
-        && st.input_poll_tick != st.timer_irq_count
+        && (irq_woke || st.input_poll_tick != st.timer_irq_count)
     {
         st.input_poll_tick = st.timer_irq_count;
         st.input_return_slot = slot;

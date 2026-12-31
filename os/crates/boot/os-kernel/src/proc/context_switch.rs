@@ -69,6 +69,7 @@ pub unsafe fn prepare_multi_cpl3(
         st.xcr0_user_mask = os_arch_x86_64::cpu::compute_xcr0_user_mask(feats);
         st.flush_slot_mask = 0b111;
         st.active_slot = SLOT_SYSD;
+        st.vspace_cpu_masks[SLOT_SYSD] = 1u64;
         st.focused_user_slot = SLOT_CONSOLE;
         st.last_user_slot = SLOT_CONSOLE;
         st.kernel_pml4_phys = kernel_pml4_phys;

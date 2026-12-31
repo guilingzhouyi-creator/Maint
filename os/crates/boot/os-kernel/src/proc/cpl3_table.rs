@@ -47,6 +47,7 @@ pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub input_return_slot: usize,
     pub gpu_return_slot: usize,
     pub gpu_return_rax: u64,
+    pub vspace_cpu_masks: [u64; N],
     pub saved_frames: [TrapFrame; N],
     pub saved_xsave: [XSaveArea832; N],
 }
@@ -76,6 +77,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             xcr0_user_mask: 0,
             kernel_pml4_phys: 0,
             ctrl: ProcessSlotController::new_zero(),
+            vspace_cpu_masks: [0; N],
             saved_frames: [TrapFrame::ZERO; N],
             saved_xsave: [XSaveArea832::ZERO; N],
             input_poll_tick: 0,
@@ -131,6 +133,8 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         }
         let prev_slot = self.ctrl.active_slot;
         let needs_flush = self.ctrl.record_switch_to(next_slot);
+        let cpu_bit = 1u64 << (crate::boot::arch_bringup::current_cpu_id() & 63);
+        self.vspace_cpu_masks[next_slot] |= cpu_bit;
         let target = self.ctrl.hot[next_slot];
         stamp_percpu_slot(percpu, &target);
         // SAFETY: `target.root_table_phys` was W^X audited by `os-boot-uefi` with shared higher-half kernel;

@@ -130,6 +130,76 @@ fn crc32c_3way_pass(
     u64::from(combined)
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline(always)]
+fn crc32c_gpr_tail(mut crc: u64, chunks: &[[u8; 8]], rem: &[u8]) -> u32 {
+    let mut idx = 0usize;
+    while idx + 4 <= chunks.len() {
+        let w0 = u64::from_le_bytes(chunks[idx]);
+        let w1 = u64::from_le_bytes(chunks[idx + 1]);
+        let w2 = u64::from_le_bytes(chunks[idx + 2]);
+        let w3 = u64::from_le_bytes(chunks[idx + 3]);
+        // SAFETY: Caller verified SSE4.2 `crc32` support via `has_hw_crc32c()`; GPR-only instruction
+        // touches zero memory and zero FPU/SIMD registers.
+        unsafe {
+            core::arch::asm!(
+                "crc32 {crc}, {w0}",
+                "crc32 {crc}, {w1}",
+                "crc32 {crc}, {w2}",
+                "crc32 {crc}, {w3}",
+                crc = inout(reg) crc,
+                w0 = in(reg) w0,
+                w1 = in(reg) w1,
+                w2 = in(reg) w2,
+                w3 = in(reg) w3,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        idx += 4;
+    }
+    while idx < chunks.len() {
+        let word = u64::from_le_bytes(chunks[idx]);
+        // SAFETY: Caller verified SSE4.2 `crc32` support via `has_hw_crc32c()`; GPR-only instruction.
+        unsafe {
+            core::arch::asm!(
+                "crc32 {crc}, {word}",
+                crc = inout(reg) crc,
+                word = in(reg) word,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        idx += 1;
+    }
+    for &b in rem {
+        let mut crc32 = crc as u32;
+        // SAFETY: Caller verified SSE4.2 `crc32` support via `has_hw_crc32c()`; 8-bit GPR-only.
+        unsafe {
+            core::arch::asm!(
+                "crc32 {crc:e}, {b}",
+                crc = inout(reg) crc32,
+                b = in(reg_byte) b,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        crc = u64::from(crc32);
+    }
+    !(crc as u32)
+}
+
+/// Compact GPR-only hardware Castagnoli CRC32C (`crc32q`/`crc32b`, `0 B` `.rodata` tables,
+/// `0` XMM instructions) tailored for Ring 0 small headers (`<= 512 B`).
+#[must_use]
+pub fn crc32c_gpr_compact(bytes: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if has_hw_crc32c() {
+            let (chunks, rem) = bytes.as_chunks::<8>();
+            return crc32c_gpr_tail(0xFFFF_FFFF, chunks, rem);
+        }
+    }
+    crc32c_abi(bytes)
+}
+
 /// Compute Castagnoli CRC32C using 3-way parallel GPR-only `crc32q`/`crc32b` (0 XMM touch).
 #[must_use]
 pub fn crc32c_gpr(bytes: &[u8]) -> u32 {
@@ -149,56 +219,7 @@ pub fn crc32c_gpr(bytes: &[u8]) -> u32 {
                 crc = crc32c_3way_pass(crc, &chunks[idx..idx + 96], 32, &SHIFT_256B);
                 idx += 96;
             }
-            while idx + 4 <= chunks.len() {
-                let w0 = u64::from_le_bytes(chunks[idx]);
-                let w1 = u64::from_le_bytes(chunks[idx + 1]);
-                let w2 = u64::from_le_bytes(chunks[idx + 2]);
-                let w3 = u64::from_le_bytes(chunks[idx + 3]);
-                // SAFETY: `has_hw_crc32c()` confirmed SSE4.2 `crc32` support; GPR-only instruction
-                // touches zero memory and zero FPU/SIMD registers.
-                unsafe {
-                    core::arch::asm!(
-                        "crc32 {crc}, {w0}",
-                        "crc32 {crc}, {w1}",
-                        "crc32 {crc}, {w2}",
-                        "crc32 {crc}, {w3}",
-                        crc = inout(reg) crc,
-                        w0 = in(reg) w0,
-                        w1 = in(reg) w1,
-                        w2 = in(reg) w2,
-                        w3 = in(reg) w3,
-                        options(pure, nomem, nostack, preserves_flags)
-                    );
-                }
-                idx += 4;
-            }
-            while idx < chunks.len() {
-                let word = u64::from_le_bytes(chunks[idx]);
-                // SAFETY: `has_hw_crc32c()` confirmed SSE4.2 `crc32` support; GPR-only instruction.
-                unsafe {
-                    core::arch::asm!(
-                        "crc32 {crc}, {word}",
-                        crc = inout(reg) crc,
-                        word = in(reg) word,
-                        options(pure, nomem, nostack, preserves_flags)
-                    );
-                }
-                idx += 1;
-            }
-            for &b in rem {
-                let mut crc32 = crc as u32;
-                // SAFETY: `has_hw_crc32c()` confirmed SSE4.2 `crc32` support; 8-bit GPR-only.
-                unsafe {
-                    core::arch::asm!(
-                        "crc32 {crc:e}, {b}",
-                        crc = inout(reg) crc32,
-                        b = in(reg_byte) b,
-                        options(pure, nomem, nostack, preserves_flags)
-                    );
-                }
-                crc = u64::from(crc32);
-            }
-            return !(crc as u32);
+            return crc32c_gpr_tail(crc, &chunks[idx..], rem);
         }
     }
     crc32c_abi(bytes)

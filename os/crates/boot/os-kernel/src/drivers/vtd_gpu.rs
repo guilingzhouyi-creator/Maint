@@ -230,6 +230,14 @@ pub fn bind_gpudrv_grant(gpu_pml4: u64, gpu_shm_hhdm: u64) -> bool {
     if mapped_ok {
         mapped_ok =
             map_bar_and_enable_pci(gpu_pml4, KERN_DRV_GPU_BAR_VA, bar_phys, bar_pgs, st.cfg_va);
+        if mapped_ok {
+            let _ = crate::boot::boot_discovery::arm_pci_msix(
+                st.cfg_va,
+                crate::mm::mem_domain::hhdm_offset(),
+                os_arch_x86_64::apic::LAPIC_MSI_GPU_VECTOR,
+                0,
+            );
+        }
     }
     if !mapped_ok {
         let _ = set_pci_cmd_va(st.cfg_va | 4, 0, PCI_SPEC_CMD_BUS_MASTER);

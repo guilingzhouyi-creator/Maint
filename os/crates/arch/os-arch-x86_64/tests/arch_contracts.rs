@@ -374,13 +374,41 @@ fn cr4_security_bits_enable_pcide_and_cpl3_simd_xsave_when_supported() {
     assert_eq!(core::mem::size_of::<XSaveArea832>(), 832);
     assert_eq!(core::mem::align_of::<XSaveArea832>(), 64);
 
-    // Pure-GPR hardware CRC32C matches Layer 0 scalar Castagnoli across all buffer regimes.
+    // Pure-GPR hardware CRC32C (both 3-way and compact 0-.rodata variants) match Layer 0 scalar Castagnoli.
     for len in [0usize, 1, 7, 8, 63, 64, 128, 192, 768, 3072, 4096] {
         let buf: Vec<u8> = (0..len).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+        let expected = os_abi::codec::crc32c_abi(&buf);
         assert_eq!(
             os_arch_x86_64::crc32c_gpr(&buf),
-            os_abi::codec::crc32c_abi(&buf),
+            expected,
             "crc32c_gpr mismatch at len={len}"
         );
+        assert_eq!(
+            os_arch_x86_64::crc32c_gpr_compact(&buf),
+            expected,
+            "crc32c_gpr_compact mismatch at len={len}"
+        );
     }
+
+    // M12 PCIe MSI-X / IOAPIC encoders reject reserved vectors (< 0x20 or >= 0xF0) and pack LAPIC target cleanly.
+    assert_eq!(
+        os_arch_x86_64::apic::encode_x86_msi_msg(0, 0x30),
+        Ok((0xFEE0_0000, 0x30))
+    );
+    assert_eq!(
+        os_arch_x86_64::apic::encode_x86_msi_msg(3, 0x31),
+        Ok((0xFEE0_3000, 0x31))
+    );
+    assert_eq!(
+        os_arch_x86_64::apic::encode_x86_msi_msg(0, 0x1F),
+        Err(KernelErrorCode::InvalidField)
+    );
+    assert_eq!(
+        os_arch_x86_64::apic::encode_ioapic_redir(0x21, 0, false),
+        Ok(0x21)
+    );
+    assert_eq!(
+        os_arch_x86_64::apic::encode_ioapic_redir(0x21, 2, true),
+        Ok(0x21 | (2u64 << 56) | os_arch_x86_64::apic::IOAPIC_REDIR_MASKED)
+    );
 }

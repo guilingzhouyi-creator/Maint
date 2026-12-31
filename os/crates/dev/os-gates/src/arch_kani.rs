@@ -12,7 +12,7 @@ fn arch_bucket_for_rel(rel: &str) -> (&'static str, usize) {
     } else if rel.contains("/pci/") {
         ("pci", 2)
     } else if rel.contains("/apic/") {
-        ("apic", 14)
+        ("apic", 16)
     } else if rel.contains("/trap/") {
         ("trap", 12)
     } else if rel.ends_with("/fb_blit.rs") || rel.ends_with("/ps2_port.rs") {
