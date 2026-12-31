@@ -1,7 +1,7 @@
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use super::trend_types::McThresholds;
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 pub(super) struct TrendClassInput<'a> {
     pub used_gib: f64,
     pub commit_pct: f64,
@@ -16,7 +16,7 @@ pub(super) struct TrendClassInput<'a> {
     pub regime_raw: &'a str,
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 pub(super) struct TrendClassification {
     pub is_cold_empty: bool,
     pub is_sb_squeezed: bool,
@@ -25,7 +25,7 @@ pub(super) struct TrendClassification {
     pub high_ops_copy: bool,
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 pub(super) fn classify_trend_pt(
     inp: &TrendClassInput<'_>,
     cfg: &McThresholds,

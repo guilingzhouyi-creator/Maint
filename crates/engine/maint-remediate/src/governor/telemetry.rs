@@ -9,7 +9,7 @@ use maint_core::logging::{LogLevel, MaintEvent, write_maint_event};
 use maint_core::math::round_n;
 use maint_core::with_named_lock;
 use maint_data::save_boot_snapshot_entry;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use maint_observe::memory_file_cache::build_maint_memory_file_cache_report;
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
 use maint_win32::sys_info::{query_hiberboot_enabled, query_sysmain_state};
@@ -344,7 +344,7 @@ pub(super) fn persist_boot_trend_and_periodic_jobs(
         }
     }
 
-    #[cfg(feature = "memcache-report")]
+    #[cfg(feature = "memory-file-cache-report")]
     let memory_file_cache_rebuilt = {
         let mc_path = ctx.outp.memory_file_cache_trend_latest();
         let mc_iv_m = if ctx
@@ -376,7 +376,7 @@ pub(super) fn persist_boot_trend_and_periodic_jobs(
             false
         }
     };
-    #[cfg(not(feature = "memcache-report"))]
+    #[cfg(not(feature = "memory-file-cache-report"))]
     let memory_file_cache_rebuilt = false;
 
     static LAST_DISTILL_STAT: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =

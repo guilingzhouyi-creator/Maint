@@ -27,17 +27,13 @@ pub(super) fn read_memory_file_cache_resource(
     main_dir: &Path,
     out_dir: &Path,
 ) -> std::result::Result<(String, String), (i64, String)> {
-    let mut hours = 24_i64;
-    if let Some((_, qs)) = uri.split_once('?') {
-        for pair in qs.split('&').filter(|s| !s.is_empty()) {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if k.eq_ignore_ascii_case("hours")
-                && let Ok(h) = v.trim().parse::<i64>()
-            {
-                hours = h.clamp(1, 24 * 30);
-            }
-        }
-    }
+    let parsed = maint_protocol::parse_maint_resource_uri(uri);
+    let hours = parsed
+        .query
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("hours"))
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+        .map_or(24, |h| h.clamp(1, 24 * 30));
     let built = maint_observe::memory_file_cache::build_maint_memory_file_cache_report(
         out_dir, main_dir, hours, None,
     )

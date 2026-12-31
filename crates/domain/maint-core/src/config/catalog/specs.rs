@@ -225,16 +225,6 @@ pub const KNOWN_PROXY_STACK_SPECS: &[KnownProxyStackSpec] = &[];
 
 pub const DEFAULT_BRIDGE_PROCESS_NAMES: &[&str] = &[];
 
-/// Return bridge relay process names derived from [`KNOWN_PROXY_STACK_SPECS`].
-#[must_use]
-pub fn default_bridge_process_names() -> Vec<&'static str> {
-    KNOWN_PROXY_STACK_SPECS
-        .iter()
-        .filter(|s| s.is_bridge)
-        .flat_map(|s| s.process_names.iter().copied())
-        .collect()
-}
-
 /// Declarative process-to-domain classification rule for scattered listening ports.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownPortAppRule {

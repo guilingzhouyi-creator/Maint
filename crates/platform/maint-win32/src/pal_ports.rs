@@ -833,7 +833,6 @@ pub fn init_win32_pal_ports() {
         process_control: &WIN32_PROCESS_CONTROL_PORT,
         network_probe: &WIN32_NETWORK_PROBE_PORT,
         task_elevation: &WIN32_TASK_ELEVATION_PORT,
-        ..maint_core::default_std_platform_ports()
     });
 }
 

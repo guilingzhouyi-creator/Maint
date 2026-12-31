@@ -213,7 +213,7 @@ impl AutoGcCfg {
                 }
                 "cold_asset_max_depth" => assign_field(&mut out.cold_asset_max_depth, v),
                 "hotspot_drilldown_depth" => assign_field(&mut out.hotspot_drilldown_depth, v),
-                _ => Ok(()),
+                other => Err(format!("unknown autogc field `{other}`")),
             };
             if let Err(msg) = r {
                 return Err(field_err(&k, msg));

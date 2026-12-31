@@ -202,7 +202,7 @@ pub(super) fn remediate_input_schema(
                         "allZones": { "type": "boolean", "default": false, "description": "Scan every configured zone depth" },
                         "dedupRoot": { "type": "string", "description": "Root path for duplicate scan" },
                         "dedupMinKb": { "type": "integer", "minimum": 1, "default": 256, "description": "Minimum duplicate file size KiB" },
-                        "mode": { "type": "string", "enum": ["auto", "auto_by_volume", "refs_clone", "ntfs_immutable_hardlink", "dry_run"], "default": "dry_run", "description": "Deduplication link planning strategy mode" },
+                        "mode": { "type": "string", "enum": ["auto_by_volume", "refs_clone", "ntfs_immutable_hardlink", "dry_run"], "default": "dry_run", "description": "Deduplication link planning strategy mode" },
                         "categories": { "type": "array", "items": { "type": "string" }, "description": "Filter cleanup rules by category" },
                         "reclaimCategories": { "type": "array", "items": { "type": "string" }, "description": "Session categories to reclaim" },
                         "reason": { "type": "string", "default": "mcp", "description": "Audit trail reason annotation string" }
@@ -264,7 +264,7 @@ pub(super) fn remediate_input_schema(
                 "immediateIfIdle": { "type": "boolean", "default": false, "description": "Unload idle worker now" },
                 "skipGateway": { "type": "boolean", "default": false, "description": "Skip gateway archive pass" },
                 "fullLedgerSync": { "type": "boolean", "default": false, "description": "Resync full usage ledger" },
-                "mode": { "type": "string", "enum": ["audit", "distill", "clean", "export-ir", "seal", "restore", "auto", "auto_by_volume", "refs_clone", "ntfs_immutable_hardlink", "dry_run"], "default": "audit", "description": "Distill or dedup mode" },
+                "mode": { "type": "string", "enum": ["audit", "distill", "clean", "export-ir", "seal", "restore", "auto_by_volume", "refs_clone", "ntfs_immutable_hardlink", "dry_run"], "default": "audit", "description": "Distill or dedup mode" },
                 "agent": { "type": "string", "description": "Filter by agent name" },
                 "sessionId": { "type": "string", "description": "Target specific session ID" },
                 "archiveId": { "type": "string", "description": "Archive bundle ID string" },

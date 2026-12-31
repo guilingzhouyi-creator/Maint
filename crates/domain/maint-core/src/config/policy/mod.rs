@@ -168,7 +168,8 @@ impl Policy {
                 "clean_behavior" => assign_serde_field(&mut out.clean_behavior, v),
                 "governance_runtime" => assign_serde_field(&mut out.governance_runtime, v),
                 "process_families" => assign_field(&mut out.process_families, v),
-                _ => Ok(()),
+                "$schema" => Ok(()),
+                other => Err(format!("unknown policy field `{other}`")),
             };
             if let Err(msg) = r {
                 return Err(field_err(&k, msg));

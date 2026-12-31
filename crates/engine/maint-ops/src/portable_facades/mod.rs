@@ -146,6 +146,7 @@ pub mod verify {
         pub out_dir_override: Option<PathBuf>,
         pub expect_daemons: bool,
         pub expect_network_proxy: bool,
+        pub verify_signatures: bool,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

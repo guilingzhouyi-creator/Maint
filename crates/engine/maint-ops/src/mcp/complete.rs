@@ -93,6 +93,7 @@ pub(super) fn complete_impl(
             "storage_reclaim",
             "sessions",
             "digest",
+            "network",
         ]
         .into_iter()
         .map(ToOwned::to_owned)

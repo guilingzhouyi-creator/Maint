@@ -22,7 +22,7 @@ pub(super) fn dispatch_gov_cmd(
     let effective_dry_run = global_dry_run || !global_approve;
     let is_readonly = matches!(
         action,
-        GovCmd::Presets | GovCmd::Inspect | GovCmd::PlanApply { .. }
+        GovCmd::Presets | GovCmd::Inspect | GovCmd::ExportCedar | GovCmd::PlanApply { .. }
     );
     let mut exec_ctx = maint_core::ExecutionContext::enter(
         None,
@@ -43,6 +43,7 @@ pub(super) fn dispatch_gov_cmd(
     let response_value = match action {
         GovCmd::Presets => HostOpsRuntime.gov_presets(&mut exec_ctx)?,
         GovCmd::Inspect => HostOpsRuntime.gov_inspect(&mut exec_ctx, main_dir, out_dir)?,
+        GovCmd::ExportCedar => HostOpsRuntime.gov_export_cedar(&mut exec_ctx, main_dir, out_dir)?,
         GovCmd::PlanApply {
             preset,
             profile_file,

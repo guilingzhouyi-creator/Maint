@@ -294,10 +294,10 @@ pub(super) fn dispatch_dedup_cmd(opts: DedupDispatchOpts<'_>) -> anyhow::Result<
             "dry_run" => DedupExecutionMode::DryRun,
             "refs_clone" => DedupExecutionMode::RefsClone,
             "ntfs_immutable_hardlink" => DedupExecutionMode::NtfsImmutableHardlink,
-            "auto" | "auto_by_volume" => DedupExecutionMode::AutoByVolume,
+            "auto_by_volume" => DedupExecutionMode::AutoByVolume,
             other => {
                 return Err(maint_core::MaintError::InvalidConfig(format!(
-                    "invalid --mode `{other}` (expected auto, auto_by_volume, dry_run, refs_clone, ntfs_immutable_hardlink)"
+                    "invalid --mode `{other}` (expected auto_by_volume, dry_run, refs_clone, ntfs_immutable_hardlink)"
                 ))
                 .into());
             }

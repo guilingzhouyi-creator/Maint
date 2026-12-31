@@ -14,6 +14,7 @@ pub struct VerifyProdOpts {
     pub out_dir_override: Option<PathBuf>,
     pub expect_daemons: bool,
     pub expect_network_proxy: bool,
+    pub verify_signatures: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -100,6 +101,10 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
     let logs_bytes =
         runtime::verify_cli_sandbox_daemons_and_mcp(opts, manifest_version, &mut check)?;
 
+    if opts.verify_signatures {
+        verify_deployed_signatures(opts, &mut check);
+    }
+
     let _ = query_best_ipv4_interface_index();
     Ok(VerifyProdReport {
         ok: errors.is_empty(),
@@ -108,4 +113,54 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
         logs_bytes,
         errors,
     })
+}
+
+fn verify_deployed_signatures(opts: &VerifyProdOpts, check: &mut impl FnMut(bool, String)) {
+    let hp = maint_core::HomePaths::new(&opts.main_dir);
+    let out_dir = opts
+        .out_dir_override
+        .clone()
+        .unwrap_or_else(|| opts.main_dir.join("out"));
+    let policy = maint_core::Policy::load_from_main_dir(&opts.main_dir)
+        .map(|p| p.signature_audit.to_primitives_policy())
+        .unwrap_or_default();
+    let cache_path = maint_core::OutPaths::new(&out_dir)
+        .analytics_dir()
+        .join("signature-cache.json");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let mut cache = maint_observe::signature_cache::SignatureCacheStore::load_from_path(
+        &cache_path,
+        policy,
+        now_ms,
+    );
+    let era = cache.era();
+    for (label, bin) in [
+        (maint_core::config::catalog::BIN_MAINT_EXE, hp.maint_exe()),
+        (
+            maint_core::config::catalog::BIN_MAINTD_USER_EXE,
+            hp.user_daemon_exe(),
+        ),
+        (
+            maint_core::config::catalog::BIN_MAINTD_SYS_EXE,
+            hp.sys_daemon_exe(),
+        ),
+    ] {
+        let res = maint_win32::verify_file_signature_offline(&bin, &policy);
+        let key = maint_core::config::normalize_win_path(&bin);
+        cache.insert(era, &key, res.clone());
+        let valid = matches!(
+            res.state,
+            maint_core::SignatureState::Embedded | maint_core::SignatureState::Catalog
+        );
+        check(
+            valid,
+            format!(
+                "{label} offline Authenticode signature check failed: state={:?} signer={:?}",
+                res.state, res.signer_cn
+            ),
+        );
+    }
+    let _ = cache.save_to_path(&cache_path);
 }

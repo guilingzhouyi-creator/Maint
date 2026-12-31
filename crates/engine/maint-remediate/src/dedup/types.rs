@@ -33,9 +33,9 @@ impl DedupExecutionMode {
             .to_ascii_lowercase()
             .as_str()
         {
-            "refs_clone" | "refs" => Self::RefsClone,
-            "ntfs_immutable_hardlink" | "ntfs_hardlink" | "hardlink" => Self::NtfsImmutableHardlink,
-            "auto_by_volume" | "auto" => Self::AutoByVolume,
+            "refs_clone" => Self::RefsClone,
+            "ntfs_immutable_hardlink" => Self::NtfsImmutableHardlink,
+            "auto_by_volume" => Self::AutoByVolume,
             _ => Self::DryRun,
         }
     }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 pub(crate) enum GovCmd {
     Presets,
     Inspect,
+    ExportCedar,
     PlanApply {
         preset: Option<String>,
         profile_file: Option<PathBuf>,

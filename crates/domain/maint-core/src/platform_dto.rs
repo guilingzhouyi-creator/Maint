@@ -353,8 +353,8 @@ impl WorkspaceRoleScope {
     pub fn parse_cli(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "full" => Some(Self::Full),
-            "prod_src_only" | "prod-src-only" | "src" => Some(Self::ProdSrcOnly),
-            "tests_verify_only" | "tests-verify-only" | "tests" => Some(Self::TestsVerifyOnly),
+            "prod_src_only" => Some(Self::ProdSrcOnly),
+            "tests_verify_only" => Some(Self::TestsVerifyOnly),
             _ => None,
         }
     }

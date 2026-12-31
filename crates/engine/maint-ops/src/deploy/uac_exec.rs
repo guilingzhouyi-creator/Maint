@@ -115,6 +115,7 @@ pub(super) fn run_verify_prod_out_of_process(
                 out_dir_override: out_dir_override.map(Path::to_path_buf),
                 expect_daemons,
                 expect_network_proxy,
+                verify_signatures: false,
             })?;
             if fallback.ok && !out.status.success() {
                 fallback.ok = false;
@@ -131,6 +132,7 @@ pub(super) fn run_verify_prod_out_of_process(
         out_dir_override: out_dir_override.map(Path::to_path_buf),
         expect_daemons,
         expect_network_proxy,
+        verify_signatures: false,
     })
 }
 

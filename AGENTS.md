@@ -19,7 +19,7 @@ Apply this section repository-wide. Sections 1–3 describe the host workspace. 
 | Artifact | Feature Profile | Role | Deployed? |
 | :--- | :--- | :--- | :--- |
 | `maint.exe` | Default (`sqlite-sessions`, `telemetry-digest`) | CLI, stateless `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`, `tasks`, `companion` | **Yes** (`<MAINT_HOME>/bin/maint.exe`) |
-| `maintd-user.exe` | Minimal (`default-features = false` on `maint-observe` / `maint-remediate`, no `md-reports`) | Windowless standard-privilege daemon (`--skip-resource-guard`, `--bg-exec`) | **Yes** |
+| `maintd-user.exe` | Minimal (`default-features = false` on `maint-observe` / `maint-remediate`) | Windowless standard-privilege daemon (`--skip-resource-guard`, `--bg-exec`) | **Yes** |
 | `maintd-sys.exe` | Minimal Win32/Core only | Windowless elevated supervisor (`--apply-dns-over-https-check`) | **Yes** |
 | `maint-dev.exe` / Dev Crates | Separate `crates/dev/{maint-dev,maint-testkit,maint-prof,maint-formal-proofs}` | Dev tooling (`review`, `stats`, `hotspot`, `docs-verify`, `release`, `bench`, `compat`, `changelog`, `git`), DST mocks, profiling & `27` Kani proofs (`3` CI shards) | **No** (0 `#[cfg(test)]`/`#[cfg(kani)]` in prod `src/`; `verify-prod` rejects dev markers) |
 

@@ -103,14 +103,14 @@ impl SemanticAnchor {
     #[must_use]
     pub fn from_uri_segment(seg: &str) -> Option<Self> {
         match seg.trim().to_ascii_lowercase().as_str() {
-            "system_root" | "sysroot" => Some(Self::SystemRoot),
-            "system_data" | "sysdata" => Some(Self::SystemData),
-            "system_temp" | "systemp" => Some(Self::SystemTemp),
-            "user_home" | "home" => Some(Self::UserHome),
-            "user_config" | "config" => Some(Self::UserConfig),
-            "user_data" | "data" => Some(Self::UserData),
-            "user_cache" | "cache" => Some(Self::UserCache),
-            "dev_workspace" | "dev" => Some(Self::DevWorkspace),
+            "system_root" => Some(Self::SystemRoot),
+            "system_data" => Some(Self::SystemData),
+            "system_temp" => Some(Self::SystemTemp),
+            "user_home" => Some(Self::UserHome),
+            "user_config" => Some(Self::UserConfig),
+            "user_data" => Some(Self::UserData),
+            "user_cache" => Some(Self::UserCache),
+            "dev_workspace" => Some(Self::DevWorkspace),
             _ => None,
         }
     }

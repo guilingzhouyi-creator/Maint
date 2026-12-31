@@ -32,13 +32,6 @@ struct CachedCapabilitiesSnap {
 
 static CAPABILITIES_CACHE: Mutex<Option<CachedCapabilitiesSnap>> = Mutex::new(None);
 
-/// Invalidate the short-lived host capabilities snapshot cache (e.g. after config mutations).
-pub fn invalidate_capabilities_cache() {
-    if let Ok(mut guard) = CAPABILITIES_CACHE.lock() {
-        *guard = None;
-    }
-}
-
 /// Register static `(autogc_rule_count, cleanup_rule_count)` from `maint-remediate` (idempotent).
 pub fn register_remediation_rule_counts(autogc_count: usize, cleanup_count: usize) {
     let _ = REMEDIATION_RULE_COUNTS.set((autogc_count, cleanup_count));

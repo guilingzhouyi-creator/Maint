@@ -97,17 +97,6 @@ impl ZoneBuckets {
     }
 }
 
-/// Dynamic string-zoned findings scanner backing both built-in `ScanZone`s and custom registered zones.
-#[must_use]
-pub fn scan_audit_findings_dynamic(
-    policy: &Policy,
-    procs: &ProcessTableSoA,
-    full_scan: bool,
-    active_zone_ids: Option<&HashSet<String>>,
-) -> (FindingsSummary, BTreeMap<String, Vec<AuditFinding>>) {
-    scan_audit_findings_dynamic_in(policy, procs, full_scan, active_zone_ids, None)
-}
-
 /// Dynamic string-zoned findings scanner honoring `catalog-overrides.local.json` under `main_dir`.
 #[must_use]
 pub fn scan_audit_findings_dynamic_in(

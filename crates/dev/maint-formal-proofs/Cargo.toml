@@ -25,7 +25,7 @@ maint-remediate = { workspace = true, default-features = false, features = ["ded
 
 [dev-dependencies]
 maint-data.workspace = true
-maint-observe = { workspace = true, default-features = false, features = ["memcache-report", "telemetry-digest"] }
+maint-observe = { workspace = true, default-features = false, features = ["memory-file-cache-report", "telemetry-digest"] }
 maint-sessions = { workspace = true, features = ["sqlite-sessions"] }
 maint-testkit.workspace = true
 serde.workspace = true

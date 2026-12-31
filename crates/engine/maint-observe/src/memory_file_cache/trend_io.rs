@@ -1,25 +1,25 @@
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use super::trend_classify::{TrendClassInput, classify_trend_pt};
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use super::trend_types::{
     DriverNameInterner, IsoHour13, McThresholds, OptF32, TrendFlags, TrendPt,
 };
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use maint_core::math::round_n;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use maint_core::store::RollingStore;
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use maint_core::{CivilDate, UtcTimestamp};
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use serde::{Deserialize, Deserializer};
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use std::fs::File;
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use std::path::Path;
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 #[derive(Default, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct RawHistMetricRow {
@@ -32,18 +32,18 @@ pub(super) struct RawHistMetricRow {
     pub core_boot_priv_gib: Option<f64>,
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub(super) fn read_hist_metrics_typed(path: &Path) -> Vec<RawHistMetricRow> {
     RollingStore::<RawHistMetricRow>::new(path, 0).read_all()
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 struct InlineStr3<'a> {
     items: [std::borrow::Cow<'a, str>; 3],
     len: usize,
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 impl Default for InlineStr3<'_> {
     fn default() -> Self {
         Self {
@@ -57,7 +57,7 @@ impl Default for InlineStr3<'_> {
     }
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 impl<'de: 'a, 'a> Deserialize<'de> for InlineStr3<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct SeqVisitor;
@@ -87,7 +87,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for InlineStr3<'a> {
     }
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTrendLine<'a> {
@@ -131,7 +131,7 @@ struct RawTrendLine<'a> {
     top_fam3: InlineStr3<'a>,
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 #[inline]
 fn parse_2d(b: &[u8]) -> Option<u32> {
     let d0 = b[0].wrapping_sub(b'0');
@@ -139,7 +139,7 @@ fn parse_2d(b: &[u8]) -> Option<u32> {
     (d0 < 10 && d1 < 10).then_some((d0 as u32) * 10 + (d1 as u32))
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 #[inline]
 fn parse_4d(b: &[u8]) -> Option<i32> {
     let hi = parse_2d(&b[0..2])? as i32;
@@ -147,7 +147,7 @@ fn parse_4d(b: &[u8]) -> Option<i32> {
     Some(hi * 100 + lo)
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 #[inline]
 fn parse_iso_utc_z_fast(raw: &str) -> Option<(UtcTimestamp, bool)> {
     let b = raw.as_bytes();
@@ -171,7 +171,7 @@ fn parse_iso_utc_z_fast(raw: &str) -> Option<(UtcTimestamp, bool)> {
     parse_utc_flex(raw).map(|dt| (dt, false))
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 #[inline]
 fn extract_inline_iso_ts(raw: &[u8]) -> Option<&str> {
     let key_idx = memchr::memmem::find(raw, br#""ts":"#)?;
@@ -185,7 +185,7 @@ fn extract_inline_iso_ts(raw: &[u8]) -> Option<&str> {
 }
 
 /// Stream-read and visit `runtime-trend.jsonl` points with optional UTC cutoff pre-filter.
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 pub(crate) fn for_each_trend_pt_windowed(
     path: &Path,
     cfg: &McThresholds,
@@ -203,7 +203,7 @@ pub(crate) fn for_each_trend_pt_windowed(
     );
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 fn for_each_trend_pt_windowed_with_interner(
     path: &Path,
     cfg: &McThresholds,
@@ -232,7 +232,7 @@ fn for_each_trend_pt_windowed_with_interner(
 }
 
 /// Stream-read `runtime-trend.jsonl` with interned driver names and optional UTC cutoff.
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 #[must_use]
 pub(crate) fn read_trend_pts_windowed_interned(
     path: &Path,
@@ -250,7 +250,7 @@ pub(crate) fn read_trend_pts_windowed_interned(
 }
 
 #[must_use]
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub(crate) fn read_trend_pts_fast_interned(
     path: &Path,
     cfg: &McThresholds,
@@ -259,7 +259,7 @@ pub(crate) fn read_trend_pts_fast_interned(
     read_trend_pts_windowed_interned(path, cfg, None, interner)
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 fn parse_mib_token(raw: &str) -> Option<f32> {
     let clean = raw
         .trim()
@@ -269,7 +269,7 @@ fn parse_mib_token(raw: &str) -> Option<f32> {
     clean.parse::<f32>().ok()
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 pub(super) fn intern_top3_tokens<'a, I>(
     tokens: I,
     interner: Option<&mut DriverNameInterner>,
@@ -313,7 +313,7 @@ where
     (ids, mibs, len)
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 fn build_trend_pt_from_raw(
     raw: RawTrendLine<'_>,
     cfg: &McThresholds,
@@ -398,7 +398,7 @@ fn build_trend_pt_from_raw(
     })
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 pub(super) fn avg_opt(vals: &[f64], digits: i32) -> Option<f64> {
     (!vals.is_empty()).then(|| round_n(vals.iter().sum::<f64>() / vals.len() as f64, digits))
 }

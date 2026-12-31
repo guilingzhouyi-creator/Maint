@@ -267,17 +267,13 @@ pub(super) fn read_mcp_resource(
             if other == "maint://reports/audit-history"
                 || other.starts_with("maint://reports/audit-history?") =>
         {
-            let mut limit = 50_usize;
-            if let Some((_, qs)) = other.split_once('?') {
-                for pair in qs.split('&').filter(|s| !s.is_empty()) {
-                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                    if k.eq_ignore_ascii_case("limit")
-                        && let Ok(n) = v.trim().parse::<usize>()
-                    {
-                        limit = n.clamp(1, 500);
-                    }
-                }
-            }
+            let parsed = maint_protocol::parse_maint_resource_uri(other);
+            let limit = parsed
+                .query
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("limit"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                .map_or(50, |n| n.clamp(1, 500));
             let hist_p = OutPaths::new(out_dir).history_metrics();
             let rows = if hist_p.is_file() {
                 maint_core::RollingStore::<maint_core::store::AuditHistoryRecord>::new(&hist_p, 0)

@@ -5,15 +5,12 @@
 //! so duplicate checks never linearly scan the full JSONL file under the mutex and never perform
 //! ASCII `.windows()` brute-force substring matching.
 
-use maint_core::config::LedgerCategoryRuleSpec;
 use maint_core::error::Result;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::round_n;
 use maint_core::sync::named_mutex_key;
 use maint_core::{FastHashSet, OutPaths, RollingStore, UtcTimestamp, with_named_lock};
-use maint_observe::storage_reclaim::{
-    ReclaimLedgerEvent, reclaim_clean_category_name_with_rules, volume_key,
-};
+use maint_observe::storage_reclaim::ReclaimLedgerEvent;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -126,22 +123,6 @@ fn normalize_double_map(src: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
 #[must_use]
 pub fn reclaim_ledger_path(out_dir: &Path) -> PathBuf {
     OutPaths::new(out_dir).gc_ledger()
-}
-
-/// Re-export canonical drive key extraction for reclaim events.
-#[must_use]
-pub fn reclaim_drive_key(path: &str, hint: &str) -> String {
-    volume_key(path, hint)
-}
-
-/// Re-export configurable reclaim clean category resolver.
-#[must_use]
-pub fn reclaim_clean_category_name(
-    cat_code: &str,
-    path: &str,
-    extra_rules: &[LedgerCategoryRuleSpec],
-) -> String {
-    reclaim_clean_category_name_with_rules(cat_code, path, extra_rules)
 }
 
 /// Append a single deduplicated storage/resource reclaim event into the rolling reclaim ledger

@@ -18,7 +18,6 @@ default = ["gzip-logs"]
 gzip-logs = ["dep:flate2"]
 sqlite = ["dep:rusqlite"]
 regex-rules = ["dep:regex"]
-zero-pty = []
 
 [dependencies]
 maint-primitives = { workspace = true, features = ["std"] }

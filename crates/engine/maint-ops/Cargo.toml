@@ -15,7 +15,7 @@ workspace = true
 [features]
 default = ["telemetry-digest"]
 telemetry-digest = ["dep:maint-bus", "maint-observe/telemetry-digest", "maint-remediate/telemetry-digest"]
-zero-pty = ["maint-core/zero-pty", "maint-observe/zero-pty", "maint-remediate/zero-pty"]
+zero-pty = ["maint-observe/zero-pty"]
 
 [dependencies]
 maint-core = { workspace = true, features = ["regex-rules", "gzip-logs"] }
@@ -23,9 +23,9 @@ maint-data.workspace = true
 maint-governance.workspace = true
 maint-protocol.workspace = true
 maint-sessions = { workspace = true, features = ["sqlite-sessions"] }
-maint-observe = { workspace = true, default-features = false, features = ["sqlite-sessions", "memcache-report"] }
-maint-bus = { workspace = true, optional = true, features = ["memcache-report"] }
-maint-remediate = { workspace = true, default-features = false, features = ["sqlite-sessions", "dedup", "memcache-report"] }
+maint-observe = { workspace = true, default-features = false, features = ["sqlite-sessions", "memory-file-cache-report"] }
+maint-bus = { workspace = true, optional = true, features = ["memory-file-cache-report"] }
+maint-remediate = { workspace = true, default-features = false, features = ["sqlite-sessions", "dedup", "memory-file-cache-report"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

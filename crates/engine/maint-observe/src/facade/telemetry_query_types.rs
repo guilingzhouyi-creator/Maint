@@ -50,7 +50,7 @@ pub(super) struct SimpleOkField<C: Serialize, D: Serialize, R: Serialize> {
     pub(super) recent_runs: Option<R>,
 }
 
-#[cfg(not(feature = "memcache-report"))]
+#[cfg(not(feature = "memory-file-cache-report"))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct MemcacheValSection<'a> {

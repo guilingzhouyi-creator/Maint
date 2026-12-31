@@ -11,7 +11,7 @@ mod transcript_owned;
 mod transcript_types;
 
 pub use cli_filter_audit::{CliFilterAudit, CliFilterLeakItem};
-pub use orchestrator::{build_context_analytics, build_context_analytics_for_main_dir};
+pub use orchestrator::build_context_analytics_for_main_dir;
 pub use orchestrator_types::{
     ColdMcpRow, ContextConstraint, ContextTelemetryReport, SkillUsageRow, SubagentUsageRow,
 };
