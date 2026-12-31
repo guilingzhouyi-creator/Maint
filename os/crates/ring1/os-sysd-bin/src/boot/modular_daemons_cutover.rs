@@ -120,7 +120,7 @@ impl SysdRuntimeState {
         let slice = wire
             .get(..n.saturating_mul(DEVMGR_ENTRY_WIRE_BYTES))
             .unwrap_or(&[]);
-        for chunk in slice.chunks_exact(DEVMGR_ENTRY_WIRE_BYTES) {
+        for chunk in slice.as_chunks::<DEVMGR_ENTRY_WIRE_BYTES>().0 {
             if let Some((uid, epoch, _, _, _, state_u8, restarts, flags)) =
                 decode_devmgr_entry_16(chunk)
                 && let Some(ent) = self

@@ -374,7 +374,7 @@ fn submit_and_poll<M: MmioWindowPort, D: DmaRegionPort>(
     dma.write_bytes(sq_entry_off, &sqe)?;
     dma.fence_release();
 
-    q.sq_tail = (q.sq_tail + 1) % NVME_QUEUE_DEPTH;
+    q.sq_tail = (q.sq_tail + 1) & (NVME_QUEUE_DEPTH - 1);
     mmio.write(
         nvme_doorbell_off(q.qid, false, dstrd),
         MmioWidth::U32,

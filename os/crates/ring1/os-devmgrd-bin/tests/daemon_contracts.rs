@@ -173,15 +173,13 @@ fn devmgrd_enforces_single_writer_gen_syncs_inventory_and_tracks_driver_health()
     assert_eq!(tbl.status, 0);
     assert_eq!(tbl.results[0], 2);
     assert_eq!(tbl.payload_len as usize, 2 * DEVMGR_ENTRY_WIRE_BYTES);
-    let e0 = decode_devmgr_entry_16(&payload[..16]).expect("entry 0");
-    let e1 = decode_devmgr_entry_16(&payload[16..32]).expect("entry 1");
     assert_eq!(
-        (e0.0, e0.1, e0.5, e0.7),
-        (0x1050_0001, 1, DeviceLifecycleState::Online as u8, 0)
+        decode_devmgr_entry_16(&payload[..16]).map(|e| (e.0, e.1, e.5, e.7)),
+        Some((0x1050_0001, 1, DeviceLifecycleState::Online as u8, 0))
     );
     assert_eq!(
-        (e1.0, e1.1, e1.5, e1.7),
-        (0x1052_0002, 0, DeviceLifecycleState::Quarantined as u8, 1)
+        decode_devmgr_entry_16(&payload[16..32]).map(|e| (e.0, e.1, e.5, e.7)),
+        Some((0x1052_0002, 0, DeviceLifecycleState::Quarantined as u8, 1))
     );
 
     // Freeze blocks writes while permitting read-only digest queries.

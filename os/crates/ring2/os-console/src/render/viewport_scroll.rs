@@ -70,8 +70,21 @@ impl ScrollCanvasRing {
             self.generation = self.generation.wrapping_add(1).max(1);
             return vis_rows;
         }
-        let vr = i32::from(vis_rows);
-        let next = (i32::from(self.head_row) + i32::from(delta_rows)).rem_euclid(vr) as u16;
+        let vr = u32::from(vis_rows);
+        let head = if self.head_row >= vis_rows {
+            u32::from(self.head_row % vis_rows)
+        } else {
+            u32::from(self.head_row)
+        };
+        let d = u32::from(abs_d);
+        let next = if delta_rows >= 0 {
+            let s = head + d;
+            (if s >= vr { s - vr } else { s }) as u16
+        } else if head >= d {
+            (head - d) as u16
+        } else {
+            (head + vr - d) as u16
+        };
         self.head_row = next;
         self.scroll_delta_rows = self.scroll_delta_rows.saturating_add(delta_rows);
         self.valid_rows = self.valid_rows.saturating_sub(abs_d);
@@ -79,14 +92,22 @@ impl ScrollCanvasRing {
         abs_d
     }
 
-    /// Map a logical viewport row `0..vis_rows` into its physical wrapped ring slot.
+    /// Map a logical viewport row `0..vis_rows` into its physical wrapped ring slot (division-free).
     #[inline]
     #[must_use]
     pub const fn physical_row(&self, logical_row: u16, vis_rows: u16) -> u16 {
         if vis_rows == 0 {
             return 0;
         }
-        ((self.head_row as u32 + logical_row as u32) % (vis_rows as u32)) as u16
+        let vr = vis_rows as u32;
+        let sum = (self.head_row as u32) + (logical_row as u32);
+        if sum < vr {
+            sum as u16
+        } else if sum < (vr << 1) {
+            (sum - vr) as u16
+        } else {
+            (sum % vr) as u16
+        }
     }
 
     /// Mark all visible rows valid after frame commit and clear pending scroll delta.

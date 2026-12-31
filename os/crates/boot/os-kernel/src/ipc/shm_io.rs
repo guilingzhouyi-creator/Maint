@@ -42,7 +42,8 @@ pub struct BridgeInitFacts {
     pub mem_total_pages: u64,
 }
 
-/// Compact bare-metal 32-bit CRC32C over raw struct bytes (`#[repr(C)]` no-padding descriptors).
+/// Compact bare-metal 32-bit CRC32C over raw struct bytes (`#[repr(C)]` no-padding descriptors)
+/// using GPR-only hardware `crc32q`/`crc32b` (`0` XMM instructions in Ring 0).
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
 #[allow(clippy::unnecessary_safety_comment, clippy::missing_safety_doc)]
 #[cold]
@@ -50,7 +51,7 @@ pub struct BridgeInitFacts {
 // SAFETY: Caller guarantees `ptr` points to a readable `T` with `prefix_len <= size_of::<T>()`.
 pub unsafe fn crc32c_raw_prefix(ptr: *const u8, prefix_len: usize) -> u32 {
     // SAFETY: Caller guarantees `[ptr, ptr + prefix_len)` is valid initialized memory.
-    os_abi::codec::crc32c_abi(unsafe { core::slice::from_raw_parts(ptr, prefix_len) })
+    os_arch_x86_64::crc32c_gpr(unsafe { core::slice::from_raw_parts(ptr, prefix_len) })
 }
 
 /// Verify canonical `#[repr(C)]` ABI header (`magic: u32 @ +0`, `abi_version: u16 @ +4`, `crc32c: u32 @ +crc_off`).

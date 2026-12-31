@@ -29,13 +29,7 @@ use crate::ipc::shm_io::{
 
 const MAX_BRIDGE_CLIENTS: usize = 16;
 
-#[derive(Clone, Copy)]
-struct ClientPortalBinding {
-    pid: u16,
-    priv_hhdm_va: u64,
-}
-
-#[repr(C)]
+#[repr(C, align(64))]
 pub(crate) struct ConsoleBridgeState {
     pub(crate) upcall_seq: u64,
     pub(crate) focus_generation: u64,
@@ -46,12 +40,13 @@ pub(crate) struct ConsoleBridgeState {
     pub(crate) pending_click_xy: u32,
     pub(crate) surface_lease_count: u8,
     pub(crate) ptr_left_down: bool,
+    client_pids: [u16; MAX_BRIDGE_CLIENTS],
+    client_priv_hhdm_addrs: [u64; MAX_BRIDGE_CLIENTS],
     pub(crate) decoder: InputDecoderState,
     pub(crate) shadow: crate::ipc::shadow_scanout::ShadowScanoutState,
     pub(crate) stats: FastStatusDyn,
     pub(crate) facts: BridgeInitFacts,
     pub(crate) portal_hdr: ConsoleShmPortalHeader,
-    clients: [ClientPortalBinding; MAX_BRIDGE_CLIENTS],
     channels: PinnedChannelTable<MAX_BRIDGE_CLIENTS>,
     surface_leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
 }
@@ -141,12 +136,13 @@ fn publish_bridge_status(
 #[inline(never)]
 pub(crate) fn resolve_client_va(st: &ConsoleBridgeState, fallback: u64, pid: u16) -> u64 {
     if pid != 0 {
-        for c in &st.clients {
-            if c.pid == pid && c.priv_hhdm_va != 0 {
-                return c
-                    .priv_hhdm_va
+        let mut i = 0usize;
+        while i < MAX_BRIDGE_CLIENTS {
+            if st.client_pids[i] == pid && st.client_priv_hhdm_addrs[i] != 0 {
+                return st.client_priv_hhdm_addrs[i]
                     .wrapping_sub(os_abi::constants::CLIENT_PORTAL_PRIV_BASE_OFFSET);
             }
+            i += 1;
         }
     }
     fallback
@@ -317,10 +313,13 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
         return false;
     };
     let ok = st.channels.revoke_by_process(pid, 0) > 0;
-    for c in &mut st.clients {
-        if c.pid == pid {
-            (c.pid, c.priv_hhdm_va) = (0, 0);
+    let mut i = 0usize;
+    while i < MAX_BRIDGE_CLIENTS {
+        if st.client_pids[i] == pid {
+            st.client_pids[i] = 0;
+            st.client_priv_hhdm_addrs[i] = 0;
         }
+        i += 1;
     }
     for l in &mut st.surface_leases {
         if l.owner_pid == pid {
@@ -333,11 +332,14 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
 #[cold]
 pub fn register_client_portal(pid: u16, priv_hhdm_va: u64) -> bool {
     let Some(st) = bridge_mut() else { return false };
-    for c in &mut st.clients {
-        if c.pid == 0 {
-            *c = ClientPortalBinding { pid, priv_hhdm_va };
+    let mut i = 0usize;
+    while i < MAX_BRIDGE_CLIENTS {
+        if st.client_pids[i] == 0 {
+            st.client_pids[i] = pid;
+            st.client_priv_hhdm_addrs[i] = priv_hhdm_va;
             return true;
         }
+        i += 1;
     }
     false
 }

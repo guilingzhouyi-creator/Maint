@@ -18,6 +18,7 @@ use os_abi::constants::{
     KERN_TAG_KERNEL_RING2_FAULT_RECOVERED, KERN_USER_RFLAGS_IRQ_ENABLED,
 };
 use os_abi::operation_abi::ProcessRealm;
+use os_arch_x86_64::context::{XSaveArea832, restore_user_fpu_state, save_user_fpu_state};
 use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
 use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame, signal_cpl3_selftest_complete};
@@ -30,20 +31,24 @@ pub use os_tcb::sched::{SLOT_BLKDRV, SLOT_CONSOLE, SLOT_GPUDRV, SLOT_INPUTDRV, S
 pub const MAX_CPL3_SLOTS: usize = MAX_PROCESS_SLOTS;
 pub const WAKE_KEEP_RAX: u64 = u64::MAX;
 
+#[repr(C, align(64))]
 pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub ctrl: ProcessSlotController<N>,
     pub active: bool,
     pub pcid_enabled: bool,
     pub invpcid_enabled: bool,
+    pub xsaveopt_enabled: bool,
     pub logged_escalation_blocked: bool,
     pub logged_watchdog_ok: bool,
     pub logged_timer_preempt_ok: bool,
+    pub xcr0_user_mask: u64,
     pub kernel_pml4_phys: u64,
     pub input_poll_tick: u64,
     pub input_return_slot: usize,
     pub gpu_return_slot: usize,
     pub gpu_return_rax: u64,
     pub saved_frames: [TrapFrame; N],
+    pub saved_xsave: [XSaveArea832; N],
 }
 
 impl<const N: usize> Deref for Cpl3ProcessTable<N> {
@@ -67,9 +72,12 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             active: false,
             pcid_enabled: false,
             invpcid_enabled: false,
+            xsaveopt_enabled: false,
+            xcr0_user_mask: 0,
             kernel_pml4_phys: 0,
             ctrl: ProcessSlotController::new_zero(),
             saved_frames: [TrapFrame::ZERO; N],
+            saved_xsave: [XSaveArea832::ZERO; N],
             input_poll_tick: 0,
             input_return_slot: 0,
             gpu_return_slot: 0,
@@ -95,6 +103,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             .install_slot(slot_idx, desc, default_id, default_realm, initial_state)
         {
             write_initial_user_frame(&mut self.saved_frames[slot_idx], &self.ctrl.cold[slot_idx]);
+            init_clean_xsave_area(&mut self.saved_xsave[slot_idx]);
         }
     }
 
@@ -104,6 +113,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         if slot_idx < N && self.ctrl.hot[slot_idx].root_table_phys != 0 {
             self.ctrl.hot[slot_idx].state = new_state;
             write_initial_user_frame(&mut self.saved_frames[slot_idx], &self.ctrl.cold[slot_idx]);
+            init_clean_xsave_area(&mut self.saved_xsave[slot_idx]);
             self.ctrl.flush_slot_mask |= 1u64 << (slot_idx as u32);
         }
     }
@@ -119,11 +129,12 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         if next_slot >= N {
             return;
         }
+        let prev_slot = self.ctrl.active_slot;
         let needs_flush = self.ctrl.record_switch_to(next_slot);
         let target = self.ctrl.hot[next_slot];
         stamp_percpu_slot(percpu, &target);
         // SAFETY: `target.root_table_phys` was W^X audited by `os-boot-uefi` with shared higher-half kernel;
-        // `CR4.PCIDE` was activated by `enable_cpu_security_and_pat` whenever `self.pcid_enabled` is true.
+        // `CR4.PCIDE` and `CR4.OSFXSR`/`OSXSAVE` were activated by `enable_cpu_security_and_pat`.
         unsafe {
             let pcid = if self.pcid_enabled { target.asid } else { 0 };
             let preserve_tlb = if self.pcid_enabled && needs_flush && self.invpcid_enabled {
@@ -133,6 +144,9 @@ impl<const N: usize> Cpl3ProcessTable<N> {
                 self.pcid_enabled && !needs_flush
             };
             write_cr3_with_pcid(target.root_table_phys, pcid, preserve_tlb);
+            if prev_slot != next_slot {
+                restore_user_fpu_state(&raw const self.saved_xsave[next_slot], self.xcr0_user_mask);
+            }
         }
         *frame = self.saved_frames[next_slot];
         if wake_rax != WAKE_KEEP_RAX {
@@ -153,8 +167,30 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         if let Some(saved) = self.saved_frames.get_mut(current_slot) {
             *saved = *frame;
         }
+        if current_slot < N && current_slot != next_slot {
+            // SAFETY: `saved_xsave[current_slot]` is 64 B aligned writable `.bss`; CR4/XCR0 configured at boot.
+            unsafe {
+                save_user_fpu_state(
+                    &raw mut self.saved_xsave[current_slot],
+                    self.xcr0_user_mask,
+                    self.xsaveopt_enabled,
+                );
+            }
+        }
         self.activate_slot(frame, next_slot, wake_rax, percpu);
     }
+}
+
+/// Reset a slot's 64 B aligned FPU/SSE/AVX save area to clean x86_64 defaults (`FCW=0x037F`, `MXCSR=0x1F80`).
+#[cold]
+#[inline(never)]
+pub fn init_clean_xsave_area(dst: &mut XSaveArea832) {
+    // SAFETY: `XSaveArea832` is plain `[u8; 832]` bytes; zeroing clears all XMM/YMM & XSTATE_BV.
+    unsafe { core::ptr::write_bytes(dst, 0, 1) };
+    dst.bytes[0] = 0x7F;
+    dst.bytes[1] = 0x03;
+    dst.bytes[24] = 0x80;
+    dst.bytes[25] = 0x1F;
 }
 
 #[cold]

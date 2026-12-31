@@ -22,13 +22,13 @@ fn arch_bucket_for_rel(rel: &str) -> (&'static str, usize) {
     } else if rel.contains("/mm/") || rel.ends_with("/paging.rs") {
         ("mm", 10)
     } else if rel.contains("/context/") {
-        ("context", 8)
+        ("context", 12)
     } else if rel.contains("/acpi/") || rel.contains("/time/") {
         ("acpi_time", 10)
     } else if rel.contains("/iommu/") {
         ("iommu", 14)
     } else if rel.contains("/simd/") {
-        ("simd", 8)
+        ("simd", 11)
     } else {
         ("crypto_serial_core", 16)
     }

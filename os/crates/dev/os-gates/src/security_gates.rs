@@ -113,6 +113,47 @@ pub(crate) fn check_jargon_secrets_and_color_isolation(
     }
     check_no_versioned_type_suffix_or_phase_files(os_root, crates, out);
     check_catalog_and_mount_string_hygiene(os_root, crates, out);
+    check_ring0_zero_xmm_source_gate(os_root, out);
+}
+
+/// Gate #33 `OS_RING0_ELF_ZERO_XMM` (source half): forbids SIMD target features, `_mm*` vector
+/// intrinsics, and floating-point types in Ring 0 `os-kernel/src/` (paired with `objdump -d` ELF
+/// verification in `os-baremetal-ci.yml`).
+fn check_ring0_zero_xmm_source_gate(os_root: &Path, out: &mut Vec<GateViolation>) {
+    let kernel_src = os_root.join("crates/boot/os-kernel/src");
+    if !kernel_src.is_dir() {
+        return;
+    }
+    const FORBIDDEN_RING0_SIMD: &[(&str, &str)] = &[
+        ("target_feature", "SIMD target_feature attribute in Ring 0"),
+        ("_mm_", "SSE intrinsic `_mm_*` in Ring 0"),
+        ("_mm256_", "AVX/AVX2 intrinsic `_mm256_*` in Ring 0"),
+        ("_mm512_", "AVX-512 intrinsic `_mm512_*` in Ring 0"),
+    ];
+    for file in collect_rs_files(&kernel_src) {
+        let rel = rel_path(os_root, &file);
+        let Ok(raw) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for (idx, line) in raw.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("").trim();
+            if code.is_empty() {
+                continue;
+            }
+            for (pat, desc) in FORBIDDEN_RING0_SIMD {
+                if code.contains(pat) {
+                    out.push(GateViolation {
+                        code: "OS_RING0_ELF_ZERO_XMM",
+                        file: rel.clone(),
+                        line: idx + 1,
+                        message: format!(
+                            "Forbidden {desc}; Ring 0 must execute zero XMM/YMM/ZMM instructions."
+                        ),
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Gate #22b `OS_CATALOG_AND_MOUNT_STRING_HYGIENE`: prevents regressions to silent 26 B catalog

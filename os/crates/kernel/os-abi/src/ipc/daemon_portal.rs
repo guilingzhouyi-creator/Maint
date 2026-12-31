@@ -82,7 +82,13 @@ pub const DEVMGRD_OP_QUERY_REGISTRY_TABLE: u16 = 0x0406;
 /// (`24 x 16 B = 384 B` inside Page 3 bulk payload).
 pub const DEVMGR_ENTRY_WIRE_BYTES: usize = 16;
 
+/// Decoded tuple for one 16-byte `DEVMGRD.ELF` registry wire record:
+/// `(device_uid, grant_epoch, cluster, mount_policy, isolation_tier, state, restart_count, flags)`.
+pub type DecodedDevmgrEntry16 = (u32, u32, u8, u8, u8, u8, u16, u16);
+
 /// Encode one authoritative device binding record into `out[..16]`.
+// ALLOW_REASON: flat zero-alloc bare-metal wire encoder avoids constructing an intermediate struct.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_devmgr_entry_16(
     device_uid: u32,
     grant_epoch: u32,
@@ -110,7 +116,7 @@ pub fn encode_devmgr_entry_16(
 
 /// Decode one authoritative 16-byte device binding record exported by `DEVMGRD.ELF`.
 #[must_use]
-pub fn decode_devmgr_entry_16(src: &[u8]) -> Option<(u32, u32, u8, u8, u8, u8, u16, u16)> {
+pub fn decode_devmgr_entry_16(src: &[u8]) -> Option<DecodedDevmgrEntry16> {
     let b = src.first_chunk::<DEVMGR_ENTRY_WIRE_BYTES>()?;
     Some((
         u32::from_le_bytes([b[0], b[1], b[2], b[3]]),

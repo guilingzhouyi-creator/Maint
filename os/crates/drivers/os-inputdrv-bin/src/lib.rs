@@ -45,7 +45,7 @@ use os_user_rt::{sys_clock_read, sys_exit_console, sys_wait_notify};
 use crate::dma_window::WindowDmaRegion;
 
 fn write_key_event(shm: &CheckedMmioWindow, slot: usize, ev: &KeyEvent) {
-    let base = INPUTPORTAL_OFF_KEY_RING + (slot % INPUTDRV_KEY_RING_SLOTS) * 32;
+    let base = INPUTPORTAL_OFF_KEY_RING + (slot & (INPUTDRV_KEY_RING_SLOTS - 1)) * 32;
     let w0 =
         u64::from(ev.magic) | (u64::from(ev.abi_version) << 32) | (u64::from(ev.keycode) << 48);
     let w1 = u64::from(ev.action)
@@ -59,7 +59,7 @@ fn write_key_event(shm: &CheckedMmioWindow, slot: usize, ev: &KeyEvent) {
 }
 
 fn write_pointer_event(shm: &CheckedMmioWindow, slot: usize, ev: &PointerEvent) {
-    let base = INPUTPORTAL_OFF_PTR_RING + (slot % INPUTDRV_PTR_RING_SLOTS) * 32;
+    let base = INPUTPORTAL_OFF_PTR_RING + (slot & (INPUTDRV_PTR_RING_SLOTS - 1)) * 32;
     let w0 = u64::from(ev.magic)
         | (u64::from(ev.abi_version) << 32)
         | (u64::from(ev.event_kind) << 48)
@@ -321,8 +321,8 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                 .read(INPUTPORTAL_OFF_TRANSPORT_KIND, MmioWidth::U16)
                 .unwrap_or(0) as u16;
             while tail != head {
-                let off =
-                    INPUTPORTAL_OFF_RAW_RING + ((tail as usize) % INPUTDRV_RAW_RING_SLOTS) * 8;
+                let off = INPUTPORTAL_OFF_RAW_RING
+                    + ((tail as usize) & (INPUTDRV_RAW_RING_SLOTS - 1)) * 8;
                 let raw_u64 = shm.read(off, MmioWidth::U64).unwrap_or(0);
                 let bytes = raw_u64.to_le_bytes();
                 match transport {

@@ -65,6 +65,8 @@ pub unsafe fn prepare_multi_cpl3(
         st.active = true;
         st.pcid_enabled = feats.has_pcid();
         st.invpcid_enabled = feats.has_invpcid();
+        st.xsaveopt_enabled = feats.has_xsaveopt();
+        st.xcr0_user_mask = os_arch_x86_64::cpu::compute_xcr0_user_mask(feats);
         st.flush_slot_mask = 0b111;
         st.active_slot = SLOT_SYSD;
         st.focused_user_slot = SLOT_CONSOLE;
@@ -113,6 +115,12 @@ pub unsafe fn prepare_multi_cpl3(
             st.hot[SLOT_CONSOLE].domain_id as u16,
         );
         stamp_percpu_slot(percpu, &st.hot[SLOT_SYSD]);
+        // Load clean initial FPU/SSE/AVX state for `SLOT_SYSD` so it never inherits dirty
+        // UEFI/bootloader XMM/MXCSR registers and primes `XRSTOR_INFO` for `xsaveopt64`.
+        os_arch_x86_64::context::restore_user_fpu_state(
+            &raw const st.saved_xsave[SLOT_SYSD],
+            st.xcr0_user_mask,
+        );
     }
     true
 }

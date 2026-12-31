@@ -636,12 +636,36 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             max_bytes: None,
             exact_align: Some(64),
         },
+        FootprintCheck {
+            name: "ProcessSlotCold",
+            actual_bytes: size_of::<os_tcb::sched::ProcessSlotCold>(),
+            actual_align: align_of::<os_tcb::sched::ProcessSlotCold>(),
+            exact_bytes: Some(64),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "XSaveArea832",
+            actual_bytes: size_of::<os_arch_x86_64::context::XSaveArea832>(),
+            actual_align: align_of::<os_arch_x86_64::context::XSaveArea832>(),
+            exact_bytes: Some(832),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "ScrollCanvasRing",
+            actual_bytes: size_of::<os_console::ScrollCanvasRing>(),
+            actual_align: align_of::<os_console::ScrollCanvasRing>(),
+            exact_bytes: Some(20),
+            max_bytes: None,
+            exact_align: Some(4),
+        },
     ]
 }
 
-fn inspect_elf64_wx_and_data(bytes: &[u8]) -> (Option<u64>, u32) {
+fn inspect_elf64_sections(bytes: &[u8]) -> (Option<u64>, Option<u64>, u32) {
     if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 {
-        return (None, 0);
+        return (None, None, 0);
     }
     let rd16 = |off: usize| -> Option<u16> {
         bytes
@@ -682,6 +706,7 @@ fn inspect_elf64_wx_and_data(bytes: &[u8]) -> (Option<u64>, u32) {
     }
 
     let mut data_bytes = Some(0u64);
+    let mut bss_bytes = Some(0u64);
     if e_shoff > 0 && e_shentsize >= 64 && e_shstrndx < e_shnum {
         let str_sh = e_shoff.saturating_add(e_shstrndx.saturating_mul(e_shentsize));
         let str_off = rd64(str_sh + 24).unwrap_or(0) as usize;
@@ -695,13 +720,14 @@ fn inspect_elf64_wx_and_data(bytes: &[u8]) -> (Option<u64>, u32) {
                     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
                     if &rest[..end] == b".data" {
                         data_bytes = Some(sh_size);
-                        break;
+                    } else if &rest[..end] == b".bss" {
+                        bss_bytes = Some(sh_size);
                     }
                 }
             }
         }
     }
-    (data_bytes, wx_violations)
+    (data_bytes, bss_bytes, wx_violations)
 }
 
 pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
@@ -710,105 +736,122 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
             "os-boot-uefi.efi",
             "target/x86_64-unknown-uefi/release-baremetal/os-boot-uefi.efi",
             39_936u64,
+            0u64,
             false,
         ),
         (
             "os-kernel",
             "target/x86_64-unknown-none/release-baremetal/os-kernel",
             59_392u64,
+            512 * 1024u64,
             true,
         ),
         (
             "os-sysd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-sysd-bin",
             180_224u64,
+            512 * 1024u64,
             true,
         ),
         (
             "os-console-bin",
             "target/x86_64-unknown-none/release-baremetal/os-console-bin",
             147_456u64,
+            512 * 1024u64,
             true,
         ),
         (
             "os-desktop-bin",
             "target/x86_64-unknown-none/release-baremetal/os-desktop-bin",
             36_864u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-explorer-bin",
             "target/x86_64-unknown-none/release-baremetal/os-explorer-bin",
             30_720u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-blkdrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin",
             26_624u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-inputdrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin",
             26_624u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-gpudrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin",
             20_480u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-storaged-bin",
             "target/x86_64-unknown-none/release-baremetal/os-storaged-bin",
             63_488u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-logd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-logd-bin",
             40_960u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-compd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-compd-bin",
             40_960u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-devmgrd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-devmgrd-bin",
             28_672u64,
+            256 * 1024u64,
             true,
         ),
         (
             "os-fontd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-fontd-bin",
             32_768u64,
+            256 * 1024u64,
             true,
         ),
     ];
     defs.into_iter()
-        .map(|(name, rel_path, max_bytes, is_elf)| {
+        .map(|(name, rel_path, max_bytes, max_bss_bytes, is_elf)| {
             let full = os_root.join(rel_path);
             let actual_bytes = std::fs::metadata(&full).ok().map(|m| m.len());
-            let (elf_data_bytes, elf_wx_violations) = if is_elf && actual_bytes.is_some() {
-                std::fs::read(&full)
-                    .map(|b| inspect_elf64_wx_and_data(&b))
-                    .unwrap_or((None, 0))
-            } else {
-                (None, 0)
-            };
+            let (elf_data_bytes, elf_bss_bytes, elf_wx_violations) =
+                if is_elf && actual_bytes.is_some() {
+                    std::fs::read(&full)
+                        .map(|b| inspect_elf64_sections(&b))
+                        .unwrap_or((None, None, 0))
+                } else {
+                    (None, None, 0)
+                };
             BinaryCheck {
                 name,
                 rel_path,
                 max_bytes,
+                max_bss_bytes,
                 actual_bytes,
                 is_elf,
                 elf_data_bytes,
+                elf_bss_bytes,
                 elf_wx_violations,
             }
         })
@@ -1016,13 +1059,20 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
             *slot = dt / (spaces.len() as f64);
         }
         samples_ns.sort_by(f64::total_cmp);
+        let p50 = samples_ns[3];
+        let mut devs = [0.0f64; 7];
+        for i in 0..7 {
+            devs[i] = (samples_ns[i] - p50).abs();
+        }
+        devs.sort_by(f64::total_cmp);
         out.push(MetricSample {
             name: "ring0_cspace_revoke_32_descendants",
-            p50_ns: samples_ns[3],
+            p50_ns: p50,
             p95_ns: samples_ns[5],
             p99_ns: samples_ns[6],
+            mad_ns: devs[3],
             cycles_per_op: 0.0,
-            iqr_ratio: (samples_ns[5] - samples_ns[1]) / samples_ns[3].max(0.01),
+            iqr_ratio: (samples_ns[5] - samples_ns[1]) / p50.max(0.01),
             ok_count: total_ok,
             err_count: total_err,
             alloc_calls: total_allocs,
@@ -1687,6 +1737,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     crate::suites_color_stream::append_color_stream_isolation_benchmarks(&mut out)?;
     crate::suites_arch_subsystems::append_arch_subsystem_benchmarks(&mut out)?;
     crate::suites_controllers_sdk::append_controllers_sdk_benchmarks(&mut out)?;
+    crate::suites_render_simd::append_render_simd_benchmarks(&mut out)?;
 
     Ok(out)
 }

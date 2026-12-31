@@ -333,15 +333,54 @@ fn x2apic_mode_persists_without_mmio_base() {
 }
 
 #[test]
-fn cr4_security_bits_enable_pcide_when_cpu_supports_pcid() {
-    use os_arch_x86_64::cpu::{X86_CR4_PCIDE, X86_CR4_SMEP, compute_cr4_security_bits};
+fn cr4_security_bits_enable_pcide_and_cpl3_simd_xsave_when_supported() {
+    use os_arch_x86_64::context::XSaveArea832;
+    use os_arch_x86_64::cpu::{
+        X86_CR4_OSFXSR, X86_CR4_OSXMMEXCPT, X86_CR4_OSXSAVE, X86_CR4_PCIDE, X86_CR4_SMEP,
+        X86_XCR0_AVX, X86_XCR0_X87_SSE, compute_cr4_security_bits, compute_xcr0_user_mask,
+    };
 
     let without_pcid = compute_cr4_security_bits(CpuFeatures::from_bits(CpuFeatures::SMEP));
     assert_eq!(without_pcid & X86_CR4_SMEP, X86_CR4_SMEP);
     assert_eq!(without_pcid & X86_CR4_PCIDE, 0);
+    assert_eq!(
+        without_pcid & (X86_CR4_OSFXSR | X86_CR4_OSXMMEXCPT),
+        X86_CR4_OSFXSR | X86_CR4_OSXMMEXCPT
+    );
+    assert_eq!(without_pcid & X86_CR4_OSXSAVE, 0);
+    assert_eq!(
+        compute_xcr0_user_mask(CpuFeatures::from_bits(CpuFeatures::SMEP)),
+        0
+    );
 
-    let with_pcid = compute_cr4_security_bits(CpuFeatures::from_bits(
-        CpuFeatures::SMEP | CpuFeatures::PCID,
-    ));
-    assert_eq!(with_pcid & X86_CR4_PCIDE, X86_CR4_PCIDE);
+    let with_xsave =
+        CpuFeatures::from_bits(CpuFeatures::SMEP | CpuFeatures::PCID | CpuFeatures::XSAVE);
+    let cr4_xsave = compute_cr4_security_bits(with_xsave);
+    assert_eq!(cr4_xsave & X86_CR4_PCIDE, X86_CR4_PCIDE);
+    assert_eq!(cr4_xsave & X86_CR4_OSXSAVE, X86_CR4_OSXSAVE);
+    assert_eq!(compute_xcr0_user_mask(with_xsave), X86_XCR0_X87_SSE);
+
+    let with_avx = CpuFeatures::from_bits(CpuFeatures::XSAVE | CpuFeatures::AVX);
+    assert_eq!(
+        compute_xcr0_user_mask(with_avx),
+        X86_XCR0_X87_SSE | X86_XCR0_AVX
+    );
+    let with_avx2 = CpuFeatures::from_bits(CpuFeatures::XSAVE | CpuFeatures::AVX2);
+    assert_eq!(
+        compute_xcr0_user_mask(with_avx2),
+        X86_XCR0_X87_SSE | X86_XCR0_AVX
+    );
+
+    assert_eq!(core::mem::size_of::<XSaveArea832>(), 832);
+    assert_eq!(core::mem::align_of::<XSaveArea832>(), 64);
+
+    // Pure-GPR hardware CRC32C matches Layer 0 scalar Castagnoli across all buffer regimes.
+    for len in [0usize, 1, 7, 8, 63, 64, 128, 192, 768, 3072, 4096] {
+        let buf: Vec<u8> = (0..len).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+        assert_eq!(
+            os_arch_x86_64::crc32c_gpr(&buf),
+            os_abi::codec::crc32c_abi(&buf),
+            "crc32c_gpr mismatch at len={len}"
+        );
+    }
 }

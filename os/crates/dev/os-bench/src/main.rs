@@ -16,6 +16,7 @@ mod suites_drivers;
 mod suites_idl_alloc;
 mod suites_mm_preauth;
 mod suites_pipeline_procmgr;
+mod suites_render_simd;
 mod suites_smp_pools;
 mod tail_probe;
 
@@ -241,9 +242,12 @@ fn main() -> ExitCode {
         .filter(|r| r.verdict == "REGRESSED")
         .count();
 
+    let tail_failures = tail_probe::run_and_check_ddsketch_tail_probes(!json_out);
+    failures.extend(tail_failures);
+
     if json_out {
         println!(
-            "{{\"schemaVersion\":2,\"metricsCount\":{},\"improved\":{},\"regressed\":{},\"warnings\":{},\"failures\":{},\"status\":\"{}\"}}",
+            "{{\"schemaVersion\":3,\"metricsCount\":{},\"improved\":{},\"regressed\":{},\"warnings\":{},\"failures\":{},\"status\":\"{}\"}}",
             samples.len(),
             improved,
             regressed,
@@ -253,7 +257,6 @@ fn main() -> ExitCode {
         );
     } else {
         print_table(&samples, &footprints, &binaries);
-        tail_probe::run_and_print_ddsketch_tail_probes();
         print_diff_and_binaries(
             &diff_rows,
             &footprints,
@@ -296,17 +299,18 @@ fn print_table(
     binaries: &[envelope::BinaryCheck],
 ) {
     println!(
-        "{:<42} {:>8} {:>8} {:>8} {:>7} {:>8} {:>5} {:>5}",
-        "Metric", "p50(ns)", "p95(ns)", "p99(ns)", "cyc/op", "ok", "err", "alloc"
+        "{:<42} {:>8} {:>8} {:>8} {:>7} {:>7} {:>8} {:>5} {:>5}",
+        "Metric", "p50(ns)", "p95(ns)", "p99(ns)", "mad", "cyc/op", "ok", "err", "alloc"
     );
-    println!("{}", "-".repeat(100));
+    println!("{}", "-".repeat(108));
     for s in samples {
         println!(
-            "{:<42} {:>8.2} {:>8.2} {:>8.2} {:>7.1} {:>8} {:>5} {:>5}",
+            "{:<42} {:>8.2} {:>8.2} {:>8.2} {:>7.2} {:>7.1} {:>8} {:>5} {:>5}",
             s.name,
             s.p50_ns,
             s.p95_ns,
             s.p99_ns,
+            s.mad_ns,
             s.cycles_per_op,
             s.ok_count,
             s.err_count,
@@ -324,11 +328,13 @@ fn print_table(
     for b in binaries {
         match b.actual_bytes {
             Some(sz) if b.is_elf => println!(
-                "  {:<24} size={:>6} B / ceiling {} B  .data={} B  W^X={}",
+                "  {:<24} size={:>6} B / ceiling {} B  .data={} B  .bss={} B / {} B  W^X={}",
                 b.name,
                 sz,
                 b.max_bytes,
                 b.elf_data_bytes.unwrap_or(0),
+                b.elf_bss_bytes.unwrap_or(0),
+                b.max_bss_bytes,
                 if b.elf_wx_violations == 0 {
                     "OK"
                 } else {

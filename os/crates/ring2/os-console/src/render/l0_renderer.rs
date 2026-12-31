@@ -155,7 +155,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             let cells: &[PackedCell] = if self.is_status_bar_row(vis_row) {
                 self.status_bar_cells()
             } else {
-                let phys = (usize::from(self.ring_top) + vis_row) % ROWS;
+                let phys = crate::render::terminal_grid::wrap_ring_row::<ROWS>(
+                    usize::from(self.ring_top) + vis_row,
+                );
                 let used = usize::from(self.row_used_len[phys]).min(self.visible_cols());
                 h = (h ^ (used as u32)).wrapping_mul(0x0100_0193);
                 let base = phys * COLS;

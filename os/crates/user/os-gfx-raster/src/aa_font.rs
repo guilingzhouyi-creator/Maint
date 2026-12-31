@@ -171,6 +171,8 @@ pub struct PrebakedAsciiA8Atlas {
 }
 
 impl PrebakedAsciiA8Atlas {
+    // ALLOW_REASON: const ZERO initializer is placed directly into static `.bss` (`SHT_NOBITS`, zero stack copy).
+    #[allow(clippy::large_stack_arrays)]
     pub const ZERO: Self = Self {
         cell_w: 0,
         cell_h: 0,

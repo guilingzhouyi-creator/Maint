@@ -37,10 +37,15 @@ pub const X86_CR4_OSXMMEXCPT: u64 = 1 << 10;
 pub const X86_CR4_UMIP: u64 = 1 << 11;
 /// `CR4.PCIDE` (Process-Context Identifier Enable: unlocks 12-bit CR3 PCID + bit-63 NOFLUSH).
 pub const X86_CR4_PCIDE: u64 = 1 << 17;
+/// `CR4.OSXSAVE` (enables CPL3 `XGETBV`/`XSAVE`/`XRSTOR` & AVX/YMM state when supported).
+pub const X86_CR4_OSXSAVE: u64 = 1 << 18;
 /// `CR4.SMEP` (Supervisor Mode Execution Prevention).
 pub const X86_CR4_SMEP: u64 = 1 << 20;
 /// `CR4.SMAP` (Supervisor Mode Access Prevention).
 pub const X86_CR4_SMAP: u64 = 1 << 21;
+/// `XCR0` feature bits (`X87 | SSE` baseline; `+ AVX` when CPU supports AVX2).
+pub const X86_XCR0_X87_SSE: u64 = 0b011;
+pub const X86_XCR0_AVX: u64 = 0b100;
 
 /// `IA32_EFER.SCE` (System Call Extensions).
 pub const X86_EFER_SCE: u64 = EFER_SCE;

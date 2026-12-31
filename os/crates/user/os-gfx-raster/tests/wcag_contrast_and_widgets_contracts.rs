@@ -338,12 +338,14 @@ fn prebaked_ascii_a8_atlas_matches_direct_aa_raster_bit_exactly_and_checks_1d_di
     let ramp = LinearAaRamp17::build(bg, fg);
     let mut direct_buf = vec![0u32; 12 * 24];
     let mut atlas_buf = vec![0u32; 12 * 24];
-    for ch in [b'A', b'W', b'/', b'\\', b'8', b'g', b'~'] {
+    for ch in *b"AW/\\8g~" {
         direct_buf.fill(0);
         atlas_buf.fill(0);
         let bits = glyph_8x16(u16::from(ch));
         raster_glyph_aa_band(&mut direct_buf, 12, 0, 0, 0, 24, 12, 24, &bits, bg, fg);
-        let mask = atlas.glyph_mask(u16::from(ch)).expect("ASCII glyph baked");
+        let mask_opt = atlas.glyph_mask(u16::from(ch));
+        assert!(mask_opt.is_some(), "ASCII glyph baked");
+        let mask = mask_opt.unwrap_or(&[]);
         raster_glyph_a8_slice_band(&mut atlas_buf, 12, 0, 0, 0, 24, 12, mask, bg, fg, &ramp);
         assert_eq!(
             atlas_buf, direct_buf,

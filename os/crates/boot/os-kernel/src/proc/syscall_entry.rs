@@ -83,11 +83,11 @@ fn handle_exit_syscall(
             SYSD_WAKE_DAEMON_FAULT
         };
         st.hot[active & (MAX_CPL3_SLOTS - 1)].state = ProcessSlotState::Empty;
-        st.switch_to_slot(frame, SLOT_SYSD, wake, percpu);
+        st.activate_slot(frame, SLOT_SYSD, wake, percpu);
     } else if caller_realm == ProcessRealm::DriverHost {
         crash_driver_slot(st, active, 0);
         waitset::clear_slot(active);
-        st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_DRIVER_FAULT, percpu);
+        st.activate_slot(frame, SLOT_SYSD, SYSD_WAKE_DRIVER_FAULT, percpu);
     } else if active == SLOT_SYSD && caller_realm == ProcessRealm::GovernanceControl {
         exit_to_kernel_start(st.kernel_pml4_phys, frame.rdi);
     } else {

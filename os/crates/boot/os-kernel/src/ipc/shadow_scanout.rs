@@ -28,6 +28,7 @@ const CURSOR_FLAG_HW_HIDDEN: u8 = 1 << 3;
 const CURSOR_FLAG_GOP_STALE: u8 = 1 << 4;
 const SHADOW_MAX_DIRTY_RECTS: usize = 4;
 
+#[repr(C, align(64))]
 pub(crate) struct ShadowScanoutState {
     phys_base: u64,
     hhdm_va: u64,

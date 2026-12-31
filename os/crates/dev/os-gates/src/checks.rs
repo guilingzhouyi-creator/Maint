@@ -113,36 +113,36 @@ fn check_os_baseline_invariants(os_root: &Path, out: &mut Vec<GateViolation>) {
             binary_count += 1;
         }
     }
-    if schema_ver < 2 {
+    if schema_ver < 3 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected baseline schemaVersion >= 2, found {schema_ver}."),
+            message: format!("Expected baseline schemaVersion >= 3, found {schema_ver}."),
         });
     }
-    if metric_count < 118 {
+    if metric_count < 122 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 118 baseline metrics, found {metric_count}."),
+            message: format!("Expected >= 122 baseline metrics, found {metric_count}."),
         });
     }
-    if footprint_count < 42 {
+    if footprint_count < 45 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 42 struct footprints, found {footprint_count}."),
+            message: format!("Expected >= 45 struct footprints, found {footprint_count}."),
         });
     }
-    if binary_count < 8 {
+    if binary_count < 14 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 8 bare-metal binary ceilings, found {binary_count}."),
+            message: format!("Expected >= 14 bare-metal binary ceilings, found {binary_count}."),
         });
     }
 }

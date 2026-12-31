@@ -438,6 +438,7 @@ fn spawn_from_image(
         os_abi::service_identity::CanonicalUnitId::from_boot_image_and_realm(image_id, realm);
     st.set_slot_identity(slot_idx, unit, 0);
     write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
+    crate::proc::cpl3_table::init_clean_xsave_area(&mut st.saved_xsave[slot_idx]);
     st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
     if is_gui {

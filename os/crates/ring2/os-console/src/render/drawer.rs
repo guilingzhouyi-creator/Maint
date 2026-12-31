@@ -92,7 +92,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
         }
         if !self.grid.is_status_bar_row(vis_row) && vis_row < self.grid.scroll_rows() {
-            let phys = (self.grid.ring_top() + vis_row) % ROWS;
+            let phys =
+                crate::render::terminal_grid::wrap_ring_row::<ROWS>(self.grid.ring_top() + vis_row);
             self.grid.row_used_len[phys] = last_non_blank.min(n) as u8;
         }
         if lo <= hi {

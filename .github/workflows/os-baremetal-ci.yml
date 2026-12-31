@@ -81,6 +81,11 @@ jobs:
           done
           cargo rustc --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-kernel --bin os-kernel -- -C code-model=kernel -C relocation-model=static
+          # Gate #33 OS_RING0_ELF_ZERO_XMM: verify Ring 0 KERNEL.ELF executes 0 XMM/YMM/ZMM ops.
+          disasm="$(objdump -d os/target/x86_64-unknown-none/release-baremetal/os-kernel)"
+          xmm_hits="$(printf '%s\n' "${disasm}" | grep -cE '%[xyz]mm[0-9]' || true)"
+          echo "Gate #33 os-kernel XMM/YMM/ZMM instruction count: ${xmm_hits}"
+          test "${xmm_hits}" -eq 0
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-sysd-bin --bin os-sysd-bin
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \

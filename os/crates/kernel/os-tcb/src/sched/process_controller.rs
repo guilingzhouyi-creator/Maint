@@ -418,7 +418,9 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                     | (u64::from(parent_pid) << 32)
                     | (u64::from(cold.unit_id) << 48)
                     | (u64::from(cold.health_flags) << 56);
-                let (chunks, _) = cold.name.as_chunks::<8>();
+                let mut name24 = [0u8; 24];
+                name24[..22].copy_from_slice(&cold.name);
+                let (chunks, _) = name24.as_chunks::<8>();
                 w = [
                     u64::from(hot.pid)
                         | (u64::from(hot.asid) << 16)

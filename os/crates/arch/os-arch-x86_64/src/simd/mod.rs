@@ -1,4 +1,4 @@
-//! Ring 1 / Ring 2 isolated x86_64 SIMD batch kernels (`simd` unsafe bucket <= 8; uses **6**).
+//! Ring 1 / Ring 2 isolated x86_64 SIMD batch kernels (`simd` unsafe bucket <= 11).
 //!
 //! **Ring-Boundary Safety Contract**:
 //! - All SIMD intrinsics are strictly compiled ONLY under `target_feature = "sse2"` (`not(miri)`).
@@ -9,8 +9,9 @@
 mod pixel_cell;
 
 pub use pixel_cell::{
-    blend_argb32_row_scalar, blend_argb32_row_simd, diff_packed_cells_scalar,
-    diff_packed_cells_simd, fill_u32_row_scalar, fill_u32_row_simd,
+    blend_a8_mask_row_scalar, blend_a8_mask_row_simd, blend_argb32_row_scalar,
+    blend_argb32_row_simd, diff_packed_cells_scalar, diff_packed_cells_simd, fill_u32_row_scalar,
+    fill_u32_row_simd,
 };
 
 use crate::sha256_hw::sha256_compress_block_accel;
@@ -62,13 +63,28 @@ const fn build_forbidden_lut() -> [u8; 256] {
 
 static FORBIDDEN_ASCII_LUT: [u8; 256] = build_forbidden_lut();
 
-/// True iff this build allows SIMD and runtime CPUID detected AVX2 + OSXSAVE.
+/// True iff this build allows SIMD and runtime CPUID + `XGETBV(0)` confirm `OSXSAVE` and `XCR0[SSE|AVX]`.
 #[inline]
 #[must_use]
 pub fn has_hw_avx2() -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     {
-        crate::cpu::CpuFeatures::detect().has_avx2()
+        use core::sync::atomic::{AtomicU8, Ordering};
+        static CACHED: AtomicU8 = AtomicU8::new(0);
+        let state = CACHED.load(Ordering::Relaxed);
+        if state != 0 {
+            return state == 2;
+        }
+        let ok = if crate::cpu::CpuFeatures::detect().has_avx2() {
+            // SAFETY: `CpuFeatures::has_avx2()` verified `CPUID.01H:ECX[27]` (`OSXSAVE == 1`),
+            // guaranteeing `xgetbv(0)` is architecturally permitted without `#UD`.
+            let xcr0 = unsafe { core::arch::x86_64::_xgetbv(0) };
+            (xcr0 & 0b110) == 0b110
+        } else {
+            false
+        };
+        CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+        ok
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2", not(miri))))]
     {

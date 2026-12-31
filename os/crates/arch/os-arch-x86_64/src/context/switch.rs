@@ -109,7 +109,35 @@ pub unsafe fn write_cr3_with_pcid(pml4_phys: u64, pcid: u16, no_flush: bool) {
     }
 }
 
-/// 64-byte-aligned XSAVE/XSAVEOPT legacy+header save area (`576 B` covers x87 + SSE + header).
+/// 64-byte-aligned XSAVE/XSAVEOPT/FXSAVE user FPU/SSE/AVX save area (`832 B` covers
+/// 512 B legacy x87+SSE + 64 B XSAVE header + 256 B AVX YMM_Hi128 state).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+pub struct XSaveArea832 {
+    pub bytes: [u8; 832],
+}
+
+impl Default for XSaveArea832 {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl XSaveArea832 {
+    pub const ZERO: Self = Self { bytes: [0u8; 832] };
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::ZERO
+    }
+}
+
+const _: () = {
+    assert!(core::mem::align_of::<XSaveArea832>() == 64);
+    assert!(core::mem::size_of::<XSaveArea832>() == 832);
+};
+
+/// Preserve compatibility alias for legacy 576 B footprint tests (`576 B` legacy + header).
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct XSaveArea512 {
@@ -133,6 +161,73 @@ const _: () = {
     assert!(core::mem::align_of::<XSaveArea512>() == 64);
     assert!(core::mem::size_of::<XSaveArea512>() == 576);
 };
+
+/// Eagerly save CPL3 FPU/SSE/AVX register state on bare-metal slot switch using `XSAVEOPT`
+/// (when `xcr0_mask != 0 && has_xsaveopt`), `XSAVE` (when `xcr0_mask != 0`), or `FXSAVE64`
+/// fallback (`0` XMM instructions in Ring 0 codegen).
+///
+/// # Safety
+/// `area` must be a valid, writable, 64-byte-aligned [`XSaveArea832`]; `CR4.OSFXSR` must be
+/// enabled, and if `xcr0_mask != 0` then `CR4.OSXSAVE` and `XCR0` must include `xcr0_mask`.
+#[cfg(target_os = "none")]
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: Caller guarantees valid 64 B aligned writable `area` and matching CR4/XCR0 state at CPL0.
+pub unsafe fn save_user_fpu_state(area: *mut XSaveArea832, xcr0_mask: u64, has_xsaveopt: bool) {
+    let lo = xcr0_mask as u32;
+    let hi = (xcr0_mask >> 32) as u32;
+    // SAFETY: Valid 64 B aligned writable `XSaveArea832` at CPL0 with CR4.OSFXSR (and OSXSAVE if xcr0_mask!=0).
+    unsafe {
+        if xcr0_mask == 0 {
+            core::arch::asm!("fxsave64 [{buf}]", buf = in(reg) area, options(nostack, preserves_flags));
+        } else if has_xsaveopt {
+            core::arch::asm!(
+                "xsaveopt64 [{buf}]",
+                buf = in(reg) area,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags)
+            );
+        } else {
+            core::arch::asm!(
+                "xsave64 [{buf}]",
+                buf = in(reg) area,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+}
+
+/// Eagerly restore CPL3 FPU/SSE/AVX register state on bare-metal slot switch using `XRSTOR64`
+/// (when `xcr0_mask != 0`) or `FXRSTOR64` fallback (or clean reset when `!initialized`).
+///
+/// # Safety
+/// `area` must be a valid, readable, 64-byte-aligned [`XSaveArea832`] (zero-initialized or saved
+/// by [`save_user_fpu_state`]); `CR4.OSFXSR` (and `CR4.OSXSAVE` if `xcr0_mask != 0`) must be set.
+#[cfg(target_os = "none")]
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: Caller guarantees valid 64 B aligned readable `area` and matching CR4/XCR0 state at CPL0.
+pub unsafe fn restore_user_fpu_state(area: *const XSaveArea832, xcr0_mask: u64) {
+    let lo = xcr0_mask as u32;
+    let hi = (xcr0_mask >> 32) as u32;
+    // SAFETY: Valid 64 B aligned readable `XSaveArea832` at CPL0 (`xrstor64` with XSTATE_BV=0 cleanly resets FPU/SSE/AVX).
+    unsafe {
+        if xcr0_mask == 0 {
+            core::arch::asm!("fxrstor64 [{buf}]", buf = in(reg) area, options(nostack, preserves_flags));
+        } else {
+            core::arch::asm!(
+                "xrstor64 [{buf}]",
+                buf = in(reg) area,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+}
 
 /// Save modified FPU/SIMD state lazily using `XSAVEOPT` on SSE2-capable targets (`2` unsafe).
 /// Strictly compiled out on bare-metal `-sse` Ring 0 builds to guarantee 0 XMM emission.
