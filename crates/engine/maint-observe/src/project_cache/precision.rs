@@ -36,12 +36,14 @@ impl Walker<'_, '_> {
         }
     }
 
-    pub fn check_watch_alias(&mut self, entry: &std::fs::DirEntry, meta: &Metadata) {
+    pub fn check_watch_alias(&mut self, meta: &Metadata) {
+        // Only inspect hardlink counts during watch-only scans when the platform provides O(1) metadata
+        // (avoids per-file handle open storms on Windows when `check_links` is explicitly disabled).
         if self.watch.is_some()
             && platform_ports()
                 .fs_volume
-                .file_links(&entry.path(), meta)
-                .is_none_or(|id| id.count != 1)
+                .cheap_file_links(meta)
+                .is_some_and(|id| id.count != 1)
         {
             self.watch = None;
         }

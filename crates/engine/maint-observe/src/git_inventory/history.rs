@@ -84,8 +84,12 @@ impl Probe<'_, '_> {
         ]
         .iter()
         .any(|p| {
-            std::fs::symlink_metadata(git.join(p))
-                .is_ok_and(|m| maint_core::platform_ports().fs_volume.metadata_is_link(&m))
+            let full = git.join(p);
+            std::fs::symlink_metadata(&full).is_ok_and(|m| {
+                maint_core::platform_ports()
+                    .fs_volume
+                    .path_metadata_is_link(&full, &m)
+            })
         }) || [
             "objects/info/alternates",
             "info/grafts",

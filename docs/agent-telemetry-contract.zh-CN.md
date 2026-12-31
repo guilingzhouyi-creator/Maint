@@ -341,8 +341,9 @@ JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧�
 - 规则可声明 `dependency_files`。这些项目同级输入文件必须全部存在，且都达到 `idle_days`。缺失或近期修改的输入计入 `skipped.dependency`。不解析构建脚本或推断完整依赖图。
 - `check_links` 使用卷与文件标识。单元内多个硬链接只计一次 `uniqueBytes`，并以此检查 `min_bytes`。有链接指向该单元以外时整单元记入 `skipped.shared`。逻辑大小仍包含全部文件名，不代表可回收空间。
 - `check_active` 同时启用链接检查并禁用监视复用。Linux 采样同用户可访问的文件描述符，Windows 检查拒绝共享读取的句柄。命中计入 `skipped.active`。无法据此排除其他用户、内存映射或采样之后的访问。
-- `watch_ttl_ms` 取 0–30000，0 表示关闭。`max_watch_dirs` 取 1–4096。Linux 用 inotify 按单元索引目录，已入选单元的文件写入触发局部复查。Windows 使用子树通知，变化后重扫所选根。
-- 目录结构改变、监视失效、事件积压、超出监视上限或观察到多链接文件时回退到全扫。文件系统事件可能延迟或缺失，跨过年龄阈值也不一定产生事件。局部复查不会延长原始监视时限。需要最新证据时指定 `fresh`。
+- `watch_ttl_ms` 取 0–30000，0 表示关闭；`max_watch_dirs` 取 1–4096。Linux 用 inotify 按单元索引目录；Windows 使用子树通知（最长在 `watch_ttl_ms` 内持有根目录通知句柄，期间根目录不可重命名或删除）。
+- Windows 未开启 `check_links` 时不会逐文件打开句柄，且 WOF/Dedup 压缩的普通文件不会被误判为链接。
+- 目录结构改变、监视失效、事件积压、超出监视上限、局部复查不完整或观察到多链接文件时回退到全扫。事件可能延迟，局部复查不延长原始监视时限；需要最新证据时指定 `fresh`。
 - `memory_budget_kib` 取 64–16384。它限制目录名、候选、链接表、监视索引与活动采样的累计估算分配量。`budgetBytes` 为本次计费值，与进程 RSS、内核监视器和序列化缓冲区分开。
 - `memoryBudget`、`activityUnavailable` 和 `changedDuringScan` 也会使 `complete=false`。不完整扫描不发布快照。结果只供观察，不能直接授权删除。
 
@@ -405,16 +406,15 @@ Standard 和 Full 可调用只读的 `maint_observe`。先将可信本地目录�
 - `relation` 为 `equal`、`merged`、`ahead`、`diverged`、`unrelated`、`unborn` 或 `unknown`。孤立历史表示与基准无共同祖先，无法推断创建命令。浅克隆证据不足时保持未知。
 - `review` 的 `branch`、`worktree` 只是复核建议。要求已合并或等同、具备远端证据，且提交和分支活动均已超过 `stale_days`（默认 30 天）。活动年龄依据引用日志和干净工作树目录、指针的修改时间。
 - `protected_branches` 传入本地分支短名。主工作树、锁定、有改动、有忽略文件或证据不足时为 `hold`。仓库级 `reviewRepack` 使用现有 Git GC 阈值。接口不会移除分支或工作树。
-- `includeCaches` 默认关闭。启用时须配置 `project_cache_probe`。按路径归入最近的工作树，优先使用去重字节。不能直接将 `cacheBytes` 计作可释放空间。
+- `includeCaches` 默认关闭。启用时须配置 `project_cache_probe`，并遵循其 `snapshot_rows` 上限（不低于 500）。按路径归入最近的工作树，优先使用去重字节。不能直接将 `cacheBytes` 计作可释放空间。
 - Git 默认限深 2、20,000 项、16 个仓库、1,024 个分支或工作树行、128 条命令、1,024 KiB 累计标准输出、5 秒。缓存探测另计预算。遇到不支持的配置或预算不足时检查 `complete`、`stoppedBy` 和 `cacheComplete`。
 - 每页 1 到 500 行，另有行字节预算。列式结果按 `columns` 解码。将 `nextCursor` 原样作为下页 `pageCursor`，保持根目录与缓存选项一致。每页重新探测，摘要变化时从首页重试。动态内存样本不参与摘要。
 - 带进度令牌的 stdio 调用在页面校验后通过 `notifications/progress` 的 `params._meta["maint.stream.v1"]` 发送 `meta`、`rows`、`summary`。块内 `offset` 从本页 0 开始。
 - 每块 1 到 64 行，Git 默认 32 行。`project_caches` 显式传入 `chunkSize` 也可分块。异步调用使用上文的六帧回放窗口。最终结果包含整页，只需整页的客户端可省略进度令牌。
 
-可选的 `resource_gc` 默认在可用物理内存不高于 10% 时回收旧快照。每个 Maint 主目录保留最新快照，累计估算预算默认为 16,384 KiB。超预算的单个快照不发放 ID。
-内存计数可用时随 `resources` 返回。Windows 用户守护进程在压力下最短间隔 90 秒收缩自身空闲池与工作集。不会终止其他进程或清空系统页缓存。
-Windows Governor 使用受监控数据卷的空间消耗移动平均值。默认日增至少 12 GiB 且预计 12 小时内触及黄色水位时，仅申请自动安全级缓存区回收。沿用自动执行开关、冷却期和负载保护。
-Windows 工作树移除仍需明确批准，并再次验证主干、工作树、分支与提交。无可靠基准时停止。可运行 `python benches/support/git_inventory.py <maint-binary>` 复测共享提交场景。
+- 可选 `resource_gc` 默认在可用物理内存不高于 10% 时回收旧快照（每主目录保留最新项，默认预算 16,384 KiB）；压力下 `maintd-user` 最短每 90 秒收缩自身空闲池与工作集。
+- Windows Governor 基于受监控数据卷移动平均预测增长（默认日增 `>= 12 GiB`、12 小时窗口）且仅调度安全缓存区回收；工作树移除须明确批准，并在 Git 状态检查前验证基准（`autogc.git_gc.base_ref`、`git_probe.base_ref` 或唯一远端符号 `HEAD`）、双向指针绑定、分支与提交。
+- 可运行 `python benches/support/git_inventory.py <maint-binary>` 复测共享提交场景。
 
 ## 4. `22` 项规范治理约束与状态存储清单
 

@@ -62,7 +62,7 @@ fn pointer(path: &Path) -> Option<String> {
     if !meta.is_file()
         || maint_core::platform_ports()
             .fs_volume
-            .metadata_is_link(&meta)
+            .path_metadata_is_link(path, &meta)
     {
         return None;
     }
@@ -73,6 +73,33 @@ fn pointer(path: &Path) -> Option<String> {
         .read_to_string(&mut text)
         .ok()?;
     (text.len() <= 4096).then(|| text.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn lexical_join(base: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let candidate = Path::new(raw);
+    let combined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    };
+    let mut out = PathBuf::new();
+    for comp in combined.components() {
+        match comp {
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::Normal(_) => out.push(comp),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 fn busy(admin: &Path) -> bool {
@@ -104,11 +131,11 @@ impl Probe<'_, '_> {
         if !self.directory(log.parent()?) || !self.allowed(&log) {
             return None;
         }
-        let meta = fs::symlink_metadata(log).ok()?;
+        let meta = fs::symlink_metadata(&log).ok()?;
         if !meta.is_file()
             || maint_core::platform_ports()
                 .fs_volume
-                .metadata_is_link(&meta)
+                .path_metadata_is_link(&log, &meta)
         {
             return None;
         }
@@ -127,33 +154,54 @@ impl Probe<'_, '_> {
     }
 
     pub(super) fn tree_state(&mut self, repo: &Path, t: &Tree) -> Result<&'static str, Failure> {
-        if !self.allowed(&t.path) {
+        if t.prunable {
+            if !self.allowed(&t.path) {
+                return Ok("outside");
+            }
+            return Ok("prunable");
+        }
+        let Some(tree_path) = self.canonical_tree_path(&t.path) else {
+            return Ok(if self.allowed(&t.path) {
+                "protected"
+            } else {
+                "outside"
+            });
+        };
+        if !self.allowed(&tree_path) {
             return Ok("outside");
         }
         if t.locked {
             return Ok("locked");
         }
-        if t.prunable {
-            return Ok("prunable");
-        }
-        if !self.directory(&t.path) || self.protected.contains_or_is_ancestor(&t.path) {
+        if !self.directory(&tree_path) || self.protected.contains_or_is_ancestor(&tree_path) {
             return Ok("protected");
         }
-        let git = repo.join(".git");
+        let Some(canon_repo) = self.canonical_tree_path(repo) else {
+            return Ok("unknown");
+        };
+        let git = canon_repo.join(".git");
         let admin = if t.primary {
-            if t.path != repo {
+            if tree_path != canon_repo {
                 return Ok("unknown");
             }
             git.clone()
         } else {
-            let Some(link) = pointer(&t.path.join(".git")) else {
+            let Some(link) = pointer(&tree_path.join(".git")) else {
                 return Ok("unknown");
             };
             let Some(raw) = link.strip_prefix("gitdir: ") else {
                 return Ok("unknown");
             };
-            let path = t.path.join(raw);
-            if path.parent() != Some(git.join("worktrees").as_path())
+            let Some(resolved) = lexical_join(&tree_path, raw) else {
+                return Ok("unknown");
+            };
+            let Some(path) = self.canonical_tree_path(&resolved) else {
+                return Ok("unknown");
+            };
+            let Some(worktrees_dir) = self.canonical_tree_path(&git.join("worktrees")) else {
+                return Ok("unknown");
+            };
+            if path.parent() != Some(worktrees_dir.as_path())
                 || !self.directory(&path)
                 || pointer(&path.join("commondir")).as_deref() != Some("../..")
             {

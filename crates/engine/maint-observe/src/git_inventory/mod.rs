@@ -95,15 +95,32 @@ impl Probe<'_, '_> {
     fn directory(&self, path: &Path) -> bool {
         self.allowed(path)
             && path.ancestors().all(|p| {
-                fs::symlink_metadata(p)
-                    .is_ok_and(|m| m.is_dir() && !platform_ports().fs_volume.metadata_is_link(&m))
+                fs::symlink_metadata(p).is_ok_and(|m| {
+                    m.is_dir() && !platform_ports().fs_volume.path_metadata_is_link(p, &m)
+                })
             })
     }
-    fn relative(&self, path: &Path) -> Option<String> {
-        if !self.allowed(path) {
+    fn canonical_tree_path(&self, path: &Path) -> Option<PathBuf> {
+        if !path.ancestors().all(|p| {
+            fs::symlink_metadata(p).is_ok_and(|m| {
+                m.is_dir() && !platform_ports().fs_volume.path_metadata_is_link(p, &m)
+            })
+        }) {
             return None;
         }
-        let s = path.strip_prefix(&self.root).ok()?.to_str()?;
+        platform_ports().fs_volume.canonical_local_path(path)
+    }
+    fn relative(&self, path: &Path) -> Option<String> {
+        let candidate = if self.allowed(path) {
+            std::borrow::Cow::Borrowed(path)
+        } else {
+            let canon = self.canonical_tree_path(path)?;
+            if !self.allowed(&canon) {
+                return None;
+            }
+            std::borrow::Cow::Owned(canon)
+        };
+        let s = candidate.strip_prefix(&self.root).ok()?.to_str()?;
         if s.len() > 1024 || s.chars().any(char::is_control) {
             return None;
         }
@@ -229,6 +246,19 @@ pub fn inspect(
             "Git probe root is unavailable or contains the executable".into(),
         ));
     }
+    if let Some(canon_root) = platform_ports().fs_volume.canonical_local_path(&probe.root) {
+        probe.root = canon_root;
+        let exe_inside = cfg.executable.starts_with(&probe.root)
+            || platform_ports()
+                .fs_volume
+                .canonical_local_path(&cfg.executable)
+                .is_some_and(|exe| exe.starts_with(&probe.root));
+        if exe_inside || !probe.directory(&probe.root) {
+            return Err(MaintError::InvalidConfig(
+                "Git probe root is unavailable or contains the executable".into(),
+            ));
+        }
+    }
     let mut inv = Inventory::default();
     if let Err(reason) = probe.collect(&mut inv) {
         inv.stopped_by = Some(reason);
@@ -237,12 +267,14 @@ pub fn inspect(
     inv.commands = probe.commands;
     inv.entries_visited = probe.seen;
     if inv.stopped_by.is_none() && include_caches {
-        let report = crate::project_cache::inspect(
-            policy,
-            index,
+        let row_cap = policy.project_cache_probe.as_ref().map_or(
             maint_core::config::policy::project_cache::MAX_CACHE_ROWS,
-            ctx,
-        )?;
+            |c| {
+                c.snapshot_rows
+                    .max(maint_core::config::policy::project_cache::MAX_CACHE_ROWS)
+            },
+        );
+        let (report, _) = crate::project_cache::observe(policy, index, row_cap, ctx, false)?;
         inv.cache_complete = Some(report.complete && !report.truncated);
         // Assign once to the nearest enclosing checkout. A parent never owns
         // bytes already claimed by a nested worktree.

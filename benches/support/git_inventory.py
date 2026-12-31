@@ -23,10 +23,12 @@ def measure(home, binary, rounds):
                GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")
 
     def run(*args, stdin=None):
-        return subprocess.check_output(
+        data = stdin.encode("utf-8") if stdin is not None else None
+        out = subprocess.check_output(
             [git, "-c", "user.name=fixture", "-c", "user.email=test@example.org",
-             "-c", "core.hooksPath=", *args], cwd=repo, env=env, text=True,
-            input=stdin, timeout=15).strip()
+             "-c", "core.hooksPath=", *args], cwd=repo, env=env,
+            input=data, timeout=15)
+        return out.decode("utf-8").strip()
 
     run("init", "-b", "trunk")
     run("commit", "--allow-empty", "-m", "base")

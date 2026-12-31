@@ -55,6 +55,12 @@ pub fn valid_branch(name: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
+pub fn valid_base_ref(r: &str) -> bool {
+    (r.starts_with("refs/heads/") || r.starts_with("refs/remotes/"))
+        && valid_branch(r)
+        && trunk_name(r).is_some_and(|name| name != "HEAD")
+}
+
 impl GitProbe {
     pub fn validate(&self, root_count: usize) -> Result<()> {
         let mut seen = BTreeSet::new();
@@ -76,11 +82,7 @@ impl GitProbe {
                 .root_indices
                 .iter()
                 .any(|&n| n >= root_count || !seen.insert(n))
-            || self.base_ref.as_deref().is_some_and(|r| {
-                !(r.starts_with("refs/heads/") || r.starts_with("refs/remotes/"))
-                    || !valid_branch(r)
-                    || trunk_name(r).is_none_or(|name| name == "HEAD")
-            })
+            || self.base_ref.as_deref().is_some_and(|r| !valid_base_ref(r))
             || self.protected_branches.len() > 64
             || self.protected_branches.iter().any(|s| !valid_branch(s))
             || self.exclude_dirs.len() > 64

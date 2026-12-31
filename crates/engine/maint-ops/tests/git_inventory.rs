@@ -176,6 +176,101 @@ fn classify_real_history_and_reject_stale_pages() -> anyhow::Result<()> {
     anyhow::ensure!(cursor.is_string());
     run(&["branch", "changed"])?;
     anyhow::ensure!(inspect(json!({"pageCursor":cursor}))["error"]["code"] == -32602);
+    // Relative `gitdir:` linked worktree and Windows case-insensitive root must resolve cleanly.
+    let wt_rel = dir.join("wt-rel");
+    let wt_rel_str = wt_rel.to_string_lossy().into_owned();
+    run(&["worktree", "add", "-b", "rel-branch", &wt_rel_str])?;
+    let rel_ptr = "gitdir: ../work/.git/worktrees/wt-rel\n";
+    fs::write(wt_rel.join(".git"), rel_ptr)?;
+    let root_for_policy = if cfg!(windows) {
+        dir.display().to_string().to_ascii_lowercase()
+    } else {
+        dir.display().to_string()
+    };
+    let wt_policy = json!({
+        "code_roots": [root_for_policy],
+        "git_probe": {"executable": git, "root_indices": [0], "timeout_ms": 30000}
+    });
+    fs::write(dir.join("config/policy.json"), wt_policy.to_string())?;
+    let wt_res = inspect(json!({}));
+    let wt_items = wt_res["result"]["structuredContent"]["items"]
+        .as_array()
+        .ok_or_else(|| std::io::Error::other("missing items array"))?;
+    let rel_row = wt_items
+        .iter()
+        .find(|r| r["name"] == "rel-branch")
+        .ok_or_else(|| std::io::Error::other("missing rel-branch row"))?;
+    anyhow::ensure!(
+        rel_row["state"] == "clean" && rel_row["worktree"] == "wt-rel",
+        "expected clean relative worktree, got {rel_row}"
+    );
+    // Async task replay must NOT double-nest `maint.stream.v1` inside `frames[].payload`.
+    let created = handle_jsonrpc_value_with_ctx(
+        &json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},
+                "task":{"ttl":30000},
+                "name":"maint_observe",
+                "arguments":{"action":"inspect","target":"git_repositories","chunkSize":2}
+            }
+        }),
+        dir,
+        dir,
+        Some(McpExposureProfile::Standard),
+        None,
+        &mut ExecutionContext::batch_readonly(None, None),
+    )
+    .unwrap_or_default();
+    let tid = created["result"]["task"]["taskId"]
+        .as_str()
+        .ok_or_else(|| std::io::Error::other(format!("missing taskId: {created}")))?;
+    for _ in 0..250 {
+        let r = handle_jsonrpc_value_with_ctx(
+            &json!({
+                "jsonrpc":"2.0","id":3,"method":"tasks/result","params":{
+                    "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},
+                    "taskId": tid
+                }
+            }),
+            dir,
+            dir,
+            Some(McpExposureProfile::Standard),
+            None,
+            &mut ExecutionContext::batch_readonly(None, None),
+        )
+        .unwrap_or_default();
+        if r["error"]["code"] == -32002 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        anyhow::ensure!(r["result"]["structuredContent"]["complete"] == true, "{r}");
+        break;
+    }
+    let replay = handle_jsonrpc_value_with_ctx(
+        &json!({
+            "jsonrpc":"2.0","id":4,"method":"tasks/get","params":{
+                "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},
+                "taskId": tid, "afterSeq": 0, "limit": 6
+            }
+        }),
+        dir,
+        dir,
+        Some(McpExposureProfile::Standard),
+        None,
+        &mut ExecutionContext::batch_readonly(None, None),
+    )
+    .unwrap_or_default();
+    let frames = replay["result"]["_meta"]["maint.stream.v1"]["frames"]
+        .as_array()
+        .ok_or_else(|| std::io::Error::other(format!("missing replay frames: {replay}")))?;
+    anyhow::ensure!(!frames.is_empty());
+    for f in frames {
+        anyhow::ensure!(
+            f["payload"]["kind"].is_string() && f["payload"].get("maint.stream.v1").is_none(),
+            "unexpected nested stream frame: {f}"
+        );
+    }
+    fs::write(dir.join("config/policy.json"), policy.to_string())?;
     run(&["config", "filter.fake.clean", "ignored"])?;
     let skipped = inspect(json!({}));
     anyhow::ensure!(skipped["result"]["structuredContent"]["stoppedBy"] == "unsafeConfig");

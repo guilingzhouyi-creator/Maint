@@ -398,8 +398,14 @@ impl maint_core::FsVolumePort for Win32FsVolumePort {
     fn metadata_is_link(&self, metadata: &std::fs::Metadata) -> bool {
         crate::metadata_is_reparse_or_symlink(metadata)
     }
+    fn path_metadata_is_link(&self, path: &Path, metadata: &std::fs::Metadata) -> bool {
+        crate::os_env::path_metadata_is_link_or_reparse(path, metadata)
+    }
+    fn canonical_local_path(&self, path: &Path) -> Option<std::path::PathBuf> {
+        crate::os_env::canonical_local_disk_path(path)
+    }
     fn is_reparse_or_symlink(&self, path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| crate::metadata_is_reparse_or_symlink(&m))
+        std::fs::symlink_metadata(path).is_ok_and(|m| self.path_metadata_is_link(path, &m))
     }
 }
 

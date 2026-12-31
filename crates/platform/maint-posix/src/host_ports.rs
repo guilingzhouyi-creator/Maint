@@ -151,9 +151,8 @@ pub struct PosixFsVolumePort;
 
 impl maint_core::FsVolumePort for PosixFsVolumePort {
     #[cfg(unix)]
-    fn file_links(
+    fn cheap_file_links(
         &self,
-        _path: &std::path::Path,
         meta: &std::fs::Metadata,
     ) -> Option<maint_core::pal::cache::FileLinks> {
         use std::os::unix::fs::MetadataExt;
@@ -164,6 +163,14 @@ impl maint_core::FsVolumePort for PosixFsVolumePort {
             },
             count: meta.nlink(),
         })
+    }
+    #[cfg(unix)]
+    fn file_links(
+        &self,
+        _path: &std::path::Path,
+        meta: &std::fs::Metadata,
+    ) -> Option<maint_core::pal::cache::FileLinks> {
+        self.cheap_file_links(meta)
     }
     #[cfg(target_os = "linux")]
     fn directory_watch(

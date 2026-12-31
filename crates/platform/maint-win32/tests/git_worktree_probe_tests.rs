@@ -118,6 +118,17 @@ fn verify_worktree_merged_and_clean_distinguishes_merged_unmerged_and_dirty() {
 
     let policy = maint_core::Policy::default();
     assert!(maintenance_base(&repo, &policy).is_none());
+    // Decoupled `autogc.git_gc.base_ref` resolves without `git_probe` or remote HEAD.
+    let mut gc_base_policy = maint_core::Policy::default();
+    gc_base_policy.autogc.git_gc.base_ref = Some("refs/heads/main".to_owned());
+    assert_eq!(
+        maintenance_base(&repo, &gc_base_policy).as_deref(),
+        Some("refs/heads/main")
+    );
+    assert!(gc_base_policy.autogc.git_gc.validate().is_ok());
+    gc_base_policy.autogc.git_gc.base_ref = Some("refs/heads/HEAD".to_owned());
+    assert!(gc_base_policy.autogc.git_gc.validate().is_err());
+
     assert!(run_git(
         &repo,
         &["update-ref", "refs/remotes/upstream/main", "HEAD"]
@@ -134,6 +145,26 @@ fn verify_worktree_merged_and_clean_distinguishes_merged_unmerged_and_dirty() {
     assert_eq!(maintenance_base(&repo, &policy).as_deref(), Some(base));
     let binding = || maintenance_binding(&repo, &wt_merged, "wt-merged", base, &policy);
     assert!(binding().is_some_and(|(branch, _)| branch == "feat/merged"));
+    // Case-swapped Windows paths still validate canonically.
+    let upper_repo = Path::new(&repo.display().to_string().to_ascii_uppercase()).to_path_buf();
+    let lower_wt = Path::new(&wt_merged.display().to_string().to_ascii_lowercase()).to_path_buf();
+    assert!(
+        maintenance_binding(&upper_repo, &lower_wt, "wt-merged", base, &policy)
+            .is_some_and(|(branch, _)| branch == "feat/merged")
+    );
+    // Tampering with the reverse `.git` pointer inside the linked worktree must fail closed.
+    let wt_git_file = wt_merged.join(".git");
+    let orig_ptr = fs::read_to_string(&wt_git_file).unwrap_or_default();
+    assert!(
+        fs::write(
+            &wt_git_file,
+            format!("gitdir: {}\n", repo.join(".git").display())
+        )
+        .is_ok()
+    );
+    assert!(binding().is_none());
+    assert!(fs::write(&wt_git_file, orig_ptr).is_ok());
+    assert!(binding().is_some());
     assert!(
         maintenance_binding(
             &repo,

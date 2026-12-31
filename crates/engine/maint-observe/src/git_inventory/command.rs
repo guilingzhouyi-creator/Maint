@@ -86,7 +86,7 @@ impl Probe<'_, '_> {
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("maint-git-output".into())
-            .stack_size(128 * 1024)
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let mut bytes = Vec::new();
                 let result = stdout

@@ -72,7 +72,7 @@ pub fn refresh_units(
     items.sort_unstable_by(|a, b| b.cmp(a));
     let complete = walker.stop.is_none() && walker.skipped.incomplete == 0;
     if !complete {
-        items.clear();
+        return Ok(None);
     }
     Ok(Some(Report {
         read_only: true,

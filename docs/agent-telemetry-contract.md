@@ -363,9 +363,9 @@ Merge these optional fields into the existing `project_cache_probe` object. Reta
 - `check_links` groups files by volume and file identity. Internal aliases contribute once to `uniqueBytes`, which is tested against `min_bytes`. An external alias excludes the entire unit as `skipped.shared`.
 - `check_active` implies link checks and disables reuse. Linux samples accessible same-user descriptors. Windows detects handles denying shared reads. Matches increment `skipped.active`.
   Other users, memory mappings and activity after sampling may go undetected.
-- `watch_ttl_ms` ranges from 0 (off) to 30000. `max_watch_dirs` accepts 1–4096. Linux indexes inotify directories by unit and rechecks eligible units on file writes. Windows observes the subtree and rescans a changed root.
-- Topology changes, missing watches, event backlogs, excess directories and detected aliases cause full rescans. Notifications can be delayed or missed. Aging alone need not trigger events.
-  Local refreshes keep the original watch deadline. Use `fresh` when current evidence is required.
+- `watch_ttl_ms` ranges from 0 (off) to 30000; `max_watch_dirs` accepts 1–4096. Linux indexes inotify directories by unit; Windows watches the subtree via a notification handle held up to `watch_ttl_ms` (preventing root rename/delete while active).
+- Windows skips per-file handle opens unless `check_links` is enabled, and treats WOF/Dedup-compressed regular files as ordinary files rather than links.
+- Topology changes, missing watches, event backlogs, excess directories, incomplete local refreshes and detected aliases trigger full rescans. Notifications can lag; local refreshes keep the original deadline. Use `fresh` when current evidence is required.
 - `memory_budget_kib` accepts 64–16384. `budgetBytes` estimates cumulative charges for names, candidates, link maps, watch indexes and activity sampling. Process RSS, kernel watches and output buffers are separate.
 - `memoryBudget`, `activityUnavailable` and `changedDuringScan` also set `complete=false`. Incomplete scans do not publish snapshots. Evidence does not authorize deletion.
 
@@ -432,7 +432,7 @@ Set `git_probe.executable` to a trusted absolute Git executable outside the scan
 - `review` suggests checking a `branch` or `worktree` only for merged or equal tips with publication evidence and stale tip and activity ages. `stale_days` defaults to 30.
   Activity considers branch reflog modification time and, for clean checkouts, the directory and Git pointer. Primary, locked, dirty, ignored and uncertain rows stay on `hold`.
   Repository `reviewRepack` uses existing Git GC thresholds. The API never removes a branch or worktree.
-- Optional `includeCaches` requires `project_cache_probe`. Totals attach to the nearest enclosing checkout and prefer unique bytes. `cacheBytes` cannot guarantee actual reclaimed space.
+- Optional `includeCaches` requires `project_cache_probe` and honors its `snapshot_rows` cap (minimum 500). Totals attach to the nearest enclosing checkout and prefer unique bytes. `cacheBytes` cannot guarantee actual reclaimed space.
 - Defaults are depth 2, 20,000 entries, 16 repositories, 1,024 rows, 128 Git invocations, 1,024 KiB cumulative stdout and five seconds. Cache budgets are separate.
   Check `complete`, `stoppedBy` and `cacheComplete` for partial results.
 - Pages allow 1–500 rows subject to a row byte budget. Decode compact rows with `columns`. Repeat the root and cache options with `pageCursor` from `nextCursor`. Each page rechecks evidence.
@@ -441,11 +441,9 @@ Set `git_probe.executable` to a trusted absolute Git executable outside the scan
   `chunkSize` accepts 1–64 rows and defaults to 32 for Git. Set it explicitly to batch `project_caches`. Async tasks use the six-frame replay window above.
   The final response includes the page. Omit the progress token when only the final page is needed.
 
-Opt into `resource_gc` to evict older snapshots at 10% available memory by default, keeping the newest per Maint home. The estimated per-home budget defaults to 16,384 KiB.
-Oversized snapshots receive no ID. When supported, `resources` includes physical memory counters. Under pressure the Windows user daemon trims its own idle pools and working set at most every 90 seconds by default.
-Windows Governor projects watched data volume growth from a moving average. At 12 GiB/day or more with a yellow threshold crossing forecast within 12 hours, only the safe cache zone is requested.
-Existing auto-trigger, cooldown and busy-workload gates apply. Windows worktree removal requires explicit approval and rechecks the base, checkout, branch and commit. Missing base evidence stops removal.
-Run `python benches/support/git_inventory.py <maint-binary>` for the shared-tip benchmark.
+- Opt into `resource_gc` to evict older snapshots at 10% available memory (keeping newest per Maint home, 16,384 KiB budget). Under pressure `maintd-user` trims idle pools at most every 90s.
+- Windows Governor forecasts watched data growth (`>= 12 GiB/day`, 12h window) and scopes recovery to the safe cache zone. Worktree removal requires explicit approval and rechecks base (`autogc.git_gc.base_ref`, `git_probe.base_ref`, or unique remote `HEAD`), bidirectional binding, branch and commit before Git status checks.
+- Run `python benches/support/git_inventory.py <maint-binary>` for the shared-tip benchmark.
 
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 

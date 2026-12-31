@@ -75,18 +75,24 @@ impl StreamSink for McpStdioProgressSink {
             .and_then(Value::as_u64)
             .unwrap_or(seq);
         let total = payload.get("total").and_then(Value::as_u64);
-        write_progress_notif(
-            &self.out,
-            tok,
-            prog,
-            total,
-            msg,
-            payload.get("maint.stream.v1").is_some().then_some(payload),
-        )
-        .map_err(|source| MaintError::IoPath {
-            path: std::path::PathBuf::from("stdout"),
-            source,
-        })?;
+        let stream_meta = if payload.get("maint.stream.v1").is_some() {
+            Some(payload.clone())
+        } else if matches!(
+            payload.get("kind").and_then(Value::as_str),
+            Some("meta" | "rows" | "summary")
+        ) {
+            let mut wrap = serde_json::Map::new();
+            wrap.insert("maint.stream.v1".to_owned(), payload.clone());
+            Some(Value::Object(wrap))
+        } else {
+            None
+        };
+        write_progress_notif(&self.out, tok, prog, total, msg, stream_meta.as_ref()).map_err(
+            |source| MaintError::IoPath {
+                path: std::path::PathBuf::from("stdout"),
+                source,
+            },
+        )?;
         self.emitted_any = true;
         let _ = flush_stdio(&self.out);
         Ok(())

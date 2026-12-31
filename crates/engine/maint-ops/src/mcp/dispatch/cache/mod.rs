@@ -20,6 +20,7 @@ fn stream(exec: &mut ExecutionContext<'_>, page: &Value) -> Result<(), DispatchE
         return Ok(());
     }
     let mut header = Value::Object(Default::default());
+    header["kind"] = "meta".into();
     for k in [
         "rootIndex",
         "source",
@@ -41,6 +42,7 @@ fn stream(exec: &mut ExecutionContext<'_>, page: &Value) -> Result<(), DispatchE
         }
     }
     let mut summary = Value::Object(Default::default());
+    summary["kind"] = "summary".into();
     for k in [
         "rootIndex",
         "eligibleCount",

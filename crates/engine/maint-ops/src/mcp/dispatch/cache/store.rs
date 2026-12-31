@@ -59,7 +59,7 @@ fn start_reaper() {
     }
     let worker = std::thread::Builder::new()
         .name("maint-cache-expiry".into())
-        .stack_size(128 * 1024)
+        .stack_size(512 * 1024)
         .spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
@@ -152,16 +152,32 @@ pub(super) fn reuse(
         return Ok(None);
     }
     Ok(Some((
-        publish(scope.clone(), report, Some(watch), deadline),
+        publish_inner(
+            scope.clone(),
+            report,
+            Some(watch),
+            deadline,
+            Some(&current.id),
+        ),
         "refresh",
     )))
 }
 
 pub(super) fn publish(
     scope: Scope,
-    mut report: Report,
+    report: Report,
     watch: Option<Watch>,
     deadline: Instant,
+) -> Arc<Snapshot> {
+    publish_inner(scope, report, watch, deadline, None)
+}
+
+fn publish_inner(
+    scope: Scope,
+    mut report: Report,
+    mut watch: Option<Watch>,
+    deadline: Instant,
+    refresh_of: Option<&str>,
 ) -> Arc<Snapshot> {
     let cap = scope
         .budget
@@ -184,9 +200,22 @@ pub(super) fn publish(
         created,
     });
 
+    let mut need_reaper = false;
     with_store(|entries| {
-        for e in entries.iter_mut().filter(|e| e.scope == scope) {
-            e.watch = None;
+        let superseded = refresh_of.is_some_and(|base_id| {
+            entries
+                .iter()
+                .rev()
+                .find(|e| e.scope == scope)
+                .is_some_and(|latest| latest.data.id != base_id && latest.watch.is_some())
+        });
+        if superseded {
+            // A concurrent full scan already installed a newer watch; never clobber it.
+            watch = None;
+        } else {
+            for e in entries.iter_mut().filter(|e| e.scope == scope) {
+                e.watch = None;
+            }
         }
         if data.report.complete {
             let mut used = entries
@@ -205,7 +234,7 @@ pub(super) fn publish(
             if entries.len() >= SLOTS {
                 entries.pop_front();
             }
-            start_reaper();
+            need_reaper = true;
             entries.push_back(Entry {
                 scope,
                 data: Arc::clone(&data),
@@ -214,5 +243,8 @@ pub(super) fn publish(
             });
         }
     });
+    if need_reaper {
+        start_reaper();
+    }
     data
 }

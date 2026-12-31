@@ -14,8 +14,7 @@ pub(super) fn emit(
     let Some(rows) = page["items"].as_array() else {
         return Ok(());
     };
-    let mut frame = Value::Object(Default::default());
-    let header = &mut frame["maint.stream.v1"];
+    let mut header = Value::Object(Default::default());
     header["kind"] = "meta".into();
     for k in [
         "rootIndex",
@@ -34,19 +33,17 @@ pub(super) fn emit(
             header[k] = v.clone();
         }
     }
-    exec.emit_value(StreamFrameKind::Meta, &frame)?;
+    exec.emit_value(StreamFrameKind::Meta, &header)?;
     for (i, chunk) in rows.chunks(size).enumerate() {
         exec.check_cancelled("inventory")?;
-        let mut frame = Value::Object(Default::default());
-        let body = &mut frame["maint.stream.v1"];
+        let mut body = Value::Object(Default::default());
         body["kind"] = "rows".into();
         body["rootIndex"] = page["rootIndex"].clone();
         body["offset"] = (i * size).into();
         body["items"] = Value::Array(chunk.to_vec());
-        exec.emit_value(StreamFrameKind::Item, &frame)?;
+        exec.emit_value(StreamFrameKind::Item, &body)?;
     }
-    let mut end = Value::Object(Default::default());
-    let body = &mut end["maint.stream.v1"];
+    let mut body = Value::Object(Default::default());
     body["kind"] = "summary".into();
     for k in [
         "rootIndex",
@@ -62,6 +59,6 @@ pub(super) fn emit(
             body[k] = v.clone();
         }
     }
-    exec.emit_value(StreamFrameKind::Summary, &end)?;
+    exec.emit_value(StreamFrameKind::Summary, &body)?;
     Ok(())
 }

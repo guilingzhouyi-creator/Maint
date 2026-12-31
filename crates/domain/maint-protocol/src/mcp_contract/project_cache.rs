@@ -17,11 +17,13 @@ pub(super) fn extend(tool: &mut Value) {
             tool["properties"][name] = spec.clone();
         }
     }
-    if !tool["allOf"].is_array() {
-        tool["allOf"] = Value::Array(Vec::new());
-    }
-    if let Some(rules) = tool["allOf"].as_array_mut() {
-        rules.push(schema()["condition"].clone());
+    if let Some(cond) = schema().get("condition").filter(|v| v.is_object()) {
+        if !tool["allOf"].is_array() {
+            tool["allOf"] = Value::Array(Vec::new());
+        }
+        if let Some(rules) = tool["allOf"].as_array_mut() {
+            rules.push(cond.clone());
+        }
     }
 }
 

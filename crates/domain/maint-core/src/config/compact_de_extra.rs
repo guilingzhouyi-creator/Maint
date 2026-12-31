@@ -177,6 +177,7 @@ compact_json_struct!(GitGcCfg {
     "extra_repo_roots" => extra_repo_roots,
     "worktree_parent_roots" => worktree_parent_roots,
     "detect_merged_stale_worktrees" => detect_merged_stale_worktrees,
+    "base_ref" => base_ref,
     "stale_worktree_idle_hours" => stale_worktree_idle_hours,
     "stale_worktree_min_report_mb" => stale_worktree_min_report_mb,
     "safe_auto_clean_orphan_empty_dirs" => safe_auto_clean_orphan_empty_dirs,

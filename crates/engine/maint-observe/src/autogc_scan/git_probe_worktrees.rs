@@ -12,7 +12,8 @@ use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, list_top_level_entries_win32};
 use maint_win32::git_probe::{
     WorktreeMergeState, current_windows_filetime, filetime_age_hours, maintenance_base,
-    maintenance_binding, path_last_write_ft, read_repo_ref_oid, verify_worktree_merged_and_clean,
+    maintenance_binding, path_last_write_ft, read_repo_ref_oid, resolve_git_executable,
+    verify_worktree_merged_and_clean_with_exe,
 };
 use maint_win32::os_env::metadata_is_reparse_or_symlink;
 use serde_json::json;
@@ -44,6 +45,9 @@ pub(super) fn collect_merged_stale_worktrees(
     if st.worktrees.is_empty() {
         return;
     }
+    let Some(git_exe) = resolve_git_executable(policy) else {
+        return;
+    };
     let Some(base) = maintenance_base(&st.repo_root, policy) else {
         return;
     };
@@ -72,7 +76,8 @@ pub(super) fn collect_merged_stale_worktrees(
             continue;
         };
         let fast_tip_match = base_oid.as_ref() == Some(&oid);
-        let merge_state = verify_worktree_merged_and_clean(&st.repo_root, wt_root, &[&base]);
+        let merge_state =
+            verify_worktree_merged_and_clean_with_exe(&git_exe, &st.repo_root, wt_root, &[&base]);
         let WorktreeMergeState::CleanMerged { base_ref } = merge_state else {
             continue;
         };

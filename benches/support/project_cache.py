@@ -80,6 +80,10 @@ def fixture(home, watch):
                     os.utime(obj, (aged, aged))
             if j < 2:
                 os.utime(unit, (aged, aged))
+    if os.name == "nt":
+        # Flush NTFS delayed directory-index metadata propagation before arming a subtree watch.
+        for _ in os.walk(root):
+            pass
     return root / "99/out/build/parts/0/object-0"
 
 

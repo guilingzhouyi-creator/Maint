@@ -70,8 +70,9 @@ impl<'a, 'sink> Walker<'a, 'sink> {
     pub fn root_allowed(&self, dir: &Path) -> bool {
         !self.protected.contains_or_is_descendant(dir)
             && dir.ancestors().all(|parent| {
-                fs::symlink_metadata(parent)
-                    .is_ok_and(|m| m.is_dir() && !platform_ports().fs_volume.metadata_is_link(&m))
+                fs::symlink_metadata(parent).is_ok_and(|m| {
+                    m.is_dir() && !platform_ports().fs_volume.path_metadata_is_link(parent, &m)
+                })
             })
     }
     pub fn allowed_tree(&mut self, path: &Path) -> bool {
@@ -94,7 +95,10 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             self.skipped.incomplete += 1;
             return false;
         };
-        if platform_ports().fs_volume.metadata_is_link(&meta) {
+        if platform_ports()
+            .fs_volume
+            .path_metadata_is_link(path, &meta)
+        {
             self.skipped.links += 1;
             return false;
         }
@@ -200,7 +204,10 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         let root_meta = fs::symlink_metadata(dir)
             .ok()
             .or_else(|| self.incomplete())?;
-        if platform_ports().fs_volume.metadata_is_link(&root_meta) {
+        if platform_ports()
+            .fs_volume
+            .path_metadata_is_link(dir, &root_meta)
+        {
             self.skipped.links += 1;
             return None;
         }
@@ -228,7 +235,11 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 return None;
             }
             let meta = entry.metadata().ok().or_else(|| self.incomplete())?;
-            if platform_ports().fs_volume.metadata_is_link(&meta) {
+            let entry_path = entry.path();
+            if platform_ports()
+                .fs_volume
+                .path_metadata_is_link(&entry_path, &meta)
+            {
                 self.skipped.links += 1;
                 return None;
             }
@@ -237,7 +248,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 if stack.len() > MAX_UNIT_DEPTH {
                     return self.incomplete();
                 }
-                stack.push(self.open(&entry.path())?);
+                stack.push(self.open(&entry_path)?);
             } else if meta.is_file() {
                 if stack.len() == 1
                     && verify
@@ -246,9 +257,9 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                     evidence += 1;
                 }
                 if self.check_links {
-                    self.account(&entry.path(), &meta, &mut links, &mut total)?;
+                    self.account(&entry_path, &meta, &mut links, &mut total)?;
                 } else {
-                    self.check_watch_alias(&entry, &meta);
+                    self.check_watch_alias(&meta);
                 }
                 total.bytes = total
                     .bytes
