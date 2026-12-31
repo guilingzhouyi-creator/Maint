@@ -18,7 +18,7 @@ use os_abi::trace_log::{TRACE_V2_MARKER_BIT, TraceEventKind};
 use os_svc_procmgr::{CutoverServiceKind, REVOKE_MASK_LOGD, SingleWriterCutoverFsm};
 use os_user_rt::{
     DaemonPortalClientView, sys_proc_reap_slot, sys_proc_spawn_image, sys_proc_step_daemon,
-    sys_proc_terminate_slot,
+    sys_proc_terminate_slot_gen,
 };
 
 use crate::SysdRuntimeState;
@@ -30,7 +30,7 @@ pub(crate) const TRACE_CODE_LOGD_CUTOVER_OK: u16 = 0xD006;
 #[cold]
 #[inline(never)]
 pub(crate) fn reap_daemon_slot(slot: u16, dgen: u32) {
-    let _ = sys_proc_terminate_slot(slot, 0);
+    let _ = sys_proc_terminate_slot_gen(slot, 0, dgen);
     let _ = sys_proc_reap_slot(slot, dgen);
 }
 

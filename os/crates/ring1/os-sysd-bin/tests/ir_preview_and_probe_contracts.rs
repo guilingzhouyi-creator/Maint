@@ -258,6 +258,144 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
     assert!(state.dispatch_request(&commit_req, peer, telem, 108, &[], &mut typed, &mut reply));
     assert_eq!(state.volumes.active_mount_count(), 1);
     assert!(typed.notice_str().contains("REPLAYED RECEIPT"));
+
+    // 7. Indeterminate `Unknown` mount receipt fails closed (`Busy`) and is NEVER blindly reset;
+    // explicit reconciliation (`reconcile_unknown(Failed)`) re-enables a fresh mount attempt.
+    state.mount_effect_fsm = os_svc_bus::EffectReceiptFsm::ZERO;
+    assert!(
+        state
+            .mount_effect_fsm
+            .register(
+                os_svc_bus::EffectKeyTriple {
+                    create_key: 77,
+                    instance_id: 1,
+                    effect_key: u64::from(OP_STORAGE_MOUNT),
+                },
+                0xBEEF,
+            )
+            .is_ok()
+    );
+    assert!(state.mount_effect_fsm.begin_commit().is_ok());
+    assert!(state.mount_effect_fsm.mark_unknown().is_ok());
+    let blocked_req = ConsoleIpcRequest {
+        req_seq: 78,
+        domain_id: DOMAIN_STORAGE,
+        operation_id: OP_STORAGE_MOUNT,
+        schema_fingerprint: fp,
+        wire_len: rw_len,
+        wire_args: rw_args,
+        ..ConsoleIpcRequest::empty()
+    };
+    assert!(!state.dispatch_request(&blocked_req, peer, telem, 109, &[], &mut typed, &mut reply));
+    assert_eq!(reply.status, os_abi::error::KernelErrorCode::Busy.as_u16());
+    assert_eq!(
+        state.mount_effect_fsm.state,
+        os_svc_bus::EffectReceiptState::Unknown
+    );
+    assert!(
+        state
+            .mount_effect_fsm
+            .reconcile_unknown(os_svc_bus::EffectReconcileOutcome::Failed)
+            .is_ok()
+    );
+    // After reconciliation to Failed, a different req_seq is no longer blocked by Busy.
+    let retry_req = ConsoleIpcRequest {
+        req_seq: 79,
+        domain_id: DOMAIN_STORAGE,
+        operation_id: OP_STORAGE_MOUNT,
+        schema_fingerprint: fp,
+        wire_len: rw_len,
+        wire_args: rw_args,
+        ..ConsoleIpcRequest::empty()
+    };
+    let _ = state.dispatch_request(&retry_req, peer, telem, 110, &[], &mut typed, &mut reply);
+    assert_ne!(reply.status, os_abi::error::KernelErrorCode::Busy.as_u16());
+
+    // 8. Deterministic unmount refusal MUST settle `mount_effect_fsm` to `Failed` (NEVER wedge it
+    // in `Unknown` / permanent `Busy`), allowing subsequent unmount of `/work` to succeed cleanly.
+    let u_fp = state
+        .registry
+        .lookup_by_id(DOMAIN_STORAGE, os_abi::constants::OP_STORAGE_UNMOUNT)
+        .map_or(0, |m| m.schema_fingerprint());
+    let mut bad_u_args = [0u8; 256];
+    let mut bad_u_enc = IdlWireWriter::new(&mut bad_u_args);
+    assert!(
+        bad_u_enc
+            .write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"/nonexistent")
+            .is_ok()
+    );
+    let bad_u_len = bad_u_enc.bytes_written() as u16;
+    let missing_unmount = ConsoleIpcRequest {
+        req_seq: 80,
+        domain_id: DOMAIN_STORAGE,
+        operation_id: os_abi::constants::OP_STORAGE_UNMOUNT,
+        schema_fingerprint: u_fp,
+        wire_len: bad_u_len,
+        wire_args: bad_u_args,
+        ..ConsoleIpcRequest::empty()
+    };
+    assert!(!state.dispatch_request(
+        &missing_unmount,
+        peer,
+        telem,
+        111,
+        &[],
+        &mut typed,
+        &mut reply
+    ));
+    assert_eq!(
+        state.mount_effect_fsm.state,
+        os_svc_bus::EffectReceiptState::Failed
+    );
+    let mut ok_u_args = [0u8; 256];
+    let mut ok_u_enc = IdlWireWriter::new(&mut ok_u_args);
+    assert!(
+        ok_u_enc
+            .write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"/work")
+            .is_ok()
+    );
+    let ok_u_len = ok_u_enc.bytes_written() as u16;
+    let clean_unmount = ConsoleIpcRequest {
+        req_seq: 81,
+        domain_id: DOMAIN_STORAGE,
+        operation_id: os_abi::constants::OP_STORAGE_UNMOUNT,
+        schema_fingerprint: u_fp,
+        wire_len: ok_u_len,
+        wire_args: ok_u_args,
+        ..ConsoleIpcRequest::empty()
+    };
+    assert!(state.dispatch_request(
+        &clean_unmount,
+        peer,
+        telem,
+        112,
+        &[],
+        &mut typed,
+        &mut reply
+    ));
+    assert_eq!(state.volumes.active_mount_count(), 0);
+
+    // 9. Post-STORAGED-cutover online blk0 (`blk_handle.attached == false`, hydrated `total_sectors`)
+    // MUST queue `PendingBlkOp::PersistSnapshot` on `OP_STORAGE_SNAPSHOT` (`durable=blk0`).
+    state.storage.blk_handle.total_sectors = 4096;
+    state.storage.sync_online_blk0(512, 1, 0xCAFE);
+    let snap_fp = state
+        .registry
+        .lookup_by_id(DOMAIN_STORAGE, os_abi::constants::OP_STORAGE_SNAPSHOT)
+        .map_or(0, |m| m.schema_fingerprint());
+    let snap_req = ConsoleIpcRequest {
+        req_seq: 82,
+        domain_id: DOMAIN_STORAGE,
+        operation_id: os_abi::constants::OP_STORAGE_SNAPSHOT,
+        schema_fingerprint: snap_fp,
+        ..ConsoleIpcRequest::empty()
+    };
+    assert!(state.dispatch_request(&snap_req, peer, telem, 113, &[], &mut typed, &mut reply));
+    assert!(typed.notice_str().contains("durable=blk0"));
+    assert!(matches!(
+        state.storage.pending_op,
+        os_sysd_bin::storage::state::PendingBlkOp::PersistSnapshot(_)
+    ));
 }
 
 #[test]

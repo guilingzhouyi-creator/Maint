@@ -107,8 +107,19 @@ impl<const N: usize> SystemProcManager<N> {
         }
         let domain_id = self.hot_domain_ids[slot];
         let _ = self.cascade_dependents(slot, ctrl, hook, 0);
-        let notify = if let Some(ph) = self.units[slot].proc_handle.take() {
-            Some(ctrl.teardown_cascade(ph, 0)?)
+        let notify = if let Some(ph) = self.units[slot].proc_handle {
+            match ctrl.teardown_cascade(ph, 0) {
+                Ok(n) => {
+                    self.units[slot].proc_handle = None;
+                    Some(n)
+                }
+                Err(err) => {
+                    self.revocation_epoch = self.revocation_epoch.saturating_add(1);
+                    hook.on_domain_faulted(domain_id);
+                    self.quarantine_slot_after_teardown_failure(slot);
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
@@ -189,15 +200,26 @@ impl<const N: usize> SystemProcManager<N> {
                 visited |= bit;
                 cascaded_mask |= bit;
                 self.ready_mask &= !bit;
-                if let Some(ph) = self.units[dep].proc_handle.take() {
-                    let _ = ctrl.teardown_cascade(ph, fault_code);
-                }
-                let next_st = match self.hot_states[dep] {
-                    ServiceState::Running | ServiceState::Degraded => ServiceState::Degraded,
-                    ServiceState::Starting | ServiceState::Draining => ServiceState::Stopped,
-                    other => other,
+                let teardown_failed = if let Some(ph) = self.units[dep].proc_handle {
+                    if ctrl.teardown_cascade(ph, fault_code).is_ok() {
+                        self.units[dep].proc_handle = None;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
                 };
-                let _ = self.set_slot_state(dep, next_st);
+                if teardown_failed {
+                    self.quarantine_slot_after_teardown_failure(dep);
+                } else {
+                    let next_st = match self.hot_states[dep] {
+                        ServiceState::Running | ServiceState::Degraded => ServiceState::Degraded,
+                        ServiceState::Starting | ServiceState::Draining => ServiceState::Stopped,
+                        other => other,
+                    };
+                    let _ = self.set_slot_state(dep, next_st);
+                }
                 hook.on_domain_faulted(self.hot_domain_ids[dep]);
                 cascaded += 1;
                 next_frontier |= self.dag.direct_dependents(dep) & self.occupied_mask & !visited;
@@ -224,8 +246,32 @@ impl<const N: usize> SystemProcManager<N> {
             .ok_or(KernelErrorCode::ResourceNotFound)?;
         self.ready_mask &= !(1u64 << slot);
         let exit_code = -i32::from(fault.fault_code);
-        let exit_notify = if let Some(ph) = self.units[slot].proc_handle.take() {
-            Some(ctrl.teardown_cascade(ph, exit_code)?)
+        let exit_notify = if let Some(ph) = self.units[slot].proc_handle {
+            match ctrl.teardown_cascade(ph, exit_code) {
+                Ok(n) => {
+                    self.units[slot].proc_handle = None;
+                    Some(n)
+                }
+                Err(err) => {
+                    let _ = self.cascade_dependents(slot, ctrl, hook, exit_code);
+                    hook.on_domain_faulted(domain_id);
+                    self.revocation_epoch = self.revocation_epoch.saturating_add(1);
+                    let pol = self.units[slot].circuit_policy;
+                    let seed =
+                        now_tick ^ (u64::from(domain_id) << 16) ^ u64::from(fault.fault_code);
+                    let _ = self.units[slot].circuit.record_fault(
+                        now_tick,
+                        fault.fault_code,
+                        seed,
+                        &pol,
+                    );
+                    self.units[slot].last_fault_code = fault.fault_code;
+                    self.units[slot].restart_count =
+                        self.units[slot].restart_count.saturating_add(1);
+                    self.quarantine_slot_after_teardown_failure(slot);
+                    return Err(err);
+                }
+            }
         } else {
             None
         };

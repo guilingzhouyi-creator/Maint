@@ -5,9 +5,12 @@ use os_abi::blkdrv_shm::{DRV_GRANT_CMD_BIND, DRV_GRANT_CMD_QUERY};
 use os_abi::boot_image_catalog::BOOT_IMAGE_ID_STORAGED;
 use os_abi::codec::crc32c_abi;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
+#[cfg(feature = "dev-mode")]
+use os_abi::daemon_portal::STORAGED_OP_SNAPSHOT_READ;
 use os_abi::daemon_portal::{
     DAEMON_SERVICE_STORAGED, STORAGED_OP_ATTACH_RECOVER, STORAGED_OP_FLUSH_SYNC,
-    STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_QUERY_DIGEST, STORAGED_OP_STAT_MEDIA,
+    STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_QUERY_DIGEST, STORAGED_OP_SNAPSHOT_CREATE,
+    STORAGED_OP_STAT_MEDIA,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::system_settings::{SYSTEM_SETTINGS_OBJ_ID, SystemSettingsBlob};
@@ -17,8 +20,7 @@ use os_user_rt::{Ring1PortalView, sys_driver_grant_bind, sys_driver_transfer_blk
 use crate::SysdRuntimeState;
 use crate::storage::blk_transport::{BOOT_PERSIST_POOL_UUID, DiskMediaState};
 use crate::storage::state::{
-    INLINE_OBJ_MAX_BYTES, INLINE_OBJ_SLOTS, PendingBlkOp, SNAPSHOT_OBJECT_ID_BASE,
-    USER_OBJECT_ID_BASE,
+    INLINE_OBJ_MAX_BYTES, INLINE_OBJ_SLOTS, PendingBlkOp, USER_OBJECT_ID_BASE,
 };
 use crate::storage::trace_sink::trace_u64_pair;
 
@@ -144,6 +146,45 @@ impl SysdRuntimeState {
         .map(|(_, n)| n)
     }
 
+    /// Pin an immutable CoW RO snapshot (`0x020C`) via isolated `STORAGED.ELF`.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn storaged_create_ro_snapshot(&mut self) -> Result<(u32, u64), KernelErrorCode> {
+        if !self.storaged_cutover.is_active_new_writer() {
+            return Err(KernelErrorCode::Suspended);
+        }
+        let g = self.storaged_cutover.new_write_gen;
+        self.storaged_simple(STORAGED_OP_SNAPSHOT_CREATE, g, &[])
+            .map(|r| (r[0] as u32, r[1]))
+            .map_err(|code| {
+                KernelErrorCode::from_u16(code).unwrap_or(KernelErrorCode::InternalCorruption)
+            })
+    }
+
+    /// Read an object as pinned in RO snapshot `snap_id` (`0x020D`) via isolated `STORAGED.ELF`.
+    #[cfg(feature = "dev-mode")]
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn storaged_read_snapshot_object(
+        &mut self,
+        snap_id: u32,
+        obj_id: u64,
+        dst: &mut [u8],
+    ) -> Option<usize> {
+        if !self.storaged_cutover.is_active_new_writer() {
+            return None;
+        }
+        let g = self.storaged_cutover.new_write_gen;
+        self.rpc_daemon(
+            DAEMON_SERVICE_STORAGED,
+            STORAGED_OP_SNAPSHOT_READ,
+            g,
+            &[u64::from(snap_id), obj_id],
+            &[],
+            Some(dst),
+        )
+        .ok()
+        .map(|(_, n)| n)
+    }
+
     #[cfg_attr(target_os = "none", inline(never))]
     fn read_storaged_settings(&mut self) -> Option<SystemSettingsBlob> {
         let mut raw = [0u8; 64];
@@ -185,6 +226,7 @@ impl SysdRuntimeState {
                 ),
             );
             let cap_4k = st[1] / 8;
+            self.storage.blk_handle.total_sectors = st[1];
             if let Ok(dg) = self.storaged_simple(STORAGED_OP_QUERY_DIGEST, g, &[]) {
                 self.storage.sync_online_blk0(cap_4k, dg[1], dg[0]);
             }
@@ -310,11 +352,8 @@ impl SysdRuntimeState {
                     }
                 }
             }
-            PendingBlkOp::PersistSnapshot(snap_id) => {
-                let res = self.storaged_persist_object(
-                    SNAPSHOT_OBJECT_ID_BASE | u64::from(snap_id),
-                    &snap_id.to_le_bytes(),
-                );
+            PendingBlkOp::PersistSnapshot(_snap_id) => {
+                let res = self.storaged_create_ro_snapshot().map(|_| ());
                 self.storage.record_flush_result(res);
             }
         }
@@ -428,6 +467,14 @@ impl SysdRuntimeState {
                 )
                 .is_ok_and(|r| r[0] == u64::from(DiskMediaState::Recovered as u8))
                 && self.storaged_persist_object(SENTINEL_ID, SENTINEL).is_ok()
+                && self.storaged_create_ro_snapshot().is_ok_and(|(sid, _)| {
+                    self.storaged_persist_object(SENTINEL_ID, b"M9_OVERWRITE")
+                        .is_ok()
+                        && self
+                            .storaged_read_snapshot_object(sid, SENTINEL_ID, &mut raw)
+                            .is_some_and(|n| n == SENTINEL.len() && &raw[..n] == SENTINEL)
+                        && self.storaged_persist_object(SENTINEL_ID, SENTINEL).is_ok()
+                })
                 && self
                     .storaged_persist_object(SYSTEM_SETTINGS_OBJ_ID, &cfg_raw)
                     .is_ok();

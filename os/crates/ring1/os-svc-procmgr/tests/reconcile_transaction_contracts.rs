@@ -224,3 +224,119 @@ fn ingest_heartbeat_rejects_stale_epoch_and_pre_spawn_tick() {
         Some(ServiceState::Running)
     );
 }
+
+#[test]
+fn reconcile_teardown_and_handle_fault_retain_handle_and_quarantine_on_teardown_error() {
+    use os_abi::codec::read_u32_le;
+    use os_abi::constants::{ABI_FAULT_MAGIC, ABI_VERSION};
+    use os_abi::ipc::FaultFrame;
+    use os_abi::procmgr_abi::DomainTeardownHookPort;
+
+    struct RecordingHook {
+        faulted: [u32; 8],
+        count: usize,
+    }
+    impl DomainTeardownHookPort for RecordingHook {
+        fn on_domain_faulted(&mut self, domain_id: u32) {
+            if self.count < self.faulted.len() {
+                self.faulted[self.count] = domain_id;
+                self.count += 1;
+            }
+        }
+    }
+
+    let mut mgr = SystemProcManager::<8>::new();
+    let mut ctrl = FaultInjectingCtrl::default();
+    let mut hook = RecordingHook {
+        faulted: [0; 8],
+        count: 0,
+    };
+    assert_eq!(
+        mgr.register_unit(&make_spec(10, u32::from(DOMAIN_STORAGE))),
+        Ok(0)
+    );
+    let h0 = mgr.reconcile_spawn(0, &mut ctrl, None, 10);
+    assert!(h0.is_ok());
+
+    // Teardown failure in `reconcile_teardown` MUST preserve `proc_handle`, notify hook, bump
+    // revocation_epoch, and quarantine slot.
+    let ep_before_td = mgr.revocation_epoch();
+    ctrl.fail_teardown = true;
+    assert_eq!(
+        mgr.reconcile_teardown(0, &mut ctrl, &mut hook),
+        Err(KernelErrorCode::Busy)
+    );
+    assert_eq!(mgr.unit(0).and_then(|u| u.proc_handle), h0.ok());
+    assert_eq!(
+        mgr.unit(0).map(|u| u.service_state),
+        Some(ServiceState::Quarantined)
+    );
+    assert!(mgr.revocation_epoch() > ep_before_td);
+    assert!(hook.faulted[..hook.count].contains(&u32::from(DOMAIN_STORAGE)));
+
+    // Same fail-closed invariant in `handle_fault` WITH a live dependent unit: MUST cascade
+    // dependents, notify hook for provider & dependent, bump epoch, and retain `proc_handle`.
+    let mut mgr2 = SystemProcManager::<8>::new();
+    let mut ctrl2 = FaultInjectingCtrl::default();
+    let mut hook2 = RecordingHook {
+        faulted: [0; 8],
+        count: 0,
+    };
+    assert_eq!(
+        mgr2.register_unit(&make_spec(11, u32::from(DOMAIN_GOV))),
+        Ok(0)
+    );
+    let mut dep_spec = make_spec(12, u32::from(DOMAIN_STORAGE));
+    dep_spec.dep_mask = 1u64 << 0;
+    assert_eq!(mgr2.register_unit(&dep_spec), Ok(1));
+    let h1 = mgr2.reconcile_spawn(0, &mut ctrl2, None, 10);
+    assert!(h1.is_ok());
+    let hb0 = HeartbeatFrame::new(
+        u32::from(DOMAIN_GOV),
+        mgr2.revocation_epoch() as u32,
+        DRV_LOOP_RUNNING,
+        1,
+        0,
+        0,
+        11,
+    );
+    assert_eq!(mgr2.ingest_heartbeat(&hb0), Ok(0));
+    let h2 = mgr2.reconcile_spawn(1, &mut ctrl2, None, 12);
+    assert!(h2.is_ok());
+    let ep_before = mgr2.revocation_epoch();
+    ctrl2.fail_teardown = true;
+    let mut fault = FaultFrame {
+        magic: ABI_FAULT_MAGIC,
+        abi_version: ABI_VERSION,
+        fault_code: 14,
+        faulting_tcb_id: 1,
+        reserved0: 0,
+        flags: 0,
+        faulting_badge: u64::from(DOMAIN_GOV),
+        addr_or_detail_hash: 0x1000,
+        policy_epoch: 1,
+        reserved1: [0; 20],
+        crc32c: 0,
+    };
+    let wire = fault.to_le_bytes();
+    fault.crc32c = read_u32_le(&wire, 60);
+    assert_eq!(
+        mgr2.handle_fault(u32::from(DOMAIN_GOV), &fault, &mut ctrl2, &mut hook2, 15),
+        Err(KernelErrorCode::Busy)
+    );
+    assert_eq!(mgr2.unit(0).and_then(|u| u.proc_handle), h1.ok());
+    assert_eq!(mgr2.unit(1).and_then(|u| u.proc_handle), h2.ok());
+    assert_eq!(
+        mgr2.unit(0).map(|u| u.service_state),
+        Some(ServiceState::Quarantined)
+    );
+    assert_eq!(
+        mgr2.unit(1).map(|u| u.service_state),
+        Some(ServiceState::Quarantined)
+    );
+    assert_eq!(mgr2.ready_mask(), 0);
+    assert!(mgr2.revocation_epoch() > ep_before);
+    assert!(hook2.faulted[..hook2.count].contains(&u32::from(DOMAIN_GOV)));
+    assert!(hook2.faulted[..hook2.count].contains(&u32::from(DOMAIN_STORAGE)));
+    assert_eq!(mgr2.unit(0).map(|u| u.last_fault_code), Some(14));
+}

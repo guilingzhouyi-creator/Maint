@@ -21,7 +21,7 @@ use os_user_rt::{Ring1PortalView, user_monotonic_ticks};
 use crate::storage::trace_sink::trace_u64_pair;
 use crate::{RING2_CONSOLE_CLIENT_PID, SysdRuntimeState};
 #[cfg(feature = "dev-mode")]
-use os_user_rt::sys_proc_terminate_slot;
+use os_user_rt::sys_proc_terminate_slot_gen;
 
 /// Canonical `TRACE_V2` code emitted upon verified 5-step `COMPD.ELF` single-writer cutover.
 pub(crate) const TRACE_CODE_COMPD_CUTOVER_OK: u16 = 0xD00A;
@@ -168,7 +168,7 @@ impl SysdRuntimeState {
         );
         #[cfg(feature = "dev-mode")]
         if verify_fault_nonblock {
-            let _ = sys_proc_terminate_slot(slot, 0);
+            let _ = sys_proc_terminate_slot_gen(slot, 0, dgen);
             if self
                 .compd_simple(COMPD_OP_QUERY_DIGEST, new_gen, &[])
                 .is_err()

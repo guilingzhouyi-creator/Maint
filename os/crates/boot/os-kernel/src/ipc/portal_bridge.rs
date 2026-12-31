@@ -42,6 +42,8 @@ pub(crate) struct ConsoleBridgeState {
     pub(crate) ptr_left_down: bool,
     client_pids: [u16; MAX_BRIDGE_CLIENTS],
     client_priv_hhdm_addrs: [u64; MAX_BRIDGE_CLIENTS],
+    batch_lane_gen: [u32; 8],
+    batch_lane_done: [u32; 8],
     pub(crate) decoder: InputDecoderState,
     pub(crate) shadow: crate::ipc::shadow_scanout::ShadowScanoutState,
     pub(crate) stats: FastStatusDyn,
@@ -240,16 +242,25 @@ pub fn handle_preauth_batch_submit(
         || lane_gen == 0
         || sqe_count == 0
         || (sqe_count as usize) > KERN_MAX_BATCH_OPS
-        || lane_slot >= 64
+        || lane_slot >= 8
     {
         return u64::MAX;
     }
     bridge_mut().map_or(u64::MAX, |st| {
+        let idx = lane_slot as usize;
+        if lane_gen < st.batch_lane_gen[idx] {
+            return u64::MAX;
+        }
+        if lane_gen > st.batch_lane_gen[idx] {
+            st.batch_lane_gen[idx] = lane_gen;
+            st.batch_lane_done[idx] = 0;
+        }
+        st.batch_lane_done[idx] = st.batch_lane_done[idx].wrapping_add(sqe_count);
         st.stats.async_completed_count = st
             .stats
             .async_completed_count
             .wrapping_add(u64::from(sqe_count));
-        u64::from(sqe_count)
+        u64::from(sqe_count) | (u64::from(st.batch_lane_done[idx]) << 32)
     })
 }
 #[cold]

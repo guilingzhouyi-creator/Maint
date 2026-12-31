@@ -9,7 +9,7 @@ use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
 use os_abi::ports::LogSeverity;
 use os_abi::stream_abi::RenderWatchdogAction;
-use os_user_rt::{Ring1PortalView, sys_proc_terminate_slot};
+use os_user_rt::{Ring1PortalView, sys_proc_terminate_slot_gen};
 
 use crate::SysdRuntimeState;
 
@@ -75,9 +75,10 @@ impl SysdRuntimeState {
             if is_l3 && !selfcheck_mode && slot_idx > 0 {
                 let allow_respawn =
                     !is_windowed && self.watchdog.can_auto_restart(slot_idx, now_tick);
-                let _ = sys_proc_terminate_slot(
+                let _ = sys_proc_terminate_slot_gen(
                     slot_idx,
                     LifecycleFailureReason::WatchdogL3HungKill as u16,
+                    generation,
                 );
                 if allow_respawn || is_windowed {
                     self.reap_exited_client(portal, hdr, pid);

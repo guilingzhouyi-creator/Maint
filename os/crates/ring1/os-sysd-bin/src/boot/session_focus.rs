@@ -242,14 +242,18 @@ impl SysdRuntimeState {
                     && c.generation == generation
                     && !c.is_desktop
                 {
-                    let _ = sys_proc_terminate_slot(c.slot_idx, 0);
+                    let _ = os_user_rt::sys_proc_terminate_slot_gen(c.slot_idx, 0, c.generation);
                     self.reap_exited_client(portal, hdr, pid);
                 }
             }
             PendingSessionAction::LeaveDesktop => {
                 if self.session.desktop.active {
                     let dpid = self.session.desktop.pid;
-                    let _ = sys_proc_terminate_slot(self.session.desktop.slot_idx, 0);
+                    let _ = os_user_rt::sys_proc_terminate_slot_gen(
+                        self.session.desktop.slot_idx,
+                        0,
+                        self.session.desktop.generation,
+                    );
                     self.reap_exited_client(portal, hdr, dpid);
                 }
             }

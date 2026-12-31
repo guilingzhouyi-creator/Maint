@@ -293,9 +293,13 @@ impl SysdRuntimeState {
         };
         let route = self.handler_routes.resolve(req.domain_id, req.operation_id);
         typed_table.table.reset_with_title_bytes(b"");
+        let mut replayed_effect = false;
         let opt_res: Result<Option<ServiceDispatchOutcome>, KernelErrorCode> = match route {
             Some(0) => {
                 let mut fsm_active = false;
+                let mut idempotent_replay: Option<
+                    Result<Option<ServiceDispatchOutcome>, KernelErrorCode>,
+                > = None;
                 if !is_preview {
                     let digest = compute_op_plan_digest(req, wire_args);
                     let pd = u64::from_le_bytes([
@@ -308,27 +312,69 @@ impl SysdRuntimeState {
                         instance_id: u64::from(peer.session_id.max(1)),
                         effect_key: u64::from(req.operation_id),
                     };
-                    self.mount_effect_fsm = os_svc_bus::EffectReceiptFsm::ZERO;
-                    if self.mount_effect_fsm.register(keys, pd).is_ok()
+                    if self.mount_effect_fsm.registered && self.mount_effect_fsm.keys == keys {
+                        match self.mount_effect_fsm.state {
+                            os_svc_bus::EffectReceiptState::Applied
+                                if self.mount_effect_fsm.plan_digest == pd =>
+                            {
+                                replayed_effect = true;
+                                idempotent_replay =
+                                    Some(Ok(Some(crate::providers::session_provider::msg_ok(
+                                        "storage receipt already applied",
+                                        false,
+                                    ))));
+                            }
+                            os_svc_bus::EffectReceiptState::Applied => {
+                                idempotent_replay = Some(Err(KernelErrorCode::InvalidRequest));
+                            }
+                            os_svc_bus::EffectReceiptState::Failed
+                            | os_svc_bus::EffectReceiptState::Cancelled => {
+                                self.mount_effect_fsm = os_svc_bus::EffectReceiptFsm::ZERO;
+                            }
+                            _ => {
+                                idempotent_replay = Some(Err(KernelErrorCode::Busy));
+                            }
+                        }
+                    } else if self.mount_effect_fsm.registered
+                        && matches!(
+                            self.mount_effect_fsm.state,
+                            os_svc_bus::EffectReceiptState::Committing
+                                | os_svc_bus::EffectReceiptState::Unknown
+                        )
+                    {
+                        idempotent_replay = Some(Err(KernelErrorCode::Busy));
+                    } else {
+                        self.mount_effect_fsm = os_svc_bus::EffectReceiptFsm::ZERO;
+                    }
+                    if idempotent_replay.is_none()
+                        && self.mount_effect_fsm.register(keys, pd).is_ok()
                         && self.mount_effect_fsm.begin_commit().is_ok()
                     {
                         fsm_active = true;
                     }
                 }
-                let res = StorageMountHandler {
-                    volumes: &mut self.volumes,
-                    approvals: &self.approvals,
-                    pending_blk_op: &mut self.storage.pending_op,
-                    approved_rw_override: None,
+                if let Some(early) = idempotent_replay {
+                    early
+                } else {
+                    let res = StorageMountHandler {
+                        volumes: &mut self.volumes,
+                        approvals: &self.approvals,
+                        pending_blk_op: &mut self.storage.pending_op,
+                        approved_rw_override: None,
+                    }
+                    .handle(&hctx, &mut typed_table.table);
+                    if fsm_active {
+                        let _ = match &res {
+                            Ok(Some(_)) => self.mount_effect_fsm.complete_applied(),
+                            // Only indeterminate `Busy` enters `Unknown`; deterministic synchronous
+                            // refusals (incl. `BackpressureFull` on unmount with `active_refs > 0`)
+                            // settle to `Failed` so they never wedge subsequent mounts/unmounts.
+                            Err(KernelErrorCode::Busy) => self.mount_effect_fsm.mark_unknown(),
+                            _ => self.mount_effect_fsm.complete_failed(),
+                        };
+                    }
+                    res
                 }
-                .handle(&hctx, &mut typed_table.table);
-                if fsm_active {
-                    let _ = match &res {
-                        Ok(Some(_)) => self.mount_effect_fsm.complete_applied(),
-                        _ => self.mount_effect_fsm.complete_failed(),
-                    };
-                }
-                res
             }
             Some(1) => WorkspaceActivateHandler {
                 manifests: workspaces,
@@ -397,8 +443,10 @@ impl SysdRuntimeState {
                 } else {
                     0
                 };
-                self.storage
-                    .record_mount_watch(req.operation_id, is_preview);
+                if !replayed_effect {
+                    self.storage
+                        .record_mount_watch(req.operation_id, is_preview);
+                }
                 seal_req_ok(
                     reply,
                     typed_table,

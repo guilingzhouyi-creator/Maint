@@ -11,7 +11,7 @@ use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
 use os_abi::ports::LogSeverity;
 use os_svc_procmgr::SessionExitDirective;
 use os_user_rt::{
-    Ring1PortalView, sys_proc_reap_slot, sys_proc_terminate_slot, user_monotonic_ticks,
+    Ring1PortalView, sys_proc_reap_slot, sys_proc_terminate_slot_gen, user_monotonic_ticks,
 };
 
 use crate::SysdRuntimeState;
@@ -25,7 +25,7 @@ impl SysdRuntimeState {
         exit_code: u16,
     ) -> Option<u64> {
         let c = self.session.consoles[cidx];
-        let _ = sys_proc_terminate_slot(c.slot_idx, exit_code);
+        let _ = sys_proc_terminate_slot_gen(c.slot_idx, exit_code, c.generation);
         match self.reap_single_slot(c.slot_idx, c.pid, c.generation) {
             Ok((_, freed)) => {
                 self.session.clear_console_slot(cidx);
@@ -169,9 +169,10 @@ impl SysdRuntimeState {
                     );
                 }
                 for &(cs, cp, cg) in child_slots.iter().take(usize::from(child_count)) {
-                    let _ = sys_proc_terminate_slot(
+                    let _ = sys_proc_terminate_slot_gen(
                         cs,
                         LifecycleFailureReason::ParentCascadeExit as u16,
+                        cg,
                     );
                     let _ = self.reap_single_slot(cs, cp, cg);
                 }

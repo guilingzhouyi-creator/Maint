@@ -242,17 +242,33 @@ impl SysdRuntimeState {
             None
         };
         if let Some((slot, pid)) = focus_target {
+            let desktop_ev = MAILBOX_EVENT_FOCUS_CHANGED
+                | MAILBOX_EVENT_CONFIG_SYNC
+                | if exposed.is_some() {
+                    MAILBOX_EVENT_EXPOSE_DAMAGE
+                } else {
+                    0
+                };
             self.apply_single_focus(
                 portal,
                 hdr,
                 slot,
                 pid,
-                MAILBOX_EVENT_FOCUS_CHANGED | MAILBOX_EVENT_CONFIG_SYNC,
+                desktop_ev,
                 exposed,
                 true,
                 FocusSwitchReason::PointerClick,
                 click_seq,
             );
+            // When dismissing Tier 5 SystemPopup onto a child window, wake Desktop for one frame
+            // to erase exposed backdrop pixels outside the child before restoring child focus.
+            if exposed.is_some()
+                && self.session.desktop.active
+                && slot != self.session.desktop.slot_idx
+            {
+                self.hot.expose_restore_slot = slot;
+                let _ = os_user_rt::sys_proc_set_focus(u64::from(self.session.desktop.slot_idx));
+            }
         } else if exposed.is_some() {
             self.sync_desktop_and_mirror(
                 portal,

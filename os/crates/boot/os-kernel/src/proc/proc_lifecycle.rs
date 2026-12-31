@@ -363,6 +363,9 @@ fn spawn_from_image(
     } else {
         DOMAIN_CONSOLE
     };
+    if priv_pages > DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES as usize {
+        return u64::MAX;
+    }
     let priv_base_phys = mem_domain::alloc_contiguous_zeroed_frames_phys(dom, priv_pages);
     if priv_base_phys == 0 {
         return u64::MAX;
@@ -508,6 +511,13 @@ pub fn handle_proc_lifecycle_op(
             let pid = h.pid;
             if frame.rdi == PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT {
                 if pid == 0 && h.root_table_phys == 0 {
+                    return u64::MAX;
+                }
+                if frame.rdx > u64::from(u32::MAX) {
+                    return u64::MAX;
+                }
+                let expected_gen = frame.rdx as u32;
+                if expected_gen != 0 && st.exit_latch.slot_generation(slot_idx) != expected_gen {
                     return u64::MAX;
                 }
                 crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, pid);

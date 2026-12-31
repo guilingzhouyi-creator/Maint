@@ -81,7 +81,7 @@ impl SysdRuntimeState {
                     user_monotonic_ticks(),
                 ))
         {
-            let _ = sys_proc_terminate_slot(slot_idx, 1);
+            let _ = sys_proc_terminate_slot_gen(slot_idx, 1, instance_gen);
             if sys_proc_reap_slot(slot_idx, instance_gen) == u64::MAX {
                 self.emit_reap_quarantine_fault(slot_idx, pid, instance_gen);
             }

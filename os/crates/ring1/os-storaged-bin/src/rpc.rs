@@ -191,7 +191,8 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 Ok(())
             }),
 
-        // Volume unmount by exact target path (flushes RW mounts before releasing).
+        // Volume unmount by exact target path: validate mount FIRST, await durable blk.flush()
+        // on RW mounts BEFORE releasing the mount entry (0 media writes/flushes on RO unmount).
         STORAGED_OP_UNMOUNT => svc
             .require_active_gen(call.write_gen, false)
             .and_then(|()| {
@@ -205,12 +206,15 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 if session_id == 0 {
                     return Err(KernelErrorCode::InvalidField);
                 }
+                let (_, will_flush_rw) = svc
+                    .volumes
+                    .peek_mount_by_target_path(target_ns, target, session_id)?;
+                if will_flush_rw {
+                    flush_and_record(svc, blk.as_deref_mut())?;
+                }
                 let (vol_id, was_rw) = svc
                     .volumes
                     .unmount_by_target_path(target_ns, target, session_id)?;
-                if was_rw {
-                    flush_and_record(svc, blk.as_deref_mut())?;
-                }
                 rep.results = [
                     vol_id,
                     u64::from(was_rw),
@@ -284,7 +288,10 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
         STORAGED_OP_FORMAT_EXPLICIT => {
             svc.require_active_gen(call.write_gen, false)
                 .and_then(|()| {
-                    let vol_id = call.args[0].max(1);
+                    let vol_id = call.args[0];
+                    if vol_id == 0 {
+                        return Err(KernelErrorCode::InvalidField);
+                    }
                     let t2_approved = call.args[1] != 0;
                     if !t2_approved {
                         return Err(KernelErrorCode::ApprovalRequired);

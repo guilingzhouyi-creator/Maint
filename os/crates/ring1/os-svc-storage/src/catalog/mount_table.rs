@@ -509,6 +509,41 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         Ok((vol_id, was_rw))
     }
 
+    /// Read-only pre-flight lookup verifying target namespace, full 48 B target path, owner
+    /// `session_id`, and zero active references BEFORE flushing media and committing unmount.
+    /// Returns `(volume_id, is_read_write)` without mutating mount table state.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn peek_mount_by_target_path(
+        &self,
+        target_ns_id: u64,
+        target_path: &str,
+        session_id: u32,
+    ) -> Result<(u64, bool), KernelErrorCode> {
+        if session_id == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let parsed = MountTargetPath::parse_strict(target_path)?;
+        let m = self
+            .mounts
+            .iter()
+            .find(|m| {
+                m.occupied
+                    && m.target_bytes() == parsed.as_bytes()
+                    && (target_ns_id == 0 || m.namespace_ref.resource_id == target_ns_id)
+            })
+            .ok_or(KernelErrorCode::ResourceNotFound)?;
+        if m.session_id != session_id {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if m.active_refs > 0 {
+            return Err(KernelErrorCode::BackpressureFull);
+        }
+        Ok((
+            m.volume_ref.resource_id,
+            m.mode == MountAccessMode::ReadWrite,
+        ))
+    }
+
     /// Orderly unmount verifying BOTH namespace target ID AND exact full-byte target path.
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn unmount_by_target_path(

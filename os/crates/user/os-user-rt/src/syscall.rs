@@ -165,19 +165,28 @@ pub fn sys_proc_spawn_image(image_id: u16, realm: u8, hint_slot: u16, win_rect: 
     )
 }
 
+/// Ring 1-only: mark a Ring 2 slot terminated & latch exit before reaping (`ProcLifecycleOp` #17),
+/// verifying `expected_gen` in `rdx` when non-zero to prevent stale-generation termination.
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_terminate_slot_gen(slot_idx: u16, reason_code: u16, expected_gen: u32) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
+        u64::from(slot_idx) | (u64::from(reason_code) << 16),
+        u64::from(expected_gen),
+        0,
+        0,
+    )
+}
+
 /// Ring 1-only: mark a Ring 2 slot terminated & latch exit before reaping (`ProcLifecycleOp` #17).
 #[cfg(feature = "ring1-broker")]
 #[inline]
 #[must_use]
 pub fn sys_proc_terminate_slot(slot_idx: u16, reason_code: u16) -> u64 {
-    raw_syscall5(
-        KERN_SYS_PROC_LIFECYCLE_OP,
-        PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
-        u64::from(slot_idx) | (u64::from(reason_code) << 16),
-        0,
-        0,
-        0,
-    )
+    sys_proc_terminate_slot_gen(slot_idx, reason_code, 0)
 }
 
 /// Ring 1-only: destroy PML4, Zero-on-Free scrub private frames, and free slot (`ProcLifecycleOp` #17).

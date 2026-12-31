@@ -464,9 +464,27 @@ fn storaged_mount_guardrails_enforce_ro_zero_write_rw_flush_error_and_exact_path
         svc.last_flush_err,
         KernelErrorCode::InternalCorruption.as_u16()
     );
+    // Failed hardware flush MUST leave the RW mount intact so caller can retry safely!
+    assert_eq!(svc.volumes.active_mount_count(), 1);
+    blk.fail_flush = false;
+    let _ = write_bytes(&mut *page3, 0, path_rw);
+    let um_rw_retry = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_UNMOUNT,
+            2,
+            80,
+            [200, 1, 0, u64::from(crc32c_abi(path_rw)), 0, 0, 0, 0],
+            path_rw.len(),
+        ),
+        &mut page3,
+        Some(&mut blk),
+        80,
+    );
+    assert_eq!(um_rw_retry.status, 0);
+    assert_eq!(svc.volumes.active_mount_count(), 0);
+    assert_eq!(svc.last_flush_err, 0);
 
     // 3. Freeze rejects subsequent mutations while still allowing digest query.
-    blk.fail_flush = false;
     let fr = svc.handle_portal_call(
         &make_call(DAEMON_OP_FREEZE_AND_DRAIN, 2, 9, [0; 8], 0),
         &mut page3,
@@ -519,7 +537,20 @@ fn storaged_strict_mount_plan_digest_rw_write_guard_and_explicit_format() {
         Some(&mut blk),
         1,
     );
-    // 1. Explicit format requires T2 approval flag (args[1] != 0).
+    // 1. Explicit format rejects zero vol_id and requires T2 approval flag (args[1] != 0).
+    let fmt_zero_vol = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_FORMAT_EXPLICIT,
+            2,
+            20,
+            [0, 1, 0, 0, 0, 0, 0, 0],
+            0,
+        ),
+        &mut page3,
+        Some(&mut blk),
+        20,
+    );
+    assert_eq!(fmt_zero_vol.status, KernelErrorCode::InvalidField.as_u16());
     let fmt_denied = svc.handle_portal_call(
         &make_call(
             STORAGED_OP_FORMAT_EXPLICIT,
