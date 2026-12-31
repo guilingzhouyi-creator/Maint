@@ -1615,6 +1615,7 @@ mod network_win_https_probe {
     fn worker_thread_is_reused_and_identical_steady_state_sample_keeps_changed_false() {
         let replay_cfg = HttpsProbeCfg {
             enabled: true,
+            mode: maint_core::config::HttpsProbeMode::HttpProxy,
             proxy: "http://127.0.0.1:1".into(),
             interval_secs: 60,
             failure_threshold: 3,

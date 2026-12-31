@@ -13,6 +13,8 @@ pub struct NetworkAdapterInfo {
     pub guid: String,
     pub name: String,
     pub if_type: u32,
+    pub mac: Option<String>,
+    pub is_virtual: bool,
     pub speed_mbps: u64,
     pub ipv4: Vec<String>,
     pub ipv6: Vec<String>,
@@ -79,6 +81,30 @@ pub fn query_active_adapters() -> Vec<NetworkAdapterInfo> {
                 }
                 // SAFETY: union variant `Anonymous` always holds `IfIndex` for `IP_ADAPTER_ADDRESSES_LH`.
                 let if_index = unsafe { ad.Anonymous1.Anonymous.IfIndex };
+                let mac_len = (ad.PhysicalAddressLength as usize).min(ad.PhysicalAddress.len());
+                let mac_slice = &ad.PhysicalAddress[..mac_len];
+                let mac = (mac_len > 0 && mac_slice.iter().any(|&b| b != 0)).then(|| {
+                    mac_slice
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(":")
+                });
+                // SAFETY: Windows populates valid NUL-terminated UTF-16 `Description` inside `buf`.
+                let desc = unsafe { wide_ptr_to_string(ad.Description, 256) };
+                let desc_low = desc.to_ascii_lowercase();
+                let name_low = name.to_ascii_lowercase();
+                let is_virtual = ad.IfType == 53
+                    || ad.IfType == 131
+                    || desc_low.contains("virtual")
+                    || desc_low.contains("hyper-v")
+                    || desc_low.contains("tap-")
+                    || desc_low.contains("wintun")
+                    || desc_low.contains("wireguard")
+                    || desc_low.contains("vmware")
+                    || desc_low.contains("vbox")
+                    || name_low.contains("vethernet")
+                    || name_low.contains("wsl");
                 let (ipv4, ipv6, apipa) = collect_unicast(ad.FirstUnicastAddress);
                 let gateways = collect_gateways(ad.FirstGatewayAddress);
                 let dns_servers = collect_dns(ad.FirstDnsServerAddress);
@@ -88,6 +114,8 @@ pub fn query_active_adapters() -> Vec<NetworkAdapterInfo> {
                     guid,
                     name,
                     if_type: ad.IfType,
+                    mac,
+                    is_virtual,
                     speed_mbps,
                     ipv4,
                     ipv6,

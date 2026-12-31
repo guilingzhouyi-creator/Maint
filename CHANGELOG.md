@@ -9,6 +9,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added statistical network probe envelope telemetry (`DdSketch` p50/p95/p99, `EwmaTracker` jitter, `CusumDetector` change-point alerts) persisted in bounded `analytics/network-envelope.jsonl` (`telemetry.network_envelope`), exposed via `maint_observe(action=collect, probes=["network_envelope"])`, `maint_telemetry(kind="network")`, `maint://telemetry/network`, a 5th digest domain `networkHealth`, OTLP latency histograms (`maint.network.probe.latency`), and OpenMetrics network/permit gauges.
+- Extended Win32 and POSIX network probes with `FilterInterface` deduplication, per-NIC MAC/virtual/packet/error/drop counters, real `query_host_hardware_quick` traffic counters, TCP `time_wait`/`close_wait` summaries, POSIX `current_tz_utc_bias_minutes`, `HttpsProbeMode` (`http_proxy`/`socks5`/`direct`), and structured `DohProbeSample` latency capture.
 - Added read-only Git history, worktree and cache inspection, streamed row blocks, compact pages, pressure-aware eviction and Windows data volume forecasts. Tightened cleanup scope and worktree removal checks.
 - Added opt-in MCP inspection of project caches with configurable evidence, bounded scans and per-unit idle time. Indexed Windows project marker matching. See the [agent contract](docs/agent-telemetry-contract.md).
 - Project cache inspection supports event invalidation, declared inputs, activity and link evidence, snapshot pages, changes, asynchronous root batches and compact rows.

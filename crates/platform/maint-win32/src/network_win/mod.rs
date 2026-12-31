@@ -62,8 +62,8 @@ pub use supervisor_ops::{
     spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges, verify_bridge_integrity,
 };
 pub use winhttp::{
-    HttpResponse, broadcast_setting_change, invalidate_winhttp_sessions,
-    notify_wininet_proxy_changed, reset_winhttp_default_proxy,
+    DohProbeSample, HttpResponse, broadcast_setting_change, invalidate_winhttp_sessions,
+    notify_wininet_proxy_changed, probe_doh_template_endpoint_for, reset_winhttp_default_proxy,
     set_winhttp_session_pool_max_entries, test_doh_template_endpoint_for, winhttp_download_to_file,
     winhttp_post_json, winhttp_request, winhttp_request_with_policy, winhttp_stream_get,
 };

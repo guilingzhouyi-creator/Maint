@@ -76,6 +76,7 @@ pub const MCP_EVENT_BATCH: usize = 16;
 pub const URI_TELEMETRY_PUSH_STREAM: &str = "maint://telemetry/push-stream";
 pub const PUSH_CURSOR: &str = "afterSeq";
 pub const CLOUD_EVENT_PEER_WAKE: &str = "dev.maint.peer.wake.v1";
+pub const CLOUD_EVENT_NETWORK_ALERT: &str = "dev.maint.telemetry.network.alert.v1";
 
 pub fn valid_event_type(name: &str) -> bool {
     !name.is_empty()
@@ -450,9 +451,10 @@ pub fn validate_reports_kind_section(kind: &str, section: &str) -> std::result::
             "schema",
             "all",
         ],
+        "network" => &["summary", "targets", "all"],
         other => {
             return Err(format!(
-                "unknown report kind `{other}`; expected one of: logs, memory_file_cache, storage_reclaim, sessions, digest"
+                "unknown report kind `{other}`; expected one of: logs, memory_file_cache, storage_reclaim, sessions, digest, network"
             ));
         }
     };

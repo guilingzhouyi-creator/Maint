@@ -87,7 +87,10 @@ pub(super) const CMD_TZ_PROBE: CmdSpec = CmdSpec {
     name: "tz-probe",
     about: "Probe active proxy runtime and OS/toolchain/WSL timezone drift or conflicts",
     args: &[
-        ArgSpec::flag("deep", "Run active network egress probe across endpoints"),
+        ArgSpec::flag(
+            "deep",
+            "Run deep toolchain timezone probe including external CLI binaries",
+        ),
         ArgSpec::val("setup-dir", "SETUP_DIR", "Override setup directory path"),
     ],
     subcommands: &[],

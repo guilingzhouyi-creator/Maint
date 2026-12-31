@@ -53,6 +53,12 @@ enum Data {
         ai_requests: i64,
         audit_healthy_pct: Option<f64>,
     },
+    NetworkEnvelope {
+        total_samples: u64,
+        error_samples: u64,
+        cusum_drift_alerts: u64,
+        p95_ms: Option<f64>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -124,8 +130,25 @@ fn read_one(probe: Probe, main: &Path, out: &Path, telemetry: bool) -> Reading {
             PortOutcome::Unsupported(_) => Reading::Unsupported,
             PortOutcome::Err(_) => Reading::Unavailable,
         },
-        Probe::Digest | Probe::LogsHealth if !telemetry => Reading::Disabled,
+        Probe::Digest | Probe::LogsHealth | Probe::NetworkEnvelope if !telemetry => {
+            Reading::Disabled
+        }
         Probe::Digest => cached_digest(&OutPaths::new(out).telemetry_digest_latest_json()),
+        Probe::NetworkEnvelope => {
+            let env_path = maint_core::network_envelope::network_envelope_path(out);
+            if !env_path.is_file() {
+                Reading::Missing
+            } else {
+                let s =
+                    maint_core::network_envelope::summarize_network_probe_envelope(out, None, None);
+                Reading::Ok(Data::NetworkEnvelope {
+                    total_samples: s.total_samples,
+                    error_samples: s.error_samples,
+                    cusum_drift_alerts: s.cusum_drift_alerts,
+                    p95_ms: s.p95_ms,
+                })
+            }
+        }
         Probe::LogsHealth => {
             let cfg = maint_core::cached_logging_policy(main);
             let file = Path::new(&cfg.central_jsonl);

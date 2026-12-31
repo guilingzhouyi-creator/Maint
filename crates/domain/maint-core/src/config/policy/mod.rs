@@ -28,7 +28,9 @@ mod validate;
 pub use autogc_cfg::*;
 pub use companion_cfg::*;
 pub use domain_cfgs::*;
-pub use https_probe_cfg::{HttpsProbeCfg, HttpsProbeTarget, parse_https_probe_target};
+pub use https_probe_cfg::{
+    HttpsProbeCfg, HttpsProbeMode, HttpsProbeTarget, parse_https_probe_target,
+};
 pub use network_profile_cfg::*;
 pub use runtime_cfg::*;
 pub use task_catalog_cfg::*;
