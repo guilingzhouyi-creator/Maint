@@ -260,6 +260,18 @@ pub struct NetworkInterfaceSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_packets: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_packets: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_errors: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_errors: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_drops: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_drops: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_virtual: Option<bool>,
 }
 

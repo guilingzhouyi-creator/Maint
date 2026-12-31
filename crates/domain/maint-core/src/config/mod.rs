@@ -74,13 +74,14 @@ pub use policy::{
     DEFAULT_WORKSPACE_VOLUME_FREE_HEALTHY_GIB, DEFAULT_WSL_DEV_HEALTHY_GIB,
     DEFAULT_WSL_GUEST_HEALTHY_GIB, DEFAULT_WSL_PROXY_SCRIPT, DEFAULT_WSL_VHDX_HEALTHY_GIB,
     DaemonScheduleCfg, DeployPipelineCfg, DohDefaultsCfg, DohGuardPolicyCfg, HardwareGuardCfg,
-    HotReloadCfg, HttpClientPolicyCfg, HttpsProbeCfg, HttpsProbeTarget, InferenceGovCfg,
-    LedgerCategoryRuleSpec, LocaleTriplet, McpProfileCfg, MemoryBridgeCfg, MonitoredPluginSpec,
-    NetworkLogRotationCfg, NetworkProfileCfg, OrphanPruneRuleSpec, PeerNodeSpec, PluginProbeSpec,
-    Policy, ProcessIsolationCfg, RuntimeMonCfg, RuntimePoolsCfg, ScanZoneCfg,
-    ScheduledTaskTemplateSpec, SignatureAuditCfg, SupervisorPolicyCfg, SystemTuningCfg,
-    TaskEventTriggerSpec, TaskHealthPolicyCfg, TaskPathBinding, TasksCatalogCfg, ThresholdsCfg,
-    WorkspaceAliasCfg, WslCleanCfg, WslCleanRuleSpec, WslGovCfg, parse_https_probe_target,
+    HotReloadCfg, HttpClientPolicyCfg, HttpsProbeCfg, HttpsProbeMode, HttpsProbeTarget,
+    InferenceGovCfg, LedgerCategoryRuleSpec, LocaleTriplet, McpProfileCfg, MemoryBridgeCfg,
+    MonitoredPluginSpec, NetworkLogRotationCfg, NetworkProfileCfg, OrphanPruneRuleSpec,
+    PeerNodeSpec, PluginProbeSpec, Policy, ProcessIsolationCfg, RuntimeMonCfg, RuntimePoolsCfg,
+    ScanZoneCfg, ScheduledTaskTemplateSpec, SignatureAuditCfg, SupervisorPolicyCfg,
+    SystemTuningCfg, TaskEventTriggerSpec, TaskHealthPolicyCfg, TaskPathBinding, TasksCatalogCfg,
+    ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslCleanRuleSpec, WslGovCfg,
+    parse_https_probe_target,
 };
 pub use prefix_trie::PathPrefixTrie;
 pub use session_cfg::{

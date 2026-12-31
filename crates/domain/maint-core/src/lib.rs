@@ -53,6 +53,7 @@ pub mod logging;
 pub mod manual;
 pub mod math;
 pub mod net_url;
+pub mod network_envelope;
 pub mod network_stacks;
 pub mod open_bus;
 pub mod pal;

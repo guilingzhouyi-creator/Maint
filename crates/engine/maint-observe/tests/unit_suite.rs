@@ -2463,6 +2463,7 @@ mod telemetry_digest {
                 memory_file_cache: Default::default(),
                 audit_health: Default::default(),
                 ai_sessions: Default::default(),
+                network_health: Default::default(),
             },
             curves: vec![QuantitativeCurve {
                 id: "storage_reclaimed_daily".to_owned(),

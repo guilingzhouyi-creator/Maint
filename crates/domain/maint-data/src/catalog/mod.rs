@@ -157,6 +157,17 @@ pub const DATASET_CATALOG: &[DatasetContract] = &[
         owner_layer: "maint-bus",
     },
     DatasetContract {
+        id: "telemetry.network_envelope",
+        root_scope: DatasetRootScope::OutDir,
+        rel_dir: "analytics",
+        file_pattern: "network-envelope.jsonl",
+        format: DatasetFormat::JsonlRolling,
+        default_ttl_days: 14,
+        max_budget_mb: 16,
+        requires_redaction: true,
+        owner_layer: "maint-core",
+    },
+    DatasetContract {
         id: "telemetry.history_metrics",
         root_scope: DatasetRootScope::OutDir,
         rel_dir: "reports",

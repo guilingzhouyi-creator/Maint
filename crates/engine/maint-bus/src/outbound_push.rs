@@ -1,8 +1,6 @@
 //! Outbound telemetry push (CloudEvents v1.0.2 webhooks, OTLP/HTTP JSON v1, stream JSONL).
 
-use crate::outbound_dlq::{
-    append_push_dlq, post_with_bounded_retry, record_push_delivered, record_push_dropped,
-};
+use crate::outbound_dlq::{post_with_bounded_retry, record_push_outcome};
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::error::{MaintError, Result};
 use maint_core::store::RollingStore;
@@ -293,28 +291,15 @@ fn dispatch_cloud_event_and_sinks(
                     continue;
                 }
                 wh_att += 1;
-                match post_with_bounded_retry(
+                let res = post_with_bounded_retry(
                     wh.url.trim(),
                     &body,
                     "Content-Type: application/cloudevents+json; charset=utf-8\r\n",
                     wh.timeout_ms.clamp(1, 30_000) as i32,
                     &http_pol,
-                ) {
-                    Ok(_) => {
-                        wh_ok += 1;
-                        record_push_delivered();
-                    }
-                    Err(reason) => {
-                        record_push_dropped();
-                        append_push_dlq(
-                            out_dir,
-                            "webhook",
-                            wh.url.trim(),
-                            event_type,
-                            seq,
-                            &reason,
-                        );
-                    }
+                );
+                if record_push_outcome(out_dir, "webhook", wh.url.trim(), event_type, seq, &res) {
+                    wh_ok += 1;
                 }
             }
         }
@@ -336,21 +321,15 @@ fn dispatch_cloud_event_and_sinks(
                     ),
                     None => "Content-Type: application/json\r\n".to_owned(),
                 };
-                match post_with_bounded_retry(
+                let res = post_with_bounded_retry(
                     ep.url.trim(),
                     &otlp_body,
                     &otlp_hdr,
                     ep.timeout_ms.clamp(1, 30_000) as i32,
                     &http_pol,
-                ) {
-                    Ok(_) => {
-                        otlp_ok += 1;
-                        record_push_delivered();
-                    }
-                    Err(reason) => {
-                        record_push_dropped();
-                        append_push_dlq(out_dir, "otlp", ep.url.trim(), event_type, seq, &reason);
-                    }
+                );
+                if record_push_outcome(out_dir, "otlp", ep.url.trim(), event_type, seq, &res) {
+                    otlp_ok += 1;
                 }
             }
         }

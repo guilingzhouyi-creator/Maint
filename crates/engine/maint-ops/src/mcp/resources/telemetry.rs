@@ -297,6 +297,25 @@ pub(super) fn read_telemetry_resource(
                 });
             Ok(("application/schema+json".to_owned(), txt))
         }
+        "maint://telemetry/network" => {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct NetworkTelemetryResource {
+                ok: bool,
+                uri: &'static str,
+                network_health: maint_core::network_envelope::NetworkProbeEnvelopeSummary,
+            }
+            let summary =
+                maint_core::network_envelope::summarize_network_probe_envelope(out_dir, None, None);
+            json_compact(
+                "network",
+                &NetworkTelemetryResource {
+                    ok: true,
+                    uri: "maint://telemetry/network",
+                    network_health: summary,
+                },
+            )
+        }
         "maint://telemetry/endpoints" | "maint://telemetry/discovery" => {
             let (live_ep, live_pipe) = crate::agent_ops::read_live_telemetry_binding(out_dir);
             let text = if base_uri == "maint://telemetry/endpoints" {

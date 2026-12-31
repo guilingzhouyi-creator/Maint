@@ -24,10 +24,17 @@ pub enum Probe {
     Uptime,
     LogsHealth,
     Digest,
+    NetworkEnvelope,
 }
 
 impl Probe {
-    pub const ALL: [Self; 4] = [Self::Memory, Self::Uptime, Self::LogsHealth, Self::Digest];
+    pub const ALL: [Self; 5] = [
+        Self::Memory,
+        Self::Uptime,
+        Self::LogsHealth,
+        Self::Digest,
+        Self::NetworkEnvelope,
+    ];
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -36,6 +43,7 @@ impl Probe {
             Self::Uptime => "uptime",
             Self::LogsHealth => "logs_health",
             Self::Digest => "digest",
+            Self::NetworkEnvelope => "network_envelope",
         }
     }
 }
@@ -50,9 +58,10 @@ pub struct ProbeDescriptor {
 impl Probe {
     pub fn descriptor(self, telemetry: bool) -> Option<ProbeDescriptor> {
         let (unit, source) = match self {
-            Self::Digest | Self::LogsHealth if !telemetry => return None,
+            Self::Digest | Self::LogsHealth | Self::NetworkEnvelope if !telemetry => return None,
             Self::Digest => ("snapshot", "cache"),
             Self::LogsHealth => ("bytes", "metadata"),
+            Self::NetworkEnvelope => ("ms", "cache"),
             _ if !crate::platform_ports().host_telemetry.supports_probe(self) => return None,
             Self::Memory => ("bytes", "host"),
             Self::Uptime => ("seconds", "host"),

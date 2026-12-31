@@ -16,10 +16,13 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TcpSocketsSummary {
     total: usize,
     listen: usize,
     established: usize,
+    time_wait: usize,
+    close_wait: usize,
 }
 
 #[derive(Serialize)]
@@ -243,6 +246,8 @@ pub(in crate::audit) fn build_network_section(
             total: tcp_stats.total,
             listen: tcp_stats.listen,
             established: tcp_stats.established,
+            time_wait: tcp_stats.time_wait,
+            close_wait: tcp_stats.close_wait,
         },
         verify_ports: ports_rep,
         doh_configured: doh_cfg.is_some(),

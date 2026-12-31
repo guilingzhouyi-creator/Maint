@@ -298,6 +298,21 @@ pub fn tick_probes_and_telemetry(
             if let Some(sample) = target.log_sample() {
                 append_user_log_cfg(&st.tz_log, "INFO", &sample, rotate_bytes, keep_files);
             }
+            if let Some(raw_sample) = target.last_sample.as_ref() {
+                let _ = maint_core::network_envelope::append_network_probe_sample(
+                    &st.out_dir,
+                    maint_core::network_envelope::NetworkProbeSample {
+                        ts_utc: raw_sample.sampled_at_utc().to_owned(),
+                        target_id: target.id().to_owned(),
+                        probe_kind: "https".to_owned(),
+                        ok: raw_sample.error().is_none(),
+                        elapsed_ms: raw_sample.elapsed_ms() as f64,
+                        http_status: raw_sample.http_status(),
+                        error_code: raw_sample.error().map(str::to_owned),
+                        trace_id: None,
+                    },
+                );
+            }
             for transition in transitions.into_iter().flatten() {
                 let event = transition.event();
                 let level = transition.level();

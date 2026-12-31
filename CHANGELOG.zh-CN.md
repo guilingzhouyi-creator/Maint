@@ -8,6 +8,8 @@
 
 ### 新增
 
+- 新增统计型网络探针包络遥测（基于 `DdSketch` p50/p95/p99、`EwmaTracker` 抖动与 `CusumDetector` 变点告警），持久化于有界环形集 `analytics/network-envelope.jsonl`（`telemetry.network_envelope`），并通过 `maint_observe(action=collect, probes=["network_envelope"])`、`maint_telemetry(kind="network")`、`maint://telemetry/network`、第五摘要域 `networkHealth`、OTLP 延迟直方图（`maint.network.probe.latency`）及 OpenMetrics 网络/未消耗许可指标对外暴露。
+- 扩展 Win32 与 POSIX 网络探针：补齐 `FilterInterface` 去重、单网卡 MAC/虚拟标识/包/错包/丢包计数、`query_host_hardware_quick` 真实流量计数、TCP `time_wait`/`close_wait` 摘要、POSIX `current_tz_utc_bias_minutes`、`HttpsProbeMode`（`http_proxy`/`socks5`/`direct`）与结构化 `DohProbeSample` 延迟采样。
 - 新增 Git 仓库、主干、孤立历史和工作树缓存只读探测，支持分块推送、列式分页、内存压力回收和 Windows 数据卷预测。收紧自动清理范围与工作树移除检查。
 - 新增可选的 MCP 项目缓存只读探测，支持配置文件证据、扫描预算和分单元未写入时间。Windows 项目标记匹配改用索引。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)。
 - 项目缓存探测支持按事件复查、输入依赖、占用与共享文件保护、快照分页、差量、异步多根任务和列式结果。

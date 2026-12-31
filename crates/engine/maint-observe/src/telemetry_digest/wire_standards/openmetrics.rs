@@ -325,6 +325,89 @@ pub fn render_openmetrics_1_0_with_push_stats(
         let _ = writeln!(out, "{name}_total {val}");
     }
 
+    let nh = &d.domains.network_health;
+    if nh.total_samples > 0 {
+        if let Some(p50) = nh.p50_ms {
+            write_om_header(
+                &mut out,
+                "maint_network_probe_latency_p50_seconds",
+                "gauge",
+                Some("seconds"),
+                "Network probe median latency in seconds.",
+            );
+            let _ = writeln!(
+                out,
+                "maint_network_probe_latency_p50_seconds{{window=\"{wk}\"}} {:.6}",
+                p50 / 1000.0
+            );
+        }
+        if let Some(p95) = nh.p95_ms {
+            write_om_header(
+                &mut out,
+                "maint_network_probe_latency_p95_seconds",
+                "gauge",
+                Some("seconds"),
+                "Network probe p95 latency in seconds.",
+            );
+            let _ = writeln!(
+                out,
+                "maint_network_probe_latency_p95_seconds{{window=\"{wk}\"}} {:.6}",
+                p95 / 1000.0
+            );
+        }
+        if let Some(p99) = nh.p99_ms {
+            write_om_header(
+                &mut out,
+                "maint_network_probe_latency_p99_seconds",
+                "gauge",
+                Some("seconds"),
+                "Network probe p99 latency in seconds.",
+            );
+            let _ = writeln!(
+                out,
+                "maint_network_probe_latency_p99_seconds{{window=\"{wk}\"}} {:.6}",
+                p99 / 1000.0
+            );
+        }
+        write_om_header(
+            &mut out,
+            "maint_network_probe_errors",
+            "counter",
+            None,
+            "Total failed network probes in digest window.",
+        );
+        let _ = writeln!(
+            out,
+            "maint_network_probe_errors_total{{window=\"{wk}\"}} {}",
+            nh.error_samples
+        );
+        write_om_header(
+            &mut out,
+            "maint_network_probe_cusum_alerts",
+            "counter",
+            None,
+            "Total CUSUM latency drift alerts detected across network probe targets.",
+        );
+        let _ = writeln!(
+            out,
+            "maint_network_probe_cusum_alerts_total{{window=\"{wk}\"}} {}",
+            nh.cusum_drift_alerts
+        );
+    }
+
+    write_om_header(
+        &mut out,
+        "maint_governance_unconsumed_permits_dropped",
+        "counter",
+        None,
+        "Linear governance permits dropped without consumption.",
+    );
+    let _ = writeln!(
+        out,
+        "maint_governance_unconsumed_permits_dropped_total {}",
+        maint_governance_core::unconsumed_dropped_count()
+    );
+
     write_om_header(
         &mut out,
         "maint_telemetry_push_last_latency_seconds",

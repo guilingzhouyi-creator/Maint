@@ -272,6 +272,23 @@ pub struct DigestInsightItem {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DigestNetworkDomain {
+    pub total_samples: u64,
+    pub ok_samples: u64,
+    pub error_samples: u64,
+    pub timeout_samples: u64,
+    pub availability_pct: Option<f64>,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
+    pub cusum_drift_alerts: u64,
+    pub targets: Vec<maint_core::network_envelope::NetworkTargetEnvelope>,
+    #[serde(skip)]
+    pub raw_latency_samples: Vec<(f64, Option<String>)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DigestDomains {
     #[serde(rename = "storageReclaim")]
@@ -282,6 +299,8 @@ pub struct DigestDomains {
     pub audit_health: DigestAuditDomain,
     #[serde(rename = "aiSessions")]
     pub ai_sessions: DigestAiDomain,
+    #[serde(rename = "networkHealth", default)]
+    pub network_health: DigestNetworkDomain,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

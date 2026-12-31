@@ -535,9 +535,22 @@ pub fn winhttp_download_to_file(
     Ok((status_code, sha_hex))
 }
 
-/// Probe an RFC 8484 DoH template URL directly (`?dns=<base64url>`) for a specific domain.
+/// Structured RFC 8484 DoH probe sample preserving measured latency, HTTP status, and DNS RCODE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DohProbeSample {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub http_status: u32,
+    pub rcode: Option<u8>,
+}
+
+/// Probe an RFC 8484 DoH template URL directly (`?dns=<base64url>`) returning latency and DNS RCODE.
 #[must_use]
-pub fn test_doh_template_endpoint_for(template: &str, domain: &str, timeout_ms: i32) -> bool {
+pub fn probe_doh_template_endpoint_for(
+    template: &str,
+    domain: &str,
+    timeout_ms: i32,
+) -> DohProbeSample {
     let q_dom = if domain.trim().is_empty() {
         "example.com"
     } else {
@@ -546,6 +559,7 @@ pub fn test_doh_template_endpoint_for(template: &str, domain: &str, timeout_ms: 
     let q = build_dns_a_query(q_dom);
     let b64 = base64url_no_pad(&q);
     let url = format!("{}/?dns={b64}", template.trim_end_matches('/')).replace("/?dns=", "?dns=");
+    let started = std::time::Instant::now();
     let Ok(resp) = winhttp_request(
         "GET",
         &url,
@@ -553,13 +567,36 @@ pub fn test_doh_template_endpoint_for(template: &str, domain: &str, timeout_ms: 
         Some("Accept: application/dns-message\r\n"),
         timeout_ms,
     ) else {
-        return false;
+        return DohProbeSample {
+            ok: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            http_status: 0,
+            rcode: None,
+        };
     };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     if !(200..300).contains(&resp.status) || resp.body.len() < 12 {
-        return false;
+        return DohProbeSample {
+            ok: false,
+            elapsed_ms,
+            http_status: resp.status,
+            rcode: None,
+        };
     }
+    let rcode = Some(resp.body[3] & 0x0F);
     let ancount = u16::from_be_bytes([resp.body[6], resp.body[7]]);
-    ancount > 0
+    DohProbeSample {
+        ok: ancount > 0 && rcode == Some(0),
+        elapsed_ms,
+        http_status: resp.status,
+        rcode,
+    }
+}
+
+/// Probe an RFC 8484 DoH template URL directly (`?dns=<base64url>`) for a specific domain.
+#[must_use]
+pub fn test_doh_template_endpoint_for(template: &str, domain: &str, timeout_ms: i32) -> bool {
+    probe_doh_template_endpoint_for(template, domain, timeout_ms).ok
 }
 
 /// Notify WinINET (`INTERNET_OPTION_SETTINGS_CHANGED=39`, `INTERNET_OPTION_REFRESH=37`).

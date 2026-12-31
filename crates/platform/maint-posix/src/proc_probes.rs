@@ -290,18 +290,54 @@ pub fn compute_cpu_busy_pct_delta(prev: Option<(u64, u64)>, cur: (u64, u64)) -> 
     ((busy_delta as f64) * 100.0 / (total_delta as f64)).clamp(0.0, 100.0)
 }
 
+/// Parsed 16-column `/proc/net/dev` counters for a single interface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetDevCounters {
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_errors: u64,
+    pub rx_drops: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_errors: u64,
+    pub tx_drops: u64,
+}
+
 /// Linux exposes eight receive fields before the transmit fields in /proc/net/dev.
-fn net_dev_row(line: &str) -> Option<(&str, u64, u64)> {
-    const RX_FIELDS: usize = 8;
+fn net_dev_row_full(line: &str) -> Option<(&str, NetDevCounters)> {
     let (iface, stats) = line.rsplit_once(':')?;
     let name = iface.trim();
     if name.is_empty() {
         return None;
     }
     let mut fields = stats.split_ascii_whitespace();
-    let rx = fields.next()?.parse().ok()?;
-    let tx = fields.nth(RX_FIELDS - 1)?.parse().ok()?;
-    Some((name, rx, tx))
+    let rx_bytes = fields.next()?.parse().ok()?;
+    let rx_packets = fields.next()?.parse().ok()?;
+    let rx_errors = fields.next()?.parse().ok()?;
+    let rx_drops = fields.next()?.parse().ok()?;
+    // skip fifo, frame, compressed, multicast
+    let tx_bytes = fields.nth(4)?.parse().ok()?;
+    let tx_packets = fields.next()?.parse().ok()?;
+    let tx_errors = fields.next()?.parse().ok()?;
+    let tx_drops = fields.next()?.parse().ok()?;
+    Some((
+        name,
+        NetDevCounters {
+            rx_bytes,
+            rx_packets,
+            rx_errors,
+            rx_drops,
+            tx_bytes,
+            tx_packets,
+            tx_errors,
+            tx_drops,
+        },
+    ))
+}
+
+fn net_dev_row(line: &str) -> Option<(&str, u64, u64)> {
+    let (name, c) = net_dev_row_full(line)?;
+    Some((name, c.rx_bytes, c.tx_bytes))
 }
 
 fn net_dev_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -365,20 +401,31 @@ pub fn parse_proc_net_dev_entries(text: &str) -> Vec<(String, u64, u64)> {
 
 pub(crate) const DEFAULT_LOOPBACK: &str = "lo";
 
+/// Fold the entire table with full packet/error/drop counters, even when the visitor retains a subset.
+pub(crate) fn visit_net_dev_full(
+    text: &str,
+    loopback: &str,
+    mut visit: impl FnMut(&str, NetDevCounters),
+) -> (u64, u64) {
+    let mut totals = maint_core::NetworkTrafficCounters::default();
+    for (name, counters) in net_dev_lines(text).filter_map(net_dev_row_full) {
+        if name != loopback {
+            totals.add_interface(counters.rx_bytes, counters.tx_bytes);
+            visit(name, counters);
+        }
+    }
+    (totals.rx_bytes, totals.tx_bytes)
+}
+
 /// Fold the entire table, even when the visitor only retains a bounded subset.
 pub(crate) fn visit_net_dev(
     text: &str,
     loopback: &str,
     mut visit: impl FnMut(&str, u64, u64),
 ) -> (u64, u64) {
-    let mut totals = maint_core::NetworkTrafficCounters::default();
-    for (name, rx, tx) in net_dev_rows(text) {
-        if name != loopback {
-            totals.add_interface(rx, tx);
-            visit(name, rx, tx);
-        }
-    }
-    (totals.rx_bytes, totals.tx_bytes)
+    visit_net_dev_full(text, loopback, |name, c| {
+        visit(name, c.rx_bytes, c.tx_bytes);
+    })
 }
 
 /// Sum valid RX and TX counters across all interfaces except the default loopback.
@@ -387,58 +434,7 @@ pub fn parse_proc_net_dev(text: &str) -> (u64, u64) {
     visit_net_dev(text, DEFAULT_LOOPBACK, |_, _, _| {})
 }
 
-fn decode_proc_ip(hex_ip: &str, ipv6: bool) -> Option<String> {
-    if !ipv6 {
-        let raw = u32::from_str_radix(hex_ip, 16).ok()?;
-        let [a, b, c, d] = raw.to_le_bytes();
-        return Some(format!("{a}.{b}.{c}.{d}"));
-    }
-    if hex_ip.len() != 32 {
-        return None;
-    }
-    let mut octets = [0u8; 16];
-    for word_idx in 0..4 {
-        let start = word_idx * 8;
-        let word = u32::from_str_radix(&hex_ip[start..start + 8], 16).ok()?;
-        let le = word.to_le_bytes();
-        let out_off = word_idx * 4;
-        octets[out_off] = le[0];
-        octets[out_off + 1] = le[1];
-        octets[out_off + 2] = le[2];
-        octets[out_off + 3] = le[3];
-    }
-    Some(std::net::Ipv6Addr::from(octets).to_string())
-}
-
-/// Parse `/proc/net/tcp` or `/proc/net/tcp6` extracting listening (`st == 0A`) endpoints.
-#[must_use]
-pub fn parse_proc_net_tcp(text: &str, ipv6: bool) -> Vec<TcpListenerRow> {
-    let mut rows = Vec::new();
-    for line in text.lines().skip(1) {
-        let mut cols = line.split_whitespace();
-        let Some(endpoint) = cols.nth(1) else {
-            continue;
-        };
-        if cols.nth(1) != Some("0A") {
-            continue;
-        }
-        let Some((hex_ip, hex_port)) = endpoint.split_once(':') else {
-            continue;
-        };
-        let Ok(local_port) = u16::from_str_radix(hex_port, 16) else {
-            continue;
-        };
-        let Some(local_addr) = decode_proc_ip(hex_ip, ipv6) else {
-            continue;
-        };
-        rows.push(TcpListenerRow {
-            local_addr,
-            local_port,
-            pid: 0,
-        });
-    }
-    rows
-}
-
+mod net_tcp;
 mod physical;
+pub use net_tcp::parse_proc_net_tcp;
 pub use physical::{parse_physical_memory, parse_uptime_seconds};

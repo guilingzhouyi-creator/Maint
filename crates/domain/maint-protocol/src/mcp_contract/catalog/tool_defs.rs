@@ -144,8 +144,8 @@ pub(super) fn telemetry_input_schema(read_only_push: bool) -> Value {
             "type": "object",
             "required": ["kind"],
             "properties": {
-                "kind": { "type": "string", "enum": ["logs", "memory_file_cache", "storage_reclaim", "sessions", "digest"], "description": "Telemetry report category selector" },
-                "section": { "type": "string", "enum": ["summary", "agent", "trace", "categories", "daily", "recent", "insights", "kpis", "curves", "domains", "openmetrics", "otlp", "schema", "all", "tiers", "reclaim", "subagents", "search", "archives", "gateway", "health"], "default": "summary", "description": "Report subsection or format" },
+                "kind": { "type": "string", "enum": ["logs", "memory_file_cache", "storage_reclaim", "sessions", "digest", "network"], "description": "Telemetry report category selector" },
+                "section": { "type": "string", "enum": ["summary", "agent", "trace", "categories", "daily", "recent", "insights", "kpis", "curves", "domains", "openmetrics", "otlp", "schema", "all", "tiers", "reclaim", "subagents", "search", "archives", "gateway", "health", "targets"], "default": "summary", "description": "Report subsection or format" },
                 "domain": { "type": "string", "description": "Filter by logical domain" },
                 "level": { "type": "string", "enum": ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"], "description": "Filter logs by severity" },
                 "component": { "type": "string", "description": "Filter by emitting component" },
