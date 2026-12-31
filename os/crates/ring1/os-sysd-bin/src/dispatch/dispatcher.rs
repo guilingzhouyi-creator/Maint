@@ -21,7 +21,6 @@ pub use crate::dispatch::reply_fmt::{
     DEFAULT_BOOT_WORKSPACES, apply_pipe_stages_in_place, compute_op_plan_digest,
     diagnostic_reason_for_op, fail_reply, seal_error_table_reply, seal_notice_table_reply,
     seal_notice_table_reply_flagged, seal_t2_preview_reply, seal_typed_table_reply,
-    validate_operation_ir,
 };
 use crate::providers::ops_ext_mut::ExtendedMutHandler;
 use crate::providers::proc_provider::FocusSwitchHandler;
@@ -295,13 +294,42 @@ impl SysdRuntimeState {
         let route = self.handler_routes.resolve(req.domain_id, req.operation_id);
         typed_table.table.reset_with_title_bytes(b"");
         let opt_res: Result<Option<ServiceDispatchOutcome>, KernelErrorCode> = match route {
-            Some(0) => StorageMountHandler {
-                volumes: &mut self.volumes,
-                approvals: &self.approvals,
-                pending_blk_op: &mut self.storage.pending_op,
-                approved_rw_override: None,
+            Some(0) => {
+                let mut fsm_active = false;
+                if !is_preview {
+                    let digest = compute_op_plan_digest(req, wire_args);
+                    let pd = u64::from_le_bytes([
+                        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+                        digest[6], digest[7],
+                    ])
+                    .max(1);
+                    let keys = os_svc_bus::EffectKeyTriple {
+                        create_key: u64::from(req.req_seq.max(1)),
+                        instance_id: u64::from(peer.session_id.max(1)),
+                        effect_key: u64::from(req.operation_id),
+                    };
+                    self.mount_effect_fsm = os_svc_bus::EffectReceiptFsm::ZERO;
+                    if self.mount_effect_fsm.register(keys, pd).is_ok()
+                        && self.mount_effect_fsm.begin_commit().is_ok()
+                    {
+                        fsm_active = true;
+                    }
+                }
+                let res = StorageMountHandler {
+                    volumes: &mut self.volumes,
+                    approvals: &self.approvals,
+                    pending_blk_op: &mut self.storage.pending_op,
+                    approved_rw_override: None,
+                }
+                .handle(&hctx, &mut typed_table.table);
+                if fsm_active {
+                    let _ = match &res {
+                        Ok(Some(_)) => self.mount_effect_fsm.complete_applied(),
+                        _ => self.mount_effect_fsm.complete_failed(),
+                    };
+                }
+                res
             }
-            .handle(&hctx, &mut typed_table.table),
             Some(1) => WorkspaceActivateHandler {
                 manifests: workspaces,
                 state: self,
@@ -314,6 +342,7 @@ impl SysdRuntimeState {
             .handle(&hctx, &mut typed_table.table),
             Some(3) => StorageFsHandler {
                 storage: &mut self.storage,
+                volumes: &self.volumes,
             }
             .handle(&hctx, &mut typed_table.table),
             Some(4) => FocusSwitchHandler {

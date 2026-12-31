@@ -121,6 +121,20 @@ fn b(data: &[u8]) {
         "crates/boot/os-kernel/src/d.rs",
         "fn d() { let _ = console_bridge::register_client_portal(1, 0); }\n",
     );
+    tree.write(
+        "crates/ring2/os-console/src/e.rs",
+        r#"
+fn e(st: PipeStageSpec) {
+    let _ = parse_typed_command();
+    let _: ParsedConsoleCommand;
+    let _ = release_and_reap_by_owner(1, true);
+    if matches!(st, PipeStageSpec::FilterWhere { .. }) {
+        continue;
+    }
+    let _ = "approval-id|token|secret|password|data";
+}
+"#,
+    );
     let report = evaluate_os_compat_sunset(tree.path());
     assert!(!report.passed());
     assert_eq!(

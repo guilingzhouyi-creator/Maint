@@ -71,12 +71,17 @@ impl SysdRuntimeState {
                 let _ = self.forward_trace_v2_to_logd(w);
                 (local_seq, w)
             };
-        let drop_wm = (self.logd_forward_failures.min(u32::from(u8::MAX))) as u64;
+        let drop_wm = self
+            .logd_forward_failures
+            .saturating_add(self.trace_com1_drops)
+            .min(u32::from(u8::MAX)) as u64;
         let aux_w3 = (u64::from(now as u32))
             | (u64::from((origin_site >> 16) as u8) << 32)
             | (u64::from(origin_site as u16) << 40)
             | (drop_wm << 56);
-        let _ = os_user_rt::sys_proc_emit_telemetry(words[0], words[1], words[2], aux_w3);
+        if os_user_rt::sys_proc_emit_telemetry(words[0], words[1], words[2], aux_w3) != 0 {
+            self.trace_com1_drops = self.trace_com1_drops.saturating_add(1);
+        }
         seq
     }
 

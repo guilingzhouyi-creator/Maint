@@ -4,13 +4,13 @@
 use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply};
 use os_abi::constants::{
     ABI_DOM_RING1_OP_IR_V1, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_GOV,
-    IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_REQUEST, OP_CONSOLE_STATUS, OP_DEVMGR_PROBE,
-    OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT, OP_NS_WORKSPACE_ACTIVATE, OP_STORAGE_DISK_FORMAT,
-    OP_STORAGE_MOUNT, OP_STORAGE_SNAPSHOT, OP_STORAGE_UNMOUNT,
+    IDL_CONTRACT_REQUIRES_APPROVAL, OP_CONSOLE_STATUS, OP_DEVMGR_PROBE, OP_GOV_INSPECT,
+    OP_IDL_SCHEMA_INSPECT, OP_NS_WORKSPACE_ACTIVATE, OP_STORAGE_DISK_FORMAT, OP_STORAGE_MOUNT,
+    OP_STORAGE_SNAPSHOT, OP_STORAGE_UNMOUNT,
 };
 use os_abi::crypto::Sha256;
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlMessageHeader, IdlResultTable};
+use os_abi::idl::IdlResultTable;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm, ResourceKind};
 use os_abi::stream_abi::StreamOriginBadge;
 use os_svc_bus::{IdlSchemaRegistry, Plan9TypedPipeline, WorkspaceDepSpec, WorkspaceManifest};
@@ -149,19 +149,9 @@ pub fn compute_op_plan_digest(req: &ConsoleIpcRequest, wire_args: &[u8]) -> [u8;
     sha256_tagged(ABI_DOM_RING1_OP_IR_V1, &hdr, wire_args)
 }
 
-/// Unified 6-layer Ring 1 `Operation IR` pre-dispatch validation (L1..L5):
-/// decode bounds -> strict `IdlSchemaRegistry::validate_wire_call` (fingerprint, types, bounds,
-/// required/unknown/duplicate fields) -> capability/tier/rights/realm -> approval gate -> args quota.
-#[inline]
-pub fn validate_operation_ir<const CAP: usize>(
-    registry: &IdlSchemaRegistry<CAP>,
-    req: &ConsoleIpcRequest,
-    peer: AuthenticatedPeer,
-    is_preview: bool,
-) -> Result<(u8, usize, bool), KernelErrorCode> {
-    validate_operation_ir_ref(registry, req, &peer, is_preview)
-}
-
+/// Unified Ring 1 `Operation IR` pre-dispatch validation using zero-redundant-CRC payload reader:
+/// bounds -> `validate_authenticated_payload` (fingerprint, types, bounds, required/unknown/dup) ->
+/// capability/tier/rights/realm -> approval gate -> args quota.
 #[inline(never)]
 pub(crate) fn validate_operation_ir_ref<const CAP: usize>(
     registry: &IdlSchemaRegistry<CAP>,
@@ -173,22 +163,12 @@ pub(crate) fn validate_operation_ir_ref<const CAP: usize>(
     if req.domain_id == 0 || req.operation_id == 0 || wire_len > req.wire_args.len() {
         return Err(KernelErrorCode::InvalidField);
     }
-    let hdr = IdlMessageHeader {
-        magic: 0,
-        abi_version: 0,
-        flags: IDL_MSG_FLAG_REQUEST,
-        domain_id: req.domain_id,
-        payload_len: wire_len as u16,
-        operation_id: req.operation_id,
-        schema_fingerprint: req.schema_fingerprint,
-        handle_count: 0,
-        depth: 1,
-        reserved0: 0,
-        crc32c: 0,
-    }
-    .seal();
-    let contract =
-        registry.validate_wire_call(&hdr, req.wire_args.get(..wire_len).unwrap_or(&[]), &[])?;
+    let contract = registry.validate_authenticated_payload(
+        req.domain_id,
+        req.operation_id,
+        req.schema_fingerprint,
+        req.wire_args.get(..wire_len).unwrap_or(&[]),
+    )?;
     let Some(_realm) = ProcessRealm::from_u8(peer.caller_realm) else {
         return Err(KernelErrorCode::PermissionDenied);
     };

@@ -79,23 +79,11 @@ pub fn format_redacted_command_summary<const CAP: usize>(
         }
         if !in_pipe && tb.len() > 2 && tb[0] == b'-' && tb[1] == b'-' {
             let fname = &tb[2..];
-            let schema_secret = entry.is_some_and(|e| {
+            redact_next = entry.is_some_and(|e| {
                 catalog.entry_params(e).iter().any(|p| {
                     p.name_bytes() == fname && (p.param_flags & IDL_PARAM_SECRET_REDACT) != 0
                 })
             });
-            let mut name_secret = false;
-            crate::completion::schema_complete::for_each_pipe_choice(
-                "approval-id|token|secret|password|data",
-                |k| {
-                    if fname.eq_ignore_ascii_case(k.as_bytes()) {
-                        name_secret = true;
-                        return false;
-                    }
-                    true
-                },
-            );
-            redact_next = schema_secret || name_secret;
         }
         pos = copy_ascii_at(out, pos, tok);
     }

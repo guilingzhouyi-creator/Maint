@@ -60,8 +60,7 @@ pub(crate) fn check_jargon_secrets_and_color_isolation(
         if !src_dir.is_dir() {
             continue;
         }
-        let is_ring2_console =
-            pkg == "os-console" || pkg == "os-console-bin" || pkg == "os-desktop-bin";
+        let is_ring2_unprivileged = tier == "ring2" && pkg != "os-mcp-bridge";
         for file in collect_rs_files(&src_dir) {
             let Ok(raw) = fs::read_to_string(&file) else {
                 continue;
@@ -95,7 +94,7 @@ pub(crate) fn check_jargon_secrets_and_color_isolation(
                         });
                     }
                 }
-                if is_ring2_console {
+                if is_ring2_unprivileged {
                     for (pat, desc) in FORBIDDEN_IN_RING2_CONSOLE {
                         if code.contains(pat) {
                             out.push(GateViolation {
@@ -183,6 +182,9 @@ fn is_phase_prefixed_filename(name: &str) -> bool {
     }
     let mut i = 2usize;
     while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i].is_ascii_lowercase() {
         i += 1;
     }
     i < b.len() && b[i] == b'_'

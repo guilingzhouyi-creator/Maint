@@ -36,6 +36,12 @@ pub struct ThemeTokenRecord {
     pub fg_muted: u32,
 }
 
+/// Authoritative cool-slate desktop chrome RGB table (SSOT shared across `os-desktop-bin`
+/// and WCAG 2.2 AA verification; zero per-app hardcoded chrome tables).
+pub const DESKTOP_COOL_CHROME_RGB: [u32; 8] = [
+    0x18_1825, 0x30_334B, 0x22_2238, 0x45_475A, 0x60_6581, 0x89_B4FA, 0x33_364B, 0x62_6681,
+];
+
 /// Canonical 5-preset visual token table (`0` hardcoded RGB duplication across Ring 2 apps).
 pub const THEME_TOKENS: [ThemeTokenRecord; 5] = [
     // 0: SlateDark

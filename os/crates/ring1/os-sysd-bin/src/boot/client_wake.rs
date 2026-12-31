@@ -56,17 +56,30 @@ impl SysdRuntimeState {
                 req.schema_fingerprint,
                 req.wire_args.get(..wire_len).unwrap_or(&[]),
             );
-        if !is_cancel
-            && !is_preview
-            && (is_t2 || rw_modal)
-            && crate::dispatch::reply_fmt::validate_operation_ir_ref(
+        if !is_cancel && !is_preview && (is_t2 || rw_modal) {
+            if let Err(err) = crate::dispatch::reply_fmt::validate_operation_ir_ref(
                 &self.registry,
                 &req,
                 peer,
                 true,
-            )
-            .is_ok()
-        {
+            ) {
+                let ep = self.render_epoch;
+                let fresh =
+                    DataFreshness::from_u8(status.freshness).unwrap_or(DataFreshness::Unavailable);
+                let target = dyn_view.as_mut().unwrap_or(primary_portal);
+                target.with_regions(|r| {
+                    let _ = crate::dispatch::reply_fmt::fail_reply(
+                        r.ipc_reply,
+                        r.typed_table,
+                        &req,
+                        fresh,
+                        ep,
+                        err,
+                        "invalid IR",
+                    );
+                });
+                return;
+            }
             self.emit_ui_action_trace(caller_slot, peer.caller_pid, &req, 0);
             if !self.begin_t2_approval_modal(
                 primary_portal,
@@ -150,15 +163,20 @@ impl SysdRuntimeState {
         self.drain_runtime_blk_op();
         let flush_err = if core::mem::take(&mut self.storage.pending_flush_failed) {
             let e = self.storage.last_flush_err;
-            let _ = self.record_audit_critical_to_logd(
-                LogSeverity::Error,
-                DOMAIN_STORAGE,
-                e,
-                os_abi::constants::OP_STORAGE_UNMOUNT,
-                u64::from(peer.caller_pid),
-                u64::from(e),
-                now_tick,
-            );
+            if self
+                .record_audit_critical_to_logd(
+                    LogSeverity::Error,
+                    DOMAIN_STORAGE,
+                    e,
+                    os_abi::constants::OP_STORAGE_UNMOUNT,
+                    u64::from(peer.caller_pid),
+                    u64::from(e),
+                    now_tick,
+                )
+                .is_err()
+            {
+                self.audit_critical_failures = self.audit_critical_failures.saturating_add(1);
+            }
             e
         } else {
             0

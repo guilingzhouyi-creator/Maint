@@ -122,24 +122,36 @@ pub(crate) fn catalog_row_matches_pipe(
     true
 }
 
-/// Extract the strictest `LimitHead` row cap and whether `CountAgg` is requested in `stages`.
-#[must_use]
-pub(crate) fn pipe_limit_and_count(stages: &PipeStageList) -> (Option<usize>, bool) {
+/// Validate local built-in table stages strictly (`where`, `limit 1..=255`, `count`).
+/// Rejects unsupported stages (`sort`, `select`, `plumb`) and numeric ordering against text cols.
+pub(crate) fn validate_local_pipe_stages(
+    stages: &PipeStageList,
+) -> Result<(Option<usize>, bool), &'static str> {
+    // Compact single-pass check: reject unsupported stages (`sort`, `select`, `plumb`, `limit 0`)
+    // and numeric ordering against text cols with zero redundant codegen bloat.
     let mut limit: Option<usize> = None;
     let mut is_count = false;
     for st in stages.as_slice() {
         match st {
-            PipeStageSpec::LimitHead { max_rows } => {
+            PipeStageSpec::FilterWhere { cmp, val_u64, .. }
+                if val_u64.is_some()
+                    && matches!(
+                        cmp,
+                        PipeCmpOp::Lt | PipeCmpOp::Le | PipeCmpOp::Gt | PipeCmpOp::Ge
+                    ) =>
+            {
+                return Err("ERR: where type");
+            }
+            PipeStageSpec::FilterWhere { .. } | PipeStageSpec::FormatUnits { .. } => {}
+            PipeStageSpec::LimitHead { max_rows } if *max_rows > 0 => {
                 let m = usize::from(*max_rows);
                 limit = Some(limit.map_or(m, |cur| cur.min(m)));
             }
-            PipeStageSpec::CountAgg => {
-                is_count = true;
-            }
-            _ => {}
+            PipeStageSpec::CountAgg => is_count = true,
+            _ => return Err("ERR: stage"),
         }
     }
-    (limit, is_count)
+    Ok((limit, is_count))
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>

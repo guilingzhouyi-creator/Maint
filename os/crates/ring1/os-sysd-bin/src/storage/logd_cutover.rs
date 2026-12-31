@@ -150,13 +150,16 @@ impl SysdRuntimeState {
                         r.reply.results[3] as u32,
                     ];
                     let out_n = (r.reply.payload_len as usize).min(r.payload.len());
-                    if let Some(dst) = payload_out {
+                    let ret_n = if let Some(dst) = payload_out {
                         let copy_n = out_n.min(dst.len());
                         if copy_n > 0 {
                             let _ = write_bytes(dst, 0, &r.payload[..copy_n]);
                         }
-                    }
-                    res = Ok((r.reply.results, out_n));
+                        copy_n
+                    } else {
+                        out_n
+                    };
+                    res = Ok((r.reply.results, ret_n));
                 });
             }
         }

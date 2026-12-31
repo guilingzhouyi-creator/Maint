@@ -91,9 +91,9 @@ pub use swar_pixel::{
     dim_scanline_50pct_swar, fade_scanline_7stop_swar,
 };
 pub use tokens::{
-    THEME_TOKENS, ThemeTokenRecord, resolve_accessible_fg, resolve_accessible_fg_rgb,
-    theme_tokens_by_id, theme_tokens_by_preset, verify_token_isolation, wcag_contrast_ratio_x10,
-    wcag_relative_luminance_q12,
+    DESKTOP_COOL_CHROME_RGB, THEME_TOKENS, ThemeTokenRecord, resolve_accessible_fg,
+    resolve_accessible_fg_rgb, theme_tokens_by_id, theme_tokens_by_preset, verify_token_isolation,
+    wcag_contrast_ratio_x10, wcag_relative_luminance_q12,
 };
 pub use viewport::{viewport_pad_x, viewport_row_y_bounds};
 pub use wallpaper::{

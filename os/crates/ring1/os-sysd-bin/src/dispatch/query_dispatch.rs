@@ -18,6 +18,10 @@ impl SysdRuntimeState {
     #[inline(never)]
     pub(crate) fn sync_drv_registry_if_needed(&mut self) -> usize {
         let hw_n = usize::from(self.hw_device_count).min(self.hw_devices.len());
+        if !self.devmgrd_cutover.can_old_writer_commit() {
+            let _ = self.pull_devmgrd_projection();
+            return hw_n;
+        }
         if usize::from(self.drv_registry.count) != hw_n
             || self.drv_registry.last_epoch != self.hw_topology_epoch
         {

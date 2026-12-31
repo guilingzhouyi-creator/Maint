@@ -74,6 +74,55 @@ pub const COMPD_OP_HIT_TEST: u16 = 0x030C;
 pub const DEVMGRD_OP_SYNC_INVENTORY: u16 = 0x0401;
 pub const DEVMGRD_OP_RECORD_DRV_HEALTH: u16 = 0x0402;
 pub const DEVMGRD_OP_QUERY_DIGEST: u16 = 0x0403;
+pub const DEVMGRD_OP_BIND_DEVICE: u16 = 0x0404;
+pub const DEVMGRD_OP_QUARANTINE_DEVICE: u16 = 0x0405;
+pub const DEVMGRD_OP_QUERY_REGISTRY_TABLE: u16 = 0x0406;
+
+/// Packed 16-byte wire record for one `DEVMGRD.ELF` authoritative driver registry entry
+/// (`24 x 16 B = 384 B` inside Page 3 bulk payload).
+pub const DEVMGR_ENTRY_WIRE_BYTES: usize = 16;
+
+/// Encode one authoritative device binding record into `out[..16]`.
+pub fn encode_devmgr_entry_16(
+    device_uid: u32,
+    grant_epoch: u32,
+    cluster: u8,
+    mount_policy: u8,
+    isolation_tier: u8,
+    state: u8,
+    restart_count: u16,
+    flags: u16,
+    out: &mut [u8],
+) -> bool {
+    if out.len() < DEVMGR_ENTRY_WIRE_BYTES {
+        return false;
+    }
+    let _ = write_bytes(out, 0, &device_uid.to_le_bytes());
+    let _ = write_bytes(out, 4, &grant_epoch.to_le_bytes());
+    out[8] = cluster;
+    out[9] = mount_policy;
+    out[10] = isolation_tier;
+    out[11] = state;
+    let _ = write_bytes(out, 12, &restart_count.to_le_bytes());
+    let _ = write_bytes(out, 14, &flags.to_le_bytes());
+    true
+}
+
+/// Decode one authoritative 16-byte device binding record exported by `DEVMGRD.ELF`.
+#[must_use]
+pub fn decode_devmgr_entry_16(src: &[u8]) -> Option<(u32, u32, u8, u8, u8, u8, u16, u16)> {
+    let b = src.first_chunk::<DEVMGR_ENTRY_WIRE_BYTES>()?;
+    Some((
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        u16::from_le_bytes([b[12], b[13]]),
+        u16::from_le_bytes([b[14], b[15]]),
+    ))
+}
 
 /// Typed `FONTD.ELF` (`svc.font`) read-only A8 glyph & optical icon mask service opcodes.
 pub const FONTD_OP_BAKE_GLYPH_A8: u16 = 0x0501;

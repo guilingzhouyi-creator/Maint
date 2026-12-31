@@ -5,7 +5,7 @@
 //! - `CURRENT_OS_COMPAT_BUDGET`: all-zero ceiling across unregistered shims, retired protocols,
 //!   `#[deprecated]`, `#[serde(alias)]`, undocumented `#[allow(...)]`, active entries, and expired
 //!   entries.
-//! - `OS_PROTOCOL_SUNSET_SCHEDULE`: hard ban list of retired legacy contracts (`OS-SUNSET-001..009`)
+//! - `OS_PROTOCOL_SUNSET_SCHEDULE`: hard ban list of retired legacy contracts (`OS-SUNSET-001..013`)
 //!   that must never re-enter `os/` production sources.
 
 use std::fmt::Write as _;
@@ -216,6 +216,50 @@ pub const OS_PROTOCOL_SUNSET_SCHEDULE: &[OsProtocolSunsetRule] = &[
             max_line_gap: 1,
         },
         replacement: "Strict whitespace-delimited token matching via parse_bootmode_cfg_strict",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-010",
+        category: OsCompatCategory::WireProtocol,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("parse_typed_command"),
+        replacement: "parse_idl_command bounded-enum strongly typed parser",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-010B",
+        category: OsCompatCategory::WireProtocol,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("ParsedConsoleCommand"),
+        replacement: "ParsedIdlInvocation bounded-enum invocation",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-011",
+        category: OsCompatCategory::SessionLifecycle,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("release_and_reap_by_owner("),
+        replacement: "release_and_reap_by_owner_gen with explicit instance generation",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-012",
+        category: OsCompatCategory::WireProtocol,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: Some("os-console/src/"),
+        pattern: SunsetPatternKind::WindowPair {
+            first: "PipeStageSpec::FilterWhere",
+            second: "continue;",
+            max_line_gap: 2,
+        },
+        replacement: "Explicit Result fail-closed for unsupported local pipe stages",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-013",
+        category: OsCompatCategory::WireProtocol,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: Some("os-console/src/"),
+        pattern: SunsetPatternKind::SingleToken("approval-id|token|secret|password|data"),
+        replacement: "Schema-driven IDL_PARAM_SECRET_REDACT across all core_services*.rs",
     },
 ];
 

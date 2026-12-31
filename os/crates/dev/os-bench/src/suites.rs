@@ -36,7 +36,7 @@ use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeader};
 use os_abi::uri::CanonicalUri;
 use os_arch_x86_64::mm::{BuddyFrameAllocator, PerCpuFrameMagazine, PerCpuPcidCache};
 use os_arch_x86_64::{crc32c_gpr, sha256_rfc6962_node_accel};
-use os_console::parse::command::parse_typed_command;
+use os_console::parse::command::parse_idl_command;
 use os_svc_storage::pool::{BlockMediaProfileId, NativeStoragePool, StorageClass};
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, CapSpace, HotCapSlot, NO_CAP};
@@ -1474,7 +1474,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         },
     ));
 
-    // 16. Ring 2 console::parse_typed_command (CatalogProjectionView-backed typed parser)
+    // 16. Ring 2 console::parse_idl_command (keeps legacy baseline key for check-baseline continuity)
     let idl_reg_16 = os_svc_bus::IdlSchemaRegistry::<72>::with_builtins()
         .map_err(|e| format!("idl16: {e:?}"))?;
     let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<72>::new();
@@ -1485,6 +1485,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         u32::MAX,
         &mut cat_16,
     );
+    let mut wire_16 = [0u8; 128];
     out.push(measure_7_rounds(
         "ring2_console_parse_typed_command",
         100_000,
@@ -1492,11 +1493,12 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         |iters| {
             let (mut ok, mut err) = (0u64, 0u64);
             for _ in 0..iters {
-                if let Ok(cmd) = parse_typed_command(
+                if let Ok(cmd) = parse_idl_command(
                     black_box("storage.cache.plan --older-than 30d --limit 10GiB"),
                     &cat_16,
+                    &mut wire_16,
                 ) {
-                    black_box(cmd.operation_id);
+                    black_box(cmd.header.operation_id);
                     ok += 1;
                 } else {
                     err += 1;

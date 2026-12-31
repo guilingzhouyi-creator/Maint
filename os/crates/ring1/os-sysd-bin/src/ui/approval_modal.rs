@@ -55,7 +55,11 @@ impl SysdRuntimeState {
             &domain_id.to_le_bytes(),
             &operation_id.to_le_bytes(),
         );
-        let args_sha = sha256_tagged(ABI_DOM_RING1_ARGS_V2, wire_args, &[]);
+        let args_sha = if domain_id == DOMAIN_STORAGE && operation_id == OP_STORAGE_MOUNT {
+            crate::boot::services::mount_args_plan_sha256(wire_args)
+        } else {
+            sha256_tagged(ABI_DOM_RING1_ARGS_V2, wire_args, &[])
+        };
         let profile_sha = sha256_tagged(
             ABI_DOM_RING1_PROFILE_V2,
             &policy_epoch.to_le_bytes(),

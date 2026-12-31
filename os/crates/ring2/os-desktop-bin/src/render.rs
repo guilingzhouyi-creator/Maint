@@ -6,9 +6,9 @@ use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_gfx_raster::{
-    AssetOutputKey, LocalVisualAssetPool, OpticalIconKind, THEME_TOKENS, WallpaperVariant,
-    ascii_glyph_8x16_ref, blend_argb32_row_solid_swar, blend_argb32_scalar, theme_tokens_by_id,
-    wcag_contrast_ratio_x10,
+    AssetOutputKey, DESKTOP_COOL_CHROME_RGB, LocalVisualAssetPool, OpticalIconKind, THEME_TOKENS,
+    WallpaperVariant, ascii_glyph_8x16_ref, blend_argb32_row_solid_swar, blend_argb32_scalar,
+    theme_tokens_by_id, wcag_contrast_ratio_x10,
 };
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
 use os_user_rt::mem::StaticBssSlot;
@@ -32,10 +32,6 @@ pub(crate) const PX_CAP_BORDER: usize = 7;
 pub(crate) const PX_FG: usize = 8;
 pub(crate) const PX_NO_BORDER: u8 = 0xFF;
 
-const COOL_CHROME_RGB: [u32; 8] = [
-    0x18_1825, 0x30_334B, 0x22_2238, 0x45_475A, 0x60_6581, 0x89_B4FA, 0x33_364B, 0x62_6681,
-];
-
 // Compile-time WCAG 2.2 AA (`>= 4.5:1`) proof across all built-in desktop chrome surfaces & presets.
 const _: () = {
     let mut i = 0usize;
@@ -44,9 +40,9 @@ const _: () = {
         assert!(wcag_contrast_ratio_x10(t.fg_primary, t.surface0) >= 45);
         assert!(wcag_contrast_ratio_x10(t.fg_primary, t.surface2) >= 45);
         assert!(wcag_contrast_ratio_x10(t.fg_primary, t.surface3) >= 45);
-        assert!(wcag_contrast_ratio_x10(t.fg_primary, COOL_CHROME_RGB[1]) >= 45);
-        assert!(wcag_contrast_ratio_x10(t.fg_primary, COOL_CHROME_RGB[3]) >= 45);
-        assert!(wcag_contrast_ratio_x10(t.fg_primary, COOL_CHROME_RGB[6]) >= 45);
+        assert!(wcag_contrast_ratio_x10(t.fg_primary, DESKTOP_COOL_CHROME_RGB[1]) >= 45);
+        assert!(wcag_contrast_ratio_x10(t.fg_primary, DESKTOP_COOL_CHROME_RGB[3]) >= 45);
+        assert!(wcag_contrast_ratio_x10(t.fg_primary, DESKTOP_COOL_CHROME_RGB[6]) >= 45);
         i += 1;
     }
 };
@@ -276,7 +272,7 @@ fn build_desktop_px(tid: u16, is_hc: bool, pf: u16) -> DesktopPx {
         tok.border_blur,
     ];
     let src = if is_cool {
-        &COOL_CHROME_RGB
+        &DESKTOP_COOL_CHROME_RGB
     } else {
         &theme_rgb
     };

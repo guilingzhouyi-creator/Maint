@@ -32,7 +32,9 @@ jobs:
         shard:
           - core-abi-tcb
           - ring1-services
-          - ring2-console
+          - ring2-console-a
+          - ring2-console-b
+          - gfx-raster-and-daemons
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -68,8 +70,39 @@ jobs:
             ring1-services)
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-compositor -p os-svc-procmgr -p os-svc-devmgr -p os-user-procmgr --all-targets
               ;;
-            ring2-console)
-              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-console --all-targets
+            ring2-console-a)
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-console \
+                --test appearance_help_and_ui_components_contracts \
+                --test chart_truth_and_kv_layout_contracts \
+                --test console_and_bus_contracts \
+                --test console_preview_approval_cancel_contracts \
+                --test cursor_damage_scrollback_band_contracts \
+                --test display_scrollbar_and_lease_contracts \
+                --test five_state_completion_contracts \
+                --test flicker_and_compact_table_contracts \
+                --test history_archive_fold_and_compact_contracts \
+                --test interactive_console_contracts
+              ;;
+            ring2-console-b)
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-console \
+                --test interactive_console_loop_contracts \
+                --test jobs_audit_trail_contracts \
+                --test local_pipeline_and_preview_contracts \
+                --test native_bus_e2e \
+                --test param_normalization_and_help_contracts \
+                --test projection_p0_contracts \
+                --test schema_completion_and_pointer_contracts \
+                --test seamless_statusbar_3zone_contracts \
+                --test session_exit_and_idl_visibility_contracts \
+                --test units_formatting_and_pipe_contracts \
+                --test viewport_layout_and_statusbar_contracts
+              ;;
+            gfx-raster-and-daemons)
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-gfx-raster \
+                --test swar_pixel_contracts \
+                --test tokens_rounded_input_contracts \
+                --test wcag_contrast_and_widgets_contracts
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-devmgrd-bin -p os-fontd-bin --tests
               ;;
             *)
               echo "Unknown Miri shard: $MIRI_SHARD" >&2

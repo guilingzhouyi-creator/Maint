@@ -177,14 +177,21 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
     assert_eq!(reply.status, KernelErrorCode::StalePolicyEpoch.as_u16());
     assert_eq!(state.volumes.active_mount_count(), 0);
 
-    // 5. Independent Ring 1 approval consumed at policy_epoch=3 allows exact RW commit at gen=8.
+    // 5. Independent Ring 1 approval bound to exact canonical mount args allows `/work` and
+    //    rejects tampered `/other` even with the same permit ID and policy_epoch.
+    let (pre_args, pre_len) = encode_mount_args(10, "/work", "rw", Some(8), None);
+    let mut sha = os_abi::crypto::Sha256::new();
+    sha.update(os_abi::constants::ABI_DOM_RING1_ARGS_V2);
+    sha.update(&pre_args[..usize::from(pre_len)]);
+    sha.update(&[]);
+    let exact_args_sha = sha.finalize();
     let staged = state.approvals.stage_t2_plan(StageApprovalSpec {
         peer,
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_MOUNT,
         policy_epoch: 3,
         bound_uri_sha256: [0x11; 32],
-        bound_args_sha256: [0x22; 32],
+        bound_args_sha256: exact_args_sha,
         bound_profile_sha256: [0x33; 32],
         hw_nonce: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         now_tick: 105,
@@ -212,6 +219,19 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
             .verify_and_consume(&resp, DOMAIN_STORAGE, OP_STORAGE_MOUNT, 3, 106)
             .is_ok()
     );
+    let (bad_args, bad_len) =
+        encode_mount_args(10, "/other", "rw", Some(8), Some(intent.approval_id));
+    let bad_req = ConsoleIpcRequest {
+        req_seq: 5,
+        domain_id: DOMAIN_STORAGE,
+        operation_id: OP_STORAGE_MOUNT,
+        schema_fingerprint: fp,
+        wire_len: bad_len,
+        wire_args: bad_args,
+        ..ConsoleIpcRequest::empty()
+    };
+    assert!(!state.dispatch_request(&bad_req, peer, telem, 106, &[], &mut typed, &mut reply));
+    assert_eq!(state.volumes.active_mount_count(), 0);
     let (rw_args, rw_len) = encode_mount_args(10, "/work", "rw", Some(8), Some(intent.approval_id));
     let commit_req = ConsoleIpcRequest {
         req_seq: 6,
@@ -223,6 +243,10 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
         ..ConsoleIpcRequest::empty()
     };
     assert!(state.dispatch_request(&commit_req, peer, telem, 107, &[], &mut typed, &mut reply));
+    assert_eq!(
+        state.mount_effect_fsm.state,
+        os_svc_bus::EffectReceiptState::Applied
+    );
     assert_eq!(state.volumes.active_mount_count(), 1);
     assert!(
         typed

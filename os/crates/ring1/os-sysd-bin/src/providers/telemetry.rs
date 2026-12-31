@@ -17,8 +17,7 @@ use os_svc_bus::{QueryContext, QueryProviderPort};
 use crate::SysdRuntimeState;
 
 pub use crate::boot::route_registry::{
-    CORE_CATALOG_ROUTES, CORE_STORAGE_QUERY_ROUTES, CORE_TELEMETRY_ROUTES, IdlCatalogQueryProvider,
-    register_core_query_routes,
+    CORE_ROUTE_BINDINGS, IdlCatalogQueryProvider, register_core_query_routes,
 };
 
 pub(crate) const BOOT_INFRA_BYTES: u64 = ((KERN_BOOT_PT_POOL_PAGES

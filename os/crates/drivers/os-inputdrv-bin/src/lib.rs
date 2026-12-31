@@ -36,9 +36,9 @@ use os_abi::pointer_abi::PointerEvent;
 use os_abi::ports::{DRIVER_HOST_KIND_INPUT, DriverHealthDigest, DriverHostPort, DriverHostState};
 use os_arch_x86_64::CheckedMmioWindow;
 use os_drv_input::{
-    DecodedInputEvent, VIRTIO_INPUT_DMA_BYTES, VirtioInputBarLayout, VirtioInputDecoder,
-    VirtioInputModernTransport, XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder,
-    XhciHidMouseDecoder,
+    DecodedInputEvent, HighHzPointerPoller, VIRTIO_INPUT_DMA_BYTES, VirtioInputBarLayout,
+    VirtioInputDecoder, VirtioInputModernTransport, XHCI_HID_MAX_EVENTS_PER_REPORT,
+    XhciHidKeyboardDecoder, XhciHidMouseDecoder,
 };
 use os_user_rt::{sys_clock_read, sys_exit_console, sys_wait_notify};
 
@@ -277,9 +277,13 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
     let mut virtio = VirtioInputDecoder::default();
     let mut hid_kbd = XhciHidKeyboardDecoder::new();
     let mut hid_mouse = XhciHidMouseDecoder::default();
+    let mut ptr_poller = HighHzPointerPoller::new_1000hz();
     let mut processed = 0u64;
     let mut kbd_batch = [KeyEvent::empty(); XHCI_HID_MAX_EVENTS_PER_REPORT];
     let mut hw_batch: [Option<DecodedInputEvent>; 8] = [None; 8];
+    let mut ptr_raw_batch = [[0u8; 4]; 8];
+    let mut ptr_raw_n = 0usize;
+    let mut ptr_out_batch = [PointerEvent::empty(); 8];
 
     let _ = sys_wait_notify(0);
     loop {
@@ -337,8 +341,19 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                         }
                     }
                     INPUTDRV_TRANSPORT_XHCI_HID_MOUSE => {
-                        if let Some(p) = hid_mouse.decode_report(&bytes[..4], focus_gen) {
-                            push_pointer_event(&shm, &p);
+                        ptr_raw_batch[ptr_raw_n].copy_from_slice(&bytes[..4]);
+                        ptr_raw_n += 1;
+                        if ptr_raw_n == ptr_raw_batch.len() {
+                            let out_n = ptr_poller.ingest_xhci_burst(
+                                &mut hid_mouse,
+                                &ptr_raw_batch[..ptr_raw_n],
+                                focus_gen,
+                                &mut ptr_out_batch,
+                            );
+                            for p in &ptr_out_batch[..out_n] {
+                                push_pointer_event(&shm, p);
+                            }
+                            ptr_raw_n = 0;
                         }
                     }
                     _ => {}
@@ -353,6 +368,18 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                 MmioWidth::U32,
                 u64::from(tail),
             );
+        }
+        if ptr_raw_n > 0 {
+            let out_n = ptr_poller.ingest_xhci_burst(
+                &mut hid_mouse,
+                &ptr_raw_batch[..ptr_raw_n],
+                focus_gen,
+                &mut ptr_out_batch,
+            );
+            for p in &ptr_out_batch[..out_n] {
+                push_pointer_event(&shm, p);
+            }
+            ptr_raw_n = 0;
         }
 
         if any_work {

@@ -205,12 +205,20 @@ impl<const N: usize> DriverClusterRegistry<N> {
             } else if cluster == DriverClassCluster::StorageBlock
                 && (rt.blk_grant_epoch > 0 || disks_online > 0)
             {
-                (DeviceLifecycleState::Online, rt.blk_grant_epoch.max(1))
+                (
+                    DeviceLifecycleState::Online,
+                    rt.blk_grant_epoch
+                        .max(1)
+                        .max(prev.map_or(0, |p| p.grant_epoch)),
+                )
             } else if cluster == DriverClassCluster::InputHid
                 && (rt.input_transport_flags & os_abi::constants::INPUT_TRANSPORT_FLAG_VIRTIO_KBD)
                     != 0
             {
-                (DeviceLifecycleState::Online, 1)
+                (
+                    DeviceLifecycleState::Online,
+                    prev.map_or(1, |p| p.grant_epoch.max(1)),
+                )
             } else if prev.is_some_and(|p| p.grant_epoch > 0) {
                 (
                     DeviceLifecycleState::Online,

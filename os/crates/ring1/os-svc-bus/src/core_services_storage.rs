@@ -2,15 +2,15 @@
 //! to keep every module `<= 450` lines (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use os_abi::constants::{
-    DOMAIN_NS, DOMAIN_STORAGE, IDL_EFFECT_DESTRUCTIVE, IDL_EFFECT_MUTATE_PERSISTENT,
-    IDL_EFFECT_WRITE_EPHEMERAL, IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED, IDL_PARAM_SECRET_REDACT,
-    IDL_VALUE_HINTS_POOL_BYTES, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE,
-    KERN_CAP_RIGHT_WRITE, OP_NS_STAT, OP_NS_WORKSPACE_ACTIVATE, OP_STORAGE_CACHE_PLAN,
-    OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_FORMAT, OP_STORAGE_DISK_LIST,
-    OP_STORAGE_DISK_PARTITIONS, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST, OP_STORAGE_MOUNT,
-    OP_STORAGE_POOL_INSPECT, OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_SNAPSHOT,
-    OP_STORAGE_STAT, OP_STORAGE_UNMOUNT, OP_STORAGE_WRITE_NEW_VERSION, SVC_TIER_T1_REVERSIBLE,
-    SVC_TIER_T2_ELEVATED,
+    DOMAIN_NS, DOMAIN_STORAGE, IDL_CONTRACT_NO_GUI_RECOMMEND, IDL_EFFECT_DESTRUCTIVE,
+    IDL_EFFECT_MUTATE_PERSISTENT, IDL_EFFECT_WRITE_EPHEMERAL, IDL_PARAM_HAS_BOUNDS,
+    IDL_PARAM_REQUIRED, IDL_PARAM_SECRET_REDACT, IDL_VALUE_HINTS_POOL_BYTES,
+    KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_WRITE, OP_NS_STAT,
+    OP_NS_WORKSPACE_ACTIVATE, OP_STORAGE_CACHE_PLAN, OP_STORAGE_COLLECTION_CREATE,
+    OP_STORAGE_DELETE, OP_STORAGE_DISK_FORMAT, OP_STORAGE_DISK_LIST, OP_STORAGE_DISK_PARTITIONS,
+    OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST, OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT,
+    OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT, OP_STORAGE_UNMOUNT,
+    OP_STORAGE_WRITE_NEW_VERSION, SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::idl::{IdlParamSpec, IdlPrimitiveType as T};
 use os_abi::native_bus::NativeOpKind;
@@ -187,7 +187,7 @@ const fn t1_storage(
         op_kind: NativeOpKind::Execute,
         required_tier: SVC_TIER_T1_REVERSIBLE,
         effect_bits: IDL_EFFECT_MUTATE_PERSISTENT as u8,
-        contract_flags: F_T1,
+        contract_flags: F_T1 | IDL_CONTRACT_NO_GUI_RECOMMEND,
         required_rights: required_rights as u16,
         params,
         value_hints,
@@ -234,7 +234,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             OP_STORAGE_DISK_LIST,
             NativeOpKind::Read,
             &[],
-        ),
+        )
+        .no_gui_recommend(),
         ro(
             "disk.partitions",
             "GPT/MBR partition table",
@@ -243,7 +244,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             NativeOpKind::Read,
             P_DEV_OPT,
         )
-        .with_hints("\x01\x1FDevice ID"),
+        .with_hints("\x01\x1FDevice ID")
+        .no_gui_recommend(),
         ro(
             "storage.list",
             "List storage collections",
@@ -254,7 +256,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
         )
         .with_hints(
             "\x01\x1FParent collection ID\x02\x1FCursor\x03\x1FLimit\x04\x1FPurpose\x05true|false\x1FSelf\x06\x1FEpoch",
-        ),
+        )
+        .no_gui_recommend(),
         ro(
             "storage.stat",
             "Entry metadata & bytes",
@@ -263,7 +266,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             NativeOpKind::Read,
             P_STOR_STAT,
         )
-        .with_hints("\x01\x1FID\x02true|false\x1FTree"),
+        .with_hints("\x01\x1FID\x02true|false\x1FTree")
+        .no_gui_recommend(),
         ro(
             "storage.object.read",
             "Read verified CoW object",
@@ -272,7 +276,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             NativeOpKind::Read,
             P_STOR_READ,
         )
-        .with_hints("\x01\x1FID"),
+        .with_hints("\x01\x1FID")
+        .no_gui_recommend(),
         t1_storage(
             "storage.object.write",
             "Write CoW object version",
@@ -313,7 +318,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             NativeOpKind::Preview,
             P_CACHE_PLAN,
         )
-        .with_hints("\x017d|30d|90d\x1FAge\x0264MiB|256MiB|1GiB\x1FBudget"),
+        .with_hints("\x017d|30d|90d\x1FAge\x0264MiB|256MiB|1GiB\x1FBudget")
+        .no_gui_recommend(),
         OpDef {
             name: "storage.disk.format",
             summary: "Format block device (T2 destructive approval)",
@@ -322,7 +328,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             op_kind: NativeOpKind::Execute,
             required_tier: SVC_TIER_T2_ELEVATED,
             effect_bits: (IDL_EFFECT_MUTATE_PERSISTENT | IDL_EFFECT_DESTRUCTIVE) as u8,
-            contract_flags: F_T2,
+            contract_flags: F_T2 | IDL_CONTRACT_NO_GUI_RECOMMEND,
             required_rights: (KERN_CAP_RIGHT_WRITE | KERN_CAP_RIGHT_CONFIGURE) as u16,
             params: P_DISK_FMT,
             value_hints: "\x01\x1FDevice ID\x02\x1FT2 token",
@@ -335,7 +341,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             NativeOpKind::Read,
             P_GROWTH,
         )
-        .with_hints("\x011h|24h|7d|30d\x1FWindow"),
+        .with_hints("\x011h|24h|7d|30d\x1FWindow")
+        .no_gui_recommend(),
         t1_storage(
             "storage.mount",
             "Mount volume in namespace",
@@ -360,7 +367,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             NativeOpKind::Read,
             P_DEV_OPT,
         )
-        .with_hints("\x01\x1FDevice ID"),
+        .with_hints("\x01\x1FDevice ID")
+        .no_gui_recommend(),
         t1_storage(
             "storage.unmount",
             "Unmount namespace target",

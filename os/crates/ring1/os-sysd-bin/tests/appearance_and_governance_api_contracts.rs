@@ -361,7 +361,10 @@ fn settings_appearance_ux_cursor_reversibility_line_height_validation_and_c2_can
     assert!(ok);
     assert_eq!(kv(&sess_tbl, "act_insts"), Some(&IdlCell::U64(1)));
     assert_eq!(kv(&sess_tbl, "act_leases"), Some(&IdlCell::U64(1)));
-    assert_eq!(state.activation.release_and_reap_by_owner(9, true), 1);
+    assert_eq!(
+        state.activation.release_and_reap_by_owner_gen(9, 0, true),
+        1
+    );
 
     state.storage.growth_ledger.record_io(
         u32::from(DOMAIN_STORAGE),

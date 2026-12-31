@@ -189,8 +189,16 @@ impl SysdRuntimeState {
                 self.storage.sync_online_blk0(cap_4k, dg[1], dg[0]);
             }
             if self.volumes.find_volume_by_id(1).is_none() {
-                let _ = self.volumes.register_volume(1, 1, "blk0", false, false);
-                let _ = self.volumes.bind_volume_device(1, 1);
+                let ro = !self.storage.catalog_state.allows_mutation();
+                let vg = (st[2] as u32).max(1);
+                if let Err(e) = self
+                    .volumes
+                    .register_volume(1, vg, "blk0", ro, false)
+                    .and_then(|_| self.volumes.bind_volume_device(1, 1))
+                {
+                    self.storage.record_flush_result(Err(e));
+                    return;
+                }
             }
         }
         if let Some(loaded) = self.read_storaged_settings() {
@@ -294,18 +302,20 @@ impl SysdRuntimeState {
                     let mut tmp = [0u8; INLINE_OBJ_MAX_BYTES];
                     if let Some(src) = self.storage.obj_cache_data[idx].get(..len) {
                         let _ = os_abi::codec::write_bytes(&mut tmp, 0, src);
-                        let _ = self.storaged_persist_object(
+                        let res = self.storaged_persist_object(
                             USER_OBJECT_ID_BASE | (entry_id & 0xFFFF_FFFF),
                             &tmp[..len],
                         );
+                        self.storage.record_flush_result(res);
                     }
                 }
             }
             PendingBlkOp::PersistSnapshot(snap_id) => {
-                let _ = self.storaged_persist_object(
+                let res = self.storaged_persist_object(
                     SNAPSHOT_OBJECT_ID_BASE | u64::from(snap_id),
                     &snap_id.to_le_bytes(),
                 );
+                self.storage.record_flush_result(res);
             }
         }
     }

@@ -9,9 +9,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlOpContract, IdlParamSpec, IdlPrimitiveType};
 use os_abi::native_bus::{ObjectId, ObjectVersion};
 use os_abi::operation_abi::CatalogEntryState;
-use os_console::parse::command::{
-    ConsoleParseErrorKind, parse_typed_command, scan_forbidden_chars,
-};
+use os_console::parse::command::{ConsoleParseErrorKind, parse_idl_command, scan_forbidden_chars};
 use os_svc_storage::contract::{StoragePurposeCap, StoragePurposeId};
 use os_svc_storage::pool::{
     BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
@@ -262,12 +260,13 @@ fn kani_console_shell_metachar_and_dup_flag_zero_dispatch() {
             .is_ok()
     );
 
-    let meta = parse_typed_command("g.p |", &view);
+    let mut wire = [0u8; 64];
+    let meta = parse_idl_command("g.p |", &view, &mut wire);
     assert!(meta.is_err());
     if let Err(e) = meta {
         assert_eq!(e.kind, ConsoleParseErrorKind::ShellMetacharForbidden);
     }
-    let dup = parse_typed_command("a.b --d 1 --d 2", &view);
+    let dup = parse_idl_command("a.b --d 1 --d 2", &view, &mut wire);
     assert!(dup.is_err());
     if let Err(e) = dup {
         assert_eq!(e.kind, ConsoleParseErrorKind::DuplicateFlag);

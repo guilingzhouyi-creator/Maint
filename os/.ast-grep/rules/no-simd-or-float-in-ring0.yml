@@ -6,7 +6,8 @@ note: "Bare-metal Ring 0/Ring 1 code runs without kernel FPU/SSE/AVX context sav
 files:
   - "crates/kernel/os-abi/src/**/*.rs"
   - "crates/kernel/os-tcb/src/**/*.rs"
-  - "crates/ring1/os-ring1-services/src/**/*.rs"
+  - "crates/ring1/os-svc-*/src/**/*.rs"
+  - "crates/ring1/os-*-bin/src/**/*.rs"
 rule:
   any:
     - kind: primitive_type

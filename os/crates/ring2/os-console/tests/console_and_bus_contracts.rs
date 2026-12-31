@@ -7,10 +7,11 @@ use os_abi::constants::{
     SVC_TIER_T0_READ_ONLY,
 };
 use os_abi::error::KernelErrorCode;
+use os_abi::idl::{IdlFieldValue, IdlWireReader};
 use os_abi::native_bus::NativeOpKind;
 use os_console::parse::command::{
     ConsoleHistory, ConsoleParseErrorKind, complete_idl_prefix, escape_control_chars,
-    parse_typed_command,
+    parse_idl_command,
 };
 use os_svc_bus::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
@@ -27,18 +28,34 @@ fn full_catalog() -> CatalogProjectionView {
 #[test]
 fn typed_console_grammar_completion_redaction_and_dag() {
     let cat_view = full_catalog();
-    // 1. Finite typed grammar parses duration + IEC byte sizes cleanly.
-    let parsed = parse_typed_command(
+    let mut wire = [0u8; 128];
+    // 1. Finite typed grammar parses duration + IEC byte sizes cleanly into IDL wire format.
+    let parsed = parse_idl_command(
         "storage.cache.plan --older-than 30d --limit 10GiB",
         &cat_view,
+        &mut wire,
     );
     assert!(parsed.is_ok());
     if let Ok(cmd) = parsed {
-        assert_eq!(cmd.domain_id, DOMAIN_STORAGE);
-        assert_eq!(cmd.operation_id, OP_STORAGE_CACHE_PLAN);
+        assert_eq!(cmd.header.domain_id, DOMAIN_STORAGE);
+        assert_eq!(cmd.header.operation_id, OP_STORAGE_CACHE_PLAN);
         assert_eq!(cmd.op_kind, NativeOpKind::Preview);
-        assert_eq!(cmd.older_than_secs, Some(2_592_000));
-        assert_eq!(cmd.limit_bytes, Some(10_737_418_240));
+        let rd_res = IdlWireReader::new(&cmd.header, &wire[..cmd.payload_len], &[]);
+        assert!(rd_res.is_ok());
+        if let Ok(mut rd) = rd_res {
+            let f1 = rd.next_field().ok().flatten();
+            let f2 = rd.next_field().ok().flatten();
+            assert_eq!(f1.map(|f| f.field_id), Some(1));
+            assert_eq!(f2.map(|f| f.field_id), Some(2));
+            assert_eq!(
+                f1.map(|f| f.value),
+                Some(IdlFieldValue::DurationSecs(2_592_000))
+            );
+            assert_eq!(
+                f2.map(|f| f.value),
+                Some(IdlFieldValue::ByteSize(10_737_418_240))
+            );
+        }
     }
 
     // 2. Shell metacharacters and control chars rejected locally with exact spans (zero dispatch).
@@ -49,7 +66,7 @@ fn typed_console_grammar_completion_redaction_and_dag() {
         "storage.cache.plan > out.txt",
         "storage.cache.plan `id`",
     ] {
-        let err = parse_typed_command(bad, &cat_view);
+        let err = parse_idl_command(bad, &cat_view, &mut wire);
         assert!(
             matches!(
                 err,
@@ -58,7 +75,7 @@ fn typed_console_grammar_completion_redaction_and_dag() {
             "must reject shell syntax in {bad:?}"
         );
     }
-    let ctrl_err = parse_typed_command("storage.cache.plan\x1b[31m", &cat_view);
+    let ctrl_err = parse_idl_command("storage.cache.plan\x1b[31m", &cat_view, &mut wire);
     assert!(matches!(
         ctrl_err,
         Err(e) if e.kind == ConsoleParseErrorKind::ControlCharForbidden
@@ -170,14 +187,19 @@ fn typed_console_grammar_completion_redaction_and_dag() {
 #[test]
 fn console_duplicate_flag_oversized_line_and_history_context_reset() {
     let cat_view = full_catalog();
-    let dup = parse_typed_command("storage.cache.plan --limit 1GiB --limit 2GiB", &cat_view);
+    let mut wire = [0u8; 128];
+    let dup = parse_idl_command(
+        "storage.cache.plan --limit 1GiB --limit 2GiB",
+        &cat_view,
+        &mut wire,
+    );
     assert_eq!(
         dup.err().map(|e| e.kind),
         Some(ConsoleParseErrorKind::DuplicateFlag)
     );
     let long_line = format!("storage.cache.plan {}", "a".repeat(260));
     assert_eq!(
-        parse_typed_command(&long_line, &cat_view)
+        parse_idl_command(&long_line, &cat_view, &mut wire)
             .err()
             .map(|e| e.kind),
         Some(ConsoleParseErrorKind::LineTooLong)
@@ -216,7 +238,7 @@ fn dod_hot_cold_soa_sizes_eytzinger_lookup_and_bitsets() {
         ("ns.mounts.stat", DOMAIN_NS, OP_NS_STAT),
         ("storage.cache.plan", DOMAIN_STORAGE, OP_STORAGE_CACHE_PLAN),
         (
-            "storage.disk.format",
+            "storage.disk.format --device-id 1",
             DOMAIN_STORAGE,
             OP_STORAGE_DISK_FORMAT,
         ),
@@ -231,11 +253,12 @@ fn dod_hot_cold_soa_sizes_eytzinger_lookup_and_bitsets() {
             OP_STORAGE_POOL_INSPECT,
         ),
     ] {
-        let parsed = parse_typed_command(verb, &cat_view);
+        let mut wire = [0u8; 128];
+        let parsed = parse_idl_command(verb, &cat_view, &mut wire);
         assert!(parsed.is_ok(), "failed to parse {verb}");
         if let Ok(cmd) = parsed {
-            assert_eq!(cmd.domain_id, dom);
-            assert_eq!(cmd.operation_id, op);
+            assert_eq!(cmd.header.domain_id, dom);
+            assert_eq!(cmd.header.operation_id, op);
         }
     }
 

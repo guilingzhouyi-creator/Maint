@@ -62,7 +62,10 @@ pub const IDL_CONTRACT_DEV_DIAG_ONLY: u16 = 1 << 8;
 pub const IDL_CONTRACT_WINDOWED_CONSOLE_ONLY: u16 = 1 << 9;
 /// Operation is eligible for asynchronous deferrable T2 approval queueing (non-focus-stealing).
 pub const IDL_CONTRACT_ASYNC_APPROVAL_ELIGIBLE: u16 = 1 << 10;
-pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x07FF;
+/// Product visibility gate: excluded from Ring 2 GUI recommendations (`Ctrl+K` palette) while
+/// remaining authorized for explicit typed CLI commands, SDK, and service calls.
+pub const IDL_CONTRACT_NO_GUI_RECOMMEND: u16 = 1 << 11;
+pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x0FFF;
 
 /// IDL parameter constraint flags (`IdlParamSpec::param_flags`).
 pub const IDL_PARAM_REQUIRED: u8 = 1 << 0;
