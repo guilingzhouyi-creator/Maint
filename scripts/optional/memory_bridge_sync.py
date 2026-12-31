@@ -315,6 +315,36 @@ def build_memory_record(dm_db, row: dict, detail: dict) -> dict | None:
     }
 
 
+def _notify_gateway_enqueue(db_path: str, memory_id: int, text: str) -> bool:
+    try:
+        import httpx
+        from dev_memory.config import SERVER_URL  # type: ignore
+        r = httpx.post(
+            f"{SERVER_URL}/embed/enqueue",
+            json={"db_path": db_path, "memory_id": memory_id, "text": text},
+            timeout=1.0,
+            trust_env=False,
+        )
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def _notify_gateway_scan(project_root: str) -> bool:
+    try:
+        import httpx
+        from dev_memory.config import SERVER_URL  # type: ignore
+        r = httpx.post(
+            f"{SERVER_URL}/consolidate/scan",
+            json={"project_root": project_root, "force": False, "auto_policy": "safe"},
+            timeout=2.0,
+            trust_env=False,
+        )
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
 def run_sync(
     dm_db,
     out_dir: Path,
@@ -324,6 +354,8 @@ def run_sync(
     max_insert: int = 40,
     all_repos: bool = False,
     wake_gpu: bool = False,
+    enqueue_gateway: bool = False,
+    post_scan: bool = False,
 ) -> dict:
     sess_dir = out_dir / "analytics" / "sessions"
     idx_path = sess_dir / "sessions-index.jsonl"
@@ -442,6 +474,14 @@ def run_sync(
                 deduplicated += 1
             else:
                 inserted += 1
+                if enqueue_gateway and vec is None and res.get("id"):
+                    doc_txt = dm_db.format_memory_for_embedding(
+                        it["kind"], it["title"], it["content"], it["file_paths"], it["symbols"], it["tags"]
+                    )
+                    _notify_gateway_enqueue(it["dbPath"], int(res["id"]), doc_txt)
+        if post_scan and inserted > 0:
+            for proj_root in {it["projectRoot"] for it in selected if not (it.get("insertResult") or {}).get("deduplicated")}:
+                _notify_gateway_scan(proj_root)
 
     rep = {
         "schema": 1,
@@ -511,6 +551,8 @@ def main() -> int:
     ap.add_argument("--max-insert", type=int, default=40)
     ap.add_argument("--all-repos", action="store_true")
     ap.add_argument("--wake-gpu", action="store_true")
+    ap.add_argument("--enqueue-gateway", action="store_true")
+    ap.add_argument("--post-scan", action="store_true")
     ap.add_argument("--policy-json", default="")
     args = ap.parse_args()
 
@@ -537,6 +579,8 @@ def main() -> int:
         max_insert=args.max_insert,
         all_repos=args.all_repos,
         wake_gpu=args.wake_gpu,
+        enqueue_gateway=args.enqueue_gateway,
+        post_scan=args.post_scan,
     )
     print(json.dumps({
         "ok": True,
