@@ -307,7 +307,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
 
         self.dma.write_bytes(q.page_off + DESC_OFF, &d0)?;
         self.dma.write_bytes(q.page_off + DESC_OFF + 16, &d1)?;
-        let slot = usize::from(q.avail_idx % q.q_size);
+        let slot = usize::from(q.avail_idx & (q.q_size - 1));
         self.dma
             .write_bytes(q.page_off + AVAIL_OFF + 4 + slot * 2, &0u16.to_le_bytes())?;
         q.avail_idx = q.avail_idx.wrapping_add(1);
@@ -344,7 +344,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         d0[0..8].copy_from_slice(&(base_iova + REQ_BUF_OFF as u64).to_le_bytes());
         d0[8..12].copy_from_slice(&(req.len() as u32).to_le_bytes());
         self.dma.write_bytes(q.page_off + DESC_OFF, &d0)?;
-        let slot = usize::from(q.avail_idx % q.q_size);
+        let slot = usize::from(q.avail_idx & (q.q_size - 1));
         self.dma
             .write_bytes(q.page_off + AVAIL_OFF + 4 + slot * 2, &0u16.to_le_bytes())?;
         q.avail_idx = q.avail_idx.wrapping_add(1);
@@ -581,10 +581,12 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         Ok(())
     }
 
-    /// Upload (`is_update = true`) or move (`is_update = false`) the hardware cursor on `cursorq #1`.
-    pub fn set_cursor(
+    /// Upload (`is_update = true`) or move (`is_update = false`) the hardware cursor on `cursorq #1`,
+    /// or hide it (`visible = false`, `resource_id = 0`) while a Tier 7 TCB modal is active.
+    pub fn set_cursor_visible(
         &mut self,
         is_update: bool,
+        visible: bool,
         x: u16,
         y: u16,
         hot_x: u16,
@@ -593,7 +595,8 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         if !self.cursor_ready {
             return Err(KernelErrorCode::InvalidRequest);
         }
-        if is_update {
+        let res_id = if visible { CURSOR_RES_ID } else { 0 };
+        if is_update && visible {
             let dim = VIRTIO_GPU_CURSOR_DIM_PX;
             let mut tx = [0u8; 56];
             Self::write_ctrl_hdr(&mut tx, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
@@ -608,7 +611,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         let mut req = [0u8; 56];
         Self::write_ctrl_hdr(
             &mut req,
-            if is_update {
+            if is_update || !visible {
                 VIRTIO_GPU_CMD_UPDATE_CURSOR
             } else {
                 VIRTIO_GPU_CMD_MOVE_CURSOR
@@ -616,10 +619,22 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         );
         req[28..32].copy_from_slice(&u32::from(x).to_le_bytes());
         req[32..36].copy_from_slice(&u32::from(y).to_le_bytes());
-        req[40..44].copy_from_slice(&CURSOR_RES_ID.to_le_bytes());
+        req[40..44].copy_from_slice(&res_id.to_le_bytes());
         req[44..48].copy_from_slice(&u32::from(hot_x).to_le_bytes());
         req[48..52].copy_from_slice(&u32::from(hot_y).to_le_bytes());
         self.submit_cursor_sync(&req)
+    }
+
+    /// Upload (`is_update = true`) or move (`is_update = false`) the hardware cursor on `cursorq #1`.
+    pub fn set_cursor(
+        &mut self,
+        is_update: bool,
+        x: u16,
+        y: u16,
+        hot_x: u16,
+        hot_y: u16,
+    ) -> Result<(), KernelErrorCode> {
+        self.set_cursor_visible(is_update, true, x, y, hot_x, hot_y)
     }
 
     #[must_use]

@@ -67,6 +67,8 @@ pub const GPUDRV_HW_FLAG_HW_CURSOR: u32 = 1 << 1;
 
 /// Per-command flag inside `GpuCommandDesc::flags` requesting double-buffered ping-pong `SET_SCANOUT`.
 pub const GPUDRV_CMD_FLAG_FULL_FLIP: u8 = 1 << 0;
+/// Per-command flag on `UPDATE_CURSOR` requesting hardware cursor plane hide (`resource_id = 0`, Tier 7 modal).
+pub const GPUDRV_CMD_FLAG_HIDE_CURSOR: u8 = 1 << 1;
 
 /// Portal header field byte offsets inside the 4 KiB `GpuDrvPortal` page.
 pub const GPUPORTAL_OFF_MAGIC: usize = 0;

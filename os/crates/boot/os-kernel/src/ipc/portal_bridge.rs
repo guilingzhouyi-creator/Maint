@@ -185,7 +185,8 @@ pub fn handle_surface_commit(
         return u64::MAX;
     }
     let slot = lease_sync_slot(portal_hhdm_va);
-    if slot.is_trusted_modal_active() && !is_gov {
+    let modal_active = slot.is_trusted_modal_active();
+    if modal_active && !is_gov {
         record_kernel_diag(
             portal_hhdm_va,
             os_abi::kernel_diag::DIAG_SITE_SURFACE_MODAL_DROP,
@@ -228,6 +229,7 @@ pub fn handle_surface_commit(
         caller_pid,
         caller_gen,
         cnt_and_flags,
+        modal_active || ov != 0,
     )
 }
 

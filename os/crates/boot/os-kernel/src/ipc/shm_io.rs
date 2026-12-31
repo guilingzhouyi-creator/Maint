@@ -112,6 +112,7 @@ pub fn blit_dirty_batch_from_shm(
     caller_pid: u16,
     caller_gen: u32,
     requested_count: u64,
+    modal_active: bool,
 ) -> u64 {
     let (batch_va, src_va, src_len_u32) = if trusted_overlay_va != 0 {
         (
@@ -247,7 +248,11 @@ pub fn blit_dirty_batch_from_shm(
     }
     if used_shadow || (!stage_only && atomic_present) {
         if !err && !stage_only {
-            let _ = crate::ipc::shadow_scanout::present_shadow_dirty_to_fb(fb, atomic_present);
+            let _ = crate::ipc::shadow_scanout::present_shadow_dirty_to_fb(
+                fb,
+                atomic_present,
+                modal_active || trusted_overlay_va != 0,
+            );
         }
     } else if err || total_px > 0 {
         flush_wc_write_buffers();

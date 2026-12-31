@@ -43,7 +43,7 @@ pub fn pump_input_events() -> u64 {
     st.pending_click_xy = 0;
     // SAFETY: `key_base_va` and `desk_base_va` are validated HHDM portal bases owned by Ring 0.
     let (pushed, hotkey_hit, seen_transports) =
-        unsafe { pump_all_inputs(st, key_base_va, desk_base_va, hk_mask) };
+        unsafe { pump_all_inputs(st, key_base_va, desk_base_va, hk_mask, modal_active) };
     st.stats.input_transport_flags |= seen_transports;
     st.stats.input_events_total = st.stats.input_events_total.wrapping_add(pushed as u32);
     let click_xy = core::mem::take(&mut st.pending_click_xy);

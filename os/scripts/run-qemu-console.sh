@@ -161,7 +161,17 @@ if [[ "${MODE}" == "gui" ]]; then
     fi
     GUI_SERIAL_LOG="${GUI_SERIAL_LOG:-/tmp/nativeos-gui-serial.log}"
     GUI_TELEM_LOG="${GUI_TELEM_LOG:-/tmp/nativeos-gui-telem.log}"
-    echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}, gpu=${GUI_GPU_DEVICE}: sys.governance CR3#1 + ui.desktop/ui.console.sys CR3#2 + drv.block/drv.input/drv.gpu) in QEMU (${DISPLAY_OPT})..."
+    QEMU_ACCEL_ARGS=(-cpu max)
+    ACCEL_LABEL="tcg"
+    if [[ "${GUI_ACCEL:-auto}" != "tcg" ]]; then
+        if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            QEMU_ACCEL_ARGS=(-enable-kvm -cpu host)
+            ACCEL_LABEL="kvm"
+        else
+            echo "[NativeOS] NOTE: /dev/kvm not rw for $(id -un); using TCG (10-30x slower). Enable KVM with: sudo usermod -aG kvm $(id -un)"
+        fi
+    fi
+    echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}, accel=${ACCEL_LABEL}, gpu=${GUI_GPU_DEVICE}: sys.governance CR3#1 + ui.desktop/ui.console.sys CR3#2 + drv.block/drv.input/drv.gpu) in QEMU (${DISPLAY_OPT})..."
     echo "[NativeOS] Persistent COM1 serial log: ${GUI_SERIAL_LOG}"
     echo "[NativeOS] Dedicated COM2 AI-Agent telemetry stream: ${GUI_TELEM_LOG}"
     echo "[NativeOS] Live audit: python3 os/scripts/trace_replay.py ${GUI_TELEM_LOG} --follow --ndjson"
@@ -169,17 +179,19 @@ if [[ "${MODE}" == "gui" ]]; then
     echo "[NativeOS] Desktop shortcut: Win+X or Alt+X (or click [GateOS]) -> Terminal [I] | Exit Desktop [E] | Shut Down [U]"
     exec qemu-system-x86_64 \
         -machine q35 \
-        -cpu max \
+        "${QEMU_ACCEL_ARGS[@]}" \
         -m 256M \
         -vga none \
         -device "${QEMU_GPU_ARG}" \
         -display "${DISPLAY_OPT}" \
+        -boot strict=on \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
-        -drive format=raw,file="fat:rw:${ESP_DIR}" \
+        -drive if=none,id=esp0,format=raw,file="fat:rw:${ESP_DIR}" \
+        -device ide-hd,drive=esp0,bus=ide.0,bootindex=1 \
         "${QEMU_DISK_ARGS[@]}" \
         "${QEMU_INPUT_ARGS[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-        -chardev "stdio,id=ser0,logfile=${GUI_SERIAL_LOG},logappend=off" \
+        -chardev "file,id=ser0,path=${GUI_SERIAL_LOG},logappend=off" \
         -serial chardev:ser0 \
         -chardev "file,id=ser1,path=${GUI_TELEM_LOG},logappend=off" \
         -serial chardev:ser1 \
@@ -653,6 +665,18 @@ try:
             f"FAIL: Mode 15 global cursor did not track at (1210,420) while Terminal focused: "
             f"cnt={cnt2} bbox=({x2},{y2}..{x2b},{y2b})"
         )
+
+    # B2. Verify Tier 6 SystemCursorPlane draws ON TOP of focused Terminal interior (Tier 1 < Tier 6) with 0 ghosts!
+    p_term_over, cnt_ov, (xo, yo, xob, yob) = wait_cursor(p_term, 500, 300, 460, 260, 560, 360, "term_over")
+    if cnt_ov < 60 or max(abs((xo + 1) - 500), abs((yo + 1) - 300)) > 1:
+        raise SystemExit(
+            f"FAIL: Mode 15 Tier 6 cursor occluded by Terminal window at (500,300): "
+            f"cnt={cnt_ov} bbox=({xo},{yo}..{xob},{yob})"
+        )
+    p_term_m2, _, _ = wait_cursor(p_term, 1210, 420, 1156, 0, W, 680, "term_m2_back")
+    ghost_term, _ = diff_bbox(p_term, p_term_m2, 460, 260, 560, 360)
+    if ghost_term != 0:
+        raise SystemExit(f"FAIL: Mode 15 left {ghost_term} Tier 6 cursor ghost pixels over Terminal interior")
 
     # C. Click [GateOS] badge (565, 702) -> COMPD_OP_HIT_TEST routes focus & opens Tier 5 SystemPopup over Terminal.
     send_click(565, 702, hold=0.25, post=0.55)
@@ -1133,8 +1157,243 @@ if [[ "${MODE}" == "mode15" ]]; then
     exit 0
 fi
 
+run_mode17() {
+    # Mode 17: M10-B1 EnterDesktop Lifecycle & Anti-Freeze Regression on virtio-vga 1920x1080 14-ELF
+    #   (Desktop -> Exit Desktop [E] -> display.info -> session.enter-desktop -> click [GateOS] -> Terminal -> exit -> T2 Halt)
+    local ESP_M17="/tmp/nativeos-esp-ci-m17"
+    local DISK_M17="/tmp/nativeos-ci-m17-disk.img"
+    local LOG_M17="/tmp/nativeos-ci-m17.log"
+    local TELEM_M17="/tmp/nativeos-ci-m17-telem.log"
+    local QMP_M17="/tmp/nativeos-ci-m17.qmp"
+    local SER_M17="/tmp/nativeos-ci-m17.ser"
+    local PPM_DIR_M17="/tmp/nativeos-ci-m17-ppms"
+    rm -rf "${DISK_M17}" "${LOG_M17}" "${TELEM_M17}" "${QMP_M17}" "${SER_M17}" "${PPM_DIR_M17}"
+    mkdir -p "${PPM_DIR_M17}"
+    truncate -s 16M "${DISK_M17}"
+    stage_esp "${ESP_M17}" "DESKTOP" "yes" "1920x1080" "yes"
+
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M17}" "${DISK_M17}" "${QMP_M17}" "${SER_M17}" "${LOG_M17}" "${TELEM_M17}" "${PPM_DIR_M17}" <<'PY'
+import json, os, socket, subprocess, sys, time
+script_dir, ovmf, esp, disk, qmp_sock, ser_sock, log_p, telem_p, ppm_dir = sys.argv[1:10]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+W, H = 1920, 1080
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-vga", "none",
+    "-device", f"virtio-vga,xres={W},yres={H},edid=on,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-display", "none",
+    "-boot", "strict=on",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"if=none,id=esp0,format=raw,file=fat:rw:{esp}",
+    "-device", "ide-hd,drive=esp0,bus=ide.0,bootindex=1",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-tablet-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-qmp", f"unix:{qmp_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-serial", f"file:{telem_p}",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(qmp_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp.connect(qmp_sock)
+    qmp.settimeout(3.0)
+    qmp_f = qmp.makefile("rwb", buffering=0)
+    _greeting = qmp_f.readline()
+
+    def qmp_call(execute, arguments=None):
+        req = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        qmp_f.write((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            line = qmp_f.readline()
+            if not line:
+                raise SystemExit(f"FAIL: Mode 17 QMP closed during {execute}")
+            msg = json.loads(line.decode("utf-8", errors="replace"))
+            if "return" in msg or "error" in msg:
+                if "error" in msg:
+                    raise SystemExit(f"FAIL: Mode 17 QMP error on {execute}: {msg['error']}")
+                return msg["return"]
+
+    qmp_call("qmp_capabilities")
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+    buf = bytearray()
+
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(marker, timeout=24.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.1)
+            if marker.encode() in buf:
+                return True
+        return False
+
+    def send_keys(qcodes, hold=100, wait=0.45):
+        qmp_call("send-key", {
+            "keys": [{"type": "qcode", "data": k} for k in qcodes],
+            "hold-time": hold,
+        })
+        drain(wait)
+
+    def send_click(px, py, hold=0.22, post=0.55):
+        ax = round(px * 32767 / (W - 1))
+        ay = round(py * 32767 / (H - 1))
+        qmp_call("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": ax}},
+            {"type": "abs", "data": {"axis": "y", "value": ay}},
+        ]})
+        drain(0.15)
+        qmp_call("input-send-event", {"events": [{"type": "btn", "data": {"down": True, "button": "left"}}]})
+        drain(hold)
+        qmp_call("input-send-event", {"events": [{"type": "btn", "data": {"down": False, "button": "left"}}]})
+        drain(post)
+
+    def screendump(name):
+        p = os.path.join(ppm_dir, f"{name}.ppm")
+        qmp_call("screendump", {"filename": p})
+        drain(0.35)
+        raw = open(p, "rb").read()
+        hdr = f"P6\n{W} {H}\n255\n".encode()
+        assert raw.startswith(hdr), f"Unexpected Mode 17 PPM header in {p}: {raw[:32]!r}"
+        return raw[len(hdr):]
+
+    def diff_box(a, b, x0, y0, x1, y1, step=2):
+        cnt = 0
+        for y in range(y0, y1, step):
+            row = y * W * 3
+            for x in range(x0, x1, step):
+                o = row + x * 3
+                if a[o:o+3] != b[o:o+3]:
+                    cnt += 1
+        return cnt
+
+    if not wait_for("OS_KERNEL_INTERACTIVE_READY", 24.0):
+        raise SystemExit("FAIL: Mode 17 timed out waiting for OS_KERNEL_INTERACTIVE_READY")
+    drain(1.0)
+    p_boot = screendump("boot_desk")
+    non_black = sum(1 for i in range(0, len(p_boot), 48) if p_boot[i] | p_boot[i+1] | p_boot[i+2])
+    for _ in range(12):
+        if non_black >= 30_000:
+            break
+        drain(0.45)
+        p_boot = screendump("boot_desk")
+        non_black = sum(1 for i in range(0, len(p_boot), 48) if p_boot[i] | p_boot[i+1] | p_boot[i+2])
+    if non_black < 30_000:
+        raise SystemExit(f"FAIL: Mode 17 boot desktop mostly black (samples={non_black})")
+
+    # 1. Exact reproduction of 2026-12-30 freeze: Exit Desktop [E] -> display.info -> session.enter-desktop!
+    send_keys(["meta_l", "x"], wait=0.45)
+    send_keys(["e"], wait=1.3)
+    ser.sendall(b"display.info\n")
+    drain(0.9)
+    p_cons = screendump("fs_console")
+    ser.sendall(b"session.enter-desktop\n")
+    drain(1.6)
+    p_reenter = screendump("reenter_desk")
+    reenter_diff = diff_box(p_cons, p_reenter, 0, 0, W, H, step=4)
+    for _ in range(10):
+        if reenter_diff >= 10_000:
+            break
+        drain(0.45)
+        p_reenter = screendump("reenter_desk")
+        reenter_diff = diff_box(p_cons, p_reenter, 0, 0, W, H, step=4)
+    if reenter_diff < 10_000:
+        raise SystemExit(f"FAIL: Mode 17 re-entered Desktop did not visibly repaint after session.enter-desktop (diff={reenter_diff})")
+
+    # 2. Click [GateOS] badge at 1920x1080 bottom-bar center (960, 1052) -> Tier 5 Quick Menu MUST open!
+    send_click(960, 1052, hold=0.22, post=0.65)
+    p_menu = screendump("reenter_menu")
+    menu_diff = diff_box(p_reenter, p_menu, 10, 760, 420, 1015, step=2)
+    for _ in range(8):
+        if menu_diff >= 400:
+            break
+        drain(0.35)
+        p_menu = screendump("reenter_menu")
+        menu_diff = diff_box(p_reenter, p_menu, 10, 760, 420, 1015, step=2)
+    if menu_diff < 400:
+        raise SystemExit(f"FAIL: Mode 17 clicking [GateOS] after EnterDesktop did not open Quick Menu (diff={menu_diff})")
+
+    # 3. Launch windowed Terminal via [I], run sys.status, exit cleanly, then Tier 7 T2 Halt.
+    send_keys(["i"], wait=1.1)
+    ser.sendall(b"sys.status\n")
+    drain(0.8)
+    p_term = screendump("reenter_term")
+    term_diff = diff_box(p_reenter, p_term, 260, 120, 1600, 880, step=4)
+    if term_diff < 5_000:
+        raise SystemExit(f"FAIL: Mode 17 Terminal did not open cleanly after EnterDesktop (diff={term_diff})")
+    ser.sendall(b"exit\n")
+    drain(1.2)
+    send_keys(["meta_l", "x"], wait=0.45)
+    send_keys(["u"], wait=0.6)
+    send_keys(["a"], wait=0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 12.0)
+    rc = proc.wait(timeout=12)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 17 ENTER-DESKTOP ANTI-FREEZE 1080P SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 17 expected exit 33, got {rc}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 17 encountered unhandled kernel trap or RESCUE_EVT")
+    if "failed to load Boot0001" in text:
+        raise SystemExit("FAIL: Mode 17 OVMF still hit Boot0001 timeout despite bootindex=1 + strict=on")
+
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 17 COM1 trace_replay anomalies: {report['anomalies']}")
+    telem_text = open(telem_p, "r", encoding="utf-8", errors="replace").read() if os.path.exists(telem_p) else ""
+    telem_report = trace_replay.analyze_log(telem_text)
+    if telem_report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 17 COM2 trace_replay anomalies: {telem_report['anomalies']}")
+    if not any(e["kind"] == "PointerClickHit" and ((e["code"] >> 8) & 0xFF) == 2 and e["arg1"] == 3 for e in telem_report["events"]):
+        raise SystemExit("FAIL: Mode 17 COM2 missing post-EnterDesktop PointerClickHit(GateOSBadge, MenuToggled)")
+    print(
+        f"[MODE 17 VERIFIED] EnterDesktop full lifecycle on virtio-vga 1920x1080 "
+        f"(reenter_diff={reenter_diff}, menu_diff={menu_diff}, term_diff={term_diff}, "
+        f"strict_boot=OK, com2_steps={len(telem_report['events'])}, anomalies=0, exit=33)!"
+    )
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M17}" --diagnose-hang --strict
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${TELEM_M17}" --diagnose-hang --strict
+    echo "[PASS] Mode 17 (EnterDesktop Anti-Freeze + Strict Boot + Tier 6 HW Cursor + Single-Path VirtIO-VGA exit=33)"
+}
+
 if [[ "${MODE}" == "mode16" ]]; then
     run_mode16
+    exit 0
+fi
+
+if [[ "${MODE}" == "mode17" ]]; then
+    run_mode17
     exit 0
 fi
 
@@ -2389,3 +2648,4 @@ echo "[PASS] Mode 13 (VirtIO-GPU 2D + VirtIO-Input + 3-Daemon Runtime + Smooth A
 run_mode14
 run_mode15
 run_mode16
+run_mode17

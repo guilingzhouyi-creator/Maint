@@ -103,15 +103,26 @@ impl SysdRuntimeState {
             .read_fast_status()
             .map_or(0, |s| s.attached_domains_mask);
         let mut dv = None;
+        let has_gop =
+            (hdr.boot_mode_flags & os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_HAS_GOP) != 0;
+        let menu_ep = self.hot.quick_menu_epoch;
+        let init_shell_flags = (u32::from(has_gop) * SHELL_STATE_HW_CURSOR_ACTIVE)
+            | (u32::from(self.notify_snapshot_count > 0) * SHELL_STATE_TOAST_VISIBLE);
         if let Some(view) = self.open_client_portal(primary_portal, slot_idx, &mut dv) {
             self.project_catalog_to_portal(view, hdr, domains);
             view.with_regions(|r| {
                 self.publish_appearance_to_mailbox(r.mailbox);
-                if !is_desktop {
-                    let wf = MAILBOX_WIN_FLAG_FOCUSED
-                        | (u16::from(windowed) * MAILBOX_WIN_FLAG_WINDOWED);
-                    r.mailbox
-                        .init_viewport(pid, instance_gen, rect, wf, lay.scale_factor * 100);
+                let wf = MAILBOX_WIN_FLAG_FOCUSED
+                    | if is_desktop {
+                        u16::from(self.session.config.bottom_bar_visible)
+                            * MAILBOX_WIN_FLAG_BAR_VISIBLE
+                    } else {
+                        u16::from(windowed) * MAILBOX_WIN_FLAG_WINDOWED
+                    };
+                r.mailbox
+                    .init_viewport(pid, instance_gen, rect, wf, lay.scale_factor * 100);
+                if is_desktop {
+                    r.mailbox.publish_shell_state(init_shell_flags, menu_ep);
                 }
             });
         }

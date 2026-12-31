@@ -199,6 +199,29 @@ impl SysdRuntimeState {
     ) {
         let _ = self.reap_single_slot(old_slot, old_pid, old_gen);
         self.publish_compositor_leases(portal, false);
-        let _ = self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_CONSOLE, false, 0);
+        let packed =
+            self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_CONSOLE, false, 0);
+        if packed != 0 {
+            let pid = (packed & 0xFFFF) as u16;
+            let slot_idx = ((packed >> 16) & 0xFFFF) as u16;
+            let canvas = self.current_layout(hdr).canvas_rect;
+            self.session.focused_pid = old_pid;
+            self.apply_single_focus(
+                portal,
+                hdr,
+                slot_idx,
+                pid,
+                MAILBOX_EVENT_CONFIG_SYNC
+                    | MAILBOX_EVENT_FOCUS_CHANGED
+                    | MAILBOX_EVENT_EXPOSE_DAMAGE,
+                Some(canvas),
+                true,
+                os_abi::diag_site::FocusSwitchReason::Spawned,
+                0,
+            );
+        } else {
+            self.session.focused_pid = 0;
+            self.sync_session_mirror(portal);
+        }
     }
 }

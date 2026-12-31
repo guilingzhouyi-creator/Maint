@@ -12,17 +12,17 @@ use os_abi::constants::{
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::gpudrv_shm::{
-    GPUDRV_BACKEND_VIRTIO_GPU_2D, GPUDRV_CMD_FLAG_FULL_FLIP, GPUDRV_CMD_RING_SLOTS,
-    GPUDRV_HW_FLAG_HW_CURSOR, GPUDRV_HW_FLAG_IOMMU_REQUIRED, GPUDRV_PORTAL_MAGIC,
-    GPUDRV_STATE_QUARANTINED, GPUHW_OFF_BAR_LEN_BYTES, GPUHW_OFF_BAR_VA, GPUHW_OFF_COMMON_OFF,
-    GPUHW_OFF_CTRL_DMA_IOVA, GPUHW_OFF_CTRL_DMA_VA, GPUHW_OFF_CURSOR_DMA_IOVA,
-    GPUHW_OFF_CURSOR_DMA_VA, GPUHW_OFF_DEVICE_OFF, GPUHW_OFF_FLAGS, GPUHW_OFF_NOTIFY_MULT,
-    GPUHW_OFF_NOTIFY_OFF, GPUHW_OFF_PIXEL_FMT, GPUHW_OFF_SCANOUT_BYTES, GPUHW_OFF_SCANOUT_H,
-    GPUHW_OFF_SCANOUT_IOVA, GPUHW_OFF_SCANOUT_STRIDE_PX, GPUHW_OFF_SCANOUT_W,
+    GPUDRV_BACKEND_VIRTIO_GPU_2D, GPUDRV_CMD_FLAG_FULL_FLIP, GPUDRV_CMD_FLAG_HIDE_CURSOR,
+    GPUDRV_CMD_RING_SLOTS, GPUDRV_HW_FLAG_HW_CURSOR, GPUDRV_HW_FLAG_IOMMU_REQUIRED,
+    GPUDRV_PORTAL_MAGIC, GPUDRV_STATE_QUARANTINED, GPUHW_OFF_BAR_LEN_BYTES, GPUHW_OFF_BAR_VA,
+    GPUHW_OFF_COMMON_OFF, GPUHW_OFF_CTRL_DMA_IOVA, GPUHW_OFF_CTRL_DMA_VA,
+    GPUHW_OFF_CURSOR_DMA_IOVA, GPUHW_OFF_CURSOR_DMA_VA, GPUHW_OFF_DEVICE_OFF, GPUHW_OFF_FLAGS,
+    GPUHW_OFF_NOTIFY_MULT, GPUHW_OFF_NOTIFY_OFF, GPUHW_OFF_PIXEL_FMT, GPUHW_OFF_SCANOUT_BYTES,
+    GPUHW_OFF_SCANOUT_H, GPUHW_OFF_SCANOUT_IOVA, GPUHW_OFF_SCANOUT_STRIDE_PX, GPUHW_OFF_SCANOUT_W,
     GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND, GPUPORTAL_OFF_CMD_CONS_TAIL,
     GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_DRIVER_READY,
-    GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE,
-    VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+    GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE, VIRTIO_GPU_CMD_MOVE_CURSOR,
+    VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_UPDATE_CURSOR,
 };
 
 use crate::boot::boot_discovery::find_blk_device_bar;
@@ -43,6 +43,7 @@ pub(crate) struct VtdGpuAuthorityState {
     bdf: u16,
     bar_pages: u8,
     bound: bool,
+    primary_vga: bool,
     quarantined: bool,
     pending_work: bool,
     cfg_va: u64,
@@ -58,6 +59,7 @@ impl VtdGpuAuthorityState {
         bdf: 0,
         bar_pages: 0,
         bound: false,
+        primary_vga: false,
         quarantined: false,
         pending_work: false,
         cfg_va: 0,
@@ -89,12 +91,43 @@ fn write_u64(base: u64, off: usize, v: u64) {
 
 /// Record the first discovered PCIe Modern VirtIO-GPU (`0x1AF4:0x1050`, `virtio-vga` or `virtio-gpu-pci`).
 #[cold]
-pub fn record_gpu_pcie_dev(bdf: u16, cfg_va: u64) {
+pub fn record_gpu_pcie_dev(bdf: u16, cfg_va: u64, is_primary_vga: bool) {
     let (_, st) = auth_vtd_and_gpu();
-    if st.cfg_va == 0 {
+    if st.cfg_va == 0 || (is_primary_vga && !st.primary_vga) {
         st.bdf = bdf;
         st.cfg_va = cfg_va;
+        st.primary_vga = is_primary_vga;
     }
+}
+
+/// Returns `true` when `GPUDRV.ELF` is active with a live VirtIO-GPU 2D backend.
+#[inline]
+pub fn is_gpudrv_ready() -> bool {
+    let (_, st) = auth_vtd_and_gpu();
+    if !st.bound || st.shm_hhdm == 0 {
+        return false;
+    }
+    fence(Ordering::Acquire);
+    // SAFETY: `st.shm_hhdm` is a validated 4 KiB HHDM `GpuDrvPortal` page.
+    let (ready, backend) = unsafe {
+        (
+            core::ptr::read_volatile(
+                (st.shm_hhdm as usize + GPUPORTAL_OFF_DRIVER_READY) as *const u8,
+            ),
+            core::ptr::read_volatile(
+                (st.shm_hhdm as usize + GPUPORTAL_OFF_BACKEND_KIND) as *const u8,
+            ),
+        )
+    };
+    ready != 0 && backend == GPUDRV_BACKEND_VIRTIO_GPU_2D
+}
+
+/// Returns `true` when `GPUDRV.ELF` owns the primary VGA scanout (`virtio-vga`, PCI class `0x0300`),
+/// allowing `ShadowScanout` to skip redundant PAT-WC GOP MMIO copies while retaining zero-downtime fallback.
+#[inline]
+pub fn is_primary_vga_ready() -> bool {
+    let (_, st) = auth_vtd_and_gpu();
+    st.primary_vga && is_gpudrv_ready()
 }
 
 #[cold]
@@ -314,6 +347,58 @@ pub fn submit_gpudrv_present(rect: DirtyRect, full_flip: bool, fence_seq: u64) -
     write_u16(shm, slot_off + 18, rect.y);
     write_u16(shm, slot_off + 20, rect.width);
     write_u16(shm, slot_off + 22, rect.height);
+    write_u16(shm, slot_off + 24, flags);
+    write_u64(shm, slot_off + 40, fence_seq);
+    fence(Ordering::Release);
+    write_u32(shm, GPUPORTAL_OFF_CMD_PROD_HEAD, head.wrapping_add(1));
+    st.pending_work = true;
+    true
+}
+
+/// Enqueue a Tier 6 hardware cursor upload/move/hide command onto `GPUDRV.ELF` (`cursorq #1`).
+#[inline(never)]
+pub fn submit_gpudrv_cursor(
+    is_update: bool,
+    hide: bool,
+    x: u16,
+    y: u16,
+    hot_x: u16,
+    hot_y: u16,
+    fence_seq: u64,
+) -> bool {
+    let (_, st) = auth_vtd_and_gpu();
+    if !st.bound || st.shm_hhdm == 0 {
+        return false;
+    }
+    let shm = st.shm_hhdm;
+    fence(Ordering::Acquire);
+    // SAFETY: `shm` is validated 4 KiB HHDM `GpuDrvPortal`.
+    let (ready, backend, head, tail) = unsafe {
+        (
+            core::ptr::read_volatile((shm as usize + GPUPORTAL_OFF_DRIVER_READY) as *const u8),
+            core::ptr::read_volatile((shm as usize + GPUPORTAL_OFF_BACKEND_KIND) as *const u8),
+            core::ptr::read_volatile((shm as usize + GPUPORTAL_OFF_CMD_PROD_HEAD) as *const u32),
+            core::ptr::read_volatile((shm as usize + GPUPORTAL_OFF_CMD_CONS_TAIL) as *const u32),
+        )
+    };
+    if ready == 0
+        || backend != GPUDRV_BACKEND_VIRTIO_GPU_2D
+        || head.wrapping_sub(tail) as usize >= GPUDRV_CMD_RING_SLOTS
+    {
+        return false;
+    }
+    let slot_off = GPUPORTAL_OFF_CMD_RING + ((head as usize) & (GPUDRV_CMD_RING_SLOTS - 1)) * 64;
+    let opcode = if is_update || hide {
+        VIRTIO_GPU_CMD_UPDATE_CURSOR
+    } else {
+        VIRTIO_GPU_CMD_MOVE_CURSOR
+    };
+    let flags = u16::from(if hide { GPUDRV_CMD_FLAG_HIDE_CURSOR } else { 0 }) << 8;
+    write_u32(shm, slot_off, opcode);
+    write_u16(shm, slot_off + 16, x);
+    write_u16(shm, slot_off + 18, y);
+    write_u16(shm, slot_off + 20, hot_x);
+    write_u16(shm, slot_off + 22, hot_y);
     write_u16(shm, slot_off + 24, flags);
     write_u64(shm, slot_off + 40, fence_seq);
     fence(Ordering::Release);

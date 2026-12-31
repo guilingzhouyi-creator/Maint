@@ -51,6 +51,11 @@ def test_rust_abi_enum_parity() -> None:
     z_tiers = _parse_rust_enum_variants(comp_abi, "CompositorZTier")
     assert z_tiers == trace_replay.Z_TIERS
 
+    origins = _parse_rust_enum_variants(abi_proc / "diag_site.rs", "TelemetryOriginId")
+    assert set(origins.keys()) == set(trace_replay.ORIGINS.keys()), (
+        f"TelemetryOriginId drift: rust={origins} py={trace_replay.ORIGINS}"
+    )
+
 
 def _pack_v2(
     *,
@@ -167,8 +172,50 @@ def test_live_audit_catches_1page_pool_drift_and_input_fallback_and_menu_desync(
     assert any(r["type"] == "anomaly" and r["class"] == "MENU_STATE_DESYNC" for r in out5)
 
 
+def test_freeze_com2_regression_and_qmp_export() -> None:
+    """Exact reproduction of the 2026-12-30 EnterDesktop click-storm freeze capture."""
+    freeze_log = "\n".join(
+        [
+            "MEM_LEDGER 0x0000BE7A000008D1 0x000000BD017A0000 0x0000000200180201 0x0001040000005792",
+            "MEM_LEDGER 0x0000BDD10000097A 0x000000A9017A0000 0x0000000300190101 0x0001030000005792",
+            "TELEM_EVT 0x880A010004600000 0x0019000200000003 0x0000000000000004 0x0000000100005792",
+            "TELEM_EVT 0x88E2010004800000 0x0019010000000003 0x028C03C700000001 0x0005030400005920",
+            "TELEM_EVT 0x88E2010004A00000 0x0019010000000003 0x028C03C700000001 0x00050304000059EA",
+            "TELEM_EVT 0x88E2010004C00000 0x0019010000000003 0x028C03C700000001 0x0005030400005B26",
+            "TELEM_EVT 0x88E2010004E00000 0x0019010000000003 0x028C03C700000001 0x0005030400005B85",
+        ]
+    )
+    rep = trace_replay.analyze_log(freeze_log)
+    classes = {a["class"] for a in rep["anomalies"]}
+    assert "UI_CLICK_STORM_FREEZE" in classes, f"expected UI_CLICK_STORM_FREEZE, got {rep['anomalies']}"
+    assert "SPAWN_NO_FIRST_PAINT" in classes, f"expected SPAWN_NO_FIRST_PAINT, got {rep['anomalies']}"
+    qmp = trace_replay.export_qmp_replay(rep)
+    assert len(qmp) == 12 and qmp[0]["execute"] == "input-send-event"
+
+
+def test_focus_desync_gpudrv_stall_and_interleaved_leak() -> None:
+    eng = trace_replay.LiveAuditEngine()
+    # Interleaved Spawn A -> Spawn B -> Reap B -> Reap A with +1 page outside ledger
+    eng.feed_line(1, _pack_mem(used=300, free=40000, quar=0, slot_pages=100, slot=10, ev_kind=1, pid=30, gen_id=1, tick_lo=1, site=0x0103))
+    eng.feed_line(2, _pack_mem(used=350, free=39950, quar=0, slot_pages=50, slot=11, ev_kind=1, pid=31, gen_id=1, tick_lo=2, site=0x0103))
+    eng.feed_line(3, _pack_mem(used=300, free=40000, quar=0, slot_pages=50, slot=11, ev_kind=2, pid=31, gen_id=1, tick_lo=3, site=0x0104))
+    out4 = eng.feed_line(4, _pack_mem(used=201, free=40099, quar=0, slot_pages=100, slot=10, ev_kind=2, pid=30, gen_id=1, tick_lo=4, site=0x0104))
+    assert any(r["type"] == "anomaly" and r["class"] == "MEM_LEAK_CYCLE_DRIFT" for r in out4)
+
+    # Focus switched to an already-reaped PID
+    eng.feed_line(5, _pack_v2(ring=1, kind=2, sev=2, slot=10, seq=1, parent_seq=0, pid=30, code=0, gen_id=1, arg0=100, arg1=2, tick_lo=5, origin=1, site=0))
+    out6 = eng.feed_line(6, _pack_v2(ring=1, kind=5, sev=2, slot=10, seq=2, parent_seq=0, pid=30, code=2, gen_id=0, arg0=2, arg1=10, tick_lo=6, origin=1, site=0x0506))
+    assert any(r["type"] == "anomaly" and r["class"] == "FOCUS_DESYNC" for r in out6)
+
+    # GPUDRV stall
+    out7 = eng.feed_line(7, _pack_v2(ring=1, kind=26, sev=4, slot=8, seq=3, parent_seq=0, pid=22, code=1, gen_id=0, arg0=5, arg1=0, tick_lo=7, origin=7, site=0))
+    assert any(r["type"] == "anomaly" and r["class"] == "GPUDRV_STALL" for r in out7)
+
+
 if __name__ == "__main__":
     test_rust_abi_enum_parity()
     test_live_audit_clean_ui_and_zero_page_conservation()
     test_live_audit_catches_1page_pool_drift_and_input_fallback_and_menu_desync()
-    print("[PASS] test_trace_replay.py (Rust ABI parity + LiveAuditEngine 1-page leak/fallback/desync)")
+    test_freeze_com2_regression_and_qmp_export()
+    test_focus_desync_gpudrv_stall_and_interleaved_leak()
+    print("[PASS] test_trace_replay.py (Rust ABI parity + LiveAuditEngine freeze/desync/stall/1-page leak/QMP)")

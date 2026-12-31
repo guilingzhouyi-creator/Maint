@@ -474,13 +474,23 @@ class LiveAuditEngine:
 
         self.open_replaces: dict[tuple[int, int, int], DecodedEvent] = {}
         self.open_modals: list[DecodedEvent] = []
-        # (boot, slot, pid, gen) -> (pre_spawn_used_pages, spawn_committed_pages, mem_lifecycle_seq)
-        self.spawn_mem_by_slot: dict[tuple[int, int, int, int], tuple[int, int, int]] = {}
+        # (boot, slot, pid, gen) -> (pre_spawn_used_pages, spawn_committed_pages, mem_lifecycle_seq, active_keys_snapshot)
+        self.spawn_mem_by_slot: dict[
+            tuple[int, int, int, int], tuple[int, int, int, frozenset[tuple[int, int, int, int]]]
+        ] = {}
         self.mem_lifecycle_seq = 0
         self.consecutive_denies = 0
         self.total_reclaimed_pages = 0
         # Menu SSOT desync detector: last (boot_epoch, open_bool, epoch, tick_lo, source)
         self.last_menu_sync: tuple[int, bool, int, int, int] | None = None
+        # UI freeze, spawn-no-first-paint & focus-desync state
+        self.last_click_xy: tuple[int, int, int] | None = None
+        self.same_click_streak = 0
+        self.same_click_flagged = False
+        self.pending_gui_spawns: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+        self.reaped_pids: dict[int, set[int]] = defaultdict(set)
+        self.live_pids: dict[int, set[int]] = defaultdict(set)
+        self.current_focus_pid: int | None = None
 
     def _resolve_parent_key(
         self, cur_boot: int, cur_wrap: int, cur_seq: int, pseq: int
@@ -514,6 +524,10 @@ class LiveAuditEngine:
                 self.last_quarantined_pages = 0
                 self.consecutive_denies = 0
                 self.last_menu_sync = None
+                self.last_click_xy = None
+                self.same_click_streak = 0
+                self.same_click_flagged = False
+                self.current_focus_pid = None
             self.seen_boot_boundary = True
             out.append({"type": "boot_boundary", "line": line_no, "boot_epoch": self.boot_epoch})
             return out
@@ -562,12 +576,21 @@ class LiveAuditEngine:
             if sample.event_kind == "Spawn":
                 self.mem_lifecycle_seq += 1
                 pre_used = max(0, sample.used_pages - sample.slot_committed_pages)
-                self.spawn_mem_by_slot[skey] = (pre_used, sample.slot_committed_pages, self.mem_lifecycle_seq)
+                other_active = frozenset(k for k in self.spawn_mem_by_slot if k[0] == self.boot_epoch)
+                self.spawn_mem_by_slot[skey] = (
+                    pre_used,
+                    sample.slot_committed_pages,
+                    self.mem_lifecycle_seq,
+                    other_active,
+                )
             elif sample.event_kind == "Reap":
                 prev = self.spawn_mem_by_slot.pop(skey, None)
                 self.mem_lifecycle_seq += 1
                 if prev is not None:
-                    pre_used, committed_at_spawn, spawn_lseq = prev
+                    pre_used, committed_at_spawn, spawn_lseq, spawn_other_active = prev
+                    cur_other_active = frozenset(
+                        k for k in self.spawn_mem_by_slot if k[0] == self.boot_epoch
+                    )
                     if sample.slot_committed_pages < committed_at_spawn:
                         drift = committed_at_spawn - sample.slot_committed_pages
                         self._push_anomaly(
@@ -580,7 +603,10 @@ class LiveAuditEngine:
                                 f"(leaked {drift} page(s) = {drift * 4} KiB)"
                             ),
                         )
-                    elif self.mem_lifecycle_seq == spawn_lseq + 1 and sample.used_pages > pre_used:
+                    elif (
+                        self.mem_lifecycle_seq == spawn_lseq + 1
+                        or cur_other_active == spawn_other_active
+                    ) and sample.used_pages > pre_used:
                         drift = sample.used_pages - pre_used
                         self._push_anomaly(
                             new_anoms,
@@ -588,7 +614,7 @@ class LiveAuditEngine:
                             line_no,
                             (
                                 f"Pool used_pages drifted {pre_used} -> {sample.used_pages} "
-                                f"(+{drift} page(s) = {drift * 4} KiB outside slot ledger) across isolated "
+                                f"(+{drift} page(s) = {drift * 4} KiB outside slot ledger) across "
                                 f"Spawn->Reap of slot={sample.slot_idx} pid={sample.pid} gen={sample.gen_id}"
                             ),
                         )
@@ -720,6 +746,87 @@ class LiveAuditEngine:
                 }
             )
 
+        if ev.kind in ("UiActionDispatch", "MenuStateSync", "ConsoleFocusSwitch", "ProcSpawn", "ProcReap"):
+            self.last_click_xy = None
+            self.same_click_streak = 0
+            self.same_click_flagged = False
+
+        if ev.kind == "ProcSpawn":
+            if ev.pid != 0:
+                self.live_pids[ev.boot_epoch].add(ev.pid)
+                self.reaped_pids[ev.boot_epoch].discard(ev.pid)
+            if ev.code in (1, 2) and ev.pid != 0:
+                self.pending_gui_spawns[(ev.boot_epoch, ev.pid)] = (ev.line_no, ev.gen_id, 0, 0)
+        elif ev.kind == "UiActionDispatch" or ev.kind == "MenuStateSync":
+            self.pending_gui_spawns.pop((ev.boot_epoch, ev.pid), None)
+        elif ev.kind == "CompositorFenceEvent":
+            self.pending_gui_spawns.pop((ev.boot_epoch, ev.pid), None)
+            if ev.code != 0 or (ev.arg0 > 0 and ev.arg1 == 0):
+                self._push_anomaly(
+                    new_anoms,
+                    "GPUDRV_STALL",
+                    ev.line_no,
+                    f"CompositorFenceEvent stall/error pid={ev.pid} code={ev.code} arg0={ev.arg0} arg1={ev.arg1}",
+                )
+        elif ev.kind == "ConsoleFocusSwitch":
+            self.current_focus_pid = ev.pid
+            if ev.pid != 0 and ev.pid in self.reaped_pids[ev.boot_epoch] and ev.pid not in self.live_pids[ev.boot_epoch]:
+                self._push_anomaly(
+                    new_anoms,
+                    "FOCUS_DESYNC",
+                    ev.line_no,
+                    f"ConsoleFocusSwitch targeted already-reaped pid={ev.pid} (slot={ev.slot})",
+                )
+        elif ev.kind == "PointerClickHit":
+            px, py = ev.arg0 & 0xFFFF, (ev.arg0 >> 16) & 0xFFFF
+            outcome = ev.arg1
+            if self.open_modals and outcome != 5:
+                self._push_anomaly(
+                    new_anoms,
+                    "FOCUS_DESYNC",
+                    ev.line_no,
+                    f"Non-modal PointerClickHit ({px},{py}) outcome={CLICK_OUTCOMES.get(outcome, outcome)} while Tier 7 modal open",
+                )
+            if outcome != 5:
+                ck = (ev.boot_epoch, px, py)
+                if ck == self.last_click_xy:
+                    self.same_click_streak += 1
+                    if self.same_click_streak >= 3 and not self.same_click_flagged:
+                        self.same_click_flagged = True
+                        self._push_anomaly(
+                            new_anoms,
+                            "UI_CLICK_STORM_FREEZE",
+                            ev.line_no,
+                            (
+                                f"{self.same_click_streak} consecutive identical-coord clicks at ({px},{py}) "
+                                f"on pid={ev.pid} gen={ev.gen_id} with 0 intervening UI actions/menu/focus changes"
+                            ),
+                        )
+                else:
+                    self.last_click_xy = ck
+                    self.same_click_streak = 1
+                    self.same_click_flagged = False
+                pkey = (ev.boot_epoch, ev.pid)
+                if pkey in self.pending_gui_spawns:
+                    s_line, s_gen, clicks, flagged = self.pending_gui_spawns[pkey]
+                    target_kind = (ev.code >> 8) & 0xFF
+                    unresponsive_click = self.same_click_streak >= 3 or target_kind in (2, 3, 4, 5, 6)
+                    if unresponsive_click:
+                        clicks += 1
+                    if (self.same_click_streak >= 3 or clicks >= 3) and flagged == 0:
+                        flagged = 1
+                        self._push_anomaly(
+                            new_anoms,
+                            "SPAWN_NO_FIRST_PAINT",
+                            ev.line_no,
+                            (
+                                f"Dynamically spawned GUI pid={ev.pid} gen={s_gen} (spawned L{s_line}) "
+                                f"unresponsive across clicks={max(clicks, self.same_click_streak)} "
+                                f"with 0 UiActionDispatch/MenuStateSync/Fence response"
+                            ),
+                        )
+                    self.pending_gui_spawns[pkey] = (s_line, s_gen, clicks, flagged)
+
         if ev.kind == "InputTransportSwitch" and ev.site_name == "R1DriverInputFallback":
             self._push_anomaly(
                 new_anoms,
@@ -795,6 +902,10 @@ class LiveAuditEngine:
                     f"ConsoleReplaceDone {_fmt_key(ev_key)} reported 0 freed pages",
                 )
         elif ev.kind == "ProcReap":
+            if ev.pid != 0:
+                self.live_pids[ev.boot_epoch].discard(ev.pid)
+                self.reaped_pids[ev.boot_epoch].add(ev.pid)
+            self.pending_gui_spawns.pop((ev.boot_epoch, ev.pid), None)
             self.total_reclaimed_pages += ev.arg0
             self.reclaim_ledger.append(
                 {
@@ -900,8 +1011,71 @@ def _format_step_line(rec: dict[str, Any]) -> str:
     )
 
 
+def export_qmp_replay(report: dict[str, Any], fb_w: int = 1920, fb_h: int = 1080) -> list[dict[str, Any]]:
+    """Convert discrete COM2 PointerClickHit/Hotkey events into deterministic QEMU QMP commands."""
+    cmds: list[dict[str, Any]] = []
+    max_x = max(fb_w - 1, 1)
+    max_y = max(fb_h - 1, 1)
+    for ev in report["events"]:
+        kind = ev["kind"]
+        if kind == "PointerClickHit":
+            px, py = ev["arg0"] & 0xFFFF, (ev["arg0"] >> 16) & 0xFFFF
+            ax = min(32767, max(0, round(px * 32767 / max_x)))
+            ay = min(32767, max(0, round(py * 32767 / max_y)))
+            cmds.append(
+                {
+                    "execute": "input-send-event",
+                    "arguments": {
+                        "events": [
+                            {"type": "abs", "data": {"axis": "x", "value": ax}},
+                            {"type": "abs", "data": {"axis": "y", "value": ay}},
+                        ]
+                    },
+                }
+            )
+            cmds.append(
+                {
+                    "execute": "input-send-event",
+                    "arguments": {"events": [{"type": "btn", "data": {"down": True, "button": "left"}}]},
+                }
+            )
+            cmds.append(
+                {
+                    "execute": "input-send-event",
+                    "arguments": {"events": [{"type": "btn", "data": {"down": False, "button": "left"}}]},
+                }
+            )
+        elif kind == "HotkeyToggleMenu":
+            cmds.append(
+                {
+                    "execute": "send-key",
+                    "arguments": {
+                        "keys": [
+                            {"type": "qcode", "data": "meta_l"},
+                            {"type": "qcode", "data": "x"},
+                        ],
+                        "hold-time": 80,
+                    },
+                }
+            )
+        elif kind == "HotkeyFocusCycle":
+            cmds.append(
+                {
+                    "execute": "send-key",
+                    "arguments": {
+                        "keys": [
+                            {"type": "qcode", "data": "alt"},
+                            {"type": "qcode", "data": "tab"},
+                        ],
+                        "hold-time": 80,
+                    },
+                }
+            )
+    return cmds
+
+
 def follow_stream(path: str, ndjson: bool, steps: bool) -> int:
-    """Real-time AI-Agent stream follower with live incremental anomaly alerts."""
+    """Real-time AI-Agent stream follower with live incremental anomaly alerts & summary on exit."""
     engine = LiveAuditEngine()
     line_no = 0
     with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -920,7 +1094,27 @@ def follow_stream(path: str, ndjson: bool, steps: bool) -> int:
                     else:
                         print(f"[L{line_no:04d} b{engine.boot_epoch}] {rec['type']}: {_format_step_line(rec)}", flush=True)
         except KeyboardInterrupt:
-            return 0
+            rep = engine.finalize()
+            if ndjson:
+                print(
+                    json.dumps(
+                        {
+                            "type": "summary",
+                            "boot_epochs": rep["boot_epochs"],
+                            "total_events": rep["total_events"],
+                            "anomaly_count": rep["anomaly_count"],
+                        },
+                        separators=(",", ":"),
+                    ),
+                    flush=True,
+                )
+            else:
+                print(
+                    f"\n[trace_replay --follow] events={rep['total_events']} "
+                    f"mem_ledger={rep['mem_ledger_events']} anomalies={rep['anomaly_count']}",
+                    flush=True,
+                )
+            return 1 if rep["anomaly_count"] > 0 else 0
 
 
 def main(argv: list[str]) -> int:
@@ -932,6 +1126,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--follow", action="store_true", help="Continuously tail live telemetry file for AI Agents")
     ap.add_argument("--diagnose-hang", action="store_true", help="Print structured hang/leak diagnostic summary")
     ap.add_argument("--strict", action="store_true", help="Exit 1 if any hang/leak/fault anomaly is found")
+    ap.add_argument("--export-qmp", metavar="OUT_JSON", help="Export deterministic QMP replay command list")
+    ap.add_argument("--fb-w", type=int, default=1920, help="Framebuffer width for --export-qmp scaling")
+    ap.add_argument("--fb-h", type=int, default=1080, help="Framebuffer height for --export-qmp scaling")
     args = ap.parse_args(argv)
 
     if args.follow:
@@ -949,6 +1146,10 @@ def main(argv: list[str]) -> int:
             text = f.read()
 
     report = analyze_log(text)
+    if args.export_qmp:
+        qmp_cmds = export_qmp_replay(report, fb_w=args.fb_w, fb_h=args.fb_h)
+        with open(args.export_qmp, "w", encoding="utf-8") as qf:
+            json.dump(qmp_cmds, qf, indent=2)
     if args.ndjson:
         for e in report["events"]:
             print(json.dumps({"type": "telemetry", **e}, separators=(",", ":")))

@@ -10,11 +10,22 @@
 #![cfg(target_os = "none")]
 
 use os_abi::constants::{ABI_PAGE_BYTES, DOMAIN_COMPOSITOR};
+use os_abi::cursor_plane::{
+    composite_arrow_cursor_row, cursor_arrow_bounds, integrate_pointer_axis_q16, smooth_epp_gain_q8,
+};
 use os_abi::display_abi::{BootFramebufferDesc, DirtyRect};
+use os_abi::display_geom::encode_pixel;
+use os_abi::display_scale::DisplayScaleMetrics;
+use os_abi::pointer_abi::{PTR_FLAG_RELATIVE, PointerEvent};
 use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
 
 /// Maximum shadow scanout buffer backed in WB-RAM (`32 MiB` = 4K UHD `3840x2160x4`).
 const MAX_SHADOW_SCANOUT_BYTES: usize = 32 * 1024 * 1024;
+const CURSOR_FLAG_VISIBLE: u8 = 1 << 0;
+const CURSOR_FLAG_DRAWN_FB: u8 = 1 << 1;
+const CURSOR_FLAG_HW_UPLOADED: u8 = 1 << 2;
+const CURSOR_FLAG_HW_HIDDEN: u8 = 1 << 3;
+const CURSOR_FLAG_GOP_STALE: u8 = 1 << 4;
 
 pub(crate) struct ShadowScanoutState {
     phys_base: u64,
@@ -29,6 +40,14 @@ pub(crate) struct ShadowScanoutState {
     dirty_y0: u16,
     dirty_x1: u16,
     dirty_y1: u16,
+    cursor_x_q16: i32,
+    cursor_y_q16: i32,
+    cursor_drawn_x: u16,
+    cursor_drawn_y: u16,
+    cursor_hw_x: u16,
+    cursor_hw_y: u16,
+    cursor_scale: u16,
+    cursor_flags: u8,
     present_frames: u64,
     atomic_flips: u64,
 }
@@ -64,9 +83,223 @@ pub(crate) fn init_shadow_scanout_in(s: &mut ShadowScanoutState, fb: &BootFrameb
     s.height_px = fb.height as u16;
     s.pixel_format = fb.pixel_format;
     s.dirty_valid = false;
+    s.cursor_x_q16 = i32::from(s.width_px / 2) << 16;
+    s.cursor_y_q16 = i32::from(s.height_px / 2) << 16;
+    s.cursor_scale = DisplayScaleMetrics::new(s.width_px, s.height_px).pointer_scale_px();
+    s.cursor_flags = 0;
     s.present_frames = 0;
     s.atomic_flips = 0;
     true
+}
+
+#[inline(always)]
+fn fb_full_target(fb: &BootFramebufferDesc) -> WcBlitTarget {
+    WcBlitTarget {
+        dst_fb_va: fb.virt_base,
+        dst_len_bytes: fb.size_bytes as usize,
+        dst_stride_px: fb.stride_pixels as usize,
+        width_px: fb.width as usize,
+        height_px: fb.height as usize,
+        band_y_origin: 0,
+        src_origin_x: 0,
+        src_origin_y: 0,
+    }
+}
+
+/// Composite Tier 6 Arrow cursor directly onto GOP LFB using clean WB-RAM `ShadowScanout` pixels
+/// (zero VRAM reads, zero `ShadowScanout` mutation, strictly above Tier 5 & below Tier 7).
+#[inline(never)]
+fn composite_cursor_onto_fb(s: &ShadowScanoutState, fb: &BootFramebufferDesc, cx: u16, cy: u16) {
+    let scale = s.cursor_scale.clamp(1, 3);
+    let ox = i32::from(cx) - i32::from(scale);
+    let oy = i32::from(cy) - i32::from(scale);
+    let x0 = ox.max(0) as u16;
+    let y0 = oy.max(0) as u16;
+    let x1 = (ox + 16 * i32::from(scale)).clamp(0, i32::from(s.width_px)) as u16;
+    let y1 = (oy + 20 * i32::from(scale)).clamp(0, i32::from(s.height_px)) as u16;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let w = usize::from(x1 - x0).min(48);
+    let x0_rel = (i32::from(x0) - ox) as u32;
+    let outline_px = encode_pixel(0x0005_0810, s.pixel_format);
+    let fill_px = encode_pixel(0x00F4_F6FA, s.pixel_format);
+    // SAFETY: `s.hhdm_va` is validated contiguous WB-RAM owned by Ring 0 `ShadowScanout`.
+    let shadow_slice =
+        unsafe { core::slice::from_raw_parts(s.hhdm_va as *const u32, s.len_bytes / 4) };
+    let mut row_buf = [0u32; 48];
+    let mut sy = y0;
+    while sy < y1 {
+        let bg_off = usize::from(sy) * s.stride_px + usize::from(x0);
+        if let Some(bg_row) = shadow_slice.get(bg_off..bg_off + w) {
+            composite_arrow_cursor_row(
+                (i32::from(sy) - oy) as u32,
+                x0_rel,
+                scale,
+                outline_px,
+                fill_px,
+                bg_row,
+                &mut row_buf[..w],
+            );
+            let row_target = WcBlitTarget {
+                dst_fb_va: fb.virt_base,
+                dst_len_bytes: fb.size_bytes as usize,
+                dst_stride_px: fb.stride_pixels as usize,
+                width_px: fb.width as usize,
+                height_px: fb.height as usize,
+                band_y_origin: usize::from(sy),
+                src_origin_x: usize::from(x0),
+                src_origin_y: 0,
+            };
+            // SAFETY: Disjoint stack row -> PAT-WC VRAM row; caller issues trailing `sfence`.
+            let _ = unsafe {
+                blit_dirty_rect_wc_nofence(
+                    &row_target,
+                    &row_buf[..w],
+                    w,
+                    DirtyRect {
+                        x: x0,
+                        y: sy,
+                        width: w as u16,
+                        height: 1,
+                    },
+                )
+            };
+        }
+        sy += 1;
+    }
+}
+
+#[inline(never)]
+fn restore_cursor_rect_from_shadow(
+    s: &ShadowScanoutState,
+    fb: &BootFramebufferDesc,
+    cx: u16,
+    cy: u16,
+) {
+    let rect = cursor_arrow_bounds(cx, cy, s.cursor_scale).intersect(DirtyRect {
+        x: 0,
+        y: 0,
+        width: s.width_px,
+        height: s.height_px,
+    });
+    if rect.is_empty() {
+        return;
+    }
+    let target = fb_full_target(fb);
+    // SAFETY: `s.hhdm_va` is validated contiguous WB-RAM; `fb` is validated PAT-WC VRAM.
+    let shadow_slice =
+        unsafe { core::slice::from_raw_parts(s.hhdm_va as *const u32, s.len_bytes / 4) };
+    // SAFETY: Disjoint WB-RAM -> PAT-WC streaming restore; caller issues trailing `sfence`.
+    let _ = unsafe { blit_dirty_rect_wc_nofence(&target, shadow_slice, s.stride_px, rect) };
+}
+
+fn sync_hw_cursor_modal(s: &mut ShadowScanoutState, modal_active: bool) {
+    if !crate::drivers::vtd_gpu::is_gpudrv_ready() {
+        s.cursor_flags &= !(CURSOR_FLAG_HW_UPLOADED | CURSOR_FLAG_HW_HIDDEN);
+        return;
+    }
+    let uploaded = (s.cursor_flags & CURSOR_FLAG_HW_UPLOADED) != 0;
+    let hidden = (s.cursor_flags & CURSOR_FLAG_HW_HIDDEN) != 0;
+    let visible = (s.cursor_flags & CURSOR_FLAG_VISIBLE) != 0;
+    let hot = s.cursor_scale.clamp(1, 3);
+    if modal_active {
+        if uploaded && !hidden {
+            if crate::drivers::vtd_gpu::submit_gpudrv_cursor(true, true, 0, 0, hot, hot, 0) {
+                s.cursor_flags |= CURSOR_FLAG_HW_HIDDEN;
+            }
+        }
+    } else if visible && hidden {
+        let cx = (s.cursor_x_q16 >> 16).clamp(0, i32::from(s.width_px.saturating_sub(1))) as u16;
+        let cy = (s.cursor_y_q16 >> 16).clamp(0, i32::from(s.height_px.saturating_sub(1))) as u16;
+        if crate::drivers::vtd_gpu::submit_gpudrv_cursor(true, false, cx, cy, hot, hot, 0) {
+            s.cursor_flags = (s.cursor_flags | CURSOR_FLAG_HW_UPLOADED) & !CURSOR_FLAG_HW_HIDDEN;
+            (s.cursor_hw_x, s.cursor_hw_y) = (cx, cy);
+        }
+    }
+}
+
+/// Update the exclusive Tier 6 `SystemCursorPlane` (`Tier 5 < Cursor < Tier 7`) on pointer input:
+/// drives `GPUDRV.ELF` `cursorq #1` on VirtIO-GPU, and composites directly over clean `ShadowScanout`
+/// onto GOP LFB on GOP/`bochs-display` fallback (zero Ring 2 redraw, zero ghosting).
+#[inline(never)]
+pub fn update_tier6_cursor(
+    s: &mut ShadowScanoutState,
+    fb: &BootFramebufferDesc,
+    ev: &PointerEvent,
+    modal_active: bool,
+) {
+    if s.hhdm_va == 0 || s.width_px == 0 || s.height_px == 0 {
+        return;
+    }
+    let rel = (ev.flags & PTR_FLAG_RELATIVE) != 0;
+    let gain = if rel {
+        smooth_epp_gain_q8(ev.dx, ev.dy)
+    } else {
+        256
+    };
+    s.cursor_x_q16 = integrate_pointer_axis_q16(s.cursor_x_q16, ev.dx, s.width_px, gain, rel);
+    s.cursor_y_q16 = integrate_pointer_axis_q16(s.cursor_y_q16, ev.dy, s.height_px, gain, rel);
+    s.cursor_flags |= CURSOR_FLAG_VISIBLE;
+    let cx = (s.cursor_x_q16 >> 16).clamp(0, i32::from(s.width_px.saturating_sub(1))) as u16;
+    let cy = (s.cursor_y_q16 >> 16).clamp(0, i32::from(s.height_px.saturating_sub(1))) as u16;
+    let hot = s.cursor_scale.clamp(1, 3);
+
+    if crate::drivers::vtd_gpu::is_gpudrv_ready() {
+        let uploaded = (s.cursor_flags & CURSOR_FLAG_HW_UPLOADED) != 0;
+        let hidden = (s.cursor_flags & CURSOR_FLAG_HW_HIDDEN) != 0;
+        if modal_active {
+            if uploaded && !hidden {
+                if crate::drivers::vtd_gpu::submit_gpudrv_cursor(true, true, 0, 0, hot, hot, 0) {
+                    s.cursor_flags |= CURSOR_FLAG_HW_HIDDEN;
+                }
+            }
+        } else {
+            let need_upload = !uploaded || hidden;
+            if need_upload || cx != s.cursor_hw_x || cy != s.cursor_hw_y {
+                if crate::drivers::vtd_gpu::submit_gpudrv_cursor(
+                    need_upload,
+                    false,
+                    cx,
+                    cy,
+                    hot,
+                    hot,
+                    0,
+                ) {
+                    s.cursor_flags =
+                        (s.cursor_flags | CURSOR_FLAG_HW_UPLOADED) & !CURSOR_FLAG_HW_HIDDEN;
+                    (s.cursor_hw_x, s.cursor_hw_y) = (cx, cy);
+                }
+            }
+        }
+    } else {
+        s.cursor_flags &= !(CURSOR_FLAG_HW_UPLOADED | CURSOR_FLAG_HW_HIDDEN);
+    }
+
+    if crate::drivers::vtd_gpu::is_primary_vga_ready() {
+        s.cursor_flags = (s.cursor_flags | CURSOR_FLAG_GOP_STALE) & !CURSOR_FLAG_DRAWN_FB;
+        return;
+    }
+    let drawn = (s.cursor_flags & CURSOR_FLAG_DRAWN_FB) != 0;
+    if modal_active {
+        if drawn {
+            restore_cursor_rect_from_shadow(s, fb, s.cursor_drawn_x, s.cursor_drawn_y);
+            flush_wc_write_buffers();
+            s.cursor_flags &= !CURSOR_FLAG_DRAWN_FB;
+        }
+        return;
+    }
+    if drawn && s.cursor_drawn_x == cx && s.cursor_drawn_y == cy {
+        return;
+    }
+    if drawn {
+        restore_cursor_rect_from_shadow(s, fb, s.cursor_drawn_x, s.cursor_drawn_y);
+    }
+    composite_cursor_onto_fb(s, fb, cx, cy);
+    flush_wc_write_buffers();
+    s.cursor_drawn_x = cx;
+    s.cursor_drawn_y = cy;
+    s.cursor_flags |= CURSOR_FLAG_DRAWN_FB;
 }
 
 /// Returns `(phys_base, hhdm_va, len_bytes, stride_px, width_px, height_px, pixel_format)` when active.
@@ -139,9 +372,14 @@ pub fn stage_rect_into_shadow(
 }
 
 /// Present the accumulated WB-RAM `ShadowScanout` dirty bounding box atomically to the active
-/// display backend (VirtIO-GPU via `GPUDRV.ELF` if bound, else single-pass PAT-WC GOP LFB).
+/// display backend (single-path VirtIO-GPU via `GPUDRV.ELF` on `virtio-vga`, else single-pass
+/// PAT-WC GOP LFB with post-composite Tier 6 cursor strictly below Tier 7 `TrustedOverlay`).
 #[inline(never)]
-pub fn present_shadow_dirty_to_fb(fb: &BootFramebufferDesc, atomic_flip: bool) -> bool {
+pub fn present_shadow_dirty_to_fb(
+    fb: &BootFramebufferDesc,
+    atomic_flip: bool,
+    modal_active: bool,
+) -> bool {
     let Some(b) = crate::ipc::portal_bridge::bridge_mut() else {
         return false;
     };
@@ -163,8 +401,6 @@ pub fn present_shadow_dirty_to_fb(fb: &BootFramebufferDesc, atomic_flip: bool) -
     if atomic_flip {
         s.atomic_flips = s.atomic_flips.wrapping_add(1);
     }
-    // Always keep GOP linear framebuffer synchronized in ONE single-pass streaming copy (also
-    // guarantees zero-downtime fallback & QMP screendump parity when VirtIO-VGA is in GOP/2D).
     let full_frame =
         rect.x == 0 && rect.width == s.width_px && s.stride_px == fb.stride_pixels as usize;
     let present_rect = if full_frame {
@@ -177,16 +413,31 @@ pub fn present_shadow_dirty_to_fb(fb: &BootFramebufferDesc, atomic_flip: bool) -
     } else {
         rect
     };
-    let target = WcBlitTarget {
-        dst_fb_va: fb.virt_base,
-        dst_len_bytes: fb.size_bytes as usize,
-        dst_stride_px: fb.stride_pixels as usize,
-        width_px: fb.width as usize,
-        height_px: fb.height as usize,
-        band_y_origin: 0,
-        src_origin_x: 0,
-        src_origin_y: 0,
+    sync_hw_cursor_modal(s, modal_active);
+    let full_flip = atomic_flip && rect.height >= s.height_px;
+    // Primary `virtio-vga` owned by `GPUDRV.ELF`: skip redundant 8 MiB GOP MMIO copy (1-path present);
+    // retain dirty bounds if the ring is transiently full, and resync full GOP once if GPUDRV quiesces!
+    if crate::drivers::vtd_gpu::is_primary_vga_ready() {
+        s.cursor_flags = (s.cursor_flags | CURSOR_FLAG_GOP_STALE) & !CURSOR_FLAG_DRAWN_FB;
+        if crate::drivers::vtd_gpu::submit_gpudrv_present(present_rect, full_flip, s.present_frames)
+        {
+            return true;
+        }
+        s.dirty_valid = true;
+        return false;
+    }
+    let present_rect = if (s.cursor_flags & CURSOR_FLAG_GOP_STALE) != 0 {
+        s.cursor_flags &= !(CURSOR_FLAG_GOP_STALE | CURSOR_FLAG_DRAWN_FB);
+        DirtyRect {
+            x: 0,
+            y: 0,
+            width: s.width_px,
+            height: s.height_px,
+        }
+    } else {
+        present_rect
     };
+    let target = fb_full_target(fb);
     // SAFETY: `s.hhdm_va` is validated contiguous WB-RAM; `fb` is validated PAT-WC VRAM.
     let shadow_slice =
         unsafe { core::slice::from_raw_parts(s.hhdm_va as *const u32, s.len_bytes / 4) };
@@ -194,11 +445,31 @@ pub fn present_shadow_dirty_to_fb(fb: &BootFramebufferDesc, atomic_flip: bool) -
     let ok =
         unsafe { blit_dirty_rect_wc_nofence(&target, shadow_slice, s.stride_px, present_rect) }
             .is_ok();
+    let drawn = (s.cursor_flags & CURSOR_FLAG_DRAWN_FB) != 0;
+    let visible = (s.cursor_flags & CURSOR_FLAG_VISIBLE) != 0;
+    if modal_active {
+        if drawn {
+            restore_cursor_rect_from_shadow(s, fb, s.cursor_drawn_x, s.cursor_drawn_y);
+            s.cursor_flags &= !CURSOR_FLAG_DRAWN_FB;
+        }
+    } else if visible {
+        let cx = (s.cursor_x_q16 >> 16).clamp(0, i32::from(s.width_px.saturating_sub(1))) as u16;
+        let cy = (s.cursor_y_q16 >> 16).clamp(0, i32::from(s.height_px.saturating_sub(1))) as u16;
+        let cbounds = cursor_arrow_bounds(cx, cy, s.cursor_scale);
+        if !drawn || !cbounds.intersect(present_rect).is_empty() {
+            composite_cursor_onto_fb(s, fb, cx, cy);
+            s.cursor_drawn_x = cx;
+            s.cursor_drawn_y = cy;
+            s.cursor_flags |= CURSOR_FLAG_DRAWN_FB;
+        }
+    }
     flush_wc_write_buffers();
-    let _ = crate::drivers::vtd_gpu::submit_gpudrv_present(
-        present_rect,
-        atomic_flip && rect.height >= s.height_px,
-        s.present_frames,
-    );
+    if crate::drivers::vtd_gpu::is_gpudrv_ready() {
+        let _ = crate::drivers::vtd_gpu::submit_gpudrv_present(
+            present_rect,
+            full_flip,
+            s.present_frames,
+        );
+    }
     ok
 }

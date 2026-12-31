@@ -48,7 +48,11 @@ unsafe fn dispatch_ptr_event(
     st: &mut ConsoleBridgeState,
     key_base_va: u64,
     desk_base_va: u64,
+    modal_active: bool,
 ) -> u64 {
+    if let Some(fb) = st.facts.fb_desc {
+        crate::ipc::shadow_scanout::update_tier6_cursor(&mut st.shadow, fb, ptr_ev, modal_active);
+    }
     let src = core::ptr::from_ref(ptr_ev).cast::<u64>();
     // SAFETY: `desk_base_va`/`key_base_va` are validated HHDM portal bases; `PointerEvent` is 32 B.
     let pushed = u64::from(unsafe { push_portal_event(desk_base_va, true, src) });
@@ -75,6 +79,7 @@ unsafe fn drain_inputdrv_shm(
     key_base_va: u64,
     desk_base_va: u64,
     hk_mask: u32,
+    modal_active: bool,
 ) -> (u64, u32, u16) {
     let shm = crate::drivers::vtd_blk::inputdrv_shm_hhdm();
     if shm == 0 {
@@ -135,7 +140,7 @@ unsafe fn drain_inputdrv_shm(
             } else {
                 INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE
             };
-            pushed += dispatch_ptr_event(ev, st, key_base_va, desk_base_va);
+            pushed += dispatch_ptr_event(ev, st, key_base_va, desk_base_va, modal_active);
         }
         p_cons.store(p_tail, Ordering::Release);
         (pushed, hk_hit, flags)
@@ -228,10 +233,11 @@ pub(crate) unsafe fn pump_all_inputs(
     key_base_va: u64,
     desk_base_va: u64,
     hotkey_mask: u32,
+    modal_active: bool,
 ) -> (u64, u32, u16) {
     // SAFETY: Caller validated `key_base_va` and `desk_base_va` under HHDM.
     let (mut pushed, mut hotkey_hit, mut seen_transports) =
-        unsafe { drain_inputdrv_shm(st, key_base_va, desk_base_va, hotkey_mask) };
+        unsafe { drain_inputdrv_shm(st, key_base_va, desk_base_va, hotkey_mask, modal_active) };
     let serial = Uart16550::com1();
     for _ in 0..8 {
         let Some(byte) = serial.try_read_byte() else {
@@ -278,8 +284,9 @@ pub(crate) unsafe fn pump_all_inputs(
                             st.focus_generation,
                         );
                         // SAFETY: `key_base_va`/`desk_base_va` are validated HHDM portal bases.
-                        pushed +=
-                            unsafe { dispatch_ptr_event(&ptr_ev, st, key_base_va, desk_base_va) };
+                        pushed += unsafe {
+                            dispatch_ptr_event(&ptr_ev, st, key_base_va, desk_base_va, modal_active)
+                        };
                     }
                 }
             }

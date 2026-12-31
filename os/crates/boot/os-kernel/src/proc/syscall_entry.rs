@@ -21,8 +21,8 @@ use crate::drivers::driver_slots::{crash_driver_slot, handle_driver_grant_bind};
 use crate::ipc::portal_bridge as console_bridge;
 use crate::proc::context_switch::proc_table_ptr;
 use crate::proc::cpl3_table::{
-    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_GPUDRV, SLOT_INPUTDRV,
-    SLOT_SYSD, WAKE_KEEP_RAX, exit_to_kernel_start, reject_escalation,
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_GPUDRV, SLOT_INPUTDRV, SLOT_SYSD,
+    WAKE_KEEP_RAX, exit_to_kernel_start, reject_escalation,
 };
 use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
 
@@ -103,9 +103,10 @@ fn pick_post_wait(
 ) -> (usize, u64) {
     let tgt = if force_sysd || console_bridge::has_pending_ring1_work(true) {
         SLOT_SYSD
-    } else if console_bridge::has_desktop_pointer_pending() && st.is_workload_runnable(SLOT_CONSOLE)
+    } else if console_bridge::has_desktop_pointer_pending()
+        && let Some(dslot) = st.resolve_desktop_slot()
     {
-        SLOT_CONSOLE
+        dslot
     } else if fallback != 0 && st.is_workload_runnable(fallback) {
         fallback
     } else {
@@ -216,13 +217,6 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 caller_realm,
                 frame.rdi,
             );
-            if crate::drivers::vtd_gpu::take_pending_gpu_work()
-                && st.hot[SLOT_GPUDRV].state == ProcessSlotState::Runnable
-            {
-                st.gpu_return_slot = st.active_slot;
-                st.gpu_return_rax = frame.rax;
-                next_switch = Some((SLOT_GPUDRV, WAKE_KEEP_RAX));
-            }
         }
 
         ClosedSyscallOp::InputQueueOp => {
@@ -412,6 +406,15 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             }
         },
         _ => frame.rax = u64::MAX,
+    }
+    if st.active_slot != SLOT_GPUDRV
+        && crate::drivers::vtd_gpu::take_pending_gpu_work()
+        && st.hot[SLOT_GPUDRV].state == ProcessSlotState::Runnable
+    {
+        let (ret_slot, ret_rax) = next_switch.unwrap_or((st.active_slot, frame.rax));
+        st.gpu_return_slot = ret_slot;
+        st.gpu_return_rax = ret_rax;
+        next_switch = Some((SLOT_GPUDRV, WAKE_KEEP_RAX));
     }
     if let Some((target, wake)) = next_switch {
         st.switch_to_slot(frame, target, wake, percpu);

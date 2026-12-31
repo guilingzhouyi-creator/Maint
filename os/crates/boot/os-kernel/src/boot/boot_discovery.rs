@@ -297,7 +297,8 @@ pub fn discover_platform_and_pcie(
                     if is_blk || is_inp {
                         crate::drivers::vtd_blk::record_pcie_dev(is_inp, bdf, cfg_va);
                     } else if is_gpu {
-                        crate::drivers::vtd_gpu::record_gpu_pcie_dev(bdf, cfg_va);
+                        let is_primary_vga = ((class_rev >> 16) & 0xFFFF) == 0x0300;
+                        crate::drivers::vtd_gpu::record_gpu_pcie_dev(bdf, cfg_va, is_primary_vga);
                     }
                     let dflags = if acpi.dmar_present {
                         SVC_DEV_FLAG_IOMMU_PROTECTED
