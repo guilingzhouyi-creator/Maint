@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub use crate::outbound_dlq::push_telemetry_snapshot;
 
+type StreamFileSig = (u64, Option<std::time::SystemTime>);
 static PROCESS_PUSH_SEQS: OnceLock<Mutex<FastHashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+static PROCESS_PUSH_SIGS: OnceLock<Mutex<FastHashMap<String, StreamFileSig>>> = OnceLock::new();
 static PROCESS_PUSH_STATES: OnceLock<
     Mutex<FastHashMap<String, Vec<std::sync::Weak<crate::PushRuntimeState>>>>,
 > = OnceLock::new();
@@ -104,11 +106,28 @@ pub(crate) fn init_push_seq_counter(out_dir: &Path) -> Arc<AtomicU64> {
     Arc::new(AtomicU64::new(read_latest_push_seq(out_dir)))
 }
 
+fn stream_file_sig(path: &Path) -> Option<StreamFileSig> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+fn record_push_stream_sig(out_dir: &Path, stream_p: &Path) {
+    let map = PROCESS_PUSH_SIGS.get_or_init(|| Mutex::new(FastHashMap::default()));
+    if let Some(sig) = stream_file_sig(stream_p)
+        && let Ok(mut g) = map.lock()
+    {
+        g.insert(seq_key(out_dir), sig);
+    }
+}
+
 /// Seed (at startup) the in-memory `AtomicU64` counter from the persisted `push-stream.jsonl` tail.
 pub(crate) fn seed_push_seq_from_disk(out_dir: &Path) -> Arc<AtomicU64> {
     let counter = init_push_seq_counter(out_dir);
+    let stream_p = OutPaths::new(out_dir).telemetry_push_stream_jsonl();
     let disk_seq = read_latest_push_seq(out_dir);
     counter.fetch_max(disk_seq, Ordering::AcqRel);
+    record_push_stream_sig(out_dir, &stream_p);
     counter
 }
 
@@ -120,6 +139,20 @@ fn next_push_seq(out_dir: &Path) -> u64 {
     init_push_seq_counter(out_dir)
         .fetch_add(1, Ordering::AcqRel)
         .saturating_add(1)
+}
+
+fn next_push_seq_synced(out_dir: &Path, stream_p: &Path) -> u64 {
+    let counter = init_push_seq_counter(out_dir);
+    let disk_sig = stream_file_sig(stream_p);
+    let cached = PROCESS_PUSH_SIGS
+        .get_or_init(|| Mutex::new(FastHashMap::default()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&seq_key(out_dir)).copied());
+    if disk_sig.is_some() && disk_sig != cached {
+        counter.fetch_max(read_latest_push_seq(out_dir), Ordering::AcqRel);
+    }
+    counter.fetch_add(1, Ordering::AcqRel).saturating_add(1)
 }
 
 /// Serialize any outbound payload fail-closed (returns error on `serde_json` failure or empty JSON).
@@ -182,18 +215,22 @@ fn dispatch_cloud_event_and_sinks(
             RollingStore::new(&stream_p, max_entries).with_compaction_slack(slack);
         let mtx =
             maint_core::sync::named_mutex_key(maint_core::config::catalog::IPC_MUTEX_PUSH_STREAM);
-        let mut locked_env: Option<(u64, TelemetryCloudEventV1)> = None;
-        match maint_core::with_named_lock(&mtx, 1500, || -> Result<()> {
-            let s = next_push_seq(out_dir);
-            let env = build_cloud_event_envelope(
+        let mk_env = |s, d| {
+            build_cloud_event_envelope(
                 s,
                 event_type,
                 subject,
-                data.clone(),
+                d,
                 Some(DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI),
                 None,
-            )?;
+            )
+        };
+        let mut locked_env: Option<(u64, TelemetryCloudEventV1)> = None;
+        match maint_core::with_named_lock(&mtx, 1500, || -> Result<()> {
+            let s = next_push_seq_synced(out_dir, &stream_p);
+            let env = mk_env(s, data.clone())?;
             store.append_serialized_capped(&env)?;
+            record_push_stream_sig(out_dir, &stream_p);
             locked_env = Some((s, env));
             Ok(())
         }) {
@@ -201,28 +238,14 @@ fn dispatch_cloud_event_and_sinks(
                 Some(pair) => pair,
                 None => {
                     let s = next_push_seq(out_dir);
-                    let env = build_cloud_event_envelope(
-                        s,
-                        event_type,
-                        subject,
-                        data,
-                        Some(DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI),
-                        None,
-                    )?;
-                    (s, env)
+                    (s, mk_env(s, data)?)
                 }
             },
             Err(MaintError::LockTimeout { .. }) => {
-                let s = next_push_seq(out_dir);
-                let env = build_cloud_event_envelope(
-                    s,
-                    event_type,
-                    subject,
-                    data,
-                    Some(DEFAULT_CLOUDEVENT_SCHEMA_BASE_URI),
-                    None,
-                )?;
+                let s = next_push_seq_synced(out_dir, &stream_p);
+                let env = mk_env(s, data)?;
                 store.append_serialized_capped(&env)?;
+                record_push_stream_sig(out_dir, &stream_p);
                 (s, env)
             }
             Err(e) => return Err(e),

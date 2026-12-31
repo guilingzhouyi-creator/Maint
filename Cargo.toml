@@ -107,7 +107,7 @@ fastcdc = "5.0"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 libloading = "0.9"
 memchr = "2.8"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 rayon = "1.12"
 regex = { package = "regex-lite", version = "0.1" }
 rusqlite = { version = "0.44", features = ["bundled"] }
