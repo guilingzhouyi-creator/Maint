@@ -26,5 +26,5 @@ pub use quarantine::{
     purge_expired_plan_quarantines, purge_expired_plan_quarantines_for_home,
     purge_expired_plan_quarantines_with_policy, purge_quarantine_dir_with_permit,
 };
-pub use rollback::rollback_plan_file;
+pub use rollback::{rollback_plan_file, rollback_plan_file_with_approval};
 pub use sessions::{SessionLifecyclePlanOpts, run_session_lifecycle_op};

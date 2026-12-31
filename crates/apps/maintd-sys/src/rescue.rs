@@ -1,3 +1,6 @@
+use crate::gov_gate::{
+    OP_SYS_PORTPROXY_CLEAN, OP_SYS_STANDBY_PURGE, OP_SYS_TZ_SYNC, authorize_sys_numeric_op,
+};
 use maint_core::config::Policy;
 use maint_core::logging::{LogLevel, MaintEvent, new_op_id};
 use maint_core::now_iso_utc;
@@ -26,8 +29,18 @@ pub fn maybe_handle_sys_tz_sync(main_dir: &Path, out_dir: &Path, svc_log: &Path)
     let cur = query_current_windows_tz();
     let ok = if cur.eq_ignore_ascii_case(&req.target_win_tz) {
         true
-    } else {
+    } else if authorize_sys_numeric_op(
+        &Policy::default(),
+        main_dir,
+        Some(out_dir),
+        0,
+        OP_SYS_TZ_SYNC,
+        "sys.tz_sync",
+        &format!("sys://tz/{}", req.target_win_tz),
+    ) {
         set_windows_tz(&req.target_win_tz)
+    } else {
+        false
     };
     req.applied_utc = Some(now_iso_utc());
     req.applied_ok = Some(ok);
@@ -98,6 +111,17 @@ pub fn maybe_handle_standby_rescue(
         );
         return false;
     }
+    if !authorize_sys_numeric_op(
+        policy,
+        main_dir,
+        None,
+        0,
+        OP_SYS_STANDBY_PURGE,
+        "sys.standby_purge",
+        "sys://memory/low_prio_standby",
+    ) {
+        return false;
+    }
     match purge_low_priority_standby_list() {
         Ok(true) => {
             *last_rescue_at = Some(Instant::now());
@@ -140,6 +164,9 @@ pub fn maybe_handle_standby_rescue(
 }
 
 pub fn cleanup_wsl_portproxy_for_setup(
+    policy: &Policy,
+    main_dir: &Path,
+    policy_epoch: u64,
     network: &maint_core::config::NetworkConfig,
     sup: &maint_core::config::SupervisorPolicyCfg,
     svc_log: &Path,
@@ -154,6 +181,17 @@ pub fn cleanup_wsl_portproxy_for_setup(
     else {
         return;
     };
+    if !authorize_sys_numeric_op(
+        policy,
+        main_dir,
+        None,
+        policy_epoch,
+        OP_SYS_PORTPROXY_CLEAN,
+        "sys.wsl_portproxy_cleanup",
+        &format!("sys://network/portproxy/{wsl_port}"),
+    ) {
+        return;
+    }
     let (ok, changed) = remove_wsl_portproxy_with(wsl_port, sup);
     if changed {
         append_svc_log(

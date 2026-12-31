@@ -72,8 +72,27 @@ pub(crate) fn authorize_remediate_permit(
     out_dir: Option<&std::path::Path>,
     request: &maint_governance::GovernanceRequest<'_>,
 ) -> maint_core::error::Result<maint_governance::GovernancePermit> {
-    let ledger_path = out_dir.map(maint_governance::governance_decisions_path);
-    let ocap_meta = maint_governance::OcapAuthorizationMeta::default();
+    let fallback_out = if out_dir.is_none() {
+        let resolved = policy.resolved_output_dir();
+        (!resolved.as_os_str().is_empty()).then_some(resolved)
+    } else {
+        None
+    };
+    let ledger_path = out_dir
+        .or(fallback_out.as_deref())
+        .map(maint_governance::governance_decisions_path);
+    let ocap_meta = maint_governance::OcapAuthorizationMeta {
+        principal: maint_governance::PrincipalContext {
+            principal_id: "maint-remediate".to_owned(),
+            kind: if exec_ctx.is_some() {
+                maint_governance::PrincipalKind::AiAgentMcp
+            } else {
+                maint_governance::PrincipalKind::HumanCli
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     if let Some(ctx) = exec_ctx {
         maint_governance::GovernanceKernel::authorize_with_runtime(
             ctx,

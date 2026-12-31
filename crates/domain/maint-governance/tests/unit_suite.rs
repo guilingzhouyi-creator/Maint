@@ -383,13 +383,31 @@ mod permit_port_tests {
         assert!(applied1.mutated);
         assert_eq!(applied1.epoch_after, 1);
 
-        // Apply MicrokernelMinimal profile (epoch 2)
-        let micro = maint_governance::SecurityGovernanceProfile::from_preset(
-            maint_governance::GovernancePresetId::MicrokernelMinimal,
-        );
-        let Ok(applied2) = maint_governance::GovernanceProfileStore::apply_with_cfg(
+        // Non-elevated apply rejects loosening/downgrade once materialized
+        let mut loosened = strict.clone();
+        loosened.default_permit_ttl_secs = 300;
+        let downgrade_res = maint_governance::GovernanceProfileStore::apply_with_cfg(
             out_dir,
-            &micro,
+            &loosened,
+            Some(&applied1.precondition_etag),
+            false,
+            true,
+            &runtime_cfg,
+        );
+        assert!(matches!(
+            downgrade_res,
+            Ok(ref r)
+                if !r.ok
+                    && r.error_code
+                        == maint_governance::GovernanceErrorCode::PolicyDowngradeDenied
+        ));
+
+        // Monotonic tightening succeeds without elevated unlock (epoch 2)
+        let mut tightened = strict;
+        tightened.default_permit_ttl_secs = 30;
+        let Ok(applied_tight) = maint_governance::GovernanceProfileStore::apply_with_cfg(
+            out_dir,
+            &tightened,
             Some(&applied1.precondition_etag),
             false,
             true,
@@ -397,14 +415,49 @@ mod permit_port_tests {
         ) else {
             return;
         };
-        assert!(applied2.ok);
-        assert_eq!(applied2.epoch_after, 2);
+        assert!(applied_tight.ok);
+        assert_eq!(applied_tight.epoch_after, 2);
 
-        // Rollback to last-known-good generation 1 restores StrictNonInteractive at epoch 3
-        let Ok(rolled) = maint_governance::GovernanceProfileStore::rollback_with_cfg(
+        // Non-elevated rollback to looser generation 1 is denied; elevated rollback succeeds
+        let denied_rb = maint_governance::GovernanceProfileStore::rollback_with_cfg(
             out_dir,
             Some(1),
             false,
+            true,
+            &runtime_cfg,
+        );
+        assert!(matches!(
+            denied_rb,
+            Ok(ref r)
+                if !r.ok
+                    && r.error_code
+                        == maint_governance::GovernanceErrorCode::PolicyDowngradeDenied
+        ));
+
+        // Elevated preset switch to MicrokernelMinimal (epoch 3)
+        let micro = maint_governance::SecurityGovernanceProfile::from_preset(
+            maint_governance::GovernancePresetId::MicrokernelMinimal,
+        );
+        let Ok(applied2) = maint_governance::GovernanceProfileStore::apply_with_guard(
+            out_dir,
+            &micro,
+            Some(&applied_tight.precondition_etag),
+            false,
+            true,
+            true,
+            &runtime_cfg,
+        ) else {
+            return;
+        };
+        assert!(applied2.ok);
+        assert_eq!(applied2.epoch_after, 3);
+
+        // Elevated rollback to last-known-good generation 2 restores StrictNonInteractive (epoch 4)
+        let Ok(rolled) = maint_governance::GovernanceProfileStore::rollback_with_guard(
+            out_dir,
+            Some(2),
+            false,
+            true,
             true,
             &runtime_cfg,
         ) else {
@@ -412,7 +465,7 @@ mod permit_port_tests {
         };
         assert!(rolled.ok);
         assert!(rolled.mutated);
-        assert_eq!(rolled.epoch_after, 3);
+        assert_eq!(rolled.epoch_after, 4);
         assert_eq!(rolled.policy_sha256_after, applied1.policy_sha256_after);
     }
 

@@ -268,6 +268,9 @@ mod rescue {
         let mut net = maint_core::config::NetworkConfig::default();
         net.ports.bridges.wsl_port_proxy = None;
         cleanup_wsl_portproxy_for_setup(
+            &maint_core::config::Policy::default(),
+            tmp.path(),
+            0,
             &net,
             &maint_core::config::SupervisorPolicyCfg::default(),
             &svc_log,

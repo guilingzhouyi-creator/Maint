@@ -32,6 +32,7 @@ fn eq_hex_lower_32(hex: &str, digest: &[u8; 32]) -> bool {
 fn scan_governance_ledger(
     out_dir: &Path,
     build_merkle: bool,
+    configured_max_rows: usize,
 ) -> (GovernanceChainAudit, Option<crate::merkle::MerkleTreeHead>) {
     let _ = flush_governance_ledger_for(out_dir);
     let path = governance_decisions_path(out_dir);
@@ -156,8 +157,8 @@ fn scan_governance_ledger(
         }
     }
 
-    if total_records > 0 && total_records < MAX_GOVERNANCE_LEDGER_ROWS && !first_row_prev_is_genesis
-    {
+    let compaction_floor = configured_max_rows.clamp(64, MAX_GOVERNANCE_LEDGER_ROWS);
+    if total_records > 0 && total_records < compaction_floor && !first_row_prev_is_genesis {
         broken_links += 1;
     }
 
@@ -188,17 +189,26 @@ fn scan_governance_ledger(
 }
 
 /// Verify every `prevHash` link and SHA-256 `receiptHash` in `<out_dir>/logs/governance-decisions.jsonl`
+/// honoring a custom configured `ledger_max_rows` compaction floor.
+#[must_use]
+pub fn verify_chain_only_with_max_rows(out_dir: &Path, max_rows: usize) -> GovernanceChainAudit {
+    scan_governance_ledger(out_dir, false, max_rows).0
+}
+
+/// Verify every `prevHash` link and SHA-256 `receiptHash` in `<out_dir>/logs/governance-decisions.jsonl`
 /// without allocating or hashing RFC 6962 Merkle state.
 #[must_use]
 pub fn verify_chain_only(out_dir: &Path) -> GovernanceChainAudit {
-    scan_governance_ledger(out_dir, false).0
+    scan_governance_ledger(out_dir, false, MAX_GOVERNANCE_LEDGER_ROWS).0
 }
 
-/// Single-pass `2 KB`-stack streaming integrity audit + RFC 6962 Merkle Tree Head calculation
-/// over `<out_dir>/logs/governance-decisions.jsonl`.
+/// Single-pass streaming integrity audit + RFC 6962 Merkle Tree Head honoring custom `ledger_max_rows`.
 #[must_use]
-pub fn verify_chain_with_merkle(out_dir: &Path) -> GovernanceLedgerSummary {
-    let (chain, merkle_head) = scan_governance_ledger(out_dir, true);
+pub fn verify_chain_with_merkle_and_max_rows(
+    out_dir: &Path,
+    max_rows: usize,
+) -> GovernanceLedgerSummary {
+    let (chain, merkle_head) = scan_governance_ledger(out_dir, true, max_rows);
     let head = merkle_head.unwrap_or_else(|| {
         let root = crate::merkle::merkle_root_from_leaves(&[]);
         crate::merkle::MerkleTreeHead {
@@ -212,6 +222,13 @@ pub fn verify_chain_with_merkle(out_dir: &Path) -> GovernanceLedgerSummary {
         chain,
         merkle_head: head,
     }
+}
+
+/// Single-pass `2 KB`-stack streaming integrity audit + RFC 6962 Merkle Tree Head calculation
+/// over `<out_dir>/logs/governance-decisions.jsonl`.
+#[must_use]
+pub fn verify_chain_with_merkle(out_dir: &Path) -> GovernanceLedgerSummary {
+    verify_chain_with_merkle_and_max_rows(out_dir, MAX_GOVERNANCE_LEDGER_ROWS)
 }
 
 /// Single-pass `2 KB`-stack streaming integrity audit + RFC 6962 Merkle Tree Head calculation

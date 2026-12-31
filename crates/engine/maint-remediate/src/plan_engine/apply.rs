@@ -140,6 +140,10 @@ pub fn apply_plan_file(
             .iter()
             .map(|s| PathBuf::from(&s.target_path))
             .collect();
+        let has_delete_or_seal = !step_targets.is_empty()
+            && plan.steps.iter().any(|s| {
+                s.kind == PLAN_KIND_QUARANTINE_CLEAN || s.kind == PLAN_KIND_SEAL_COLD_ARCHIVE
+            });
         let _receipt = crate::authorize_remediate_and_consume(
             None,
             &policy,
@@ -152,7 +156,7 @@ pub fn apply_plan_file(
                 approve: true,
                 target_paths: &step_targets,
                 requires_safelist: true,
-                requires_delete_tree_guard: false,
+                requires_delete_tree_guard: has_delete_or_seal,
             },
         )?;
     }

@@ -4,6 +4,7 @@
 pub mod cli;
 #[doc(hidden)]
 pub mod companion_loop;
+mod gov_gate;
 #[doc(hidden)]
 pub mod governor_tick;
 #[doc(hidden)]

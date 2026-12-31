@@ -14,6 +14,7 @@
 
 ### 修复
 
+- 补全宿主侧治理内核 PEP 闭环：将实时 `CompiledGovernancePolicy` 接入 `GovernanceKernel::authorize_with_runtime`，在 `GovernanceProfileStore` 增加跨进程锁、`check_anti_downgrade_compiled` 反降级与回滚 SHA-256 校验，修复账本漏写、动态 `ledger_max_rows` 轮转校验与受控 `repair-ledger`，封堵 `maint-ops`/`maint-remediate`/`uac-worker`/`bus.wake`/`set_governance_policy` 绕过点，升级 `maint-bus` `POST /mcp` 为带并发在途保护的 `IdempotencyLedger`，并在 `maintd-sys`/`maintd-user` 接入零分配 `authorize_numeric` 门控。
 - 对齐 MCP `tools/list` `$defs` 与 Rust 存储/治理反序列化字段，统一 Open Bus 与 `maint-ops` 的全部 8 类 `ConfigTargetKind` 目标，在 Stdio MCP 暴露 `logs_health` 与 `telemetry_discovery`，修正 `OPERATION_REGISTRY` 目标名、接通 `PlanArgs` 分区过滤参数、修正 Open Bus 提示窗口与非 Windows `deployments` 键名，并将 CLI `maint daemon reload` 接入治理门控。
 
 ## [5.5.1] - 2026-12-30

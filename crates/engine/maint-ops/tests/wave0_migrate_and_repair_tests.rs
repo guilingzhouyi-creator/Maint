@@ -42,16 +42,26 @@ fn repair_governance_ledger_quarantines_corrupt_chain_with_sha256_manifest()
     ensure_eq(dry.archived_bytes, orig_bytes, "dry.archived_bytes")?;
     ensure_eq(ledger.is_file(), true, "dry ledger exists")?;
 
-    // Approve archives corrupt file + manifest and resets active chain to clean state.
+    // Approve archives corrupt file + manifest and initializes a fresh verifiable genesis chain
+    // containing the `gov.repair_ledger` handoff receipt referencing the archived SHA-256.
     let applied = repair_governance_ledger(&out_dir, false, true)?;
     ensure_eq(applied.ok, true, "applied.ok")?;
     ensure_eq(applied.dry_run, false, "applied.dry_run")?;
     ensure_eq(applied.rotated, true, "applied.rotated")?;
-    ensure_eq(ledger.is_file(), false, "active ledger removed")?;
+    ensure_eq(ledger.is_file(), true, "fresh handoff ledger created")?;
     ensure_eq(
-        applied.after_audit.as_ref().is_some_and(|a| a.ok),
+        applied
+            .after_audit
+            .as_ref()
+            .is_some_and(|a| a.ok && a.total_records == 1),
         true,
-        "after_audit.ok",
+        "after_audit.ok with genesis handoff receipt",
+    )?;
+    let fresh_body = fs::read_to_string(&ledger)?;
+    ensure_eq(
+        fresh_body.contains("gov.repair_ledger") && fresh_body.contains(&orig_sha),
+        true,
+        "handoff receipt records repair action and archived sha256",
     )?;
 
     let q_path = applied

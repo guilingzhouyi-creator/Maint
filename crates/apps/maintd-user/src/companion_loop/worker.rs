@@ -197,6 +197,21 @@ pub(super) fn spawn_lifecycle_worker(
     if cmd_s.trim().is_empty() {
         return;
     }
+    if !crate::gov_gate::authorize_user_numeric_op(
+        ctx.policy,
+        ctx.main_dir,
+        ctx.out_dir,
+        crate::gov_gate::OP_USER_COMPANION_EXEC,
+        if is_start {
+            "user.companion_start"
+        } else {
+            "user.companion_stop"
+        },
+        &format!("user://companion/{}", spec.id),
+        true,
+    ) {
+        return;
+    }
     if slot
         .in_flight
         .compare_exchange(

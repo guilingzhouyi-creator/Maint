@@ -5,8 +5,12 @@
 //! [`GovernancePolicyCompiler::compile`], enforces optimistic CAS `precondition_etag` checks,
 //! and emits deterministic closed-set [`GovernanceErrorCode`] outcomes for AI Agents.
 
+mod cache;
+mod ops;
 mod types;
 
+pub use cache::clear_compiled_profile_cache;
+pub(crate) use cache::load_compiled_cached;
 pub use types::{
     GovernanceProfileApplyOutcome, GovernanceProfileInspectView, StoredGovernanceProfileSnapshot,
 };
@@ -19,31 +23,33 @@ use maint_data::SnapshotRingStore;
 use maint_governance_core::{
     CompiledGovernancePolicy, GovernanceCompileViolation, GovernanceErrorCode,
     GovernancePolicyCompiler, GovernancePresetId, SecurityGovernanceProfile,
-    compute_profile_fingerprint,
+    check_anti_downgrade_compiled, compute_profile_fingerprint,
 };
 use std::path::{Path, PathBuf};
 
 const GOV_PROFILE_TARGET_ID: &str = TARGET_ID_GOVERNANCE_PROFILE;
+pub(super) const GOV_PROFILE_LOCK_PREFIX: &str = "maint-gov-profile-lkg";
 
-struct LoadedProfileState {
-    snapshot: StoredGovernanceProfileSnapshot,
-    compiled: std::result::Result<CompiledGovernancePolicy, Vec<GovernanceCompileViolation>>,
-    current_sha256: String,
-    materialized: bool,
-    last_known_good_generations: usize,
+pub(super) struct LoadedProfileState {
+    pub(super) snapshot: StoredGovernanceProfileSnapshot,
+    pub(super) compiled:
+        std::result::Result<CompiledGovernancePolicy, Vec<GovernanceCompileViolation>>,
+    pub(super) current_sha256: String,
+    pub(super) materialized: bool,
+    pub(super) last_known_good_generations: usize,
 }
 
 /// File-backed governance profile manager rooted at `<out_dir>`.
 pub struct GovernanceProfileStore;
 
 impl GovernanceProfileStore {
-    fn ring_dir(out_dir: &Path) -> PathBuf {
+    pub(super) fn ring_dir(out_dir: &Path) -> PathBuf {
         OutPaths::new(out_dir)
             .state_dir()
             .join(DIR_GOVERNANCE_PROFILE_LKG)
     }
 
-    fn ring_with_gens(
+    pub(super) fn ring_with_gens(
         out_dir: &Path,
         generations: usize,
     ) -> SnapshotRingStore<StoredGovernanceProfileSnapshot> {
@@ -63,7 +69,7 @@ impl GovernanceProfileStore {
             .count()
     }
 
-    fn load_or_default_with_ring(
+    pub(super) fn load_or_default_with_ring(
         ring: &SnapshotRingStore<StoredGovernanceProfileSnapshot>,
         generations: usize,
         runtime_cfg: &GovernanceRuntimeCfg,
@@ -116,7 +122,7 @@ impl GovernanceProfileStore {
         })
     }
 
-    fn profile_rule_count(profile: &SecurityGovernanceProfile) -> usize {
+    pub(super) fn profile_rule_count(profile: &SecurityGovernanceProfile) -> usize {
         profile
             .protected_uri_prefixes
             .len()
@@ -124,10 +130,11 @@ impl GovernanceProfileStore {
             .saturating_add(profile.namespace_bindings.len())
     }
 
-    fn plan_with_loaded(
+    pub(super) fn plan_with_loaded(
         loaded: &LoadedProfileState,
         candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
+        allow_downgrade: bool,
     ) -> GovernanceProfileApplyOutcome {
         let current_rules = Self::profile_rule_count(&loaded.snapshot.profile);
         if let Some(expected_etag_str) = expected_etag
@@ -155,6 +162,29 @@ impl GovernanceProfileStore {
         let next_epoch = loaded.snapshot.epoch.saturating_add(1);
         match GovernancePolicyCompiler::compile(candidate, next_epoch) {
             Ok(compiled) => {
+                if !allow_downgrade
+                    && loaded.materialized
+                    && let Ok(active_compiled) = &loaded.compiled
+                    && let Err(violations) =
+                        check_anti_downgrade_compiled(active_compiled, &compiled)
+                {
+                    return GovernanceProfileApplyOutcome {
+                        ok: false,
+                        error_code: GovernanceErrorCode::PolicyDowngradeDenied,
+                        error_code_num: GovernanceErrorCode::PolicyDowngradeDenied.as_u16(),
+                        dry_run: true,
+                        mutated: false,
+                        epoch_before: loaded.snapshot.epoch,
+                        epoch_after: loaded.snapshot.epoch,
+                        policy_sha256_before: loaded.current_sha256.clone(),
+                        policy_sha256_after: loaded.current_sha256.clone(),
+                        precondition_etag: loaded.current_sha256.clone(),
+                        rule_count: current_rules,
+                        violations,
+                        message: "governance profile downgrade rejected (requires elevated unlock)"
+                            .to_owned(),
+                    };
+                }
                 let next_sha = compiled.policy_sha256;
                 GovernanceProfileApplyOutcome {
                     ok: true,
@@ -188,50 +218,6 @@ impl GovernanceProfileStore {
                 message: "governance profile rejected by fail-closed compiler".to_owned(),
             },
         }
-    }
-
-    fn apply_with_loaded(
-        out_dir: &Path,
-        ring: &SnapshotRingStore<StoredGovernanceProfileSnapshot>,
-        loaded: &LoadedProfileState,
-        candidate: &SecurityGovernanceProfile,
-        expected_etag: Option<&str>,
-        dry_run: bool,
-        approve: bool,
-    ) -> Result<GovernanceProfileApplyOutcome> {
-        let mut plan = Self::plan_with_loaded(loaded, candidate, expected_etag);
-        if !plan.ok {
-            return Ok(plan);
-        }
-        if dry_run || !approve {
-            if !dry_run && !approve {
-                plan.ok = false;
-                plan.error_code = GovernanceErrorCode::ApprovalRequired;
-                plan.error_code_num = GovernanceErrorCode::ApprovalRequired.as_u16();
-                plan.message = "gov.apply requires both dryRun=false and approve=true".to_owned();
-            }
-            return Ok(plan);
-        }
-        let dir = Self::ring_dir(out_dir);
-        std::fs::create_dir_all(&dir).map_err(|source| MaintError::IoPath {
-            path: dir.clone(),
-            source,
-        })?;
-        let next_snap = StoredGovernanceProfileSnapshot {
-            schema: maint_primitives::limits::GOV_RECORD_SCHEMA_VERSION,
-            epoch: plan.epoch_after,
-            profile_sha256: plan.policy_sha256_after.clone(),
-            updated_utc: maint_core::now_iso_utc(),
-            profile: candidate.clone(),
-        };
-        let _ = ring.commit(&next_snap)?;
-        plan.dry_run = false;
-        plan.mutated = true;
-        plan.message = format!(
-            "governance profile committed atomically at epoch {}",
-            plan.epoch_after
-        );
-        Ok(plan)
     }
 
     /// Inspect active compiled governance profile using explicit runtime configuration.
@@ -285,20 +271,29 @@ impl GovernanceProfileStore {
         }
     }
 
+    pub(crate) fn load_compiled_with_state(
+        out_dir: &Path,
+        runtime_cfg: &GovernanceRuntimeCfg,
+    ) -> Result<(CompiledGovernancePolicy, bool)> {
+        let generations = runtime_cfg.resolved_profile_lkg_generations();
+        let ring = Self::ring_with_gens(out_dir, generations);
+        let loaded = Self::load_or_default_with_ring(&ring, generations, runtime_cfg, false)?;
+        let materialized = loaded.materialized;
+        let compiled = loaded.compiled.map_err(|violations| {
+            MaintError::InvalidConfig(format!(
+                "stored governance profile failed compilation ({} violations)",
+                violations.len()
+            ))
+        })?;
+        Ok((compiled, materialized))
+    }
+
     /// Compile and load the active [`CompiledGovernancePolicy`] using explicit runtime configuration.
     pub fn load_compiled_with_cfg(
         out_dir: &Path,
         runtime_cfg: &GovernanceRuntimeCfg,
     ) -> Result<CompiledGovernancePolicy> {
-        let generations = runtime_cfg.resolved_profile_lkg_generations();
-        let ring = Self::ring_with_gens(out_dir, generations);
-        let loaded = Self::load_or_default_with_ring(&ring, generations, runtime_cfg, false)?;
-        loaded.compiled.map_err(|violations| {
-            MaintError::InvalidConfig(format!(
-                "stored governance profile failed compilation ({} violations)",
-                violations.len()
-            ))
-        })
+        Self::load_compiled_with_state(out_dir, runtime_cfg).map(|(compiled, _)| compiled)
     }
 
     /// Compile and load the active [`CompiledGovernancePolicy`] for live PDP checks.
@@ -306,18 +301,21 @@ impl GovernanceProfileStore {
         Self::load_compiled_with_cfg(out_dir, &GovernanceRuntimeCfg::default())
     }
 
-    /// Pure T0 dry-run compilation + CAS precondition check (`gov.plan_apply`) with runtime cfg.
+    /// Pure T0 dry-run compilation + CAS + anti-downgrade check (`gov.plan_apply`).
     #[must_use]
-    pub fn plan_apply_with_cfg(
+    pub fn plan_apply_with_guard(
         out_dir: &Path,
         candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
+        allow_downgrade: bool,
         runtime_cfg: &GovernanceRuntimeCfg,
     ) -> GovernanceProfileApplyOutcome {
         let generations = runtime_cfg.resolved_profile_lkg_generations();
         let ring = Self::ring_with_gens(out_dir, generations);
         match Self::load_or_default_with_ring(&ring, generations, runtime_cfg, false) {
-            Ok(loaded) => Self::plan_with_loaded(&loaded, candidate, expected_etag),
+            Ok(loaded) => {
+                Self::plan_with_loaded(&loaded, candidate, expected_etag, allow_downgrade)
+            }
             Err(err) => GovernanceProfileApplyOutcome {
                 ok: false,
                 error_code: GovernanceErrorCode::InvalidPolicy,
@@ -336,7 +334,41 @@ impl GovernanceProfileStore {
         }
     }
 
-    /// Atomic CAS commit with last-known-good ring snapshot (`gov.apply`) honoring [`GovernanceRuntimeCfg`].
+    /// Pure T0 dry-run compilation + CAS + strict anti-downgrade check (`gov.plan_apply`).
+    #[must_use]
+    pub fn plan_apply_with_cfg(
+        out_dir: &Path,
+        candidate: &SecurityGovernanceProfile,
+        expected_etag: Option<&str>,
+        runtime_cfg: &GovernanceRuntimeCfg,
+    ) -> GovernanceProfileApplyOutcome {
+        Self::plan_apply_with_guard(out_dir, candidate, expected_etag, false, runtime_cfg)
+    }
+
+    /// Cross-process locked atomic CAS commit with anti-downgrade enforcement (`gov.apply`).
+    // ALLOW_REASON: explicit governance apply guard flags without wrapper boilerplate
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_guard(
+        out_dir: &Path,
+        candidate: &SecurityGovernanceProfile,
+        expected_etag: Option<&str>,
+        dry_run: bool,
+        approve: bool,
+        allow_downgrade: bool,
+        runtime_cfg: &GovernanceRuntimeCfg,
+    ) -> Result<GovernanceProfileApplyOutcome> {
+        ops::apply_locked(
+            out_dir,
+            candidate,
+            expected_etag,
+            dry_run,
+            approve,
+            allow_downgrade,
+            runtime_cfg,
+        )
+    }
+
+    /// Atomic CAS commit with strict anti-downgrade enforcement (`gov.apply`).
     pub fn apply_with_cfg(
         out_dir: &Path,
         candidate: &SecurityGovernanceProfile,
@@ -345,17 +377,33 @@ impl GovernanceProfileStore {
         approve: bool,
         runtime_cfg: &GovernanceRuntimeCfg,
     ) -> Result<GovernanceProfileApplyOutcome> {
-        let generations = runtime_cfg.resolved_profile_lkg_generations();
-        let ring = Self::ring_with_gens(out_dir, generations);
-        let loaded = Self::load_or_default_with_ring(&ring, generations, runtime_cfg, false)?;
-        Self::apply_with_loaded(
+        Self::apply_with_guard(
             out_dir,
-            &ring,
-            &loaded,
             candidate,
             expected_etag,
             dry_run,
             approve,
+            false,
+            runtime_cfg,
+        )
+    }
+
+    /// Cross-process locked atomic rollback with SHA-256 snapshot verification & anti-downgrade guard.
+    pub fn rollback_with_guard(
+        out_dir: &Path,
+        generation: Option<usize>,
+        dry_run: bool,
+        approve: bool,
+        allow_downgrade: bool,
+        runtime_cfg: &GovernanceRuntimeCfg,
+    ) -> Result<GovernanceProfileApplyOutcome> {
+        ops::rollback_locked(
+            out_dir,
+            generation,
+            dry_run,
+            approve,
+            allow_downgrade,
+            runtime_cfg,
         )
     }
 
@@ -367,48 +415,6 @@ impl GovernanceProfileStore {
         approve: bool,
         runtime_cfg: &GovernanceRuntimeCfg,
     ) -> Result<GovernanceProfileApplyOutcome> {
-        let generations = runtime_cfg.resolved_profile_lkg_generations();
-        let ring = Self::ring_with_gens(out_dir, generations);
-        let loaded = Self::load_or_default_with_ring(&ring, generations, runtime_cfg, false)?;
-        let target_idx = generation
-            .unwrap_or(1)
-            .clamp(1, generations.saturating_sub(1).max(1));
-        let target_path = ring.generation_path(target_idx);
-        if !target_path.is_file() {
-            return Ok(GovernanceProfileApplyOutcome {
-                ok: false,
-                error_code: GovernanceErrorCode::PreconditionMismatch,
-                error_code_num: GovernanceErrorCode::PreconditionMismatch.as_u16(),
-                dry_run,
-                mutated: false,
-                epoch_before: loaded.snapshot.epoch,
-                epoch_after: loaded.snapshot.epoch,
-                policy_sha256_before: loaded.current_sha256.clone(),
-                policy_sha256_after: loaded.current_sha256.clone(),
-                precondition_etag: loaded.current_sha256,
-                rule_count: Self::profile_rule_count(&loaded.snapshot.profile),
-                violations: Vec::new(),
-                message: format!(
-                    "no last-known-good snapshot available at generation {target_idx}"
-                ),
-            });
-        }
-        let raw_bytes = std::fs::read(&target_path).map_err(|source| MaintError::IoPath {
-            path: target_path.clone(),
-            source,
-        })?;
-        let clean_bytes = raw_bytes
-            .strip_prefix(b"\xEF\xBB\xBF")
-            .unwrap_or(&raw_bytes);
-        let prev_snap: StoredGovernanceProfileSnapshot = maint_core::from_json_bytes(clean_bytes)?;
-        Self::apply_with_loaded(
-            out_dir,
-            &ring,
-            &loaded,
-            &prev_snap.profile,
-            Some(&loaded.current_sha256),
-            dry_run,
-            approve,
-        )
+        Self::rollback_with_guard(out_dir, generation, dry_run, approve, false, runtime_cfg)
     }
 }

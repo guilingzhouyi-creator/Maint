@@ -46,6 +46,7 @@ pub(crate) fn handle_gov_control_action(
     main_dir: &Path,
     out_dir: &Path,
     default_dry_run: bool,
+    parent_ctx: &maint_core::ExecutionContext<'_>,
 ) -> std::result::Result<Value, DispatchErr> {
     let expected_etag = json_args
         .get("preconditionEtag")
@@ -62,9 +63,9 @@ pub(crate) fn handle_gov_control_action(
         .unwrap_or(!approve || default_dry_run);
     let is_readonly = matches!(sub_action, "presets" | "inspect" | "plan_apply");
     let mut exec_ctx = maint_core::ExecutionContext::enter(
-        None,
-        None,
-        None,
+        (!parent_ctx.trace_id.is_empty()).then_some(parent_ctx.trace_id.as_str()),
+        (!parent_ctx.op_id.is_empty()).then_some(parent_ctx.op_id.as_str()),
+        Some(parent_ctx.cancel.clone()),
         ExposurePolicy {
             tier: if is_readonly || dry_run {
                 AccessTier::ReadOnly

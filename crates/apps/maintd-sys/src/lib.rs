@@ -3,6 +3,7 @@
 #[doc(hidden)]
 pub mod cli;
 mod elevation;
+mod gov_gate;
 mod ipc_loop;
 mod policy_reload;
 #[doc(hidden)]
@@ -80,7 +81,15 @@ pub fn run_daemon() {
     let svc_log = proxy_paths.service_log();
 
     if args.apply_dns_over_https_check {
-        run_apply_dns_over_https_check(&setup_dir, &archive_dir, &net_cfg_path, &network);
+        run_apply_dns_over_https_check(
+            &policy,
+            &main_dir,
+            cfg_generation,
+            &setup_dir,
+            &archive_dir,
+            &net_cfg_path,
+            &network,
+        );
         return;
     }
 
@@ -105,7 +114,7 @@ pub fn run_daemon() {
 
     install_lifecycle_message_pump(Arc::clone(&ipc.stop_ev), Some(Arc::clone(&ipc.wake_ev)));
     maint_win32::os_env::enable_daemon_async_logging_with(&observability);
-    apply_initial_network_hardening(&network, &svc_log);
+    apply_initial_network_hardening(&policy, &main_dir, cfg_generation, &network, &svc_log);
 
     let doh_thread = if !args.skip_doh {
         Some(spawn_doh_guard_thread(
@@ -277,6 +286,9 @@ pub fn run_daemon() {
     stop_all_bridges(&mut rt.wd.child, &final_pids);
     if !rt.wd.bridge_enabled {
         cleanup_wsl_portproxy_for_setup(
+            &rt.cfg.policy,
+            &rt.cfg.main_dir,
+            rt.cfg.cfg_generation,
             &rt.cfg.network,
             &rt.cfg.network.profile.supervisor_policy,
             &rt.cfg.svc_log,

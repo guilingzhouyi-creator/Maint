@@ -417,6 +417,7 @@ fn handle_dedup_action(
             execution_mode: eff_mode,
             dry_run: !allow_mut,
             ignore_hw_guard: parsed.ignore_hw_guard.unwrap_or(false),
+            out_dir: Some(out_dir.to_path_buf()),
             cache_dir: Some(OutPaths::new(out_dir).state_dir()),
             scan_backend,
             max_groups_reported: max_groups,

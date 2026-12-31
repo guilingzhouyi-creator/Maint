@@ -7,10 +7,14 @@
 mod repair;
 mod verify;
 
-pub use repair::{GovernanceLedgerRepairReport, repair_rotate_governance_ledger};
+pub use repair::{
+    GovernanceLedgerRepairReport, repair_rotate_governance_ledger,
+    repair_rotate_governance_ledger_governed,
+};
 pub use verify::{
     audit_governance_ledger_and_merkle, compute_governance_merkle_head, verify_chain_only,
-    verify_chain_with_merkle, verify_governance_ledger_chain,
+    verify_chain_only_with_max_rows, verify_chain_with_merkle,
+    verify_chain_with_merkle_and_max_rows, verify_governance_ledger_chain,
 };
 
 use maint_core::OutPaths;
@@ -289,6 +293,7 @@ pub fn flush_governance_ledger_for(out_dir: &Path) -> Result<usize> {
 
 /// Flush all buffered governance ledger batches and release idle memory caches (daemon idle trim hook).
 pub fn shrink_governance_caches() -> usize {
+    crate::profile_store::clear_compiled_profile_cache();
     let drained: Vec<(PathBuf, PendingBatch)> = {
         let Ok(mut map) = pending_batches_lock().lock() else {
             return 0;

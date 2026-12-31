@@ -3,11 +3,9 @@
 use crate::TokenBucketLimiter;
 use crate::mcp_http::{McpHttpPostCtx, extract_rpc_target_name, handle_mcp_http_post};
 use crate::{McpOpsBridge, PushRuntimeState};
-use maint_core::FastHashMap;
 use maint_core::config::TelemetryDigestCfg;
 use maint_protocol::SUPPORTED_MCP_VERSIONS;
 use maint_protocol::strings::{MCP_HEADER_METHOD, MCP_HEADER_NAME, MCP_HEADER_PROTOCOL_VERSION};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
@@ -54,7 +52,7 @@ pub fn dispatch_open_bus_mcp_with_bridge(
         snapshot_cache: Mutex::new(None),
         openapi_cache: OnceLock::new(),
         ops_bridge,
-        idempotency_cache: Mutex::new((VecDeque::new(), FastHashMap::default())),
+        idempotency_cache: Mutex::new(crate::IdempotencyStore::new(256, 64)),
         rate_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),
         traffic: crate::traffic::TrafficMonitor::default(),
         traffic_limiter: Mutex::new(TokenBucketLimiter::new(cfg.push.rate_limit_rps)),

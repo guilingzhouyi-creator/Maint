@@ -283,6 +283,7 @@ name = "maint-bus"
 version = "5.5.1"
 dependencies = [
  "maint-core",
+ "maint-governance-core",
  "maint-observe",
  "maint-protocol",
  "serde",
@@ -544,6 +545,8 @@ name = "maintd-sys"
 version = "5.5.1"
 dependencies = [
  "maint-core",
+ "maint-governance-core",
+ "maint-primitives",
  "maint-win32",
  "mimalloc",
  "serde",
@@ -557,7 +560,9 @@ version = "5.5.1"
 dependencies = [
  "maint-bus",
  "maint-core",
+ "maint-governance-core",
  "maint-observe",
+ "maint-primitives",
  "maint-remediate",
  "maint-win32",
  "mimalloc",

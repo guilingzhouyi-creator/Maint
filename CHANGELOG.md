@@ -15,6 +15,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Hardened host governance PEP enforcement: wired live `CompiledGovernancePolicy` into `GovernanceKernel::authorize_with_runtime`, added cross-process locked CAS + `check_anti_downgrade_compiled` + rollback SHA-256 verification in `GovernanceProfileStore`, closed ledger receipt drop/compaction/repair gaps, sealed `maint-ops`/`maint-remediate`/`uac-worker`/`bus.wake`/`set_governance_policy` bypasses, upgraded `maint-bus` `POST /mcp` to `IdempotencyLedger` with in-flight race protection, and added zero-alloc `authorize_numeric` PEP gates to `maintd-sys` and `maintd-user`.
 - Aligned MCP `tools/list` `$defs` with Rust storage/governance deserializers, unified all 8 `ConfigTargetKind` targets between Open Bus and `maint-ops`, exposed `logs_health` and `telemetry_discovery` on Stdio MCP, fixed `OPERATION_REGISTRY` target names, wired `PlanArgs` zone filters, fixed Open Bus prompt windows and non-Windows `deployments` key, and routed CLI `maint daemon reload` through the governance gate.
 
 ## [5.5.1] - 2026-12-30
