@@ -13,6 +13,8 @@ use crate::ipc::portal_bridge::{lease_sync_slot, push_domain_upcall, resolve_cli
 pub fn handle_input_focus_bump(new_gen: u64) -> u64 {
     crate::ipc::portal_bridge::bridge_mut().map_or(u64::MAX, |st| {
         st.focus_generation = st.focus_generation.max(new_gen);
+        st.ptr_left_down = false;
+        st.pending_click_xy = 0;
         st.focus_generation
     })
 }

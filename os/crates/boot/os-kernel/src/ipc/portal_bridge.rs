@@ -326,9 +326,10 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
     let ok = st.channels.revoke_by_process(pid, 0) > 0;
     let mut i = 0usize;
     while i < MAX_BRIDGE_CLIENTS {
-        if st.client_pids[i] == pid {
-            st.client_pids[i] = 0;
-            st.client_priv_hhdm_addrs[i] = 0;
+        let slot = i & (MAX_BRIDGE_CLIENTS - 1);
+        if st.client_pids[slot] == pid {
+            st.client_pids[slot] = 0;
+            st.client_priv_hhdm_addrs[slot] = 0;
         }
         i += 1;
     }
@@ -337,6 +338,8 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
             (l.active, l.owner_pid) = (0, 0);
         }
     }
+    st.ptr_left_down = false;
+    st.pending_click_xy = 0;
     ok
 }
 
@@ -345,9 +348,10 @@ pub fn register_client_portal(pid: u16, priv_hhdm_va: u64) -> bool {
     let Some(st) = bridge_mut() else { return false };
     let mut i = 0usize;
     while i < MAX_BRIDGE_CLIENTS {
-        if st.client_pids[i] == 0 {
-            st.client_pids[i] = pid;
-            st.client_priv_hhdm_addrs[i] = priv_hhdm_va;
+        let slot = i & (MAX_BRIDGE_CLIENTS - 1);
+        if st.client_pids[slot] == 0 {
+            st.client_pids[slot] = pid;
+            st.client_priv_hhdm_addrs[slot] = priv_hhdm_va;
             return true;
         }
         i += 1;

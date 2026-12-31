@@ -113,6 +113,46 @@ pub struct EfiBootServices {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct EfiTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub pad1: u8,
+    pub nanosecond: u32,
+    pub timezone: i16,
+    pub daylight: u8,
+    pub pad2: u8,
+}
+
+impl EfiTime {
+    pub(crate) const ZERO: Self = Self {
+        year: 0,
+        month: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        pad1: 0,
+        nanosecond: 0,
+        timezone: 0,
+        daylight: 0,
+        pad2: 0,
+    };
+}
+
+pub(crate) type FnGetTime = extern "efiapi" fn(*mut EfiTime, *mut c_void) -> usize;
+
+#[repr(C)]
+pub struct EfiRuntimeServices {
+    hdr: EfiTableHeader,
+    pub(crate) get_time: FnGetTime,
+}
+
+#[repr(C)]
 pub struct EfiConfigurationTable {
     pub vendor_guid: EfiGuid,
     pub vendor_table: *mut c_void,
@@ -120,7 +160,8 @@ pub struct EfiConfigurationTable {
 
 #[repr(C)]
 pub struct EfiSystemTable {
-    _prefix: [usize; 12],
+    _prefix: [usize; 11],
+    pub runtime_services: *mut EfiRuntimeServices,
     pub boot_services: *mut EfiBootServices,
     pub number_of_table_entries: usize,
     pub configuration_table: *const EfiConfigurationTable,

@@ -82,7 +82,7 @@ pub fn handle_driver_grant_bind(
     if slot_idx != SLOT_BLKDRV && slot_idx != SLOT_INPUTDRV && slot_idx != SLOT_GPUDRV {
         return;
     }
-    let slot = st.hot[slot_idx];
+    let slot = st.hot[slot_idx & (MAX_CPL3_SLOTS - 1)];
     if slot.root_table_phys == 0 || slot.realm != ProcessRealm::DriverHost as u8 {
         return;
     }
@@ -133,16 +133,17 @@ pub fn handle_driver_grant_bind(
                 let target_slot = (frame.rdx & 0xFFFF) as usize;
                 let target_gen = (frame.rdx >> 16) as u32;
                 let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
+                let t_masked = target_slot & (MAX_CPL3_SLOTS - 1);
                 if !is_gov
                     || !st.is_system_daemon_slot(target_slot)
-                    || st.hot[target_slot].domain_id != u32::from(DOMAIN_STORAGE)
-                    || st.hot[target_slot].state != ProcessSlotState::Runnable
+                    || st.hot[t_masked].domain_id != u32::from(DOMAIN_STORAGE)
+                    || st.hot[t_masked].state != ProcessSlotState::Runnable
                     || st.exit_latch.slot_generation(target_slot) != target_gen
                     || !vtd_blk::transfer_blk_owner(
                         sysd_pml4,
                         target_slot,
                         target_gen,
-                        st.hot[target_slot].root_table_phys,
+                        st.hot[t_masked].root_table_phys,
                     )
                 {
                     return;

@@ -119,7 +119,11 @@ impl Ring2AppCore for ConsoleApp {
             self.apply_viewport_geometry(fb_w, fb_h, 0);
             self.console.reset_fullscreen_header();
         } else {
-            let ticks = self.console.appearance.status_bar_anim_ticks();
+            let clk = regions
+                .clock_state
+                .read_consistent()
+                .unwrap_or_else(os_abi::clock_abi::AuthoritativeClockSnapshot::fallback);
+            let ticks = clk.ms_to_ticks(self.console.appearance.status_bar_anim_ms());
             self.console
                 .start_status_bar_assembly_with_duration(user_monotonic_ticks(), ticks);
         }

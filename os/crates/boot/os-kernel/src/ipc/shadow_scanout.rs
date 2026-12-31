@@ -52,33 +52,22 @@ pub(crate) struct ShadowScanoutState {
 }
 
 #[inline(always)]
-fn rect_area_u64(r: DirtyRect) -> u64 {
-    u64::from(r.width) * u64::from(r.height)
-}
-
-#[inline(always)]
-fn rect_contains(outer: DirtyRect, inner: DirtyRect) -> bool {
-    inner.x >= outer.x
-        && inner.y >= outer.y
-        && inner.right() <= outer.right()
-        && inner.bottom() <= outer.bottom()
+fn rect_area_u32(r: DirtyRect) -> u32 {
+    u32::from(r.width) * u32::from(r.height)
 }
 
 #[inline(always)]
 fn rects_mergeable(a: DirtyRect, b: DirtyRect) -> bool {
-    let strict_ov = u32::from(a.x) < b.right()
-        && u32::from(b.x) < a.right()
-        && u32::from(a.y) < b.bottom()
-        && u32::from(b.y) < a.bottom();
-    let same_x_touch = a.x == b.x
-        && a.width == b.width
-        && u32::from(a.y) <= b.bottom()
-        && u32::from(b.y) <= a.bottom();
-    let same_y_touch = a.y == b.y
-        && a.height == b.height
-        && u32::from(a.x) <= b.right()
-        && u32::from(b.x) <= a.right();
-    strict_ov || same_x_touch || same_y_touch
+    let (ar, br, ab, bb) = (a.right(), b.right(), a.bottom(), b.bottom());
+    let (ax, bx, ay, by) = (
+        u32::from(a.x),
+        u32::from(b.x),
+        u32::from(a.y),
+        u32::from(b.y),
+    );
+    (ax < br && bx < ar && ay < bb && by < ab)
+        || (a.x == b.x && a.width == b.width && ay <= bb && by <= ab)
+        || (a.y == b.y && a.height == b.height && ax <= br && bx <= ar)
 }
 
 /// Argus-inspired 4-Rect capped damage push: drops contained rects, merges strict overlaps or
@@ -92,14 +81,15 @@ fn push_shadow_dirty_rect(s: &mut ShadowScanoutState, mut rect: DirtyRect) {
     let mut n = usize::from(s.dirty_count).min(SHADOW_MAX_DIRTY_RECTS);
     let mut i = 0usize;
     while i < n {
-        let cur = s.dirty_rects[i];
-        if rect_contains(cur, rect) {
+        let cur = s.dirty_rects[i & 3];
+        let merged = cur.union(rect);
+        if merged == cur {
             return;
         }
         if rects_mergeable(cur, rect) {
-            rect = cur.union(rect);
+            rect = merged;
             n -= 1;
-            s.dirty_rects[i] = s.dirty_rects[n];
+            s.dirty_rects[i & 3] = s.dirty_rects[n & 3];
             s.dirty_count = n as u8;
             i = 0;
             continue;
@@ -107,25 +97,28 @@ fn push_shadow_dirty_rect(s: &mut ShadowScanoutState, mut rect: DirtyRect) {
         i += 1;
     }
     if n < SHADOW_MAX_DIRTY_RECTS {
-        s.dirty_rects[n] = rect;
+        s.dirty_rects[n & 3] = rect;
         s.dirty_count = (n + 1) as u8;
         return;
     }
     // 5th disjoint rect: merge into whichever existing slot yields minimum added dead-pixel area.
+    let area_r = rect_area_u32(rect);
     let mut best = 0usize;
-    let mut best_waste = u64::MAX;
+    let mut best_u = rect;
+    let mut best_waste = u32::MAX;
     let mut a = 0usize;
     while a < SHADOW_MAX_DIRTY_RECTS {
-        let ra = s.dirty_rects[a];
-        let waste =
-            rect_area_u64(ra.union(rect)).saturating_sub(rect_area_u64(ra) + rect_area_u64(rect));
+        let ra = s.dirty_rects[a & 3];
+        let u = ra.union(rect);
+        let waste = rect_area_u32(u).saturating_sub(rect_area_u32(ra).saturating_add(area_r));
         if waste < best_waste {
             best_waste = waste;
             best = a;
+            best_u = u;
         }
         a += 1;
     }
-    s.dirty_rects[best] = s.dirty_rects[best].union(rect);
+    s.dirty_rects[best & 3] = best_u;
 }
 
 /// Allocate the boot-time contiguous WB-RAM `ShadowScanout` once for `fb` (static boot baseline,
@@ -158,14 +151,9 @@ pub(crate) fn init_shadow_scanout_in(s: &mut ShadowScanoutState, fb: &BootFrameb
     s.width_px = fb.width as u16;
     s.height_px = fb.height as u16;
     s.pixel_format = fb.pixel_format;
-    s.dirty_count = 0;
-    s.dirty_rects = [DirtyRect::ZERO; SHADOW_MAX_DIRTY_RECTS];
     s.cursor_x_q16 = i32::from(s.width_px / 2) << 16;
     s.cursor_y_q16 = i32::from(s.height_px / 2) << 16;
     s.cursor_scale = DisplayScaleMetrics::new(s.width_px, s.height_px).pointer_scale_px();
-    s.cursor_flags = 0;
-    s.present_frames = 0;
-    s.atomic_flips = 0;
     true
 }
 
@@ -205,10 +193,14 @@ fn composite_cursor_onto_fb(s: &ShadowScanoutState, fb: &BootFramebufferDesc, cx
     let shadow_slice =
         unsafe { core::slice::from_raw_parts(s.hhdm_va as *const u32, s.len_bytes / 4) };
     let mut row_buf = [0u32; 48];
+    let mut row_target = fb_full_target(fb);
+    row_target.src_origin_x = usize::from(x0);
     let mut sy = y0;
     while sy < y1 {
         let bg_off = usize::from(sy) * s.stride_px + usize::from(x0);
-        if let Some(bg_row) = shadow_slice.get(bg_off..bg_off + w) {
+        if let Some(bg_row) = shadow_slice.get(bg_off..bg_off + w)
+            && let Some(out_row) = row_buf.get_mut(..w)
+        {
             composite_arrow_cursor_row(
                 (i32::from(sy) - oy) as u32,
                 x0_rel,
@@ -216,23 +208,14 @@ fn composite_cursor_onto_fb(s: &ShadowScanoutState, fb: &BootFramebufferDesc, cx
                 outline_px,
                 fill_px,
                 bg_row,
-                &mut row_buf[..w],
+                out_row,
             );
-            let row_target = WcBlitTarget {
-                dst_fb_va: fb.virt_base,
-                dst_len_bytes: fb.size_bytes as usize,
-                dst_stride_px: fb.stride_pixels as usize,
-                width_px: fb.width as usize,
-                height_px: fb.height as usize,
-                band_y_origin: usize::from(sy),
-                src_origin_x: usize::from(x0),
-                src_origin_y: 0,
-            };
+            row_target.band_y_origin = usize::from(sy);
             // SAFETY: Disjoint stack row -> PAT-WC VRAM row; caller issues trailing `sfence`.
             let _ = unsafe {
                 blit_dirty_rect_wc_nofence(
                     &row_target,
-                    &row_buf[..w],
+                    out_row,
                     w,
                     DirtyRect {
                         x: x0,
@@ -316,6 +299,41 @@ fn sync_hw_cursor(s: &mut ShadowScanoutState, modal_active: bool) {
     }
 }
 
+#[inline(never)]
+fn sync_gop_cursor_overlay(
+    s: &mut ShadowScanoutState,
+    fb: &BootFramebufferDesc,
+    modal_active: bool,
+    force_redraw: bool,
+    restore_prev: bool,
+) -> bool {
+    let drawn = (s.cursor_flags & CURSOR_FLAG_DRAWN_FB) != 0;
+    if modal_active {
+        if drawn {
+            restore_cursor_rect_from_shadow(s, fb, s.cursor_drawn_x, s.cursor_drawn_y);
+            s.cursor_flags &= !CURSOR_FLAG_DRAWN_FB;
+            return true;
+        }
+        return false;
+    }
+    if (s.cursor_flags & CURSOR_FLAG_VISIBLE) == 0 {
+        return false;
+    }
+    let (cx, cy) = cursor_xy(s);
+    let moved = s.cursor_drawn_x != cx || s.cursor_drawn_y != cy;
+    if drawn && !force_redraw && !moved {
+        return false;
+    }
+    if drawn && (restore_prev || moved) {
+        restore_cursor_rect_from_shadow(s, fb, s.cursor_drawn_x, s.cursor_drawn_y);
+    }
+    composite_cursor_onto_fb(s, fb, cx, cy);
+    s.cursor_drawn_x = cx;
+    s.cursor_drawn_y = cy;
+    s.cursor_flags |= CURSOR_FLAG_DRAWN_FB;
+    true
+}
+
 /// Update the exclusive Tier 6 `SystemCursorPlane` (`Tier 5 < Cursor < Tier 7`) on pointer input:
 /// drives `GPUDRV.ELF` `cursorq #1` on VirtIO-GPU, and composites directly over clean `ShadowScanout`
 /// onto GOP LFB on GOP/`bochs-display` fallback (zero Ring 2 redraw, zero ghosting).
@@ -344,27 +362,9 @@ pub fn update_tier6_cursor(
         s.cursor_flags = (s.cursor_flags | CURSOR_FLAG_GOP_STALE) & !CURSOR_FLAG_DRAWN_FB;
         return;
     }
-    let (cx, cy) = cursor_xy(s);
-    let drawn = (s.cursor_flags & CURSOR_FLAG_DRAWN_FB) != 0;
-    if modal_active {
-        if drawn {
-            restore_cursor_rect_from_shadow(s, fb, s.cursor_drawn_x, s.cursor_drawn_y);
-            flush_wc_write_buffers();
-            s.cursor_flags &= !CURSOR_FLAG_DRAWN_FB;
-        }
-        return;
+    if sync_gop_cursor_overlay(s, fb, modal_active, false, true) {
+        flush_wc_write_buffers();
     }
-    if drawn && s.cursor_drawn_x == cx && s.cursor_drawn_y == cy {
-        return;
-    }
-    if drawn {
-        restore_cursor_rect_from_shadow(s, fb, s.cursor_drawn_x, s.cursor_drawn_y);
-    }
-    composite_cursor_onto_fb(s, fb, cx, cy);
-    flush_wc_write_buffers();
-    s.cursor_drawn_x = cx;
-    s.cursor_drawn_y = cy;
-    s.cursor_flags |= CURSOR_FLAG_DRAWN_FB;
 }
 
 /// Returns `(phys_base, hhdm_va, len_bytes, stride_px, width_px, height_px, pixel_format)` when active.
@@ -441,11 +441,11 @@ pub fn present_shadow_dirty_to_fb(
     if s.hhdm_va == 0 || count == 0 {
         return false;
     }
-    let rects = s.dirty_rects;
+    let mut rects = s.dirty_rects;
     let mut outer = rects[0];
     let mut idx = 1usize;
     while idx < count {
-        outer = outer.union(rects[idx]);
+        outer = outer.union(rects[idx & 3]);
         idx += 1;
     }
     if outer.is_empty() {
@@ -488,45 +488,31 @@ pub fn present_shadow_dirty_to_fb(
         unsafe { core::slice::from_raw_parts(s.hhdm_va as *const u32, s.len_bytes / 4) };
     let mut ok = true;
     let mut cursor_hit = false;
-    let visible = (s.cursor_flags & CURSOR_FLAG_VISIBLE) != 0;
     let (cx, cy) = cursor_xy(s);
     let cbounds = cursor_arrow_bounds(cx, cy, s.cursor_scale);
+    let mut blit_n = count;
     if gop_resync {
         s.cursor_flags &= !(CURSOR_FLAG_GOP_STALE | CURSOR_FLAG_DRAWN_FB);
-        // SAFETY: Disjoint WB-RAM -> PAT-WC full resync pass followed by one `sfence`.
-        ok = unsafe { blit_dirty_rect_wc_nofence(&target, shadow_slice, s.stride_px, full_screen) }
-            .is_ok();
+        rects[0] = full_screen;
+        blit_n = 1;
         cursor_hit = true;
-    } else {
-        let mut i = 0usize;
-        while i < count {
-            let r = rects[i];
-            if !r.is_empty() {
-                if !cbounds.intersect(r).is_empty() {
-                    cursor_hit = true;
-                }
-                // SAFETY: Disjoint WB-RAM -> PAT-WC streaming pass; single trailing `sfence` below.
-                if unsafe { blit_dirty_rect_wc_nofence(&target, shadow_slice, s.stride_px, r) }
-                    .is_err()
-                {
-                    ok = false;
-                }
+    }
+    let mut i = 0usize;
+    while i < blit_n {
+        let r = rects[i & 3];
+        if !r.is_empty() {
+            if !cbounds.intersect(r).is_empty() {
+                cursor_hit = true;
             }
-            i += 1;
+            // SAFETY: Disjoint WB-RAM -> PAT-WC streaming pass; single trailing `sfence` below.
+            if unsafe { blit_dirty_rect_wc_nofence(&target, shadow_slice, s.stride_px, r) }.is_err()
+            {
+                ok = false;
+            }
         }
+        i += 1;
     }
-    let drawn = (s.cursor_flags & CURSOR_FLAG_DRAWN_FB) != 0;
-    if modal_active {
-        if drawn {
-            restore_cursor_rect_from_shadow(s, fb, s.cursor_drawn_x, s.cursor_drawn_y);
-            s.cursor_flags &= !CURSOR_FLAG_DRAWN_FB;
-        }
-    } else if visible && (!drawn || cursor_hit) {
-        composite_cursor_onto_fb(s, fb, cx, cy);
-        s.cursor_drawn_x = cx;
-        s.cursor_drawn_y = cy;
-        s.cursor_flags |= CURSOR_FLAG_DRAWN_FB;
-    }
+    let _ = sync_gop_cursor_overlay(s, fb, modal_active, cursor_hit, false);
     flush_wc_write_buffers();
     if crate::drivers::vtd_gpu::is_gpudrv_ready() {
         let _ = crate::drivers::vtd_gpu::submit_gpudrv_present_batch(

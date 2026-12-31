@@ -295,7 +295,13 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                         };
                         return true;
                     }
-                    if let Some(target) = st.resolve_resume_user_slot(pending) {
+                    let target = if console_bridge::has_desktop_pointer_pending() {
+                        st.resolve_desktop_slot()
+                    } else {
+                        None
+                    }
+                    .or_else(|| st.resolve_resume_user_slot(pending));
+                    if let Some(target) = target {
                         waitset::clear_slot(target);
                         st.voluntary_yields = st.voluntary_yields.wrapping_add(1);
                         next_switch = Some((target, WAKE_KEEP_RAX));
@@ -329,11 +335,9 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                     if ret == SLOT_SYSD {
                         wake = inp_pushed;
                     } else {
-                        (target, wake) = pick_post_wait(
-                            st,
-                            ret,
-                            inp_pushed == 0 && (st.timer_irq_count & 3) == 0,
-                        );
+                        let wd_due = st.timer_irq_count.wrapping_sub(st.last_sysd_watchdog_tick)
+                            >= IDLE_WATCHDOG_DEADLINE_TICKS;
+                        (target, wake) = pick_post_wait(st, ret, wd_due);
                     }
                 } else if st.active_slot == SLOT_GPUDRV {
                     let ret = core::mem::take(&mut st.gpu_return_slot);
@@ -418,6 +422,9 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
         next_switch = Some((SLOT_GPUDRV, WAKE_KEEP_RAX));
     }
     if let Some((target, wake)) = next_switch {
+        if target == SLOT_SYSD && wake == SYSD_WAKE_WATCHDOG_TICK {
+            st.last_sysd_watchdog_tick = st.timer_irq_count;
+        }
         st.switch_to_slot(frame, target, wake, percpu);
     }
     true

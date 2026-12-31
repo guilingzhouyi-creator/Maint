@@ -161,6 +161,8 @@ if [[ "${MODE}" == "gui" ]]; then
     fi
     GUI_SERIAL_LOG="${GUI_SERIAL_LOG:-/tmp/nativeos-gui-serial.log}"
     GUI_TELEM_LOG="${GUI_TELEM_LOG:-/tmp/nativeos-gui-telem.log}"
+    GUI_QMP_SOCK="${GUI_QMP_SOCK:-/tmp/nativeos-gui.qmp}"
+    rm -f "${GUI_QMP_SOCK}"
     QEMU_ACCEL_ARGS=(-cpu max)
     ACCEL_LABEL="tcg"
     if [[ "${GUI_ACCEL:-auto}" != "tcg" ]]; then
@@ -174,9 +176,10 @@ if [[ "${MODE}" == "gui" ]]; then
     echo "[NativeOS] Launching GateOS (${GUI_BOOT_MODE} @ ${GUI_W}x${GUI_H}, accel=${ACCEL_LABEL}, gpu=${GUI_GPU_DEVICE}: sys.governance CR3#1 + ui.desktop/ui.console.sys CR3#2 + drv.block/drv.input/drv.gpu) in QEMU (${DISPLAY_OPT})..."
     echo "[NativeOS] Persistent COM1 serial log: ${GUI_SERIAL_LOG}"
     echo "[NativeOS] Dedicated COM2 AI-Agent telemetry stream: ${GUI_TELEM_LOG}"
+    echo "[NativeOS] Non-intrusive QMP diagnostic socket: ${GUI_QMP_SOCK}"
     echo "[NativeOS] Live audit: python3 os/scripts/trace_replay.py ${GUI_TELEM_LOG} --follow --ndjson"
-    echo "[NativeOS] Host QEMU keys: Ctrl+Alt+F (toggle fullscreen/windowed) | Ctrl+Alt+G (release mouse)"
-    echo "[NativeOS] Desktop shortcut: Win+X or Alt+X (or click [GateOS]) -> Terminal [I] | Exit Desktop [E] | Shut Down [U]"
+    echo "[NativeOS] Host QEMU keys: Ctrl+Alt+F (toggle fullscreen/windowed) | Ctrl+Alt+G (release mouse/SDL focus)"
+    echo "[NativeOS] Desktop shortcut: Win+X or Alt+X (use Alt+X on Windows/WSLg if host captures Win+X) or click [GateOS] -> Terminal [I] | Exit Desktop [E] | Shut Down [U]"
     exec qemu-system-x86_64 \
         -machine q35 \
         "${QEMU_ACCEL_ARGS[@]}" \
@@ -191,6 +194,7 @@ if [[ "${MODE}" == "gui" ]]; then
         "${QEMU_DISK_ARGS[@]}" \
         "${QEMU_INPUT_ARGS[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -qmp "unix:${GUI_QMP_SOCK},server,nowait" \
         -chardev "file,id=ser0,path=${GUI_SERIAL_LOG},logappend=off" \
         -serial chardev:ser0 \
         -chardev "file,id=ser1,path=${GUI_TELEM_LOG},logappend=off" \
@@ -1557,6 +1561,209 @@ if [[ "${MODE}" == "mode18" ]]; then
     exit 0
 fi
 
+run_mode19() {
+    # Mode 19: M15-A Freeze Regression (3x Desktop <-> Fullscreen Console cycles + burst VirtIO
+    # pointer/click input during transitions + offline ISO-UTC & dynamic TZ + 0p leak + T2 Halt)
+    local ESP_M19="/tmp/nativeos-esp-ci-m19"
+    local DISK_M19="/tmp/nativeos-ci-m19-disk.img"
+    local LOG_M19="/tmp/nativeos-ci-m19.log"
+    local TELEM_M19="/tmp/nativeos-ci-m19-telem.log"
+    local QMP_M19="/tmp/nativeos-ci-m19.qmp"
+    local SER_M19="/tmp/nativeos-ci-m19.ser"
+    rm -rf "${DISK_M19}" "${LOG_M19}" "${TELEM_M19}" "${QMP_M19}" "${SER_M19}"
+    truncate -s 16M "${DISK_M19}"
+    stage_esp "${ESP_M19}" "DESKTOP" "yes" "1920x1080" "yes"
+
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M19}" "${DISK_M19}" "${QMP_M19}" "${SER_M19}" "${LOG_M19}" "${TELEM_M19}" <<'PY'
+import json, os, socket, subprocess, sys, time
+script_dir, ovmf, esp, disk, qmp_sock, ser_sock, log_p, telem_p = sys.argv[1:9]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+W, H = 1920, 1080
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-vga", "none",
+    "-device", f"virtio-vga,xres={W},yres={H},edid=on,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-display", "none",
+    "-boot", "strict=on",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"if=none,id=esp0,format=raw,file=fat:rw:{esp}",
+    "-device", "ide-hd,drive=esp0,bus=ide.0,bootindex=1",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-tablet-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-qmp", f"unix:{qmp_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-serial", f"file:{telem_p}",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(qmp_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp.connect(qmp_sock)
+    qmp.settimeout(3.0)
+    qmp_f = qmp.makefile("rwb", buffering=0)
+    _greeting = qmp_f.readline()
+
+    def qmp_call(execute, arguments=None):
+        req = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        qmp_f.write((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            line = qmp_f.readline()
+            if not line:
+                raise SystemExit(f"FAIL: Mode 19 QMP closed during {execute}")
+            msg = json.loads(line.decode("utf-8", errors="replace"))
+            if "return" in msg or "error" in msg:
+                if "error" in msg:
+                    raise SystemExit(f"FAIL: Mode 19 QMP error on {execute}: {msg['error']}")
+                return msg["return"]
+
+    qmp_call("qmp_capabilities")
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+    buf = bytearray()
+
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(needle, timeout=25.0):
+        nb = needle.encode("ascii")
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.12)
+            if nb in buf:
+                return
+        raise SystemExit(
+            f"FAIL: Mode 19 timeout waiting for {needle!r}; log tail:\n"
+            + buf[-1200:].decode("utf-8", errors="replace")
+        )
+
+    def send_keys(keys, wait=0.45):
+        qmp_call(
+            "send-key",
+            {"keys": [{"type": "qcode", "data": k} for k in keys], "hold-time": 60},
+        )
+        drain(wait)
+
+    def burst_pointer_during_transition(cx, cy):
+        for step in range(8):
+            ax = min(32767, max(0, int((cx + step * 35) * 32767 / (W - 1))))
+            ay = min(32767, max(0, int((cy + step * 18) * 32767 / (H - 1))))
+            qmp_call(
+                "input-send-event",
+                {
+                    "events": [
+                        {"type": "abs", "data": {"axis": "x", "value": ax}},
+                        {"type": "abs", "data": {"axis": "y", "value": ay}},
+                    ]
+                },
+            )
+            time.sleep(0.03)
+        drain(0.2)
+
+    wait_for("OS_KERNEL_INTERACTIVE_READY", 28.0)
+    drain(1.4)
+
+    # 3 consecutive Desktop <-> Fullscreen Console cycles with burst input during transitions!
+    for cycle in range(1, 4):
+        send_keys(["alt", "x"], wait=0.55)
+        send_keys(["e"], wait=0.35)
+        burst_pointer_during_transition(300 + cycle * 40, 220 + cycle * 30)
+        drain(1.1)
+        if cycle == 1:
+            ser.sendall(b"time.now\n")
+            drain(0.6)
+            ser.sendall(b"time.tz.set --offset +08:00\n")
+            drain(0.6)
+            ser.sendall(b"time.now\n")
+            drain(0.6)
+            ser.sendall(b"time.status\n")
+            drain(0.6)
+        else:
+            ser.sendall(b"time.now\n")
+            drain(0.55)
+        ser.sendall(b"session.enter-desktop\n")
+        burst_pointer_during_transition(640 + cycle * 20, 420)
+        drain(1.3)
+        # Prove Desktop stays live & responsive immediately after returning from fullscreen Console.
+        send_keys(["alt", "x"], wait=0.45)
+        send_keys(["esc"], wait=0.45)
+
+    # Final authorized Tier 7 T2 Halt via Alt+X -> U -> A -> exit=33.
+    send_keys(["alt", "x"], wait=0.5)
+    send_keys(["u"], wait=0.6)
+    send_keys(["a"], wait=0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 15.0)
+    rc = proc.wait(timeout=12)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 19 M15-A 3x DESKTOP<->CONSOLE + CLOCK SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 19 expected exit 33, got {rc}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 19 encountered unhandled kernel trap or RESCUE_EVT")
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 19 COM1 trace_replay anomalies: {report['anomalies']}")
+    telem_text = open(telem_p, "r", encoding="utf-8", errors="replace").read() if os.path.exists(telem_p) else ""
+    telem_report = trace_replay.analyze_log(telem_text)
+    if telem_report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 19 COM2 trace_replay anomalies: {telem_report['anomalies']}")
+    evs = telem_report["events"]
+    spawns = [e for e in evs if e["kind"] == "ProcSpawn" and e["code"] in (1, 2)]
+    tz_ops = [
+        e
+        for e in evs
+        if e["kind"] == "UiActionDispatch"
+        and (e["arg0"] & 0xFFFF) == 21
+        and ((e["arg0"] >> 16) & 0xFFFF) == 0x1503
+        and e["code"] == 0
+    ]
+    if len(spawns) < 6:
+        raise SystemExit(f"FAIL: Mode 19 expected >=6 GUI spawns across 3 cycles, got {len(spawns)}")
+    if not tz_ops:
+        raise SystemExit("FAIL: Mode 19 COM2 missing successful DOMAIN_TIME time.tz.set dispatch (d21:0x1503)")
+    print(
+        f"[MODE 19 VERIFIED] 3x Desktop<->Fullscreen Console cycles + burst VirtIO pointer/key "
+        f"(gui_spawns={len(spawns)}, time_tz_ops={len(tz_ops)}, mem_ledger={telem_report['mem_ledger_events']}, "
+        f"anomalies=0, exit=33)!"
+    )
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M19}" --diagnose-hang --strict
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${TELEM_M19}" --diagnose-hang --strict
+    echo "[PASS] Mode 19 (M15-A 3x Desktop<->Fullscreen Console Freeze Regression + Offline ISO-UTC/TZ exit=33)"
+}
+
+if [[ "${MODE}" == "mode19" ]]; then
+    run_mode19
+    exit 0
+fi
+
 # Mode 1: Headless CI Self-Check (Real Dual-CPL3 SYSD.ELF + CONSOLE.ELF self-check -> exit 33)
 ESP_M1="/tmp/nativeos-esp-ci-m1"
 LOG_M1="/tmp/nativeos-ci-m1.log"
@@ -2810,3 +3017,4 @@ run_mode15
 run_mode16
 run_mode17
 run_mode18
+run_mode19

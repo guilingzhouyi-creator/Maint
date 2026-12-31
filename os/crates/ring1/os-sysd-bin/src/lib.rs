@@ -161,6 +161,10 @@ pub struct SysdRuntimeState {
     pub fontd_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
     pub fontd_req_seq: u32,
     pub fontd_digest: [u32; 4],
+    pub time_authority: os_svc_time::TimeAuthorityState,
+    pub clock_snapshot: os_abi::clock_abi::AuthoritativeClockSnapshot,
+    pub pending_clock_ctl_active: bool,
+    pub pending_clock_ctl: os_svc_time::ClockCalibrationCommit,
 }
 
 impl Default for SysdRuntimeState {
@@ -318,6 +322,10 @@ impl SysdRuntimeState {
             ),
             fontd_req_seq: 0,
             fontd_digest: [0; 4],
+            time_authority: os_svc_time::TimeAuthorityState::ZERO,
+            clock_snapshot: os_abi::clock_abi::AuthoritativeClockSnapshot::fallback(),
+            pending_clock_ctl_active: false,
+            pending_clock_ctl: os_svc_time::ClockCalibrationCommit::ZERO,
         }
     }
 }

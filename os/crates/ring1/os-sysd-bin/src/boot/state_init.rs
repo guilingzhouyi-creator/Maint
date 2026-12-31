@@ -107,6 +107,23 @@ impl SysdRuntimeState {
         fontd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
         fontd_req_seq: 0,
         fontd_digest: [0; 4],
+        time_authority: os_svc_time::TimeAuthorityState::ZERO,
+        clock_snapshot: os_abi::clock_abi::AuthoritativeClockSnapshot {
+            source_kind: os_abi::clock_abi::ClockSourceKind::Unseeded,
+            flags: 0,
+            boot_tsc: 0,
+            utc_anchor_tsc: 0,
+            utc_anchor_secs: 0,
+            tsc_khz: 0,
+            utc_anchor_subsec_us: 0,
+            drift_ppb: 0,
+            tz_offset_mins: 0,
+            tz_flags: 0,
+            cal_generation: 0,
+            last_sync_mono_secs: 0,
+        },
+        pending_clock_ctl_active: false,
+        pending_clock_ctl: os_svc_time::ClockCalibrationCommit::ZERO,
     };
 
     /// Record a Ring 1 causal DAG node and mark the vault dirty for async flush.
@@ -209,6 +226,9 @@ impl SysdRuntimeState {
         self.rescue_diag_count = r.rescue_diag.snapshot_latest(&mut self.rescue_diags) as u8;
         self.mem_sample_count = r.mem_monitor.read_recent_into(&mut self.mem_samples) as u8;
         self.drain_diag_ring(r.diag_ring);
+        if let Some(clk) = r.clock_state.read_consistent() {
+            self.clock_snapshot = clk;
+        }
         let (ncnt, _) = r.public_notify.snapshot_active(&mut self.notify_snapshot);
         self.notify_snapshot_count = ncnt as u8;
     }

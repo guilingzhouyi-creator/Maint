@@ -226,7 +226,7 @@ impl SysdRuntimeState {
                 &[
                     u64::from(slot_idx),
                     u64::from(kind as u8) | (u64::from(curve as u8) << 8),
-                    u64::from(dur_ms) * 1_000_000,
+                    u64::from(dur_ms) * 1_000,
                     os_abi::syscall_abi::pack_dirty_rect_u64(full),
                     u64::from(anim_on),
                 ],

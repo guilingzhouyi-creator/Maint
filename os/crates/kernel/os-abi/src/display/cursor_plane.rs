@@ -163,17 +163,18 @@ pub fn composite_arrow_cursor_row(
     out_row: &mut [u32],
 ) {
     let s = scale.clamp(1, 3) as u32;
-    let inv = CURSOR_SCALE_INV[s as usize];
+    let inv = CURSOR_SCALE_INV[(s as usize) & 3];
     let row = ((y_rel * inv) >> 8).min(19) as usize;
-    let n = bg_row.len().min(out_row.len());
-    let mut i = 0usize;
-    while i < n {
+    let row_base = row * 8;
+    for (i, (&bg, dst)) in bg_row.iter().zip(out_row.iter_mut()).enumerate() {
         let col = (((x0_rel + i as u32) * inv) >> 8).min(15) as usize;
-        let tone =
-            usize::from((CURSOR_ARROW_SPRITE[row * 8 + (col >> 1)] >> ((col & 1) << 2)) & 0xF);
-        let a = CURSOR_TONE_ALPHA[tone];
-        let bg = bg_row[i];
-        out_row[i] = if a == 0 {
+        let byte = CURSOR_ARROW_SPRITE
+            .get(row_base + (col >> 1))
+            .copied()
+            .unwrap_or(0);
+        let tone = usize::from((byte >> ((col & 1) << 2)) & 0xF);
+        let a = CURSOR_TONE_ALPHA[tone & 15];
+        *dst = if a == 0 {
             bg
         } else {
             let d = if tone > 6 { outline_px } else { bg };
@@ -186,6 +187,5 @@ pub fn composite_arrow_cursor_row(
             };
             blend_rgb24_u8(d, over, a)
         };
-        i += 1;
     }
 }

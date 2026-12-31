@@ -249,10 +249,9 @@ impl SysdRuntimeState {
         policy_epoch: u64,
     ) -> bool {
         let now_tick = user_monotonic_ticks();
-        // Conservative upper-bound fallback until runtime TSC frequency calibration is wired.
-        const FALLBACK_TSC_TICKS_PER_SEC: u64 = 4_000_000_000;
-        let ttl_ticks = u64::from(self.config.platform.t2_modal_ttl_secs)
-            .wrapping_mul(FALLBACK_TSC_TICKS_PER_SEC);
+        let ttl_ticks = portal
+            .read_clock_snapshot()
+            .ms_to_ticks(u64::from(self.config.platform.t2_modal_ttl_secs).saturating_mul(1_000));
         let wire_args = req.wire_args.get(..wire_len).unwrap_or(&[]);
         let Some(card) = self.stage_t2_approval_intent(
             hdr,

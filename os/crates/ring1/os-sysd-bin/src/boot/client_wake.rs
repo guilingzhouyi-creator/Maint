@@ -159,7 +159,11 @@ impl SysdRuntimeState {
             self.emit_ui_action_trace(caller_slot, peer.caller_pid, &req, reply_status);
         }
 
-        // Drain deferred block I/O, propagate flush errors, persist settings, and publish notices.
+        // Drain deferred clock control, block I/O, persist settings, and publish notices.
+        if core::mem::take(&mut self.pending_clock_ctl_active) {
+            let commit = self.pending_clock_ctl;
+            self.apply_clock_commit_to_ring0(primary_portal, commit);
+        }
         self.drain_runtime_blk_op();
         let flush_err = if core::mem::take(&mut self.storage.pending_flush_failed) {
             let e = self.storage.last_flush_err;

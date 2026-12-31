@@ -260,6 +260,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
 
     /// Resolve the active runnable `UiDesktop` slot dynamically (never hardcoded to `SLOT_CONSOLE`).
     #[must_use]
+    #[inline(never)]
     pub fn resolve_desktop_slot(&self) -> Option<usize> {
         let mut slot_idx = 1usize;
         while slot_idx < SLOTS {

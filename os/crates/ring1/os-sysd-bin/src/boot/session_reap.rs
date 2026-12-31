@@ -205,17 +205,14 @@ impl SysdRuntimeState {
         if packed != 0 {
             let pid = (packed & 0xFFFF) as u16;
             let slot_idx = ((packed >> 16) & 0xFFFF) as u16;
-            let canvas = self.current_layout(hdr).canvas_rect;
             self.session.focused_pid = old_pid;
             self.apply_single_focus(
                 portal,
                 hdr,
                 slot_idx,
                 pid,
-                MAILBOX_EVENT_CONFIG_SYNC
-                    | MAILBOX_EVENT_FOCUS_CHANGED
-                    | MAILBOX_EVENT_EXPOSE_DAMAGE,
-                Some(canvas),
+                MAILBOX_EVENT_CONFIG_SYNC | MAILBOX_EVENT_FOCUS_CHANGED,
+                None,
                 true,
                 os_abi::diag_site::FocusSwitchReason::Spawned,
                 0,

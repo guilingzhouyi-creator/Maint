@@ -110,23 +110,18 @@ fn flush_all_pcids_fallback() {
 
 #[cold]
 fn flush_local_tlb(va: u64, pcid: u16) {
-    if va != 0 {
-        // SAFETY: CPL0 single-page TLB invalidation for canonical target `va` & `pcid`.
-        if unsafe { invpcid_hw(INVPCID_TYPE_INDIVIDUAL_ADDR, pcid, va) }.is_err() {
-            if pcid == 0 {
-                invalidate_page(va);
-            } else {
-                flush_all_pcids_fallback();
-            }
-        }
+    let ty = if va != 0 {
+        INVPCID_TYPE_INDIVIDUAL_ADDR
     } else if pcid != 0 {
-        // SAFETY: CPL0 single-PCID TLB invalidation (`INVPCID` type 1), falling back to CR4.PGE toggle.
-        if unsafe { invpcid_hw(INVPCID_TYPE_SINGLE_CTX, pcid, 0) }.is_err() {
-            flush_all_pcids_fallback();
-        }
+        INVPCID_TYPE_SINGLE_CTX
     } else {
-        // SAFETY: CPL0 all-context non-global TLB invalidation (`INVPCID` type 3), else fallback.
-        if unsafe { invpcid_hw(INVPCID_TYPE_ALL_CTX_EXCL_GLOBAL, 0, 0) }.is_err() {
+        INVPCID_TYPE_ALL_CTX_EXCL_GLOBAL
+    };
+    // SAFETY: CPL0 TLB invalidation for validated canonical `va` / `pcid` with `INVPCID` fallback.
+    if unsafe { invpcid_hw(ty, pcid, va) }.is_err() {
+        if va != 0 && pcid == 0 {
+            invalidate_page(va);
+        } else {
             flush_all_pcids_fallback();
         }
     }
@@ -489,18 +484,15 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64) -> bool {
         pass += 1;
     }
     let shootdown_ok = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
-    if shootdown_ok {
-        let _ = crate::mm::mem_domain::free_and_scrub_frame_for(
-            os_abi::constants::DOMAIN_STORAGE,
-            FrameId(frame_pre),
-        );
-        let _ = crate::mm::mem_domain::free_and_scrub_frame_for(
-            os_abi::constants::DOMAIN_STORAGE,
-            FrameId(frame_pre + 4096),
-        );
-    } else {
-        crate::mm::mem_domain::record_quarantined_frame();
-        crate::mm::mem_domain::record_quarantined_frame();
+    for p in 0u64..2 {
+        if shootdown_ok {
+            let _ = crate::mm::mem_domain::free_and_scrub_frame_for(
+                os_abi::constants::DOMAIN_STORAGE,
+                FrameId(frame_pre + (p << 12)),
+            );
+        } else {
+            crate::mm::mem_domain::record_quarantined_frame();
+        }
     }
     ok && shootdown_ok
 }

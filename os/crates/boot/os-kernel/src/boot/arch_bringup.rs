@@ -59,6 +59,7 @@ struct BootApicTimerState {
     use_tsc_deadline: bool,
     timer_armed: bool,
     idle_backoff: bool,
+    tsc_khz: u32,
     lapic_periodic_init: u32,
     tsc_delta: u64,
     lapic: MaybeUninit<LocalApic>,
@@ -70,6 +71,7 @@ static mut BOOT_TIMER: BootApicTimerState = BootApicTimerState {
     use_tsc_deadline: false,
     timer_armed: false,
     idle_backoff: false,
+    tsc_khz: 0,
     lapic_periodic_init: 0,
     tsc_delta: 0,
     lapic: MaybeUninit::zeroed(),
@@ -124,6 +126,12 @@ pub fn is_timer_armed() -> bool {
 pub fn set_timer_idle_backoff(idle: bool) {
     // SAFETY: Single-BSP CPL0 write to `.bss` timer backoff toggle.
     unsafe { (*(&raw mut BOOT_TIMER)).idle_backoff = idle };
+}
+
+#[inline]
+pub fn boot_tsc_khz_raw() -> u32 {
+    // SAFETY: Read-only after BSP `bringup_x86_64_and_verify_cpl3` initializes `BOOT_TIMER`.
+    unsafe { (*(&raw const BOOT_TIMER)).tsc_khz }
 }
 
 /// Return calibrated LAPIC periodic initial count for AP active scheduling ticks (~20 ms).
@@ -306,10 +314,12 @@ pub fn bringup_x86_64_and_verify_cpl3(
         remap_and_disable_8259_pic();
         if let Ok(lapic) = LocalApic::select_mode(features, xapic_va) {
             lapic.init_hardware();
-            let quantum = CpuClockInfo::detect(features).compute_quantum(features, 5);
+            let clock_info = CpuClockInfo::detect(features);
+            let quantum = clock_info.compute_quantum(features, 5);
             let timer_state = &mut *(&raw mut BOOT_TIMER);
             timer_state.lapic.write(lapic);
             timer_state.lapic_ready = true;
+            timer_state.tsc_khz = clock_info.tsc_khz;
             timer_state.use_tsc_deadline = quantum.use_tsc_deadline;
             timer_state.tsc_delta = quantum.tsc_delta;
             timer_state.lapic_periodic_init = quantum.lapic_periodic_init;

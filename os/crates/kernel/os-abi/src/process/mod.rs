@@ -7,6 +7,8 @@ pub mod boot_handoff;
 pub mod boot_image_catalog;
 pub mod boot_info;
 pub mod cap_obj;
+pub mod clock_abi;
+mod clock_iso;
 pub mod diag_site;
 pub mod fast_status;
 pub mod firmware_abi;

@@ -13,6 +13,7 @@ use crate::providers::ops_ext::ExtendedQueryProvider;
 use crate::providers::proc_provider::ProcAndRescueQueryProvider;
 use crate::providers::session_provider::SessionStatusQueryProvider;
 use crate::providers::storage_query::StorageQueryProvider;
+use crate::providers::time_provider::TimeQueryProvider;
 
 impl SysdRuntimeState {
     #[inline(never)]
@@ -72,6 +73,7 @@ impl SysdRuntimeState {
                 activation: &self.activation,
             }
             .query(qctx, table),
+            7 => TimeQueryProvider { state: self }.query(qctx, table),
             _ => Ok(false),
         }
     }

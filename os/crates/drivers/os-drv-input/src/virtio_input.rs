@@ -25,6 +25,7 @@ pub const VIRTIO_EV_REL: u16 = 0x02;
 pub const VIRTIO_EV_ABS: u16 = 0x03;
 
 pub const VIRTIO_SYN_REPORT: u16 = 0;
+pub const VIRTIO_SYN_DROPPED: u16 = 3;
 
 pub const VIRTIO_REL_X: u16 = 0x00;
 pub const VIRTIO_REL_Y: u16 = 0x01;
@@ -168,6 +169,20 @@ impl VirtioInputDecoder {
         self.malformed_drops
     }
 
+    /// Clear transient held buttons/modifiers/accumulators after `SYN_DROPPED` or focus resync.
+    pub fn reset_transient_state(&mut self) {
+        self.modifiers = 0;
+        self.buttons = 0;
+        self.acc_dx = 0;
+        self.acc_dy = 0;
+        self.acc_wheel_v = 0;
+        self.acc_wheel_h = 0;
+        self.has_rel_pending = false;
+        self.has_abs_pending = false;
+        self.has_btn_pending = false;
+        self.has_hi_res_wheel = false;
+    }
+
     /// Parse raw 8-byte little-endian `virtio_input_event` bytes into a typed struct.
     #[inline]
     #[must_use]
@@ -242,6 +257,10 @@ impl VirtioInputDecoder {
             }
             VIRTIO_EV_SYN if raw.code == VIRTIO_SYN_REPORT => {
                 self.flush_pointer_syn(focus_generation)
+            }
+            VIRTIO_EV_SYN if raw.code == VIRTIO_SYN_DROPPED => {
+                self.reset_transient_state();
+                None
             }
             VIRTIO_EV_SYN => None,
             _ => {

@@ -47,7 +47,9 @@ pub const KERN_BOOT_FLAG_HAS_INPUTDRV: u64 = 1 << 12;
 pub const KERN_BOOT_FLAG_DEV_MODE: u64 = 1 << 13;
 /// Indicates a verified read-only external boot image catalog (`GEX2`) is referenced in `reserved3_tail`.
 pub const KERN_BOOT_FLAG_HAS_EXT_CATALOG: u64 = 1 << 14;
-pub const KERN_BOOT_FLAG_ALL: u64 = 0x7FFF;
+/// Indicates `boot_epoch_secs` was seeded from verified UEFI `GetTime()` / CMOS RTC UTC clock.
+pub const KERN_BOOT_FLAG_RTC_UTC_VALID: u64 = 1 << 15;
+pub const KERN_BOOT_FLAG_ALL: u64 = 0xFFFF;
 
 pub const KERN_FW_ATTEST_FLAG_ALL: u32 = 0x7;
 pub const KERN_HW_CAP_IOMMU: u32 = 1 << 0;
@@ -227,6 +229,8 @@ pub const KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS: usize = 24;
 /// Lock-free validated firmware node snapshot (576 B @ Page 0 `3264..3840`, 8 nodes, R0 RW | R1 RO | R2 RO).
 pub const KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF: usize = 3_264;
 pub const KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES: usize = 8;
+/// Lock-free authoritative clock anchor (64 B Seqlock @ Page 0 `3840..3904`, R0 RW | R1 RO | R2 RO, `+0` pages).
+pub const KERN_CONSOLE_SHM_CLOCK_STATE_OFF: usize = 3_840;
 /// Page 1 (`0x1000..0x2000`, Domain B: R0 RW | R1 RW | R2 UNMAPPED).
 pub const KERN_CONSOLE_SHM_PEER_OFF: usize = 4_096;
 pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 4_160;

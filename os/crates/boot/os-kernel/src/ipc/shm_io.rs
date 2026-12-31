@@ -14,8 +14,9 @@ use os_abi::console_shm::{
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
     DOMAIN_IDL_REGISTRY, DOMAIN_INPUT, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
-    DOMAIN_STORAGE, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF, KERN_CONSOLE_SHM_MAX_DIRTY_RECTS,
-    KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
+    DOMAIN_STORAGE, DOMAIN_TIME, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
+    KERN_CONSOLE_SHM_MAX_DIRTY_RECTS, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
 use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::upcall_abi::KernelUpcallEvent;
@@ -80,7 +81,8 @@ pub const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
         | (1u32 << DOMAIN_INPUT)
         | (1u32 << DOMAIN_MEMORY)
         | (1u32 << DOMAIN_SCHED)
-        | (1u32 << DOMAIN_RESCUE);
+        | (1u32 << DOMAIN_RESCUE)
+        | (1u32 << DOMAIN_TIME);
     if f.active_procs > 0 {
         m |= 1u32 << DOMAIN_PROCMGR;
     }

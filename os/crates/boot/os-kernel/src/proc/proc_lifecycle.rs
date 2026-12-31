@@ -21,8 +21,8 @@ use os_abi::constants::{
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::syscall_abi::{
-    PROC_LIFECYCLE_SUBOP_COMPACT_MEM, PROC_LIFECYCLE_SUBOP_EMIT_LOG,
-    PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
+    PROC_LIFECYCLE_SUBOP_CLOCK_CTL, PROC_LIFECYCLE_SUBOP_COMPACT_MEM,
+    PROC_LIFECYCLE_SUBOP_EMIT_LOG, PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
     PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
 use os_arch_x86_64::cpu::write_cr3_with_pcid;
@@ -496,6 +496,25 @@ pub fn handle_proc_lifecycle_op(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     frame: &TrapFrame,
 ) -> u64 {
+    if frame.rdi == PROC_LIFECYCLE_SUBOP_CLOCK_CTL {
+        let va = console_bridge::portal_hhdm_va();
+        if va == 0 {
+            return u64::MAX;
+        }
+        // SAFETY: Domain A Page 0 `[3840..3904)` holds Ring 0's 64 B `AuthoritativeClockState`.
+        let ok = unsafe {
+            let clk = &*(va.wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_CLOCK_STATE_OFF as u64)
+                as *const os_abi::clock_abi::AuthoritativeClockState);
+            clk.apply_ring1_control(
+                core::arch::x86_64::_rdtsc(),
+                frame.rsi,
+                frame.rdx,
+                frame.r10,
+                frame.r8 as u32,
+            )
+        };
+        return if ok { 0 } else { u64::MAX };
+    }
     let lc = crate::proc::context_switch::proc_lifecycle_mut();
     let slot_idx = (frame.rsi & 0xFFFF) as usize;
     let (res, dag_kind) = match frame.rdi {
@@ -507,7 +526,8 @@ pub fn handle_proc_lifecycle_op(
             if slot_idx == SLOT_SYSD || slot_idx >= MAX_CPL3_SLOTS {
                 return u64::MAX;
             }
-            let h = st.hot[slot_idx];
+            let s_masked = slot_idx & (MAX_CPL3_SLOTS - 1);
+            let h = st.hot[s_masked];
             let pid = h.pid;
             if frame.rdi == PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT {
                 if pid == 0 && h.root_table_phys == 0 {
@@ -530,7 +550,7 @@ pub fn handle_proc_lifecycle_op(
                     0,
                     tick,
                 );
-                st.hot[slot_idx].state = ProcessSlotState::Empty;
+                st.hot[s_masked].state = ProcessSlotState::Empty;
                 return 0;
             }
             let expected_gen = (frame.rsi >> 16) as u32;
@@ -554,7 +574,7 @@ pub fn handle_proc_lifecycle_op(
                 st.cycle_window_focus_slot()
                     .map_or(0, |s| u64::from(st.hot[s & (MAX_CPL3_SLOTS - 1)].pid))
             } else if slot_idx < MAX_CPL3_SLOTS && st.set_window_focus_slot(slot_idx) {
-                u64::from(st.hot[slot_idx].pid)
+                u64::from(st.hot[slot_idx & (MAX_CPL3_SLOTS - 1)].pid)
             } else {
                 u64::MAX
             };

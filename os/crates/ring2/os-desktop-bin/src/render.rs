@@ -322,7 +322,7 @@ pub(crate) fn rasterize_desktop_band_with_pool(
         ctx.out_rects,
     );
     let asset_key = AssetOutputKey {
-        output_gen: view.layout_epoch.0,
+        output_gen: view.visual_gen,
         width_px: view.layout.canvas_rect.width,
         height_px: view.layout.canvas_rect.height,
         scale_px: s,
@@ -331,15 +331,29 @@ pub(crate) fn rasterize_desktop_band_with_pool(
         pixel_format: ctx.pixel_format,
         policy_locked: is_locked,
     };
-    pool.draw_wallpaper_band_clipped(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        view.layout.canvas_rect,
-        band_clip,
-        asset_key,
-    );
+    if partial > 0 {
+        for &rect in ctx.out_rects.iter().take(partial) {
+            pool.draw_wallpaper_band_clipped(
+                ctx.surface,
+                ctx.fb_stride,
+                ctx.band_y_origin,
+                ctx.band_height_px,
+                view.layout.canvas_rect,
+                rect,
+                asset_key,
+            );
+        }
+    } else {
+        pool.draw_wallpaper_band_clipped(
+            ctx.surface,
+            ctx.fb_stride,
+            ctx.band_y_origin,
+            ctx.band_height_px,
+            view.layout.canvas_rect,
+            band_clip,
+            asset_key,
+        );
+    }
     let pf = ctx.pixel_format;
     let mat = app.effective_material(!ctx.surface.is_empty() && !is_hc, false);
     let alpha_q8 = if mat == BackdropMaterial::Solid {

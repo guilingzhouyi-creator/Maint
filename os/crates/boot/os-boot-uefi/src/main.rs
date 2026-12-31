@@ -88,6 +88,26 @@ mod uefi_runtime {
         if bs.is_null() {
             fail_tag(&serial, KERN_TAG_BOOT_ERR_BS, KERN_EXIT_CODE_BS_FAIL);
         }
+        let mut rtc_utc_secs = 0u64;
+        // SAFETY: `st_ptr` is validated non-null; `runtime_services->get_time` is valid prior to `ExitBootServices`.
+        unsafe {
+            let rt = (*st_ptr).runtime_services;
+            if !rt.is_null() {
+                let mut t = super::uefi_proto::EfiTime::ZERO;
+                if ((*rt).get_time)(&mut t, core::ptr::null_mut()) == super::uefi_proto::EFI_SUCCESS
+                    && t.year >= 2020
+                    && let Some(raw_secs) = os_abi::clock_abi::civil_to_unix_secs(
+                        t.year, t.month, t.day, t.hour, t.minute, t.second,
+                    )
+                {
+                    rtc_utc_secs = if (-1440..=1440).contains(&t.timezone) {
+                        raw_secs.saturating_add_signed(i64::from(t.timezone) * 60)
+                    } else {
+                        raw_secs
+                    };
+                }
+            }
+        }
         // SAFETY: Locate verified ACPI 2.0 RSDP & optional UEFI GOP + boot mode config before ExitBootServices.
         let real_acpi_rsdp = unsafe { find_acpi20_rsdp(st_ptr) };
         if real_acpi_rsdp.is_some() {
@@ -333,6 +353,9 @@ mod uefi_runtime {
         if dev_boot_mode {
             boot_flags |= os_abi::constants::KERN_BOOT_FLAG_DEV_MODE;
         }
+        if rtc_utc_secs != 0 {
+            boot_flags |= KERN_BOOT_FLAG_RTC_UTC_VALID;
+        }
         let (entropy_seed, _hw_rng_ok) =
             os_arch_x86_64::X86_64Arch::derive_boot_entropy_seed(&kernel_sha256);
         let mut boot_info = KernelBootInfo {
@@ -349,7 +372,7 @@ mod uefi_runtime {
             hhdm_offset: KERN_HHDM_OFFSET,
             acpi_or_dtb_phys: real_acpi_rsdp
                 .unwrap_or(boot_info_phys + KERN_BOOT_INFO_ACPI_FALLBACK_OFF),
-            boot_epoch_secs: 1,
+            boot_epoch_secs: if rtc_utc_secs != 0 { rtc_utc_secs } else { 1 },
             boot_flags,
             firmware_attest_phys: attest_phys,
             hw_topology_phys: boot_info_phys + KERN_BOOT_INFO_TOPO_OFF,

@@ -15,11 +15,7 @@ use os_abi::gpudrv_shm::{
     GPUDRV_BACKEND_VIRTIO_GPU_2D, GPUDRV_CMD_FLAG_FLUSH_ONLY, GPUDRV_CMD_FLAG_FULL_FLIP,
     GPUDRV_CMD_FLAG_HIDE_CURSOR, GPUDRV_CMD_FLAG_NO_FLUSH, GPUDRV_CMD_RING_SLOTS,
     GPUDRV_HW_FLAG_HW_CURSOR, GPUDRV_HW_FLAG_IOMMU_REQUIRED, GPUDRV_PORTAL_MAGIC,
-    GPUDRV_STATE_QUARANTINED, GPUHW_OFF_BAR_LEN_BYTES, GPUHW_OFF_BAR_VA, GPUHW_OFF_COMMON_OFF,
-    GPUHW_OFF_CTRL_DMA_IOVA, GPUHW_OFF_CTRL_DMA_VA, GPUHW_OFF_CURSOR_DMA_IOVA,
-    GPUHW_OFF_CURSOR_DMA_VA, GPUHW_OFF_DEVICE_OFF, GPUHW_OFF_FLAGS, GPUHW_OFF_NOTIFY_MULT,
-    GPUHW_OFF_NOTIFY_OFF, GPUHW_OFF_PIXEL_FMT, GPUHW_OFF_SCANOUT_BYTES, GPUHW_OFF_SCANOUT_H,
-    GPUHW_OFF_SCANOUT_IOVA, GPUHW_OFF_SCANOUT_STRIDE_PX, GPUHW_OFF_SCANOUT_W,
+    GPUDRV_STATE_QUARANTINED, GPUHW_GRANT_BYTES, GPUHW_OFF_COMMON_OFF, GPUHW_OFF_FLAGS,
     GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND, GPUPORTAL_OFF_CMD_CONS_TAIL,
     GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_DRIVER_READY,
     GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE, VIRTIO_GPU_CMD_MOVE_CURSOR,
@@ -145,6 +141,64 @@ fn free_scrub_run(base_phys: u64, pages: usize) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn teardown_gpu_mappings(
+    cfg_va: u64,
+    pml4: u64,
+    bar_pages: usize,
+    scanout_pages: usize,
+    vtd_opt: &mut Option<&mut os_arch_x86_64::iommu::VtdHwController>,
+) -> bool {
+    let mut revoke_ok = set_pci_cmd_va(cfg_va | 4, 0, PCI_SPEC_CMD_BUS_MASTER);
+    if bar_pages != 0 {
+        unmap_pages_kernel(pml4, KERN_DRV_GPU_BAR_VA, bar_pages);
+    }
+    unmap_pages_kernel(pml4, KERN_DRV_GPU_DMA_VA, GPU_CTRL_DMA_PAGES);
+    unmap_pages_kernel(pml4, KERN_DRV_GPU_CURSOR_VA, GPU_CURSOR_DMA_PAGES);
+    if let Some(vtd_hw) = vtd_opt.as_deref_mut() {
+        revoke_ok &= unmap_vtd_gpu(vtd_hw, IOVA_GPU_CTRL_RING, GPU_CTRL_DMA_PAGES);
+        revoke_ok &= unmap_vtd_gpu(vtd_hw, IOVA_GPU_CURSOR, GPU_CURSOR_DMA_PAGES);
+        if scanout_pages > 0 {
+            revoke_ok &= unmap_vtd_gpu(vtd_hw, IOVA_GPU_SCANOUT, scanout_pages);
+        }
+    }
+    revoke_ok
+}
+
+#[cold]
+#[inline(never)]
+fn free_gpu_dma_rings(ctrl_phys: u64, cur_phys: u64) {
+    free_scrub_run(ctrl_phys, GPU_CTRL_DMA_PAGES);
+    free_scrub_run(cur_phys, GPU_CURSOR_DMA_PAGES);
+}
+
+#[cold]
+#[inline(never)]
+fn map_vtd_gpu(
+    vtd_hw: &mut os_arch_x86_64::iommu::VtdHwController,
+    iova: u64,
+    phys: u64,
+    pages: usize,
+    rw: bool,
+) -> bool {
+    vtd_hw
+        .map_domain_range_4k_fn(VTD_GPU_DOMAIN_ID, iova, phys, pages, rw, alloc_kernel_frame)
+        .is_ok()
+}
+
+#[cold]
+#[inline(never)]
+fn unmap_vtd_gpu(
+    vtd_hw: &mut os_arch_x86_64::iommu::VtdHwController,
+    iova: u64,
+    pages: usize,
+) -> bool {
+    vtd_hw
+        .unmap_domain_range_4k(VTD_GPU_DOMAIN_ID, iova, pages)
+        .is_ok()
+}
+
 /// Bind discovered PCIe VirtIO-GPU hardware into isolated CPL3 `GPUDRV.ELF` (`ASID=9`),
 /// isolating DMA rings + read-only `ShadowScanout` inside VT-d Domain `3` when `DMAR` is active.
 #[cold]
@@ -166,8 +220,7 @@ pub fn bind_gpudrv_grant(gpu_pml4: u64, gpu_shm_hhdm: u64) -> bool {
     let ctrl_phys = alloc_contiguous_zeroed_frames_phys(DOMAIN_COMPOSITOR, GPU_CTRL_DMA_PAGES);
     let cur_phys = alloc_contiguous_zeroed_frames_phys(DOMAIN_COMPOSITOR, GPU_CURSOR_DMA_PAGES);
     if ctrl_phys == 0 || cur_phys == 0 {
-        free_scrub_run(ctrl_phys, GPU_CTRL_DMA_PAGES);
-        free_scrub_run(cur_phys, GPU_CURSOR_DMA_PAGES);
+        free_gpu_dma_rings(ctrl_phys, cur_phys);
         return false;
     }
 
@@ -195,37 +248,22 @@ pub fn bind_gpudrv_grant(gpu_pml4: u64, gpu_shm_hhdm: u64) -> bool {
         mapped_ok = vtd_hw
             .attach_bdf_domain_fn(st.bdf, VTD_GPU_DOMAIN_ID, alloc_kernel_frame)
             .is_ok()
-            && vtd_hw
-                .map_domain_range_4k_fn(
-                    VTD_GPU_DOMAIN_ID,
-                    IOVA_GPU_CTRL_RING,
-                    ctrl_phys,
-                    GPU_CTRL_DMA_PAGES,
-                    true,
-                    alloc_kernel_frame,
-                )
-                .is_ok()
-            && vtd_hw
-                .map_domain_range_4k_fn(
-                    VTD_GPU_DOMAIN_ID,
-                    IOVA_GPU_CURSOR,
-                    cur_phys,
-                    GPU_CURSOR_DMA_PAGES,
-                    true,
-                    alloc_kernel_frame,
-                )
-                .is_ok()
+            && map_vtd_gpu(
+                vtd_hw,
+                IOVA_GPU_CTRL_RING,
+                ctrl_phys,
+                GPU_CTRL_DMA_PAGES,
+                true,
+            )
+            && map_vtd_gpu(
+                vtd_hw,
+                IOVA_GPU_CURSOR,
+                cur_phys,
+                GPU_CURSOR_DMA_PAGES,
+                true,
+            )
             && (scan_pages == 0
-                || vtd_hw
-                    .map_domain_range_4k_fn(
-                        VTD_GPU_DOMAIN_ID,
-                        IOVA_GPU_SCANOUT,
-                        scan_phys,
-                        scan_pages,
-                        false,
-                        alloc_kernel_frame,
-                    )
-                    .is_ok());
+                || map_vtd_gpu(vtd_hw, IOVA_GPU_SCANOUT, scan_phys, scan_pages, false));
     }
     if mapped_ok {
         mapped_ok =
@@ -240,28 +278,14 @@ pub fn bind_gpudrv_grant(gpu_pml4: u64, gpu_shm_hhdm: u64) -> bool {
         }
     }
     if !mapped_ok {
-        let _ = set_pci_cmd_va(st.cfg_va | 4, 0, PCI_SPEC_CMD_BUS_MASTER);
-        unmap_pages_kernel(gpu_pml4, KERN_DRV_GPU_BAR_VA, bar_pgs as usize);
-        unmap_pages_kernel(gpu_pml4, KERN_DRV_GPU_DMA_VA, GPU_CTRL_DMA_PAGES);
-        unmap_pages_kernel(gpu_pml4, KERN_DRV_GPU_CURSOR_VA, GPU_CURSOR_DMA_PAGES);
-        if let Some(vtd_hw) = vtd_opt.as_deref_mut() {
-            let _ = vtd_hw.unmap_domain_range_4k(
-                VTD_GPU_DOMAIN_ID,
-                IOVA_GPU_CTRL_RING,
-                GPU_CTRL_DMA_PAGES,
-            );
-            let _ = vtd_hw.unmap_domain_range_4k(
-                VTD_GPU_DOMAIN_ID,
-                IOVA_GPU_CURSOR,
-                GPU_CURSOR_DMA_PAGES,
-            );
-            if scan_pages > 0 {
-                let _ =
-                    vtd_hw.unmap_domain_range_4k(VTD_GPU_DOMAIN_ID, IOVA_GPU_SCANOUT, scan_pages);
-            }
-        }
-        free_scrub_run(ctrl_phys, GPU_CTRL_DMA_PAGES);
-        free_scrub_run(cur_phys, GPU_CURSOR_DMA_PAGES);
+        let _ = teardown_gpu_mappings(
+            st.cfg_va,
+            gpu_pml4,
+            bar_pgs as usize,
+            scan_pages,
+            &mut vtd_opt,
+        );
+        free_gpu_dma_rings(ctrl_phys, cur_phys);
         return false;
     }
 
@@ -291,33 +315,51 @@ pub fn bind_gpudrv_grant(gpu_pml4: u64, gpu_shm_hhdm: u64) -> bool {
         };
     let g = GPUPORTAL_OFF_HW_GRANT;
     // `gpu_shm_hhdm` is a validated zeroed 4 KiB HHDM WB-RAM page for `GpuDrvPortal`.
+    #[repr(C)]
+    struct GpuHwGrantBlock {
+        bar_va: u64,
+        ctrl_dma_va: u64,
+        ctrl_dma_iova: u64,
+        scanout_iova: u64,
+        cursor_dma_va: u64,
+        cursor_dma_iova: u64,
+        bar_len: u32,
+        caps: [u32; 4],
+        scanout_bytes: u32,
+        scanout_w: u16,
+        scanout_h: u16,
+        scanout_stride_px: u16,
+        pixel_fmt: u16,
+        flags: u32,
+    }
+    const _: () = {
+        assert!(core::mem::size_of::<GpuHwGrantBlock>() <= GPUHW_GRANT_BYTES);
+        assert!(GPUPORTAL_OFF_HW_GRANT.is_multiple_of(core::mem::align_of::<GpuHwGrantBlock>()));
+        assert!(core::mem::offset_of!(GpuHwGrantBlock, flags) == GPUHW_OFF_FLAGS);
+        assert!(core::mem::offset_of!(GpuHwGrantBlock, caps) == GPUHW_OFF_COMMON_OFF);
+    };
     write_u32(gpu_shm_hhdm, GPUPORTAL_OFF_MAGIC, GPUDRV_PORTAL_MAGIC);
     write_u16(gpu_shm_hhdm, GPUPORTAL_OFF_ABI_VER, ABI_VERSION);
-    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_BAR_VA, KERN_DRV_GPU_BAR_VA);
-    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CTRL_DMA_VA, KERN_DRV_GPU_DMA_VA);
-    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CTRL_DMA_IOVA, ctrl_iova);
-    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_IOVA, scanout_iova);
-    write_u64(
-        gpu_shm_hhdm,
-        g + GPUHW_OFF_CURSOR_DMA_VA,
-        KERN_DRV_GPU_CURSOR_VA,
-    );
-    write_u64(gpu_shm_hhdm, g + GPUHW_OFF_CURSOR_DMA_IOVA, cursor_iova);
-    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_BAR_LEN_BYTES, bar_pgs << 12);
-    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_COMMON_OFF, caps[0]);
-    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_NOTIFY_OFF, caps[1]);
-    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_NOTIFY_MULT, caps[2]);
-    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_DEVICE_OFF, caps[3]);
-    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_BYTES, scan_bytes as u32);
-    write_u16(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_W, scan_w);
-    write_u16(gpu_shm_hhdm, g + GPUHW_OFF_SCANOUT_H, scan_h);
-    write_u16(
-        gpu_shm_hhdm,
-        g + GPUHW_OFF_SCANOUT_STRIDE_PX,
-        scan_stride as u16,
-    );
-    write_u16(gpu_shm_hhdm, g + GPUHW_OFF_PIXEL_FMT, pixel_fmt);
-    write_u32(gpu_shm_hhdm, g + GPUHW_OFF_FLAGS, hw_flags);
+    let blk = GpuHwGrantBlock {
+        bar_va: KERN_DRV_GPU_BAR_VA,
+        ctrl_dma_va: KERN_DRV_GPU_DMA_VA,
+        ctrl_dma_iova: ctrl_iova,
+        scanout_iova,
+        cursor_dma_va: KERN_DRV_GPU_CURSOR_VA,
+        cursor_dma_iova: cursor_iova,
+        bar_len: bar_pgs << 12,
+        caps,
+        scanout_bytes: scan_bytes as u32,
+        scanout_w: scan_w,
+        scanout_h: scan_h,
+        scanout_stride_px: scan_stride as u16,
+        pixel_fmt,
+        flags: hw_flags,
+    };
+    // SAFETY: `gpu_shm_hhdm + GPUPORTAL_OFF_HW_GRANT` is 8-byte aligned WB-RAM inside 4 KiB portal.
+    unsafe {
+        core::ptr::write((gpu_shm_hhdm as usize + g) as *mut GpuHwGrantBlock, blk);
+    }
     fence(Ordering::Release);
     true
 }
@@ -486,34 +528,20 @@ pub fn quiesce_gpudrv_grant(quarantine: bool) {
     if !st.bound {
         return;
     }
-    let mut revoke_ok = set_pci_cmd_va(st.cfg_va | 4, 0, PCI_SPEC_CMD_BUS_MASTER);
-    let pml4 = st.pml4;
-    if st.bar_pages != 0 {
-        unmap_pages_kernel(pml4, KERN_DRV_GPU_BAR_VA, usize::from(st.bar_pages));
-    }
-    unmap_pages_kernel(pml4, KERN_DRV_GPU_DMA_VA, GPU_CTRL_DMA_PAGES);
-    unmap_pages_kernel(pml4, KERN_DRV_GPU_CURSOR_VA, GPU_CURSOR_DMA_PAGES);
-    if let Some(vtd_hw) = vtd_opt.as_deref_mut() {
-        revoke_ok &= vtd_hw
-            .unmap_domain_range_4k(VTD_GPU_DOMAIN_ID, IOVA_GPU_CTRL_RING, GPU_CTRL_DMA_PAGES)
-            .is_ok();
-        revoke_ok &= vtd_hw
-            .unmap_domain_range_4k(VTD_GPU_DOMAIN_ID, IOVA_GPU_CURSOR, GPU_CURSOR_DMA_PAGES)
-            .is_ok();
-        if st.scanout_pages > 0 {
-            revoke_ok &= vtd_hw
-                .unmap_domain_range_4k(VTD_GPU_DOMAIN_ID, IOVA_GPU_SCANOUT, st.scanout_pages)
-                .is_ok();
-        }
-    }
+    let revoke_ok = teardown_gpu_mappings(
+        st.cfg_va,
+        st.pml4,
+        usize::from(st.bar_pages),
+        st.scanout_pages,
+        &mut vtd_opt,
+    );
     st.bound = false;
     st.pending_work = false;
     let ctrl_phys = core::mem::replace(&mut st.ctrl_dma_phys, 0);
     let cur_phys = core::mem::replace(&mut st.cursor_dma_phys, 0);
     st.scanout_pages = 0;
     if revoke_ok {
-        free_scrub_run(ctrl_phys, GPU_CTRL_DMA_PAGES);
-        free_scrub_run(cur_phys, GPU_CURSOR_DMA_PAGES);
+        free_gpu_dma_rings(ctrl_phys, cur_phys);
     } else {
         crate::mm::mem_domain::record_quarantined_frame();
     }

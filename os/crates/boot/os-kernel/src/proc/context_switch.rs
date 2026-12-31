@@ -202,6 +202,9 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
             let (tgt, wake) = st
                 .pick_next_eevdf_user_slot(active)
                 .map_or((SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK), |s| (s, WAKE_KEEP_RAX));
+            if tgt == SLOT_SYSD {
+                st.last_sysd_watchdog_tick = st.timer_irq_count;
+            }
             st.switch_to_slot(frame, tgt, wake, percpu);
         }
     }

@@ -1,0 +1,13 @@
+[package]
+name = "os-svc-time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Authoritative Ring 1 ISO-UTC time, offline dynamic timezone, and edge-triggered single-shot 48 B SNTPv4 calibration service"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi.workspace = true

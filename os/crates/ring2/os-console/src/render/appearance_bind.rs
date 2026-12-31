@@ -83,6 +83,25 @@ impl ConsoleAppearanceState {
         }
     }
 
+    /// Derive status bar assembly animation duration in milliseconds from `MotionProfile` + provenance.
+    #[inline]
+    #[must_use]
+    pub const fn status_bar_anim_ms(&self) -> u64 {
+        let base = os_abi::constants::CONSOLE_STATUSBAR_ANIM_MS;
+        match self.motion_profile {
+            MotionProfile::Reduced => {
+                if matches!(self.provenance, ConfigProvenance::CompiledDefault) {
+                    base
+                } else {
+                    0
+                }
+            }
+            MotionProfile::Snappy => base,
+            MotionProfile::Gentle => (base * 3) / 2,
+            MotionProfile::Bouncy => (base * 5) / 4,
+        }
+    }
+
     /// Derive status bar assembly animation duration in ticks from `MotionProfile` + provenance.
     #[inline]
     #[must_use]

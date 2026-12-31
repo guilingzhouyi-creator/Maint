@@ -12,8 +12,8 @@ use os_abi::syscall_abi::{
 #[cfg(feature = "ring1-broker")]
 use os_abi::syscall_abi::{
     KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_PREAUTH_BATCH_SUBMIT, KERN_SYS_PROC_LIFECYCLE_OP,
-    PROC_LIFECYCLE_SUBOP_COMPACT_MEM, PROC_LIFECYCLE_SUBOP_EMIT_LOG,
-    PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
+    PROC_LIFECYCLE_SUBOP_CLOCK_CTL, PROC_LIFECYCLE_SUBOP_COMPACT_MEM,
+    PROC_LIFECYCLE_SUBOP_EMIT_LOG, PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
     PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_STEP_DAEMON,
     PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
@@ -271,6 +271,37 @@ pub fn sys_proc_step_daemon(slot_idx: u16, expected_gen: u32) -> u64 {
         0,
         0,
         0,
+    )
+}
+
+/// Ring 1-only: atomically update Ring 0's `AuthoritativeClockState` Seqlock (`subop 9`).
+/// Pass `utc_secs == 0` to keep the current UTC anchor while updating timezone/drift.
+// ALLOW_REASON: Ring 1 syscall wrapper packs scalar clock control fields into 4 syscall registers.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_clock_ctl(
+    utc_secs: u64,
+    subsec_us: u32,
+    source_kind: u8,
+    flags: u8,
+    drift_ppb: i32,
+    tz_offset_mins: i16,
+    tz_flags: u8,
+    last_sync_mono_secs: u32,
+) -> u64 {
+    let meta = u64::from(subsec_us) | (u64::from(source_kind) << 32) | (u64::from(flags) << 40);
+    let drift_tz = u64::from(drift_ppb as u32)
+        | (u64::from(tz_offset_mins as u16) << 32)
+        | (u64::from(tz_flags) << 48);
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_CLOCK_CTL,
+        utc_secs,
+        meta,
+        drift_tz,
+        u64::from(last_sync_mono_secs),
     )
 }
 

@@ -231,7 +231,8 @@ pub fn publish_cpl3_fault_diag(
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
     crate::ipc::portal_bridge::push_domain_upcall(
         os_abi::upcall_abi::KernelUpcallKind::DomainFault,
@@ -241,7 +242,8 @@ pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
     );
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
     crate::ipc::portal_bridge::push_domain_upcall(
         os_abi::upcall_abi::KernelUpcallKind::SecurityViolation,

@@ -203,10 +203,10 @@ pub(crate) fn dispatch_portal_call(
             let slot = call.args[0] as u8;
             let kind = AnimIntentKind::from_u8(call.args[1] as u8);
             let curve = AnimEasingCurve::from_u8((call.args[1] >> 8) as u8);
-            let dur_ns = call.args[2];
+            let dur_us = call.args[2];
             let rect = unpack_rect(call.args[3]);
             let anim_on = call.args[4] != 0;
-            let ok = svc.submit_animation(slot, kind, curve, dur_ns, now_tick, rect, anim_on);
+            let ok = svc.submit_animation(slot, kind, curve, dur_us, now_tick, rect, anim_on);
             rep.results = [u64::from(ok), 0, 0, 0];
         }),
 

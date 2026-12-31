@@ -64,6 +64,17 @@ pub(crate) fn init_sysd_boot(
     } else if state.try_cutover_storaged_boot(false) {
         state.hydrate_runtime_from_storaged(portal, hdr);
     }
+    let boot_clk = portal.read_clock_snapshot();
+    state.clock_snapshot = boot_clk;
+    state
+        .watchdog
+        .set_config(os_svc_governance::RenderWatchdogConfig::for_tsc_khz(
+            u64::from(boot_clk.effective_tsc_khz()),
+        ));
+    let init_clock_commit = state
+        .time_authority
+        .init_from_boot(&boot_clk, state.config.settings.timezone_config());
+    state.apply_clock_commit_to_ring0(portal, init_clock_commit);
     let _ = state.try_cutover_compd_boot(portal, hdr, selfcheck_mode);
     let _ = state.try_cutover_devmgrd_boot();
     let _ = state.try_cutover_fontd_boot();

@@ -50,15 +50,18 @@ const VIRTIO_F_ACCESS_PLATFORM_HI: u32 = 1 << 1;
 
 const VRING_DESC_F_WRITE: u16 = 2;
 
-/// Minimum single-page DMA aperture (4 KiB) hosting `eventq #0` rings + 16 x 8 B RX slots.
+/// Minimum single-page DMA aperture (4 KiB) hosting `eventq #0` rings + up to 64 x 8 B RX slots.
 pub const VIRTIO_INPUT_DMA_BYTES: usize = 4096;
-/// Fixed `eventq #0` descriptor count (power of two, fits cleanly inside 4 KiB DMA page).
-pub const VIRTIO_INPUT_QUEUE_SIZE: u16 = 16;
+/// Target `eventq #0` descriptor count (power of two, fits cleanly inside 4 KiB DMA page).
+pub const VIRTIO_INPUT_QUEUE_SIZE: u16 = 64;
+const VIRTIO_INPUT_MIN_QUEUE_SIZE: u16 = 16;
 
 const DESC_TABLE_OFF: usize = 0x000;
-const AVAIL_RING_OFF: usize = 0x200;
-const USED_RING_OFF: usize = 0x400;
-const EVENT_BUFS_OFF: usize = 0x800;
+const AVAIL_RING_OFF: usize = 0x400;
+pub const VIRTIO_INPUT_USED_RING_OFF: usize = 0x500;
+pub const VIRTIO_INPUT_EVENT_BUFS_OFF: usize = 0x800;
+const USED_RING_OFF: usize = VIRTIO_INPUT_USED_RING_OFF;
+const EVENT_BUFS_OFF: usize = VIRTIO_INPUT_EVENT_BUFS_OFF;
 
 /// BAR capability offsets discovered by Ring 0 PCIe ECAM for one VirtIO-Input function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +104,7 @@ pub struct VirtioInputModernTransport<M: MmioWindowPort, D: DmaRegionPort> {
     decoder: VirtioInputDecoder,
     caps: VirtioInputDeviceCaps,
     notify_reg_off: usize,
+    queue_size: u16,
     avail_idx: u16,
     last_used_idx: u16,
     ready: bool,
@@ -190,13 +194,21 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
 
         mmio.write(layout.common_off + COMMON_QUEUE_SELECT, MmioWidth::U16, 0)?;
         let hw_qsz = mmio.read(layout.common_off + COMMON_QUEUE_SIZE, MmioWidth::U16)? as u16;
-        if hw_qsz < VIRTIO_INPUT_QUEUE_SIZE {
+        if hw_qsz < VIRTIO_INPUT_MIN_QUEUE_SIZE {
             return Err(KernelErrorCode::Unsupported);
         }
+        let capped = hw_qsz.min(VIRTIO_INPUT_QUEUE_SIZE);
+        let queue_size = if capped >= 64 {
+            64
+        } else if capped >= 32 {
+            32
+        } else {
+            VIRTIO_INPUT_MIN_QUEUE_SIZE
+        };
         mmio.write(
             layout.common_off + COMMON_QUEUE_SIZE,
             MmioWidth::U16,
-            u64::from(VIRTIO_INPUT_QUEUE_SIZE),
+            u64::from(queue_size),
         )?;
         // Arm MSI-X Table Entry 0 on eventq #0 when Ring 0 enabled PCIe MSI-X (readback confirms latch).
         let _ = mmio.write(
@@ -297,11 +309,12 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
             decoder,
             caps,
             notify_reg_off,
+            queue_size,
             avail_idx: 0,
             last_used_idx: 0,
             ready: false,
         };
-        for idx in 0..VIRTIO_INPUT_QUEUE_SIZE {
+        for idx in 0..queue_size {
             this.post_rx_desc(idx)?;
         }
         this.dma.fence_release();
@@ -344,7 +357,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
         raw[12..14].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
         self.dma
             .write_bytes(DESC_TABLE_OFF + usize::from(desc_idx) * 16, &raw)?;
-        let ring_slot = usize::from(self.avail_idx % VIRTIO_INPUT_QUEUE_SIZE);
+        let ring_slot = usize::from(self.avail_idx % self.queue_size);
         self.dma
             .write_bytes(AVAIL_RING_OFF + 4 + ring_slot * 2, &desc_idx.to_le_bytes())?;
         self.avail_idx = self.avail_idx.wrapping_add(1);
@@ -371,16 +384,16 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
         let mut emitted = 0usize;
         let mut reposted = false;
         let mut steps = 0usize;
-        let max_steps = usize::from(VIRTIO_INPUT_QUEUE_SIZE) * 4;
+        let max_steps = usize::from(self.queue_size) * 4;
         while self.last_used_idx != used_idx && steps < max_steps {
-            let slot = usize::from(self.last_used_idx % VIRTIO_INPUT_QUEUE_SIZE);
+            let slot = usize::from(self.last_used_idx % self.queue_size);
             let mut elem = [0u8; 8];
             self.dma
                 .read_bytes(USED_RING_OFF + 4 + slot * 8, &mut elem)?;
             let desc_id = u32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]) as u16;
             self.last_used_idx = self.last_used_idx.wrapping_add(1);
             steps += 1;
-            if desc_id < VIRTIO_INPUT_QUEUE_SIZE {
+            if desc_id < self.queue_size {
                 let mut pkt = [0u8; 8];
                 self.dma
                     .read_bytes(EVENT_BUFS_OFF + usize::from(desc_id) * 8, &mut pkt)?;
@@ -436,6 +449,11 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
     #[must_use]
     pub const fn is_ready(&self) -> bool {
         self.ready
+    }
+
+    /// Clear transient sticky button/modifier/pending-axis latches on focus or session switch.
+    pub fn reset_transient_state(&mut self) {
+        self.decoder.reset_transient_state();
     }
 
     #[must_use]

@@ -212,12 +212,7 @@ impl SysdRuntimeState {
                 };
             self.broadcast_clients_mailbox(portal, false, false, cev, expose);
         }
-        self.sync_desktop_and_mirror(
-            portal,
-            hdr,
-            desktop_ev,
-            if notify_consoles { None } else { expose },
-        );
+        self.sync_desktop_and_mirror(portal, hdr, desktop_ev, expose);
     }
 
     #[cold]
@@ -270,17 +265,14 @@ impl SysdRuntimeState {
                 if packed != 0 {
                     let pid = (packed & 0xFFFF) as u16;
                     let slot_idx = ((packed >> 16) & 0xFFFF) as u16;
-                    let canvas = self.current_layout(hdr).canvas_rect;
                     self.session.focused_pid = prev_pid;
                     self.apply_single_focus(
                         portal,
                         hdr,
                         slot_idx,
                         pid,
-                        MAILBOX_EVENT_CONFIG_SYNC
-                            | MAILBOX_EVENT_FOCUS_CHANGED
-                            | MAILBOX_EVENT_EXPOSE_DAMAGE,
-                        Some(canvas),
+                        MAILBOX_EVENT_CONFIG_SYNC | MAILBOX_EVENT_FOCUS_CHANGED,
+                        None,
                         false,
                         FocusSwitchReason::Spawned,
                         0,
@@ -298,16 +290,13 @@ impl SysdRuntimeState {
                     if fb_packed != 0 {
                         let pid = (fb_packed & 0xFFFF) as u16;
                         let slot_idx = ((fb_packed >> 16) & 0xFFFF) as u16;
-                        let canvas = self.current_layout(hdr).canvas_rect;
                         self.apply_single_focus(
                             portal,
                             hdr,
                             slot_idx,
                             pid,
-                            MAILBOX_EVENT_CONFIG_SYNC
-                                | MAILBOX_EVENT_FOCUS_CHANGED
-                                | MAILBOX_EVENT_EXPOSE_DAMAGE,
-                            Some(canvas),
+                            MAILBOX_EVENT_CONFIG_SYNC | MAILBOX_EVENT_FOCUS_CHANGED,
+                            None,
                             true,
                             FocusSwitchReason::Spawned,
                             0,

@@ -190,9 +190,9 @@ FOCUS_REASONS = {
 }
 INPUT_TRANSPORT_BITS = (
     (1 << 0, "ps2-tier0"),
-    (1 << 1, "virtio-kbd"),
-    (1 << 2, "virtio-mouse"),
-    (1 << 3, "usb-hid"),
+    (1 << 1, "com1-serial"),
+    (1 << 2, "virtio-kbd"),
+    (1 << 3, "virtio-mouse"),
     (1 << 4, "virtio-tablet-abs"),
 )
 
@@ -976,6 +976,14 @@ class LiveAuditEngine:
             "mem_ledger_events": len(self.mem_ledger),
             "total_reclaimed_pages": self.total_reclaimed_pages,
             "focus_transitions": len(self.focus_timeline),
+            "last_tick_lo": max(
+                [0]
+                + [e.tick_lo for e in self.events]
+                + [m.tick_lo for m in self.mem_ledger]
+            ),
+            "current_focus_pid": self.current_focus_pid,
+            "live_pids": sorted(self.live_pids[self.boot_epoch]),
+            "pending_gui_spawns": len(self.pending_gui_spawns),
             "uncertain_edge_count": len(self.uncertain_edges),
             "uncertain_edges": self.uncertain_edges,
             "anomaly_count": len(self.anomalies),
@@ -1195,6 +1203,12 @@ def main(argv: list[str]) -> int:
             f"anomalies={report['anomaly_count']}"
         )
         if args.diagnose_hang or report["anomaly_count"] > 0:
+            print(
+                f"  [hang-diag] last_tick_lo={report['last_tick_lo']} "
+                f"focus_pid={report['current_focus_pid']} "
+                f"live_pids={report['live_pids']} "
+                f"pending_gui_spawns={report['pending_gui_spawns']}"
+            )
             for e in report["events"]:
                 print(
                     f"  L{e['line_no']:04d} b{e['boot_epoch']}:w{e['wrap_epoch']} [{e['ring']}/{e['severity']}] "

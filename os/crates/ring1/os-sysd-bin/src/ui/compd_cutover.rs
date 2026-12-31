@@ -16,7 +16,7 @@ use os_abi::display_abi::DirtyRect;
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::syscall_abi::pack_dirty_rect_u64;
 use os_svc_procmgr::{CutoverServiceKind, REVOKE_MASK_COMPD};
-use os_user_rt::{Ring1PortalView, user_monotonic_ticks};
+use os_user_rt::Ring1PortalView;
 
 use crate::storage::trace_sink::trace_u64_pair;
 use crate::{RING2_CONSOLE_CLIENT_PID, SysdRuntimeState};
@@ -76,7 +76,7 @@ impl SysdRuntimeState {
         let a0_bg = 1u64 | (u64::from(ProcessRealm::UserSession as u8) << 48);
         let meta =
             u64::from(RING2_CONSOLE_CLIENT_PID) | (1u64 << 16) | (u64::from(surf_pages) << 48);
-        let commit_args = [1u64, user_monotonic_ticks()];
+        let commit_args = [1u64, portal.monotonic_us()];
         let cur_a1 = u64::from(hdr.fb_width as u16) | (u64::from(hdr.fb_height as u16) << 16);
         let up_args = [
             a0_bg,

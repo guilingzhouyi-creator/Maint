@@ -280,10 +280,11 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
     let mut ptr_poller = HighHzPointerPoller::new_1000hz();
     let mut processed = 0u64;
     let mut kbd_batch = [KeyEvent::empty(); XHCI_HID_MAX_EVENTS_PER_REPORT];
-    let mut hw_batch: [Option<DecodedInputEvent>; 8] = [None; 8];
+    let mut hw_batch: [Option<DecodedInputEvent>; 32] = [None; 32];
     let mut ptr_raw_batch = [[0u8; 4]; 8];
     let mut ptr_raw_n = 0usize;
     let mut ptr_out_batch = [PointerEvent::empty(); 8];
+    let mut last_focus_gen = 0u64;
 
     let _ = sys_wait_notify(0);
     loop {
@@ -292,6 +293,13 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
             .read(INPUTPORTAL_OFF_FOCUS_GEN, MmioWidth::U64)
             .unwrap_or(1)
             .max(1);
+        if last_focus_gen != 0 && focus_gen != last_focus_gen {
+            for tr in hw_transports.iter_mut().flatten() {
+                tr.reset_transient_state();
+            }
+            virtio.reset_transient_state();
+        }
+        last_focus_gen = focus_gen;
         let now_tick = sys_clock_read();
         let mut any_work = false;
 

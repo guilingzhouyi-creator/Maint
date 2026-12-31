@@ -9,6 +9,7 @@ use core::sync::atomic::AtomicU32;
 use os_abi::blkdrv_shm::{BLKDRV_SHM_DATA_OFF, BlkDrvPortal};
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::client_mailbox::ClientControlMailbox;
+use os_abi::clock_abi::AuthoritativeClockState;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 #[cfg(feature = "ring1-broker")]
 use os_abi::compositor_abi::SurfaceLeaseSyncSlot;
@@ -22,16 +23,17 @@ use os_abi::console_shm::{
 };
 use os_abi::constants::{
     CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_ANIM_STATE_OFF, KERN_CONSOLE_SHM_CATALOG_OFF,
-    KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
-    KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
-    KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS, KERN_CONSOLE_SHM_HW_INVENTORY_OFF,
-    KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES,
-    KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_NOTIFY_RING_OFF,
-    KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
-    KERN_CONSOLE_SHM_POINTER_SLOTS, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
-    KERN_CONSOLE_SHM_RESCUE_DIAG_OFF, KERN_CONSOLE_SHM_STORAGE_WATCH_OFF,
-    KERN_CONSOLE_SHM_TYPED_TABLE_OFF, KERN_DAEMON_PORTAL_CALL_OFF,
-    KERN_DAEMON_PORTAL_PAYLOAD_BYTES, KERN_DAEMON_PORTAL_PAYLOAD_OFF, KERN_DAEMON_PORTAL_REPLY_OFF,
+    KERN_CONSOLE_SHM_CLIENT_MAILBOX_OFF, KERN_CONSOLE_SHM_CLOCK_STATE_OFF,
+    KERN_CONSOLE_SHM_DIRTY_BATCH_OFF, KERN_CONSOLE_SHM_FAST_STATUS_OFF,
+    KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
+    KERN_CONSOLE_SHM_HW_INVENTORY_OFF, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
+    KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF,
+    KERN_CONSOLE_SHM_NOTIFY_RING_OFF, KERN_CONSOLE_SHM_POINTER_CONS_OFF,
+    KERN_CONSOLE_SHM_POINTER_RING_OFF, KERN_CONSOLE_SHM_POINTER_SLOTS,
+    KERN_CONSOLE_SHM_PROC_TABLE_OFF, KERN_CONSOLE_SHM_RESCUE_DIAG_OFF,
+    KERN_CONSOLE_SHM_STORAGE_WATCH_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
+    KERN_DAEMON_PORTAL_CALL_OFF, KERN_DAEMON_PORTAL_PAYLOAD_BYTES, KERN_DAEMON_PORTAL_PAYLOAD_OFF,
+    KERN_DAEMON_PORTAL_REPLY_OFF,
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::constants::{
@@ -77,6 +79,7 @@ pub use crate::portal_views::{DaemonPortalServerView, Ring2PortalView};
 pub struct DaemonServerRegions<'a> {
     pub fast_status: &'a KernelFastStatus,
     pub hw_inventory: &'a HardwareInventorySnapshot<KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS>,
+    pub clock_state: &'a AuthoritativeClockState,
     pub call: &'a DaemonCallFrame,
     pub reply: &'a mut DaemonReplyFrame,
     pub payload: &'a mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
@@ -102,6 +105,7 @@ pub struct Ring1PortalRegions<'a> {
     pub rescue_diag: &'a RescueDiagnosticRing,
     pub hw_inventory: &'a HardwareInventorySnapshot<KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS>,
     pub fw_snapshot: &'a KernelFirmwareSnapshot<KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES>,
+    pub clock_state: &'a AuthoritativeClockState,
     pub peer: &'a AuthenticatedPeer,
     pub upcall_prod: &'a AtomicU32,
     pub upcall_cons: &'a AtomicU32,
@@ -136,6 +140,7 @@ pub struct Ring2PortalRegions<'a> {
     pub fast_status: &'a KernelFastStatus,
     pub proc_table: &'a KernelProcessTableSnapshot,
     pub rescue_diag: &'a RescueDiagnosticRing,
+    pub clock_state: &'a AuthoritativeClockState,
     pub input_prod: &'a AtomicU32,
     pub input_cons: &'a AtomicU32,
     pub input_slots: &'a [KeyEvent],
@@ -263,6 +268,8 @@ impl PortalInner {
                             as *const KernelFirmwareSnapshot<
                                 KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES,
                             >),
+                        clock_state: &*((base + KERN_CONSOLE_SHM_CLOCK_STATE_OFF)
+                            as *const AuthoritativeClockState),
                         peer: &*((base + KERN_CONSOLE_SHM_PEER_OFF) as *const AuthenticatedPeer),
                         upcall_prod: &*((upcall_base + SHM_UPCALL_RING_PROD_HEAD_OFF)
                             as *const AtomicU32),
@@ -353,6 +360,8 @@ impl PortalInner {
                             as *const KernelProcessTableSnapshot),
                         rescue_diag: &*((base + KERN_CONSOLE_SHM_RESCUE_DIAG_OFF)
                             as *const RescueDiagnosticRing),
+                        clock_state: &*((base + KERN_CONSOLE_SHM_CLOCK_STATE_OFF)
+                            as *const AuthoritativeClockState),
                         input_prod: &*((ring_base + SHM_INPUT_RING_PROD_HEAD_OFF)
                             as *const AtomicU32),
                         input_cons: &*((base + KERN_CONSOLE_SHM_INPUT_CONS_OFF)
@@ -401,6 +410,8 @@ impl PortalInner {
                         as *const HardwareInventorySnapshot<
                             KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
                         >),
+                    clock_state: &*((base + KERN_CONSOLE_SHM_CLOCK_STATE_OFF)
+                        as *const AuthoritativeClockState),
                     call: &*((base + KERN_DAEMON_PORTAL_CALL_OFF) as *const DaemonCallFrame),
                     reply: &mut *((base + KERN_DAEMON_PORTAL_REPLY_OFF) as *mut DaemonReplyFrame),
                     payload: &mut *((base + KERN_DAEMON_PORTAL_PAYLOAD_OFF)

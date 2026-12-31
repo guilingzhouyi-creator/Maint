@@ -27,6 +27,7 @@ use crate::providers::proc_provider::FocusSwitchHandler;
 use crate::providers::session_provider::SessionAndDesktopHandler;
 use crate::providers::storage_fs::StorageFsHandler;
 use crate::providers::storage_query::StorageSnapshotHandler;
+use crate::providers::time_provider::TimeMutHandler;
 
 // ALLOW_REASON: zero-heap bare-metal reply sealer avoids intermediate struct copies on hot path.
 #[allow(clippy::too_many_arguments)]
@@ -409,6 +410,7 @@ impl SysdRuntimeState {
                 .handle(&hctx)
                 .map(Some)
             }
+            Some(7) => TimeMutHandler { state: self }.handle(&hctx).map(Some),
             _ => Ok(None),
         };
         let dispatch_res = opt_res.and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound));

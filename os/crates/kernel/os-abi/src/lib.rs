@@ -52,11 +52,11 @@ pub use ipc::{
 };
 pub(crate) use process::init_proc_abi;
 pub use process::{
-    addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, diag_site,
-    fast_status, firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant, proc_snapshot,
-    proc_snapshot_ext, procmgr_abi, pt_xray, rescue_diag, rescue_port, runtime_telemetry,
-    service_identity, session_mux, sys_config, sys_log, syscall_abi, system_settings, thread_abi,
-    topology, trace_log,
+    addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, clock_abi,
+    diag_site, fast_status, firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant,
+    proc_snapshot, proc_snapshot_ext, procmgr_abi, pt_xray, rescue_diag, rescue_port,
+    runtime_telemetry, service_identity, session_mux, sys_config, sys_log, syscall_abi,
+    system_settings, thread_abi, topology, trace_log,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -132,6 +132,14 @@ pub use client_mailbox::{
     ClientControlMailbox, MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE,
     MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_TOGGLE_QUICK_MENU, MAILBOX_EVENT_WINDOW_RESIZED,
     MAILBOX_WIN_FLAG_BAR_VISIBLE, MAILBOX_WIN_FLAG_FOCUSED, MAILBOX_WIN_FLAG_WINDOWED,
+};
+pub use clock_abi::{
+    ABI_CLOCK_STATE_MAGIC, AuthoritativeClockSnapshot, AuthoritativeClockState,
+    CLOCK_DEFAULT_FALLBACK_TSC_KHZ, CLOCK_FLAG_ANOMALY_FLAGGED, CLOCK_FLAG_MONOTONIC_CALIBRATED,
+    CLOCK_FLAG_NET_CALIBRATED, CLOCK_FLAG_UTC_VALID, CLOCK_MAX_DRIFT_PPB, CLOCK_MAX_TZ_OFFSET_MINS,
+    CLOCK_MIN_TZ_OFFSET_MINS, CivilDateTime, ClockSourceKind, SNTP_MINIMAL_PACKET_BYTES,
+    SntpMinimalPacket, SntpReplySample, TimeSyncTransportPort, TimezoneConfig, civil_to_unix_secs,
+    parse_tz_offset_mins, unix_secs_to_civil,
 };
 pub use codec::crc32c::{
     Crc32cHasher, crc32c_abi, crc32c_const, crc32c_step_u32, crc32c_step_u64, crc32c_update,

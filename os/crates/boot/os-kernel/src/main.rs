@@ -408,7 +408,23 @@ mod baremetal_entry {
                     f.mem_committed_pages,
                     f.mem_total_pages,
                 ) = (hw_topology_epoch, committed_pages, usable_pages);
-                init_bridge()
+                let ok = init_bridge();
+                if ok {
+                    let clk_va = portal_hhdm
+                        .wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_CLOCK_STATE_OFF as u64);
+                    // SAFETY: `portal_hhdm` is 4 KiB-aligned (`+ 3840` is 64 B-aligned), mapped
+                    // RW inside Domain A Page 0 `[3840..3904)`, and initialized once on BSP boot.
+                    (&*(clk_va as *const os_abi::clock_abi::AuthoritativeClockState))
+                        .init_from_boot(
+                            core::arch::x86_64::_rdtsc(),
+                            crate::boot::arch_bringup::boot_tsc_khz_raw(),
+                            boot_info.boot_epoch_secs,
+                            (boot_info.boot_flags
+                                & os_abi::constants::KERN_BOOT_FLAG_RTC_UTC_VALID)
+                                != 0,
+                        );
+                }
+                ok
             };
             if !bridge_ok {
                 qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);

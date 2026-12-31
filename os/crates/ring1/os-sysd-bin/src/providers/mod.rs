@@ -11,4 +11,5 @@ pub mod storage_objects;
 pub mod storage_query;
 pub mod telemetry;
 pub mod telemetry_views;
+pub mod time_provider;
 pub mod workspace;

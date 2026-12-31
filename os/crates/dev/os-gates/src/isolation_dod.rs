@@ -27,6 +27,7 @@ const PURE_DATA_SERVICE_CRATES: &[&str] = &[
     "os-svc-rescue",
     "os-svc-compositor",
     "os-svc-devmgr",
+    "os-svc-time",
 ];
 
 const FORBIDDEN_RAW_HW_IN_DATA_SERVICES: &[(&str, &str)] = &[
@@ -71,6 +72,7 @@ const STRICT_ZERO_HEAP_RING1_CRATES: &[&str] = &[
     "os-svc-procmgr",
     "os-svc-rescue",
     "os-svc-storage",
+    "os-svc-time",
     "os-sysd-bin",
     "os-storaged-bin",
     "os-logd-bin",

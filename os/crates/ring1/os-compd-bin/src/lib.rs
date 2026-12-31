@@ -33,7 +33,7 @@ use os_svc_compositor::{
 };
 use os_user_rt::{
     DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_surface_commit_batch,
-    sys_wait_notify, user_monotonic_ticks, verify_daemon_overlay_denied,
+    sys_wait_notify, verify_daemon_overlay_denied,
 };
 
 /// Compact 32-byte zero-heap health snapshot exported by [`CompositorDaemonService`].
@@ -308,7 +308,7 @@ pub fn run_compd(portal_va: u64) -> ! {
             let mut commit_fn = |frame_seq: u64| sys_surface_commit_batch(0, frame_seq);
             let mut probe_ov = verify_daemon_overlay_denied;
             loop {
-                let now = user_monotonic_ticks();
+                let now = portal.monotonic_us();
                 let call = portal.read_call();
                 let req_len = (call.payload_len as usize).min(stage.len());
                 if req_len > 0 {

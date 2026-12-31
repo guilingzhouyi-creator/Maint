@@ -474,6 +474,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-svc-time"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+]
+
+[[package]]
 name = "os-sysd-bin"
 version = "0.1.0"
 dependencies = [
@@ -484,6 +491,7 @@ dependencies = [
  "os-svc-governance",
  "os-svc-procmgr",
  "os-svc-storage",
+ "os-svc-time",
  "os-user-rt",
 ]
 

@@ -39,56 +39,55 @@ pub(crate) fn baremetal_syscall_handler(frame: &mut TrapFrame) {
     frame.rax = u64::MAX;
 }
 
+#[inline(never)]
+fn send_boot_eoi() {
+    if let Some(lapic) = boot_lapic() {
+        // SAFETY: Hardware LAPIC EOI inside CPL0 interrupt gate.
+        unsafe { lapic.send_eoi() };
+    }
+}
+
 pub(crate) fn baremetal_trap_handler(frame: &mut TrapFrame) {
+    let vec = frame.vector as u8;
     if frame.vector == 255 {
         return;
     }
     let cpu_idx = (current_cpu_id() as usize).min(MAX_SMP_CPUS - 1);
     // SAFETY: Single-CPU exclusive access to this CPU's initialized `PerCpuArea` slot at CPL0.
     let percpu = unsafe { &mut *percpu_slot_ptr(cpu_idx) };
-    if frame.vector == u64::from(LAPIC_TLB_SHOOTDOWN_VECTOR) {
-        crate::boot::smp::on_tlb_shootdown_ipi(cpu_idx as u16);
-        if let Some(lapic) = boot_lapic() {
-            // SAFETY: Hardware LAPIC EOI at CPL0 inside Vector `0xFE` interrupt gate.
-            unsafe { lapic.send_eoi() };
+    match vec {
+        LAPIC_TLB_SHOOTDOWN_VECTOR => {
+            crate::boot::smp::on_tlb_shootdown_ipi(cpu_idx as u16);
+            send_boot_eoi();
+            return;
         }
-        return;
-    }
-    if frame.vector == u64::from(LAPIC_SMP_WAKEUP_VECTOR) {
-        if let Some(lapic) = boot_lapic() {
-            // SAFETY: Hardware LAPIC EOI at CPL0 inside Vector `0xFD` SMP wakeup IPI gate.
-            unsafe { lapic.send_eoi() };
+        LAPIC_SMP_WAKEUP_VECTOR => {
+            send_boot_eoi();
+            return;
         }
-        return;
-    }
-    if frame.vector == u64::from(LAPIC_IRQ_PS2_VECTOR)
-        || frame.vector == u64::from(LAPIC_IRQ_COM1_VECTOR)
-        || frame.vector == u64::from(LAPIC_MSI_INPUT_VECTOR)
-        || frame.vector == u64::from(LAPIC_MSI_GPU_VECTOR)
-        || frame.vector == u64::from(LAPIC_MSI_BLK_VECTOR)
-    {
-        crate::proc::waitset::record_hw_irq(frame.vector as u8);
-        if let Some(lapic) = boot_lapic() {
-            // SAFETY: Hardware LAPIC EOI at CPL0 inside edge-triggered IRQ/MSI interrupt gate.
-            unsafe { lapic.send_eoi() };
+        LAPIC_IRQ_PS2_VECTOR
+        | LAPIC_IRQ_COM1_VECTOR
+        | LAPIC_MSI_INPUT_VECTOR
+        | LAPIC_MSI_GPU_VECTOR
+        | LAPIC_MSI_BLK_VECTOR => {
+            crate::proc::waitset::record_hw_irq(vec);
+            send_boot_eoi();
+            return;
         }
-        return;
-    }
-    if frame.vector == u64::from(LAPIC_TIMER_VECTOR) {
-        if cpu_idx != 0 {
-            if let Some(lapic) = boot_lapic() {
-                // SAFETY: AP-local LAPIC EOI inside Vector `0x20` periodic timer gate (never touches BSP state).
-                unsafe { lapic.send_eoi() };
+        LAPIC_TIMER_VECTOR => {
+            if cpu_idx != 0 {
+                send_boot_eoi();
+                return;
+            }
+            on_lapic_timer_eoi_and_rearm();
+            if frame.from_user_mode() {
+                multi_cpl3::on_hardware_timer_irq(frame, percpu);
+            } else {
+                crate::proc::waitset::record_kernel_timer_irq();
             }
             return;
         }
-        on_lapic_timer_eoi_and_rearm();
-        if frame.from_user_mode() {
-            multi_cpl3::on_hardware_timer_irq(frame, percpu);
-        } else {
-            crate::proc::waitset::record_kernel_timer_irq();
-        }
-        return;
+        _ => {}
     }
     if multi_cpl3::contain_cpl3_fault(frame, percpu) {
         return;
