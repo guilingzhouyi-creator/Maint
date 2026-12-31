@@ -31,6 +31,10 @@ pub(crate) struct LzxCompactStats {
     pub compressed_files: u64,
     pub skipped_files: u64,
     pub skipped_protected: u64,
+    pub skip_cached: u64,
+    pub skip_entropy_or_attr: u64,
+    pub skip_low_gain: u64,
+    pub skip_missing: u64,
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub by_source: BTreeMap<String, usize>,
@@ -92,12 +96,33 @@ pub(crate) fn compact_paths_lzx_detailed(
         compressed: u64,
         skipped: u64,
         protected: u64,
+        skip_cached: u64,
+        skip_entropy_or_attr: u64,
+        skip_low_gain: u64,
+        skip_missing: u64,
         before: u64,
         after: u64,
         log_line: Option<String>,
         // ALLOW_REASON: PerPathOut.record_skip is consumed only when sqlite-sessions persists WOF skip records.
         #[cfg_attr(not(feature = "sqlite-sessions"), allow(dead_code))]
         record_skip: Option<(String, i64, i64, &'static str)>,
+    }
+    impl PerPathOut {
+        fn empty_skip(skip_cached: u64, skip_missing: u64, protected: u64) -> Self {
+            Self {
+                compressed: 0,
+                skipped: u64::from(protected == 0),
+                protected,
+                skip_cached,
+                skip_entropy_or_attr: 0,
+                skip_low_gain: 0,
+                skip_missing,
+                before: 0,
+                after: 0,
+                log_line: None,
+                record_skip: None,
+            }
+        }
     }
     let wof_mode = policy.autogc.resolved_wof_algorithm();
     let entropy_th = policy.autogc.resolved_wof_entropy_threshold();
@@ -109,38 +134,14 @@ pub(crate) fn compact_paths_lzx_detailed(
                 .enumerate()
                 .map(|(i, raw)| {
                     if skip_known[i] {
-                        return PerPathOut {
-                            compressed: 0,
-                            skipped: 1,
-                            protected: 0,
-                            before: 0,
-                            after: 0,
-                            log_line: None,
-                            record_skip: None,
-                        };
+                        return PerPathOut::empty_skip(1, 0, 0);
                     }
                     let p = Path::new(raw);
                     if !p.exists() {
-                        return PerPathOut {
-                            compressed: 0,
-                            skipped: 1,
-                            protected: 0,
-                            before: 0,
-                            after: 0,
-                            log_line: None,
-                            record_skip: None,
-                        };
+                        return PerPathOut::empty_skip(0, 1, 0);
                     }
                     if matcher.is_blocked(p) {
-                        return PerPathOut {
-                            compressed: 0,
-                            skipped: 0,
-                            protected: 1,
-                            before: 0,
-                            after: 0,
-                            log_line: None,
-                            record_skip: None,
-                        };
+                        return PerPathOut::empty_skip(0, 0, 1);
                     }
                     let src = &sources[i];
                     let algo = if wof_mode == "adaptive" {
@@ -161,8 +162,14 @@ pub(crate) fn compact_paths_lzx_detailed(
                         WofAlgorithm::from_name(wof_mode)
                     };
                     let b = get_dir_stats_kernel_simple(p, true).physical_bytes;
-                    let (mut compressed, mut skipped, mut log_line, mut record_skip) =
-                        (0u64, 0u64, None, None);
+                    let (
+                        mut compressed,
+                        mut skipped,
+                        mut skip_entropy_or_attr,
+                        mut skip_low_gain,
+                        mut log_line,
+                        mut record_skip,
+                    ) = (0u64, 0u64, 0u64, 0u64, None, None);
                     if p.is_dir() {
                         let sum = compress_tree_wof_with_skip_extensions(
                             p,
@@ -224,6 +231,7 @@ pub(crate) fn compact_paths_lzx_detailed(
                                 Ok(out) if out.compressed => compressed = 1,
                                 Ok(out) => {
                                     skipped = 1;
+                                    skip_low_gain = 1;
                                     if mt_ns > 0 {
                                         let reason = if out.reverted_low_gain {
                                             "low_savings_reverted"
@@ -245,6 +253,7 @@ pub(crate) fn compact_paths_lzx_detailed(
                             }
                         } else {
                             skipped = 1;
+                            skip_entropy_or_attr = 1;
                             if mt_ns > 0 && len >= DEFAULT_LZX_MIN_BYTES {
                                 record_skip = Some((
                                     raw.clone(),
@@ -264,6 +273,10 @@ pub(crate) fn compact_paths_lzx_detailed(
                         compressed,
                         skipped,
                         protected: 0,
+                        skip_cached: 0,
+                        skip_entropy_or_attr,
+                        skip_low_gain,
+                        skip_missing: 0,
                         before: b,
                         after: a,
                         log_line,
@@ -279,6 +292,10 @@ pub(crate) fn compact_paths_lzx_detailed(
         stats.compressed_files += r.compressed;
         stats.skipped_files += r.skipped;
         stats.skipped_protected += r.protected;
+        stats.skip_cached += r.skip_cached;
+        stats.skip_entropy_or_attr += r.skip_entropy_or_attr;
+        stats.skip_low_gain += r.skip_low_gain;
+        stats.skip_missing += r.skip_missing;
         stats.bytes_before = stats.bytes_before.saturating_add(r.before);
         stats.bytes_after = stats.bytes_after.saturating_add(r.after);
         if let Some(ln) = r.log_line {
@@ -303,6 +320,19 @@ pub(crate) fn compact_paths_lzx_detailed(
     stats
 }
 
+pub(crate) fn format_wof_noop_reason(stats: &LzxCompactStats) -> String {
+    format!(
+        "compressed={} skipped={} skipCached={} protected={} lowGain={} entropyOrAttr={} missing={}",
+        stats.compressed_files,
+        stats.skipped_files,
+        stats.skip_cached,
+        stats.skipped_protected,
+        stats.skip_low_gain,
+        stats.skip_entropy_or_attr,
+        stats.skip_missing
+    )
+}
+
 #[doc(hidden)]
 pub fn can_execute_candidate(
     opts: &AutoGcOpts<'_>,
@@ -312,6 +342,12 @@ pub fn can_execute_candidate(
     let allow_exec =
         !opts.dry_run && (opts.approve || opts.auto_safe_tier1 || policy.autogc.auto_safe_tier1);
     let id_match = opts.ids.is_empty() || opts.ids.iter().any(|i| i.eq_ignore_ascii_case(&cand.id));
+    let rule_match = opts.rule_ids.is_empty()
+        || cand
+            .action_meta
+            .get("customRuleId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|rid| opts.rule_ids.iter().any(|w| w.eq_ignore_ascii_case(rid)));
     let cat_match = opts.categories.is_empty()
         || opts
             .categories
@@ -321,6 +357,7 @@ pub fn can_execute_candidate(
     allow_exec
         && !opts.compact_only
         && id_match
+        && rule_match
         && cat_match
         && !cand.locked
         && soft_ok

@@ -144,10 +144,6 @@ pub(super) struct CustomMeasureMeta<'a> {
     pub(super) phase: &'a str,
 }
 
-pub(super) fn empty_obj() -> Value {
-    Value::Object(serde_json::Map::new())
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct OrphanMeta {

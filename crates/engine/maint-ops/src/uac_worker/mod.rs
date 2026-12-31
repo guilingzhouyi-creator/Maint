@@ -9,7 +9,7 @@ mod sync_backup;
 pub mod sys_ops;
 
 pub use git_ops::GitCommitSpec;
-pub use plan::{SyncPair, UacDoneReport, UacPlan};
+pub use plan::{SyncPair, UacDoneReport, UacPlan, write_early_failure_done};
 
 use self::fs_ops::{
     ReclaimAccumulator, execute_elevated_cache_cleanup, execute_scoped_removals,
@@ -41,7 +41,11 @@ pub fn run_uac_worker(plan_path: &Path) -> Result<UacDoneReport> {
     if !is_current_process_admin() {
         return Err(MaintError::RequiresAdmin { op: "uac-worker" });
     }
-    execute_uac_plan_inner(plan_path)
+    let res = execute_uac_plan_inner(plan_path);
+    if let Err(ref err) = res {
+        let _ = write_early_failure_done(plan_path, err);
+    }
+    res
 }
 
 fn is_safe_uac_op_id(id: &str) -> bool {

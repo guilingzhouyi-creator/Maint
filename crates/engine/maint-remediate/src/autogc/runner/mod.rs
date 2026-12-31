@@ -44,6 +44,28 @@ pub struct AutoGcExecutedEntry {
     pub status: String,
     #[serde(rename = "reclaimedMb")]
     pub reclaimed_mb: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(rename = "bytesBefore", skip_serializing_if = "Option::is_none")]
+    pub bytes_before: Option<u64>,
+    #[serde(rename = "bytesAfter", skip_serializing_if = "Option::is_none")]
+    pub bytes_after: Option<u64>,
+    #[serde(rename = "skippedCount", skip_serializing_if = "Option::is_none")]
+    pub skipped_count: Option<u32>,
+}
+
+impl AutoGcExecutedEntry {
+    pub(crate) fn simple(id: String, status: &str, reclaimed_mb: f64) -> Self {
+        Self {
+            id,
+            status: status.to_owned(),
+            reclaimed_mb,
+            reason: None,
+            bytes_before: None,
+            bytes_after: None,
+            skipped_count: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,8 +99,45 @@ pub struct AutoGcReport {
     pub reconcile: Option<Value>,
     #[serde(rename = "deferredReason", skip_serializing_if = "Option::is_none")]
     pub deferred_reason: Option<String>,
+    #[serde(rename = "wouldQueueDeferred", skip_serializing_if = "Vec::is_empty")]
+    pub would_queue_deferred: Vec<String>,
     pub candidates: Vec<AutoGcCandidate>,
     pub executed: Vec<AutoGcExecutedEntry>,
+}
+
+impl AutoGcReport {
+    pub(super) fn deferred(
+        mode: String,
+        duration_sec: f64,
+        watermark: String,
+        drives: Value,
+        summary: Value,
+        timings_ms: Value,
+        reason: String,
+    ) -> Self {
+        Self {
+            schema_version: "2.2".to_owned(),
+            generated_at: maint_core::now_iso_utc(),
+            mode,
+            duration_sec,
+            watermark,
+            active_processes: Value::Object(serde_json::Map::new()),
+            drives,
+            dev_drive_breakdown_gb: BTreeMap::new(),
+            total_reclaimable_gb: 0.0,
+            pre_scan_summary: Value::Object(serde_json::Map::new()),
+            triage: Value::Object(serde_json::Map::new()),
+            summary,
+            context_audit: None,
+            sidecar_paths: String::new(),
+            timings_ms,
+            reconcile: None,
+            deferred_reason: Some(reason),
+            would_queue_deferred: Vec::new(),
+            candidates: Vec::new(),
+            executed: Vec::new(),
+        }
+    }
 }
 
 struct ActiveLockFileGuard(PathBuf);

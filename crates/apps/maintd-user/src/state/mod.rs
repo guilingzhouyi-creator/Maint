@@ -148,6 +148,7 @@ pub struct DaemonRuntimeState {
     pub pre_resolved_envs:
         Arc<std::collections::BTreeMap<String, maint_core::ResolvedCompanionNetwork>>,
     pub companion_pool: maint_win32::CompanionWorkerPool,
+    pub deferred_gc: crate::deferred_gc_tick::DeferredGcTickState,
 }
 
 impl DaemonRuntimeState {
@@ -439,6 +440,7 @@ impl DaemonRuntimeState {
             extension_dag,
             pre_resolved_envs,
             companion_pool,
+            deferred_gc: crate::deferred_gc_tick::DeferredGcTickState::default(),
         };
         rt.emit_snapshot("online", None, false, None);
         rt

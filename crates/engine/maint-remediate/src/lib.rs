@@ -13,6 +13,7 @@ pub mod cleanup_catalog;
 pub use cleanup_catalog as clean;
 #[cfg(feature = "dedup")]
 pub mod dedup;
+pub mod deferred_queue;
 #[cfg(windows)]
 pub mod governor;
 pub mod log_retention;

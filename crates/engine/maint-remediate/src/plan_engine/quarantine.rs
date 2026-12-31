@@ -36,35 +36,6 @@ pub struct QuarantinePurgeReport {
     pub items: Vec<QuarantinePurgeItem>,
 }
 
-fn dir_size_bytes_bounded(root: &Path, max_entries: usize) -> u64 {
-    let mut total = 0u64;
-    let mut visited = 0usize;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            visited += 1;
-            if visited > max_entries {
-                return total;
-            }
-            let Ok(ft) = ent.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                stack.push(ent.path());
-            } else if let Ok(meta) = ent.metadata() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
-}
-
 /// Measure total `plan-*` quarantine directory count and size in bytes under `<out_dir>/quarantine`.
 #[must_use]
 pub fn measure_quarantine_usage(out_dir: &Path) -> (usize, u64) {
@@ -82,7 +53,14 @@ pub fn measure_quarantine_usage(out_dir: &Path) -> (usize, u64) {
             continue;
         }
         count += 1;
-        total = total.saturating_add(dir_size_bytes_bounded(&ent.path(), 200_000));
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let p = ent.path();
+        let bytes = if name.starts_with("plan-") {
+            super::placement_roots::measure_plan_total_quarantine_bytes(out_dir, &p, &name)
+        } else {
+            measure_quarantine_dir_bytes(&p)
+        };
+        total = total.saturating_add(bytes);
     }
     (count, total)
 }
@@ -117,6 +95,67 @@ fn remove_quarantine_dir_checked(plan_dir: &Path) -> Result<()> {
             fs::remove_dir_all(plan_dir).map_err(MaintError::from)
         }
         Err(e) => Err(MaintError::from(e)),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QuarantineRemovalOutcome {
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub skipped_count: u32,
+    pub removed_completely: bool,
+    pub error: Option<String>,
+}
+
+/// Measure directory footprint using physical cluster bytes on NTFS/ReFS (matching AutoGC execution).
+#[must_use]
+pub fn measure_quarantine_dir_bytes(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple(path, true).physical_bytes
+}
+
+/// Remove a quarantine directory clearing read-only attributes without traversing symlinks,
+/// returning before/after physical byte counts and structured failure diagnostics.
+#[must_use]
+pub fn remove_quarantine_dir_with_report(plan_dir: &Path) -> QuarantineRemovalOutcome {
+    let bytes_before = measure_quarantine_dir_bytes(plan_dir);
+    if !plan_dir.exists() {
+        return QuarantineRemovalOutcome {
+            bytes_before: 0,
+            bytes_after: 0,
+            skipped_count: 0,
+            removed_completely: true,
+            error: None,
+        };
+    }
+    match remove_quarantine_dir_checked(plan_dir) {
+        Ok(()) => {
+            let still_exists = plan_dir.exists();
+            let bytes_after = if still_exists {
+                measure_quarantine_dir_bytes(plan_dir)
+            } else {
+                0
+            };
+            QuarantineRemovalOutcome {
+                bytes_before,
+                bytes_after,
+                skipped_count: u32::from(still_exists),
+                removed_completely: !still_exists,
+                error: None,
+            }
+        }
+        Err(e) => {
+            let bytes_after = measure_quarantine_dir_bytes(plan_dir);
+            QuarantineRemovalOutcome {
+                bytes_before,
+                bytes_after,
+                skipped_count: 1,
+                removed_completely: false,
+                error: Some(e.to_string()),
+            }
+        }
     }
 }
 
@@ -217,7 +256,8 @@ pub fn purge_expired_plan_quarantines_with_policy(
                 continue;
             }
             scanned += 1;
-            let bytes = dir_size_bytes_bounded(&p, 200_000);
+            let bytes =
+                super::placement_roots::measure_plan_total_quarantine_bytes(out_dir, &p, &name);
             total_quarantine_bytes = total_quarantine_bytes.saturating_add(bytes);
             let receipt_mt = p
                 .join(FILE_ROLLBACK_JSON)
@@ -305,12 +345,23 @@ pub fn purge_expired_plan_quarantines_with_policy(
                     for item in eligible_plans {
                         let res = permit
                             .verify_target_item("plan.purge_quarantine", &item.path)
-                            .and_then(|()| remove_quarantine_dir_checked(&item.path));
+                            .map(|()| {
+                                super::placement_roots::remove_plan_with_external_roots(
+                                    out_dir, &item.path, &item.name,
+                                )
+                            });
                         let status = match res {
-                            Ok(()) => {
+                            Ok(rm) if rm.removed_completely => {
                                 purged += 1;
                                 reclaimed_bytes = reclaimed_bytes.saturating_add(item.bytes);
                                 "PURGED".to_owned()
+                            }
+                            Ok(rm) => {
+                                remaining_bytes = remaining_bytes.saturating_add(rm.bytes_after);
+                                format!(
+                                    "ERROR:{}",
+                                    rm.error.unwrap_or_else(|| "entries_remained".to_owned())
+                                )
                             }
                             Err(e) => {
                                 remaining_bytes = remaining_bytes.saturating_add(item.bytes);

@@ -13,7 +13,7 @@ use maint_core::AccessTier;
 use maint_core::config::catalog;
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::sync::read_json_no_bom;
-use maint_core::{TempStageDir, find_repo_root_near};
+use maint_core::{TempStageDir, find_git_repo_root_in_ancestors};
 use serde_json::Value;
 use std::fs;
 
@@ -95,7 +95,7 @@ pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
                     .map(ToOwned::to_owned)
             });
 
-    let repo_root = find_repo_root_near(&source_bin_dir);
+    let repo_root = find_git_repo_root_in_ancestors(&source_bin_dir);
     let (mut payloads, source_git_commit) = stage_docs_configs_and_ledger(
         StageDocsConfigsInput {
             opts,

@@ -3,6 +3,7 @@ pub mod cargo_buckets_budget;
 pub mod cargo_pruner;
 pub mod executors;
 pub mod runner;
+pub(crate) mod wof_prefilter;
 
 pub use maint_observe::autogc_scan::{
     AUTOGC_RULES, AutoGcCandidate, AutoGcRuleSpec, DeadToolchainBuildHit, EnrichedDormantArtifact,

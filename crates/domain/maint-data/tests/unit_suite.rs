@@ -172,7 +172,7 @@ mod catalog {
         );
         assert!(find_dataset("governance.profile").is_some());
         assert!(find_dataset("config.docs_contract").is_some());
-        assert_eq!(DATASET_CATALOG.len(), 26);
+        assert_eq!(DATASET_CATALOG.len(), 28);
     }
 
     #[test]

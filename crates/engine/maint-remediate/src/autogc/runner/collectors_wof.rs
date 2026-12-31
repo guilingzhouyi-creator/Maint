@@ -211,6 +211,7 @@ pub(super) fn collect_cold_wof_and_sparse(
     ctx: &AutoGcScanCtx,
     policy: &Policy,
     eff_autogc: &AutoGcCfg,
+    out_dir: &Path,
     state: &mut CollectedCandidates,
 ) {
     #[derive(Default)]
@@ -329,6 +330,12 @@ pub(super) fn collect_cold_wof_and_sparse(
             .saturating_add(11_644_473_600)
             .saturating_mul(10_000_000)
     };
+    let wof_prefilter = crate::autogc::wof_prefilter::WofDiscoveryPrefilter::new(
+        policy,
+        &ctx.main_dir,
+        &ctx.home,
+        out_dir,
+    );
     for raw_root in &eff_autogc.wof_cold_compress_roots {
         let root_exp = maint_core::config::expand_env_vars(raw_root.trim());
         if root_exp.is_empty() {
@@ -363,9 +370,10 @@ pub(super) fn collect_cold_wof_and_sparse(
             &sink,
         );
         let mut collected = sink.out.into_inner().unwrap_or_default();
-        collected
-            .cold_wof_files
-            .retain(|ps| !maint_win32::filesystem_ntfs::is_file_locked(std::path::Path::new(ps)));
+        let (kept_wof, kept_cold_bytes) =
+            wof_prefilter.filter_paths_with_bytes(collected.cold_wof_files);
+        collected.cold_wof_files = kept_wof;
+        collected.total_cold_bytes = kept_cold_bytes;
         collected
             .sparse_files
             .retain(|(sp, _)| !maint_win32::filesystem_ntfs::is_file_locked(sp));

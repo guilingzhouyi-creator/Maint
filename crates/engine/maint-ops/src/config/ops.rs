@@ -225,6 +225,60 @@ pub fn config_set(mut req: ConfigPatchReq<'_>) -> Result<Value> {
     config_patch_or_set(req)
 }
 
+fn compute_config_patch_states(
+    main_dir: &Path,
+    target: ConfigTargetKind,
+    base_p: &Path,
+    local_p: &Path,
+    ptr: &str,
+    value: &Value,
+    merge_objects: bool,
+) -> Result<(Value, Value, Value)> {
+    if target == ConfigTargetKind::CatalogOverrides {
+        let prev_ov = load_overlay_json(local_p)?;
+        let mut next_ov = prev_ov.clone();
+        apply_json_pointer_value(&mut next_ov, ptr, value.clone(), merge_objects)?;
+        Ok((prev_ov, next_ov.clone(), next_ov))
+    } else if target.has_local_overlay() {
+        let base_val = load_base_json(main_dir, target, base_p)?;
+        let mut prev_eff = base_val.clone();
+        let prev_ov = load_overlay_json(local_p)?;
+        merge_json_overlay(&mut prev_eff, prev_ov.clone());
+        let mut next_ov = prev_ov;
+        apply_json_pointer_value(&mut next_ov, ptr, value.clone(), merge_objects)?;
+        let mut next_eff = base_val;
+        merge_json_overlay(&mut next_eff, next_ov.clone());
+        Ok((prev_eff, next_ov, next_eff))
+    } else {
+        let prev_eff = load_base_json(main_dir, target, base_p)?;
+        let mut next_eff = prev_eff.clone();
+        apply_json_pointer_value(&mut next_eff, ptr, value.clone(), merge_objects)?;
+        Ok((prev_eff, next_eff.clone(), next_eff))
+    }
+}
+
+/// Build the prospective overlay JSON (`next_ov`) without mutating disk (used by UAC fallback & parity tests).
+pub fn preview_overlay_patch_json(
+    main_dir: &Path,
+    target: ConfigTargetKind,
+    ptr: &str,
+    value: &Value,
+    merge_objects: bool,
+) -> Result<(Value, Value)> {
+    let out_dir = resolve_out_dir_from_home(main_dir, None);
+    let (base_p, local_p) = resolve_target_paths_with_out(main_dir, &out_dir, target);
+    let (_, next_ov, next_eff) = compute_config_patch_states(
+        main_dir,
+        target,
+        &base_p,
+        &local_p,
+        ptr,
+        value,
+        merge_objects,
+    )?;
+    Ok((next_ov, next_eff))
+}
+
 pub fn config_patch_or_set(req: ConfigPatchReq<'_>) -> Result<Value> {
     let ConfigPatchReq {
         main_dir,
@@ -240,27 +294,15 @@ pub fn config_patch_or_set(req: ConfigPatchReq<'_>) -> Result<Value> {
     let out_dir = resolve_out_dir_from_home(main_dir, None);
     let (base_p, local_p) = resolve_target_paths_with_out(main_dir, &out_dir, target);
 
-    let (prev_eff, mut next_ov, next_eff) = if target == ConfigTargetKind::CatalogOverrides {
-        let prev_ov = load_overlay_json(&local_p)?;
-        let mut next_ov = prev_ov.clone();
-        apply_json_pointer_value(&mut next_ov, &ptr, value.clone(), merge_objects)?;
-        (prev_ov, next_ov.clone(), next_ov)
-    } else if target.has_local_overlay() {
-        let base_val = load_base_json(main_dir, target, &base_p)?;
-        let mut prev_eff = base_val.clone();
-        let prev_ov = load_overlay_json(&local_p)?;
-        merge_json_overlay(&mut prev_eff, prev_ov.clone());
-        let mut next_ov = prev_ov;
-        apply_json_pointer_value(&mut next_ov, &ptr, value.clone(), merge_objects)?;
-        let mut next_eff = base_val;
-        merge_json_overlay(&mut next_eff, next_ov.clone());
-        (prev_eff, next_ov, next_eff)
-    } else {
-        let prev_eff = load_base_json(main_dir, target, &base_p)?;
-        let mut next_eff = prev_eff.clone();
-        apply_json_pointer_value(&mut next_eff, &ptr, value.clone(), merge_objects)?;
-        (prev_eff, next_eff.clone(), next_eff)
-    };
+    let (prev_eff, next_ov, next_eff) = compute_config_patch_states(
+        main_dir,
+        target,
+        &base_p,
+        &local_p,
+        &ptr,
+        &value,
+        merge_objects,
+    )?;
 
     validate_merged_target(main_dir, target, &next_eff, &prev_eff)?;
     let diffs = compute_top_level_diff(&prev_eff, &next_eff);
@@ -296,10 +338,6 @@ pub fn config_patch_or_set(req: ConfigPatchReq<'_>) -> Result<Value> {
                     if source.kind() == std::io::ErrorKind::PermissionDenied
                         && !maint_core::privilege_port().is_elevated() =>
                 {
-                    if let Some(m) = next_ov.as_object_mut() {
-                        m.entry("updated")
-                            .or_insert_with(|| Value::String(maint_core::now_iso_utc()));
-                    }
                     let pretty = format!("{}\n", maint_core::to_pretty_json(&next_ov)?);
                     let _ = commit_high_il_file_ops(
                         main_dir,

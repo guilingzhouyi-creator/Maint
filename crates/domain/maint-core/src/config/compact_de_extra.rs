@@ -70,6 +70,10 @@ compact_json_struct!(AutoGcPathRuleSpec {
     "lockProcs" => lock_procs,
     "wofCompressOnly" => wof_compress_only,
     "minAgeDays" => min_age_days,
+    "deferredTrigger" => deferred_trigger,
+    "exitDebounceSec" => exit_debounce_sec,
+    "deferredTtlHours" => deferred_ttl_hours,
+    "deferredCooldownHours" => deferred_cooldown_hours,
     "note" => note,
     "enabled" => enabled;
     serde:

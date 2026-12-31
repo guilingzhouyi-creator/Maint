@@ -1,5 +1,6 @@
 mod git_exec;
 mod lzx_matcher;
+mod quarantine_exec;
 mod sessions_exec;
 mod wof;
 
@@ -78,6 +79,24 @@ pub(super) fn execute_candidates_and_lzx(
         }
         let action = AutoGcAction::from_candidate(cand, policy);
         let action_is_vhdx = matches!(action, AutoGcAction::VhdxCompact);
+        if cand.category == "PlanQuarantine" && matches!(action, AutoGcAction::RemoveDir) {
+            let mut lctx = quarantine_exec::QuarantineLedgerCtx {
+                log_file,
+                total_reclaimed_mb: &mut total_reclaimed_mb,
+                by_drive: &mut by_drive,
+                by_cat: &mut by_cat,
+                ledger_items: &mut ledger_items,
+                executed: &mut executed,
+            };
+            quarantine_exec::run_and_record_plan_quarantine_candidate(
+                policy, out_dir, cand, &mut lctx,
+            );
+            continue;
+        }
+        let mut exec_reason: Option<String> = None;
+        let mut exec_skipped: Option<u32> = None;
+        let mut exec_before: Option<u64> = None;
+        let mut exec_after: Option<u64> = None;
         let recl_mb: f64 = match action {
             AutoGcAction::CargoSweep(cs) => {
                 let maint_observe::autogc_scan::rules::CargoSweepAction {
@@ -144,20 +163,35 @@ pub(super) fn execute_candidates_and_lzx(
             AutoGcAction::RemoveDir => {
                 let dir = Path::new(&cand.path);
                 let before_b = get_dir_stats_kernel_simple(dir, true).physical_bytes;
-                if policy.ensure_unprotected(dir).is_ok()
-                    && remove_tree_safe(policy, dir, false).is_ok()
-                {
-                    let after_b = if dir.exists() {
-                        get_dir_stats_kernel_simple(dir, true).physical_bytes
-                    } else {
-                        0
-                    };
-                    round_n(
-                        before_b.saturating_sub(after_b) as f64 / maint_core::math::BYTES_PER_MIB,
-                        1,
-                    )
+                exec_before = Some(before_b);
+                if policy.ensure_unprotected(dir).is_ok() {
+                    match remove_tree_safe(policy, dir, false) {
+                        Ok(skipped) => {
+                            let after_b = if dir.exists() {
+                                get_dir_stats_kernel_simple(dir, true).physical_bytes
+                            } else {
+                                0
+                            };
+                            exec_after = Some(after_b);
+                            exec_skipped = Some(skipped);
+                            if skipped > 0 && before_b.saturating_sub(after_b) == 0 {
+                                exec_reason =
+                                    Some(format!("no-op: 0 MB reclaimed; skipped={skipped}"));
+                            }
+                            round_n(
+                                before_b.saturating_sub(after_b) as f64
+                                    / maint_core::math::BYTES_PER_MIB,
+                                1,
+                            )
+                        }
+                        Err(e) => {
+                            exec_reason = Some(format!("remove_failed: {e}"));
+                            0.0
+                        }
+                    }
                 } else {
-                    continue;
+                    exec_reason = Some("protected_path".to_owned());
+                    0.0
                 }
             }
             AutoGcAction::TrimSccacheLru | AutoGcAction::RemovePathsSidecar => {
@@ -198,7 +232,15 @@ pub(super) fn execute_candidates_and_lzx(
                     &target_list,
                     log_file,
                 );
-                bytes_to_mb(stats.bytes_before.saturating_sub(stats.bytes_after), 1)
+                exec_before = Some(stats.bytes_before);
+                exec_after = Some(stats.bytes_after);
+                exec_skipped =
+                    u32::try_from(stats.skipped_files.saturating_add(stats.skipped_protected)).ok();
+                let mb = bytes_to_mb(stats.bytes_before.saturating_sub(stats.bytes_after), 1);
+                if mb == 0.0 {
+                    exec_reason = Some(wof::format_wof_noop_reason(&stats));
+                }
+                mb
             }
             AutoGcAction::RefsBlockClone => {
                 let mut pairs_reclaimed = 0u64;
@@ -316,13 +358,16 @@ pub(super) fn execute_candidates_and_lzx(
             "EXECUTED"
         } else {
             cand.executed = false;
-            let note = if action_is_vhdx {
+            let note = if let Some(ref r) = exec_reason {
+                format!(" [no-op: {r}]")
+            } else if action_is_vhdx {
                 " [no-op: sparse punch freed 0 MB; run Optimize-VHD after wsl --shutdown]"
+                    .to_owned()
             } else {
-                " [no-op: 0 MB reclaimed]"
+                " [no-op: 0 MB reclaimed]".to_owned()
             };
             if !cand.reason.contains("[no-op:") {
-                cand.reason.push_str(note);
+                cand.reason.push_str(&note);
             }
             "NO_OP"
         };
@@ -330,6 +375,10 @@ pub(super) fn execute_candidates_and_lzx(
             id: cand.id.clone(),
             status: status.to_owned(),
             reclaimed_mb: recl_mb,
+            reason: (recl_mb == 0.0).then_some(exec_reason).flatten(),
+            bytes_before: exec_before,
+            bytes_after: exec_after,
+            skipped_count: exec_skipped,
         });
         append_gc_log(
             log_file,

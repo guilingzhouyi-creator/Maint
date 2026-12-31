@@ -54,7 +54,7 @@ fn collect_blocked_toolchain_prefixes_with_env(
 }
 
 impl<'a> LzxPolicyMatcher<'a> {
-    pub(super) fn new(policy: &'a Policy, main_dir: &Path, home: &Path) -> Self {
+    pub(crate) fn new(policy: &'a Policy, main_dir: &Path, home: &Path) -> Self {
         let dev_root = policy.resolved_dev_drive();
         let cargo_env = std::env::var_os("CARGO_HOME").map(std::path::PathBuf::from);
         let rustup_env = std::env::var_os("RUSTUP_HOME").map(std::path::PathBuf::from);

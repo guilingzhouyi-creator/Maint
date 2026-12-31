@@ -120,11 +120,8 @@ pub(super) fn append_wsl_and_custom_executions(
                         mib: act.freed_mb,
                         target: act.target,
                     });
-                    acc.executed.push(AutoGcExecutedEntry {
-                        id: cid,
-                        status: "CLEANED".to_owned(),
-                        reclaimed_mb: act.freed_mb,
-                    });
+                    acc.executed
+                        .push(AutoGcExecutedEntry::simple(cid, "CLEANED", act.freed_mb));
                 }
             }
         }
@@ -169,11 +166,8 @@ pub(super) fn append_wsl_and_custom_executions(
             executed: did_exec,
         });
         if did_exec {
-            acc.executed.push(AutoGcExecutedEntry {
-                id: cid,
-                status: "EXECUTED".to_owned(),
-                reclaimed_mb: 0.0,
-            });
+            acc.executed
+                .push(AutoGcExecutedEntry::simple(cid, "EXECUTED", 0.0));
         }
     }
 }
@@ -394,6 +388,12 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
             }))
         },
         deferred_reason: None,
+        would_queue_deferred: crate::deferred_queue::collect_or_enqueue_deferred_rules(
+            out_dir,
+            policy,
+            &candidates,
+            opts.dry_run,
+        ),
         candidates,
         executed: acc.executed,
     };
