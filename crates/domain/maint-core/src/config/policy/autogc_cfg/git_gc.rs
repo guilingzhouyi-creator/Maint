@@ -42,6 +42,8 @@ pub struct GitGcCfg {
     pub extra_repo_roots: Vec<String>,
     pub worktree_parent_roots: Vec<String>,
     pub detect_merged_stale_worktrees: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     pub stale_worktree_idle_hours: f64,
     pub stale_worktree_min_report_mb: u64,
     pub safe_auto_clean_orphan_empty_dirs: bool,
@@ -67,6 +69,7 @@ impl Default for GitGcCfg {
             extra_repo_roots: Vec::new(),
             worktree_parent_roots: Vec::new(),
             detect_merged_stale_worktrees: false,
+            base_ref: None,
             stale_worktree_idle_hours: DEFAULT_GIT_STALE_WORKTREE_IDLE_HOURS,
             stale_worktree_min_report_mb: DEFAULT_GIT_STALE_WORKTREE_MIN_REPORT_MB,
             safe_auto_clean_orphan_empty_dirs: false,
@@ -182,6 +185,13 @@ impl GitGcCfg {
             "autogc.git_gc.worktree_parent_roots",
             &self.worktree_parent_roots,
         )?;
+        if let Some(r) = self.base_ref.as_deref()
+            && !super::super::git_probe::valid_base_ref(r)
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc.git_gc.base_ref must be a valid refs/heads/* or refs/remotes/* ref (got `{r}`)"
+            )));
+        }
         for vcs in &self.include_vcs_dirs {
             let t = vcs.trim();
             if !t.is_empty() && (t.contains('\\') || t.contains('/') || t.contains("..")) {

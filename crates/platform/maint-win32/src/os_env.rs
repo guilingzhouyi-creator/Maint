@@ -289,6 +289,55 @@ pub fn metadata_is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     (meta.file_attributes() & FILE_ATTR_REPARSE_POINT_U32) != 0 || meta.file_type().is_symlink()
 }
 
+/// Tag-aware link/reparse check: rejects all directory reparse points and file symlinks/cloud
+/// placeholders while allowing transparent WOF/Dedup backing tags on regular files.
+#[must_use]
+pub fn path_metadata_is_link_or_reparse(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FindFirstFileW, WIN32_FIND_DATAW};
+    let attrs = meta.file_attributes();
+    if (attrs & crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+        return true;
+    }
+    if (attrs & FILE_ATTR_REPARSE_POINT_U32) == 0 {
+        return meta.file_type().is_symlink();
+    }
+    if meta.is_dir() || meta.file_type().is_symlink() {
+        return true;
+    }
+    let wide = crate::filesystem_ntfs::to_extended_wide(path);
+    let mut fd = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` is NUL-terminated UTF-16 path; `fd` is zero-initialized `WIN32_FIND_DATAW`.
+    let raw = unsafe { FindFirstFileW(wide.as_ptr(), &raw mut fd) };
+    let Some(_guard) = crate::handles::OwnedFindHandle::from_raw(raw) else {
+        return true;
+    };
+    crate::constants::is_link_or_cloud_dehydrated(fd.dwFileAttributes, fd.dwReserved0)
+}
+
+/// Resolve an existing local disk path to its canonical on-disk casing and long name,
+/// stripping `\\?\` verbatim prefixes while rejecting UNC / network paths.
+#[must_use]
+pub fn canonical_local_disk_path(path: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    let text = canon.to_str()?;
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return Some(PathBuf::from(rest));
+        }
+        return None;
+    }
+    if text.starts_with(r"\\") {
+        return None;
+    }
+    Some(canon)
+}
+
 /// Update directory last-modified timestamp on Windows using backup semantics.
 pub fn set_dir_modified(dir: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;

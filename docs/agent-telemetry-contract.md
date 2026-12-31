@@ -309,6 +309,142 @@ Use `tools/list` on the current connection to check exposure. Send these `tools/
 - Linux probes match dual-stack/IPv4-mapped IPv6 listeners, strip trailing ` (deleted)` from `/proc/<pid>/exe`, and accept query-without-slash loopback HTTP URLs with bounded responses. Redirects are never followed. TLS and transfer coding are unsupported. Diagnostic environment values are masked.
 - `companion_logs` accepts 1–500 lines per file and `clusterErrors`. One scan uses at most 32 canonical-deduplicated paths, a 256 KiB suffix per file and 2 MiB of tail text before JSON encoding. Clustering uses up to 500 recent rows per file. Oversized single lines (`> 256 KiB` without newline) or concurrent read/truncation failures emit a scan-limit warning.
 
+### Inspect project caches
+
+Use the Standard or Full profile. Merge only `targets.policy.project_cache_probe` from the [optional example](../examples/presets/project-caches.json) into the policy overlay.
+Choose an existing local absolute path in `code_roots`. Adding a root can also change the scope of other maintenance features. The probe has no built-in tool names or default roots.
+
+Send these `tools/call` parameters. `rootIndex` selects one configured root, starting at zero. `limit` defaults to 100 and accepts 1–500. Paths, inline rules and approval flags are rejected.
+
+```json
+{
+  "name": "maint_observe",
+  "arguments": {
+    "action": "inspect",
+    "target": "project_caches",
+    "rootIndex": 0,
+    "limit": 10
+  }
+}
+```
+
+1. Require any regular file in `markers` beside `artifact_dir`. Require every regular file in `evidence_files` directly inside it. Matching is by exact name. File contents are never parsed.
+2. Without `partition_dir`, evaluate the entire artifact. Otherwise evaluate each direct child directory of that relative path separately. The sample targets Cargo debug incremental units and CMake generated subdirectories.
+3. Apply `idle_days` to the newest file or directory modification in each unit, including the directory itself. Future timestamps count as recent. Reject empty units and totals below `min_bytes`.
+4. `protect_if_present` names block a project, partition ancestor or individual unit. Guards and `exclude_dirs` ignore ASCII case. Discovery prunes configured output names and excluded directories.
+5. Protected prefixes, protected GC roots and links are excluded. A candidate cannot include a protected descendant. Use distinct rule IDs and output names. Use at most 64 rules and 16 names per rule list.
+
+Read `complete` before interpreting empty results.
+Entry and cooperative time budgets default to 50,000 and 2,000 ms. `max_depth` defaults to 8 project levels. One filesystem call can outlast the deadline.
+A stopped scan sets `stoppedBy` to `maxEntries` or `deadline`. I/O failures increment `skipped.incomplete`. Partial trees contribute no totals. `truncated` means the row limit omitted eligible units.
+Each item includes a root-relative path, matching marker, evidence files, rule ID, file count, idle days and logical bytes.
+Results rank by descending bytes and then idle days. Hard links can count the same storage twice.
+An old modification time cannot establish disuse. Recheck current workloads and ownership before any separate cleanup decision. This operation submits no deletion plan and cannot authorize AutoGC.
+
+Design references include [Kondo](https://github.com/tbillington/kondo) for project artifacts and [cargo-sweep](https://github.com/holmgr/cargo-sweep) for age selection.
+Neither tool runs during inspection.
+
+#### Incremental inspection and activity evidence
+
+Merge these optional fields into the existing `project_cache_probe` object. Retain the rules and approved roots. Watch reuse and both precision checks default to off.
+
+```json
+{
+  "watch_ttl_ms": 5000,
+  "max_watch_dirs": 2048,
+  "snapshot_rows": 2048,
+  "memory_budget_kib": 4096,
+  "check_links": true,
+  "check_active": false
+}
+```
+
+- Declare per-rule `dependency_files` beside the marker. All must be regular files old enough to meet `idle_days`. Missing or recent inputs increment `skipped.dependency`. The probe does not parse a build graph.
+- `check_links` groups files by volume and file identity. Internal aliases contribute once to `uniqueBytes`, which is tested against `min_bytes`. An external alias excludes the entire unit as `skipped.shared`.
+- `check_active` implies link checks and disables reuse. Linux samples accessible same-user descriptors. Windows detects handles denying shared reads. Matches increment `skipped.active`.
+  Other users, memory mappings and activity after sampling may go undetected.
+- `watch_ttl_ms` ranges from 0 (off) to 30000; `max_watch_dirs` accepts 1–4096. Linux indexes inotify directories by unit; Windows watches the subtree via a notification handle held up to `watch_ttl_ms` (preventing root rename/delete while active).
+- Windows skips per-file handle opens unless `check_links` is enabled, and treats WOF/Dedup-compressed regular files as ordinary files rather than links.
+- Topology changes, missing watches, event backlogs, excess directories, incomplete local refreshes and detected aliases trigger full rescans. Notifications can lag; local refreshes keep the original deadline. Use `fresh` when current evidence is required.
+- `memory_budget_kib` accepts 64–16384. `budgetBytes` estimates cumulative charges for names, candidates, link maps, watch indexes and activity sampling. Process RSS, kernel watches and output buffers are separate.
+- `memoryBudget`, `activityUnavailable` and `changedDuringScan` also set `complete=false`. Incomplete scans do not publish snapshots. Evidence does not authorize deletion.
+
+#### Pages, changes and asynchronous events
+
+Add `cacheMode` to the inspect arguments. Use `reuse` to arm a watch on first use or `fresh` to force discovery. Calls without extended options remain single scans.
+The `source` values are `scan` for discovery, `watch` for a hit, `refresh` for a local recomputation and `page` for a saved page.
+`scanMicros` measures snapshot creation and `elapsedMicros` measures handling this root. Hits and saved pages report zero enumerated entries.
+
+1. Keep the returned `snapshotId`. Each process retains up to eight snapshots for 60 seconds, scoped by home, output, policy, exposure and root. On expiry, eviction, policy change or restart, recover from `-32602` with a new scan.
+2. Pass `nextCursor` unchanged as `pageCursor` with the same `rootIndex`. Only `limit` and `columnar` may vary. Omit `cacheMode` and `afterSnapshot`. Each page has an estimated 192 KiB row budget.
+3. `snapshot_rows` accepts 1–4096 and defaults to 2048. A true `windowTruncated` signals missing rows beyond the retained window. Deltas require complete snapshots with neither window truncated.
+4. Set `afterSnapshot` to the previous ID. Apply `upsert` and `remove` by relative path. Advance the ID after consuming every page. Removal means loss of eligibility. With `columnar=true`, decode rows by `columns` and `evidenceByRule`.
+5. Use `rootIndices` for 1–4 distinct roots in request order. Budgets and limits apply per root. Omit single-root selectors, cursors and previous snapshots. Continue individual pages with single-root calls.
+
+These asynchronous `tools/call` params require both configured roots.
+
+```json
+{
+  "name": "maint_observe",
+  "arguments": {
+    "action": "inspect",
+    "target": "project_caches",
+    "rootIndices": [0, 1],
+    "cacheMode": "reuse",
+    "columnar": true,
+    "limit": 10
+  },
+  "task": {"ttl": 30000}
+}
+```
+
+Use `tasks/get` with `taskId`, `afterSeq` and `limit` to read `_meta["maint.stream.v1"]`. Each finished root emits meta, item and summary frames. Advance by `nextSeq`.
+Replay retains six frames. Recover the page with `tasks/result` on `gap=true`. Cancel with `tasks/cancel`.
+
+Run `python benches/support/project_cache.py <maint-binary> --rounds 500` on native Windows or Linux. Add `--mode fresh` for full scans.
+The temporary fixture checks ordering, invalidation and process memory. The first call can include startup. The script leaves system filesystem caches intact.
+
+### Git repositories and reclaim evidence
+
+Standard and Full expose read-only inspection through `maint_observe`. List trusted local directories under `policy.code_roots` and authorize their indices in `git_probe.root_indices`.
+Set `git_probe.executable` to a trusted absolute Git executable outside the scanned root. Use only trusted repositories. Requests cannot set paths, command arguments or approval.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+  "params": {
+    "name": "maint_observe",
+    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "progressToken": "inventory"},
+    "arguments": {
+      "action": "inspect", "target": "git_repositories", "rootIndex": 0,
+      "columnar": true, "includeCaches": true, "chunkSize": 32, "limit": 100
+    }
+  }
+}
+```
+
+- Discovery stops at the first ordinary repository with a `.git` directory on each path. It reconciles linked worktrees through their primary repository. Bare repositories and directory links are skipped.
+- Use `exclude_dirs` for directory names and `protected_branches` for short local names. Set `base_ref` to a full branch ref such as `refs/heads/trunk` or rely on a single symbolic remote HEAD.
+  No fetch occurs. Remote tracking refs can be stale.
+- `repo` indexes `repositories`. The primary worktree flag is independent of `kind`, which is one of `trunk`, `branch`, `orphanHistory`, `unborn` and `detached`.
+- `relation` is `equal`, `merged`, `ahead`, `diverged`, `unrelated`, `unborn` or `unknown`. Orphan history means no common ancestor with the base. Creation method cannot be inferred.
+  Shallow histories with insufficient evidence remain unknown.
+- `review` suggests checking a `branch` or `worktree` only for merged or equal tips with publication evidence and stale tip and activity ages. `stale_days` defaults to 30.
+  Activity considers branch reflog modification time and, for clean checkouts, the directory and Git pointer. Primary, locked, dirty, ignored and uncertain rows stay on `hold`.
+  Repository `reviewRepack` uses existing Git GC thresholds. The API never removes a branch or worktree.
+- Optional `includeCaches` requires `project_cache_probe` and honors its `snapshot_rows` cap (minimum 500). Totals attach to the nearest enclosing checkout and prefer unique bytes. `cacheBytes` cannot guarantee actual reclaimed space.
+- Defaults are depth 2, 20,000 entries, 16 repositories, 1,024 rows, 128 Git invocations, 1,024 KiB cumulative stdout and five seconds. Cache budgets are separate.
+  Check `complete`, `stoppedBy` and `cacheComplete` for partial results.
+- Pages allow 1–500 rows subject to a row byte budget. Decode compact rows with `columns`. Repeat the root and cache options with `pageCursor` from `nextCursor`. Each page rechecks evidence.
+  Restart after a stale cursor error. Memory samples have no effect on the digest.
+- With a stdio progress token, verified pages emit `meta`, `rows` and `summary` through `notifications/progress` in `params._meta["maint.stream.v1"]`. Row offsets start at zero per page.
+  `chunkSize` accepts 1–64 rows and defaults to 32 for Git. Set it explicitly to batch `project_caches`. Async tasks use the six-frame replay window above.
+  The final response includes the page. Omit the progress token when only the final page is needed.
+
+- Opt into `resource_gc` to evict older snapshots at 10% available memory (keeping newest per Maint home, 16,384 KiB budget). Under pressure `maintd-user` trims idle pools at most every 90s.
+- Windows Governor forecasts watched data growth (`>= 12 GiB/day`, 12h window) and scopes recovery to the safe cache zone. Worktree removal requires explicit approval and rechecks base (`autogc.git_gc.base_ref`, `git_probe.base_ref`, or unique remote `HEAD`), bidirectional binding, branch and commit before Git status checks.
+- Run `python benches/support/git_inventory.py <maint-binary>` for the shared-tip benchmark.
+
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 
 - **SSOT Parity**: `CONSTRAINT_SPECS` (`crates/engine/maint-observe/src/audit/rules.rs`) stays 1:1 with `GovernanceMatrix::default_baseline()` (`ssot_drift`; sparse overrides in `catalog-overrides.local.json`), using `AccessTier` (`read_only`, `reversible_local`, `elevated_system`, `elevated_batch`) and `Severity` (`info`, `low`, `medium`, `high`, `critical`).

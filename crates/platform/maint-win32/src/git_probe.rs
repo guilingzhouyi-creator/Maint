@@ -92,8 +92,14 @@ pub fn path_last_write_ft(path: &Path) -> u64 {
 /// Resolve a Git ref name (e.g. `refs/remotes/origin/main`) to its hex OID without spawning `git`.
 #[must_use]
 pub fn read_repo_ref_oid(git_dir: &Path, ref_name: &str) -> Option<String> {
+    read_ref_inner(git_dir, ref_name, 0)
+}
+fn read_ref_inner(git_dir: &Path, ref_name: &str, depth: u8) -> Option<String> {
     let trimmed = ref_name.trim();
-    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\0') {
+    if depth >= 5
+        || !trimmed.starts_with("refs/")
+        || !maint_core::config::policy::git_probe::valid_branch(trimmed)
+    {
         return None;
     }
     let rel = trimmed.replace('/', "\\");
@@ -110,7 +116,7 @@ pub fn read_repo_ref_oid(git_dir: &Path, ref_name: &str) -> Option<String> {
             if let Some(target) = line.strip_prefix("ref:").map(str::trim)
                 && target != trimmed
             {
-                return read_repo_ref_oid(git_dir, target);
+                return read_ref_inner(git_dir, target, depth + 1);
             }
         }
     }
@@ -641,6 +647,194 @@ pub fn has_active_cargo_process_for_path(target_path: &Path) -> bool {
     false
 }
 
+/// Resolve the Git executable, preferring a validated `policy.git_probe.executable` when configured.
+#[must_use]
+pub fn resolve_git_executable(policy: &maint_core::Policy) -> Option<PathBuf> {
+    if let Some(cfg) = &policy.git_probe {
+        cfg.validate(policy.code_roots.len()).ok()?;
+        return Some(cfg.executable.clone());
+    }
+    let bins = crate::sys_info::find_path_executables(&["git"]);
+    bins.get("git")?.first().map(PathBuf::from)
+}
+
+fn lexical_resolve_gitdir(base: &Path, raw: &str) -> Option<PathBuf> {
+    let normalized = raw.trim().replace('/', "\\");
+    if normalized.is_empty() || normalized.contains('\0') {
+        return None;
+    }
+    let candidate = Path::new(&normalized);
+    let combined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    };
+    let mut out = PathBuf::new();
+    for comp in combined.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Re-evaluate the symbolic default before both planning and approving a removal.
+pub fn maintenance_base(repo: &Path, policy: &maint_core::Policy) -> Option<String> {
+    use maint_core::config::policy::git_probe::{select_base, valid_base_ref};
+    if let Some(r) = policy.autogc.git_gc.base_ref.as_deref() {
+        return valid_base_ref(r).then(|| r.to_owned());
+    }
+    if let Some(cfg) = &policy.git_probe {
+        cfg.validate(policy.code_roots.len()).ok()?;
+        if cfg.base_ref.is_some() {
+            return cfg.base_ref.clone();
+        }
+    }
+    let git_exe = resolve_git_executable(policy)?;
+    let (ok, out) = crate::os_env::run_command_capture_in_cwd_bounded(
+        &git_exe,
+        &["for-each-ref", "--format=%(symref)", "refs/remotes/*/HEAD"],
+        Some(repo),
+        None,
+        std::time::Duration::from_secs(5),
+    )?;
+    if !ok {
+        return None;
+    }
+    let text = std::str::from_utf8(&out).ok()?;
+    select_base(None, text.lines().filter(|line| !line.is_empty())).map(str::to_owned)
+}
+
+/// Require a live linked checkout, its original branch, and a bidirectional HEAD binding.
+pub fn maintenance_binding(
+    repo: &Path,
+    tree: &Path,
+    name: &str,
+    base: &str,
+    policy: &maint_core::Policy,
+) -> Option<(String, String)> {
+    use crate::os_env::{canonical_local_disk_path, path_metadata_is_link_or_reparse};
+    use maint_core::config::policy::git_probe::{trunk_name, valid_branch};
+    if !valid_branch(name)
+        || name.contains('/')
+        || !tree.is_absolute()
+        || policy.is_protected_path(tree)
+    {
+        return None;
+    }
+    let git = repo.join(".git");
+    let tree_git = tree.join(".git");
+    if [repo, tree, &git, &git.join("worktrees"), &tree_git]
+        .iter()
+        .any(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| path_metadata_is_link_or_reparse(p, &m))
+                .unwrap_or(true)
+        })
+    {
+        return None;
+    }
+    let canon_repo = canonical_local_disk_path(repo)?;
+    let canon_tree = canonical_local_disk_path(tree)?;
+    if canon_tree == canon_repo {
+        return None;
+    }
+    let canon_tree_git = canonical_local_disk_path(&tree_git)?;
+    let entry = inspect_worktree_entry(&git, name);
+    let target_git = entry.gitdir_target.as_deref()?;
+    let canon_target = canonical_local_disk_path(target_git)?;
+    let canon_admin = canonical_local_disk_path(&entry.admin_dir)?;
+    if entry.locked
+        || entry.is_detached
+        || !entry.target_alive
+        || entry.unsafe_target
+        || canon_target != canon_tree_git
+        || [
+            "index.lock",
+            "HEAD.lock",
+            "MERGE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+        ]
+        .iter()
+        .any(|f| entry.admin_dir.join(f).try_exists().unwrap_or(true))
+    {
+        return None;
+    }
+    // Verify reverse `.git` pointer inside the linked worktree and `commondir`.
+    let tree_git_meta = fs::symlink_metadata(&tree_git).ok()?;
+    if !tree_git_meta.is_file() || path_metadata_is_link_or_reparse(&tree_git, &tree_git_meta) {
+        return None;
+    }
+    let mut ptr_text = String::new();
+    fs::File::open(&tree_git)
+        .ok()?
+        .take(MAX_GITDIR_READ_BYTES + 1)
+        .read_to_string(&mut ptr_text)
+        .ok()?;
+    if ptr_text.len() > MAX_GITDIR_READ_BYTES as usize {
+        return None;
+    }
+    let rev_raw = ptr_text
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("gitdir: ")?;
+    let rev_path = lexical_resolve_gitdir(&canon_tree, rev_raw)?;
+    let rev_meta = fs::symlink_metadata(&rev_path).ok()?;
+    if !rev_meta.is_dir() || path_metadata_is_link_or_reparse(&rev_path, &rev_meta) {
+        return None;
+    }
+    if canonical_local_disk_path(&rev_path)? != canon_admin {
+        return None;
+    }
+    let commondir_path = entry.admin_dir.join("commondir");
+    let commondir_meta = fs::symlink_metadata(&commondir_path).ok()?;
+    if !commondir_meta.is_file()
+        || path_metadata_is_link_or_reparse(&commondir_path, &commondir_meta)
+    {
+        return None;
+    }
+    let mut commondir = String::new();
+    fs::File::open(&commondir_path)
+        .ok()?
+        .take(64)
+        .read_to_string(&mut commondir)
+        .ok()?;
+    if commondir.trim_end_matches(['\r', '\n']) != "../.." {
+        return None;
+    }
+    let mut head = String::new();
+    fs::File::open(entry.admin_dir.join("HEAD"))
+        .ok()?
+        .take(512)
+        .read_to_string(&mut head)
+        .ok()?;
+    let branch = head.trim_end().strip_prefix("ref: refs/heads/")?;
+    if !valid_branch(branch)
+        || branch == trunk_name(base)?
+        || policy
+            .git_probe
+            .as_ref()
+            .is_some_and(|cfg| cfg.protected_branches.iter().any(|b| b == branch))
+    {
+        return None;
+    }
+    let oid = entry.head_oid?;
+    if read_repo_ref_oid(&git, &format!("refs/heads/{branch}"))? != oid {
+        return None;
+    }
+    Some((branch.to_owned(), oid))
+}
+
 /// Verify via bounded `git` calls whether `worktree_root` is clean (no modified/untracked files)
 /// and whether its `HEAD` is an ancestor of any ref in `base_refs`. Fail-closed (`Unknown`) on errors.
 #[must_use]
@@ -649,17 +843,45 @@ pub fn verify_worktree_merged_and_clean(
     worktree_root: &Path,
     base_refs: &[&str],
 ) -> WorktreeMergeState {
-    if !repo_root.is_dir() || !worktree_root.is_dir() || base_refs.is_empty() {
-        return WorktreeMergeState::Unknown;
-    }
     let git_exes = crate::sys_info::find_path_executables(&["git"]);
     let Some(git_exe) = git_exes.get("git").and_then(|v| v.first()) else {
         return WorktreeMergeState::Unknown;
     };
+    verify_worktree_merged_and_clean_with_exe(
+        Path::new(git_exe),
+        repo_root,
+        worktree_root,
+        base_refs,
+    )
+}
+
+/// Explicit-executable variant of [`verify_worktree_merged_and_clean`].
+#[must_use]
+pub fn verify_worktree_merged_and_clean_with_exe(
+    git_exe: &Path,
+    repo_root: &Path,
+    worktree_root: &Path,
+    base_refs: &[&str],
+) -> WorktreeMergeState {
+    if !repo_root.is_dir() || !worktree_root.is_dir() || base_refs.is_empty() {
+        return WorktreeMergeState::Unknown;
+    }
     let timeout = std::time::Duration::from_secs(5);
     let Some((ok_status, stdout)) = crate::os_env::run_command_capture_in_cwd_bounded(
         git_exe,
-        &["status", "--porcelain=v1", "-z"],
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
         Some(worktree_root),
         None,
         timeout,
@@ -671,6 +893,21 @@ pub fn verify_worktree_merged_and_clean(
     }
     if !stdout.is_empty() {
         return WorktreeMergeState::Dirty;
+    }
+    let Some((true, files)) = crate::os_env::run_command_capture_in_cwd_bounded(
+        git_exe,
+        &["ls-files", "-v", "-z"],
+        Some(worktree_root),
+        None,
+        timeout,
+    ) else {
+        return WorktreeMergeState::Unknown;
+    };
+    if files
+        .split(|b| *b == 0)
+        .any(|line| !line.is_empty() && !line.starts_with(b"H "))
+    {
+        return WorktreeMergeState::Unknown;
     }
     let Some((ok_head, head_bytes)) = crate::os_env::run_command_capture_in_cwd_bounded(
         git_exe,

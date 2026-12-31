@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "preset": "project-caches",
+  "optional": true,
+  "description": "Read-only examples for existing policy.code_roots. The examples cover default debug incremental units and generated build subdirectories. Adjust evidence and idle thresholds for the actual layout.",
+  "targets": {
+    "policy": {
+      "project_cache_probe": {
+        "max_depth": 8,
+        "max_entries": 50000,
+        "timeout_ms": 2000,
+        "exclude_dirs": [".git", ".hg", ".svn", "node_modules", ".venv"],
+        "rules": [
+          {
+            "id": "cargo-debug-incremental",
+            "markers": ["Cargo.toml"],
+            "artifact_dir": "target",
+            "evidence_files": ["CACHEDIR.TAG", ".rustc_info.json"],
+            "partition_dir": "debug/incremental",
+            "idle_days": 30,
+            "min_bytes": 1,
+            "protect_if_present": [".keep", ".maint-protect"]
+          },
+          {
+            "id": "cmake-generated",
+            "markers": ["CMakeLists.txt"],
+            "artifact_dir": "build",
+            "evidence_files": ["CMakeCache.txt", "cmake_install.cmake"],
+            "partition_dir": "CMakeFiles",
+            "idle_days": 30,
+            "min_bytes": 1,
+            "protect_if_present": [".keep", ".maint-protect"]
+          }
+        ]
+      }
+    }
+  }
+}

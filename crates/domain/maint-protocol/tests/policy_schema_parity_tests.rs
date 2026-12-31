@@ -35,3 +35,40 @@ fn mcp_governance_profile_schema_version_matches_core_constant()
     }
     Ok(())
 }
+
+#[test]
+fn policy_schema_mcp_and_resource_keys_match_runtime() -> Result<(), Box<dyn std::error::Error>> {
+    let policy: maint_core::Policy = serde_json::from_value(json!({
+        "mcp": {"profile":"standard","expose_mutation_tools":false,"peers":[{"id":"sample"}]},
+        "resource_gc": {}
+    }))?;
+    if policy.mcp.expose_mutation_tools
+        || policy.mcp.peers.len() != 1
+        || policy.resource_gc.is_none()
+    {
+        return Err("MCP read-only policy was not decoded".into());
+    }
+    let schema = maint_protocol::policy_json_schema();
+    let runtime = serde_json::to_value(&policy.mcp)?;
+    for (value, properties) in [
+        (&runtime, &schema["$defs"]["McpProfileCfg"]["properties"]),
+        (
+            &runtime["peers"][0],
+            &schema["$defs"]["McpProfileCfg"]["properties"]["peers"]["items"]["properties"],
+        ),
+        (
+            &serde_json::to_value(policy.resource_gc)?,
+            &schema["properties"]["resource_gc"]["properties"],
+        ),
+    ] {
+        let actual = value.as_object().ok_or("expected serialized settings")?;
+        let expected = properties.as_object().ok_or("missing schema properties")?;
+        if actual.len() != expected.len() || actual.keys().any(|name| !expected.contains_key(name))
+        {
+            return Err(
+                format!("policy schema keys differ from serialized settings {value}").into(),
+            );
+        }
+    }
+    Ok(())
+}

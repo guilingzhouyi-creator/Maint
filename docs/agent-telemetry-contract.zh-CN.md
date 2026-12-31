@@ -291,6 +291,131 @@ JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧�
 - Linux 探测兼容双栈与 IPv4 映射的 IPv6 监听，剥离 `/proc/<pid>/exe` 末尾的 ` (deleted)` 后缀，支持无斜杠 query 的回环 HTTP URL 并限制响应大小，不跟随重定向，暂不支持 TLS 与传输编码。编译诊断隐藏解析后的环境变量值。
 - `companion_logs` 每文件可选 1 至 500 行，支持 `clusterErrors`。单次最多扫描 32 条规范化去重后的路径，每文件最多取末尾 256 KiB，编码前尾读文本总量上限为 2 MiB。聚类每文件最多使用最近 500 行。遇超长无换行单行（`> 256 KiB`）或并发读取截断时输出扫描受限告警。
 
+### 只读探测项目缓存
+
+使用 Standard 或 Full 配置。把[可选示例](../examples/presets/project-caches.json)中的 `targets.policy.project_cache_probe` 合入策略覆盖文件。
+选择 `code_roots` 中已有的本机绝对路径。增加根目录可能改变其他维护功能的作用范围。探测器默认关闭，工具名和目录布局由配置提供。
+
+以下是 `tools/call` 的参数。`rootIndex` 从 0 开始，每次只选一个已配置的根目录。`limit` 默认 100，范围 1 至 500。接口拒绝传入路径、临时规则或审批标志。
+
+```json
+{
+  "name": "maint_observe",
+  "arguments": {
+    "action": "inspect",
+    "target": "project_caches",
+    "rootIndex": 0,
+    "limit": 10
+  }
+}
+```
+
+1. 项目目录中须存在 `markers` 列出的至少一个普通文件，以及同级的 `artifact_dir` 目录。产物根下必须有 `evidence_files` 列出的全部普通文件。按名称精确匹配，不读取文件内容。
+2. 省略 `partition_dir` 时评估整个产物目录。指定相对路径后，分别评估该路径下的每个直接子目录。示例覆盖 Cargo 调试构建的增量编译单元与 CMake 生成目录。
+3. 按单元内文件和目录（含单元自身）的最新修改时间计算 `idle_days`。未来时间视为近期写入。空单元或逻辑字节数低于 `min_bytes` 的单元跳过。
+4. `protect_if_present` 指定的名称可阻止项目、分区父目录或单一单元进入候选。保护标志和 `exclude_dirs` 忽略 ASCII 大小写。发现阶段不会继续进入配置的产物目录或排除目录搜索项目。
+5. 排除保护前缀、GC 保护根和链接，候选不能包含受保护的后代路径。规则标识和产物目录名分别唯一。最多 64 条规则，每个规则名称列表最多 16 项。
+
+判断空结果前先看 `complete`。目录项预算默认 50,000，协作式超时默认 2,000 毫秒，项目搜索深度 `max_depth` 默认 8 层。单次文件系统调用可能超过截止时间。
+预算中断会设置 `stoppedBy` 为 `maxEntries` 或 `deadline`。读取失败计入 `skipped.incomplete`。未完成的单元不计入总量。`truncated` 表示行数上限截去了部分合格结果。
+每条结果含根目录相对路径、命中的项目标记、证据文件、规则 ID、文件数、未写入天数与逻辑字节数，按字节数和未写入天数降序排列。硬链接可重复计数。
+修改时间不能证明文件已无人使用。清理前仍需核实当前构建活动和所有权。此接口不提交删除计划，也不授予 AutoGC 清理权限。
+
+项目产物识别参考 [Kondo](https://github.com/tbillington/kondo)，按龄筛选参考 [cargo-sweep](https://github.com/holmgr/cargo-sweep)。探测时不执行这两种工具。
+
+#### 增量探测与占用证据
+
+保留原有规则和根目录。下面是合入 `project_cache_probe` 的可选字段。默认关闭事件复用和两种精度检查。
+
+```json
+{
+  "watch_ttl_ms": 5000,
+  "max_watch_dirs": 2048,
+  "snapshot_rows": 2048,
+  "memory_budget_kib": 4096,
+  "check_links": true,
+  "check_active": false
+}
+```
+
+- 规则可声明 `dependency_files`。这些项目同级输入文件必须全部存在，且都达到 `idle_days`。缺失或近期修改的输入计入 `skipped.dependency`。不解析构建脚本或推断完整依赖图。
+- `check_links` 使用卷与文件标识。单元内多个硬链接只计一次 `uniqueBytes`，并以此检查 `min_bytes`。有链接指向该单元以外时整单元记入 `skipped.shared`。逻辑大小仍包含全部文件名，不代表可回收空间。
+- `check_active` 同时启用链接检查并禁用监视复用。Linux 采样同用户可访问的文件描述符，Windows 检查拒绝共享读取的句柄。命中计入 `skipped.active`。无法据此排除其他用户、内存映射或采样之后的访问。
+- `watch_ttl_ms` 取 0–30000，0 表示关闭；`max_watch_dirs` 取 1–4096。Linux 用 inotify 按单元索引目录；Windows 使用子树通知（最长在 `watch_ttl_ms` 内持有根目录通知句柄，期间根目录不可重命名或删除）。
+- Windows 未开启 `check_links` 时不会逐文件打开句柄，且 WOF/Dedup 压缩的普通文件不会被误判为链接。
+- 目录结构改变、监视失效、事件积压、超出监视上限、局部复查不完整或观察到多链接文件时回退到全扫。事件可能延迟，局部复查不延长原始监视时限；需要最新证据时指定 `fresh`。
+- `memory_budget_kib` 取 64–16384。它限制目录名、候选、链接表、监视索引与活动采样的累计估算分配量。`budgetBytes` 为本次计费值，与进程 RSS、内核监视器和序列化缓冲区分开。
+- `memoryBudget`、`activityUnavailable` 和 `changedDuringScan` 也会使 `complete=false`。不完整扫描不发布快照。结果只供观察，不能直接授权删除。
+
+#### 分页、差量与异步事件
+
+在上述 inspect 参数中加入 `cacheMode`。首次使用 `reuse` 建立监视，`fresh` 强制重扫。未指定任何扩展参数时仍执行一次性扫描。
+`source` 为 `scan`（全扫）、`watch`（命中）、`refresh`（局部重算）或 `page`（已保存的页）。`scanMicros` 记录生成快照的扫描耗时，`elapsedMicros` 记录当前根的处理耗时。复用和翻页时访问计数为零。
+
+1. 用 `snapshotId` 标识一次完整观察。进程最多保留 8 个快照，每个 60 秒，按工作目录、输出目录、配置、权限和根索引隔离。进程重启、配置变化或过期后收到 `-32602`，应从首页重建。
+2. 有 `nextCursor` 时将它原样作为 `pageCursor`，保留 `rootIndex`，可调整 `limit` 和 `columnar`。续页不带 `cacheMode` 和 `afterSnapshot`。每页还受约 192 KiB 的行预算限制。
+3. `snapshot_rows` 取 1–4096，默认 2048。`windowTruncated=true` 表示超出快照保留上限。不要据此推断未出现的路径已经消失。差量要求两次完整、未超上限的快照。
+4. 用 `afterSnapshot` 指定旧快照。按相对路径应用 `upsert` 或 `remove`，完成所有分页后再推进本地快照 ID。移除事件仅表示不再符合探测条件。`columnar=true` 用 `columns` 描述数组行，按规则共享 `evidenceByRule`。
+5. 批量使用 `rootIndices`，接受 1–4 个不重复的索引。结果按请求顺序逐根返回，预算和行数上限按根生效。不能同时指定单根索引、游标或旧快照。续页时改用单根请求。
+
+以下为异步 `tools/call` 的 params。索引 0 和 1 均须已获配置。
+
+```json
+{
+  "name": "maint_observe",
+  "arguments": {
+    "action": "inspect",
+    "target": "project_caches",
+    "rootIndices": [0, 1],
+    "cacheMode": "reuse",
+    "columnar": true,
+    "limit": 10
+  },
+  "task": {"ttl": 30000}
+}
+```
+
+用 `tasks/get` 传入 `taskId`、`afterSeq` 和 `limit` 读取 `_meta["maint.stream.v1"]`。每根计算完成后依次发布 meta、item 和 summary 帧。
+按 `nextSeq` 续读。只保留最近 6 帧，`gap=true` 时使用 `tasks/result` 恢复当前页，避免应用残缺事件。取消使用 `tasks/cancel`。
+
+原生 Windows 或 Linux 上用 `python benches/support/project_cache.py <maint 可执行文件> --rounds 500` 验证复用。加 `--mode fresh` 测全扫。
+脚本生成临时目录并检查写入失效、排序和进程内存。首调包含进程初始化开销，未清空系统文件缓存。
+
+### Git 仓库与回收证据
+
+Standard 和 Full 可调用只读的 `maint_observe`。先将可信本地目录加入 `policy.code_roots`，在 `git_probe.root_indices` 中授权索引。
+`git_probe.executable` 必须是可信 Git 可执行文件的绝对路径，放在探测目录之外。只授权可信仓库。请求不能指定路径、Git 参数或批准清理。
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+  "params": {
+    "name": "maint_observe",
+    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "progressToken": "inventory"},
+    "arguments": {
+      "action": "inspect", "target": "git_repositories", "rootIndex": 0,
+      "columnar": true, "includeCaches": true, "chunkSize": 32, "limit": 100
+    }
+  }
+}
+```
+
+- 每个根目录向下查找带 `.git` 目录的首层普通仓库，关联其登记的工作树。跳过裸库、独立的链接工作树入口、目录链接和保护路径。可用 `exclude_dirs` 排除目录名。
+- `base_ref` 可指定完整的本地或远端跟踪分支，例如 `refs/heads/trunk`。省略时要求唯一的远端符号 HEAD。只读取本地证据，远端跟踪引用可能过期。
+- `repo` 是 `repositories` 数组下标。`primary` 表示主工作树。`kind` 可为 `trunk`、`branch`、`orphanHistory`、`unborn` 或 `detached`。
+- `relation` 为 `equal`、`merged`、`ahead`、`diverged`、`unrelated`、`unborn` 或 `unknown`。孤立历史表示与基准无共同祖先，无法推断创建命令。浅克隆证据不足时保持未知。
+- `review` 的 `branch`、`worktree` 只是复核建议。要求已合并或等同、具备远端证据，且提交和分支活动均已超过 `stale_days`（默认 30 天）。活动年龄依据引用日志和干净工作树目录、指针的修改时间。
+- `protected_branches` 传入本地分支短名。主工作树、锁定、有改动、有忽略文件或证据不足时为 `hold`。仓库级 `reviewRepack` 使用现有 Git GC 阈值。接口不会移除分支或工作树。
+- `includeCaches` 默认关闭。启用时须配置 `project_cache_probe`，并遵循其 `snapshot_rows` 上限（不低于 500）。按路径归入最近的工作树，优先使用去重字节。不能直接将 `cacheBytes` 计作可释放空间。
+- Git 默认限深 2、20,000 项、16 个仓库、1,024 个分支或工作树行、128 条命令、1,024 KiB 累计标准输出、5 秒。缓存探测另计预算。遇到不支持的配置或预算不足时检查 `complete`、`stoppedBy` 和 `cacheComplete`。
+- 每页 1 到 500 行，另有行字节预算。列式结果按 `columns` 解码。将 `nextCursor` 原样作为下页 `pageCursor`，保持根目录与缓存选项一致。每页重新探测，摘要变化时从首页重试。动态内存样本不参与摘要。
+- 带进度令牌的 stdio 调用在页面校验后通过 `notifications/progress` 的 `params._meta["maint.stream.v1"]` 发送 `meta`、`rows`、`summary`。块内 `offset` 从本页 0 开始。
+- 每块 1 到 64 行，Git 默认 32 行。`project_caches` 显式传入 `chunkSize` 也可分块。异步调用使用上文的六帧回放窗口。最终结果包含整页，只需整页的客户端可省略进度令牌。
+
+- 可选 `resource_gc` 默认在可用物理内存不高于 10% 时回收旧快照（每主目录保留最新项，默认预算 16,384 KiB）；压力下 `maintd-user` 最短每 90 秒收缩自身空闲池与工作集。
+- Windows Governor 基于受监控数据卷移动平均预测增长（默认日增 `>= 12 GiB`、12 小时窗口）且仅调度安全缓存区回收；工作树移除须明确批准，并在 Git 状态检查前验证基准（`autogc.git_gc.base_ref`、`git_probe.base_ref` 或唯一远端符号 `HEAD`）、双向指针绑定、分支与提交。
+- 可运行 `python benches/support/git_inventory.py <maint-binary>` 复测共享提交场景。
+
 ## 4. `22` 项规范治理约束与状态存储清单
 
 - **SSOT 双向同步**：`CONSTRAINT_SPECS`（`crates/engine/maint-observe/src/audit/rules.rs`）与 `GovernanceMatrix::default_baseline()`（支持 `catalog-overrides.local.json` 稀疏覆写）通过 `ssot_drift` 强制 1:1 同步，统一采用 `AccessTier`（`read_only`、`reversible_local`、`elevated_system`、`elevated_batch`）与 `Severity`（`info`、`low`、`medium`、`high`、`critical`）。

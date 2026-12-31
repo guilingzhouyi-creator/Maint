@@ -178,10 +178,17 @@ pub fn run_daemon() {
             .load(std::sync::atomic::Ordering::Acquire);
         let session_lc_finished = prev_session_lc_in_flight && !session_lc_now;
         prev_session_lc_in_flight = session_lc_now;
-        if (session_lc_finished || st.last_mem_trim.elapsed().as_secs() >= 600)
-            && !st.gov_in_flight.load(std::sync::atomic::Ordering::Acquire)
-        {
-            trim_user_daemon_idle_memory(&mut st);
+        if !session_lc_now && !st.gov_in_flight.load(std::sync::atomic::Ordering::Acquire) {
+            let idle_secs = st.last_mem_trim.elapsed().as_secs();
+            let pressure = st.policy.resource_gc.is_some_and(|gc| {
+                idle_secs >= gc.pressure_trim_secs && matches!(maint_core::platform_ports().host_telemetry.physical_memory(), maint_core::PortOutcome::Ok(sample) if gc.memory_low(&sample))
+            });
+            if pressure {
+                let _ = maint_core::pool::shrink_idle_caches_aggressive();
+            }
+            if pressure || session_lc_finished || idle_secs >= 600 {
+                trim_user_daemon_idle_memory(&mut st);
+            }
         }
         let _keep_eco_qos = &st.eco_qos;
         let mut extra_handles = [0isize; 3];

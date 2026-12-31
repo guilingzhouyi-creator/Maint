@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod cache;
 #[cfg(unix)]
 pub mod companion;
 mod host_ports;

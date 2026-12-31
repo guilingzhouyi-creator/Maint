@@ -99,6 +99,9 @@ pub(super) fn handle_observe_inspect(
             format!("inspect target `{target}` is unavailable in current host context"),
         ));
     }
+    if matches!(target, "project_caches" | "git_repositories") {
+        return super::cache::run(args, main_dir, out_dir, ctx, exec_ctx);
+    }
     if target == "probe_candidate" {
         let pol = maint_core::config_plane::global_config_plane_pool()
             .snapshot_for(main_dir)?

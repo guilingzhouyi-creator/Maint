@@ -91,11 +91,14 @@ pub(super) fn write_progress_notif(
     progress: u64,
     total: Option<u64>,
     message: &str,
+    meta: Option<&Value>,
 ) -> io::Result<()> {
     #[derive(serde::Serialize)]
     struct Params<'a> {
         #[serde(rename = "progressToken")]
         progress_token: &'a Value,
+        #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+        meta: Option<&'a Value>,
         progress: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         total: Option<u64>,
@@ -114,6 +117,7 @@ pub(super) fn write_progress_notif(
             method: "notifications/progress",
             params: Params {
                 progress_token: token,
+                meta,
                 progress,
                 total,
                 message,

@@ -321,7 +321,49 @@ impl maint_core::ProcessSpawnPort for Win32ProcessSpawnPort {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32FsVolumePort;
 
+impl maint_core::pal::cache::FileActivity for Win32FsVolumePort {
+    fn busy(&self, path: &std::path::Path, _: maint_core::pal::cache::FileKey) -> Option<bool> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // Never deny other readers/writers. Detect only handles denying shared reads.
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(_) => Some(false),
+            Err(e)
+                if e.raw_os_error()
+                    == Some(crate::constants::ERROR_SHARING_VIOLATION_U32 as i32) =>
+            {
+                Some(true)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 impl maint_core::FsVolumePort for Win32FsVolumePort {
+    fn file_links(
+        &self,
+        path: &std::path::Path,
+        _: &std::fs::Metadata,
+    ) -> Option<maint_core::pal::cache::FileLinks> {
+        crate::filesystem_ntfs::query_cache_links(path)
+    }
+    fn directory_watch(
+        &self,
+        root: &std::path::Path,
+    ) -> Option<Box<dyn maint_core::pal::cache::DirectoryWatch>> {
+        Some(Box::new(crate::sync::DirChangeWatcher::watch_cache(root)?))
+    }
+    fn file_activity(
+        &self,
+        _: maint_core::pal::cache::ActivityBudget,
+    ) -> Option<Box<dyn maint_core::pal::cache::FileActivity>> {
+        Some(Box::new(Self))
+    }
+
     fn is_supported(&self) -> bool {
         true
     }
@@ -353,8 +395,17 @@ impl maint_core::FsVolumePort for Win32FsVolumePort {
         maint_core::PortOutcome::Ok(true)
     }
 
+    fn metadata_is_link(&self, metadata: &std::fs::Metadata) -> bool {
+        crate::metadata_is_reparse_or_symlink(metadata)
+    }
+    fn path_metadata_is_link(&self, path: &Path, metadata: &std::fs::Metadata) -> bool {
+        crate::os_env::path_metadata_is_link_or_reparse(path, metadata)
+    }
+    fn canonical_local_path(&self, path: &Path) -> Option<std::path::PathBuf> {
+        crate::os_env::canonical_local_disk_path(path)
+    }
     fn is_reparse_or_symlink(&self, path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| crate::metadata_is_reparse_or_symlink(&m))
+        std::fs::symlink_metadata(path).is_ok_and(|m| self.path_metadata_is_link(path, &m))
     }
 }
 
