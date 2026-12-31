@@ -96,6 +96,15 @@ const MONITORED_SUPPRESSION_KEYS: &[&str] = &[
     "clippy::unnecessary_self_imports",
     "clippy::unnecessary_wraps",
     "clippy::zero_sized_map_values",
+    "clippy::needless_continue",
+    "clippy::empty_structs_with_brackets",
+    "clippy::rest_pat_in_fully_bound_structs",
+    "clippy::rc_buffer",
+    "clippy::flat_map_option",
+    "clippy::cloned_instead_of_copied",
+    "clippy::manual_assert",
+    "clippy::unused_async",
+    "clippy::unnecessary_safety_comment",
     "clippy::correctness",
     "clippy::suspicious",
     "clippy::perf",
@@ -622,7 +631,6 @@ pub(super) fn scan_file_contents(
             }
             let is_os_agnostic_core = (rel.starts_with("crates/core/")
                 || rel.starts_with("crates/domain/")
-                || rel.starts_with("crates/experimental/")
                 || rel.starts_with("crates/engine/maint-bus/"))
                 && rel.contains("/src/");
             if is_os_agnostic_core {
@@ -928,37 +936,10 @@ pub(super) fn scan_file_contents(
                 });
             }
 
-            // T11b: Forbid raw `std::process::Command::new` / shell spawns outside PAL default (`pal/`), OS adapters (`maint-win32`, `maint-posix`), `maint-cli`, and `maint-dev`.
-            if !in_test_scope
-                && !is_bench_file(rel)
-                && rel != "crates/domain/maint-core/src/pal.rs"
-                && !rel.starts_with("crates/domain/maint-core/src/pal/")
-                && (rel.starts_with("crates/domain/maint-core/src/")
-                    || rel.starts_with("crates/domain/maint-protocol/src/")
-                    || rel.starts_with("crates/domain/maint-sessions/src/")
-                    || rel.starts_with("crates/engine/maint-observe/src/")
-                    || rel.starts_with("crates/engine/maint-remediate/src/")
-                    || rel.starts_with("crates/engine/maint-ops/src/")
-                    || rel.starts_with("crates/apps/maintd-user/src/")
-                    || rel.starts_with("crates/apps/maintd-sys/src/"))
-                && (code_only.contains("Command::new(")
-                    || code_only.contains("std::process::Command"))
-            {
-                acc.metrics.architecture_isolation_violations += 1;
-                acc.violations.push(CompatViolation {
-                    code: "RAW_PROCESS_SPAWN_BOUNDARY",
-                    dimension: "ArchitectureIsolation",
-                    file: rel.to_owned(),
-                    line: line_no,
-                    pattern: "Command::new".to_owned(),
-                    message: "Direct `Command::new` spawn prohibited outside `maint-win32` / `maint-cli` / `maint-dev`."
-                        .to_owned(),
-                    remediation: "Route subprocess invocation through `maint_win32::hidden_command` or PAL port."
-                        .to_owned(),
-                });
-            }
-
-            // T12: Forbid debug-only attributes, `dbg!(`, and library `eprintln!(` from leaking into production artifacts.
+            // T12: Forbid debug-only attributes from leaking into production artifacts
+            // (`dbg!`, `Command::new`, library `eprintln!`, `to_string_pretty`, `RollingStore<Value>`,
+            // raw `MAINT_*` env keys, and hardcoded Windows drive paths are enforced by Clippy `deny`
+            // and `.ast-grep/rules/*.yml` as single-SSOT AST gates).
             if !in_test_scope && !is_bench_file(rel) {
                 if code_only.contains("debug_assertions") {
                     acc.metrics.architecture_isolation_violations += 1;
@@ -972,64 +953,8 @@ pub(super) fn scan_file_contents(
                         remediation: "Remove debug-only branch or gate explicitly under `#[cfg(test)]`.".to_owned(),
                     });
                 }
-                if code_only.contains("dbg!(") {
-                    acc.metrics.architecture_isolation_violations += 1;
-                    acc.violations.push(CompatViolation {
-                        code: "FORBIDDEN_DBG_MACRO",
-                        dimension: "ArchitectureIsolation",
-                        file: rel.to_owned(),
-                        line: line_no,
-                        pattern: "dbg!(".to_owned(),
-                        message: "Debug macro `dbg!(` is strictly forbidden in production code.".to_owned(),
-                        remediation: "Remove `dbg!(` or route diagnostics through structured redacted logging.".to_owned(),
-                    });
-                }
-                if (rel.starts_with("crates/domain/maint-core/src/")
-                    || rel.starts_with("crates/domain/maint-protocol/src/")
-                    || rel.starts_with("crates/platform/maint-win32/src/")
-                    || rel.starts_with("crates/domain/maint-sessions/src/")
-                    || rel.starts_with("crates/engine/maint-observe/src/")
-                    || rel.starts_with("crates/engine/maint-remediate/src/")
-                    || rel.starts_with("crates/engine/maint-ops/src/")
-                    || (rel.starts_with("crates/apps/maintd-user/src/")
-                        && rel != "crates/apps/maintd-user/src/cli.rs")
-                    || (rel.starts_with("crates/apps/maintd-sys/src/")
-                        && rel != "crates/apps/maintd-sys/src/cli.rs")
-                    || (rel.starts_with("crates/dev/maint-dev/src/")
-                        && !rel.starts_with("crates/dev/maint-dev/src/bin/")
-                        && rel != "crates/dev/maint-dev/src/cli.rs"))
-                    && code_only.contains("eprintln!(")
-                {
-                    acc.metrics.architecture_isolation_violations += 1;
-                    acc.violations.push(CompatViolation {
-                        code: "LIBRARY_STDERR_LEAK",
-                        dimension: "ArchitectureIsolation",
-                        file: rel.to_owned(),
-                        line: line_no,
-                        pattern: "eprintln!(".to_owned(),
-                        message: "Library/daemon crates must not emit raw `eprintln!` to stderr (breaks MCP/JSON and windowless daemons).".to_owned(),
-                        remediation: "Route warning through `maint_core::logging` or return typed `MaintError`.".to_owned(),
-                    });
-                }
-                let direct_pretty_str = ["to_string", "_pretty("].concat();
-                let direct_pretty_wtr = ["to_writer", "_pretty("].concat();
-                if rel != "crates/domain/maint-core/src/json_val.rs"
-                    && (code_only.contains(&direct_pretty_str)
-                        || code_only.contains(&direct_pretty_wtr))
-                {
-                    acc.metrics.architecture_isolation_violations += 1;
-                    acc.violations.push(CompatViolation {
-                        code: "DIRECT_PRETTY_JSON_MONOMORPH",
-                        dimension: "ArchitectureIsolation",
-                        file: rel.to_owned(),
-                        line: line_no,
-                        pattern: direct_pretty_str,
-                        message: "Direct `serde_json::to_string_pretty`/`to_writer_pretty` instantiates per-type `PrettyFormatter` bloat across binaries.".to_owned(),
-                        remediation: "Use `maint_core::to_pretty_json(&val)` instead.".to_owned(),
-                    });
-                }
 
-                // T13: SSOT hygiene against raw OpenBus port bind, `MAINT_*` env keys, and raw TCP listen magic numbers.
+                // T13: SSOT hygiene against raw OpenBus port bind and raw TCP listen magic numbers.
                 let is_ssot_constants_file = matches!(
                     rel,
                     "crates/domain/maint-core/src/config/catalog/constants.rs"
@@ -1038,23 +963,11 @@ pub(super) fn scan_file_contents(
                 );
                 if !in_test_scope && !is_ssot_constants_file && !rel.starts_with("crates/dev/") {
                     let raw_open_bus_bind = ["127.0.0.1", ":34020"].concat();
-                    let raw_maint_env = ["std::env::var(\"", "MAINT_"].concat();
-                    let raw_maint_env_os = ["std::env::var_os(\"", "MAINT_"].concat();
                     let raw_tcp_eq = ["r.state", " == 2"].concat();
                     let raw_tcp_ne = ["r.state", " != 2"].concat();
-                    let raw_rolling_val = ["RollingStore::<", "Value>"].concat();
-                    let raw_rolling_serde_val = ["RollingStore::<serde_json::", "Value>"].concat();
-                    let raw_win_drive = ["r\"c:\\", "windows"].concat();
-                    let raw_pf_drive = ["r\"c:\\", "program files"].concat();
                     if code_only.contains(&raw_open_bus_bind)
-                        || code_only.contains(&raw_maint_env)
-                        || code_only.contains(&raw_maint_env_os)
                         || code_only.contains(&raw_tcp_eq)
                         || code_only.contains(&raw_tcp_ne)
-                        || code_only.contains(&raw_rolling_val)
-                        || code_only.contains(&raw_rolling_serde_val)
-                        || code_only.contains(&raw_win_drive)
-                        || code_only.contains(&raw_pf_drive)
                     {
                         acc.metrics.architecture_isolation_violations += 1;
                         acc.violations.push(CompatViolation {
@@ -1063,8 +976,8 @@ pub(super) fn scan_file_contents(
                             file: rel.to_owned(),
                             line: line_no,
                             pattern: trimmed.chars().take(64).collect(),
-                            message: "Production code bypassed `catalog` / `maint_win32::constants` / typed `RollingStore<T>` SSOT contract.".to_owned(),
-                            remediation: "Use `maint_core::config::catalog::*`, `maint_win32::constants::*`, or typed `RollingStore<T>` structs.".to_owned(),
+                            message: "Production code bypassed `catalog` / `maint_win32::constants` SSOT contract.".to_owned(),
+                            remediation: "Use `maint_core::config::catalog::*` or `maint_win32::constants::*`.".to_owned(),
                         });
                     }
                 }
@@ -1219,11 +1132,9 @@ pub(super) fn scan_file_contents(
             });
         }
 
-        // T14: Protocol & Schema Sunset Schedule (respects comments, tests, Cargo feature cfgs, typos dictionary, and v4->v5 offline migrator).
-        let is_sunset_exempt_file = rel == "typos.toml"
-            || rel == "crates/engine/maint-ops/src/config/migrate.rs"
-            || rel == "CHANGELOG.md"
-            || rel == "CHANGELOG.zh-CN.md";
+        // T14: Protocol & Schema Sunset Schedule (respects comments, tests, Cargo feature cfgs, and typos dictionary).
+        let is_sunset_exempt_file =
+            rel == "typos.toml" || rel == "CHANGELOG.md" || rel == "CHANGELOG.zh-CN.md";
         let is_cfg_or_comment_only = if is_rs {
             let code_only = strip_line_comment_outside_strings(trimmed);
             code_only.is_empty()

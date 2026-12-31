@@ -550,6 +550,13 @@ pub fn evaluate_compat_workspace_with_spec(
     check_global_budget_ceilings(&metrics, &budget, &mut violations);
     if filter_paths.is_none() {
         repo_hygiene::run_whole_repo_hygiene_gates(repo_root, &mut metrics, &mut violations);
+    } else {
+        repo_hygiene::run_scoped_module_size_gates(
+            repo_root,
+            filter_paths,
+            &mut metrics,
+            &mut violations,
+        );
     }
 
     let ok = violations.is_empty() && budget.satisfied_by(&metrics);

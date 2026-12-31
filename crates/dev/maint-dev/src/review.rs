@@ -205,46 +205,6 @@ fn size_bucket_label(churn: usize) -> &'static str {
     }
 }
 
-fn is_test_like_path(rel: &str) -> bool {
-    let low = rel.to_ascii_lowercase();
-    low.ends_with("/tests.rs")
-        || low.contains("/tests/")
-        || low.contains("/benches/")
-        || low.starts_with("fuzz/")
-}
-
-const KW_UNSAFE: &str = concat!("un", "safe");
-
-fn is_exempt_unsafe_decl(trimmed: &str) -> bool {
-    if let Some(rest) = trimmed.strip_prefix(KW_UNSAFE)
-        && (rest.starts_with(" trait") || rest.starts_with(" extern "))
-    {
-        return true;
-    }
-    if (trimmed.starts_with("type ") || trimmed.starts_with("pub type "))
-        && let Some((_, rhs)) = trimmed.split_once("= ")
-        && let Some(rest) = rhs.strip_prefix(KW_UNSAFE)
-        && rest.starts_with(" extern ")
-    {
-        return true;
-    }
-    false
-}
-
-fn is_documented_unsafe_fn_sig(trimmed: &str) -> bool {
-    let body = trimmed
-        .strip_prefix("pub(crate) ")
-        .or_else(|| trimmed.strip_prefix("pub(super) "))
-        .or_else(|| trimmed.strip_prefix("pub "))
-        .unwrap_or(trimmed);
-    let Some(rest) = body.strip_prefix(KW_UNSAFE) else {
-        return false;
-    };
-    rest.starts_with(" fn ")
-        || rest.starts_with(" extern \"system\" fn ")
-        || rest.starts_with(" extern \"C\" fn ")
-}
-
 fn contains_word_unsafe(line: &str) -> bool {
     for (idx, _) in line.match_indices("unsafe") {
         let before_ok = idx == 0
@@ -260,114 +220,48 @@ fn contains_word_unsafe(line: &str) -> bool {
     false
 }
 
-/// Inspect unified diff hunks (`git diff -U3`) for newly added `unsafe`, `#[allow]`, or panic calls.
+/// Inspect unified diff hunks (`git diff -U3`) for newly added `unsafe` and `#[allow]` risk signals.
+///
+/// Authoritative enforcement of unsafe-block justifications, `ALLOW_REASON:` tags, and panic APIs is
+/// owned solely by workspace Clippy `deny` lints and `maint-dev compat gate` (no duplicate REV001–REV003).
 pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFinding>) {
-    let mut findings = Vec::new();
     let mut added_unsafe = 0usize;
     let mut added_allows = 0usize;
     let mut cur_file = String::new();
-    let mut new_line = 0usize;
-    let mut in_test_mod = false;
-    let mut prev_context: std::collections::VecDeque<String> =
-        std::collections::VecDeque::with_capacity(4);
 
     for raw_line in diff_text.lines() {
         if let Some(rest) = raw_line.strip_prefix("+++ b/") {
             cur_file = rest.trim().replace('\\', "/");
-            in_test_mod = is_test_like_path(&cur_file);
-            prev_context.clear();
             continue;
         }
         if raw_line.starts_with("+++ /dev/null") {
             cur_file.clear();
-            prev_context.clear();
-            continue;
-        }
-        if let Some(hunk) = raw_line.strip_prefix("@@ ") {
-            if let Some(plus_part) = hunk.split(" +").nth(1) {
-                let num_str = plus_part.split([',', ' ']).next().unwrap_or("1");
-                new_line = num_str.parse::<usize>().unwrap_or(1);
-            }
-            prev_context.clear();
             continue;
         }
         if cur_file.is_empty() || !cur_file.ends_with(".rs") {
             continue;
         }
-        if raw_line.starts_with('-') && !raw_line.starts_with("---") {
+        if !raw_line.starts_with('+') || raw_line.starts_with("+++") {
             continue;
         }
 
-        let is_added = raw_line.starts_with('+') && !raw_line.starts_with("+++");
-        let content = raw_line
-            .strip_prefix('+')
-            .or_else(|| raw_line.strip_prefix(' '))
-            .unwrap_or(raw_line);
-        let trimmed = content.trim();
-
-        if trimmed.starts_with("#[cfg(test)]") {
-            in_test_mod = true;
+        let trimmed = raw_line[1..].trim();
+        if trimmed.starts_with("//") {
+            continue;
         }
-
-        if is_added && !trimmed.starts_with("//") {
-            let is_unsafe_decl_exempt = is_exempt_unsafe_decl(trimmed);
-            let is_unsafe_fn_with_doc = is_documented_unsafe_fn_sig(trimmed)
-                && prev_context
-                    .iter()
-                    .any(|l| l.contains("# Safety") || l.contains("SAFETY:"));
-            if contains_word_unsafe(trimmed) {
-                added_unsafe = added_unsafe.saturating_add(1);
-                let has_safety = trimmed.contains("SAFETY:")
-                    || prev_context.iter().any(|l| l.contains("SAFETY:"));
-                if !has_safety && !is_unsafe_decl_exempt && !is_unsafe_fn_with_doc {
-                    findings.push(ReviewFinding {
-                        rule_id: "REV001_UNSAFE_SAFETY".to_owned(),
-                        level: "error".to_owned(),
-                        file: cur_file.clone(),
-                        line: new_line,
-                        message: "Added `unsafe` without adjacent `// SAFETY:` justification."
-                            .to_owned(),
-                    });
-                }
-            }
-            if trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow(") {
-                added_allows = added_allows.saturating_add(1);
-                let has_reason = prev_context.iter().any(|l| l.contains("ALLOW_REASON:"));
-                if !has_reason && !in_test_mod {
-                    findings.push(ReviewFinding {
-                        rule_id: "REV002_ALLOW_REASON".to_owned(),
-                        level: "warning".to_owned(),
-                        file: cur_file.clone(),
-                        line: new_line,
-                        message: "Added `#[allow(...)]` outside tests without `// ALLOW_REASON:`."
-                            .to_owned(),
-                    });
-                }
-            }
-            if !in_test_mod
-                && (trimmed.contains(".unwrap()")
-                    || trimmed.contains(".expect(")
-                    || trimmed.contains("panic!("))
-            {
-                findings.push(ReviewFinding {
-                    rule_id: "REV003_PANIC_API".to_owned(),
-                    level: "warning".to_owned(),
-                    file: cur_file.clone(),
-                    line: new_line,
-                    message: "Added `.unwrap()` / `.expect()` / `panic!()` in non-test code."
-                        .to_owned(),
-                });
-            }
+        if contains_word_unsafe(trimmed) {
+            added_unsafe = added_unsafe.saturating_add(1);
         }
-
-        if prev_context.len() >= 6 {
-            prev_context.pop_front();
+        if trimmed.starts_with("#[allow(")
+            || trimmed.starts_with("#![allow(")
+            || trimmed.starts_with("#[expect(")
+            || trimmed.starts_with("#![expect(")
+        {
+            added_allows = added_allows.saturating_add(1);
         }
-        prev_context.push_back(content.to_owned());
-        new_line = new_line.saturating_add(1);
     }
 
-    (added_unsafe, added_allows, findings)
+    (added_unsafe, added_allows, Vec::new())
 }
 
 fn check_bilingual_doc_pairs(files: &[String]) -> Vec<String> {

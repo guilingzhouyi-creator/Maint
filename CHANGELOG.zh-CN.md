@@ -14,6 +14,7 @@
 
 ### 修复
 
+- 收敛冗余 AST/兼容/审查/CI 门禁并补齐防注水盲区：移除 7 条已被编译器/Cargo 100% 强制的 `.ast-grep/rules/*.yml` 规则，清理 `compat/scanners.rs` 重复扫描并退休 `REV001`–`REV003`（同步删除 `maint-win32` 中 7 处 `#[allow(clippy::unnecessary_safety_comment)]` 补丁），将跨包依赖隔离统一收口至 `maint-dev git crate-isolation-tree`，补全 `MONITORED_SUPPRESSION_KEYS` 剩余 9 条 `deny` lint，在 `compat diff` 中同步启用 `module_size_gate` 与扩展 `dead_code` 检查，校验 `.ast-grep` 具体 `ignores:` 路径防腐烂，锁定 `check_baseline_contract` 中的 `*DriftPct` 与 `baseline*` 防注水字段，清理死分支 `refMad*`/`measure_cmd_median_ms` 并将 `BenchGateReport.schema` 修正为 `4`，同时扩展 `trusted-gate-overlay.yml` 与 `review_antigaming.rs` 覆盖 `Cargo.toml`、`clippy.toml`、`deny.toml` 和 `benches/baseline.json`。
 - 补全宿主侧治理内核 PEP 闭环：将实时 `CompiledGovernancePolicy` 接入 `GovernanceKernel::authorize_with_runtime`，在 `GovernanceProfileStore` 增加跨进程锁、`check_anti_downgrade_compiled` 反降级与回滚 SHA-256 校验，修复账本漏写、动态 `ledger_max_rows` 轮转校验与受控 `repair-ledger`，封堵 `maint-ops`/`maint-remediate`/`uac-worker`/`bus.wake`/`set_governance_policy` 绕过点，升级 `maint-bus` `POST /mcp` 为带并发在途保护的 `IdempotencyLedger`，并在 `maintd-sys`/`maintd-user` 接入零分配 `authorize_numeric` 门控。
 - 对齐 MCP `tools/list` `$defs` 与 Rust 存储/治理反序列化字段，统一 Open Bus 与 `maint-ops` 的全部 8 类 `ConfigTargetKind` 目标，在 Stdio MCP 暴露 `logs_health` 与 `telemetry_discovery`，修正 `OPERATION_REGISTRY` 目标名、接通 `PlanArgs` 分区过滤参数、修正 Open Bus 提示窗口与非 Windows `deployments` 键名，并将 CLI `maint daemon reload` 接入治理门控。
 

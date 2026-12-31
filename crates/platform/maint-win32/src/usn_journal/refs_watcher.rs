@@ -18,9 +18,6 @@ pub struct RefsDirWatcher {
 }
 
 // Win32 `ReadDirectoryChangesExW` signature resolved dynamically from `kernel32.dll`.
-// ALLOW_REASON: satisfy base-branch REV001_UNSAFE_SAFETY diff check for relocated Win32 ABI function pointer type.
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: ABI-pinned `kernel32.dll` `ReadDirectoryChangesExW` signature.
 type ReadDirectoryChangesExFn = unsafe extern "system" fn(
     HANDLE,
     *mut core::ffi::c_void,
