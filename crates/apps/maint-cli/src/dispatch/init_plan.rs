@@ -249,6 +249,8 @@ pub(super) fn cmd_plan(
             max_temp_days: resolved_temp_days,
             include_cold_seal: include_cold_seal.then_some(true),
             reclaim_categories: &reclaim_categories,
+            only_zones: &[],
+            all_zones: false,
             dedup_root: dedup_root.as_deref(),
             dedup_min_kb: dedup_min_kib,
             dedup_mode: dedup_mode.as_deref(),

@@ -12,6 +12,10 @@
 - 新增可选的 MCP 项目缓存只读探测，支持配置文件证据、扫描预算和分单元未写入时间。Windows 项目标记匹配改用索引。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)。
 - 项目缓存探测支持按事件复查、输入依赖、占用与共享文件保护、快照分页、差量、异步多根任务和列式结果。
 
+### 修复
+
+- 对齐 MCP `tools/list` `$defs` 与 Rust 存储/治理反序列化字段，统一 Open Bus 与 `maint-ops` 的全部 8 类 `ConfigTargetKind` 目标，在 Stdio MCP 暴露 `logs_health` 与 `telemetry_discovery`，修正 `OPERATION_REGISTRY` 目标名、接通 `PlanArgs` 分区过滤参数、修正 Open Bus 提示窗口与非 Windows `deployments` 键名，并将 CLI `maint daemon reload` 接入治理门控。
+
 ## [5.5.1] - 2026-12-30
 
 ### 新增

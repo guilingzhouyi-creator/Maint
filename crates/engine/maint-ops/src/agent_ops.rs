@@ -60,7 +60,7 @@ struct DiscoverAutogcReply<S: Serialize> {
 }
 
 #[cfg(windows)]
-pub use maint_win32::{discover_resident_daemons, trigger_daemon_reload_and_verify};
+pub use maint_win32::discover_resident_daemons;
 
 /// Neutral initialization profile preset for `maint init --discover --profile neutral|workstation|server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -143,19 +143,6 @@ pub fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
     maint_core::platform_ports()
         .daemon_control
         .build_daemon_status_payload(main_dir, out_dir)
-}
-
-#[cfg(not(windows))]
-pub fn trigger_daemon_reload_and_verify(
-    _main_dir: &Path,
-    _out_dir: &Path,
-) -> maint_core::error::Result<Value> {
-    Ok(maint_core::to_json_value(UnsupportedPlatformReply {
-        ok: true,
-        supported: false,
-        platform: maint_core::platform_ports().identity.id,
-        reason: "resident daemon hot-reload requires native daemon adapter",
-    })?)
 }
 
 /// Read live Open Bus `(telemetryPushEndpoint, telemetryPipeName)` from `daemon-user-state.json`.

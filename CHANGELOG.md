@@ -13,6 +13,10 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Added opt-in MCP inspection of project caches with configurable evidence, bounded scans and per-unit idle time. Indexed Windows project marker matching. See the [agent contract](docs/agent-telemetry-contract.md).
 - Project cache inspection supports event invalidation, declared inputs, activity and link evidence, snapshot pages, changes, asynchronous root batches and compact rows.
 
+### Fixed
+
+- Aligned MCP `tools/list` `$defs` with Rust storage/governance deserializers, unified all 8 `ConfigTargetKind` targets between Open Bus and `maint-ops`, exposed `logs_health` and `telemetry_discovery` on Stdio MCP, fixed `OPERATION_REGISTRY` target names, wired `PlanArgs` zone filters, fixed Open Bus prompt windows and non-Windows `deployments` key, and routed CLI `maint daemon reload` through the governance gate.
+
 ## [5.5.1] - 2026-12-30
 
 ### Added

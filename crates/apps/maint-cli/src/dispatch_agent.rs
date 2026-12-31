@@ -3,12 +3,11 @@ use maint_core::discovery::MaintHomeResolution;
 use serde_json::Value;
 use std::path::Path;
 
+pub(crate) use maint_ops::agent_ops::build_daemon_status_payload;
 pub(crate) use maint_ops::agent_ops::{
     ZonesOp, build_capabilities_payload_for_home, execute_zones_op, resolve_setup_dir,
 };
-pub(crate) use maint_ops::agent_ops::{
-    build_daemon_status_payload, trigger_daemon_reload_and_verify,
-};
+pub(crate) use maint_ops::services::trigger_daemon_reload_and_verify;
 
 pub(crate) fn cmd_capabilities(
     home_res: &MaintHomeResolution,

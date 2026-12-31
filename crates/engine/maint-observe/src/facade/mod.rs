@@ -3,6 +3,7 @@
 
 pub mod capabilities;
 pub mod collect;
+pub mod config_integrations;
 pub mod config_read;
 pub mod host_tables;
 pub mod net_compiled;
@@ -18,9 +19,11 @@ pub use capabilities::{
     register_remediation_rule_counts,
 };
 pub use config_read::{
-    ConfigReadView, ConfigTargetKind, build_config_domains_payload, load_base_json,
-    load_default_json, load_overlay_json, read_config_slice_payload, resolve_target_and_domain,
-    resolve_target_paths_with_out,
+    ConfigReadView, ConfigTargetKind, FILE_GOVERNANCE_PROFILE_JSON,
+    FILE_GOVERNANCE_PROFILE_LOCAL_JSON, FILE_INTEGRATIONS_JSON, FILE_INTEGRATIONS_LOCAL_JSON,
+    IntegrationsCfg, build_config_domains_payload, load_base_json, load_default_json,
+    load_effective_target_json, load_overlay_json, read_config_slice_payload,
+    resolve_target_and_domain, resolve_target_paths_with_out, target_from_domain,
 };
 pub use host_tables::{
     HOST_TABLE_SPECS, HostTableId, HostTableSpec, PlatformSummaryRow, PortableHostTablesSnapshot,
