@@ -32,6 +32,10 @@ struct SimNvmeState {
     fua_writes: u32,
     inject_timeout: bool,
     inject_status: u16,
+    dstrd: u8,
+    defer_io_completions: bool,
+    deferred_io: Vec<(u16, u16, u16)>,
+    cq_doorbell_writes: u32,
 }
 
 impl SimNvmeState {
@@ -56,6 +60,10 @@ impl SimNvmeState {
             fua_writes: 0,
             inject_timeout: false,
             inject_status: 0,
+            dstrd: 0,
+            defer_io_completions: false,
+            deferred_io: Vec::new(),
+            cq_doorbell_writes: 0,
         }
     }
 
@@ -171,6 +179,18 @@ impl SimNvmeState {
             }
             let iocq = self.iocq;
             let head = self.io_sq_head;
+            if self.defer_io_completions {
+                self.deferred_io.push((head, cid, status));
+            } else {
+                self.post_cqe(iocq, 1, head, cid, status, false);
+            }
+        }
+    }
+
+    fn flush_deferred_out_of_order(&mut self) {
+        let iocq = self.iocq;
+        let items: Vec<_> = self.deferred_io.drain(..).rev().collect();
+        for (head, cid, status) in items {
             self.post_cqe(iocq, 1, head, cid, status, false);
         }
     }
@@ -186,7 +206,7 @@ impl MmioWindowPort for SimMmio {
     fn read(&self, off: usize, _w: MmioWidth) -> Result<u64, KernelErrorCode> {
         let s = self.0.borrow();
         Ok(match off {
-            NVME_REG_CAP => 0x0000_0000_0000_003F, // MQES=63 (64 entries), DSTRD=0
+            NVME_REG_CAP => 0x0000_0000_0000_003F | (u64::from(s.dstrd) << 32),
             NVME_REG_CC => u64::from(s.cc),
             NVME_REG_CSTS => u64::from(s.csts),
             _ => 0,
@@ -194,6 +214,7 @@ impl MmioWindowPort for SimMmio {
     }
     fn write(&self, off: usize, _w: MmioWidth, val: u64) -> Result<(), KernelErrorCode> {
         let mut s = self.0.borrow_mut();
+        let dstrd = s.dstrd;
         match off {
             NVME_REG_CC => {
                 s.cc = val as u32;
@@ -211,8 +232,9 @@ impl MmioWindowPort for SimMmio {
             }
             NVME_REG_ASQ => s.asq = val,
             NVME_REG_ACQ => s.acq = val,
-            x if x == nvme_doorbell_off(0, false, 0) => s.process_admin_sq(val as u16),
-            x if x == nvme_doorbell_off(1, false, 0) => s.process_io_sq(val as u16),
+            x if x == nvme_doorbell_off(0, false, dstrd) => s.process_admin_sq(val as u16),
+            x if x == nvme_doorbell_off(1, false, dstrd) => s.process_io_sq(val as u16),
+            x if x == nvme_doorbell_off(1, true, dstrd) => s.cq_doorbell_writes += 1,
             _ => {}
         }
         Ok(())
@@ -320,4 +342,78 @@ fn nvme_driver_timeout_triggers_fail_closed_quiesce_and_reset() {
     assert_eq!(drv.read_sectors(1, &mut buf), Err(KernelErrorCode::Overrun));
     assert!(!drv.is_ready());
     assert_eq!(sim.borrow().cc & NVME_CC_EN, 0);
+}
+
+#[test]
+fn m14_nvme_nonzero_dstrd_and_multi_qd_async_out_of_order_batch_completions() {
+    let iova = 0x2000_0000;
+    let mut state = SimNvmeState::new(iova, 128);
+    // Non-zero CAP.DSTRD = 2 -> 16-byte doorbell stride!
+    state.dstrd = 2;
+    state.defer_io_completions = true;
+    let sim = Rc::new(RefCell::new(state));
+    let Ok(mut dom) =
+        IsolatedBlockDomain::<4>::new(DriverClassId::BLOCK, 1, IommuDomainId(1), 512, 1)
+    else {
+        unreachable!("valid block domain");
+    };
+    assert_eq!(
+        dom.grant_dma_window(iova, NVME_MIN_DMA_BYTES as u64, true),
+        Ok(())
+    );
+    let Ok(mut drv) = NvmePciTransport::init(SimMmio(sim.clone()), SimDma(sim.clone()), dom) else {
+        unreachable!("nvme init with DSTRD=2 must succeed");
+    };
+    assert_eq!(drv.dstrd(), 2);
+
+    // Stage 8 distinct 512 B sectors inside the 4 KiB DATA page & submit 8 concurrent async writes.
+    let mut slots = [0u8; 8];
+    for (i, slot_out) in slots.iter_mut().enumerate() {
+        let off = NVME_DATA_OFF + i * 512;
+        sim.borrow_mut().dma[off..off + 512].fill((0x30 + i) as u8);
+        let Ok(slot) = drv.submit_async_io(NVME_NVM_WRITE, i as u64, 1, off, true, true) else {
+            unreachable!("submit async write {i}");
+        };
+        *slot_out = slot;
+    }
+    assert_eq!(drv.in_flight_async(), 8);
+    // 9th concurrent submission fails closed with BackpressureFull; sync I/O fails with Busy
+    // WITHOUT clobbering the live async DMA buffer at NVME_DATA_OFF.
+    assert_eq!(
+        drv.submit_async_io(NVME_NVM_FLUSH, 0, 0, NVME_DATA_OFF, false, true),
+        Err(KernelErrorCode::BackpressureFull)
+    );
+    assert_eq!(
+        drv.submit_async_io(NVME_NVM_WRITE, 0, 1, NVME_DATA_OFF, false, false),
+        Err(KernelErrorCode::InvalidField)
+    );
+    let mut tmp = [0xEEu8; 512];
+    assert_eq!(drv.read_sectors(0, &mut tmp), Err(KernelErrorCode::Busy));
+    assert_eq!(
+        drv.write_sectors(0, &tmp, false),
+        Err(KernelErrorCode::Busy)
+    );
+    assert!(
+        sim.borrow().dma[NVME_DATA_OFF..NVME_DATA_OFF + 512]
+            .iter()
+            .all(|&b| b == 0x30)
+    );
+
+    // Complete all 8 requests OUT OF ORDER (reverse CID order) and drain in ONE CQ doorbell write!
+    sim.borrow_mut().flush_deferred_out_of_order();
+    let mut done = [(0u8, Ok(())); 8];
+    assert_eq!(drv.poll_async_completions(&mut done), Ok(8));
+    assert_eq!(drv.in_flight_async(), 0);
+    assert_eq!(sim.borrow().cq_doorbell_writes, 1);
+    for (idx, (slot, res)) in done.iter().enumerate() {
+        assert_eq!(*res, Ok(()));
+        assert_eq!(*slot, slots[7 - idx]);
+    }
+    // Verify all 8 sectors landed accurately on disk via synchronous readback.
+    sim.borrow_mut().defer_io_completions = false;
+    for i in 0..8usize {
+        let mut rd = [0u8; 512];
+        assert_eq!(drv.read_sectors(i as u64, &mut rd), Ok(()));
+        assert!(rd.iter().all(|&b| b == (0x30 + i) as u8));
+    }
 }

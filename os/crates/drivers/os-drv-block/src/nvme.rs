@@ -19,14 +19,14 @@ use crate::nvme_spec::*;
 
 /// Compact ring cursor for one NVMe submission/completion queue pair (`depth = 16`).
 #[derive(Debug, Clone, Copy)]
-struct NvmeQueueState {
-    qid: u16,
-    sq_off: usize,
-    cq_off: usize,
-    sq_tail: u16,
-    cq_head: u16,
-    cq_phase: bool,
-    next_cid: u16,
+pub(crate) struct NvmeQueueState {
+    pub(crate) qid: u16,
+    pub(crate) sq_off: usize,
+    pub(crate) cq_off: usize,
+    pub(crate) sq_tail: u16,
+    pub(crate) cq_head: u16,
+    pub(crate) cq_phase: bool,
+    pub(crate) next_cid: u16,
 }
 
 impl NvmeQueueState {
@@ -69,16 +69,18 @@ impl NvmeCmdSpec {
 
 /// Zero-unsafe PCIe NVMe 1.4 / 2.0 block transport enforcing IOMMU IOVA + `IoRequestTable`.
 pub struct NvmePciTransport<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize = 16> {
-    mmio: M,
-    dma: D,
-    domain: IsolatedBlockDomain<MAX_WINS>,
-    requests: IoRequestTable<8>,
-    geometry: BlockGeometry,
-    dstrd: u8,
+    pub(crate) mmio: M,
+    pub(crate) dma: D,
+    pub(crate) domain: IsolatedBlockDomain<MAX_WINS>,
+    pub(crate) requests: IoRequestTable<8>,
+    pub(crate) async_inflight: [(u16, u8); 8],
+    pub(crate) async_inflight_count: u8,
+    pub(crate) geometry: BlockGeometry,
+    pub(crate) dstrd: u8,
     admin_q: NvmeQueueState,
-    io_q: NvmeQueueState,
+    pub(crate) io_q: NvmeQueueState,
     poll_spins: u32,
-    ready: bool,
+    pub(crate) ready: bool,
 }
 
 impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> NvmePciTransport<M, D, MAX_WINS> {
@@ -229,6 +231,8 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> NvmePciTranspor
             dma,
             domain,
             requests: IoRequestTable::new(),
+            async_inflight: [(0, 0); 8],
+            async_inflight_count: 0,
             geometry,
             dstrd,
             admin_q,
@@ -240,6 +244,16 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> NvmePciTranspor
 
     pub fn set_poll_spins(&mut self, spins: u32) {
         self.poll_spins = spins.max(1);
+    }
+
+    #[must_use]
+    pub const fn dstrd(&self) -> u8 {
+        self.dstrd
+    }
+
+    #[must_use]
+    pub const fn in_flight_async(&self) -> u8 {
+        self.async_inflight_count
     }
 
     #[must_use]
@@ -268,6 +282,9 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> NvmePciTranspor
     ) -> Result<(), KernelErrorCode> {
         if !self.ready {
             return Err(KernelErrorCode::PermissionDenied);
+        }
+        if self.async_inflight_count > 0 {
+            return Err(KernelErrorCode::Busy);
         }
         let sec_sz = usize::from(self.geometry.sector_bytes as u16);
         let sector_count = if data_len == 0 {
@@ -436,6 +453,12 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> BlockTransportP
     }
 
     fn write_sectors(&mut self, lba: u64, src: &[u8], fua: bool) -> Result<(), KernelErrorCode> {
+        if !self.ready {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if self.async_inflight_count > 0 {
+            return Err(KernelErrorCode::Busy);
+        }
         let sec_sz = usize::from(self.geometry.sector_bytes as u16);
         if src.is_empty() || src.len() > 4096 || !src.len().is_multiple_of(sec_sz) {
             return Err(KernelErrorCode::InvalidLength);
@@ -451,6 +474,9 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> BlockTransportP
 
     fn quiesce_and_reset(&mut self) -> Result<(), KernelErrorCode> {
         self.ready = false;
+        self.async_inflight = [(0, 0); 8];
+        self.async_inflight_count = 0;
+        let _ = self.requests.quiesce_and_recover_all();
         let _ = self.mmio.write(NVME_REG_CC, MmioWidth::U32, 0);
         let _ = wait_csts_ready(&self.mmio, false, self.poll_spins.min(100_000));
         self.admin_q = NvmeQueueState::new(0, NVME_ASQ_OFF, NVME_ACQ_OFF);

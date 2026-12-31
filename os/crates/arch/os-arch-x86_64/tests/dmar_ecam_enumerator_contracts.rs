@@ -218,4 +218,74 @@ fn multi_drhd_bridge_subhierarchy_and_boot_summary_segment_routing() {
     assert_eq!(summary.dmar_unit0_base(), 0xFED9_0000);
     assert_eq!(summary.resolve_dmar_base_for_segment(0), 0xFED9_1000);
     assert_eq!(summary.resolve_dmar_base_for_segment(1), 0xFED9_2000);
+
+    // M14: Multi-DRHD VT-d router + Intel VT-d §6.5.2.4 ATS Device-TLB & §6.5.2.8 QI Wait encoders.
+    use os_arch_x86_64::iommu::{
+        RoutedDevTlbInv, VTD_DEV_TLB_GLOBAL_ADDR_MASK, VTD_DEV_TLB_SIZE_BIT,
+        VTD_QI_TYPE_DEV_TLB_INV, VTD_QI_TYPE_INV_WAIT, VtdDevTlbInvDesc, VtdMultiDrhdRouter,
+        VtdQiWaitDesc,
+    };
+    let Ok(mut router) = VtdMultiDrhdRouter::<8>::from_acpi_summary(&summary) else {
+        unreachable!("valid multi-DRHD summary");
+    };
+    assert_eq!(router.unit_count(), 3);
+    // Segment 0 prefers INCLUDE_PCI_ALL (unit 1); segment 1 routes to unit 2; segment 9 fails closed.
+    assert_eq!(router.attach_device(0, 0x0020, 7, true), Ok(1));
+    assert_eq!(router.attach_device(1, 0x0108, 7, true), Ok(2));
+    assert_eq!(router.attach_device(0, 0x0028, 9, false), Ok(1));
+    assert_eq!(
+        router.attach_device(9, 0x0000, 7, false),
+        Err(KernelErrorCode::ResourceNotFound)
+    );
+    let mut descs = [RoutedDevTlbInv::default(); 4];
+    let Ok(plan) = router.plan_domain_invalidation(7, Some(0x2000_0000), &mut descs) else {
+        unreachable!("valid domain 7 invalidation plan");
+    };
+    assert_eq!(plan.drhd_unit_mask, (1 << 1) | (1 << 2));
+    assert_eq!(plan.dev_tlb_desc_count, 2);
+    assert_eq!(descs[0].drhd_unit_idx, 1);
+    assert_eq!(descs[0].desc.raw_words()[0] & 0xF, VTD_QI_TYPE_DEV_TLB_INV);
+    assert_eq!((descs[0].desc.raw_words()[0] >> 32) & 0xFFFF, 0x0020);
+    assert_eq!(descs[0].desc.raw_words()[1], 0x2000_0000);
+    assert_eq!(descs[1].drhd_unit_idx, 2);
+    assert_eq!((descs[1].desc.raw_words()[0] >> 32) & 0xFFFF, 0x0108);
+    // Verify Intel VT-d §6.5.2.4 global Device-TLB descriptor exact bit layout (S=hi[0], hi[11:1]=0, bit63=0).
+    let Ok(global_plan) = router.plan_domain_invalidation(7, None, &mut descs) else {
+        unreachable!("valid global invalidation plan");
+    };
+    assert_eq!(global_plan.dev_tlb_desc_count, 2);
+    let ghi = descs[0].desc.raw_words()[1];
+    assert_eq!(ghi & 0xFFE, 0);
+    assert_eq!(ghi & VTD_DEV_TLB_SIZE_BIT, 1);
+    assert_eq!(ghi >> 63, 0);
+    assert_eq!(ghi, VTD_DEV_TLB_GLOBAL_ADDR_MASK | VTD_DEV_TLB_SIZE_BIT);
+    // Domain 9 has 0 ATS devices and spans only DRHD unit 1; unaligned iova still rejected up front.
+    assert_eq!(
+        router.plan_domain_invalidation(9, Some(0x1234), &mut descs),
+        Err(KernelErrorCode::InvalidField)
+    );
+    let Ok(plan9) = router.plan_domain_invalidation(9, None, &mut descs) else {
+        unreachable!("valid domain 9 invalidation plan");
+    };
+    assert_eq!(plan9.drhd_unit_mask, 1 << 1);
+    assert_eq!(plan9.dev_tlb_desc_count, 0);
+    // Unaligned IOVA, MIP > 31, and unaligned/52-bit-overflow QI Wait fail closed.
+    assert_eq!(
+        VtdDevTlbInvDesc::page_4k(0x0020, 0x1234, 0),
+        Err(KernelErrorCode::InvalidField)
+    );
+    assert_eq!(
+        VtdDevTlbInvDesc::global_for_device(0x0020, 32),
+        Err(KernelErrorCode::InvalidField)
+    );
+    assert_eq!(
+        VtdQiWaitDesc::status_write_fence(1u64 << 52, 1),
+        Err(KernelErrorCode::InvalidField)
+    );
+    let Ok(wait) = VtdQiWaitDesc::status_write_fence(0x0020_0000, 0xCAFE_0001) else {
+        unreachable!("aligned QI wait descriptor");
+    };
+    assert_eq!(wait.lo & 0xF, VTD_QI_TYPE_INV_WAIT);
+    assert_eq!(wait.lo >> 32, 0xCAFE_0001);
+    assert_eq!(wait.hi, 0x0020_0000);
 }

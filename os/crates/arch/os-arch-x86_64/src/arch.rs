@@ -198,6 +198,43 @@ impl X86_64Arch {
         // SAFETY: RDTSC is architecturally available on x86_64 and has no memory operands.
         unsafe { core::arch::x86_64::_rdtsc() }
     }
+
+    /// Derive a 256-bit boot entropy seed by mixing `base_digest`, `RDTSC`, and up to 32 bytes
+    /// of NIST SP 800-90B health-checked hardware `RDRAND` output via `SHA-256`.
+    /// Returns `(seed, true)` when live hardware RNG passed health validation, or `(seed, false)`
+    /// with deterministic `base_digest ^ RDTSC` mixing when running on a CPU without `RDRAND`.
+    #[cold]
+    #[must_use]
+    pub fn derive_boot_entropy_seed(base_digest: &[u8; 32]) -> ([u8; 32], bool) {
+        let mut hw_buf = [0u8; 32];
+        let mut words = [0u64; 4];
+        let mut hw_ok = true;
+        for (idx, slot) in words.iter_mut().enumerate() {
+            match Self::rdrand64() {
+                Ok(w) => {
+                    *slot = w;
+                    hw_buf[idx * 8..(idx + 1) * 8].copy_from_slice(&w.to_le_bytes());
+                }
+                Err(_) => {
+                    hw_ok = false;
+                    break;
+                }
+            }
+        }
+        let stuck_u64 = words[0] == words[1] && words[1] == words[2] && words[2] == words[3];
+        if !hw_ok || stuck_u64 || !is_entropy_healthy(&hw_buf) {
+            hw_ok = false;
+            hw_buf = [0u8; 32];
+        }
+        let tsc = Self::read_tsc();
+        let mut hasher = os_abi::crypto::Sha256::new();
+        hasher.update(b"gateos.boot.entropy.v1\0");
+        hasher.update(base_digest);
+        hasher.update(&tsc.to_le_bytes());
+        hasher.update(&[u8::from(hw_ok)]);
+        hasher.update(&hw_buf);
+        (hasher.finalize(), hw_ok)
+    }
 }
 
 impl ArchPort for X86_64Arch {

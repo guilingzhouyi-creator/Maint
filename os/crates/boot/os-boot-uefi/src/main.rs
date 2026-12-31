@@ -333,6 +333,8 @@ mod uefi_runtime {
         if dev_boot_mode {
             boot_flags |= os_abi::constants::KERN_BOOT_FLAG_DEV_MODE;
         }
+        let (entropy_seed, _hw_rng_ok) =
+            os_arch_x86_64::X86_64Arch::derive_boot_entropy_seed(&kernel_sha256);
         let mut boot_info = KernelBootInfo {
             magic: ABI_BOOT_MAGIC,
             abi_version: ABI_VERSION,
@@ -355,7 +357,7 @@ mod uefi_runtime {
             root_cnode_radix_bits: 6,
             root_cnode_guard_bits: 0,
             boot_ring_count: 1,
-            entropy_seed: kernel_sha256,
+            entropy_seed,
             mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
             boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
             reserved1: 0,
