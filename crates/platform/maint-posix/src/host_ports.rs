@@ -150,6 +150,36 @@ impl ProcessSpawnPort for PosixProcessSpawnPort {}
 pub struct PosixFsVolumePort;
 
 impl maint_core::FsVolumePort for PosixFsVolumePort {
+    #[cfg(unix)]
+    fn file_links(
+        &self,
+        _path: &std::path::Path,
+        meta: &std::fs::Metadata,
+    ) -> Option<maint_core::pal::cache::FileLinks> {
+        use std::os::unix::fs::MetadataExt;
+        Some(maint_core::pal::cache::FileLinks {
+            key: maint_core::pal::cache::FileKey {
+                volume: meta.dev(),
+                index: meta.ino(),
+            },
+            count: meta.nlink(),
+        })
+    }
+    #[cfg(target_os = "linux")]
+    fn directory_watch(
+        &self,
+        _root: &std::path::Path,
+    ) -> Option<Box<dyn maint_core::pal::cache::DirectoryWatch>> {
+        crate::cache::watch()
+    }
+    #[cfg(target_os = "linux")]
+    fn file_activity(
+        &self,
+        budget: maint_core::pal::cache::ActivityBudget,
+    ) -> Option<Box<dyn maint_core::pal::cache::FileActivity>> {
+        crate::cache::activity(budget)
+    }
+
     fn is_supported(&self) -> bool {
         cfg!(unix)
     }

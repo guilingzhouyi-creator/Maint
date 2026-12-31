@@ -334,31 +334,7 @@ pub fn validate_clustered_action_args(
     args: &Value,
 ) -> std::result::Result<(), String> {
     if tool_name == "maint_observe" {
-        let cache = action == "inspect"
-            && args.get("target").and_then(Value::as_str) == Some("project_caches");
-        if !cache && args.get("rootIndex").is_some() {
-            return Err("rootIndex requires inspect target project_caches".into());
-        }
-        if cache {
-            if args.as_object().is_none_or(|m| {
-                m.keys()
-                    .any(|key| !matches!(key.as_str(), "action" | "target" | "rootIndex" | "limit"))
-            }) {
-                return Err("project_caches accepts only rootIndex and limit".into());
-            }
-            if args.get("rootIndex").is_some_and(|v| v.as_u64().is_none())
-                || args.get("limit").is_some_and(|v| {
-                    v.as_u64().is_none_or(|n| {
-                        !(1..=maint_core::config::policy::project_cache::MAX_CACHE_ROWS as u64)
-                            .contains(&n)
-                    })
-                })
-            {
-                return Err(
-                    "project_caches requires nonnegative rootIndex and limit 1..500".into(),
-                );
-            }
-        }
+        super::project_cache::validate(action, args)?;
     }
     if tool_name == "maint_extensions" {
         super::catalog::companion_schema::validate(action, args)?;

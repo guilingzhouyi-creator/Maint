@@ -180,6 +180,22 @@ pub trait FsVolumePort: Send + Sync {
                 .to_owned(),
         })
     }
+    fn file_links(
+        &self,
+        _path: &Path,
+        _meta: &std::fs::Metadata,
+    ) -> Option<super::cache::FileLinks> {
+        None
+    }
+    fn directory_watch(&self, _root: &Path) -> Option<Box<dyn super::cache::DirectoryWatch>> {
+        None
+    }
+    fn file_activity(
+        &self,
+        _budget: super::cache::ActivityBudget,
+    ) -> Option<Box<dyn super::cache::FileActivity>> {
+        None
+    }
     fn metadata_is_link(&self, metadata: &std::fs::Metadata) -> bool {
         metadata.file_type().is_symlink()
     }

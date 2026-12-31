@@ -1,3 +1,4 @@
+pub mod cache;
 #[path = "pal/core_ports.rs"]
 mod core_ports;
 #[path = "pal/domain_ports.rs"]

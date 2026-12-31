@@ -344,6 +344,66 @@ An old modification time cannot establish disuse. Recheck current workloads and 
 Design references include [Kondo](https://github.com/tbillington/kondo) for project artifacts and [cargo-sweep](https://github.com/holmgr/cargo-sweep) for age selection.
 Neither tool runs during inspection.
 
+#### Incremental inspection and activity evidence
+
+Merge these optional fields into the existing `project_cache_probe` object. Retain the rules and approved roots. Watch reuse and both precision checks default to off.
+
+```json
+{
+  "watch_ttl_ms": 5000,
+  "max_watch_dirs": 2048,
+  "snapshot_rows": 2048,
+  "memory_budget_kib": 4096,
+  "check_links": true,
+  "check_active": false
+}
+```
+
+- Declare per-rule `dependency_files` beside the marker. All must be regular files old enough to meet `idle_days`. Missing or recent inputs increment `skipped.dependency`. The probe does not parse a build graph.
+- `check_links` groups files by volume and file identity. Internal aliases contribute once to `uniqueBytes`, which is tested against `min_bytes`. An external alias excludes the entire unit as `skipped.shared`.
+- `check_active` implies link checks and disables reuse. Linux samples accessible same-user descriptors. Windows detects handles denying shared reads. Matches increment `skipped.active`.
+  Other users, memory mappings and activity after sampling may go undetected.
+- `watch_ttl_ms` ranges from 0 (off) to 30000. `max_watch_dirs` accepts 1–4096. Linux indexes inotify directories by unit and rechecks eligible units on file writes. Windows observes the subtree and rescans a changed root.
+- Topology changes, missing watches, event backlogs, excess directories and detected aliases cause full rescans. Notifications can be delayed or missed. Aging alone need not trigger events.
+  Local refreshes keep the original watch deadline. Use `fresh` when current evidence is required.
+- `memory_budget_kib` accepts 64–16384. `budgetBytes` estimates cumulative charges for names, candidates, link maps, watch indexes and activity sampling. Process RSS, kernel watches and output buffers are separate.
+- `memoryBudget`, `activityUnavailable` and `changedDuringScan` also set `complete=false`. Incomplete scans do not publish snapshots. Evidence does not authorize deletion.
+
+#### Pages, changes and asynchronous events
+
+Add `cacheMode` to the inspect arguments. Use `reuse` to arm a watch on first use or `fresh` to force discovery. Calls without extended options remain single scans.
+The `source` values are `scan` for discovery, `watch` for a hit, `refresh` for a local recomputation and `page` for a saved page.
+`scanMicros` measures snapshot creation and `elapsedMicros` measures handling this root. Hits and saved pages report zero enumerated entries.
+
+1. Keep the returned `snapshotId`. Each process retains up to eight snapshots for 60 seconds, scoped by home, output, policy, exposure and root. On expiry, eviction, policy change or restart, recover from `-32602` with a new scan.
+2. Pass `nextCursor` unchanged as `pageCursor` with the same `rootIndex`. Only `limit` and `columnar` may vary. Omit `cacheMode` and `afterSnapshot`. Each page has an estimated 192 KiB row budget.
+3. `snapshot_rows` accepts 1–4096 and defaults to 2048. A true `windowTruncated` signals missing rows beyond the retained window. Deltas require complete snapshots with neither window truncated.
+4. Set `afterSnapshot` to the previous ID. Apply `upsert` and `remove` by relative path. Advance the ID after consuming every page. Removal means loss of eligibility. With `columnar=true`, decode rows by `columns` and `evidenceByRule`.
+5. Use `rootIndices` for 1–4 distinct roots in request order. Budgets and limits apply per root. Omit single-root selectors, cursors and previous snapshots. Continue individual pages with single-root calls.
+
+These asynchronous `tools/call` params require both configured roots.
+
+```json
+{
+  "name": "maint_observe",
+  "arguments": {
+    "action": "inspect",
+    "target": "project_caches",
+    "rootIndices": [0, 1],
+    "cacheMode": "reuse",
+    "columnar": true,
+    "limit": 10
+  },
+  "task": {"ttl": 30000}
+}
+```
+
+Use `tasks/get` with `taskId`, `afterSeq` and `limit` to read `_meta["maint.stream.v1"]`. Each finished root emits meta, item and summary frames. Advance by `nextSeq`.
+Replay retains six frames. Recover the page with `tasks/result` on `gap=true`. Cancel with `tasks/cancel`.
+
+Run `python benches/support/project_cache.py <maint-binary> --rounds 500` on native Windows or Linux. Add `--mode fresh` for full scans.
+The temporary fixture checks ordering, invalidation and process memory. The first call can include startup. The script leaves system filesystem caches intact.
+
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 
 - **SSOT Parity**: `CONSTRAINT_SPECS` (`crates/engine/maint-observe/src/audit/rules.rs`) stays 1:1 with `GovernanceMatrix::default_baseline()` (`ssot_drift`; sparse overrides in `catalog-overrides.local.json`), using `AccessTier` (`read_only`, `reversible_local`, `elevated_system`, `elevated_batch`) and `Severity` (`info`, `low`, `medium`, `high`, `critical`).

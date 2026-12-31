@@ -1,0 +1,176 @@
+//! Immutable, expiring, process-local evidence. No lock is held across a scan.
+//! Only the newest snapshot per scope can own a live watch.
+use super::{DispatchErr, McpExposureContext};
+use maint_observe::project_cache::{Report, Watch};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const SLOTS: usize = 8;
+const LIFETIME: Duration = Duration::from_secs(60);
+static REAPER: AtomicBool = AtomicBool::new(false);
+static STORE: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Scope {
+    pub home: PathBuf,
+    pub output: PathBuf,
+    pub access: McpExposureContext,
+    pub policy: Arc<str>,
+    pub root: PathBuf,
+    pub index: usize,
+}
+pub(super) struct Snapshot {
+    pub id: String,
+    pub report: Report,
+    pub created: Instant,
+}
+struct Entry {
+    scope: Scope,
+    data: Arc<Snapshot>,
+    watch: Option<Watch>,
+    deadline: Instant,
+}
+
+fn with_store<R>(op: impl FnOnce(&mut VecDeque<Entry>) -> R) -> R {
+    let mut entries = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    entries.retain_mut(|e| {
+        if Instant::now() >= e.deadline {
+            e.watch = None;
+        }
+        e.data.created.elapsed() < LIFETIME
+    });
+    op(&mut entries)
+}
+
+// One short-lived worker also drops watches when a long-lived MCP host goes idle.
+// Expiry on lookup is authoritative, even if no worker can be scheduled.
+fn start_reaper() {
+    if REAPER.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let worker = std::thread::Builder::new()
+        .name("maint-cache-expiry".into())
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                if with_store(|entries| {
+                    if entries.is_empty() {
+                        REAPER.store(false, Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    break;
+                }
+            }
+        });
+    if worker.is_err() {
+        REAPER.store(false, Ordering::Release);
+    }
+}
+
+pub(super) fn lookup(scope: &Scope, id: &str) -> Result<Arc<Snapshot>, DispatchErr> {
+    with_store(|entries| {
+        entries
+            .iter()
+            .find(|e| &e.scope == scope && e.data.id == id)
+            .map(|e| Arc::clone(&e.data))
+    })
+    .ok_or_else(|| super::invalid("expired or unknown cache snapshot; start a fresh scan"))
+}
+
+pub(super) fn reuse(
+    scope: &Scope,
+    policy: &maint_core::Policy,
+    exec: &maint_core::ExecutionContext<'_>,
+) -> Result<Option<(Arc<Snapshot>, &'static str)>, DispatchErr> {
+    use maint_core::pal::cache::Changes;
+    // Move dirty watches out of the registry. No consumer can reuse an
+    // observation whose change events have been consumed.
+    let pending = with_store(|entries| {
+        let entry = entries.iter_mut().rev().find(|e| &e.scope == scope)?;
+        let current = Arc::clone(&entry.data);
+        match entry.watch.as_mut()?.changes() {
+            Changes::Quiet => Some((current, None)),
+            Changes::Reset => {
+                entry.watch = None;
+                None
+            }
+            Changes::Units(ids) => {
+                Some((current, Some((entry.watch.take()?, ids, entry.deadline))))
+            }
+        }
+    });
+    let Some((current, pending)) = pending else {
+        return Ok(None);
+    };
+    let Some((mut watch, ids, deadline)) = pending else {
+        return Ok(Some((current, "watch")));
+    };
+    let Some(report) = maint_observe::project_cache::refresh_units(
+        policy,
+        &current.report,
+        &ids,
+        exec,
+        &mut watch,
+    )?
+    else {
+        return Ok(None);
+    };
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    Ok(Some((
+        publish(scope.clone(), report, Some(watch), deadline),
+        "refresh",
+    )))
+}
+
+pub(super) fn publish(
+    scope: Scope,
+    report: Report,
+    watch: Option<Watch>,
+    deadline: Instant,
+) -> Arc<Snapshot> {
+    let created = Instant::now();
+    let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let id = format!("{time:016x}{seq:016x}");
+    let data = Arc::new(Snapshot {
+        id,
+        report,
+        created,
+    });
+
+    with_store(|entries| {
+        for e in entries.iter_mut().filter(|e| e.scope == scope) {
+            e.watch = None;
+        }
+        if data.report.complete {
+            if entries.len() >= SLOTS {
+                entries.pop_front();
+            }
+            start_reaper();
+            entries.push_back(Entry {
+                scope,
+                data: Arc::clone(&data),
+                watch,
+                deadline,
+            });
+        }
+    });
+    data
+}

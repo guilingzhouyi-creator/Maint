@@ -323,6 +323,63 @@ JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧�
 
 项目产物识别参考 [Kondo](https://github.com/tbillington/kondo)，按龄筛选参考 [cargo-sweep](https://github.com/holmgr/cargo-sweep)。探测时不执行这两种工具。
 
+#### 增量探测与占用证据
+
+保留原有规则和根目录。下面是合入 `project_cache_probe` 的可选字段。默认关闭事件复用和两种精度检查。
+
+```json
+{
+  "watch_ttl_ms": 5000,
+  "max_watch_dirs": 2048,
+  "snapshot_rows": 2048,
+  "memory_budget_kib": 4096,
+  "check_links": true,
+  "check_active": false
+}
+```
+
+- 规则可声明 `dependency_files`。这些项目同级输入文件必须全部存在，且都达到 `idle_days`。缺失或近期修改的输入计入 `skipped.dependency`。不解析构建脚本或推断完整依赖图。
+- `check_links` 使用卷与文件标识。单元内多个硬链接只计一次 `uniqueBytes`，并以此检查 `min_bytes`。有链接指向该单元以外时整单元记入 `skipped.shared`。逻辑大小仍包含全部文件名，不代表可回收空间。
+- `check_active` 同时启用链接检查并禁用监视复用。Linux 采样同用户可访问的文件描述符，Windows 检查拒绝共享读取的句柄。命中计入 `skipped.active`。无法据此排除其他用户、内存映射或采样之后的访问。
+- `watch_ttl_ms` 取 0–30000，0 表示关闭。`max_watch_dirs` 取 1–4096。Linux 用 inotify 按单元索引目录，已入选单元的文件写入触发局部复查。Windows 使用子树通知，变化后重扫所选根。
+- 目录结构改变、监视失效、事件积压、超出监视上限或观察到多链接文件时回退到全扫。文件系统事件可能延迟或缺失，跨过年龄阈值也不一定产生事件。局部复查不会延长原始监视时限。需要最新证据时指定 `fresh`。
+- `memory_budget_kib` 取 64–16384。它限制目录名、候选、链接表、监视索引与活动采样的累计估算分配量。`budgetBytes` 为本次计费值，与进程 RSS、内核监视器和序列化缓冲区分开。
+- `memoryBudget`、`activityUnavailable` 和 `changedDuringScan` 也会使 `complete=false`。不完整扫描不发布快照。结果只供观察，不能直接授权删除。
+
+#### 分页、差量与异步事件
+
+在上述 inspect 参数中加入 `cacheMode`。首次使用 `reuse` 建立监视，`fresh` 强制重扫。未指定任何扩展参数时仍执行一次性扫描。
+`source` 为 `scan`（全扫）、`watch`（命中）、`refresh`（局部重算）或 `page`（已保存的页）。`scanMicros` 记录生成快照的扫描耗时，`elapsedMicros` 记录当前根的处理耗时。复用和翻页时访问计数为零。
+
+1. 用 `snapshotId` 标识一次完整观察。进程最多保留 8 个快照，每个 60 秒，按工作目录、输出目录、配置、权限和根索引隔离。进程重启、配置变化或过期后收到 `-32602`，应从首页重建。
+2. 有 `nextCursor` 时将它原样作为 `pageCursor`，保留 `rootIndex`，可调整 `limit` 和 `columnar`。续页不带 `cacheMode` 和 `afterSnapshot`。每页还受约 192 KiB 的行预算限制。
+3. `snapshot_rows` 取 1–4096，默认 2048。`windowTruncated=true` 表示超出快照保留上限。不要据此推断未出现的路径已经消失。差量要求两次完整、未超上限的快照。
+4. 用 `afterSnapshot` 指定旧快照。按相对路径应用 `upsert` 或 `remove`，完成所有分页后再推进本地快照 ID。移除事件仅表示不再符合探测条件。`columnar=true` 用 `columns` 描述数组行，按规则共享 `evidenceByRule`。
+5. 批量使用 `rootIndices`，接受 1–4 个不重复的索引。结果按请求顺序逐根返回，预算和行数上限按根生效。不能同时指定单根索引、游标或旧快照。续页时改用单根请求。
+
+以下为异步 `tools/call` 的 params。索引 0 和 1 均须已获配置。
+
+```json
+{
+  "name": "maint_observe",
+  "arguments": {
+    "action": "inspect",
+    "target": "project_caches",
+    "rootIndices": [0, 1],
+    "cacheMode": "reuse",
+    "columnar": true,
+    "limit": 10
+  },
+  "task": {"ttl": 30000}
+}
+```
+
+用 `tasks/get` 传入 `taskId`、`afterSeq` 和 `limit` 读取 `_meta["maint.stream.v1"]`。每根计算完成后依次发布 meta、item 和 summary 帧。
+按 `nextSeq` 续读。只保留最近 6 帧，`gap=true` 时使用 `tasks/result` 恢复当前页，避免应用残缺事件。取消使用 `tasks/cancel`。
+
+原生 Windows 或 Linux 上用 `python benches/support/project_cache.py <maint 可执行文件> --rounds 500` 验证复用。加 `--mode fresh` 测全扫。
+脚本生成临时目录并检查写入失效、排序和进程内存。首调包含进程初始化开销，未清空系统文件缓存。
+
 ## 4. `22` 项规范治理约束与状态存储清单
 
 - **SSOT 双向同步**：`CONSTRAINT_SPECS`（`crates/engine/maint-observe/src/audit/rules.rs`）与 `GovernanceMatrix::default_baseline()`（支持 `catalog-overrides.local.json` 稀疏覆写）通过 `ssot_drift` 强制 1:1 同步，统一采用 `AccessTier`（`read_only`、`reversible_local`、`elevated_system`、`elevated_batch`）与 `Severity`（`info`、`low`、`medium`、`high`、`critical`）。

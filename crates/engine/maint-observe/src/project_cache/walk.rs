@@ -9,11 +9,12 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-const SECONDS_PER_DAY: u64 = 86_400;
+pub(super) const SECONDS_PER_DAY: u64 = 86_400;
 const MAX_UNIT_DEPTH: usize = 64;
 
 pub(super) struct Total {
     pub bytes: u64,
+    pub unique: Option<u64>,
     pub files: u64,
     pub days: u64,
 }
@@ -21,7 +22,14 @@ pub(super) struct Walker<'a, 'sink> {
     ctx: &'a ExecutionContext<'sink>,
     protected: PathPrefixTrie,
     cap: usize,
-    deadline: Instant,
+    pub(super) deadline: Instant,
+    pub(super) remaining: usize,
+    pub(super) activity: Option<Box<dyn maint_core::pal::cache::FileActivity>>,
+    pub(super) check_links: bool,
+    pub(super) watch: Option<super::Watch>,
+    pub(super) watch_limit: usize,
+    pub(super) unit: Option<usize>,
+    pub(super) has_alias: bool,
     pub stop: Option<&'static str>,
     pub visited: usize,
     pub dirs: usize,
@@ -40,6 +48,13 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             protected,
             cap,
             deadline,
+            remaining: 0,
+            activity: None,
+            check_links: false,
+            watch: None,
+            watch_limit: 0,
+            unit: None,
+            has_alias: false,
             stop: None,
             visited: 0,
             dirs: 0,
@@ -93,6 +108,16 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         if !self.running() || !self.check_kind(dir, fs::Metadata::is_dir) {
             return None;
         }
+        if self.watch.is_some() && !self.charge(48) {
+            return None;
+        }
+        if self
+            .watch
+            .as_mut()
+            .is_some_and(|w| self.dirs >= self.watch_limit || !w.include(dir, self.unit))
+        {
+            self.watch = None;
+        }
         let stream = fs::read_dir(dir).ok().or_else(|| self.incomplete())?;
         self.dirs += 1;
         Some(stream)
@@ -136,6 +161,9 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 continue;
             }
             if ty.is_dir() {
+                if !self.charge_name(&name) {
+                    return None;
+                }
                 directories.push(name);
             } else if verify
                 && ty.is_file()
@@ -165,6 +193,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         }
         let mut total = Total {
             bytes: 0,
+            unique: self.check_links.then_some(0),
             files: 0,
             days: u64::MAX,
         };
@@ -178,6 +207,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         if !root_meta.is_dir() {
             return self.incomplete();
         }
+        let mut links = super::precision::SharedLinks::default();
         self.sample(&root_meta, now, rule, &mut total)?;
         let mut evidence = 0;
         // Keep one iterator per depth instead of one owned path per pending file.
@@ -215,6 +245,11 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 {
                     evidence += 1;
                 }
+                if self.check_links {
+                    self.account(&entry.path(), &meta, &mut links, &mut total)?;
+                } else {
+                    self.check_watch_alias(&entry, &meta);
+                }
                 total.bytes = total
                     .bytes
                     .checked_add(meta.len())
@@ -228,7 +263,11 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             self.skipped.missing_evidence += 1;
             return None;
         }
-        if total.bytes == 0 || total.bytes < rule.min_bytes {
+        if links.values().any(|(_, remaining)| *remaining != 0) {
+            self.skipped.shared += 1;
+            return None;
+        }
+        if total.bytes == 0 || total.unique.unwrap_or(total.bytes) < rule.min_bytes {
             self.skipped.below_minimum += 1;
             return None;
         }

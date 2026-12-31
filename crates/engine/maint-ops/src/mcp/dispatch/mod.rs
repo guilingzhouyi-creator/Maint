@@ -7,6 +7,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::path::Path;
 
+mod cache;
 mod control_plane;
 mod inspect;
 mod inspect_exec;

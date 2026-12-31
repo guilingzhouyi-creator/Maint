@@ -1,5 +1,8 @@
 //! Read-only evidence from configured project roots. No command execution,
 //! cleanup registration, content reads or implicit host discovery.
+mod precision;
+mod refresh;
+pub use refresh::refresh_units;
 mod walk;
 use maint_core::{
     ExecutionContext, FastHashMap, PathPrefixTrie, Policy,
@@ -9,7 +12,8 @@ use maint_core::{
     },
     error::{MaintError, Result},
 };
-use serde::Serialize;
+mod report;
+pub use report::{Candidate, Report, Skipped};
 use std::{
     cmp::Reverse,
     collections::BinaryHeap,
@@ -18,51 +22,10 @@ use std::{
 };
 use walk::Walker;
 
-#[derive(Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Skipped {
-    pub missing_evidence: usize,
-    pub guarded: usize,
-    pub recent: usize,
-    pub below_minimum: usize,
-    pub incomplete: usize,
-    pub excluded: usize,
-    pub links: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Report {
-    pub read_only: bool,
-    pub root_index: usize,
-    pub complete: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stopped_by: Option<&'static str>,
-    pub entries_visited: usize,
-    pub directories_read: usize,
-    pub matched_projects: usize,
-    pub eligible_count: usize,
-    pub truncated: bool,
-    pub elapsed_micros: u64,
-    pub skipped: Skipped,
-    pub items: Vec<Candidate>,
-}
-
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
-pub struct Candidate {
-    pub logical_bytes: u64,
-    pub idle_days: u64,
-    pub path: String,
-    pub rule_id: String,
-    pub marker: String,
-    pub evidence_files: Vec<String>,
-    pub files: u64,
-}
-
 #[derive(Default)]
 struct Signals {
     markers: u64,
+    dependencies: u64,
 }
 struct Plan<'a> {
     signals: FastHashMap<&'a str, Signals>,
@@ -79,6 +42,9 @@ impl<'a> Plan<'a> {
         for (i, r) in cfg.rules.iter().enumerate() {
             for name in &r.markers {
                 plan.signals.entry(name).or_default().markers |= 1 << i;
+            }
+            for name in &r.dependency_files {
+                plan.signals.entry(name).or_default().dependencies |= 1 << i;
             }
             for name in &r.protect_if_present {
                 *plan.guards.entry(name.to_ascii_lowercase()).or_default() |= 1 << i;
@@ -99,7 +65,10 @@ struct Scan<'a, 'sink> {
     top: BinaryHeap<Reverse<Candidate>>,
     matched: usize,
     eligible: usize,
+    ordinal: usize,
 }
+
+pub type Watch = Box<dyn maint_core::pal::cache::DirectoryWatch>;
 
 fn invalid(msg: &str) -> MaintError {
     MaintError::InvalidConfig(msg.to_owned())
@@ -112,6 +81,20 @@ pub fn inspect(
     limit: usize,
     ctx: &ExecutionContext<'_>,
 ) -> Result<Report> {
+    if limit > MAX_CACHE_ROWS {
+        return Err(invalid("invalid project_caches limit"));
+    }
+    observe(policy, root_index, limit, ctx, false).map(|(report, _)| report)
+}
+
+/// A watch is usable only for a complete scan without intervening changes.
+pub fn observe(
+    policy: &Policy,
+    root_index: usize,
+    limit: usize,
+    ctx: &ExecutionContext<'_>,
+    watch: bool,
+) -> Result<(Report, Option<Watch>)> {
     let start = Instant::now();
     ctx.check_cancelled("project_caches")?;
     let cfg = policy
@@ -119,9 +102,72 @@ pub fn inspect(
         .as_ref()
         .ok_or_else(|| invalid("project_cache_probe is not configured"))?;
     cfg.validate()?;
-    if !(1..=MAX_CACHE_ROWS).contains(&limit) {
+    if !(1..=cfg.snapshot_rows.max(MAX_CACHE_ROWS)).contains(&limit) {
         return Err(invalid("invalid project_caches limit"));
     }
+    let (root, mut walker) = prepare(policy, root_index, cfg, ctx, start)?;
+    walker.configure(&root, cfg, watch);
+    let mut scan = Scan {
+        cfg,
+        root: &root,
+        plan: Plan::compile(cfg),
+        walker,
+        now: SystemTime::now(),
+        limit,
+        top: BinaryHeap::new(),
+        matched: 0,
+        eligible: 0,
+        ordinal: 0,
+    };
+    scan.discover(&root, 0);
+    ctx.check_cancelled("project_caches")?;
+    let Scan {
+        mut walker,
+        top,
+        matched,
+        eligible,
+        ..
+    } = scan;
+    let watch = walker.finish_watch();
+    let report = Report {
+        read_only: true,
+        root_index,
+        complete: walker.stop.is_none() && walker.skipped.incomplete == 0,
+        stopped_by: walker.stop,
+        entries_visited: walker.visited,
+        directories_read: walker.dirs,
+        matched_projects: matched,
+        eligible_count: eligible,
+        truncated: eligible > limit,
+        elapsed_micros: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        budget_bytes: cfg.memory_budget_kib * 1024 - walker.remaining,
+        skipped: walker.skipped,
+        items: top.into_sorted_vec().into_iter().map(|v| v.0).collect(),
+    };
+    Ok((report, watch))
+}
+
+/// Revalidate the root even when a snapshot is retained in memory.
+pub fn validated_root(
+    policy: &Policy,
+    index: usize,
+    ctx: &ExecutionContext<'_>,
+) -> Result<PathBuf> {
+    let cfg = policy
+        .project_cache_probe
+        .as_ref()
+        .ok_or_else(|| invalid("project_cache_probe is not configured"))?;
+    cfg.validate()?;
+    prepare(policy, index, cfg, ctx, Instant::now()).map(|(root, _)| root)
+}
+
+fn prepare<'a, 'sink>(
+    policy: &Policy,
+    root_index: usize,
+    cfg: &ProjectCacheProbe,
+    ctx: &'a ExecutionContext<'sink>,
+    start: Instant,
+) -> Result<(PathBuf, Walker<'a, 'sink>)> {
     let raw = policy
         .code_roots
         .get(root_index)
@@ -150,46 +196,14 @@ pub fn inspect(
     if !walker.root_allowed(&root) {
         return Err(invalid("project root is protected, linked or unavailable"));
     }
-    let mut scan = Scan {
-        cfg,
-        root: &root,
-        plan: Plan::compile(cfg),
-        walker,
-        now: SystemTime::now(),
-        limit,
-        top: BinaryHeap::new(),
-        matched: 0,
-        eligible: 0,
-    };
-    scan.discover(&root, 0);
-    ctx.check_cancelled("project_caches")?;
-    let Scan {
-        walker,
-        top,
-        matched,
-        eligible,
-        ..
-    } = scan;
-    Ok(Report {
-        read_only: true,
-        root_index,
-        complete: walker.stop.is_none() && walker.skipped.incomplete == 0,
-        stopped_by: walker.stop,
-        entries_visited: walker.visited,
-        directories_read: walker.dirs,
-        matched_projects: matched,
-        eligible_count: eligible,
-        truncated: eligible > limit,
-        elapsed_micros: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
-        skipped: walker.skipped,
-        items: top.into_sorted_vec().into_iter().map(|v| v.0).collect(),
-    })
+    Ok((root, walker))
 }
 
 impl Scan<'_, '_> {
     fn discover(&mut self, dir: &Path, depth: usize) {
         let mut found = 0u64;
         let mut guarded = 0u64;
+        let mut dependencies = [0u8; MAX_RULES];
         let mut markers = [None; MAX_RULES];
         let mut dirs = Vec::new();
         let Some(stream) = self.walker.open(dir) else {
@@ -235,12 +249,39 @@ impl Scan<'_, '_> {
                     self.walker.skipped.excluded += 1;
                     continue;
                 }
+                if !self.walker.charge_name(name) {
+                    return;
+                }
                 dirs.push(name.to_owned());
             } else if kind.is_file()
                 && let Some(sig) = signal
-                && sig.markers != 0
                 && self.walker.regular(&entry.path())
             {
+                let mut required = sig.dependencies;
+                if required != 0 {
+                    let Ok(meta) = entry.metadata() else {
+                        self.walker.skipped.incomplete += 1;
+                        return;
+                    };
+                    let Ok(modified) = meta.modified() else {
+                        self.walker.skipped.incomplete += 1;
+                        return;
+                    };
+                    self.walker.check_watch_alias(&entry, &meta);
+                    let days = self
+                        .now
+                        .duration_since(modified)
+                        .unwrap_or_default()
+                        .as_secs()
+                        / walk::SECONDS_PER_DAY;
+                    while required != 0 {
+                        let i = required.trailing_zeros() as usize;
+                        if days >= u64::from(self.cfg.rules[i].idle_days) {
+                            dependencies[i] += 1;
+                        }
+                        required &= required - 1;
+                    }
+                }
                 let mut mask = sig.markers;
                 while mask != 0 {
                     let i = mask.trailing_zeros() as usize;
@@ -270,6 +311,10 @@ impl Scan<'_, '_> {
                     self.walker.skipped.missing_evidence += 1;
                     continue;
                 };
+                if usize::from(dependencies[id]) != self.cfg.rules[id].dependency_files.len() {
+                    self.walker.skipped.dependency += 1;
+                    continue;
+                }
                 self.artifact(&path, &self.cfg.rules[id], marker);
             } else if depth < self.cfg.max_depth {
                 self.discover(&path, depth + 1);
@@ -309,7 +354,12 @@ impl Scan<'_, '_> {
         }
     }
     fn measure(&mut self, path: &Path, rule: &CacheRule, marker: &str, verify: bool) {
-        let Some(total) = self.walker.measure(path, rule, self.now, verify) else {
+        let unit = self.ordinal;
+        self.ordinal += 1;
+        self.walker.unit = Some(unit);
+        let measured = self.walker.measure(path, rule, self.now, verify);
+        self.walker.unit = None;
+        let Some(total) = measured else {
             return;
         };
         let Ok(rel) = path.strip_prefix(self.root) else {
@@ -333,6 +383,8 @@ impl Scan<'_, '_> {
             return;
         }
         let candidate = Candidate {
+            unit,
+            unique_bytes: total.unique,
             path: rel.replace(std::path::MAIN_SEPARATOR, "/"),
             logical_bytes: total.bytes,
             files: total.files,
@@ -341,6 +393,9 @@ impl Scan<'_, '_> {
             marker: marker.to_owned(),
             evidence_files: rule.evidence_files.clone(),
         };
+        if !self.walker.charge(candidate.charge_bytes()) {
+            return;
+        }
         self.top.push(Reverse(candidate));
         if self.top.len() > self.limit {
             self.top.pop();

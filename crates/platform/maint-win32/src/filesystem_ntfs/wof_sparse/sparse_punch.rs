@@ -300,6 +300,17 @@ pub fn trim_file_allocated_ranges(file: &std::fs::File, ranges: &[(u64, u64)]) -
 /// Query NTFS `(dwVolumeSerialNumber, FileIndex)` via `GetFileInformationByHandle` for O(1) hardlink equivalence.
 #[must_use]
 pub(crate) fn query_file_identity(path: &Path) -> Option<(u32, u64)> {
+    file_info(path, 0).map(|info| (info.key.volume as u32, info.key.index))
+}
+
+pub(crate) fn query_cache_links(path: &Path) -> Option<maint_core::pal::cache::FileLinks> {
+    file_info(
+        path,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+}
+
+fn file_info(path: &Path, flags: u32) -> Option<maint_core::pal::cache::FileLinks> {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
@@ -312,7 +323,7 @@ pub(crate) fn query_file_identity(path: &Path) -> Option<(u32, u64)> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            flags,
             std::ptr::null_mut(),
         )
     };
@@ -325,7 +336,13 @@ pub(crate) fn query_file_identity(path: &Path) -> Option<(u32, u64)> {
     let ok = unsafe { GetFileInformationByHandle(h, &mut info) != 0 };
     if ok {
         let fid = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
-        Some((info.dwVolumeSerialNumber, fid))
+        Some(maint_core::pal::cache::FileLinks {
+            key: maint_core::pal::cache::FileKey {
+                volume: u64::from(info.dwVolumeSerialNumber),
+                index: fid,
+            },
+            count: u64::from(info.nNumberOfLinks),
+        })
     } else {
         None
     }

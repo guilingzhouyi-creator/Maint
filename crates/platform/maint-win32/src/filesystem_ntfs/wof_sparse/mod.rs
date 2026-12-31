@@ -8,8 +8,8 @@ pub use extents::{
     align_up_cluster, files_share_same_extents, query_file_allocated_ranges,
     query_file_extents_lcns, query_file_first_lcn, query_volume_cluster_bytes,
 };
-pub(crate) use sparse_punch::query_file_identity;
 pub use sparse_punch::{punch_zero_ranges_sparse, trim_file_allocated_ranges};
+pub(crate) use sparse_punch::{query_cache_links, query_file_identity};
 pub(super) use unbuffered_io::get_physical_file_size_wide;
 pub use unbuffered_io::{
     UnbufferedSequentialReader, get_physical_file_size, is_ntfs_or_wof_compressed,

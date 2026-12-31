@@ -17,6 +17,13 @@ pub struct ProjectCacheProbe {
     pub max_depth: usize,
     pub max_entries: usize,
     pub timeout_ms: u64,
+    /// Zero disables event-backed reuse. Snapshots for paging are separate.
+    pub watch_ttl_ms: u64,
+    pub snapshot_rows: usize,
+    pub max_watch_dirs: usize,
+    pub memory_budget_kib: usize,
+    pub check_links: bool,
+    pub check_active: bool,
 }
 impl Default for ProjectCacheProbe {
     fn default() -> Self {
@@ -26,6 +33,12 @@ impl Default for ProjectCacheProbe {
             max_depth: 8,
             max_entries: 50_000,
             timeout_ms: 2_000,
+            watch_ttl_ms: 0,
+            snapshot_rows: 2048,
+            max_watch_dirs: 2048,
+            memory_budget_kib: 4096,
+            check_links: false,
+            check_active: false,
         }
     }
 }
@@ -48,6 +61,9 @@ pub struct CacheRule {
     pub min_bytes: u64,
     #[serde(default)]
     pub protect_if_present: Vec<String>,
+    /// Required project files. Recently modified inputs defer the entire artifact.
+    #[serde(default)]
+    pub dependency_files: Vec<String>,
 }
 
 fn leaf(s: &str) -> bool {
@@ -71,6 +87,10 @@ impl ProjectCacheProbe {
             || self.max_depth > 32
             || !(1..=500_000).contains(&self.max_entries)
             || !(1..=30_000).contains(&self.timeout_ms)
+            || !(1..=4096).contains(&self.snapshot_rows)
+            || self.watch_ttl_ms > 30_000
+            || !(1..=4096).contains(&self.max_watch_dirs)
+            || !(64..=16384).contains(&self.memory_budget_kib)
             || !names(&self.exclude_dirs, 64)
         {
             return Err(MaintError::InvalidConfig(
@@ -91,6 +111,7 @@ impl ProjectCacheProbe {
                 || !names(&rule.markers, MAX_NAMES)
                 || rule.evidence_files.is_empty()
                 || !names(&rule.evidence_files, MAX_NAMES)
+                || !names(&rule.dependency_files, MAX_NAMES)
                 || !names(&rule.protect_if_present, MAX_NAMES)
                 || !(1..=36500).contains(&rule.idle_days)
                 || rule
