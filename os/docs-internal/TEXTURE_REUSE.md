@@ -1,5 +1,7 @@
 # 纹理折叠、编码与驻留决策
 
+新提交按[渲染管线](RENDER_COMPONENT_PIPELINE.md)核 A8 固定容量、分进程实例、图集碎片和局部上传。压缩块的读取与解压另遵守[有界数据访问](NATIVE_DATA_PLANE.md)。
+
 输入是[技术美术](TECHNICAL_ART_PIPELINE.md)批准的母版，输出受[资产池](VISUAL_ASSET_POOL.md)租约和[损伤与命中](DAMAGE_AND_HIT_TESTING.md)约束。先消掉不必要的绘制，再比较表示。以下为选型和宿主实验，未给镜像增加解码器、格式或设备要求。
 
 ## 1. 先证明能共用什么
