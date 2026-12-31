@@ -1,9 +1,8 @@
 //! Shard 2 Kani symbolic proofs: host `maint-governance-core` gates & URI boundary proofs.
 
 use maint_governance_core::{
-    AccessTier, ApprovalFlags, BlastRadiusBudget, IdempotencyLedger, IdempotencyLookupRef,
-    KernelConsumedReceipt, check_dry_run_plan_gate, check_mutation_approval_gate,
-    uri_within_prefix,
+    AccessTier, ApprovalFlags, BlastRadiusBudget, PolicyEffect, check_dry_run_plan_gate,
+    check_mutation_approval_gate, check_precondition_etag_hash_matches, uri_within_prefix,
 };
 
 #[kani::proof]
@@ -123,42 +122,36 @@ fn kani_blast_radius_budget_subsumption_preorder() {
 }
 
 #[kani::proof]
-#[kani::unwind(16)]
-fn kani_idempotency_ledger_quota_bounds() {
-    let max_entries: usize = kani::any();
-    let max_per_session: usize = kani::any();
-    kani::assume((1..=3).contains(&max_entries));
-    kani::assume((1..=max_entries).contains(&max_per_session));
+#[kani::unwind(8)]
+fn kani_kleene_forbid_overrides_and_etag_hash_laws() {
+    let to_effect = |b: u8| match b {
+        0 => PolicyEffect::Allow,
+        1 => PolicyEffect::Deny,
+        _ => PolicyEffect::Indeterminate,
+    };
+    let a_b: u8 = kani::any();
+    let b_b: u8 = kani::any();
+    let c_b: u8 = kani::any();
+    kani::assume(a_b <= 2 && b_b <= 2 && c_b <= 2);
+    let a = to_effect(a_b);
+    let b = to_effect(b_b);
+    let c = to_effect(c_b);
 
-    let mut ledger = IdempotencyLedger::with_quotas(max_entries, max_per_session);
-    let keys = ["k1", "k2", "k3", "k4"];
-    let sessions = ["s1", "s2"];
-    let mut step = 0usize;
-    while step < 4 {
-        let s_idx: usize = kani::any();
-        kani::assume(s_idx < 2);
-        let receipt = KernelConsumedReceipt {
-            decision_id: String::from("d"),
-            op_id: String::from("o"),
-            action_name: String::from("a"),
-            principal_id: String::from(sessions[s_idx]),
-            consumed_epoch_secs: step as i64,
-        };
-        let _ = ledger.record_for_session(
-            sessions[s_idx],
-            String::from(keys[step]),
-            String::from("h1"),
-            receipt,
-        );
-        assert!(ledger.len() <= max_entries);
-        step += 1;
-    }
-    assert!(matches!(
-        ledger.lookup_ref("k4", "h1"),
-        IdempotencyLookupRef::Replay(_)
-    ));
-    assert!(matches!(
-        ledger.lookup_ref("k4", "h2"),
-        IdempotencyLookupRef::Conflict { .. }
-    ));
+    // Commutativity, associativity, and Deny-absorbs-all law.
+    assert!(a.combine_forbid_overrides(b) == b.combine_forbid_overrides(a));
+    assert!(
+        a.combine_forbid_overrides(b).combine_forbid_overrides(c)
+            == a.combine_forbid_overrides(b.combine_forbid_overrides(c))
+    );
+    assert!(a.combine_forbid_overrides(PolicyEffect::Deny) == PolicyEffect::Deny);
+    assert!(
+        a.combine_forbid_overrides(b).is_explicit_allow()
+            == (a == PolicyEffect::Allow && b == PolicyEffect::Allow)
+    );
+
+    // CAS ETag hash law: non-zero expected hash requires exact match.
+    let expected: u64 = kani::any();
+    let actual: u64 = kani::any();
+    let ok = check_precondition_etag_hash_matches(expected, actual);
+    assert!(ok == (expected == 0 || expected == actual));
 }
