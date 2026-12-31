@@ -156,7 +156,7 @@ pub(crate) fn dynamic_inspect_targets(ctx: &McpExposureContext) -> Vec<&'static 
         "storage_reclaim",
     ];
     if ctx.profile != McpExposureProfile::Core {
-        targets.push("project_caches");
+        targets.extend(["project_caches", "git_repositories"]);
     }
     if ctx.proxy_configured {
         targets.push("net");

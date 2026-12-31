@@ -7,25 +7,23 @@ use maint_core::FastHashSet;
 use maint_core::config::catalog::{
     ACTION_KIND_GIT_MAINTAIN, ACTION_KIND_NONE, ACTION_KIND_REMOVE_PATHS_SIDECAR,
 };
-use maint_core::config::{Policy, expand_env_vars, normalize_win_path, policy::GitGcCfg};
+use maint_core::config::{Policy, expand_env_vars, normalize_win_path};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, list_top_level_entries_win32};
 use maint_win32::git_probe::{
-    WorktreeMergeState, current_windows_filetime, filetime_age_hours, path_last_write_ft,
-    read_repo_ref_oid, verify_worktree_merged_and_clean,
+    WorktreeMergeState, current_windows_filetime, filetime_age_hours, maintenance_base,
+    maintenance_binding, path_last_write_ft, read_repo_ref_oid, verify_worktree_merged_and_clean,
 };
 use maint_win32::os_env::metadata_is_reparse_or_symlink;
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 
-const DEFAULT_BASE_REFS: &[&str] = &["refs/remotes/origin/main", "refs/heads/main"];
-
-/// Two-stage probe for clean linked worktrees already merged into `main` and idle beyond threshold.
+/// Two-stage probe for clean linked worktrees already merged into the verified base and idle beyond threshold.
 /// Always emits `safe_auto: false` so removing a live worktree requires explicit `--approve`.
 pub(super) fn collect_merged_stale_worktrees(
     ctx: &GitProbeRepoCtx<'_>,
-    git_cfg: &GitGcCfg,
+    policy: &Policy,
     now_ft: u64,
     out: &mut GitAutoGcScan,
     alloc_id: &mut impl FnMut() -> String,
@@ -40,13 +38,16 @@ pub(super) fn collect_merged_stale_worktrees(
     if locked_by_git || is_protected {
         return;
     }
+    let git_cfg = &policy.autogc.git_gc;
     let min_idle_h = git_cfg.resolved_stale_worktree_idle_hours();
     let min_report_bytes = git_cfg.resolved_stale_worktree_min_report_bytes();
-    let base_oids: Vec<String> = DEFAULT_BASE_REFS
-        .iter()
-        .filter_map(|r| read_repo_ref_oid(&st.git_dir, r))
-        .collect();
-
+    if st.worktrees.is_empty() {
+        return;
+    }
+    let Some(base) = maintenance_base(&st.repo_root, policy) else {
+        return;
+    };
+    let base_oid = read_repo_ref_oid(&st.git_dir, &base);
     for wt in &st.worktrees {
         if !wt.target_alive || wt.locked || wt.unsafe_target {
             continue;
@@ -65,12 +66,13 @@ pub(super) fn collect_merged_stale_worktrees(
         if bytes < min_report_bytes {
             continue;
         }
-        let fast_tip_match = wt
-            .head_oid
-            .as_deref()
-            .is_some_and(|h| base_oids.iter().any(|b| b.eq_ignore_ascii_case(h)));
-        let merge_state =
-            verify_worktree_merged_and_clean(&st.repo_root, wt_root, DEFAULT_BASE_REFS);
+        let Some((branch, oid)) =
+            maintenance_binding(&st.repo_root, wt_root, &wt.name, &base, policy)
+        else {
+            continue;
+        };
+        let fast_tip_match = base_oid.as_ref() == Some(&oid);
+        let merge_state = verify_worktree_merged_and_clean(&st.repo_root, wt_root, &[&base]);
         let WorktreeMergeState::CleanMerged { base_ref } = merge_state else {
             continue;
         };
@@ -106,6 +108,7 @@ pub(super) fn collect_merged_stale_worktrees(
                 "worktreeRoot": wt_root.display().to_string(),
                 "worktreeName": wt.name,
                 "baseRef": base_ref,
+                "headOid":oid,"branch":branch,
                 "idleHours": round_n(idle_h, 1),
                 "protectedBy": prot_by,
             }),

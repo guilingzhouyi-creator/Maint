@@ -28,6 +28,8 @@ pub(super) fn extend(tool: &mut Value) {
 pub struct Request<'a> {
     pub roots: Vec<usize>,
     pub batch: bool,
+    pub chunk_size: Option<usize>,
+    pub include_caches: bool,
     pub limit: usize,
     pub columnar: bool,
     pub reuse: bool,
@@ -49,16 +51,16 @@ fn index(v: &Value) -> Result<usize, String> {
 }
 
 pub(super) fn validate(action: &str, args: &Value) -> Result<(), String> {
-    if args["target"] == "project_caches" {
+    if args["target"] == "project_caches" || args["target"] == "git_repositories" {
         if action != "inspect" {
-            return Err("project_caches requires inspect".into());
+            return Err("inventory requires inspect".into());
         }
         parse(args)?;
     } else if schema()["properties"]
         .as_object()
         .is_some_and(|props| props.keys().any(|k| args.get(k).is_some()))
     {
-        return Err("cache options require project_caches".into());
+        return Err("inventory options require project_caches or git_repositories".into());
     }
     Ok(())
 }
@@ -66,16 +68,29 @@ pub(super) fn validate(action: &str, args: &Value) -> Result<(), String> {
 pub fn parse(args: &Value) -> Result<Request<'_>, String> {
     let props = &schema()["properties"];
     let obj = args.as_object().ok_or("expected cache arguments")?;
+    let git = args["target"] == "git_repositories";
     if args["action"] != "inspect"
-        || args["target"] != "project_caches"
+        || (!git && args["target"] != "project_caches")
         || obj
             .keys()
             .any(|k| !matches!(k.as_str(), "action" | "target" | "limit") && props.get(k).is_none())
     {
-        return Err("unexpected project_caches argument".into());
+        return Err("unexpected inventory argument".into());
     }
     let has = |name: &str| obj.contains_key(name);
     let batch = has("rootIndices");
+    if git && (batch || has("cacheMode") || has("afterSnapshot")) || !git && has("includeCaches") {
+        return Err("option not supported by inventory target".into());
+    }
+    let include_caches = args
+        .get("includeCaches")
+        .map(|s| s.as_bool().ok_or("includeCaches must be boolean"))
+        .transpose()?
+        .unwrap_or_default();
+    let chunk_size = args.get("chunkSize").map(index).transpose()?;
+    if chunk_size.is_some_and(|n| !(1..=64).contains(&n)) {
+        return Err("chunkSize must be 1..64".into());
+    }
     let roots = if batch {
         let list = args["rootIndices"]
             .as_array()
@@ -156,7 +171,12 @@ pub fn parse(args: &Value) -> Result<Request<'_>, String> {
     }
     let extended =
         batch || has("cacheMode") || has("columnar") || after.is_some() || cursor.is_some();
+    if git && after.is_some() {
+        return Err("unexpected delta in Git cursor".into());
+    }
     Ok(Request {
+        chunk_size,
+        include_caches,
         roots,
         batch,
         limit,

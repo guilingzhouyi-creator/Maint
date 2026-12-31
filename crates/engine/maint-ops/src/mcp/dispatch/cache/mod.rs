@@ -1,5 +1,7 @@
 //! Scope validation and streaming live in the MCP facade. Filesystem evidence
 //! belongs to maint-observe; this module cannot issue mutation requests.
+mod blocks;
+mod git;
 mod page;
 mod store;
 use super::{DispatchErr, McpExposureContext};
@@ -76,10 +78,17 @@ pub(super) fn run(
     if req.roots.iter().any(|&i| i >= policy.code_roots.len()) {
         return Err(invalid("select configured code_roots indices"));
     }
+    if args["target"] == "git_repositories" {
+        return git::run(&req, &config, exec);
+    }
     if !req.extended {
         let report = inspect(policy, req.roots[0], req.limit, exec)?;
         let page = maint_core::to_json_value(report)?;
-        stream(exec, &page)?;
+        if let Some(size) = req.chunk_size {
+            blocks::emit(exec, &page, size)?;
+        } else {
+            stream(exec, &page)?;
+        }
         return Ok(page);
     }
     let cfg = policy
@@ -94,6 +103,7 @@ pub(super) fn run(
             output: output.into(),
             access: *access,
             policy: Arc::clone(&config.fingerprints.core),
+            budget: policy.resource_gc,
             root,
             index,
         });
@@ -122,7 +132,11 @@ pub(super) fn run(
             )
         };
         let page = page::render(&req, &current, previous.as_deref(), source, start)?;
-        stream(exec, &page)?;
+        if let Some(size) = req.chunk_size {
+            blocks::emit(exec, &page, size)?;
+        } else {
+            stream(exec, &page)?;
+        }
         if !req.batch {
             return Ok(page);
         }

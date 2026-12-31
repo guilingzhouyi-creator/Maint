@@ -1,5 +1,7 @@
 {
   "properties": {
+    "includeCaches": {"type":"boolean","description":"Attach bounded cache totals to Git worktrees"},
+    "chunkSize": {"type":"integer","minimum":1,"maximum":64,"description":"Send row blocks through progress or task replay"},
     "rootIndex": {"type":"integer","minimum":0,"default":0,"description":"Configured code_roots index"},
     "rootIndices": {"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"integer","minimum":0},"description":"Ordered root batch, per-root limit, supports tasks"},
     "cacheMode": {"enum":["fresh","reuse"],"description":"Return a snapshot. Reuse only with a valid policy watch."},
@@ -8,16 +10,19 @@
     "pageCursor": {"type":"string","pattern":"^[a-f0-9]{32}\\.[1-9][0-9]{0,3}(\\.[a-f0-9]{32})?$","description":"Opaque continuation. Repeat rootIndex and optionally limit or columnar."}
   },
   "condition": {
-    "if":{"required":["target"],"properties":{"target":{"const":"project_caches"}}},
+    "if":{"required":["target"],"properties":{"target":{"enum":["project_caches","git_repositories"]}}},
     "then":{
       "required":["action"],
       "properties":{"action":{"const":"inspect"}},
-      "propertyNames":{"enum":["action","target","rootIndex","rootIndices","limit","columnar","pageCursor","afterSnapshot","cacheMode"]},
+      "propertyNames":{"enum":["action","target","chunkSize","includeCaches","rootIndex","rootIndices","limit","columnar","pageCursor","afterSnapshot","cacheMode"]},
+      "if":{"properties":{"target":{"const":"git_repositories"}}},
+      "then":{"not":{"anyOf":[{"required":["afterSnapshot"]},{"required":["cacheMode"]},{"required":["rootIndices"]}]},"properties":{"pageCursor":{"pattern":"^[a-f0-9]{32}[.][1-9][0-9]{0,3}$"}}},
+      "else":{"not":{"required":["includeCaches"]}},
       "dependentSchemas":{
         "rootIndices":{"not":{"anyOf":[{"required":["rootIndex"]},{"required":["afterSnapshot"]},{"required":["pageCursor"]}]}},
         "pageCursor":{"not":{"anyOf":[{"required":["afterSnapshot"]},{"required":["cacheMode"]}]}}
       }
     },
-    "else":{"not":{"anyOf":[{"required":["rootIndex"]},{"required":["rootIndices"]},{"required":["cacheMode"]},{"required":["columnar"]},{"required":["pageCursor"]},{"required":["afterSnapshot"]}]}}
+    "else":{"not":{"anyOf":[{"required":["chunkSize"]},{"required":["includeCaches"]},{"required":["rootIndex"]},{"required":["rootIndices"]},{"required":["cacheMode"]},{"required":["columnar"]},{"required":["pageCursor"]},{"required":["afterSnapshot"]}]}}
   }
 }

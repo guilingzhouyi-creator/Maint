@@ -63,13 +63,20 @@ pub(super) fn evaluate_volume_burn_and_autogc_trigger(
         }
     };
     let c_burn_gb_day = c_free.and_then(|cf| update_vol_ema(state, &sys_drv_key, cf));
+    let mut projected_data = false;
     for wd in policy.autogc.resolved_watched_data_drives() {
         if let Some(vol) = fixed_vols.iter().find(|v| {
             v.drive
                 .trim_end_matches(['\\', '/'])
                 .eq_ignore_ascii_case(&wd)
-        }) {
-            let _ = update_vol_ema(state, &wd, vol.free_gb);
+        }) && let (Some(gc), Some(rate)) =
+            (policy.resource_gc, update_vol_ema(state, &wd, vol.free_gb))
+        {
+            projected_data |= gc.projects_low(
+                vol.free_gb,
+                policy.autogc.resolved_data_drive_yellow_gb(),
+                rate,
+            );
         }
     }
 
@@ -143,7 +150,9 @@ pub(super) fn evaluate_volume_burn_and_autogc_trigger(
         };
         let r_trig = r_below_yellow || r_burn_projected;
         let c_trig = c_free_val < c_healthy || c_burn_projected;
-        let data_trig = data_watermark != "GREEN";
+        // Forecast alone may only schedule the data-cache zone.
+        let forecast_only = projected_data && data_watermark == "GREEN" && !r_trig && !c_trig;
+        let data_trig = data_watermark != "GREEN" || forecast_only;
         let is_red_emergency =
             maint_observe::json_extract::evaluate_dev_watermark(r_free, r_size_opt, &policy.autogc)
                 == "RED"
@@ -163,8 +172,8 @@ pub(super) fn evaluate_volume_burn_and_autogc_trigger(
                 let mut ag_opts = AutoGcOpts::new(opts.main_dir);
                 ag_opts.out_dir_override = Some(out_dir);
                 ag_opts.auto_safe_tier1 = true;
-                ag_opts.include_git = policy.autogc.git_gc.enabled;
-                ag_opts.auto_compact_cold = !proactive_dev_only;
+                ag_opts.include_git = !data_only && policy.autogc.git_gc.enabled;
+                ag_opts.auto_compact_cold = !proactive_dev_only && !forecast_only;
                 ag_opts.interleaved = !r_below_yellow && !proactive_dev_only && !data_only;
                 if proactive_dev_only {
                     ag_opts.only_zones = vec![maint_observe::scan_zones::ScanZone::DevDrive];
@@ -188,14 +197,13 @@ pub(super) fn evaluate_volume_burn_and_autogc_trigger(
                         .arg(opts.main_dir)
                         .arg("--out")
                         .arg(out_dir)
-                        .arg("--approve")
                         .arg("autogc")
                         .arg("--auto-safe-tier1")
                         .arg("--quiet");
-                    if !proactive_dev_only {
+                    if !proactive_dev_only && !forecast_only {
                         cmd.arg("--auto-compact-cold");
                     }
-                    if policy.autogc.git_gc.enabled {
+                    if !data_only && policy.autogc.git_gc.enabled {
                         cmd.arg("--include-git");
                     }
                     if !r_below_yellow && !proactive_dev_only && !data_only {

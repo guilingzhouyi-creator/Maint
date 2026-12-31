@@ -168,28 +168,10 @@ fn prepare<'a, 'sink>(
     ctx: &'a ExecutionContext<'sink>,
     start: Instant,
 ) -> Result<(PathBuf, Walker<'a, 'sink>)> {
-    let raw = policy
-        .code_roots
-        .get(root_index)
-        .ok_or_else(|| invalid("rootIndex must select a configured code_roots entry"))?;
-    let root = PathBuf::from(expand_env_vars(raw.trim()));
-    if !root.is_absolute()
-        || root.parent().is_none()
-        || root.components().any(|c| matches!(c, Component::ParentDir))
-        || root.components().any(
-            |c| matches!(c,Component::Prefix(p) if !matches!(p.kind(),std::path::Prefix::Disk(_))),
-        )
-        || root.to_string_lossy().starts_with(r"\\")
-        || root.to_string_lossy().starts_with("//")
-        || maint_core::rules::is_shallow_system_root(&root)
-    {
-        return Err(invalid("project cache probe requires a local project root"));
-    }
-    let mut prefixes = policy.protected_prefixes.clone();
-    prefixes.extend_from_slice(&policy.autogc.gc_protected_roots);
+    let (root, protected) = code_root(policy, root_index)?;
     let walker = Walker::new(
         ctx,
-        PathPrefixTrie::compile(&prefixes),
+        protected,
         cfg.max_entries,
         start + Duration::from_millis(cfg.timeout_ms),
     );
@@ -401,4 +383,27 @@ impl Scan<'_, '_> {
             self.top.pop();
         }
     }
+}
+
+pub(crate) fn code_root(policy: &Policy, root_index: usize) -> Result<(PathBuf, PathPrefixTrie)> {
+    let raw = policy
+        .code_roots
+        .get(root_index)
+        .ok_or_else(|| invalid("rootIndex must select a configured code_roots entry"))?;
+    let root = PathBuf::from(expand_env_vars(raw.trim()));
+    if !root.is_absolute()
+        || root.parent().is_none()
+        || root.components().any(|c| matches!(c, Component::ParentDir))
+        || root.components().any(
+            |c| matches!(c,Component::Prefix(p) if !matches!(p.kind(),std::path::Prefix::Disk(_))),
+        )
+        || root.to_string_lossy().starts_with(r"\\")
+        || root.to_string_lossy().starts_with("//")
+        || maint_core::rules::is_shallow_system_root(&root)
+    {
+        return Err(invalid("project cache probe requires a local project root"));
+    }
+    let mut prefixes = policy.protected_prefixes.clone();
+    prefixes.extend_from_slice(&policy.autogc.gc_protected_roots);
+    Ok((root, PathPrefixTrie::compile(&prefixes)))
 }

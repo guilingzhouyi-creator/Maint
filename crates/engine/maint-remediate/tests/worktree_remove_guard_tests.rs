@@ -53,8 +53,21 @@ fn merged_stale_worktree_requires_approve_and_rejects_dirty_toctou() {
         return;
     }
     let _ = fs::write(repo.join("README.md"), "hello\n");
+    assert!(fs::write(repo.join("tracked.dat"), vec![61u8; 2 * 1024 * 1024]).is_ok());
     assert!(run_git(&repo, &["add", "."]));
     assert!(run_git(&repo, &["commit", "-m", "chore(repo): seed"]));
+    assert!(run_git(
+        &repo,
+        &["update-ref", "refs/remotes/test/main", "HEAD"]
+    ));
+    assert!(run_git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/test/HEAD",
+            "refs/remotes/test/main"
+        ]
+    ));
     let wt_str = wt_dir.to_string_lossy().into_owned();
     assert!(run_git(
         &repo,
@@ -94,6 +107,9 @@ fn merged_stale_worktree_requires_approve_and_rejects_dirty_toctou() {
     });
     if let Some(c) = wt_cand {
         assert!(!c.safe_auto);
+        assert_eq!(c.action_meta["branch"], "feat/done");
+        assert_eq!(c.action_meta["baseRef"], "refs/remotes/test/main");
+        assert!(c.action_meta["headOid"].is_string());
         let mut opts = AutoGcOpts::new(td.path());
         opts.dry_run = false;
         opts.auto_safe_tier1 = true;

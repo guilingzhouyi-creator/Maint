@@ -380,6 +380,42 @@ JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧�
 原生 Windows 或 Linux 上用 `python benches/support/project_cache.py <maint 可执行文件> --rounds 500` 验证复用。加 `--mode fresh` 测全扫。
 脚本生成临时目录并检查写入失效、排序和进程内存。首调包含进程初始化开销，未清空系统文件缓存。
 
+### Git 仓库与回收证据
+
+Standard 和 Full 可调用只读的 `maint_observe`。先将可信本地目录加入 `policy.code_roots`，在 `git_probe.root_indices` 中授权索引。
+`git_probe.executable` 必须是可信 Git 可执行文件的绝对路径，放在探测目录之外。只授权可信仓库。请求不能指定路径、Git 参数或批准清理。
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+  "params": {
+    "name": "maint_observe",
+    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "progressToken": "inventory"},
+    "arguments": {
+      "action": "inspect", "target": "git_repositories", "rootIndex": 0,
+      "columnar": true, "includeCaches": true, "chunkSize": 32, "limit": 100
+    }
+  }
+}
+```
+
+- 每个根目录向下查找带 `.git` 目录的首层普通仓库，关联其登记的工作树。跳过裸库、独立的链接工作树入口、目录链接和保护路径。可用 `exclude_dirs` 排除目录名。
+- `base_ref` 可指定完整的本地或远端跟踪分支，例如 `refs/heads/trunk`。省略时要求唯一的远端符号 HEAD。只读取本地证据，远端跟踪引用可能过期。
+- `repo` 是 `repositories` 数组下标。`primary` 表示主工作树。`kind` 可为 `trunk`、`branch`、`orphanHistory`、`unborn` 或 `detached`。
+- `relation` 为 `equal`、`merged`、`ahead`、`diverged`、`unrelated`、`unborn` 或 `unknown`。孤立历史表示与基准无共同祖先，无法推断创建命令。浅克隆证据不足时保持未知。
+- `review` 的 `branch`、`worktree` 只是复核建议。要求已合并或等同、具备远端证据，且提交和分支活动均已超过 `stale_days`（默认 30 天）。活动年龄依据引用日志和干净工作树目录、指针的修改时间。
+- `protected_branches` 传入本地分支短名。主工作树、锁定、有改动、有忽略文件或证据不足时为 `hold`。仓库级 `reviewRepack` 使用现有 Git GC 阈值。接口不会移除分支或工作树。
+- `includeCaches` 默认关闭。启用时须配置 `project_cache_probe`。按路径归入最近的工作树，优先使用去重字节。不能直接将 `cacheBytes` 计作可释放空间。
+- Git 默认限深 2、20,000 项、16 个仓库、1,024 个分支或工作树行、128 条命令、1,024 KiB 累计标准输出、5 秒。缓存探测另计预算。遇到不支持的配置或预算不足时检查 `complete`、`stoppedBy` 和 `cacheComplete`。
+- 每页 1 到 500 行，另有行字节预算。列式结果按 `columns` 解码。将 `nextCursor` 原样作为下页 `pageCursor`，保持根目录与缓存选项一致。每页重新探测，摘要变化时从首页重试。动态内存样本不参与摘要。
+- 带进度令牌的 stdio 调用在页面校验后通过 `notifications/progress` 的 `params._meta["maint.stream.v1"]` 发送 `meta`、`rows`、`summary`。块内 `offset` 从本页 0 开始。
+- 每块 1 到 64 行，Git 默认 32 行。`project_caches` 显式传入 `chunkSize` 也可分块。异步调用使用上文的六帧回放窗口。最终结果包含整页，只需整页的客户端可省略进度令牌。
+
+可选的 `resource_gc` 默认在可用物理内存不高于 10% 时回收旧快照。每个 Maint 主目录保留最新快照，累计估算预算默认为 16,384 KiB。超预算的单个快照不发放 ID。
+内存计数可用时随 `resources` 返回。Windows 用户守护进程在压力下最短间隔 90 秒收缩自身空闲池与工作集。不会终止其他进程或清空系统页缓存。
+Windows Governor 使用受监控数据卷的空间消耗移动平均值。默认日增至少 12 GiB 且预计 12 小时内触及黄色水位时，仅申请自动安全级缓存区回收。沿用自动执行开关、冷却期和负载保护。
+Windows 工作树移除仍需明确批准，并再次验证主干、工作树、分支与提交。无可靠基准时停止。可运行 `python benches/support/git_inventory.py <maint-binary>` 复测共享提交场景。
+
 ## 4. `22` 项规范治理约束与状态存储清单
 
 - **SSOT 双向同步**：`CONSTRAINT_SPECS`（`crates/engine/maint-observe/src/audit/rules.rs`）与 `GovernanceMatrix::default_baseline()`（支持 `catalog-overrides.local.json` 稀疏覆写）通过 `ssot_drift` 强制 1:1 同步，统一采用 `AccessTier`（`read_only`、`reversible_local`、`elevated_system`、`elevated_batch`）与 `Severity`（`info`、`low`、`medium`、`high`、`critical`）。

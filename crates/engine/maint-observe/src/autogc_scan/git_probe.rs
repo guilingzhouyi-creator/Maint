@@ -242,9 +242,9 @@ pub fn scan_git_repositories_for_autogc(
             alloc_id,
         );
 
-        // 2b. Clean linked worktrees already merged into main & idle beyond threshold (always requires --approve)
+        // 2b. Clean linked worktrees already merged into the verified base & idle beyond threshold (always requires --approve)
         if git_cfg.detect_merged_stale_worktrees {
-            collect_merged_stale_worktrees(&probe_ctx, git_cfg, now_ft, &mut out, alloc_id);
+            collect_merged_stale_worktrees(&probe_ctx, policy, now_ft, &mut out, alloc_id);
         }
 
         // 3. Stale interrupted tmp_pack_* / lfs/tmp files

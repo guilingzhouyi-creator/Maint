@@ -92,8 +92,14 @@ pub fn path_last_write_ft(path: &Path) -> u64 {
 /// Resolve a Git ref name (e.g. `refs/remotes/origin/main`) to its hex OID without spawning `git`.
 #[must_use]
 pub fn read_repo_ref_oid(git_dir: &Path, ref_name: &str) -> Option<String> {
+    read_ref_inner(git_dir, ref_name, 0)
+}
+fn read_ref_inner(git_dir: &Path, ref_name: &str, depth: u8) -> Option<String> {
     let trimmed = ref_name.trim();
-    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\0') {
+    if depth >= 5
+        || !trimmed.starts_with("refs/")
+        || !maint_core::config::policy::git_probe::valid_branch(trimmed)
+    {
         return None;
     }
     let rel = trimmed.replace('/', "\\");
@@ -110,7 +116,7 @@ pub fn read_repo_ref_oid(git_dir: &Path, ref_name: &str) -> Option<String> {
             if let Some(target) = line.strip_prefix("ref:").map(str::trim)
                 && target != trimmed
             {
-                return read_repo_ref_oid(git_dir, target);
+                return read_ref_inner(git_dir, target, depth + 1);
             }
         }
     }
@@ -641,6 +647,103 @@ pub fn has_active_cargo_process_for_path(target_path: &Path) -> bool {
     false
 }
 
+/// Re-evaluate the symbolic default before both planning and approving a removal.
+pub fn maintenance_base(repo: &Path, policy: &maint_core::Policy) -> Option<String> {
+    use maint_core::config::policy::git_probe::select_base;
+    if let Some(cfg) = &policy.git_probe {
+        cfg.validate(policy.code_roots.len()).ok()?;
+        if cfg.base_ref.is_some() {
+            return cfg.base_ref.clone();
+        }
+    }
+    let bins = crate::sys_info::find_path_executables(&["git"]);
+    let (ok, out) = crate::os_env::run_command_capture_in_cwd_bounded(
+        bins.get("git")?.first()?,
+        &["for-each-ref", "--format=%(symref)", "refs/remotes/*/HEAD"],
+        Some(repo),
+        None,
+        std::time::Duration::from_secs(5),
+    )?;
+    if !ok {
+        return None;
+    }
+    let text = std::str::from_utf8(&out).ok()?;
+    select_base(None, text.lines().filter(|line| !line.is_empty())).map(str::to_owned)
+}
+
+/// Require a live linked checkout, its original branch, and a direct HEAD binding.
+pub fn maintenance_binding(
+    repo: &Path,
+    tree: &Path,
+    name: &str,
+    base: &str,
+    policy: &maint_core::Policy,
+) -> Option<(String, String)> {
+    use maint_core::config::policy::git_probe::{trunk_name, valid_branch};
+    if !valid_branch(name)
+        || name.contains('/')
+        || tree == repo
+        || !tree.is_absolute()
+        || policy.is_protected_path(tree)
+    {
+        return None;
+    }
+    let git = repo.join(".git");
+    if [repo, tree, &git, &git.join("worktrees"), &tree.join(".git")]
+        .iter()
+        .any(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| metadata_is_reparse_or_symlink(&m))
+                .unwrap_or(true)
+        })
+    {
+        return None;
+    }
+    let entry = inspect_worktree_entry(&git, name);
+    if entry.locked
+        || entry.is_detached
+        || !entry.target_alive
+        || entry.unsafe_target
+        || entry.gitdir_target.as_deref() != Some(&tree.join(".git"))
+        || [
+            "index.lock",
+            "HEAD.lock",
+            "MERGE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+        ]
+        .iter()
+        .any(|f| entry.admin_dir.join(f).try_exists().unwrap_or(true))
+    {
+        return None;
+    }
+    let mut head = String::new();
+    fs::File::open(entry.admin_dir.join("HEAD"))
+        .ok()?
+        .take(512)
+        .read_to_string(&mut head)
+        .ok()?;
+    let branch = head.trim_end().strip_prefix("ref: refs/heads/")?;
+    if !valid_branch(branch)
+        || branch == trunk_name(base)?
+        || policy
+            .git_probe
+            .as_ref()
+            .is_some_and(|cfg| cfg.protected_branches.iter().any(|b| b == branch))
+    {
+        return None;
+    }
+    let oid = entry.head_oid?;
+    if read_repo_ref_oid(&git, &format!("refs/heads/{branch}"))? != oid {
+        return None;
+    }
+    Some((branch.to_owned(), oid))
+}
+
 /// Verify via bounded `git` calls whether `worktree_root` is clean (no modified/untracked files)
 /// and whether its `HEAD` is an ancestor of any ref in `base_refs`. Fail-closed (`Unknown`) on errors.
 #[must_use]
@@ -659,7 +762,19 @@ pub fn verify_worktree_merged_and_clean(
     let timeout = std::time::Duration::from_secs(5);
     let Some((ok_status, stdout)) = crate::os_env::run_command_capture_in_cwd_bounded(
         git_exe,
-        &["status", "--porcelain=v1", "-z"],
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
         Some(worktree_root),
         None,
         timeout,
@@ -671,6 +786,21 @@ pub fn verify_worktree_merged_and_clean(
     }
     if !stdout.is_empty() {
         return WorktreeMergeState::Dirty;
+    }
+    let Some((true, files)) = crate::os_env::run_command_capture_in_cwd_bounded(
+        git_exe,
+        &["ls-files", "-v", "-z"],
+        Some(worktree_root),
+        None,
+        timeout,
+    ) else {
+        return WorktreeMergeState::Unknown;
+    };
+    if files
+        .split(|b| *b == 0)
+        .any(|line| !line.is_empty() && !line.starts_with(b"H "))
+    {
+        return WorktreeMergeState::Unknown;
     }
     let Some((ok_head, head_bytes)) = crate::os_env::run_command_capture_in_cwd_bounded(
         git_exe,

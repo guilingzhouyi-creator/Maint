@@ -3,7 +3,8 @@
 #![cfg(windows)]
 
 use maint_win32::git_probe::{
-    WorktreeMergeState, read_repo_ref_oid, verify_worktree_merged_and_clean,
+    WorktreeMergeState, maintenance_base, maintenance_binding, read_repo_ref_oid,
+    verify_worktree_merged_and_clean,
 };
 use std::fs;
 use std::path::Path;
@@ -67,6 +68,9 @@ fn read_repo_ref_oid_handles_loose_symbolic_packed_and_rejects_traversal() {
         Some(oid_b)
     );
     assert!(read_repo_ref_oid(&git_dir, "../escape").is_none());
+    assert!(fs::write(git_dir.join("refs/heads/a"), "ref: refs/heads/b").is_ok());
+    assert!(fs::write(git_dir.join("refs/heads/b"), "ref: refs/heads/a").is_ok());
+    assert!(read_repo_ref_oid(&git_dir, "refs/heads/a").is_none());
 }
 
 #[test]
@@ -111,6 +115,57 @@ fn verify_worktree_merged_and_clean_distinguishes_merged_unmerged_and_dirty() {
             base_ref: "refs/heads/main".to_owned()
         }
     );
+
+    let policy = maint_core::Policy::default();
+    assert!(maintenance_base(&repo, &policy).is_none());
+    assert!(run_git(
+        &repo,
+        &["update-ref", "refs/remotes/upstream/main", "HEAD"]
+    ));
+    assert!(run_git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/upstream/HEAD",
+            "refs/remotes/upstream/main"
+        ]
+    ));
+    let base = "refs/remotes/upstream/main";
+    assert_eq!(maintenance_base(&repo, &policy).as_deref(), Some(base));
+    let binding = || maintenance_binding(&repo, &wt_merged, "wt-merged", base, &policy);
+    assert!(binding().is_some_and(|(branch, _)| branch == "feat/merged"));
+    assert!(
+        maintenance_binding(
+            &repo,
+            &wt_merged,
+            "wt-merged",
+            "refs/heads/feat/merged",
+            &policy
+        )
+        .is_none()
+    );
+    assert!(run_git(&repo, &["worktree", "lock", &wt_m_str]));
+    assert!(binding().is_none());
+    assert!(run_git(&repo, &["worktree", "unlock", &wt_m_str]));
+    assert!(fs::write(repo.join(".git/info/exclude"), "/ignored.txt\n").is_ok());
+    assert!(fs::write(wt_merged.join("ignored.txt"), "cache").is_ok());
+    assert_eq!(
+        verify_worktree_merged_and_clean(&repo, &wt_merged, &[base]),
+        WorktreeMergeState::Dirty
+    );
+    assert!(fs::remove_file(wt_merged.join("ignored.txt")).is_ok());
+    assert!(run_git(
+        &wt_merged,
+        &["update-index", "--assume-unchanged", "README.md"]
+    ));
+    assert_eq!(
+        verify_worktree_merged_and_clean(&repo, &wt_merged, &[base]),
+        WorktreeMergeState::Unknown
+    );
+    assert!(run_git(
+        &wt_merged,
+        &["update-index", "--no-assume-unchanged", "README.md"]
+    ));
 
     let _ = fs::write(wt_merged.join("dirty.txt"), "wip\n");
     assert_eq!(

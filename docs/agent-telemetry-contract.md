@@ -404,6 +404,49 @@ Replay retains six frames. Recover the page with `tasks/result` on `gap=true`. C
 Run `python benches/support/project_cache.py <maint-binary> --rounds 500` on native Windows or Linux. Add `--mode fresh` for full scans.
 The temporary fixture checks ordering, invalidation and process memory. The first call can include startup. The script leaves system filesystem caches intact.
 
+### Git repositories and reclaim evidence
+
+Standard and Full expose read-only inspection through `maint_observe`. List trusted local directories under `policy.code_roots` and authorize their indices in `git_probe.root_indices`.
+Set `git_probe.executable` to a trusted absolute Git executable outside the scanned root. Use only trusted repositories. Requests cannot set paths, command arguments or approval.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+  "params": {
+    "name": "maint_observe",
+    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "progressToken": "inventory"},
+    "arguments": {
+      "action": "inspect", "target": "git_repositories", "rootIndex": 0,
+      "columnar": true, "includeCaches": true, "chunkSize": 32, "limit": 100
+    }
+  }
+}
+```
+
+- Discovery stops at the first ordinary repository with a `.git` directory on each path. It reconciles linked worktrees through their primary repository. Bare repositories and directory links are skipped.
+- Use `exclude_dirs` for directory names and `protected_branches` for short local names. Set `base_ref` to a full branch ref such as `refs/heads/trunk` or rely on a single symbolic remote HEAD.
+  No fetch occurs. Remote tracking refs can be stale.
+- `repo` indexes `repositories`. The primary worktree flag is independent of `kind`, which is one of `trunk`, `branch`, `orphanHistory`, `unborn` and `detached`.
+- `relation` is `equal`, `merged`, `ahead`, `diverged`, `unrelated`, `unborn` or `unknown`. Orphan history means no common ancestor with the base. Creation method cannot be inferred.
+  Shallow histories with insufficient evidence remain unknown.
+- `review` suggests checking a `branch` or `worktree` only for merged or equal tips with publication evidence and stale tip and activity ages. `stale_days` defaults to 30.
+  Activity considers branch reflog modification time and, for clean checkouts, the directory and Git pointer. Primary, locked, dirty, ignored and uncertain rows stay on `hold`.
+  Repository `reviewRepack` uses existing Git GC thresholds. The API never removes a branch or worktree.
+- Optional `includeCaches` requires `project_cache_probe`. Totals attach to the nearest enclosing checkout and prefer unique bytes. `cacheBytes` cannot guarantee actual reclaimed space.
+- Defaults are depth 2, 20,000 entries, 16 repositories, 1,024 rows, 128 Git invocations, 1,024 KiB cumulative stdout and five seconds. Cache budgets are separate.
+  Check `complete`, `stoppedBy` and `cacheComplete` for partial results.
+- Pages allow 1–500 rows subject to a row byte budget. Decode compact rows with `columns`. Repeat the root and cache options with `pageCursor` from `nextCursor`. Each page rechecks evidence.
+  Restart after a stale cursor error. Memory samples have no effect on the digest.
+- With a stdio progress token, verified pages emit `meta`, `rows` and `summary` through `notifications/progress` in `params._meta["maint.stream.v1"]`. Row offsets start at zero per page.
+  `chunkSize` accepts 1–64 rows and defaults to 32 for Git. Set it explicitly to batch `project_caches`. Async tasks use the six-frame replay window above.
+  The final response includes the page. Omit the progress token when only the final page is needed.
+
+Opt into `resource_gc` to evict older snapshots at 10% available memory by default, keeping the newest per Maint home. The estimated per-home budget defaults to 16,384 KiB.
+Oversized snapshots receive no ID. When supported, `resources` includes physical memory counters. Under pressure the Windows user daemon trims its own idle pools and working set at most every 90 seconds by default.
+Windows Governor projects watched data volume growth from a moving average. At 12 GiB/day or more with a yellow threshold crossing forecast within 12 hours, only the safe cache zone is requested.
+Existing auto-trigger, cooldown and busy-workload gates apply. Windows worktree removal requires explicit approval and rechecks the base, checkout, branch and commit. Missing base evidence stops removal.
+Run `python benches/support/git_inventory.py <maint-binary>` for the shared-tip benchmark.
+
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 
 - **SSOT Parity**: `CONSTRAINT_SPECS` (`crates/engine/maint-observe/src/audit/rules.rs`) stays 1:1 with `GovernanceMatrix::default_baseline()` (`ssot_drift`; sparse overrides in `catalog-overrides.local.json`), using `AccessTier` (`read_only`, `reversible_local`, `elevated_system`, `elevated_batch`) and `Severity` (`info`, `low`, `medium`, `high`, `critical`).

@@ -92,7 +92,9 @@ pub(super) fn collect_all_candidates(
         super::collectors_extra::collect_ai_agent_log_candidates(ctx, opts, policy, &mut state);
     }
 
-    collect_dormant_and_ecosystem_candidates(ctx, opts, policy, eff_autogc, &mut state);
+    if !opts.cache_zone_only() {
+        collect_dormant_and_ecosystem_candidates(ctx, opts, policy, eff_autogc, &mut state);
+    }
 
     #[cfg(feature = "sqlite-sessions")]
     if ctx.want_zone(maint_core::rules::ZONE_AI_AGENTS) {

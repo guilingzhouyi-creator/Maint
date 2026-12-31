@@ -21,6 +21,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Scope {
     pub home: PathBuf,
+    pub budget: Option<maint_core::config::policy::resource_gc::ResourceGc>,
     pub output: PathBuf,
     pub access: McpExposureContext,
     pub policy: Arc<str>,
@@ -62,6 +63,26 @@ fn start_reaper() {
         .spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
+                if with_store(|entries| entries.iter().any(|e| e.scope.budget.is_some()))
+                    && let maint_core::PortOutcome::Ok(sample) = maint_core::platform_ports()
+                        .host_telemetry
+                        .physical_memory()
+                {
+                    with_store(|entries| {
+                        // Retain the newest observation per home during pressure.
+                        for i in (0..entries.len()).rev() {
+                            let e = &entries[i];
+                            if e.scope.budget.is_some_and(|gc| gc.memory_low(&sample))
+                                && entries
+                                    .iter()
+                                    .skip(i + 1)
+                                    .any(|new| new.scope.home == e.scope.home)
+                            {
+                                entries.remove(i);
+                            }
+                        }
+                    });
+                }
                 if with_store(|entries| {
                     if entries.is_empty() {
                         REAPER.store(false, Ordering::Release);
@@ -138,10 +159,18 @@ pub(super) fn reuse(
 
 pub(super) fn publish(
     scope: Scope,
-    report: Report,
+    mut report: Report,
     watch: Option<Watch>,
     deadline: Instant,
 ) -> Arc<Snapshot> {
+    let cap = scope
+        .budget
+        .map(|g| g.snapshot_budget_kib * 1024)
+        .unwrap_or(usize::MAX);
+    if report.complete && report.budget_bytes > cap {
+        report.complete = false;
+        report.stopped_by = Some("snapshotBudget");
+    }
     let created = Instant::now();
     let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
     let time = std::time::SystemTime::now()
@@ -160,6 +189,19 @@ pub(super) fn publish(
             e.watch = None;
         }
         if data.report.complete {
+            let mut used = entries
+                .iter()
+                .filter(|e| e.scope.home == scope.home)
+                .fold(data.report.budget_bytes, |sum, e| {
+                    sum.saturating_add(e.data.report.budget_bytes)
+                });
+            entries.retain(|e| {
+                if used <= cap || e.scope.home != scope.home {
+                    return true;
+                }
+                used = used.saturating_sub(e.data.report.budget_bytes);
+                false
+            });
             if entries.len() >= SLOTS {
                 entries.pop_front();
             }

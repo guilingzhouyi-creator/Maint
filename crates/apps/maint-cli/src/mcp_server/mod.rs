@@ -280,7 +280,7 @@ pub(crate) fn run_mcp_serve_with_role(
                                     "completed {}",
                                     progress_tool.as_deref().unwrap_or("request")
                                 );
-                                let _ = write_progress_notif(&out_w, &tok, 1, Some(1), &msg);
+                                let _ = write_progress_notif(&out_w, &tok, 1, Some(1), &msg, None);
                             }
                             if let Some(val) = resp {
                                 if method == Some("tools/call")

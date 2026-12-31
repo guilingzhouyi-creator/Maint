@@ -24,6 +24,7 @@ pub mod dirty_zones;
 #[cfg(windows)]
 pub mod discovery;
 pub mod facade;
+pub mod git_inventory;
 pub mod json_extract;
 pub mod logs;
 pub mod marker_index;
