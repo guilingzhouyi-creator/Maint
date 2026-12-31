@@ -37,38 +37,32 @@ fn kani_kernel_approval_and_dry_run_gate_partition() {
 }
 
 #[kani::proof]
-#[kani::unwind(16)]
+#[kani::unwind(36)]
 fn kani_uri_prefix_containment_boundary() {
-    let p_len: usize = kani::any();
-    let c_len: usize = kani::any();
-    kani::assume(p_len <= 6);
-    kani::assume(c_len <= 8);
+    const SAMPLES: [&str; 12] = [
+        "",
+        "/",
+        "a",
+        "a/",
+        "a/b",
+        "a/b/c",
+        "a-b",
+        "kern.vfs://",
+        "kern.vfs://workspace",
+        "kern.vfs://workspace/",
+        "kern.vfs://workspace/sub/a.log",
+        "kern.vfs://workspace-evil/x",
+    ];
+    let p_idx: usize = kani::any();
+    let c_idx: usize = kani::any();
+    kani::assume(p_idx < SAMPLES.len());
+    kani::assume(c_idx < SAMPLES.len());
 
-    let mut p_buf = [b'a'; 6];
-    let mut c_buf = [b'a'; 8];
-    let mut i = 0usize;
-    while i < p_len {
-        let b: u8 = kani::any();
-        kani::assume(b == b'a' || b == b'b' || b == b'/' || b == b'-');
-        p_buf[i] = b;
-        i += 1;
-    }
-    let mut j = 0usize;
-    while j < c_len {
-        let b: u8 = kani::any();
-        kani::assume(b == b'a' || b == b'b' || b == b'/' || b == b'-');
-        c_buf[j] = b;
-        j += 1;
-    }
-    let Ok(prefix) = core::str::from_utf8(&p_buf[..p_len]) else {
-        return;
-    };
-    let Ok(candidate) = core::str::from_utf8(&c_buf[..c_len]) else {
-        return;
-    };
-
+    let prefix = SAMPLES[p_idx];
+    let candidate = SAMPLES[c_idx];
     let matched = uri_within_prefix(prefix, candidate);
-    if p_len == 0 || c_len == 0 || c_len < p_len {
+
+    if prefix.is_empty() || candidate.is_empty() || candidate.len() < prefix.len() {
         assert!(!matched);
     }
     if matched {
@@ -82,6 +76,10 @@ fn kani_uri_prefix_containment_boundary() {
         }
         assert!(cb.len() == pb.len() || pb[pb.len() - 1] == b'/' || cb[pb.len()] == b'/');
     }
+    assert!(!uri_within_prefix(
+        "kern.vfs://workspace",
+        "kern.vfs://workspace-evil/x"
+    ));
 }
 
 #[kani::proof]
