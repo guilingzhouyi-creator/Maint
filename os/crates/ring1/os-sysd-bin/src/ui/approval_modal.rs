@@ -286,6 +286,7 @@ impl SysdRuntimeState {
             true,
             full,
         );
+        self.dispatch_session_hsm(portal, hdr, os_svc_procmgr::SESS_EV_BEGIN_T2_MODAL, 0);
         self.compd_sync_modal_state(true, full);
         self.broadcast_appearance_to_clients(portal, hdr);
         self.publish_compositor_leases(portal, true);

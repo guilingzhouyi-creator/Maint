@@ -124,6 +124,14 @@ impl SysdRuntimeState {
         },
         pending_clock_ctl_active: false,
         pending_clock_ctl: os_svc_time::ClockCalibrationCommit::ZERO,
+        hsm: os_svc_procmgr::GateOsHsmCoordinator::ZERO,
+        cursor_lib: os_svc_compositor::CursorConfigLibrary::ZERO,
+        cursor_cfg: os_abi::cursor_config::CursorConfigSpec::ZERO,
+        pending_cursor_sync: false,
+        pending_cursor_persist: false,
+        cursor_r0_status: 0,
+        cursor_r0_idle_hides: 0,
+        cursor_r0_quiesced_drops: 0,
     };
 
     /// Record a Ring 1 causal DAG node and mark the vault dirty for async flush.
@@ -231,6 +239,74 @@ impl SysdRuntimeState {
         }
         let (ncnt, _) = r.public_notify.snapshot_active(&mut self.notify_snapshot);
         self.notify_snapshot_count = ncnt as u8;
+        self.cursor_r0_status = r
+            .cursor_sync
+            .r0_cursor_status
+            .load(core::sync::atomic::Ordering::Relaxed);
+        self.cursor_r0_idle_hides = r
+            .cursor_sync
+            .r0_idle_hides
+            .load(core::sync::atomic::Ordering::Relaxed);
+        self.cursor_r0_quiesced_drops = r
+            .cursor_sync
+            .r0_pointer_quiesced_drops
+            .load(core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Publish authoritative virtual cursor config + strict Ring 2 GUI pointer gate into Domain B.
+    #[inline(never)]
+    pub(crate) fn sync_cursor_runtime_to_ring0(
+        &self,
+        portal: &mut os_user_rt::Ring1PortalView,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
+    ) {
+        let base_scale = os_abi::display_scale::DisplayScaleMetrics::new(
+            hdr.fb_width as u16,
+            hdr.fb_height as u16,
+        )
+        .pointer_scale_px();
+        let gui_ptr_active = self.hsm.is_pointer_driver_armed() && !self.pending_modal.active;
+        let packed = self.hsm.packed_states_u32();
+        portal.with_regions(|r| {
+            r.cursor_sync
+                .publish_from_spec(&self.cursor_cfg, base_scale, gui_ptr_active, packed);
+        });
+    }
+
+    /// Advance `SessionPresentationHsm` with automatic cascading to peripheral/cursor domains,
+    /// immediate Domain B Ring 0 sync, and causal HSM telemetry emission.
+    #[inline(never)]
+    pub(crate) fn dispatch_session_hsm(
+        &mut self,
+        portal: &mut os_user_rt::Ring1PortalView,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
+        event: u16,
+        guards: u8,
+    ) {
+        let prev = self.hsm.packed_states_u32();
+        let res = self.hsm.dispatch_session(event, guards);
+        self.sync_cursor_runtime_to_ring0(portal, hdr);
+        let next = self.hsm.packed_states_u32();
+        if res.is_err() || prev != next {
+            let kind = if res.is_ok() {
+                os_abi::trace_log::TraceEventKind::HsmTransition
+            } else {
+                os_abi::trace_log::TraceEventKind::HsmIllegalEdge
+            };
+            let _ = self.emit_trace_packed(
+                crate::storage::trace_sink::trace_meta(
+                    kind,
+                    os_abi::ports::LogSeverity::Info,
+                    event as u8,
+                ),
+                crate::storage::trace_sink::trace_pid_code(
+                    self.session.focused_pid,
+                    u16::from(self.hsm.is_pointer_driver_armed()),
+                ),
+                crate::storage::trace_sink::trace_u64_pair(prev, next),
+                u64::from(guards),
+            );
+        }
     }
 
     /// Detect `input_transport_flags` edge transitions and emit `InputTransportSwitch` on COM2.
@@ -340,6 +416,11 @@ impl SysdRuntimeState {
         );
         self.color_pipeline
             .set_preset(self.config.active_theme_preset());
+        self.hsm.init_runtime(true);
+        self.cursor_lib.init_native();
+        self.cursor_cfg = self.cursor_lib.active_spec;
+        self.pending_cursor_sync = false;
+        self.pending_cursor_persist = false;
     }
 
     #[inline]
@@ -442,6 +523,13 @@ impl SysdRuntimeState {
         &mut self,
         manifest: &SysdBootManifest<'_>,
     ) -> Result<(), KernelErrorCode> {
+        if self.cursor_lib.epoch == 0 {
+            self.cursor_lib.init_native();
+            self.cursor_cfg = self.cursor_lib.active_spec;
+        }
+        if self.hsm.session.domain_id == 0 {
+            self.hsm.init_runtime(true);
+        }
         let _ = register_core_domain_services(&mut self.registry)?;
         self.storage.ensure_catalog_seeded();
         services::register_core_query_routes(&mut self.query_routes)?;

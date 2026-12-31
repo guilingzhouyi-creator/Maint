@@ -17,7 +17,7 @@ use os_svc_bus::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 
 fn full_catalog() -> CatalogProjectionView {
-    let reg = IdlSchemaRegistry::<72>::with_builtins()
+    let reg = IdlSchemaRegistry::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::with_builtins()
         .ok()
         .unwrap_or_default();
     let mut cat = CatalogProjectionView::new();

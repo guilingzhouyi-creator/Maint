@@ -137,6 +137,10 @@ TRACE_KINDS = {
     27: "InputTransportSwitch",
     28: "PointerClickHit",
     29: "UiActionDispatch",
+    30: "HsmTransition",
+    31: "HsmIllegalEdge",
+    32: "ConfigDagConflict",
+    33: "CursorPolicySync",
 }
 Z_TIERS = {
     0: "DesktopBackdrop",

@@ -8,6 +8,120 @@ use crate::constants::{
 };
 use crate::device_abi::DeviceDesc;
 
+/// Strict hardware peripheral class governing activation policy and isolation boundaries.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PeripheralClass {
+    #[default]
+    PlatformAux = 0,
+    /// Console keyboards & serial rescue input (`AlwaysActive` across GUI and non-GUI).
+    ConsoleTextInput = 1,
+    /// Mice, tablets, touchpads (`Ring2GuiOnly` — strictly quiesced outside Ring 2 GUI!).
+    GuiPointer = 2,
+    /// Display scanout & GPU acceleration (`AlwaysActive`; hardware cursor plane GUI-gated).
+    DisplayScanout = 3,
+    /// Persistent block & storage devices (`AlwaysActive`).
+    BlockStorage = 4,
+    /// Network interfaces (`OnDemandLinkEvent`).
+    NetworkNic = 5,
+}
+
+impl PeripheralClass {
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ConsoleTextInput,
+            2 => Self::GuiPointer,
+            3 => Self::DisplayScanout,
+            4 => Self::BlockStorage,
+            5 => Self::NetworkNic,
+            _ => Self::PlatformAux,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PlatformAux => "platform-aux",
+            Self::ConsoleTextInput => "console-kbd",
+            Self::GuiPointer => "gui-pointer",
+            Self::DisplayScanout => "display-gpu",
+            Self::BlockStorage => "block-storage",
+            Self::NetworkNic => "network-nic",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn activation_policy(self) -> PeripheralActivationPolicy {
+        match self {
+            Self::GuiPointer => PeripheralActivationPolicy::Ring2GuiOnly,
+            Self::NetworkNic => PeripheralActivationPolicy::OnDemandLinkEvent,
+            Self::PlatformAux => PeripheralActivationPolicy::BootCore,
+            Self::ConsoleTextInput | Self::DisplayScanout | Self::BlockStorage => {
+                PeripheralActivationPolicy::AlwaysActive
+            }
+        }
+    }
+
+    /// Classify a discovered device into its strict peripheral class.
+    #[inline]
+    #[must_use]
+    pub const fn classify_device(desc: &DeviceDesc) -> Self {
+        match DriverClassCluster::classify_device(desc) {
+            DriverClassCluster::StorageBlock => Self::BlockStorage,
+            DriverClassCluster::DisplayGpu => Self::DisplayScanout,
+            DriverClassCluster::AccelNet => Self::NetworkNic,
+            DriverClassCluster::InputHid => {
+                if desc.class_code == 0x09 && desc.subclass == 0x02 {
+                    Self::GuiPointer
+                } else {
+                    Self::ConsoleTextInput
+                }
+            }
+            DriverClassCluster::BootCore | DriverClassCluster::PlatformBus => Self::PlatformAux,
+        }
+    }
+
+    /// Classify a VirtIO-Input device by its verified hardware capability bits `(has_key, has_rel, has_abs)`.
+    #[inline]
+    #[must_use]
+    pub const fn classify_virtio_input_caps(has_key: bool, has_rel: bool, has_abs: bool) -> Self {
+        if has_abs || (has_rel && !has_key) {
+            Self::GuiPointer
+        } else {
+            Self::ConsoleTextInput
+        }
+    }
+}
+
+/// Strict runtime activation policy bound to each [`PeripheralClass`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeripheralActivationPolicy {
+    #[default]
+    BootCore = 0,
+    AlwaysActive = 1,
+    /// Hardware driver MUST ONLY be driven while Ring 2 GUI rendering is active.
+    Ring2GuiOnly = 2,
+    OnDemandLinkEvent = 3,
+}
+
+impl PeripheralActivationPolicy {
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BootCore => "boot-core",
+            Self::AlwaysActive => "always-on",
+            Self::Ring2GuiOnly => "ring2-gui-only",
+            Self::OnDemandLinkEvent => "link-event",
+        }
+    }
+}
+
 /// Canonical 6-cluster architectural driver taxonomy for centralized Ring 1 management.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

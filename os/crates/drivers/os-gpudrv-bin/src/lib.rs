@@ -15,24 +15,28 @@ use core::sync::atomic::{Ordering, fence};
 
 use os_abi::block_abi::{MmioWidth, MmioWindowPort};
 use os_abi::constants::{ABI_VERSION, KERN_DRV_GPU_SHM_VA};
-use os_abi::cursor_plane::sample_arrow_cursor_bgra;
+use os_abi::cursor_config::{CURSOR_COMP_DEFAULT, CURSOR_SIZE_PCT_DEFAULT};
+use os_abi::cursor_plane::{CursorRenderStyle, sample_custom_cursor_bgra};
 use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::error::KernelErrorCode;
 use os_abi::gpudrv_shm::{
+    GPUCUR_OFF_ACCENT_BGRX, GPUCUR_OFF_COMP_MASK, GPUCUR_OFF_FILL_BGRX, GPUCUR_OFF_HOT_XY,
+    GPUCUR_OFF_OPACITY, GPUCUR_OFF_OUTLINE_BGRX, GPUCUR_OFF_SHADOW_ALPHA, GPUCUR_OFF_SIZE_PCT,
     GPUDRV_BACKEND_NONE, GPUDRV_BACKEND_VIRTIO_GPU_2D, GPUDRV_CMD_FLAG_FLUSH_ONLY,
     GPUDRV_CMD_FLAG_FULL_FLIP, GPUDRV_CMD_FLAG_HIDE_CURSOR, GPUDRV_CMD_FLAG_NO_FLUSH,
-    GPUDRV_CMD_RING_SLOTS, GPUDRV_HW_FLAG_HW_CURSOR, GPUDRV_HW_FLAG_IOMMU_REQUIRED,
-    GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_READY, GPUDRV_STATE_TDR_RESET,
-    GPUHW_OFF_BAR_LEN_BYTES, GPUHW_OFF_BAR_VA, GPUHW_OFF_COMMON_OFF, GPUHW_OFF_CTRL_DMA_IOVA,
-    GPUHW_OFF_CTRL_DMA_VA, GPUHW_OFF_CURSOR_DMA_IOVA, GPUHW_OFF_CURSOR_DMA_VA,
-    GPUHW_OFF_DEVICE_OFF, GPUHW_OFF_FLAGS, GPUHW_OFF_NOTIFY_MULT, GPUHW_OFF_NOTIFY_OFF,
-    GPUHW_OFF_PIXEL_FMT, GPUHW_OFF_SCANOUT_BYTES, GPUHW_OFF_SCANOUT_H, GPUHW_OFF_SCANOUT_IOVA,
-    GPUHW_OFF_SCANOUT_STRIDE_PX, GPUHW_OFF_SCANOUT_W, GPUPORTAL_OFF_ABI_VER,
-    GPUPORTAL_OFF_BACKEND_KIND, GPUPORTAL_OFF_CMD_CONS_TAIL, GPUPORTAL_OFF_CMD_PROD_HEAD,
-    GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_COMPLETED_FENCE, GPUPORTAL_OFF_DRIVER_READY,
-    GPUPORTAL_OFF_FRAMES_FLUSHED, GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE,
-    GPUPORTAL_OFF_TDR_RESETS, VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
-    VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_CMD_UPDATE_CURSOR, VIRTIO_GPU_CURSOR_DIM_PX,
+    GPUDRV_CMD_FLAG_REBAKE_CURSOR, GPUDRV_CMD_RING_SLOTS, GPUDRV_HW_FLAG_HW_CURSOR,
+    GPUDRV_HW_FLAG_IOMMU_REQUIRED, GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_READY,
+    GPUDRV_STATE_TDR_RESET, GPUHW_OFF_BAR_LEN_BYTES, GPUHW_OFF_BAR_VA, GPUHW_OFF_COMMON_OFF,
+    GPUHW_OFF_CTRL_DMA_IOVA, GPUHW_OFF_CTRL_DMA_VA, GPUHW_OFF_CURSOR_DMA_IOVA,
+    GPUHW_OFF_CURSOR_DMA_VA, GPUHW_OFF_DEVICE_OFF, GPUHW_OFF_FLAGS, GPUHW_OFF_NOTIFY_MULT,
+    GPUHW_OFF_NOTIFY_OFF, GPUHW_OFF_PIXEL_FMT, GPUHW_OFF_SCANOUT_BYTES, GPUHW_OFF_SCANOUT_H,
+    GPUHW_OFF_SCANOUT_IOVA, GPUHW_OFF_SCANOUT_STRIDE_PX, GPUHW_OFF_SCANOUT_W,
+    GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND, GPUPORTAL_OFF_CMD_CONS_TAIL,
+    GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_COMPLETED_FENCE,
+    GPUPORTAL_OFF_CURSOR_SPEC, GPUPORTAL_OFF_DRIVER_READY, GPUPORTAL_OFF_FRAMES_FLUSHED,
+    GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE, GPUPORTAL_OFF_TDR_RESETS,
+    VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+    VIRTIO_GPU_CMD_UPDATE_CURSOR, VIRTIO_GPU_CURSOR_DIM_PX,
 };
 use os_abi::ports::{
     DRIVER_HOST_KIND_GPU, DriverHealthDigest, DriverHostPort, DriverHostState, GpuQueuePort,
@@ -109,7 +113,80 @@ impl DriverHostPort for GpuDrvHostState {
 
 type HwGpuTransport = VirtioGpuModernTransport<CheckedMmioWindow, WindowDmaRegion>;
 
-fn init_granted_virtio_gpu(shm: &CheckedMmioWindow) -> Option<HwGpuTransport> {
+fn read_cursor_style(shm: &CheckedMmioWindow, base_scale: u16) -> CursorRenderStyle {
+    let cs = GPUPORTAL_OFF_CURSOR_SPEC;
+    let size_pct = shm
+        .read(cs + GPUCUR_OFF_SIZE_PCT, MmioWidth::U16)
+        .unwrap_or(0) as u16;
+    if size_pct == 0 {
+        return CursorRenderStyle {
+            base_scale,
+            ..CursorRenderStyle::NATIVE_DEFAULT
+        };
+    }
+    let hot_xy = shm
+        .read(cs + GPUCUR_OFF_HOT_XY, MmioWidth::U8)
+        .unwrap_or(0x11) as u8;
+    let comp_mask = shm
+        .read(cs + GPUCUR_OFF_COMP_MASK, MmioWidth::U16)
+        .unwrap_or(u64::from(CURSOR_COMP_DEFAULT)) as u16;
+    let shadow_alpha = shm
+        .read(cs + GPUCUR_OFF_SHADOW_ALPHA, MmioWidth::U8)
+        .unwrap_or(108) as u8;
+    let opacity = shm
+        .read(cs + GPUCUR_OFF_OPACITY, MmioWidth::U8)
+        .unwrap_or(255) as u8;
+    let fill_px = shm
+        .read(cs + GPUCUR_OFF_FILL_BGRX, MmioWidth::U32)
+        .unwrap_or(0x00F4_F6FA) as u32;
+    let outline_px = shm
+        .read(cs + GPUCUR_OFF_OUTLINE_BGRX, MmioWidth::U32)
+        .unwrap_or(0x0005_0810) as u32;
+    let accent_px = shm
+        .read(cs + GPUCUR_OFF_ACCENT_BGRX, MmioWidth::U32)
+        .unwrap_or(0x00E8_9A3C) as u32;
+    CursorRenderStyle {
+        base_scale,
+        size_pct: if size_pct == 0 {
+            CURSOR_SIZE_PCT_DEFAULT
+        } else {
+            size_pct
+        },
+        component_mask: comp_mask,
+        fill_px,
+        outline_px,
+        accent_px,
+        shadow_alpha,
+        opacity: opacity.max(64),
+        hot_x_16: (hot_xy & 0x0F).min(15),
+        hot_y_16: ((hot_xy >> 4) & 0x0F).min(15),
+    }
+}
+
+fn rebake_cursor_tile(shm: &CheckedMmioWindow, cursor_va: u64, base_scale: u16) {
+    let dim = usize::from(VIRTIO_GPU_CURSOR_DIM_PX);
+    if cursor_va == 0 {
+        return;
+    }
+    let Ok(cwin) = CheckedMmioWindow::new_checked(cursor_va, dim * dim * 4) else {
+        return;
+    };
+    let style = read_cursor_style(shm, base_scale);
+    let mut py = 0u32;
+    while py < dim as u32 {
+        let mut px = 0u32;
+        while px < dim as u32 {
+            let argb = sample_custom_cursor_bgra(px, py, &style);
+            let off = ((py as usize) * dim + (px as usize)) * 4;
+            let _ = cwin.write(off, MmioWidth::U32, u64::from(argb));
+            px += 1;
+        }
+        py += 1;
+    }
+    fence(Ordering::Release);
+}
+
+fn init_granted_virtio_gpu(shm: &CheckedMmioWindow) -> (Option<HwGpuTransport>, u64, u16) {
     let g = GPUPORTAL_OFF_HW_GRANT;
     let bar_va = shm.read(g + GPUHW_OFF_BAR_VA, MmioWidth::U64).unwrap_or(0);
     let dma_va = shm
@@ -160,11 +237,17 @@ fn init_granted_virtio_gpu(shm: &CheckedMmioWindow) -> Option<HwGpuTransport> {
     let hw_flags = shm.read(g + GPUHW_OFF_FLAGS, MmioWidth::U32).unwrap_or(0) as u32;
 
     if bar_va == 0 || dma_va == 0 || dma_iova == 0 || bar_len < 4096 {
-        return None;
+        return (None, 0, 1);
     }
-    let mmio = CheckedMmioWindow::new_checked(bar_va, bar_len).ok()?;
-    let dma_win = CheckedMmioWindow::new_checked(dma_va, VIRTIO_GPU_DMA_BYTES).ok()?;
-    let dma = WindowDmaRegion::new(dma_iova, dma_win).ok()?;
+    let Ok(mmio) = CheckedMmioWindow::new_checked(bar_va, bar_len) else {
+        return (None, 0, 1);
+    };
+    let Ok(dma_win) = CheckedMmioWindow::new_checked(dma_va, VIRTIO_GPU_DMA_BYTES) else {
+        return (None, 0, 1);
+    };
+    let Ok(dma) = WindowDmaRegion::new(dma_iova, dma_win) else {
+        return (None, 0, 1);
+    };
     let layout = VirtioGpuBarLayout {
         common_off,
         notify_off,
@@ -172,43 +255,33 @@ fn init_granted_virtio_gpu(shm: &CheckedMmioWindow) -> Option<HwGpuTransport> {
         device_off,
     };
     let req_iommu = (hw_flags & GPUDRV_HW_FLAG_IOMMU_REQUIRED) != 0;
-    let mut tr = HwGpuTransport::init(mmio, dma, layout, req_iommu).ok()?;
+    let Ok(mut tr) = HwGpuTransport::init(mmio, dma, layout, req_iommu) else {
+        return (None, 0, 1);
+    };
     let _ = tr.get_display_info();
-    if scanout_iova != 0 && scanout_w != 0 && scanout_h != 0 && scanout_bytes != 0 {
-        tr.init_double_buffered_scanout(
-            scanout_w,
-            scanout_h,
-            scanout_stride_px.max(scanout_w),
-            pixel_fmt,
-            scanout_iova,
-            scanout_bytes,
-        )
-        .ok()?;
+    if scanout_iova != 0
+        && scanout_w != 0
+        && scanout_h != 0
+        && scanout_bytes != 0
+        && tr
+            .init_double_buffered_scanout(
+                scanout_w,
+                scanout_h,
+                scanout_stride_px.max(scanout_w),
+                pixel_fmt,
+                scanout_iova,
+                scanout_bytes,
+            )
+            .is_err()
+    {
+        return (None, 0, 1);
     }
+    let cur_scale = DisplayScaleMetrics::new(scanout_w, scanout_h).pointer_scale_px();
     if (hw_flags & GPUDRV_HW_FLAG_HW_CURSOR) != 0 && cursor_iova != 0 {
-        let dim = usize::from(VIRTIO_GPU_CURSOR_DIM_PX);
-        let cur_scale = DisplayScaleMetrics::new(scanout_w, scanout_h).pointer_scale_px();
-        if cursor_va != 0
-            && let Ok(cwin) = CheckedMmioWindow::new_checked(cursor_va, dim * dim * 4)
-        {
-            const OUTLINE_BGRA: u32 = 0x0005_0810;
-            const FILL_BGRA: u32 = 0x00F4_F6FA;
-            let mut py = 0u32;
-            while py < dim as u32 {
-                let mut px = 0u32;
-                while px < dim as u32 {
-                    let argb = sample_arrow_cursor_bgra(px, py, cur_scale, OUTLINE_BGRA, FILL_BGRA);
-                    let off = ((py as usize) * dim + (px as usize)) * 4;
-                    let _ = cwin.write(off, MmioWidth::U32, u64::from(argb));
-                    px += 1;
-                }
-                py += 1;
-            }
-            fence(Ordering::Release);
-        }
+        rebake_cursor_tile(shm, cursor_va, cur_scale);
         let _ = tr.init_cursor_resource(cursor_iova);
     }
-    Some(tr)
+    (Some(tr), cursor_va, cur_scale)
 }
 
 /// Safe entry point executed inside isolated CPL3 `GPUDRV.ELF` (`ASID=9`, `ProcessRealm::DriverHost`).
@@ -227,7 +300,7 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     }
 
-    let mut hw_gpu = init_granted_virtio_gpu(&shm);
+    let (mut hw_gpu, cursor_va, cur_scale) = init_granted_virtio_gpu(&shm);
     let backend_kind = if hw_gpu.is_some() {
         GPUDRV_BACKEND_VIRTIO_GPU_2D
     } else {
@@ -315,8 +388,12 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
             {
                 if let Some(gpu) = hw_gpu.as_mut() {
                     let hide = (flags & GPUDRV_CMD_FLAG_HIDE_CURSOR) != 0;
+                    let rebake = (flags & GPUDRV_CMD_FLAG_REBAKE_CURSOR) != 0;
+                    if rebake {
+                        rebake_cursor_tile(&shm, cursor_va, cur_scale);
+                    }
                     let _ = gpu.set_cursor_visible(
-                        opcode == VIRTIO_GPU_CMD_UPDATE_CURSOR || hide,
+                        opcode == VIRTIO_GPU_CMD_UPDATE_CURSOR || hide || rebake,
                         !hide,
                         rect_x,
                         rect_y,

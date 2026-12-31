@@ -13,9 +13,9 @@ use os_abi::syscall_abi::{
 use os_abi::syscall_abi::{
     KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_PREAUTH_BATCH_SUBMIT, KERN_SYS_PROC_LIFECYCLE_OP,
     PROC_LIFECYCLE_SUBOP_CLOCK_CTL, PROC_LIFECYCLE_SUBOP_COMPACT_MEM,
-    PROC_LIFECYCLE_SUBOP_EMIT_LOG, PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
-    PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_STEP_DAEMON,
-    PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
+    PROC_LIFECYCLE_SUBOP_EMIT_LOG, PROC_LIFECYCLE_SUBOP_QUERY_EXIT, PROC_LIFECYCLE_SUBOP_REAP_SLOT,
+    PROC_LIFECYCLE_SUBOP_SET_FOCUS, PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE,
+    PROC_LIFECYCLE_SUBOP_STEP_DAEMON, PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
 
 /// Pack a `DirtyRect` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
@@ -198,6 +198,23 @@ pub fn sys_proc_reap_slot(slot_idx: u16, expected_gen: u32) -> u64 {
         KERN_SYS_PROC_LIFECYCLE_OP,
         PROC_LIFECYCLE_SUBOP_REAP_SLOT,
         u64::from(slot_idx) | (u64::from(expected_gen) << 16),
+        0,
+        0,
+        0,
+    )
+}
+
+/// Ring 1-only: query the first unacknowledged slot in Ring 0 `exit_latch` (`ProcLifecycleOp`).
+/// Returns `0` when no slot is pending, else packed
+/// `slot_idx:8 | (pid:16 << 8) | (realm:8 << 24) | (generation:32 << 32)`.
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_query_exit() -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_QUERY_EXIT,
+        0,
         0,
         0,
         0,

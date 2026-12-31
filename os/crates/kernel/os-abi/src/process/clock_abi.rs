@@ -184,6 +184,17 @@ impl AuthoritativeClockState {
         }
     }
 
+    /// Zero-branch fast monotonic millisecond reader for Ring 0 hot paths (no Seqlock loop or 128-bit math).
+    #[inline(always)]
+    #[must_use]
+    pub fn monotonic_ms_fast(&self, now_tsc: u64) -> u64 {
+        let khz = u64::from(self.tsc_khz.load(Ordering::Relaxed));
+        if khz == 0 {
+            return 0;
+        }
+        now_tsc.saturating_sub(self.boot_tsc.load(Ordering::Relaxed)) / khz
+    }
+
     /// Ring 0 single-BSP boot initialization (32-bit direct stores, zero division, zero `.rodata`).
     #[cold]
     #[inline(never)]

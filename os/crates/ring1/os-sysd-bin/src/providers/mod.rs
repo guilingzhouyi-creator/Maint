@@ -1,5 +1,6 @@
 //! Ring 1 domain query providers and mutating service handlers.
 
+pub mod cursor_provider;
 pub mod gov_ops;
 pub mod hw_fw_provider;
 pub mod ops_ext;

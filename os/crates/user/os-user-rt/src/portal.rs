@@ -37,13 +37,16 @@ use os_abi::constants::{
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::constants::{
-    KERN_CONSOLE_SHM_DIAG_RING_OFF, KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES,
-    KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF, KERN_CONSOLE_SHM_MEM_MONITOR_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+    KERN_CONSOLE_SHM_CURSOR_SYNC_OFF, KERN_CONSOLE_SHM_DIAG_RING_OFF,
+    KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES, KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF,
+    KERN_CONSOLE_SHM_MEM_MONITOR_OFF, KERN_CONSOLE_SHM_PEER_OFF,
     KERN_CONSOLE_SHM_PROC_TABLE_EXT_OFF, KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF,
     KERN_CONSOLE_SHM_SURFACE_LEASES_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     KERN_CONSOLE_SHM_UPCALL_SLOTS, KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES,
     KERN_RING1_TRUSTED_OVERLAY_PIXELS_OFF,
 };
+#[cfg(feature = "ring1-broker")]
+use os_abi::cursor_config::CursorRuntimeSyncSlot;
 use os_abi::daemon_portal::{DaemonCallFrame, DaemonReplyFrame};
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatus;
@@ -112,6 +115,7 @@ pub struct Ring1PortalRegions<'a> {
     pub upcall_slots: &'a [KernelUpcallEvent],
     pub surface_leases: &'a mut SurfaceLeaseSyncSlot,
     pub mem_monitor: &'a KernelMemMonitorRing,
+    pub cursor_sync: &'a CursorRuntimeSyncSlot,
     pub diag_ring: &'a KernelDiagRing,
     pub input_prod: &'a AtomicU32,
     pub input_cons: &'a AtomicU32,
@@ -283,6 +287,8 @@ impl PortalInner {
                             as *mut SurfaceLeaseSyncSlot),
                         mem_monitor: &*((base + KERN_CONSOLE_SHM_MEM_MONITOR_OFF)
                             as *const KernelMemMonitorRing),
+                        cursor_sync: &*((base + KERN_CONSOLE_SHM_CURSOR_SYNC_OFF)
+                            as *const CursorRuntimeSyncSlot),
                         diag_ring: &*((base + KERN_CONSOLE_SHM_DIAG_RING_OFF)
                             as *const KernelDiagRing),
                         input_prod: &*((ring_base + SHM_INPUT_RING_PROD_HEAD_OFF)

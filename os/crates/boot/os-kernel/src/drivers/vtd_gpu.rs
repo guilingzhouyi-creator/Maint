@@ -13,12 +13,13 @@ use os_abi::constants::{
 use os_abi::display_abi::DirtyRect;
 use os_abi::gpudrv_shm::{
     GPUDRV_BACKEND_VIRTIO_GPU_2D, GPUDRV_CMD_FLAG_FLUSH_ONLY, GPUDRV_CMD_FLAG_FULL_FLIP,
-    GPUDRV_CMD_FLAG_HIDE_CURSOR, GPUDRV_CMD_FLAG_NO_FLUSH, GPUDRV_CMD_RING_SLOTS,
-    GPUDRV_HW_FLAG_HW_CURSOR, GPUDRV_HW_FLAG_IOMMU_REQUIRED, GPUDRV_PORTAL_MAGIC,
-    GPUDRV_STATE_QUARANTINED, GPUHW_GRANT_BYTES, GPUHW_OFF_COMMON_OFF, GPUHW_OFF_FLAGS,
-    GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND, GPUPORTAL_OFF_CMD_CONS_TAIL,
-    GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_DRIVER_READY,
-    GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE, VIRTIO_GPU_CMD_MOVE_CURSOR,
+    GPUDRV_CMD_FLAG_HIDE_CURSOR, GPUDRV_CMD_FLAG_NO_FLUSH, GPUDRV_CMD_FLAG_REBAKE_CURSOR,
+    GPUDRV_CMD_RING_SLOTS, GPUDRV_HW_FLAG_HW_CURSOR, GPUDRV_HW_FLAG_IOMMU_REQUIRED,
+    GPUDRV_PORTAL_MAGIC, GPUDRV_STATE_QUARANTINED, GPUHW_GRANT_BYTES, GPUHW_OFF_COMMON_OFF,
+    GPUHW_OFF_FLAGS, GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND,
+    GPUPORTAL_OFF_CMD_CONS_TAIL, GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING,
+    GPUPORTAL_OFF_CURSOR_SPEC, GPUPORTAL_OFF_DRIVER_READY, GPUPORTAL_OFF_HW_GRANT,
+    GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE, VIRTIO_GPU_CMD_MOVE_CURSOR,
     VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
     VIRTIO_GPU_CMD_UPDATE_CURSOR,
 };
@@ -225,13 +226,10 @@ pub fn bind_gpudrv_grant(gpu_pml4: u64, gpu_shm_hhdm: u64) -> bool {
     }
 
     let rw_perm = u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE) << 16;
-    let shadow = crate::ipc::shadow_scanout::shadow_backing_info();
-    let (scan_phys, scan_bytes, scan_stride, scan_w, scan_h, pixel_fmt, scan_pages) =
-        if let Some((sp, _, sb, sstr, sw, sh, fmt)) = shadow {
-            (sp, sb, sstr, sw, sh, fmt, sb.div_ceil(ABI_PAGE_BYTES))
-        } else {
-            (0, 0, 0, 0, 0, 0, 0)
-        };
+    let (scan_phys, scan_bytes, scan_stride, scan_w, scan_h, pixel_fmt) =
+        crate::ipc::shadow_scanout::shadow_backing_ref()
+            .map_or((0, 0, 0, 0, 0, 0), |s| s.backing_geom());
+    let scan_pages = (scan_bytes as usize).div_ceil(ABI_PAGE_BYTES);
 
     let mut mapped_ok = map_run_kernel(
         gpu_pml4,
@@ -349,10 +347,10 @@ pub fn bind_gpudrv_grant(gpu_pml4: u64, gpu_shm_hhdm: u64) -> bool {
         cursor_dma_iova: cursor_iova,
         bar_len: bar_pgs << 12,
         caps,
-        scanout_bytes: scan_bytes as u32,
+        scanout_bytes: scan_bytes,
         scanout_w: scan_w,
         scanout_h: scan_h,
-        scanout_stride_px: scan_stride as u16,
+        scanout_stride_px: scan_stride,
         pixel_fmt,
         flags: hw_flags,
     };
@@ -436,16 +434,7 @@ pub fn submit_gpudrv_present_batch(
     let Some((shm, mut head)) = reserve_gpudrv_ring(need) else {
         return false;
     };
-    if single {
-        let r = if full_flip { outer } else { rects[0] };
-        let fl = if full_flip {
-            GPUDRV_CMD_FLAG_FULL_FLIP
-        } else {
-            0
-        };
-        write_gpu_cmd_slot(shm, head, VIRTIO_GPU_CMD_RESOURCE_FLUSH, r, fl, fence_seq);
-        head = head.wrapping_add(1);
-    } else {
+    if !single {
         let mut i = 0usize;
         while i < n {
             write_gpu_cmd_slot(
@@ -459,25 +448,50 @@ pub fn submit_gpudrv_present_batch(
             head = head.wrapping_add(1);
             i += 1;
         }
-        write_gpu_cmd_slot(
-            shm,
-            head,
-            VIRTIO_GPU_CMD_RESOURCE_FLUSH,
-            outer,
-            GPUDRV_CMD_FLAG_FLUSH_ONLY,
-            fence_seq,
-        );
-        head = head.wrapping_add(1);
     }
-    commit_gpudrv_ring(shm, head);
+    let (r, fl) = if full_flip {
+        (outer, GPUDRV_CMD_FLAG_FULL_FLIP)
+    } else if single {
+        (rects[0], 0)
+    } else {
+        (outer, GPUDRV_CMD_FLAG_FLUSH_ONLY)
+    };
+    write_gpu_cmd_slot(shm, head, VIRTIO_GPU_CMD_RESOURCE_FLUSH, r, fl, fence_seq);
+    commit_gpudrv_ring(shm, head.wrapping_add(1));
     true
 }
 
-/// Enqueue a Tier 6 hardware cursor upload/move/hide command onto `GPUDRV.ELF` (`cursorq #1`).
+/// Mirror the 6 contiguous cursor spec words directly from Domain B `CursorRuntimeSyncSlot`
+/// (`+16..+40`) into `GpuDrvPortal` (`GPUPORTAL_OFF_CURSOR_SPEC`).
+#[inline(never)]
+pub(crate) fn sync_gpudrv_cursor_words(portal_hhdm_va: u64) {
+    let (_, st) = auth_vtd_and_gpu();
+    if !st.bound || st.shm_hhdm == 0 || portal_hhdm_va == 0 {
+        return;
+    }
+    let src = portal_hhdm_va.wrapping_add(
+        (os_abi::constants::KERN_CONSOLE_SHM_CURSOR_SYNC_OFF
+            + os_abi::cursor_config::CursorRuntimeSyncSlot::GPU_SPEC_WORDS_OFF) as u64,
+    ) as *const u32;
+    let dst = st.shm_hhdm.wrapping_add(GPUPORTAL_OFF_CURSOR_SPEC as u64) as *mut u32;
+    // SAFETY: Both `src` (Domain B `CursorRuntimeSyncSlot`) and `dst` (`GpuDrvPortal`) are validated 4 KiB HHDM pages.
+    unsafe {
+        let mut i = 0usize;
+        while i < 6 {
+            core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
+            i += 1;
+        }
+    }
+}
+
+/// Enqueue a Tier 6 hardware cursor upload/move/hide/rebake command onto `GPUDRV.ELF` (`cursorq #1`).
+// ALLOW_REASON: bare-metal GPU cursor submission passes flat scalar coordinates & flags directly.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn submit_gpudrv_cursor(
     is_update: bool,
     hide: bool,
+    rebake: bool,
     x: u16,
     y: u16,
     hot_x: u16,
@@ -487,12 +501,13 @@ pub fn submit_gpudrv_cursor(
     let Some((shm, head)) = reserve_gpudrv_ring(1) else {
         return false;
     };
-    let opcode = if is_update || hide {
+    let opcode = if is_update || hide || rebake {
         VIRTIO_GPU_CMD_UPDATE_CURSOR
     } else {
         VIRTIO_GPU_CMD_MOVE_CURSOR
     };
-    let flags = if hide { GPUDRV_CMD_FLAG_HIDE_CURSOR } else { 0 };
+    let flags = (u8::from(hide) * GPUDRV_CMD_FLAG_HIDE_CURSOR)
+        | (u8::from(rebake) * GPUDRV_CMD_FLAG_REBAKE_CURSOR);
     write_gpu_cmd_slot(
         shm,
         head,
@@ -508,6 +523,12 @@ pub fn submit_gpudrv_cursor(
     );
     commit_gpudrv_ring(shm, head.wrapping_add(1));
     true
+}
+
+/// Returns `true` if `GPUDRV.ELF` has unstepped queued work (non-consuming).
+#[inline]
+pub fn has_pending_gpu_work() -> bool {
+    auth_vtd_and_gpu().1.pending_work
 }
 
 /// Consume the pending-work latch so `syscall_entry` cooperatively steps `SLOT_GPUDRV`.

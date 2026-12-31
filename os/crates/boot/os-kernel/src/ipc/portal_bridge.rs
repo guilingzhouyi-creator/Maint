@@ -10,7 +10,11 @@ use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
 use os_abi::compositor_abi::{
     ConsoleShmPortalHeader, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease, SurfaceLeaseSyncSlot,
 };
-use os_abi::constants::{KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_SURFACE_LEASES_OFF};
+use os_abi::constants::{
+    KERN_CONSOLE_SHM_CLOCK_STATE_OFF, KERN_CONSOLE_SHM_CURSOR_SYNC_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+    KERN_CONSOLE_SHM_SURFACE_LEASES_OFF,
+};
+use os_abi::cursor_config::CursorRuntimeSyncSlot;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
 use os_abi::upcall_abi::KernelUpcallKind;
 use os_tcb::ipc::PinnedChannelTable;
@@ -362,8 +366,30 @@ pub fn register_client_portal(pid: u16, priv_hhdm_va: u64) -> bool {
 #[inline(always)]
 pub(crate) fn lease_sync_slot(portal_hhdm_va: u64) -> &'static SurfaceLeaseSyncSlot {
     let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_SURFACE_LEASES_OFF as u64);
-    // SAFETY: Domain B Page 1 (`6144..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
+    // SAFETY: Domain B Page 1 (`5824..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
     unsafe { &*(va as *const SurfaceLeaseSyncSlot) }
+}
+#[inline(always)]
+pub(crate) fn cursor_sync_slot(portal_hhdm_va: u64) -> &'static CursorRuntimeSyncSlot {
+    let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_CURSOR_SYNC_OFF as u64);
+    // SAFETY: Domain B Page 1 (`7488..7552`, R2 UNMAPPED) holds `CursorRuntimeSyncSlot` under HHDM.
+    unsafe { &*(va as *const CursorRuntimeSyncSlot) }
+}
+#[inline(never)]
+pub(crate) fn read_monotonic_ms(portal_hhdm_va: u64) -> u64 {
+    if portal_hhdm_va == 0 {
+        return 0;
+    }
+    let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_CLOCK_STATE_OFF as u64);
+    // SAFETY: Domain A Page 0 (`3840..3904`) holds `AuthoritativeClockState` under HHDM; RDTSC is side-effect-free.
+    unsafe {
+        let clk = &*(va as *const os_abi::clock_abi::AuthoritativeClockState);
+        clk.monotonic_ms_fast(core::arch::x86_64::_rdtsc())
+    }
+}
+#[inline(always)]
+pub(crate) fn cursor_gui_pointer_active(portal_hhdm_va: u64) -> bool {
+    portal_hhdm_va != 0 && cursor_sync_slot(portal_hhdm_va).gui_pointer_active_fast()
 }
 #[inline]
 pub fn has_desktop_pointer_pending() -> bool {

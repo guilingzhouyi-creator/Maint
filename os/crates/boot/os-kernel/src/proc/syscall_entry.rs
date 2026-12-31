@@ -26,6 +26,11 @@ use crate::proc::cpl3_table::{
 };
 use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
 
+#[inline(always)]
+fn is_slot_runnable(st: &Cpl3ProcessTable<MAX_CPL3_SLOTS>, slot: usize) -> bool {
+    slot < MAX_CPL3_SLOTS && st.hot[slot & (MAX_CPL3_SLOTS - 1)].state == ProcessSlotState::Runnable
+}
+
 #[cold]
 fn maybe_log_watchdog_rerender(st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
     if !st.logged_watchdog_ok && console_bridge::is_watchdog_rerender_acked() {
@@ -236,8 +241,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 let target_slot = (frame.rsi & 0xFFFF) as usize;
                 let expected_gen = (frame.rsi >> 16) as u32;
                 if st.is_system_daemon_slot(target_slot)
-                    && st.hot[target_slot & (MAX_CPL3_SLOTS - 1)].state
-                        == ProcessSlotState::Runnable
+                    && is_slot_runnable(st, target_slot)
                     && st.exit_latch.slot_generation(target_slot) == expected_gen
                 {
                     frame.rax = 0;
@@ -286,9 +290,15 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             SLOT_SYSD => {
                 let pending = core::mem::take(&mut st.last_user_slot);
                 if frame.rdi != 0 {
-                    let has_exit = st.exit_latch.pending_mask != 0;
-                    if has_exit || console_bridge::has_pending_ring1_work(false) {
-                        frame.rax = if has_exit {
+                    let wake_for_exit =
+                        st.exit_latch.pending_mask != 0 && st.exit_reconcile_spins < 4;
+                    st.exit_reconcile_spins = if wake_for_exit {
+                        st.exit_reconcile_spins.wrapping_add(1)
+                    } else {
+                        0
+                    };
+                    if wake_for_exit || console_bridge::has_pending_ring1_work(false) {
+                        frame.rax = if wake_for_exit {
                             SYSD_WAKE_RING2_EXITED
                         } else {
                             SYSD_WAKE_WATCHDOG_TICK
@@ -342,9 +352,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 } else if st.active_slot == SLOT_GPUDRV {
                     let ret = core::mem::take(&mut st.gpu_return_slot);
                     let ret_rax = core::mem::take(&mut st.gpu_return_rax);
-                    if ret < MAX_CPL3_SLOTS
-                        && st.hot[ret & (MAX_CPL3_SLOTS - 1)].state == ProcessSlotState::Runnable
-                    {
+                    if is_slot_runnable(st, ret) {
                         target = ret;
                         wake = ret_rax;
                     } else {
@@ -354,10 +362,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 } else if is_drv {
                     if st.active_slot == SLOT_BLKDRV {
                         let owner = crate::drivers::vtd_blk::blk_owner_slot();
-                        if owner < MAX_CPL3_SLOTS
-                            && st.hot[owner & (MAX_CPL3_SLOTS - 1)].state
-                                == ProcessSlotState::Runnable
-                        {
+                        if is_slot_runnable(st, owner) {
                             target = owner;
                         }
                     }
@@ -366,6 +371,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 next_switch = Some((target, wake));
             }
             active => {
+                let mut flush_gpu_only = false;
                 if (frame.rdi & KERN_WAIT_FLAG_COMMIT_DIRTY) != 0 {
                     let _ = console_bridge::handle_surface_commit(
                         caller_pid,
@@ -373,38 +379,39 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                         caller_realm,
                         os_abi::constants::KERN_CONSOLE_SHM_MAX_DIRTY_RECTS as u64,
                     );
-                    if crate::drivers::vtd_gpu::take_pending_gpu_work()
-                        && st.hot[SLOT_GPUDRV].state == ProcessSlotState::Runnable
+                    if crate::drivers::vtd_gpu::has_pending_gpu_work()
+                        && is_slot_runnable(st, SLOT_GPUDRV)
                     {
-                        st.gpu_return_slot = active;
-                        st.gpu_return_rax = 0;
                         frame.rax = 0;
-                        st.switch_to_slot(frame, SLOT_GPUDRV, WAKE_KEEP_RAX, percpu);
-                        return true;
+                        flush_gpu_only = true;
                     }
                 }
-                maybe_log_watchdog_rerender(st);
-                st.hot[active & (MAX_CPL3_SLOTS - 1)].slice_ticks = 0;
-                if active != st.focused_user_slot && st.is_workload_runnable(st.focused_user_slot) {
-                    console_bridge::set_desktop_pointer_pending(false);
-                    frame.rax = 0;
-                    next_switch = Some((st.focused_user_slot, WAKE_KEEP_RAX));
-                } else {
-                    const USER_WAIT: WaitInterestMask = WaitInterestMask::INPUT
-                        .union(WaitInterestMask::UPCALL)
-                        .union(WaitInterestMask::STORAGE_WATCH)
-                        .union(WaitInterestMask::TIMER);
-                    let (pushed, act) = wait_and_account(st, active, USER_WAIT);
-                    frame.rax = pushed;
-                    if act == 1 {
-                        next_switch = Some((SLOT_INPUTDRV, WAKE_KEEP_RAX));
+                if !flush_gpu_only {
+                    maybe_log_watchdog_rerender(st);
+                    st.hot[active & (MAX_CPL3_SLOTS - 1)].slice_ticks = 0;
+                    if active != st.focused_user_slot
+                        && st.is_workload_runnable(st.focused_user_slot)
+                    {
+                        console_bridge::set_desktop_pointer_pending(false);
+                        frame.rax = 0;
+                        next_switch = Some((st.focused_user_slot, WAKE_KEEP_RAX));
                     } else {
-                        let (tgt, wake) = pick_post_wait(st, active, act == 2);
-                        if tgt == SLOT_SYSD {
-                            frame.rax = 0;
-                        }
-                        if tgt != active {
-                            next_switch = Some((tgt, wake));
+                        const USER_WAIT: WaitInterestMask = WaitInterestMask::INPUT
+                            .union(WaitInterestMask::UPCALL)
+                            .union(WaitInterestMask::STORAGE_WATCH)
+                            .union(WaitInterestMask::TIMER);
+                        let (pushed, act) = wait_and_account(st, active, USER_WAIT);
+                        frame.rax = pushed;
+                        if act == 1 {
+                            next_switch = Some((SLOT_INPUTDRV, WAKE_KEEP_RAX));
+                        } else {
+                            let (tgt, wake) = pick_post_wait(st, active, act == 2);
+                            if tgt == SLOT_SYSD {
+                                frame.rax = 0;
+                            }
+                            if tgt != active {
+                                next_switch = Some((tgt, wake));
+                            }
                         }
                     }
                 }
@@ -414,7 +421,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
     }
     if st.active_slot != SLOT_GPUDRV
         && crate::drivers::vtd_gpu::take_pending_gpu_work()
-        && st.hot[SLOT_GPUDRV].state == ProcessSlotState::Runnable
+        && is_slot_runnable(st, SLOT_GPUDRV)
     {
         let (ret_slot, ret_rax) = next_switch.unwrap_or((st.active_slot, frame.rax));
         st.gpu_return_slot = ret_slot;

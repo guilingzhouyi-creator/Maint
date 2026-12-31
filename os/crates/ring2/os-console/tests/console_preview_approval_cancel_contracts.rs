@@ -50,7 +50,7 @@ fn thread_alloc_count() -> usize {
 }
 
 fn make_catalog() -> CatalogProjectionView {
-    let mut reg = IdlSchemaRegistry::<72>::new();
+    let mut reg = IdlSchemaRegistry::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::new();
     let _ = register_core_domain_services(&mut reg);
     let mut view = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);

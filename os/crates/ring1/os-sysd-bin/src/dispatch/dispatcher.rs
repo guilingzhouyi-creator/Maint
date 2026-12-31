@@ -22,6 +22,7 @@ pub use crate::dispatch::reply_fmt::{
     diagnostic_reason_for_op, fail_reply, seal_error_table_reply, seal_notice_table_reply,
     seal_notice_table_reply_flagged, seal_t2_preview_reply, seal_typed_table_reply,
 };
+use crate::providers::cursor_provider::CursorMutHandler;
 use crate::providers::ops_ext_mut::ExtendedMutHandler;
 use crate::providers::proc_provider::FocusSwitchHandler;
 use crate::providers::session_provider::SessionAndDesktopHandler;
@@ -411,6 +412,7 @@ impl SysdRuntimeState {
                 .map(Some)
             }
             Some(7) => TimeMutHandler { state: self }.handle(&hctx).map(Some),
+            Some(8) => CursorMutHandler { state: self }.handle(&hctx).map(Some),
             _ => Ok(None),
         };
         let dispatch_res = opt_res.and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound));

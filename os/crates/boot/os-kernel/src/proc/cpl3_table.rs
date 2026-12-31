@@ -41,6 +41,7 @@ pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub logged_escalation_blocked: bool,
     pub logged_watchdog_ok: bool,
     pub logged_timer_preempt_ok: bool,
+    pub exit_reconcile_spins: u8,
     pub xcr0_user_mask: u64,
     pub kernel_pml4_phys: u64,
     pub input_poll_tick: u64,
@@ -89,6 +90,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             logged_escalation_blocked: false,
             logged_watchdog_ok: false,
             logged_timer_preempt_ok: false,
+            exit_reconcile_spins: 0,
         }
     }
 

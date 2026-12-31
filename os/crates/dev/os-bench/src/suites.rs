@@ -1525,9 +1525,13 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     ));
 
     // 16. Ring 2 console::parse_idl_command (keeps legacy baseline key for check-baseline continuity)
-    let idl_reg_16 = os_svc_bus::IdlSchemaRegistry::<72>::with_builtins()
+    let idl_reg_16 =
+        os_svc_bus::IdlSchemaRegistry::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::with_builtins(
+        )
         .map_err(|e| format!("idl16: {e:?}"))?;
-    let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<72>::new();
+    let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<
+        { os_abi::constants::CONSOLE_CATALOG_CAP },
+    >::new();
     let _ = os_svc_bus::project_registry_to_view(
         &idl_reg_16,
         SVC_TIER_MAX,

@@ -34,8 +34,9 @@ pub use codec::{
 };
 pub(crate) use codec::{codec_bytes, locale_messages};
 pub use display::{
-    anim_curve, appearance_abi, color_abi, compositor_abi, cursor_plane, display_abi, display_geom,
-    display_scale, display_scale_spec, focus_lease, render_partition, stream_abi, surface_lease,
+    anim_curve, appearance_abi, color_abi, compositor_abi, cursor_config, cursor_plane,
+    display_abi, display_geom, display_scale, display_scale_spec, focus_lease, render_partition,
+    stream_abi, surface_lease,
 };
 pub(crate) use driver::driver_id;
 pub use driver::{
@@ -60,8 +61,8 @@ pub use process::{
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
-    bitset_pool, circuit_breaker, fixed_ring, lockfree, mpsc_ring, shared_epoch, shm_ring,
-    shm_slot, shm_spsc, slot_mask, state_machine,
+    bitset_pool, circuit_breaker, config_dag, fixed_ring, hsm, lockfree, mpsc_ring, shared_epoch,
+    shm_ring, shm_slot, shm_spsc, slot_mask, state_machine,
 };
 
 // ── Core ABI Type & Constant Re-exports ─────────────────────────────────────
@@ -241,6 +242,11 @@ pub use gpudrv_shm::{
     VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
     VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
     VIRTIO_GPU_RESP_OK_NODATA,
+};
+pub use hsm::{
+    DynamicHsm, HSM_FLAG_SHALLOW_HISTORY, HSM_FLAG_SUPERSTATE, HSM_FLAG_TERMINAL, HSM_MAX_DEPTH,
+    HSM_ROOT, HSM_RULE_ACTIVE, HSM_RULE_USE_HISTORY, HsmDomainId, HsmRule, HsmStateNode,
+    HsmStepOutcome, HsmTopology, HsmTransitionPlan,
 };
 pub use hw_inventory_snapshot::{
     HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,

@@ -1764,6 +1764,272 @@ if [[ "${MODE}" == "mode19" ]]; then
     exit 0
 fi
 
+run_mode20() {
+    # Mode 20: M15-B HSM + >16-Upcall Cliff Stress (22 clicks) + GUI-Only Pointer Gating +
+    #   -30% Virtual Mouse Size/Config Library + Multi-Config DAG Conflict Fail-Closed + Clean Exit
+    local ESP_M20="/tmp/nativeos-esp-ci-m20"
+    local DISK_M20="/tmp/nativeos-ci-m20-disk.img"
+    local LOG_M20="/tmp/nativeos-ci-m20.log"
+    local TELEM_M20="/tmp/nativeos-ci-m20-telem.log"
+    local QMP_M20="/tmp/nativeos-ci-m20.qmp"
+    local SER_M20="/tmp/nativeos-ci-m20.ser"
+    local PPM_DIR_M20="/tmp/nativeos-ci-m20-ppms"
+    rm -rf "${DISK_M20}" "${LOG_M20}" "${TELEM_M20}" "${QMP_M20}" "${SER_M20}" "${PPM_DIR_M20}"
+    mkdir -p "${PPM_DIR_M20}"
+    truncate -s 16M "${DISK_M20}"
+    stage_esp "${ESP_M20}" "DESKTOP" "yes" "1920x1080" "yes"
+
+    python3 - "${SCRIPT_DIR}" "${OVMF_CODE}" "${ESP_M20}" "${DISK_M20}" "${QMP_M20}" "${SER_M20}" "${LOG_M20}" "${TELEM_M20}" "${PPM_DIR_M20}" <<'PY'
+import json, os, socket, subprocess, sys, time
+script_dir, ovmf, esp, disk, qmp_sock, ser_sock, log_p, telem_p, ppm_dir = sys.argv[1:10]
+sys.path.insert(0, script_dir)
+import trace_replay
+
+W, H = 1920, 1080
+cmd = [
+    "qemu-system-x86_64",
+    "-machine", "q35", "-cpu", "max", "-m", "256M",
+    "-vga", "none",
+    "-device", f"virtio-vga,xres={W},yres={H},edid=on,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-display", "none",
+    "-boot", "strict=on",
+    "-device", "intel-iommu,caching-mode=on,intremap=off",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
+    "-drive", f"if=none,id=esp0,format=raw,file=fat:rw:{esp}",
+    "-device", "ide-hd,drive=esp0,bus=ide.0,bootindex=1",
+    "-drive", f"if=none,id=d0,format=raw,file={disk}",
+    "-device", "virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-keyboard-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-tablet-pci,iommu_platform=on,disable-legacy=on,disable-modern=off",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-qmp", f"unix:{qmp_sock},server,nowait",
+    "-serial", f"unix:{ser_sock},server,nowait",
+    "-serial", f"file:{telem_p}",
+    "-no-reboot",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        if os.path.exists(qmp_sock) and os.path.exists(ser_sock):
+            break
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    qmp.connect(qmp_sock)
+    qmp.settimeout(3.0)
+    qmp_f = qmp.makefile("rwb", buffering=0)
+    _greeting = qmp_f.readline()
+
+    def qmp_call(execute, arguments=None):
+        req = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        qmp_f.write((json.dumps(req) + "\n").encode("utf-8"))
+        while True:
+            line = qmp_f.readline()
+            if not line:
+                raise SystemExit(f"FAIL: Mode 20 QMP closed during {execute}")
+            msg = json.loads(line.decode("utf-8", errors="replace"))
+            if "return" in msg or "error" in msg:
+                if "error" in msg:
+                    raise SystemExit(f"FAIL: Mode 20 QMP error on {execute}: {msg['error']}")
+                return msg["return"]
+
+    qmp_call("qmp_capabilities")
+    ser = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ser.connect(ser_sock)
+    ser.settimeout(0.2)
+    buf = bytearray()
+
+    def drain(dur=0.25):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                chunk = ser.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except socket.timeout:
+                pass
+
+    def wait_for(needle, timeout=25.0):
+        nb = needle.encode("ascii")
+        end = time.time() + timeout
+        while time.time() < end:
+            drain(0.12)
+            if nb in buf:
+                return
+        raise SystemExit(
+            f"FAIL: Mode 20 timeout waiting for {needle!r}; log tail:\n"
+            + buf[-1200:].decode("utf-8", errors="replace")
+        )
+
+    def send_keys(keys, wait=0.45):
+        qmp_call(
+            "send-key",
+            {"keys": [{"type": "qcode", "data": k} for k in keys], "hold-time": 70},
+        )
+        drain(wait)
+
+    def send_click(px, py, hold=0.06, post=0.08):
+        ax = round(px * 32767 / (W - 1))
+        ay = round(py * 32767 / (H - 1))
+        qmp_call("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": ax}},
+            {"type": "abs", "data": {"axis": "y", "value": ay}},
+        ]})
+        time.sleep(0.03)
+        qmp_call("input-send-event", {"events": [{"type": "btn", "data": {"down": True, "button": "left"}}]})
+        time.sleep(hold)
+        qmp_call("input-send-event", {"events": [{"type": "btn", "data": {"down": False, "button": "left"}}]})
+        drain(post)
+
+    def screendump(name):
+        p = os.path.join(ppm_dir, f"{name}.ppm")
+        qmp_call("screendump", {"filename": p})
+        drain(0.3)
+        raw = open(p, "rb").read()
+        hdr = f"P6\n{W} {H}\n255\n".encode()
+        assert raw.startswith(hdr), f"Unexpected Mode 20 PPM header in {p}: {raw[:32]!r}"
+        return raw[len(hdr):]
+
+    def diff_box(a, b, x0, y0, x1, y1, step=2):
+        cnt = 0
+        for y in range(y0, y1, step):
+            row = y * W * 3
+            for x in range(x0, x1, step):
+                o = row + x * 3
+                if a[o:o+3] != b[o:o+3]:
+                    cnt += 1
+        return cnt
+
+    wait_for("OS_KERNEL_INTERACTIVE_READY", 28.0)
+    drain(1.4)
+    p_boot = screendump("boot_desk")
+
+    # 1. Break the old 16-upcall cliff: send 22 pointer clicks across the Desktop!
+    for i in range(22):
+        send_click(360 + (i % 7) * 80, 260 + (i // 7) * 70, hold=0.05, post=0.07)
+    drain(0.4)
+
+    # 2. Click [GateOS] badge AFTER 22 clicks -> Quick Menu MUST still open cleanly!
+    send_click(960, 1052, hold=0.22, post=0.65)
+    p_menu = screendump("after_22_clicks_menu")
+    menu_diff = diff_box(p_boot, p_menu, 10, 760, 420, 1015, step=2)
+    for _ in range(8):
+        if menu_diff >= 400:
+            break
+        drain(0.35)
+        p_menu = screendump("after_22_clicks_menu")
+        menu_diff = diff_box(p_boot, p_menu, 10, 760, 420, 1015, step=2)
+    if menu_diff < 400:
+        raise SystemExit(f"FAIL: Mode 20 Desktop hung after 22 clicks (menu_diff={menu_diff})")
+
+    # 3. Launch Windowed Terminal [I] inside GuiRing2 and exercise cursor.* + DAG conflict arbitration!
+    send_keys(["i"], wait=1.1)
+    for cmd_line in [
+        b"cursor.status\n",
+        b"drv.list\n",
+        b"input.status\n",
+        b"cursor.size --pct 120\n",
+        b"cursor.size --reset true\n",
+        b"cursor.config --layer-spec layer_id=21/tier=theme/size_pct=110/fill=#00AABB\n",
+        b"cursor.config --layer-spec layer_id=22/tier=theme/size_pct=95/components=body,outline\n",
+        b"cursor.conflicts\n",
+        b"cursor.config --layer-spec layer_id=22/tier=theme/depends_on=21/size_pct=95/components=body,outline\n",
+        b"cursor.conflicts\n",
+        b"cursor.config --reset true\n",
+        b"exit\n",
+    ]:
+        ser.sendall(cmd_line)
+        drain(0.55)
+    drain(0.9)
+
+    # 4. Leave Desktop to Fullscreen Non-GUI Console (GuiPointer MUST quiesce!), send pointer moves,
+    #    query input/cursor status, and re-enter Desktop via session.enter-desktop!
+    send_keys(["alt", "x"], wait=0.5)
+    send_keys(["e"], wait=1.1)
+    for step in range(6):
+        send_click(500 + step * 50, 380 + step * 20, hold=0.04, post=0.06)
+    ser.sendall(b"cursor.status\n")
+    drain(0.55)
+    ser.sendall(b"input.status\n")
+    drain(0.55)
+    ser.sendall(b"session.enter-desktop\n")
+    drain(1.4)
+
+    # 5. Verify Desktop is responsive after returning from Non-GUI, then authorized T2 Halt (exit=33).
+    send_keys(["alt", "x"], wait=0.5)
+    send_keys(["u"], wait=0.6)
+    send_keys(["a"], wait=0.6)
+    wait_for("OS_USER_CONSOLE_HALT_REQ", 15.0)
+    rc = proc.wait(timeout=12)
+    text = buf.decode("utf-8", errors="replace")
+    with open(log_p, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"=== MODE 20 M15-B HSM + CURSOR + DAG + GUI-POINTER GATE SERIAL LOG (rc={rc}) ===")
+    print(text)
+    if rc != 33:
+        raise SystemExit(f"FAIL: Mode 20 expected exit 33, got {rc}")
+    if "OS_KERNEL_TRAP_UNHANDLED" in text or "RESCUE_EVT" in text:
+        raise SystemExit("FAIL: Mode 20 encountered unhandled kernel trap or RESCUE_EVT")
+
+    report = trace_replay.analyze_log(text)
+    if report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 20 COM1 trace_replay anomalies: {report['anomalies']}")
+    telem_text = open(telem_p, "r", encoding="utf-8", errors="replace").read() if os.path.exists(telem_p) else ""
+    telem_report = trace_replay.analyze_log(telem_text)
+    if telem_report["anomaly_count"] != 0:
+        raise SystemExit(f"FAIL: Mode 20 COM2 trace_replay anomalies: {telem_report['anomalies']}")
+    evs = telem_report["events"]
+
+    hsm_ev = [e for e in evs if e["kind"] == "HsmTransition"]
+    hsm_illegal = [e for e in evs if e["kind"] == "HsmIllegalEdge"]
+    cursor_sync = [e for e in evs if e["kind"] == "CursorPolicySync"]
+    dag_conflicts = [e for e in evs if e["kind"] == "ConfigDagConflict"]
+    ui_ok = lambda op: [
+        e for e in evs
+        if e["kind"] == "UiActionDispatch"
+        and (e["arg0"] & 0xFFFF) == 15
+        and ((e["arg0"] >> 16) & 0xFFFF) == op
+        and e["code"] == 0
+    ]
+    if len(hsm_ev) < 4:
+        raise SystemExit(f"FAIL: Mode 20 expected >=4 HsmTransition events, got {len(hsm_ev)}")
+    if hsm_illegal:
+        raise SystemExit(f"FAIL: Mode 20 observed unexpected HsmIllegalEdge events: {hsm_illegal}")
+    if not ui_ok(0x0F07) or not ui_ok(0x0F08) or not ui_ok(0x0F09) or not ui_ok(0x0F0A):
+        raise SystemExit(
+            f"FAIL: Mode 20 missing successful cursor.* dispatches: "
+            f"status={len(ui_ok(0x0F07))}, size={len(ui_ok(0x0F08))}, "
+            f"config={len(ui_ok(0x0F09))}, conflicts={len(ui_ok(0x0F0A))}"
+        )
+    if not dag_conflicts:
+        raise SystemExit("FAIL: Mode 20 expected >=1 ConfigDagConflict trace on unordered sibling collision")
+    sync_pcts = [e["code"] for e in cursor_sync]
+    if 120 not in sync_pcts or 95 not in sync_pcts or 70 not in sync_pcts:
+        raise SystemExit(f"FAIL: Mode 20 CursorPolicySync missing expected size_pct sequence (70/120/95): {sync_pcts}")
+    # Confirm PointerDriver HSM observed BOTH ArmedGuiActive (5) and QuiescedNonGui (2)!
+    ptr_states = {(e["arg0"] >> 16) & 0xFF for e in hsm_ev}
+    if 5 not in ptr_states or 2 not in ptr_states:
+        raise SystemExit(f"FAIL: Mode 20 PointerDriver HSM did not toggle Armed(5) <-> Quiesced(2): {ptr_states}")
+    print(
+        f"[MODE 20 VERIFIED] 22-click >16-upcall stress + HSM ({len(hsm_ev)} transitions, ptr_states={sorted(ptr_states)}) "
+        f"+ cursor.* (sync_pcts={sync_pcts}) + DAG conflicts={len(dag_conflicts)} + anomalies=0 + exit=33!"
+    )
+finally:
+    if proc.poll() is None:
+        proc.kill()
+PY
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${LOG_M20}" --diagnose-hang --strict
+    python3 "${SCRIPT_DIR}/trace_replay.py" "${TELEM_M20}" --diagnose-hang --strict
+    echo "[PASS] Mode 20 (M15-B HSM + 22-Click Cliff + GUI-Only Pointer Gate + Cursor Config/DAG E2E exit=33)"
+}
+
+if [[ "${MODE}" == "mode20" ]]; then
+    run_mode20
+    exit 0
+fi
+
 # Mode 1: Headless CI Self-Check (Real Dual-CPL3 SYSD.ELF + CONSOLE.ELF self-check -> exit 33)
 ESP_M1="/tmp/nativeos-esp-ci-m1"
 LOG_M1="/tmp/nativeos-ci-m1.log"
@@ -3018,3 +3284,4 @@ run_mode16
 run_mode17
 run_mode18
 run_mode19
+run_mode20

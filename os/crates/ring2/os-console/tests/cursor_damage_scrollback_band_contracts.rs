@@ -47,7 +47,8 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 static ALLOC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn build_catalog() -> CatalogProjectionView {
-    let mut reg: IdlSchemaRegistry<72> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<{ os_abi::constants::CONSOLE_CATALOG_CAP }> =
+        IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut view = CatalogProjectionView::new();
     assert!(

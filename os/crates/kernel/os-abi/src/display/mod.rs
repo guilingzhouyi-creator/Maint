@@ -4,6 +4,7 @@ pub mod anim_curve;
 pub mod appearance_abi;
 pub mod color_abi;
 pub mod compositor_abi;
+pub mod cursor_config;
 pub mod cursor_plane;
 pub mod display_abi;
 pub mod display_geom;

@@ -241,6 +241,8 @@ pub const KERN_CONSOLE_SHM_PROC_TABLE_EXT_OFF: usize = 5_312;
 pub const KERN_CONSOLE_SHM_SURFACE_LEASES_OFF: usize = 5_824;
 /// Ring 0 -> Ring 1 lock-free `KernelMemMonitorRing` (1,088 B @ Page 1 `6400..7488`, R2 UNMAPPED).
 pub const KERN_CONSOLE_SHM_MEM_MONITOR_OFF: usize = 6_400;
+/// Ring 1 -> Ring 0 lock-free `CursorRuntimeSyncSlot` (64 B @ Page 1 `7488..7552`, R2 UNMAPPED, `+0 B` RAM).
+pub const KERN_CONSOLE_SHM_CURSOR_SYNC_OFF: usize = 7_488;
 /// Ring 0 -> Ring 1 lock-free `KernelDiagRing<16>` (576 B @ Page 1 `7552..8128`, R2 UNMAPPED, `+0 B` RAM).
 pub const KERN_CONSOLE_SHM_DIAG_RING_OFF: usize = 7_552;
 /// Page 2 (`0x2000..0x3000`, Domain C1: R0 RW | R1 RO | R2 RO) — KeyEvent + PointerEvent SPSC rings.

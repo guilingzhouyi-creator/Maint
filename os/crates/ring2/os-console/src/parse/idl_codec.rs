@@ -99,9 +99,9 @@ fn idl_err(kind: ConsoleParseErrorKind, offset: usize, len: usize) -> ConsolePar
 /// validates verb, named `--param` flags, primitive types, numeric bounds, required params,
 /// and encodes directly into an 8-byte aligned [`IdlMessageHeader`] binary frame.
 #[inline(never)]
-pub fn parse_idl_command<const CAP: usize>(
+pub fn parse_idl_command<const CAP: usize, const PARAMS: usize, const HINTS: usize>(
     input: &str,
-    catalog: &CatalogProjectionView<CAP>,
+    catalog: &CatalogProjectionView<CAP, PARAMS, HINTS>,
     wire_out: &mut [u8],
 ) -> Result<ParsedIdlInvocation, ConsoleParseError> {
     if input.len() > MAX_CONSOLE_LINE_BYTES {
@@ -271,9 +271,9 @@ pub fn parse_idl_command<const CAP: usize>(
 }
 
 /// Capability-scoped Tab completion directly against [`CatalogProjectionView`].
-pub fn complete_idl_prefix<const CAP: usize>(
+pub fn complete_idl_prefix<const CAP: usize, const PARAMS: usize, const HINTS: usize>(
     prefix: &str,
-    catalog: &CatalogProjectionView<CAP>,
+    catalog: &CatalogProjectionView<CAP, PARAMS, HINTS>,
     max_tier: u8,
     held_rights: u32,
     out: &mut [CatalogProjectionEntry],

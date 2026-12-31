@@ -22,8 +22,9 @@ use os_abi::operation_abi::ProcessRealm;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::syscall_abi::{
     PROC_LIFECYCLE_SUBOP_CLOCK_CTL, PROC_LIFECYCLE_SUBOP_COMPACT_MEM,
-    PROC_LIFECYCLE_SUBOP_EMIT_LOG, PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
-    PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
+    PROC_LIFECYCLE_SUBOP_EMIT_LOG, PROC_LIFECYCLE_SUBOP_QUERY_EXIT, PROC_LIFECYCLE_SUBOP_REAP_SLOT,
+    PROC_LIFECYCLE_SUBOP_SET_FOCUS, PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE,
+    PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
 use os_arch_x86_64::cpu::write_cr3_with_pcid;
 use os_arch_x86_64::trap::TrapFrame;
@@ -568,6 +569,19 @@ pub fn handle_proc_lifecycle_op(
                 st.timer_irq_count as u32,
             );
             (freed as u64, Some(os_abi::op_dag::OpDagKind::ProcReap))
+        }
+        PROC_LIFECYCLE_SUBOP_QUERY_EXIT => {
+            let m = st.exit_latch.pending_mask;
+            return if m == 0 {
+                0
+            } else {
+                let s = m.trailing_zeros() as usize;
+                let rec = st.exit_latch.records[s & (MAX_CPL3_SLOTS - 1)];
+                (s as u64)
+                    | (u64::from(rec.pid) << 8)
+                    | (u64::from(st.hot[s & (MAX_CPL3_SLOTS - 1)].realm) << 24)
+                    | (u64::from(rec.generation) << 32)
+            };
         }
         PROC_LIFECYCLE_SUBOP_SET_FOCUS => {
             let r = if frame.rsi == u64::MAX {

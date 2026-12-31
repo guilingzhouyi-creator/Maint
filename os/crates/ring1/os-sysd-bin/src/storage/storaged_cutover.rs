@@ -270,6 +270,46 @@ impl SysdRuntimeState {
                 &mut self.persisted_dag,
             ) as u8;
         }
+        let mut cursor_loaded = false;
+        for (obj_id, lid, tier, label) in [
+            (
+                os_abi::cursor_config::CURSOR_CONFIG_THEME_OBJ_ID,
+                os_svc_compositor::CURSOR_LAYER_ID_THEME,
+                os_abi::config_dag::ConfigLayerTier::ThemePack,
+                "theme-file",
+            ),
+            (
+                os_abi::cursor_config::CURSOR_CONFIG_SITE_OBJ_ID,
+                os_svc_compositor::CURSOR_LAYER_ID_SITE,
+                os_abi::config_dag::ConfigLayerTier::SiteOverlay,
+                "site-file",
+            ),
+            (
+                os_abi::cursor_config::CURSOR_CONFIG_USER_OBJ_ID,
+                os_svc_compositor::CURSOR_LAYER_ID_USER,
+                os_abi::config_dag::ConfigLayerTier::UserConfig,
+                "user-file",
+            ),
+            (
+                os_abi::cursor_config::CURSOR_CONFIG_POLICY_OBJ_ID,
+                os_svc_compositor::CURSOR_LAYER_ID_POLICY,
+                os_abi::config_dag::ConfigLayerTier::PolicyLock,
+                "policy-file",
+            ),
+        ] {
+            if let Some(n) = self.storaged_read_object(obj_id, &mut vbuf)
+                && n > 0
+            {
+                let _ = self
+                    .cursor_lib
+                    .ingest_config_bytes(&vbuf[..n], lid, tier, label);
+                cursor_loaded = true;
+            }
+        }
+        if cursor_loaded {
+            self.cursor_cfg = self.cursor_lib.resolve();
+            self.sync_cursor_runtime_to_ring0(portal, hdr);
+        }
     }
 
     /// Flush sticky anomaly (`0x1002`) and OpDAG (`0x1003`) vaults strictly via `STORAGED.ELF`.

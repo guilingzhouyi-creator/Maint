@@ -44,6 +44,7 @@ pub use effect_receipt::{
     EffectKeyTriple, EffectReceiptFsm, EffectReceiptState, EffectReconcileOutcome,
 };
 pub use idl_registry::IdlSchemaRegistry;
+pub use os_abi::config_dag;
 pub use receipt_ledger::{
     ExecutionReceipt, IdempotencyScopeKey, LedgerRegisterOutcome, MAX_RECEIPT_TARGETS,
     OperationReceiptLedger, TargetOutcome, TargetReceiptMask, TargetTransition,

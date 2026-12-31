@@ -89,6 +89,14 @@ impl SysdRuntimeState {
             return None;
         }
         self.session.quick_menu_open = open;
+        let menu_ev = if open {
+            os_svc_procmgr::SESS_EV_OPEN_MENU
+        } else if sync_focus_and_mailbox && self.session.active_console().is_some() {
+            os_svc_procmgr::SESS_EV_CLOSE_MENU_EXPOSE
+        } else {
+            os_svc_procmgr::SESS_EV_CLOSE_MENU_DESKTOP
+        };
+        self.dispatch_session_hsm(portal, hdr, menu_ev, 0);
         let exposed = self.sync_quick_menu_layer(portal, hdr, open);
         let d = self.session.desktop;
         let (slot, pid) = if !sync_focus_and_mailbox {
@@ -185,6 +193,14 @@ impl SysdRuntimeState {
     ) {
         let prev_pid = self.session.focused_pid;
         self.session.focused_pid = pid;
+        if self.session.desktop.active {
+            let focus_ev = if pid == self.session.desktop.pid {
+                os_svc_procmgr::SESS_EV_FOCUS_DESKTOP
+            } else {
+                os_svc_procmgr::SESS_EV_FOCUS_APP
+            };
+            self.dispatch_session_hsm(portal, hdr, focus_ev, 0);
+        }
         let _ = sys_proc_set_focus(u64::from(slot_idx));
         self.reset_focused_watchdog_grace();
         if prev_pid != pid {
@@ -265,6 +281,12 @@ impl SysdRuntimeState {
                 if packed != 0 {
                     let pid = (packed & 0xFFFF) as u16;
                     let slot_idx = ((packed >> 16) & 0xFFFF) as u16;
+                    self.dispatch_session_hsm(
+                        portal,
+                        hdr,
+                        os_svc_procmgr::SESS_EV_ENTER_DESKTOP,
+                        0,
+                    );
                     self.session.focused_pid = prev_pid;
                     self.apply_single_focus(
                         portal,

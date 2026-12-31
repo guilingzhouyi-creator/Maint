@@ -119,9 +119,9 @@ fn command_fold_index_formats_compact_summary_headers() {
 
 #[test]
 fn compact_pipe_rendering_and_prod_dev_visibility() {
-    let mut reg = IdlSchemaRegistry::<72>::new();
+    let mut reg = IdlSchemaRegistry::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
-    let mut view = CatalogProjectionView::<72>::new();
+    let mut view = CatalogProjectionView::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::new();
     assert!(
         project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view) > 0
     );

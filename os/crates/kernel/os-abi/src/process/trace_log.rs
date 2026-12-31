@@ -82,6 +82,10 @@ pub enum TraceEventKind {
     InputTransportSwitch = 27,
     PointerClickHit = 28,
     UiActionDispatch = 29,
+    HsmTransition = 30,
+    HsmIllegalEdge = 31,
+    ConfigDagConflict = 32,
+    CursorPolicySync = 33,
 }
 
 impl TraceEventKind {
@@ -118,6 +122,10 @@ impl TraceEventKind {
             27 => Self::InputTransportSwitch,
             28 => Self::PointerClickHit,
             29 => Self::UiActionDispatch,
+            30 => Self::HsmTransition,
+            31 => Self::HsmIllegalEdge,
+            32 => Self::ConfigDagConflict,
+            33 => Self::CursorPolicySync,
             _ => Self::Unknown,
         }
     }
@@ -156,6 +164,10 @@ impl TraceEventKind {
             Self::InputTransportSwitch => "input.transport",
             Self::PointerClickHit => "input.pointer.click",
             Self::UiActionDispatch => "ui.action.dispatch",
+            Self::HsmTransition => "hsm.transition",
+            Self::HsmIllegalEdge => "hsm.illegal.edge",
+            Self::ConfigDagConflict => "config.dag.conflict",
+            Self::CursorPolicySync => "cursor.policy.sync",
         }
     }
 }

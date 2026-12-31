@@ -186,6 +186,9 @@ impl SysdRuntimeState {
                 mode = 1;
             }
             ConsoleLaunchPlan::ReplaceExisting { old, target_idx } => {
+                let _ = self
+                    .hsm
+                    .dispatch_session(os_svc_procmgr::SESS_EV_BEGIN_REPLACE, 0);
                 pseq = self.emit_trace_packed(
                     trace_meta(
                         TraceEventKind::ConsoleReplaceBegin,
@@ -210,6 +213,9 @@ impl SysdRuntimeState {
                     );
                     if spawned != 0 {
                         mode = 1;
+                        let _ = self
+                            .hsm
+                            .dispatch_session(os_svc_procmgr::SESS_EV_END_REPLACE_APP, 0);
                         t_meta = trace_meta(
                             TraceEventKind::ConsoleReplaceDone,
                             LogSeverity::Info,
@@ -219,10 +225,16 @@ impl SysdRuntimeState {
                         t_a = trace_u64_pair(freed as u32, u32::from(old.pid));
                         t_b = trace_u64_pair(pseq, (spawned >> 32) as u32);
                     } else {
+                        let _ = self
+                            .hsm
+                            .dispatch_session(os_svc_procmgr::SESS_EV_END_REPLACE_DESKTOP, 0);
                         err_code = os_abi::error::KernelErrorCode::QuotaExceeded.as_u16();
                         diag_site = os_abi::diag_site::DiagSiteId::R1SessionSpawnReplaceFail;
                     }
                 } else {
+                    let _ = self
+                        .hsm
+                        .dispatch_session(os_svc_procmgr::SESS_EV_END_REPLACE_DESKTOP, 0);
                     err_code = os_abi::error::KernelErrorCode::InvalidGeneration.as_u16();
                     diag_site = os_abi::diag_site::DiagSiteId::R1SessionSpawnInvalidGen;
                 }

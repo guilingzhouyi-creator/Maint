@@ -8,6 +8,7 @@ use os_svc_bus::{QueryContext, QueryProviderPort};
 
 use crate::SysdRuntimeState;
 use crate::boot::services::{IdlCatalogQueryProvider, LiveTelemetryQueryProvider};
+use crate::providers::cursor_provider::CursorQueryProvider;
 use crate::providers::hw_fw_provider::HwAndFirmwareQueryProvider;
 use crate::providers::ops_ext::ExtendedQueryProvider;
 use crate::providers::proc_provider::ProcAndRescueQueryProvider;
@@ -74,6 +75,11 @@ impl SysdRuntimeState {
             }
             .query(qctx, table),
             7 => TimeQueryProvider { state: self }.query(qctx, table),
+            8 => CursorQueryProvider {
+                state: self,
+                status,
+            }
+            .query(qctx, table),
             _ => Ok(false),
         }
     }

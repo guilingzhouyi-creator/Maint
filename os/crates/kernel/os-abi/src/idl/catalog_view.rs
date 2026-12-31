@@ -142,7 +142,7 @@ impl CatalogProjectionEntry {
 pub struct CatalogProjectionView<
     const CAP: usize = CONSOLE_CATALOG_CAP,
     const PARAMS: usize = CATALOG_PARAM_POOL_CAP,
-    const HINTS: usize = 2816,
+    const HINTS: usize = 2304,
 > {
     hot_prefix4: [u32; CAP],
     hot_tier: [u8; CAP],

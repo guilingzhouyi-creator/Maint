@@ -5,13 +5,18 @@ use os_abi::client_mailbox::{
     MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE, MAILBOX_EVENT_FOCUS_CHANGED,
 };
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
+use os_abi::console_shm::{
+    KERN_USER_EXIT_SELFCHECK_OK, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
+};
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
+use os_abi::operation_abi::ProcessRealm;
 use os_abi::ports::LogSeverity;
 use os_svc_procmgr::SessionExitDirective;
 use os_user_rt::{
-    Ring1PortalView, sys_proc_reap_slot, sys_proc_terminate_slot_gen, user_monotonic_ticks,
+    Ring1PortalView, sys_exit_console, sys_proc_query_exit, sys_proc_reap_slot,
+    sys_proc_terminate_slot_gen, user_monotonic_ticks,
 };
 
 use crate::SysdRuntimeState;
@@ -100,6 +105,130 @@ impl SysdRuntimeState {
         Ok((exposed, freed))
     }
 
+    /// Authoritative HSM-driven exit reconciliation combining edge upcalls (`pending_exited_pids`)
+    /// with level-triggered Ring 0 `exit_latch` queries (`sys_proc_query_exit`) so dropped upcalls
+    /// or exited `SystemDaemon` slots can never livelock `SYSD`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reconcile_exits_via_hsm(
+        &mut self,
+        portal: &mut Ring1PortalView,
+        hdr: &ConsoleShmPortalHeader,
+        wake: u64,
+        modal_was_active: bool,
+        selfcheck_mode: bool,
+        now_tick: u64,
+    ) -> bool {
+        let _ = self.hsm.dispatch_proc(os_svc_procmgr::PROC_EV_EXIT_WAKE, 0);
+        let mut reaped_any = false;
+        while let Some(exited_raw) = self.pending_exited_pids.pop() {
+            let exited_pid = exited_raw as u16;
+            if !modal_was_active && selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
+                self.release_t2_modal_layer(portal, hdr);
+                self.teardown_explicit_session_logout(hdr.session_id.max(1), now_tick);
+                sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
+            }
+            if exited_pid != 0 {
+                self.reap_exited_client(portal, hdr, exited_pid);
+                reaped_any = true;
+            }
+        }
+        if self.reconcile_kernel_exit_latch(portal, hdr) {
+            reaped_any = true;
+        }
+        if !reaped_any
+            && !modal_was_active
+            && self.pending_modal.active
+            && (wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED)
+        {
+            self.release_t2_modal_layer(portal, hdr);
+        }
+        let _ = self
+            .hsm
+            .dispatch_proc(os_svc_procmgr::PROC_EV_RECLAIM_CLEAN, 0);
+        reaped_any
+    }
+
+    /// Reconcile any unacknowledged slots still set in Ring 0 `exit_latch.pending_mask`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reconcile_kernel_exit_latch(
+        &mut self,
+        portal: &mut Ring1PortalView,
+        hdr: &ConsoleShmPortalHeader,
+    ) -> bool {
+        let mut reaped_any = false;
+        let mut prev_key = 0u64;
+        let mut entered_from_idle = false;
+        for _ in 0..16 {
+            let raw = sys_proc_query_exit();
+            if raw == 0 {
+                break;
+            }
+            if self.hsm.proc_sup.current == os_svc_procmgr::PROC_MONITOR_IDLE {
+                let _ = self.hsm.dispatch_proc(os_svc_procmgr::PROC_EV_EXIT_WAKE, 0);
+                entered_from_idle = true;
+            }
+            if raw == prev_key {
+                self.hsm.livelock_breaks = self.hsm.livelock_breaks.saturating_add(1);
+                let _ = self
+                    .hsm
+                    .dispatch_proc(os_svc_procmgr::PROC_EV_BUDGET_EXHAUSTED, 0);
+                break;
+            }
+            prev_key = raw;
+            self.hsm.latch_reconciles_total = self.hsm.latch_reconciles_total.saturating_add(1);
+            let _ = self
+                .hsm
+                .dispatch_proc(os_svc_procmgr::PROC_EV_LATCH_PENDING, 0);
+            let slot = (raw & 0xFF) as u16;
+            let pid = ((raw >> 8) & 0xFFFF) as u16;
+            let realm = ((raw >> 24) & 0xFF) as u8;
+            let gen_id = (raw >> 32) as u32;
+            if realm == ProcessRealm::SystemDaemon as u8 {
+                let _ = self
+                    .hsm
+                    .dispatch_proc(os_svc_procmgr::PROC_EV_DAEMON_EXITED, 0);
+                for fsm in [
+                    &mut self.logd_cutover,
+                    &mut self.storaged_cutover,
+                    &mut self.compd_cutover,
+                    &mut self.devmgrd_cutover,
+                    &mut self.fontd_cutover,
+                ] {
+                    if fsm.daemon_slot == slot && fsm.daemon_gen == gen_id {
+                        let _ = fsm.record_fault();
+                    }
+                }
+                let _ = sys_proc_reap_slot(slot, gen_id);
+                self.hsm.daemon_fault_reaps = self.hsm.daemon_fault_reaps.saturating_add(1);
+                reaped_any = true;
+            } else if pid != 0 {
+                self.reap_exited_client(portal, hdr, pid);
+                if sys_proc_query_exit() == raw {
+                    let _ = sys_proc_reap_slot(slot, gen_id);
+                    self.hsm.latch_fallback_reaps = self.hsm.latch_fallback_reaps.saturating_add(1);
+                }
+                let _ = self
+                    .hsm
+                    .dispatch_proc(os_svc_procmgr::PROC_EV_SLOT_REAPED, 0);
+                reaped_any = true;
+            } else {
+                let _ = sys_proc_reap_slot(slot, gen_id);
+                let _ = self
+                    .hsm
+                    .dispatch_proc(os_svc_procmgr::PROC_EV_REAP_FAILED, 0);
+                reaped_any = true;
+            }
+        }
+        if entered_from_idle {
+            let _ = self
+                .hsm
+                .dispatch_proc(os_svc_procmgr::PROC_EV_RECLAIM_CLEAN, 0);
+        }
+        reaped_any
+    }
+
     /// Authoritative full GC when any Ring 2 process exits, faults, or hits Watchdog L3.
     #[cold]
     #[inline(never)]
@@ -137,6 +266,7 @@ impl SysdRuntimeState {
                     u64::from(generation),
                 );
                 self.publish_compositor_leases(portal, false);
+                self.dispatch_session_hsm(portal, hdr, os_svc_procmgr::SESS_EV_FOCUS_DESKTOP, 0);
                 self.apply_single_focus(
                     portal,
                     hdr,
@@ -176,6 +306,7 @@ impl SysdRuntimeState {
                     );
                     let _ = self.reap_single_slot(cs, cp, cg);
                 }
+                self.dispatch_session_hsm(portal, hdr, os_svc_procmgr::SESS_EV_LEAVE_DESKTOP, 0);
                 self.reap_and_respawn_console(portal, hdr, desktop_slot, desktop_pid, desktop_gen);
             }
             SessionExitDirective::RespawnSystemConsole {

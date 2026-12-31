@@ -7,7 +7,9 @@ use core::sync::atomic::Ordering;
 use os_abi::upcall_abi::KernelUpcallKind;
 
 use crate::drivers::input_decode::pump_all_inputs;
-use crate::ipc::portal_bridge::{lease_sync_slot, push_domain_upcall, resolve_client_va};
+use crate::ipc::portal_bridge::{
+    cursor_gui_pointer_active, lease_sync_slot, push_domain_upcall, resolve_client_va,
+};
 
 /// Bump the monotonic Ring 0 input focus generation counter.
 pub fn handle_input_focus_bump(new_gen: u64) -> u64 {
@@ -32,6 +34,7 @@ pub fn pump_input_events() -> u64 {
     let focused_pid = (pids & 0xFFFF) as u16;
     let desktop_pid = (pids >> 16) as u16;
     let modal_active = sync.is_trusted_modal_active();
+    let gui_ptr_on = !modal_active && cursor_gui_pointer_active(st.facts.portal_hhdm_va);
     let key_base_va = resolve_client_va(
         st,
         st.facts.portal_hhdm_va,
@@ -45,7 +48,15 @@ pub fn pump_input_events() -> u64 {
     st.pending_click_xy = 0;
     // SAFETY: `key_base_va` and `desk_base_va` are validated HHDM portal bases owned by Ring 0.
     let (pushed, hotkey_hit, seen_transports) =
-        unsafe { pump_all_inputs(st, key_base_va, desk_base_va, hk_mask, modal_active) };
+        unsafe { pump_all_inputs(st, key_base_va, desk_base_va, hk_mask, gui_ptr_on) };
+    if let Some(fb) = st.facts.fb_desc {
+        crate::ipc::shadow_scanout::sync_tier6_cursor(
+            st.facts.portal_hhdm_va,
+            &mut st.shadow,
+            fb,
+            modal_active,
+        );
+    }
     st.stats.input_transport_flags |= seen_transports;
     st.stats.input_events_total = st.stats.input_events_total.wrapping_add(pushed as u32);
     let click_xy = core::mem::take(&mut st.pending_click_xy);

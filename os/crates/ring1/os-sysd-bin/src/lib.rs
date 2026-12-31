@@ -16,7 +16,7 @@ pub use dispatch::dispatcher::DEFAULT_BOOT_WORKSPACES;
 
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::console_shm::{
-    KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK, SYSD_WAKE_IDL_REQUEST,
+    KERN_USER_EXIT_PORTAL_ERR, SYSD_WAKE_DAEMON_FAULT, SYSD_WAKE_IDL_REQUEST,
     SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
 };
 use os_abi::constants::{DOMAIN_CONSOLE, KERN_RING1_TRUSTED_OVERLAY_VA, KERN_USER_CONSOLE_SHM_VA};
@@ -165,6 +165,14 @@ pub struct SysdRuntimeState {
     pub clock_snapshot: os_abi::clock_abi::AuthoritativeClockSnapshot,
     pub pending_clock_ctl_active: bool,
     pub pending_clock_ctl: os_svc_time::ClockCalibrationCommit,
+    pub hsm: os_svc_procmgr::GateOsHsmCoordinator,
+    pub cursor_lib: os_svc_compositor::CursorConfigLibrary<8>,
+    pub cursor_cfg: os_abi::cursor_config::CursorConfigSpec,
+    pub pending_cursor_sync: bool,
+    pub pending_cursor_persist: bool,
+    pub cursor_r0_status: u32,
+    pub cursor_r0_idle_hides: u32,
+    pub cursor_r0_quiesced_drops: u32,
 }
 
 impl Default for SysdRuntimeState {
@@ -326,6 +334,14 @@ impl SysdRuntimeState {
             clock_snapshot: os_abi::clock_abi::AuthoritativeClockSnapshot::fallback(),
             pending_clock_ctl_active: false,
             pending_clock_ctl: os_svc_time::ClockCalibrationCommit::ZERO,
+            hsm: os_svc_procmgr::GateOsHsmCoordinator::ZERO,
+            cursor_lib: os_svc_compositor::CursorConfigLibrary::ZERO,
+            cursor_cfg: os_abi::cursor_config::CursorConfigSpec::SYSTEM_NATIVE_DEFAULT,
+            pending_cursor_sync: false,
+            pending_cursor_persist: false,
+            cursor_r0_status: 0,
+            cursor_r0_idle_hides: 0,
+            cursor_r0_quiesced_drops: 0,
         }
     }
 }
@@ -395,32 +411,20 @@ fn run_sysd_loop(
             let lvl = core::mem::take(&mut state.hot.pending_mem_pressure);
             state.handle_memory_pressure(portal, hdr, lvl, now_tick);
         }
-        if wake == SYSD_WAKE_RING2_EXITED
+        if (wake == SYSD_WAKE_RING2_EXITED
             || wake == SYSD_WAKE_RING2_FAULTED
-            || !state.pending_exited_pids.is_empty()
+            || wake == SYSD_WAKE_DAEMON_FAULT
+            || !state.pending_exited_pids.is_empty())
+            && state.reconcile_exits_via_hsm(
+                portal,
+                hdr,
+                wake,
+                modal_was_active,
+                selfcheck_mode,
+                now_tick,
+            )
         {
-            let mut reaped_any = false;
-            while let Some(exited_raw) = state.pending_exited_pids.pop() {
-                let exited_pid = exited_raw as u16;
-                if !modal_was_active && selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
-                    state.release_t2_modal_layer(portal, hdr);
-                    state.teardown_explicit_session_logout(hdr.session_id.max(1), now_tick);
-                    sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
-                }
-                if exited_pid != 0 {
-                    state.reap_exited_client(portal, hdr, exited_pid);
-                    reaped_any = true;
-                }
-            }
-            if reaped_any {
-                continue;
-            }
-            if !modal_was_active
-                && (wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED)
-            {
-                state.release_t2_modal_layer(portal, hdr);
-                continue;
-            }
+            continue;
         }
 
         if modal_was_active {
@@ -429,9 +433,13 @@ fn run_sysd_loop(
         if wake == SYSD_WAKE_WATCHDOG_TICK {
             if !modal_was_active && !handled_hotkey && state.hot.expose_restore_slot != 0 {
                 let restore = core::mem::take(&mut state.hot.expose_restore_slot);
+                let _ = state
+                    .hsm
+                    .dispatch_session(os_svc_procmgr::SESS_EV_EXPOSE_DONE, 0);
                 let _ = os_user_rt::sys_proc_set_focus(u64::from(restore));
                 continue;
             }
+            let _ = state.reconcile_kernel_exit_latch(portal, hdr);
             state.hot.watchdog_ticks_total = state.hot.watchdog_ticks_total.wrapping_add(1);
             state.handle_watchdog_tick_wake(
                 portal,

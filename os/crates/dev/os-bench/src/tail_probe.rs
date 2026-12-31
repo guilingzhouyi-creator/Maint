@@ -81,7 +81,8 @@ pub fn run_and_check_ddsketch_tail_probes(print_table: bool) -> Vec<String> {
         let _ = rq.remove(tid);
     });
 
-    let reg = IdlSchemaRegistry::<72>::with_builtins().unwrap_or_default();
+    let reg = IdlSchemaRegistry::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::with_builtins()
+        .unwrap_or_default();
     let r_idl = probe_per_event("idl_registry_lookup_single", 20_000, 20_000.0, |_| {
         black_box(
             reg.lookup_by_name(black_box("storage.mount"))

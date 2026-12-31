@@ -277,6 +277,13 @@ impl SysdRuntimeState {
         let was_modal = self.pending_modal.active || self.partitions.is_trusted_modal_exclusive();
         self.overlay.dismiss();
         self.pending_modal.clear();
+        self.hot.expose_restore_slot = 0;
+        if !was_modal {
+            return;
+        }
+        let guards =
+            u8::from(self.session.desktop.active) * os_svc_procmgr::SESS_GUARD_DESKTOP_ALIVE;
+        self.dispatch_session_hsm(portal, hdr, os_svc_procmgr::SESS_EV_END_T2_MODAL, guards);
         self.focus_gen = self.focus_gen.wrapping_add(1);
         let _ = os_user_rt::sys_input_focus_bump(self.focus_gen);
         let _ = os_abi::ports::CompositorPartitionPort::set_trusted_modal_exclusive(
@@ -286,23 +293,20 @@ impl SysdRuntimeState {
         );
         self.compd_sync_modal_state(false, DirtyRect::ZERO);
         self.publish_compositor_leases(portal, false);
-        self.hot.expose_restore_slot = 0;
-        if was_modal {
-            let full = DirtyRect {
-                x: 0,
-                y: 0,
-                width: hdr.fb_width as u16,
-                height: hdr.fb_height as u16,
-            };
-            self.broadcast_clients_mailbox(
-                portal,
-                true,
-                true,
-                os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE
-                    | os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
-                Some(full),
-            );
-        }
+        let full = DirtyRect {
+            x: 0,
+            y: 0,
+            width: hdr.fb_width as u16,
+            height: hdr.fb_height as u16,
+        };
+        self.broadcast_clients_mailbox(
+            portal,
+            true,
+            true,
+            os_abi::client_mailbox::MAILBOX_EVENT_EXPOSE_DAMAGE
+                | os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
+            Some(full),
+        );
     }
 
     #[inline(never)]

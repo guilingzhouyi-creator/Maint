@@ -12,7 +12,7 @@ use os_abi::constants::{
 };
 use os_abi::device_abi::{
     DeviceDesc, DeviceLifecycleState, DriverClassCluster, DriverClassId, DriverIsolationTier,
-    DriverMatchRule, DriverMountPolicy,
+    DriverMatchRule, DriverMountPolicy, PeripheralActivationPolicy, PeripheralClass,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot;
@@ -30,6 +30,8 @@ pub struct DriverClusterEntry {
     pub class_code: u8,
     pub subclass: u8,
     pub cluster: DriverClassCluster,
+    pub peripheral_class: PeripheralClass,
+    pub activation_policy: PeripheralActivationPolicy,
     pub mount_policy: DriverMountPolicy,
     pub isolation_tier: DriverIsolationTier,
     pub state: DeviceLifecycleState,
@@ -48,6 +50,8 @@ impl DriverClusterEntry {
         class_code: 0,
         subclass: 0,
         cluster: DriverClassCluster::BootCore,
+        peripheral_class: PeripheralClass::PlatformAux,
+        activation_policy: PeripheralActivationPolicy::BootCore,
         mount_policy: DriverMountPolicy::BootRequired,
         isolation_tier: DriverIsolationTier::Tier0EmergencyRing0,
         state: DeviceLifecycleState::Discovered,
@@ -193,11 +197,25 @@ impl<const N: usize> DriverClusterRegistry<N> {
         disks_online: u16,
     ) {
         let mut next_count = 0usize;
+        let mut virtio_input_seen = 0u8;
+        let ptr_hw_active = (rt.input_transport_flags
+            & (os_abi::constants::INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS
+                | os_abi::constants::INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE))
+            != 0;
         for dev in devices.iter().take(N) {
             if dev.device_uid == 0 {
                 continue;
             }
             let (cluster, policy, tier) = classify_device_policy(dev);
+            let mut pclass = PeripheralClass::classify_device(dev);
+            if dev.vendor_id == VIRTIO_SPEC_PCI_VENDOR_ID && dev.device_id == VIRTIO_SPEC_DEV_INPUT
+            {
+                if virtio_input_seen > 0 && ptr_hw_active {
+                    pclass = PeripheralClass::GuiPointer;
+                }
+                virtio_input_seen = virtio_input_seen.saturating_add(1);
+            }
+            let act_pol = pclass.activation_policy();
             let prev = self.lookup(dev.device_uid).copied();
             let quarantined = prev.is_some_and(|p| p.quarantined);
             let (state, grant_epoch) = if quarantined {
@@ -212,8 +230,9 @@ impl<const N: usize> DriverClusterRegistry<N> {
                         .max(prev.map_or(0, |p| p.grant_epoch)),
                 )
             } else if cluster == DriverClassCluster::InputHid
-                && (rt.input_transport_flags & os_abi::constants::INPUT_TRANSPORT_FLAG_VIRTIO_KBD)
+                && ((rt.input_transport_flags & os_abi::constants::INPUT_TRANSPORT_FLAG_VIRTIO_KBD)
                     != 0
+                    || ptr_hw_active)
             {
                 (
                     DeviceLifecycleState::Online,
@@ -240,6 +259,8 @@ impl<const N: usize> DriverClusterRegistry<N> {
                 class_code: dev.class_code,
                 subclass: dev.subclass,
                 cluster,
+                peripheral_class: pclass,
+                activation_policy: act_pol,
                 mount_policy: policy,
                 isolation_tier: tier,
                 state,

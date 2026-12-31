@@ -159,10 +159,56 @@ impl SysdRuntimeState {
             self.emit_ui_action_trace(caller_slot, peer.caller_pid, &req, reply_status);
         }
 
-        // Drain deferred clock control, block I/O, persist settings, and publish notices.
+        // Drain deferred clock control, cursor sync/persist, block I/O, settings, and notices.
         if core::mem::take(&mut self.pending_clock_ctl_active) {
             let commit = self.pending_clock_ctl;
             self.apply_clock_commit_to_ring0(primary_portal, commit);
+        }
+        if core::mem::take(&mut self.pending_cursor_sync) {
+            self.sync_cursor_runtime_to_ring0(primary_portal, hdr);
+            let c = self.cursor_cfg;
+            let _ = self.emit_trace_packed(
+                crate::storage::trace_sink::trace_meta(
+                    os_abi::trace_log::TraceEventKind::CursorPolicySync,
+                    LogSeverity::Info,
+                    c.provenance,
+                ),
+                crate::storage::trace_sink::trace_pid_code(peer.caller_pid, c.size_pct),
+                crate::storage::trace_sink::trace_u64_pair(
+                    u32::from(c.config_epoch),
+                    u32::from(c.component_mask) | (u32::from(c.conflict_count) << 16),
+                ),
+                u64::from(c.idle_hide_ms),
+            );
+            if c.conflict_count > 0 {
+                let _ = self.emit_trace_packed(
+                    crate::storage::trace_sink::trace_meta(
+                        os_abi::trace_log::TraceEventKind::ConfigDagConflict,
+                        LogSeverity::Warn,
+                        c.active_layers,
+                    ),
+                    crate::storage::trace_sink::trace_pid_code(peer.caller_pid, c.conflict_count),
+                    u64::from(self.cursor_lib.last_report.conflict_field_mask),
+                    u64::from(c.config_epoch),
+                );
+            }
+        }
+        if core::mem::take(&mut self.pending_cursor_persist) {
+            let mut cbuf = [0u8; 320];
+            let cn = if let Some(user_layer) = self
+                .cursor_lib
+                .find_layer(os_svc_compositor::CURSOR_LAYER_ID_USER)
+            {
+                os_svc_compositor::encode_cursor_patch_text(user_layer, &mut cbuf)
+            } else {
+                os_abi::ascii_fmt::copy_ascii_at(&mut cbuf, 0, "# reset\n")
+            };
+            if cn > 0 {
+                let _ = self.storaged_persist_object(
+                    os_abi::cursor_config::CURSOR_CONFIG_USER_OBJ_ID,
+                    &cbuf[..cn],
+                );
+            }
         }
         self.drain_runtime_blk_op();
         let flush_err = if core::mem::take(&mut self.storage.pending_flush_failed) {

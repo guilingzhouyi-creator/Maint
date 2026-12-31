@@ -30,6 +30,14 @@ pub(crate) fn init_sysd_boot(
     state
         .session
         .init_boot(desktop_boot, selfcheck_mode, 1, RING2_CONSOLE_CLIENT_PID);
+    let boot_ev = if selfcheck_mode {
+        os_svc_procmgr::SESS_EV_BOOT_SELFCHECK
+    } else if desktop_boot {
+        os_svc_procmgr::SESS_EV_BOOT_DESKTOP
+    } else {
+        os_svc_procmgr::SESS_EV_BOOT_CONSOLE
+    };
+    state.dispatch_session_hsm(portal, hdr, boot_ev, 0);
     state.register_client_surface(
         portal,
         hdr,
