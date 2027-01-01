@@ -26,7 +26,7 @@ use crate::proc::cpl3_table::{
 };
 use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
 
-#[inline(always)]
+#[inline(never)]
 fn is_slot_runnable(st: &Cpl3ProcessTable<MAX_CPL3_SLOTS>, slot: usize) -> bool {
     slot < MAX_CPL3_SLOTS && st.hot[slot & (MAX_CPL3_SLOTS - 1)].state == ProcessSlotState::Runnable
 }
@@ -353,11 +353,7 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                     let ret = core::mem::take(&mut st.gpu_return_slot);
                     let ret_rax = core::mem::take(&mut st.gpu_return_rax);
                     if is_slot_runnable(st, ret) {
-                        target = ret;
-                        wake = ret_rax;
-                    } else {
-                        target = SLOT_SYSD;
-                        wake = 0;
+                        (target, wake) = (ret, ret_rax);
                     }
                 } else if is_drv {
                     if st.active_slot == SLOT_BLKDRV {

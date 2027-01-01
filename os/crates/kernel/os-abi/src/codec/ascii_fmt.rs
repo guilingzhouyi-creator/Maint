@@ -124,6 +124,56 @@ pub const fn write_hex32_upper(dst: &mut [u8], pos: usize, v: u32) -> usize {
     pos + n
 }
 
+/// Return the next `'|'`-delimited token from `keys` starting at `*cursor`, advancing `*cursor`.
+#[cfg_attr(target_os = "none", inline(never))]
+#[must_use]
+pub fn next_pipe_seg<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
+    let kb = keys.as_bytes();
+    let start = *cursor;
+    if start > kb.len() {
+        return None;
+    }
+    let mut end = start;
+    while end < kb.len() && kb[end] != b'|' {
+        end += 1;
+    }
+    *cursor = end + 1;
+    keys.get(start..end)
+}
+
+/// Return the `target_idx`-th `'|'`-delimited token in `keys` (`0`-based), or `None`.
+#[cfg_attr(target_os = "none", inline(never))]
+#[must_use]
+pub fn nth_pipe_str(keys: &str, target_idx: usize) -> Option<&str> {
+    let (mut cur, mut idx) = (0usize, 0usize);
+    while let Some(seg) = next_pipe_seg(keys, &mut cur) {
+        if idx == target_idx {
+            return Some(seg);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Match `needle` against `'|'`-delimited entries in `keys` (exact or ASCII case-insensitive).
+#[cfg_attr(target_os = "none", inline(never))]
+#[must_use]
+pub fn match_pipe_idx(keys: &str, needle: &str, ascii_ci: bool) -> Option<usize> {
+    let (mut cur, mut idx) = (0usize, 0usize);
+    while let Some(seg) = next_pipe_seg(keys, &mut cur) {
+        let eq = if ascii_ci {
+            seg.eq_ignore_ascii_case(needle)
+        } else {
+            seg.as_bytes() == needle.as_bytes()
+        };
+        if eq {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Write `v` as 16 zero-padded uppercase ASCII hex digits (no `0x` prefix) into `dst[pos..]`.
 #[must_use]
 pub const fn write_hex64_upper(dst: &mut [u8], pos: usize, v: u64) -> usize {

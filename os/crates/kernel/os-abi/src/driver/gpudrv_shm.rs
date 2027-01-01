@@ -109,6 +109,8 @@ pub const GPUHW_OFF_SCANOUT_H: usize = 74;
 pub const GPUHW_OFF_SCANOUT_STRIDE_PX: usize = 76;
 pub const GPUHW_OFF_PIXEL_FMT: usize = 78;
 pub const GPUHW_OFF_FLAGS: usize = 80;
+/// Optional secondary WB-RAM scanout IOVA for true dual-IOVA ping-pong (`0` when single-buffered).
+pub const GPUHW_OFF_SCANOUT_IOVA_ALT: usize = 88;
 pub const GPUHW_GRANT_BYTES: usize = 96;
 
 /// Live cursor appearance parameters mirrored from Ring 0 into `GpuDrvPortal` (`2208..2240`, 32 B).

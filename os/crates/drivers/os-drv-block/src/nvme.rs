@@ -79,7 +79,7 @@ pub struct NvmePciTransport<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS:
     pub(crate) dstrd: u8,
     admin_q: NvmeQueueState,
     pub(crate) io_q: NvmeQueueState,
-    poll_spins: u32,
+    pub(crate) poll_spins: u32,
     pub(crate) ready: bool,
 }
 

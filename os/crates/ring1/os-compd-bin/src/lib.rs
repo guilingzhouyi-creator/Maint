@@ -26,10 +26,11 @@ use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::ports::{CompositorPartitionPort, SurfaceAppearancePort};
 use os_abi::render_partition::{AnimEasingCurve, AnimIntentKind};
-use os_abi::sys_config::OsSystemConfigBlob;
+use os_abi::sys_config::{OSCFG_DEFAULT_RES_H, OSCFG_DEFAULT_RES_W, OsSystemConfigBlob};
 use os_svc_compositor::{
-    AnimationScheduler, CompositorEngine, CompositorPartitionTable, CursorPlaneState, FramePacer,
-    OutputDamageTracker, PartitionKind, TrustedColorPipeline,
+    AnimationScheduler, CompositorEngine, CompositorPartitionTable, CursorPlaneState,
+    DamageRectList, FenceStageTracker, FramePacer, PartitionKind, SlotDamagePlanner,
+    TrustedColorPipeline,
 };
 use os_user_rt::{
     DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_surface_commit_batch,
@@ -88,7 +89,10 @@ pub struct CompositorDaemonService {
     pub frame_pacer: FramePacer,
     pub color_pipeline: TrustedColorPipeline,
     pub cursor_plane: CursorPlaneState,
-    pub damage_tracker: OutputDamageTracker<4, 8>,
+    pub damage_planner: SlotDamagePlanner<2, 4, 8>,
+    pub pending_damage: DamageRectList<8>,
+    pub fence_tracker: FenceStageTracker,
+    pub active_swap_slot: u8,
     pub active_write_gen: u32,
     pub frozen: bool,
     pub last_req_seq: u32,
@@ -108,7 +112,10 @@ impl CompositorDaemonService {
         frame_pacer: FramePacer::ZERO,
         color_pipeline: TrustedColorPipeline::ZERO,
         cursor_plane: CursorPlaneState::ZERO,
-        damage_tracker: OutputDamageTracker::ZERO,
+        damage_planner: SlotDamagePlanner::ZERO,
+        pending_damage: DamageRectList::EMPTY,
+        fence_tracker: FenceStageTracker::ZERO,
+        active_swap_slot: 0,
         active_write_gen: 0,
         frozen: false,
         last_req_seq: 0,
@@ -128,6 +135,11 @@ impl CompositorDaemonService {
         );
         self.color_pipeline
             .set_preset(ConsoleThemePreset::SlateDark);
+        self.damage_planner
+            .set_output_geometry(OSCFG_DEFAULT_RES_W, OSCFG_DEFAULT_RES_H);
+        self.pending_damage = DamageRectList::EMPTY;
+        self.fence_tracker = FenceStageTracker::ZERO;
+        self.active_swap_slot = 0;
         self.initialized = true;
     }
 

@@ -111,11 +111,11 @@ pub fn init_boot_image_catalog(boot_info: &KernelBootInfo, verified_ext_phys: u6
     let active = 64usize + usize::from(hdr.entry_count) * 80usize;
     let total = hdr.total_bytes as usize;
     if hdr.magic == ABI_EXT_CATALOG_MAGIC
-        && hdr.protocol_ver == EXT_CATALOG_PROTO_V1
-        && hdr.header_bytes == 64
-        && hdr.entry_stride == 80
-        && hdr.max_pages == u16::from(max_pages)
-        && (u64::from(hdr.reserved0)
+        && (u64::from(hdr.protocol_ver ^ EXT_CATALOG_PROTO_V1)
+            | u64::from(hdr.header_bytes ^ 64)
+            | u64::from(hdr.entry_stride ^ 80)
+            | u64::from(hdr.max_pages ^ u16::from(max_pages))
+            | u64::from(hdr.reserved0)
             | u64::from(hdr.reserved1)
             | hdr.reserved2[0]
             | hdr.reserved2[1]

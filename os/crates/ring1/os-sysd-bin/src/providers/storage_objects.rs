@@ -130,6 +130,7 @@ pub(crate) fn handle_storage_object_mutation(
             storage.pending_op = PendingBlkOp::PersistObject {
                 entry_id,
                 slot_idx: slot,
+                session_id: ctx.peer.session_id,
             };
             storage.record_watch(StorageWatchKind::EntryUpdated, 1, ent.parent_id, entry_id);
             w.s(" sha=").hex4(&sha);

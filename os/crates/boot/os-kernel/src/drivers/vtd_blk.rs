@@ -6,7 +6,6 @@
 
 use core::sync::atomic::Ordering;
 
-use os_abi::arch_port::FrameId;
 use os_abi::blkdrv_shm::{
     BLKDRV_PORTAL_MAGIC, BLKDRV_STATE_FAULTED, BLKDRV_STATE_QUARANTINED,
     BLKDRV_TRANSPORT_NVME_PCIE, BLKDRV_TRANSPORT_VIRTIO_MODERN, BlkDrvPortal, MAX_DRIVER_RESTARTS,
@@ -14,10 +13,9 @@ use os_abi::blkdrv_shm::{
 use os_abi::constants::{
     ABI_VERSION, DOMAIN_INPUT, DOMAIN_STORAGE, KERN_DRV_BLK_BAR_VA, KERN_DRV_BLK_DMA_VA,
     KERN_DRV_BLK_SHM_VA, KERN_DRV_INPUT_BAR_STRIDE, KERN_DRV_INPUT_BAR_VA, KERN_DRV_INPUT_DMA_VA,
-    KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, KERN_TAG_KERNEL_BLKDRV_BOUND,
-    PCI_SPEC_CMD_BUS_MASTER, PCI_SPEC_CMD_INTX_DISABLE, PCI_SPEC_CMD_MEM_SPACE,
+    KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, KERN_TAG_KERNEL_BLKDRV_BOUND,
+    PCI_SPEC_CMD_BUS_MASTER,
 };
-use os_abi::error::KernelErrorCode;
 use os_abi::inputdrv_shm::{
     INPUT_DEV_UID_FLAG_IOMMU, INPUTDRV_MAX_DEVICES, INPUTDRV_PORTAL_MAGIC,
     INPUTDRV_STATE_QUARANTINED, INPUTDRV_TRANSPORT_VIRTIO_INPUT, InputDrvPortal,
@@ -25,14 +23,17 @@ use os_abi::inputdrv_shm::{
 use os_arch_x86_64::acpi::BootAcpiSummary;
 use os_arch_x86_64::apic::{LAPIC_MSI_BLK_VECTOR, LAPIC_MSI_INPUT_VECTOR};
 use os_arch_x86_64::iommu::VtdHwController;
-use os_arch_x86_64::paging::unmap_page_4k;
 
 use crate::boot::arch_bringup::log_com1;
-
 use crate::boot::boot_discovery::{arm_pci_msix, find_blk_device_bar};
-use crate::mm::mem_domain::{
-    alloc_contiguous_zeroed_frames_phys, alloc_zeroed_frame_for, free_and_scrub_frame_for,
+pub use crate::drivers::vtd_common::{
+    alloc_kernel_frame, map_run_kernel, unmap_4k_page, unmap_pages_kernel,
 };
+pub(crate) use crate::drivers::vtd_common::{
+    free_scrub_frames, map_bar_and_enable_pci, set_pci_cmd_va, vtd_attach, vtd_map_range,
+    vtd_unmap_range,
+};
+use crate::mm::mem_domain::alloc_contiguous_zeroed_frames_phys;
 
 const VTD_BLK_DOMAIN_ID: u16 = 1;
 const VTD_INPUT_DOMAIN_ID: u16 = 2;
@@ -103,23 +104,6 @@ impl VtdBlkAuthorityState {
 
 static mut AUTH_STATE: VtdBlkAuthorityState = VtdBlkAuthorityState::ZERO;
 
-#[cold]
-fn vtd_attach(vtd: &mut VtdHwController, bdf: u16, dom: u16) -> bool {
-    vtd.attach_bdf_domain_fn(bdf, dom, alloc_kernel_frame)
-        .is_ok()
-}
-
-#[cold]
-fn vtd_map_4k_rw(vtd: &mut VtdHwController, dom: u16, iova: u64, pa: u64) -> bool {
-    vtd.map_domain_4k_fn(dom, iova, pa, true, alloc_kernel_frame)
-        .is_ok()
-}
-
-#[inline(never)]
-pub fn alloc_kernel_frame() -> Result<FrameId, KernelErrorCode> {
-    alloc_zeroed_frame_for(DOMAIN_STORAGE)
-}
-
 /// Record one discovered PCIe block (`is_input == false`) or Modern VirtIO-Input (`is_input == true`)
 /// `(bdf, cfg_va)` during the early ECAM scan.
 #[cold]
@@ -163,8 +147,8 @@ pub fn init_vtd_blk_authority(
     {
         return 0;
     }
-    if vtd_map_4k_rw(&mut st.vtd, 0, IOVA_QUEUE_PAGE, 0x0100_0000)
-        || vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, 0x123, 0x0100_0000)
+    if vtd_map_range(&mut st.vtd, 0, IOVA_QUEUE_PAGE, 0x0100_0000, 1, true)
+        || vtd_map_range(&mut st.vtd, VTD_BLK_DOMAIN_ID, 0x123, 0x0100_0000, 1, true)
     {
         return 0;
     }
@@ -293,44 +277,12 @@ pub fn revoke_blk_owner_slot(slot: usize, pml4: u64) {
     st.owner_gen = 0;
 }
 
-/// Pack a single 32-bit `id` + 16-bit `off` or use a direct `map_run_fn` without fat-pointer setup.
-#[cold]
-#[inline(never)]
-pub fn map_run_kernel(pml4: u64, va: u64, phys: u64, pages_and_perms: u32) -> bool {
-    os_arch_x86_64::user_vspace::map_run_fn(
-        &[crate::mm::mem_domain::hhdm_offset(), pml4],
-        va,
-        phys,
-        pages_and_perms,
-        alloc_kernel_frame,
-    )
-}
-
-#[cold]
-#[inline(never)]
-pub fn unmap_pages_kernel(pml4: u64, va: u64, pages: usize) {
-    let hhdm = crate::mm::mem_domain::hhdm_offset();
-    if hhdm == 0 || pml4 == 0 || va == 0 {
-        return;
-    }
-    let mut pg = 0usize;
-    while pg < pages {
-        let _ = unmap_page_4k(hhdm, pml4, va + ((pg as u64) << 12));
-        pg += 1;
-    }
-}
-
-#[cold]
-pub fn unmap_4k_page(hhdm: u64, pml4: u64, va: u64) -> bool {
-    unmap_page_4k(hhdm, pml4, va).is_ok()
-}
-
 #[inline(always)]
 const fn dma_page_count(st: &VtdBlkAuthorityState) -> usize {
     if st.transport_kind != 0 { 5 } else { 2 }
 }
 
-/// Shared `0..n` DMA page loop (`op`: `0` = VT-d map, `1` = VT-d unmap, `2` = scrub+free frames).
+/// Shared `0..n` DMA page helper (`op`: `0` = VT-d map, `1` = VT-d unmap, `2` = scrub+free frames).
 #[cold]
 #[inline(never)]
 fn dma_pages_op(is_input: bool, base_phys: u64, n: u64, op: u8) -> bool {
@@ -339,25 +291,22 @@ fn dma_pages_op(is_input: bool, base_phys: u64, n: u64, op: u8) -> bool {
     let dom_pair = DRV_CFG[usize::from(is_input)].0;
     let vtd_dom = dom_pair as u16;
     let mem_dom = (dom_pair >> 16) as u16;
-    let mut ok = true;
-    let mut i = 0u64;
-    while i < n {
-        let off = i << 12;
-        if op == 2 {
-            if base_phys != 0 {
-                let _ = free_and_scrub_frame_for(mem_dom, FrameId(base_phys + off));
-            }
-        } else {
-            let iova = IOVA_QUEUE_PAGE + off;
-            ok &= if op == 0 {
-                vtd_map_4k_rw(&mut st.vtd, vtd_dom, iova, base_phys + off)
-            } else {
-                st.vtd.unmap_domain_4k(vtd_dom, iova).is_ok()
-            };
-        }
-        i += 1;
+    let pages = n as usize;
+    if op == 2 {
+        free_scrub_frames(mem_dom, base_phys, pages);
+        true
+    } else if op == 0 {
+        vtd_map_range(
+            &mut st.vtd,
+            vtd_dom,
+            IOVA_QUEUE_PAGE,
+            base_phys,
+            pages,
+            true,
+        )
+    } else {
+        vtd_unmap_range(&mut st.vtd, vtd_dom, IOVA_QUEUE_PAGE, pages)
     }
-    ok
 }
 
 const BLK_DOM_PAIR: u32 = (VTD_BLK_DOMAIN_ID as u32) | ((DOMAIN_STORAGE as u32) << 16);
@@ -367,19 +316,6 @@ static DRV_CFG: [(u32, u64, u64); 2] = [
     (INPUT_DOM_PAIR, KERN_DRV_INPUT_DMA_VA, KERN_DRV_INPUT_BAR_VA),
 ];
 
-#[cold]
-pub(crate) fn set_pci_cmd_va(pci_cmd_va: u64, set: u16, clear: u16) -> bool {
-    if pci_cmd_va == 0 {
-        return false;
-    }
-    let ptr = pci_cmd_va as *mut u16;
-    // SAFETY: `pci_cmd_va` points to the validated PCI Command register (offset +4) in HHDM ECAM.
-    let next = unsafe { (core::ptr::read_volatile(ptr) & !clear) | set };
-    // SAFETY: Writing validated PCI Command register (`MEM_SPACE`/`BUS_MASTER`/`INTX_DISABLE`).
-    unsafe { core::ptr::write_volatile(ptr, next) };
-    true
-}
-
 pub(crate) fn auth_vtd_and_gpu() -> (
     Option<&'static mut VtdHwController>,
     &'static mut crate::drivers::vtd_gpu::VtdGpuAuthorityState,
@@ -387,20 +323,6 @@ pub(crate) fn auth_vtd_and_gpu() -> (
     // SAFETY: Single-BSP Ring 0 driver grant/syscall path (`IF=0`).
     let st = unsafe { &mut *(&raw mut AUTH_STATE) };
     (st.vtd_ready.then_some(&mut st.vtd), &mut st.gpu_auth)
-}
-
-#[cold]
-#[inline(never)]
-pub(crate) fn map_bar_and_enable_pci(
-    pml4: u64,
-    bar_va: u64,
-    bar_phys: u64,
-    bar_pgs: u32,
-    cfg_va: u64,
-) -> bool {
-    let perm = u32::from(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_DEVICE) << 16;
-    let cmd = PCI_SPEC_CMD_MEM_SPACE | PCI_SPEC_CMD_BUS_MASTER | PCI_SPEC_CMD_INTX_DISABLE;
-    map_run_kernel(pml4, bar_va, bar_phys, bar_pgs | perm) && set_pci_cmd_va(cfg_va | 4, cmd, 0)
 }
 
 /// Shared `is_input`-parameterized helper for `set_pci_cmd` + `unmap_bar` + `teardown_dma_grant`.
@@ -438,7 +360,6 @@ pub fn bind_driver_grant() -> u32 {
     if st.crashed {
         if st.restart_count >= MAX_DRIVER_RESTARTS {
             st.drv[0].quarantined = true;
-            write_portal_state(st, BLKDRV_STATE_QUARANTINED);
             return 0;
         }
         st.restart_count = st.restart_count.wrapping_add(1);
@@ -451,7 +372,6 @@ pub fn bind_driver_grant() -> u32 {
     if base_phys == 0 {
         return 0;
     }
-    st.drv[0].dma_base = base_phys;
 
     let bar_pgs = st.drv[0].bar_pages[0];
     if !map_bar_and_enable_pci(
@@ -461,9 +381,13 @@ pub fn bind_driver_grant() -> u32 {
         u32::from(bar_pgs),
         st.drv[0].cfg_addrs[0],
     ) {
+        if !teardown_dma_grant(false, pml4, base_phys, (dma_pages as u32) | (1 << 16)) {
+            st.drv[0].quarantined = true;
+        }
         return 0;
     }
-    let _ = arm_pci_msix(st.drv[0].cfg_addrs[0], st.hhdm, LAPIC_MSI_BLK_VECTOR, 0);
+    st.drv[0].dma_base = base_phys;
+    let _ = arm_pci_msix(st.drv[0].cfg_addrs[0], LAPIC_MSI_BLK_VECTOR);
 
     st.grant_epoch = st.grant_epoch.wrapping_add(1);
     st.drv[0].bound = true;
@@ -578,6 +502,7 @@ pub fn quiesce_driver_grant(is_input: bool, quarantine: bool) {
 }
 
 #[cold]
+#[inline(never)]
 fn write_portal_state(st: &VtdBlkAuthorityState, state: u16) {
     if st.drv[0].shm_hhdm == 0 {
         return;
@@ -661,20 +586,19 @@ pub fn bind_inputdrv_grant(input_pml4: u64, input_shm_hhdm: u64) -> u8 {
         {
             continue;
         }
-        all_msi_ok &= arm_pci_msix(cfg_va, st.hhdm, LAPIC_MSI_INPUT_VECTOR, 0);
+        all_msi_ok &= arm_pci_msix(cfg_va, LAPIC_MSI_INPUT_VECTOR);
         st.drv[1].bar_pages[bound_n & 3] = bar_pgs as u8;
         let off = (bound_n as u64) << 12;
-        if let Some(g) = p.device_grants.get_mut(bound_n) {
-            (
-                g.bar_user_va,
-                g.dma_user_va,
-                g.dma_iova_base,
-                g.bar_len_bytes,
-            ) = (bar_va, dma_va_base + off, iova_base + off, bar_pgs << 12);
-            (g.common_off, g.notify_off, g.notify_mult, g.device_off) =
-                (caps[0], caps[1], caps[2], caps[3]);
-            g.device_uid = uid_base + bound_n as u32;
-        }
+        let g = &mut p.device_grants[bound_n & 3];
+        (
+            g.bar_user_va,
+            g.dma_user_va,
+            g.dma_iova_base,
+            g.bar_len_bytes,
+        ) = (bar_va, dma_va_base + off, iova_base + off, bar_pgs << 12);
+        (g.common_off, g.notify_off, g.notify_mult, g.device_off) =
+            (caps[0], caps[1], caps[2], caps[3]);
+        g.device_uid = uid_base + bound_n as u32;
         bar_va += KERN_DRV_INPUT_BAR_STRIDE;
         bound_n += 1;
     }
@@ -685,7 +609,7 @@ pub fn bind_inputdrv_grant(input_pml4: u64, input_shm_hhdm: u64) -> u8 {
     let inp = &mut st.drv[1];
     (inp.pml4, inp.shm_hhdm, inp.dma_base, inp.bound) =
         (input_pml4, input_shm_hhdm, dma_base, true);
-    crate::proc::waitset::set_input_msi_armed(bound_n > 0 && all_msi_ok);
+    crate::proc::waitset::set_input_msi_armed(all_msi_ok);
     (p.magic, p.abi_version, p.grant_epoch) = (INPUTDRV_PORTAL_MAGIC, ABI_VERSION, 1);
     (p.transport_kind, p.device_count, p.focus_generation) =
         (INPUTDRV_TRANSPORT_VIRTIO_INPUT, bound_n as u8, 1);

@@ -8,11 +8,11 @@ use os_abi::compositor_abi::{
 use os_abi::constants::{DOMAIN_CONSOLE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES, UI_PIXEL_FMT_BGRX8888};
 use os_abi::daemon_portal::{
     COMPD_OP_COMMIT_FRAME, COMPD_OP_HIT_TEST, COMPD_OP_MOVE_CURSOR, COMPD_OP_PROBE_OVERLAY_DENIED,
-    COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID, COMPD_OP_SET_REFRESH_HZ, COMPD_OP_SET_SHELL_LAYER,
-    COMPD_OP_STEP_TICK_EXPORT_LEASES, COMPD_OP_SUBMIT_ANIM, COMPD_OP_SYNC_MODAL_STATE,
-    COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING,
-    DAEMON_SERVICE_COMPD, DaemonCallFrame, DaemonReplyFrame, SURFACE_LEASE_WIRE_BYTES,
-    encode_surface_lease_64,
+    COMPD_OP_QUERY_DAMAGE_STATS, COMPD_OP_QUERY_DIGEST, COMPD_OP_REMOVE_PID,
+    COMPD_OP_SET_REFRESH_HZ, COMPD_OP_SET_SHELL_LAYER, COMPD_OP_STEP_TICK_EXPORT_LEASES,
+    COMPD_OP_SUBMIT_ANIM, COMPD_OP_SYNC_MODAL_STATE, COMPD_OP_UPSERT_LAYER, DAEMON_OP_ACTIVATE_GEN,
+    DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DaemonCallFrame,
+    DaemonReplyFrame, SURFACE_LEASE_WIRE_BYTES, encode_surface_lease_64,
 };
 use os_abi::diag_site::UiHitTargetKind;
 use os_abi::display_abi::DirtyRect;
@@ -163,6 +163,10 @@ pub(crate) fn dispatch_portal_call(
                     is_windowed,
                     surf_pages,
                 )?;
+                if z == CompositorZTier::DesktopBackdrop && !is_windowed {
+                    let _ = svc.damage_planner.omit_repair(rect);
+                }
+                svc.pending_damage.push_coalesced(rect);
                 svc.frame_pacer.mark_surface_dirty(now_tick, false);
                 svc.last_req_seq = call.req_seq;
                 rep.results = [
@@ -179,7 +183,8 @@ pub(crate) fn dispatch_portal_call(
             let pid = call.args[0] as u16;
             let owner_gen = (call.args[0] >> 32) as u32;
             let (exposed, pages) = svc.remove_client_by_pid_gen(pid, owner_gen);
-            if exposed.is_some() {
+            if let Some(r) = exposed {
+                svc.pending_damage.push_coalesced(r);
                 svc.frame_pacer.mark_surface_dirty(now_tick, false);
             }
             rep.results = [
@@ -207,6 +212,9 @@ pub(crate) fn dispatch_portal_call(
             let rect = unpack_rect(call.args[3]);
             let anim_on = call.args[4] != 0;
             let ok = svc.submit_animation(slot, kind, curve, dur_us, now_tick, rect, anim_on);
+            if ok {
+                svc.pending_damage.push_coalesced(rect);
+            }
             rep.results = [u64::from(ok), 0, 0, 0];
         }),
 
@@ -266,18 +274,45 @@ pub(crate) fn dispatch_portal_call(
                         Ok(())
                     }
                     FramePaceDecision::PresentNow { frame_seq, .. } => {
+                        let saved_planner = svc.damage_planner;
+                        let pending_slice = svc.pending_damage.as_slice();
+                        let (_planned, zero_write) = svc.damage_planner.plan_for_slot(
+                            usize::from(svc.active_swap_slot),
+                            pending_slice,
+                            &[],
+                        );
+                        if zero_write && !force_due {
+                            svc.frame_pacer.clear_clean_skip();
+                            rep.results = [
+                                0,
+                                u64::from(svc.display_epoch),
+                                svc.damage_planner.zero_write_skips(),
+                                0,
+                            ];
+                            return Ok(());
+                        }
+                        let _ = svc
+                            .fence_tracker
+                            .begin_submit(frame_seq, FRAME_STAGE_SUBMITTED);
                         let rc = commit_fn(frame_seq);
                         if rc == 0 || rc == u64::MAX {
+                            svc.damage_planner = saved_planner;
                             svc.frame_pacer.record_commit_stages(FRAME_STAGE_SUBMITTED);
                             return Err(KernelErrorCode::Busy);
                         }
                         svc.display_epoch = rc as u32;
-                        svc.frame_pacer.record_commit_stages(
-                            FRAME_STAGE_SUBMITTED
-                                | FRAME_STAGE_FLUSH_ACKED
-                                | FRAME_STAGE_PRESENTED
-                                | FRAME_STAGE_RELEASED,
+                        let all_stages = FRAME_STAGE_SUBMITTED
+                            | FRAME_STAGE_FLUSH_ACKED
+                            | FRAME_STAGE_PRESENTED
+                            | FRAME_STAGE_RELEASED;
+                        let _ = svc.fence_tracker.ack_stage(
+                            frame_seq,
+                            all_stages,
+                            FRAME_STAGE_RELEASED,
                         );
+                        svc.frame_pacer.record_commit_stages(all_stages);
+                        svc.pending_damage = os_svc_compositor::DamageRectList::EMPTY;
+                        svc.active_swap_slot ^= 1;
                         rep.results = [
                             2,
                             u64::from(svc.display_epoch),
@@ -365,6 +400,7 @@ pub(crate) fn dispatch_portal_call(
                         u64::from(owner_gen.max(svc.active_write_gen)),
                     );
                     svc.register_client_layer_gen(&layer, pid, owner_gen, slot_idx, false, 0)?;
+                    svc.pending_damage.push_coalesced(rect);
                     svc.frame_pacer.mark_surface_dirty(now_tick, false);
                     DirtyRect::ZERO
                 } else {
@@ -374,6 +410,7 @@ pub(crate) fn dispatch_portal_call(
                         .remove_layer(sid, u32::from(DOMAIN_CONSOLE))
                         .unwrap_or(DirtyRect::ZERO);
                     if !v.is_empty() {
+                        svc.pending_damage.push_coalesced(v);
                         svc.frame_pacer.mark_surface_dirty(now_tick, false);
                     }
                     v
@@ -423,6 +460,26 @@ pub(crate) fn dispatch_portal_call(
                 rep.results = [0; 4];
             }
         }),
+
+        // Read-only damage planner & 4-stage fence telemetry snapshot (`COMPD_OP_QUERY_DAMAGE_STATS`).
+        COMPD_OP_QUERY_DAMAGE_STATS => {
+            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
+                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
+                Err(KernelErrorCode::InvalidGeneration)
+            } else {
+                let packed = u64::from(svc.damage_planner.whole_flips_remaining())
+                    | (u64::from(svc.active_swap_slot) << 8)
+                    | (u64::from(svc.fence_tracker.late_completions_rejected()) << 16)
+                    | (svc.damage_planner.rects_culled() << 48);
+                rep.results = [
+                    svc.damage_planner.total_frames(),
+                    svc.damage_planner.zero_write_skips(),
+                    svc.damage_planner.full_resets(),
+                    packed,
+                ];
+                Ok(())
+            }
+        }
 
         // Read-only health digest query (allowed while frozen if write_gen matches).
         COMPD_OP_QUERY_DIGEST => {

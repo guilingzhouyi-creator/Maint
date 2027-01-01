@@ -21,6 +21,7 @@ fn dag_edge_label(e: u8) -> &'static str {
     nth_pipe_key("ISS|ACC|OK|REJ|FLT", usize::from(e & 0x07).min(4)).unwrap_or("FLT")
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
 fn sev_label(s: u8) -> &'static str {
     nth_pipe_key("TRC|DBG|INF|WRN|ERR|CRT|FTL", usize::from(s).min(6)).unwrap_or("FTL")
 }

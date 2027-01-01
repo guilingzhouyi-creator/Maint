@@ -16,6 +16,7 @@ mod drivers {
     pub mod driver_slots;
     pub mod input_decode;
     pub mod vtd_blk;
+    pub mod vtd_common;
     pub mod vtd_gpu;
 }
 #[cfg(target_os = "none")]
@@ -277,16 +278,20 @@ mod baremetal_entry {
         let (boot_info, features) = verify_boot_and_cpu(boot_info_ptr);
 
         let boot_va = boot_info_ptr as u64;
-        let empty_acpi = BootAcpiSummary::empty();
-        // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
+        let mut empty_acpi = core::mem::MaybeUninit::<BootAcpiSummary>::uninit();
         let acpi: &BootAcpiSummary = if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_ACPI_SUMMARY)
             != 0
         {
+            // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
             unsafe {
                 &*(boot_va.wrapping_add(KERN_BOOT_INFO_ACPI_SUMMARY_OFF) as *const BootAcpiSummary)
             }
         } else {
-            &empty_acpi
+            // SAFETY: Zero-initializing `MaybeUninit<BootAcpiSummary>` yields exact `BootAcpiSummary::empty()`.
+            unsafe {
+                core::ptr::write_bytes(empty_acpi.as_mut_ptr(), 0, 1);
+                empty_acpi.assume_init_ref()
+            }
         };
         let lapic_phys =
             if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {

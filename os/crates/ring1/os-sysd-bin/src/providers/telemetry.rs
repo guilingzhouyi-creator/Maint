@@ -52,32 +52,14 @@ pub(crate) fn push_kv_row(t: &mut IdlResultTable, key: &str, val: IdlCell, dom: 
     }
 }
 
-#[inline(never)]
+#[inline]
 pub(crate) fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
-    let kb = keys.as_bytes();
-    if *cursor > kb.len() {
-        return None;
-    }
-    let start = *cursor;
-    let mut i = start;
-    while i < kb.len() && kb[i] != b'|' {
-        i += 1;
-    }
-    *cursor = i + 1;
-    keys.get(start..i)
+    os_abi::ascii_fmt::next_pipe_seg(keys, cursor)
 }
 
-#[inline(never)]
+#[inline]
 pub(crate) fn nth_pipe_key(keys: &str, target_idx: usize) -> Option<&str> {
-    let mut cur = 0usize;
-    let mut idx = 0usize;
-    while let Some(k) = next_pipe_key(keys, &mut cur) {
-        if idx == target_idx {
-            return Some(k);
-        }
-        idx += 1;
-    }
-    None
+    os_abi::ascii_fmt::nth_pipe_str(keys, target_idx)
 }
 
 enum KvSlice<'a> {
@@ -152,16 +134,9 @@ pub(crate) fn push_kv_bytes_packed(t: &mut IdlResultTable, doms: u64, keys: &str
     push_kv_packed_slice(t, doms, keys, KvSlice::U64(vals, true));
 }
 
+#[inline]
 pub(crate) fn match_ascii_choice(val: &str, pipe_choices: &str) -> Option<usize> {
-    let mut cur = 0usize;
-    let mut idx = 0usize;
-    while let Some(c) = next_pipe_key(pipe_choices, &mut cur) {
-        if val.eq_ignore_ascii_case(c) {
-            return Some(idx);
-        }
-        idx += 1;
-    }
-    None
+    os_abi::ascii_fmt::match_pipe_idx(pipe_choices, val, true)
 }
 
 #[inline(never)]

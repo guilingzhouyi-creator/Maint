@@ -221,6 +221,9 @@ impl StorageDaemonService {
                 });
                 if blank {
                     if allow_format_blank {
+                        if geom.read_only {
+                            return Err(KernelErrorCode::PermissionDenied);
+                        }
                         self.blk_store.format_fresh(blk)?;
                         self.catalog.init_zeroed();
                         self.catalog.seed_default_hierarchy(1);
@@ -247,7 +250,7 @@ impl StorageDaemonService {
         if self.volumes.find_volume_by_id(1).is_none() {
             let _ = self
                 .volumes
-                .register_volume(1, sb_gen, "blk0", false, false);
+                .register_volume(1, sb_gen, "blk0", geom.read_only, false);
             let _ = self.volumes.bind_volume_device(1, 1);
         }
         Ok((media_state, self.blk_store.gen_epoch(), recovered_records))

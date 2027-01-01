@@ -213,45 +213,14 @@ pub fn parse_u32_range(raw: &str, min: u32, max: u32) -> Result<u32, KernelError
 /// after_optional, conflicts_with, conflicts, lock, preset.
 pub(crate) const CUR_KV_KEYS: &str = "fill|outline|shadow|accent|size_pct|shadow_alpha|opacity|hotspot_x|hotspot_y|idle_hide_ms|wake_px|high_contrast|shape|components|size|idle|all|layer_id|id|name|tier|depends_on|depends|after|after_optional|conflicts_with|conflicts|lock|preset";
 
-#[inline(never)]
-fn next_pipe_bounds(tb: &[u8], cursor: &mut usize) -> Option<(usize, usize)> {
-    let start = *cursor;
-    if start > tb.len() {
-        return None;
-    }
-    let mut end = start;
-    while end < tb.len() && tb[end] != b'|' {
-        end += 1;
-    }
-    *cursor = end + 1;
-    Some((start, end))
-}
-
-#[inline(never)]
+#[inline]
 pub(crate) fn nth_pipe_str(table: &str, target: usize) -> &str {
-    let tb = table.as_bytes();
-    let (mut cur, mut idx) = (0usize, 0usize);
-    while let Some((s, e)) = next_pipe_bounds(tb, &mut cur) {
-        if idx == target {
-            return table.get(s..e).unwrap_or("");
-        }
-        idx += 1;
-    }
-    ""
+    os_abi::ascii_fmt::nth_pipe_str(table, target).unwrap_or("")
 }
 
-#[inline(never)]
+#[inline]
 pub(crate) fn match_pipe_idx(table: &str, needle: &str) -> Option<u8> {
-    let tb = table.as_bytes();
-    let nb = needle.as_bytes();
-    let (mut cur, mut idx) = (0usize, 0u8);
-    while let Some((s, e)) = next_pipe_bounds(tb, &mut cur) {
-        if e - s == nb.len() && &tb[s..e] == nb {
-            return Some(idx);
-        }
-        idx = idx.wrapping_add(1);
-    }
-    None
+    os_abi::ascii_fmt::match_pipe_idx(table, needle, false).map(|i| i as u8)
 }
 
 pub(crate) const COMP_KEYS: &str =
@@ -298,7 +267,7 @@ fn parse_lock_token(tok: &str) -> Result<u32, KernelErrorCode> {
 fn for_each_csv_tok(
     raw: &str,
     allow_empty: bool,
-    mut f: impl FnMut(&str) -> Result<(), KernelErrorCode>,
+    f: &mut dyn FnMut(&str) -> Result<(), KernelErrorCode>,
 ) -> Result<(), KernelErrorCode> {
     let bytes = raw.as_bytes();
     let mut start = 0usize;
@@ -328,7 +297,7 @@ fn parse_csv_mask(
     f: fn(&str) -> Result<u32, KernelErrorCode>,
 ) -> Result<u32, KernelErrorCode> {
     let mut mask = 0u32;
-    for_each_csv_tok(raw, allow_empty, |s| {
+    for_each_csv_tok(raw, allow_empty, &mut |s| {
         mask |= f(s)?;
         Ok(())
     })?;
@@ -389,7 +358,7 @@ pub fn write_rgb24_hex(dst: &mut [u8], mut pos: usize, rgb24: u32) -> usize {
 fn parse_id_list(val: &str, dst: &mut [u32; 4]) -> Result<(), KernelErrorCode> {
     *dst = [0; 4];
     let mut i = 0usize;
-    for_each_csv_tok(val, true, |s| {
+    for_each_csv_tok(val, true, &mut |s| {
         if i >= dst.len() {
             return Err(KernelErrorCode::Overrun);
         }

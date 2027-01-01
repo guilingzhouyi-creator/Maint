@@ -158,3 +158,77 @@ impl ActiveMount {
         core::str::from_utf8(self.target_bytes()).unwrap_or("")
     }
 }
+
+/// Read permission bit mirrored into synchronized [`MountNsBinding`] entries.
+pub const MOUNT_NS_PERM_READ: u8 = 1 << 0;
+/// Write permission bit mirrored into synchronized [`MountNsBinding`] entries (RW mounts only).
+pub const MOUNT_NS_PERM_WRITE: u8 = 1 << 1;
+
+/// Synchronized Ring 1 namespace mount binding entry kept in lockstep with [`ActiveMount`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountNsBinding {
+    pub occupied: bool,
+    pub mount_id: u64,
+    pub volume_id: u64,
+    pub volume_gen: u32,
+    pub namespace_id: u64,
+    pub ns_version: u32,
+    pub session_id: u32,
+    pub perms_mask: u8,
+    pub target_path: [u8; 48],
+    pub target_len: u8,
+}
+
+impl MountNsBinding {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            occupied: false,
+            mount_id: 0,
+            volume_id: 0,
+            volume_gen: 0,
+            namespace_id: 0,
+            ns_version: 0,
+            session_id: 0,
+            perms_mask: 0,
+            target_path: [0; 48],
+            target_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn target_bytes(&self) -> &[u8] {
+        let end = usize::from(self.target_len).min(self.target_path.len());
+        &self.target_path[..end]
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn allows_write(&self) -> bool {
+        self.occupied && (self.perms_mask & MOUNT_NS_PERM_WRITE) != 0
+    }
+
+    /// Derive a synchronized namespace mount binding from an [`ActiveMount`] slot.
+    pub(crate) const fn from_active(m: &ActiveMount, ns_version: u32) -> Self {
+        if !m.occupied || m.draining {
+            return Self::empty();
+        }
+        let write_bit = if matches!(m.mode, MountAccessMode::ReadWrite) {
+            MOUNT_NS_PERM_WRITE
+        } else {
+            0
+        };
+        Self {
+            occupied: true,
+            mount_id: m.mount_id,
+            volume_id: m.volume_ref.resource_id,
+            volume_gen: m.volume_ref.generation,
+            namespace_id: m.namespace_ref.resource_id,
+            ns_version,
+            session_id: m.session_id,
+            perms_mask: MOUNT_NS_PERM_READ | write_bit,
+            target_path: m.target_path,
+            target_len: m.target_len,
+        }
+    }
+}

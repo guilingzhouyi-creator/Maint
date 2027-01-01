@@ -55,6 +55,32 @@ pub const STORAGED_OP_SNAPSHOT_CREATE: u16 = 0x020C;
 pub const STORAGED_OP_SNAPSHOT_READ: u16 = 0x020D;
 /// `DaemonCallFrame::flags` bit requiring an active RW mount before any object/catalog mutation.
 pub const STORAGED_FLAG_REQUIRE_RW_MOUNT: u8 = 1 << 0;
+/// `DaemonCallFrame::flags` bit strictly scoping Ring 1 internal system metadata persistence.
+/// Rejected (`PermissionDenied`) whenever `obj_id` is not an allowlisted system metadata object.
+pub const STORAGED_FLAG_SYS_JOURNAL_INTERNAL: u8 = 1 << 1;
+/// Lower bound of user/volume object IDs that unconditionally require a verified active RW mount.
+pub const STORAGED_USER_OBJ_ID_MIN: u64 = 0x2000;
+/// Reserved internal system metadata sentinel ID for Ring 1 boot persistence selfchecks.
+pub const DIAG_SELFCHECK_SENTINEL_OBJ_ID: u64 = 0x0001_000F;
+
+/// Returns `true` strictly for Ring 1 allowlisted internal system metadata object IDs.
+/// Every other object ID (including user volume objects `>= 0x2000` and `0x4F42_4A31_*`)
+/// unconditionally requires an active verified RW mount (`verify_rw_mount_active`).
+#[inline]
+#[must_use]
+pub const fn is_storaged_system_metadata_obj(obj_id: u64) -> bool {
+    matches!(
+        obj_id,
+        0 | 0x1002
+            | 0x1003
+            | 0x0001_0001
+            | 0x0001_0002
+            | DIAG_SELFCHECK_SENTINEL_OBJ_ID
+            | 0x0001_0020..=0x0001_0023
+            | 0x0001_0030..=0x0001_003F
+            | 0x4341_544C_0000_0001
+    )
+}
 
 /// Typed `COMPD.ELF` service opcodes (`service_kind == DAEMON_SERVICE_COMPD`).
 pub const COMPD_OP_UPSERT_LAYER: u16 = 0x0301;
@@ -69,6 +95,7 @@ pub const COMPD_OP_MOVE_CURSOR: u16 = 0x0309;
 pub const COMPD_OP_SET_REFRESH_HZ: u16 = 0x030A;
 pub const COMPD_OP_SET_SHELL_LAYER: u16 = 0x030B;
 pub const COMPD_OP_HIT_TEST: u16 = 0x030C;
+pub const COMPD_OP_QUERY_DAMAGE_STATS: u16 = 0x030D;
 
 /// Typed `DEVMGRD.ELF` (`svc.devmgr`) service opcodes (`service_kind == DAEMON_SERVICE_DEVMGRD`).
 pub const DEVMGRD_OP_SYNC_INVENTORY: u16 = 0x0401;
@@ -135,6 +162,7 @@ pub const FONTD_OP_BAKE_GLYPH_A8: u16 = 0x0501;
 pub const FONTD_OP_BAKE_ICON_A8: u16 = 0x0502;
 pub const FONTD_OP_QUERY_DIGEST: u16 = 0x0503;
 pub const FONTD_OP_BAKE_ASCII_ATLAS: u16 = 0x0504;
+pub const FONTD_OP_EXPORT_SHARED_ATLAS: u16 = 0x0505;
 
 /// Exact wire size of one full 64 B `SurfaceLease` record inside Page 3 (`8 x 64 B = 512 B`).
 pub const SURFACE_LEASE_WIRE_BYTES: usize = 64;

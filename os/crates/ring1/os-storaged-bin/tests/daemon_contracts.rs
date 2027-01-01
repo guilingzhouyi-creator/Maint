@@ -8,10 +8,11 @@ use os_abi::codec::{crc32c_abi, write_bytes};
 use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_STORAGED,
-    DaemonCallFrame, STORAGED_FLAG_REQUIRE_RW_MOUNT, STORAGED_OP_ATTACH_RECOVER,
-    STORAGED_OP_CREATE_ENTRY, STORAGED_OP_FLUSH_SYNC, STORAGED_OP_FORMAT_EXPLICIT,
-    STORAGED_OP_MOUNT_COMMIT, STORAGED_OP_MOUNT_PREVIEW, STORAGED_OP_PERSIST_JOURNAL,
-    STORAGED_OP_QUERY_DIGEST, STORAGED_OP_STAT_MEDIA, STORAGED_OP_UNMOUNT,
+    DIAG_SELFCHECK_SENTINEL_OBJ_ID, DaemonCallFrame, STORAGED_FLAG_REQUIRE_RW_MOUNT,
+    STORAGED_FLAG_SYS_JOURNAL_INTERNAL, STORAGED_OP_ATTACH_RECOVER, STORAGED_OP_CREATE_ENTRY,
+    STORAGED_OP_FLUSH_SYNC, STORAGED_OP_FORMAT_EXPLICIT, STORAGED_OP_MOUNT_COMMIT,
+    STORAGED_OP_MOUNT_PREVIEW, STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_QUERY_DIGEST,
+    STORAGED_OP_STAT_MEDIA, STORAGED_OP_UNMOUNT,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::StorageEntryKind;
@@ -27,6 +28,7 @@ struct MockBlockDevice {
     write_count: u32,
     flush_count: u32,
     fail_flush: bool,
+    read_only: bool,
 }
 
 impl MockBlockDevice {
@@ -36,6 +38,7 @@ impl MockBlockDevice {
             write_count: 0,
             flush_count: 0,
             fail_flush: false,
+            read_only: false,
         }
     }
 }
@@ -46,7 +49,7 @@ impl BlockTransportPort for MockBlockDevice {
             sector_bytes: 512,
             total_sectors: self.sectors.len() as u64,
             supports_flush: true,
-            read_only: false,
+            read_only: self.read_only,
         }
     }
 
@@ -218,7 +221,7 @@ fn storaged_portal_enforces_single_writer_gen_media_guardrails_and_reboot_persis
     assert_eq!(rep.status, 0);
     assert_eq!(rep.results[0], DiskMediaState::Recovered as u64);
 
-    // 6. Durable object write with TOCTOU CRC check & readback after simulated cold reboot.
+    // 6. Durable system metadata object write with TOCTOU CRC check & readback after simulated cold reboot.
     let sentinel = b"GATEOS_M2_STORAGED_CUTOVER_V1";
     let _ = write_bytes(&mut *page3, 0, sentinel);
     let bad_crc = svc.handle_portal_call(
@@ -227,7 +230,7 @@ fn storaged_portal_enforces_single_writer_gen_media_guardrails_and_reboot_persis
             2,
             7,
             [
-                0x2029,
+                DIAG_SELFCHECK_SENTINEL_OBJ_ID,
                 u64::from(crc32c_abi(sentinel) ^ 1),
                 0,
                 0,
@@ -249,7 +252,16 @@ fn storaged_portal_enforces_single_writer_gen_media_guardrails_and_reboot_persis
             STORAGED_OP_PERSIST_JOURNAL,
             2,
             8,
-            [0x2029, u64::from(crc32c_abi(sentinel)), 0, 0, 0, 0, 0, 0],
+            [
+                DIAG_SELFCHECK_SENTINEL_OBJ_ID,
+                u64::from(crc32c_abi(sentinel)),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
             sentinel.len(),
         ),
         &mut page3,
@@ -257,6 +269,37 @@ fn storaged_portal_enforces_single_writer_gen_media_guardrails_and_reboot_persis
         8,
     );
     assert_eq!(ok_w.status, 0);
+
+    // Omitting STORAGED_FLAG_REQUIRE_RW_MOUNT on a user object (0x2029) MUST STILL fail closed!
+    let _ = write_bytes(&mut *page3, 0, sentinel);
+    let bypass_attempt = svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_PERSIST_JOURNAL,
+            2,
+            9,
+            [0x2029, u64::from(crc32c_abi(sentinel)), 0, 0, 0, 0, 0, 0],
+            sentinel.len(),
+        ),
+        &mut page3,
+        Some(&mut blk),
+        9,
+    );
+    assert_eq!(
+        bypass_attempt.status,
+        KernelErrorCode::InvalidField.as_u16()
+    );
+
+    // Spoofing STORAGED_FLAG_SYS_JOURNAL_INTERNAL on a user object MUST fail with PermissionDenied!
+    let mut spoof = make_call(
+        STORAGED_OP_PERSIST_JOURNAL,
+        2,
+        10,
+        [0x2029, u64::from(crc32c_abi(sentinel)), 0, 0, 0, 0, 0, 0],
+        sentinel.len(),
+    );
+    spoof.flags = STORAGED_FLAG_SYS_JOURNAL_INTERNAL;
+    let spoof_rep = svc.handle_portal_call(&spoof.seal(), &mut page3, Some(&mut blk), 10);
+    assert_eq!(spoof_rep.status, KernelErrorCode::PermissionDenied.as_u16());
 
     // Simulate fresh cold-boot StorageDaemonService instance recovering existing media (allow_format_blank=0).
     let mut rebooted = Box::new(StorageDaemonService::ZERO);
@@ -286,7 +329,7 @@ fn storaged_portal_enforces_single_writer_gen_media_guardrails_and_reboot_persis
             STORAGED_OP_STAT_MEDIA,
             2,
             3,
-            [0x2029, 0, 0, 0, 0, 0, 0, 0],
+            [DIAG_SELFCHECK_SENTINEL_OBJ_ID, 0, 0, 0, 0, 0, 0, 0],
             0,
         ),
         &mut page3,
@@ -750,6 +793,35 @@ fn storaged_ro_snapshot_rpc_preserves_pinned_generation_across_overwrites() {
         0
     );
 
+    // Commit an authorized RW mount for session 9 before writing user object 0x4042.
+    let path_rw = b"/mnt/snap-rw";
+    let _ = write_bytes(&mut *page3, 0, path_rw);
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(
+                STORAGED_OP_MOUNT_COMMIT,
+                2,
+                20,
+                [
+                    1,
+                    401,
+                    1,
+                    9 | (1u64 << 32),
+                    u64::from(crc32c_abi(path_rw)),
+                    0,
+                    0,
+                    0,
+                ],
+                path_rw.len(),
+            ),
+            &mut page3,
+            Some(&mut blk),
+            2,
+        )
+        .status,
+        0
+    );
+
     let v1 = b"SNAPSHOT_V1_IMMUTABLE";
     let _ = write_bytes(&mut *page3, 0, v1);
     assert_eq!(
@@ -758,7 +830,7 @@ fn storaged_ro_snapshot_rpc_preserves_pinned_generation_across_overwrites() {
                 STORAGED_OP_PERSIST_JOURNAL,
                 2,
                 3,
-                [0x4042, u64::from(crc32c_abi(v1)), 0, 0, 0, 0, 0, 0],
+                [0x4042, u64::from(crc32c_abi(v1)), 1, 9, 0, 0, 0, 0],
                 v1.len(),
             ),
             &mut page3,
@@ -787,7 +859,7 @@ fn storaged_ro_snapshot_rpc_preserves_pinned_generation_across_overwrites() {
                 STORAGED_OP_PERSIST_JOURNAL,
                 2,
                 5,
-                [0x4042, u64::from(crc32c_abi(v2)), 0, 0, 0, 0, 0, 0],
+                [0x4042, u64::from(crc32c_abi(v2)), 1, 9, 0, 0, 0, 0],
                 v2.len(),
             ),
             &mut page3,
@@ -1034,4 +1106,34 @@ fn storaged_catalog_recovery_distinguishes_clean_legacy_and_corrupt_and_blocks_z
         KernelErrorCode::PermissionDenied.as_u16()
     );
     assert_eq!(blk.write_count, w_before);
+
+    // Explicit format with a colliding vol_id!=1 on an already-registered blk0 must fail closed.
+    let fmt_conflict = leg_svc.handle_portal_call(
+        &make_call(
+            STORAGED_OP_FORMAT_EXPLICIT,
+            2,
+            23,
+            [2, 1, STORAGED_DEFAULT_POOL_UUID, 0, 0, 0, 0, 0],
+            0,
+        ),
+        &mut page3,
+        Some(&mut blk),
+        23,
+    );
+    assert_eq!(
+        fmt_conflict.status,
+        KernelErrorCode::ProviderConflict.as_u16()
+    );
+    assert_eq!(blk.write_count, w_before);
+
+    // Whole-device read_only also blocks STORAGED_OP_CREATE_ENTRY.
+    blk.read_only = true;
+    let _ = write_bytes(&mut *page3, 0, b"ro_entry");
+    let ro_create = leg_svc.handle_portal_call(
+        &make_call(STORAGED_OP_CREATE_ENTRY, 2, 24, [1, 1, 0, 8, 0, 0, 0, 0], 8),
+        &mut page3,
+        Some(&mut blk),
+        24,
+    );
+    assert_eq!(ro_create.status, KernelErrorCode::PermissionDenied.as_u16());
 }

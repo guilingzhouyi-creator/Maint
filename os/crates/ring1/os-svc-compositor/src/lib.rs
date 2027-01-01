@@ -26,6 +26,7 @@ pub mod partition;
 pub mod pipeline;
 pub mod scene;
 pub mod trusted_attention;
+pub mod ui_primitives;
 
 pub use animation::{
     AnimBatchFrame, AnimSchedulerStats, AnimationScheduler, AnimationTrack, eval_curve_q16,
@@ -47,7 +48,9 @@ pub use cursor_plane::{
     CURSOR_SAVE_MAX_H, CURSOR_SAVE_MAX_PIXELS, CURSOR_SAVE_MAX_W, CursorPlaneState, CursorShape,
     PointerBallisticsProfile, PointerBallisticsQ16, coalesce_pointer_batch,
 };
-pub use damage_tracker::{DamageRectList, OutputDamageTracker};
+pub use damage_tracker::{
+    COMPD_WHOLE_FLIPS, DamageRectList, FenceStageTracker, OutputDamageTracker, SlotDamagePlanner,
+};
 pub use frame_pacer::{
     FRAME_STAGE_FLUSH_ACKED, FRAME_STAGE_PRESENTED, FRAME_STAGE_RELEASED, FRAME_STAGE_SUBMITTED,
     FramePaceDecision, FramePacer,
@@ -69,4 +72,9 @@ pub use scene::{LayerHitResult, LayerScene};
 pub use trusted_attention::{
     ApprovalCardOverlay, ApprovalKeyOutcome, ApprovalPromptSpec, ApprovalPromptView,
     ApprovalProxyQueue,
+};
+pub use ui_primitives::{
+    A11Y_STATE_DISABLED, A11Y_STATE_EXPANDED, A11Y_STATE_FOCUSED, A11Y_STATE_MODAL,
+    A11Y_STATE_VISIBLE, A11yNode, A11yRole, A11yTree, FlexAlign, FlexAxis, FlexItemSpec,
+    GlyphRunMetrics, measure_ascii_run, solve_flex_layout,
 };

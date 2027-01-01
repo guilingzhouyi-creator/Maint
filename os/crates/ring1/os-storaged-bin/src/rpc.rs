@@ -6,11 +6,12 @@ use os_abi::codec::write_bytes;
 use os_abi::constants::{DOMAIN_STORAGE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_STORAGED,
-    DaemonCallFrame, DaemonReplyFrame, STORAGED_FLAG_REQUIRE_RW_MOUNT, STORAGED_OP_ATTACH_RECOVER,
-    STORAGED_OP_CREATE_ENTRY, STORAGED_OP_FLUSH_SYNC, STORAGED_OP_FORMAT_EXPLICIT,
-    STORAGED_OP_MOUNT_COMMIT, STORAGED_OP_MOUNT_PREVIEW, STORAGED_OP_PERSIST_JOURNAL,
-    STORAGED_OP_QUERY_DIGEST, STORAGED_OP_SNAPSHOT_CREATE, STORAGED_OP_SNAPSHOT_READ,
-    STORAGED_OP_STAT_MEDIA, STORAGED_OP_UNMOUNT,
+    DaemonCallFrame, DaemonReplyFrame, STORAGED_FLAG_REQUIRE_RW_MOUNT,
+    STORAGED_FLAG_SYS_JOURNAL_INTERNAL, STORAGED_OP_ATTACH_RECOVER, STORAGED_OP_CREATE_ENTRY,
+    STORAGED_OP_FLUSH_SYNC, STORAGED_OP_FORMAT_EXPLICIT, STORAGED_OP_MOUNT_COMMIT,
+    STORAGED_OP_MOUNT_PREVIEW, STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_QUERY_DIGEST,
+    STORAGED_OP_SNAPSHOT_CREATE, STORAGED_OP_SNAPSHOT_READ, STORAGED_OP_STAT_MEDIA,
+    STORAGED_OP_UNMOUNT, is_storaged_system_metadata_obj,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::{MountAccessMode, MountLifetime};
@@ -119,6 +120,9 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
         STORAGED_OP_CREATE_ENTRY => svc
             .require_active_gen(call.write_gen, false)
             .and_then(|()| {
+                if blk.as_ref().is_some_and(|b| b.geometry().read_only) {
+                    return Err(KernelErrorCode::PermissionDenied);
+                }
                 let mut name_buf = [0u8; 64];
                 let n = call.copy_stable_payload(payload, &mut name_buf, call.args[3] as u32)?;
                 let name = core::str::from_utf8(&name_buf[..n])
@@ -233,7 +237,10 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 Ok(())
             }),
 
-        // Durable object or catalog journal writeback gated on recovered media and optional RW mount.
+        // Durable object or catalog journal writeback:
+        // - Whole-device write protection (`geometry().read_only`) fails closed for ALL writes.
+        // - Non-system / user objects UNCONDITIONALLY require verified active RW mount (no flag bypass!).
+        // - `STORAGED_FLAG_SYS_JOURNAL_INTERNAL` is rejected on any non-system object ID.
         STORAGED_OP_PERSIST_JOURNAL => {
             svc.require_active_gen(call.write_gen, false)
                 .and_then(|()| {
@@ -242,7 +249,16 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     {
                         return Err(KernelErrorCode::PermissionDenied);
                     }
-                    if (call.flags & STORAGED_FLAG_REQUIRE_RW_MOUNT) != 0 {
+                    let obj_id = call.args[0];
+                    let is_sys = is_storaged_system_metadata_obj(obj_id);
+                    if !is_sys && (call.flags & STORAGED_FLAG_SYS_JOURNAL_INTERNAL) != 0 {
+                        return Err(KernelErrorCode::PermissionDenied);
+                    }
+                    let need_rw_mount = !is_sys
+                        || (call.flags & STORAGED_FLAG_REQUIRE_RW_MOUNT) != 0
+                        || call.args[2] != 0
+                        || call.args[3] != 0;
+                    if need_rw_mount {
                         let vol_id = call.args[2];
                         let session_id = u32::try_from(call.args[3])
                             .map_err(|_| KernelErrorCode::InvalidField)?;
@@ -254,7 +270,9 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     let Some(b) = blk.as_deref_mut() else {
                         return Err(KernelErrorCode::ResourceNotFound);
                     };
-                    let obj_id = call.args[0];
+                    if b.geometry().read_only {
+                        return Err(KernelErrorCode::PermissionDenied);
+                    }
                     if obj_id != 0 {
                         if obj_id == STORAGED_CATALOG_JOURNAL_OBJ_ID
                             && !svc.catalog_state.allows_mutation()
@@ -299,6 +317,20 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     let Some(b) = blk.as_deref_mut() else {
                         return Err(KernelErrorCode::ResourceNotFound);
                     };
+                    if b.geometry().read_only {
+                        return Err(KernelErrorCode::PermissionDenied);
+                    }
+                    let mut conflict = false;
+                    if svc.volumes.find_volume_by_id(vol_id).is_none() {
+                        svc.volumes.for_each_volume(|v| {
+                            if v.backing_device_id == 1 || v.alias_bytes() == b"blk0" {
+                                conflict = true;
+                            }
+                        });
+                    }
+                    if conflict {
+                        return Err(KernelErrorCode::ProviderConflict);
+                    }
                     let uuid = if call.args[2] != 0 {
                         call.args[2]
                     } else {

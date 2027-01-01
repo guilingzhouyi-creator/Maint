@@ -354,6 +354,36 @@ pub fn discover_platform_and_pcie(
     )
 }
 
+#[cold]
+#[inline(never)]
+fn first_pci_cap(cfg_va: u64) -> u16 {
+    if ((ecam_cfg_u32(cfg_va, 0x04) >> 16) as u16 & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST)
+        == 0
+    {
+        return 0;
+    }
+    (ecam_cfg_u32(cfg_va, 0x34) & 0xFC) as u16
+}
+
+#[cold]
+#[inline(never)]
+fn read_pci_bar_phys(cfg_va: u64, bar_idx: u8) -> u64 {
+    if bar_idx >= 6 {
+        return 0;
+    }
+    let bar_reg = 0x10u16 + u16::from(bar_idx) * 4;
+    let lo = ecam_cfg_u32(cfg_va, bar_reg);
+    if (lo & 1) != 0 || ((lo & 6) == 4 && bar_idx >= 5) {
+        return 0;
+    }
+    let hi = if (lo & 6) == 4 {
+        ecam_cfg_u32(cfg_va, bar_reg + 4)
+    } else {
+        0
+    };
+    (u64::from(hi) << 32) | u64::from(lo & !0xF)
+}
+
 /// Extract Modern VirtIO 1.2 or NVMe PCIe BAR physical base and optional VirtIO capability
 /// offsets `[common, notify, notify_mult, device]` directly from validated ECAM `cfg_va`.
 /// Returns packed `bar_phys | bar_pages (1..=16) | (is_nvme << 5)`, or `0` on failure.
@@ -366,10 +396,7 @@ pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> u64 {
     if is_nvme {
         bar_idx = 0;
     } else {
-        if ((rd(0x04) >> 16) as u16 & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST) == 0 {
-            return 0;
-        }
-        let mut ptr = (rd(0x34) & 0xFC) as u16;
+        let mut ptr = first_pci_cap(cfg_va);
         while ptr >= 0x40 && ptr <= 0xF0 && hops < 48 {
             let w0 = rd(ptr);
             let next = ((w0 >> 8) & 0xFC) as u16;
@@ -400,21 +427,11 @@ pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> u64 {
             ptr = next;
             hops += 1;
         }
-        if mask != 0x7 || bar_idx >= 6 {
+        if mask != 0x7 {
             return 0;
         }
     }
-    let bar_reg = 0x10u16 + u16::from(bar_idx) * 4;
-    let lo = rd(bar_reg);
-    if (lo & 1) != 0 {
-        return 0;
-    }
-    let hi = if (lo & 0x6) == 0x4 && bar_idx < 5 {
-        rd(bar_reg + 4)
-    } else {
-        0
-    };
-    let bar_phys = (u64::from(hi) << 32) | u64::from(lo & !0xF);
+    let bar_phys = read_pci_bar_phys(cfg_va, bar_idx);
     if bar_phys == 0 || (bar_phys & 0xFFF) != 0 {
         return 0;
     }
@@ -427,44 +444,25 @@ pub fn find_blk_device_bar(cfg_va: u64, out: &mut [u32; 4]) -> u64 {
     bar_phys | bar_pages | if is_nvme { 32 } else { 0 }
 }
 
-/// Program PCIe MSI-X Table Entry 0 (`Cap ID 0x11`) for edge-triggered delivery to `(dest_apic_id, vector)`.
+/// Program PCIe MSI-X Table Entry 0 (`Cap ID 0x11`) for edge-triggered delivery to BSP (`APIC ID 0`).
 #[cold]
 #[inline(never)]
-pub fn arm_pci_msix(cfg_va: u64, hhdm: u64, vector: u8, dest_apic_id: u8) -> bool {
+pub fn arm_pci_msix(cfg_va: u64, vector: u8) -> bool {
+    let hhdm = crate::mm::mem_domain::hhdm_offset();
     if cfg_va == 0 || hhdm == 0 {
         return false;
     }
-    let Ok((msg_addr, msg_data)) = os_arch_x86_64::apic::encode_x86_msi_msg(dest_apic_id, vector)
-    else {
+    let Ok((msg_addr, msg_data)) = os_arch_x86_64::apic::encode_x86_msi_msg(0, vector) else {
         return false;
     };
-    if ((ecam_cfg_u32(cfg_va, 0x04) >> 16) as u16 & os_abi::constants::PCI_SPEC_STATUS_CAP_LIST)
-        == 0
-    {
-        return false;
-    }
-    let mut ptr = (ecam_cfg_u32(cfg_va, 0x34) & 0xFC) as u16;
+    let mut ptr = first_pci_cap(cfg_va);
     let mut hops = 0u8;
     while ptr >= 0x40 && ptr <= 0xF4 && hops < 48 {
         let w0 = ecam_cfg_u32(cfg_va, ptr);
         if (w0 & 0xFF) == 0x11 {
             let tbl_info = ecam_cfg_u32(cfg_va, ptr + 4);
-            let bir = (tbl_info & 7) as u8;
             let tbl_off = u64::from(tbl_info & !7);
-            if bir >= 6 {
-                return false;
-            }
-            let bar_reg = 0x10u16 + u16::from(bir) * 4;
-            let lo = ecam_cfg_u32(cfg_va, bar_reg);
-            if (lo & 1) != 0 || ((lo & 6) == 4 && bir >= 5) {
-                return false;
-            }
-            let hi = if (lo & 6) == 4 {
-                ecam_cfg_u32(cfg_va, bar_reg + 4)
-            } else {
-                0
-            };
-            let bar_phys = (u64::from(hi) << 32) | u64::from(lo & !0xF);
+            let bar_phys = read_pci_bar_phys(cfg_va, (tbl_info & 7) as u8);
             if bar_phys == 0
                 || bar_phys
                     .checked_add(tbl_off + 16)

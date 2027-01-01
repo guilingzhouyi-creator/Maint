@@ -212,4 +212,92 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> NvmePciTranspor
         }
         Ok(drained)
     }
+
+    /// Execute a multi-sector (`1..=8` sectors, `<= 4096 B`) NVMe read or write by pipelining
+    /// concurrent async sector SQEs across `NVME_DATA_OFF` and draining out-of-order completions
+    /// with bounded spin timeout; fails closed via `quiesce_and_reset` on any timeout or error.
+    #[inline(never)]
+    pub fn transfer_sectors_pipelined(
+        &mut self,
+        lba: u64,
+        buf: &mut [u8],
+        is_write: bool,
+        fua: bool,
+    ) -> Result<(), KernelErrorCode> {
+        if !self.ready || (is_write && self.geometry.read_only) {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if self.async_inflight_count > 0 {
+            return Err(KernelErrorCode::Busy);
+        }
+        let sec_sz = usize::from(self.geometry.sector_bytes as u16).max(512);
+        if buf.is_empty() || buf.len() > 4096 || !buf.len().is_multiple_of(sec_sz) {
+            return Err(KernelErrorCode::InvalidLength);
+        }
+        let n_sec = buf.len() / sec_sz;
+        if n_sec > self.async_inflight.len() {
+            return Err(KernelErrorCode::InvalidLength);
+        }
+        let end_lba = lba
+            .checked_add(n_sec as u64)
+            .ok_or(KernelErrorCode::Overrun)?;
+        if end_lba > self.geometry.total_sectors {
+            return Err(KernelErrorCode::Overrun);
+        }
+        if is_write {
+            self.dma.write_bytes(NVME_DATA_OFF, buf)?;
+        }
+        let opcode = if is_write {
+            NVME_NVM_WRITE
+        } else {
+            NVME_NVM_READ
+        };
+        let mut submitted = 0usize;
+        for s in 0..n_sec {
+            let Some(sec_lba) = lba.checked_add(s as u64) else {
+                let _ = self.quiesce_and_reset();
+                return Err(KernelErrorCode::Overrun);
+            };
+            if let Err(e) = self.submit_async_io(
+                opcode,
+                sec_lba,
+                1,
+                NVME_DATA_OFF + s * sec_sz,
+                is_write,
+                fua,
+            ) {
+                if submitted > 0 {
+                    let _ = self.quiesce_and_reset();
+                }
+                return Err(e);
+            }
+            submitted += 1;
+        }
+        let mut done = 0usize;
+        let mut cqe_buf = [(0u8, Ok(())); 8];
+        let mut spins = self.poll_spins.max(1);
+        while done < submitted {
+            let n = self.poll_async_completions(&mut cqe_buf[..(submitted - done)])?;
+            if n > 0 {
+                for &(_, r) in cqe_buf.iter().take(n) {
+                    if let Err(e) = r {
+                        let _ = self.quiesce_and_reset();
+                        return Err(e);
+                    }
+                }
+                done += n;
+            } else {
+                spins -= 1;
+                if spins == 0 {
+                    let _ = self.quiesce_and_reset();
+                    return Err(KernelErrorCode::Overrun);
+                }
+                core::hint::spin_loop();
+            }
+        }
+        if !is_write {
+            self.dma.read_bytes(NVME_DATA_OFF, buf)?;
+        }
+        Ok(())
+    }
 }

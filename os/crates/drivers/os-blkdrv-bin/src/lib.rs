@@ -40,6 +40,7 @@ use os_user_rt::{sys_exit_console, sys_wait_notify};
 
 use crate::dma_window::WindowDmaRegion;
 pub use crate::io_loop::BlkDrvHostState;
+use crate::io_loop::PipelinedBlockTransport;
 
 enum ActiveBlockTransport {
     Virtio(VirtioBlkModernTransport<CheckedMmioWindow, WindowDmaRegion, 4>),
@@ -79,6 +80,40 @@ impl BlockTransportPort for ActiveBlockTransport {
         match self {
             Self::Virtio(t) => t.quiesce_and_reset(),
             Self::Nvme(t) => t.quiesce_and_reset(),
+        }
+    }
+}
+
+impl PipelinedBlockTransport for ActiveBlockTransport {
+    fn transfer_batch(
+        &mut self,
+        lba: u64,
+        buf: &mut [u8],
+        is_write: bool,
+    ) -> Result<(), KernelErrorCode> {
+        match self {
+            Self::Nvme(t) if buf.len() > 512 => {
+                t.transfer_sectors_pipelined(lba, buf, is_write, false)
+            }
+            Self::Nvme(t) => {
+                if is_write {
+                    t.write_sectors(lba, buf, false)
+                } else {
+                    t.read_sectors(lba, buf)
+                }
+            }
+            Self::Virtio(t) => {
+                for s in 0..(buf.len() / 512) {
+                    let sec_lba = lba.checked_add(s as u64).ok_or(KernelErrorCode::Overrun)?;
+                    let chunk = &mut buf[s * 512..(s + 1) * 512];
+                    if is_write {
+                        t.write_sectors(sec_lba, chunk, false)?;
+                    } else {
+                        t.read_sectors(sec_lba, chunk)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -187,11 +222,10 @@ pub fn run_blkdrv(shm_va: u64) -> ! {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     };
 
-    let mut sector_buf = [0u8; 512];
+    let mut io_buf = [0u8; 4096];
     let _ = sys_wait_notify(0);
-
     loop {
-        let _ = io_loop::step_portal_request(&shm, &mut transport, &mut host, &mut sector_buf);
+        let _ = io_loop::step_portal_request(&shm, &mut transport, &mut host, &mut io_buf);
         let _ = sys_wait_notify(0);
     }
 }

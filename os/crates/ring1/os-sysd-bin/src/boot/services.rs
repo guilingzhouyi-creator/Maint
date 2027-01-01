@@ -254,16 +254,7 @@ pub(crate) fn mount_args_plan_sha256(wire_args: &[u8]) -> [u8; 32] {
     let mut out_len = 0usize;
     let mut pos = 0usize;
     while pos + 8 <= wire_args.len() {
-        let hdr = u64::from_le_bytes([
-            wire_args[pos],
-            wire_args[pos + 1],
-            wire_args[pos + 2],
-            wire_args[pos + 3],
-            wire_args[pos + 4],
-            wire_args[pos + 5],
-            wire_args[pos + 6],
-            wire_args[pos + 7],
-        ]);
+        let hdr = os_abi::codec::read_u64_le(wire_args, pos);
         let field_id = hdr as u16;
         let prim_raw = (hdr >> 16) as u8;
         let aux = (hdr >> 32) as usize;

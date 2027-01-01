@@ -12,6 +12,7 @@
 pub mod class_mgr;
 pub mod gpu_sched;
 pub mod host_loop;
+mod virtio_gpu_cursor;
 pub mod virtio_gpu_modern;
 mod virtio_gpu_regs;
 

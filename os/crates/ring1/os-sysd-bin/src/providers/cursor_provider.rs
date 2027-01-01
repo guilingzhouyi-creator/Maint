@@ -86,9 +86,10 @@ impl QueryProviderPort for CursorQueryProvider<'_> {
         match ctx.operation_id {
             OP_COMPOSITOR_CURSOR_STATUS => {
                 let c = &self.state.cursor_cfg;
-                let base_scale =
-                    DisplayScaleMetrics::new(self.status.fb_width, self.status.fb_height)
-                        .pointer_scale_px();
+                let base_scale = DisplayScaleMetrics::pointer_scale_for_dims(
+                    self.status.fb_width,
+                    self.status.fb_height,
+                );
                 let (ew, eh, _, _) =
                     cursor_effective_dims(base_scale, c.size_pct, c.hotspot_x_16, c.hotspot_y_16);
                 let mut dim_buf = [0u8; 16];

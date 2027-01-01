@@ -11,7 +11,7 @@
 
 use core::sync::atomic::Ordering;
 
-use os_abi::constants::{ABI_PAGE_BYTES, DOMAIN_COMPOSITOR};
+use os_abi::constants::DOMAIN_COMPOSITOR;
 use os_abi::cursor_config::{
     CURSOR_COMP_DEFAULT, CURSOR_GATE_GUI_POINTER_ACTIVE, CURSOR_GATE_VIRTUAL_IDLE_HIDE,
     CURSOR_R0_STATUS_GUI_GATE, CURSOR_R0_STATUS_HW_CURSOR, CURSOR_R0_STATUS_IDLE_HIDDEN,
@@ -20,14 +20,13 @@ use os_abi::cursor_config::{
 use os_abi::cursor_plane::{
     composite_sized_cursor_px, integrate_pointer_axis_q16, smooth_epp_gain_q8,
 };
+use os_abi::display::swapchain_abi::ShadowSwapchainPolicy;
 use os_abi::display_abi::{BootFramebufferDesc, DirtyRect};
 use os_abi::display_geom::encode_pixel;
 use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::pointer_abi::{PTR_FLAG_RELATIVE, PointerEvent};
 use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
 
-/// Maximum shadow scanout buffer backed in WB-RAM (`32 MiB` = 4K UHD `3840x2160x4`).
-const MAX_SHADOW_SCANOUT_BYTES: usize = 32 * 1024 * 1024;
 const CURSOR_FLAG_VISIBLE: u8 = 1 << 0;
 const CURSOR_FLAG_DRAWN_FB: u8 = 1 << 1;
 const CURSOR_FLAG_HW_UPLOADED: u8 = 1 << 2;
@@ -40,14 +39,16 @@ const SHADOW_MAX_DIRTY_RECTS: usize = 4;
 
 #[repr(C, align(64))]
 pub(crate) struct ShadowScanoutState {
-    phys_base: u64,
+    pub(crate) phys_base: u64,
     hhdm_va: u64,
-    len_bytes: usize,
-    stride_px: usize,
-    width_px: u16,
-    height_px: u16,
-    pixel_format: u16,
+    hhdm_va_alt: u64,
+    pub(crate) len_bytes: usize,
+    pub(crate) stride_px: usize,
+    pub(crate) width_px: u16,
+    pub(crate) height_px: u16,
+    pub(crate) pixel_format: u16,
     dirty_count: u8,
+    pub(crate) double_buffered: bool,
     dirty_rects: [DirtyRect; SHADOW_MAX_DIRTY_RECTS],
     cursor_x_q16: i32,
     cursor_y_q16: i32,
@@ -133,45 +134,61 @@ fn push_shadow_dirty_rect(s: &mut ShadowScanoutState, mut rect: DirtyRect) {
     s.dirty_rects[best & 3] = best_u;
 }
 
-/// Allocate the boot-time contiguous WB-RAM `ShadowScanout` once for `fb` (static boot baseline,
-/// `0` dynamic Spawn/Reap page delta). Falls back silently if RAM is insufficient.
+/// Allocate boot-time contiguous WB-RAM `ShadowScanout` dynamically via `ShadowSwapchainPolicy`:
+/// allocates true 2-buffer ping-pong across ANY resolution whenever physical RAM fits, falling
+/// back to 1 buffer ONLY on genuine physical RAM exhaustion (`0` dynamic Spawn/Reap page delta).
 #[cold]
 #[inline(never)]
 pub(crate) fn init_shadow_scanout_in(s: &mut ShadowScanoutState, fb: &BootFramebufferDesc) -> bool {
     let hhdm = crate::mm::mem_domain::hhdm_offset();
-    if hhdm == 0
-        || fb.width == 0
-        || fb.height == 0
-        || fb.stride_pixels < fb.width
-        || fb.stride_pixels > 8192
-        || fb.height > 4320
-    {
+    if hhdm == 0 || fb.width == 0 || fb.stride_pixels < fb.width {
         return false;
     }
-    let bytes = (fb.stride_pixels as usize) * (fb.height as usize) * 4;
-    if bytes > MAX_SHADOW_SCANOUT_BYTES {
+    let (pages, want_double) = ShadowSwapchainPolicy::DEFAULT.decide_boot_pages(
+        fb.stride_pixels,
+        fb.height,
+        crate::mm::mem_domain::live_free_pages(),
+    );
+    if pages == 0 {
         return false;
     }
-    let pages = bytes.div_ceil(ABI_PAGE_BYTES);
-    let phys = crate::mm::mem_domain::alloc_contiguous_zeroed_frames_phys(DOMAIN_COMPOSITOR, pages);
+    let mut doubled = want_double;
+    let mut phys;
+    loop {
+        phys = crate::mm::mem_domain::alloc_contiguous_zeroed_frames_phys(
+            DOMAIN_COMPOSITOR,
+            pages << usize::from(doubled),
+        );
+        if phys != 0 || !doubled {
+            break;
+        }
+        doubled = false;
+    }
     if phys == 0 {
         return false;
     }
+    let len = pages << 12;
     s.phys_base = phys;
     s.hhdm_va = hhdm.wrapping_add(phys);
-    s.len_bytes = pages * ABI_PAGE_BYTES;
+    s.double_buffered = doubled;
+    if doubled {
+        s.hhdm_va_alt = s.hhdm_va + (len as u64);
+    }
+    s.len_bytes = len;
     s.stride_px = fb.stride_pixels as usize;
     s.width_px = fb.width as u16;
     s.height_px = fb.height as u16;
     s.pixel_format = fb.pixel_format;
     s.cursor_x_q16 = i32::from(s.width_px / 2) << 16;
     s.cursor_y_q16 = i32::from(s.height_px / 2) << 16;
-    let sc = DisplayScaleMetrics::new(s.width_px, s.height_px).pointer_scale_px() as u8;
-    s.cursor_eff_w = sc.saturating_mul(11).max(11);
-    s.cursor_eff_h = sc.saturating_mul(14).max(14);
-    s.cursor_hot_x = sc.max(1);
-    s.cursor_hot_y = sc.max(1);
-    s.cursor_wake_px = 2;
+    let sc = DisplayScaleMetrics::pointer_scale_for_dims(s.width_px, s.height_px) as u8;
+    (
+        s.cursor_eff_w,
+        s.cursor_eff_h,
+        s.cursor_hot_x,
+        s.cursor_hot_y,
+        s.cursor_wake_px,
+    ) = (sc * 11, sc * 14, sc, sc, 2);
     s.cursor_comp_mask = CURSOR_COMP_DEFAULT;
     s.cursor_fill_px = 0x00F4_F6FA;
     s.cursor_outline_px = 0x0005_0810;
@@ -235,16 +252,16 @@ fn blit_shadow_rect(s: &ShadowScanoutState, fb: &BootFramebufferDesc, rect: Dirt
         dst_fb_va: fb.virt_base,
         dst_len_bytes: fb.size_bytes as usize,
         dst_stride_px: fb.stride_pixels as usize,
-        width_px: fb.width as usize,
-        height_px: fb.height as usize,
+        width_px: usize::from(s.width_px),
+        height_px: usize::from(s.height_px),
         band_y_origin: 0,
         src_origin_x: 0,
         src_origin_y: 0,
     };
-    // SAFETY: `s.hhdm_va` is validated contiguous WB-RAM; `fb` is validated PAT-WC VRAM.
+    // SAFETY: `s.hhdm_va` always points to the active WB-RAM scanout buffer; `fb.virt_base` is validated VRAM.
     let shadow_slice =
         unsafe { core::slice::from_raw_parts(s.hhdm_va as *const u32, s.len_bytes / 4) };
-    // SAFETY: Disjoint WB-RAM -> PAT-WC streaming pass; caller issues trailing `sfence`.
+    // SAFETY: Disjoint WB-RAM -> PAT-WC VRAM streaming pass; caller issues trailing `sfence`.
     unsafe { blit_dirty_rect_wc_nofence(&target, shadow_slice, s.stride_px, rect) }.is_ok()
 }
 
@@ -324,16 +341,20 @@ fn sync_hw_cursor(s: &mut ShadowScanoutState, hide: bool, rebake: bool) {
         }
         u
     };
-    if crate::drivers::vtd_gpu::submit_gpudrv_cursor(
-        need_upd,
-        hide,
-        !hide && want_rebake,
-        if hide { 0 } else { cx },
-        if hide { 0 } else { cy },
-        u16::from(s.cursor_hot_x),
-        u16::from(s.cursor_hot_y),
-        0,
-    ) {
+    let flags = if hide {
+        os_abi::gpudrv_shm::GPUDRV_CMD_FLAG_HIDE_CURSOR
+    } else if want_rebake {
+        os_abi::gpudrv_shm::GPUDRV_CMD_FLAG_REBAKE_CURSOR
+    } else {
+        0
+    };
+    let rect = DirtyRect {
+        x: if hide { 0 } else { cx },
+        y: if hide { 0 } else { cy },
+        width: u16::from(s.cursor_hot_x),
+        height: u16::from(s.cursor_hot_y),
+    };
+    if crate::drivers::vtd_gpu::submit_gpudrv_cursor(need_upd, flags, rect) {
         if hide {
             s.cursor_flags |= CURSOR_FLAG_HW_HIDDEN;
         } else {
@@ -466,18 +487,6 @@ pub(crate) fn shadow_backing_ref() -> Option<&'static ShadowScanoutState> {
 }
 
 impl ShadowScanoutState {
-    #[inline(always)]
-    pub(crate) const fn backing_geom(&self) -> (u64, u32, u16, u16, u16, u16) {
-        (
-            self.phys_base,
-            self.len_bytes as u32,
-            self.stride_px as u16,
-            self.width_px,
-            self.height_px,
-            self.pixel_format,
-        )
-    }
-
     pub(crate) const fn telemetry_word(&self) -> u64 {
         (self.present_frames & 0xFFFF_FFFF) | ((self.dirty_area_kpx_total as u64) << 32)
     }
@@ -492,30 +501,32 @@ pub fn stage_or_blit_rect(
     src_stride_px: usize,
     rect: DirtyRect,
 ) -> (bool, Result<usize, os_abi::error::KernelErrorCode>) {
-    let Some(s) = crate::ipc::portal_bridge::bridge_mut()
+    let sh_opt = crate::ipc::portal_bridge::bridge_mut()
         .map(|b| &mut b.shadow)
-        .filter(|s| s.hhdm_va != 0)
-    else {
-        // SAFETY: Fallback disjoint WB-RAM -> PAT-WC VRAM mapping validated by caller.
-        return (false, unsafe {
-            blit_dirty_rect_wc_nofence(target, src_pixels, src_stride_px, rect)
-        });
-    };
-    let clipped = clip_to_screen(s, rect);
-    if clipped.is_empty() {
-        return (true, Ok(0));
-    }
+        .filter(|s| s.hhdm_va != 0);
     let saved = (target.dst_fb_va, target.dst_len_bytes, target.dst_stride_px);
-    target.dst_fb_va = s.hhdm_va;
-    target.dst_len_bytes = s.len_bytes;
-    target.dst_stride_px = s.stride_px;
-    // SAFETY: `s.hhdm_va` addresses our validated WB-RAM shadow backbuffer disjoint from `src_pixels`.
-    let res = unsafe { blit_dirty_rect_wc_nofence(target, src_pixels, src_stride_px, clipped) };
-    (target.dst_fb_va, target.dst_len_bytes, target.dst_stride_px) = saved;
-    if res.is_ok() {
-        push_shadow_dirty_rect(s, clipped);
+    let blit_rect = if let Some(s) = sh_opt.as_deref() {
+        let c = clip_to_screen(s, rect);
+        if c.is_empty() {
+            return (true, Ok(0));
+        }
+        (target.dst_fb_va, target.dst_len_bytes, target.dst_stride_px) =
+            (s.hhdm_va, s.len_bytes, s.stride_px);
+        c
+    } else {
+        rect
+    };
+    // SAFETY: `target.dst_fb_va` addresses either active WB-RAM shadow backbuffer or validated PAT-WC VRAM.
+    let res = unsafe { blit_dirty_rect_wc_nofence(target, src_pixels, src_stride_px, blit_rect) };
+    if let Some(s) = sh_opt {
+        (target.dst_fb_va, target.dst_len_bytes, target.dst_stride_px) = saved;
+        if res.is_ok() {
+            push_shadow_dirty_rect(s, blit_rect);
+        }
+        (true, res)
+    } else {
+        (false, res)
     }
-    (true, res)
 }
 
 /// Present up to 4 disjoint WB-RAM `ShadowScanout` dirty rectangles atomically to the active
@@ -553,13 +564,30 @@ pub fn present_shadow_dirty_to_fb(
     sync_hw_cursor(s, hide_now, rebake);
     let full_flip =
         atomic_flip && count == 1 && outer.height >= s.height_px && outer.width >= s.width_px;
+    let gpu_fl = crate::drivers::vtd_gpu::gpu_ready_flags();
+    let swapped = full_flip && s.hhdm_va_alt != 0 && (gpu_fl & 1) != 0;
+    if swapped {
+        // SAFETY: `s.hhdm_va` and `s.hhdm_va_alt` address disjoint page-aligned `s.len_bytes` WB-RAM scanout buffers.
+        unsafe {
+            core::arch::asm!(
+                "rep movsq",
+                inout("rsi") s.hhdm_va => _,
+                inout("rdi") s.hhdm_va_alt => _,
+                inout("rcx") (s.len_bytes >> 3) => _,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
     let gpu_ok = crate::drivers::vtd_gpu::submit_gpudrv_present_batch(
         &s.dirty_rects[..count],
         outer,
         full_flip,
         s.present_frames,
     );
-    if crate::drivers::vtd_gpu::is_primary_vga_ready() {
+    if gpu_ok && swapped {
+        core::mem::swap(&mut s.hhdm_va, &mut s.hhdm_va_alt);
+    }
+    if (gpu_fl & 2) != 0 {
         s.cursor_flags = (s.cursor_flags | CURSOR_FLAG_GOP_STALE) & !CURSOR_FLAG_DRAWN_FB;
         if gpu_ok {
             s.dirty_count = 0;

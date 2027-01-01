@@ -30,13 +30,13 @@ use os_abi::gpudrv_shm::{
     GPUHW_OFF_CTRL_DMA_IOVA, GPUHW_OFF_CTRL_DMA_VA, GPUHW_OFF_CURSOR_DMA_IOVA,
     GPUHW_OFF_CURSOR_DMA_VA, GPUHW_OFF_DEVICE_OFF, GPUHW_OFF_FLAGS, GPUHW_OFF_NOTIFY_MULT,
     GPUHW_OFF_NOTIFY_OFF, GPUHW_OFF_PIXEL_FMT, GPUHW_OFF_SCANOUT_BYTES, GPUHW_OFF_SCANOUT_H,
-    GPUHW_OFF_SCANOUT_IOVA, GPUHW_OFF_SCANOUT_STRIDE_PX, GPUHW_OFF_SCANOUT_W,
-    GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND, GPUPORTAL_OFF_CMD_CONS_TAIL,
-    GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_COMPLETED_FENCE,
-    GPUPORTAL_OFF_CURSOR_SPEC, GPUPORTAL_OFF_DRIVER_READY, GPUPORTAL_OFF_FRAMES_FLUSHED,
-    GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE, GPUPORTAL_OFF_TDR_RESETS,
-    VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
-    VIRTIO_GPU_CMD_UPDATE_CURSOR, VIRTIO_GPU_CURSOR_DIM_PX,
+    GPUHW_OFF_SCANOUT_IOVA, GPUHW_OFF_SCANOUT_IOVA_ALT, GPUHW_OFF_SCANOUT_STRIDE_PX,
+    GPUHW_OFF_SCANOUT_W, GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND,
+    GPUPORTAL_OFF_CMD_CONS_TAIL, GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING,
+    GPUPORTAL_OFF_COMPLETED_FENCE, GPUPORTAL_OFF_CURSOR_SPEC, GPUPORTAL_OFF_DRIVER_READY,
+    GPUPORTAL_OFF_FRAMES_FLUSHED, GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE,
+    GPUPORTAL_OFF_TDR_RESETS, VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+    VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_CMD_UPDATE_CURSOR, VIRTIO_GPU_CURSOR_DIM_PX,
 };
 use os_abi::ports::{
     DRIVER_HOST_KIND_GPU, DriverHealthDigest, DriverHostPort, DriverHostState, GpuQueuePort,
@@ -235,6 +235,9 @@ fn init_granted_virtio_gpu(shm: &CheckedMmioWindow) -> (Option<HwGpuTransport>, 
         .read(g + GPUHW_OFF_PIXEL_FMT, MmioWidth::U16)
         .unwrap_or(0) as u16;
     let hw_flags = shm.read(g + GPUHW_OFF_FLAGS, MmioWidth::U32).unwrap_or(0) as u32;
+    let scanout_iova_alt = shm
+        .read(g + GPUHW_OFF_SCANOUT_IOVA_ALT, MmioWidth::U64)
+        .unwrap_or(0);
 
     if bar_va == 0 || dma_va == 0 || dma_iova == 0 || bar_len < 4096 {
         return (None, 0, 1);
@@ -264,12 +267,17 @@ fn init_granted_virtio_gpu(shm: &CheckedMmioWindow) -> (Option<HwGpuTransport>, 
         && scanout_h != 0
         && scanout_bytes != 0
         && tr
-            .init_double_buffered_scanout(
+            .init_double_buffered_scanout_dual(
                 scanout_w,
                 scanout_h,
                 scanout_stride_px.max(scanout_w),
                 pixel_fmt,
                 scanout_iova,
+                if scanout_iova_alt != 0 {
+                    scanout_iova_alt
+                } else {
+                    scanout_iova
+                },
                 scanout_bytes,
             )
             .is_err()
@@ -368,17 +376,41 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
             {
                 let no_flush = (flags & GPUDRV_CMD_FLAG_NO_FLUSH) != 0;
                 let flush_only = (flags & GPUDRV_CMD_FLAG_FLUSH_ONLY) != 0;
+                let mut gpu_failed = false;
                 if let Some(gpu) = hw_gpu.as_mut() {
-                    if no_flush {
-                        let _ = gpu.transfer_dirty_rect(rect_x, rect_y, rect_w, rect_h);
+                    let res = if no_flush {
+                        gpu.transfer_dirty_rect(rect_x, rect_y, rect_w, rect_h)
                     } else if flush_only {
-                        let _ = gpu.flush_dirty_rect(rect_x, rect_y, rect_w, rect_h);
+                        gpu.flush_dirty_rect(rect_x, rect_y, rect_w, rect_h)
                     } else {
                         let full_flip = (flags & GPUDRV_CMD_FLAG_FULL_FLIP) != 0;
-                        let _ = gpu.present_rect(rect_x, rect_y, rect_w, rect_h, full_flip);
+                        gpu.present_rect(rect_x, rect_y, rect_w, rect_h, full_flip)
+                    };
+                    if res.is_err() {
+                        let _ = gpu.quiesce_and_reset();
+                        gpu_failed = true;
                     }
                 }
-                if !no_flush {
+                if gpu_failed {
+                    hw_gpu = None;
+                    let _ = shm.write(GPUPORTAL_OFF_DRIVER_READY, MmioWidth::U8, 0);
+                    let _ = shm.write(
+                        GPUPORTAL_OFF_BACKEND_KIND,
+                        MmioWidth::U8,
+                        u64::from(GPUDRV_BACKEND_NONE),
+                    );
+                    let _ = shm.write(
+                        GPUPORTAL_OFF_STATE,
+                        MmioWidth::U16,
+                        u64::from(GPUDRV_STATE_TDR_RESET),
+                    );
+                    let _ = shm.write(
+                        GPUPORTAL_OFF_TDR_RESETS,
+                        MmioWidth::U64,
+                        sched.total_tdr_resets().saturating_add(1),
+                    );
+                    fence(Ordering::Release);
+                } else if !no_flush {
                     frames_flushed = frames_flushed.saturating_add(1);
                 }
                 if fence_seq > completed_fence {

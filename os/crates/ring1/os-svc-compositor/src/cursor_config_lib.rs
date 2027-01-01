@@ -283,20 +283,40 @@ impl<const LAYERS: usize> CursorConfigLibrary<LAYERS> {
             }
             i += 1;
         }
+        #[cfg_attr(target_os = "none", inline(never))]
+        fn add_edges<const L: usize>(
+            r: &mut ConfigDagResolver<L, 24>,
+            from: u32,
+            ids: &[u32; 4],
+            kind: ConfigDagEdgeKind,
+        ) {
+            for &target in ids {
+                if target != 0 {
+                    let _ = r.add_edge(from, target, kind);
+                }
+            }
+        }
         let mut ci = 0usize;
         while ci < count {
             let p = &self.layers[slot_for_idx[ci]];
-            for (ids, kind) in [
-                (&p.depends_on, ConfigDagEdgeKind::DependsOn),
-                (&p.after_optional, ConfigDagEdgeKind::AfterOptional),
-                (&p.conflicts_with, ConfigDagEdgeKind::ConflictsWith),
-            ] {
-                for &target in ids {
-                    if target != 0 {
-                        let _ = resolver.add_edge(p.layer_id, target, kind);
-                    }
-                }
-            }
+            add_edges(
+                &mut resolver,
+                p.layer_id,
+                &p.depends_on,
+                ConfigDagEdgeKind::DependsOn,
+            );
+            add_edges(
+                &mut resolver,
+                p.layer_id,
+                &p.after_optional,
+                ConfigDagEdgeKind::AfterOptional,
+            );
+            add_edges(
+                &mut resolver,
+                p.layer_id,
+                &p.conflicts_with,
+                ConfigDagEdgeKind::ConflictsWith,
+            );
             ci += 1;
         }
         let rep = resolver.resolve::<16>();
@@ -318,19 +338,19 @@ impl<const LAYERS: usize> CursorConfigLibrary<LAYERS> {
                 if p.tier == ConfigLayerTier::PolicyLock {
                     any_policy = true;
                 }
-                match 1u32 << bit {
-                    CUR_FLD_SIZE_PCT => out.size_pct = p.size_pct,
-                    CUR_FLD_SHAPE => out.shape = p.shape,
-                    CUR_FLD_COMPONENTS => out.component_mask = p.component_mask,
-                    CUR_FLD_FILL => out.fill_bgrx = p.fill_bgrx,
-                    CUR_FLD_OUTLINE => out.outline_bgrx = p.outline_bgrx,
-                    CUR_FLD_SHADOW => out.shadow_bgrx = p.shadow_bgrx,
-                    CUR_FLD_ACCENT => out.accent_bgrx = p.accent_bgrx,
-                    CUR_FLD_SHADOW_ALPHA => out.shadow_alpha = p.shadow_alpha,
-                    CUR_FLD_OPACITY => out.opacity = p.opacity,
-                    CUR_FLD_HOTSPOT_X => out.hotspot_x_16 = p.hotspot_x_16,
-                    CUR_FLD_HOTSPOT_Y => out.hotspot_y_16 = p.hotspot_y_16,
-                    CUR_FLD_IDLE_HIDE_MS => {
+                match bit {
+                    0 => out.size_pct = p.size_pct,
+                    1 => out.shape = p.shape,
+                    2 => out.component_mask = p.component_mask,
+                    3 => out.fill_bgrx = p.fill_bgrx,
+                    4 => out.outline_bgrx = p.outline_bgrx,
+                    5 => out.shadow_bgrx = p.shadow_bgrx,
+                    6 => out.accent_bgrx = p.accent_bgrx,
+                    7 => out.shadow_alpha = p.shadow_alpha,
+                    8 => out.opacity = p.opacity,
+                    9 => out.hotspot_x_16 = p.hotspot_x_16,
+                    10 => out.hotspot_y_16 = p.hotspot_y_16,
+                    11 => {
                         out.idle_hide_ms = p.idle_hide_ms;
                         if p.idle_hide_ms == 0 {
                             out.flags &= !CURSOR_CFG_FLAG_IDLE_HIDE_VIRTUAL;
@@ -338,8 +358,8 @@ impl<const LAYERS: usize> CursorConfigLibrary<LAYERS> {
                             out.flags |= CURSOR_CFG_FLAG_IDLE_HIDE_VIRTUAL;
                         }
                     }
-                    CUR_FLD_WAKE_PX => out.wake_threshold_px = p.wake_threshold_px,
-                    CUR_FLD_HIGH_CONTRAST => {
+                    12 => out.wake_threshold_px = p.wake_threshold_px,
+                    13 => {
                         if p.high_contrast {
                             out.flags |= CURSOR_CFG_FLAG_HIGH_CONTRAST;
                         } else {
@@ -416,27 +436,27 @@ pub fn encode_cursor_patch_text(p: &CursorConfigPatch, dst: &mut [u8]) -> usize 
     }
     // Indices 0..11 of `CUR_KV_KEYS`: 4 colors + 7 unsigned decimal fields.
     const BITS: [u8; 11] = [3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12];
-    let vals = [
-        u64::from(p.fill_bgrx),
-        u64::from(p.outline_bgrx),
-        u64::from(p.shadow_bgrx),
-        u64::from(p.accent_bgrx),
-        u64::from(p.size_pct),
-        u64::from(p.shadow_alpha),
-        u64::from(p.opacity),
-        u64::from(p.hotspot_x_16),
-        u64::from(p.hotspot_y_16),
-        u64::from(p.idle_hide_ms),
-        u64::from(p.wake_threshold_px),
+    let vals: [u32; 11] = [
+        p.fill_bgrx,
+        p.outline_bgrx,
+        p.shadow_bgrx,
+        p.accent_bgrx,
+        u32::from(p.size_pct),
+        u32::from(p.shadow_alpha),
+        u32::from(p.opacity),
+        u32::from(p.hotspot_x_16),
+        u32::from(p.hotspot_y_16),
+        p.idle_hide_ms,
+        u32::from(p.wake_threshold_px),
     ];
     for (i, &b) in BITS.iter().enumerate() {
         if (m & (1u32 << b)) != 0 {
             let is_col = i < 4;
             pos = write_kv_prefix(dst, pos, nth_pipe_str(CUR_KV_KEYS, i), is_col);
             pos = if is_col {
-                write_rgb24_hex(dst, pos, bgrx_to_rgb24(vals[i] as u32))
+                write_rgb24_hex(dst, pos, bgrx_to_rgb24(vals[i]))
             } else {
-                write_u64_dec(dst, pos, vals[i])
+                write_u64_dec(dst, pos, u64::from(vals[i]))
             };
             pos = copy_ascii_at(dst, pos, "\n");
         }

@@ -9,7 +9,6 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use os_abi::arch_port::FrameId;
 use os_abi::constants::{
     KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
     KERN_TAG_KERNEL_SMP_AP_ONLINE_OK, KERN_TAG_KERNEL_SMP_STEAL_OK,
@@ -108,6 +107,7 @@ fn flush_all_pcids_fallback() {
 }
 
 #[cold]
+#[inline(never)]
 fn flush_local_tlb(va: u64, pcid: u16) {
     let ty = if va != 0 {
         INVPCID_TYPE_INDIVIDUAL_ADDR
@@ -170,6 +170,7 @@ fn spin_delay_tsc(delta: u64) {
 
 /// Compact bare-metal CPUID topology sampler + recorder (`x2APIC ID` + Intel `CPUID.1AH` P/E class).
 #[cold]
+#[inline(never)]
 fn sample_and_record_cpu_topo(idx: usize, has_hybrid: bool) -> u32 {
     let max_leaf = core::arch::x86_64::__cpuid(0).eax;
     let apic_id = if max_leaf >= 0x0B {
@@ -481,15 +482,10 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64) -> bool {
         pass += 1;
     }
     let shootdown_ok = shootdown_all_online_cpus(SMP_TLB_PROBE_VA);
-    for p in 0u64..2 {
-        if shootdown_ok {
-            let _ = crate::mm::mem_domain::free_and_scrub_frame_for(
-                os_abi::constants::DOMAIN_STORAGE,
-                FrameId(frame_pre + (p << 12)),
-            );
-        } else {
-            crate::mm::mem_domain::record_quarantined_frame();
-        }
+    if shootdown_ok {
+        crate::drivers::vtd_blk::free_scrub_frames(os_abi::constants::DOMAIN_STORAGE, frame_pre, 2);
+    } else {
+        crate::mm::mem_domain::record_quarantined_frame();
     }
     ok && shootdown_ok
 }

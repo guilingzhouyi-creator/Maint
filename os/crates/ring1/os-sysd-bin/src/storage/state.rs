@@ -26,7 +26,11 @@ pub enum PendingBlkOp {
     FlushBlk0,
     PersistSnapshot(u32),
     PersistCatalogJournal,
-    PersistObject { entry_id: u64, slot_idx: u8 },
+    PersistObject {
+        entry_id: u64,
+        slot_idx: u8,
+        session_id: u32,
+    },
 }
 
 /// Persistent zero-`.data` Ring 1 storage state owned by `SysdRuntimeState` (`SHT_NOBITS` `.bss`).
@@ -327,6 +331,7 @@ impl SysdStorageState {
     }
 
     /// Record the outcome of an explicit block flush so Ring 1 propagates failures instead of swallowing them.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn record_flush_result(&mut self, res: Result<(), os_abi::error::KernelErrorCode>) {
         match res {
             Ok(()) => self.last_flush_err = 0,

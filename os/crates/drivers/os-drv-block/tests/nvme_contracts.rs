@@ -388,9 +388,14 @@ fn m14_nvme_nonzero_dstrd_and_multi_qd_async_out_of_order_batch_completions() {
         Err(KernelErrorCode::InvalidField)
     );
     let mut tmp = [0xEEu8; 512];
+    let mut pipe_buf = [0xDDu8; 1024];
     assert_eq!(drv.read_sectors(0, &mut tmp), Err(KernelErrorCode::Busy));
     assert_eq!(
         drv.write_sectors(0, &tmp, false),
+        Err(KernelErrorCode::Busy)
+    );
+    assert_eq!(
+        drv.transfer_sectors_pipelined(0, &mut pipe_buf, true, false),
         Err(KernelErrorCode::Busy)
     );
     assert!(
@@ -416,4 +421,14 @@ fn m14_nvme_nonzero_dstrd_and_multi_qd_async_out_of_order_batch_completions() {
         assert_eq!(drv.read_sectors(i as u64, &mut rd), Ok(()));
         assert!(rd.iter().all(|&b| b == (0x30 + i) as u8));
     }
+    // OOB multi-sector pipelined write must fail BEFORE submitting any partial SQE and leave drv ready.
+    let mut oob = [0x5Au8; 1024];
+    assert_eq!(
+        drv.transfer_sectors_pipelined(127, &mut oob, true, false),
+        Err(KernelErrorCode::Overrun)
+    );
+    assert!(drv.is_ready());
+    let mut rd_last = [0u8; 512];
+    assert_eq!(drv.read_sectors(127, &mut rd_last), Ok(()));
+    assert!(rd_last.iter().all(|&b| b == 0));
 }

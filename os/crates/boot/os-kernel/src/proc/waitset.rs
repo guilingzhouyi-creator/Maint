@@ -113,7 +113,11 @@ pub fn broadcast_input() {
 }
 
 #[inline(never)]
-fn poll_and_signal(slot: usize, focused_slot: usize, pushed: &mut u64) {
+fn poll_and_signal(slot: usize, focused_slot: usize, pushed: &mut u64) -> bool {
+    let irq_hit = (HW_IRQ_PENDING.swap(0, Ordering::Acquire) & INPUT_IRQ_PENDING_MASK) != 0;
+    if irq_hit {
+        let _ = signal_slot(slot, WaitInterestMask::INPUT);
+    }
     let delta = console_bridge::pump_input_events();
     if delta > 0 {
         *pushed = pushed.wrapping_add(delta);
@@ -125,6 +129,27 @@ fn poll_and_signal(slot: usize, focused_slot: usize, pushed: &mut u64) {
     if console_bridge::has_pending_ring1_work(slot != SLOT_SYSD) {
         let _ = signal_slot(slot, WaitInterestMask::UPCALL);
     }
+    irq_hit
+}
+
+#[inline(never)]
+fn finalize_wake_outcome(
+    mut outcome: WaitWakeOutcome,
+    woke_by_input_irq: bool,
+    pushed: u64,
+) -> WaitWakeOutcome {
+    if woke_by_input_irq && outcome.reason != WaitWakeReason::UpcallReady {
+        outcome = WaitWakeOutcome {
+            reason: WaitWakeReason::DriverIrq,
+            ready_mask: WaitInterestMask(outcome.ready_mask.0 | WaitInterestMask::DRIVER_IRQ.0),
+        };
+    } else if outcome.reason == WaitWakeReason::None && pushed > 0 {
+        outcome = WaitWakeOutcome {
+            reason: WaitWakeReason::InputReady,
+            ready_mask: WaitInterestMask::INPUT,
+        };
+    }
+    outcome
 }
 
 /// Event-driven idle wait for `slot`: drains live input immediately, or arms the kernel waitset
@@ -138,7 +163,7 @@ pub fn wait_until_event_or_deadline(
 ) -> (u64, WaitWakeOutcome, u64) {
     let mut pushed = 0u64;
     let mut hlt_ticks = 0u64;
-    poll_and_signal(slot, focused_slot, &mut pushed);
+    let mut woke_by_input_irq = poll_and_signal(slot, focused_slot, &mut pushed);
 
     let ptr = &raw mut WAITSET;
     let now = WAITSET_TICK.load(Ordering::Acquire);
@@ -156,20 +181,13 @@ pub fn wait_until_event_or_deadline(
     } else {
         0
     };
-    let mut woke_by_input_irq =
-        (HW_IRQ_PENDING.swap(0, Ordering::Acquire) & INPUT_IRQ_PENDING_MASK) != 0;
-    if woke_by_input_irq {
-        let _ = signal_slot(slot, WaitInterestMask::INPUT);
-    }
     // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`).
-    if let Some(mut outcome) = unsafe { (*ptr).arm_wait(slot, interest, deadline) } {
-        if woke_by_input_irq && outcome.reason != WaitWakeReason::UpcallReady {
-            outcome = WaitWakeOutcome {
-                reason: WaitWakeReason::DriverIrq,
-                ready_mask: WaitInterestMask(outcome.ready_mask.0 | WaitInterestMask::DRIVER_IRQ.0),
-            };
-        }
-        return (pushed, outcome, 0);
+    if let Some(outcome) = unsafe { (*ptr).arm_wait(slot, interest, deadline) } {
+        return (
+            pushed,
+            finalize_wake_outcome(outcome, woke_by_input_irq, 0),
+            0,
+        );
     }
 
     if !arch_bringup::is_timer_armed() {
@@ -196,11 +214,7 @@ pub fn wait_until_event_or_deadline(
                 let _ = (*ptr).expire_deadlines(next_tick);
             }
         }
-        if (HW_IRQ_PENDING.swap(0, Ordering::Acquire) & INPUT_IRQ_PENDING_MASK) != 0 {
-            woke_by_input_irq = true;
-            let _ = signal_slot(slot, WaitInterestMask::INPUT);
-        }
-        poll_and_signal(slot, focused_slot, &mut pushed);
+        woke_by_input_irq |= poll_and_signal(slot, focused_slot, &mut pushed);
         // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`).
         if !unsafe { (*ptr).is_waiting(slot) } {
             break;
@@ -209,17 +223,10 @@ pub fn wait_until_event_or_deadline(
     arch_bringup::set_timer_idle_backoff(false);
 
     // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`).
-    let mut outcome = unsafe { (*ptr).take_ready(slot) };
-    if woke_by_input_irq && outcome.reason != WaitWakeReason::UpcallReady {
-        outcome = WaitWakeOutcome {
-            reason: WaitWakeReason::DriverIrq,
-            ready_mask: WaitInterestMask(outcome.ready_mask.0 | WaitInterestMask::DRIVER_IRQ.0),
-        };
-    } else if outcome.reason == WaitWakeReason::None && pushed > 0 {
-        outcome = WaitWakeOutcome {
-            reason: WaitWakeReason::InputReady,
-            ready_mask: WaitInterestMask::INPUT,
-        };
-    }
-    (pushed, outcome, hlt_ticks)
+    let outcome = unsafe { (*ptr).take_ready(slot) };
+    (
+        pushed,
+        finalize_wake_outcome(outcome, woke_by_input_irq, pushed),
+        hlt_ticks,
+    )
 }

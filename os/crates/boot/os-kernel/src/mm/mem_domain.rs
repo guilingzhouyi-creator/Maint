@@ -77,6 +77,7 @@ fn acquire_mem_domain() -> &'static mut KernelMemoryDomainGlue {
 }
 
 #[cold]
+#[inline(never)]
 fn zero_frames_run(hhdm: u64, base: u64, count: usize) {
     let mut i = 0usize;
     while i < count {
@@ -339,6 +340,19 @@ pub fn live_used_pages() -> u64 {
     let ptr = &raw const MEM_DOMAIN;
     // SAFETY: Single-core BSP read of `.bss` counter updated under `MEM_DOMAIN_LOCK`.
     unsafe { u64::from((*ptr).controller.pool().used_pages()) }
+}
+
+/// Live free physical pages available for dynamic adaptive swapchain allocation.
+#[inline]
+pub fn live_free_pages() -> u32 {
+    let ptr = &raw const MEM_DOMAIN;
+    // SAFETY: Single-core BSP read of `.bss` pool counters updated under `MEM_DOMAIN_LOCK`.
+    unsafe {
+        let p = (*ptr).controller.pool();
+        p.total_pages()
+            .saturating_sub(p.used_pages())
+            .saturating_sub(p.quarantined_pages())
+    }
 }
 
 /// Store live page-pool telemetry into `KernelRuntimeTelemetry` words `11..15`, and when

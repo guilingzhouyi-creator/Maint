@@ -28,21 +28,6 @@ pub enum ConfigLayerTier {
 const TIER_KEYS: &str =
     "native|hardware|theme|site|user|runtime|policy|system|hw|overlay|session|lock";
 
-#[cfg_attr(target_os = "none", inline(never))]
-fn next_tier_seg(cursor: &mut usize) -> Option<(usize, usize)> {
-    let kb = TIER_KEYS.as_bytes();
-    let start = *cursor;
-    if start > kb.len() {
-        return None;
-    }
-    let mut end = start;
-    while end < kb.len() && kb[end] != b'|' {
-        end += 1;
-    }
-    *cursor = end + 1;
-    Some((start, end))
-}
-
 impl ConfigLayerTier {
     #[inline]
     #[must_use]
@@ -58,32 +43,16 @@ impl ConfigLayerTier {
         }
     }
 
-    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn label(self) -> &'static str {
-        let target = usize::from(self as u8);
-        let (mut cur, mut idx) = (0usize, 0usize);
-        while let Some((s, e)) = next_tier_seg(&mut cur) {
-            if idx == target {
-                return TIER_KEYS.get(s..e).unwrap_or("native");
-            }
-            idx += 1;
-        }
-        "native"
+        crate::ascii_fmt::nth_pipe_str(TIER_KEYS, usize::from(self as u8)).unwrap_or("native")
     }
 
-    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn parse_label(s: &str) -> Option<Self> {
         const TIERS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 0, 1, 3, 5, 6];
-        let (kb, nb, mut cur, mut idx) = (TIER_KEYS.as_bytes(), s.as_bytes(), 0usize, 0usize);
-        while let Some((st, en)) = next_tier_seg(&mut cur) {
-            if en - st == nb.len() && &kb[st..en] == nb {
-                return Some(Self::from_u8(TIERS[idx]));
-            }
-            idx += 1;
-        }
-        None
+        let idx = crate::ascii_fmt::match_pipe_idx(TIER_KEYS, s, false)?;
+        Some(Self::from_u8(TIERS[idx]))
     }
 }
 

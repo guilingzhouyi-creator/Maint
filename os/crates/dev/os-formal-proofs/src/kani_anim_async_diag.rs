@@ -601,4 +601,28 @@ pub fn proof_wallpaper_column_cache_and_aa_bounds() {
     let mut k3 = k1;
     k3.policy_locked = !k1.policy_locked;
     assert!(!k1.wallpaper_geom_matches(&k3));
+    let mut k4 = k1;
+    k4.theme_preset_id = k1.theme_preset_id.wrapping_add(1);
+    assert!(!k1.wallpaper_geom_matches(&k4));
+    let mut k5 = k1;
+    k5.pixel_format = k1.pixel_format.wrapping_add(1);
+    assert!(!k1.wallpaper_geom_matches(&k5));
+
+    // 4. ShadowSwapchainPolicy is adaptive across 720p..4K with zero resolution-threshold cliff.
+    let free_pages: u32 = kani::any();
+    let reclaimable: u32 = kani::any();
+    kani::assume(free_pages <= 524_288 && reclaimable <= 65_536);
+    let pol = os_abi::display::swapchain_abi::ShadowSwapchainPolicy::DEFAULT;
+    let d = pol.decide_allocation(u32::from(cw), u32::from(ch), free_pages, reclaimable);
+    if let Some(bp) = os_abi::display::swapchain_abi::ShadowSwapchainPolicy::single_buffer_pages(
+        u32::from(cw),
+        u32::from(ch),
+    ) {
+        if free_pages >= bp.saturating_mul(2).saturating_add(pol.reserve_pages) {
+            assert!(matches!(
+                d,
+                os_abi::display::swapchain_abi::ShadowAllocDecision::DoubleBufferDirect { .. }
+            ));
+        }
+    }
 }

@@ -126,16 +126,31 @@ impl DisplayScaleMetrics {
         }
     }
 
+    /// Resolve crisp integer software-pointer scale strictly from framebuffer dimensions
+    /// (`1` at 720p, `2` at 1080p/2K, `3` at 4K).
+    #[inline]
+    #[must_use]
+    pub const fn pointer_scale_for_dims(fb_width: u16, fb_height: u16) -> u16 {
+        if fb_width >= 3200 || fb_height >= 1800 {
+            3
+        } else if fb_width >= 1600 || fb_height >= 960 {
+            2
+        } else {
+            1
+        }
+    }
+
     /// Resolve crisp integer software-pointer scale (`1` at 720p, `2` at 1080p/2K, `3` at 4K).
     #[inline]
     #[must_use]
     pub const fn pointer_scale_px(self) -> u16 {
-        if self.ui_scale_x100 >= 250 || self.fb_width >= 3200 || self.fb_height >= 1800 {
+        if self.ui_scale_x100 >= 250 {
             3
-        } else if self.ui_scale_x100 >= 125 || self.fb_width >= 1600 || self.fb_height >= 960 {
-            2
+        } else if self.ui_scale_x100 >= 125 {
+            let d = Self::pointer_scale_for_dims(self.fb_width, self.fb_height);
+            if d > 2 { d } else { 2 }
         } else {
-            1
+            Self::pointer_scale_for_dims(self.fb_width, self.fb_height)
         }
     }
 
