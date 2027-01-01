@@ -198,10 +198,7 @@ mod unix_impl {
             let cmd = build_send_key_cmd(chord, hold_ms);
             let resp = self.execute_raw(&cmd)?;
             if resp.contains("\"error\"") {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("QMP send-key error: {resp}"),
-                ));
+                return Err(io::Error::other(format!("QMP send-key error: {resp}")));
             }
             Ok(())
         }
@@ -221,10 +218,7 @@ mod unix_impl {
         pub fn mouse_move_abs(&mut self, x_abs: u32, y_abs: u32) -> io::Result<()> {
             let resp = self.execute_raw(&build_abs_move_cmd(x_abs, y_abs))?;
             if resp.contains("\"error\"") {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("QMP abs move error: {resp}"),
-                ));
+                return Err(io::Error::other(format!("QMP abs move error: {resp}")));
             }
             Ok(())
         }
@@ -232,10 +226,7 @@ mod unix_impl {
         pub fn mouse_move_rel(&mut self, dx: i32, dy: i32) -> io::Result<()> {
             let resp = self.execute_raw(&build_rel_move_cmd(dx, dy))?;
             if resp.contains("\"error\"") {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("QMP rel move error: {resp}"),
-                ));
+                return Err(io::Error::other(format!("QMP rel move error: {resp}")));
             }
             Ok(())
         }
@@ -264,10 +255,7 @@ mod unix_impl {
         pub fn screendump(&mut self, ppm_path: &Path) -> io::Result<()> {
             let resp = self.execute_raw(&build_screendump_cmd(ppm_path))?;
             if resp.contains("\"error\"") {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("QMP screendump error: {resp}"),
-                ));
+                return Err(io::Error::other(format!("QMP screendump error: {resp}")));
             }
             Ok(())
         }
