@@ -125,6 +125,26 @@ pub fn read_recording_jsonl(path: &Path) -> io::Result<Vec<ReplayStep>> {
     Ok(steps)
 }
 
+/// Compute deterministic sleep duration for the next `ReplayStep`, ensuring host-side
+/// `CaptureFrame` PNG-encoding overhead or transient stalls never collapse recorded
+/// inter-step delays (`at_ms - prev_at_ms`) to zero.
+#[must_use]
+pub const fn compute_replay_sleep_ms(
+    step_at_ms: u64,
+    prev_at_ms: u64,
+    virtual_elapsed_ms: u64,
+    since_prev_end_ms: u64,
+) -> u64 {
+    let target_wait = step_at_ms.saturating_sub(virtual_elapsed_ms);
+    let recorded_delta = step_at_ms.saturating_sub(prev_at_ms);
+    let min_delta_wait = recorded_delta.saturating_sub(since_prev_end_ms);
+    if target_wait >= min_delta_wait {
+        target_wait
+    } else {
+        min_delta_wait
+    }
+}
+
 /// Replay a sequence of `ReplayStep`s deterministically over an open `QmpClient`,
 /// optionally capturing deduplicated frames into `exporter`.
 pub fn execute_replay_steps(
@@ -134,12 +154,18 @@ pub fn execute_replay_steps(
     mut exporter: Option<&mut FrameStreamExporter>,
 ) -> io::Result<u32> {
     let start = Instant::now();
+    let mut paused_ms = 0u64;
+    let mut prev_at_ms = 0u64;
+    let mut last_step_end = start;
     let mut captured = 0u32;
     for s in steps {
-        let elapsed = start.elapsed().as_millis() as u64;
-        if s.at_ms > elapsed {
-            thread::sleep(Duration::from_millis(s.at_ms - elapsed));
+        let virtual_elapsed = (start.elapsed().as_millis() as u64).saturating_sub(paused_ms);
+        let since_prev = last_step_end.elapsed().as_millis() as u64;
+        let sleep_ms = compute_replay_sleep_ms(s.at_ms, prev_at_ms, virtual_elapsed, since_prev);
+        if sleep_ms > 0 {
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
+        prev_at_ms = s.at_ms;
         match &s.action {
             ReplayAction::WaitMs(ms) => thread::sleep(Duration::from_millis(*ms)),
             ReplayAction::SendKey { chord, hold_ms } => qmp.send_key(chord, *hold_ms)?,
@@ -150,15 +176,18 @@ pub fn execute_replay_steps(
                 qmp.mouse_click_abs(*x, *y, button, 60)?;
             }
             ReplayAction::CaptureFrame { label } => {
+                let cap_t0 = Instant::now();
                 qmp.screendump(scratch_ppm)?;
                 if let Some(exp) = exporter.as_deref_mut() {
                     let img = PpmImage::load_p6_file(scratch_ppm)?;
-                    let _ =
-                        exp.push_image(img, label, start.elapsed().as_millis() as u64, 0, 0, 0)?;
+                    let ts_ms = (start.elapsed().as_millis() as u64).saturating_sub(paused_ms);
+                    let _ = exp.push_image(img, label, ts_ms, 0, 0, 0)?;
                     captured += 1;
                 }
+                paused_ms = paused_ms.saturating_add(cap_t0.elapsed().as_millis() as u64);
             }
         }
+        last_step_end = Instant::now();
     }
     Ok(captured)
 }

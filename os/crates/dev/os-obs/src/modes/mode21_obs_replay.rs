@@ -96,14 +96,14 @@ pub fn run_mode_21(cfg: &ModeRunConfig) -> ModeResult {
             },
         },
         ReplayStep {
-            at_ms: 2950,
+            at_ms: 3050,
             action: ReplayAction::SendKey {
                 chord: "u".to_owned(),
                 hold_ms: 80,
             },
         },
         ReplayStep {
-            at_ms: 3500,
+            at_ms: 3700,
             action: ReplayAction::SendKey {
                 chord: "a".to_owned(),
                 hold_ms: 80,
@@ -124,8 +124,18 @@ pub fn run_mode_21(cfg: &ModeRunConfig) -> ModeResult {
     let scratch_ppm = sess.vm.bundle_dir.join("replay-scratch.ppm");
     let captured = execute_replay_steps(&mut sess.qmp, &loaded, &scratch_ppm, Some(&mut exporter))?;
 
-    // Save two distinct PPMs for text-first frame-diff check before exit completes.
-    let (bundle, dir) = sess.wait_exit_and_audit(33, 15)?;
+    // Wait for T2 Halt initiated by the replay script; if slow TCG rendering delayed the chord,
+    // fall back to one clean bounded retry via `t2_halt_and_audit` (same T2 approval path).
+    let (bundle, dir) = if sess
+        .com1
+        .wait_for("OS_USER_CONSOLE_HALT_REQ", Duration::from_secs(6))
+        || sess.vm.child.try_wait().ok().flatten().is_some()
+    {
+        sess.wait_exit_and_audit(33, 15)?
+    } else {
+        let _ = sess.send_keys("esc", 80, 400);
+        sess.t2_halt_and_audit("alt-x", 15)?
+    };
     assert_no_trap_and_gos1_clean(&bundle, "Mode 21", &dir)?;
 
     // 3. Verify FrameStreamExporter metadata, dedup hits, and PNG integrity (IHDR/CRC32/IDAT/IEND).

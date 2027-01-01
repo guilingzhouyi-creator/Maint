@@ -158,3 +158,16 @@ fn frame_stream_exporter_deduplicates_sha256_and_writes_valid_pngs() -> io::Resu
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn replay_virtual_clock_preserves_inter_step_delta_after_capture_stall() {
+    use os_obs::runtime::replay::compute_replay_sleep_ms;
+
+    // Even if virtual_elapsed already passed step_at_ms due to a stall, recorded inter-step
+    // delta (`3050 - 2500 = 550 ms`) is preserved so chords never collapse to 0 ms.
+    assert_eq!(compute_replay_sleep_ms(3050, 2500, 4000, 0), 550);
+    // Back-to-back captures at identical at_ms (2100 -> 2100) still sleep 0 ms for dedup tests.
+    assert_eq!(compute_replay_sleep_ms(2100, 2100, 2100, 0), 0);
+    // Normal un-stalled pacing waits until step_at_ms.
+    assert_eq!(compute_replay_sleep_ms(700, 600, 200, 50), 500);
+}
