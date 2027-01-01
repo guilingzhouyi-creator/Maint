@@ -398,3 +398,47 @@ fn selected_inventory_scopes_history_and_reclaims_old_slots() {
         -32602
     );
 }
+
+#[test]
+fn global_eviction_preserves_single_snapshot_of_other_home() {
+    let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir();
+    assert!(temp.is_ok());
+    let Ok(tmp) = temp else { return };
+    let root = tmp.path().join("work");
+    assert!(std::fs::create_dir(&root).is_ok());
+    let home_a = tmp.path().join("home-a");
+    let home_b = tmp.path().join("home-b");
+    for home in [&home_a, &home_b] {
+        assert!(std::fs::create_dir_all(home.join("config")).is_ok());
+        let policy = json!({
+            "code_roots": [root],
+            "project_cache_probe": {
+                "rules": [{"id":"x","markers":["marker"],"artifact_dir":"art","evidence_files":["tag"],"idle_days":1}]
+            }
+        });
+        assert!(std::fs::write(home.join("config/policy.json"), policy.to_string()).is_ok());
+    }
+    let id_a =
+        call(&home_a, json!({"cacheMode":"fresh"}))["result"]["structuredContent"]["snapshotId"]
+            .clone();
+    assert!(id_a.is_string());
+    let first_b =
+        call(&home_b, json!({"cacheMode":"fresh"}))["result"]["structuredContent"]["snapshotId"]
+            .clone();
+    assert!(first_b.is_string());
+    for _ in 0..7 {
+        let next = call(&home_b, json!({"cacheMode":"fresh"}));
+        assert!(next["result"]["structuredContent"]["snapshotId"].is_string());
+    }
+    // `home_b` filled the remaining global slots and pushed one more: its own oldest entry must be evicted first.
+    let delta_a = call(&home_a, json!({"afterSnapshot":id_a}));
+    assert_eq!(
+        delta_a["result"]["structuredContent"]["changeCount"], 0,
+        "{delta_a}"
+    );
+    assert_eq!(
+        call(&home_b, json!({"afterSnapshot":first_b}))["error"]["code"],
+        -32602
+    );
+}
