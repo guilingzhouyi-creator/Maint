@@ -203,3 +203,68 @@ fn client_control_mailbox_shell_state_word_and_stable_viewport_roundtrip() {
         checked.shell_state
     );
 }
+
+#[test]
+fn desktop_menu_toggle_preserves_visual_gen_and_keeps_wallpaper_cache_warm() {
+    let mut app = DesktopShellApp::new_for_resolution(1280, 720);
+    let vg0 = app.visual_gen();
+    let le0 = app.layout_epoch();
+    let mut pool = os_gfx_raster::LocalVisualAssetPool::ZERO;
+    let mr = app.layout().quick_menu_rect;
+    let band_h = mr.height.min(64);
+    let mut surface = vec![0u32; 1280 * usize::from(band_h)];
+    let mut out = [DirtyRect::ZERO; 4];
+
+    // Warm up wallpaper cache once.
+    {
+        let mut ctx = FrameBandContext {
+            fb_width: 1280,
+            fb_height: 720,
+            fb_stride: 1280,
+            band_y_origin: mr.y,
+            band_height_px: band_h,
+            pixel_format: 1,
+            appearance_word: 0,
+            appearance_meta: 0,
+            backdrop_pixels: None,
+            surface: &mut surface,
+            out_rects: &mut out,
+        };
+        let _ = app.rasterize_desktop_band_with_pool(&mut ctx, &mut pool);
+    }
+    let misses_after_warm = pool.telemetry().wallpaper_misses;
+    assert_eq!(misses_after_warm, 1);
+
+    // Toggle menu open & closed 4 times: layout_epoch advances for capture safety,
+    // but visual_gen MUST remain unchanged so wallpaper cache never thrashes.
+    for _ in 0..4 {
+        app.toggle_quick_menu();
+        assert_eq!(app.visual_gen(), vg0);
+        assert_ne!(app.layout_epoch(), le0);
+        let mut ctx = FrameBandContext {
+            fb_width: 1280,
+            fb_height: 720,
+            fb_stride: 1280,
+            band_y_origin: mr.y,
+            band_height_px: band_h,
+            pixel_format: 1,
+            appearance_word: 0,
+            appearance_meta: 0,
+            backdrop_pixels: None,
+            surface: &mut surface,
+            out_rects: &mut out,
+        };
+        let n = app.rasterize_desktop_band_with_pool(&mut ctx, &mut pool);
+        assert!(n >= 1);
+    }
+    let t = pool.telemetry();
+    assert_eq!(
+        t.wallpaper_misses, 1,
+        "menu toggle must not rebuild wallpaper cache"
+    );
+    assert_eq!(
+        t.invalidations, 0,
+        "menu toggle must not invalidate asset pool"
+    );
+    assert!(t.wallpaper_hits >= 4);
+}

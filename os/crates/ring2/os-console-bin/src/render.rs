@@ -3,9 +3,15 @@
 use os_abi::color_abi::PAL_BG;
 use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::stream_abi::StreamRenderHeartbeat;
+use os_console::PrebakedAsciiA8Atlas;
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
+use os_user_rt::mem::StaticBssSlot;
 
 use crate::ConsoleApp;
+
+/// L1/L2-resident pre-baked smooth A8 ASCII glyph atlas (`0 B` `.data`, `0 B` stack).
+static CONSOLE_ASCII_ATLAS: StaticBssSlot<PrebakedAsciiA8Atlas> =
+    StaticBssSlot::new(PrebakedAsciiA8Atlas::ZERO);
 
 #[cfg_attr(target_os = "none", inline(never))]
 fn enc_px(rgb: u32, pf: u16) -> u32 {
@@ -33,6 +39,11 @@ impl Ring2RenderSurface for ConsoleApp {
     fn prepare_dirty_frame(&mut self, fb_width: u16, fb_height: u16, force_full: bool) -> bool {
         self.last_fb_w = fb_width;
         self.last_fb_h = fb_height;
+        let cm = self.console.grid.cell_metrics();
+        if cm.scale_x2 >= 3 {
+            let (cw, ch) = (usize::from(cm.cell_w), usize::from(cm.cell_h));
+            let _ = CONSOLE_ASCII_ATLAS.with_exclusive(|a| a.ensure_baked(cw, ch));
+        }
         if force_full {
             self.console.grid.mark_all_dirty();
         } else {
@@ -57,17 +68,34 @@ impl Ring2RenderSurface for ConsoleApp {
     }
 
     fn rasterize_band(&self, ctx: &mut FrameBandContext<'_>) -> usize {
-        let (n, _) = self.console.rasterize_viewport_band(
-            ctx.fb_width,
-            ctx.fb_height,
-            ctx.fb_stride,
-            ctx.band_y_origin,
-            ctx.band_height_px,
-            ctx.pixel_format,
-            self.frame_sb_op,
-            ctx.surface,
-            ctx.out_rects,
-        );
+        let (n, _) = CONSOLE_ASCII_ATLAS
+            .with_exclusive(|atlas| {
+                self.console.rasterize_viewport_band_with_atlas(
+                    ctx.fb_width,
+                    ctx.fb_height,
+                    ctx.fb_stride,
+                    ctx.band_y_origin,
+                    ctx.band_height_px,
+                    ctx.pixel_format,
+                    self.frame_sb_op,
+                    Some(atlas),
+                    ctx.surface,
+                    ctx.out_rects,
+                )
+            })
+            .unwrap_or_else(|| {
+                self.console.rasterize_viewport_band(
+                    ctx.fb_width,
+                    ctx.fb_height,
+                    ctx.fb_stride,
+                    ctx.band_y_origin,
+                    ctx.band_height_px,
+                    ctx.pixel_format,
+                    self.frame_sb_op,
+                    ctx.surface,
+                    ctx.out_rects,
+                )
+            });
         if self.windowed {
             let app = ctx.appearance();
             let tok = os_console::theme_tokens_by_id(u16::from(app.theme_preset_id));

@@ -33,6 +33,8 @@ pub fn run_all_gates(os_root: &Path) -> Vec<GateViolation> {
     crate::arch_kani::check_arch_submodule_unsafe_budgets(os_root, &mut out);
     crate::arch_kani::check_kani_unwind_and_shards(os_root, &mut out);
     crate::compat_sunset::check_os_compat_sunset_gate(os_root, &mut out);
+    crate::obs_hygiene::check_module_cycle_ratchet(os_root, &crates, &mut out);
+    crate::obs_hygiene::check_telemetry_privacy_boundary(os_root, &crates, &mut out);
     out
 }
 
@@ -113,36 +115,36 @@ fn check_os_baseline_invariants(os_root: &Path, out: &mut Vec<GateViolation>) {
             binary_count += 1;
         }
     }
-    if schema_ver < 2 {
+    if schema_ver < 3 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected baseline schemaVersion >= 2, found {schema_ver}."),
+            message: format!("Expected baseline schemaVersion >= 3, found {schema_ver}."),
         });
     }
-    if metric_count < 118 {
+    if metric_count < 122 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 118 baseline metrics, found {metric_count}."),
+            message: format!("Expected >= 122 baseline metrics, found {metric_count}."),
         });
     }
-    if footprint_count < 42 {
+    if footprint_count < 45 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 42 struct footprints, found {footprint_count}."),
+            message: format!("Expected >= 45 struct footprints, found {footprint_count}."),
         });
     }
-    if binary_count < 8 {
+    if binary_count < 14 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 8 bare-metal binary ceilings, found {binary_count}."),
+            message: format!("Expected >= 14 bare-metal binary ceilings, found {binary_count}."),
         });
     }
 }
@@ -251,6 +253,7 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
                     | "os-svc-governance"
                     | "os-svc-procmgr"
                     | "os-svc-storage"
+                    | "os-svc-time"
                     | "os-user-rt"
             ),
             _ => dep == "os-abi",

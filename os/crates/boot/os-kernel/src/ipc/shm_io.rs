@@ -8,18 +8,19 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub use crate::ipc::status_pub::{FastStatusDyn, publish_fast_status};
 use os_abi::compositor_abi::{ConsoleShmPortalHeader, SurfaceLease, clip_rect_against_lease};
 use os_abi::console_shm::{
-    ConsoleDirtyBatch, SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
-    SHM_UPCALL_RING_SLOTS_OFF,
+    ConsoleDirtyBatch, SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_DROPPED_OFF,
+    SHM_UPCALL_RING_PROD_HEAD_OFF, SHM_UPCALL_RING_SLOTS_OFF,
 };
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
     DOMAIN_IDL_REGISTRY, DOMAIN_INPUT, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
-    DOMAIN_STORAGE, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF, KERN_CONSOLE_SHM_MAX_DIRTY_RECTS,
-    KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
+    DOMAIN_STORAGE, DOMAIN_TIME, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
+    KERN_CONSOLE_SHM_MAX_DIRTY_RECTS, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
 use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::upcall_abi::KernelUpcallEvent;
-use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
+use os_arch_x86_64::fb_blit::{WcBlitTarget, flush_wc_write_buffers};
 
 /// Live kernel facts passed into `init_bridge` (zero hardcoded numbers).
 #[derive(Clone, Copy)]
@@ -42,7 +43,8 @@ pub struct BridgeInitFacts {
     pub mem_total_pages: u64,
 }
 
-/// Compact bare-metal 32-bit CRC32C over raw struct bytes (`#[repr(C)]` no-padding descriptors).
+/// Compact bare-metal 32-bit CRC32C over raw struct bytes (`#[repr(C)]` no-padding descriptors)
+/// using GPR-only compact nibble CRC32C (`0` XMM instructions in Ring 0).
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
 #[allow(clippy::unnecessary_safety_comment, clippy::missing_safety_doc)]
 #[cold]
@@ -79,7 +81,8 @@ pub const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
         | (1u32 << DOMAIN_INPUT)
         | (1u32 << DOMAIN_MEMORY)
         | (1u32 << DOMAIN_SCHED)
-        | (1u32 << DOMAIN_RESCUE);
+        | (1u32 << DOMAIN_RESCUE)
+        | (1u32 << DOMAIN_TIME);
     if f.active_procs > 0 {
         m |= 1u32 << DOMAIN_PROCMGR;
     }
@@ -112,6 +115,7 @@ pub fn blit_dirty_batch_from_shm(
     caller_pid: u16,
     caller_gen: u32,
     requested_count: u64,
+    modal_active: bool,
 ) -> u64 {
     let (batch_va, src_va, src_len_u32) = if trusted_overlay_va != 0 {
         (
@@ -206,27 +210,13 @@ pub fn blit_dirty_batch_from_shm(
             };
             let mut si = 0usize;
             while si < strip_n {
-                let res = if let Some(sres) = crate::ipc::shadow_scanout::stage_rect_into_shadow(
+                let (sh, res) = crate::ipc::shadow_scanout::stage_or_blit_rect(
+                    &mut target,
                     src_pixels,
                     hdr.fb_stride_pixels as usize,
-                    target.band_y_origin,
-                    target.src_origin_x,
-                    target.src_origin_y,
                     strips[si & 7],
-                ) {
-                    used_shadow = true;
-                    sres
-                } else {
-                    // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
-                    unsafe {
-                        blit_dirty_rect_wc_nofence(
-                            &target,
-                            src_pixels,
-                            hdr.fb_stride_pixels as usize,
-                            strips[si & 7],
-                        )
-                    }
-                };
+                );
+                used_shadow |= sh;
                 match res {
                     Ok(px) => total_px = total_px.wrapping_add(px as u64),
                     Err(_) => {
@@ -247,7 +237,11 @@ pub fn blit_dirty_batch_from_shm(
     }
     if used_shadow || (!stage_only && atomic_present) {
         if !err && !stage_only {
-            let _ = crate::ipc::shadow_scanout::present_shadow_dirty_to_fb(fb, atomic_present);
+            let _ = crate::ipc::shadow_scanout::present_shadow_dirty_to_fb(
+                fb,
+                atomic_present,
+                modal_active || trusted_overlay_va != 0,
+            );
         }
     } else if err || total_px > 0 {
         flush_wc_write_buffers();
@@ -284,10 +278,12 @@ pub fn push_shm_upcall_event(
     // SAFETY: `KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_BYTES <= 8192` (Domain B Page 1)
     // verified at compile time inside `os_abi::console_shm`; `KernelUpcallEvent` is 8 B aligned.
     unsafe {
-        let hdr = base as *const AtomicU32;
-        let head = (*hdr).load(Ordering::Relaxed);
-        if head.wrapping_sub((*hdr.add(1)).load(Ordering::Acquire)) >= cap {
-            (*hdr.add(2)).fetch_add(1, Ordering::Relaxed);
+        let prod = &*((base + SHM_UPCALL_RING_PROD_HEAD_OFF) as *const AtomicU32);
+        let cons = &*((base + SHM_UPCALL_RING_CONS_TAIL_OFF) as *const AtomicU32);
+        let dropped = &*((base + SHM_UPCALL_RING_DROPPED_OFF) as *const AtomicU32);
+        let head = prod.load(Ordering::Relaxed);
+        if head.wrapping_sub(cons.load(Ordering::Acquire)) >= cap {
+            dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let dst = ((base + SHM_UPCALL_RING_SLOTS_OFF) as *mut KernelUpcallEvent)
@@ -307,7 +303,7 @@ pub fn push_shm_upcall_event(
             dst.cast::<u8>(),
             core::mem::offset_of!(KernelUpcallEvent, crc32c),
         );
-        (*hdr).store(head.wrapping_add(1), Ordering::Release);
+        prod.store(head.wrapping_add(1), Ordering::Release);
         true
     }
 }

@@ -24,8 +24,9 @@ pub use cache::{
 pub use catalog::journal::{CATALOG_JOURNAL_MAX_BYTES, CatalogRecoveryState};
 pub use catalog::{
     ActiveMount, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, CatalogTreeSizeSummary,
-    DiskStorageQueryService, GrowthLedgerSlot, GrowthPurposeKind, MemoryVolume, MemoryVolumeTable,
-    MountPlan, StorageGrowthAttributionEntry, StorageGrowthLedger, journal as catalog_journal,
+    DiskStorageQueryService, GrowthLedgerSlot, GrowthPurposeKind, MOUNT_NS_PERM_READ,
+    MOUNT_NS_PERM_WRITE, MemoryVolume, MemoryVolumeTable, MountNsBinding, MountPlan,
+    StorageGrowthAttributionEntry, StorageGrowthLedger, journal as catalog_journal,
     validate_entry_name,
 };
 pub use contract::{LegacyFatVolume, StorageControlBus, StoragePurposeCap, StoragePurposeId};

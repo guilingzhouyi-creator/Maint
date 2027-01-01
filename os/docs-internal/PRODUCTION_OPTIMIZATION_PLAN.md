@@ -127,4 +127,4 @@ cargo test --locked --release -p os-console -p os-desktop-bin -p os-user-rt --te
 cargo test --locked --release -p os-wire-proto -p os-mcp-bridge --tests
 ```
 
-仓库根运行 `just os-gates`。涉及共享合同、镜像或性能时补 `just os-check`、`just os-build-prod`、`just os-bench origin/main`，核对比较基线实际指向的提交。按目标环境在隔离镜像执行 `bash os/scripts/run-qemu-console.sh ci`，另验证零终端登录、窗口启动与退出、真实输入、设备恢复和耐久回读。检查脚本覆盖的模式，不把控制台回归外推为整个桌面通过。
+仓库根运行 `just os-gates`。涉及共享合同、镜像或性能时补 `just os-check`、`just os-build-prod`、`just os-bench origin/main`，核对比较基线实际指向的提交。按目标环境在隔离镜像执行 `just os-ci` 或 `just os-ci-parallel 2`（由纯 Rust `os-obs` 驱动全部 21 项模式），另验证零终端登录、窗口启动与退出、真实输入、设备恢复和耐久回读。检查脚本覆盖的模式，不把控制台回归外推为整个桌面通过。

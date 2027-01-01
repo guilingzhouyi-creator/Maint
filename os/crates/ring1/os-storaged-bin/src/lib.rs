@@ -8,6 +8,7 @@
 
 pub mod blk_port;
 mod rpc;
+mod upgrade_receipt_rpc;
 
 use os_abi::block_abi::BlockTransportPort;
 use os_abi::codec::{read_u16_le, read_u32_le, read_u64_le, write_bytes};
@@ -17,8 +18,14 @@ use os_abi::daemon_portal::{
     DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
     STORAGED_OP_ATTACH_RECOVER,
 };
+use os_abi::durable_receipt::DurableEffectReceiptLedger;
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageEntryKind};
+use os_abi::upgrade_fsm::{AbUpgradeFsm, UpgradeKeyRing};
+use os_abi::version_upgrade::{
+    EFFECT_RECEIPT_VAULT_OBJ_ID, GATEOS_DEFAULT_TERMINAL_VERSION, GATEOS_OS_VERSION,
+    UPGRADE_STATE_VAULT_OBJ_ID, UpgradeTargetKind,
+};
 use os_svc_storage::{
     CATALOG_JOURNAL_MAX_BYTES, CATALOG_ROOT_ENTRY_ID, CatalogRecoveryState, CatalogTreeIndex,
     GrowthPurposeKind, MemoryVolumeTable, MultiExtentPool, StorageGrowthLedger,
@@ -100,6 +107,9 @@ pub struct StorageDaemonService {
     pub catalog: CatalogTreeIndex<64>,
     pub catalog_state: CatalogRecoveryState,
     pub growth_ledger: StorageGrowthLedger<8>,
+    pub receipt_ledger: DurableEffectReceiptLedger<32>,
+    pub upgrade_fsm: AbUpgradeFsm,
+    pub upgrade_keys: UpgradeKeyRing<4>,
     pub partitions: [PartitionDesc; 8],
     pub partition_count: u8,
     pub partition_scheme: PartitionScheme,
@@ -122,6 +132,9 @@ impl StorageDaemonService {
         catalog: CatalogTreeIndex::ZERO,
         catalog_state: CatalogRecoveryState::Uninitialized,
         growth_ledger: StorageGrowthLedger::ZERO,
+        receipt_ledger: DurableEffectReceiptLedger::ZERO,
+        upgrade_fsm: AbUpgradeFsm::ZERO,
+        upgrade_keys: UpgradeKeyRing::ZERO,
         partitions: [PartitionDesc::ZERO; 8],
         partition_count: 0,
         partition_scheme: PartitionScheme::Raw,
@@ -143,6 +156,8 @@ impl StorageDaemonService {
         self.catalog.init_zeroed();
         self.catalog.seed_default_hierarchy(1);
         self.catalog_state = CatalogRecoveryState::FreshSeeded;
+        self.receipt_ledger = DurableEffectReceiptLedger::ZERO;
+        self.upgrade_fsm.ensure_init();
         self.initialized = true;
     }
 
@@ -208,7 +223,77 @@ impl StorageDaemonService {
                     Err(KernelErrorCode::ResourceNotFound) => CatalogRecoveryState::FreshSeeded,
                     Err(_) => CatalogRecoveryState::CorruptReadOnly,
                 };
-                DiskMediaState::Recovered
+                // Hydrate durable EffectReceipt ledger (`0x0001_0031`) across cold reboots;
+                // fail closed on read/CRC/schema corruption (only `ResourceNotFound` is fresh).
+                let mut vault_corrupt = false;
+                self.receipt_ledger = DurableEffectReceiptLedger::ZERO;
+                match self.blk_store.read_verified_streaming(
+                    blk,
+                    EFFECT_RECEIPT_VAULT_OBJ_ID,
+                    &mut self.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+                ) {
+                    Ok(rn) => {
+                        if self
+                            .receipt_ledger
+                            .decode_vault(&self.io_scratch[..rn])
+                            .is_err()
+                        {
+                            self.receipt_ledger = DurableEffectReceiptLedger::ZERO;
+                            vault_corrupt = true;
+                        }
+                    }
+                    Err(KernelErrorCode::ResourceNotFound) => {}
+                    Err(_) => {
+                        vault_corrupt = true;
+                    }
+                }
+                // Hydrate decoupled OS/Terminal A/B upgrade vault (`0x0001_0030`), replay persisted
+                // key revocations, and enforce automatic LKG rollback when boot budget exhausts.
+                self.upgrade_fsm
+                    .init_defaults(GATEOS_OS_VERSION, GATEOS_DEFAULT_TERMINAL_VERSION);
+                match self.blk_store.read_verified_streaming(
+                    blk,
+                    UPGRADE_STATE_VAULT_OBJ_ID,
+                    &mut self.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+                ) {
+                    Ok(un) => {
+                        if self
+                            .upgrade_fsm
+                            .decode_vault(&self.io_scratch[..un])
+                            .is_err()
+                        {
+                            self.upgrade_fsm
+                                .init_defaults(GATEOS_OS_VERSION, GATEOS_DEFAULT_TERMINAL_VERSION);
+                            vault_corrupt = true;
+                        } else {
+                            self.upgrade_fsm
+                                .sync_revocations_into(&mut self.upgrade_keys);
+                            let saved_fsm = self.upgrade_fsm;
+                            let _ = self.upgrade_fsm.on_boot_start(UpgradeTargetKind::OsImage);
+                            let _ = self
+                                .upgrade_fsm
+                                .on_boot_start(UpgradeTargetKind::TerminalBundle);
+                            if self.upgrade_fsm != saved_fsm
+                                && (geom.read_only
+                                    || crate::upgrade_receipt_rpc::persist_upgrade_vault(self, blk)
+                                        .is_err())
+                            {
+                                self.upgrade_fsm = saved_fsm;
+                                vault_corrupt = true;
+                            }
+                        }
+                    }
+                    Err(KernelErrorCode::ResourceNotFound) => {}
+                    Err(_) => {
+                        vault_corrupt = true;
+                    }
+                }
+                if vault_corrupt {
+                    self.catalog_state = CatalogRecoveryState::CorruptReadOnly;
+                    DiskMediaState::CorruptOrIoError
+                } else {
+                    DiskMediaState::Recovered
+                }
             }
             Err(KernelErrorCode::OwnerMismatch) => {
                 self.catalog_state = CatalogRecoveryState::Uninitialized;
@@ -221,10 +306,17 @@ impl StorageDaemonService {
                 });
                 if blank {
                     if allow_format_blank {
+                        if geom.read_only {
+                            return Err(KernelErrorCode::PermissionDenied);
+                        }
                         self.blk_store.format_fresh(blk)?;
                         self.catalog.init_zeroed();
                         self.catalog.seed_default_hierarchy(1);
                         self.catalog_state = CatalogRecoveryState::FreshSeeded;
+                        self.receipt_ledger = DurableEffectReceiptLedger::ZERO;
+                        self.upgrade_fsm
+                            .init_defaults(GATEOS_OS_VERSION, GATEOS_DEFAULT_TERMINAL_VERSION);
+                        self.upgrade_keys = UpgradeKeyRing::ZERO;
                         DiskMediaState::Recovered
                     } else {
                         self.catalog_state = CatalogRecoveryState::Uninitialized;
@@ -243,11 +335,12 @@ impl StorageDaemonService {
         self.blk_handle.media_state = media_state;
         self.blk_handle.total_sectors = geom.total_sectors;
         self.blk_handle.supports_flush = geom.supports_flush;
+        self.blk_handle.read_only = geom.read_only;
         let sb_gen = (recovered_records as u32).wrapping_add(1).max(1);
         if self.volumes.find_volume_by_id(1).is_none() {
             let _ = self
                 .volumes
-                .register_volume(1, sb_gen, "blk0", false, false);
+                .register_volume(1, sb_gen, "blk0", geom.read_only, false);
             let _ = self.volumes.bind_volume_device(1, 1);
         }
         Ok((media_state, self.blk_store.gen_epoch(), recovered_records))

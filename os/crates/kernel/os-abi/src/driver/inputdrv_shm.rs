@@ -59,6 +59,17 @@ pub const INPUTPORTAL_OFF_RAW_RING: usize = 64;
 pub const INPUTPORTAL_OFF_KEY_RING: usize = 576;
 pub const INPUTPORTAL_OFF_PTR_RING: usize = 1600;
 pub const INPUTPORTAL_OFF_DEV_GRANTS: usize = 2624;
+/// GUI peripheral gate word (`bit 0 = GuiPointer active`; `0` quiesces all `GuiPointer` hardware).
+pub const INPUTPORTAL_OFF_PERIPHERAL_GATE: usize = 2768;
+/// Counter of hardware pointer polls skipped while `GuiPointer` is quiesced outside Ring 2 GUI.
+pub const INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS: usize = 2772;
+/// Bitmask of `PeripheralClass` active transports (`bit 0..3`: per-slot `PeripheralClass` byte).
+pub const INPUTPORTAL_OFF_DEV_CLASSES: usize = 2776;
+/// Active hardware transport capability bits (`INPUT_TRANSPORT_FLAG_*`) reported truthfully by `INPUTDRV`.
+pub const INPUTPORTAL_OFF_HW_TRANSPORT_MASK: usize = 2780;
+
+/// Bit inside `INPUTPORTAL_OFF_PERIPHERAL_GATE` permitting `GuiPointer` hardware polling.
+pub const INPUT_GATE_BIT_GUI_POINTER_ACTIVE: u32 = 1 << 0;
 
 /// 48-byte PCIe Modern VirtIO-Input BAR/DMA grant descriptor written by Ring 0 into `InputDrvPortal`.
 #[repr(C)]
@@ -113,6 +124,10 @@ pub struct InputDrvPortal {
     pub key_events: [KeyEvent; INPUTDRV_KEY_RING_SLOTS],
     pub ptr_events: [PointerEvent; INPUTDRV_PTR_RING_SLOTS],
     pub device_grants: [InputDeviceGrant; INPUTDRV_MAX_DEVICES],
+    pub peripheral_gate: u32,
+    pub gui_quiesced_skips: u32,
+    pub dev_classes_packed: u32,
+    pub hw_transport_mask: u32,
 }
 
 const _: () = {
@@ -123,6 +138,20 @@ const _: () = {
     assert!(core::mem::offset_of!(InputDrvPortal, key_events) == INPUTPORTAL_OFF_KEY_RING);
     assert!(core::mem::offset_of!(InputDrvPortal, ptr_events) == INPUTPORTAL_OFF_PTR_RING);
     assert!(core::mem::offset_of!(InputDrvPortal, device_grants) == INPUTPORTAL_OFF_DEV_GRANTS);
+    assert!(
+        core::mem::offset_of!(InputDrvPortal, peripheral_gate) == INPUTPORTAL_OFF_PERIPHERAL_GATE
+    );
+    assert!(
+        core::mem::offset_of!(InputDrvPortal, gui_quiesced_skips)
+            == INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS
+    );
+    assert!(
+        core::mem::offset_of!(InputDrvPortal, dev_classes_packed) == INPUTPORTAL_OFF_DEV_CLASSES
+    );
+    assert!(
+        core::mem::offset_of!(InputDrvPortal, hw_transport_mask)
+            == INPUTPORTAL_OFF_HW_TRANSPORT_MASK
+    );
     assert!(core::mem::size_of::<InputDrvPortal>() <= INPUTDRV_SHM_BYTES);
 };
 
@@ -150,6 +179,10 @@ impl InputDrvPortal {
             key_events: [KeyEvent::empty(); INPUTDRV_KEY_RING_SLOTS],
             ptr_events: [PointerEvent::empty(); INPUTDRV_PTR_RING_SLOTS],
             device_grants: [InputDeviceGrant::EMPTY; INPUTDRV_MAX_DEVICES],
+            peripheral_gate: 0,
+            gui_quiesced_skips: 0,
+            dev_classes_packed: 0,
+            hw_transport_mask: 0,
         }
     }
 }

@@ -4,14 +4,16 @@
 
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY,
-    DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_USER_PROCMGR, IDL_CONTRACT_CANCELLABLE,
-    IDL_CONTRACT_DESKTOP_PRESENT_ONLY, IDL_CONTRACT_DEV_DIAG_ONLY, IDL_CONTRACT_IDEMPOTENT,
-    IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL, IDL_CONTRACT_REVERSIBLE,
-    IDL_CONTRACT_SUPPORTS_PREVIEW, IDL_CONTRACT_WINDOWED_CONSOLE_ONLY, IDL_EFFECT_DESTRUCTIVE,
-    IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY, IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS,
-    IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE,
-    KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE, KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT,
-    KERN_OBJ_GOV_ADMIN, KERN_OBJ_NAMESPACE, KERN_OBJ_TCB, OP_COMPOSITOR_DESKTOP_BAR,
+    DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_TIME, DOMAIN_USER_PROCMGR,
+    IDL_CONTRACT_CANCELLABLE, IDL_CONTRACT_DESKTOP_PRESENT_ONLY, IDL_CONTRACT_DEV_DIAG_ONLY,
+    IDL_CONTRACT_IDEMPOTENT, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NO_GUI_RECOMMEND,
+    IDL_CONTRACT_REQUIRES_APPROVAL, IDL_CONTRACT_REVERSIBLE, IDL_CONTRACT_SUPPORTS_PREVIEW,
+    IDL_CONTRACT_WINDOWED_CONSOLE_ONLY, IDL_EFFECT_DESTRUCTIVE, IDL_EFFECT_PRIVILEGED_POLICY,
+    IDL_EFFECT_READ_ONLY, IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS, IDL_PARAM_HAS_BOUNDS,
+    IDL_PARAM_REQUIRED, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ,
+    KERN_OBJ_DEVICE, KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT, KERN_OBJ_GOV_ADMIN,
+    KERN_OBJ_NAMESPACE, KERN_OBJ_TCB, OP_COMPOSITOR_CURSOR_CONFIG, OP_COMPOSITOR_CURSOR_CONFLICTS,
+    OP_COMPOSITOR_CURSOR_SIZE, OP_COMPOSITOR_CURSOR_STATUS, OP_COMPOSITOR_DESKTOP_BAR,
     OP_COMPOSITOR_DESKTOP_CONFIG, OP_COMPOSITOR_DESKTOP_MENU, OP_COMPOSITOR_DISPLAY_INFO,
     OP_COMPOSITOR_FOCUS_SWITCH, OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR, OP_CONSOLE_EXIT,
     OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_CONSOLE_THEME,
@@ -38,7 +40,7 @@ use crate::core_services_storage::{
 };
 pub use crate::core_services_sys::{
     MEMORY_SERVICE_DESC, PROCMGR_SERVICE_DESC, RESCUE_SERVICE_DESC, SCHED_SERVICE_DESC,
-    USER_PROCMGR_SERVICE_DESC,
+    TIME_SERVICE_DESC, USER_PROCMGR_SERVICE_DESC,
 };
 
 /// Total count of standard core contracts self-registered across the 10 core domain descriptors.
@@ -83,6 +85,11 @@ impl OpDef {
         self
     }
 
+    pub(crate) const fn no_gui_recommend(mut self) -> Self {
+        self.contract_flags |= IDL_CONTRACT_NO_GUI_RECOMMEND;
+        self
+    }
+
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) const fn build_with_sha(&self, schema_sha256: [u8; 32]) -> IdlOpContract {
         let (name, name_len) = copy_fixed_ascii::<48>(self.name);
@@ -102,7 +109,7 @@ impl OpDef {
         let dom = self.domain_id as u16;
         let cap_kind = match dom {
             DOMAIN_COMPOSITOR => KERN_OBJ_DISPLAY_SURFACE,
-            DOMAIN_GOV | DOMAIN_RESCUE => KERN_OBJ_GOV_ADMIN,
+            DOMAIN_GOV | DOMAIN_RESCUE | DOMAIN_TIME => KERN_OBJ_GOV_ADMIN,
             DOMAIN_PROCMGR | DOMAIN_USER_PROCMGR | DOMAIN_MEMORY | DOMAIN_SCHED => KERN_OBJ_TCB,
             DOMAIN_CONSOLE | DOMAIN_IDL_REGISTRY => KERN_OBJ_ENDPOINT,
             os_abi::constants::DOMAIN_NS => KERN_OBJ_NAMESPACE,
@@ -311,6 +318,59 @@ pub const COMPOSITOR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             )],
             value_hints: "\x01open|close|toggle\x1FState",
         },
+        ro(
+            "cursor.status",
+            "Cursor config & gate",
+            DOMAIN_COMPOSITOR,
+            OP_COMPOSITOR_CURSOR_STATUS,
+            NativeOpKind::Read,
+            &[],
+        ),
+        OpDef {
+            name: "cursor.size",
+            summary: "Set cursor size %",
+            domain_id: DOMAIN_COMPOSITOR as u8,
+            operation_id: OP_COMPOSITOR_CURSOR_SIZE as u16,
+            op_kind: NativeOpKind::Execute,
+            required_tier: SVC_TIER_T1_REVERSIBLE,
+            effect_bits: IDL_EFFECT_WRITE_EPHEMERAL as u8,
+            contract_flags: F_T1,
+            required_rights: KERN_CAP_RIGHT_CONFIGURE as u16,
+            params: &[
+                param_spec(1, "pct", T::U16, IDL_PARAM_HAS_BOUNDS, 40, 200),
+                param_spec(2, "reset", T::Bool, 0, 0, 0),
+                param_spec(3, "persist", T::Bool, 0, 0, 0),
+            ],
+            value_hints: "\x0170|100|120|150\x1FSize%",
+        },
+        OpDef {
+            name: "cursor.config",
+            summary: "Cursor config & DAG",
+            domain_id: DOMAIN_COMPOSITOR as u8,
+            operation_id: OP_COMPOSITOR_CURSOR_CONFIG as u16,
+            op_kind: NativeOpKind::Execute,
+            required_tier: SVC_TIER_T1_REVERSIBLE,
+            effect_bits: IDL_EFFECT_WRITE_EPHEMERAL as u8,
+            contract_flags: F_T1,
+            required_rights: KERN_CAP_RIGHT_CONFIGURE as u16,
+            params: &[
+                param_spec(1, "preset", T::BoundedUtf8, 0, 0, 24),
+                param_spec(2, "components", T::BoundedUtf8, 0, 0, 64),
+                param_spec(3, "idle-hide-ms", T::U32, IDL_PARAM_HAS_BOUNDS, 0, 60_000),
+                param_spec(4, "layer-spec", T::BoundedUtf8, 0, 0, 128),
+                param_spec(5, "reset", T::Bool, 0, 0, 0),
+                param_spec(6, "persist", T::Bool, 0, 0, 0),
+            ],
+            value_hints: "\x01native|high-contrast|accent-ring|minimal|large-access\x1FPreset\x02default|all\x1FComp",
+        },
+        ro(
+            "cursor.conflicts",
+            "Cursor DAG conflicts",
+            DOMAIN_COMPOSITOR,
+            OP_COMPOSITOR_CURSOR_CONFLICTS,
+            NativeOpKind::Read,
+            &[],
+        ),
     ],
 };
 
@@ -439,11 +499,12 @@ pub const CORE_DOMAIN_SERVICES: &[&CoreDomainDescriptor] = &[
     &MEMORY_SERVICE_DESC,
     &SCHED_SERVICE_DESC,
     &RESCUE_SERVICE_DESC,
+    &TIME_SERVICE_DESC,
     &NS_SERVICE_DESC,
     &STORAGE_SERVICE_DESC,
 ];
 
-/// Register all 14 core domain descriptors into `registry`.
+/// Register all 15 core domain descriptors into `registry`.
 /// On bare-metal (`target_os = "none"`), unpacks from zero-relocation `PACKED_CORE_CATALOG`.
 #[cfg_attr(target_os = "none", inline(never))]
 pub fn register_core_domain_services<const CAP: usize>(

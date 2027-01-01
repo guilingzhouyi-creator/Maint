@@ -2,6 +2,8 @@
 
 use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP};
 use os_abi::display_abi::DirtyRect;
+#[cfg(feature = "ring1-broker")]
+use os_abi::gos1::{Gos1Header, Gos1Kind};
 #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
 use os_abi::syscall_abi::KERN_SYS_DRIVER_GRANT_BIND;
 use os_abi::syscall_abi::{
@@ -12,10 +14,10 @@ use os_abi::syscall_abi::{
 #[cfg(feature = "ring1-broker")]
 use os_abi::syscall_abi::{
     KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_PREAUTH_BATCH_SUBMIT, KERN_SYS_PROC_LIFECYCLE_OP,
-    PROC_LIFECYCLE_SUBOP_COMPACT_MEM, PROC_LIFECYCLE_SUBOP_EMIT_LOG,
-    PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
-    PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_STEP_DAEMON,
-    PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
+    PROC_LIFECYCLE_SUBOP_CLOCK_CTL, PROC_LIFECYCLE_SUBOP_COMPACT_MEM,
+    PROC_LIFECYCLE_SUBOP_QUERY_EXIT, PROC_LIFECYCLE_SUBOP_REAP_SLOT,
+    PROC_LIFECYCLE_SUBOP_SET_FOCUS, PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE,
+    PROC_LIFECYCLE_SUBOP_STEP_DAEMON, PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
 
 /// Pack a `DirtyRect` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
@@ -27,7 +29,7 @@ pub const fn pack_dirty_rect_arg(rect: DirtyRect) -> u64 {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[inline(always)]
-fn raw_syscall5(op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+fn raw_syscall6(op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     let ret: u64;
     // SAFETY: CPL3 x86_64 `syscall` invokes Ring 0 `os_arch_syscall_entry` (clobbering rcx/r11
     // per AMD64 System V ABI); kernel preserves callee-saved registers and returns status in rax.
@@ -40,6 +42,7 @@ fn raw_syscall5(op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             in("rdx") a2,
             in("r10") a3,
             in("r8") a4,
+            in("r9") a5,
             out("rcx") _,
             out("r11") _,
             options(nostack)
@@ -50,8 +53,13 @@ fn raw_syscall5(op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 #[inline(always)]
-fn raw_syscall5(_op: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
+fn raw_syscall6(_op: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 {
     0
+}
+
+#[inline(always)]
+fn raw_syscall5(op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+    raw_syscall6(op, a0, a1, a2, a3, a4, 0)
 }
 
 /// Read monotonic hardware ticks via Ring 0 `ClosedSyscallOp::ClockRead` (7) audited fallback.
@@ -165,19 +173,28 @@ pub fn sys_proc_spawn_image(image_id: u16, realm: u8, hint_slot: u16, win_rect: 
     )
 }
 
+/// Ring 1-only: mark a Ring 2 slot terminated & latch exit before reaping (`ProcLifecycleOp` #17),
+/// verifying `expected_gen` in `rdx` when non-zero to prevent stale-generation termination.
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_terminate_slot_gen(slot_idx: u16, reason_code: u16, expected_gen: u32) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
+        u64::from(slot_idx) | (u64::from(reason_code) << 16),
+        u64::from(expected_gen),
+        0,
+        0,
+    )
+}
+
 /// Ring 1-only: mark a Ring 2 slot terminated & latch exit before reaping (`ProcLifecycleOp` #17).
 #[cfg(feature = "ring1-broker")]
 #[inline]
 #[must_use]
 pub fn sys_proc_terminate_slot(slot_idx: u16, reason_code: u16) -> u64 {
-    raw_syscall5(
-        KERN_SYS_PROC_LIFECYCLE_OP,
-        PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
-        u64::from(slot_idx) | (u64::from(reason_code) << 16),
-        0,
-        0,
-        0,
-    )
+    sys_proc_terminate_slot_gen(slot_idx, reason_code, 0)
 }
 
 /// Ring 1-only: destroy PML4, Zero-on-Free scrub private frames, and free slot (`ProcLifecycleOp` #17).
@@ -189,6 +206,23 @@ pub fn sys_proc_reap_slot(slot_idx: u16, expected_gen: u32) -> u64 {
         KERN_SYS_PROC_LIFECYCLE_OP,
         PROC_LIFECYCLE_SUBOP_REAP_SLOT,
         u64::from(slot_idx) | (u64::from(expected_gen) << 16),
+        0,
+        0,
+        0,
+    )
+}
+
+/// Ring 1-only: query the first unacknowledged slot in Ring 0 `exit_latch` (`ProcLifecycleOp`).
+/// Returns `0` when no slot is pending, else packed
+/// `slot_idx:8 | (pid:16 << 8) | (realm:8 << 24) | (generation:32 << 32)`.
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_query_exit() -> u64 {
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_QUERY_EXIT,
+        0,
         0,
         0,
         0,
@@ -225,27 +259,27 @@ pub fn sys_proc_compact_mem(max_pages: u32) -> u64 {
     )
 }
 
-/// Ring 1-only: emit one structured 4-word `TELEM_EVT`/`LIFECYCLE_EVT` frame (w3 = `tick_lo|origin|site|drops`).
+/// Ring 1-only: emit one CRC32C-framed `GOS1` binary telemetry record over COM2 (`0` = ok, `1` = COM2 drop).
 #[cfg(feature = "ring1-broker")]
 #[inline]
 #[must_use]
-pub fn sys_proc_emit_telemetry(w0: u64, w1: u64, w2: u64, aux_w3: u64) -> u64 {
-    raw_syscall5(
+pub fn sys_proc_emit_gos1(
+    kind: Gos1Kind,
+    flags: u8,
+    origin_id: u8,
+    stream_gen: u16,
+    words: [u64; 5],
+) -> u64 {
+    let rdi = Gos1Header::pack_syscall_rdi(kind, flags, origin_id, stream_gen);
+    raw_syscall6(
         KERN_SYS_PROC_LIFECYCLE_OP,
-        PROC_LIFECYCLE_SUBOP_EMIT_LOG,
-        w0,
-        w1,
-        w2,
-        aux_w3,
+        rdi,
+        words[0],
+        words[1],
+        words[2],
+        words[3],
+        words[4],
     )
-}
-
-/// Ring 1-only: emit one structured 3-word `LIFECYCLE_EVT` line (kernel auto-stamps `tick_lo` into `w3`).
-#[cfg(feature = "ring1-broker")]
-#[inline]
-#[must_use]
-pub fn sys_proc_emit_lifecycle_log(packed_meta: u64, arg_a: u64, arg_b: u64) -> u64 {
-    sys_proc_emit_telemetry(packed_meta, arg_a, arg_b, 0)
 }
 
 /// Ring 1-only: synchronously step an isolated `SystemDaemon` slot (`LOGD`/`STORAGED`/`COMPD`)
@@ -262,6 +296,37 @@ pub fn sys_proc_step_daemon(slot_idx: u16, expected_gen: u32) -> u64 {
         0,
         0,
         0,
+    )
+}
+
+/// Ring 1-only: atomically update Ring 0's `AuthoritativeClockState` Seqlock (`subop 9`).
+/// Pass `utc_secs == 0` to keep the current UTC anchor while updating timezone/drift.
+// ALLOW_REASON: Ring 1 syscall wrapper packs scalar clock control fields into 4 syscall registers.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_proc_clock_ctl(
+    utc_secs: u64,
+    subsec_us: u32,
+    source_kind: u8,
+    flags: u8,
+    drift_ppb: i32,
+    tz_offset_mins: i16,
+    tz_flags: u8,
+    last_sync_mono_secs: u32,
+) -> u64 {
+    let meta = u64::from(subsec_us) | (u64::from(source_kind) << 32) | (u64::from(flags) << 40);
+    let drift_tz = u64::from(drift_ppb as u32)
+        | (u64::from(tz_offset_mins as u16) << 32)
+        | (u64::from(tz_flags) << 48);
+    raw_syscall5(
+        KERN_SYS_PROC_LIFECYCLE_OP,
+        PROC_LIFECYCLE_SUBOP_CLOCK_CTL,
+        utc_secs,
+        meta,
+        drift_tz,
+        u64::from(last_sync_mono_secs),
     )
 }
 

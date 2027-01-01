@@ -126,7 +126,7 @@ impl SysdRuntimeState {
             ),
             trace_u64_pair(u32::from(px) | (u32::from(py) << 16), outcome as u32),
             u64::from(hit.owner_gen),
-            trace_origin_site(TelemetryOriginId::SvcCompd, site),
+            trace_origin_site(TelemetryOriginId::SysGovernance, site),
         )
     }
 
@@ -163,19 +163,9 @@ impl SysdRuntimeState {
         if hit.z_tier.is_system_shell_tier() {
             if hit.z_tier == CompositorZTier::SystemBarDock && self.session.desktop.active {
                 let lay = self.current_layout(hdr);
-                let s = lay.scale_factor.clamp(1, 2);
-                let br = lay.bottom_bar_rect;
-                let bw = 108u16.saturating_mul(s);
-                let has_term = self.session.active_console().is_some();
-                let gap = u16::from(has_term) * 10 * s;
-                let pw = u16::from(has_term) * 140 * s;
-                let tw = bw.saturating_add(gap).saturating_add(pw);
-                let bx = br.x.saturating_add(if br.width <= 640 {
-                    8 * s
-                } else {
-                    br.width.saturating_sub(tw) / 2
-                });
-                if px >= bx && px < bx.saturating_add(bw) {
+                let has_term = u8::from(self.session.active_console().is_some());
+                let zones = lay.bottom_bar_zones(has_term);
+                if px >= zones.badge_rect.x && u32::from(px) < zones.badge_rect.right() {
                     let click_seq = self.emit_pointer_click_trace(
                         &hit,
                         UiHitTargetKind::GateOSBadge,
@@ -194,9 +184,9 @@ impl SysdRuntimeState {
                     );
                     return Some(hit);
                 }
-                if has_term
-                    && px >= bx.saturating_add(bw).saturating_add(gap)
-                    && px < bx.saturating_add(tw)
+                if !zones.pill_rect.is_empty()
+                    && px >= zones.pill_rect.x
+                    && u32::from(px) < zones.pill_rect.right()
                 {
                     target = UiHitTargetKind::TerminalPill;
                 }
@@ -205,17 +195,10 @@ impl SysdRuntimeState {
                 }
             } else if hit.z_tier == CompositorZTier::SystemPopup && self.session.desktop.active {
                 let lay = self.current_layout(hdr);
-                let mr = lay.quick_menu_rect;
-                let pad = 8 * lay.scale_factor.clamp(1, 2);
-                let row_h = mr.height.saturating_sub(pad * 2) / 3;
-                let idx = py
-                    .saturating_sub(mr.y.saturating_add(pad))
-                    .checked_div(row_h)
-                    .unwrap_or(3);
-                target = match idx {
-                    0 => UiHitTargetKind::QuickMenuItem0,
-                    1 => UiHitTargetKind::QuickMenuItem1,
-                    2 => UiHitTargetKind::QuickMenuItem2,
+                target = match lay.hit_test_quick_menu_item(px, py) {
+                    Some(0) => UiHitTargetKind::QuickMenuItem0,
+                    Some(1) => UiHitTargetKind::QuickMenuItem1,
+                    Some(2) => UiHitTargetKind::QuickMenuItem2,
                     _ => UiHitTargetKind::DesktopBackdrop,
                 };
             }
@@ -259,17 +242,33 @@ impl SysdRuntimeState {
             None
         };
         if let Some((slot, pid)) = focus_target {
+            let desktop_ev = MAILBOX_EVENT_FOCUS_CHANGED
+                | MAILBOX_EVENT_CONFIG_SYNC
+                | if exposed.is_some() {
+                    MAILBOX_EVENT_EXPOSE_DAMAGE
+                } else {
+                    0
+                };
             self.apply_single_focus(
                 portal,
                 hdr,
                 slot,
                 pid,
-                MAILBOX_EVENT_FOCUS_CHANGED | MAILBOX_EVENT_CONFIG_SYNC,
+                desktop_ev,
                 exposed,
                 true,
                 FocusSwitchReason::PointerClick,
                 click_seq,
             );
+            // When dismissing Tier 5 SystemPopup onto a child window, wake Desktop for one frame
+            // to erase exposed backdrop pixels outside the child before restoring child focus.
+            if exposed.is_some()
+                && self.session.desktop.active
+                && slot != self.session.desktop.slot_idx
+            {
+                self.hot.expose_restore_slot = slot;
+                let _ = os_user_rt::sys_proc_set_focus(u64::from(self.session.desktop.slot_idx));
+            }
         } else if exposed.is_some() {
             self.sync_desktop_and_mirror(
                 portal,

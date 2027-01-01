@@ -65,8 +65,11 @@ pub unsafe fn prepare_multi_cpl3(
         st.active = true;
         st.pcid_enabled = feats.has_pcid();
         st.invpcid_enabled = feats.has_invpcid();
+        st.xsaveopt_enabled = feats.has_xsaveopt();
+        st.xcr0_user_mask = os_arch_x86_64::cpu::compute_xcr0_user_mask(feats);
         st.flush_slot_mask = 0b111;
         st.active_slot = SLOT_SYSD;
+        st.vspace_cpu_masks[SLOT_SYSD] = 1u64;
         st.focused_user_slot = SLOT_CONSOLE;
         st.last_user_slot = SLOT_CONSOLE;
         st.kernel_pml4_phys = kernel_pml4_phys;
@@ -113,6 +116,12 @@ pub unsafe fn prepare_multi_cpl3(
             st.hot[SLOT_CONSOLE].domain_id as u16,
         );
         stamp_percpu_slot(percpu, &st.hot[SLOT_SYSD]);
+        // Load clean initial FPU/SSE/AVX state for `SLOT_SYSD` so it never inherits dirty
+        // UEFI/bootloader XMM/MXCSR registers and primes `XRSTOR_INFO` for `xsaveopt64`.
+        os_arch_x86_64::context::restore_user_fpu_state(
+            &raw const st.saved_xsave[SLOT_SYSD],
+            st.xcr0_user_mask,
+        );
     }
     true
 }
@@ -193,6 +202,9 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
             let (tgt, wake) = st
                 .pick_next_eevdf_user_slot(active)
                 .map_or((SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK), |s| (s, WAKE_KEEP_RAX));
+            if tgt == SLOT_SYSD {
+                st.last_sysd_watchdog_tick = st.timer_irq_count;
+            }
             st.switch_to_slot(frame, tgt, wake, percpu);
         }
     }

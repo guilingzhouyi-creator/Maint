@@ -262,3 +262,37 @@ fn display_scale_spec_unifies_dpr_x120_and_ultrawide_window_clamp() {
     assert!(lay.console_window_rect.right() <= lay.work_area_rect.right());
     assert!(lay.console_window_rect.bottom() <= lay.work_area_rect.bottom());
 }
+
+#[test]
+fn cursor_plane_q16_bounds_and_row_compositor_contracts() {
+    use os_abi::cursor_plane::{
+        composite_arrow_cursor_row, cursor_arrow_bounds, integrate_pointer_axis_q16,
+        sample_arrow_cursor_bgra,
+    };
+
+    // Extreme dimensions & deltas must never overflow or panic.
+    let hi_abs = integrate_pointer_axis_q16(0, i16::MAX, u16::MAX, 256, false);
+    assert_eq!(hi_abs, 32_767i32 << 16);
+    let hi_rel = integrate_pointer_axis_q16(0, i16::MAX, 1920, 2304, true);
+    assert_eq!(hi_rel, 1919i32 << 16);
+    let lo_rel = integrate_pointer_axis_q16(100 << 16, i16::MIN, 1920, 2304, true);
+    assert_eq!(lo_rel, 0);
+
+    // Hotspot (1*s, 1*s) bounds & pixel parity.
+    let b1 = cursor_arrow_bounds(500, 300, 1);
+    assert_eq!((b1.x, b1.y, b1.width, b1.height), (499, 299, 16, 20));
+    assert_ne!(
+        sample_arrow_cursor_bgra(1, 1, 1, 0x0005_0810, 0x00F4_F6FA) >> 24,
+        0
+    );
+    assert_eq!(
+        sample_arrow_cursor_bgra(16, 0, 1, 0x0005_0810, 0x00F4_F6FA),
+        0
+    );
+
+    let bg = [0x001E_1E2Eu32; 16];
+    let mut out = [0u32; 16];
+    composite_arrow_cursor_row(2, 0, 1, 0x0005_0810, 0x00F4_F6FA, &bg, &mut out);
+    assert_ne!(out[1], bg[1]);
+    assert_eq!(out[15], bg[15]);
+}

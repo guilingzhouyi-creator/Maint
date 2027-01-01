@@ -128,7 +128,8 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             OP_GOV_SETTINGS_GET,
             NativeOpKind::Read,
             &[],
-        ),
+        )
+        .no_gui_recommend(),
         t1(
             "settings.set",
             "Update settings & profile",
@@ -138,7 +139,8 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             F_SESS_T1,
             P_SETTINGS_SET,
             "\x01slate-dark|midnight|high-contrast|obsidian-glass|claude-dark\x02both|super+x|alt+x\x03prod|dev\x05on|off\x06true|false",
-        ),
+        )
+        .no_gui_recommend(),
         t1(
             "settings.appearance",
             "Surface appearance",
@@ -148,7 +150,8 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             F_SESS_T1,
             P_SETTINGS_APPEARANCE,
             "\x02solid|tinted|acrylic|liquid-glass\x05bar|block|underline|bar-smooth|block-smooth|underline-smooth",
-        ),
+        )
+        .no_gui_recommend(),
         t1(
             "settings.ux",
             "Console UX & motion",
@@ -158,7 +161,8 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             F_SESS_T1,
             P_SETTINGS_UX,
             "\x01compact|default|spacious\x03auto|visible|hidden\x04dual|compact|raw\x05reduced|snappy|gentle|bouncy",
-        ),
+        )
+        .no_gui_recommend(),
         t1(
             "settings.reset",
             "Reset settings to defaults",
@@ -168,7 +172,8 @@ pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             F_SESS_T1,
             P_PERSIST_OPT,
             "\x01true|false\x1FPersist",
-        ),
+        )
+        .no_gui_recommend(),
         ro(
             "approval.list",
             "List async T2 approvals",

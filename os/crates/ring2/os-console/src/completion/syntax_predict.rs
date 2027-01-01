@@ -133,7 +133,7 @@ pub fn highlight_input_line<const CAP: usize>(
         } else if scan_forbidden_chars(tok_str).is_err() {
             PAL_TOK_ERROR
         } else if count == 0 {
-            if tok == b"exit" && access.is_windowed {
+            if crate::session::local_commands::is_local_exit_verb(tok) && access.is_windowed {
                 PAL_TOK_COMMAND
             } else if let Some(c) = catalog.lookup_by_name(tok_str)
                 && access.allows_entry(c)

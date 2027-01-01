@@ -1,5 +1,7 @@
 //! Agent `Draft` semantic isolation diff preview (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 //! Visually isolates staged AI/human draft mutations (`[DRAFT] --- ... ---`) with zero auto-commit.
+//!
+//! Boundary status: `lib-only` (exported and contract-tested; not yet wired to an interactive UI path).
 
 use os_abi::color_abi::{
     PAL_BG, PAL_FG, PAL_PROMPT_ERR, PAL_PROMPT_OK, PAL_TOK_MUTED, PAL_TOK_PARAM, PAL_TOK_TYPE,

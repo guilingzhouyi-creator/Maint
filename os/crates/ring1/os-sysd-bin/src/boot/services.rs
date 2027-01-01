@@ -11,7 +11,7 @@ use os_svc_governance::Ring1ApprovalChannel;
 use os_svc_storage::MemoryVolumeTable;
 
 pub use crate::boot::route_registry::{
-    CORE_HANDLER_ROUTES, CORE_T2_ROUTES, register_core_handler_routes, register_core_t2_routes,
+    CORE_ROUTE_BINDINGS, register_core_handler_routes, register_core_t2_routes,
 };
 pub use crate::providers::telemetry::{
     IdlCatalogQueryProvider, LiveTelemetryQueryProvider, register_core_query_routes,
@@ -247,6 +247,43 @@ pub(crate) fn fmt_msg_u64(prefix: &str, val: u64, suffix: &str) -> ServiceDispat
     w.su(prefix, val).s(suffix).outcome(false)
 }
 
+/// Canonical SHA-256 of `storage.mount` wire arguments excluding optional field 5 (`approval-id`),
+/// so staging (without permit ID) and committing (with permit ID) bind the exact same plan bytes.
+pub(crate) fn mount_args_plan_sha256(wire_args: &[u8]) -> [u8; 32] {
+    let mut stripped = [0u8; 256];
+    let mut out_len = 0usize;
+    let mut pos = 0usize;
+    while pos + 8 <= wire_args.len() {
+        let hdr = os_abi::codec::read_u64_le(wire_args, pos);
+        let field_id = hdr as u16;
+        let prim_raw = (hdr >> 16) as u8;
+        let aux = (hdr >> 32) as usize;
+        let body_len = match os_abi::idl::IdlPrimitiveType::from_u8(prim_raw) {
+            Some(
+                os_abi::idl::IdlPrimitiveType::BoundedUtf8
+                | os_abi::idl::IdlPrimitiveType::CanonicalUri
+                | os_abi::idl::IdlPrimitiveType::BoundedBytes
+                | os_abi::idl::IdlPrimitiveType::ObjectId128,
+            ) => aux.saturating_add(7) & !7,
+            _ => 8,
+        };
+        let end = pos.saturating_add(8).saturating_add(body_len);
+        if end > wire_args.len() {
+            break;
+        }
+        if field_id != 5 && out_len + (end - pos) <= stripped.len() {
+            stripped[out_len..out_len + (end - pos)].copy_from_slice(&wire_args[pos..end]);
+            out_len += end - pos;
+        }
+        pos = end;
+    }
+    crate::dispatch::reply_fmt::sha256_tagged(
+        os_abi::constants::ABI_DOM_RING1_ARGS_V2,
+        &stripped[..out_len],
+        &[],
+    )
+}
+
 /// Storage domain T1 handler (`storage.mount` / `storage.unmount`) enforcing strict
 /// Preview (`0` writes) vs Commit separation, generation pinning, and RW approval verification.
 pub struct StorageMountHandler<'a> {
@@ -322,12 +359,14 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                     let effective_approval_id = approval_id.or(self.approved_rw_override);
                     let rw_approved = mode == MountAccessMode::ReadWrite
                         && effective_approval_id.is_some_and(|aid| {
+                            let expected_args_sha = mount_args_plan_sha256(ctx.wire_args);
                             self.approvals.has_consumed_permit(
                                 aid,
                                 ctx.peer.session_id,
                                 DOMAIN_STORAGE,
                                 OP_STORAGE_MOUNT,
                                 ctx.policy_epoch,
+                                &expected_args_sha,
                             )
                         });
                     let _mref = self.volumes.commit_mount(&plan, rw_approved)?;
@@ -406,7 +445,7 @@ impl SourceFreshnessSlot {
         last_ok: false,
     };
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn record(&mut self, ok: bool) {
         self.attempted = true;
         self.last_ok = ok;
@@ -415,7 +454,7 @@ impl SourceFreshnessSlot {
         }
     }
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn resolve(
         self,
@@ -448,7 +487,7 @@ impl SourceFreshnessTracker {
         fw_snapshot: SourceFreshnessSlot::ZERO,
     };
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn effective_for_domain(
         self,

@@ -15,6 +15,7 @@ pub mod class_mgr;
 pub mod host_loop;
 pub mod io_request;
 pub mod nvme;
+mod nvme_async;
 pub mod nvme_spec;
 pub mod virtio_blk;
 pub mod virtio_spec;

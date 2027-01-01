@@ -21,7 +21,7 @@ pub(crate) fn draw_quick_menu_band(view: &DesktopShellApp, env: &mut DrawEnv<'_,
     let s = env.s;
     let mr = view.layout.quick_menu_rect;
     env.panel(mr, PX_MENU, PX_MENU_BOT, PX_BORDER as u8);
-    let pad = 6 * s;
+    let pad = 8 * s;
     let icon_sz = if s > 1 { 32 } else { 20 };
     let cap_sz = 21 * s;
     if mr.width < 41 * s || mr.height < 81 * s {

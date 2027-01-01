@@ -17,7 +17,8 @@ use os_abi::constants::{
 use os_abi::display_abi::BootFramebufferDesc;
 use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::apic::{
-    LAPIC_DIVIDE_BY_16, LapicTimerConfig, LocalApic, remap_and_disable_8259_pic,
+    LAPIC_DIVIDE_BY_16, LAPIC_IRQ_PS2_VECTOR, LapicTimerConfig, LocalApic, ioapic_route_irq,
+    remap_and_disable_8259_pic,
 };
 use os_arch_x86_64::cpu::{
     CpuClockInfo, CpuFeatures, GdtTable, IdtTable256, PerCpuArea, SyscallMsrConfig, Tss64,
@@ -58,6 +59,7 @@ struct BootApicTimerState {
     use_tsc_deadline: bool,
     timer_armed: bool,
     idle_backoff: bool,
+    tsc_khz: u32,
     lapic_periodic_init: u32,
     tsc_delta: u64,
     lapic: MaybeUninit<LocalApic>,
@@ -69,35 +71,51 @@ static mut BOOT_TIMER: BootApicTimerState = BootApicTimerState {
     use_tsc_deadline: false,
     timer_armed: false,
     idle_backoff: false,
+    tsc_khz: 0,
     lapic_periodic_init: 0,
     tsc_delta: 0,
     lapic: MaybeUninit::zeroed(),
 };
 
 static COM2_READY: AtomicBool = AtomicBool::new(false);
-static ACTIVE_UART_COM2: AtomicBool = AtomicBool::new(false);
+/// `[0]=boot_gen_full, [1]=com2_tx_drops, [2]=gpu_ring_drops, [3]=input_ring_drops` (0 B `.data`).
+pub(crate) static KERNEL_TELEM_ATOMICS: [core::sync::atomic::AtomicU32; 4] = [
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+];
 
-/// Probe and initialize optional COM2 (`0x2F8`) dedicated machine-telemetry stream UART.
+/// Probe and initialize optional COM2 (`0x2F8`) dedicated `GOS1` binary telemetry UART.
 #[cold]
 pub fn init_com2_telemetry() {
     COM2_READY.store(Uart16550::com2().probe_and_init(), Ordering::Release);
 }
 
-#[inline]
+#[inline(always)]
+pub fn store_boot_gen(seed_xor_tsc: u32) {
+    KERNEL_TELEM_ATOMICS[0].store(seed_xor_tsc | 1, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn boot_gen_full() -> u32 {
+    KERNEL_TELEM_ATOMICS[0].load(Ordering::Relaxed) | 1
+}
+
+#[inline(always)]
 pub fn is_com2_ready() -> bool {
     COM2_READY.load(Ordering::Acquire)
 }
 
-#[inline]
-pub fn set_active_uart_com2(com2: bool) {
-    ACTIVE_UART_COM2.store(com2, Ordering::Relaxed);
-}
-
-/// Write a byte slice to active UART (COM1 default, or COM2 while `ACTIVE_UART_COM2` is set).
+/// Shared cold UART byte emitter (`com2 == false` -> COM1 `0x3F8`; `com2 == true` -> COM2 `0x2F8`).
 #[cold]
 #[inline(never)]
-pub fn write_uart_bytes(bytes: &[u8]) {
-    let uart = if ACTIVE_UART_COM2.load(Ordering::Relaxed) {
+pub fn write_uart_port(com2: bool, bytes: &[u8]) -> bool {
+    if com2 && !COM2_READY.load(Ordering::Acquire) {
+        KERNEL_TELEM_ATOMICS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let uart = if com2 {
         Uart16550::com2()
     } else {
         Uart16550::com1()
@@ -105,6 +123,14 @@ pub fn write_uart_bytes(bytes: &[u8]) {
     for &b in bytes {
         uart.write_byte(b);
     }
+    true
+}
+
+/// Write a byte slice strictly to COM1 (`0x3F8`) console/rescue UART.
+#[cold]
+#[inline(never)]
+pub fn write_uart_bytes(bytes: &[u8]) {
+    let _ = write_uart_port(false, bytes);
 }
 
 /// Emit a kernel serial diagnostic tag on COM1 via the shared cold UART stub.
@@ -123,6 +149,21 @@ pub fn is_timer_armed() -> bool {
 pub fn set_timer_idle_backoff(idle: bool) {
     // SAFETY: Single-BSP CPL0 write to `.bss` timer backoff toggle.
     unsafe { (*(&raw mut BOOT_TIMER)).idle_backoff = idle };
+}
+
+#[inline]
+pub fn boot_tsc_khz_raw() -> u32 {
+    // SAFETY: Read-only after BSP `bringup_x86_64_and_verify_cpl3` initializes `BOOT_TIMER`.
+    unsafe { (*(&raw const BOOT_TIMER)).tsc_khz }
+}
+
+/// Return calibrated LAPIC periodic initial count for AP active scheduling ticks (~20 ms).
+#[inline]
+pub fn ap_periodic_timer_init() -> u32 {
+    // SAFETY: Read-only after BSP `bringup_x86_64_and_verify_cpl3` initializes `BOOT_TIMER`.
+    unsafe { (*(&raw const BOOT_TIMER)).lapic_periodic_init }
+        .saturating_mul(4)
+        .max(100_000)
 }
 
 /// Read the active CPU's logical ID directly from `GS:[32]` (`PerCpuArea::cpu_id`).
@@ -279,6 +320,7 @@ pub fn bringup_x86_64_and_verify_cpl3(
     boot_info: &KernelBootInfo,
     features: CpuFeatures,
     lapic_phys_base: u64,
+    ioapic_phys_base: u64,
 ) -> (Option<&'static BootFramebufferDesc>, u64) {
     let cr3_phys = read_cr3_phys();
 
@@ -295,13 +337,26 @@ pub fn bringup_x86_64_and_verify_cpl3(
         remap_and_disable_8259_pic();
         if let Ok(lapic) = LocalApic::select_mode(features, xapic_va) {
             lapic.init_hardware();
-            let quantum = CpuClockInfo::detect(features).compute_quantum(features, 5);
+            let clock_info = CpuClockInfo::detect(features);
+            let quantum = clock_info.compute_quantum(features, 5);
             let timer_state = &mut *(&raw mut BOOT_TIMER);
             timer_state.lapic.write(lapic);
             timer_state.lapic_ready = true;
+            timer_state.tsc_khz = clock_info.tsc_khz;
             timer_state.use_tsc_deadline = quantum.use_tsc_deadline;
             timer_state.tsc_delta = quantum.tsc_delta;
             timer_state.lapic_periodic_init = quantum.lapic_periodic_init;
+            // Route IOAPIC IRQ 1 (PS/2) after LAPIC is enabled and drain any stale firmware OBF byte.
+            if ioapic_phys_base != 0
+                && ioapic_phys_base < crate::boot::boot_discovery::HHDM_MAPPED_PHYS_LIMIT
+            {
+                let ioapic_va = boot_info.hhdm_offset.wrapping_add(ioapic_phys_base);
+                let _ = ioapic_route_irq(ioapic_va, 1, LAPIC_IRQ_PS2_VECTOR, 0, false);
+                let mut drain = 0u8;
+                while drain < 16 && os_arch_x86_64::try_read_ps2_scancode().is_some() {
+                    drain += 1;
+                }
+            }
         }
     }
 

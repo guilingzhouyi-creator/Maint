@@ -16,16 +16,16 @@ use os_abi::display_abi::DirtyRect;
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::syscall_abi::pack_dirty_rect_u64;
 use os_svc_procmgr::{CutoverServiceKind, REVOKE_MASK_COMPD};
-use os_user_rt::{Ring1PortalView, user_monotonic_ticks};
+use os_user_rt::Ring1PortalView;
 
 use crate::storage::trace_sink::trace_u64_pair;
 use crate::{RING2_CONSOLE_CLIENT_PID, SysdRuntimeState};
 #[cfg(feature = "dev-mode")]
-use os_user_rt::sys_proc_terminate_slot;
+use os_user_rt::sys_proc_terminate_slot_gen;
 
-/// Canonical `TRACE_V2` code emitted upon verified 5-step `COMPD.ELF` single-writer cutover.
+/// Canonical `GOS1` trace code emitted upon verified 5-step `COMPD.ELF` single-writer cutover.
 pub(crate) const TRACE_CODE_COMPD_CUTOVER_OK: u16 = 0xD00A;
-/// Canonical `TRACE_V2` code proving Ring 0 blocked `COMPD.ELF` from `TRUSTED_OVERLAY` flag.
+/// Canonical `GOS1` trace code proving Ring 0 blocked `COMPD.ELF` from `TRUSTED_OVERLAY` flag.
 pub(crate) const TRACE_CODE_COMPD_OVERLAY_DENIED_OK: u16 = 0xD00B;
 #[cfg(feature = "dev-mode")]
 const TRACE_CODE_COMPD_FAULT_NONBLOCK_OK: u16 = 0xD00C;
@@ -76,7 +76,7 @@ impl SysdRuntimeState {
         let a0_bg = 1u64 | (u64::from(ProcessRealm::UserSession as u8) << 48);
         let meta =
             u64::from(RING2_CONSOLE_CLIENT_PID) | (1u64 << 16) | (u64::from(surf_pages) << 48);
-        let commit_args = [1u64, user_monotonic_ticks()];
+        let commit_args = [1u64, portal.monotonic_us()];
         let cur_a1 = u64::from(hdr.fb_width as u16) | (u64::from(hdr.fb_height as u16) << 16);
         let up_args = [
             a0_bg,
@@ -148,39 +148,56 @@ impl SysdRuntimeState {
             MAILBOX_EVENT_EXPOSE_DAMAGE,
             Some(rect),
         );
-        let slot_hi = u32::from(slot) << 16;
-        self.emit_daemon_trace(
+        self.emit_daemon_trace_packed(
             pid,
             slot,
             dgen,
             TRACE_CODE_COMPD_CUTOVER_OK,
-            trace_u64_pair(
-                (new_gen << 16) | (display_epoch & 0xFFFF),
-                slot_hi | (rejected_stale & 0xFFFF),
-            ),
+            new_gen,
+            display_epoch,
+            rejected_stale,
         );
-        self.emit_daemon_trace(
+        self.emit_daemon_trace_packed(
             pid,
             slot,
             dgen,
             TRACE_CODE_COMPD_OVERLAY_DENIED_OK,
-            trace_u64_pair((new_gen << 16) | 1, slot_hi | (presented & 0xFFFF)),
+            new_gen,
+            1,
+            presented,
+        );
+        self.last_compd_presents_seen = u64::from(presented);
+        let _ = self.emit_trace_with_site(
+            crate::storage::trace_sink::trace_meta(
+                os_abi::trace_log::TraceEventKind::CompositorFenceEvent,
+                os_abi::ports::LogSeverity::Info,
+                slot as u8,
+            ),
+            crate::storage::trace_sink::trace_pid_code(pid, display_epoch as u16),
+            trace_u64_pair(presented, display_epoch),
+            u64::from(dgen),
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SvcCompd,
+                os_abi::diag_site::DiagSiteId::R1CompdFenceSubmit,
+            ),
         );
         #[cfg(feature = "dev-mode")]
         if verify_fault_nonblock {
-            let _ = sys_proc_terminate_slot(slot, 0);
+            let _ = sys_proc_terminate_slot_gen(slot, 0, dgen);
             if self
                 .compd_simple(COMPD_OP_QUERY_DIGEST, new_gen, &[])
                 .is_err()
                 && !self.compd_cutover.can_old_writer_commit()
                 && !self.compd_cutover.can_new_writer_commit()
             {
-                self.emit_daemon_trace(
+                self.emit_daemon_trace_packed(
                     pid,
                     slot,
                     dgen,
                     TRACE_CODE_COMPD_FAULT_NONBLOCK_OK,
-                    trace_u64_pair((new_gen << 16) | 1, slot_hi | 1),
+                    new_gen,
+                    1,
+                    1,
                 );
             }
         }

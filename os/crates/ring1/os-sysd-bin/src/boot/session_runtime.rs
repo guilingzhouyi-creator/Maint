@@ -12,6 +12,8 @@ use os_user_rt::*;
 use crate::SysdRuntimeState;
 
 impl SysdRuntimeState {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn reset_focused_watchdog_grace(&mut self) {
         if let Some((slot, pid, gen_id, _)) = self.focused_watchdog_client() {
             self.watchdog
@@ -30,6 +32,8 @@ impl SysdRuntimeState {
     }
 
     /// Project capability-scoped IDL catalog into `target_portal`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn project_catalog_to_portal(
         &self,
         target_portal: &mut Ring1PortalView,
@@ -173,6 +177,8 @@ impl SysdRuntimeState {
         )
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn publish_appearance_to_mailbox(
         &self,
         mb: &os_abi::client_mailbox::ClientControlMailbox,

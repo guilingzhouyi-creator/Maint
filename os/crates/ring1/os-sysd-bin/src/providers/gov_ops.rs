@@ -21,6 +21,7 @@ fn dag_edge_label(e: u8) -> &'static str {
     nth_pipe_key("ISS|ACC|OK|REJ|FLT", usize::from(e & 0x07).min(4)).unwrap_or("FLT")
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
 fn sev_label(s: u8) -> &'static str {
     nth_pipe_key("TRC|DBG|INF|WRN|ERR|CRT|FTL", usize::from(s).min(6)).unwrap_or("FTL")
 }
@@ -76,6 +77,7 @@ impl GovAsyncDiagQueryProvider<'_> {
         Ok(true)
     }
 
+    #[inline(never)]
     fn query_approvals(&self, out: &mut IdlResultTable) -> Result<(), KernelErrorCode> {
         out.reset_with_packed_columns(b"ASYNC APPROVALS", APPR_COLS);
         for e in self.state.async_approvals.entries() {
@@ -204,13 +206,13 @@ impl GovAsyncDiagQueryProvider<'_> {
                             continue;
                         };
                         (
-                            tr.ring() as u8,
-                            sev_label(tr.sev_u8()),
-                            u64::from(tr.kind() as u8),
-                            u64::from(tr.code()),
-                            (tr.seq << 16) | (tr.parent_seq & 0xFFFF),
-                            u64::from(tr.pid()),
-                            tr.arg0,
+                            tr.event.ring,
+                            sev_label(tr.event.sev),
+                            u64::from(tr.event.event_kind),
+                            u64::from(tr.event.code),
+                            (tr.event.seq << 16) | (tr.event.parent_seq & 0xFFFF),
+                            u64::from(tr.event.pid),
+                            tr.event.arg0,
                         )
                     }
                 }

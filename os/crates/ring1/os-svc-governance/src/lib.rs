@@ -55,6 +55,12 @@ pub use loop_engine::{GovAuditLoop, GovAuditTickReport};
 pub use meta_bridge::{
     apply_zns_hint_to_meta, object_meta_to_zns_hint, verify_meta_hint_consistency,
 };
+pub use os_abi::{
+    AbSlotTrack, AbTrackPhase, AbUpgradeFsm, BootCheckOutcome, OsVersionDesc, SemVerPacked,
+    SignedUpgradeManifest, TerminalVersionDesc, UPGRADE_DEFAULT_BOOT_BUDGET,
+    UPGRADE_REQUIRED_HEALTH_MASK, UPGRADE_STATE_VAULT_OBJ_ID, UpgradeKeyRing, UpgradeKeySlot,
+    UpgradeTargetKind, VersionCompatReason, VersionCompatVerdict, negotiate_os_terminal_compat,
+};
 #[cfg(feature = "alloc-bridge")]
 pub use policy_bridge::{
     GovernanceBridgeError, compile_profile_to_ring0, verify_anti_downgrade_dual,

@@ -197,6 +197,7 @@ pub(crate) fn handle_storage_fs_query(
 /// T1 handler for `storage.collection.create` and `storage.delete` (`handler_idx = 3`).
 pub struct StorageFsHandler<'a> {
     pub storage: &'a mut SysdStorageState,
+    pub volumes: &'a os_svc_storage::MemoryVolumeTable<8, 16>,
 }
 
 impl StorageFsHandler<'_> {
@@ -297,7 +298,7 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
                 };
                 Ok(Some(fmt_msg_u64(msg, id_out, "")))
             }
-            _ => handle_storage_object_mutation(self.storage, ctx),
+            _ => handle_storage_object_mutation(self.storage, self.volumes, ctx),
         }
     }
 }

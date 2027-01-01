@@ -314,7 +314,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize>
             self.write_desc(1, status_iova, 1, VRING_DESC_F_WRITE, 0)?;
         }
 
-        let ring_slot = usize::from(self.avail_idx % VIRTQ_QUEUE_SIZE);
+        let ring_slot = usize::from(self.avail_idx & (VIRTQ_QUEUE_SIZE - 1));
         self.dma
             .write_bytes(AVAIL_RING_OFF + 4 + ring_slot * 2, &0u16.to_le_bytes())?;
         self.dma.fence_release();

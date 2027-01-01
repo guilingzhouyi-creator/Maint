@@ -1,18 +1,17 @@
-//! High-precision 4-ring causal trace protocol (`os-abi::process::trace_log`).
+//! Unified 4-ring causal execution trace taxonomy & zero-heap `.bss` ring buffer
+//! (`os-abi::process::trace_log`, `#![no_std]`, `#![forbid(unsafe_code)]`).
 //!
-//! Provides a compact, zero-heap, `#![no_std]` / `#![forbid(unsafe_code)]` causal trace record
-//! (`32 B`) with genuine `parent_seq` edges, fixed `.bss` ring storage, and lossless 3x`u64`
-//! wire packing over the existing `PROC_LIFECYCLE_SUBOP_EMIT_LOG` COM1 channel (zero new syscalls).
+//! Stores native [`Gos1ExecEvent`] records directly with full 32-bit `seq` / `parent_seq` /
+//! `corr_id` (zero 20-bit truncation, zero legacy V1/V2 text packing) and explicitly separates
+//! `overwritten_count`, `last_contiguous_seq`, and `decode_drops` per `TRACE_AND_RECOVERY.md` §1-2.
 
 use crate::ports::LogSeverity;
+use crate::process::gos1::Gos1ExecEvent;
 
-/// Marker bit (`bit 63` of word 0) distinguishing `TRACE_V2` causal frames from legacy `LIFECYCLE_EVT`.
-pub const TRACE_V2_MARKER_BIT: u64 = 1u64 << 63;
-
-/// Default fixed capacity for Ring 1 / `LOGD` `.bss` trace ring buffers (`64 x 32 B = 2 KiB`).
+/// Default fixed capacity for Ring 1 / `LOGD` `.bss` trace ring buffers (`64 x 52 B = 3,328 B`).
 pub const TRACE_RING_DEFAULT_CAP: usize = 64;
 
-/// Privilege ring / isolation domain emitting a [`TraceRecord`].
+/// Privilege ring / isolation domain emitting a [`Gos1ExecEvent`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TraceRing {
@@ -47,7 +46,7 @@ impl TraceRing {
     }
 }
 
-/// Canonical structured trace event taxonomy shared across all rings and host replay tooling.
+/// Canonical structured trace event taxonomy shared across all rings and `os-obs`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TraceEventKind {
@@ -82,6 +81,10 @@ pub enum TraceEventKind {
     InputTransportSwitch = 27,
     PointerClickHit = 28,
     UiActionDispatch = 29,
+    HsmTransition = 30,
+    HsmIllegalEdge = 31,
+    ConfigDagConflict = 32,
+    CursorPolicySync = 33,
 }
 
 impl TraceEventKind {
@@ -118,6 +121,10 @@ impl TraceEventKind {
             27 => Self::InputTransportSwitch,
             28 => Self::PointerClickHit,
             29 => Self::UiActionDispatch,
+            30 => Self::HsmTransition,
+            31 => Self::HsmIllegalEdge,
+            32 => Self::ConfigDagConflict,
+            33 => Self::CursorPolicySync,
             _ => Self::Unknown,
         }
     }
@@ -156,199 +163,91 @@ impl TraceEventKind {
             Self::InputTransportSwitch => "input.transport",
             Self::PointerClickHit => "input.pointer.click",
             Self::UiActionDispatch => "ui.action.dispatch",
+            Self::HsmTransition => "hsm.transition",
+            Self::HsmIllegalEdge => "hsm.illegal.edge",
+            Self::ConfigDagConflict => "config.dag.conflict",
+            Self::CursorPolicySync => "cursor.policy.sync",
         }
     }
 }
 
-/// Fixed 32-byte causal trace record with authentic `parent_seq` linkage (0 heap, 0 `.data`).
+/// Stored 52-byte ring record uniting `Gos1Header` provenance with full 40-byte `Gos1ExecEvent`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TraceRecord {
-    pub seq: u32,
-    pub parent_seq: u32,
+pub struct Gos1ExecRecord {
     pub tick_lo: u32,
-    /// Packed `slot:8 | sev:3 << 8 | kind:8 << 11 | ring:4 << 19` (matches `TRACE_V2` `w0 >> 40`).
-    pub meta: u32,
-    /// Packed `code:16 | pid:16 << 16` (matches `TRACE_V2` `w1 >> 32`).
-    pub pid_and_code: u32,
-    pub gen_id: u32,
-    pub arg0: u32,
-    pub arg1: u32,
+    pub origin_id: u8,
+    pub flags: u8,
+    pub boot_gen: u16,
+    pub stream_gen: u16,
+    pub reserved: u16,
+    pub event: Gos1ExecEvent,
 }
 
-const _: () = assert!(core::mem::size_of::<TraceRecord>() == 32);
+const _: () = assert!(core::mem::size_of::<Gos1ExecRecord>() == 52);
 
-impl TraceRecord {
+impl Gos1ExecRecord {
     pub const ZERO: Self = Self {
-        seq: 0,
-        parent_seq: 0,
         tick_lo: 0,
-        meta: 0,
-        pid_and_code: 0,
-        gen_id: 0,
-        arg0: 0,
-        arg1: 0,
+        origin_id: 0,
+        flags: 0,
+        boot_gen: 0,
+        stream_gen: 0,
+        reserved: 0,
+        event: Gos1ExecEvent::ZERO,
     };
 
     #[inline]
     #[must_use]
-    pub const fn pack_meta(
-        ring: TraceRing,
-        kind: TraceEventKind,
-        sev: LogSeverity,
-        slot: u8,
-    ) -> u32 {
-        (slot as u32)
-            | (((sev as u32) & 0x07) << 8)
-            | ((kind as u32) << 11)
-            | (((ring as u32) & 0x0F) << 19)
-    }
-
-    #[inline]
-    #[must_use]
     pub const fn ring(&self) -> TraceRing {
-        TraceRing::from_u8(((self.meta >> 19) & 0x0F) as u8)
+        TraceRing::from_u8(self.event.ring)
     }
 
     #[inline]
     #[must_use]
     pub const fn kind(&self) -> TraceEventKind {
-        TraceEventKind::from_u8(((self.meta >> 11) & 0xFF) as u8)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn sev_u8(&self) -> u8 {
-        ((self.meta >> 8) & 0x07) as u8
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn slot(&self) -> u8 {
-        (self.meta & 0xFF) as u8
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn pid(&self) -> u16 {
-        ((self.pid_and_code >> 16) & 0xFFFF) as u16
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn code(&self) -> u16 {
-        (self.pid_and_code & 0xFFFF) as u16
-    }
-
-    /// Encode into 3x`u64` words compatible with `PROC_LIFECYCLE_SUBOP_EMIT_LOG` COM1 output.
-    #[inline]
-    #[must_use]
-    pub const fn pack_v2_words(&self) -> [u64; 3] {
-        let seq20 = (self.seq as u64) & 0xF_FFFF;
-        let pseq20 = (self.parent_seq as u64) & 0xF_FFFF;
-        let w0 = TRACE_V2_MARKER_BIT
-            | (((self.meta & 0x007F_FFFF) as u64) << 40)
-            | (seq20 << 20)
-            | pseq20;
-        let w1 = ((self.pid_and_code as u64) << 32) | (self.gen_id as u64);
-        let w2 = ((self.arg0 as u64) << 32) | (self.arg1 as u64);
-        [w0, w1, w2]
-    }
-
-    /// Decode a 3x`u64` `TRACE_V2` wire frame emitted via `LIFECYCLE_EVT`; returns `None` for legacy frames.
-    #[inline]
-    #[must_use]
-    pub const fn unpack_v2_words(words: [u64; 3]) -> Option<Self> {
-        let [w0, w1, w2] = words;
-        if (w0 & TRACE_V2_MARKER_BIT) == 0 {
-            return None;
-        }
-        Some(Self {
-            seq: ((w0 >> 20) & 0xF_FFFF) as u32,
-            parent_seq: (w0 & 0xF_FFFF) as u32,
-            tick_lo: 0,
-            meta: ((w0 >> 40) & 0x007F_FFFF) as u32,
-            pid_and_code: (w1 >> 32) as u32,
-            gen_id: w1 as u32,
-            arg0: (w2 >> 32) as u32,
-            arg1: w2 as u32,
-        })
+        TraceEventKind::from_u8(self.event.event_kind)
     }
 }
 
-/// Fixed-capacity `.bss` ring buffer storing recent causal [`TraceRecord`] entries.
+/// Fixed-capacity `.bss` ring buffer storing lossless `GOS1` execution records with explicitly
+/// separated `overwritten_count`, `last_contiguous_seq`, and `decode_drops` accounting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceRingBuffer<const N: usize = TRACE_RING_DEFAULT_CAP> {
-    slots: [TraceRecord; N],
+    slots: [Gos1ExecRecord; N],
     head: u32,
     total_recorded: u32,
+    overwritten_count: u32,
+    last_contiguous_seq: u32,
+    decode_drops: u32,
 }
 
 impl<const N: usize> TraceRingBuffer<N> {
     pub const ZERO: Self = Self {
-        slots: [TraceRecord::ZERO; N],
+        slots: [Gos1ExecRecord::ZERO; N],
         head: 0,
         total_recorded: 0,
+        overwritten_count: 0,
+        last_contiguous_seq: 0,
+        decode_drops: 0,
     };
 
-    /// Append a pre-packed record and return `(seq, packed_v2_words)` with zero struct copy.
-    // ALLOW_REASON: bare-metal trace ring passes scalar event fields without heap wrappers.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_raw_v2(
-        &mut self,
-        meta: u32,
-        pid_and_code: u32,
-        gen_id: u32,
-        arg0: u32,
-        arg1: u32,
-        parent_seq: u32,
-        now_tick: u64,
-    ) -> (u32, [u64; 3]) {
+    /// Append one pre-populated [`Gos1ExecRecord`] assigning the next monotonic 32-bit `seq`
+    /// (unless `assign_seq == false`, preserving caller's sequence).
+    pub fn push_record(&mut self, mut rec: Gos1ExecRecord, assign_seq: bool) -> Gos1ExecRecord {
         self.total_recorded = self.total_recorded.wrapping_add(1).max(1);
-        let seq = self.total_recorded;
-        let rec = TraceRecord {
-            seq,
-            parent_seq,
-            tick_lo: now_tick as u32,
-            meta,
-            pid_and_code,
-            gen_id,
-            arg0,
-            arg1,
-        };
-        if N > 0 {
-            let idx = (self.head as usize) % N;
-            self.slots[idx] = rec;
-            self.head = self.head.wrapping_add(1);
+        if assign_seq {
+            rec.event.seq = self.total_recorded;
         }
-        (seq, rec.pack_v2_words())
-    }
-
-    /// Append a pre-packed causal trace record (zero redundant pack/unpack on bare-metal paths).
-    // ALLOW_REASON: bare-metal trace ring passes scalar event fields without heap wrappers.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_raw(
-        &mut self,
-        meta: u32,
-        pid_and_code: u32,
-        gen_id: u32,
-        arg0: u32,
-        arg1: u32,
-        parent_seq: u32,
-        now_tick: u64,
-    ) -> TraceRecord {
-        self.total_recorded = self.total_recorded.wrapping_add(1).max(1);
-        let rec = TraceRecord {
-            seq: self.total_recorded,
-            parent_seq,
-            tick_lo: now_tick as u32,
-            meta,
-            pid_and_code,
-            gen_id,
-            arg0,
-            arg1,
-        };
+        if rec.event.seq == self.last_contiguous_seq.wrapping_add(1) {
+            self.last_contiguous_seq = rec.event.seq;
+        } else if self.last_contiguous_seq == 0 && rec.event.seq == 1 {
+            self.last_contiguous_seq = 1;
+        }
         if N > 0 {
+            if self.overwritten_count > 0 || (self.total_recorded as usize) > N {
+                self.overwritten_count = self.overwritten_count.saturating_add(1);
+            }
             let idx = (self.head as usize) % N;
             self.slots[idx] = rec;
             self.head = self.head.wrapping_add(1);
@@ -356,7 +255,7 @@ impl<const N: usize> TraceRingBuffer<N> {
         rec
     }
 
-    /// Append a new causal trace event and return its assigned monotonic `seq`.
+    /// Convenience constructor recording one local execution event with full 32-bit `seq`.
     // ALLOW_REASON: bare-metal trace ring passes scalar event fields without heap wrappers.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
@@ -364,6 +263,8 @@ impl<const N: usize> TraceRingBuffer<N> {
         ring: TraceRing,
         kind: TraceEventKind,
         sev: LogSeverity,
+        origin_id: u8,
+        site_id: u16,
         slot: u8,
         pid: u16,
         code: u16,
@@ -371,17 +272,40 @@ impl<const N: usize> TraceRingBuffer<N> {
         arg0: u32,
         arg1: u32,
         parent_seq: u32,
+        corr_id: u32,
         now_tick: u64,
-    ) -> TraceRecord {
-        self.record_raw(
-            TraceRecord::pack_meta(ring, kind, sev, slot),
-            u32::from(code) | (u32::from(pid) << 16),
-            gen_id,
-            arg0,
-            arg1,
-            parent_seq,
-            now_tick,
-        )
+    ) -> Gos1ExecRecord {
+        let rec = Gos1ExecRecord {
+            tick_lo: now_tick as u32,
+            origin_id,
+            flags: 0,
+            boot_gen: 0,
+            stream_gen: 0,
+            reserved: 0,
+            event: Gos1ExecEvent {
+                seq: 0,
+                parent_seq,
+                corr_id,
+                gen_id,
+                arg0,
+                arg1,
+                site_id,
+                pid,
+                code,
+                event_kind: kind as u8,
+                slot,
+                ring: ring as u8,
+                sev: sev as u8,
+                drop_epoch_lo: 0,
+                frame_or_aux: 0,
+            },
+        };
+        self.push_record(rec, true)
+    }
+
+    #[inline]
+    pub fn record_decode_drop(&mut self) {
+        self.decode_drops = self.decode_drops.saturating_add(1);
     }
 
     #[inline]
@@ -392,8 +316,26 @@ impl<const N: usize> TraceRingBuffer<N> {
 
     #[inline]
     #[must_use]
+    pub const fn overwritten_count(&self) -> u32 {
+        self.overwritten_count
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn last_contiguous_seq(&self) -> u32 {
+        self.last_contiguous_seq
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn decode_drops(&self) -> u32 {
+        self.decode_drops
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn recent_count(&self, limit: usize) -> usize {
-        let stored = if (self.total_recorded as usize) < N {
+        let stored = if self.overwritten_count == 0 && (self.total_recorded as usize) < N {
             self.total_recorded as usize
         } else {
             N
@@ -403,7 +345,7 @@ impl<const N: usize> TraceRingBuffer<N> {
 
     /// Return the `offset`-th oldest record within the most recent `window` entries.
     #[must_use]
-    pub fn get_recent(&self, window: usize, offset: usize) -> Option<&TraceRecord> {
+    pub fn get_recent(&self, window: usize, offset: usize) -> Option<&Gos1ExecRecord> {
         let count = self.recent_count(window);
         if N == 0 || offset >= count {
             return None;

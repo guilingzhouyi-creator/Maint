@@ -126,16 +126,31 @@ impl DisplayScaleMetrics {
         }
     }
 
+    /// Resolve crisp integer software-pointer scale strictly from framebuffer dimensions
+    /// (`1` at 720p, `2` at 1080p/2K, `3` at 4K).
+    #[inline]
+    #[must_use]
+    pub const fn pointer_scale_for_dims(fb_width: u16, fb_height: u16) -> u16 {
+        if fb_width >= 3200 || fb_height >= 1800 {
+            3
+        } else if fb_width >= 1600 || fb_height >= 960 {
+            2
+        } else {
+            1
+        }
+    }
+
     /// Resolve crisp integer software-pointer scale (`1` at 720p, `2` at 1080p/2K, `3` at 4K).
     #[inline]
     #[must_use]
     pub const fn pointer_scale_px(self) -> u16 {
-        if self.ui_scale_x100 >= 250 || self.fb_width >= 3200 || self.fb_height >= 1800 {
+        if self.ui_scale_x100 >= 250 {
             3
-        } else if self.ui_scale_x100 >= 125 || self.fb_width >= 1600 || self.fb_height >= 960 {
-            2
+        } else if self.ui_scale_x100 >= 125 {
+            let d = Self::pointer_scale_for_dims(self.fb_width, self.fb_height);
+            if d > 2 { d } else { 2 }
         } else {
-            1
+            Self::pointer_scale_for_dims(self.fb_width, self.fb_height)
         }
     }
 
@@ -247,6 +262,19 @@ pub struct DesktopViewportLayout {
     pub quick_menu_rect: DirtyRect,
 }
 
+/// Shared bottom-bar button geometry (`[GateOS]` badge + optional `[Terminal]` pill)
+/// derived strictly from [`DesktopViewportLayout`] (single SSOT for Ring 1 `SYSD` hit-testing
+/// and Ring 2 `os-desktop-bin` layout & rendering).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DesktopBottomBarZones {
+    pub badge_rect: DirtyRect,
+    pub pill_rect: DirtyRect,
+    pub text_y: u16,
+}
+
+/// Canonical count of bottom-left `Win+X` quick-menu actions (`Terminal`, `Exit Desktop`, `Shut Down`).
+pub const QUICK_MENU_ITEM_COUNT_SSOT: usize = 3;
+
 impl DesktopViewportLayout {
     /// Zero-initialized `.bss` sentinel.
     pub const ZERO: Self = Self {
@@ -257,6 +285,93 @@ impl DesktopViewportLayout {
         console_window_rect: DirtyRect::ZERO,
         quick_menu_rect: DirtyRect::ZERO,
     };
+
+    /// Compute canonical bottom-bar `[GateOS]` badge and optional `[Terminal]` pill rects.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub const fn bottom_bar_zones(&self, active_console_count: u8) -> DesktopBottomBarZones {
+        let s = if self.scale_factor < 1 {
+            1
+        } else if self.scale_factor > 2 {
+            2
+        } else {
+            self.scale_factor
+        };
+        let br = self.bottom_bar_rect;
+        let badge_w = 108u16.saturating_mul(s);
+        let (pill_w, gap) = if active_console_count > 0 {
+            (140u16.saturating_mul(s), 10u16.saturating_mul(s))
+        } else {
+            (0, 0)
+        };
+        let total_w = badge_w.saturating_add(gap).saturating_add(pill_w);
+        let start_x = if br.width <= 640 {
+            br.x.saturating_add(8u16.saturating_mul(s))
+        } else {
+            br.x.saturating_add(br.width.saturating_sub(total_w) / 2)
+        };
+        let pad_v = 5u16.saturating_mul(s);
+        let btn_h = max_u16(br.height.saturating_sub(pad_v.saturating_mul(2)), 16);
+        let btn_y = br.y.saturating_add(pad_v);
+        let text_y = btn_y.saturating_add(btn_h.saturating_sub(16u16.saturating_mul(s)) / 2);
+        let badge_rect = DirtyRect {
+            x: start_x,
+            y: btn_y,
+            width: badge_w,
+            height: btn_h,
+        };
+        let pill_rect = if pill_w > 0 {
+            DirtyRect {
+                x: start_x.saturating_add(badge_w).saturating_add(gap),
+                y: btn_y,
+                width: pill_w,
+                height: btn_h,
+            }
+        } else {
+            DirtyRect::ZERO
+        };
+        DesktopBottomBarZones {
+            badge_rect,
+            pill_rect,
+            text_y,
+        }
+    }
+
+    /// Hit-test `(px, py)` against the 3-item `Win+X` quick menu; returns `Some(0 | 1 | 2)`.
+    #[inline]
+    #[must_use]
+    pub const fn hit_test_quick_menu_item(&self, px: u16, py: u16) -> Option<u8> {
+        let mr = self.quick_menu_rect;
+        if px < mr.x || py < mr.y || (px as u32) >= mr.right() || (py as u32) >= mr.bottom() {
+            return None;
+        }
+        let s = if self.scale_factor < 1 {
+            1
+        } else if self.scale_factor > 2 {
+            2
+        } else {
+            self.scale_factor
+        };
+        let pad = 8u16.saturating_mul(s);
+        let row_h =
+            mr.height.saturating_sub(pad.saturating_mul(2)) / (QUICK_MENU_ITEM_COUNT_SSOT as u16);
+        if row_h == 0 {
+            return None;
+        }
+        let idx = py.saturating_sub(mr.y.saturating_add(pad)) / row_h;
+        if (idx as usize) < QUICK_MENU_ITEM_COUNT_SSOT {
+            Some(idx as u8)
+        } else {
+            None
+        }
+    }
+
+    /// Exact half-open containment test `r.x <= px < r.right() && r.y <= py < r.bottom()`.
+    #[inline]
+    #[must_use]
+    pub const fn rect_contains(r: DirtyRect, px: u16, py: u16) -> bool {
+        px >= r.x && py >= r.y && (px as u32) < r.right() && (py as u32) < r.bottom()
+    }
 }
 
 /// Resolution-adaptive terminal cell & status-bar pixel geometry (`0` heap, `0` extra `.rodata`).

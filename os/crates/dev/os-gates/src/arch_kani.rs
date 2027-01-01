@@ -12,7 +12,7 @@ fn arch_bucket_for_rel(rel: &str) -> (&'static str, usize) {
     } else if rel.contains("/pci/") {
         ("pci", 2)
     } else if rel.contains("/apic/") {
-        ("apic", 14)
+        ("apic", 16)
     } else if rel.contains("/trap/") {
         ("trap", 12)
     } else if rel.ends_with("/fb_blit.rs") || rel.ends_with("/ps2_port.rs") {
@@ -22,13 +22,13 @@ fn arch_bucket_for_rel(rel: &str) -> (&'static str, usize) {
     } else if rel.contains("/mm/") || rel.ends_with("/paging.rs") {
         ("mm", 10)
     } else if rel.contains("/context/") {
-        ("context", 8)
+        ("context", 12)
     } else if rel.contains("/acpi/") || rel.contains("/time/") {
         ("acpi_time", 10)
     } else if rel.contains("/iommu/") {
         ("iommu", 14)
     } else if rel.contains("/simd/") {
-        ("simd", 8)
+        ("simd", 11)
     } else {
         ("crypto_serial_core", 16)
     }

@@ -1,18 +1,19 @@
 //! Contract tests for Ring 1 `session.launch-console --mode replace|focus|tab` validation
-//! and `diag.log --source trace` live `TRACE_V2` projection inside `os-sysd-bin`.
+//! and `diag.log --source trace` live `GOS1` projection inside `os-sysd-bin`.
 
 use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply};
 use os_abi::constants::{
     DOMAIN_GOV, DOMAIN_PROCMGR, KERN_CAP_RIGHT_ALL, OP_GOV_DIAG_LOG,
     OP_PROCMGR_SESSION_CLOSE_CLIENT, OP_PROCMGR_SESSION_LAUNCH_CONSOLE, SVC_TIER_MAX,
 };
+use os_abi::diag_site::{DiagSiteId, TelemetryOriginId};
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
 use os_abi::ports::LogSeverity;
 use os_abi::session_mux::ConsoleLaunchMode;
-use os_abi::trace_log::{TraceEventKind, TraceRecord, TraceRing};
+use os_abi::trace_log::{TraceEventKind, TraceRing};
 use os_sysd_bin::{SysdBootManifest, SysdRuntimeState};
 
 fn peer() -> AuthenticatedPeer {
@@ -156,43 +157,62 @@ fn session_launch_console_accepts_replace_focus_tab_and_rejects_invalid_mode() {
 }
 
 #[test]
-fn diag_log_source_trace_projects_live_trace_v2_ring_and_filters_by_ring() {
+fn diag_log_source_trace_projects_live_gos1_ring_and_filters_by_ring() {
     let mut state = Box::new(SysdRuntimeState::new());
     assert!(state.init_from_manifest(&SysdBootManifest::EMPTY).is_ok());
 
-    let m1 = TraceRecord::pack_meta(
+    let r1 = state.trace_ring.record(
         TraceRing::Ring1,
         TraceEventKind::ConsoleReplaceBegin,
         LogSeverity::Info,
+        TelemetryOriginId::SysGovernance as u8,
+        DiagSiteId::R1ConsoleReplaceBegin as u16,
         3,
+        16,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+        100,
     );
-    let (s1, words1) = state
-        .trace_ring
-        .record_raw_v2(m1, 16 << 16, 1, 0, 0, 0, 100);
-    let Some(decoded) = TraceRecord::unpack_v2_words(words1) else {
-        assert_eq!(0, 1, "TRACE_V2 roundtrip must decode");
-        return;
-    };
-    assert_eq!(decoded.seq, s1);
-    assert_eq!(decoded.kind(), TraceEventKind::ConsoleReplaceBegin);
+    assert_eq!(r1.event.seq, 1);
+    assert_eq!(r1.kind(), TraceEventKind::ConsoleReplaceBegin);
 
-    let m2 = TraceRecord::pack_meta(
+    let _ = state.trace_ring.record(
         TraceRing::Ring1,
         TraceEventKind::ConsoleReplaceDone,
         LogSeverity::Info,
+        TelemetryOriginId::SysGovernance as u8,
+        DiagSiteId::R1ConsoleReplaceDone as u16,
         3,
+        17,
+        0,
+        2,
+        12,
+        16,
+        r1.event.seq,
+        1,
+        110,
     );
-    let _ = state
-        .trace_ring
-        .record_raw_v2(m2, 17 << 16, 2, 12, 16, s1, 110);
 
-    let m3 = TraceRecord::pack_meta(
+    let _ = state.trace_ring.record(
         TraceRing::Ring2,
         TraceEventKind::HotkeyToggleMenu,
         LogSeverity::Info,
+        TelemetryOriginId::UiDesktop as u8,
+        DiagSiteId::R1HotkeyDispatch as u16,
         1,
+        2,
+        0,
+        1,
+        1,
+        0,
+        0,
+        2,
+        120,
     );
-    let _ = state.trace_ring.record_raw_v2(m3, 2 << 16, 1, 1, 0, 0, 120);
 
     let telem = KernelFastStatusSnapshot {
         active_procs: 3,

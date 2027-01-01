@@ -34,8 +34,9 @@ pub use codec::{
 };
 pub(crate) use codec::{codec_bytes, locale_messages};
 pub use display::{
-    anim_curve, appearance_abi, color_abi, compositor_abi, display_abi, display_geom,
-    display_scale, display_scale_spec, focus_lease, render_partition, stream_abi, surface_lease,
+    anim_curve, appearance_abi, color_abi, compositor_abi, cursor_config, cursor_plane,
+    display_abi, display_geom, display_scale, display_scale_spec, focus_lease, render_partition,
+    stream_abi, surface_lease, swapchain_abi,
 };
 pub(crate) use driver::driver_id;
 pub use driver::{
@@ -52,16 +53,17 @@ pub use ipc::{
 };
 pub(crate) use process::init_proc_abi;
 pub use process::{
-    addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, diag_site,
-    fast_status, firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant, proc_snapshot,
-    proc_snapshot_ext, procmgr_abi, pt_xray, rescue_diag, rescue_port, runtime_telemetry,
-    service_identity, session_mux, sys_config, sys_log, syscall_abi, system_settings, thread_abi,
-    topology, trace_log,
+    addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, clock_abi,
+    diag_site, durable_receipt, fast_status, firmware_abi, gos1, gos1_types, kernel_diag,
+    mem_monitor, op_dag, page_grant, proc_snapshot, proc_snapshot_ext, procmgr_abi, pt_xray,
+    rescue_diag, rescue_port, runtime_telemetry, service_identity, session_mux, sys_config,
+    sys_log, syscall_abi, system_settings, thread_abi, topology, trace_log, upgrade_fsm,
+    version_upgrade,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
-    bitset_pool, circuit_breaker, fixed_ring, lockfree, mpsc_ring, shared_epoch, shm_ring,
-    shm_slot, shm_spsc, slot_mask, state_machine,
+    bitset_pool, circuit_breaker, config_dag, fixed_ring, hsm, lockfree, mpsc_ring, shared_epoch,
+    shm_ring, shm_slot, shm_spsc, slot_mask, state_machine,
 };
 
 // ── Core ABI Type & Constant Re-exports ─────────────────────────────────────
@@ -133,6 +135,15 @@ pub use client_mailbox::{
     MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_TOGGLE_QUICK_MENU, MAILBOX_EVENT_WINDOW_RESIZED,
     MAILBOX_WIN_FLAG_BAR_VISIBLE, MAILBOX_WIN_FLAG_FOCUSED, MAILBOX_WIN_FLAG_WINDOWED,
 };
+pub use clock_abi::{
+    ABI_CLOCK_STATE_MAGIC, AuthoritativeClockSnapshot, AuthoritativeClockState,
+    CLOCK_DEFAULT_FALLBACK_TSC_KHZ, CLOCK_FLAG_ANOMALY_FLAGGED, CLOCK_FLAG_MONOTONIC_CALIBRATED,
+    CLOCK_FLAG_NET_CALIBRATED, CLOCK_FLAG_UTC_VALID, CLOCK_MAX_DRIFT_PPB, CLOCK_MAX_TZ_OFFSET_MINS,
+    CLOCK_MIN_TZ_OFFSET_MINS, CivilDateTime, ClockSourceKind, SNTP_IPV4_UDP_FRAME_BYTES,
+    SNTP_MINIMAL_PACKET_BYTES, SNTP_UDP_PORT, SntpMinimalPacket, SntpReplySample, SntpUdpEndpoint,
+    SntpUdpFrame, TimeSyncTransportPort, TimezoneConfig, civil_to_unix_secs, parse_tz_offset_mins,
+    unix_secs_to_civil,
+};
 pub use codec::crc32c::{
     Crc32cHasher, crc32c_abi, crc32c_const, crc32c_step_u32, crc32c_step_u64, crc32c_update,
     crc32c_update_const, is_all_zero, is_all_zero_fast, pack_u64_pair, ranges_overlap_u64,
@@ -168,24 +179,33 @@ pub use console_shm::{
     SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
 };
 pub use constants::*;
-pub use crypto::{Sha256, ct_eq, domain_hash, hex_nibble, is_entropy_healthy, sha256};
+pub use crypto::{
+    Sha256, ct_eq, domain_hash, hex_nibble, hmac_sha256, hmac_sha256_domain, is_entropy_healthy,
+    sha256, verify_hmac_sha256_domain,
+};
 pub use daemon_portal::{
-    ABI_DAEMON_PORTAL_MAGIC, DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING,
-    DAEMON_PORTAL_PAGE_PERMS, DAEMON_SERVICE_COMPD, DAEMON_SERVICE_DEVMGRD, DAEMON_SERVICE_FONTD,
-    DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED, DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN,
-    DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_RECORD_DRV_HEALTH, DEVMGRD_OP_SYNC_INVENTORY,
-    DaemonCallFrame, DaemonReplyFrame, FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8,
-    FONTD_OP_QUERY_DIGEST, LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL,
-    LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_OP_DAG, LOGD_OP_RECORD_TRACE_V2,
+    ABI_DAEMON_PORTAL_MAGIC, COMPD_OP_QUERY_DAMAGE_STATS, DAEMON_OP_ACTIVATE_GEN,
+    DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_PORTAL_PAGE_PERMS, DAEMON_SERVICE_COMPD,
+    DAEMON_SERVICE_DEVMGRD, DAEMON_SERVICE_FONTD, DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED,
+    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DEVMGR_ENTRY_WIRE_BYTES, DEVMGRD_OP_BIND_DEVICE,
+    DEVMGRD_OP_QUARANTINE_DEVICE, DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_QUERY_REGISTRY_TABLE,
+    DEVMGRD_OP_RECORD_DRV_HEALTH, DEVMGRD_OP_SYNC_INVENTORY, DIAG_SELFCHECK_SENTINEL_OBJ_ID,
+    DaemonCallFrame, DaemonReplyFrame, FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8,
+    FONTD_OP_BAKE_ICON_A8, FONTD_OP_EXPORT_SHARED_ATLAS, FONTD_OP_QUERY_DIGEST,
+    LOGD_FLAG_AUDIT_CRITICAL, LOGD_FLAG_CAP_EXPORT, LOGD_FLAG_CAP_READ, LOGD_FLAG_EMERGENCY_REVOKE,
+    LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER,
+    LOGD_OP_RECORD_GOS1, LOGD_OP_RECORD_OP_DAG, LOGD_OP_SET_DURABILITY_STATE,
+    STORAGED_FLAG_SYS_JOURNAL_INTERNAL, STORAGED_OP_RECEIPT_QUERY, STORAGED_OP_RECEIPT_UPSERT,
+    STORAGED_OP_UPGRADE_CTL, STORAGED_USER_OBJ_ID_MIN, decode_devmgr_entry_16,
+    encode_devmgr_entry_16, is_storaged_system_metadata_obj,
 };
 pub use device_abi::{
     BusEnumeratorPort, BusKind, DeviceAdmissionPort, DeviceDesc, DeviceLifecycleState,
     DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 pub use diag_site::{
-    DiagSiteId, FocusSwitchReason, MemLedgerWire, MenuSyncSource, PointerClickOutcome,
-    TelemetryOriginId, UiHitTargetKind, pack_pointer_click_code, pack_telem_aux_word,
-    unpack_pointer_click_code, unpack_telem_aux_word,
+    DiagSiteId, FocusSwitchReason, MenuSyncSource, PointerClickOutcome, TelemetryOriginId,
+    UiHitTargetKind, pack_pointer_click_code, unpack_pointer_click_code,
 };
 pub use display::focus_lease::FocusLeaseTable;
 pub use display::ui_contract::{
@@ -197,9 +217,10 @@ pub use display_abi::{
 };
 pub use display_scale::{
     AspectClass, CANVAS_RATIO_DEFAULT_PERMILLE, CANVAS_RATIO_MIN_PERMILLE, ConsoleCellMetrics,
-    DPR_X120_100, DPR_X120_125, DPR_X120_150, DPR_X120_200, DPR_X120_300, DesktopViewportLayout,
-    DisplayScaleMetrics, DisplayScaleSpec, WINDOW_HEIGHT_DEFAULT_PERMILLE,
-    WINDOW_RATIO_MIN_PERMILLE, WINDOW_WIDTH_DEFAULT_PERMILLE, safe_band_height_px, scale_px_120,
+    DPR_X120_100, DPR_X120_125, DPR_X120_150, DPR_X120_200, DPR_X120_300, DesktopBottomBarZones,
+    DesktopViewportLayout, DisplayScaleMetrics, DisplayScaleSpec, QUICK_MENU_ITEM_COUNT_SSOT,
+    WINDOW_HEIGHT_DEFAULT_PERMILLE, WINDOW_RATIO_MIN_PERMILLE, WINDOW_WIDTH_DEFAULT_PERMILLE,
+    safe_band_height_px, scale_px_120,
 };
 pub use dma_nvme::{DmaSgEntry, IommuMapDesc};
 pub use driver_grant::{
@@ -211,6 +232,13 @@ pub use driver_loop::{
     DriverLoopState, DriverTickBudget, DriverTickReport, PollBudget,
 };
 pub use driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
+pub use durable_receipt::{
+    DURABLE_RECEIPT_BYTES, DURABLE_RECEIPT_MAGIC, DurableEffectReceipt, DurableEffectReceiptLedger,
+    EFFECT_STATE_APPLIED, EFFECT_STATE_CANCELLED, EFFECT_STATE_COMMITTING, EFFECT_STATE_FAILED,
+    EFFECT_STATE_READY, EFFECT_STATE_UNKNOWN, LOGD_MAX_UNFLUSHED_AUDIT, LogdAuditBoundary,
+    RECEIPT_FLAG_FLUSHED, RECEIPT_FLAG_PERSISTED, RECEIPT_FLAG_RECONCILED, RECEIPT_VAULT_MAGIC,
+    ReceiptUpsertOutcome,
+};
 pub use error::KernelErrorCode;
 pub use fast_ipc::{FastIpcCapCall, FastIpcReply};
 pub use fast_status::{
@@ -223,13 +251,27 @@ pub use firmware_abi::{
     KernelFirmwareSnapshot,
 };
 pub use fixed_ring::FixedRing;
+pub use gos1::{
+    GOS1_ABI_VERSION, GOS1_FLAG_ALL, GOS1_FLAG_DECODE_DROP_SEEN, GOS1_FLAG_RING_OVERWRITTEN,
+    GOS1_FLAG_TRUSTED_TIME, GOS1_FLAG_TX_DROP_SEEN, GOS1_HEADER_BYTES, GOS1_MAGIC,
+    GOS1_MAX_FRAME_BYTES, GOS1_MAX_PAYLOAD_BYTES, GOS1_PLANE_AUDIT, GOS1_PLANE_DATA,
+    GOS1_PLANE_EXEC, GOS1_PLANE_MASK, GOS1_PLANE_RECEIPT, GOS1_TRAILER_BYTES, Gos1AuditReceipt,
+    Gos1BootEpoch, Gos1DataChannel, Gos1DataFlow, Gos1DecodeErr, Gos1ExecEvent, Gos1Frame,
+    Gos1Header, Gos1Kind, Gos1MemLedger, Gos1Payload, Gos1ScanStep, Gos1StageBatch,
+    Gos1StageSample, Gos1SysHealth, encode_gos1_frame, encode_gos1_words, scan_next_gos1,
+};
 pub use gpudrv_shm::{
     GPUDRV_CMD_RING_SLOTS, GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_QUARANTINED,
-    GPUDRV_STATE_READY, GPUDRV_STATE_TDR_RESET, GPUDRV_STATE_UNBOUND, GpuCommandDesc,
-    GpuEngineClass, VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
-    VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
-    VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
-    VIRTIO_GPU_RESP_OK_NODATA,
+    GPUDRV_STATE_READY, GPUDRV_STATE_TDR_RESET, GPUDRV_STATE_UNBOUND, GPUHW_OFF_SCANOUT_IOVA_ALT,
+    GpuCommandDesc, GpuEngineClass, VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+    VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+    VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SET_SCANOUT,
+    VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_RESP_OK_NODATA,
+};
+pub use hsm::{
+    DynamicHsm, HSM_FLAG_SHALLOW_HISTORY, HSM_FLAG_SUPERSTATE, HSM_FLAG_TERMINAL, HSM_MAX_DEPTH,
+    HSM_ROOT, HSM_RULE_ACTIVE, HSM_RULE_USE_HISTORY, HsmDomainId, HsmRule, HsmStateNode,
+    HsmStepOutcome, HsmTopology, HsmTransitionPlan,
 };
 pub use hw_inventory_snapshot::{
     HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,
@@ -361,6 +403,13 @@ pub use stream_abi::{
     STREAM_RING_DEFAULT_SLOTS, StreamBackpressureMode, StreamChunkHeader, StreamOriginBadge,
     StreamRenderHeartbeat,
 };
+pub use swapchain_abi::{
+    FONT_SHARED_ATLAS_BYTES, FONT_SHARED_ATLAS_MAGIC, FONT_SHARED_DESC_BYTES,
+    FONT_SHARED_GLYPH_COUNT, FONT_SHARED_HEADER_BYTES, FONT_SHARED_MASKS_OFF,
+    FONT_SHARED_MAX_MASK_BYTES, SWAPCHAIN_MAX_SINGLE_BUF_BYTES, SWAPCHAIN_MIN_RESERVE_PAGES,
+    ShadowAllocDecision, ShadowRebalanceAction, ShadowSwapchainPolicy, SharedGlyphAtlasHeader,
+    SharedGlyphSlotDesc,
+};
 pub use sys_config::{
     ABI_SYS_CONFIG_MAGIC, OSCFG_DEFAULT_AUTO_FOLD_LINES, OSCFG_DEFAULT_BAND_HEIGHT_PX,
     OSCFG_DEFAULT_COLD_ARCHIVE_BLOCKS, OSCFG_DEFAULT_MAX_RENDER_PAGES, OSCFG_DEFAULT_MAX_WINDOWS,
@@ -399,6 +448,10 @@ pub use units::{
     format_bytes_styled, format_duration_human, parse_byte_size, parse_duration_secs,
 };
 pub use upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
+pub use upgrade_fsm::{
+    AbSlotTrack, AbUpgradeFsm, BootCheckOutcome, UPGRADE_DEFAULT_BOOT_BUDGET,
+    UPGRADE_REVOKED_KEY_CAP, UPGRADE_VAULT_WIRE_BYTES, UpgradeKeyRing, UpgradeKeySlot,
+};
 pub use uri::{
     CanonicalUri, MAX_CANONICAL_URI_BYTES, bytes_eq, prefix_bytes_match, prefix_covers,
     rewrite_uri_for_binding, uri_matches_prefix,
@@ -408,4 +461,20 @@ pub use utf8::{
     copy_fixed_utf8, copy_utf8_at, floor_char_boundary, is_ascii_swar,
     is_forbidden_control_or_bidi_char, is_valid_utf8_bytes, sanitize_display_utf8, str_from_fixed,
     trim_nul_swar, try_copy_fixed_utf8, try_str_from_fixed,
+};
+pub use version_upgrade::{
+    AbTrackPhase, EFFECT_RECEIPT_VAULT_OBJ_ID, GATEOS_DEFAULT_TERMINAL_VERSION,
+    GATEOS_OS_MAX_TERMINAL_MAJOR, GATEOS_OS_MIN_TERMINAL_VERSION, GATEOS_OS_VERSION,
+    OS_CAP_AB_UPGRADE, OS_CAP_DAEMON_PORTAL, OS_CAP_DECOUPLED_TERMINAL, OS_CAP_DURABLE_RECEIPTS,
+    OS_CAP_GOS1_TELEMETRY, OS_CAP_SHADOW_SWAPCHAIN, OS_CAPS_ALL_M18, OS_VERSION_DESC_BYTES,
+    OS_VERSION_DESC_MAGIC, OsVersionDesc, PROTO_CAP_A11Y_TREE, PROTO_CAP_DECOUPLED_UPGRADE,
+    PROTO_CAP_SHARED_GLYPH_ATLAS, PROTO_CAP_STREAM_CHUNKS, PROTO_CAP_T2_APPROVAL_MODAL,
+    PROTO_CAP_ZERO_PTY_RPC, PROTO_CAPS_ALL_M18, SemVerPacked, SignedUpgradeManifest,
+    TERM_CAP_A11Y_TREE, TERM_CAP_DECOUPLED_UPGRADE, TERM_CAP_SHARED_GLYPH_ATLAS,
+    TERM_CAP_STREAM_CHUNKS, TERM_CAP_T2_APPROVAL_MODAL, TERM_CAP_ZERO_PTY, TERM_CAPS_ALL_M18,
+    TERMINAL_VERSION_DESC_BYTES, TERMINAL_VERSION_DESC_MAGIC, TerminalVersionDesc,
+    UPGRADE_HEALTH_BIT_DAEMONS, UPGRADE_HEALTH_BIT_KERNEL, UPGRADE_HEALTH_BIT_SELFCHECK,
+    UPGRADE_MANIFEST_BYTES, UPGRADE_MANIFEST_MAGIC, UPGRADE_REQUIRED_HEALTH_MASK,
+    UPGRADE_SIG_DOMAIN, UPGRADE_STATE_VAULT_OBJ_ID, UPGRADE_VAULT_MAGIC, UpgradeCtlSubOp,
+    UpgradeTargetKind, VersionCompatReason, VersionCompatVerdict, negotiate_os_terminal_compat,
 };

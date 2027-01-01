@@ -2,6 +2,7 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 
 use os_abi::constants::{IDL_MAX_TABLE_COLS, IDL_MAX_TABLE_ROWS};
+use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 pub use os_abi::pipe_stage_abi::{MAX_SELECT_COLS, PipeStageSpec};
 use os_abi::pipeline_abi::PipeCmpOp;
@@ -57,14 +58,25 @@ pub(crate) fn cell_matches(
     cmp: PipeCmpOp,
     val_bytes: &[u8],
     val_u64: Option<u64>,
-) -> bool {
-    if let (Some(lhs), Some(rhs)) = (cell_numeric(cell), val_u64) {
-        return matches_ord(lhs.cmp(&rhs), cmp);
+) -> Result<bool, KernelErrorCode> {
+    if let Some(lhs) = cell_numeric(cell) {
+        let Some(rhs) = val_u64 else {
+            return Err(KernelErrorCode::InvalidField);
+        };
+        return Ok(matches_ord(lhs.cmp(&rhs), cmp));
     }
     let Some(txt) = cell.as_text_bytes() else {
-        return false;
+        return Err(KernelErrorCode::InvalidField);
     };
-    match cmp {
+    if val_u64.is_some()
+        && matches!(
+            cmp,
+            PipeCmpOp::Lt | PipeCmpOp::Le | PipeCmpOp::Gt | PipeCmpOp::Ge
+        )
+    {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    Ok(match cmp {
         PipeCmpOp::Eq => txt.eq_ignore_ascii_case(val_bytes),
         PipeCmpOp::Ne => !txt.eq_ignore_ascii_case(val_bytes),
         PipeCmpOp::Prefix => {
@@ -72,7 +84,7 @@ pub(crate) fn cell_matches(
         }
         PipeCmpOp::Contains => contains_ascii_ci(txt, val_bytes),
         _ => matches_ord(txt.cmp(val_bytes), cmp),
-    }
+    })
 }
 
 #[cfg_attr(target_os = "none", inline(never))]

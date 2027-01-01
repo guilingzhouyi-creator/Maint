@@ -258,6 +258,22 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         best.map(|(slot_idx, _)| slot_idx)
     }
 
+    /// Resolve the active runnable `UiDesktop` slot dynamically (never hardcoded to `SLOT_CONSOLE`).
+    #[must_use]
+    #[inline(never)]
+    pub fn resolve_desktop_slot(&self) -> Option<usize> {
+        let mut slot_idx = 1usize;
+        while slot_idx < SLOTS {
+            if self.cold[slot_idx].unit_id == CanonicalUnitId::UiDesktop as u8
+                && self.is_workload_runnable(slot_idx)
+            {
+                return Some(slot_idx);
+            }
+            slot_idx += 1;
+        }
+        None
+    }
+
     /// Resolve which runnable user/service workload slot `UserWaitNotify(hint_slot)` resumes.
     /// Returns `None` when zero eligible slots exist (never silently falls back to dead `SLOT_CONSOLE`).
     #[must_use]
@@ -403,7 +419,9 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                     | (u64::from(parent_pid) << 32)
                     | (u64::from(cold.unit_id) << 48)
                     | (u64::from(cold.health_flags) << 56);
-                let (chunks, _) = cold.name.as_chunks::<8>();
+                let mut name24 = [0u8; 24];
+                name24[..22].copy_from_slice(&cold.name);
+                let (chunks, _) = name24.as_chunks::<8>();
                 w = [
                     u64::from(hot.pid)
                         | (u64::from(hot.asid) << 16)

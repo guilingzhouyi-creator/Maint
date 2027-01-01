@@ -61,13 +61,20 @@ where
         total_allocs += allocs;
     }
     samples.sort_by(f64::total_cmp);
+    let p50 = samples[3];
+    let mut devs = [0.0f64; 7];
+    for i in 0..7 {
+        devs[i] = (samples[i] - p50).abs();
+    }
+    devs.sort_by(f64::total_cmp);
     MetricSample {
         name,
-        p50_ns: samples[3],
+        p50_ns: p50,
         p95_ns: samples[5],
         p99_ns: samples[6],
+        mad_ns: devs[3],
         cycles_per_op: 0.0,
-        iqr_ratio: (samples[5] - samples[1]) / samples[3].max(0.01),
+        iqr_ratio: (samples[5] - samples[1]) / p50.max(0.01),
         ok_count: total_ok,
         err_count: total_err,
         alloc_calls: total_allocs,

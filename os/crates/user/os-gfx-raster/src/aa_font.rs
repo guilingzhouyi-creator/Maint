@@ -6,8 +6,22 @@
 //! corner beveling so angled strokes (`/`, `\`, `A`, `V`, `W`, `X`, `>`, `0`, `8`) render
 //! smoothly without staircase artifacts while vertical/horizontal stems remain razor-sharp.
 
+use crate::glyph_font::ascii_glyph_8x16_ref;
 use crate::linear_color::{blend_swar_lin12_q8, rgb_to_swar_lin12, swar_lin12_to_rgb_biased};
 use crate::scaled_raster::BG_TRANSPARENT;
+
+/// First printable ASCII codepoint baked in [`PrebakedAsciiA8Atlas`].
+pub const ASCII_ATLAS_FIRST: u16 = 0x20;
+/// Number of printable ASCII glyphs (`0x20..=0x7F`) baked in [`PrebakedAsciiA8Atlas`].
+pub const ASCII_ATLAS_COUNT: usize = 96;
+/// Maximum cell width supported by [`PrebakedAsciiA8Atlas`] (`16` = 4K 2x cell).
+pub const ASCII_ATLAS_MAX_CELL_W: usize = 16;
+/// Maximum cell height supported by [`PrebakedAsciiA8Atlas`] (`32` = 4K 2x cell).
+pub const ASCII_ATLAS_MAX_CELL_H: usize = 32;
+/// Maximum byte stride per glyph inside [`PrebakedAsciiA8Atlas`] (`16 * 32 = 512 B`).
+pub const ASCII_ATLAS_GLYPH_STRIDE_MAX: usize = ASCII_ATLAS_MAX_CELL_W * ASCII_ATLAS_MAX_CELL_H;
+/// Total `.bss` capacity of [`PrebakedAsciiA8Atlas`] (`96 * 512 = 49,152 B` = 48 KiB; `27.0 KiB` active at 12x24).
+pub const ASCII_ATLAS_POOL_BYTES: usize = ASCII_ATLAS_COUNT * ASCII_ATLAS_GLYPH_STRIDE_MAX;
 
 /// Read bit `(sx, sy)` from an 8x16 MSB-first glyph bitmap (out-of-bounds returns `false`).
 #[inline(always)]
@@ -118,6 +132,235 @@ pub fn rasterize_glyph_a8_mask(
     total
 }
 
+/// Precomputed 17-entry 12-bit linear-light sRGB blend ramp for 4x4 coverage steps `0..=16` (`68 B`).
+/// Built once per `(fg, bg)` color run so inner glyph rasterization does 0 divisions & 0 gamma math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinearAaRamp17(pub [u32; 17]);
+
+impl LinearAaRamp17 {
+    pub const ZERO: Self = Self([0; 17]);
+
+    #[cfg_attr(not(target_os = "none"), inline)]
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub const fn build(bg: u32, fg: u32) -> Self {
+        let mut out = [bg; 17];
+        out[16] = fg;
+        let bg_lin = rgb_to_swar_lin12(bg);
+        let fg_lin = rgb_to_swar_lin12(fg);
+        let mut h = 1usize;
+        while h < 16 {
+            let alpha = ((h as u32 * 255 + 8) >> 4) as u8;
+            out[h] = swar_lin12_to_rgb_biased(blend_swar_lin12_q8(bg_lin, fg_lin, alpha), 8);
+            h += 1;
+        }
+        Self(out)
+    }
+}
+
+/// Zero-heap, zero-`.data` L1/L2-resident pre-baked smooth A8 ASCII glyph atlas (`0x20..=0x7F`).
+/// Bakes all 96 ASCII glyphs ONCE per `(cell_w, cell_h)` with hoisted coordinate tables (`144` divs
+/// total at `12x24` instead of `25.8M` divs/frame) so per-pixel rendering is a single A8 + ramp load.
+#[repr(C)]
+pub struct PrebakedAsciiA8Atlas {
+    cell_w: u16,
+    cell_h: u16,
+    glyph_stride: u16,
+    valid: bool,
+    masks: [u8; ASCII_ATLAS_POOL_BYTES],
+}
+
+impl PrebakedAsciiA8Atlas {
+    // ALLOW_REASON: const ZERO initializer is placed directly into static `.bss` (`SHT_NOBITS`, zero stack copy).
+    #[allow(clippy::large_stack_arrays)]
+    pub const ZERO: Self = Self {
+        cell_w: 0,
+        cell_h: 0,
+        glyph_stride: 0,
+        valid: false,
+        masks: [0; ASCII_ATLAS_POOL_BYTES],
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn cell_dims(&self) -> (usize, usize) {
+        (self.cell_w as usize, self.cell_h as usize)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_ready_for(&self, cell_w: usize, cell_h: usize) -> bool {
+        self.valid && self.cell_w as usize == cell_w && self.cell_h as usize == cell_h
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_bytes(&self) -> usize {
+        if self.valid {
+            ASCII_ATLAS_COUNT * (self.glyph_stride as usize)
+        } else {
+            0
+        }
+    }
+
+    /// Ensure all 96 printable ASCII glyphs are baked for `(cell_w, cell_h)`. Returns `true` when ready.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn ensure_baked(&mut self, cell_w: usize, cell_h: usize) -> bool {
+        if cell_w == 0
+            || cell_h == 0
+            || cell_w > ASCII_ATLAS_MAX_CELL_W
+            || cell_h > ASCII_ATLAS_MAX_CELL_H
+        {
+            return false;
+        }
+        if self.is_ready_for(cell_w, cell_h) {
+            return true;
+        }
+        const SUB: [usize; 4] = [1, 3, 5, 7];
+        let mut ux_tbl = [[0i32; 4]; ASCII_ATLAS_MAX_CELL_W];
+        let mut uy_tbl = [[0i32; 4]; ASCII_ATLAS_MAX_CELL_H];
+        let cw8 = cell_w * 8;
+        let ch8 = cell_h * 8;
+        let mut dx = 0usize;
+        while dx < cell_w {
+            let mut si = 0usize;
+            while si < 4 {
+                ux_tbl[dx][si] = (((dx * 8 + SUB[si]) * (8 * 256)) / cw8) as i32;
+                si += 1;
+            }
+            dx += 1;
+        }
+        let mut dy = 0usize;
+        while dy < cell_h {
+            let mut si = 0usize;
+            while si < 4 {
+                uy_tbl[dy][si] = (((dy * 8 + SUB[si]) * (16 * 256)) / ch8) as i32;
+                si += 1;
+            }
+            dy += 1;
+        }
+        let stride = cell_w * cell_h;
+        let mut gi = 0usize;
+        while gi < ASCII_ATLAS_COUNT {
+            let bits = ascii_glyph_8x16_ref((ASCII_ATLAS_FIRST as usize + gi) as u8);
+            let base = gi * stride;
+            let mut y = 0usize;
+            while y < cell_h {
+                let row_off = base + y * cell_w;
+                let uy_row = &uy_tbl[y];
+                let mut x = 0usize;
+                while x < cell_w {
+                    let ux_col = &ux_tbl[x];
+                    let mut hits = 0u32;
+                    let mut sy_i = 0usize;
+                    while sy_i < 4 {
+                        let uy = uy_row[sy_i];
+                        let mut sx_i = 0usize;
+                        while sx_i < 4 {
+                            if sample_glyph_subpixel(bits, ux_col[sx_i], uy) {
+                                hits += 1;
+                            }
+                            sx_i += 1;
+                        }
+                        sy_i += 1;
+                    }
+                    self.masks[row_off + x] = if hits == 0 {
+                        0
+                    } else if hits >= 16 {
+                        255
+                    } else {
+                        ((hits * 255 + 8) >> 4) as u8
+                    };
+                    x += 1;
+                }
+                y += 1;
+            }
+            gi += 1;
+        }
+        self.cell_w = cell_w as u16;
+        self.cell_h = cell_h as u16;
+        self.glyph_stride = stride as u16;
+        self.valid = true;
+        true
+    }
+
+    /// O(1) slice lookup of the pre-baked `cell_w x cell_h` A8 mask for printable ASCII `cp`.
+    #[inline]
+    #[must_use]
+    pub fn glyph_mask(&self, cp: u16) -> Option<&[u8]> {
+        if !self.valid || cp < ASCII_ATLAS_FIRST {
+            return None;
+        }
+        let idx = usize::from(cp - ASCII_ATLAS_FIRST);
+        if idx >= ASCII_ATLAS_COUNT {
+            return None;
+        }
+        let stride = usize::from(self.glyph_stride);
+        let start = idx * stride;
+        self.masks.get(start..start + stride)
+    }
+}
+
+/// Zero-division band blit of a pre-baked `cell_w x cell_h` A8 glyph mask using a hoisted
+/// [`LinearAaRamp17`] (opaque background: 1 table load/pixel; transparent: straight-alpha SWAR).
+#[cfg_attr(target_os = "none", inline(never))]
+// ALLOW_REASON: bare-metal pre-baked A8 glyph blit accepts flat scalar coordinates without heap structs.
+#[allow(clippy::too_many_arguments)]
+pub fn raster_glyph_a8_slice_band(
+    pixels: &mut [u32],
+    stride: usize,
+    px: usize,
+    rel_y: usize,
+    y_start: usize,
+    y_end: usize,
+    cell_w: usize,
+    mask: &[u8],
+    bg: u32,
+    fg: u32,
+    ramp: &LinearAaRamp17,
+) -> u64 {
+    let transparent = bg == BG_TRANSPARENT;
+    let fg_lin = if transparent {
+        rgb_to_swar_lin12(fg)
+    } else {
+        0
+    };
+    let mut drawn = 0u64;
+    let mut r = y_start;
+    while r < y_end {
+        let m_off = r * cell_w;
+        let off = (rel_y + (r - y_start)) * stride + px;
+        if let (Some(dst), Some(m_row)) = (
+            pixels.get_mut(off..off + cell_w),
+            mask.get(m_off..m_off + cell_w),
+        ) {
+            if transparent {
+                let mut dx = 0usize;
+                while dx < cell_w {
+                    let a = m_row[dx];
+                    if a == 255 {
+                        dst[dx] = fg;
+                    } else if a != 0 {
+                        let dl = rgb_to_swar_lin12(dst[dx]);
+                        dst[dx] = swar_lin12_to_rgb_biased(blend_swar_lin12_q8(dl, fg_lin, a), 8);
+                    }
+                    dx += 1;
+                }
+            } else {
+                let mut dx = 0usize;
+                while dx < cell_w {
+                    let a = m_row[dx];
+                    dst[dx] = ramp.0[(usize::from(a) + 8) >> 4];
+                    dx += 1;
+                }
+            }
+            drawn += cell_w as u64;
+        }
+        r += 1;
+    }
+    drawn
+}
+
 /// Rasterize one smooth A8 anti-aliased glyph band `[y_start..y_end)` of size `cell_w x cell_h`
 /// blended in 12-bit linear light (`0` heap, `0` FPU, pixel-format agnostic BGRX/RGBX).
 #[cfg_attr(target_os = "none", inline(never))]
@@ -137,11 +380,15 @@ pub fn raster_glyph_aa_band(
     fg: u32,
 ) -> u64 {
     let transparent = bg == BG_TRANSPARENT;
-    let fg_lin = rgb_to_swar_lin12(fg);
-    let bg_lin = if transparent {
-        0
+    let ramp = if transparent {
+        LinearAaRamp17::ZERO
     } else {
-        rgb_to_swar_lin12(bg)
+        LinearAaRamp17::build(bg, fg)
+    };
+    let fg_lin = if transparent {
+        rgb_to_swar_lin12(fg)
+    } else {
+        0
     };
     let mut drawn = 0u64;
     let mut r = y_start;
@@ -151,19 +398,16 @@ pub fn raster_glyph_aa_band(
             let mut dx = 0usize;
             while dx < cell_w {
                 let alpha = sample_glyph_a8(bits, cell_w, cell_h, dx, r);
-                if alpha == 0 {
-                    if !transparent {
-                        dst[dx] = bg;
+                if transparent {
+                    if alpha == 255 {
+                        dst[dx] = fg;
+                    } else if alpha != 0 {
+                        let dl = rgb_to_swar_lin12(dst[dx]);
+                        dst[dx] =
+                            swar_lin12_to_rgb_biased(blend_swar_lin12_q8(dl, fg_lin, alpha), 8);
                     }
-                } else if alpha == 255 {
-                    dst[dx] = fg;
                 } else {
-                    let dl = if transparent {
-                        rgb_to_swar_lin12(dst[dx])
-                    } else {
-                        bg_lin
-                    };
-                    dst[dx] = swar_lin12_to_rgb_biased(blend_swar_lin12_q8(dl, fg_lin, alpha), 8);
+                    dst[dx] = ramp.0[(usize::from(alpha) + 8) >> 4];
                 }
                 dx += 1;
             }

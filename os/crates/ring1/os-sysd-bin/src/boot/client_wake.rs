@@ -18,6 +18,29 @@ use os_user_rt::Ring1PortalView;
 use crate::SysdRuntimeState;
 use crate::storage::trace_sink::{trace_meta, trace_origin_site, trace_pid_code, trace_u64_pair};
 
+#[cold]
+#[inline(never)]
+fn fail_client_reply(
+    target: &mut Ring1PortalView,
+    req: &os_abi::console_shm::ConsoleIpcRequest,
+    fresh: DataFreshness,
+    ep: u32,
+    err: os_abi::error::KernelErrorCode,
+    label: &str,
+) {
+    target.with_regions(|r| {
+        let _ = crate::dispatch::reply_fmt::fail_reply(
+            r.ipc_reply,
+            r.typed_table,
+            req,
+            fresh,
+            ep,
+            err,
+            label,
+        );
+    });
+}
+
 impl SysdRuntimeState {
     /// Dispatch an incoming `SYSD_WAKE_IDL_REQUEST` strictly from the caller's own isolated portal.
     // ALLOW_REASON: bare-metal wake handler borrows primary portal and loop state directly.
@@ -56,17 +79,26 @@ impl SysdRuntimeState {
                 req.schema_fingerprint,
                 req.wire_args.get(..wire_len).unwrap_or(&[]),
             );
-        if !is_cancel
-            && !is_preview
-            && (is_t2 || rw_modal)
-            && crate::dispatch::reply_fmt::validate_operation_ir_ref(
+        if !is_cancel && !is_preview && (is_t2 || rw_modal) {
+            if let Err(err) = crate::dispatch::reply_fmt::validate_operation_ir_ref(
                 &self.registry,
                 &req,
                 peer,
                 true,
-            )
-            .is_ok()
-        {
+            ) {
+                let ep = self.render_epoch;
+                let fresh =
+                    DataFreshness::from_u8(status.freshness).unwrap_or(DataFreshness::Unavailable);
+                fail_client_reply(
+                    dyn_view.as_mut().unwrap_or(primary_portal),
+                    &req,
+                    fresh,
+                    ep,
+                    err,
+                    "invalid IR",
+                );
+                return;
+            }
             self.emit_ui_action_trace(caller_slot, peer.caller_pid, &req, 0);
             if !self.begin_t2_approval_modal(
                 primary_portal,
@@ -79,18 +111,14 @@ impl SysdRuntimeState {
                 status.policy_epoch.max(1),
             ) {
                 let ep = self.render_epoch;
-                let target = dyn_view.as_mut().unwrap_or(primary_portal);
-                target.with_regions(|r| {
-                    let _ = crate::dispatch::reply_fmt::fail_reply(
-                        r.ipc_reply,
-                        r.typed_table,
-                        &req,
-                        DataFreshness::Live,
-                        ep,
-                        os_abi::error::KernelErrorCode::Busy,
-                        "T2 modal busy",
-                    );
-                });
+                fail_client_reply(
+                    dyn_view.as_mut().unwrap_or(primary_portal),
+                    &req,
+                    DataFreshness::Live,
+                    ep,
+                    os_abi::error::KernelErrorCode::Busy,
+                    "T2 modal busy",
+                );
             }
             return;
         }
@@ -102,21 +130,15 @@ impl SysdRuntimeState {
         let inject_rr = false;
         #[cfg(not(feature = "dev-mode"))]
         let _ = (selfcheck_mode, selfcheck_watchdog_injected);
-        let next_ep = if inject_rr {
+        if inject_rr {
             #[cfg(feature = "dev-mode")]
             {
                 *selfcheck_watchdog_injected = true;
             }
-            self.bump_render_epoch()
-        } else {
-            0
-        };
-        primary_portal.with_regions(|r| {
-            if inject_rr {
-                r.heartbeat.request_rerender_epoch(next_ep);
-            }
-            self.refresh_domain_a_snapshots(&r);
-        });
+            let next_ep = self.bump_render_epoch();
+            primary_portal.with_regions(|r| r.heartbeat.request_rerender_epoch(next_ep));
+        }
+        self.refresh_domain_a_from_portal(primary_portal);
         let target = dyn_view.as_mut().unwrap_or(primary_portal);
         let reply_status = target.with_regions(|r| {
             let _ = self.dispatch_request_ref(
@@ -146,19 +168,82 @@ impl SysdRuntimeState {
             self.emit_ui_action_trace(caller_slot, peer.caller_pid, &req, reply_status);
         }
 
-        // Drain deferred block I/O, propagate flush errors, persist settings, and publish notices.
+        // Drain deferred clock control, cursor sync/persist, block I/O, settings, and notices.
+        if core::mem::take(&mut self.pending_clock_ctl_active) {
+            let commit = self.pending_clock_ctl;
+            self.apply_clock_commit_to_ring0(primary_portal, commit);
+        }
+        if core::mem::take(&mut self.pending_cursor_sync) {
+            self.sync_cursor_runtime_to_ring0(primary_portal, hdr);
+            let c = self.cursor_cfg;
+            let _ = self.emit_trace_with_site(
+                trace_meta(
+                    TraceEventKind::CursorPolicySync,
+                    LogSeverity::Info,
+                    c.provenance,
+                ),
+                trace_pid_code(peer.caller_pid, c.size_pct),
+                trace_u64_pair(
+                    u32::from(c.config_epoch),
+                    u32::from(c.component_mask) | (u32::from(c.conflict_count) << 16),
+                ),
+                u64::from(c.idle_hide_ms),
+                trace_origin_site(
+                    TelemetryOriginId::SysGovernance,
+                    DiagSiteId::R1CursorPolicySync,
+                ),
+            );
+            if c.conflict_count > 0 {
+                let _ = self.emit_trace_with_site(
+                    trace_meta(
+                        TraceEventKind::ConfigDagConflict,
+                        LogSeverity::Warn,
+                        c.active_layers,
+                    ),
+                    trace_pid_code(peer.caller_pid, c.conflict_count),
+                    u64::from(self.cursor_lib.last_report.conflict_field_mask),
+                    u64::from(c.config_epoch),
+                    trace_origin_site(
+                        TelemetryOriginId::SysGovernance,
+                        DiagSiteId::R1ConfigDagConflict,
+                    ),
+                );
+            }
+        }
+        if core::mem::take(&mut self.pending_cursor_persist) {
+            let mut cbuf = [0u8; 320];
+            let cn = if let Some(user_layer) = self
+                .cursor_lib
+                .find_layer(os_svc_compositor::CURSOR_LAYER_ID_USER)
+            {
+                os_svc_compositor::encode_cursor_patch_text(user_layer, &mut cbuf)
+            } else {
+                os_abi::ascii_fmt::copy_ascii_at(&mut cbuf, 0, "# reset\n")
+            };
+            if cn > 0 {
+                let _ = self.storaged_persist_object(
+                    os_abi::cursor_config::CURSOR_CONFIG_USER_OBJ_ID,
+                    &cbuf[..cn],
+                );
+            }
+        }
         self.drain_runtime_blk_op();
         let flush_err = if core::mem::take(&mut self.storage.pending_flush_failed) {
             let e = self.storage.last_flush_err;
-            let _ = self.record_audit_critical_to_logd(
-                LogSeverity::Error,
-                DOMAIN_STORAGE,
-                e,
-                os_abi::constants::OP_STORAGE_UNMOUNT,
-                u64::from(peer.caller_pid),
-                u64::from(e),
-                now_tick,
-            );
+            if self
+                .record_audit_critical_to_logd(
+                    LogSeverity::Error,
+                    DOMAIN_STORAGE,
+                    e,
+                    os_abi::constants::OP_STORAGE_UNMOUNT,
+                    u64::from(peer.caller_pid),
+                    u64::from(e),
+                    now_tick,
+                )
+                .is_err()
+            {
+                self.audit_critical_failures = self.audit_critical_failures.saturating_add(1);
+            }
             e
         } else {
             0

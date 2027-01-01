@@ -67,6 +67,15 @@ pub const GPUDRV_HW_FLAG_HW_CURSOR: u32 = 1 << 1;
 
 /// Per-command flag inside `GpuCommandDesc::flags` requesting double-buffered ping-pong `SET_SCANOUT`.
 pub const GPUDRV_CMD_FLAG_FULL_FLIP: u8 = 1 << 0;
+/// Per-command flag on `UPDATE_CURSOR` requesting hardware cursor plane hide (`resource_id = 0`, Tier 7 modal).
+pub const GPUDRV_CMD_FLAG_HIDE_CURSOR: u8 = 1 << 1;
+/// Per-command flag requesting `TRANSFER_TO_HOST_2D` only without an immediate `RESOURCE_FLUSH`
+/// (used when submitting 2..=4 disjoint dirty rects followed by one merged flush).
+pub const GPUDRV_CMD_FLAG_NO_FLUSH: u8 = 1 << 2;
+/// Per-command flag requesting `RESOURCE_FLUSH` only (after preceding `NO_FLUSH` transfers).
+pub const GPUDRV_CMD_FLAG_FLUSH_ONLY: u8 = 1 << 3;
+/// Per-command flag on `UPDATE_CURSOR` requesting `64x64` cursor tile rebake from `GPUPORTAL_OFF_CURSOR_SPEC`.
+pub const GPUDRV_CMD_FLAG_REBAKE_CURSOR: u8 = 1 << 4;
 
 /// Portal header field byte offsets inside the 4 KiB `GpuDrvPortal` page.
 pub const GPUPORTAL_OFF_MAGIC: usize = 0;
@@ -100,7 +109,22 @@ pub const GPUHW_OFF_SCANOUT_H: usize = 74;
 pub const GPUHW_OFF_SCANOUT_STRIDE_PX: usize = 76;
 pub const GPUHW_OFF_PIXEL_FMT: usize = 78;
 pub const GPUHW_OFF_FLAGS: usize = 80;
+/// Optional secondary WB-RAM scanout IOVA for true dual-IOVA ping-pong (`0` when single-buffered).
+pub const GPUHW_OFF_SCANOUT_IOVA_ALT: usize = 88;
 pub const GPUHW_GRANT_BYTES: usize = 96;
+
+/// Live cursor appearance parameters mirrored from Ring 0 into `GpuDrvPortal` (`2208..2240`, 32 B).
+pub const GPUPORTAL_OFF_CURSOR_SPEC: usize = 2208;
+pub const GPUCUR_OFF_EPOCH: usize = 0;
+pub const GPUCUR_OFF_SIZE_PCT: usize = 4;
+pub const GPUCUR_OFF_COMP_MASK: usize = 6;
+pub const GPUCUR_OFF_SHAPE: usize = 8;
+pub const GPUCUR_OFF_SHADOW_ALPHA: usize = 9;
+pub const GPUCUR_OFF_OPACITY: usize = 10;
+pub const GPUCUR_OFF_HOT_XY: usize = 11;
+pub const GPUCUR_OFF_FILL_BGRX: usize = 12;
+pub const GPUCUR_OFF_OUTLINE_BGRX: usize = 16;
+pub const GPUCUR_OFF_ACCENT_BGRX: usize = 20;
 
 /// 64-byte cache-line-aligned GPU submission command entry (`32 slots = 2,048 B`).
 #[repr(C, align(64))]

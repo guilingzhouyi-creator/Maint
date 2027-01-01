@@ -44,6 +44,10 @@ impl CpuFeatures {
     pub const TSC_DEADLINE: u64 = 1 << 28;
     pub const PAT: u64 = 1 << 29;
     pub const UMIP: u64 = 1 << 30;
+    /// Hardware AVX + XCR0.AVX (`CPUID.01H:ECX[28]` & `CPUID.0DH:0.EAX[2]`), independent of pre-boot `CR4.OSXSAVE`.
+    pub const AVX: u64 = 1 << 31;
+    /// Hardware AVX2 silicon support (`CPUID.07H:EBX[5]`), independent of pre-boot `CR4.OSXSAVE`.
+    pub const HW_AVX2: u64 = 1 << 32;
 
     /// Construct from raw capability bits (deterministic helper for tests / bare-metal handoff).
     #[must_use]
@@ -89,6 +93,7 @@ impl CpuFeatures {
 
     #[cold]
     fn detect_uncached() -> Self {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         const ALL_BITS: [(u8, u8); 30] = [
             // ((leaf_tag << 5) | bit_shift, dst_bit)
             (1, 12),
@@ -139,7 +144,9 @@ impl CpuFeatures {
                 let (ab, cd) = Self::cpuid_leaf(7, 0);
                 (regs[3], regs[4], regs[5]) = ((ab >> 32) as u32, cd as u32, (cd >> 32) as u32);
             }
+            let mut xcr0_supported = 0u32;
             if max_leaf >= 0x0D && (regs[0] & (1 << 26)) != 0 {
+                xcr0_supported = Self::cpuid_leaf(0x0D, 0).0 as u32;
                 regs[6] = Self::cpuid_leaf(0x0D, 1).0 as u32;
             }
             if (Self::cpuid_leaf(0x8000_0000, 0).0 as u32) >= 0x8000_0007 {
@@ -151,7 +158,15 @@ impl CpuFeatures {
                     bits |= 1u64 << dst;
                 }
             }
-            if osxsave && (regs[3] & (1 << 5)) != 0 {
+            let hw_avx = (regs[0] & (1 << 28)) != 0 && (xcr0_supported & 0b111) == 0b111;
+            let hw_avx2 = (regs[3] & (1 << 5)) != 0;
+            if hw_avx {
+                bits |= Self::AVX;
+            }
+            if hw_avx2 {
+                bits |= Self::HW_AVX2;
+            }
+            if osxsave && hw_avx && hw_avx2 {
                 bits |= Self::AVX2;
             }
             Self(bits)
@@ -196,6 +211,12 @@ impl CpuFeatures {
     #[must_use]
     pub const fn has_shani(self) -> bool {
         (self.0 & Self::SHANI) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_xsave(self) -> bool {
+        (self.0 & Self::XSAVE) != 0
     }
 
     #[inline(always)]
@@ -340,5 +361,17 @@ impl CpuFeatures {
     #[must_use]
     pub const fn has_umip(self) -> bool {
         (self.0 & Self::UMIP) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_avx(self) -> bool {
+        (self.0 & Self::AVX) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_hw_avx2(self) -> bool {
+        (self.0 & Self::HW_AVX2) != 0
     }
 }

@@ -258,7 +258,130 @@ fn uefi_memmap_template_and_bootmode_cfg_fail_closed() {
     );
     // Substring / unknown / conflicting tokens MUST converge to dev_mode = false.
     assert_eq!(parse_bootmode_cfg_strict(b"DESKTOP DEV PROD"), (2, 0, 0));
+
+    // 4. M14 strict KV BOOTMODE.CFG syntax + fail-closed rejection on invalid/duplicate keys.
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"mode=DESKTOP res=1920x1080 profile=DEV\n"),
+        (2 | 0x80, 1920, 1080)
+    );
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"mode=INTERACTIVE profile=PROD\n"),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"mode=DESKTOP profile=DEV unknown=1"),
+        (2, 0, 0)
+    );
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"mode=DESKTOP res=bad"),
+        (0, 0, 0)
+    );
+    // Reject duplicate keys, invalid profile values, and mixed KV+positional syntax fail-closed.
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"mode=DESKTOP mode=SELFCHECK"),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"mode=DESKTOP profile=DEV profile=DEV"),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        parse_bootmode_cfg_strict(b"mode=DESKTOP profile=BAD"),
+        (0, 0, 0)
+    );
+    assert_eq!(parse_bootmode_cfg_strict(b"mode=DESKTOP DEV"), (0, 0, 0));
+    assert_eq!(parse_bootmode_cfg_strict(b"DESKTOP profile=DEV"), (0, 0, 0));
     assert_eq!(parse_bootmode_cfg_strict(b"DESKTOP NOTPROD"), (2, 0, 0));
     assert_eq!(parse_bootmode_cfg_strict(b"DESKTOP DEVISH"), (2, 0, 0));
     assert_eq!(parse_bootmode_cfg_strict(b"UNKNOWN DEV"), (0, 0, 0));
+}
+
+#[test]
+fn m14_ab_boot_health_commit_rollback_anti_downgrade_and_entropy_seed() {
+    use os_boot_uefi::{BootSlotId, BootSlotMeta, BootSlotTable};
+
+    let d = [0xA5u8; 32];
+    let slot_a = BootSlotMeta {
+        slot: BootSlotId::SlotA,
+        security_version: 3,
+        kernel_sha256: d,
+        expected_sha256: d,
+        verified_signature: true,
+        boot_attempts_left: 2,
+        marked_good: false,
+    };
+    let slot_b = BootSlotMeta {
+        slot: BootSlotId::SlotB,
+        security_version: 3,
+        kernel_sha256: d,
+        expected_sha256: d,
+        verified_signature: true,
+        boot_attempts_left: 3,
+        marked_good: true,
+    };
+    let rescue = BootSlotMeta {
+        slot: BootSlotId::Rescue,
+        security_version: 3,
+        kernel_sha256: d,
+        expected_sha256: d,
+        verified_signature: true,
+        boot_attempts_left: 1,
+        marked_good: true,
+    };
+    let mut table = BootSlotTable::new(BootSlotId::SlotA, slot_a, slot_b, rescue, 2);
+
+    // Unconfirmed SlotA consumes trial attempts on boot; after 2 failures falls back to SlotB.
+    assert_eq!(
+        table.begin_boot_attempt().map(|s| s.chosen),
+        Ok(BootSlotId::SlotA)
+    );
+    assert_eq!(table.slot(BootSlotId::SlotA).boot_attempts_left, 1);
+    assert_eq!(
+        table.begin_boot_attempt().map(|s| s.chosen),
+        Ok(BootSlotId::SlotA)
+    );
+    assert_eq!(table.slot(BootSlotId::SlotA).boot_attempts_left, 0);
+    let fb = table.begin_boot_attempt();
+    assert!(fb.is_ok_and(|s| s.chosen == BootSlotId::SlotB && s.fell_back));
+
+    // Commit SlotB healthy & ratchet min_security_version 2 -> 3; reject downgrade to 2.
+    assert!(table.commit_boot_healthy(BootSlotId::SlotB, 3).is_ok());
+    assert_eq!(table.preferred, BootSlotId::SlotB);
+    assert_eq!(table.min_security_version, 3);
+    assert_eq!(
+        table.commit_boot_healthy(BootSlotId::SlotB, 2),
+        Err(KernelErrorCode::PolicyDowngradeDenied)
+    );
+
+    // CRC32C-sealed health record roundtrip & tamper/downgrade rejection.
+    let sealed = table.encode_health_record();
+    let mut bad = sealed;
+    bad[10] ^= 0xFF;
+    assert_eq!(
+        table.apply_sealed_health_record(&bad),
+        Err(KernelErrorCode::InvalidCrc)
+    );
+    let mut restored = BootSlotTable::new(BootSlotId::SlotA, slot_a, slot_b, rescue, 2);
+    assert_eq!(restored.apply_sealed_health_record(&sealed), Ok(()));
+    assert_eq!(restored.preferred, BootSlotId::SlotB);
+    assert_eq!(restored.min_security_version, 3);
+    // Replaying an older commit_epoch health record after mark_slot_failed MUST fail closed.
+    assert!(restored.mark_slot_failed(BootSlotId::SlotB).is_ok());
+    assert_eq!(
+        restored.apply_sealed_health_record(&sealed),
+        Err(KernelErrorCode::PolicyDowngradeDenied)
+    );
+    // Mismatched per-slot security_version in sealed record MUST be rejected.
+    let mut sv_mismatch_b = slot_b;
+    sv_mismatch_b.security_version = 4;
+    let mut mismatch_tbl = BootSlotTable::new(BootSlotId::SlotA, slot_a, sv_mismatch_b, rescue, 2);
+    assert_eq!(
+        mismatch_tbl.apply_sealed_health_record(&sealed),
+        Err(KernelErrorCode::IdentityMismatch)
+    );
+
+    // Hardware entropy derivation must mix beyond raw base_digest and remain non-zero.
+    let (seed, _hw_ok) = os_arch_x86_64::X86_64Arch::derive_boot_entropy_seed(&d);
+    assert_ne!(seed, d);
+    assert_ne!(seed, [0u8; 32]);
 }

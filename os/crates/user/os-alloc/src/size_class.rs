@@ -26,10 +26,20 @@ pub const fn size_to_class_idx(size: usize, align: usize) -> Option<usize> {
         return None;
     }
     let req_align = if align == 0 { 1 } else { align };
-    let mut idx = 0usize;
+    // O(log N) lower_bound over strictly increasing SIZE_CLASS_BYTES (<= 6 steps for 33 classes).
+    let mut lo = 0usize;
+    let mut hi = NUM_SIZE_CLASSES;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if SIZE_CLASS_BYTES[mid] < eff {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut idx = lo;
     while idx < NUM_SIZE_CLASSES {
-        let cls = SIZE_CLASS_BYTES[idx];
-        if cls >= eff && cls.is_multiple_of(req_align) {
+        if SIZE_CLASS_BYTES[idx].is_multiple_of(req_align) {
             return Some(idx);
         }
         idx += 1;

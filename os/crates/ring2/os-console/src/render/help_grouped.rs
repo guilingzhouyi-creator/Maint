@@ -14,7 +14,7 @@ use os_abi::utf8::{copy_bytes_at, str_from_fixed};
 use crate::parse::command::{ConsoleParseError, ConsoleParseErrorKind, next_token_span};
 use crate::render::table::{ViewportColumnLayout, access_badge_for_entry, write_fitted};
 use crate::session::interactive_console::InteractiveConsole;
-use crate::session::local_pipe::{catalog_row_matches_pipe, pipe_limit_and_count};
+use crate::session::local_pipe::{catalog_row_matches_pipe, validate_local_pipe_stages};
 
 const HELP_LEGEND: &str =
     "Legend: T0=RO  T1=MUT  T2=GATE  DISC=discover-only  *=required  +N=more flags";
@@ -147,7 +147,15 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let Some(cat) = self.catalog.as_ref() else {
             return;
         };
-        let (row_limit, is_count) = pipe_limit_and_count(stages);
+        let (row_limit, is_count) = match validate_local_pipe_stages(stages) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.last_cmd_ok = false;
+                self.push_status_line(msg, os_abi::color_abi::PAL_TOK_ERROR);
+                self.advance_to_new_prompt();
+                return;
+            }
+        };
         let max_p_w = if detail { 44usize } else { 25usize };
         let mut nat = [4usize, 6, 6, 7];
         let mut matched_idx = [0u8; os_abi::constants::CONSOLE_CATALOG_CAP];

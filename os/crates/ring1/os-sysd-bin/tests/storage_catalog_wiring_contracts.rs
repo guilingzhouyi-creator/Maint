@@ -72,8 +72,8 @@ fn build_req(
 fn s2_all_32_core_ops_project_online_into_catalog_view_32() {
     let mut state = SysdRuntimeState::new();
     assert_eq!(state.init_default(), Ok(()));
-    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 68);
-    assert_eq!(state.registry.count(), 68);
+    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 76);
+    assert_eq!(state.registry.count(), 76);
 
     let mut view: CatalogProjectionView = CatalogProjectionView::new();
     let projected = project_registry_to_view_checked(
@@ -88,13 +88,21 @@ fn s2_all_32_core_ops_project_online_into_catalog_view_32() {
         },
         &mut view,
     );
-    assert_eq!(projected, 68);
+    assert_eq!(projected, 76);
     for verb in [
         "disk.partitions",
         "storage.list",
         "storage.stat",
         "storage.collection.create",
         "storage.delete",
+        "time.now",
+        "time.status",
+        "time.tz.set",
+        "time.calibrate",
+        "cursor.status",
+        "cursor.size",
+        "cursor.config",
+        "cursor.conflicts",
     ] {
         let entry = view.lookup_by_name(verb);
         assert!(entry.is_some(), "missing catalog projection for `{verb}`");

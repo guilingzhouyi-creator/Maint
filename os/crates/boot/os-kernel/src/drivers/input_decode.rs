@@ -10,8 +10,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use os_abi::console_shm::{SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF};
 use os_abi::constants::{
     INPUT_TRANSPORT_FLAG_COM1_SERIAL, INPUT_TRANSPORT_FLAG_PS2_TIER0,
-    INPUT_TRANSPORT_FLAG_VIRTIO_KBD, INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE,
-    INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
+    INPUT_TRANSPORT_FLAG_VIRTIO_KBD, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
     KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
     KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
     KERN_CONSOLE_SHM_POINTER_SLOTS,
@@ -20,10 +19,11 @@ use os_abi::input_abi::{
     KeyAction, KeyCode, KeyEvent, KeyModifiers, match_global_hotkey, serial_byte_to_key_tuple,
 };
 use os_abi::inputdrv_shm::{
-    INPUTDRV_KEY_RING_SLOTS, INPUTDRV_PTR_RING_SLOTS, INPUTDRV_TRANSPORT_VIRTIO_TABLET,
-    INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_KEY_CONS_TAIL,
-    INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_PTR_CONS_TAIL,
-    INPUTPORTAL_OFF_PTR_PROD_HEAD, INPUTPORTAL_OFF_PTR_RING, INPUTPORTAL_OFF_TRANSPORT_KIND,
+    INPUT_GATE_BIT_GUI_POINTER_ACTIVE, INPUTDRV_KEY_RING_SLOTS, INPUTDRV_PTR_RING_SLOTS,
+    INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_HW_TRANSPORT_MASK,
+    INPUTPORTAL_OFF_KEY_CONS_TAIL, INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING,
+    INPUTPORTAL_OFF_PERIPHERAL_GATE, INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD,
+    INPUTPORTAL_OFF_PTR_RING,
 };
 use os_abi::pointer_abi::{
     PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent, PointerSeatRole,
@@ -33,6 +33,14 @@ use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::ps2_port::{Ps2PortByte, init_ps2_intellimouse_nonblocking, try_read_ps2_byte};
 
 use crate::ipc::portal_bridge::ConsoleBridgeState;
+
+#[cold]
+#[inline(never)]
+fn record_quiesced_ptr_drop(portal_hhdm_va: u64) {
+    crate::ipc::portal_bridge::cursor_sync_slot(portal_hhdm_va)
+        .r0_pointer_quiesced_drops
+        .fetch_add(1, Ordering::Relaxed);
+}
 
 /// Bare-metal wrapper around `os_abi::ps2_emergency::Ps2EmergencyDecoder`.
 pub struct InputDecoderState {
@@ -49,6 +57,7 @@ unsafe fn dispatch_ptr_event(
     key_base_va: u64,
     desk_base_va: u64,
 ) -> u64 {
+    crate::ipc::shadow_scanout::apply_tier6_pointer_event(&mut st.shadow, ptr_ev);
     let src = core::ptr::from_ref(ptr_ev).cast::<u64>();
     // SAFETY: `desk_base_va`/`key_base_va` are validated HHDM portal bases; `PointerEvent` is 32 B.
     let pushed = u64::from(unsafe { push_portal_event(desk_base_va, true, src) });
@@ -69,12 +78,14 @@ unsafe fn dispatch_ptr_event(
 
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: Caller guarantees `key_base_va` and `desk_base_va` are validated HHDM portal bases.
-unsafe fn drain_inputdrv_shm(
+// SAFETY: Caller guarantees `key_base_va` and `desk_base_va` are validated HHDM portal bases (or `key_base_va == 0` for focus-bump sync+flush).
+#[inline(never)]
+pub(crate) unsafe fn drain_inputdrv_shm(
     st: &mut ConsoleBridgeState,
     key_base_va: u64,
     desk_base_va: u64,
     hk_mask: u32,
+    gui_ptr_on: bool,
 ) -> (u64, u32, u16) {
     let shm = crate::drivers::vtd_blk::inputdrv_shm_hhdm();
     if shm == 0 {
@@ -89,18 +100,23 @@ unsafe fn drain_inputdrv_shm(
             (shm + INPUTPORTAL_OFF_FOCUS_GEN as u64) as *mut u64,
             st.focus_generation,
         );
-        let tr_kind =
-            core::ptr::read_volatile((shm + INPUTPORTAL_OFF_TRANSPORT_KIND as u64) as *const u16);
-        let mut flags = if tr_kind == INPUTDRV_TRANSPORT_VIRTIO_TABLET {
-            INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS
-        } else {
-            0u16
-        };
-        let (mut pushed, mut hk_hit) = (0u64, 0u32);
         let k_head = (*((shm + INPUTPORTAL_OFF_KEY_PROD_HEAD as u64) as *const AtomicU32))
             .load(Ordering::Acquire);
         let k_cons = &*((shm + INPUTPORTAL_OFF_KEY_CONS_TAIL as u64) as *const AtomicU32);
-        let mut k_tail = k_cons.load(Ordering::Relaxed);
+        let mut k_tail = if key_base_va == 0 {
+            k_cons.store(k_head, Ordering::Release);
+            return (0, 0, 0);
+        } else {
+            k_cons.load(Ordering::Relaxed)
+        };
+        core::ptr::write_volatile(
+            (shm + INPUTPORTAL_OFF_PERIPHERAL_GATE as u64) as *mut u32,
+            u32::from(gui_ptr_on) * INPUT_GATE_BIT_GUI_POINTER_ACTIVE,
+        );
+        let mut flags = core::ptr::read_volatile(
+            (shm + INPUTPORTAL_OFF_HW_TRANSPORT_MASK as u64) as *const u32,
+        ) as u16;
+        let (mut pushed, mut hk_hit) = (0u64, 0u32);
         while k_tail != k_head {
             let off =
                 INPUTPORTAL_OFF_KEY_RING + ((k_tail as usize) & (INPUTDRV_KEY_RING_SLOTS - 1)) * 32;
@@ -130,12 +146,11 @@ unsafe fn drain_inputdrv_shm(
                 INPUTPORTAL_OFF_PTR_RING + ((p_tail as usize) & (INPUTDRV_PTR_RING_SLOTS - 1)) * 32;
             let ev = &*((shm + off as u64) as *const PointerEvent);
             p_tail = p_tail.wrapping_add(1);
-            flags |= if (ev.flags & PTR_FLAG_RELATIVE) == 0 {
-                INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS
+            if gui_ptr_on {
+                pushed += dispatch_ptr_event(ev, st, key_base_va, desk_base_va);
             } else {
-                INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE
-            };
-            pushed += dispatch_ptr_event(ev, st, key_base_va, desk_base_va);
+                record_quiesced_ptr_drop(st.facts.portal_hhdm_va);
+            }
         }
         p_cons.store(p_tail, Ordering::Release);
         (pushed, hk_hit, flags)
@@ -144,7 +159,7 @@ unsafe fn drain_inputdrv_shm(
 
 impl InputDecoderState {
     /// Probe PS/2 AUX IntelliMouse (4-byte wheel vs 3-byte fallback) once at boot.
-    #[cold]
+    #[inline]
     pub fn init_ps2_mouse(&mut self) {
         self.decoder
             .configure_aux_wheel(init_ps2_intellimouse_nonblocking());
@@ -178,6 +193,7 @@ unsafe fn push_portal_event(base_va: u64, is_ptr: bool, src: *const u64) -> bool
         let head = prod.load(Ordering::Relaxed);
         let tail = cons.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= slots {
+            crate::boot::arch_bringup::KERNEL_TELEM_ATOMICS[3].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let idx = (head & (slots - 1)) as usize;
@@ -223,15 +239,17 @@ fn push_key_tuple(
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
 #[allow(clippy::unnecessary_safety_comment)]
 // SAFETY: Caller guarantees `key_base_va` and `desk_base_va` point to validated HHDM portal bases.
+#[inline(never)]
 pub(crate) unsafe fn pump_all_inputs(
     st: &mut ConsoleBridgeState,
     key_base_va: u64,
     desk_base_va: u64,
     hotkey_mask: u32,
+    gui_ptr_on: bool,
 ) -> (u64, u32, u16) {
     // SAFETY: Caller validated `key_base_va` and `desk_base_va` under HHDM.
     let (mut pushed, mut hotkey_hit, mut seen_transports) =
-        unsafe { drain_inputdrv_shm(st, key_base_va, desk_base_va, hotkey_mask) };
+        unsafe { drain_inputdrv_shm(st, key_base_va, desk_base_va, hotkey_mask, gui_ptr_on) };
     let serial = Uart16550::com1();
     for _ in 0..8 {
         let Some(byte) = serial.try_read_byte() else {
@@ -261,6 +279,10 @@ pub(crate) unsafe fn pump_all_inputs(
                     }
                 }
                 Ps2PortByte::AuxMouse(aux_byte) => {
+                    if !gui_ptr_on {
+                        record_quiesced_ptr_drop(st.facts.portal_hhdm_va);
+                        continue;
+                    }
                     if let Some((kind, buttons, dx, dy, wheel_vertical)) =
                         st.decoder.decoder.decode_aux_byte(aux_byte)
                     {

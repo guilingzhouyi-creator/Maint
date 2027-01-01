@@ -6,9 +6,9 @@ use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_gfx_raster::{
-    AssetOutputKey, LocalVisualAssetPool, OpticalIconKind, THEME_TOKENS, WallpaperVariant,
-    ascii_glyph_8x16_ref, blend_argb32_row_solid_swar, blend_argb32_scalar, theme_tokens_by_id,
-    wcag_contrast_ratio_x10,
+    AssetOutputKey, DESKTOP_COOL_CHROME_RGB, LocalVisualAssetPool, OpticalIconKind, THEME_TOKENS,
+    WallpaperVariant, ascii_glyph_8x16_ref, blend_argb32_row_solid_swar, blend_argb32_scalar,
+    theme_tokens_by_id, wcag_contrast_ratio_x10,
 };
 use os_user_rt::app::{FrameBandContext, Ring2RenderSurface};
 use os_user_rt::mem::StaticBssSlot;
@@ -32,10 +32,6 @@ pub(crate) const PX_CAP_BORDER: usize = 7;
 pub(crate) const PX_FG: usize = 8;
 pub(crate) const PX_NO_BORDER: u8 = 0xFF;
 
-const COOL_CHROME_RGB: [u32; 8] = [
-    0x18_1825, 0x30_334B, 0x22_2238, 0x45_475A, 0x60_6581, 0x89_B4FA, 0x33_364B, 0x62_6681,
-];
-
 // Compile-time WCAG 2.2 AA (`>= 4.5:1`) proof across all built-in desktop chrome surfaces & presets.
 const _: () = {
     let mut i = 0usize;
@@ -44,9 +40,9 @@ const _: () = {
         assert!(wcag_contrast_ratio_x10(t.fg_primary, t.surface0) >= 45);
         assert!(wcag_contrast_ratio_x10(t.fg_primary, t.surface2) >= 45);
         assert!(wcag_contrast_ratio_x10(t.fg_primary, t.surface3) >= 45);
-        assert!(wcag_contrast_ratio_x10(t.fg_primary, COOL_CHROME_RGB[1]) >= 45);
-        assert!(wcag_contrast_ratio_x10(t.fg_primary, COOL_CHROME_RGB[3]) >= 45);
-        assert!(wcag_contrast_ratio_x10(t.fg_primary, COOL_CHROME_RGB[6]) >= 45);
+        assert!(wcag_contrast_ratio_x10(t.fg_primary, DESKTOP_COOL_CHROME_RGB[1]) >= 45);
+        assert!(wcag_contrast_ratio_x10(t.fg_primary, DESKTOP_COOL_CHROME_RGB[3]) >= 45);
+        assert!(wcag_contrast_ratio_x10(t.fg_primary, DESKTOP_COOL_CHROME_RGB[6]) >= 45);
         i += 1;
     }
 };
@@ -276,7 +272,7 @@ fn build_desktop_px(tid: u16, is_hc: bool, pf: u16) -> DesktopPx {
         tok.border_blur,
     ];
     let src = if is_cool {
-        &COOL_CHROME_RGB
+        &DESKTOP_COOL_CHROME_RGB
     } else {
         &theme_rgb
     };
@@ -326,7 +322,7 @@ pub(crate) fn rasterize_desktop_band_with_pool(
         ctx.out_rects,
     );
     let asset_key = AssetOutputKey {
-        output_gen: view.layout_epoch.0,
+        output_gen: view.visual_gen,
         width_px: view.layout.canvas_rect.width,
         height_px: view.layout.canvas_rect.height,
         scale_px: s,
@@ -335,15 +331,29 @@ pub(crate) fn rasterize_desktop_band_with_pool(
         pixel_format: ctx.pixel_format,
         policy_locked: is_locked,
     };
-    pool.draw_wallpaper_band_clipped(
-        ctx.surface,
-        ctx.fb_stride,
-        ctx.band_y_origin,
-        ctx.band_height_px,
-        view.layout.canvas_rect,
-        band_clip,
-        asset_key,
-    );
+    if partial > 0 {
+        for &rect in ctx.out_rects.iter().take(partial) {
+            pool.draw_wallpaper_band_clipped(
+                ctx.surface,
+                ctx.fb_stride,
+                ctx.band_y_origin,
+                ctx.band_height_px,
+                view.layout.canvas_rect,
+                rect,
+                asset_key,
+            );
+        }
+    } else {
+        pool.draw_wallpaper_band_clipped(
+            ctx.surface,
+            ctx.fb_stride,
+            ctx.band_y_origin,
+            ctx.band_height_px,
+            view.layout.canvas_rect,
+            band_clip,
+            asset_key,
+        );
+    }
     let pf = ctx.pixel_format;
     let mat = app.effective_material(!ctx.surface.is_empty() && !is_hc, false);
     let alpha_q8 = if mat == BackdropMaterial::Solid {
@@ -401,6 +411,14 @@ impl Ring2RenderSurface for DesktopShellApp {
 
     fn active_theme_preset(&self) -> u16 {
         self.theme_preset_id
+    }
+
+    fn covers_full_band(&self) -> bool {
+        let c = self.layout.canvas_rect;
+        c.x == 0
+            && c.y == 0
+            && c.width >= self.metrics.fb_width
+            && c.height >= self.metrics.fb_height
     }
 
     fn take_needs_backdrop_flush(&mut self) -> bool {

@@ -16,8 +16,10 @@ use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
 use os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_DEVMGRD,
-    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DEVMGRD_OP_QUERY_DIGEST,
+    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DEVMGR_ENTRY_WIRE_BYTES, DEVMGRD_OP_BIND_DEVICE,
+    DEVMGRD_OP_QUARANTINE_DEVICE, DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_QUERY_REGISTRY_TABLE,
     DEVMGRD_OP_RECORD_DRV_HEALTH, DEVMGRD_OP_SYNC_INVENTORY, DaemonCallFrame, DaemonReplyFrame,
+    encode_devmgr_entry_16,
 };
 use os_abi::device_abi::DeviceDesc;
 use os_abi::error::KernelErrorCode;
@@ -148,15 +150,16 @@ impl DevmgrDaemonService {
         devices: &[DeviceDesc],
         hw_epoch: u32,
         iommu_units: u16,
+        rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot,
+        disks_online: u16,
     ) -> (u16, u16) {
         self.ensure_init();
         self.discovered_devs = devices.len().min(u16::MAX as usize) as u16;
         self.hw_topology_epoch = hw_epoch;
         self.iommu_units = iommu_units;
         self.sync_passes = self.sync_passes.saturating_add(1);
-        let rt = os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO;
         self.drv_registry
-            .sync_from_inventory(devices, hw_epoch, &rt, 0);
+            .sync_from_inventory(devices, hw_epoch, rt, disks_online);
         let mut matched = 0u16;
         for d in devices {
             if d.bus_kind != 0 || d.vendor_id != 0 {
@@ -263,13 +266,17 @@ impl DevmgrDaemonService {
     }
 
     /// Dispatch one validated `DaemonCallFrame` on `DEVMGRD`'s isolated 16 KiB `GDM1` portal.
+    // ALLOW_REASON: bare-metal portal handler borrows caller's Page-3 payload and Domain A snapshot directly.
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_portal_call(
         &mut self,
         call: &DaemonCallFrame,
-        devices: &[DeviceDesc],
+        devices: Option<&[DeviceDesc]>,
         hw_epoch: u32,
         iommu_units: u16,
+        rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot,
         now_tick: u64,
+        payload: &mut [u8],
     ) -> DaemonReplyFrame {
         self.ensure_init();
         let mut rep = DaemonReplyFrame::empty();
@@ -308,16 +315,40 @@ impl DevmgrDaemonService {
                 self.frozen = true;
                 rep.results[0] = self.sync_passes;
             }),
-            DEVMGRD_OP_SYNC_INVENTORY => self.require_active_gen(call.write_gen, false).map(|()| {
-                let (total, matched) = self.sync_hardware_inventory(devices, hw_epoch, iommu_units);
-                self.last_req_seq = call.req_seq;
-                rep.results = [
-                    u64::from(total),
-                    u64::from(matched),
-                    u64::from(self.hw_topology_epoch),
-                    u64::from(self.degraded_driver_count()),
-                ];
-            }),
+            DEVMGRD_OP_SYNC_INVENTORY => {
+                self.require_active_gen(call.write_gen, false)
+                    .and_then(|()| {
+                        let Some(devs) = devices else {
+                            return Err(KernelErrorCode::Busy);
+                        };
+                        let disks_online = call.args[0] as u16;
+                        let mut rt_eff = *rt;
+                        if call.args[1] != 0 {
+                            rt_eff.blk_grant_epoch = call.args[1] as u32;
+                        }
+                        if call.args[2] != 0 {
+                            rt_eff.input_transport_flags = call.args[2] as u16;
+                        }
+                        if call.args[3] != 0 {
+                            rt_eff.driver_restarts = call.args[3] as u32;
+                        }
+                        let (total, matched) = self.sync_hardware_inventory(
+                            devs,
+                            hw_epoch,
+                            iommu_units,
+                            &rt_eff,
+                            disks_online,
+                        );
+                        self.last_req_seq = call.req_seq;
+                        rep.results = [
+                            u64::from(total),
+                            u64::from(matched),
+                            u64::from(self.hw_topology_epoch),
+                            u64::from(self.degraded_driver_count()),
+                        ];
+                        Ok(())
+                    })
+            }
             DEVMGRD_OP_RECORD_DRV_HEALTH => self
                 .require_active_gen(call.write_gen, false)
                 .and_then(|()| {
@@ -335,6 +366,99 @@ impl DevmgrDaemonService {
                     ];
                     Ok(())
                 }),
+            DEVMGRD_OP_BIND_DEVICE => {
+                self.require_active_gen(call.write_gen, false)
+                    .and_then(|()| {
+                        let uid = call.args[0] as u32;
+                        let preview = call.args[1] != 0;
+                        let epoch = if preview {
+                            let ent = self
+                                .drv_registry
+                                .lookup(uid)
+                                .ok_or(KernelErrorCode::ResourceNotFound)?;
+                            if matches!(
+                                ent.isolation_tier,
+                                os_abi::device_abi::DriverIsolationTier::Tier0EmergencyRing0
+                            ) {
+                                return Err(KernelErrorCode::InvalidRequest);
+                            }
+                            ent.grant_epoch
+                        } else {
+                            self.drv_registry.bind_device(uid)?
+                        };
+                        self.last_req_seq = call.req_seq;
+                        rep.results = [
+                            u64::from(epoch),
+                            u64::from(self.drv_registry.count),
+                            u64::from(self.hw_topology_epoch),
+                            0,
+                        ];
+                        Ok(())
+                    })
+            }
+            DEVMGRD_OP_QUARANTINE_DEVICE => self
+                .require_active_gen(call.write_gen, false)
+                .and_then(|()| {
+                    let uid = call.args[0] as u32;
+                    let preview = call.args[1] != 0;
+                    if preview {
+                        let ent = self
+                            .drv_registry
+                            .lookup(uid)
+                            .ok_or(KernelErrorCode::ResourceNotFound)?;
+                        if matches!(
+                            ent.isolation_tier,
+                            os_abi::device_abi::DriverIsolationTier::Tier0EmergencyRing0
+                        ) {
+                            return Err(KernelErrorCode::PermissionDenied);
+                        }
+                    } else {
+                        self.drv_registry.quarantine_device(uid)?;
+                    }
+                    self.last_req_seq = call.req_seq;
+                    rep.results = [
+                        u64::from(self.drv_registry.count),
+                        u64::from(self.hw_topology_epoch),
+                        0,
+                        0,
+                    ];
+                    Ok(())
+                }),
+            DEVMGRD_OP_QUERY_REGISTRY_TABLE => {
+                if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
+                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+                    Err(KernelErrorCode::InvalidGeneration)
+                } else {
+                    let mut n = 0usize;
+                    for ent in self.drv_registry.active_slice() {
+                        let off = n * DEVMGR_ENTRY_WIRE_BYTES;
+                        let Some(dst) = payload.get_mut(off..off + DEVMGR_ENTRY_WIRE_BYTES) else {
+                            break;
+                        };
+                        let flags = u16::from(ent.quarantined);
+                        let _ = encode_devmgr_entry_16(
+                            ent.device_uid,
+                            ent.grant_epoch,
+                            ent.cluster as u8,
+                            ent.mount_policy as u8,
+                            ent.isolation_tier as u8,
+                            ent.state as u8,
+                            ent.restart_count,
+                            flags,
+                            dst,
+                        );
+                        n += 1;
+                    }
+                    rep.payload_len = (n * DEVMGR_ENTRY_WIRE_BYTES) as u32;
+                    rep.results = [
+                        n as u64,
+                        u64::from(self.hw_topology_epoch),
+                        u64::from(self.fault_restarts_total),
+                        u64::from(self.active_driver_count()),
+                    ];
+                    Ok(())
+                }
+            }
             DEVMGRD_OP_QUERY_DIGEST => {
                 if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
                     self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
@@ -374,22 +498,35 @@ pub fn run_devmgrd(portal_va: u64) -> ! {
     let _ = DEVMGRD_STATE.with_exclusive(|svc| {
         let _ = HW_DEV_STAGE.with_exclusive(|devs| {
             svc.init_zeroed();
+            let rt = os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO;
             loop {
                 let now = user_monotonic_ticks();
-                let (call, dev_n, hw_epoch, iommu_units) = portal.with_regions(|r| {
-                    let c = *r.call;
-                    let (n, ep, iu) = if c.op_code == DEVMGRD_OP_SYNC_INVENTORY {
-                        if let Ok((cnt, ep)) = r.hw_inventory.read_consistent(None, devs) {
-                            (cnt, ep, u16::from(r.hw_inventory.iommu_unit_count()))
+                let rep = portal.with_regions(|r| {
+                    let call = *r.call;
+                    let (dev_opt, hw_epoch, iommu_units) =
+                        if call.op_code == DEVMGRD_OP_SYNC_INVENTORY {
+                            if let Ok((cnt, ep)) = r.hw_inventory.read_consistent(None, devs) {
+                                (
+                                    Some(&devs[..cnt]),
+                                    ep,
+                                    u16::from(r.hw_inventory.iommu_unit_count()),
+                                )
+                            } else {
+                                (None, svc.hw_topology_epoch, svc.iommu_units)
+                            }
                         } else {
-                            (0, 0, 0)
-                        }
-                    } else {
-                        (0, svc.hw_topology_epoch, svc.iommu_units)
-                    };
-                    (c, n, ep, iu)
+                            (Some(&devs[..0]), svc.hw_topology_epoch, svc.iommu_units)
+                        };
+                    svc.handle_portal_call(
+                        &call,
+                        dev_opt,
+                        hw_epoch,
+                        iommu_units,
+                        &rt,
+                        now,
+                        r.payload,
+                    )
                 });
-                let rep = svc.handle_portal_call(&call, &devs[..dev_n], hw_epoch, iommu_units, now);
                 portal.write_reply(rep);
                 svc.service_ticks = svc.service_ticks.saturating_add(1);
                 let _ = sys_wait_notify(0);

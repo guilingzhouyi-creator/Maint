@@ -1,8 +1,8 @@
 //! Unified 3-sink Ring 1 lifecycle & failure logger (`os-sysd-bin`, `#![no_std]`,
 //! `#![forbid(unsafe_code)]`, 0 heap):
-//! 1. `DualTierSystemLog` sticky `AnomalyLogRecord` (persisted to `svc.storaged` vault `0x1002`),
+//! 1. `DualTierSystemLog` sticky `AnomalyLogRecord` (forwarded to `svc.logd` post-cutover),
 //! 2. `OpDagRing<32>` causal span node (persisted to `svc.storaged` vault `0x1003`),
-//! 3. Lossless 4-word structured telemetry (`TELEM_EVT` on COM2 / `LIFECYCLE_EVT` on COM1, zero legacy frames).
+//! 3. Native Castagnoli-CRC32C binary `GOS1` stream strictly on COM2.
 
 use os_abi::constants::DOMAIN_PROCMGR;
 use os_abi::diag_site::{DiagSiteId, TelemetryOriginId};
@@ -60,7 +60,7 @@ const fn map_lifecycle_trace_and_site(
 
 impl SysdRuntimeState {
     /// Record one correlated lifecycle/failure record across all 3 structured sinks for AI-Agent triage
-    /// strictly via lossless 4-word `TRACE_V2` wire framing (zero legacy 3-word frames).
+    /// strictly via native binary `GOS1` framing (forwarding dual-tier logs to `svc.logd` post-cutover).
     #[cold]
     #[inline(never)]
     pub(crate) fn emit_lifecycle_event(
@@ -93,16 +93,32 @@ impl SysdRuntimeState {
         );
         let subj = u64::from(pid) | (u64::from(parent_pid) << 16) | (1u64 << 24);
         let site_hash = ((dag_kind as u32) << 16) | u32::from(reason_code);
-        EventLogSinkPort::record_event(
-            &mut self.sys_log,
-            severity,
-            DOMAIN_PROCMGR,
-            reason_code,
-            site_hash,
-            subj,
-            detail_a,
-            now_tick,
-        );
+        if self.logd_cutover.is_active_new_writer() {
+            let g = self.logd_cutover.new_write_gen;
+            let a0 = u64::from(severity as u8)
+                | (u64::from(DOMAIN_PROCMGR) << 16)
+                | (u64::from(reason_code) << 32);
+            let _ = self.rpc_daemon_simple(
+                os_abi::daemon_portal::DAEMON_SERVICE_LOGD,
+                os_abi::daemon_portal::LOGD_OP_RECORD_DUAL_TIER,
+                g,
+                &[a0, u64::from(site_hash), subj, detail_a],
+            );
+        } else if self.logd_cutover.can_old_writer_commit() {
+            EventLogSinkPort::record_event(
+                &mut self.sys_log,
+                severity,
+                DOMAIN_PROCMGR,
+                reason_code,
+                site_hash,
+                subj,
+                detail_a,
+                now_tick,
+            );
+        } else {
+            self.logd_forward_failures = self.logd_forward_failures.saturating_add(1);
+            self.logd_cutover.record_dropped();
+        }
         let (tk, diag_site) = map_lifecycle_trace_and_site(dag_kind, reason_code);
         let _ = self.emit_trace_with_site(
             trace_meta(tk, severity, slot_idx as u8),

@@ -152,6 +152,14 @@ pub const fn bayer4x4_threshold_q4(x_global: usize, y_global: usize) -> u8 {
     BAYER_4X4[((y_global & 3) << 2) | (x_global & 3)]
 }
 
+/// Column-independent 1D vertical bit-reversed ordered dither (`0..=15`, Argus `argus_sprites.hlsl`
+/// pattern): eliminates horizontal grain and keeps rows uniform for SIMD/run-fill vectorization.
+#[inline]
+#[must_use]
+pub const fn dither_1d_row_q4(y_global: usize) -> u8 {
+    ((y_global as u8).reverse_bits() >> 4) & 0xF
+}
+
 /// Apply bounded `±0.5 LSB` ordered Bayer dithering during 12-bit linear -> 8-bit sRGB encoding.
 #[inline]
 #[must_use]

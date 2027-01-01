@@ -6,6 +6,8 @@
 use super::{KernelErrorCode, TypedOpGraph};
 
 pub mod cost_model;
+pub mod grid_authority;
+pub mod multicast;
 pub mod sampler;
 pub mod shadow;
 pub mod snapshot;

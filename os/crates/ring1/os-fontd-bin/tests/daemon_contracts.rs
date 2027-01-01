@@ -3,7 +3,8 @@
 use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_PING, DAEMON_SERVICE_FONTD, DaemonCallFrame,
-    FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8, FONTD_OP_QUERY_DIGEST,
+    FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8,
+    FONTD_OP_QUERY_DIGEST,
 };
 use os_abi::error::KernelErrorCode;
 use os_fontd_bin::FontDaemonService;
@@ -97,5 +98,69 @@ fn fontd_bakes_smooth_a8_glyph_and_optical_icon_masks_with_cache_hits() {
     assert_eq!(
         (q.results[0], q.results[1], q.results[2], q.results[3]),
         (1, 1, 1, 1)
+    );
+
+    // Batch-bake 96-ASCII smooth A8 atlas @ 12x24 -> 27,648 B with smooth AA edges.
+    let atlas = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_BAKE_ASCII_ATLAS, 2, 8, [12, 24, 0, 0, 0, 0, 0, 0]),
+        &mut payload,
+    );
+    assert_eq!(atlas.status, 0);
+    assert_eq!(atlas.results[0], 96 * 12 * 24);
+    assert_eq!(atlas.results[1], 96);
+    assert!(atlas.results[2] >= 8, "Expected smooth AA edges in 'A'");
+    let q_after_first = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_QUERY_DIGEST, 2, 9, [0; 8]),
+        &mut payload,
+    );
+    assert_eq!(q_after_first.status, 0);
+
+    // Repeat identical dimensions -> cache hit without re-counting 96 glyph bakes.
+    let atlas_hit = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_BAKE_ASCII_ATLAS, 2, 10, [12, 24, 0, 0, 0, 0, 0, 0]),
+        &mut payload,
+    );
+    assert_eq!(atlas_hit.status, 0);
+    assert_eq!(
+        atlas_hit.results[3] >> 32,
+        1,
+        "Second atlas request must be cache hit"
+    );
+    let q_after_hit = svc.handle_portal_call(
+        &call_fontd(FONTD_OP_QUERY_DIGEST, 2, 11, [0; 8]),
+        &mut payload,
+    );
+    assert_eq!(q_after_hit.status, 0);
+    assert_eq!(q_after_hit.results[0], q_after_first.results[0]);
+    assert_eq!(q_after_hit.results[2], q_after_first.results[2] + 1);
+
+    // Export 96 KiB RO shared A8 glyph atlas header and verify CRC32C & tamper fail-closed.
+    use os_abi::daemon_portal::FONTD_OP_EXPORT_SHARED_ATLAS;
+    use os_abi::display::swapchain_abi::{
+        FONT_SHARED_ATLAS_BYTES, FONT_SHARED_HEADER_BYTES, SharedGlyphAtlasHeader,
+    };
+    let exp = svc.handle_portal_call(
+        &call_fontd(
+            FONTD_OP_EXPORT_SHARED_ATLAS,
+            2,
+            12,
+            [12, 24, 0, 0, 0, 0, 0, 0],
+        ),
+        &mut payload,
+    );
+    assert_eq!(exp.status, 0);
+    assert_eq!(exp.payload_len as usize, FONT_SHARED_HEADER_BYTES);
+    assert_eq!(exp.results[0] as usize, FONT_SHARED_ATLAS_BYTES);
+    assert_eq!(exp.results[1], 95 * 12 * 24);
+    let hdr = SharedGlyphAtlasHeader::decode_and_verify(&payload[..FONT_SHARED_HEADER_BYTES]);
+    assert!(hdr.is_some());
+    if let Some(h) = hdr {
+        assert_eq!(h.cell_w, 12);
+        assert_eq!(h.cell_h, 24);
+        assert_eq!(u64::from(h.masks_crc32c), exp.results[2]);
+    }
+    payload[25] ^= 0xFF;
+    assert!(
+        SharedGlyphAtlasHeader::decode_and_verify(&payload[..FONT_SHARED_HEADER_BYTES]).is_none()
     );
 }

@@ -69,4 +69,17 @@ fn output_damage_tracker_honors_buffer_age_history_and_opaque_occlusion_culling(
         }]
     );
     assert_eq!(tr.full_resets(), 2);
+
+    // Argus exact-once omit_repair removes newly covered historical repair rect cleanly.
+    let mut tr2: OutputDamageTracker<4, 8> = OutputDamageTracker::new(1280, 720);
+    let _ = tr2.plan_damage(0, &[r1], &[]);
+    let _ = tr2.plan_damage(1, &[r2], &[]);
+    let culled = tr2.omit_repair(r2);
+    assert!(culled >= 1);
+    let d_after = tr2.plan_damage(2, &[], &[]);
+    assert!(
+        d_after.is_empty(),
+        "omitted historical rect should not be re-repaired: {:?}",
+        d_after.as_slice()
+    );
 }

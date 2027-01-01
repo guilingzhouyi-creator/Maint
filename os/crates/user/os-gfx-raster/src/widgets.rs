@@ -4,6 +4,8 @@
 //! - Widgets hold ZERO portal/IPC/mutable domain ownership and emit ZERO side effects.
 //! - Every component is cleanly dead-stripped by LLD when unused by a lean bare-metal binary.
 //! - Band-staged rendering guarantees pixel-exact parity between full-frame and 64px band slices.
+//!
+//! Boundary status: `lib-only` (zero production binary callers at present; dead-stripped by LLD).
 
 use os_abi::color_abi::{ConsoleThemePreset, PAL_TOK_ERROR};
 use os_abi::display::ui_contract::UiComponentState;

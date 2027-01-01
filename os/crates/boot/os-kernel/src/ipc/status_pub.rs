@@ -44,11 +44,10 @@ pub struct FastStatusDyn {
     pub surface_pages: u16,
 }
 
-#[inline]
-fn upcall_dropped_count(portal_hhdm_va: u64) -> u32 {
-    let base = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_UPCALL_RING_OFF as u64) as usize;
-    // SAFETY: Domain B Page 1 holds initialized SPSC `UpcallRing` atomics under HHDM.
-    unsafe { (*((base + SHM_UPCALL_RING_DROPPED_OFF) as *const AtomicU32)).load(Ordering::Relaxed) }
+#[inline(always)]
+fn read_portal_u32(portal_hhdm_va: u64, off: usize) -> u32 {
+    // SAFETY: Caller passes validated Domain B Page 1 atomic offset under HHDM.
+    unsafe { (*((portal_hhdm_va as usize + off) as *const AtomicU32)).load(Ordering::Relaxed) }
 }
 
 /// Publish Domain A 128 B `KernelFastStatus`, 256 B `KernelRuntimeTelemetry`, and 576 B
@@ -57,6 +56,7 @@ pub fn publish_fast_status(
     facts: &BridgeInitFacts,
     hdr: &ConsoleShmPortalHeader,
     dyn_vals: &FastStatusDyn,
+    shadow_telem_w24: u64,
 ) {
     let blocked_mask = crate::proc::waitset::waiting_bitmap();
     let base = facts.portal_hhdm_va;
@@ -100,6 +100,7 @@ pub fn publish_fast_status(
     );
     let d = dyn_vals;
     let f = facts;
+    let ta = &crate::boot::arch_bringup::KERNEL_TELEM_ATOMICS;
     let w17 = ((counts >> 24) & 0xFFFF)
         | (u64::from(drv_flags & 0x00FF_FFFF) << 16)
         | (u64::from(f.acpi_flags) << 40)
@@ -116,7 +117,11 @@ pub fn publish_fast_status(
     rt.store_word(17, w17);
     rt.store_word(
         18,
-        u64::from(d.upcalls_published) | (u64::from(upcall_dropped_count(base)) << 32),
+        u64::from(d.upcalls_published)
+            | (u64::from(read_portal_u32(
+                base,
+                KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_DROPPED_OFF,
+            )) << 32),
     );
     rt.store_word(
         19,
@@ -133,6 +138,23 @@ pub fn publish_fast_status(
         u64::from(d.input_events_total)
             | (u64::from(d.hotkey_hits) << 32)
             | (u64::from(d.input_transport_flags) << 48),
+    );
+    rt.store_word(
+        23,
+        u64::from(ta[2].load(Ordering::Relaxed)) | (u64::from(ta[3].load(Ordering::Relaxed)) << 32),
+    );
+    rt.store_word(24, shadow_telem_w24);
+    rt.store_word(
+        25,
+        u64::from(ta[1].load(Ordering::Relaxed))
+            | (u64::from(read_portal_u32(
+                base,
+                os_abi::constants::KERN_CONSOLE_SHM_DIAG_RING_OFF + 8,
+            )) << 32),
+    );
+    rt.store_word(
+        26,
+        (shadow_telem_w24 & 0xFFFF_FFFF) | (u64::from(ta[0].load(Ordering::Relaxed) | 1) << 32),
     );
     rt.finish_publish(rt_odd, slot_meta);
 
@@ -171,31 +193,27 @@ pub fn publish_fast_status(
         | (u32::from(blk_grant_epoch.min(255) as u8) << 24);
     let pt_w = u32::from(active_procs) | (u32::from(1u16.wrapping_add(waiters_pending)) << 16);
     let dv_w = u32::from(f.devices_discovered) | (u32::from(f.devices_online) << 16);
-    let odd = fast.begin_raw_publish(flags, pt_w, dv_w);
-    fast.store_word(0, 1);
-    fast.store_word(1, total_committed);
-    fast.store_word(2, f.mem_total_pages);
-    fast.store_word(3, f.mem_total_pages.saturating_sub(total_committed));
-    fast.store_word(4, d.ipc_switch_count);
-    fast.store_word(5, d.tick_seq);
-    fast.store_word(
-        6,
-        u64::from(f.fw_nodes_verified)
-            | (u64::from(runnable_rt) << 16)
-            | (u64::from(runnable_fair) << 32)
-            | (u64::from(waiters_pending) << 48),
+    fast.publish_raw_words(
+        flags,
+        pt_w,
+        dv_w,
+        &[
+            1,
+            total_committed,
+            f.mem_total_pages,
+            f.mem_total_pages.saturating_sub(total_committed),
+            d.ipc_switch_count,
+            d.tick_seq,
+            u64::from(f.fw_nodes_verified)
+                | (u64::from(runnable_rt) << 16)
+                | (u64::from(runnable_fair) << 32)
+                | (u64::from(waiters_pending) << 48),
+            u64::from(fb_w) | (u64::from(fb_h) << 16) | (u64::from(hdr.theme_preset_id) << 32),
+            u64::from(d.attached_domains_mask) | (u64::from(d.snapshot_seq) << 32),
+            u64::from(d.req_seq) | (u64::from(d.op_id) << 32),
+            d.async_completed_count,
+            u64::from(sess_lo) | (u64::from(sess_pids) << 32),
+            u64::from(sc_lo) | (u64::from(sc_hi) << 32),
+        ],
     );
-    fast.store_word(
-        7,
-        u64::from(fb_w) | (u64::from(fb_h) << 16) | (u64::from(hdr.theme_preset_id) << 32),
-    );
-    fast.store_word(
-        8,
-        u64::from(d.attached_domains_mask) | (u64::from(d.snapshot_seq) << 32),
-    );
-    fast.store_word(9, u64::from(d.req_seq) | (u64::from(d.op_id) << 32));
-    fast.store_word(10, d.async_completed_count);
-    fast.store_word(11, u64::from(sess_lo) | (u64::from(sess_pids) << 32));
-    fast.store_word(12, u64::from(sc_lo) | (u64::from(sc_hi) << 32));
-    fast.finish_raw_publish(odd);
 }

@@ -235,3 +235,55 @@ fn client_mailbox_seqlock_viewport_even_epoch_and_snapshot_consistency() {
     }
     assert_eq!(mb.read_viewport().rect, r1);
 }
+
+#[test]
+fn set1_timezone_config_and_authoritative_clock_abi_contracts() {
+    use os_abi::clock_abi::{
+        AuthoritativeClockState, ClockSourceKind, SntpMinimalPacket, TimezoneConfig,
+        civil_to_unix_secs, parse_tz_offset_mins,
+    };
+
+    let mut blob = SystemSettingsBlob::default();
+    assert_eq!(blob.timezone_config(), TimezoneConfig::UTC_DEFAULT);
+    assert_eq!(blob.reserved1[2], 0);
+
+    let tz = TimezoneConfig {
+        tz_offset_mins: 480,
+        tz_flags: 1,
+        drift_ppb: -12_500,
+    };
+    blob.set_timezone_config(tz);
+    blob.seal_in_place();
+    let raw = blob.encode_bytes();
+    let decoded = SystemSettingsBlob::decode_bytes(&raw);
+    assert_eq!(decoded.map(|b| b.timezone_config()), Ok(tz));
+
+    // Preserved across appearance spec mutations.
+    let mut app_blob = blob;
+    app_blob.set_appearance_spec(SurfaceAppearanceSpec::default());
+    assert_eq!(app_blob.timezone_config(), tz);
+
+    // AuthoritativeClockState Seqlock + pure 64-bit monotonic/UTC/ISO-8601 + 48 B SNTPv4 codec.
+    let boot_utc = civil_to_unix_secs(2026, 12, 31, 16, 0, 0).unwrap_or(0);
+    let clock = AuthoritativeClockState::new_zeroed();
+    clock.init_from_boot(1_000, 2_000_000, boot_utc, true);
+    let snap = clock.read_consistent();
+    assert!(snap.is_some());
+    if let Some(s) = snap {
+        assert_eq!(s.source_kind, ClockSourceKind::BootRtc);
+        assert_eq!(s.monotonic_us(1_000 + 2_000_000), 1_000);
+        assert_eq!(s.ms_to_ticks(250), 500_000_000);
+        assert_eq!(
+            s.utc_now_secs_and_us(1_000 + 2_000_000_000),
+            Some((boot_utc + 1, 0))
+        );
+    }
+    assert_eq!(parse_tz_offset_mins(b"+08:00"), Some(480));
+    assert_eq!(parse_tz_offset_mins(b"-05:00"), Some(-300));
+    assert_eq!(parse_tz_offset_mins(b"UTC"), Some(0));
+    assert_eq!(parse_tz_offset_mins(b"+15:00"), None);
+
+    let req = SntpMinimalPacket::encode_client_request(0x1122_3344_5566_7788);
+    assert_eq!(req[0], (4 << 3) | 3);
+    assert!(req[1..40].iter().all(|&b| b == 0));
+}

@@ -12,7 +12,9 @@
 pub mod class_mgr;
 pub mod gpu_sched;
 pub mod host_loop;
+mod virtio_gpu_cursor;
 pub mod virtio_gpu_modern;
+mod virtio_gpu_regs;
 
 pub use class_mgr::{AccelClassManager, default_accel_match_rules};
 pub use gpu_sched::{GpuContextSlot, MultiEngineGpuScheduler, VirtioGpu2dEncoder};

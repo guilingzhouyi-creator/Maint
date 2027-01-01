@@ -159,4 +159,60 @@ impl EffectReceiptFsm {
     pub const fn may_blind_retry(&self) -> bool {
         self.registered && matches!(self.state, EffectReceiptState::Failed)
     }
+
+    /// Project this in-memory FSM into a CRC32C-sealed 64 B [`os_abi::DurableEffectReceipt`]
+    /// for atomic `STORAGED.ELF` persistence (`EFFECT_RECEIPT_VAULT_OBJ_ID = 0x0001_0031`).
+    #[must_use]
+    pub const fn to_durable_receipt(
+        &self,
+        commit_version: u64,
+        recovery_deadline_tick: u64,
+        domain_id: u16,
+        op_code: u16,
+    ) -> os_abi::DurableEffectReceipt {
+        os_abi::DurableEffectReceipt::new_sealed(
+            self.keys.create_key,
+            self.keys.instance_id,
+            self.keys.effect_key,
+            self.plan_digest,
+            commit_version,
+            recovery_deadline_tick,
+            self.state as u8,
+            0,
+            domain_id,
+            op_code,
+        )
+    }
+
+    /// Hydrate an in-memory [`EffectReceiptFsm`] directly from a CRC32C-verified durable receipt.
+    pub fn from_durable_receipt(
+        rec: &os_abi::DurableEffectReceipt,
+    ) -> Result<Self, KernelErrorCode> {
+        if rec.magic != os_abi::DURABLE_RECEIPT_MAGIC || rec.compute_crc() != rec.crc32c {
+            return Err(KernelErrorCode::InternalCorruption);
+        }
+        if !rec.has_valid_identity() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let state = match rec.state {
+            0 => EffectReceiptState::Ready,
+            1 => EffectReceiptState::Committing,
+            2 => EffectReceiptState::Applied,
+            3 => EffectReceiptState::Failed,
+            4 => EffectReceiptState::Unknown,
+            5 => EffectReceiptState::Cancelled,
+            _ => return Err(KernelErrorCode::InvalidField),
+        };
+        Ok(Self {
+            keys: EffectKeyTriple {
+                create_key: rec.create_key,
+                instance_id: rec.instance_id,
+                effect_key: rec.effect_key,
+            },
+            plan_digest: rec.plan_digest,
+            state,
+            registered: true,
+            cancel_rejected_count: 0,
+        })
+    }
 }

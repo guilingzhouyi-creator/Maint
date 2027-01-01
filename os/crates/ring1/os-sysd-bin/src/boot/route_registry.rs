@@ -5,13 +5,15 @@ use os_abi::ascii_fmt::{copy_ascii_at, write_hex32_upper, write_u64_dec};
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
     DOMAIN_IDL_REGISTRY, DOMAIN_INPUT, DOMAIN_MEMORY, DOMAIN_NS, DOMAIN_PROCMGR, DOMAIN_RESCUE,
-    DOMAIN_SCHED, DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL,
-    IDL_PARAM_REQUIRED, OP_COMPOSITOR_DESKTOP_BAR, OP_COMPOSITOR_DESKTOP_CONFIG,
-    OP_COMPOSITOR_DESKTOP_MENU, OP_COMPOSITOR_DISPLAY_INFO, OP_COMPOSITOR_FOCUS_SWITCH,
-    OP_COMPOSITOR_STATS, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_DEVMGR_BIND,
-    OP_DEVMGR_DEV_INSPECT, OP_DEVMGR_DRV_LIST, OP_DEVMGR_PROBE, OP_DEVMGR_QUARANTINE,
-    OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_APPROVAL_DECIDE, OP_GOV_APPROVAL_LIST,
-    OP_GOV_AUDIT_TAIL, OP_GOV_DIAG_LOG, OP_GOV_INSPECT, OP_GOV_NOTIFY_DISMISS, OP_GOV_NOTIFY_LIST,
+    DOMAIN_SCHED, DOMAIN_STORAGE, DOMAIN_TIME, IDL_CONTRACT_LOCAL_RING2,
+    IDL_CONTRACT_REQUIRES_APPROVAL, IDL_PARAM_REQUIRED, OP_COMPOSITOR_CURSOR_CONFIG,
+    OP_COMPOSITOR_CURSOR_CONFLICTS, OP_COMPOSITOR_CURSOR_SIZE, OP_COMPOSITOR_CURSOR_STATUS,
+    OP_COMPOSITOR_DESKTOP_BAR, OP_COMPOSITOR_DESKTOP_CONFIG, OP_COMPOSITOR_DESKTOP_MENU,
+    OP_COMPOSITOR_DISPLAY_INFO, OP_COMPOSITOR_FOCUS_SWITCH, OP_COMPOSITOR_STATS, OP_CONSOLE_HELP,
+    OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_DEVMGR_BIND, OP_DEVMGR_DEV_INSPECT,
+    OP_DEVMGR_DRV_LIST, OP_DEVMGR_PROBE, OP_DEVMGR_QUARANTINE, OP_DEVMGR_TREE,
+    OP_FW_TELEMETRY_READ, OP_GOV_APPROVAL_DECIDE, OP_GOV_APPROVAL_LIST, OP_GOV_AUDIT_TAIL,
+    OP_GOV_DIAG_LOG, OP_GOV_INSPECT, OP_GOV_NOTIFY_DISMISS, OP_GOV_NOTIFY_LIST,
     OP_GOV_SETTINGS_APPEARANCE, OP_GOV_SETTINGS_GET, OP_GOV_SETTINGS_RESET, OP_GOV_SETTINGS_SET,
     OP_GOV_SETTINGS_UX, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_INPUT_DEVICE_STAT,
     OP_NS_STAT, OP_NS_WORKSPACE_ACTIVATE, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_MONITOR,
@@ -23,7 +25,7 @@ use os_abi::constants::{
     OP_STORAGE_DISK_FORMAT, OP_STORAGE_DISK_LIST, OP_STORAGE_DISK_PARTITIONS,
     OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST, OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT,
     OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT, OP_STORAGE_UNMOUNT,
-    OP_STORAGE_WRITE_NEW_VERSION,
+    OP_STORAGE_WRITE_NEW_VERSION, OP_TIME_CALIBRATE, OP_TIME_NOW, OP_TIME_STATUS, OP_TIME_TZ_SET,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTable;
@@ -33,128 +35,162 @@ use os_svc_bus::{
     ServiceHandlerRegistry, T2ActionExecutorRegistry,
 };
 
-/// Declarative route table for live Ring 0/Ring 1 telemetry queries (`provider_idx = 0`).
-pub const CORE_TELEMETRY_ROUTES: &[(u16, u32)] = &[
-    (DOMAIN_CONSOLE, OP_CONSOLE_STATUS),
-    (DOMAIN_SCHED, OP_PROCMGR_SCHED_STATS),
-    (DOMAIN_MEMORY, OP_PROCMGR_MEM_STATS),
-    (DOMAIN_MEMORY, OP_PROCMGR_MEM_MONITOR),
-    (DOMAIN_GOV, OP_GOV_INSPECT),
-    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_STATS),
+/// Single declarative Ring 1 dispatch target kind (`CORE_ROUTE_BINDINGS` SSOT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteDispatchKind {
+    QueryGroup(u8),
+    Handler(u8),
+    T2Executor(u8),
+}
+
+/// Single declarative binding uniting query, handler, and T2 executor routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteBindingSpec {
+    pub domain: u16,
+    pub op: u32,
+    pub kind: RouteDispatchKind,
+}
+
+const fn q(domain: u16, op: u32, group: u8) -> RouteBindingSpec {
+    RouteBindingSpec {
+        domain,
+        op,
+        kind: RouteDispatchKind::QueryGroup(group),
+    }
+}
+
+const fn h(domain: u16, op: u32, handler_idx: u8) -> RouteBindingSpec {
+    RouteBindingSpec {
+        domain,
+        op,
+        kind: RouteDispatchKind::Handler(handler_idx),
+    }
+}
+
+const fn t2(domain: u16, op: u32, exec_idx: u8) -> RouteBindingSpec {
+    RouteBindingSpec {
+        domain,
+        op,
+        kind: RouteDispatchKind::T2Executor(exec_idx),
+    }
+}
+
+/// Single source of truth for all Ring 1 query, T0/T1 handler, and T2 executor route bindings.
+pub const CORE_ROUTE_BINDINGS: &[RouteBindingSpec] = &[
+    // Query group 0: live Ring 0/1 telemetry
+    q(DOMAIN_CONSOLE, OP_CONSOLE_STATUS, 0),
+    q(DOMAIN_SCHED, OP_PROCMGR_SCHED_STATS, 0),
+    q(DOMAIN_MEMORY, OP_PROCMGR_MEM_STATS, 0),
+    q(DOMAIN_MEMORY, OP_PROCMGR_MEM_MONITOR, 0),
+    q(DOMAIN_GOV, OP_GOV_INSPECT, 0),
+    q(DOMAIN_COMPOSITOR, OP_COMPOSITOR_STATS, 0),
+    // Query group 1: capability-scoped IDL catalog
+    q(DOMAIN_CONSOLE, OP_CONSOLE_HELP, 1),
+    q(DOMAIN_IDL_REGISTRY, OP_IDL_SCHEMA_LIST, 1),
+    q(DOMAIN_IDL_REGISTRY, OP_IDL_SCHEMA_INSPECT, 1),
+    // Query group 2: authoritative storage & namespace
+    q(DOMAIN_STORAGE, OP_STORAGE_DISK_LIST, 2),
+    q(DOMAIN_STORAGE, OP_STORAGE_DISK_PARTITIONS, 2),
+    q(DOMAIN_STORAGE, OP_STORAGE_POOL_INSPECT, 2),
+    q(DOMAIN_STORAGE, OP_STORAGE_GROWTH_QUERY, 2),
+    q(DOMAIN_STORAGE, OP_STORAGE_CACHE_PLAN, 2),
+    q(DOMAIN_STORAGE, OP_STORAGE_LIST, 2),
+    q(DOMAIN_STORAGE, OP_STORAGE_STAT, 2),
+    q(DOMAIN_STORAGE, OP_STORAGE_READ, 2),
+    q(DOMAIN_NS, OP_NS_STAT, 2),
+    // Query group 3: live process table, clustered services & rescue diagnostics
+    q(DOMAIN_PROCMGR, OP_PROCMGR_INSPECT, 3),
+    q(DOMAIN_PROCMGR, OP_PROCMGR_SVC_LIST, 3),
+    q(DOMAIN_RESCUE, OP_RESCUE_DIAG, 3),
+    // Query group 4: hardware inventory & ACPI firmware
+    q(DOMAIN_DEVMGR, OP_DEVMGR_PROBE, 4),
+    q(DOMAIN_DEVMGR, OP_DEVMGR_TREE, 4),
+    q(DOMAIN_FIRMWARE, OP_FW_TELEMETRY_READ, 4),
+    // Query group 5: session & desktop supervision status
+    q(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_STATUS, 5),
+    // Query group 6: extended zero-mock production queries
+    q(DOMAIN_GOV, OP_GOV_SETTINGS_GET, 6),
+    q(DOMAIN_GOV, OP_GOV_AUDIT_TAIL, 6),
+    q(DOMAIN_GOV, OP_GOV_APPROVAL_LIST, 6),
+    q(DOMAIN_GOV, OP_GOV_NOTIFY_LIST, 6),
+    q(DOMAIN_GOV, OP_GOV_DIAG_LOG, 6),
+    q(DOMAIN_DEVMGR, OP_DEVMGR_DRV_LIST, 6),
+    q(DOMAIN_DEVMGR, OP_DEVMGR_DEV_INSPECT, 6),
+    q(DOMAIN_INPUT, OP_INPUT_DEVICE_STAT, 6),
+    q(DOMAIN_COMPOSITOR, OP_COMPOSITOR_DISPLAY_INFO, 6),
+    q(DOMAIN_PROCMGR, OP_PROCMGR_PROC_INSPECT, 6),
+    // Query group 7: authoritative ISO-UTC clock & offline timezone authority
+    q(DOMAIN_TIME, OP_TIME_NOW, 7),
+    q(DOMAIN_TIME, OP_TIME_STATUS, 7),
+    // Query group 8: virtual mouse cursor status & config DAG conflict ledger
+    q(DOMAIN_COMPOSITOR, OP_COMPOSITOR_CURSOR_STATUS, 8),
+    q(DOMAIN_COMPOSITOR, OP_COMPOSITOR_CURSOR_CONFLICTS, 8),
+    // T0/T1 service handlers
+    h(DOMAIN_STORAGE, OP_STORAGE_MOUNT, 0),
+    h(DOMAIN_STORAGE, OP_STORAGE_UNMOUNT, 0),
+    h(DOMAIN_NS, OP_NS_WORKSPACE_ACTIVATE, 1),
+    h(DOMAIN_STORAGE, OP_STORAGE_SNAPSHOT, 2),
+    h(DOMAIN_STORAGE, OP_STORAGE_COLLECTION_CREATE, 3),
+    h(DOMAIN_STORAGE, OP_STORAGE_DELETE, 3),
+    h(DOMAIN_STORAGE, OP_STORAGE_RENAME, 3),
+    h(DOMAIN_STORAGE, OP_STORAGE_WRITE_NEW_VERSION, 3),
+    h(DOMAIN_COMPOSITOR, OP_COMPOSITOR_FOCUS_SWITCH, 4),
+    h(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE, 5),
+    h(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_CLOSE_CLIENT, 5),
+    h(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP, 5),
+    h(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_ENTER_DESKTOP, 5),
+    h(DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_BAR, 5),
+    h(DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_CONFIG, 5),
+    h(DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_MENU, 5),
+    h(DOMAIN_GOV, OP_GOV_SETTINGS_SET, 6),
+    h(DOMAIN_GOV, OP_GOV_SETTINGS_APPEARANCE, 6),
+    h(DOMAIN_GOV, OP_GOV_SETTINGS_UX, 6),
+    h(DOMAIN_GOV, OP_GOV_SETTINGS_RESET, 6),
+    h(DOMAIN_DEVMGR, OP_DEVMGR_BIND, 6),
+    h(DOMAIN_DEVMGR, OP_DEVMGR_QUARANTINE, 6),
+    h(DOMAIN_PROCMGR, OP_PROCMGR_PROC_TERMINATE, 6),
+    h(DOMAIN_PROCMGR, OP_PROCMGR_SCHED_POLICY, 6),
+    h(DOMAIN_GOV, OP_GOV_APPROVAL_DECIDE, 6),
+    h(DOMAIN_GOV, OP_GOV_NOTIFY_DISMISS, 6),
+    h(DOMAIN_TIME, OP_TIME_TZ_SET, 7),
+    h(DOMAIN_TIME, OP_TIME_CALIBRATE, 7),
+    h(DOMAIN_COMPOSITOR, OP_COMPOSITOR_CURSOR_SIZE, 8),
+    h(DOMAIN_COMPOSITOR, OP_COMPOSITOR_CURSOR_CONFIG, 8),
+    // Post-approval T2 action executors
+    t2(DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT, 0),
+    t2(DOMAIN_STORAGE, OP_STORAGE_DISK_FORMAT, 1),
 ];
 
-/// Declarative route table for live hardware inventory & ACPI firmware queries (`provider_idx = 4`).
-pub const CORE_HW_FW_ROUTES: &[(u16, u32)] = &[
-    (DOMAIN_DEVMGR, OP_DEVMGR_PROBE),
-    (DOMAIN_DEVMGR, OP_DEVMGR_TREE),
-    (DOMAIN_FIRMWARE, OP_FW_TELEMETRY_READ),
-];
-
-/// Declarative route table for live process table, clustered services & rescue diagnostics (`provider_idx = 3`).
-pub const CORE_PROC_RESCUE_ROUTES: &[(u16, u32)] = &[
-    (DOMAIN_PROCMGR, OP_PROCMGR_INSPECT),
-    (DOMAIN_PROCMGR, OP_PROCMGR_SVC_LIST),
-    (DOMAIN_RESCUE, OP_RESCUE_DIAG),
-];
-
-/// Declarative route table for live session & desktop supervision status (`provider_idx = 5`).
-pub const CORE_SESSION_QUERY_ROUTES: &[(u16, u32)] = &[(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_STATUS)];
-
-/// Declarative route table for extended zero-mock production queries (`provider_idx = 6`).
-pub const CORE_EXT_QUERY_ROUTES: &[(u16, u32)] = &[
-    (DOMAIN_GOV, OP_GOV_SETTINGS_GET),
-    (DOMAIN_GOV, OP_GOV_AUDIT_TAIL),
-    (DOMAIN_GOV, OP_GOV_APPROVAL_LIST),
-    (DOMAIN_GOV, OP_GOV_NOTIFY_LIST),
-    (DOMAIN_GOV, OP_GOV_DIAG_LOG),
-    (DOMAIN_DEVMGR, OP_DEVMGR_DRV_LIST),
-    (DOMAIN_DEVMGR, OP_DEVMGR_DEV_INSPECT),
-    (DOMAIN_INPUT, OP_INPUT_DEVICE_STAT),
-    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DISPLAY_INFO),
-    (DOMAIN_PROCMGR, OP_PROCMGR_PROC_INSPECT),
-];
-
-/// Declarative route table for capability-scoped IDL catalog queries (`provider_idx = 1`).
-pub const CORE_CATALOG_ROUTES: &[(u16, u32)] = &[
-    (DOMAIN_CONSOLE, OP_CONSOLE_HELP),
-    (DOMAIN_IDL_REGISTRY, OP_IDL_SCHEMA_LIST),
-    (DOMAIN_IDL_REGISTRY, OP_IDL_SCHEMA_INSPECT),
-];
-
-/// Declarative route table for authoritative storage & namespace queries (`provider_idx = 2`).
-pub const CORE_STORAGE_QUERY_ROUTES: &[(u16, u32)] = &[
-    (DOMAIN_STORAGE, OP_STORAGE_DISK_LIST),
-    (DOMAIN_STORAGE, OP_STORAGE_DISK_PARTITIONS),
-    (DOMAIN_STORAGE, OP_STORAGE_POOL_INSPECT),
-    (DOMAIN_STORAGE, OP_STORAGE_GROWTH_QUERY),
-    (DOMAIN_STORAGE, OP_STORAGE_CACHE_PLAN),
-    (DOMAIN_STORAGE, OP_STORAGE_LIST),
-    (DOMAIN_STORAGE, OP_STORAGE_STAT),
-    (DOMAIN_STORAGE, OP_STORAGE_READ),
-    (DOMAIN_NS, OP_NS_STAT),
-];
-
-/// Declarative T0/T1 service handler route table (`(domain_id, op_id, handler_idx)`).
-pub const CORE_HANDLER_ROUTES: &[(u16, u32, u8)] = &[
-    (DOMAIN_STORAGE, OP_STORAGE_MOUNT, 0),
-    (DOMAIN_STORAGE, OP_STORAGE_UNMOUNT, 0),
-    (DOMAIN_NS, OP_NS_WORKSPACE_ACTIVATE, 1),
-    (DOMAIN_STORAGE, OP_STORAGE_SNAPSHOT, 2),
-    (DOMAIN_STORAGE, OP_STORAGE_COLLECTION_CREATE, 3),
-    (DOMAIN_STORAGE, OP_STORAGE_DELETE, 3),
-    (DOMAIN_STORAGE, OP_STORAGE_RENAME, 3),
-    (DOMAIN_STORAGE, OP_STORAGE_WRITE_NEW_VERSION, 3),
-    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_FOCUS_SWITCH, 4),
-    (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE, 5),
-    (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_CLOSE_CLIENT, 5),
-    (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LEAVE_DESKTOP, 5),
-    (DOMAIN_PROCMGR, OP_PROCMGR_SESSION_ENTER_DESKTOP, 5),
-    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_BAR, 5),
-    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_CONFIG, 5),
-    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_DESKTOP_MENU, 5),
-    (DOMAIN_GOV, OP_GOV_SETTINGS_SET, 6),
-    (DOMAIN_GOV, OP_GOV_SETTINGS_APPEARANCE, 6),
-    (DOMAIN_GOV, OP_GOV_SETTINGS_UX, 6),
-    (DOMAIN_GOV, OP_GOV_SETTINGS_RESET, 6),
-    (DOMAIN_DEVMGR, OP_DEVMGR_BIND, 6),
-    (DOMAIN_DEVMGR, OP_DEVMGR_QUARANTINE, 6),
-    (DOMAIN_PROCMGR, OP_PROCMGR_PROC_TERMINATE, 6),
-    (DOMAIN_PROCMGR, OP_PROCMGR_SCHED_POLICY, 6),
-    (DOMAIN_GOV, OP_GOV_APPROVAL_DECIDE, 6),
-    (DOMAIN_GOV, OP_GOV_NOTIFY_DISMISS, 6),
-];
-
-/// Declarative post-approval T2 action executor route table (`(domain_id, op_id, executor_idx)`).
-pub const CORE_T2_ROUTES: &[(u16, u32, u8)] = &[
-    (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT, 0),
-    (DOMAIN_STORAGE, OP_STORAGE_DISK_FORMAT, 1),
-];
-
-const fn slice_has_route(routes: &[(u16, u32)], dom: u16, op: u32) -> bool {
+const fn binding_kind_for(dom: u16, op: u32) -> Option<RouteDispatchKind> {
     let mut i = 0usize;
-    while i < routes.len() {
-        if routes[i].0 == dom && routes[i].1 == op {
-            return true;
+    while i < CORE_ROUTE_BINDINGS.len() {
+        let b = CORE_ROUTE_BINDINGS[i];
+        if b.domain == dom && b.op == op {
+            return Some(b.kind);
         }
         i += 1;
     }
-    false
+    None
 }
 
-const fn idx_slice_has_route(routes: &[(u16, u32, u8)], dom: u16, op: u32) -> bool {
-    let mut i = 0usize;
-    while i < routes.len() {
-        if routes[i].0 == dom && routes[i].1 == op {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Compile-time completeness invariant: EVERY non-local core IDL contract in `CORE_DOMAIN_SERVICES`
-/// MUST have a registered Ring 1 query/handler/T2 route, and every T2 contract MUST have a T2 executor.
+/// Compile-time SSOT invariants:
+/// 1. Zero duplicate `(domain, op)` entries in `CORE_ROUTE_BINDINGS`.
+/// 2. Every non-local core IDL contract in `CORE_DOMAIN_SERVICES` has a binding.
+/// 3. Every T2 contract binds specifically to `RouteDispatchKind::T2Executor(_)`.
 const _: () = {
+    let mut a = 0usize;
+    while a < CORE_ROUTE_BINDINGS.len() {
+        let mut b = a + 1;
+        while b < CORE_ROUTE_BINDINGS.len() {
+            assert!(
+                !(CORE_ROUTE_BINDINGS[a].domain == CORE_ROUTE_BINDINGS[b].domain
+                    && CORE_ROUTE_BINDINGS[a].op == CORE_ROUTE_BINDINGS[b].op),
+                "duplicate (domain, op) in CORE_ROUTE_BINDINGS"
+            );
+            b += 1;
+        }
+        a += 1;
+    }
     let mut si = 0usize;
     while si < os_svc_bus::CORE_DOMAIN_SERVICES.len() {
         let svc = os_svc_bus::CORE_DOMAIN_SERVICES[si];
@@ -162,18 +198,13 @@ const _: () = {
         while oi < svc.ops_len() {
             let (dom, op, flags) = svc.op_route_meta(oi);
             if (flags & IDL_CONTRACT_LOCAL_RING2) == 0 {
-                let in_q = slice_has_route(CORE_TELEMETRY_ROUTES, dom, op)
-                    || slice_has_route(CORE_CATALOG_ROUTES, dom, op)
-                    || slice_has_route(CORE_STORAGE_QUERY_ROUTES, dom, op)
-                    || slice_has_route(CORE_PROC_RESCUE_ROUTES, dom, op)
-                    || slice_has_route(CORE_HW_FW_ROUTES, dom, op)
-                    || slice_has_route(CORE_SESSION_QUERY_ROUTES, dom, op)
-                    || slice_has_route(CORE_EXT_QUERY_ROUTES, dom, op);
-                let in_h = idx_slice_has_route(CORE_HANDLER_ROUTES, dom, op);
-                let in_t2 = idx_slice_has_route(CORE_T2_ROUTES, dom, op);
-                assert!(in_q || in_h || in_t2, "unrouted core IDL operation");
+                let kind = binding_kind_for(dom, op);
+                assert!(kind.is_some(), "unrouted core IDL operation");
                 if (flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0 {
-                    assert!(in_t2, "T2 core IDL op missing registered T2 executor");
+                    assert!(
+                        matches!(kind, Some(RouteDispatchKind::T2Executor(_))),
+                        "T2 core IDL op missing registered T2 executor"
+                    );
                 }
             }
             oi += 1;
@@ -182,89 +213,38 @@ const _: () = {
     }
 };
 
-/// Packed 4-byte query/handler/T2 route record (`[dom: u8, idx: u8, op: u16]`).
-const fn pack_route_u32(dom: u16, op: u32, idx: u8) -> u32 {
-    (dom as u32) | ((idx as u32) << 8) | (op << 16)
-}
-
-/// Register core query provider routes into `QueryProviderRegistry` from declarative tables.
+/// Register core query provider routes into `QueryProviderRegistry` from `CORE_ROUTE_BINDINGS`.
 pub fn register_core_query_routes<const CAP: usize>(
     qreg: &mut QueryProviderRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
-    const Q_COUNT: usize = CORE_TELEMETRY_ROUTES.len()
-        + CORE_CATALOG_ROUTES.len()
-        + CORE_STORAGE_QUERY_ROUTES.len()
-        + CORE_PROC_RESCUE_ROUTES.len()
-        + CORE_HW_FW_ROUTES.len()
-        + CORE_SESSION_QUERY_ROUTES.len()
-        + CORE_EXT_QUERY_ROUTES.len();
-    const PACKED_Q: [u32; Q_COUNT] = {
-        let groups: [&[(u16, u32)]; 7] = [
-            CORE_TELEMETRY_ROUTES,
-            CORE_CATALOG_ROUTES,
-            CORE_STORAGE_QUERY_ROUTES,
-            CORE_PROC_RESCUE_ROUTES,
-            CORE_HW_FW_ROUTES,
-            CORE_SESSION_QUERY_ROUTES,
-            CORE_EXT_QUERY_ROUTES,
-        ];
-        let mut out = [0u32; Q_COUNT];
-        let mut k = 0usize;
-        let mut g = 0usize;
-        while g < groups.len() {
-            let mut i = 0usize;
-            while i < groups[g].len() {
-                let (d, o) = groups[g][i];
-                out[k] = pack_route_u32(d, o, g as u8);
-                k += 1;
-                i += 1;
-            }
-            g += 1;
+    for b in CORE_ROUTE_BINDINGS {
+        if let RouteDispatchKind::QueryGroup(idx) = b.kind {
+            let _ = qreg.register(b.domain, b.op, usize::from(idx))?;
         }
-        out
-    };
-    for &p in &PACKED_Q {
-        let _ = qreg.register((p & 0xFF) as u16, p >> 16, ((p >> 8) & 0xFF) as usize)?;
     }
     Ok(())
 }
 
-/// Register core T0/T1 service handler route indices into `ServiceHandlerRegistry`.
+/// Register core T0/T1 service handler route indices from `CORE_ROUTE_BINDINGS`.
 pub fn register_core_handler_routes<const CAP: usize>(
     hreg: &mut ServiceHandlerRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
-    const PACKED_H: [u32; CORE_HANDLER_ROUTES.len()] = {
-        let mut out = [0u32; CORE_HANDLER_ROUTES.len()];
-        let mut i = 0usize;
-        while i < CORE_HANDLER_ROUTES.len() {
-            let (d, o, idx) = CORE_HANDLER_ROUTES[i];
-            out[i] = pack_route_u32(d, o, idx);
-            i += 1;
+    for b in CORE_ROUTE_BINDINGS {
+        if let RouteDispatchKind::Handler(idx) = b.kind {
+            let _ = hreg.register(b.domain, b.op, usize::from(idx))?;
         }
-        out
-    };
-    for &p in &PACKED_H {
-        let _ = hreg.register((p & 0xFF) as u16, p >> 16, ((p >> 8) & 0xFF) as usize)?;
     }
     Ok(())
 }
 
-/// Register core post-approval T2 action executor route indices into `T2ActionExecutorRegistry`.
+/// Register core post-approval T2 action executor route indices from `CORE_ROUTE_BINDINGS`.
 pub fn register_core_t2_routes<const CAP: usize>(
     t2reg: &mut T2ActionExecutorRegistry<CAP>,
 ) -> Result<(), KernelErrorCode> {
-    const PACKED_T2: [u32; CORE_T2_ROUTES.len()] = {
-        let mut out = [0u32; CORE_T2_ROUTES.len()];
-        let mut i = 0usize;
-        while i < CORE_T2_ROUTES.len() {
-            let (d, o, idx) = CORE_T2_ROUTES[i];
-            out[i] = pack_route_u32(d, o, idx);
-            i += 1;
+    for b in CORE_ROUTE_BINDINGS {
+        if let RouteDispatchKind::T2Executor(idx) = b.kind {
+            let _ = t2reg.register(b.domain, b.op, usize::from(idx))?;
         }
-        out
-    };
-    for &p in &PACKED_T2 {
-        let _ = t2reg.register((p & 0xFF) as u16, p >> 16, ((p >> 8) & 0xFF) as usize)?;
     }
     Ok(())
 }

@@ -8,6 +8,8 @@
 |---|---|---|
 | `origin/main` 取样 `9e5e973ffaf2b3d14b8b8c0ad035ce9f61bfda3e` | 与检出 `9e6500c0` 提交的 `os` 树同为 `e388a858`，43 个成员。[包清单](SYSTEM_REFERENCE_IMPLEMENTATIONS.md)与[构建配方](../../justfile)分别查 | 旧[三服务快照](SYSTEM_IMPLEMENTATION_DELTA.md)和旧门禁数只说明对应提交 |
 | 演进 M15-A `243297602c907d078b5476fe3b8fa89fd0a2450b` | `os` 树 `73434d19`，44 成员。新增 `os-svc-time`，由 sysd 持有时间状态 | 未纳入并行未提交内容。不能将候选当作已合入、实机可用或多一个独立进程 |
+| 演进 M15-B `3f141f53` | 44 成员；落地 4 域分层 HSM、GUI 独占外设门控、`HighHzPointerPoller` 生产实例化、虚拟鼠标 `-30%` 尺寸/空闲隐藏与 7 层 `ConfigDagResolver`；20-Mode QEMU CI 与实机 GUI 通过 | `OutputDamageTracker::plan_damage`、`nvme_async`、强制 RW 挂载、持久回执及新 `GOS1` 遥测在后续提交落地 |
+| 演进 M16–M19 `259a320c` | 45 成员（新增纯 Rust `os-obs`）；落地原生 `GOS1` 二进制遥测、自适应双缓冲与 `SlotDamagePlanner`、NVMe 异步路径与严格 RW 挂载、OS/终端解耦升级与 `GRV1` 持久回执、`LOGD` 审计门控、SMP 离线核回收、SNTPv4 单次校时边界与 `os-obs bench-ab`；`os-gates` 34/34、`os-bench` 128/128、Miri/Kani 与 21-Mode QEMU CI 19/19 通过 | 仍限于模拟与宿主验证；真实硬件网卡/存储控制器实测及后续图形能力留待后续阶段 |
 
 用 `git rev-parse <rev>:os` 判断同树。用 `git diff 9e5e973f 24329760 -- os/crates` 检两端，用 `git grep -n <符号> <rev> -- os/crates` 区分定义、构造、生产调用和测试。相对链接只定位当前检出。工作区变化后重新数制品及消费者。
 

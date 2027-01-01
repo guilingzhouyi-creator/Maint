@@ -15,11 +15,12 @@ use os_console::{
 };
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 
-fn make_full_catalog() -> CatalogProjectionView<72> {
-    let Ok(reg) = IdlSchemaRegistry::<72>::with_builtins() else {
-        return CatalogProjectionView::<72>::new();
+fn make_full_catalog() -> CatalogProjectionView<{ os_abi::constants::CONSOLE_CATALOG_CAP }> {
+    let Ok(reg) = IdlSchemaRegistry::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::with_builtins()
+    else {
+        return CatalogProjectionView::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::new();
     };
-    let mut view = CatalogProjectionView::<72>::new();
+    let mut view = CatalogProjectionView::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::new();
     let n = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);
     assert_eq!(n, reg.count());
     view

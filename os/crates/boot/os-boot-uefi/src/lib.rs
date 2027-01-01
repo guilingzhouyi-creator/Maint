@@ -29,7 +29,10 @@ pub use page_table_builder::{
     HUGE_PAGE_2M_BYTES, PageFrameSink, PageTableAuditSummary, PageTableBuilder,
     audit_page_tables_strict, lookup_leaf_pte,
 };
-pub use slot_select::{BootSlotId, BootSlotMeta, SlotSelection, select_boot_slot};
+pub use slot_select::{
+    BOOT_DEFAULT_TRIAL_ATTEMPTS, BOOT_HEALTH_RECORD_MAGIC, BootSlotId, BootSlotMeta, BootSlotTable,
+    SlotSelection, select_boot_slot,
+};
 
 /// Pure `#![no_std]` zero-unsafe bootloader self-test covering A/B anti-rollback,
 /// `ExitBootServices` MapKey retry, hardware CRC32C, and RescueFrame v2 roundtrip.

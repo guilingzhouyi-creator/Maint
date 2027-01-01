@@ -17,8 +17,7 @@ use os_svc_bus::{QueryContext, QueryProviderPort};
 use crate::SysdRuntimeState;
 
 pub use crate::boot::route_registry::{
-    CORE_CATALOG_ROUTES, CORE_STORAGE_QUERY_ROUTES, CORE_TELEMETRY_ROUTES, IdlCatalogQueryProvider,
-    register_core_query_routes,
+    CORE_ROUTE_BINDINGS, IdlCatalogQueryProvider, register_core_query_routes,
 };
 
 pub(crate) const BOOT_INFRA_BYTES: u64 = ((KERN_BOOT_PT_POOL_PAGES
@@ -53,32 +52,14 @@ pub(crate) fn push_kv_row(t: &mut IdlResultTable, key: &str, val: IdlCell, dom: 
     }
 }
 
-#[inline(never)]
+#[inline]
 pub(crate) fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a str> {
-    let kb = keys.as_bytes();
-    if *cursor > kb.len() {
-        return None;
-    }
-    let start = *cursor;
-    let mut i = start;
-    while i < kb.len() && kb[i] != b'|' {
-        i += 1;
-    }
-    *cursor = i + 1;
-    keys.get(start..i)
+    os_abi::ascii_fmt::next_pipe_seg(keys, cursor)
 }
 
-#[inline(never)]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn nth_pipe_key(keys: &str, target_idx: usize) -> Option<&str> {
-    let mut cur = 0usize;
-    let mut idx = 0usize;
-    while let Some(k) = next_pipe_key(keys, &mut cur) {
-        if idx == target_idx {
-            return Some(k);
-        }
-        idx += 1;
-    }
-    None
+    os_abi::ascii_fmt::nth_pipe_str(keys, target_idx)
 }
 
 enum KvSlice<'a> {
@@ -153,16 +134,9 @@ pub(crate) fn push_kv_bytes_packed(t: &mut IdlResultTable, doms: u64, keys: &str
     push_kv_packed_slice(t, doms, keys, KvSlice::U64(vals, true));
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn match_ascii_choice(val: &str, pipe_choices: &str) -> Option<usize> {
-    let mut cur = 0usize;
-    let mut idx = 0usize;
-    while let Some(c) = next_pipe_key(pipe_choices, &mut cur) {
-        if val.eq_ignore_ascii_case(c) {
-            return Some(idx);
-        }
-        idx += 1;
-    }
-    None
+    os_abi::ascii_fmt::match_pipe_idx(pipe_choices, val, true)
 }
 
 #[inline(never)]
@@ -199,11 +173,12 @@ pub(crate) const DOM_TREE: u8 = 16;
 pub(crate) const DOM_IDL: u8 = 17;
 pub(crate) const DOM_R1_INPUT: u8 = 18;
 pub(crate) const DOM_R0_INPUT: u8 = 19;
+pub(crate) const DOM_TIME: u8 = 20;
 
 #[inline(never)]
 pub(crate) fn dom_tag_str(tag: u8) -> &'static str {
     nth_pipe_key(
-        "ring1.procmgr|ring1.devmgr|ring0.mm|boot.mm|ring1.gov|drv.display|ring2.console|ring0.bridge|ring0.sched|ring0.timer|ring1.async|ring1.comp|ring1.storage|ring0.tcb|ring1.session|ring1.desktop|ring1.tree|ring1.idl|ring1.input|ring0.input",
+        "ring1.procmgr|ring1.devmgr|ring0.mm|boot.mm|ring1.gov|drv.display|ring2.console|ring0.bridge|ring0.sched|ring0.timer|ring1.async|ring1.comp|ring1.storage|ring0.tcb|ring1.session|ring1.desktop|ring1.tree|ring1.idl|ring1.input|ring0.input|ring1.time",
         usize::from(tag),
     )
     .unwrap_or("ring1.gov")

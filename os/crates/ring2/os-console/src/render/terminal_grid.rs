@@ -14,6 +14,21 @@ pub const DEFAULT_GRID_COLS: usize = UI_GRID_DEFAULT_COLS;
 pub const DEFAULT_GRID_ROWS: usize = UI_GRID_DEFAULT_ROWS;
 pub const DEFAULT_GRID_CELLS: usize = UI_GRID_DEFAULT_CELLS;
 
+/// Branchless ring-row wrap helper (single bitmask `& (ROWS - 1)` when `ROWS` is power-of-2;
+/// subtraction wrap when `idx < 2 * ROWS`, zero integer division on hot paths).
+#[inline(always)]
+pub(crate) const fn wrap_ring_row<const ROWS: usize>(idx: usize) -> usize {
+    if ROWS.is_power_of_two() {
+        idx & (ROWS - 1)
+    } else if idx < ROWS {
+        idx
+    } else if idx < ROWS * 2 {
+        idx - ROWS
+    } else {
+        idx % ROWS
+    }
+}
+
 #[inline(always)]
 const fn clamp1(v: u16, hi: u16) -> u16 {
     if v == 0 {
@@ -189,7 +204,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         if self.is_status_bar_row(vis_row) {
             return &self.status_bar[..vc];
         }
-        let base = ((usize::from(self.ring_top) + vis_row) % ROWS) * COLS;
+        let base = wrap_ring_row::<ROWS>(usize::from(self.ring_top) + vis_row) * COLS;
         &self.cells[base..(base + vc).min(CELLS)]
     }
 
@@ -269,7 +284,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         if self.is_status_bar_row(vis_row) {
             return Some(&mut self.status_bar[..vc]);
         }
-        let base = ((usize::from(self.ring_top) + vis_row) % ROWS) * COLS;
+        let base = wrap_ring_row::<ROWS>(usize::from(self.ring_top) + vis_row) * COLS;
         Some(&mut self.cells[base..(base + vc).min(CELLS)])
     }
 
@@ -288,7 +303,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
     #[inline(always)]
     pub(crate) fn bump_row_used(&mut self, vis_row: usize, end_col: usize) {
         if vis_row < self.scroll_rows() {
-            let phys = (usize::from(self.ring_top) + vis_row) % ROWS;
+            let phys = wrap_ring_row::<ROWS>(usize::from(self.ring_top) + vis_row);
             self.row_used_len[phys] =
                 self.row_used_len[phys].max(end_col.min(self.visible_cols()) as u8);
         }
@@ -304,7 +319,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         } else if self.is_status_bar_row(vis_row) {
             self.status_bar[col]
         } else {
-            self.cells[((usize::from(self.ring_top) + vis_row) % ROWS) * COLS + col]
+            self.cells[wrap_ring_row::<ROWS>(usize::from(self.ring_top) + vis_row) * COLS + col]
         };
         Some((c.glyph(), c.fg(), c.bg()))
     }
@@ -378,7 +393,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
     #[cfg_attr(target_os = "none", inline(never))]
     pub fn clear_row_tail(&mut self, vis_row: usize, from_col: usize, bg: u8) {
         let is_status = self.is_status_bar_row(vis_row);
-        let phys = (usize::from(self.ring_top) + vis_row) % ROWS;
+        let phys = wrap_ring_row::<ROWS>(usize::from(self.ring_top) + vis_row);
         let lim = if !is_status && bg == PAL_BG {
             usize::from(self.row_used_len[phys]).min(self.visible_cols())
         } else {
@@ -416,9 +431,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         let old_top = usize::from(self.ring_top);
         let vc = self.visible_cols();
         on_evict(&self.cells[old_top * COLS..old_top * COLS + vc]);
-        self.ring_top = ((old_top + 1) % ROWS) as u16;
+        self.ring_top = wrap_ring_row::<ROWS>(old_top + 1) as u16;
         let bottom = self.scroll_rows().saturating_sub(1);
-        let bottom_phys = (usize::from(self.ring_top) + bottom) % ROWS;
+        let bottom_phys = wrap_ring_row::<ROWS>(usize::from(self.ring_top) + bottom);
         let dst = bottom_phys * COLS;
         self.cells[dst..dst + vc].fill(PackedCell::new(0x20, PAL_FG, bg, 0));
         self.row_used_len[bottom_phys] = if bg == PAL_BG { 0 } else { vc as u8 };

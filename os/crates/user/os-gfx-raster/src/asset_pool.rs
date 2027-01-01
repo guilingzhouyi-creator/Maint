@@ -47,6 +47,8 @@ impl AssetOutputKey {
         self.output_gen == other.output_gen
             && self.width_px == other.width_px
             && self.height_px == other.height_px
+            && self.theme_preset_id == other.theme_preset_id
+            && self.pixel_format == other.pixel_format
             && self.variant as u8 == other.variant as u8
             && self.policy_locked == other.policy_locked
     }

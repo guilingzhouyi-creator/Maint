@@ -142,7 +142,7 @@ impl CatalogProjectionEntry {
 pub struct CatalogProjectionView<
     const CAP: usize = CONSOLE_CATALOG_CAP,
     const PARAMS: usize = CATALOG_PARAM_POOL_CAP,
-    const HINTS: usize = 2816,
+    const HINTS: usize = 2304,
 > {
     hot_prefix4: [u32; CAP],
     hot_tier: [u8; CAP],
@@ -255,13 +255,13 @@ impl<const CAP: usize, const PARAMS: usize, const HINTS: usize>
             return Err(KernelErrorCode::InvalidField);
         }
         let slot = self.count;
+        self.name_index.try_insert(slot, nb)?;
         self.hot_prefix4[slot] = inline_prefix4(nb);
         self.hot_tier[slot] = entry.required_tier;
         self.hot_rights[slot] = entry.required_cap_rights;
         self.hot_domain[slot] = entry.domain_id;
         self.hot_op_id[slot] = entry.operation_id;
         self.entries[slot] = entry;
-        self.name_index.insert(slot, nb);
         self.count += 1;
         Ok(slot)
     }
@@ -305,12 +305,23 @@ impl<const CAP: usize, const PARAMS: usize, const HINTS: usize>
         }
         entry.param_base = pbase as u16;
         entry.param_count = pcount as u8;
-        self.params_used = (pbase + pcount) as u16;
         if hrel > 0 {
             entry.hints_base = hbase as u16;
+        }
+        let saved_p = self.params_used;
+        let saved_h = self.hints_used;
+        self.params_used = (pbase + pcount) as u16;
+        if hrel > 0 {
             self.hints_used = (hbase + hrel) as u16;
         }
-        self.push(entry)
+        match self.push(entry) {
+            Ok(slot) => Ok(slot),
+            Err(e) => {
+                self.params_used = saved_p;
+                self.hints_used = saved_h;
+                Err(e)
+            }
+        }
     }
 
     #[inline]

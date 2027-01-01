@@ -62,6 +62,8 @@ impl ProcessSlotHot {
 }
 
 /// Cold boot/reset metadata read only on `install_slot`, fault reset, and process snapshots.
+/// Strictly packed to ONE 64-byte cache line (`size_of == 64`, `align_of == 64`) for zero cross-line fetches.
+#[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessSlotCold {
     pub entry_vaddr: u64,
@@ -75,8 +77,13 @@ pub struct ProcessSlotCold {
     pub name_len: u8,
     pub unit_id: u8,
     pub health_flags: u8,
-    pub name: [u8; 24],
+    pub name: [u8; 22],
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<ProcessSlotCold>() == 64);
+    assert!(core::mem::align_of::<ProcessSlotCold>() == 64);
+};
 
 impl ProcessSlotCold {
     pub const EMPTY: Self = Self {
@@ -91,7 +98,7 @@ impl ProcessSlotCold {
         name_len: 0,
         unit_id: 0,
         health_flags: 0,
-        name: [0; 24],
+        name: [0; 22],
     };
 }
 
@@ -341,8 +348,8 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             cold.parent_slot = parent_slot;
             cold.health_flags = (cold.health_flags & 0xF0) | (unit.cluster() as u8);
             let label = unit.canonical_bytes();
-            cold.name = [0; 24];
-            let n = label.len().min(24);
+            cold.name = [0; 22];
+            let n = label.len().min(22);
             let mut i = 0usize;
             while i < n {
                 cold.name[i] = label[i];
@@ -356,8 +363,8 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     #[cold]
     pub fn set_slot_label(&mut self, slot_idx: usize, label: &[u8]) {
         if let Some(cold) = self.cold.get_mut(slot_idx) {
-            cold.name = [0; 24];
-            let n = label.len().min(24);
+            cold.name = [0; 22];
+            let n = label.len().min(22);
             let mut i = 0usize;
             while i < n {
                 cold.name[i] = label[i];

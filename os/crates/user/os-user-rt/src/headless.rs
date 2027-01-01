@@ -62,6 +62,11 @@ pub trait Ring2AppCore {
 pub trait Ring2RenderSurface {
     fn backdrop_color_rgb(&self) -> u32;
     fn active_theme_preset(&self) -> u16;
+    /// Returns `true` when `rasterize_band` overwrites 100% of every band pixel (Argus `solid_cover`),
+    /// allowing `Ring2LoopHost` to skip the redundant `480 KiB/band` full-backdrop `fill(bg_px)` pass.
+    fn covers_full_band(&self) -> bool {
+        false
+    }
     fn take_needs_backdrop_flush(&mut self) -> bool {
         false
     }

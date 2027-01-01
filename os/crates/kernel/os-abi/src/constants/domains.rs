@@ -21,6 +21,7 @@ pub const DOMAIN_MEMORY: u16 = 17;
 pub const DOMAIN_SCHED: u16 = 18;
 pub const DOMAIN_LOGD: u16 = 19;
 pub const DOMAIN_FONT: u16 = 20;
+pub const DOMAIN_TIME: u16 = 21;
 
 /// Canonical typed native operation IDs (`u32`, clustered by domain high byte).
 // Domain 0x01: VFS operations.
@@ -131,8 +132,18 @@ pub const OP_COMPOSITOR_DESKTOP_BAR: u32 = 0x0F03;
 pub const OP_COMPOSITOR_DESKTOP_CONFIG: u32 = 0x0F04;
 pub const OP_COMPOSITOR_DISPLAY_INFO: u32 = 0x0F05;
 pub const OP_COMPOSITOR_DESKTOP_MENU: u32 = 0x0F06;
+pub const OP_COMPOSITOR_CURSOR_STATUS: u32 = 0x0F07;
+pub const OP_COMPOSITOR_CURSOR_SIZE: u32 = 0x0F08;
+pub const OP_COMPOSITOR_CURSOR_CONFIG: u32 = 0x0F09;
+pub const OP_COMPOSITOR_CURSOR_CONFLICTS: u32 = 0x0F0A;
 pub const OP_USER_JOBS_LIST: u32 = 0x1001;
 pub const OP_USER_JOB_CANCEL: u32 = 0x1002;
+
+// Domain 0x15 (`DOMAIN_TIME = 21`): Native authoritative UTC clock & offline timezone service.
+pub const OP_TIME_NOW: u32 = 0x1501;
+pub const OP_TIME_STATUS: u32 = 0x1502;
+pub const OP_TIME_TZ_SET: u32 = 0x1503;
+pub const OP_TIME_CALIBRATE: u32 = 0x1504;
 
 /// Native control bus opcodes (`u16`, stable; grouped by subsystem).
 pub const BUS_OP_PING: u16 = 0x0001;

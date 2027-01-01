@@ -68,9 +68,24 @@ jobs:
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-desktop-bin --bin os-desktop-bin -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
+            -p os-explorer-bin --bin os-explorer-bin -- -D warnings
+          cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-blkdrv-bin --bin os-blkdrv-bin -- -D warnings
+          cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
+            -p os-inputdrv-bin --bin os-inputdrv-bin -- -D warnings
+          cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
+            -p os-gpudrv-bin --bin os-gpudrv-bin -- -D warnings
+          # Verify production `--no-default-features` build compiles cleanly with 0 dev-mode hooks.
+          for bin in os-sysd-bin os-storaged-bin os-logd-bin os-compd-bin os-devmgrd-bin os-fontd-bin os-console-bin os-desktop-bin os-explorer-bin os-blkdrv-bin os-inputdrv-bin os-gpudrv-bin; do
+            cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p "$bin" --bin "$bin" --no-default-features
+          done
           cargo rustc --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-kernel --bin os-kernel -- -C code-model=kernel -C relocation-model=static
+          # Gate #33 OS_RING0_ELF_ZERO_XMM: verify Ring 0 KERNEL.ELF executes 0 XMM/YMM/ZMM ops.
+          disasm="$(objdump -d os/target/x86_64-unknown-none/release-baremetal/os-kernel)"
+          xmm_hits="$(printf '%s\n' "${disasm}" | grep -cE '%[xyz]mm[0-9]' || true)"
+          echo "Gate #33 os-kernel XMM/YMM/ZMM instruction count: ${xmm_hits}"
+          test "${xmm_hits}" -eq 0
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
             -p os-sysd-bin --bin os-sysd-bin
           cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none \
@@ -121,10 +136,11 @@ jobs:
           RC0=$?
           set -e
           test "${RC0}" -eq 33
-          OVMF_CODE="${OVMF_CODE}" bash os/scripts/run-qemu-console.sh ci
+          OVMF_CODE="${OVMF_CODE}" cargo run --manifest-path os/Cargo.toml --release -p os-obs -- ci --parallel 2
 
-      - name: Clippy, host test suite, and 6D os-bench baseline diff & contract check
+      - name: Clippy, host test suite, os-obs million-scale & fault-injection tests, and 6D os-bench check
         run: |
+          cargo test --manifest-path os/Cargo.toml --release -p os-obs
           cargo clippy --manifest-path os/Cargo.toml --workspace --all-targets -- -D warnings
           cargo test --manifest-path os/Cargo.toml --workspace
           cargo run --manifest-path os/Cargo.toml --release -p os-bench -- check-baseline --base origin/main

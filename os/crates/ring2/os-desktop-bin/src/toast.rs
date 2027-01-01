@@ -80,10 +80,16 @@ impl DesktopShellApp {
         self.layout_epoch
     }
 
+    #[must_use]
+    pub const fn visual_gen(&self) -> u32 {
+        self.visual_gen
+    }
+
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn recompute_layout(&mut self) {
         self.layout = self.metrics.compute_layout(self.bottom_bar_visible);
         self.layout_epoch = self.layout_epoch.next();
+        self.visual_gen = self.visual_gen.wrapping_add(1).max(1);
     }
 
     #[cfg_attr(target_os = "none", inline(never))]
@@ -110,7 +116,12 @@ impl DesktopShellApp {
             return false;
         }
         if self.toast_expire_tick == 1 {
-            self.toast_expire_tick = now_tick.saturating_add(180);
+            let ttl = if self.toast_ttl_ticks > 0 {
+                self.toast_ttl_ticks
+            } else {
+                180
+            };
+            self.toast_expire_tick = now_tick.saturating_add(ttl);
             return false;
         }
         if now_tick >= self.toast_expire_tick {

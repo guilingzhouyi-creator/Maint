@@ -21,9 +21,10 @@ use os_abi::constants::{
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::syscall_abi::{
-    PROC_LIFECYCLE_SUBOP_COMPACT_MEM, PROC_LIFECYCLE_SUBOP_EMIT_LOG,
-    PROC_LIFECYCLE_SUBOP_REAP_SLOT, PROC_LIFECYCLE_SUBOP_SET_FOCUS,
-    PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE, PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
+    PROC_LIFECYCLE_SUBOP_CLOCK_CTL, PROC_LIFECYCLE_SUBOP_COMPACT_MEM,
+    PROC_LIFECYCLE_SUBOP_QUERY_EXIT, PROC_LIFECYCLE_SUBOP_REAP_SLOT,
+    PROC_LIFECYCLE_SUBOP_SET_FOCUS, PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE,
+    PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
 use os_arch_x86_64::cpu::write_cr3_with_pcid;
 use os_arch_x86_64::trap::TrapFrame;
@@ -110,11 +111,11 @@ pub fn init_boot_image_catalog(boot_info: &KernelBootInfo, verified_ext_phys: u6
     let active = 64usize + usize::from(hdr.entry_count) * 80usize;
     let total = hdr.total_bytes as usize;
     if hdr.magic == ABI_EXT_CATALOG_MAGIC
-        && hdr.protocol_ver == EXT_CATALOG_PROTO_V1
-        && hdr.header_bytes == 64
-        && hdr.entry_stride == 80
-        && hdr.max_pages == u16::from(max_pages)
-        && (u64::from(hdr.reserved0)
+        && (u64::from(hdr.protocol_ver ^ EXT_CATALOG_PROTO_V1)
+            | u64::from(hdr.header_bytes ^ 64)
+            | u64::from(hdr.entry_stride ^ 80)
+            | u64::from(hdr.max_pages ^ u16::from(max_pages))
+            | u64::from(hdr.reserved0)
             | u64::from(hdr.reserved1)
             | hdr.reserved2[0]
             | hdr.reserved2[1]
@@ -265,12 +266,24 @@ fn reclaim_slot_alias_and_ledger(
     );
     st.flush_slot_mask |= 1u64 << (SLOT_SYSD as u32);
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
-    let acc = HhdmLedgerAccess(hhdm);
-    let free_fn: fn(u16, FrameId) -> bool = if crate::boot::smp::shootdown_all_online_cpus(0) {
-        mem_domain::free_and_scrub_frame_for
+    let target_cpus =
+        st.vspace_cpu_masks[slot_idx & (MAX_CPL3_SLOTS - 1)] | st.vspace_cpu_masks[SLOT_SYSD];
+    st.vspace_cpu_masks[slot_idx & (MAX_CPL3_SLOTS - 1)] = 0;
+    // If `SLOT_SYSD` ever executed remotely, invalidate all PCIDs (`pcid = 0`) so its unmapped
+    // `ring1_portal_va` alias is also evicted; otherwise target strictly `slot_idx`'s PCID.
+    let slot_pcid = if (st.vspace_cpu_masks[SLOT_SYSD] & !1u64) != 0 || !st.pcid_enabled {
+        0
     } else {
-        quarantine_frame_on_tlb_timeout
+        (slot_idx as u16) + 1
     };
+    let acc = HhdmLedgerAccess(hhdm);
+    let free_fn: fn(u16, FrameId) -> bool =
+        if crate::boot::smp::shootdown_target_cpus(target_cpus, 0, slot_pcid) {
+            mem_domain::free_and_scrub_frame_for
+        } else {
+            quarantine_frame_on_tlb_timeout
+        };
+    crate::boot::smp::dispatch_ap_work_wakeup((slot_idx & 7) as u16);
     ledger.drain_all_chained(&acc, free_fn)
 }
 
@@ -351,6 +364,9 @@ fn spawn_from_image(
     } else {
         DOMAIN_CONSOLE
     };
+    if priv_pages > DEFAULT_DYNAMIC_SLOT_QUOTA_PAGES as usize {
+        return u64::MAX;
+    }
     let priv_base_phys = mem_domain::alloc_contiguous_zeroed_frames_phys(dom, priv_pages);
     if priv_base_phys == 0 {
         return u64::MAX;
@@ -438,6 +454,7 @@ fn spawn_from_image(
         os_abi::service_identity::CanonicalUnitId::from_boot_image_and_realm(image_id, realm);
     st.set_slot_identity(slot_idx, unit, 0);
     write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
+    crate::proc::cpl3_table::init_clean_xsave_area(&mut st.saved_xsave[slot_idx]);
     st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
     flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
     if is_gui {
@@ -469,6 +486,7 @@ fn spawn_from_image(
         instance_gen,
         st.timer_irq_count as u32,
     );
+    crate::boot::smp::dispatch_ap_work_wakeup((slot_idx & 7) as u16);
     u64::from(pid) | ((slot_idx as u64) << 16) | (u64::from(instance_gen) << 32)
 }
 
@@ -479,6 +497,32 @@ pub fn handle_proc_lifecycle_op(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     frame: &TrapFrame,
 ) -> u64 {
+    if (frame.rdi & 0xFF) == os_abi::syscall_abi::PROC_LIFECYCLE_SUBOP_EMIT_GOS1 {
+        return crate::ipc::rescue_io::emit_gos1_raw(
+            frame.rdi >> 8,
+            st.timer_irq_count as u32,
+            &[frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9],
+        );
+    }
+    if frame.rdi == PROC_LIFECYCLE_SUBOP_CLOCK_CTL {
+        let va = console_bridge::portal_hhdm_va();
+        if va == 0 {
+            return u64::MAX;
+        }
+        // SAFETY: Domain A Page 0 `[3840..3904)` holds Ring 0's 64 B `AuthoritativeClockState`.
+        let ok = unsafe {
+            let clk = &*(va.wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_CLOCK_STATE_OFF as u64)
+                as *const os_abi::clock_abi::AuthoritativeClockState);
+            clk.apply_ring1_control(
+                core::arch::x86_64::_rdtsc(),
+                frame.rsi,
+                frame.rdx,
+                frame.r10,
+                frame.r8 as u32,
+            )
+        };
+        return if ok { 0 } else { u64::MAX };
+    }
     let lc = crate::proc::context_switch::proc_lifecycle_mut();
     let slot_idx = (frame.rsi & 0xFFFF) as usize;
     let (res, dag_kind) = match frame.rdi {
@@ -490,10 +534,18 @@ pub fn handle_proc_lifecycle_op(
             if slot_idx == SLOT_SYSD || slot_idx >= MAX_CPL3_SLOTS {
                 return u64::MAX;
             }
-            let h = st.hot[slot_idx];
+            let s_masked = slot_idx & (MAX_CPL3_SLOTS - 1);
+            let h = st.hot[s_masked];
             let pid = h.pid;
             if frame.rdi == PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT {
                 if pid == 0 && h.root_table_phys == 0 {
+                    return u64::MAX;
+                }
+                if frame.rdx > u64::from(u32::MAX) {
+                    return u64::MAX;
+                }
+                let expected_gen = frame.rdx as u32;
+                if expected_gen != 0 && st.exit_latch.slot_generation(slot_idx) != expected_gen {
                     return u64::MAX;
                 }
                 crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, pid);
@@ -506,7 +558,7 @@ pub fn handle_proc_lifecycle_op(
                     0,
                     tick,
                 );
-                st.hot[slot_idx].state = ProcessSlotState::Empty;
+                st.hot[s_masked].state = ProcessSlotState::Empty;
                 return 0;
             }
             let expected_gen = (frame.rsi >> 16) as u32;
@@ -525,12 +577,25 @@ pub fn handle_proc_lifecycle_op(
             );
             (freed as u64, Some(os_abi::op_dag::OpDagKind::ProcReap))
         }
+        PROC_LIFECYCLE_SUBOP_QUERY_EXIT => {
+            let m = st.exit_latch.pending_mask;
+            return if m == 0 {
+                0
+            } else {
+                let s = m.trailing_zeros() as usize;
+                let rec = st.exit_latch.records[s & (MAX_CPL3_SLOTS - 1)];
+                (s as u64)
+                    | (u64::from(rec.pid) << 8)
+                    | (u64::from(st.hot[s & (MAX_CPL3_SLOTS - 1)].realm) << 24)
+                    | (u64::from(rec.generation) << 32)
+            };
+        }
         PROC_LIFECYCLE_SUBOP_SET_FOCUS => {
             let r = if frame.rsi == u64::MAX {
                 st.cycle_window_focus_slot()
                     .map_or(0, |s| u64::from(st.hot[s & (MAX_CPL3_SLOTS - 1)].pid))
             } else if slot_idx < MAX_CPL3_SLOTS && st.set_window_focus_slot(slot_idx) {
-                u64::from(st.hot[slot_idx].pid)
+                u64::from(st.hot[slot_idx & (MAX_CPL3_SLOTS - 1)].pid)
             } else {
                 u64::MAX
             };
@@ -540,29 +605,17 @@ pub fn handle_proc_lifecycle_op(
             let budget = (frame.rsi as usize).clamp(1, MEM_COMPACT_MAX_CALL_PAGES);
             let folded = demand_paging::fold_zero_pages_across_slots(st, budget);
             if folded > 0 {
-                console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Reap);
+                let _ = mem_domain::on_slot_mem_transition(
+                    3u64 << 8,
+                    folded as u32,
+                    0,
+                    st.timer_irq_count as u32,
+                );
             }
             (
                 u64::from(folded),
                 Some(os_abi::op_dag::OpDagKind::MemCompact),
             )
-        }
-        PROC_LIFECYCLE_SUBOP_EMIT_LOG => {
-            // Stamp Ring 0's strictly monotonic `timer_irq_count` into `aux_w3` low 32 bits so
-            // all TELEM_EVT and MEM_LEDGER frames across all rings share one non-wrapping timebase.
-            let tick_lo = u64::from(st.timer_irq_count as u32);
-            let aux = if frame.r8 != 0 {
-                (frame.r8 & !0xFFFF_FFFF) | tick_lo
-            } else {
-                os_abi::diag_site::pack_telem_aux_word(
-                    st.timer_irq_count as u32,
-                    os_abi::diag_site::TelemetryOriginId::SysGovernance,
-                    os_abi::diag_site::DiagSiteId::Unspecified,
-                    0,
-                )
-            };
-            crate::ipc::rescue_io::emit_telem_words(false, &[frame.rsi, frame.rdx, frame.r10, aux]);
-            return 0;
         }
         _ => return u64::MAX,
     };

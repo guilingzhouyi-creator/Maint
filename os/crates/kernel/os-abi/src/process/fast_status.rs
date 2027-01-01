@@ -249,6 +249,7 @@ impl KernelFastStatus {
     }
 
     /// Ring 0 compact single-writer seqlock publication from pre-packed raw words (zero 128 B stack copy).
+    #[cfg_attr(target_os = "none", cold, inline(never))]
     pub fn publish_raw_words(&self, flags: u32, pt: u32, dv: u32, q: &[u64; 13]) {
         let odd = self.begin_raw_publish(flags, pt, dv);
         let mut i = 0usize;

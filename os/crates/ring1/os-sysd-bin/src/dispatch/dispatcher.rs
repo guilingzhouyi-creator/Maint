@@ -21,13 +21,14 @@ pub use crate::dispatch::reply_fmt::{
     DEFAULT_BOOT_WORKSPACES, apply_pipe_stages_in_place, compute_op_plan_digest,
     diagnostic_reason_for_op, fail_reply, seal_error_table_reply, seal_notice_table_reply,
     seal_notice_table_reply_flagged, seal_t2_preview_reply, seal_typed_table_reply,
-    validate_operation_ir,
 };
+use crate::providers::cursor_provider::CursorMutHandler;
 use crate::providers::ops_ext_mut::ExtendedMutHandler;
 use crate::providers::proc_provider::FocusSwitchHandler;
 use crate::providers::session_provider::SessionAndDesktopHandler;
 use crate::providers::storage_fs::StorageFsHandler;
 use crate::providers::storage_query::StorageSnapshotHandler;
+use crate::providers::time_provider::TimeMutHandler;
 
 // ALLOW_REASON: zero-heap bare-metal reply sealer avoids intermediate struct copies on hot path.
 #[allow(clippy::too_many_arguments)]
@@ -125,6 +126,23 @@ impl SysdRuntimeState {
             ) {
                 Ok(v) => v,
                 Err(err) => {
+                    let _ = self.emit_trace_with_site(
+                        crate::storage::trace_sink::trace_meta(
+                            os_abi::trace_log::TraceEventKind::IdlCallReject,
+                            os_abi::ports::LogSeverity::Warn,
+                            0,
+                        ),
+                        crate::storage::trace_sink::trace_pid_code(peer.caller_pid, err.as_u16()),
+                        crate::storage::trace_sink::trace_u64_pair(
+                            u32::from(req.domain_id) | (req.operation_id << 16),
+                            req.req_seq,
+                        ),
+                        0,
+                        crate::storage::trace_sink::trace_origin_site(
+                            os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                            os_abi::diag_site::DiagSiteId::R1IdlCallReject,
+                        ),
+                    );
                     let label = if err == KernelErrorCode::ToolNotFound {
                         "unregistered op"
                     } else {
@@ -294,14 +312,89 @@ impl SysdRuntimeState {
         };
         let route = self.handler_routes.resolve(req.domain_id, req.operation_id);
         typed_table.table.reset_with_title_bytes(b"");
+        let mut replayed_effect = false;
         let opt_res: Result<Option<ServiceDispatchOutcome>, KernelErrorCode> = match route {
-            Some(0) => StorageMountHandler {
-                volumes: &mut self.volumes,
-                approvals: &self.approvals,
-                pending_blk_op: &mut self.storage.pending_op,
-                approved_rw_override: None,
+            Some(0) => {
+                let mut fsm_active = false;
+                let mut idempotent_replay: Option<
+                    Result<Option<ServiceDispatchOutcome>, KernelErrorCode>,
+                > = None;
+                if !is_preview {
+                    let digest = compute_op_plan_digest(req, wire_args);
+                    let pd = u64::from_le_bytes([
+                        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+                        digest[6], digest[7],
+                    ])
+                    .max(1);
+                    let keys = os_svc_bus::EffectKeyTriple {
+                        create_key: u64::from(req.req_seq.max(1)),
+                        instance_id: u64::from(peer.session_id.max(1)),
+                        effect_key: u64::from(req.operation_id),
+                    };
+                    if self.mount_effect_fsm.registered && self.mount_effect_fsm.keys == keys {
+                        match self.mount_effect_fsm.state {
+                            os_svc_bus::EffectReceiptState::Applied
+                                if self.mount_effect_fsm.plan_digest == pd =>
+                            {
+                                replayed_effect = true;
+                                idempotent_replay =
+                                    Some(Ok(Some(crate::providers::session_provider::msg_ok(
+                                        "storage receipt already applied",
+                                        false,
+                                    ))));
+                            }
+                            os_svc_bus::EffectReceiptState::Applied => {
+                                idempotent_replay = Some(Err(KernelErrorCode::InvalidRequest));
+                            }
+                            os_svc_bus::EffectReceiptState::Failed
+                            | os_svc_bus::EffectReceiptState::Cancelled => {
+                                self.mount_effect_fsm = os_svc_bus::EffectReceiptFsm::ZERO;
+                            }
+                            _ => {
+                                idempotent_replay = Some(Err(KernelErrorCode::Busy));
+                            }
+                        }
+                    } else if self.mount_effect_fsm.registered
+                        && matches!(
+                            self.mount_effect_fsm.state,
+                            os_svc_bus::EffectReceiptState::Committing
+                                | os_svc_bus::EffectReceiptState::Unknown
+                        )
+                    {
+                        idempotent_replay = Some(Err(KernelErrorCode::Busy));
+                    } else {
+                        self.mount_effect_fsm = os_svc_bus::EffectReceiptFsm::ZERO;
+                    }
+                    if idempotent_replay.is_none()
+                        && self.mount_effect_fsm.register(keys, pd).is_ok()
+                        && self.mount_effect_fsm.begin_commit().is_ok()
+                    {
+                        fsm_active = true;
+                    }
+                }
+                if let Some(early) = idempotent_replay {
+                    early
+                } else {
+                    let res = StorageMountHandler {
+                        volumes: &mut self.volumes,
+                        approvals: &self.approvals,
+                        pending_blk_op: &mut self.storage.pending_op,
+                        approved_rw_override: None,
+                    }
+                    .handle(&hctx, &mut typed_table.table);
+                    if fsm_active {
+                        let _ = match &res {
+                            Ok(Some(_)) => self.mount_effect_fsm.complete_applied(),
+                            // Only indeterminate `Busy` enters `Unknown`; deterministic synchronous
+                            // refusals (incl. `BackpressureFull` on unmount with `active_refs > 0`)
+                            // settle to `Failed` so they never wedge subsequent mounts/unmounts.
+                            Err(KernelErrorCode::Busy) => self.mount_effect_fsm.mark_unknown(),
+                            _ => self.mount_effect_fsm.complete_failed(),
+                        };
+                    }
+                    res
+                }
             }
-            .handle(&hctx, &mut typed_table.table),
             Some(1) => WorkspaceActivateHandler {
                 manifests: workspaces,
                 state: self,
@@ -314,6 +407,7 @@ impl SysdRuntimeState {
             .handle(&hctx, &mut typed_table.table),
             Some(3) => StorageFsHandler {
                 storage: &mut self.storage,
+                volumes: &self.volumes,
             }
             .handle(&hctx, &mut typed_table.table),
             Some(4) => FocusSwitchHandler {
@@ -334,6 +428,8 @@ impl SysdRuntimeState {
                 .handle(&hctx)
                 .map(Some)
             }
+            Some(7) => TimeMutHandler { state: self }.handle(&hctx).map(Some),
+            Some(8) => CursorMutHandler { state: self }.handle(&hctx).map(Some),
             _ => Ok(None),
         };
         let dispatch_res = opt_res.and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound));
@@ -368,8 +464,10 @@ impl SysdRuntimeState {
                 } else {
                     0
                 };
-                self.storage
-                    .record_mount_watch(req.operation_id, is_preview);
+                if !replayed_effect {
+                    self.storage
+                        .record_mount_watch(req.operation_id, is_preview);
+                }
                 seal_req_ok(
                     reply,
                     typed_table,

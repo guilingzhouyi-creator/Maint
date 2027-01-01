@@ -1,15 +1,16 @@
-//! M8-A contracts: canonical dot-separated process/service taxonomy (`CanonicalUnitId`,
-//! `ServiceCluster`), `+0 B` `ProcessSnapshotEntry` identity packing (`instance_gen`, `parent_pid`,
-//! `unit_id`, `cluster`, `health_flags`), 4-word `TELEM_EVT` aux packing, and 1-page `MEM_LEDGER`
-//! wire lossless roundtrip.
+//! Service identity (`CanonicalUnitId`, `ServiceCluster`), `+0 B` `ProcessSnapshotEntry`
+//! identity packing (`instance_gen`, `parent_pid`, `unit_id`, `cluster`, `health_flags`), and
+//! native binary `GOS1` header / 1-page `Gos1MemLedger` wire roundtrip contracts.
 
 use os_abi::boot_image_catalog::{
     BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_DEVMGRD,
     BOOT_IMAGE_ID_EXPLORER, BOOT_IMAGE_ID_FONTD, BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV,
     BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED,
 };
-use os_abi::diag_site::{
-    DiagSiteId, MemLedgerWire, TelemetryOriginId, pack_telem_aux_word, unpack_telem_aux_word,
+use os_abi::diag_site::{DiagSiteId, TelemetryOriginId};
+use os_abi::gos1::{
+    GOS1_FLAG_TRUSTED_TIME, GOS1_MAX_FRAME_BYTES, GOS1_PLANE_DATA, Gos1Frame, Gos1Header, Gos1Kind,
+    Gos1MemLedger, Gos1Payload, Gos1ScanStep, encode_gos1_frame, scan_next_gos1,
 };
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::proc_snapshot::{
@@ -222,36 +223,48 @@ fn proc_snapshot_packs_identity_in_reserved1_with_zero_abi_growth() {
 }
 
 #[test]
-fn telem_aux_word_and_mem_ledger_wire_roundtrip_losslessly() {
-    let aux = pack_telem_aux_word(
+fn gos1_header_and_mem_ledger_roundtrip_with_crc32c_losslessly() {
+    let hdr = Gos1Header::new(
+        Gos1Kind::MemLedger,
+        GOS1_PLANE_DATA | GOS1_FLAG_TRUSTED_TIME,
+        TelemetryOriginId::Kernel as u8,
         0x1234_5678,
-        TelemetryOriginId::SvcStoraged,
-        DiagSiteId::R1StorageRecoveryState,
-        19,
+        0x42A1,
+        3,
     );
-    let (tick, origin, site, drop_wm) = unpack_telem_aux_word(aux);
-    assert_eq!(tick, 0x1234_5678);
-    assert_eq!(origin, TelemetryOriginId::SvcStoraged);
-    assert_eq!(site, DiagSiteId::R1StorageRecoveryState);
-    assert_eq!(drop_wm, 19);
-
-    let ledger = MemLedgerWire {
+    let ledger = Gos1MemLedger {
         used_pages: 1024,
         free_pages: 64_512,
+        slot_committed_pages: 27,
+        instance_gen: 9,
+        total_managed_pages: 65_536,
         quarantined_pages: 2,
         scrubbed_pages_lo: 512,
-        slot_committed_pages: 27,
+        pid: 16,
+        site_id: DiagSiteId::R0MemLedgerReap as u16,
         slot_idx: 3,
         event_kind: 2,
-        pid: 16,
-        instance_gen: 9,
-        tick_lo: 0x00AB_CDEF,
-        origin: TelemetryOriginId::Kernel,
-        site: DiagSiteId::R0MemLedgerReap,
         leak_verdict: 0,
+        reserved: 0,
     };
-    let back = MemLedgerWire::unpack_words(ledger.pack_words());
-    assert_eq!(back, ledger);
+    let frame = Gos1Frame {
+        header: hdr,
+        payload: Gos1Payload::MemLedger(ledger),
+    };
+    let mut wire = [0u8; GOS1_MAX_FRAME_BYTES];
+    let Some(n) = encode_gos1_frame(&frame, &mut wire) else {
+        assert_eq!(0, 1, "encode_gos1_frame");
+        return;
+    };
+    assert_eq!(n, 52);
+    assert_eq!(
+        scan_next_gos1(&wire[..n]),
+        Gos1ScanStep::Frame {
+            frame,
+            consumed: 52,
+            skipped_corrupt: 0,
+        }
+    );
 
     let leak_health = UNIT_HEALTH_LEAK_SUSPECT | UNIT_HEALTH_DEGRADED;
     assert_eq!(

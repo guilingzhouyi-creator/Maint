@@ -6,15 +6,13 @@ use os_abi::constants::{
     KEY_U, KEY_UP, KEY_X,
 };
 use os_abi::display_abi::DirtyRect;
-use os_abi::display_scale::DesktopViewportLayout;
+use os_abi::display_scale::{DesktopBottomBarZones, DesktopViewportLayout};
 use os_abi::input_abi::{KeyAction, KeyEvent};
 use os_abi::pointer_abi::{PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent};
 use os_abi::{UiActionIntent, UiActionSource, UiNodeId};
-use os_gfx_raster::{
-    BreakpointClass, CaptureCancelReason, CursorShape, PointerBallisticsQ16, PointerCaptureFsm,
-};
+use os_gfx_raster::{CaptureCancelReason, CursorShape, PointerBallisticsQ16, PointerCaptureFsm};
 
-use crate::{DesktopShellApp, QUICK_MENU_ITEM_COUNT, QuickMenuAction};
+use crate::{DesktopShellApp, QuickMenuAction};
 
 /// Shared hit-test target identifier (`1`=badge, `2`=terminal pill, `10+i`=quick menu item).
 pub(crate) fn hit_test_desktop_target(
@@ -25,27 +23,19 @@ pub(crate) fn hit_test_desktop_target(
     px: u16,
     py: u16,
 ) -> Option<u32> {
-    if quick_menu_open && let Some(idx) = hit_test_menu_item(layout, px, py) {
+    if quick_menu_open && let Some(idx) = layout.hit_test_quick_menu_item(px, py) {
         return Some(10 + u32::from(idx));
     }
     if bottom_bar_visible {
-        let zones = compute_bottom_bar_zones(layout, active_console_count);
-        if rect_contains(zones.badge_rect, px, py) {
+        let zones = layout.bottom_bar_zones(active_console_count);
+        if DesktopViewportLayout::rect_contains(zones.badge_rect, px, py) {
             return Some(1);
         }
-        if rect_contains(zones.pill_rect, px, py) {
+        if DesktopViewportLayout::rect_contains(zones.pill_rect, px, py) {
             return Some(2);
         }
     }
     None
-}
-
-/// Shared bottom-bar button geometry (`[GateOS]` badge + optional `[Terminal]` pill).
-#[derive(Clone, Copy)]
-pub(crate) struct BottomBarHitZones {
-    pub badge_rect: DirtyRect,
-    pub pill_rect: DirtyRect,
-    pub text_y: u16,
 }
 
 #[cfg_attr(target_os = "none", inline(never))]
@@ -53,69 +43,8 @@ pub(crate) struct BottomBarHitZones {
 pub(crate) fn compute_bottom_bar_zones(
     layout: &DesktopViewportLayout,
     active_console_count: u8,
-) -> BottomBarHitZones {
-    let s = layout.scale_factor.clamp(1, 2);
-    let br = layout.bottom_bar_rect;
-    let badge_w = 108 * s;
-    let (pill_w, gap) = if active_console_count > 0 {
-        (140 * s, 10 * s)
-    } else {
-        (0, 0)
-    };
-    let total_w = badge_w + gap + pill_w;
-    let start_x = if BreakpointClass::from_width(br.width).dock_align_left() {
-        br.x + 8 * s
-    } else {
-        br.x + br.width.saturating_sub(total_w) / 2
-    };
-    let pad_v = 5 * s;
-    let btn_h = br.height.saturating_sub(pad_v * 2).max(16);
-    let btn_y = br.y + pad_v;
-    let text_y = btn_y + btn_h.saturating_sub(16 * s) / 2;
-    let badge_rect = DirtyRect {
-        x: start_x,
-        y: btn_y,
-        width: badge_w,
-        height: btn_h,
-    };
-    let pill_rect = if pill_w > 0 {
-        DirtyRect {
-            x: start_x + badge_w + gap,
-            y: btn_y,
-            width: pill_w,
-            height: btn_h,
-        }
-    } else {
-        DirtyRect::default()
-    };
-    BottomBarHitZones {
-        badge_rect,
-        pill_rect,
-        text_y,
-    }
-}
-
-#[cfg_attr(not(target_os = "none"), inline)]
-#[cfg_attr(target_os = "none", inline(never))]
-#[must_use]
-pub(crate) fn rect_contains(r: DirtyRect, px: u16, py: u16) -> bool {
-    px >= r.x && py >= r.y && u32::from(px) < r.right() && u32::from(py) < r.bottom()
-}
-
-/// Hit-test `(px, py)` against the 3-item `Win+X` menu; returns `Some(0 | 1 | 2)`.
-#[must_use]
-pub(crate) fn hit_test_menu_item(layout: &DesktopViewportLayout, px: u16, py: u16) -> Option<u8> {
-    let mr = layout.quick_menu_rect;
-    if !rect_contains(mr, px, py) {
-        return None;
-    }
-    let pad = 8 * layout.scale_factor.clamp(1, 2);
-    let row_h = mr.height.saturating_sub(pad * 2) / (QUICK_MENU_ITEM_COUNT as u16);
-    if row_h == 0 {
-        return None;
-    }
-    let idx = py.saturating_sub(mr.y + pad) / row_h;
-    (usize::from(idx) < QUICK_MENU_ITEM_COUNT).then_some(idx as u8)
+) -> DesktopBottomBarZones {
+    layout.bottom_bar_zones(active_console_count)
 }
 
 /// Software cursor state tracked by `DesktopShellApp` (lives in `.bss`).

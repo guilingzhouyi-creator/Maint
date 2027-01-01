@@ -739,3 +739,72 @@ fn compd_m5c_shell_layer_tier5_occludes_app_hit_test_and_gen_reap() {
     );
     assert_eq!(ok_rm.results[2], 1, "matching gen=4 must remove app layer");
 }
+
+#[test]
+fn compd_damage_planner_enforces_whole_flips_and_zero_write_empty_skip() {
+    use os_abi::daemon_portal::COMPD_OP_QUERY_DAMAGE_STATS;
+
+    let mut svc = Box::new(CompositorDaemonService::ZERO);
+    let mut page3 = Box::new([0u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
+    let mut commits = 0u64;
+    assert_eq!(
+        svc.handle_portal_call(
+            &make_call(DAEMON_OP_ACTIVATE_GEN, 2, 1, [0; 8]),
+            &mut page3,
+            &mut |_| 1,
+            &mut || true,
+            1,
+        )
+        .status,
+        0
+    );
+
+    // First 4 commits consume COMPD_WHOLE_FLIPS=4 warmup flips with full-output resets.
+    let mut tick = 20_000u64;
+    for seq in 2..6u32 {
+        let r = svc.handle_portal_call(
+            &make_call(COMPD_OP_COMMIT_FRAME, 2, seq, [1, tick, 0, 0, 0, 0, 0, 0]),
+            &mut page3,
+            &mut |_| {
+                commits += 1;
+                commits
+            },
+            &mut || true,
+            tick,
+        );
+        assert_eq!(r.status, 0);
+        assert_eq!(r.results[0], 2);
+        tick += 20_000;
+    }
+    assert_eq!(commits, 4);
+
+    // Empty pending damage with force_due=0 after warmup -> zero-write skip (0 backend commits!).
+    svc.frame_pacer.mark_surface_dirty(tick, false);
+    tick += 20_000;
+    let skip = svc.handle_portal_call(
+        &make_call(COMPD_OP_COMMIT_FRAME, 2, 10, [0, tick, 0, 0, 0, 0, 0, 0]),
+        &mut page3,
+        &mut |_| {
+            commits += 1;
+            commits
+        },
+        &mut || true,
+        tick,
+    );
+    assert_eq!(skip.status, 0);
+    assert_eq!(skip.results[0], 0);
+    assert_eq!(commits, 4, "empty damage must skip backend commit");
+
+    let stats = svc.handle_portal_call(
+        &make_call(COMPD_OP_QUERY_DAMAGE_STATS, 2, 11, [0; 8]),
+        &mut page3,
+        &mut |_| commits,
+        &mut || true,
+        tick,
+    );
+    assert_eq!(stats.status, 0);
+    assert_eq!(stats.results[0], 4);
+    assert_eq!(stats.results[1], 1);
+    assert_eq!(stats.results[2], 4);
+    assert_eq!(stats.results[3] & 0xFF, 0);
+}

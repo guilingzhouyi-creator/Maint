@@ -196,8 +196,8 @@ fn virtio_input_modern_abs_info_probe_coalescing_and_super_key_contracts() {
     use os_abi::constants::{KEY_LSUPER, KEY_MENU, KEY_MOD_SUPER, KEY_RSUPER};
     use os_abi::error::KernelErrorCode;
     use os_drv_input::{
-        VIRTIO_INPUT_DMA_BYTES, VIRTIO_INPUT_QUEUE_SIZE, VirtioInputBarLayout,
-        VirtioInputModernTransport,
+        VIRTIO_INPUT_DMA_BYTES, VIRTIO_INPUT_EVENT_BUFS_OFF, VIRTIO_INPUT_QUEUE_SIZE,
+        VIRTIO_INPUT_USED_RING_OFF, VirtioInputBarLayout, VirtioInputModernTransport,
     };
 
     struct MockTabletMmio {
@@ -321,15 +321,16 @@ fn virtio_input_modern_abs_info_probe_coalescing_and_super_key_contracts() {
             (VIRTIO_EV_SYN, VIRTIO_SYN_REPORT, 0),
         ];
         for (i, (et, code, val)) in pkts.iter().enumerate() {
-            let off = 0x800 + i * 8;
+            let off = VIRTIO_INPUT_EVENT_BUFS_OFF + i * 8;
             raw_buf[off..off + 2].copy_from_slice(&et.to_le_bytes());
             raw_buf[off + 2..off + 4].copy_from_slice(&code.to_le_bytes());
             raw_buf[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
-            let uoff = 0x400 + 4 + i * 8;
+            let uoff = VIRTIO_INPUT_USED_RING_OFF + 4 + i * 8;
             raw_buf[uoff..uoff + 4].copy_from_slice(&(i as u32).to_le_bytes());
             raw_buf[uoff + 4..uoff + 8].copy_from_slice(&8u32.to_le_bytes());
         }
-        raw_buf[0x402..0x404].copy_from_slice(&8u16.to_le_bytes());
+        raw_buf[VIRTIO_INPUT_USED_RING_OFF + 2..VIRTIO_INPUT_USED_RING_OFF + 4]
+            .copy_from_slice(&8u16.to_le_bytes());
     }
     let mut polled = [None; 8];
     let poll_res = tr.poll_decoded(5, 99, &mut polled);
@@ -459,4 +460,75 @@ fn virtio_input_modern_abs_info_probe_coalescing_and_super_key_contracts() {
     assert_eq!(btn_ev.flags & PTR_FLAG_RELATIVE, 0);
     assert_eq!(btn_ev.dx, mv_ev.dx);
     assert_eq!(btn_ev.dy, mv_ev.dy);
+}
+
+#[test]
+fn virtio_input_64_desc_capacity_and_syn_dropped_clears_sticky_latches() {
+    use os_drv_input::{VIRTIO_INPUT_QUEUE_SIZE, VIRTIO_SYN_DROPPED};
+
+    assert_eq!(VIRTIO_INPUT_QUEUE_SIZE, 64);
+    let mut dec = VirtioInputDecoder::new(1, 0);
+    // Hold Left Shift + Left Mouse Button down.
+    let _ = dec.feed_raw(
+        VirtioInputEventRaw {
+            ev_type: VIRTIO_EV_KEY,
+            code: 42, // Left Shift
+            value: 1,
+        },
+        1,
+        1,
+    );
+    let _ = dec.feed_raw(
+        VirtioInputEventRaw {
+            ev_type: VIRTIO_EV_KEY,
+            code: VIRTIO_BTN_LEFT,
+            value: 1,
+        },
+        1,
+        2,
+    );
+    let _ = dec.feed_raw(
+        VirtioInputEventRaw {
+            ev_type: VIRTIO_EV_SYN,
+            code: VIRTIO_SYN_REPORT,
+            value: 0,
+        },
+        1,
+        2,
+    );
+    // Inject VIRTIO_SYN_DROPPED (evdev overflow): must reset transient sticky state cleanly.
+    let dropped = dec.feed_raw(
+        VirtioInputEventRaw {
+            ev_type: VIRTIO_EV_SYN,
+            code: VIRTIO_SYN_DROPPED,
+            value: 0,
+        },
+        1,
+        3,
+    );
+    assert!(dropped.is_none());
+
+    // Subsequent relative move must report buttons == 0 (no stuck left-button drag!).
+    let _ = dec.feed_raw(
+        VirtioInputEventRaw {
+            ev_type: VIRTIO_EV_REL,
+            code: VIRTIO_REL_X,
+            value: 5,
+        },
+        1,
+        4,
+    );
+    let mv = dec.feed_raw(
+        VirtioInputEventRaw {
+            ev_type: VIRTIO_EV_SYN,
+            code: VIRTIO_SYN_REPORT,
+            value: 0,
+        },
+        1,
+        4,
+    );
+    assert!(matches!(
+        mv,
+        Some(DecodedInputEvent::Pointer(p)) if p.buttons == 0 && p.dx == 5
+    ));
 }

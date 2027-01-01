@@ -1,5 +1,5 @@
-//! Ring 0 `.bss`-hosted causal operation DAG flight recorder, 4-level page-table X-Ray,
-//! and structured `LIFECYCLE_EVT` COM1 emitter (`#![cfg(target_os = "none")]`).
+//! Ring 0 `.bss`-hosted causal operation DAG flight recorder and 4-level page-table X-Ray
+//! (`#![cfg(target_os = "none")]`).
 
 #![cfg(target_os = "none")]
 
@@ -9,7 +9,7 @@ use os_abi::constants::DOMAIN_GOV;
 use os_abi::op_dag::{OP_DAG_RING_DEFAULT_SLOTS, OpDagEdge, OpDagKind};
 
 use crate::boot::arch_bringup::log_com1;
-use crate::ipc::rescue_io::{emit_hex_list, emit_hex_list_pfx, write_com1_u64};
+use crate::ipc::rescue_io::{emit_hex_list, write_com1_u64};
 
 static mut R0_DAG_RING: [[u64; 4]; OP_DAG_RING_DEFAULT_SLOTS] = [[0; 4]; OP_DAG_RING_DEFAULT_SLOTS];
 static DAG_RING_HEAD: AtomicU32 = AtomicU32::new(0);
@@ -81,8 +81,9 @@ pub(crate) fn walk_leaf_pte_hhdm(hhdm: u64, cr3: u64, va: u64, print: bool) -> u
 /// causal DAG flight-recorder nodes to COM1 on fatal trap.
 #[cold]
 pub fn dump_crash_xray_and_dag(frame: &os_arch_x86_64::trap::TrapFrame, cr2: u64) {
-    emit_hex_list_pfx(
+    emit_hex_list(
         os_abi::constants::KERN_TAG_KERNEL_TRAP_UNHANDLED,
+        b" 0x",
         &[frame.vector, frame.error_code, frame.rip, frame.rsp, cr2],
     );
     let hhdm = crate::mm::mem_domain::hhdm_offset();

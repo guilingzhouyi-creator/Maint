@@ -6,4 +6,6 @@ pub mod lifecycle_log;
 pub mod logd_cutover;
 pub mod state;
 pub mod storaged_cutover;
+#[cfg(feature = "dev-mode")]
+mod storaged_selfcheck;
 pub mod trace_sink;

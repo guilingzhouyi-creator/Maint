@@ -1,7 +1,7 @@
 //! Ring 1 single-focus mailbox arbitration, desktop mirror sync, pending session action execution,
 //! and `Win+X` / `Alt+Tab` global hotkey dispatcher (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`).
 
-use os_abi::boot_image_catalog::BOOT_IMAGE_ID_DESKTOP;
+use os_abi::boot_image_catalog::{BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP};
 use os_abi::client_mailbox::*;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::constants::{HOTKEY_ID_FOCUS_CYCLE, HOTKEY_ID_QUICK_MENU};
@@ -50,7 +50,10 @@ impl SysdRuntimeState {
         let Some(target) = self.open_client_portal(primary_portal, dslot, &mut dyn_view) else {
             return;
         };
+        let has_gop =
+            (hdr.boot_mode_flags & os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_HAS_GOP) != 0;
         let shell_flags = (u32::from(self.session.quick_menu_open) * SHELL_STATE_QUICK_MENU_OPEN)
+            | (u32::from(has_gop) * SHELL_STATE_HW_CURSOR_ACTIVE)
             | (u32::from(self.notify_snapshot_count > 0) * SHELL_STATE_TOAST_VISIBLE);
         let menu_ep = self.hot.quick_menu_epoch;
         target.with_regions(|r| {
@@ -86,6 +89,14 @@ impl SysdRuntimeState {
             return None;
         }
         self.session.quick_menu_open = open;
+        let menu_ev = if open {
+            os_svc_procmgr::SESS_EV_OPEN_MENU
+        } else if sync_focus_and_mailbox && self.session.active_console().is_some() {
+            os_svc_procmgr::SESS_EV_CLOSE_MENU_EXPOSE
+        } else {
+            os_svc_procmgr::SESS_EV_CLOSE_MENU_DESKTOP
+        };
+        self.dispatch_session_hsm(portal, hdr, menu_ev, 0);
         let exposed = self.sync_quick_menu_layer(portal, hdr, open);
         let d = self.session.desktop;
         let (slot, pid) = if !sync_focus_and_mailbox {
@@ -136,20 +147,7 @@ impl SysdRuntimeState {
                 } else {
                     FocusSwitchReason::MenuRestore
                 };
-                let _ = self.emit_trace_with_site(
-                    trace_meta(
-                        TraceEventKind::ConsoleFocusSwitch,
-                        LogSeverity::Info,
-                        slot as u8,
-                    ),
-                    trace_pid_code(pid, reason as u16),
-                    trace_u64_pair(u32::from(prev_pid), u32::from(slot)),
-                    trace_u64_pair(mseq, 0),
-                    trace_origin_site(
-                        TelemetryOriginId::SysGovernance,
-                        DiagSiteId::R1FocusArbitrated,
-                    ),
-                );
+                self.emit_focus_switch_trace(slot, pid, prev_pid, reason, mseq);
             }
             let ev_bits = MAILBOX_EVENT_TOGGLE_QUICK_MENU
                 | MAILBOX_EVENT_FOCUS_CHANGED
@@ -162,6 +160,32 @@ impl SysdRuntimeState {
             self.sync_desktop_and_mirror(portal, hdr, ev_bits, exposed);
         }
         exposed
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_focus_switch_trace(
+        &mut self,
+        slot_idx: u16,
+        pid: u16,
+        prev_pid: u16,
+        reason: FocusSwitchReason,
+        parent_seq: u32,
+    ) {
+        let _ = self.emit_trace_with_site(
+            trace_meta(
+                TraceEventKind::ConsoleFocusSwitch,
+                LogSeverity::Info,
+                slot_idx as u8,
+            ),
+            trace_pid_code(pid, reason as u16),
+            trace_u64_pair(u32::from(prev_pid), u32::from(slot_idx)),
+            trace_u64_pair(parent_seq, 0),
+            trace_origin_site(
+                TelemetryOriginId::SysGovernance,
+                DiagSiteId::R1FocusArbitrated,
+            ),
+        );
     }
 
     /// Atomically assign Ring 0 + Ring 1 focus to `(slot_idx, pid)` and notify Desktop + consoles.
@@ -182,23 +206,18 @@ impl SysdRuntimeState {
     ) {
         let prev_pid = self.session.focused_pid;
         self.session.focused_pid = pid;
+        if self.session.desktop.active {
+            let focus_ev = if pid == self.session.desktop.pid {
+                os_svc_procmgr::SESS_EV_FOCUS_DESKTOP
+            } else {
+                os_svc_procmgr::SESS_EV_FOCUS_APP
+            };
+            self.dispatch_session_hsm(portal, hdr, focus_ev, 0);
+        }
         let _ = sys_proc_set_focus(u64::from(slot_idx));
         self.reset_focused_watchdog_grace();
         if prev_pid != pid {
-            let _ = self.emit_trace_with_site(
-                trace_meta(
-                    TraceEventKind::ConsoleFocusSwitch,
-                    LogSeverity::Info,
-                    slot_idx as u8,
-                ),
-                trace_pid_code(pid, reason as u16),
-                trace_u64_pair(u32::from(prev_pid), u32::from(slot_idx)),
-                trace_u64_pair(parent_seq, 0),
-                trace_origin_site(
-                    TelemetryOriginId::SysGovernance,
-                    DiagSiteId::R1FocusArbitrated,
-                ),
-            );
+            self.emit_focus_switch_trace(slot_idx, pid, prev_pid, reason, parent_seq);
         }
         if notify_consoles {
             let cev = MAILBOX_EVENT_FOCUS_CHANGED
@@ -209,12 +228,7 @@ impl SysdRuntimeState {
                 };
             self.broadcast_clients_mailbox(portal, false, false, cev, expose);
         }
-        self.sync_desktop_and_mirror(
-            portal,
-            hdr,
-            desktop_ev,
-            if notify_consoles { None } else { expose },
-        );
+        self.sync_desktop_and_mirror(portal, hdr, desktop_ev, expose);
     }
 
     #[cold]
@@ -239,25 +253,78 @@ impl SysdRuntimeState {
                     && c.generation == generation
                     && !c.is_desktop
                 {
-                    let _ = sys_proc_terminate_slot(c.slot_idx, 0);
+                    let _ = os_user_rt::sys_proc_terminate_slot_gen(c.slot_idx, 0, c.generation);
                     self.reap_exited_client(portal, hdr, pid);
                 }
             }
             PendingSessionAction::LeaveDesktop => {
                 if self.session.desktop.active {
                     let dpid = self.session.desktop.pid;
-                    let _ = sys_proc_terminate_slot(self.session.desktop.slot_idx, 0);
+                    let _ = os_user_rt::sys_proc_terminate_slot_gen(
+                        self.session.desktop.slot_idx,
+                        0,
+                        self.session.desktop.generation,
+                    );
                     self.reap_exited_client(portal, hdr, dpid);
                 }
             }
             PendingSessionAction::EnterDesktop => {
+                let prev_pid = self.session.focused_pid;
                 if let Some((idx, _)) = self.session.active_console_with_idx()
                     && self.terminate_and_reap_console_slot(idx, 0).is_none()
                 {
                     return;
                 }
-                let _ =
+                self.publish_compositor_leases(portal, false);
+                let packed =
                     self.spawn_client_image_with_hint(portal, hdr, BOOT_IMAGE_ID_DESKTOP, false, 0);
+                if packed != 0 {
+                    let pid = (packed & 0xFFFF) as u16;
+                    let slot_idx = ((packed >> 16) & 0xFFFF) as u16;
+                    self.dispatch_session_hsm(
+                        portal,
+                        hdr,
+                        os_svc_procmgr::SESS_EV_ENTER_DESKTOP,
+                        0,
+                    );
+                    self.session.focused_pid = prev_pid;
+                    self.apply_single_focus(
+                        portal,
+                        hdr,
+                        slot_idx,
+                        pid,
+                        MAILBOX_EVENT_CONFIG_SYNC | MAILBOX_EVENT_FOCUS_CHANGED,
+                        None,
+                        false,
+                        FocusSwitchReason::Spawned,
+                        0,
+                    );
+                } else {
+                    self.session.focused_pid = 0;
+                    self.sync_session_mirror(portal);
+                    let fb_packed = self.spawn_client_image_with_hint(
+                        portal,
+                        hdr,
+                        BOOT_IMAGE_ID_CONSOLE,
+                        false,
+                        0,
+                    );
+                    if fb_packed != 0 {
+                        let pid = (fb_packed & 0xFFFF) as u16;
+                        let slot_idx = ((fb_packed >> 16) & 0xFFFF) as u16;
+                        self.apply_single_focus(
+                            portal,
+                            hdr,
+                            slot_idx,
+                            pid,
+                            MAILBOX_EVENT_CONFIG_SYNC | MAILBOX_EVENT_FOCUS_CHANGED,
+                            None,
+                            true,
+                            FocusSwitchReason::Spawned,
+                            0,
+                        );
+                    }
+                }
             }
             PendingSessionAction::SyncDesktopConfig => {
                 self.broadcast_appearance_to_clients(portal, hdr);

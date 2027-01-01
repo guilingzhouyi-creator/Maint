@@ -12,8 +12,11 @@ use os_abi::display_abi::PackedCell;
 /// Maximum logical history lines indexed in O(1).
 pub const SCROLLBACK_MAX_LINES: usize = 256;
 const SCROLLBACK_LINE_MASK: usize = SCROLLBACK_MAX_LINES - 1;
-/// Fixed circular byte pool holding Color-Run compressed history rows (`24 KiB`).
-pub const SCROLLBACK_ARENA_BYTES: usize = 24_576;
+/// Fixed power-of-2 circular byte pool holding Color-Run compressed history rows (`32 KiB`,
+/// maskable via `& SCROLLBACK_ARENA_MASK` with zero integer division and 2-span memcpy wrap).
+pub const SCROLLBACK_ARENA_BYTES: usize = 32_768;
+const SCROLLBACK_ARENA_MASK: usize = SCROLLBACK_ARENA_BYTES - 1;
+const _: () = assert!(SCROLLBACK_ARENA_BYTES.is_power_of_two());
 const MAX_ENCODED_ROW_BYTES: usize = 512;
 
 /// Decode a contiguous Color-Run RLE byte slice into `out`, padding trailing spaces.
@@ -142,13 +145,16 @@ impl ScrollbackRing {
 
     #[inline(never)]
     fn read_arena_wrapped(&self, base: usize, total: usize, dst: &mut [u8]) {
-        let mut idx = base;
-        for slot in dst.iter_mut().take(total) {
-            if idx >= SCROLLBACK_ARENA_BYTES {
-                idx = 0;
-            }
-            *slot = self.arena[idx];
-            idx += 1;
+        let len = total.min(dst.len());
+        if len == 0 {
+            return;
+        }
+        let start = base & SCROLLBACK_ARENA_MASK;
+        let first = len.min(SCROLLBACK_ARENA_BYTES - start);
+        dst[..first].copy_from_slice(&self.arena[start..start + first]);
+        if first < len {
+            let rem = len - first;
+            dst[first..len].copy_from_slice(&self.arena[..rem]);
         }
     }
 
@@ -163,7 +169,7 @@ impl ScrollbackRing {
         let desc = self.descs[(self.head as usize) & SCROLLBACK_LINE_MASK];
         if let Some(archive) = cold {
             let total = usize::from(desc.byte_len).min(MAX_ENCODED_ROW_BYTES);
-            let base = (desc.arena_off as usize) % SCROLLBACK_ARENA_BYTES;
+            let base = (desc.arena_off as usize) & SCROLLBACK_ARENA_MASK;
             let mut tmp = [0u8; MAX_ENCODED_ROW_BYTES];
             self.read_arena_wrapped(base, total, &mut tmp);
             archive.push_encoded_rle_line(&tmp[..total], desc.cell_len, desc.default_bg);
@@ -179,15 +185,18 @@ impl ScrollbackRing {
 
     #[inline]
     fn write_arena_wrapped(&mut self, src: &[u8]) {
-        let mut idx = (self.write_pos as usize) % SCROLLBACK_ARENA_BYTES;
-        for &b in src {
-            self.arena[idx] = b;
-            idx += 1;
-            if idx >= SCROLLBACK_ARENA_BYTES {
-                idx = 0;
-            }
+        let len = src.len();
+        if len == 0 {
+            return;
         }
-        self.write_pos = self.write_pos.saturating_add(src.len() as u64);
+        let start = (self.write_pos as usize) & SCROLLBACK_ARENA_MASK;
+        let first = len.min(SCROLLBACK_ARENA_BYTES - start);
+        self.arena[start..start + first].copy_from_slice(&src[..first]);
+        if first < len {
+            let rem = len - first;
+            self.arena[..rem].copy_from_slice(&src[first..]);
+        }
+        self.write_pos = self.write_pos.saturating_add(len as u64);
     }
 
     fn encode_into(row: &[PackedCell], eff_len: usize, enc: &mut [u8]) -> usize {
@@ -251,7 +260,7 @@ impl ScrollbackRing {
         {
             self.evict_oldest_into(cold.as_deref_mut());
         }
-        let start_off = ((self.write_pos as usize) % SCROLLBACK_ARENA_BYTES) as u32;
+        let start_off = ((self.write_pos as usize) & SCROLLBACK_ARENA_MASK) as u32;
         self.write_arena_wrapped(bytes);
         let slot = (self.tail as usize) & SCROLLBACK_LINE_MASK;
         self.descs[slot] = ScrollLineDesc {
@@ -305,7 +314,7 @@ impl ScrollbackRing {
         let slot = (self.head.wrapping_add(logical_idx as u32) as usize) & SCROLLBACK_LINE_MASK;
         let desc = self.descs[slot];
         let total = usize::from(desc.byte_len).min(MAX_ENCODED_ROW_BYTES);
-        let base = (desc.arena_off as usize) % SCROLLBACK_ARENA_BYTES;
+        let base = (desc.arena_off as usize) & SCROLLBACK_ARENA_MASK;
         let mut tmp = [0u8; MAX_ENCODED_ROW_BYTES];
         self.read_arena_wrapped(base, total, &mut tmp);
         decode_encoded_rle(&tmp[..total], desc.cell_len, desc.default_bg, out);

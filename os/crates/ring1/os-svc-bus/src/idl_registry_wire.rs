@@ -49,7 +49,8 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
     }
 
     /// Validate an incoming binary IDL wire call against its registered [`IdlOpContract`]:
-    /// checks schema fingerprint, unknown fields, duplicate fields, type match, bounds, and required params.
+    /// verifies header CRC/framing, schema fingerprint, unknown/duplicate fields, types, bounds,
+    /// and required params.
     pub fn validate_wire_call(
         &self,
         header: &IdlMessageHeader,
@@ -62,7 +63,36 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         if header.schema_fingerprint != contract.schema_fingerprint() {
             return Err(KernelErrorCode::StalePolicyEpoch);
         }
-        let mut reader = IdlWireReader::new(header, payload, handles)?;
+        let reader = IdlWireReader::new(header, payload, handles)?;
+        self.validate_reader_against_contract(reader, contract)
+    }
+
+    /// Zero-redundant-CRC payload validator for already-authenticated intra-process Ring 1 requests
+    /// (skips synthesizing, sealing, and re-verifying a temporary `IdlMessageHeader`).
+    pub fn validate_authenticated_payload(
+        &self,
+        domain_id: u16,
+        operation_id: u32,
+        schema_fingerprint: u64,
+        payload: &[u8],
+    ) -> Result<&IdlOpContract, KernelErrorCode> {
+        let contract = self
+            .lookup_by_id(domain_id, operation_id)
+            .ok_or(KernelErrorCode::ToolNotFound)?;
+        if schema_fingerprint != contract.schema_fingerprint() {
+            return Err(KernelErrorCode::StalePolicyEpoch);
+        }
+        self.validate_reader_against_contract(
+            IdlWireReader::from_verified_payload(payload),
+            contract,
+        )
+    }
+
+    fn validate_reader_against_contract<'a>(
+        &self,
+        mut reader: IdlWireReader<'_>,
+        contract: &'a IdlOpContract,
+    ) -> Result<&'a IdlOpContract, KernelErrorCode> {
         let params = contract.active_params();
         let mut seen_mask = 0u16;
         while let Some(field) = reader.next_field()? {

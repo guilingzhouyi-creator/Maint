@@ -81,6 +81,15 @@ pub struct KernelRuntimeTelemetrySnapshot {
     pub sched_quantum_ticks: u8,
     pub sched_profile: u8,
     pub idle_hlt_cycles: u16,
+    pub gpu_ring_drops: u32,
+    pub input_ring_drops: u32,
+    pub shadow_presents: u32,
+    pub dirty_area_kpx: u32,
+    pub com2_tx_drops: u32,
+    pub diag_ring_overwrites: u32,
+    pub frame_seq_committed: u32,
+    pub boot_gen_full: u32,
+    pub pool_quarantined_pages: u32,
 }
 
 impl KernelRuntimeTelemetrySnapshot {
@@ -136,6 +145,15 @@ impl KernelRuntimeTelemetrySnapshot {
         sched_quantum_ticks: 0,
         sched_profile: 0,
         idle_hlt_cycles: 0,
+        gpu_ring_drops: 0,
+        input_ring_drops: 0,
+        shadow_presents: 0,
+        dirty_area_kpx: 0,
+        com2_tx_drops: 0,
+        diag_ring_overwrites: 0,
+        frame_seq_committed: 0,
+        boot_gen_full: 0,
+        pool_quarantined_pages: 0,
     };
 
     #[inline(always)]
@@ -229,7 +247,7 @@ impl KernelRuntimeTelemetry {
         self.seq.store(odd.wrapping_add(1), Ordering::Release);
     }
 
-    /// Compact single-writer Seqlock publication from pre-packed `(slot_meta, words[..23])`.
+    /// Compact single-writer Seqlock publication from pre-packed `(slot_meta, words[..28])`.
     pub fn publish_words(&self, slot_meta: u32, w: &[u64]) {
         let odd = self.begin_publish();
         for (dst, &val) in self.words.iter().zip(w.iter()) {
@@ -285,6 +303,11 @@ impl KernelRuntimeTelemetry {
                 | (u64::from(s.sched_quantum_ticks) << 32)
                 | (u64::from(s.sched_profile) << 40)
                 | (u64::from(s.idle_hlt_cycles) << 48),
+            u64::from(s.gpu_ring_drops) | (u64::from(s.input_ring_drops) << 32),
+            u64::from(s.shadow_presents) | (u64::from(s.dirty_area_kpx) << 32),
+            u64::from(s.com2_tx_drops) | (u64::from(s.diag_ring_overwrites) << 32),
+            u64::from(s.frame_seq_committed) | (u64::from(s.boot_gen_full) << 32),
+            u64::from(s.pool_quarantined_pages),
         ];
         self.publish_words(slot_meta, &w);
     }
@@ -308,9 +331,9 @@ impl KernelRuntimeTelemetry {
                 continue;
             }
             let sm = self.slot_meta.load(Ordering::Relaxed);
-            let mut w = [0u64; 23];
+            let mut w = [0u64; 28];
             let mut i = 0usize;
-            while i < 23 {
+            while i < 28 {
                 w[i] = self.words[i].load(Ordering::Relaxed);
                 i += 1;
             }
@@ -367,6 +390,15 @@ impl KernelRuntimeTelemetry {
                 dst.sched_quantum_ticks = ((w[22] >> 32) & 0xFF) as u8;
                 dst.sched_profile = ((w[22] >> 40) & 0xFF) as u8;
                 dst.idle_hlt_cycles = ((w[22] >> 48) & 0xFFFF) as u16;
+                dst.gpu_ring_drops = w[23] as u32;
+                dst.input_ring_drops = (w[23] >> 32) as u32;
+                dst.shadow_presents = w[24] as u32;
+                dst.dirty_area_kpx = (w[24] >> 32) as u32;
+                dst.com2_tx_drops = w[25] as u32;
+                dst.diag_ring_overwrites = (w[25] >> 32) as u32;
+                dst.frame_seq_committed = w[26] as u32;
+                dst.boot_gen_full = (w[26] >> 32) as u32;
+                dst.pool_quarantined_pages = w[27] as u32;
                 return true;
             }
         }
