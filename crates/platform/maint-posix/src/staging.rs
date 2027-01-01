@@ -3,7 +3,6 @@
 use maint_core::sync::StageSweep;
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RawDir, openat, statat, unlinkat};
 use std::{
-    mem::MaybeUninit,
     os::fd::OwnedFd,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -40,14 +39,25 @@ pub(super) fn sweep(dir: &Path, policy: &StageSweep) -> usize {
     let Some(fd) = open_directory(dir) else {
         return 0;
     };
-    let mut buffer = [MaybeUninit::uninit(); 16384];
-    let mut entries = RawDir::new(&fd, &mut buffer);
+    const DIRECTORY_BUFFER_BYTES: usize = 64 * 1024;
+    // Keep the larger getdents buffer off the caller stack. A failed
+    // reservation leaves the staging directory untouched.
+    let mut buffer = Vec::<u8>::new();
+    if buffer.try_reserve_exact(DIRECTORY_BUFFER_BYTES).is_err() {
+        return 0;
+    }
+    let mut entries = RawDir::new(&fd, buffer.spare_capacity_mut());
     let mut removed = 0;
     while let Some(Ok(entry)) = entries.next() {
         let name = entry.file_name();
         let Some(cutoff) = policy.select(name.to_bytes()) else {
             continue;
         };
+        // d_type is a rejection hint only. Unknown and regular entries
+        // both require a fresh no-follow sample before deletion.
+        if !matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown) {
+            continue;
+        }
         let Ok(meta) = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
             continue;
         };

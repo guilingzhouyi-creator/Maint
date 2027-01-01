@@ -8,8 +8,8 @@
 
 ### 新增
 
-- POSIX 缓存探针支持有界并行测量小分区，并压缩大目录的预读数据。Linux 合并密集写事件，发现硬链接时作废增量刷新。淘汰快照后在锁外释放资源。
-- Linux 启动清理会固定暂存目录句柄，基于该句柄检查文件类型和时间。同步文件后缀及清理范围保持不变。
+- POSIX 缓存探针支持有界并行测量小分区，并压缩大目录的预读数据。超出局部配额的分区可以单独重试。Linux 按单元合并交替写事件，发现硬链接时作废增量刷新。淘汰快照后在锁外释放资源。
+- Linux 启动清理会固定暂存目录句柄，基于该句柄检查文件类型和时间。已知类型为目录、链接等非普通文件的条目可跳过元数据查询。同步文件后缀及清理范围保持不变。
 - 降低项目缓存只读盘点中的重复元数据查询和前 K 项排序分配开销。POSIX 大目录可复用受限扫描线程池。
 - 新增只读 `inventory caches` 和 `inventory git`、MCP 规则发现与无状态续页、文件数与单文件大小筛选，以及按工作目录配置的快照回收上限。
 - 新增自适应隔离区卷路由（`clean_behavior.quarantine_placement`，默认 `"adaptive"` 并保留 `"legacy_out_dir"` 开关、`quarantine_fallback_roots`、`quarantine.roots_index`），补充 `.maint-quarantine-owner.json` 所有权校验、单遍流式 SHA-256 跨卷转移（删源前原子 checkpoint `rollback.json`）与双阶段外部载荷清理（`#154`）。

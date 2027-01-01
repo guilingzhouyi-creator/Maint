@@ -98,12 +98,12 @@ impl Walker<'_, '_> {
                 break;
             }
         }
-        let cancel = &self.ctx.cancel;
+        let cancel = self.cancel.flag();
         let deadline = self.deadline;
         let rows = batch.pending.make_contiguous();
         if rows.len() > 1 {
             let fs = maint_core::platform_ports().fs_volume;
-            let sample = |chunk: &mut [Row]| {
+            sample_slices(pool, rows, |_, chunk| {
                 for (entry, meta) in chunk {
                     if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
                         break;
@@ -123,17 +123,27 @@ impl Walker<'_, '_> {
                         };
                     }
                 }
-            };
-            // The caller samples one slice while the pool handles the rest.
-            let size = rows.len().div_ceil(pool.current_num_threads());
-            let (local, others) = rows.split_at_mut(size);
-            pool.in_place_scope(|scope| {
-                for chunk in others.chunks_mut(size) {
-                    scope.spawn(|_| sample(chunk));
-                }
-                sample(local);
             });
         }
         batch.pending.pop_front()
     }
+}
+
+// Each lane owns a disjoint slice. Keep the first lane on the calling
+// thread and join all borrowed work before publishing any results.
+pub(super) fn sample_slices<T: Send>(
+    pool: &rayon::ThreadPool,
+    rows: &mut [T],
+    sample: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let width = rows.len().div_ceil(pool.current_num_threads()).max(1);
+    let mut chunks = rows.chunks_mut(width);
+    let Some(local) = chunks.next() else { return };
+    let sample = &sample;
+    pool.in_place_scope(|scope| {
+        for (i, chunk) in chunks.enumerate() {
+            scope.spawn(move |_| sample((i + 1) * width, chunk));
+        }
+        sample(0, local);
+    });
 }

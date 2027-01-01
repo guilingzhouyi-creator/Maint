@@ -71,18 +71,26 @@ fn partition_batches_match_serial_at_caps_and_after_skips() -> std::io::Result<(
         if i % 23 == 0 {
             std::os::unix::fs::symlink(&file, unit.join("alias"))?;
         }
-        if i == 90 {
-            for n in 0..100 {
-                let extra = unit.join(n.to_string());
-                fs::write(&extra, [1])?;
-                age(&extra);
-            }
+        // The first retry can leave too little global budget even for a
+        // previously complete sibling. A later batch has a second large unit.
+        let extras = match i {
+            8 => 574,
+            9 => 4,
+            90 => 100,
+            // A dense run forces narrower batches, then small units widen them.
+            136..=184 => 65,
+            _ => 0,
+        };
+        for n in 0..extras {
+            let extra = unit.join(n.to_string());
+            fs::write(&extra, [1])?;
+            age(&extra);
         }
         age(&unit);
     }
     let mut policy: maint_core::Policy =
         serde_json::from_slice(&fs::read(home.join("config/policy.json"))?)?;
-    for cap in [500, 920, 50000] {
+    for cap in [500, 920, 922, 926, 1100, 50000] {
         if let Some(cfg) = policy.project_cache_probe.as_mut() {
             cfg.max_entries = cap;
         }
@@ -97,7 +105,11 @@ fn partition_batches_match_serial_at_caps_and_after_skips() -> std::io::Result<(
             Ok(output)
         };
         let serial = scan(1)?;
-        check(&serial, "complete", cap != 500)?;
+        check(&serial, "complete", cap == 50000)?;
+        if cap != 50000 {
+            check(&serial, "entriesVisited", cap)?;
+            check(&serial, "stoppedBy", "maxEntries")?;
+        }
         let batch = scan(4)?;
         if batch != serial {
             return Err(std::io::Error::other(format!(
@@ -106,4 +118,37 @@ fn partition_batches_match_serial_at_caps_and_after_skips() -> std::io::Result<(
         }
     }
     Ok(())
+}
+
+#[test]
+fn alternating_writes_refresh_only_two_partitions_and_reorder_rows() -> std::io::Result<()> {
+    let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    configure(home, json!({"watch_ttl_ms":30000}));
+    let reuse = || read(home, json!({"cacheMode":"reuse"}));
+    check(&reuse(), "source", "scan")?;
+    let parts = home.join("work/out/parts");
+    let a = parts.join("1/blob");
+    let b = parts.join("7/blob");
+    for _ in 0..140 {
+        fs::write(&b, [1])?;
+        fs::write(&a, [2; 55])?;
+    }
+    age(&a);
+    age(&b);
+    let delta = reuse();
+    check(&delta, "source", "refresh")?;
+    check(&delta, "directoriesRead", 2)?;
+    check(&delta, "entriesVisited", 2)?;
+    check(&delta["items"][0], "path", "out/parts/1")?;
+    check(&delta["items"][7], "path", "out/parts/7")?;
+    check(&reuse(), "source", "watch")?;
+    fs::write(&a, [3; 54])?;
+    age(&a);
+    let stable = reuse();
+    check(&stable, "source", "refresh")?;
+    check(&stable["items"][0], "logicalBytes", 54)?;
+    let fresh = read(home, json!({"cacheMode":"fresh"}));
+    check(&fresh, "items", stable["items"].clone())
 }

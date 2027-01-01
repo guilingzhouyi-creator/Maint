@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(super) const SECONDS_PER_DAY: u64 = 86_400;
+pub(super) const ENTRY_LIMIT: &str = "maxEntries";
 const MAX_UNIT_DEPTH: usize = 64;
 
 // Retain only fields consumed by the unguarded file path. The serial
@@ -25,8 +26,35 @@ pub(super) struct Total {
     pub files: u64,
     pub days: u64,
 }
+// Worker slices borrow only the request flag. The caller retains the
+// stream sink and checks it again before accepting each measurement.
+#[derive(Clone, Copy)]
+pub(super) enum Cancellation<'a, 'sink> {
+    Request(&'a ExecutionContext<'sink>),
+    #[cfg(feature = "rayon-pool")]
+    Worker(&'a std::sync::atomic::AtomicBool),
+}
+
+impl<'a> Cancellation<'a, '_> {
+    #[cfg(feature = "rayon-pool")]
+    pub(super) fn flag(self) -> &'a std::sync::atomic::AtomicBool {
+        match self {
+            Self::Request(ctx) => &ctx.cancel,
+            Self::Worker(flag) => flag,
+        }
+    }
+
+    fn cancelled(self) -> bool {
+        match self {
+            Self::Request(ctx) => ctx.is_cancelled(),
+            #[cfg(feature = "rayon-pool")]
+            Self::Worker(flag) => flag.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+}
+
 pub(super) struct Walker<'a, 'sink> {
-    pub(super) ctx: &'a ExecutionContext<'sink>,
+    pub(super) cancel: Cancellation<'a, 'sink>,
     #[cfg(feature = "rayon-pool")]
     pub(super) batch: super::prefetch::Prefetch,
     pub(super) protected: std::sync::Arc<PathPrefixTrie>,
@@ -48,13 +76,13 @@ pub(super) struct Walker<'a, 'sink> {
 
 impl<'a, 'sink> Walker<'a, 'sink> {
     pub fn new(
-        ctx: &'a ExecutionContext<'sink>,
+        cancel: Cancellation<'a, 'sink>,
         protected: std::sync::Arc<PathPrefixTrie>,
         cap: usize,
         deadline: Instant,
     ) -> Self {
         Self {
-            ctx,
+            cancel,
             #[cfg(feature = "rayon-pool")]
             batch: Default::default(),
             protected,
@@ -75,7 +103,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         }
     }
     pub fn running(&mut self) -> bool {
-        if self.stop.is_none() && (Instant::now() >= self.deadline || self.ctx.is_cancelled()) {
+        if self.stop.is_none() && (Instant::now() >= self.deadline || self.cancel.cancelled()) {
             self.stop = Some("deadline");
         }
         self.stop.is_none()
@@ -151,7 +179,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
     }
     pub fn entry(&mut self, next: io::Result<DirEntry>) -> Option<DirEntry> {
         if self.visited >= self.cap {
-            self.stop = Some("maxEntries");
+            self.stop = Some(ENTRY_LIMIT);
             return None;
         }
         if !self.running() {

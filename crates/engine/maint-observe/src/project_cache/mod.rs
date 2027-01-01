@@ -189,7 +189,7 @@ fn prepare<'a, 'sink>(
 ) -> Result<(PathBuf, Walker<'a, 'sink>)> {
     let (root, protected) = code_root(policy, root_index)?;
     let walker = Walker::new(
-        ctx,
+        walk::Cancellation::Request(ctx),
         protected.into(),
         cfg.max_entries,
         start + Duration::from_millis(cfg.timeout_ms),

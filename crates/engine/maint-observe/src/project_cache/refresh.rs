@@ -53,35 +53,45 @@ pub fn refresh_units(
     walker.skipped = previous.skipped.clone();
     let now = SystemTime::now();
     let mut items = Vec::with_capacity(previous.items.len());
+    let mut reorder = false;
+    let mut previous_dirty = false;
     for (item, dirty) in previous.items.iter().zip(affected) {
         if !walker.running() || !walker.charge(item.charge_bytes()) {
             break;
         }
-        if !dirty {
-            items.push(item.clone());
-            continue;
-        }
-        let Some(rule) = cfg.rules.iter().find(|r| r.id == item.rule_id) else {
-            return Ok(None);
-        };
-        if !Path::new(&item.path)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return Ok(None);
-        }
-        let dir = root.join(&item.path);
-        if !walker.root_allowed(&dir) {
-            return Ok(None);
-        }
-        if let Some(total) = walker.measure(&dir, rule, now, rule.partition_dir.is_none()) {
+        let value = if dirty {
+            let Some(rule) = cfg.rules.iter().find(|r| r.id == item.rule_id) else {
+                return Ok(None);
+            };
+            if !Path::new(&item.path)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+            {
+                return Ok(None);
+            }
+            let dir = root.join(&item.path);
+            if !walker.root_allowed(&dir) {
+                return Ok(None);
+            }
+            let Some(total) = walker.measure(&dir, rule, now, rule.partition_dir.is_none()) else {
+                continue;
+            };
             let mut value = item.clone();
             value.logical_bytes = total.bytes;
             value.unique_bytes = total.unique;
             value.files = total.files;
             value.idle_days = total.days;
-            items.push(value);
+            value
+        } else {
+            item.clone()
+        };
+        // Removing a row preserves the order of its unchanged neighbors.
+        // Only an edge touching a refreshed row can introduce an inversion.
+        if !reorder && (dirty || previous_dirty) && items.last().is_some_and(|prev| prev < &value) {
+            reorder = true;
         }
+        previous_dirty = dirty;
+        items.push(value);
     }
     ctx.check_cancelled("project_caches")?;
     if walker.has_alias || !watch.unchanged() {
@@ -91,7 +101,9 @@ pub fn refresh_units(
     if !complete {
         return Ok(None);
     }
-    items.sort_unstable_by(|a, b| b.cmp(a));
+    if reorder {
+        items.sort_unstable_by(|a, b| b.cmp(a));
+    }
     Ok(Some(Report {
         read_only: true,
         root_index: previous.root_index,
