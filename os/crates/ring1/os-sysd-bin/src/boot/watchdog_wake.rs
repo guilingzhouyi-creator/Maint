@@ -34,13 +34,14 @@ impl SysdRuntimeState {
         }) else {
             return;
         };
-        portal.with_regions(|r| {
-            if selfcheck_mode && selfcheck_watchdog_injected {
+        if selfcheck_mode && selfcheck_watchdog_injected {
+            portal.with_regions(|r| {
                 let next = r.heartbeat.requested_rerender_epoch().wrapping_add(1);
                 r.heartbeat.request_rerender_epoch(next);
-            }
-            self.drain_diag_ring(r.diag_ring);
-        });
+            });
+        }
+        self.refresh_domain_a_from_portal(portal);
+        self.emit_periodic_observability_pulse();
         let (_, Some(directive)) =
             self.sync_focused_client_heartbeat(portal, slot_idx, pid, generation, Some(now_tick))
         else {

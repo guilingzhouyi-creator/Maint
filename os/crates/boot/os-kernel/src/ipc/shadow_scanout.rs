@@ -68,6 +68,7 @@ pub(crate) struct ShadowScanoutState {
     cursor_outline_px: u32,
     cursor_last_activity_ms: u32,
     present_frames: u64,
+    dirty_area_kpx_total: u32,
 }
 
 #[inline(always)]
@@ -476,6 +477,10 @@ impl ShadowScanoutState {
             self.pixel_format,
         )
     }
+
+    pub(crate) const fn telemetry_word(&self) -> u64 {
+        (self.present_frames & 0xFFFF_FFFF) | ((self.dirty_area_kpx_total as u64) << 32)
+    }
 }
 
 /// Stage a clipped screen-space dirty rectangle into WB-RAM `ShadowScanout` (or direct GOP `fb`
@@ -536,6 +541,9 @@ pub fn present_shadow_dirty_to_fb(
         outer = outer.union(s.dirty_rects[idx & 3]);
         idx += 1;
     }
+    s.dirty_area_kpx_total = s
+        .dirty_area_kpx_total
+        .wrapping_add((rect_area_u32(outer) + 1023) >> 10);
     s.present_frames = s.present_frames.wrapping_add(1);
     let (rebake, gate) = sync_cursor_cfg(b.facts.portal_hhdm_va, s);
     let hide_now = modal_active

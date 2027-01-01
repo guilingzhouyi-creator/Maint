@@ -1,5 +1,10 @@
 //! Contract tests for `session_mux`, `trace_log` 3x`u64` wire codec, and `DriverHostPort`.
 
+use os_abi::diag_site::{DiagSiteId, TelemetryOriginId};
+use os_abi::gos1::{
+    GOS1_MAX_FRAME_BYTES, GOS1_PLANE_EXEC, Gos1DecodeErr, Gos1Frame, Gos1Header, Gos1Kind,
+    Gos1Payload, Gos1ScanStep, encode_gos1_frame, scan_next_gos1,
+};
 use os_abi::ports::{
     DRIVER_HOST_KIND_BLOCK, DriverHealthDigest, DriverHostPort, DriverHostState, LogSeverity,
 };
@@ -7,17 +12,17 @@ use os_abi::session_mux::{
     ConsoleLaunchMode, TERMINAL_TAB_FLAG_ACTIVE, TERMINAL_TAB_FLAG_ALIVE, TerminalSessionMuxMode,
     TerminalTabDescriptor, TerminalTabMuxState,
 };
-use os_abi::trace_log::{
-    TRACE_V2_MARKER_BIT, TraceEventKind, TraceRecord, TraceRing, TraceRingBuffer,
-};
+use os_abi::trace_log::{TraceEventKind, TraceRing, TraceRingBuffer};
 
 #[test]
-fn trace_v2_wire_words_roundtrip_and_reject_legacy_frames() {
+fn gos1_exec_event_wire_roundtrip_resync_and_crc_reject() {
     let mut ring: TraceRingBuffer<8> = TraceRingBuffer::ZERO;
     let p = ring.record(
         TraceRing::Ring1,
         TraceEventKind::ConsoleReplaceBegin,
         LogSeverity::Info,
+        TelemetryOriginId::SysGovernance as u8,
+        DiagSiteId::R1ConsoleReplaceBegin as u16,
         3,
         100,
         0,
@@ -25,39 +30,65 @@ fn trace_v2_wire_words_roundtrip_and_reject_legacy_frames() {
         152,
         1,
         0,
+        9001,
         1234,
     );
     let c = ring.record(
         TraceRing::Ring1,
         TraceEventKind::ConsoleReplaceDone,
         LogSeverity::Info,
+        TelemetryOriginId::SysGovernance as u8,
+        DiagSiteId::R1ConsoleReplaceDone as u16,
         3,
         101,
         0,
         8,
         152,
         101,
-        p.seq,
+        p.event.seq,
+        9001,
         1250,
     );
-    assert_eq!(c.parent_seq, p.seq);
-    let words = c.pack_v2_words();
-    assert_ne!(words[0] & TRACE_V2_MARKER_BIT, 0);
-    let Some(dec) = TraceRecord::unpack_v2_words(words) else {
-        assert_eq!(0, 1, "v2 decode");
+    assert_eq!(c.event.parent_seq, p.event.seq);
+    assert_eq!(ring.last_contiguous_seq(), 2);
+    assert_eq!(ring.overwritten_count(), 0);
+    let frame = Gos1Frame {
+        header: Gos1Header::new(
+            Gos1Kind::ExecEvent,
+            GOS1_PLANE_EXEC,
+            TelemetryOriginId::SysGovernance as u8,
+            c.tick_lo,
+            0x0042,
+            2,
+        ),
+        payload: Gos1Payload::ExecEvent(c.event),
+    };
+    let mut wire = [0u8; GOS1_MAX_FRAME_BYTES];
+    let Some(n) = encode_gos1_frame(&frame, &mut wire) else {
+        assert_eq!(0, 1, "gos1 encode");
         return;
     };
-    assert_eq!(dec.ring(), TraceRing::Ring1);
-    assert_eq!(dec.kind(), TraceEventKind::ConsoleReplaceDone);
-    assert_eq!(dec.slot(), 3);
-    assert_eq!(dec.pid(), 101);
-    assert_eq!(dec.gen_id, 8);
-    assert_eq!(dec.parent_seq, p.seq);
-    assert_eq!(dec.arg0, 152);
-    assert_eq!(dec.arg1, 101);
-
-    // Legacy frame without bit 63 set must return None.
-    assert!(TraceRecord::unpack_v2_words([0x0001_0002_0003, 0, 1]).is_none());
+    assert_eq!(n, 60);
+    // Resync over 5 leading junk bytes + intact frame.
+    let mut noisy = [0xAAu8; 65];
+    noisy[5..65].copy_from_slice(&wire[..60]);
+    assert_eq!(
+        scan_next_gos1(&noisy),
+        Gos1ScanStep::Frame {
+            frame,
+            consumed: 65,
+            skipped_corrupt: 5,
+        }
+    );
+    // Bitflip in payload must be rejected by CRC32C.
+    wire[24] ^= 0x01;
+    assert_eq!(
+        scan_next_gos1(&wire[..60]),
+        Gos1ScanStep::Corrupt {
+            consumed: 1,
+            reason: Gos1DecodeErr::CrcMismatch,
+        }
+    );
 }
 
 #[test]

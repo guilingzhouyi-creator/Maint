@@ -25,6 +25,24 @@ pub enum ConfigLayerTier {
     PolicyLock = 6,
 }
 
+const TIER_KEYS: &str =
+    "native|hardware|theme|site|user|runtime|policy|system|hw|overlay|session|lock";
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn next_tier_seg(cursor: &mut usize) -> Option<(usize, usize)> {
+    let kb = TIER_KEYS.as_bytes();
+    let start = *cursor;
+    if start > kb.len() {
+        return None;
+    }
+    let mut end = start;
+    while end < kb.len() && kb[end] != b'|' {
+        end += 1;
+    }
+    *cursor = end + 1;
+    Some((start, end))
+}
+
 impl ConfigLayerTier {
     #[inline]
     #[must_use]
@@ -40,32 +58,32 @@ impl ConfigLayerTier {
         }
     }
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SystemNative => "native",
-            Self::HardwareProfile => "hardware",
-            Self::ThemePack => "theme",
-            Self::SiteOverlay => "site",
-            Self::UserConfig => "user",
-            Self::RuntimeSession => "runtime",
-            Self::PolicyLock => "policy",
+    pub fn label(self) -> &'static str {
+        let target = usize::from(self as u8);
+        let (mut cur, mut idx) = (0usize, 0usize);
+        while let Some((s, e)) = next_tier_seg(&mut cur) {
+            if idx == target {
+                return TIER_KEYS.get(s..e).unwrap_or("native");
+            }
+            idx += 1;
         }
+        "native"
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn parse_label(s: &str) -> Option<Self> {
-        match s {
-            "native" | "system" => Some(Self::SystemNative),
-            "hardware" | "hw" => Some(Self::HardwareProfile),
-            "theme" => Some(Self::ThemePack),
-            "site" | "overlay" => Some(Self::SiteOverlay),
-            "user" => Some(Self::UserConfig),
-            "runtime" | "session" => Some(Self::RuntimeSession),
-            "policy" | "lock" => Some(Self::PolicyLock),
-            _ => None,
+        const TIERS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 0, 1, 3, 5, 6];
+        let (kb, nb, mut cur, mut idx) = (TIER_KEYS.as_bytes(), s.as_bytes(), 0usize, 0usize);
+        while let Some((st, en)) = next_tier_seg(&mut cur) {
+            if en - st == nb.len() && &kb[st..en] == nb {
+                return Some(Self::from_u8(TIERS[idx]));
+            }
+            idx += 1;
         }
+        None
     }
 }
 
@@ -196,6 +214,17 @@ impl<const C: usize> ConfigConflictLedger<C> {
         count: 0,
         overflow_drops: 0,
     };
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn push_fallback(&mut self, kind: ConfigConflictKind, a: u32, b: u32, mask: u32) {
+        self.push(ConfigConflictRecord {
+            kind,
+            layer_a: a,
+            layer_b: b,
+            field_mask: mask,
+            fallback_applied: true,
+        });
+    }
 
     pub fn push(&mut self, rec: ConfigConflictRecord) {
         let n = usize::from(self.count);
@@ -363,33 +392,25 @@ impl<const N: usize, const E: usize> ConfigDagResolver<N, E> {
                 if (ta as u8).max(tb as u8) != tier_ord {
                     continue;
                 }
+                let (mut fi_a, mut ti_b) = (edge.from_id, edge.to_id);
+                let (mut drop_mask, mut rec_fields) = (0u16, 0u32);
                 if ta > tb && tb != ConfigLayerTier::SystemNative {
-                    active_mask &= !(1u16 << ti);
-                    rep.conflicts.push(ConfigConflictRecord {
-                        kind: ConfigConflictKind::ExplicitMutualExclusion,
-                        layer_a: edge.from_id,
-                        layer_b: edge.to_id,
-                        field_mask: self.layers[ti].field_mask,
-                        fallback_applied: true,
-                    });
+                    (drop_mask, rec_fields) = (1u16 << ti, self.layers[ti].field_mask);
                 } else if tb > ta && ta != ConfigLayerTier::SystemNative {
-                    active_mask &= !(1u16 << fi);
-                    rep.conflicts.push(ConfigConflictRecord {
-                        kind: ConfigConflictKind::ExplicitMutualExclusion,
-                        layer_a: edge.to_id,
-                        layer_b: edge.from_id,
-                        field_mask: self.layers[fi].field_mask,
-                        fallback_applied: true,
-                    });
+                    (fi_a, ti_b) = (edge.to_id, edge.from_id);
+                    (drop_mask, rec_fields) = (1u16 << fi, self.layers[fi].field_mask);
                 } else if ta == tb && ta != ConfigLayerTier::SystemNative {
-                    active_mask &= !((1u16 << fi) | (1u16 << ti));
-                    rep.conflicts.push(ConfigConflictRecord {
-                        kind: ConfigConflictKind::ExplicitMutualExclusion,
-                        layer_a: edge.from_id,
-                        layer_b: edge.to_id,
-                        field_mask: self.layers[fi].field_mask | self.layers[ti].field_mask,
-                        fallback_applied: true,
-                    });
+                    drop_mask = (1u16 << fi) | (1u16 << ti);
+                    rec_fields = self.layers[fi].field_mask | self.layers[ti].field_mask;
+                }
+                if drop_mask != 0 {
+                    active_mask &= !drop_mask;
+                    rep.conflicts.push_fallback(
+                        ConfigConflictKind::ExplicitMutualExclusion,
+                        fi_a,
+                        ti_b,
+                        rec_fields,
+                    );
                 }
             }
             if tier_ord == 0 {
@@ -404,19 +425,18 @@ impl<const N: usize, const E: usize> ConfigDagResolver<N, E> {
         let (h_pos, _, h_depth, _) = self.run_kahn_ordered(active_mask, false);
         let mut ci = 0usize;
         while ci < n {
-            let active = (active_mask & (1u16 << ci)) != 0;
-            let cycled = h_pos[ci] == 0xFF || h_depth[ci] > CONFIG_DAG_MAX_DEPTH;
-            if active && cycled {
+            if (active_mask & (1u16 << ci)) != 0
+                && (h_pos[ci] == 0xFF || h_depth[ci] > CONFIG_DAG_MAX_DEPTH)
+            {
                 if self.layers[ci].tier != ConfigLayerTier::SystemNative {
                     active_mask &= !(1u16 << ci);
                 }
-                rep.conflicts.push(ConfigConflictRecord {
-                    kind: ConfigConflictKind::DependencyCycle,
-                    layer_a: self.layers[ci].layer_id,
-                    layer_b: 0,
-                    field_mask: self.layers[ci].field_mask,
-                    fallback_applied: true,
-                });
+                rep.conflicts.push_fallback(
+                    ConfigConflictKind::DependencyCycle,
+                    self.layers[ci].layer_id,
+                    0,
+                    self.layers[ci].field_mask,
+                );
             }
             ci += 1;
         }
@@ -454,13 +474,12 @@ impl<const N: usize, const E: usize> ConfigDagResolver<N, E> {
         while a < olen {
             let cur = order[a];
             let mut b = a;
+            let lc = &self.layers[usize::from(cur)];
+            let key_c = (lc.tier as u8, topo_pos[usize::from(cur)], lc.layer_id);
             while b > 0 {
                 let prev = order[b - 1];
-                let lc = &self.layers[usize::from(cur)];
                 let lp = &self.layers[usize::from(prev)];
-                let key_c = (lc.tier as u8, topo_pos[usize::from(cur)], lc.layer_id);
-                let key_p = (lp.tier as u8, topo_pos[usize::from(prev)], lp.layer_id);
-                if key_c < key_p {
+                if key_c < (lp.tier as u8, topo_pos[usize::from(prev)], lp.layer_id) {
                     order[b] = prev;
                     b -= 1;
                 } else {
@@ -475,74 +494,63 @@ impl<const N: usize, const E: usize> ConfigDagResolver<N, E> {
 
         // 4. Detect unordered same-tier sibling field collisions -> field-level fail-closed fallback.
         let mut eff_masks = [0u32; N];
-        let mut idx = 0usize;
-        while idx < n {
+        for idx in 0..n {
             if (active_mask & (1u16 << idx)) != 0 {
                 eff_masks[idx] = self.layers[idx].field_mask;
             }
-            idx += 1;
         }
-        let mut p = 0usize;
-        while p < olen {
+        for p in 0..olen {
             let li = usize::from(order[p]);
-            let mut q = p + 1;
-            while q < olen {
-                let lj = usize::from(order[q]);
-                let ti = self.layers[li].tier;
-                if ti == self.layers[lj].tier && ti != ConfigLayerTier::SystemNative {
-                    let overlap = self.layers[li].field_mask & self.layers[lj].field_mask;
-                    let ordered =
-                        (reach[li] & (1u16 << lj)) != 0 || (reach[lj] & (1u16 << li)) != 0;
-                    if overlap != 0 && !ordered {
-                        eff_masks[li] &= !overlap;
-                        eff_masks[lj] &= !overlap;
-                        rep.conflict_field_mask |= overlap;
-                        rep.conflicts.push(ConfigConflictRecord {
-                            kind: ConfigConflictKind::UnorderedSiblingFieldCollision,
-                            layer_a: self.layers[li].layer_id,
-                            layer_b: self.layers[lj].layer_id,
-                            field_mask: overlap,
-                            fallback_applied: true,
-                        });
-                    }
-                }
-                q += 1;
+            let ti = self.layers[li].tier;
+            if ti == ConfigLayerTier::SystemNative {
+                continue;
             }
-            p += 1;
+            for &ord_j in &order[p + 1..olen] {
+                let lj = usize::from(ord_j);
+                let overlap = self.layers[li].field_mask & self.layers[lj].field_mask;
+                let ordered = (reach[li] & (1u16 << lj)) != 0 || (reach[lj] & (1u16 << li)) != 0;
+                if ti == self.layers[lj].tier && overlap != 0 && !ordered {
+                    eff_masks[li] &= !overlap;
+                    eff_masks[lj] &= !overlap;
+                    rep.conflict_field_mask |= overlap;
+                    rep.conflicts.push_fallback(
+                        ConfigConflictKind::UnorderedSiblingFieldCollision,
+                        self.layers[li].layer_id,
+                        self.layers[lj].layer_id,
+                        overlap,
+                    );
+                }
+            }
         }
 
         // 5. Materialize per-field owners with `PolicyLock` enforcement.
         let mut policy_lock_mask = 0u32;
-        let mut pl = 0usize;
-        while pl < olen {
-            let li = usize::from(order[pl]);
+        for &ord_i in &order[..olen] {
+            let li = usize::from(ord_i);
             if self.layers[li].tier == ConfigLayerTier::PolicyLock {
                 policy_lock_mask |= self.layers[li].lock_mask & eff_masks[li];
             }
-            pl += 1;
         }
         rep.policy_locked_mask = policy_lock_mask;
 
-        let mut step = 0usize;
-        while step < olen {
-            let li = usize::from(order[step]);
-            let layer = &self.layers[li];
-            let mask = eff_masks[li];
-            let blocked = if layer.tier != ConfigLayerTier::PolicyLock
-                && layer.tier != ConfigLayerTier::SystemNative
-            {
-                mask & policy_lock_mask
-            } else {
+        for &ord_i in &order[..olen] {
+            let li = usize::from(ord_i);
+            let (layer, mask) = (&self.layers[li], eff_masks[li]);
+            let blocked = if matches!(
+                layer.tier,
+                ConfigLayerTier::PolicyLock | ConfigLayerTier::SystemNative
+            ) {
                 0
+            } else {
+                mask & policy_lock_mask
             };
             if blocked != 0 {
-                rep.conflicts.push(ConfigConflictRecord {
-                    kind: ConfigConflictKind::PolicyLockViolation,
-                    layer_a: layer.layer_id,
-                    layer_b: 0,
-                    field_mask: blocked,
-                    fallback_applied: true,
-                });
+                rep.conflicts.push_fallback(
+                    ConfigConflictKind::PolicyLockViolation,
+                    layer.layer_id,
+                    0,
+                    blocked,
+                );
             }
             let mut wm = mask & !blocked;
             while wm != 0 {
@@ -550,7 +558,6 @@ impl<const N: usize, const E: usize> ConfigDagResolver<N, E> {
                 wm &= wm - 1;
                 rep.effective_field_owner[f] = li as u8;
             }
-            step += 1;
         }
         rep
     }
@@ -585,13 +592,12 @@ impl<const N: usize, const E: usize> ConfigDagResolver<N, E> {
                 if !target_ok && self.layers[fi].tier != ConfigLayerTier::SystemNative {
                     *am &= !(1u16 << fi);
                     changed = true;
-                    conflicts.push(ConfigConflictRecord {
-                        kind: ConfigConflictKind::MissingHardDependency,
-                        layer_a: edge.from_id,
-                        layer_b: edge.to_id,
-                        field_mask: self.layers[fi].field_mask,
-                        fallback_applied: true,
-                    });
+                    conflicts.push_fallback(
+                        ConfigConflictKind::MissingHardDependency,
+                        edge.from_id,
+                        edge.to_id,
+                        self.layers[fi].field_mask,
+                    );
                 }
             }
             if !changed {

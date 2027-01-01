@@ -102,6 +102,20 @@ impl SysdRuntimeState {
             16,
             vspace_pg,
         );
+        let _ = self.emit_trace_with_site(
+            crate::storage::trace_sink::trace_meta(
+                os_abi::trace_log::TraceEventKind::MemReclaimSlot,
+                LogSeverity::Info,
+                slot_idx as u8,
+            ),
+            crate::storage::trace_sink::trace_pid_code(pid, surf_pg),
+            crate::storage::trace_sink::trace_u64_pair(freed as u32, u32::from(vspace_pg)),
+            u64::from(generation),
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                os_abi::diag_site::DiagSiteId::R1ProcReap,
+            ),
+        );
         Ok((exposed, freed))
     }
 
@@ -252,7 +266,7 @@ impl SysdRuntimeState {
                 let (exposed, freed) = self
                     .reap_single_slot(slot_idx, pid, generation)
                     .unwrap_or((None, 0));
-                let _ = self.emit_trace_packed(
+                let _ = self.emit_trace_with_site(
                     crate::storage::trace_sink::trace_meta(
                         os_abi::trace_log::TraceEventKind::ProcReap,
                         LogSeverity::Info,
@@ -264,6 +278,10 @@ impl SysdRuntimeState {
                         u32::from(desktop_pid),
                     ),
                     u64::from(generation),
+                    crate::storage::trace_sink::trace_origin_site(
+                        os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                        os_abi::diag_site::DiagSiteId::R1ProcReap,
+                    ),
                 );
                 self.publish_compositor_leases(portal, false);
                 self.dispatch_session_hsm(portal, hdr, os_svc_procmgr::SESS_EV_FOCUS_DESKTOP, 0);

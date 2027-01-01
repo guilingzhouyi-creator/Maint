@@ -1,7 +1,7 @@
 //! Ring 1 Virtual Mouse Cursor Query & Mutation Provider (`cursor.status`, `cursor.size`,
 //! `cursor.config`, `cursor.conflicts` — `#![no_std]`, `#![forbid(unsafe_code)]`, `0` heap).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_hex_byte_upper, write_u64_dec};
+use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::config_dag::ConfigLayerTier;
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, IDL_MSG_FLAG_PREVIEW, OP_COMPOSITOR_CURSOR_CONFIG,
@@ -22,7 +22,8 @@ use os_svc_bus::{HandlerContext, QueryContext, QueryProviderPort, ServiceDispatc
 use os_svc_compositor::{
     CUR_FLD_COMPONENTS, CUR_FLD_IDLE_HIDE_MS, CUR_FLD_SIZE_PCT, CURSOR_LAYER_ID_RUNTIME,
     CURSOR_LAYER_ID_USER, CursorConfigPatch, CursorThemePresetId, bgrx_to_rgb24,
-    cursor_shape_label, parse_component_mask, parse_cursor_cfg_text, write_cursor_components,
+    cursor_shape_label, parse_component_mask, parse_cursor_cfg_text, parse_u32_range,
+    write_cursor_components, write_rgb24_hex,
 };
 
 use crate::SysdRuntimeState;
@@ -40,14 +41,22 @@ fn fmt_components(mask: u16, dst: &mut [u8; 48]) -> &str {
     str_from_fixed(dst, pos)
 }
 
+#[inline(never)]
 fn fmt_rgb_hex(bgrx: u32, dst: &mut [u8; 8]) -> &str {
-    let rgb = bgrx_to_rgb24(bgrx);
     dst[0] = b'#';
-    let mut pos = 1usize;
-    pos = write_hex_byte_upper(dst, pos, ((rgb >> 16) & 0xFF) as u8);
-    pos = write_hex_byte_upper(dst, pos, ((rgb >> 8) & 0xFF) as u8);
-    pos = write_hex_byte_upper(dst, pos, (rgb & 0xFF) as u8);
+    let pos = write_rgb24_hex(dst, 1, bgrx_to_rgb24(bgrx));
     str_from_fixed(dst, pos)
+}
+
+#[inline(never)]
+fn push_conflict_row(out: &mut IdlResultTable, kind: &str, a: u32, b: u32, mask: u32, act: &str) {
+    if let Some(mut w) = out.begin_row() {
+        w.str(kind)
+            .u64(u64::from(a))
+            .u64(u64::from(b))
+            .hex32(mask)
+            .str(act);
+    }
 }
 
 fn fmt_dims(w: u16, h: u16, dst: &mut [u8; 16]) -> &str {
@@ -152,30 +161,32 @@ impl QueryProviderPort for CursorQueryProvider<'_> {
                 if ledger.slice().is_empty() {
                     let mut idx = 0usize;
                     while idx < self.state.cursor_lib.layers.len() {
-                        if let Some(layer) = self.state.cursor_lib.layer_by_slot(idx)
-                            && let Some(mut w) = out.begin_row()
-                        {
-                            w.str("dag-layer-ok")
-                                .u64(u64::from(layer.layer_id))
-                                .u64(u64::from(layer.tier as u8))
-                                .hex32(layer.field_mask)
-                                .str(layer.tier.label());
+                        if let Some(layer) = self.state.cursor_lib.layer_by_slot(idx) {
+                            push_conflict_row(
+                                out,
+                                "dag-layer-ok",
+                                layer.layer_id,
+                                u32::from(layer.tier as u8),
+                                layer.field_mask,
+                                layer.tier.label(),
+                            );
                         }
                         idx += 1;
                     }
                 } else {
                     for rec in ledger.slice() {
-                        if let Some(mut w) = out.begin_row() {
-                            w.str(rec.kind.label())
-                                .u64(u64::from(rec.layer_a))
-                                .u64(u64::from(rec.layer_b))
-                                .hex32(rec.field_mask)
-                                .str(if rec.fallback_applied {
-                                    "fail-closed-fallback"
-                                } else {
-                                    "recorded"
-                                });
-                        }
+                        push_conflict_row(
+                            out,
+                            rec.kind.label(),
+                            rec.layer_a,
+                            rec.layer_b,
+                            rec.field_mask,
+                            if rec.fallback_applied {
+                                "fail-closed-fallback"
+                            } else {
+                                "recorded"
+                            },
+                        );
                     }
                 }
                 Ok(true)
@@ -232,16 +243,43 @@ impl CursorMutHandler<'_> {
     }
 
     #[inline(never)]
+    fn finish_cursor_mut(&mut self, persist: bool) {
+        self.state.cursor_cfg = self.state.cursor_lib.resolve();
+        self.state.pending_cursor_sync = true;
+        if persist {
+            self.state.pending_cursor_persist = true;
+        }
+    }
+
+    #[inline(never)]
+    fn commit_layer_patch(
+        &mut self,
+        p: CursorConfigPatch,
+        written: u32,
+        persist: bool,
+    ) -> Result<(), KernelErrorCode> {
+        self.state.cursor_lib.upsert_layer(p)?;
+        if persist {
+            self.clear_runtime_fields(written);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     pub fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
         let preview = (ctx.request_flags & IDL_MSG_FLAG_PREVIEW) != 0;
-        match (ctx.domain_id, ctx.operation_id) {
-            (DOMAIN_COMPOSITOR, OP_COMPOSITOR_CURSOR_SIZE) => {
-                let pct_opt = read_arg_u64(ctx.wire_args, 1)?;
-                let reset = read_arg_bool_or(ctx.wire_args, 2, false)?;
-                let persist = read_arg_bool_or(ctx.wire_args, 3, false)?;
+        let wa = ctx.wire_args;
+        if ctx.domain_id != DOMAIN_COMPOSITOR {
+            return Err(KernelErrorCode::ToolNotFound);
+        }
+        match ctx.operation_id {
+            OP_COMPOSITOR_CURSOR_SIZE => {
+                let pct_opt = read_arg_u64(wa, 1)?;
+                let reset = read_arg_bool_or(wa, 2, false)?;
+                let persist = read_arg_bool_or(wa, 3, false)?;
                 if !reset && pct_opt.is_none() {
                     return Err(KernelErrorCode::InvalidField);
                 }
@@ -263,16 +301,9 @@ impl CursorMutHandler<'_> {
                     let mut p = self.editable_layer_patch(persist);
                     p.size_pct = v as u16;
                     p.field_mask |= CUR_FLD_SIZE_PCT;
-                    self.state.cursor_lib.upsert_layer(p)?;
-                    if persist {
-                        self.clear_runtime_fields(CUR_FLD_SIZE_PCT);
-                    }
+                    self.commit_layer_patch(p, CUR_FLD_SIZE_PCT, persist)?;
                 }
-                self.state.cursor_cfg = self.state.cursor_lib.resolve();
-                self.state.pending_cursor_sync = true;
-                if persist {
-                    self.state.pending_cursor_persist = true;
-                }
+                self.finish_cursor_mut(persist);
                 let mut w = MsgWriter::new();
                 w.su(
                     "CURSOR SIZE pct=",
@@ -284,13 +315,13 @@ impl CursorMutHandler<'_> {
                 }
                 Ok(w.outcome(true))
             }
-            (DOMAIN_COMPOSITOR, OP_COMPOSITOR_CURSOR_CONFIG) => {
-                let preset_s = read_arg_str(ctx.wire_args, 1)?;
-                let comp_s = read_arg_str(ctx.wire_args, 2)?;
-                let idle_opt = read_arg_u64(ctx.wire_args, 3)?;
-                let layer_spec = read_arg_str(ctx.wire_args, 4)?;
-                let reset = read_arg_bool_or(ctx.wire_args, 5, false)?;
-                let persist = read_arg_bool_or(ctx.wire_args, 6, false)?;
+            OP_COMPOSITOR_CURSOR_CONFIG => {
+                let preset_s = read_arg_str(wa, 1)?;
+                let comp_s = read_arg_str(wa, 2)?;
+                let idle_opt = read_arg_u64(wa, 3)?;
+                let layer_spec = read_arg_str(wa, 4)?;
+                let reset = read_arg_bool_or(wa, 5, false)?;
+                let persist = read_arg_bool_or(wa, 6, false)?;
                 if !reset
                     && preset_s.is_none()
                     && comp_s.is_none()
@@ -314,36 +345,15 @@ impl CursorMutHandler<'_> {
                 }
                 if let Some(spec_txt) = layer_spec {
                     if let Some(rem) = spec_txt.strip_prefix("clear:") {
-                        let mut id = 0u32;
-                        let rb = rem.trim_ascii().as_bytes();
-                        if rb.is_empty() || rb.len() > 10 {
-                            return Err(KernelErrorCode::InvalidField);
-                        }
-                        for &ch in rb {
-                            let d = ch.wrapping_sub(b'0');
-                            if d > 9 {
-                                return Err(KernelErrorCode::InvalidField);
-                            }
-                            id = id
-                                .checked_mul(10)
-                                .and_then(|v| v.checked_add(u32::from(d)))
-                                .ok_or(KernelErrorCode::InvalidField)?;
-                        }
+                        let id = parse_u32_range(rem.trim_ascii(), 0, u32::MAX)?;
                         let _ = self.state.cursor_lib.remove_layer(id);
                     } else {
-                        let p = parse_cursor_cfg_text(
-                            spec_txt.as_bytes(),
-                            if persist {
-                                CURSOR_LAYER_ID_USER
-                            } else {
-                                CURSOR_LAYER_ID_RUNTIME
-                            },
-                            if persist {
-                                ConfigLayerTier::UserConfig
-                            } else {
-                                ConfigLayerTier::RuntimeSession
-                            },
-                        )?;
+                        let (lid, tier) = if persist {
+                            (CURSOR_LAYER_ID_USER, ConfigLayerTier::UserConfig)
+                        } else {
+                            (CURSOR_LAYER_ID_RUNTIME, ConfigLayerTier::RuntimeSession)
+                        };
+                        let p = parse_cursor_cfg_text(spec_txt.as_bytes(), lid, tier)?;
                         self.state.cursor_lib.upsert_layer(p)?;
                     }
                 }
@@ -363,16 +373,9 @@ impl CursorMutHandler<'_> {
                         p.field_mask |= CUR_FLD_IDLE_HIDE_MS;
                     }
                     let written = p.field_mask;
-                    self.state.cursor_lib.upsert_layer(p)?;
-                    if persist {
-                        self.clear_runtime_fields(written);
-                    }
+                    self.commit_layer_patch(p, written, persist)?;
                 }
-                self.state.cursor_cfg = self.state.cursor_lib.resolve();
-                self.state.pending_cursor_sync = true;
-                if persist {
-                    self.state.pending_cursor_persist = true;
-                }
+                self.finish_cursor_mut(persist);
                 let mut w = MsgWriter::new();
                 w.su(
                     "CURSOR CONFIG size=",

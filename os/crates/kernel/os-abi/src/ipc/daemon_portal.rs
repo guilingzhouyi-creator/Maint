@@ -31,7 +31,7 @@ pub const DAEMON_OP_ACTIVATE_GEN: u16 = 0x0002;
 pub const DAEMON_OP_FREEZE_AND_DRAIN: u16 = 0x0003;
 
 /// Typed `LOGD.ELF` service opcodes (`service_kind == DAEMON_SERVICE_LOGD`).
-pub const LOGD_OP_RECORD_TRACE_V2: u16 = 0x0101;
+pub const LOGD_OP_RECORD_GOS1: u16 = 0x0101;
 pub const LOGD_OP_RECORD_OP_DAG: u16 = 0x0102;
 pub const LOGD_OP_RECORD_DUAL_TIER: u16 = 0x0103;
 pub const LOGD_OP_ENCODE_VAULTS: u16 = 0x0104;

@@ -1,0 +1,15 @@
+[package]
+name = "os-obs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Million-scale zero-external-dep Pure-Rust GateOS GOS1 observability monitor, columnar indexer, dual-plane auditor, flight recorder, frame-stream exporter, deterministic replay engine, and 21-mode QEMU CI runner"
+
+[dependencies]
+os-abi = { workspace = true }
+
+[lints]
+workspace = true

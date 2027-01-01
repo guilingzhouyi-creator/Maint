@@ -189,6 +189,7 @@ unsafe fn push_portal_event(base_va: u64, is_ptr: bool, src: *const u64) -> bool
         let head = prod.load(Ordering::Relaxed);
         let tail = cons.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= slots {
+            crate::boot::arch_bringup::KERNEL_TELEM_ATOMICS[3].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let idx = (head & (slots - 1)) as usize;

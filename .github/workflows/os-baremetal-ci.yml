@@ -136,11 +136,11 @@ jobs:
           RC0=$?
           set -e
           test "${RC0}" -eq 33
-          OVMF_CODE="${OVMF_CODE}" bash os/scripts/run-qemu-console.sh ci
+          OVMF_CODE="${OVMF_CODE}" cargo run --manifest-path os/Cargo.toml --release -p os-obs -- ci --parallel 2
 
-      - name: Clippy, host test suite, trace_replay regression, and 6D os-bench check
+      - name: Clippy, host test suite, os-obs million-scale & fault-injection tests, and 6D os-bench check
         run: |
-          python3 os/scripts/test_trace_replay.py
+          cargo test --manifest-path os/Cargo.toml --release -p os-obs
           cargo clippy --manifest-path os/Cargo.toml --workspace --all-targets -- -D warnings
           cargo test --manifest-path os/Cargo.toml --workspace
           cargo run --manifest-path os/Cargo.toml --release -p os-bench -- check-baseline --base origin/main

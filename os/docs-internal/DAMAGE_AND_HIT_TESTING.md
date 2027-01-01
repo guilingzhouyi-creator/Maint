@@ -1,6 +1,6 @@
 # 局部绘制、命中和可见结果
 
-目标是少做无效工作，同时让看到的对象、可操作对象和被授权对象可分别核验。以下为交付条件。`218c6afc` 的 `os-desktop-bin/src/render.rs` 仍画壁纸、按焦点叠软件指针并输出 `width: ctx.fb_width`。先保留整带正确性，再逐段证明更小写区。`COMPD_OP_MOVE_CURSOR` 返回旧新框、位置与代，屏幕实际移动仍需独立证据。详见[主线证据](SYSTEM_IMPLEMENTATION_DELTA.md)。
+[演进版管线](RENDER_COMPONENT_PIPELINE.md)补充四矩形、目标年龄、未呈现更新和设备完成的独立验收。下文旧快照的目标是少做无效工作，同时让看到的对象、可操作对象和被授权对象可分别核验。以下为交付条件。`218c6afc` 的 `os-desktop-bin/src/render.rs` 仍画壁纸、按焦点叠软件指针并输出 `width: ctx.fb_width`。先保留整带正确性，再逐段证明更小写区。`COMPD_OP_MOVE_CURSOR` 返回旧新框、位置与代，屏幕实际移动仍需独立证据。详见[主线证据](SYSTEM_IMPLEMENTATION_DELTA.md)。
 
 ## 1. 一次布局生成四份不同的结果
 

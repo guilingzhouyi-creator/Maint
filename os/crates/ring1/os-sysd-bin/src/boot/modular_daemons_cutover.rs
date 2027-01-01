@@ -13,11 +13,10 @@ use os_abi::device_abi::DeviceLifecycleState;
 use os_svc_procmgr::{CutoverServiceKind, REVOKE_MASK_DEVMGRD, REVOKE_MASK_FONTD};
 
 use crate::SysdRuntimeState;
-use crate::storage::trace_sink::trace_u64_pair;
 
-/// Canonical `TRACE_V2` code emitted upon verified 5-step `DEVMGRD.ELF` single-writer cutover.
+/// Canonical `GOS1` trace code emitted upon verified 5-step `DEVMGRD.ELF` single-writer cutover.
 pub(crate) const TRACE_CODE_DEVMGRD_CUTOVER_OK: u16 = 0xD00D;
-/// Canonical `TRACE_V2` code emitted upon verified 5-step `FONTD.ELF` read-only bakery cutover.
+/// Canonical `GOS1` trace code emitted upon verified 5-step `FONTD.ELF` read-only bakery cutover.
 pub(crate) const TRACE_CODE_FONTD_CUTOVER_OK: u16 = 0xD00E;
 
 impl SysdRuntimeState {
@@ -64,15 +63,14 @@ impl SysdRuntimeState {
         let Some((new_gen, devs, stale)) = finished else {
             return self.fail_daemon_cutover(DAEMON_SERVICE_DEVMGRD, slot, dgen);
         };
-        self.emit_daemon_trace(
+        self.emit_daemon_trace_packed(
             pid,
             slot,
             dgen,
             TRACE_CODE_DEVMGRD_CUTOVER_OK,
-            trace_u64_pair(
-                (new_gen << 16) | (devs & 0xFFFF),
-                (u32::from(slot) << 16) | (stale & 0xFFFF),
-            ),
+            new_gen,
+            devs,
+            stale,
         );
         true
     }
@@ -253,15 +251,14 @@ impl SysdRuntimeState {
         let Some((new_gen, aa_edge, bakes)) = finished else {
             return self.fail_daemon_cutover(DAEMON_SERVICE_FONTD, slot, dgen);
         };
-        self.emit_daemon_trace(
+        self.emit_daemon_trace_packed(
             pid,
             slot,
             dgen,
             TRACE_CODE_FONTD_CUTOVER_OK,
-            trace_u64_pair(
-                (new_gen << 16) | (aa_edge & 0xFFFF),
-                (u32::from(slot) << 16) | (bakes & 0xFFFF),
-            ),
+            new_gen,
+            aa_edge,
+            bakes,
         );
         true
     }

@@ -7,9 +7,8 @@ use os_abi::config_dag::{ConfigLayerMeta, ConfigLayerTier};
 use os_abi::cursor_config::{
     CURSOR_CFG_FLAG_HIGH_CONTRAST, CURSOR_COMP_ACCENT_RING, CURSOR_COMP_ALL, CURSOR_COMP_BODY,
     CURSOR_COMP_DEFAULT, CURSOR_COMP_HOTSPOT_PIP, CURSOR_COMP_OUTLINE, CURSOR_COMP_SHADOW,
-    CURSOR_IDLE_HIDE_MAX_MS, CURSOR_IDLE_HIDE_MIN_MS, CURSOR_SHAPE_ARROW, CURSOR_SHAPE_CROSSHAIR,
-    CURSOR_SHAPE_HAND, CURSOR_SHAPE_IBEAM, CURSOR_SHAPE_WAIT, CURSOR_SIZE_PCT_MAX,
-    CURSOR_SIZE_PCT_MIN, CURSOR_WAKE_THRESHOLD_MAX_PX, CursorConfigSpec,
+    CURSOR_IDLE_HIDE_MAX_MS, CURSOR_IDLE_HIDE_MIN_MS, CURSOR_SIZE_PCT_MAX, CURSOR_SIZE_PCT_MIN,
+    CURSOR_WAKE_THRESHOLD_MAX_PX, CursorConfigSpec,
 };
 use os_abi::error::KernelErrorCode;
 
@@ -184,7 +183,7 @@ fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
 }
 
 #[inline(never)]
-fn parse_u32_range(raw: &str, min: u32, max: u32) -> Result<u32, KernelErrorCode> {
+pub fn parse_u32_range(raw: &str, min: u32, max: u32) -> Result<u32, KernelErrorCode> {
     let b = raw.as_bytes();
     if b.is_empty() || b.len() > 10 {
         return Err(KernelErrorCode::InvalidField);
@@ -206,46 +205,102 @@ fn parse_u32_range(raw: &str, min: u32, max: u32) -> Result<u32, KernelErrorCode
     Ok(acc)
 }
 
+/// Single shared pipe-delimited key table for KV parsing, lock tokens, and text encoding.
+/// Indices:
+/// 0..4: fill, outline, shadow, accent | 4..11: size_pct, shadow_alpha, opacity, hotspot_x,
+/// hotspot_y, idle_hide_ms, wake_px | 11: high_contrast | 12: shape | 13: components |
+/// 14..17: size, idle, all | 17..29: layer_id, id, name, tier, depends_on, depends, after,
+/// after_optional, conflicts_with, conflicts, lock, preset.
+pub(crate) const CUR_KV_KEYS: &str = "fill|outline|shadow|accent|size_pct|shadow_alpha|opacity|hotspot_x|hotspot_y|idle_hide_ms|wake_px|high_contrast|shape|components|size|idle|all|layer_id|id|name|tier|depends_on|depends|after|after_optional|conflicts_with|conflicts|lock|preset";
+
+#[inline(never)]
+fn next_pipe_bounds(tb: &[u8], cursor: &mut usize) -> Option<(usize, usize)> {
+    let start = *cursor;
+    if start > tb.len() {
+        return None;
+    }
+    let mut end = start;
+    while end < tb.len() && tb[end] != b'|' {
+        end += 1;
+    }
+    *cursor = end + 1;
+    Some((start, end))
+}
+
+#[inline(never)]
+pub(crate) fn nth_pipe_str(table: &str, target: usize) -> &str {
+    let tb = table.as_bytes();
+    let (mut cur, mut idx) = (0usize, 0usize);
+    while let Some((s, e)) = next_pipe_bounds(tb, &mut cur) {
+        if idx == target {
+            return table.get(s..e).unwrap_or("");
+        }
+        idx += 1;
+    }
+    ""
+}
+
+#[inline(never)]
+pub(crate) fn match_pipe_idx(table: &str, needle: &str) -> Option<u8> {
+    let tb = table.as_bytes();
+    let nb = needle.as_bytes();
+    let (mut cur, mut idx) = (0usize, 0u8);
+    while let Some((s, e)) = next_pipe_bounds(tb, &mut cur) {
+        if e - s == nb.len() && &tb[s..e] == nb {
+            return Some(idx);
+        }
+        idx = idx.wrapping_add(1);
+    }
+    None
+}
+
+pub(crate) const COMP_KEYS: &str =
+    "body|outline|shadow|accent-ring|hotspot-pip|default|all|ring|pip";
+pub(crate) const SHAPE_KEYS: &str = "arrow|ibeam|hand|crosshair|wait";
+
 #[inline(never)]
 fn parse_comp_token(tok: &str) -> Result<u16, KernelErrorCode> {
-    match tok {
-        "default" => Ok(CURSOR_COMP_DEFAULT),
-        "all" => Ok(CURSOR_COMP_ALL),
-        "body" => Ok(CURSOR_COMP_BODY),
-        "outline" => Ok(CURSOR_COMP_OUTLINE),
-        "shadow" => Ok(CURSOR_COMP_SHADOW),
-        "accent-ring" | "ring" => Ok(CURSOR_COMP_ACCENT_RING),
-        "hotspot-pip" | "pip" => Ok(CURSOR_COMP_HOTSPOT_PIP),
-        _ => Err(KernelErrorCode::InvalidField),
-    }
+    const LUT: [u8; 9] = [
+        CURSOR_COMP_BODY as u8,
+        CURSOR_COMP_OUTLINE as u8,
+        CURSOR_COMP_SHADOW as u8,
+        CURSOR_COMP_ACCENT_RING as u8,
+        CURSOR_COMP_HOTSPOT_PIP as u8,
+        CURSOR_COMP_DEFAULT as u8,
+        CURSOR_COMP_ALL as u8,
+        CURSOR_COMP_ACCENT_RING as u8,
+        CURSOR_COMP_HOTSPOT_PIP as u8,
+    ];
+    let idx = match_pipe_idx(COMP_KEYS, tok).ok_or(KernelErrorCode::InvalidField)?;
+    Ok(u16::from(LUT[usize::from(idx)]))
 }
 
 #[inline(never)]
 fn parse_lock_token(tok: &str) -> Result<u32, KernelErrorCode> {
-    match tok {
-        "all" => Ok(CUR_FLD_ALL),
-        "size_pct" | "size" => Ok(CUR_FLD_SIZE_PCT),
-        "shape" => Ok(CUR_FLD_SHAPE),
-        "components" => Ok(CUR_FLD_COMPONENTS),
-        "fill" => Ok(CUR_FLD_FILL),
-        "outline" => Ok(CUR_FLD_OUTLINE),
-        "shadow" => Ok(CUR_FLD_SHADOW),
-        "accent" => Ok(CUR_FLD_ACCENT),
-        "idle_hide_ms" | "idle" => Ok(CUR_FLD_IDLE_HIDE_MS),
-        "wake_px" => Ok(CUR_FLD_WAKE_PX),
-        "high_contrast" => Ok(CUR_FLD_HIGH_CONTRAST),
-        _ => Err(KernelErrorCode::InvalidField),
+    // Bit index in `CUR_FLD_*` for `CUR_KV_KEYS[0..17]` (`0xFE` = unsupported, `0xFF` = ALL).
+    const BIT_LUT: [u8; 17] = [
+        3, 4, 5, 6, 0, 0xFE, 0xFE, 0xFE, 0xFE, 11, 12, 13, 1, 2, 0, 11, 0xFF,
+    ];
+    let idx = match_pipe_idx(CUR_KV_KEYS, tok).ok_or(KernelErrorCode::InvalidField)?;
+    let b = *BIT_LUT
+        .get(usize::from(idx))
+        .ok_or(KernelErrorCode::InvalidField)?;
+    if b == 0xFF {
+        Ok(CUR_FLD_ALL)
+    } else if b < 32 {
+        Ok(1u32 << b)
+    } else {
+        Err(KernelErrorCode::InvalidField)
     }
 }
 
 #[inline(never)]
-fn parse_csv_mask(
+fn for_each_csv_tok(
     raw: &str,
     allow_empty: bool,
-    f: fn(&str) -> Result<u32, KernelErrorCode>,
-) -> Result<u32, KernelErrorCode> {
+    mut f: impl FnMut(&str) -> Result<(), KernelErrorCode>,
+) -> Result<(), KernelErrorCode> {
     let bytes = raw.as_bytes();
-    let mut mask = 0u32;
     let mut start = 0usize;
     while start <= bytes.len() {
         let mut end = start;
@@ -261,8 +316,22 @@ fn parse_csv_mask(
             return Err(KernelErrorCode::InvalidField);
         }
         let s = core::str::from_utf8(tok).map_err(|_| KernelErrorCode::InvalidField)?;
-        mask |= f(s)?;
+        f(s)?;
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_csv_mask(
+    raw: &str,
+    allow_empty: bool,
+    f: fn(&str) -> Result<u32, KernelErrorCode>,
+) -> Result<u32, KernelErrorCode> {
+    let mut mask = 0u32;
+    for_each_csv_tok(raw, allow_empty, |s| {
+        mask |= f(s)?;
+        Ok(())
+    })?;
     Ok(mask)
 }
 
@@ -310,7 +379,7 @@ pub const fn bgrx_to_rgb24(bgrx: u32) -> u32 {
 }
 
 #[inline(never)]
-pub(crate) fn write_rgb24_hex(dst: &mut [u8], mut pos: usize, rgb24: u32) -> usize {
+pub fn write_rgb24_hex(dst: &mut [u8], mut pos: usize, rgb24: u32) -> usize {
     pos = write_hex_byte_upper(dst, pos, ((rgb24 >> 16) & 0xFF) as u8);
     pos = write_hex_byte_upper(dst, pos, ((rgb24 >> 8) & 0xFF) as u8);
     write_hex_byte_upper(dst, pos, (rgb24 & 0xFF) as u8)
@@ -319,27 +388,15 @@ pub(crate) fn write_rgb24_hex(dst: &mut [u8], mut pos: usize, rgb24: u32) -> usi
 #[inline(never)]
 fn parse_id_list(val: &str, dst: &mut [u32; 4]) -> Result<(), KernelErrorCode> {
     *dst = [0; 4];
-    let bytes = val.as_bytes();
     let mut i = 0usize;
-    let mut start = 0usize;
-    while start <= bytes.len() {
-        let mut end = start;
-        while end < bytes.len() && bytes[end] != b',' {
-            end += 1;
-        }
-        let tok = trim_ascii_bytes(&bytes[start..end]);
-        start = end + 1;
-        if tok.is_empty() {
-            continue;
-        }
+    for_each_csv_tok(val, true, |s| {
         if i >= dst.len() {
             return Err(KernelErrorCode::Overrun);
         }
-        let s = core::str::from_utf8(tok).map_err(|_| KernelErrorCode::InvalidField)?;
         dst[i] = parse_u32_range(s, 1, u32::MAX)?;
         i += 1;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn split_kv_eq(line: &str) -> Option<(&str, &str)> {
@@ -355,103 +412,113 @@ fn split_kv_eq(line: &str) -> Option<(&str, &str)> {
 }
 
 #[inline(never)]
-fn apply_cfg_kv(p: &mut CursorConfigPatch, key: &str, val: &str) -> Result<(), KernelErrorCode> {
-    match key {
-        "layer_id" | "id" => {
-            p.layer_id = parse_u32_range(val, CURSOR_LAYER_ID_NATIVE + 1, u32::MAX)?
+fn apply_cfg_meta_kv(
+    p: &mut CursorConfigPatch,
+    kidx: u8,
+    val: &str,
+) -> Result<(), KernelErrorCode> {
+    if kidx == 17 || kidx == 18 {
+        p.layer_id = parse_u32_range(val, CURSOR_LAYER_ID_NATIVE + 1, u32::MAX)?;
+    } else if kidx == 19 {
+        p.set_name(val);
+    } else if kidx == 20 {
+        let t = ConfigLayerTier::parse_label(val).ok_or(KernelErrorCode::InvalidField)?;
+        if t == ConfigLayerTier::SystemNative {
+            return Err(KernelErrorCode::InvalidField);
         }
-        "name" => p.set_name(val),
-        "tier" => {
-            let t = ConfigLayerTier::parse_label(val).ok_or(KernelErrorCode::InvalidField)?;
-            if t == ConfigLayerTier::SystemNative {
-                return Err(KernelErrorCode::InvalidField);
-            }
-            p.tier = t;
-        }
-        "depends_on" | "depends" => parse_id_list(val, &mut p.depends_on)?,
-        "after" | "after_optional" => parse_id_list(val, &mut p.after_optional)?,
-        "conflicts_with" | "conflicts" => parse_id_list(val, &mut p.conflicts_with)?,
-        "lock" => p.lock_mask |= parse_csv_mask(val, true, parse_lock_token)?,
-        "preset" => CursorThemePresetId::parse_label(val)
+        p.tier = t;
+    } else if kidx <= 26 {
+        let dst = if kidx <= 22 {
+            &mut p.depends_on
+        } else if kidx <= 24 {
+            &mut p.after_optional
+        } else {
+            &mut p.conflicts_with
+        };
+        parse_id_list(val, dst)?;
+    } else if kidx == 27 {
+        p.lock_mask |= parse_csv_mask(val, true, parse_lock_token)?;
+    } else if kidx == 28 {
+        CursorThemePresetId::parse_label(val)
             .ok_or(KernelErrorCode::InvalidField)?
-            .apply_to_patch(p),
-        "size_pct" | "size" => {
-            p.size_pct = parse_u32_range(
-                val,
-                u32::from(CURSOR_SIZE_PCT_MIN),
-                u32::from(CURSOR_SIZE_PCT_MAX),
-            )? as u16;
-            p.field_mask |= CUR_FLD_SIZE_PCT;
+            .apply_to_patch(p);
+    } else {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn apply_cfg_kv(p: &mut CursorConfigPatch, key: &str, val: &str) -> Result<(), KernelErrorCode> {
+    let kidx = match_pipe_idx(CUR_KV_KEYS, key).ok_or(KernelErrorCode::InvalidField)?;
+    if kidx >= 17 {
+        return apply_cfg_meta_kv(p, kidx, val);
+    }
+    if kidx <= 3 {
+        let c = parse_rgb_hex_to_bgrx(val)?;
+        let dst = if kidx == 0 {
+            &mut p.fill_bgrx
+        } else if kidx == 1 {
+            &mut p.outline_bgrx
+        } else if kidx == 2 {
+            &mut p.shadow_bgrx
+        } else {
+            &mut p.accent_bgrx
+        };
+        *dst = c;
+        p.field_mask |= CUR_FLD_FILL << kidx;
+    } else if kidx == 4 || kidx == 14 {
+        p.size_pct = parse_u32_range(
+            val,
+            u32::from(CURSOR_SIZE_PCT_MIN),
+            u32::from(CURSOR_SIZE_PCT_MAX),
+        )? as u16;
+        p.field_mask |= CUR_FLD_SIZE_PCT;
+    } else if kidx <= 8 {
+        let (min, max) = if kidx == 5 {
+            (0, 255)
+        } else if kidx == 6 {
+            (64, 255)
+        } else {
+            (0, 15)
+        };
+        let v = parse_u32_range(val, min, max)? as u8;
+        let dst = if kidx == 5 {
+            &mut p.shadow_alpha
+        } else if kidx == 6 {
+            &mut p.opacity
+        } else if kidx == 7 {
+            &mut p.hotspot_x_16
+        } else {
+            &mut p.hotspot_y_16
+        };
+        *dst = v;
+        p.field_mask |= CUR_FLD_SHADOW_ALPHA << (kidx - 5);
+    } else if kidx == 9 || kidx == 15 {
+        let v = parse_u32_range(val, 0, CURSOR_IDLE_HIDE_MAX_MS)?;
+        if v != 0 && v < CURSOR_IDLE_HIDE_MIN_MS {
+            return Err(KernelErrorCode::InvalidField);
         }
-        "shape" => {
-            p.shape = match val {
-                "arrow" => CURSOR_SHAPE_ARROW,
-                "ibeam" => CURSOR_SHAPE_IBEAM,
-                "hand" => CURSOR_SHAPE_HAND,
-                "crosshair" => CURSOR_SHAPE_CROSSHAIR,
-                "wait" => CURSOR_SHAPE_WAIT,
-                _ => return Err(KernelErrorCode::InvalidField),
-            };
-            p.field_mask |= CUR_FLD_SHAPE;
-        }
-        "components" => {
-            p.component_mask = parse_component_mask(val)?;
-            p.field_mask |= CUR_FLD_COMPONENTS;
-        }
-        "fill" => {
-            p.fill_bgrx = parse_rgb_hex_to_bgrx(val)?;
-            p.field_mask |= CUR_FLD_FILL;
-        }
-        "outline" => {
-            p.outline_bgrx = parse_rgb_hex_to_bgrx(val)?;
-            p.field_mask |= CUR_FLD_OUTLINE;
-        }
-        "shadow" => {
-            p.shadow_bgrx = parse_rgb_hex_to_bgrx(val)?;
-            p.field_mask |= CUR_FLD_SHADOW;
-        }
-        "accent" => {
-            p.accent_bgrx = parse_rgb_hex_to_bgrx(val)?;
-            p.field_mask |= CUR_FLD_ACCENT;
-        }
-        "shadow_alpha" => {
-            p.shadow_alpha = parse_u32_range(val, 0, 255)? as u8;
-            p.field_mask |= CUR_FLD_SHADOW_ALPHA;
-        }
-        "opacity" => {
-            p.opacity = parse_u32_range(val, 64, 255)? as u8;
-            p.field_mask |= CUR_FLD_OPACITY;
-        }
-        "hotspot_x" => {
-            p.hotspot_x_16 = parse_u32_range(val, 0, 15)? as u8;
-            p.field_mask |= CUR_FLD_HOTSPOT_X;
-        }
-        "hotspot_y" => {
-            p.hotspot_y_16 = parse_u32_range(val, 0, 15)? as u8;
-            p.field_mask |= CUR_FLD_HOTSPOT_Y;
-        }
-        "idle_hide_ms" | "idle" => {
-            let v = parse_u32_range(val, 0, CURSOR_IDLE_HIDE_MAX_MS)?;
-            if v != 0 && v < CURSOR_IDLE_HIDE_MIN_MS {
-                return Err(KernelErrorCode::InvalidField);
-            }
-            p.idle_hide_ms = v;
-            p.field_mask |= CUR_FLD_IDLE_HIDE_MS;
-        }
-        "wake_px" => {
-            p.wake_threshold_px =
-                parse_u32_range(val, 1, u32::from(CURSOR_WAKE_THRESHOLD_MAX_PX))? as u8;
-            p.field_mask |= CUR_FLD_WAKE_PX;
-        }
-        "high_contrast" => {
-            p.high_contrast = match val {
-                "true" | "on" | "1" => true,
-                "false" | "off" | "0" => false,
-                _ => return Err(KernelErrorCode::InvalidField),
-            };
-            p.field_mask |= CUR_FLD_HIGH_CONTRAST;
-        }
-        _ => return Err(KernelErrorCode::InvalidField),
+        p.idle_hide_ms = v;
+        p.field_mask |= CUR_FLD_IDLE_HIDE_MS;
+    } else if kidx == 10 {
+        p.wake_threshold_px =
+            parse_u32_range(val, 1, u32::from(CURSOR_WAKE_THRESHOLD_MAX_PX))? as u8;
+        p.field_mask |= CUR_FLD_WAKE_PX;
+    } else if kidx == 11 {
+        let bi =
+            match_pipe_idx("true|on|1|false|off|0", val).ok_or(KernelErrorCode::InvalidField)?;
+        p.high_contrast = bi < 3;
+        p.field_mask |= CUR_FLD_HIGH_CONTRAST;
+    } else if kidx == 12 {
+        let si = match_pipe_idx(SHAPE_KEYS, val).ok_or(KernelErrorCode::InvalidField)?;
+        p.shape = si;
+        p.field_mask |= CUR_FLD_SHAPE;
+    } else if kidx == 13 {
+        p.component_mask = parse_component_mask(val)?;
+        p.field_mask |= CUR_FLD_COMPONENTS;
+    } else {
+        return Err(KernelErrorCode::InvalidField);
     }
     Ok(())
 }
@@ -513,19 +580,12 @@ pub fn parse_cursor_cfg_text(
 #[must_use]
 pub fn write_cursor_components(mask: u16, dst: &mut [u8], mut pos: usize) -> usize {
     let mut first = true;
-    for i in 0u8..5 {
-        let (bit, lbl) = match i {
-            0 => (CURSOR_COMP_BODY, "body"),
-            1 => (CURSOR_COMP_OUTLINE, "outline"),
-            2 => (CURSOR_COMP_SHADOW, "shadow"),
-            3 => (CURSOR_COMP_ACCENT_RING, "accent-ring"),
-            _ => (CURSOR_COMP_HOTSPOT_PIP, "hotspot-pip"),
-        };
-        if (mask & bit) != 0 {
+    for i in 0usize..5 {
+        if (mask & (1u16 << i)) != 0 {
             if !first {
                 pos = copy_ascii_at(dst, pos, ",");
             }
-            pos = copy_ascii_at(dst, pos, lbl);
+            pos = copy_ascii_at(dst, pos, nth_pipe_str(COMP_KEYS, i));
             first = false;
         }
     }
@@ -534,12 +594,11 @@ pub fn write_cursor_components(mask: u16, dst: &mut [u8], mut pos: usize) -> usi
 
 /// Canonical ASCII label for a virtual mouse cursor shape ID.
 #[must_use]
-pub const fn cursor_shape_label(s: u8) -> &'static str {
-    match s {
-        CURSOR_SHAPE_IBEAM => "ibeam",
-        CURSOR_SHAPE_HAND => "hand",
-        CURSOR_SHAPE_CROSSHAIR => "crosshair",
-        CURSOR_SHAPE_WAIT => "wait",
-        _ => "arrow",
-    }
+pub fn cursor_shape_label(s: u8) -> &'static str {
+    let idx = if (1..=4).contains(&s) {
+        usize::from(s)
+    } else {
+        0
+    };
+    nth_pipe_str(SHAPE_KEYS, idx)
 }

@@ -261,6 +261,37 @@ pub const OS_PROTOCOL_SUNSET_SCHEDULE: &[OsProtocolSunsetRule] = &[
         pattern: SunsetPatternKind::SingleToken("approval-id|token|secret|password|data"),
         replacement: "Schema-driven IDL_PARAM_SECRET_REDACT across all core_services*.rs",
     },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-014",
+        category: OsCompatCategory::TelemetryTrace,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("LIFECYCLE_EVT"),
+        replacement: "Native GOS1 binary telemetry stream strictly on COM2",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-015",
+        category: OsCompatCategory::TelemetryTrace,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("TELEM_EVT"),
+        replacement: "Native GOS1 binary telemetry stream strictly on COM2",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-016",
+        category: OsCompatCategory::TelemetryTrace,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("TRACE_V2_MARKER_BIT"),
+        replacement: "Native Gos1ExecEvent (full 32-bit seq/parent_seq/corr_id) via LOGD_OP_RECORD_GOS1",
+    },
+];
+
+/// Retired legacy shell/Python QEMU & telemetry scripts permanently replaced by `crates/dev/os-obs`.
+const FORBIDDEN_RETIRED_SCRIPT_PATHS: &[&str] = &[
+    "scripts/run-qemu-console.sh",
+    "scripts/trace_replay.py",
+    "scripts/test_trace_replay.py",
 ];
 
 /// Forbidden compatibility shim tokens (excludes legitimate hardware PCI/ACPI `compat_hash*`).
@@ -345,6 +376,20 @@ pub fn evaluate_os_compat_sunset_with_registry(
     let mut registry_hits = vec![0usize; registry.len()];
     for entry in registry {
         validate_registry_entry(os_root, entry, current_ver, &mut report);
+    }
+
+    for retired in FORBIDDEN_RETIRED_SCRIPT_PATHS {
+        if os_root.join(retired).exists() {
+            report.counters.retired_protocol_hits += 1;
+            report.violations.push(GateViolation {
+                code: "OS_COMPAT_SUNSET_STRICT",
+                file: (*retired).to_owned(),
+                line: 1,
+                message: format!(
+                    "Retired legacy observability/QEMU script `{retired}` is permanently banned; use `crates/dev/os-obs` (`just os-ci` / `just os-gui-mon`)."
+                ),
+            });
+        }
     }
 
     let crates_root = os_root.join("crates");

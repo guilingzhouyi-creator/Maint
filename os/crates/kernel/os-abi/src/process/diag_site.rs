@@ -1,10 +1,9 @@
-//! Stable diagnostic call-site IDs, telemetry origin tags, and 4-word `MEM_LEDGER` wire framing
-//! (`os-abi`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
+//! Stable diagnostic call-site IDs (`DiagSiteId`, domains `0x01..0x0C`), telemetry origin tags,
+//! and UI/focus telemetry enum SSOT (`os-abi`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 //!
-//! Enables unambiguous AI-Agent bug localization, state-machine auditing, and 1-page (4 KiB)
-//! physical memory conservation verification across COM2/COM1 real-time telemetry streams.
+//! Directly imported by `os-obs` for compile-time zero-drift AI-Agent bug localization.
 
-/// Subsystem origin emitting a structured telemetry or memory ledger frame.
+/// Subsystem origin emitting a `GOS1` telemetry frame.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TelemetryOriginId {
@@ -63,9 +62,9 @@ impl TelemetryOriginId {
     }
 }
 
-/// Stable 16-bit diagnostic call-site identifier replacing ambiguous local magic error codes.
-/// High byte denotes subsystem domain (`0x01` MM/Leak, `0x02` ProcLifecycle, `0x03` Session,
-/// `0x04` Storage, `0x05` Compositor, `0x06` Driver/Input, `0x07` Watchdog/Governance).
+/// Stable 16-bit diagnostic call-site identifier (`0x01` MM, `0x02` ProcLifecycle, `0x03` Session,
+/// `0x04` Storage, `0x05` Compositor/UI, `0x06` Driver/Input, `0x07` Watchdog, `0x08` HSM,
+/// `0x09` Cursor/ConfigDAG, `0x0A` GPU/Render Dataflow, `0x0B` Clock, `0x0C` NVMe/T2/IDL).
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiagSiteId {
@@ -77,6 +76,10 @@ pub enum DiagSiteId {
     R0MemLedgerReap = 0x0104,
     R0MemLedgerPeriodic = 0x0105,
     R0MemLedgerCompact = 0x0106,
+    R1ProcSpawn = 0x0201,
+    R1ProcReap = 0x0202,
+    R1ConsoleReplaceBegin = 0x0203,
+    R1ConsoleReplaceDone = 0x0204,
     R1SessionSpawnAllocFail = 0x0301,
     R1SessionSpawnReplaceFail = 0x0302,
     R1SessionSpawnInvalidGen = 0x0303,
@@ -84,6 +87,7 @@ pub enum DiagSiteId {
     R1SessionLaunchDenied = 0x0305,
     R1MemPressureQuarantine = 0x0310,
     R1MemPressureCompact = 0x0311,
+    R1MemQuotaReject = 0x0312,
     R1StorageRecoveryState = 0x0401,
     R1StorageWriteDenied = 0x0402,
     R1StoragedCutover = 0x0403,
@@ -104,6 +108,35 @@ pub enum DiagSiteId {
     R1WatchdogL2 = 0x0702,
     R1WatchdogL3Kill = 0x0703,
     R1WatchdogCircuitTrip = 0x0704,
+    R1HsmFocusEdge = 0x0801,
+    R1HsmModalEdge = 0x0802,
+    R1HsmPowerEdge = 0x0803,
+    R1HsmPeripheralEdge = 0x0804,
+    R1HsmIllegalEdge = 0x0805,
+    R1CursorPolicySync = 0x0901,
+    R1CursorSizeSet = 0x0902,
+    R1CursorIdleHide = 0x0903,
+    R1CursorIdleWake = 0x0904,
+    R1CursorGuiGate = 0x0905,
+    R1ConfigDagConflict = 0x0906,
+    R1CompdFenceSubmit = 0x0A01,
+    R1CompdDamagePlan = 0x0A02,
+    R0GpuRingFull = 0x0A03,
+    R0GpuTdrReset = 0x0A04,
+    R0ShadowPresent = 0x0A05,
+    R0InputRingFull = 0x0A06,
+    R1ClockCalibrate = 0x0B01,
+    R1ClockStepBackReject = 0x0B02,
+    R1NvmeSubmit = 0x0C01,
+    R1NvmeComplete = 0x0C02,
+    R1NvmeTimeout = 0x0C03,
+    R1MountEnforceReject = 0x0C04,
+    R1IdlCallReject = 0x0C05,
+    R1T2ModalOpen = 0x0C06,
+    R1T2ModalDecide = 0x0C07,
+    R1T2ExposeHandoff = 0x0C08,
+    R1DriverFault = 0x0C09,
+    R0KernelDiagDrain = 0x0C0A,
 }
 
 impl DiagSiteId {
@@ -117,6 +150,10 @@ impl DiagSiteId {
             0x0104 => Self::R0MemLedgerReap,
             0x0105 => Self::R0MemLedgerPeriodic,
             0x0106 => Self::R0MemLedgerCompact,
+            0x0201 => Self::R1ProcSpawn,
+            0x0202 => Self::R1ProcReap,
+            0x0203 => Self::R1ConsoleReplaceBegin,
+            0x0204 => Self::R1ConsoleReplaceDone,
             0x0301 => Self::R1SessionSpawnAllocFail,
             0x0302 => Self::R1SessionSpawnReplaceFail,
             0x0303 => Self::R1SessionSpawnInvalidGen,
@@ -124,6 +161,7 @@ impl DiagSiteId {
             0x0305 => Self::R1SessionLaunchDenied,
             0x0310 => Self::R1MemPressureQuarantine,
             0x0311 => Self::R1MemPressureCompact,
+            0x0312 => Self::R1MemQuotaReject,
             0x0401 => Self::R1StorageRecoveryState,
             0x0402 => Self::R1StorageWriteDenied,
             0x0403 => Self::R1StoragedCutover,
@@ -144,7 +182,184 @@ impl DiagSiteId {
             0x0702 => Self::R1WatchdogL2,
             0x0703 => Self::R1WatchdogL3Kill,
             0x0704 => Self::R1WatchdogCircuitTrip,
+            0x0801 => Self::R1HsmFocusEdge,
+            0x0802 => Self::R1HsmModalEdge,
+            0x0803 => Self::R1HsmPowerEdge,
+            0x0804 => Self::R1HsmPeripheralEdge,
+            0x0805 => Self::R1HsmIllegalEdge,
+            0x0901 => Self::R1CursorPolicySync,
+            0x0902 => Self::R1CursorSizeSet,
+            0x0903 => Self::R1CursorIdleHide,
+            0x0904 => Self::R1CursorIdleWake,
+            0x0905 => Self::R1CursorGuiGate,
+            0x0906 => Self::R1ConfigDagConflict,
+            0x0A01 => Self::R1CompdFenceSubmit,
+            0x0A02 => Self::R1CompdDamagePlan,
+            0x0A03 => Self::R0GpuRingFull,
+            0x0A04 => Self::R0GpuTdrReset,
+            0x0A05 => Self::R0ShadowPresent,
+            0x0A06 => Self::R0InputRingFull,
+            0x0B01 => Self::R1ClockCalibrate,
+            0x0B02 => Self::R1ClockStepBackReject,
+            0x0C01 => Self::R1NvmeSubmit,
+            0x0C02 => Self::R1NvmeComplete,
+            0x0C03 => Self::R1NvmeTimeout,
+            0x0C04 => Self::R1MountEnforceReject,
+            0x0C05 => Self::R1IdlCallReject,
+            0x0C06 => Self::R1T2ModalOpen,
+            0x0C07 => Self::R1T2ModalDecide,
+            0x0C08 => Self::R1T2ExposeHandoff,
+            0x0C09 => Self::R1DriverFault,
+            0x0C0A => Self::R0KernelDiagDrain,
             _ => Self::Unspecified,
+        }
+    }
+
+    /// Host/obs human-readable name & canonical source location hint (DCE'd from bare-metal ELFs).
+    #[must_use]
+    pub const fn name_and_hint(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Unspecified => ("Unspecified", "-"),
+            Self::R0MemLeakSuspected => ("R0MemLeakSuspected", "os-kernel/src/mm/mem_domain.rs"),
+            Self::R0MemLeakQuarantine => ("R0MemLeakQuarantine", "os-kernel/src/mm/mem_domain.rs"),
+            Self::R0MemLedgerSpawn => ("R0MemLedgerSpawn", "os-kernel/src/mm/mem_domain.rs"),
+            Self::R0MemLedgerReap => ("R0MemLedgerReap", "os-kernel/src/mm/mem_domain.rs"),
+            Self::R0MemLedgerPeriodic => ("R0MemLedgerPeriodic", "os-kernel/src/mm/mem_domain.rs"),
+            Self::R0MemLedgerCompact => ("R0MemLedgerCompact", "os-kernel/src/mm/mem_domain.rs"),
+            Self::R1ProcSpawn => ("R1ProcSpawn", "os-sysd-bin/src/boot/session_spawn.rs"),
+            Self::R1ProcReap => ("R1ProcReap", "os-sysd-bin/src/boot/session_reap.rs"),
+            Self::R1ConsoleReplaceBegin => (
+                "R1ConsoleReplaceBegin",
+                "os-sysd-bin/src/boot/session_spawn.rs",
+            ),
+            Self::R1ConsoleReplaceDone => (
+                "R1ConsoleReplaceDone",
+                "os-sysd-bin/src/boot/session_spawn.rs",
+            ),
+            Self::R1SessionSpawnAllocFail => (
+                "R1SessionSpawnAllocFail",
+                "os-sysd-bin/src/boot/session_spawn.rs",
+            ),
+            Self::R1SessionSpawnReplaceFail => (
+                "R1SessionSpawnReplaceFail",
+                "os-sysd-bin/src/boot/session_spawn.rs",
+            ),
+            Self::R1SessionSpawnInvalidGen => (
+                "R1SessionSpawnInvalidGen",
+                "os-sysd-bin/src/boot/session_spawn.rs",
+            ),
+            Self::R1SessionReapQuarantine => (
+                "R1SessionReapQuarantine",
+                "os-sysd-bin/src/boot/session_reap.rs",
+            ),
+            Self::R1SessionLaunchDenied => (
+                "R1SessionLaunchDenied",
+                "os-sysd-bin/src/boot/session_spawn.rs",
+            ),
+            Self::R1MemPressureQuarantine => (
+                "R1MemPressureQuarantine",
+                "os-sysd-bin/src/storage/lifecycle_log.rs",
+            ),
+            Self::R1MemPressureCompact => (
+                "R1MemPressureCompact",
+                "os-sysd-bin/src/boot/client_wake.rs",
+            ),
+            Self::R1MemQuotaReject => ("R1MemQuotaReject", "os-sysd-bin/src/boot/session_spawn.rs"),
+            Self::R1StorageRecoveryState => (
+                "R1StorageRecoveryState",
+                "os-sysd-bin/src/storage/storaged_cutover.rs",
+            ),
+            Self::R1StorageWriteDenied => (
+                "R1StorageWriteDenied",
+                "os-sysd-bin/src/storage/storaged_cutover.rs",
+            ),
+            Self::R1StoragedCutover => (
+                "R1StoragedCutover",
+                "os-sysd-bin/src/storage/storaged_cutover.rs",
+            ),
+            Self::R1CompdCutover => ("R1CompdCutover", "os-sysd-bin/src/ui/compd_cutover.rs"),
+            Self::R1LogdCutover => ("R1LogdCutover", "os-sysd-bin/src/storage/logd_cutover.rs"),
+            Self::R1PointerClickHit => {
+                ("R1PointerClickHit", "os-sysd-bin/src/boot/session_focus.rs")
+            }
+            Self::R1PointerClickBlockedModal => (
+                "R1PointerClickBlockedModal",
+                "os-sysd-bin/src/boot/session_focus.rs",
+            ),
+            Self::R1MenuStateSync => ("R1MenuStateSync", "os-sysd-bin/src/boot/session_focus.rs"),
+            Self::R1FocusArbitrated => {
+                ("R1FocusArbitrated", "os-sysd-bin/src/boot/session_focus.rs")
+            }
+            Self::R1HotkeyDispatch => ("R1HotkeyDispatch", "os-sysd-bin/src/boot/session_focus.rs"),
+            Self::R1UiActionDispatch => (
+                "R1UiActionDispatch",
+                "os-sysd-bin/src/dispatch/dispatcher.rs",
+            ),
+            Self::R1FontdCutover => ("R1FontdCutover", "os-sysd-bin/src/ui/fontd_cutover.rs"),
+            Self::R1DriverInputSwitch => {
+                ("R1DriverInputSwitch", "os-sysd-bin/src/boot/state_init.rs")
+            }
+            Self::R1DriverInputBoot => ("R1DriverInputBoot", "os-sysd-bin/src/boot/state_init.rs"),
+            Self::R1DriverInputFallback => (
+                "R1DriverInputFallback",
+                "os-sysd-bin/src/boot/state_init.rs",
+            ),
+            Self::R1DevmgrCutover => ("R1DevmgrCutover", "os-sysd-bin/src/boot/devmgr_cutover.rs"),
+            Self::R1WatchdogL1 => ("R1WatchdogL1", "os-sysd-bin/src/storage/lifecycle_log.rs"),
+            Self::R1WatchdogL2 => ("R1WatchdogL2", "os-sysd-bin/src/storage/lifecycle_log.rs"),
+            Self::R1WatchdogL3Kill => (
+                "R1WatchdogL3Kill",
+                "os-sysd-bin/src/storage/lifecycle_log.rs",
+            ),
+            Self::R1WatchdogCircuitTrip => (
+                "R1WatchdogCircuitTrip",
+                "os-sysd-bin/src/storage/lifecycle_log.rs",
+            ),
+            Self::R1HsmFocusEdge => ("R1HsmFocusEdge", "os-sysd-bin/src/boot/hsm_runtime.rs"),
+            Self::R1HsmModalEdge => ("R1HsmModalEdge", "os-sysd-bin/src/boot/hsm_runtime.rs"),
+            Self::R1HsmPowerEdge => ("R1HsmPowerEdge", "os-sysd-bin/src/boot/hsm_runtime.rs"),
+            Self::R1HsmPeripheralEdge => {
+                ("R1HsmPeripheralEdge", "os-sysd-bin/src/boot/hsm_runtime.rs")
+            }
+            Self::R1HsmIllegalEdge => ("R1HsmIllegalEdge", "os-sysd-bin/src/boot/hsm_runtime.rs"),
+            Self::R1CursorPolicySync => (
+                "R1CursorPolicySync",
+                "os-sysd-bin/src/ui/cursor_authority.rs",
+            ),
+            Self::R1CursorSizeSet => ("R1CursorSizeSet", "os-sysd-bin/src/ui/cursor_authority.rs"),
+            Self::R1CursorIdleHide => ("R1CursorIdleHide", "os-kernel/src/ipc/shadow_scanout.rs"),
+            Self::R1CursorIdleWake => ("R1CursorIdleWake", "os-kernel/src/ipc/shadow_scanout.rs"),
+            Self::R1CursorGuiGate => ("R1CursorGuiGate", "os-sysd-bin/src/ui/cursor_authority.rs"),
+            Self::R1ConfigDagConflict => (
+                "R1ConfigDagConflict",
+                "os-sysd-bin/src/ui/cursor_authority.rs",
+            ),
+            Self::R1CompdFenceSubmit => ("R1CompdFenceSubmit", "os-compd-bin/src/rpc.rs"),
+            Self::R1CompdDamagePlan => ("R1CompdDamagePlan", "os-compd-bin/src/rpc.rs"),
+            Self::R0GpuRingFull => ("R0GpuRingFull", "os-kernel/src/drivers/vtd_gpu.rs"),
+            Self::R0GpuTdrReset => ("R0GpuTdrReset", "os-kernel/src/drivers/vtd_gpu.rs"),
+            Self::R0ShadowPresent => ("R0ShadowPresent", "os-kernel/src/ipc/shadow_scanout.rs"),
+            Self::R0InputRingFull => ("R0InputRingFull", "os-kernel/src/drivers/input_decode.rs"),
+            Self::R1ClockCalibrate => (
+                "R1ClockCalibrate",
+                "os-sysd-bin/src/providers/time_provider.rs",
+            ),
+            Self::R1ClockStepBackReject => (
+                "R1ClockStepBackReject",
+                "os-sysd-bin/src/providers/time_provider.rs",
+            ),
+            Self::R1NvmeSubmit => ("R1NvmeSubmit", "os-blkdrv-bin/src/lib.rs"),
+            Self::R1NvmeComplete => ("R1NvmeComplete", "os-blkdrv-bin/src/lib.rs"),
+            Self::R1NvmeTimeout => ("R1NvmeTimeout", "os-blkdrv-bin/src/lib.rs"),
+            Self::R1MountEnforceReject => ("R1MountEnforceReject", "os-storaged-bin/src/rpc.rs"),
+            Self::R1IdlCallReject => ("R1IdlCallReject", "os-sysd-bin/src/dispatch/dispatcher.rs"),
+            Self::R1T2ModalOpen => ("R1T2ModalOpen", "os-sysd-bin/src/ui/approval_modal.rs"),
+            Self::R1T2ModalDecide => ("R1T2ModalDecide", "os-sysd-bin/src/ui/approval_modal.rs"),
+            Self::R1T2ExposeHandoff => {
+                ("R1T2ExposeHandoff", "os-sysd-bin/src/ui/approval_modal.rs")
+            }
+            Self::R1DriverFault => ("R1DriverFault", "os-sysd-bin/src/boot/client_wake.rs"),
+            Self::R0KernelDiagDrain => ("R0KernelDiagDrain", "os-sysd-bin/src/boot/state_init.rs"),
         }
     }
 }
@@ -290,90 +505,4 @@ pub const fn unpack_pointer_click_code(code: u16) -> (u8, UiHitTargetKind) {
         (code & 0xFF) as u8,
         UiHitTargetKind::from_u8((code >> 8) as u8),
     )
-}
-
-/// Pack 4th telemetry word `w3` carrying monotonic `tick_lo`, `origin`, `site`, and `drop_watermark`.
-/// Layout: `tick_lo:32 | (origin:8 << 32) | (site:16 << 40) | (drop_watermark:8 << 56)`.
-#[inline]
-#[must_use]
-pub const fn pack_telem_aux_word(
-    tick_lo: u32,
-    origin: TelemetryOriginId,
-    site: DiagSiteId,
-    drop_watermark: u8,
-) -> u64 {
-    (tick_lo as u64)
-        | ((origin as u64) << 32)
-        | ((site as u64) << 40)
-        | ((drop_watermark as u64) << 56)
-}
-
-/// Unpack 4th telemetry word `w3` into `(tick_lo, origin, site, drop_watermark)`.
-#[inline]
-#[must_use]
-pub const fn unpack_telem_aux_word(w3: u64) -> (u32, TelemetryOriginId, DiagSiteId, u8) {
-    (
-        (w3 & 0xFFFF_FFFF) as u32,
-        TelemetryOriginId::from_u8(((w3 >> 32) & 0xFF) as u8),
-        DiagSiteId::from_u16(((w3 >> 40) & 0xFFFF) as u16),
-        ((w3 >> 56) & 0xFF) as u8,
-    )
-}
-
-/// Lossless 4x`u64` physical page conservation & leak-verdict frame (`MEM_LEDGER`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MemLedgerWire {
-    pub used_pages: u32,
-    pub free_pages: u32,
-    pub quarantined_pages: u16,
-    pub scrubbed_pages_lo: u16,
-    pub slot_committed_pages: u32,
-    pub slot_idx: u8,
-    pub event_kind: u8,
-    pub pid: u16,
-    pub instance_gen: u32,
-    pub tick_lo: u32,
-    pub origin: TelemetryOriginId,
-    pub site: DiagSiteId,
-    pub leak_verdict: u8,
-}
-
-impl MemLedgerWire {
-    #[inline]
-    #[must_use]
-    pub const fn pack_words(&self) -> [u64; 4] {
-        let w0 = (self.used_pages as u64) | ((self.free_pages as u64) << 32);
-        let w1 = (self.quarantined_pages as u64)
-            | ((self.scrubbed_pages_lo as u64) << 16)
-            | ((self.slot_committed_pages as u64) << 32);
-        let w2 = (self.slot_idx as u64)
-            | ((self.event_kind as u64) << 8)
-            | ((self.pid as u64) << 16)
-            | ((self.instance_gen as u64) << 32);
-        let w3 = (self.tick_lo as u64)
-            | ((self.origin as u64) << 32)
-            | ((self.site as u64) << 40)
-            | ((self.leak_verdict as u64) << 56);
-        [w0, w1, w2, w3]
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn unpack_words(w: [u64; 4]) -> Self {
-        Self {
-            used_pages: (w[0] & 0xFFFF_FFFF) as u32,
-            free_pages: (w[0] >> 32) as u32,
-            quarantined_pages: (w[1] & 0xFFFF) as u16,
-            scrubbed_pages_lo: ((w[1] >> 16) & 0xFFFF) as u16,
-            slot_committed_pages: (w[1] >> 32) as u32,
-            slot_idx: (w[2] & 0xFF) as u8,
-            event_kind: ((w[2] >> 8) & 0xFF) as u8,
-            pid: ((w[2] >> 16) & 0xFFFF) as u16,
-            instance_gen: (w[2] >> 32) as u32,
-            tick_lo: (w[3] & 0xFFFF_FFFF) as u32,
-            origin: TelemetryOriginId::from_u8(((w[3] >> 32) & 0xFF) as u8),
-            site: DiagSiteId::from_u16(((w[3] >> 40) & 0xFFFF) as u16),
-            leak_verdict: ((w[3] >> 56) & 0xFF) as u8,
-        }
-    }
 }

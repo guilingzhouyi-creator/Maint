@@ -51,7 +51,6 @@ static TLB_TARGET_VA: AtomicU64 = AtomicU64::new(0);
 static TLB_TARGET_PCID: AtomicU64 = AtomicU64::new(0);
 static TLB_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_HITS: AtomicU64 = AtomicU64::new(0);
-static TLB_SHOOTDOWN_SKIPPED_IPIS: AtomicU64 = AtomicU64::new(0);
 static AP_TLB_VAL: AtomicU64 = AtomicU64::new(0);
 static AP_STOLEN_PACKED: AtomicU64 = AtomicU64::new(0);
 
@@ -309,7 +308,6 @@ pub fn shootdown_target_cpus(target_cpu_mask: u64, va: u64, pcid: u16) -> bool {
     }
     let remote_mask = online_remote & target_cpu_mask;
     if remote_mask == 0 {
-        TLB_SHOOTDOWN_SKIPPED_IPIS.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     let Some(lapic) = boot_lapic() else {
@@ -339,8 +337,7 @@ pub fn shootdown_target_cpus(target_cpu_mask: u64, va: u64, pcid: u16) -> bool {
 }
 
 /// Broadcast a synchronous Vector `0xFE` TLB shootdown across all online AP cores.
-#[cold]
-#[inline(never)]
+#[inline(always)]
 pub fn shootdown_all_online_cpus(va: u64) -> bool {
     shootdown_target_cpus(u64::MAX, va, 0)
 }

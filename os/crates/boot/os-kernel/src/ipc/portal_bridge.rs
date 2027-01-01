@@ -22,7 +22,7 @@ use os_tcb::ipc::PinnedChannelTable;
 use crate::drivers::input_decode::InputDecoderState;
 pub use crate::ipc::input_pump::{handle_input_focus_bump, pump_input_events};
 pub use crate::ipc::rescue_io::{
-    pack_r0_diag, read_and_validate_portal_header_into, record_driver_fault, record_kernel_diag,
+    pack_r0_diag, read_and_validate_portal_header_into, record_kernel_diag,
     record_security_violation,
 };
 pub use crate::ipc::shm_io::BridgeInitFacts;
@@ -136,7 +136,12 @@ fn publish_bridge_status(
     st.stats.req_seq = req_seq;
     st.stats.mem_event_kind = mem_event_kind;
     st.stats.surface_pages = ((st.portal_hdr.surface_bytes >> 12) as u16).wrapping_mul(n);
-    publish_fast_status(&st.facts, &st.portal_hdr, &st.stats);
+    publish_fast_status(
+        &st.facts,
+        &st.portal_hdr,
+        &st.stats,
+        st.shadow.telemetry_word(),
+    );
 }
 
 #[inline(never)]

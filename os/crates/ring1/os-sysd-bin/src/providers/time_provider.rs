@@ -21,6 +21,7 @@ use crate::providers::telemetry::{
     DOM_TIME, dom1, push_kv_bool_packed, push_kv_text_packed, push_kv_u64_packed, reset_kv_table,
 };
 
+#[inline(never)]
 fn format_tz_offset(offset_mins: i16, dst: &mut [u8; 8]) -> &str {
     if offset_mins == 0 {
         return "UTC";
@@ -37,6 +38,7 @@ fn format_tz_offset(offset_mins: i16, dst: &mut [u8; 8]) -> &str {
     str_from_fixed(dst, 6)
 }
 
+#[inline(never)]
 fn format_signed_i64(val: i64, dst: &mut [u8; 24]) -> &str {
     let mut pos = 0usize;
     if val < 0 {
@@ -45,6 +47,18 @@ fn format_signed_i64(val: i64, dst: &mut [u8; 24]) -> &str {
     }
     pos = write_u64_dec(dst, pos, val.unsigned_abs());
     str_from_fixed(dst, pos)
+}
+
+#[inline(never)]
+fn fmt_iso_opt(secs_opt: Option<u64>, tz_off: i16, dst: &mut [u8; 25]) -> &str {
+    if let Some(secs) = secs_opt {
+        let (buf, len) = unix_secs_to_civil(secs, tz_off).format_iso8601();
+        *dst = buf;
+        if len > 0 {
+            return str_from_fixed(dst, len);
+        }
+    }
+    "unseeded"
 }
 
 impl SysdRuntimeState {
@@ -97,24 +111,11 @@ impl QueryProviderPort for TimeQueryProvider<'_> {
                     None => auth.tz_config.tz_offset_mins,
                 };
                 reset_kv_table(out, "AUTHORITATIVE ISO-UTC TIME (time.now)");
-                let (utc_buf, utc_len, loc_buf, loc_len, unix_secs) =
-                    if let Some((secs, _)) = clk.utc_now_secs_and_us(ctx.now_tick) {
-                        let (ub, ul) = unix_secs_to_civil(secs, 0).format_iso8601();
-                        let (lb, ll) = unix_secs_to_civil(secs, tz_off).format_iso8601();
-                        (ub, ul, lb, ll, secs)
-                    } else {
-                        ([0u8; 25], 0, [0u8; 25], 0, 0)
-                    };
-                let utc_str = if utc_len > 0 {
-                    str_from_fixed(&utc_buf, utc_len)
-                } else {
-                    "unseeded"
-                };
-                let loc_str = if loc_len > 0 {
-                    str_from_fixed(&loc_buf, loc_len)
-                } else {
-                    "unseeded"
-                };
+                let secs_opt = clk.utc_now_secs_and_us(ctx.now_tick).map(|(s, _)| s);
+                let unix_secs = secs_opt.unwrap_or(0);
+                let (mut ub, mut lb) = ([0u8; 25], [0u8; 25]);
+                let utc_str = fmt_iso_opt(secs_opt, 0, &mut ub);
+                let loc_str = fmt_iso_opt(secs_opt, tz_off, &mut lb);
                 let mut tz_buf = [0u8; 8];
                 let tz_str = format_tz_offset(tz_off, &mut tz_buf);
                 push_kv_text_packed(

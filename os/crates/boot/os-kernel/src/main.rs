@@ -255,6 +255,14 @@ mod baremetal_entry {
         // SAFETY: Two consecutive RDTSC reads verify real hardware monotonic TSC progression.
         let (r0, r1) = unsafe { (core::arch::x86_64::_rdtsc(), core::arch::x86_64::_rdtsc()) };
         fail_if(r1 < r0, 5);
+        crate::boot::arch_bringup::store_boot_gen(
+            u32::from_le_bytes([
+                boot_info.entropy_seed[0],
+                boot_info.entropy_seed[1],
+                boot_info.entropy_seed[2],
+                boot_info.entropy_seed[3],
+            ]) ^ (r1 as u32),
+        );
         log_com1(KERN_TAG_KERNEL_HW_SELFCHECK_OK);
         log_com1(KERN_TAG_KERNEL_HIGHER_HALF_OK);
         (boot_info, features)

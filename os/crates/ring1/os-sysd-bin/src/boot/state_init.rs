@@ -92,7 +92,17 @@ impl SysdRuntimeState {
         logd_digest: [0; 4],
         local_trace_writer_locked: false,
         logd_forward_failures: 0,
-        trace_com1_drops: 0,
+        trace_com2_drops: 0,
+        trace_seq_monotonic: 0,
+        trace_stream_gen: 0,
+        next_corr_id: 0,
+        recent_corr_ring: [(0, 0); 8],
+        recent_corr_head: 0,
+        dataflow_sample_seq: 0,
+        logd_unresolved_edges: 0,
+        boot_epoch_emitted: false,
+        last_health_pulse_tick: 0,
+        last_compd_presents_seen: 0,
         audit_critical_failures: 0,
         mount_effect_fsm: os_svc_bus::EffectReceiptFsm::ZERO,
         storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
@@ -175,6 +185,25 @@ impl SysdRuntimeState {
                         .hot
                         .pending_mem_pressure
                         .max((ev.detail_code as u8).max(1));
+                } else if k == K::DomainFault {
+                    let _ = self.emit_trace_with_site(
+                        crate::storage::trace_sink::trace_meta_ring(
+                            os_abi::trace_log::TraceRing::Driver,
+                            os_abi::trace_log::TraceEventKind::DriverFault,
+                            os_abi::ports::LogSeverity::Error,
+                            0,
+                        ),
+                        crate::storage::trace_sink::trace_pid_code(
+                            ev.subject_id as u16,
+                            ev.source_domain_id as u16,
+                        ),
+                        crate::storage::trace_sink::trace_u64_pair(ev.detail_code, ev.seq as u32),
+                        0,
+                        crate::storage::trace_sink::trace_origin_site(
+                            os_abi::diag_site::TelemetryOriginId::Kernel,
+                            os_abi::diag_site::DiagSiteId::R1DriverFault,
+                        ),
+                    );
                 }
                 self.proc_loop.record_watchdog_tick();
             }
@@ -199,7 +228,39 @@ impl SysdRuntimeState {
 
     #[inline(never)]
     pub(crate) fn drain_diag_ring(&mut self, ring: &os_abi::process::kernel_diag::KernelDiagRing) {
-        let _ = ring.drain_into_log(&mut self.sys_log);
+        let drained = ring.drain_into_log(&mut self.sys_log);
+        if drained > 0 {
+            let _ = self.emit_trace_with_site(
+                crate::storage::trace_sink::trace_meta_ring(
+                    os_abi::trace_log::TraceRing::Ring0,
+                    os_abi::trace_log::TraceEventKind::Ring2Fault,
+                    os_abi::ports::LogSeverity::Warn,
+                    0,
+                ),
+                crate::storage::trace_sink::trace_pid_code(
+                    self.session.focused_pid,
+                    drained as u16,
+                ),
+                crate::storage::trace_sink::trace_u64_pair(
+                    drained as u32,
+                    self.runtime_telem.diag_ring_overwrites,
+                ),
+                0,
+                crate::storage::trace_sink::trace_origin_site(
+                    os_abi::diag_site::TelemetryOriginId::Kernel,
+                    os_abi::diag_site::DiagSiteId::R0KernelDiagDrain,
+                ),
+            );
+        }
+    }
+
+    /// Refresh all Domain A snapshots directly from `portal` (single projection call site).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn refresh_domain_a_from_portal(
+        &mut self,
+        portal: &mut os_user_rt::Ring1PortalView,
+    ) {
+        portal.with_regions(|r| self.refresh_domain_a_snapshots(&r));
     }
 
     /// Refresh all Domain A snapshots with per-source validity tracking (`Live`/`Stale`/`Unavailable`).
@@ -288,23 +349,31 @@ impl SysdRuntimeState {
         self.sync_cursor_runtime_to_ring0(portal, hdr);
         let next = self.hsm.packed_states_u32();
         if res.is_err() || prev != next {
-            let kind = if res.is_ok() {
-                os_abi::trace_log::TraceEventKind::HsmTransition
-            } else {
-                os_abi::trace_log::TraceEventKind::HsmIllegalEdge
-            };
-            let _ = self.emit_trace_packed(
-                crate::storage::trace_sink::trace_meta(
-                    kind,
+            let (kind, sev, site) = if res.is_ok() {
+                (
+                    os_abi::trace_log::TraceEventKind::HsmTransition,
                     os_abi::ports::LogSeverity::Info,
-                    event as u8,
-                ),
+                    os_abi::diag_site::DiagSiteId::R1HsmFocusEdge,
+                )
+            } else {
+                (
+                    os_abi::trace_log::TraceEventKind::HsmIllegalEdge,
+                    os_abi::ports::LogSeverity::Warn,
+                    os_abi::diag_site::DiagSiteId::R1HsmIllegalEdge,
+                )
+            };
+            let _ = self.emit_trace_with_site(
+                crate::storage::trace_sink::trace_meta(kind, sev, event as u8),
                 crate::storage::trace_sink::trace_pid_code(
                     self.session.focused_pid,
                     u16::from(self.hsm.is_pointer_driver_armed()),
                 ),
                 crate::storage::trace_sink::trace_u64_pair(prev, next),
                 u64::from(guards),
+                crate::storage::trace_sink::trace_origin_site(
+                    os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                    site,
+                ),
             );
         }
     }
@@ -378,6 +447,7 @@ impl SysdRuntimeState {
         self.render_epoch = 1;
         self.focus_gen = 1;
         self.nonce_counter = 1;
+        self.trace_stream_gen = 1;
         for (fsm, kind, mask) in [
             (
                 &mut self.logd_cutover,

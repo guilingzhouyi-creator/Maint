@@ -399,6 +399,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-obs"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+]
+
+[[package]]
 name = "os-storaged-bin"
 version = "0.1.0"
 dependencies = [

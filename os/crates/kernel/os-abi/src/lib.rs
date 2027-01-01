@@ -54,8 +54,8 @@ pub use ipc::{
 pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, clock_abi,
-    diag_site, fast_status, firmware_abi, kernel_diag, mem_monitor, op_dag, page_grant,
-    proc_snapshot, proc_snapshot_ext, procmgr_abi, pt_xray, rescue_diag, rescue_port,
+    diag_site, fast_status, firmware_abi, gos1, gos1_types, kernel_diag, mem_monitor, op_dag,
+    page_grant, proc_snapshot, proc_snapshot_ext, procmgr_abi, pt_xray, rescue_diag, rescue_port,
     runtime_telemetry, service_identity, session_mux, sys_config, sys_log, syscall_abi,
     system_settings, thread_abi, topology, trace_log,
 };
@@ -186,17 +186,16 @@ pub use daemon_portal::{
     DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_QUERY_REGISTRY_TABLE, DEVMGRD_OP_RECORD_DRV_HEALTH,
     DEVMGRD_OP_SYNC_INVENTORY, DaemonCallFrame, DaemonReplyFrame, FONTD_OP_BAKE_ASCII_ATLAS,
     FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8, FONTD_OP_QUERY_DIGEST, LOGD_OP_ENCODE_VAULTS,
-    LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_OP_DAG,
-    LOGD_OP_RECORD_TRACE_V2, decode_devmgr_entry_16, encode_devmgr_entry_16,
+    LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_GOS1,
+    LOGD_OP_RECORD_OP_DAG, decode_devmgr_entry_16, encode_devmgr_entry_16,
 };
 pub use device_abi::{
     BusEnumeratorPort, BusKind, DeviceAdmissionPort, DeviceDesc, DeviceLifecycleState,
     DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 pub use diag_site::{
-    DiagSiteId, FocusSwitchReason, MemLedgerWire, MenuSyncSource, PointerClickOutcome,
-    TelemetryOriginId, UiHitTargetKind, pack_pointer_click_code, pack_telem_aux_word,
-    unpack_pointer_click_code, unpack_telem_aux_word,
+    DiagSiteId, FocusSwitchReason, MenuSyncSource, PointerClickOutcome, TelemetryOriginId,
+    UiHitTargetKind, pack_pointer_click_code, unpack_pointer_click_code,
 };
 pub use display::focus_lease::FocusLeaseTable;
 pub use display::ui_contract::{
@@ -235,6 +234,15 @@ pub use firmware_abi::{
     KernelFirmwareSnapshot,
 };
 pub use fixed_ring::FixedRing;
+pub use gos1::{
+    GOS1_ABI_VERSION, GOS1_FLAG_ALL, GOS1_FLAG_DECODE_DROP_SEEN, GOS1_FLAG_RING_OVERWRITTEN,
+    GOS1_FLAG_TRUSTED_TIME, GOS1_FLAG_TX_DROP_SEEN, GOS1_HEADER_BYTES, GOS1_MAGIC,
+    GOS1_MAX_FRAME_BYTES, GOS1_MAX_PAYLOAD_BYTES, GOS1_PLANE_AUDIT, GOS1_PLANE_DATA,
+    GOS1_PLANE_EXEC, GOS1_PLANE_MASK, GOS1_PLANE_RECEIPT, GOS1_TRAILER_BYTES, Gos1AuditReceipt,
+    Gos1BootEpoch, Gos1DataChannel, Gos1DataFlow, Gos1DecodeErr, Gos1ExecEvent, Gos1Frame,
+    Gos1Header, Gos1Kind, Gos1MemLedger, Gos1Payload, Gos1ScanStep, Gos1StageBatch,
+    Gos1StageSample, Gos1SysHealth, encode_gos1_frame, encode_gos1_words, scan_next_gos1,
+};
 pub use gpudrv_shm::{
     GPUDRV_CMD_RING_SLOTS, GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_QUARANTINED,
     GPUDRV_STATE_READY, GPUDRV_STATE_TDR_RESET, GPUDRV_STATE_UNBOUND, GpuCommandDesc,

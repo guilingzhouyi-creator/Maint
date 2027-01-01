@@ -307,6 +307,26 @@ impl SysdRuntimeState {
                 | os_abi::client_mailbox::MAILBOX_EVENT_APPEARANCE_SYNC,
             Some(full),
         );
+        let _ = self.emit_trace_with_site(
+            crate::storage::trace_sink::trace_meta(
+                os_abi::trace_log::TraceEventKind::T2ExposeHandoff,
+                os_abi::ports::LogSeverity::Info,
+                self.session.desktop.slot_idx as u8,
+            ),
+            crate::storage::trace_sink::trace_pid_code(
+                self.session.focused_pid,
+                u16::from(self.session.desktop.active),
+            ),
+            crate::storage::trace_sink::trace_u64_pair(
+                u32::from(full.width),
+                u32::from(full.height),
+            ),
+            self.focus_gen,
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                os_abi::diag_site::DiagSiteId::R1T2ExposeHandoff,
+            ),
+        );
     }
 
     #[inline(never)]
@@ -343,6 +363,8 @@ impl SysdRuntimeState {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn broadcast_appearance_to_clients(
         &self,
         portal: &mut Ring1PortalView,

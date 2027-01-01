@@ -91,7 +91,7 @@ fn main() -> ExitCode {
     }
     let violations = checks::run_all_gates(&os_root);
     if violations.is_empty() {
-        println!("os-gates: PASS (0 violations across all 32 boundary gates)");
+        println!("os-gates: PASS (0 violations across all 34 boundary gates)");
         ExitCode::SUCCESS
     } else {
         for v in &violations {

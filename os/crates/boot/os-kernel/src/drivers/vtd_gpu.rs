@@ -399,10 +399,11 @@ fn reserve_gpudrv_ring(need: usize) -> Option<(u64, u32)> {
         )
     };
     let used = head.wrapping_sub(tail) as usize;
-    if ready == 0
-        || backend != GPUDRV_BACKEND_VIRTIO_GPU_2D
-        || used.saturating_add(need) > GPUDRV_CMD_RING_SLOTS
-    {
+    if ready == 0 || backend != GPUDRV_BACKEND_VIRTIO_GPU_2D {
+        return None;
+    }
+    if used.saturating_add(need) > GPUDRV_CMD_RING_SLOTS {
+        crate::boot::arch_bringup::KERNEL_TELEM_ATOMICS[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     Some((shm, head))

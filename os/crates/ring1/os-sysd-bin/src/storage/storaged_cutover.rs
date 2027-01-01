@@ -25,7 +25,7 @@ use crate::storage::state::{
 use crate::storage::trace_sink::trace_u64_pair;
 
 const SLOT_BLKDRV: u64 = 2;
-/// Canonical `TRACE_V2` code emitted upon verified 5-step `STORAGED.ELF` single-writer cutover.
+/// Canonical `GOS1` trace code emitted upon verified 5-step `STORAGED.ELF` single-writer cutover.
 pub(crate) const TRACE_CODE_STORAGED_CUTOVER_OK: u16 = 0xD007;
 #[cfg(feature = "dev-mode")]
 const TRACE_CODE_STORAGED_PERSIST_OK: u16 = 0xD008;
@@ -86,15 +86,14 @@ impl SysdRuntimeState {
         let Some((new_gen, media_state, rejected_stale)) = finished else {
             return self.fail_daemon_cutover(DAEMON_SERVICE_STORAGED, slot, dgen);
         };
-        self.emit_daemon_trace(
+        self.emit_daemon_trace_packed(
             pid,
             slot,
             dgen,
             TRACE_CODE_STORAGED_CUTOVER_OK,
-            trace_u64_pair(
-                (new_gen << 16) | u32::from(media_state),
-                (u32::from(slot) << 16) | (rejected_stale & 0xFFFF),
-            ),
+            new_gen,
+            u32::from(media_state),
+            rejected_stale,
         );
         #[cfg(feature = "dev-mode")]
         if allow_format_blank {
@@ -271,38 +270,43 @@ impl SysdRuntimeState {
             ) as u8;
         }
         let mut cursor_loaded = false;
-        for (obj_id, lid, tier, label) in [
+        const CUR_OBJS: [(u8, u8, u8); 4] = [
             (
-                os_abi::cursor_config::CURSOR_CONFIG_THEME_OBJ_ID,
-                os_svc_compositor::CURSOR_LAYER_ID_THEME,
-                os_abi::config_dag::ConfigLayerTier::ThemePack,
-                "theme-file",
+                (os_abi::cursor_config::CURSOR_CONFIG_THEME_OBJ_ID
+                    - os_abi::cursor_config::CURSOR_CONFIG_USER_OBJ_ID) as u8,
+                os_svc_compositor::CURSOR_LAYER_ID_THEME as u8,
+                os_abi::config_dag::ConfigLayerTier::ThemePack as u8,
             ),
             (
-                os_abi::cursor_config::CURSOR_CONFIG_SITE_OBJ_ID,
-                os_svc_compositor::CURSOR_LAYER_ID_SITE,
-                os_abi::config_dag::ConfigLayerTier::SiteOverlay,
-                "site-file",
+                (os_abi::cursor_config::CURSOR_CONFIG_SITE_OBJ_ID
+                    - os_abi::cursor_config::CURSOR_CONFIG_USER_OBJ_ID) as u8,
+                os_svc_compositor::CURSOR_LAYER_ID_SITE as u8,
+                os_abi::config_dag::ConfigLayerTier::SiteOverlay as u8,
             ),
             (
-                os_abi::cursor_config::CURSOR_CONFIG_USER_OBJ_ID,
-                os_svc_compositor::CURSOR_LAYER_ID_USER,
-                os_abi::config_dag::ConfigLayerTier::UserConfig,
-                "user-file",
+                0,
+                os_svc_compositor::CURSOR_LAYER_ID_USER as u8,
+                os_abi::config_dag::ConfigLayerTier::UserConfig as u8,
             ),
             (
-                os_abi::cursor_config::CURSOR_CONFIG_POLICY_OBJ_ID,
-                os_svc_compositor::CURSOR_LAYER_ID_POLICY,
-                os_abi::config_dag::ConfigLayerTier::PolicyLock,
-                "policy-file",
+                (os_abi::cursor_config::CURSOR_CONFIG_POLICY_OBJ_ID
+                    - os_abi::cursor_config::CURSOR_CONFIG_USER_OBJ_ID) as u8,
+                os_svc_compositor::CURSOR_LAYER_ID_POLICY as u8,
+                os_abi::config_dag::ConfigLayerTier::PolicyLock as u8,
             ),
-        ] {
+        ];
+        for (off, lid, tier_u8) in CUR_OBJS {
+            let obj_id = os_abi::cursor_config::CURSOR_CONFIG_USER_OBJ_ID + u64::from(off);
             if let Some(n) = self.storaged_read_object(obj_id, &mut vbuf)
                 && n > 0
             {
-                let _ = self
-                    .cursor_lib
-                    .ingest_config_bytes(&vbuf[..n], lid, tier, label);
+                let tier = os_abi::config_dag::ConfigLayerTier::from_u8(tier_u8);
+                let _ = self.cursor_lib.ingest_config_bytes(
+                    &vbuf[..n],
+                    u32::from(lid),
+                    tier,
+                    tier.label(),
+                );
                 cursor_loaded = true;
             }
         }
@@ -314,6 +318,7 @@ impl SysdRuntimeState {
 
     /// Flush sticky anomaly (`0x1002`) and OpDAG (`0x1003`) vaults strictly via `STORAGED.ELF`.
     #[cold]
+    #[inline(never)]
     pub(crate) fn flush_persisted_vaults_to_storaged(
         &mut self,
         want_diag: bool,
@@ -323,30 +328,34 @@ impl SysdRuntimeState {
             return (false, false);
         }
         let mut raw = [0u8; 1024];
-        let d_ok = want_diag && {
-            let n = os_abi::process::kernel_diag::encode_anomaly_vault(
-                self.sys_log.anomalies(),
-                &mut raw,
-            );
-            n > 0
+        let mut out = [false; 2];
+        for (idx, (want, obj_id)) in [
+            (
+                want_diag,
+                os_abi::process::kernel_diag::DIAG_LOG_VAULT_OBJ_ID,
+            ),
+            (want_dag, os_abi::process::op_dag::DIAG_DAG_VAULT_OBJ_ID),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !want {
+                continue;
+            }
+            let n = if idx == 0 {
+                os_abi::process::kernel_diag::encode_anomaly_vault(
+                    self.sys_log.anomalies(),
+                    &mut raw,
+                )
+            } else {
+                self.op_dag.encode_recent_vault(16, &mut raw)
+            };
+            out[idx] = n > 0
                 && self
-                    .storaged_persist_object(
-                        os_abi::process::kernel_diag::DIAG_LOG_VAULT_OBJ_ID,
-                        raw.get(..n).unwrap_or(&[]),
-                    )
-                    .is_ok()
-        };
-        let g_ok = want_dag && {
-            let n = self.op_dag.encode_recent_vault(16, &mut raw);
-            n > 0
-                && self
-                    .storaged_persist_object(
-                        os_abi::process::op_dag::DIAG_DAG_VAULT_OBJ_ID,
-                        raw.get(..n).unwrap_or(&[]),
-                    )
-                    .is_ok()
-        };
-        (d_ok, g_ok)
+                    .storaged_persist_object(obj_id, raw.get(..n).unwrap_or(&[]))
+                    .is_ok();
+        }
+        (out[0], out[1])
     }
 
     /// Drain pending block/object/flush work strictly via `STORAGED.ELF` (zero legacy `BLKDRV`
@@ -466,7 +475,7 @@ impl SysdRuntimeState {
         const CCJK: [u64; 4] = [CATALOG_ROOT_ENTRY_ID, 1, 64, NAME_CJK_CRC];
         const RW_PERSIST_OP: u32 =
             (STORAGED_FLAG_REQUIRE_RW_MOUNT as u32) << 16 | (STORAGED_OP_PERSIST_JOURNAL as u32);
-        const STATIC_CHECKS: [(u32, [u32; 5], &[u8], u16); 6] = [
+        const STATIC_CHECKS: [(u32, [u32; 5], &[u8], u16); 7] = [
             (STORAGED_OP_PERSIST_JOURNAL as u32, [0, 0, 0, 0, 0], &[], 0),
             (STORAGED_OP_FLUSH_SYNC as u32, [0, 0, 0, 0, 0], &[], 0),
             (
@@ -492,6 +501,12 @@ impl SysdRuntimeState {
                 [100, 1, 0, BAD_CRC as u32, 0],
                 BAD_PATH,
                 KernelErrorCode::ResourceNotFound.as_u16(),
+            ),
+            (
+                STORAGED_OP_UNMOUNT as u32,
+                [100, 1, 0, RO_CRC as u32, 0],
+                RO_PATH,
+                0,
             ),
         ];
         let mut raw = [0u8; 64];
@@ -559,19 +574,12 @@ impl SysdRuntimeState {
                 .is_ok_and(|ack| ack >= 1)
             && self
                 .storaged_read_object(SENTINEL_ID, &mut raw)
-                .is_some_and(|n| n == SENTINEL.len() && &raw[..n] == SENTINEL)
-            && self.storaged_m9_status(
-                write_gen,
-                u32::from(STORAGED_OP_CREATE_ENTRY),
-                &C43,
-                NAME43,
-            ) == exp_cat
-            && self.storaged_m9_status(
-                write_gen,
-                u32::from(STORAGED_OP_CREATE_ENTRY),
-                &CCJK,
-                NAME_CJK,
-            ) == exp_cat;
+                .is_some_and(|n| n == SENTINEL.len() && &raw[..n] == SENTINEL);
+        for (ca, pay) in [(&C43, NAME43), (&CCJK, NAME_CJK)] {
+            ok = ok
+                && self.storaged_m9_status(write_gen, u32::from(STORAGED_OP_CREATE_ENTRY), ca, pay)
+                    == exp_cat;
+        }
         for (d, exp) in [
             (digest ^ 1, KernelErrorCode::StalePolicyEpoch.as_u16()),
             (digest, 0),
@@ -595,20 +603,15 @@ impl SysdRuntimeState {
             ];
             ok = ok && self.storaged_m9_status(write_gen, op_fl, &a64, pay) == exp;
         }
-        let um_ok = [100u64, 1, 0, RO_CRC];
-        ok = ok
-            && self.storaged_m9_status(write_gen, u32::from(STORAGED_OP_UNMOUNT), &um_ok, RO_PATH)
-                == 0;
         if ok {
-            self.emit_daemon_trace(
+            self.emit_daemon_trace_packed(
                 pid,
                 slot,
                 dgen,
                 code,
-                trace_u64_pair(
-                    (write_gen << 16) | (SENTINEL.len() as u32),
-                    (u32::from(slot) << 16) | 0x7F,
-                ),
+                write_gen,
+                SENTINEL.len() as u32,
+                0x7F,
             );
         }
     }

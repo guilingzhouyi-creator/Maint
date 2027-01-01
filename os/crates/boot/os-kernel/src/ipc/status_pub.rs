@@ -44,11 +44,10 @@ pub struct FastStatusDyn {
     pub surface_pages: u16,
 }
 
-#[inline]
-fn upcall_dropped_count(portal_hhdm_va: u64) -> u32 {
-    let base = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_UPCALL_RING_OFF as u64) as usize;
-    // SAFETY: Domain B Page 1 holds initialized SPSC `UpcallRing` atomics under HHDM.
-    unsafe { (*((base + SHM_UPCALL_RING_DROPPED_OFF) as *const AtomicU32)).load(Ordering::Relaxed) }
+#[inline(always)]
+fn read_portal_u32(portal_hhdm_va: u64, off: usize) -> u32 {
+    // SAFETY: Caller passes validated Domain B Page 1 atomic offset under HHDM.
+    unsafe { (*((portal_hhdm_va as usize + off) as *const AtomicU32)).load(Ordering::Relaxed) }
 }
 
 /// Publish Domain A 128 B `KernelFastStatus`, 256 B `KernelRuntimeTelemetry`, and 576 B
@@ -57,6 +56,7 @@ pub fn publish_fast_status(
     facts: &BridgeInitFacts,
     hdr: &ConsoleShmPortalHeader,
     dyn_vals: &FastStatusDyn,
+    shadow_telem_w24: u64,
 ) {
     let blocked_mask = crate::proc::waitset::waiting_bitmap();
     let base = facts.portal_hhdm_va;
@@ -100,26 +100,61 @@ pub fn publish_fast_status(
     );
     let d = dyn_vals;
     let f = facts;
+    let ta = &crate::boot::arch_bringup::KERNEL_TELEM_ATOMICS;
     let w17 = ((counts >> 24) & 0xFFFF)
         | (u64::from(drv_flags & 0x00FF_FFFF) << 16)
         | (u64::from(f.acpi_flags) << 40)
         | (u64::from(drv_flags >> 24) << 48)
         | (u64::from(f.cpu_sec_flags) << 56);
-    rt.store_words(
+    rt.store_word(
         15,
-        &[
-            u64::from(demand_mapped) | (u64::from(demand_resolved) << 32),
-            u64::from(demand_rejected) | (u64::from(d.security_violations) << 32),
-            w17,
-            u64::from(d.upcalls_published) | (u64::from(upcall_dropped_count(base)) << 32),
-            u64::from(f.hw_topology_epoch)
-                | (u64::from(f.fw_nodes_verified) << 32)
-                | (u64::from(f.pcie_devices_found) << 48),
-            u64::from(vtd_restarts) | (u64::from(blk_grant_epoch) << 32),
-            u64::from(d.input_events_total)
-                | (u64::from(d.hotkey_hits) << 32)
-                | (u64::from(d.input_transport_flags) << 48),
-        ],
+        u64::from(demand_mapped) | (u64::from(demand_resolved) << 32),
+    );
+    rt.store_word(
+        16,
+        u64::from(demand_rejected) | (u64::from(d.security_violations) << 32),
+    );
+    rt.store_word(17, w17);
+    rt.store_word(
+        18,
+        u64::from(d.upcalls_published)
+            | (u64::from(read_portal_u32(
+                base,
+                KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_DROPPED_OFF,
+            )) << 32),
+    );
+    rt.store_word(
+        19,
+        u64::from(f.hw_topology_epoch)
+            | (u64::from(f.fw_nodes_verified) << 32)
+            | (u64::from(f.pcie_devices_found) << 48),
+    );
+    rt.store_word(
+        20,
+        u64::from(vtd_restarts) | (u64::from(blk_grant_epoch) << 32),
+    );
+    rt.store_word(
+        21,
+        u64::from(d.input_events_total)
+            | (u64::from(d.hotkey_hits) << 32)
+            | (u64::from(d.input_transport_flags) << 48),
+    );
+    rt.store_word(
+        23,
+        u64::from(ta[2].load(Ordering::Relaxed)) | (u64::from(ta[3].load(Ordering::Relaxed)) << 32),
+    );
+    rt.store_word(24, shadow_telem_w24);
+    rt.store_word(
+        25,
+        u64::from(ta[1].load(Ordering::Relaxed))
+            | (u64::from(read_portal_u32(
+                base,
+                os_abi::constants::KERN_CONSOLE_SHM_DIAG_RING_OFF + 8,
+            )) << 32),
+    );
+    rt.store_word(
+        26,
+        (shadow_telem_w24 & 0xFFFF_FFFF) | (u64::from(ta[0].load(Ordering::Relaxed) | 1) << 32),
     );
     rt.finish_publish(rt_odd, slot_meta);
 

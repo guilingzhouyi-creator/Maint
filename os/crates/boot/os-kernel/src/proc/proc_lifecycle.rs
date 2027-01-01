@@ -22,7 +22,7 @@ use os_abi::operation_abi::ProcessRealm;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_abi::syscall_abi::{
     PROC_LIFECYCLE_SUBOP_CLOCK_CTL, PROC_LIFECYCLE_SUBOP_COMPACT_MEM,
-    PROC_LIFECYCLE_SUBOP_EMIT_LOG, PROC_LIFECYCLE_SUBOP_QUERY_EXIT, PROC_LIFECYCLE_SUBOP_REAP_SLOT,
+    PROC_LIFECYCLE_SUBOP_QUERY_EXIT, PROC_LIFECYCLE_SUBOP_REAP_SLOT,
     PROC_LIFECYCLE_SUBOP_SET_FOCUS, PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE,
     PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT,
 };
@@ -497,6 +497,13 @@ pub fn handle_proc_lifecycle_op(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     frame: &TrapFrame,
 ) -> u64 {
+    if (frame.rdi & 0xFF) == os_abi::syscall_abi::PROC_LIFECYCLE_SUBOP_EMIT_GOS1 {
+        return crate::ipc::rescue_io::emit_gos1_raw(
+            frame.rdi >> 8,
+            st.timer_irq_count as u32,
+            &[frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9],
+        );
+    }
     if frame.rdi == PROC_LIFECYCLE_SUBOP_CLOCK_CTL {
         let va = console_bridge::portal_hhdm_va();
         if va == 0 {
@@ -598,29 +605,17 @@ pub fn handle_proc_lifecycle_op(
             let budget = (frame.rsi as usize).clamp(1, MEM_COMPACT_MAX_CALL_PAGES);
             let folded = demand_paging::fold_zero_pages_across_slots(st, budget);
             if folded > 0 {
-                console_bridge::record_mem_event(os_abi::mem_monitor::KernelMemEventKind::Reap);
+                let _ = mem_domain::on_slot_mem_transition(
+                    3u64 << 8,
+                    folded as u32,
+                    0,
+                    st.timer_irq_count as u32,
+                );
             }
             (
                 u64::from(folded),
                 Some(os_abi::op_dag::OpDagKind::MemCompact),
             )
-        }
-        PROC_LIFECYCLE_SUBOP_EMIT_LOG => {
-            // Stamp Ring 0's strictly monotonic `timer_irq_count` into `aux_w3` low 32 bits so
-            // all TELEM_EVT and MEM_LEDGER frames across all rings share one non-wrapping timebase.
-            let tick_lo = u64::from(st.timer_irq_count as u32);
-            let aux = if frame.r8 != 0 {
-                (frame.r8 & !0xFFFF_FFFF) | tick_lo
-            } else {
-                os_abi::diag_site::pack_telem_aux_word(
-                    st.timer_irq_count as u32,
-                    os_abi::diag_site::TelemetryOriginId::SysGovernance,
-                    os_abi::diag_site::DiagSiteId::Unspecified,
-                    0,
-                )
-            };
-            crate::ipc::rescue_io::emit_telem_words(false, &[frame.rsi, frame.rdx, frame.r10, aux]);
-            return 0;
         }
         _ => return u64::MAX,
     };

@@ -147,20 +147,7 @@ impl SysdRuntimeState {
                 } else {
                     FocusSwitchReason::MenuRestore
                 };
-                let _ = self.emit_trace_with_site(
-                    trace_meta(
-                        TraceEventKind::ConsoleFocusSwitch,
-                        LogSeverity::Info,
-                        slot as u8,
-                    ),
-                    trace_pid_code(pid, reason as u16),
-                    trace_u64_pair(u32::from(prev_pid), u32::from(slot)),
-                    trace_u64_pair(mseq, 0),
-                    trace_origin_site(
-                        TelemetryOriginId::SysGovernance,
-                        DiagSiteId::R1FocusArbitrated,
-                    ),
-                );
+                self.emit_focus_switch_trace(slot, pid, prev_pid, reason, mseq);
             }
             let ev_bits = MAILBOX_EVENT_TOGGLE_QUICK_MENU
                 | MAILBOX_EVENT_FOCUS_CHANGED
@@ -173,6 +160,32 @@ impl SysdRuntimeState {
             self.sync_desktop_and_mirror(portal, hdr, ev_bits, exposed);
         }
         exposed
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_focus_switch_trace(
+        &mut self,
+        slot_idx: u16,
+        pid: u16,
+        prev_pid: u16,
+        reason: FocusSwitchReason,
+        parent_seq: u32,
+    ) {
+        let _ = self.emit_trace_with_site(
+            trace_meta(
+                TraceEventKind::ConsoleFocusSwitch,
+                LogSeverity::Info,
+                slot_idx as u8,
+            ),
+            trace_pid_code(pid, reason as u16),
+            trace_u64_pair(u32::from(prev_pid), u32::from(slot_idx)),
+            trace_u64_pair(parent_seq, 0),
+            trace_origin_site(
+                TelemetryOriginId::SysGovernance,
+                DiagSiteId::R1FocusArbitrated,
+            ),
+        );
     }
 
     /// Atomically assign Ring 0 + Ring 1 focus to `(slot_idx, pid)` and notify Desktop + consoles.
@@ -204,20 +217,7 @@ impl SysdRuntimeState {
         let _ = sys_proc_set_focus(u64::from(slot_idx));
         self.reset_focused_watchdog_grace();
         if prev_pid != pid {
-            let _ = self.emit_trace_with_site(
-                trace_meta(
-                    TraceEventKind::ConsoleFocusSwitch,
-                    LogSeverity::Info,
-                    slot_idx as u8,
-                ),
-                trace_pid_code(pid, reason as u16),
-                trace_u64_pair(u32::from(prev_pid), u32::from(slot_idx)),
-                trace_u64_pair(parent_seq, 0),
-                trace_origin_site(
-                    TelemetryOriginId::SysGovernance,
-                    DiagSiteId::R1FocusArbitrated,
-                ),
-            );
+            self.emit_focus_switch_trace(slot_idx, pid, prev_pid, reason, parent_seq);
         }
         if notify_consoles {
             let cev = MAILBOX_EVENT_FOCUS_CHANGED

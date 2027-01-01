@@ -78,29 +78,44 @@ static mut BOOT_TIMER: BootApicTimerState = BootApicTimerState {
 };
 
 static COM2_READY: AtomicBool = AtomicBool::new(false);
-static ACTIVE_UART_COM2: AtomicBool = AtomicBool::new(false);
+/// `[0]=boot_gen_full, [1]=com2_tx_drops, [2]=gpu_ring_drops, [3]=input_ring_drops` (0 B `.data`).
+pub(crate) static KERNEL_TELEM_ATOMICS: [core::sync::atomic::AtomicU32; 4] = [
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+];
 
-/// Probe and initialize optional COM2 (`0x2F8`) dedicated machine-telemetry stream UART.
+/// Probe and initialize optional COM2 (`0x2F8`) dedicated `GOS1` binary telemetry UART.
 #[cold]
 pub fn init_com2_telemetry() {
     COM2_READY.store(Uart16550::com2().probe_and_init(), Ordering::Release);
 }
 
-#[inline]
+#[inline(always)]
+pub fn store_boot_gen(seed_xor_tsc: u32) {
+    KERNEL_TELEM_ATOMICS[0].store(seed_xor_tsc | 1, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn boot_gen_full() -> u32 {
+    KERNEL_TELEM_ATOMICS[0].load(Ordering::Relaxed) | 1
+}
+
+#[inline(always)]
 pub fn is_com2_ready() -> bool {
     COM2_READY.load(Ordering::Acquire)
 }
 
-#[inline]
-pub fn set_active_uart_com2(com2: bool) {
-    ACTIVE_UART_COM2.store(com2, Ordering::Relaxed);
-}
-
-/// Write a byte slice to active UART (COM1 default, or COM2 while `ACTIVE_UART_COM2` is set).
+/// Shared cold UART byte emitter (`com2 == false` -> COM1 `0x3F8`; `com2 == true` -> COM2 `0x2F8`).
 #[cold]
 #[inline(never)]
-pub fn write_uart_bytes(bytes: &[u8]) {
-    let uart = if ACTIVE_UART_COM2.load(Ordering::Relaxed) {
+pub fn write_uart_port(com2: bool, bytes: &[u8]) -> bool {
+    if com2 && !COM2_READY.load(Ordering::Acquire) {
+        KERNEL_TELEM_ATOMICS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let uart = if com2 {
         Uart16550::com2()
     } else {
         Uart16550::com1()
@@ -108,6 +123,14 @@ pub fn write_uart_bytes(bytes: &[u8]) {
     for &b in bytes {
         uart.write_byte(b);
     }
+    true
+}
+
+/// Write a byte slice strictly to COM1 (`0x3F8`) console/rescue UART.
+#[cold]
+#[inline(never)]
+pub fn write_uart_bytes(bytes: &[u8]) {
+    let _ = write_uart_port(false, bytes);
 }
 
 /// Emit a kernel serial diagnostic tag on COM1 via the shared cold UART stub.

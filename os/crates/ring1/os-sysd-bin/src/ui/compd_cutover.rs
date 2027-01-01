@@ -23,9 +23,9 @@ use crate::{RING2_CONSOLE_CLIENT_PID, SysdRuntimeState};
 #[cfg(feature = "dev-mode")]
 use os_user_rt::sys_proc_terminate_slot_gen;
 
-/// Canonical `TRACE_V2` code emitted upon verified 5-step `COMPD.ELF` single-writer cutover.
+/// Canonical `GOS1` trace code emitted upon verified 5-step `COMPD.ELF` single-writer cutover.
 pub(crate) const TRACE_CODE_COMPD_CUTOVER_OK: u16 = 0xD00A;
-/// Canonical `TRACE_V2` code proving Ring 0 blocked `COMPD.ELF` from `TRUSTED_OVERLAY` flag.
+/// Canonical `GOS1` trace code proving Ring 0 blocked `COMPD.ELF` from `TRUSTED_OVERLAY` flag.
 pub(crate) const TRACE_CODE_COMPD_OVERLAY_DENIED_OK: u16 = 0xD00B;
 #[cfg(feature = "dev-mode")]
 const TRACE_CODE_COMPD_FAULT_NONBLOCK_OK: u16 = 0xD00C;
@@ -148,23 +148,38 @@ impl SysdRuntimeState {
             MAILBOX_EVENT_EXPOSE_DAMAGE,
             Some(rect),
         );
-        let slot_hi = u32::from(slot) << 16;
-        self.emit_daemon_trace(
+        self.emit_daemon_trace_packed(
             pid,
             slot,
             dgen,
             TRACE_CODE_COMPD_CUTOVER_OK,
-            trace_u64_pair(
-                (new_gen << 16) | (display_epoch & 0xFFFF),
-                slot_hi | (rejected_stale & 0xFFFF),
-            ),
+            new_gen,
+            display_epoch,
+            rejected_stale,
         );
-        self.emit_daemon_trace(
+        self.emit_daemon_trace_packed(
             pid,
             slot,
             dgen,
             TRACE_CODE_COMPD_OVERLAY_DENIED_OK,
-            trace_u64_pair((new_gen << 16) | 1, slot_hi | (presented & 0xFFFF)),
+            new_gen,
+            1,
+            presented,
+        );
+        self.last_compd_presents_seen = u64::from(presented);
+        let _ = self.emit_trace_with_site(
+            crate::storage::trace_sink::trace_meta(
+                os_abi::trace_log::TraceEventKind::CompositorFenceEvent,
+                os_abi::ports::LogSeverity::Info,
+                slot as u8,
+            ),
+            crate::storage::trace_sink::trace_pid_code(pid, display_epoch as u16),
+            trace_u64_pair(presented, display_epoch),
+            u64::from(dgen),
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SvcCompd,
+                os_abi::diag_site::DiagSiteId::R1CompdFenceSubmit,
+            ),
         );
         #[cfg(feature = "dev-mode")]
         if verify_fault_nonblock {
@@ -175,12 +190,14 @@ impl SysdRuntimeState {
                 && !self.compd_cutover.can_old_writer_commit()
                 && !self.compd_cutover.can_new_writer_commit()
             {
-                self.emit_daemon_trace(
+                self.emit_daemon_trace_packed(
                     pid,
                     slot,
                     dgen,
                     TRACE_CODE_COMPD_FAULT_NONBLOCK_OK,
-                    trace_u64_pair((new_gen << 16) | 1, slot_hi | 1),
+                    new_gen,
+                    1,
+                    1,
                 );
             }
         }

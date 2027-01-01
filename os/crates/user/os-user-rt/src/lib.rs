@@ -105,8 +105,7 @@ pub use syscall::{
 pub use syscall::{
     sys_driver_dma_control, sys_driver_transfer_blk_owner, sys_input_focus_bump,
     sys_input_focus_switch, sys_power_halt_request, sys_preauth_batch_submit, sys_proc_clock_ctl,
-    sys_proc_compact_mem, sys_proc_emit_lifecycle_log, sys_proc_emit_telemetry,
-    sys_proc_query_exit, sys_proc_reap_slot, sys_proc_set_focus, sys_proc_spawn_image,
-    sys_proc_step_daemon, sys_proc_terminate_slot, sys_proc_terminate_slot_gen,
-    sys_service_bind_channel, sys_trusted_overlay_commit_batch,
+    sys_proc_compact_mem, sys_proc_emit_gos1, sys_proc_query_exit, sys_proc_reap_slot,
+    sys_proc_set_focus, sys_proc_spawn_image, sys_proc_step_daemon, sys_proc_terminate_slot,
+    sys_proc_terminate_slot_gen, sys_service_bind_channel, sys_trusted_overlay_commit_batch,
 };

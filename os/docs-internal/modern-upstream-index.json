@@ -1,0 +1,396 @@
+{
+  "schema": 1,
+  "purpose": "reference-only",
+  "entries": [
+    {
+      "repo": "AccessKit/accesskit",
+      "commit": "e3d1bcfb7e71853f182666d8bd9d8c4cdc0bad63",
+      "source": "accesskit/src/lib.rs",
+      "blob": "73262a8318cd5682521e23153203aef7b72d891b",
+      "line": 3212,
+      "symbol": "struct TreeUpdate",
+      "url": "https://github.com/AccessKit/accesskit/blob/e3d1bcfb7e71853f182666d8bd9d8c4cdc0bad63/accesskit/src/lib.rs#L3212",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "LICENSE.chromium"
+      ],
+      "manifest": "accesskit/Cargo.toml",
+      "manifest_license": "MIT OR Apache-2.0",
+      "domain": "语义",
+      "role": "宿主",
+      "review": "节点增量与焦点分离，测父节点删除、焦点悬空和重复节点，拒绝未经授权暴露隐藏文本"
+    },
+    {
+      "repo": "apache/arrow-rs",
+      "commit": "c5bc9205e05531d83f5e5cbbeb8f3def61f2c1e7",
+      "source": "parquet/src/arrow/arrow_reader/selection/mod.rs",
+      "blob": "a19bf97970e7404d320987da772c08510e418b2c",
+      "line": 108,
+      "symbol": "struct RowSelection",
+      "url": "https://github.com/apache/arrow-rs/blob/c5bc9205e05531d83f5e5cbbeb8f3def61f2c1e7/parquet/src/arrow/arrow_reader/selection/mod.rs#L108",
+      "license_files": [
+        "LICENSE.txt",
+        "NOTICE.txt",
+        "licenserc.toml"
+      ],
+      "manifest": "parquet/Cargo.toml",
+      "manifest_license": "Apache-2.0",
+      "domain": "读取",
+      "role": "机制",
+      "review": "连续选择段与掩码同义，交替命中时计段数与解码放大，不带入 Parquet 运行时"
+    },
+    {
+      "repo": "aristocratos/btop",
+      "commit": "90b0b43b2b830402937735be7bb6465abafa3a1a",
+      "source": "src/btop_draw.cpp",
+      "blob": "cb655e29ccb3a964d2ee8b7b2cfc0c67b8002101",
+      "line": 422,
+      "symbol": "Graph::",
+      "url": "https://github.com/aristocratos/btop/blob/90b0b43b2b830402937735be7bb6465abafa3a1a/src/btop_draw.cpp#L422",
+      "license_files": [
+        "LICENSE"
+      ],
+      "manifest": null,
+      "manifest_license": null,
+      "domain": "图表",
+      "role": "机制",
+      "review": "按可见偏移选图元，测尖峰与断档，不照搬终端字符宽度，所选文件头注明 Apache-2.0"
+    },
+    {
+      "repo": "ClementTsang/bottom",
+      "commit": "b13defe7b280f608ef88c23672aec07c82edf640",
+      "source": "src/app/data/store.rs",
+      "blob": "aadb1237643f5e15c21638717a4db2ccda6e4218",
+      "line": 156,
+      "symbol": "fn eat_data(",
+      "url": "https://github.com/ClementTsang/bottom/blob/b13defe7b280f608ef88c23672aec07c82edf640/src/app/data/store.rs#L156",
+      "license_files": [
+        "LICENSE"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT",
+      "domain": "采集",
+      "role": "机制",
+      "review": "采集时间、启用组件与过滤条件进入数据入口，冻结视图仍可采集，不照搬宿主锁"
+    },
+    {
+      "repo": "DioxusLabs/taffy",
+      "commit": "fd161b15b2602abdbc368b7ca489edc0b721898a",
+      "source": "src/tree/cache.rs",
+      "blob": "8cae349850d43b1fcddfaf885f361613e08c9e6a",
+      "line": 272,
+      "symbol": "fn get",
+      "url": "https://github.com/DioxusLabs/taffy/blob/fd161b15b2602abdbc368b7ca489edc0b721898a/src/tree/cache.rs#L272",
+      "license_files": [
+        "LICENSE"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT",
+      "domain": "布局",
+      "role": "宿主",
+      "review": "按输入和运行模式区分测量及最终布局，字体代改变须使本地缓存失效"
+    },
+    {
+      "repo": "google/zerocopy",
+      "commit": "b72affffea969a161552c391c3c94067acf8d0a4",
+      "source": "zerocopy/src/lib.rs",
+      "blob": "e9d0f322576ef06848c38175cd7fd38da8872444",
+      "line": 1988,
+      "symbol": "trait TryFromBytes",
+      "url": "https://github.com/google/zerocopy/blob/b72affffea969a161552c391c3c94067acf8d0a4/zerocopy/src/lib.rs#L1988",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-BSD",
+        "LICENSE-MIT"
+      ],
+      "manifest": "zerocopy/Cargo.toml",
+      "manifest_license": "BSD-2-Clause OR Apache-2.0 OR MIT",
+      "domain": "ABI",
+      "role": "宿主",
+      "review": "借鉴受检位表示，另审字节序、填充、冻结与权限，禁止裸转型"
+    },
+    {
+      "repo": "grovesNL/glyphon",
+      "commit": "8c1c2abdac42b08a4d835022809cd0be13d7fe06",
+      "source": "src/text_atlas.rs",
+      "blob": "aae38eaa815fc46da6dd275e629e05f1233dccaf",
+      "line": 72,
+      "symbol": "fn try_allocate(",
+      "url": "https://github.com/grovesNL/glyphon/blob/8c1c2abdac42b08a4d835022809cd0be13d7fe06/src/text_atlas.rs#L72",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "LICENSE-ZLIB"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT OR Apache-2.0 OR Zlib",
+      "domain": "图集",
+      "role": "机制",
+      "review": "矩形分配失败检查最近使用记录，本帧和在途页禁止逐出，满时回退"
+    },
+    {
+      "repo": "harfbuzz/rustybuzz",
+      "commit": "9faca967408677f17bc15366dbdc3d2b683d1489",
+      "source": "src/hb/shape.rs",
+      "blob": "b984a5bee3eed0c034f1bd9e213fbb28a01c5c51",
+      "line": 14,
+      "symbol": "fn shape",
+      "url": "https://github.com/harfbuzz/rustybuzz/blob/9faca967408677f17bc15366dbdc3d2b683d1489/src/hb/shape.rs#L14",
+      "license_files": [
+        "LICENSE"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT",
+      "domain": "塑形",
+      "role": "隔离",
+      "review": "方向、脚本、语言和特性参与计划，缺字与双向簇须差分，不在内核解析外部字体"
+    },
+    {
+      "repo": "HdrHistogram/HdrHistogram_rust",
+      "commit": "91a99b87df92afdcad1a94f3b8f91a9f0d2ff001",
+      "source": "src/lib.rs",
+      "blob": "8bdb42207fbb73cd7eba19d6955f5192a93360f9",
+      "line": 850,
+      "symbol": "fn record",
+      "url": "https://github.com/HdrHistogram/HdrHistogram_rust/blob/91a99b87df92afdcad1a94f3b8f91a9f0d2ff001/src/lib.rs#L850",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT/Apache-2.0",
+      "domain": "统计",
+      "role": "宿主",
+      "review": "记录失败显式计数，检验越界和饱和，禁止悄悄截断尾延迟"
+    },
+    {
+      "repo": "linebender/tiny-skia",
+      "commit": "3f723f61b2553fef01a515086a013369c5e2661b",
+      "source": "src/painter.rs",
+      "blob": "624e00a80b3c94f58b3e723c413e882b02f541b7",
+      "line": 125,
+      "symbol": "fn fill_path",
+      "url": "https://github.com/linebender/tiny-skia/blob/3f723f61b2553fef01a515086a013369c5e2661b/src/painter.rs#L125",
+      "license_files": [
+        "LICENSE"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "BSD-3-Clause",
+      "domain": "光栅",
+      "role": "宿主",
+      "review": "用同一路径、填充规则、变换和掩码作像素差分，先统一颜色空间"
+    },
+    {
+      "repo": "linebender/vello",
+      "commit": "b14c41d4efb5aa1127c8509366185559cbd08720",
+      "source": "vello_gpu/src/scene.rs",
+      "blob": "7c6ca4cd8471b87c5f1cf436562bdf69bd7bd867",
+      "line": 258,
+      "symbol": "struct Scene",
+      "url": "https://github.com/linebender/vello/blob/b14c41d4efb5aa1127c8509366185559cbd08720/vello_gpu/src/scene.rs#L258",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "manifest": "vello_gpu/Cargo.toml",
+      "manifest_license": "Apache-2.0 OR MIT",
+      "domain": "场景",
+      "role": "机制",
+      "review": "拆分视口、绘制参数与条带，保留软件回退，拒绝 GPU 常驻前提"
+    },
+    {
+      "repo": "microsoft/mimalloc",
+      "commit": "2ee7ccfd8929cb22178d678b9855fdf1b10327b0",
+      "source": "src/alloc/page.c",
+      "blob": "481f315be139226a5807600854aac429f85e5249",
+      "line": 454,
+      "symbol": "_mi_page_free_collect",
+      "url": "https://github.com/microsoft/mimalloc/blob/2ee7ccfd8929cb22178d678b9855fdf1b10327b0/src/alloc/page.c#L454",
+      "license_files": [
+        "LICENSE"
+      ],
+      "manifest": null,
+      "manifest_license": null,
+      "domain": "分配",
+      "role": "机制",
+      "review": "分开远程释放与页内空闲链，验跨核积压和所有者退出，拒绝移植宿主虚存接口"
+    },
+    {
+      "repo": "nical/etagere",
+      "commit": "10672e1fff2f28f9ec524e5fa3332f1b46f4f1ed",
+      "source": "src/bucketed.rs",
+      "blob": "e7a1c600402cd3e6989224de136e5ae36e7f4848",
+      "line": 286,
+      "symbol": "fn deallocate",
+      "url": "https://github.com/nical/etagere/blob/10672e1fff2f28f9ec524e5fa3332f1b46f4f1ed/src/bucketed.rs#L286",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT OR Apache-2.0",
+      "domain": "装箱",
+      "role": "隔离",
+      "review": "桶释放与货架清理分开计量，测可用总面积大却无法容纳目标矩形"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "commit": "34e18a4b854a19f7fe8bb4e1185d3e332ab0950f",
+      "source": "imgui.cpp",
+      "blob": "29a226da48da4545a53375e31f8fd5b164ed03cb",
+      "line": 3686,
+      "symbol": "bool ImGuiListClipper::Step(",
+      "url": "https://github.com/ocornut/imgui/blob/34e18a4b854a19f7fe8bb4e1185d3e332ab0950f/imgui.cpp#L3686",
+      "license_files": [
+        "LICENSE.txt"
+      ],
+      "manifest": null,
+      "manifest_license": null,
+      "domain": "长表",
+      "role": "机制",
+      "review": "按可见范围步进，变行高、首行缺失和键盘越界滚动须回归"
+    },
+    {
+      "repo": "pop-os/cosmic-text",
+      "commit": "f9a7e68750a19b0128723791143f7851954b8fa8",
+      "source": "src/glyph_cache.rs",
+      "blob": "ef21c8ac52ff8ab4fee9105983c4ae9d9e1860ca",
+      "line": 19,
+      "symbol": "struct CacheKey {",
+      "url": "https://github.com/pop-os/cosmic-text/blob/f9a7e68750a19b0128723791143f7851954b8fa8/src/glyph_cache.rs#L19",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT OR Apache-2.0",
+      "domain": "字形",
+      "role": "宿主",
+      "review": "字体、字形、字号位型、子像素桶入键，本地补字体代与栅格策略"
+    },
+    {
+      "repo": "PSeitz/lz4_flex",
+      "commit": "be80a3c6b33a810bd9f7e39dc8a854be11784878",
+      "source": "src/block/decompress.rs",
+      "blob": "f95f6699e1213af402a7a439fc231e6568be3e7f",
+      "line": 383,
+      "symbol": "fn decompress_into",
+      "url": "https://github.com/PSeitz/lz4_flex/blob/be80a3c6b33a810bd9f7e39dc8a854be11784878/src/block/decompress.rs#L383",
+      "license_files": [
+        "LICENSE"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT",
+      "domain": "压缩",
+      "role": "隔离",
+      "review": "调用者提供输出片，核实际返回长度和上限，截断或字典错代整块丢弃"
+    },
+    {
+      "repo": "rcore-os/buddy_system_allocator",
+      "commit": "da68b6d0bd74e539116898f21d44552417966afc",
+      "source": "src/lib.rs",
+      "blob": "6ed482904b5c7a871e067ef773f265345f60f86c",
+      "line": 183,
+      "symbol": "fn dealloc",
+      "url": "https://github.com/rcore-os/buddy_system_allocator/blob/da68b6d0bd74e539116898f21d44552417966afc/src/lib.rs#L183",
+      "license_files": [
+        "LICENSE"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT",
+      "domain": "物理页",
+      "role": "宿主",
+      "review": "以请求大小与对齐推出阶次，对照保留洞和错误阶归还，禁止直接使用裸指针释放"
+    },
+    {
+      "repo": "RoaringBitmap/roaring-rs",
+      "commit": "34ad1de09e641ede923ffc16deb0a5cf975033fa",
+      "source": "roaring/src/bitmap/container.rs",
+      "blob": "8c4fc7ae408bd9ec69ad7828781b768e6de16523",
+      "line": 232,
+      "symbol": "fn ensure_correct_store",
+      "url": "https://github.com/RoaringBitmap/roaring-rs/blob/34ad1de09e641ede923ffc16deb0a5cf975033fa/roaring/src/bitmap/container.rs#L232",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "manifest": "roaring/Cargo.toml",
+      "manifest_license": "MIT OR Apache-2.0",
+      "domain": "集合",
+      "role": "宿主",
+      "review": "数组和位图按基数转换，测阈值抖动与转换峰值，不固化上游常数"
+    },
+    {
+      "repo": "servo/unicode-bidi",
+      "commit": "9a8c7b03be01def5cf7014b89d5af90f7382fdad",
+      "source": "src/lib.rs",
+      "blob": "a0dd7ca3538244a49a57e1c312a671de563641c8",
+      "line": 669,
+      "symbol": "fn visual_runs",
+      "url": "https://github.com/servo/unicode-bidi/blob/9a8c7b03be01def5cf7014b89d5af90f7382fdad/src/lib.rs#L669",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT OR Apache-2.0",
+      "domain": "排版",
+      "role": "隔离",
+      "review": "逐段解析方向再按行取得视觉运行段，测跨行选择与逻辑原文复制"
+    },
+    {
+      "repo": "Smithay/smithay",
+      "commit": "0bb29c0e6719d72b8f77dfdd95d79cf0b6e78497",
+      "source": "src/backend/renderer/damage/mod.rs",
+      "blob": "efd70ece66786bc52ddf856e922f9831862b565c",
+      "line": 435,
+      "symbol": "fn damage_output",
+      "url": "https://github.com/Smithay/smithay/blob/0bb29c0e6719d72b8f77dfdd95d79cf0b6e78497/src/backend/renderer/damage/mod.rs#L435",
+      "license_files": [
+        "LICENSE.txt"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT",
+      "domain": "损伤",
+      "role": "机制",
+      "review": "按输出变换和缓冲年龄合并历史，零年龄或历史不足全绘"
+    },
+    {
+      "repo": "unicode-rs/unicode-segmentation",
+      "commit": "67ddffeb89e0582be8eed611bcea6661f78c23fb",
+      "source": "src/grapheme.rs",
+      "blob": "df63c440006e7e3fb1e6f374f2a8abc40aba3f6b",
+      "line": 785,
+      "symbol": "fn next_boundary",
+      "url": "https://github.com/unicode-rs/unicode-segmentation/blob/67ddffeb89e0582be8eed611bcea6661f78c23fb/src/grapheme.rs#L785",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "manifest": "Cargo.toml",
+      "manifest_license": "MIT OR Apache-2.0",
+      "domain": "字素",
+      "role": "隔离",
+      "review": "分片求下一边界，保留前文请求，测组合符、旗帜和跨块 ZWJ"
+    },
+    {
+      "repo": "yvt/rlsf",
+      "commit": "fb850f038f2bdf927ea1f3c75a6d23fbd3f62b64",
+      "source": "crates/rlsf/src/tlsf.rs",
+      "blob": "a208b6a7703d5f4c393595d16384041c79433f9e",
+      "line": 773,
+      "symbol": "fn allocate",
+      "url": "https://github.com/yvt/rlsf/blob/fb850f038f2bdf927ea1f3c75a6d23fbd3f62b64/crates/rlsf/src/tlsf.rs#L773",
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "manifest": "crates/rlsf/Cargo.toml",
+      "manifest_license": "MIT/Apache-2.0",
+      "domain": "分配",
+      "role": "宿主",
+      "review": "对齐开销受检加法后查询两级空闲表，验极端对齐和碎片，拒绝直接移植 unsafe 实现"
+    }
+  ]
+}

@@ -232,7 +232,54 @@ impl SysdRuntimeState {
             notice,
             decided_permit_id.unwrap_or(0),
         );
+        self.emit_t2_decision_telemetry(snap, resp.decision, decided_permit_id, reply_status);
+
         decided_permit_id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_t2_decision_telemetry(
+        &mut self,
+        snap: &crate::ui::pending_modal::PendingT2Modal,
+        decision: u8,
+        permit_id: Option<u64>,
+        reply_status: u16,
+    ) {
+        let _ = self.emit_trace_with_site(
+            crate::storage::trace_sink::trace_meta(
+                os_abi::trace_log::TraceEventKind::T2ModalDecide,
+                if reply_status == 0 {
+                    os_abi::ports::LogSeverity::Info
+                } else {
+                    os_abi::ports::LogSeverity::Warn
+                },
+                snap.caller_slot as u8,
+            ),
+            crate::storage::trace_sink::trace_pid_code(snap.peer.caller_pid, reply_status),
+            crate::storage::trace_sink::trace_u64_pair(
+                u32::from(snap.domain_id) | (snap.operation_id << 16),
+                u32::from(decision),
+            ),
+            u64::from(snap.caller_generation),
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                os_abi::diag_site::DiagSiteId::R1T2ModalDecide,
+            ),
+        );
+
+        let w = [
+            u64::from(self.trace_seq_monotonic)
+                | (u64::from(decision) << 40)
+                | (u64::from(u16::from(permit_id.is_some())) << 48),
+            u64::from(snap.req_seq),
+            u64::from(snap.peer.caller_pid)
+                | (u64::from((snap.operation_id & 0xFFFF) as u16) << 16)
+                | (u64::from(snap.policy_epoch as u32) << 32),
+            u64::from(permit_id.unwrap_or(0) as u32) | (u64::from(u32::from(snap.domain_id)) << 32),
+            u64::from(snap.schema_fingerprint as u32) | (u64::from(u32::from(reply_status)) << 32),
+        ];
+        self.emit_gos1_audit_words(w);
     }
 
     // ALLOW_REASON: bare-metal Ring 1 modal passes borrowed portal/header/req without copying 128 B header.
@@ -291,6 +338,7 @@ impl SysdRuntimeState {
         self.broadcast_appearance_to_clients(portal, hdr);
         self.publish_compositor_leases(portal, true);
         self.render_t2_modal_overlay(portal, hdr, req.domain_id, req.operation_id, card);
+        // Stage pending modal state and emit `T2ModalOpen` GOS1 trace event.
         self.pending_modal.arm_ref(
             caller_slot,
             caller_gen,
@@ -304,6 +352,22 @@ impl SysdRuntimeState {
             now_tick,
             ttl_ticks,
         );
+
+        let _ = self.emit_trace_with_site(
+            crate::storage::trace_sink::trace_meta(
+                os_abi::trace_log::TraceEventKind::T2ModalOpen,
+                os_abi::ports::LogSeverity::Info,
+                caller_slot as u8,
+            ),
+            crate::storage::trace_sink::trace_pid_code(peer.caller_pid, req.domain_id),
+            crate::storage::trace_sink::trace_u64_pair(req.operation_id, req.req_seq),
+            u64::from(caller_gen),
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                os_abi::diag_site::DiagSiteId::R1T2ModalOpen,
+            ),
+        );
+
         true
     }
 
@@ -320,26 +384,22 @@ impl SysdRuntimeState {
         if self.pending_modal.deadline_tick != u64::MAX
             && now_tick >= self.pending_modal.deadline_tick
         {
-            let (slot, gen_id, pid, rseq, dom) = (
-                self.pending_modal.caller_slot,
-                self.pending_modal.caller_generation,
-                self.pending_modal.peer.caller_pid,
-                self.pending_modal.req_seq,
-                self.pending_modal.domain_id,
-            );
+            let snap = self.pending_modal;
+            let deny_code = os_abi::error::KernelErrorCode::PermissionDenied.as_u16();
             self.finalize_t2_reply(
                 portal,
                 hdr,
-                slot,
-                gen_id,
-                pid,
-                os_abi::error::KernelErrorCode::PermissionDenied.as_u16(),
-                rseq,
-                dom,
+                snap.caller_slot,
+                snap.caller_generation,
+                snap.peer.caller_pid,
+                deny_code,
+                snap.req_seq,
+                snap.domain_id,
                 false,
                 b"RING1 T2 APPROVAL TIMED OUT",
                 0,
             );
+            self.emit_t2_decision_telemetry(&snap, 0, None, deny_code);
             return true;
         }
         while let Some(key) = portal.poll_key_event() {

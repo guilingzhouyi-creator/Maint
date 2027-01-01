@@ -285,7 +285,7 @@ impl AuthoritativeClockState {
     }
 
     /// Lock-free wait-free bounded consistent snapshot read (0 RMWs, safe across Ring 0/1/2).
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn read_consistent(&self) -> Option<AuthoritativeClockSnapshot> {
         let mut attempt = 0usize;

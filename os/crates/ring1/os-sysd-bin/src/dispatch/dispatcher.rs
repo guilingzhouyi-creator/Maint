@@ -126,6 +126,23 @@ impl SysdRuntimeState {
             ) {
                 Ok(v) => v,
                 Err(err) => {
+                    let _ = self.emit_trace_with_site(
+                        crate::storage::trace_sink::trace_meta(
+                            os_abi::trace_log::TraceEventKind::IdlCallReject,
+                            os_abi::ports::LogSeverity::Warn,
+                            0,
+                        ),
+                        crate::storage::trace_sink::trace_pid_code(peer.caller_pid, err.as_u16()),
+                        crate::storage::trace_sink::trace_u64_pair(
+                            u32::from(req.domain_id) | (req.operation_id << 16),
+                            req.req_seq,
+                        ),
+                        0,
+                        crate::storage::trace_sink::trace_origin_site(
+                            os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                            os_abi::diag_site::DiagSiteId::R1IdlCallReject,
+                        ),
+                    );
                     let label = if err == KernelErrorCode::ToolNotFound {
                         "unregistered op"
                     } else {

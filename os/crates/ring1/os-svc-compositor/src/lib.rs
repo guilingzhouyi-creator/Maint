@@ -41,7 +41,7 @@ pub use cursor_config_lib::{
     CURSOR_LAYER_ID_THEME, CURSOR_LAYER_ID_USER, CursorConfigLibrary, CursorConfigPatch,
     CursorThemePresetId, bgrx_to_rgb24, cursor_shape_label, decode_cursor_cfg_binary,
     encode_cursor_cfg_text, encode_cursor_patch_text, parse_component_mask, parse_cursor_cfg_text,
-    parse_rgb_hex_to_bgrx, write_cursor_components,
+    parse_rgb_hex_to_bgrx, parse_u32_range, write_cursor_components, write_rgb24_hex,
 };
 pub use cursor_plane::{
     CURSOR_SAVE_MAX_H, CURSOR_SAVE_MAX_PIXELS, CURSOR_SAVE_MAX_W, CursorPlaneState, CursorShape,

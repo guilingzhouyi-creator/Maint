@@ -312,7 +312,8 @@ pub(crate) fn contain_cpl3_fault_inner(
             SYSD_WAKE_DAEMON_FAULT
         };
         crate::proc::waitset::clear_slot(active);
-        crate::ipc::portal_bridge::record_driver_fault(
+        crate::ipc::portal_bridge::push_domain_upcall(
+            os_abi::upcall_abi::KernelUpcallKind::DomainFault,
             percpu.active_domain_id,
             percpu.active_pid,
             frame.vector as u32,

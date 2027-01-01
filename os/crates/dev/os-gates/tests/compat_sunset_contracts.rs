@@ -132,6 +132,9 @@ fn e(st: PipeStageSpec) {
         continue;
     }
     let _ = "approval-id|token|secret|password|data";
+    let _ = "LIFECYCLE_EVT";
+    let _ = "TELEM_EVT";
+    let _ = TRACE_V2_MARKER_BIT;
 }
 "#,
     );
@@ -173,6 +176,18 @@ fn rejects_expired_over_ttl_and_dangling_registry_entries() {
     assert!(!report.passed());
     assert_eq!(report.counters.expired_entries, 1);
     assert!(report.violations.len() >= 4);
+}
+
+#[test]
+fn rejects_reintroduced_retired_qemu_or_trace_replay_scripts() {
+    let tree = TempOsTree::new("retired_scripts");
+    tree.write("crates/ring1/sample/src/lib.rs", "pub fn clean() {}\n");
+    tree.write("scripts/run-qemu-console.sh", "#!/usr/bin/env bash\n");
+    tree.write("scripts/trace_replay.py", "# retired\n");
+    tree.write("scripts/test_trace_replay.py", "# retired\n");
+    let report = evaluate_os_compat_sunset(tree.path());
+    assert!(!report.passed());
+    assert_eq!(report.counters.retired_protocol_hits, 3);
 }
 
 #[test]

@@ -146,7 +146,17 @@ pub struct SysdRuntimeState {
     pub logd_digest: [u32; 4],
     pub local_trace_writer_locked: bool,
     pub logd_forward_failures: u32,
-    pub trace_com1_drops: u32,
+    pub trace_com2_drops: u32,
+    pub trace_seq_monotonic: u32,
+    pub trace_stream_gen: u16,
+    pub next_corr_id: u32,
+    pub recent_corr_ring: [(u32, u32); 8],
+    pub recent_corr_head: u8,
+    pub dataflow_sample_seq: u32,
+    pub logd_unresolved_edges: u32,
+    pub boot_epoch_emitted: bool,
+    pub last_health_pulse_tick: u64,
+    pub last_compd_presents_seen: u64,
     pub audit_critical_failures: u32,
     pub mount_effect_fsm: os_svc_bus::EffectReceiptFsm,
     pub storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
@@ -303,7 +313,17 @@ impl SysdRuntimeState {
             logd_digest: [0; 4],
             local_trace_writer_locked: false,
             logd_forward_failures: 0,
-            trace_com1_drops: 0,
+            trace_com2_drops: 0,
+            trace_seq_monotonic: 0,
+            trace_stream_gen: 1,
+            next_corr_id: 0,
+            recent_corr_ring: [(0, 0); 8],
+            recent_corr_head: 0,
+            dataflow_sample_seq: 0,
+            logd_unresolved_edges: 0,
+            boot_epoch_emitted: false,
+            last_health_pulse_tick: 0,
+            last_compd_presents_seen: 0,
             audit_critical_failures: 0,
             mount_effect_fsm: os_svc_bus::EffectReceiptFsm::ZERO,
             storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_for(
@@ -367,6 +387,39 @@ pub fn run_sysd(portal_va: u64) -> ! {
     sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
 }
 
+#[cold]
+#[inline(never)]
+fn dispatch_hotkeys_and_pressure(
+    portal: &mut Ring1PortalView,
+    state: &mut SysdRuntimeState,
+    hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
+    now_tick: u64,
+    modal_was_active: bool,
+) -> bool {
+    let mut handled_hotkey = false;
+    while let Some(hk) = state.pending_hotkeys.pop() {
+        handled_hotkey = true;
+        state.record_r1_dag(
+            os_abi::op_dag::OpDagKind::InputHotkey,
+            os_abi::op_dag::OpDagEdge::Accepted,
+            0,
+            hk,
+            0,
+            now_tick,
+        );
+        state.handle_global_hotkey(portal, hdr, hk);
+    }
+    let click_xy = core::mem::take(&mut state.hot.pending_click_xy);
+    if click_xy != 0 && !modal_was_active {
+        state.route_packed_click_xy(portal, hdr, click_xy);
+    }
+    if state.hot.pending_mem_pressure > 0 {
+        let lvl = core::mem::take(&mut state.hot.pending_mem_pressure);
+        state.handle_memory_pressure(portal, hdr, lvl, now_tick);
+    }
+    handled_hotkey
+}
+
 #[inline(never)]
 fn run_sysd_loop(
     portal: &mut Ring1PortalView,
@@ -390,27 +443,8 @@ fn run_sysd_loop(
             let _ = state.route_kernel_upcall(&ev);
         }
         state.poll_input_transport_telemetry(portal);
-        let mut handled_hotkey = false;
-        while let Some(hk) = state.pending_hotkeys.pop() {
-            handled_hotkey = true;
-            state.record_r1_dag(
-                os_abi::op_dag::OpDagKind::InputHotkey,
-                os_abi::op_dag::OpDagEdge::Accepted,
-                0,
-                hk,
-                0,
-                now_tick,
-            );
-            state.handle_global_hotkey(portal, hdr, hk);
-        }
-        let click_xy = core::mem::take(&mut state.hot.pending_click_xy);
-        if click_xy != 0 && !modal_was_active {
-            state.route_packed_click_xy(portal, hdr, click_xy);
-        }
-        if state.hot.pending_mem_pressure > 0 {
-            let lvl = core::mem::take(&mut state.hot.pending_mem_pressure);
-            state.handle_memory_pressure(portal, hdr, lvl, now_tick);
-        }
+        let handled_hotkey =
+            dispatch_hotkeys_and_pressure(portal, state, hdr, now_tick, modal_was_active);
         if (wake == SYSD_WAKE_RING2_EXITED
             || wake == SYSD_WAKE_RING2_FAULTED
             || wake == SYSD_WAKE_DAEMON_FAULT

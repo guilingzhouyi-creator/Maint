@@ -18,7 +18,7 @@
 | gpudrv | 有 | 无 | 要求 / 未见复制 | 所查装配函数未读 |
 | storaged、logd、compd | 有 | 有 | 无 / 未见复制 | 所查装配函数未读 |
 
-[脚本](../scripts/run-qemu-console.sh)的九件预检不能直接使用八件生产目录。验收时给每种模式生成干净介质，分别留存构建清单、实际 ESP 目录、读取结果和第一批活跃实例。不得从旧目录拼齐缺件。生产裁剪只对 sysd、console、desktop 显式关闭默认 feature，逐项核对已启用特性。
+[os-obs 引导预检器](../crates/dev/os-obs/src/runtime/qemu_runner.rs)的 14 件预检不能直接使用裁剪后的生产目录。验收时给每种模式生成干净介质，分别留存构建清单、实际 ESP 目录、读取结果和第一批活跃实例。不得从旧目录拼齐缺件。生产裁剪只对 sysd、console、desktop 显式关闭默认 feature，逐项核对已启用特性。
 
 `BOOTMODE.CFG` 读一页，读不到返回 `(0,0,0)`。前缀 `DESKTOP` 选 2，`INTERACTIVE` 或 `DIRECT_CONSOLE` 选 1，其他为自检 0。还检查 `PROD` 子串以设置开发位。目标是版本化、全串匹配、长度受限且由可信配置限定的选项集。配置只能缩小权限。未知键、重复项、冲突和截断须有确定结果，禁止用子串作授权证明。
 

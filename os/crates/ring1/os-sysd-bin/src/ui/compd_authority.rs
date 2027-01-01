@@ -126,7 +126,7 @@ impl SysdRuntimeState {
             ),
             trace_u64_pair(u32::from(px) | (u32::from(py) << 16), outcome as u32),
             u64::from(hit.owner_gen),
-            trace_origin_site(TelemetryOriginId::SvcCompd, site),
+            trace_origin_site(TelemetryOriginId::SysGovernance, site),
         )
     }
 

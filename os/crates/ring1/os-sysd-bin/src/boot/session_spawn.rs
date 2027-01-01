@@ -127,7 +127,7 @@ impl SysdRuntimeState {
             });
         }
 
-        // Register compositor surface layer and emit causal TRACE_V2 spawn event.
+        // Register compositor surface layer and emit causal GOS1 spawn event.
         self.register_client_surface(
             primary_portal,
             hdr,
@@ -140,11 +140,15 @@ impl SysdRuntimeState {
             is_desktop,
             MAILBOX_EVENT_CONFIG_SYNC | MAILBOX_EVENT_FOCUS_CHANGED,
         );
-        let _ = self.emit_trace_packed(
+        let _ = self.emit_trace_with_site(
             trace_meta(TraceEventKind::ProcSpawn, LogSeverity::Info, slot_idx as u8),
             trace_pid_code(pid, image_id),
             trace_u64_pair(u32::from(windowed), sid),
             u64::from(instance_gen),
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                os_abi::diag_site::DiagSiteId::R1ProcSpawn,
+            ),
         );
         packed
     }
@@ -189,7 +193,7 @@ impl SysdRuntimeState {
                 let _ = self
                     .hsm
                     .dispatch_session(os_svc_procmgr::SESS_EV_BEGIN_REPLACE, 0);
-                pseq = self.emit_trace_packed(
+                pseq = self.emit_trace_with_site(
                     trace_meta(
                         TraceEventKind::ConsoleReplaceBegin,
                         LogSeverity::Info,
@@ -198,6 +202,10 @@ impl SysdRuntimeState {
                     trace_pid_code(old.pid, 0),
                     u64::from(target_idx as u32),
                     u64::from(old.generation),
+                    crate::storage::trace_sink::trace_origin_site(
+                        os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                        os_abi::diag_site::DiagSiteId::R1ConsoleReplaceBegin,
+                    ),
                 );
                 if let Some(freed) = self.terminate_and_reap_console_slot(target_idx, 10) {
                     if self.runtime_telem.pressure_level >= 1 {
@@ -224,12 +232,27 @@ impl SysdRuntimeState {
                         t_pc = trace_pid_code(spawned as u16, 0);
                         t_a = trace_u64_pair(freed as u32, u32::from(old.pid));
                         t_b = trace_u64_pair(pseq, (spawned >> 32) as u32);
+                        diag_site = os_abi::diag_site::DiagSiteId::R1ConsoleReplaceDone;
                     } else {
                         let _ = self
                             .hsm
                             .dispatch_session(os_svc_procmgr::SESS_EV_END_REPLACE_DESKTOP, 0);
                         err_code = os_abi::error::KernelErrorCode::QuotaExceeded.as_u16();
                         diag_site = os_abi::diag_site::DiagSiteId::R1SessionSpawnReplaceFail;
+                        let _ = self.emit_trace_with_site(
+                            trace_meta(
+                                TraceEventKind::MemQuotaReject,
+                                LogSeverity::Warn,
+                                old.slot_idx as u8,
+                            ),
+                            trace_pid_code(old.pid, err_code),
+                            u64::from(BOOT_IMAGE_ID_CONSOLE),
+                            trace_u64_pair(pseq, old.generation),
+                            crate::storage::trace_sink::trace_origin_site(
+                                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                                os_abi::diag_site::DiagSiteId::R1MemQuotaReject,
+                            ),
+                        );
                     }
                 } else {
                     let _ = self

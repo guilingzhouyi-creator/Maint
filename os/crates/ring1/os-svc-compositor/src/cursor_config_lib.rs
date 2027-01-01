@@ -13,7 +13,6 @@ use os_abi::cursor_config::{
 };
 use os_abi::error::KernelErrorCode;
 
-use crate::cursor_config_parse::write_rgb24_hex;
 pub use crate::cursor_config_parse::{
     CUR_FLD_ACCENT, CUR_FLD_ALL, CUR_FLD_COMPONENTS, CUR_FLD_FILL, CUR_FLD_HIGH_CONTRAST,
     CUR_FLD_HOTSPOT_X, CUR_FLD_HOTSPOT_Y, CUR_FLD_IDLE_HIDE_MS, CUR_FLD_OPACITY, CUR_FLD_OUTLINE,
@@ -21,8 +20,9 @@ pub use crate::cursor_config_parse::{
     CURSOR_LAYER_ID_NATIVE, CURSOR_LAYER_ID_POLICY, CURSOR_LAYER_ID_RUNTIME, CURSOR_LAYER_ID_SITE,
     CURSOR_LAYER_ID_THEME, CURSOR_LAYER_ID_USER, CursorConfigPatch, bgrx_to_rgb24,
     cursor_shape_label, parse_component_mask, parse_cursor_cfg_text, parse_rgb_hex_to_bgrx,
-    write_cursor_components,
+    parse_u32_range, write_cursor_components, write_rgb24_hex,
 };
+use crate::cursor_config_parse::{CUR_KV_KEYS, match_pipe_idx, nth_pipe_str};
 
 /// Built-in component & appearance presets for the virtual mouse cursor.
 #[repr(u8)]
@@ -35,6 +35,9 @@ pub enum CursorThemePresetId {
     Minimal = 3,
     LargeAccess = 4,
 }
+
+const PRESET_KEYS: &str =
+    "native|high-contrast|accent-ring|minimal|large-access|default|hc|ring|clean|large|a11y";
 
 impl CursorThemePresetId {
     #[must_use]
@@ -49,99 +52,88 @@ impl CursorThemePresetId {
     }
 
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::HighContrast => "high-contrast",
-            Self::AccentRing => "accent-ring",
-            Self::Minimal => "minimal",
-            Self::LargeAccess => "large-access",
-        }
+    pub fn label(self) -> &'static str {
+        nth_pipe_str(PRESET_KEYS, usize::from(self as u8))
     }
 
     #[must_use]
     pub fn parse_label(s: &str) -> Option<Self> {
-        match s {
-            "native" | "default" => Some(Self::Native),
-            "high-contrast" | "hc" => Some(Self::HighContrast),
-            "accent-ring" | "ring" => Some(Self::AccentRing),
-            "minimal" | "clean" => Some(Self::Minimal),
-            "large-access" | "large" | "a11y" => Some(Self::LargeAccess),
-            _ => None,
-        }
+        const LUT: [u8; 11] = [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 4];
+        let idx = match_pipe_idx(PRESET_KEYS, s)?;
+        Some(Self::from_u8(LUT[usize::from(idx)]))
     }
 
     #[inline(never)]
     pub fn apply_to_patch(self, p: &mut CursorConfigPatch) {
+        const D: CursorConfigSpec = CursorConfigSpec::SYSTEM_NATIVE_DEFAULT;
+        const BASE_M: u16 = (CUR_FLD_SIZE_PCT
+            | CUR_FLD_COMPONENTS
+            | CUR_FLD_FILL
+            | CUR_FLD_OUTLINE
+            | CUR_FLD_HIGH_CONTRAST) as u16;
+        // Compact 16-byte row: (size_pct, comp_mask, hc_bit, extra_mask_lo, fill, outline, accent)
+        const ROWS: [(u8, u8, u16, u32, u32, u32); 5] = [
+            (
+                D.size_pct as u8,
+                D.component_mask as u8,
+                BASE_M | (CUR_FLD_SHADOW | CUR_FLD_ACCENT | CUR_FLD_IDLE_HIDE_MS) as u16,
+                D.fill_bgrx,
+                D.outline_bgrx,
+                D.accent_bgrx,
+            ),
+            (
+                85,
+                (CURSOR_COMP_BODY | CURSOR_COMP_OUTLINE | CURSOR_COMP_HOTSPOT_PIP) as u8,
+                0x8000 | BASE_M | (CUR_FLD_ACCENT as u16),
+                0x00FF_FFFF,
+                0x0000_0000,
+                0x0000_E5FF,
+            ),
+            (
+                70,
+                (CURSOR_COMP_DEFAULT | CURSOR_COMP_ACCENT_RING) as u8,
+                BASE_M | (CUR_FLD_ACCENT as u16),
+                0x00F4_F6FA,
+                0x0005_0810,
+                0x00F0_C038,
+            ),
+            (
+                65,
+                (CURSOR_COMP_BODY | CURSOR_COMP_OUTLINE) as u8,
+                BASE_M,
+                0x00EE_F2F8,
+                0x0010_141C,
+                0,
+            ),
+            (
+                130,
+                CURSOR_COMP_ALL as u8,
+                0x8000 | BASE_M | (CUR_FLD_ACCENT | CUR_FLD_IDLE_HIDE_MS) as u16,
+                0x00FF_FFFF,
+                0x0000_0000,
+                0x0038_C8FF,
+            ),
+        ];
+        let (sz, cm, fm_hc, fi, ou, ac) = ROWS[usize::from(self as u8)];
+        let fm = u32::from(fm_hc & 0x7FFF);
         p.preset_id = self as u8;
-        match self {
-            Self::Native => {
-                let d = CursorConfigSpec::SYSTEM_NATIVE_DEFAULT;
-                (p.size_pct, p.component_mask) = (d.size_pct, d.component_mask);
-                (p.fill_bgrx, p.outline_bgrx, p.shadow_bgrx, p.accent_bgrx) =
-                    (d.fill_bgrx, d.outline_bgrx, d.shadow_bgrx, d.accent_bgrx);
-                (p.idle_hide_ms, p.high_contrast) = (d.idle_hide_ms, false);
-                p.field_mask |= CUR_FLD_SIZE_PCT
-                    | CUR_FLD_COMPONENTS
-                    | CUR_FLD_FILL
-                    | CUR_FLD_OUTLINE
-                    | CUR_FLD_SHADOW
-                    | CUR_FLD_ACCENT
-                    | CUR_FLD_IDLE_HIDE_MS
-                    | CUR_FLD_HIGH_CONTRAST;
-            }
-            Self::HighContrast => {
-                p.size_pct = 85;
-                p.component_mask = CURSOR_COMP_BODY | CURSOR_COMP_OUTLINE | CURSOR_COMP_HOTSPOT_PIP;
-                (p.fill_bgrx, p.outline_bgrx, p.accent_bgrx) =
-                    (0x00FF_FFFF, 0x0000_0000, 0x0000_E5FF);
-                p.high_contrast = true;
-                p.field_mask |= CUR_FLD_SIZE_PCT
-                    | CUR_FLD_COMPONENTS
-                    | CUR_FLD_FILL
-                    | CUR_FLD_OUTLINE
-                    | CUR_FLD_ACCENT
-                    | CUR_FLD_HIGH_CONTRAST;
-            }
-            Self::AccentRing => {
-                p.size_pct = 70;
-                p.component_mask = CURSOR_COMP_DEFAULT | CURSOR_COMP_ACCENT_RING;
-                (p.fill_bgrx, p.outline_bgrx, p.accent_bgrx) =
-                    (0x00F4_F6FA, 0x0005_0810, 0x00F0_C038);
-                p.high_contrast = false;
-                p.field_mask |= CUR_FLD_SIZE_PCT
-                    | CUR_FLD_COMPONENTS
-                    | CUR_FLD_FILL
-                    | CUR_FLD_OUTLINE
-                    | CUR_FLD_ACCENT
-                    | CUR_FLD_HIGH_CONTRAST;
-            }
-            Self::Minimal => {
-                p.size_pct = 65;
-                p.component_mask = CURSOR_COMP_BODY | CURSOR_COMP_OUTLINE;
-                (p.fill_bgrx, p.outline_bgrx) = (0x00EE_F2F8, 0x0010_141C);
-                p.high_contrast = false;
-                p.field_mask |= CUR_FLD_SIZE_PCT
-                    | CUR_FLD_COMPONENTS
-                    | CUR_FLD_FILL
-                    | CUR_FLD_OUTLINE
-                    | CUR_FLD_HIGH_CONTRAST;
-            }
-            Self::LargeAccess => {
-                p.size_pct = 130;
-                p.component_mask = CURSOR_COMP_ALL;
-                (p.fill_bgrx, p.outline_bgrx, p.accent_bgrx) =
-                    (0x00FF_FFFF, 0x0000_0000, 0x0038_C8FF);
-                (p.idle_hide_ms, p.high_contrast) = (0, true);
-                p.field_mask |= CUR_FLD_SIZE_PCT
-                    | CUR_FLD_COMPONENTS
-                    | CUR_FLD_FILL
-                    | CUR_FLD_OUTLINE
-                    | CUR_FLD_ACCENT
-                    | CUR_FLD_IDLE_HIDE_MS
-                    | CUR_FLD_HIGH_CONTRAST;
-            }
+        p.size_pct = u16::from(sz);
+        p.component_mask = u16::from(cm);
+        (p.fill_bgrx, p.outline_bgrx, p.high_contrast) = (fi, ou, (fm_hc & 0x8000) != 0);
+        if (fm & CUR_FLD_SHADOW) != 0 {
+            p.shadow_bgrx = D.shadow_bgrx;
         }
+        if (fm & CUR_FLD_ACCENT) != 0 {
+            p.accent_bgrx = ac;
+        }
+        if (fm & CUR_FLD_IDLE_HIDE_MS) != 0 {
+            p.idle_hide_ms = if self == Self::Native {
+                D.idle_hide_ms
+            } else {
+                0
+            };
+        }
+        p.field_mask |= fm;
     }
 }
 
@@ -294,19 +286,15 @@ impl<const LAYERS: usize> CursorConfigLibrary<LAYERS> {
         let mut ci = 0usize;
         while ci < count {
             let p = &self.layers[slot_for_idx[ci]];
-            for &dep in &p.depends_on {
-                if dep != 0 {
-                    let _ = resolver.add_edge(p.layer_id, dep, ConfigDagEdgeKind::DependsOn);
-                }
-            }
-            for &aft in &p.after_optional {
-                if aft != 0 {
-                    let _ = resolver.add_edge(p.layer_id, aft, ConfigDagEdgeKind::AfterOptional);
-                }
-            }
-            for &con in &p.conflicts_with {
-                if con != 0 {
-                    let _ = resolver.add_edge(p.layer_id, con, ConfigDagEdgeKind::ConflictsWith);
+            for (ids, kind) in [
+                (&p.depends_on, ConfigDagEdgeKind::DependsOn),
+                (&p.after_optional, ConfigDagEdgeKind::AfterOptional),
+                (&p.conflicts_with, ConfigDagEdgeKind::ConflictsWith),
+            ] {
+                for &target in ids {
+                    if target != 0 {
+                        let _ = resolver.add_edge(p.layer_id, target, kind);
+                    }
                 }
             }
             ci += 1;
@@ -396,6 +384,13 @@ fn write_kv_prefix(dst: &mut [u8], mut pos: usize, key: &str, hash: bool) -> usi
     copy_ascii_at(dst, pos, if hash { "=#" } else { "=" })
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
+fn write_kv_str_line(dst: &mut [u8], mut pos: usize, key: &str, val: &str) -> usize {
+    pos = write_kv_prefix(dst, pos, key, false);
+    pos = copy_ascii_at(dst, pos, val);
+    copy_ascii_at(dst, pos, "\n")
+}
+
 /// Serialize a single [`CursorConfigPatch`] (only fields set in `field_mask`, all 14 fields supported)
 /// so persisting `UserConfig` never leaks merged `ThemePack`/`SiteOverlay`/`PolicyLock` values.
 #[inline(never)]
@@ -407,56 +402,48 @@ pub fn encode_cursor_patch_text(p: &CursorConfigPatch, dst: &mut [u8]) -> usize 
     }
     let mut pos = 0usize;
     if (m & CUR_FLD_SHAPE) != 0 {
-        pos = write_kv_prefix(dst, pos, "shape", false);
-        pos = copy_ascii_at(dst, pos, cursor_shape_label(p.shape));
-        pos = copy_ascii_at(dst, pos, "\n");
+        pos = write_kv_str_line(
+            dst,
+            pos,
+            nth_pipe_str(CUR_KV_KEYS, 12),
+            cursor_shape_label(p.shape),
+        );
     }
     if (m & CUR_FLD_COMPONENTS) != 0 {
-        pos = write_kv_prefix(dst, pos, "components", false);
+        pos = write_kv_prefix(dst, pos, nth_pipe_str(CUR_KV_KEYS, 13), false);
         pos = write_cursor_components(p.component_mask, dst, pos);
         pos = copy_ascii_at(dst, pos, "\n");
     }
-    for i in 0u8..4 {
-        let (bit, key, c) = match i {
-            0 => (CUR_FLD_FILL, "fill", p.fill_bgrx),
-            1 => (CUR_FLD_OUTLINE, "outline", p.outline_bgrx),
-            2 => (CUR_FLD_SHADOW, "shadow", p.shadow_bgrx),
-            _ => (CUR_FLD_ACCENT, "accent", p.accent_bgrx),
-        };
-        if (m & bit) != 0 {
-            pos = write_kv_prefix(dst, pos, key, true);
-            pos = write_rgb24_hex(dst, pos, bgrx_to_rgb24(c));
-            pos = copy_ascii_at(dst, pos, "\n");
-        }
-    }
-    for i in 0u8..7 {
-        let (bit, key, v) = match i {
-            0 => (CUR_FLD_SIZE_PCT, "size_pct", u64::from(p.size_pct)),
-            1 => (
-                CUR_FLD_SHADOW_ALPHA,
-                "shadow_alpha",
-                u64::from(p.shadow_alpha),
-            ),
-            2 => (CUR_FLD_OPACITY, "opacity", u64::from(p.opacity)),
-            3 => (CUR_FLD_HOTSPOT_X, "hotspot_x", u64::from(p.hotspot_x_16)),
-            4 => (CUR_FLD_HOTSPOT_Y, "hotspot_y", u64::from(p.hotspot_y_16)),
-            5 => (
-                CUR_FLD_IDLE_HIDE_MS,
-                "idle_hide_ms",
-                u64::from(p.idle_hide_ms),
-            ),
-            _ => (CUR_FLD_WAKE_PX, "wake_px", u64::from(p.wake_threshold_px)),
-        };
-        if (m & bit) != 0 {
-            pos = write_kv_prefix(dst, pos, key, false);
-            pos = write_u64_dec(dst, pos, v);
+    // Indices 0..11 of `CUR_KV_KEYS`: 4 colors + 7 unsigned decimal fields.
+    const BITS: [u8; 11] = [3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12];
+    let vals = [
+        u64::from(p.fill_bgrx),
+        u64::from(p.outline_bgrx),
+        u64::from(p.shadow_bgrx),
+        u64::from(p.accent_bgrx),
+        u64::from(p.size_pct),
+        u64::from(p.shadow_alpha),
+        u64::from(p.opacity),
+        u64::from(p.hotspot_x_16),
+        u64::from(p.hotspot_y_16),
+        u64::from(p.idle_hide_ms),
+        u64::from(p.wake_threshold_px),
+    ];
+    for (i, &b) in BITS.iter().enumerate() {
+        if (m & (1u32 << b)) != 0 {
+            let is_col = i < 4;
+            pos = write_kv_prefix(dst, pos, nth_pipe_str(CUR_KV_KEYS, i), is_col);
+            pos = if is_col {
+                write_rgb24_hex(dst, pos, bgrx_to_rgb24(vals[i] as u32))
+            } else {
+                write_u64_dec(dst, pos, vals[i])
+            };
             pos = copy_ascii_at(dst, pos, "\n");
         }
     }
     if (m & CUR_FLD_HIGH_CONTRAST) != 0 {
-        pos = write_kv_prefix(dst, pos, "high_contrast", false);
-        pos = copy_ascii_at(dst, pos, if p.high_contrast { "true" } else { "false" });
-        pos = copy_ascii_at(dst, pos, "\n");
+        let b = if p.high_contrast { "true" } else { "false" };
+        pos = write_kv_str_line(dst, pos, nth_pipe_str(CUR_KV_KEYS, 11), b);
     }
     pos
 }

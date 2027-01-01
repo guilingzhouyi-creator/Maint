@@ -1,6 +1,6 @@
 # 字节、名称与文本的分层契约
 
-先回答两个问题。**哪一串字节决定对象身份？接收方凭什么继续使用它？** 文件名、操作名和界面文案即使显示相同，比较、授权、截断和回收规则也可能不同。新增字段先定语义，再选表示。当前实现按 `1f38bbe5` 核对，`os` 子树与 `218c6afc` 相同。相对链接指向本地检出，跨版本按符号核对。下文的准入要求和候选表示不改变现有 ABI。
+先回答两个问题。**哪一串字节决定对象身份？接收方凭什么继续使用它？** 文件名、操作名和界面文案即使显示相同，比较、授权、截断和回收规则也可能不同。新增字段先定语义，再选表示。系统原生文本默认严格 UTF-8。参见[本机表示、传输与持久化](NATIVE_DATA_PLANE.md)。历史字段取样 `1f38bbe5` 与 `218c6afc` 同树，区域引用与目录更新至 `9e5e973f`。相对链接指向本地检出，跨版本按符号核对。下文的准入要求和候选表示不改变现有 ABI。
 
 ## 1. 先填字段契约
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | 二进制负载 | 字节切片与显式长度 | 允许内部零字节，除非字段明确采用终止符。拒绝用替换字符转码后回写。只在 C 边界有界寻找终止符并验证尾部策略 |
 | 服务 URI | [CanonicalUri](../crates/kernel/os-abi/src/codec/uri.rs) 和[容量](../crates/kernel/os-abi/src/constants/kernel.rs) | `from_raw` 要求 ASCII，去两端 ASCII 空白后限 256 B，scheme 32 B、authority 64 B。只折叠 scheme 大小写，合并路径分隔符，拒绝点段。规范输入走 `from_canonical_bytes`。验证往返和幂等，不给适配器附加第二次解码 |
-| 目录对象名 | [StorageDirEntry](../crates/kernel/os-abi/src/storage/storage_fs_abi.rs) 和 [validate_entry_name](../crates/ring1/os-svc-storage/src/catalog/tree.rs) | 单组件 UTF-8，1–43 B，拒绝点与双点、正反斜杠、冒号、C0 与 DEL。根名由目录内部产生。兄弟查重按字节，禁止把原名拼进仅接受 ASCII 的 URI。持久化有[已复现缺口](CATALOG_NAME_RECOVERY.md) |
+| 目录对象名 | [StorageDirEntry](../crates/kernel/os-abi/src/storage/storage_fs_abi.rs) 和 [validate_entry_name](../crates/ring1/os-svc-storage/src/catalog/tree.rs) | 单组件 UTF-8，1–43 B，[严格校验](../crates/kernel/os-abi/src/codec/path_name.rs)拒绝点与双点、正反斜杠、冒号、C0、DEL、C1、ALM 以及明确列出的双向控制符。根名由目录内部产生。兄弟查重按字节，禁止把原名拼进仅接受 ASCII 的 URI。[GCJ2 无损重放与旧格式拒绝](CATALOG_NAME_RECOVERY.md)须持续回归 |
 | 操作名、参数名 | [声明](../crates/kernel/os-abi/src/idl/types.rs)、[注册方](../crates/ring1/os-svc-bus/src/idl_registry.rs)、[目录视图](../crates/kernel/os-abi/src/idl/catalog_view.rs) | 注册时验证原始声明与全名唯一性。按调用者范围发现，提交时再验主体、操作、契约版本、目录代和授权。换代重查，禁止把显示标题、桶号或旧槽位当永久操作号 |
 | 诊断与本地化 | [错误名和提示](../crates/kernel/os-abi/src/codec/error.rs)、[消息表](../crates/kernel/os-abi/src/codec/locale_messages.rs)、[语言包](../crates/kernel/os-abi/src/codec/locale_abi.rs) | 错误码和类型化参数保持稳定。语言包先验边界、顺序、完整性、UTF-8 和受限控制符，再发布。缺词回到内置文本，未知码保留数值。模板按版本读取，不把外部文案当格式串、终端指令或 Agent 指令 |
 | 编辑与排版 | [表格单元](../crates/kernel/os-abi/src/idl/table.rs)、[终端投影](CONSOLE_PROJECTION.md) | `IdlCell::display_width` 对有效文本计标量。终端列宽另按宽度策略和制表位计算。图形排版由塑形结果决定。选区与光标必须关联同一版布局 |
@@ -21,18 +21,18 @@
 
 1. **Ring0 与架构端口**只处理传输所需的地址、长度、能力和映射。先限制单消息、单主体与在途总量，验证读权限及页范围。检查 `offset ≤ size` 后验证 `len ≤ size − offset`，再做受检窄化。零长不豁免区域和代次校验。复制失败不发布部分字段。
 2. **Ring1 接收方**先取得不可变快照。短字段有界复制，长字段只有在发布协议能冻结所有写别名并固定寿命时才借用。固定物理页不能防止内容变化。先在同一快照上验证结构与编码，再解析、查找、授权。准备提交时复核权限和对象代，不重读客户端可改的名称。
-3. **跨域描述**优先复用[现有传输](PRODUCTION_API_CONTRACTS.md)。若要引入区域、代次、偏移、字节数四个字段，先证明已有描述无法表达。区域标识解析到接收方持有的受限租约。明确端序、位宽、对齐、保留位与版本。四个 u32 只能说明字段共 16 B，不能代表授权、兼容或原子发布。禁止传 Rust 引用、裸指针或宿主对象布局。
+3. **跨域描述**优先复用[现有传输](PRODUCTION_API_CONTRACTS.md)。[TextRef](../crates/kernel/os-abi/src/codec/text_ref.rs) 已定义区域、代次、偏移、字节数。迁移前逐调用方核实授权与映射稳定性。区域标识解析到接收方持有的受限租约。明确端序、位宽、对齐、保留位与版本。四个 u32 只能说明字段共 16 B，不能代表授权、兼容或原子发布。禁止传 Rust 引用、裸指针或宿主对象布局。
 4. **撤销与重试**先停发新借用，未提交请求取消，已提交请求按效果键对账。待所有读者、异步操作与设备访问退出后，清除敏感页和填充，再增加代次并复用。代次耗尽停用槽位。回包丢失时不靠同名重查推断原操作结果。
 5. **SDK、终端和 Agent**共用字段约束。发现时绑定完整名称和当前契约，执行时发送受检参数。字符转义或转码后重新计字节。枚举分页必须能容纳一条完整记录，否则显式报容量不足，禁止半个名称进入补全或执行。详见[交付计划](DELIVERY_PLAN.md)。
 
 ## 3. 共享算法，分开处理失败
 
-[UTF-8 原语](../crates/kernel/os-abi/src/codec/utf8.rs)已有 8 字节 SWAR ASCII 与 NUL 扫描、边界回退和固定缓冲读写。`str_from_fixed` 先取声明长度与容量的较小值，非法 UTF-8 返回空串。`copy_utf8_at` 可以只写能容纳的前缀。它们适合已验证对象或允许截短的显示路径。外部身份字段先核原始长度，再以 `core::str::from_utf8` 验完整数据，不能从回退结果反推输入有效。`floor_char_boundary` 对合法 UTF-8 最多回退三个续字节，不负责验证任意字节流。
+[UTF-8 原语](../crates/kernel/os-abi/src/codec/utf8.rs)已有 8 字节 SWAR ASCII 与 NUL 扫描、边界回退和固定缓冲读写。`str_from_fixed` 先取声明长度与容量的较小值，非法 UTF-8 返回空串。`copy_utf8_at` 可以只写能容纳的前缀。它们适合已验证对象或允许截短的显示路径。身份字段优先用 `try_str_from_fixed`，超容量返回 `InvalidLength`，非法编码返回 `InvalidField`。写入 `try_copy_fixed_utf8` 要求完整文本可装入且容量不超过 255 B，剩余字节清零。不得从展示回退结果反推输入有效。`floor_char_boundary` 对合法 UTF-8 最多回退三个续字节，不负责验证任意字节流。
 
 **分块输入**　只为可能完成的末尾标量保留至多三字节。接续时先判类别和总长度，最终块残缺即报错。身份字段在完整校验前不落索引。终端容错展示保留原始偏移，控制序列解析另设长度与状态上限。切到合法标量边界仍可能拆开字素簇。
 
 **长度与交互**　`A中😀` 为 8 个 UTF-8 字节、4 个 UTF-16 代码单元和 3 个标量。`e` 加 U+0301 是两个标量，通常为一个扩展字素簇。编辑按字素边界，双向文本保留逻辑索引与视觉位置的映射。字体替换、比例和语言变更后重建映射。可信审批并列显示稳定对象信息与安全转义的名称，省略部分不得隐藏关键差异。
 
-**索引**　[NameBucketIndex128](../crates/kernel/os-abi/src/codec/name_index.rs) 只有 128 个桶，零初始化后必须按所有者协议清表，空槽标记为 255。插入不返回满表错误。调用方应证明容量上界，发布前逐项回查，失败废弃候选。注册方用前八字节、目录视图用前四字节预筛，最后都比较完整字节。测试同桶、同前缀、满表、注销重建和旧代查询。高冲突下计最坏探测次数，不能用平均查找时间替代工作上界。
+**索引**　[NameBucketIndex128](../crates/kernel/os-abi/src/codec/name_index.rs) 只有 128 个桶，零初始化后必须按所有者协议清表，空槽标记为 255。`try_insert` 对空名或槽号 ≥255 返回 `InvalidField`，无法放入时返回 `QuotaExceeded`。包装方法 `insert` 不传播这些错误。新发布链路应调用可失败版本并在失败时废弃候选。已证明不会溢出的调用者也要逐项回查。注册方用前八字节、目录视图用前四字节预筛，最后都比较完整字节。测试同桶、同前缀、满表、注销重建和旧代查询。高冲突下计最坏探测次数，不能用平均查找时间替代工作上界。
 
 存储表示、传统内核取舍与验收矩阵见[字符串池与选型](STRING_STORAGE.md)。

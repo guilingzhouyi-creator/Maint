@@ -99,11 +99,13 @@ impl Ring1PortalView {
         self.with_regions(|r| r.fast_status.read_consistent())
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn read_clock_snapshot(&mut self) -> AuthoritativeClockSnapshot {
         self.with_regions(|r| r.clock_state.read_consistent())
             .unwrap_or_else(AuthoritativeClockSnapshot::fallback)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn monotonic_us(&mut self) -> u64 {
         let now = crate::syscall::user_monotonic_ticks();
         self.read_clock_snapshot().monotonic_us(now)
@@ -220,11 +222,13 @@ impl Ring2PortalView {
         self.with_regions(|r| r.fast_status.read_consistent())
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn read_clock_snapshot(&mut self) -> AuthoritativeClockSnapshot {
         self.with_regions(|r| r.clock_state.read_consistent())
             .unwrap_or_else(AuthoritativeClockSnapshot::fallback)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn monotonic_us(&mut self) -> u64 {
         let now = crate::syscall::user_monotonic_ticks();
         self.read_clock_snapshot().monotonic_us(now)
@@ -304,11 +308,13 @@ impl DaemonPortalServerView {
         self.with_regions(|r| r.fast_status.read_consistent())
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn read_clock_snapshot(&mut self) -> AuthoritativeClockSnapshot {
         self.with_regions(|r| r.clock_state.read_consistent())
             .unwrap_or_else(AuthoritativeClockSnapshot::fallback)
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn monotonic_us(&mut self) -> u64 {
         let now = crate::syscall::user_monotonic_ticks();
         self.read_clock_snapshot().monotonic_us(now)

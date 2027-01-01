@@ -12,6 +12,8 @@ mod clock_iso;
 pub mod diag_site;
 pub mod fast_status;
 pub mod firmware_abi;
+pub mod gos1;
+pub mod gos1_types;
 pub(crate) mod init_proc_abi;
 pub mod kernel_diag;
 pub mod mem_monitor;

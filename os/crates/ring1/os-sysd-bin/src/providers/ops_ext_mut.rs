@@ -286,6 +286,7 @@ impl ExtendedMutHandler<'_> {
         Ok(msg_out("settings reset", !preview))
     }
 
+    #[inline(never)]
     fn handle_drv_toggle(
         &mut self,
         ctx: &HandlerContext<'_>,

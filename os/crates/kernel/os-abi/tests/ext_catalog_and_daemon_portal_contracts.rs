@@ -14,7 +14,7 @@ use os_abi::constants::{
 };
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED, DAEMON_STATE_ACTIVE,
-    DaemonCallFrame, DaemonReplyFrame, LOGD_OP_RECORD_TRACE_V2,
+    DaemonCallFrame, DaemonReplyFrame, LOGD_OP_RECORD_GOS1,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
@@ -186,7 +186,7 @@ fn daemon_service_portal_call_and_reply_roundtrip_and_tamper_checks() {
     call.service_kind = DAEMON_SERVICE_LOGD;
     call.req_seq = 42;
     call.write_gen = 2;
-    call.op_code = LOGD_OP_RECORD_TRACE_V2;
+    call.op_code = LOGD_OP_RECORD_GOS1;
     call.caller_domain = 3;
     call.payload_len = 64;
     call.args = [1, 2, 3, 4, 5, 6, 7, 8];
