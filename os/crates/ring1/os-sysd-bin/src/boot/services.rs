@@ -445,7 +445,7 @@ impl SourceFreshnessSlot {
         last_ok: false,
     };
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn record(&mut self, ok: bool) {
         self.attempted = true;
         self.last_ok = ok;
@@ -454,7 +454,7 @@ impl SourceFreshnessSlot {
         }
     }
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn resolve(
         self,
@@ -487,7 +487,7 @@ impl SourceFreshnessTracker {
         fw_snapshot: SourceFreshnessSlot::ZERO,
     };
 
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn effective_for_domain(
         self,

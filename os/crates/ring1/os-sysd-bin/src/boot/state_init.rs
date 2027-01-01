@@ -104,6 +104,8 @@ impl SysdRuntimeState {
         last_health_pulse_tick: 0,
         last_compd_presents_seen: 0,
         audit_critical_failures: 0,
+        logd_last_audit_ack_seq: 0,
+        logd_last_audit_flushed_seq: 0,
         mount_effect_fsm: os_svc_bus::EffectReceiptFsm::ZERO,
         storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
         storaged_req_seq: 0,

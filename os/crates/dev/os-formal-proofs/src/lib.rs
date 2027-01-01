@@ -45,6 +45,9 @@ pub mod kani_hsm_cursor_dag;
 #[cfg(kani)]
 pub mod kani_gos1_codec_and_seq_map;
 
+#[cfg(kani)]
+pub mod kani_upgrade_receipt_and_audit;
+
 /// Deterministic O(1) zero-loop CRC32C word-slice stub for structural Kani harnesses
 /// that already stub `os_abi::codec::crc32c_abi`; real Castagnoli CRC32C is verified
 /// by `os-abi` unit suites and golden vectors.

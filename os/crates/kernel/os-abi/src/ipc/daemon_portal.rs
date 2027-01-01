@@ -36,8 +36,19 @@ pub const LOGD_OP_RECORD_OP_DAG: u16 = 0x0102;
 pub const LOGD_OP_RECORD_DUAL_TIER: u16 = 0x0103;
 pub const LOGD_OP_ENCODE_VAULTS: u16 = 0x0104;
 pub const LOGD_OP_QUERY_DIGEST_AND_TAIL: u16 = 0x0105;
+/// Inform `LOGD.ELF` whether the durable audit persistence sink (`STORAGED.ELF`) is ready
+/// and advance the durably flushed audit watermark (`args[0] = ready_u64`, `args[1] = flushed_seq`).
+pub const LOGD_OP_SET_DURABILITY_STATE: u16 = 0x0106;
 /// `DaemonCallFrame::flags` bit marking an audit-critical governance record requiring durable ACK.
 pub const LOGD_FLAG_AUDIT_CRITICAL: u8 = 1 << 0;
+/// `DaemonCallFrame::flags` bit marking an emergency revocation/halt audit record that MUST remain
+/// unblocked even when durable persistence is temporarily unavailable (`TRACE_AND_RECOVERY.md §2`).
+pub const LOGD_FLAG_EMERGENCY_REVOKE: u8 = 1 << 1;
+/// `DaemonCallFrame::flags` capability bit authorizing log digest/tail READ (`QUERY_DIGEST_AND_TAIL`).
+pub const LOGD_FLAG_CAP_READ: u8 = 1 << 2;
+/// `DaemonCallFrame::flags` capability bit authorizing bulk vault EXPORT (`ENCODE_VAULTS`),
+/// strictly separated from READ authorization (`TRACE_AND_RECOVERY.md §2`).
+pub const LOGD_FLAG_CAP_EXPORT: u8 = 1 << 3;
 
 /// Typed `STORAGED.ELF` service opcodes (`service_kind == DAEMON_SERVICE_STORAGED`).
 pub const STORAGED_OP_ATTACH_RECOVER: u16 = 0x0201;
@@ -53,6 +64,12 @@ pub const STORAGED_OP_STAT_MEDIA: u16 = 0x020A;
 pub const STORAGED_OP_FORMAT_EXPLICIT: u16 = 0x020B;
 pub const STORAGED_OP_SNAPSHOT_CREATE: u16 = 0x020C;
 pub const STORAGED_OP_SNAPSHOT_READ: u16 = 0x020D;
+/// Durably upsert an idempotent 64 B `DurableEffectReceipt` into CoW `0x0001_0031` + flush.
+pub const STORAGED_OP_RECEIPT_UPSERT: u16 = 0x020E;
+/// Query or explicitly reconcile an `Unknown` persisted `DurableEffectReceipt` across reboots.
+pub const STORAGED_OP_RECEIPT_QUERY: u16 = 0x020F;
+/// Control & durably persist decoupled OS / Terminal A/B upgrade FSM (`0x0001_0030`).
+pub const STORAGED_OP_UPGRADE_CTL: u16 = 0x0210;
 /// `DaemonCallFrame::flags` bit requiring an active RW mount before any object/catalog mutation.
 pub const STORAGED_FLAG_REQUIRE_RW_MOUNT: u8 = 1 << 0;
 /// `DaemonCallFrame::flags` bit strictly scoping Ring 1 internal system metadata persistence.

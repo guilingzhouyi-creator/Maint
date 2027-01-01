@@ -158,6 +158,8 @@ pub struct SysdRuntimeState {
     pub last_health_pulse_tick: u64,
     pub last_compd_presents_seen: u64,
     pub audit_critical_failures: u32,
+    pub logd_last_audit_ack_seq: u32,
+    pub logd_last_audit_flushed_seq: u32,
     pub mount_effect_fsm: os_svc_bus::EffectReceiptFsm,
     pub storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
     pub storaged_req_seq: u32,
@@ -325,6 +327,8 @@ impl SysdRuntimeState {
             last_health_pulse_tick: 0,
             last_compd_presents_seen: 0,
             audit_critical_failures: 0,
+            logd_last_audit_ack_seq: 0,
+            logd_last_audit_flushed_seq: 0,
             mount_effect_fsm: os_svc_bus::EffectReceiptFsm::ZERO,
             storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_for(
                 os_svc_procmgr::CutoverServiceKind::Storaged,

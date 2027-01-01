@@ -203,16 +203,20 @@ impl SysdRuntimeState {
                 let _ = self
                     .hsm
                     .dispatch_proc(os_svc_procmgr::PROC_EV_DAEMON_EXITED, 0);
-                for fsm in [
-                    &mut self.logd_cutover,
-                    &mut self.storaged_cutover,
-                    &mut self.compd_cutover,
-                    &mut self.devmgrd_cutover,
-                    &mut self.fontd_cutover,
-                ] {
+                let mut storaged_faulted = false;
+                let mut svc_id = os_abi::daemon_portal::DAEMON_SERVICE_LOGD;
+                while svc_id <= os_abi::daemon_portal::DAEMON_SERVICE_FONTD {
+                    let fsm = self.daemon_ctrl_mut(svc_id).0;
                     if fsm.daemon_slot == slot && fsm.daemon_gen == gen_id {
                         let _ = fsm.record_fault();
+                        if svc_id == os_abi::daemon_portal::DAEMON_SERVICE_STORAGED {
+                            storaged_faulted = true;
+                        }
                     }
+                    svc_id += 1;
+                }
+                if storaged_faulted {
+                    self.sync_logd_durability_state(false, 0);
                 }
                 let _ = sys_proc_reap_slot(slot, gen_id);
                 self.hsm.daemon_fault_reaps = self.hsm.daemon_fault_reaps.saturating_add(1);

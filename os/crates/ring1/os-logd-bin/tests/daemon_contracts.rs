@@ -301,9 +301,34 @@ fn logd_portal_rpc_enforces_write_gen_freeze_and_gos1_tail_roundtrip() {
     assert_eq!(rep.status, 0);
     assert_eq!(rep.results[0], 1);
 
-    // 5. QUERY_DIGEST_AND_TAIL returns live 60-byte CRC32C-sealed GOS1 tail frames.
+    // 5. QUERY_DIGEST_AND_TAIL enforces explicit LOGD_FLAG_CAP_READ separation and returns GOS1 tail.
+    let q_no_cap = DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_LOGD,
+        req_seq: 69,
+        write_gen: 2,
+        op_code: LOGD_OP_QUERY_DIGEST_AND_TAIL,
+        args: [8, 0, 0, 0, 0, 0, 0, 0],
+        ..DaemonCallFrame::empty()
+    }
+    .seal();
+    assert_eq!(
+        svc.handle_portal_call(&q_no_cap, &mut payload, 28).status,
+        KernelErrorCode::PermissionDenied.as_u16()
+    );
+    let q_export_only = DaemonCallFrame {
+        flags: os_abi::LOGD_FLAG_CAP_EXPORT,
+        req_seq: 70,
+        ..q_no_cap
+    }
+    .seal();
+    assert_eq!(
+        svc.handle_portal_call(&q_export_only, &mut payload, 28)
+            .status,
+        KernelErrorCode::PermissionDenied.as_u16()
+    );
     let q_call = DaemonCallFrame {
         service_kind: DAEMON_SERVICE_LOGD,
+        flags: os_abi::LOGD_FLAG_CAP_READ,
         req_seq: 7,
         write_gen: 2,
         op_code: LOGD_OP_QUERY_DIGEST_AND_TAIL,
@@ -353,8 +378,25 @@ fn logd_portal_rpc_enforces_write_gen_freeze_and_gos1_tail_roundtrip() {
     assert_eq!(rep_blocked.status, KernelErrorCode::Suspended.as_u16());
 
     for vault_id in [DIAG_LOG_VAULT_OBJ_ID, DIAG_DAG_VAULT_OBJ_ID] {
+        // Read-only caller MUST be denied export privilege (Read vs Export split).
+        let vcall_ro = DaemonCallFrame {
+            service_kind: DAEMON_SERVICE_LOGD,
+            flags: os_abi::LOGD_FLAG_CAP_READ,
+            req_seq: 90,
+            write_gen: 2,
+            op_code: LOGD_OP_ENCODE_VAULTS,
+            args: [vault_id, 8, 0, 0, 0, 0, 0, 0],
+            ..DaemonCallFrame::empty()
+        }
+        .seal();
+        assert_eq!(
+            svc.handle_portal_call(&vcall_ro, &mut payload, 32).status,
+            KernelErrorCode::PermissionDenied.as_u16()
+        );
+
         let vcall = DaemonCallFrame {
             service_kind: DAEMON_SERVICE_LOGD,
+            flags: os_abi::LOGD_FLAG_CAP_EXPORT,
             req_seq: 9,
             write_gen: 2,
             op_code: LOGD_OP_ENCODE_VAULTS,
@@ -370,7 +412,9 @@ fn logd_portal_rpc_enforces_write_gen_freeze_and_gos1_tail_roundtrip() {
 
 #[test]
 fn logd_audit_critical_flag_tracks_monotonic_ack_and_fails_closed_when_frozen() {
-    use os_abi::daemon_portal::LOGD_FLAG_AUDIT_CRITICAL;
+    use os_abi::daemon_portal::{
+        LOGD_FLAG_AUDIT_CRITICAL, LOGD_FLAG_EMERGENCY_REVOKE, LOGD_OP_SET_DURABILITY_STATE,
+    };
 
     let mut svc = Box::new(LogDaemonService::ZERO);
     let mut payload = [0u8; 4096];
@@ -404,9 +448,86 @@ fn logd_audit_critical_flag_tracks_monotonic_ack_and_fails_closed_when_frozen() 
         ..DaemonCallFrame::empty()
     }
     .seal();
+    // Before durable sink is ready, normal protected audit-critical action MUST fail closed!
+    let r_unavail = svc.handle_portal_call(&crit, &mut payload, 10);
+    assert_eq!(r_unavail.status, KernelErrorCode::Suspended.as_u16());
+    assert_eq!(svc.audit.audit_denied_unavailable, 1);
+
+    // Invalid GOS1 payload (ev.seq == 0) with EMERGENCY_REVOKE MUST NOT bump emergency_revoke_accepted!
+    let bad_emerg_gos1 = DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_LOGD,
+        flags: LOGD_FLAG_AUDIT_CRITICAL | LOGD_FLAG_EMERGENCY_REVOKE,
+        req_seq: 19,
+        write_gen: 2,
+        op_code: LOGD_OP_RECORD_GOS1,
+        args: [
+            u64::from(TelemetryOriginId::SysGovernance as u8)
+                | (u64::from(GOS1_PLANE_EXEC) << 8)
+                | (1u64 << 16)
+                | (1u64 << 32),
+            10,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        ..DaemonCallFrame::empty()
+    }
+    .seal();
+    assert_eq!(
+        svc.handle_portal_call(&bad_emerg_gos1, &mut payload, 10)
+            .status,
+        KernelErrorCode::InvalidField.as_u16()
+    );
+    assert_eq!(svc.audit.emergency_revoke_accepted, 0);
+
+    // Truncated > u32::MAX flushed watermark MUST fail closed with InvalidField.
+    let bad_dur = DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_LOGD,
+        req_seq: 18,
+        write_gen: 2,
+        op_code: LOGD_OP_SET_DURABILITY_STATE,
+        args: [1, u64::from(u32::MAX) + 1, 0, 0, 0, 0, 0, 0],
+        ..DaemonCallFrame::empty()
+    }
+    .seal();
+    assert_eq!(
+        svc.handle_portal_call(&bad_dur, &mut payload, 10).status,
+        KernelErrorCode::InvalidField.as_u16()
+    );
+
+    // Emergency revocation / halt MUST remain unblocked even when durable sink is unavailable!
+    let emerg = DaemonCallFrame {
+        flags: LOGD_FLAG_AUDIT_CRITICAL | LOGD_FLAG_EMERGENCY_REVOKE,
+        req_seq: 20,
+        ..crit
+    }
+    .seal();
+    let r_emerg = svc.handle_portal_call(&emerg, &mut payload, 10);
+    assert_eq!(r_emerg.status, 0);
+    assert_eq!(r_emerg.results[1], 1);
+    assert_eq!(svc.audit.emergency_revoke_accepted, 1);
+
+    // Mark durable sink ready and flush prior watermark -> normal audit-critical ACKs proceed.
+    let dur_on = DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_LOGD,
+        req_seq: 21,
+        write_gen: 2,
+        op_code: LOGD_OP_SET_DURABILITY_STATE,
+        args: [1, 1, 0, 0, 0, 0, 0, 0],
+        ..DaemonCallFrame::empty()
+    }
+    .seal();
+    let rd = svc.handle_portal_call(&dur_on, &mut payload, 10);
+    assert_eq!(rd.status, 0);
+    assert_eq!(rd.results[0], 1);
+    assert_eq!(rd.results[2], 0);
+
     let r1 = svc.handle_portal_call(&crit, &mut payload, 11);
     assert_eq!(r1.status, 0);
-    assert_eq!(r1.results[1], 1);
+    assert_eq!(r1.results[1], 2);
 
     let r2 = svc.handle_portal_call(
         &DaemonCallFrame { req_seq: 3, ..crit }.seal(),
@@ -414,23 +535,90 @@ fn logd_audit_critical_flag_tracks_monotonic_ack_and_fails_closed_when_frozen() 
         12,
     );
     assert_eq!(r2.status, 0);
-    assert_eq!(r2.results[1], 2);
+    assert_eq!(r2.results[1], 3);
+
+    // Saturate unflushed audit queue (`LOGD_MAX_UNFLUSHED_AUDIT = 16`): 17th normal record fails closed,
+    // while emergency revocation STILL succeeds, and flushing watermark unblocks normal records!
+    for seq in 4..18u32 {
+        let r = svc.handle_portal_call(
+            &DaemonCallFrame {
+                req_seq: seq,
+                ..crit
+            }
+            .seal(),
+            &mut payload,
+            u64::from(seq) + 10,
+        );
+        assert_eq!(r.status, 0);
+    }
+    assert_eq!(svc.audit.audit_pending_flush, 16);
+    let r_full = svc.handle_portal_call(
+        &DaemonCallFrame {
+            req_seq: 40,
+            ..crit
+        }
+        .seal(),
+        &mut payload,
+        50,
+    );
+    assert_eq!(r_full.status, KernelErrorCode::Suspended.as_u16());
+    let r_emerg_bp = svc.handle_portal_call(
+        &DaemonCallFrame {
+            flags: LOGD_FLAG_AUDIT_CRITICAL | LOGD_FLAG_EMERGENCY_REVOKE,
+            req_seq: 41,
+            ..crit
+        }
+        .seal(),
+        &mut payload,
+        51,
+    );
+    assert_eq!(r_emerg_bp.status, 0);
+
+    // Advance flushed watermark to current audit_ack_seq -> unblocks normal audit-critical records.
+    let ack_now = svc.audit.audit_ack_seq;
+    let flush_ack = DaemonCallFrame {
+        service_kind: DAEMON_SERVICE_LOGD,
+        req_seq: 42,
+        write_gen: 2,
+        op_code: LOGD_OP_SET_DURABILITY_STATE,
+        args: [1, u64::from(ack_now), 0, 0, 0, 0, 0, 0],
+        ..DaemonCallFrame::empty()
+    }
+    .seal();
+    let rf = svc.handle_portal_call(&flush_ack, &mut payload, 52);
+    assert_eq!(rf.status, 0);
+    assert_eq!(rf.results[2], 0);
+    let r_after = svc.handle_portal_call(
+        &DaemonCallFrame {
+            req_seq: 43,
+            ..crit
+        }
+        .seal(),
+        &mut payload,
+        53,
+    );
+    assert_eq!(r_after.status, 0);
+    let expected_ack = svc.audit.audit_ack_seq;
 
     // Once frozen, audit-critical records MUST fail closed with Suspended.
     let frz = DaemonCallFrame {
         service_kind: DAEMON_SERVICE_LOGD,
-        req_seq: 4,
+        req_seq: 44,
         write_gen: 2,
         op_code: DAEMON_OP_FREEZE_AND_DRAIN,
         ..DaemonCallFrame::empty()
     }
     .seal();
-    assert_eq!(svc.handle_portal_call(&frz, &mut payload, 13).status, 0);
+    assert_eq!(svc.handle_portal_call(&frz, &mut payload, 54).status, 0);
     let r3 = svc.handle_portal_call(
-        &DaemonCallFrame { req_seq: 5, ..crit }.seal(),
+        &DaemonCallFrame {
+            req_seq: 45,
+            ..crit
+        }
+        .seal(),
         &mut payload,
-        14,
+        55,
     );
     assert_eq!(r3.status, KernelErrorCode::Suspended.as_u16());
-    assert_eq!(svc.audit_ack_seq, 2);
+    assert_eq!(svc.audit.audit_ack_seq, expected_ack);
 }

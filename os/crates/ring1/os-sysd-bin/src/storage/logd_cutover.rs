@@ -8,7 +8,8 @@ use os_abi::constants::DOMAIN_GOV;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DAEMON_SERVICE_DEVMGRD,
     DAEMON_SERVICE_FONTD, DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED, LOGD_FLAG_AUDIT_CRITICAL,
-    LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_GOS1,
+    LOGD_FLAG_CAP_READ, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER,
+    LOGD_OP_RECORD_GOS1, LOGD_OP_SET_DURABILITY_STATE,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
@@ -38,7 +39,7 @@ pub(crate) fn reap_daemon_slot(slot: u16, dgen: u32) {
 impl SysdRuntimeState {
     #[cold]
     #[inline(never)]
-    fn daemon_ctrl_mut(
+    pub(crate) fn daemon_ctrl_mut(
         &mut self,
         svc: u8,
     ) -> (&mut SingleWriterCutoverFsm, &mut u32, &mut [u32; 4]) {
@@ -164,11 +165,16 @@ impl SysdRuntimeState {
                 });
             }
         }
+        let mut storaged_faulted = false;
         if res.is_ok() {
             *digest_out = digest;
         } else if res.err() == Some(u16::MAX) && fsm.old_writer_revoked {
             let _ = fsm.record_fault();
             reap_daemon_slot(slot, dgen);
+            storaged_faulted = svc == DAEMON_SERVICE_STORAGED;
+        }
+        if storaged_faulted {
+            self.sync_logd_durability_state(false, 0);
         }
         res
     }
@@ -381,13 +387,17 @@ impl SysdRuntimeState {
                     return None;
                 }
                 let qr = self
-                    .rpc_daemon_simple(
+                    .rpc_daemon_flags(
                         DAEMON_SERVICE_LOGD,
                         LOGD_OP_QUERY_DIGEST_AND_TAIL,
+                        LOGD_FLAG_CAP_READ,
                         new_gen,
                         &[4],
+                        &[],
+                        None,
                     )
                     .ok()
+                    .map(|(r, _)| r)
                     .filter(|r| r[1] >= 1 && r[3] >= 1)?;
                 self.finish_daemon_publish(DAEMON_SERVICE_LOGD, new_gen)
                     .map(|g| (g, qr[1] as u32, qr[3] as u32))
@@ -431,6 +441,21 @@ impl SysdRuntimeState {
         0
     }
 
+    /// Inform isolated `LOGD.ELF` of durable storage readiness and flushed ACK watermark.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sync_logd_durability_state(&mut self, ready: bool, flushed_seq: u32) {
+        if self.logd_cutover.is_active_new_writer() {
+            let g = self.logd_cutover.new_write_gen;
+            let _ = self.rpc_daemon_simple(
+                DAEMON_SERVICE_LOGD,
+                LOGD_OP_SET_DURABILITY_STATE,
+                g,
+                &[u64::from(ready), u64::from(flushed_seq)],
+            );
+        }
+    }
+
     /// Record an audit-critical event with fail-closed `LOGD` ACK semantics: once `LOGD` cutover
     /// revoked the legacy writer, a faulted/frozen `LOGD` (`ForwardRecovery`) MUST fail closed
     /// with `Err(Suspended)` instead of falling back to local co-located logs.
@@ -452,7 +477,7 @@ impl SysdRuntimeState {
             let g = self.logd_cutover.new_write_gen;
             let a0 =
                 u64::from(sev as u8) | (u64::from(subsystem) << 16) | (u64::from(err_code) << 32);
-            return self
+            let ack = self
                 .rpc_daemon_flags(
                     DAEMON_SERVICE_LOGD,
                     LOGD_OP_RECORD_DUAL_TIER,
@@ -464,7 +489,9 @@ impl SysdRuntimeState {
                 )
                 .ok()
                 .and_then(|(r, _)| (r[1] >= 1).then_some(r[1] as u32))
-                .ok_or(KernelErrorCode::Suspended);
+                .ok_or(KernelErrorCode::Suspended)?;
+            self.logd_last_audit_ack_seq = ack;
+            return Ok(ack);
         }
         if self.logd_cutover.old_writer_revoked {
             return Err(KernelErrorCode::Suspended);

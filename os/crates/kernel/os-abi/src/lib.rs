@@ -54,10 +54,11 @@ pub use ipc::{
 pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_image_catalog, boot_info, cap_obj, clock_abi,
-    diag_site, fast_status, firmware_abi, gos1, gos1_types, kernel_diag, mem_monitor, op_dag,
-    page_grant, proc_snapshot, proc_snapshot_ext, procmgr_abi, pt_xray, rescue_diag, rescue_port,
-    runtime_telemetry, service_identity, session_mux, sys_config, sys_log, syscall_abi,
-    system_settings, thread_abi, topology, trace_log,
+    diag_site, durable_receipt, fast_status, firmware_abi, gos1, gos1_types, kernel_diag,
+    mem_monitor, op_dag, page_grant, proc_snapshot, proc_snapshot_ext, procmgr_abi, pt_xray,
+    rescue_diag, rescue_port, runtime_telemetry, service_identity, session_mux, sys_config,
+    sys_log, syscall_abi, system_settings, thread_abi, topology, trace_log, upgrade_fsm,
+    version_upgrade,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -177,7 +178,10 @@ pub use console_shm::{
     SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
 };
 pub use constants::*;
-pub use crypto::{Sha256, ct_eq, domain_hash, hex_nibble, is_entropy_healthy, sha256};
+pub use crypto::{
+    Sha256, ct_eq, domain_hash, hex_nibble, hmac_sha256, hmac_sha256_domain, is_entropy_healthy,
+    sha256, verify_hmac_sha256_domain,
+};
 pub use daemon_portal::{
     ABI_DAEMON_PORTAL_MAGIC, COMPD_OP_QUERY_DAMAGE_STATS, DAEMON_OP_ACTIVATE_GEN,
     DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_PORTAL_PAGE_PERMS, DAEMON_SERVICE_COMPD,
@@ -187,10 +191,12 @@ pub use daemon_portal::{
     DEVMGRD_OP_RECORD_DRV_HEALTH, DEVMGRD_OP_SYNC_INVENTORY, DIAG_SELFCHECK_SENTINEL_OBJ_ID,
     DaemonCallFrame, DaemonReplyFrame, FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8,
     FONTD_OP_BAKE_ICON_A8, FONTD_OP_EXPORT_SHARED_ATLAS, FONTD_OP_QUERY_DIGEST,
+    LOGD_FLAG_AUDIT_CRITICAL, LOGD_FLAG_CAP_EXPORT, LOGD_FLAG_CAP_READ, LOGD_FLAG_EMERGENCY_REVOKE,
     LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER,
-    LOGD_OP_RECORD_GOS1, LOGD_OP_RECORD_OP_DAG, STORAGED_FLAG_SYS_JOURNAL_INTERNAL,
-    STORAGED_USER_OBJ_ID_MIN, decode_devmgr_entry_16, encode_devmgr_entry_16,
-    is_storaged_system_metadata_obj,
+    LOGD_OP_RECORD_GOS1, LOGD_OP_RECORD_OP_DAG, LOGD_OP_SET_DURABILITY_STATE,
+    STORAGED_FLAG_SYS_JOURNAL_INTERNAL, STORAGED_OP_RECEIPT_QUERY, STORAGED_OP_RECEIPT_UPSERT,
+    STORAGED_OP_UPGRADE_CTL, STORAGED_USER_OBJ_ID_MIN, decode_devmgr_entry_16,
+    encode_devmgr_entry_16, is_storaged_system_metadata_obj,
 };
 pub use device_abi::{
     BusEnumeratorPort, BusKind, DeviceAdmissionPort, DeviceDesc, DeviceLifecycleState,
@@ -225,6 +231,13 @@ pub use driver_loop::{
     DriverLoopState, DriverTickBudget, DriverTickReport, PollBudget,
 };
 pub use driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
+pub use durable_receipt::{
+    DURABLE_RECEIPT_BYTES, DURABLE_RECEIPT_MAGIC, DurableEffectReceipt, DurableEffectReceiptLedger,
+    EFFECT_STATE_APPLIED, EFFECT_STATE_CANCELLED, EFFECT_STATE_COMMITTING, EFFECT_STATE_FAILED,
+    EFFECT_STATE_READY, EFFECT_STATE_UNKNOWN, LOGD_MAX_UNFLUSHED_AUDIT, LogdAuditBoundary,
+    RECEIPT_FLAG_FLUSHED, RECEIPT_FLAG_PERSISTED, RECEIPT_FLAG_RECONCILED, RECEIPT_VAULT_MAGIC,
+    ReceiptUpsertOutcome,
+};
 pub use error::KernelErrorCode;
 pub use fast_ipc::{FastIpcCapCall, FastIpcReply};
 pub use fast_status::{
@@ -434,6 +447,10 @@ pub use units::{
     format_bytes_styled, format_duration_human, parse_byte_size, parse_duration_secs,
 };
 pub use upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
+pub use upgrade_fsm::{
+    AbSlotTrack, AbUpgradeFsm, BootCheckOutcome, UPGRADE_DEFAULT_BOOT_BUDGET,
+    UPGRADE_REVOKED_KEY_CAP, UPGRADE_VAULT_WIRE_BYTES, UpgradeKeyRing, UpgradeKeySlot,
+};
 pub use uri::{
     CanonicalUri, MAX_CANONICAL_URI_BYTES, bytes_eq, prefix_bytes_match, prefix_covers,
     rewrite_uri_for_binding, uri_matches_prefix,
@@ -443,4 +460,20 @@ pub use utf8::{
     copy_fixed_utf8, copy_utf8_at, floor_char_boundary, is_ascii_swar,
     is_forbidden_control_or_bidi_char, is_valid_utf8_bytes, sanitize_display_utf8, str_from_fixed,
     trim_nul_swar, try_copy_fixed_utf8, try_str_from_fixed,
+};
+pub use version_upgrade::{
+    AbTrackPhase, EFFECT_RECEIPT_VAULT_OBJ_ID, GATEOS_DEFAULT_TERMINAL_VERSION,
+    GATEOS_OS_MAX_TERMINAL_MAJOR, GATEOS_OS_MIN_TERMINAL_VERSION, GATEOS_OS_VERSION,
+    OS_CAP_AB_UPGRADE, OS_CAP_DAEMON_PORTAL, OS_CAP_DECOUPLED_TERMINAL, OS_CAP_DURABLE_RECEIPTS,
+    OS_CAP_GOS1_TELEMETRY, OS_CAP_SHADOW_SWAPCHAIN, OS_CAPS_ALL_M18, OS_VERSION_DESC_BYTES,
+    OS_VERSION_DESC_MAGIC, OsVersionDesc, PROTO_CAP_A11Y_TREE, PROTO_CAP_DECOUPLED_UPGRADE,
+    PROTO_CAP_SHARED_GLYPH_ATLAS, PROTO_CAP_STREAM_CHUNKS, PROTO_CAP_T2_APPROVAL_MODAL,
+    PROTO_CAP_ZERO_PTY_RPC, PROTO_CAPS_ALL_M18, SemVerPacked, SignedUpgradeManifest,
+    TERM_CAP_A11Y_TREE, TERM_CAP_DECOUPLED_UPGRADE, TERM_CAP_SHARED_GLYPH_ATLAS,
+    TERM_CAP_STREAM_CHUNKS, TERM_CAP_T2_APPROVAL_MODAL, TERM_CAP_ZERO_PTY, TERM_CAPS_ALL_M18,
+    TERMINAL_VERSION_DESC_BYTES, TERMINAL_VERSION_DESC_MAGIC, TerminalVersionDesc,
+    UPGRADE_HEALTH_BIT_DAEMONS, UPGRADE_HEALTH_BIT_KERNEL, UPGRADE_HEALTH_BIT_SELFCHECK,
+    UPGRADE_MANIFEST_BYTES, UPGRADE_MANIFEST_MAGIC, UPGRADE_REQUIRED_HEALTH_MASK,
+    UPGRADE_SIG_DOMAIN, UPGRADE_STATE_VAULT_OBJ_ID, UPGRADE_VAULT_MAGIC, UpgradeCtlSubOp,
+    UpgradeTargetKind, VersionCompatReason, VersionCompatVerdict, negotiate_os_terminal_compat,
 };

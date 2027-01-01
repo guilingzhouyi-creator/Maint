@@ -157,6 +157,9 @@ impl SysdRuntimeState {
                         &cfg_raw,
                     )
                     .is_ok();
+            if ok {
+                self.sync_logd_durability_state(true, 0);
+            }
             (TRACE_CODE_STORAGED_PERSIST_OK, ok)
         } else if media_state == DiskMediaState::Recovered as u8 {
             (TRACE_CODE_STORAGED_REBOOT_RECOVER_OK, true)

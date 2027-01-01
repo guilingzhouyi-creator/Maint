@@ -182,7 +182,8 @@ impl SysdRuntimeState {
                 | (u64::from(self.boot_dev_mode) << 56),
             u64::from(self.runtime_telem.pool_total_pages)
                 | (u64::from(hdr.session_entropy_lo) << 32),
-            0x0005_0500u64 | (0x0001_0000u64 << 32),
+            u64::from(os_abi::GATEOS_OS_VERSION.to_u32())
+                | (u64::from(os_abi::GATEOS_DEFAULT_TERMINAL_VERSION.to_u32()) << 32),
         ];
         let _ = self.emit_gos1_plane(
             Gos1Kind::BootEpoch,

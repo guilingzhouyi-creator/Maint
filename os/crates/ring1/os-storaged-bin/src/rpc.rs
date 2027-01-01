@@ -10,13 +10,20 @@ use os_abi::daemon_portal::{
     STORAGED_FLAG_SYS_JOURNAL_INTERNAL, STORAGED_OP_ATTACH_RECOVER, STORAGED_OP_CREATE_ENTRY,
     STORAGED_OP_FLUSH_SYNC, STORAGED_OP_FORMAT_EXPLICIT, STORAGED_OP_MOUNT_COMMIT,
     STORAGED_OP_MOUNT_PREVIEW, STORAGED_OP_PERSIST_JOURNAL, STORAGED_OP_QUERY_DIGEST,
-    STORAGED_OP_SNAPSHOT_CREATE, STORAGED_OP_SNAPSHOT_READ, STORAGED_OP_STAT_MEDIA,
-    STORAGED_OP_UNMOUNT, is_storaged_system_metadata_obj,
+    STORAGED_OP_RECEIPT_QUERY, STORAGED_OP_RECEIPT_UPSERT, STORAGED_OP_SNAPSHOT_CREATE,
+    STORAGED_OP_SNAPSHOT_READ, STORAGED_OP_STAT_MEDIA, STORAGED_OP_UNMOUNT,
+    STORAGED_OP_UPGRADE_CTL, is_storaged_system_metadata_obj,
 };
+use os_abi::durable_receipt::DurableEffectReceiptLedger;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::{MountAccessMode, MountLifetime};
 use os_abi::path_name::MountTargetPath;
 use os_abi::storage_fs_abi::StorageEntryKind;
+use os_abi::upgrade_fsm::UpgradeKeyRing;
+use os_abi::version_upgrade::{
+    EFFECT_RECEIPT_VAULT_OBJ_ID, GATEOS_DEFAULT_TERMINAL_VERSION, GATEOS_OS_VERSION,
+    UPGRADE_STATE_VAULT_OBJ_ID,
+};
 use os_svc_storage::CatalogRecoveryState;
 
 use crate::{DiskMediaState, STORAGED_CATALOG_JOURNAL_OBJ_ID, StorageDaemonService};
@@ -250,6 +257,10 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                         return Err(KernelErrorCode::PermissionDenied);
                     }
                     let obj_id = call.args[0];
+                    if obj_id == UPGRADE_STATE_VAULT_OBJ_ID || obj_id == EFFECT_RECEIPT_VAULT_OBJ_ID
+                    {
+                        return Err(KernelErrorCode::PermissionDenied);
+                    }
                     let is_sys = is_storaged_system_metadata_obj(obj_id);
                     if !is_sys && (call.flags & STORAGED_FLAG_SYS_JOURNAL_INTERNAL) != 0 {
                         return Err(KernelErrorCode::PermissionDenied);
@@ -341,8 +352,13 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     svc.catalog.init_zeroed();
                     svc.catalog.seed_default_hierarchy(now_tick);
                     svc.catalog_state = CatalogRecoveryState::FreshSeeded;
+                    svc.receipt_ledger = DurableEffectReceiptLedger::ZERO;
+                    svc.upgrade_fsm
+                        .init_defaults(GATEOS_OS_VERSION, GATEOS_DEFAULT_TERMINAL_VERSION);
+                    svc.upgrade_keys = UpgradeKeyRing::ZERO;
                     svc.blk_handle.media_state = DiskMediaState::Recovered;
                     svc.blk_handle.total_sectors = b.geometry().total_sectors;
+                    svc.blk_handle.read_only = b.geometry().read_only;
                     let new_gen = if svc.volumes.find_volume_by_id(vol_id).is_some() {
                         svc.volumes.bump_volume_after_format(vol_id)?
                     } else {
@@ -409,6 +425,15 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 }
             }
         }
+        STORAGED_OP_RECEIPT_UPSERT => {
+            crate::upgrade_receipt_rpc::handle_receipt_upsert(svc, call, payload, blk, &mut rep)
+        }
+        STORAGED_OP_RECEIPT_QUERY => {
+            crate::upgrade_receipt_rpc::handle_receipt_query(svc, call, payload, blk, &mut rep)
+        }
+        STORAGED_OP_UPGRADE_CTL => {
+            crate::upgrade_receipt_rpc::handle_upgrade_ctl(svc, call, payload, blk, &mut rep)
+        }
         // Read-only media stats or CRC32C-verified CoW object readback.
         STORAGED_OP_STAT_MEDIA => {
             if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
@@ -441,7 +466,8 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                     svc.blk_handle.total_sectors,
                     u64::from(svc.last_flush_err),
                     u64::from(svc.volumes.active_mount_count() as u32)
-                        | (u64::from(svc.catalog_state as u8) << 32),
+                        | (u64::from(svc.catalog_state as u8) << 32)
+                        | (u64::from(svc.blk_handle.read_only) << 40),
                 ];
                 Ok(())
             }

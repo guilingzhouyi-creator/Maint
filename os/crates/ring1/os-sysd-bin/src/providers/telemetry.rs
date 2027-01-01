@@ -57,7 +57,7 @@ pub(crate) fn next_pipe_key<'a>(keys: &'a str, cursor: &mut usize) -> Option<&'a
     os_abi::ascii_fmt::next_pipe_seg(keys, cursor)
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn nth_pipe_key(keys: &str, target_idx: usize) -> Option<&str> {
     os_abi::ascii_fmt::nth_pipe_str(keys, target_idx)
 }
@@ -134,7 +134,7 @@ pub(crate) fn push_kv_bytes_packed(t: &mut IdlResultTable, doms: u64, keys: &str
     push_kv_packed_slice(t, doms, keys, KvSlice::U64(vals, true));
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
 pub(crate) fn match_ascii_choice(val: &str, pipe_choices: &str) -> Option<usize> {
     os_abi::ascii_fmt::match_pipe_idx(pipe_choices, val, true)
 }

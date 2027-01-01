@@ -52,7 +52,8 @@ impl SysdRuntimeState {
             &mut self.sys_log,
             now_tick.saturating_sub(os_abi::constants::SYSLOG_NORMAL_TTL_TICKS),
         );
-        let want_diag = self.sys_log.stats().pending_flush_anomalies > 0;
+        let want_diag = self.sys_log.stats().pending_flush_anomalies > 0
+            || self.logd_last_audit_ack_seq > self.logd_last_audit_flushed_seq;
         let want_dag = self.op_dag_dirty && self.op_dag.total_recorded() > 0;
         if want_diag || want_dag {
             let (d_ok, g_ok) = self.flush_persisted_vaults_to_storaged(want_diag, want_dag);

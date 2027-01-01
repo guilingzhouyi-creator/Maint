@@ -91,6 +91,17 @@ impl SysdRuntimeState {
             u32::from(media_state),
             rejected_stale,
         );
+        if media_state == DiskMediaState::Recovered as u8
+            && self
+                .storaged_simple(STORAGED_OP_STAT_MEDIA, new_gen, &[0])
+                .is_ok_and(|st| {
+                    os_svc_storage::CatalogRecoveryState::from_u8((st[3] >> 32) as u8)
+                        .allows_mutation()
+                        && ((st[3] >> 40) & 1) == 0
+                })
+        {
+            self.sync_logd_durability_state(true, 0);
+        }
         #[cfg(feature = "dev-mode")]
         if allow_format_blank {
             self.run_storaged_mode9_selfcheck(pid, slot, dgen, new_gen, media_state);
@@ -323,7 +334,8 @@ impl SysdRuntimeState {
         }
     }
 
-    /// Flush sticky anomaly (`0x1002`) and OpDAG (`0x1003`) vaults strictly via `STORAGED.ELF`.
+    /// Flush sticky anomaly (`0x1002`) and OpDAG (`0x1003`) vaults strictly from single-writer
+    /// `LOGD.ELF` (`LOGD_FLAG_CAP_EXPORT`) into isolated `STORAGED.ELF` (zero duplicate local encoders).
     #[cold]
     #[inline(never)]
     pub(crate) fn flush_persisted_vaults_to_storaged(
@@ -331,36 +343,44 @@ impl SysdRuntimeState {
         want_diag: bool,
         want_dag: bool,
     ) -> (bool, bool) {
-        if !self.storaged_cutover.is_active_new_writer() {
+        if !self.storaged_cutover.is_active_new_writer()
+            || !self.logd_cutover.is_active_new_writer()
+        {
             return (false, false);
         }
+        let lg = self.logd_cutover.new_write_gen;
         let mut raw = [0u8; 1024];
         let mut out = [false; 2];
-        for (idx, (want, obj_id)) in [
-            (
-                want_diag,
-                os_abi::process::kernel_diag::DIAG_LOG_VAULT_OBJ_ID,
-            ),
-            (want_dag, os_abi::process::op_dag::DIAG_DAG_VAULT_OBJ_ID),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if !want {
-                continue;
+        let mut idx = 0usize;
+        while idx < 2 {
+            let want = if idx == 0 { want_diag } else { want_dag };
+            if want {
+                let obj_id = if idx == 0 {
+                    os_abi::process::kernel_diag::DIAG_LOG_VAULT_OBJ_ID
+                } else {
+                    os_abi::process::op_dag::DIAG_DAG_VAULT_OBJ_ID
+                };
+                let n = self
+                    .rpc_daemon_flags(
+                        os_abi::daemon_portal::DAEMON_SERVICE_LOGD,
+                        os_abi::daemon_portal::LOGD_OP_ENCODE_VAULTS,
+                        os_abi::daemon_portal::LOGD_FLAG_CAP_EXPORT,
+                        lg,
+                        &[obj_id, 16],
+                        &[],
+                        Some(&mut raw),
+                    )
+                    .map_or(0, |(_, written)| written);
+                out[idx] = n > 0
+                    && self
+                        .storaged_persist_object(obj_id, raw.get(..n).unwrap_or(&[]))
+                        .is_ok();
             }
-            let n = if idx == 0 {
-                os_abi::process::kernel_diag::encode_anomaly_vault(
-                    self.sys_log.anomalies(),
-                    &mut raw,
-                )
-            } else {
-                self.op_dag.encode_recent_vault(16, &mut raw)
-            };
-            out[idx] = n > 0
-                && self
-                    .storaged_persist_object(obj_id, raw.get(..n).unwrap_or(&[]))
-                    .is_ok();
+            idx += 1;
+        }
+        if out[0] && self.logd_last_audit_ack_seq > self.logd_last_audit_flushed_seq {
+            self.logd_last_audit_flushed_seq = self.logd_last_audit_ack_seq;
+            self.sync_logd_durability_state(true, self.logd_last_audit_flushed_seq);
         }
         (out[0], out[1])
     }
