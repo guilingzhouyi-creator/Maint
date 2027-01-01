@@ -88,6 +88,10 @@ pub struct InteractiveConsole<
     pub(crate) last_fast_status_seq: u32,
     pub(crate) last_fast_status: KernelFastStatusSnapshot,
     pub(crate) scroll_offset: usize,
+    pub(crate) last_committed_scroll_offset: usize,
+    pub(crate) unread_live_lines: u32,
+    pub(crate) wheel_hi_res_rem: i32,
+    pub scroll_canvas: crate::render::viewport_scroll::ScrollCanvasRing,
     pub(crate) last_scrollbar: ScrollbarMetrics,
     pub(crate) scrollbar_vis: ScrollbarVisibility,
     pub(crate) scrollbar_autohide_ticks: u64,
@@ -216,11 +220,24 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Process one [`KeyEvent`] inside unprivileged Ring 2 (zero supervisor authority).
     pub fn feed_key_event(&mut self, ev: KeyEvent, now_tick: u64) -> ConsoleLoopEvent {
         self.last_tick = now_tick;
-        if ev.action != KeyAction::Press as u8 {
+        let is_repeat = ev.action == KeyAction::Repeat as u8;
+        if ev.action != KeyAction::Press as u8 && !is_repeat {
+            return ConsoleLoopEvent::NoOp;
+        }
+        if os_abi::input_abi::is_pure_modifier_keycode(ev.keycode) {
             return ConsoleLoopEvent::NoOp;
         }
         if let Some(scroll_ev) = self.try_handle_scroll_key(ev, now_tick) {
             return scroll_ev;
+        }
+        if is_repeat
+            && !matches!(
+                ev.keycode,
+                KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN | KEY_BACKSPACE
+            )
+            && !(ev.utf8_scalar >= 0x20 && ev.utf8_scalar != 0x7F)
+        {
+            return ConsoleLoopEvent::NoOp;
         }
         if self.scroll_offset > 0 {
             let _ = self.snap_to_bottom();

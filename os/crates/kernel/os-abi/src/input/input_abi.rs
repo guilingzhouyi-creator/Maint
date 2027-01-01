@@ -340,6 +340,163 @@ pub const fn serial_byte_to_key_tuple(byte: u8) -> Option<(u16, u8, u8)> {
     None
 }
 
+/// Returns `true` for standalone modifier/lock keys that must NEVER trigger console `snap_to_bottom()`.
+#[inline]
+#[must_use]
+pub const fn is_pure_modifier_keycode(keycode: u16) -> bool {
+    matches!(
+        keycode,
+        crate::constants::KEY_LSHIFT
+            | crate::constants::KEY_RSHIFT
+            | crate::constants::KEY_LCTRL
+            | crate::constants::KEY_RCTRL
+            | crate::constants::KEY_LALT
+            | crate::constants::KEY_RALT
+            | crate::constants::KEY_LSUPER
+            | crate::constants::KEY_RSUPER
+            | crate::constants::KEY_CAPSLOCK
+    )
+}
+
+/// Zero-heap 8-byte bounded ANSI CSI decoder for COM1 UART scroll & navigation keys
+/// (`ESC [ 5 ~` PgUp, `ESC [ 6 ~` PgDn, `ESC [ A/B/C/D` arrows, `ESC [ H/F` Home/End,
+/// `ESC [ 1 ; 2 A/B` Shift+Up/Down, `ESC [ 1 ; 5 H/F` Ctrl+Home/End).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SerialCsiDecoder {
+    state: u8,
+    p0: u8,
+    p1: u8,
+    has_semi: u8,
+    esc_idle_polls: u8,
+    _pad: [u8; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<SerialCsiDecoder>() == 8);
+
+impl SerialCsiDecoder {
+    pub const ZERO: Self = Self {
+        state: 0,
+        p0: 0,
+        p1: 0,
+        has_semi: 0,
+        esc_idle_polls: 0,
+        _pad: [0; 3],
+    };
+
+    #[inline]
+    pub const fn reset(&mut self) {
+        self.state = 0;
+        self.p0 = 0;
+        self.p1 = 0;
+        self.has_semi = 0;
+        self.esc_idle_polls = 0;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_esc(&self) -> bool {
+        self.state == 1
+    }
+
+    /// Flush a lone `ESC` byte as `KEY_ESC` once no follow-up `[` arrives within 2 idle polls.
+    #[inline]
+    pub fn poll_timeout_esc(&mut self) -> Option<(u16, u8, u8)> {
+        if self.state == 1 {
+            self.esc_idle_polls = self.esc_idle_polls.saturating_add(1);
+            if self.esc_idle_polls >= 2 {
+                self.reset();
+                return Some((KEY_ESC, 0, 0));
+            }
+        }
+        None
+    }
+
+    /// Feed one COM1 serial byte; returns decoded `(keycode, modifiers, ascii)` when complete.
+    pub fn feed_byte(&mut self, byte: u8) -> Option<(u16, u8, u8)> {
+        use crate::constants::{
+            KEY_DELETE, KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_MOD_ALT, KEY_MOD_SHIFT,
+            KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_UP,
+        };
+        match self.state {
+            0 => {
+                if byte == 0x1B {
+                    self.state = 1;
+                    self.esc_idle_polls = 0;
+                    None
+                } else {
+                    serial_byte_to_key_tuple(byte)
+                }
+            }
+            1 => {
+                if byte == b'[' {
+                    self.state = 2;
+                    self.p0 = 0;
+                    self.p1 = 0;
+                    self.has_semi = 0;
+                    None
+                } else if byte == 0x1B {
+                    self.esc_idle_polls = 0;
+                    Some((KEY_ESC, 0, 0))
+                } else {
+                    self.reset();
+                    serial_byte_to_key_tuple(byte)
+                }
+            }
+            _ => {
+                if byte.is_ascii_digit() {
+                    let d = byte - b'0';
+                    if self.has_semi == 0 {
+                        self.p0 = self.p0.saturating_mul(10).saturating_add(d);
+                    } else {
+                        self.p1 = self.p1.saturating_mul(10).saturating_add(d);
+                    }
+                    return None;
+                }
+                if byte == b';' && self.has_semi == 0 {
+                    self.has_semi = 1;
+                    return None;
+                }
+                let (p0, p1) = (self.p0, self.p1);
+                self.reset();
+                let mods = if p1 >= 2 {
+                    let m = p1 - 1;
+                    let mut out = 0u8;
+                    if (m & 1) != 0 {
+                        out |= KEY_MOD_SHIFT;
+                    }
+                    if (m & 2) != 0 {
+                        out |= KEY_MOD_ALT;
+                    }
+                    if (m & 4) != 0 {
+                        out |= KEY_MOD_CTRL;
+                    }
+                    out
+                } else {
+                    0
+                };
+                match byte {
+                    b'A' => Some((KEY_UP, mods, 0)),
+                    b'B' => Some((KEY_DOWN, mods, 0)),
+                    b'C' => Some((KEY_RIGHT, mods, 0)),
+                    b'D' => Some((KEY_LEFT, mods, 0)),
+                    b'H' => Some((KEY_HOME, mods, 0)),
+                    b'F' => Some((KEY_END, mods, 0)),
+                    b'~' => match p0 {
+                        1 | 7 => Some((KEY_HOME, mods, 0)),
+                        3 => Some((KEY_DELETE, mods, 0)),
+                        4 | 8 => Some((KEY_END, mods, 0)),
+                        5 => Some((KEY_PGUP, mods, 0)),
+                        6 => Some((KEY_PGDN, mods, 0)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
 /// Canonical COM1 / UART serial byte to [`KeyEvent`] projection (SSOT across Ring 0 & Ring 2).
 #[inline]
 #[must_use]

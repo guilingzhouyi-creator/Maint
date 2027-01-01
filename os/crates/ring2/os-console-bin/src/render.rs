@@ -47,7 +47,7 @@ impl Ring2RenderSurface for ConsoleApp {
         if force_full {
             self.console.grid.mark_all_dirty();
         } else {
-            let _ = self.console.grid.prune_unchanged_dirty_rows();
+            let _ = self.console.prepare_frame_dirty_rows();
         }
         let (sb, sb_op) = self
             .console
@@ -153,6 +153,9 @@ impl Ring2RenderSurface for ConsoleApp {
             .stream_consumer
             .record_frame_commit(hb, now_tick, frame_seq);
         self.console.grid.clear_dirty();
+        self.console
+            .scroll_canvas
+            .mark_committed(self.console.grid.scroll_rows() as u16);
         self.console.mark_scrollbar_committed(self.frame_sb);
     }
 }

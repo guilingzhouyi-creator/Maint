@@ -177,6 +177,22 @@ impl DirtyRect {
             && (other.y as u32) <= self.bottom()
     }
 
+    #[inline(always)]
+    #[must_use]
+    pub const fn area_u32(self) -> u32 {
+        (self.width as u32) * (self.height as u32)
+    }
+
+    /// True iff `self` and `other` have non-empty interior overlap.
+    #[inline(always)]
+    #[must_use]
+    pub const fn overlaps_strict(self, other: Self) -> bool {
+        (self.x as u32) < other.right()
+            && (other.x as u32) < self.right()
+            && (self.y as u32) < other.bottom()
+            && (other.y as u32) < self.bottom()
+    }
+
     /// Minimum bounding rectangle covering both `self` and `other`.
     #[cfg_attr(not(target_os = "none"), inline)]
     #[cfg_attr(target_os = "none", inline(never))]
@@ -194,10 +210,8 @@ impl DirtyRect {
         let br = other.right();
         let ab = self.bottom();
         let bb = other.bottom();
-        let r = if ar > br { ar } else { br };
-        let b = if ab > bb { ab } else { bb };
-        let w = r - (x0 as u32);
-        let h = b - (y0 as u32);
+        let w = (if ar > br { ar } else { br }) - (x0 as u32);
+        let h = (if ab > bb { ab } else { bb }) - (y0 as u32);
         Self {
             x: x0,
             y: y0,
@@ -282,6 +296,101 @@ impl DirtyRect {
         }
         (out, count)
     }
+}
+
+/// Canonical 4-slot capped dirty-rectangle coalescer (zero-bounds-panic SSOT for Ring 0
+/// `ShadowScanout`, `os-drv-display`, and `os-svc-compositor`).
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn push_capped_dirty_rect_4(rects: &mut [DirtyRect; 4], count: &mut u8, mut rect: DirtyRect) {
+    if rect.is_empty() {
+        return;
+    }
+    let mut n = usize::from(*count).min(4);
+    let mut i = 0usize;
+    while i < n {
+        let cur = rects[i & 3];
+        let merged = cur.union(rect);
+        if merged == cur {
+            return;
+        }
+        if cur.overlaps_strict(rect) {
+            rect = merged;
+            n -= 1;
+            rects[i & 3] = rects[n & 3];
+            i = 0;
+            continue;
+        }
+        i += 1;
+    }
+    if n < 4 {
+        rects[n & 3] = rect;
+        *count = (n + 1) as u8;
+        return;
+    }
+    *count = 4;
+    let mut best = 0usize;
+    let mut best_u = rect;
+    let mut best_waste = u32::MAX;
+    let mut a = 0usize;
+    while a < 4 {
+        let ra = rects[a & 3];
+        let u = ra.union(rect);
+        let waste = u.area_u32().wrapping_sub(ra.area_u32());
+        if waste < best_waste {
+            best_waste = waste;
+            best = a;
+            best_u = u;
+        }
+        a += 1;
+    }
+    rects[best & 3] = best_u;
+}
+
+/// General capped dirty-rectangle coalescer for variable-capacity Ring 1/2 damage lists.
+pub fn push_capped_dirty_rect(rects: &mut [DirtyRect], count: &mut u8, mut rect: DirtyRect) {
+    let cap = rects.len();
+    if rect.is_empty() || cap == 0 {
+        return;
+    }
+    let mut n = usize::from(*count).min(cap);
+    let mut i = 0usize;
+    while i < n {
+        let cur = rects[i];
+        let merged = cur.union(rect);
+        if merged == cur {
+            return;
+        }
+        if cur.overlaps_strict(rect) {
+            rect = merged;
+            n -= 1;
+            rects[i] = rects[n];
+            i = 0;
+            continue;
+        }
+        i += 1;
+    }
+    if n < cap {
+        rects[n] = rect;
+        *count = (n + 1) as u8;
+        return;
+    }
+    *count = n as u8;
+    let mut best = 0usize;
+    let mut best_u = rect;
+    let mut best_waste = u32::MAX;
+    let mut a = 0usize;
+    while a < cap {
+        let ra = rects[a];
+        let u = ra.union(rect);
+        let waste = u.area_u32().wrapping_sub(ra.area_u32());
+        if waste < best_waste {
+            best_waste = waste;
+            best = a;
+            best_u = u;
+        }
+        a += 1;
+    }
+    rects[best] = best_u;
 }
 
 /// Canonical 24-bit `0x00RRGGBB` -> framebuffer `u32` pixel encoder (SSOT for display & compositor).

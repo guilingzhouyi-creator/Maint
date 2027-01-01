@@ -663,9 +663,24 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
     ]
 }
 
-fn inspect_elf64_sections(bytes: &[u8]) -> (Option<u64>, Option<u64>, u32) {
+struct ElfSectionInfo {
+    text_bytes: Option<u64>,
+    rodata_bytes: Option<u64>,
+    data_bytes: Option<u64>,
+    bss_bytes: Option<u64>,
+    wx_violations: u32,
+}
+
+fn inspect_elf64_sections(bytes: &[u8]) -> ElfSectionInfo {
+    let empty = ElfSectionInfo {
+        text_bytes: None,
+        rodata_bytes: None,
+        data_bytes: None,
+        bss_bytes: None,
+        wx_violations: 0,
+    };
     if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 {
-        return (None, None, 0);
+        return empty;
     }
     let rd16 = |off: usize| -> Option<u16> {
         bytes
@@ -705,6 +720,8 @@ fn inspect_elf64_sections(bytes: &[u8]) -> (Option<u64>, Option<u64>, u32) {
         }
     }
 
+    let mut text_bytes = Some(0u64);
+    let mut rodata_bytes = Some(0u64);
     let mut data_bytes = Some(0u64);
     let mut bss_bytes = Some(0u64);
     if e_shoff > 0 && e_shentsize >= 64 && e_shstrndx < e_shnum {
@@ -718,115 +735,124 @@ fn inspect_elf64_sections(bytes: &[u8]) -> (Option<u64>, Option<u64>, u32) {
                 let sh_size = rd64(sh + 32).unwrap_or(0);
                 if let Some(rest) = strtab.get(name_off..) {
                     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-                    if &rest[..end] == b".data" {
-                        data_bytes = Some(sh_size);
-                    } else if &rest[..end] == b".bss" {
-                        bss_bytes = Some(sh_size);
+                    match &rest[..end] {
+                        b".text" => text_bytes = Some(sh_size),
+                        b".rodata" => rodata_bytes = Some(sh_size),
+                        b".data" => data_bytes = Some(sh_size),
+                        b".bss" => bss_bytes = Some(sh_size),
+                        _ => {}
                     }
                 }
             }
         }
     }
-    (data_bytes, bss_bytes, wx_violations)
+    ElfSectionInfo {
+        text_bytes,
+        rodata_bytes,
+        data_bytes,
+        bss_bytes,
+        wx_violations,
+    }
 }
 
 pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
+    // Epoch-3 ratified +30% 1 KiB-aligned ceilings (paired with ELF_CARRYING_DENSITY & ELF_RODATA_RATIO).
     let defs = [
         (
             "os-boot-uefi.efi",
             "target/x86_64-unknown-uefi/release-baremetal/os-boot-uefi.efi",
-            39_936u64,
+            51_200u64,
             0u64,
             false,
         ),
         (
             "os-kernel",
             "target/x86_64-unknown-none/release-baremetal/os-kernel",
-            59_392u64,
+            76_800u64,
             512 * 1024u64,
             true,
         ),
         (
             "os-sysd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-sysd-bin",
-            180_224u64,
+            233_472u64,
             512 * 1024u64,
             true,
         ),
         (
             "os-console-bin",
             "target/x86_64-unknown-none/release-baremetal/os-console-bin",
-            147_456u64,
+            191_488u64,
             512 * 1024u64,
             true,
         ),
         (
             "os-desktop-bin",
             "target/x86_64-unknown-none/release-baremetal/os-desktop-bin",
-            36_864u64,
+            47_104u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-explorer-bin",
             "target/x86_64-unknown-none/release-baremetal/os-explorer-bin",
-            30_720u64,
+            39_936u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-blkdrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin",
-            26_624u64,
+            33_792u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-inputdrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin",
-            26_624u64,
+            33_792u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-gpudrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin",
-            20_480u64,
+            26_624u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-storaged-bin",
             "target/x86_64-unknown-none/release-baremetal/os-storaged-bin",
-            63_488u64,
+            81_920u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-logd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-logd-bin",
-            40_960u64,
+            53_248u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-compd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-compd-bin",
-            40_960u64,
+            53_248u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-devmgrd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-devmgrd-bin",
-            28_672u64,
+            36_864u64,
             256 * 1024u64,
             true,
         ),
         (
             "os-fontd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-fontd-bin",
-            32_768u64,
+            41_984u64,
             256 * 1024u64,
             true,
         ),
@@ -835,14 +861,25 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
         .map(|(name, rel_path, max_bytes, max_bss_bytes, is_elf)| {
             let full = os_root.join(rel_path);
             let actual_bytes = std::fs::metadata(&full).ok().map(|m| m.len());
-            let (elf_data_bytes, elf_bss_bytes, elf_wx_violations) =
-                if is_elf && actual_bytes.is_some() {
-                    std::fs::read(&full)
-                        .map(|b| inspect_elf64_sections(&b))
-                        .unwrap_or((None, None, 0))
-                } else {
-                    (None, None, 0)
-                };
+            let sec = if is_elf && actual_bytes.is_some() {
+                std::fs::read(&full)
+                    .map(|b| inspect_elf64_sections(&b))
+                    .unwrap_or(ElfSectionInfo {
+                        text_bytes: None,
+                        rodata_bytes: None,
+                        data_bytes: None,
+                        bss_bytes: None,
+                        wx_violations: 0,
+                    })
+            } else {
+                ElfSectionInfo {
+                    text_bytes: None,
+                    rodata_bytes: None,
+                    data_bytes: None,
+                    bss_bytes: None,
+                    wx_violations: 0,
+                }
+            };
             BinaryCheck {
                 name,
                 rel_path,
@@ -850,9 +887,11 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
                 max_bss_bytes,
                 actual_bytes,
                 is_elf,
-                elf_data_bytes,
-                elf_bss_bytes,
-                elf_wx_violations,
+                elf_text_bytes: sec.text_bytes,
+                elf_rodata_bytes: sec.rodata_bytes,
+                elf_data_bytes: sec.data_bytes,
+                elf_bss_bytes: sec.bss_bytes,
+                elf_wx_violations: sec.wx_violations,
             }
         })
         .collect()

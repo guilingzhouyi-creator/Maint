@@ -208,6 +208,18 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         }
     }
 
+    /// Invalidate cached row hashes for all rows in the scrollable viewport region
+    /// (called whenever `scroll_offset` changes so `prune_unchanged_dirty_rows` never wipes history frames).
+    pub fn invalidate_committed_hashes_scroll_region(&mut self) {
+        let limit = self.scroll_rows().min(ROWS);
+        let mut r = 0usize;
+        while r < limit {
+            self.committed_row_hashes[r] = 0;
+            self.staged_row_hashes[r] = 0;
+            r += 1;
+        }
+    }
+
     /// Prune unchanged dirty rows in a single FNV-1a pass, staging hashes for `clear_dirty`.
     pub fn prune_unchanged_dirty_rows(&mut self) -> usize {
         self.prepare_frame_damage();
@@ -351,6 +363,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             last_fast_status_seq: 0,
             last_fast_status: os_abi::fast_status::KernelFastStatusSnapshot::ZERO,
             scroll_offset: 0,
+            last_committed_scroll_offset: 0,
+            unread_live_lines: 0,
+            wheel_hi_res_rem: 0,
+            scroll_canvas: crate::render::viewport_scroll::ScrollCanvasRing::ZERO,
             last_scrollbar: ScrollbarMetrics::EMPTY,
             scrollbar_vis: ScrollbarVisibility::Hidden,
             scrollbar_autohide_ticks: 0,

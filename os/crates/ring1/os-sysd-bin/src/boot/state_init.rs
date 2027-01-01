@@ -329,10 +329,19 @@ impl SysdRuntimeState {
         )
         .pointer_scale_px();
         let gui_ptr_active = self.hsm.is_pointer_driver_armed() && !self.pending_modal.active;
+        let viewport_scroll_active =
+            self.hsm.is_viewport_scroll_active() && !self.pending_modal.active;
+        let cursor_visible = self.hsm.is_cursor_plane_visible() && !self.pending_modal.active;
         let packed = self.hsm.packed_states_u32();
         portal.with_regions(|r| {
-            r.cursor_sync
-                .publish_from_spec(&self.cursor_cfg, base_scale, gui_ptr_active, packed);
+            r.cursor_sync.publish_from_spec_with_scroll(
+                &self.cursor_cfg,
+                base_scale,
+                gui_ptr_active,
+                viewport_scroll_active,
+                cursor_visible,
+                packed,
+            );
         });
     }
 

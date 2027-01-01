@@ -94,6 +94,26 @@ impl GateOsHsmCoordinator {
         self.pointer_drv.current == PTR_DRV_ARMED_GUI_ACTIVE
     }
 
+    /// True whenever interactive viewport scroll-wheel forwarding is permitted:
+    /// both Ring 2 GUI (`SESS_SUPER_GUI_RING2`) and Fullscreen Console (`SESS_FULLSCREEN_CONSOLE`),
+    /// strictly disabled during `TrustedTcbOverlay` (`T2` modal) and non-interactive states.
+    #[inline]
+    #[must_use]
+    pub const fn is_viewport_scroll_active(&self) -> bool {
+        !self.is_trusted_overlay_active()
+            && (self.is_gui_render_active() || self.session.current == SESS_FULLSCREEN_CONSOLE)
+    }
+
+    /// True iff Domain 4 `CursorLifecycleHsm` permits Tier 6 virtual mouse cursor visibility
+    /// (strictly `false` in `SESS_FULLSCREEN_CONSOLE` and during `TrustedTcbOverlay`).
+    #[inline]
+    #[must_use]
+    pub const fn is_cursor_plane_visible(&self) -> bool {
+        self.is_gui_render_active()
+            && self.is_pointer_driver_armed()
+            && self.cursor.current == CUR_VISIBLE_ACTIVE
+    }
+
     /// Admit discovered `GuiPointer` hardware (`Unbound -> QuiescedNonGui`) and sync GUI gate.
     pub fn admit_pointer_hardware(&mut self) -> Result<HsmStepOutcome, KernelErrorCode> {
         let out = self

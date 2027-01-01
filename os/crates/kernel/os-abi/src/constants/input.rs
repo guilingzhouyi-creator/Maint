@@ -30,6 +30,7 @@ pub const KEY_U: u16 = 22;
 pub const KEY_I: u16 = 23;
 pub const KEY_ENTER: u16 = 28;
 pub const KEY_LCTRL: u16 = 29;
+pub const KEY_RCTRL: u16 = 97;
 pub const KEY_D: u16 = 32;
 pub const KEY_F: u16 = 33;
 pub const KEY_L: u16 = 38;

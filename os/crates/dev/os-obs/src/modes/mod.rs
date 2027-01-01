@@ -5,6 +5,7 @@
 pub mod core_modes;
 pub mod desktop_modes;
 pub mod mode21_obs_replay;
+pub mod mode22_fullscreen_scroll;
 pub mod modern_modes_a;
 pub mod modern_modes_b;
 
@@ -28,7 +29,7 @@ use crate::runtime::serial_mux::{Com1SerialClient, RunBundleSnapshot, load_and_a
 /// Canonical GateOS CI mode sequence (`4` runs Mode 4+5, `16` runs Mode 16A+16B -> 21 test cases),
 /// ordered Longest-Processing-Time-First so `--parallel 2` avoids tail CPU contention.
 pub const ALL_CI_MODES: &[u8] = &[
-    2, 7, 16, 19, 20, 15, 17, 14, 18, 12, 13, 11, 9, 4, 21, 10, 1, 6, 8,
+    2, 7, 16, 19, 20, 22, 15, 17, 14, 18, 12, 13, 11, 9, 4, 21, 10, 1, 6, 8,
 ];
 
 /// Configuration shared across single-mode and full-CI runs.
@@ -141,10 +142,14 @@ pub fn run_single_mode(cfg: &ModeRunConfig, mode_id: u8) -> ModeOutcome {
             "M16-B GOS1 Index + Deduplicated FrameStream + Deterministic QMP Replay",
             mode21_obs_replay::run_mode_21(cfg),
         ),
+        22 => (
+            "M20-B Fullscreen Console Scroll (Wheel + Modifiers + Kbd + Serial CSI)",
+            mode22_fullscreen_scroll::run_mode_22(cfg),
+        ),
         _ => (
             "Unknown Mode",
             Err(ModeError::msg(format!(
-                "unsupported mode id {mode_id} (valid: 1, 2, 4|5, 6..=21)"
+                "unsupported mode id {mode_id} (valid: 1, 2, 4|5, 6..=22)"
             ))),
         ),
     };
@@ -432,6 +437,12 @@ impl InteractiveSession {
 
     pub fn send_rel(&mut self, dx: i32, dy: i32, wait_ms: u64) -> Result<(), ModeError> {
         self.qmp.mouse_move_rel(dx, dy)?;
+        self.com1.drain(Duration::from_millis(wait_ms));
+        Ok(())
+    }
+
+    pub fn send_wheel(&mut self, steps: i32, wait_ms: u64) -> Result<(), ModeError> {
+        self.qmp.mouse_wheel(steps)?;
         self.com1.drain(Duration::from_millis(wait_ms));
         Ok(())
     }

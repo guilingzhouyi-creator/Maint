@@ -14,7 +14,7 @@ use os_abi::cursor_plane::cursor_effective_dims;
 use os_svc_procmgr::{
     GateOsHsmCoordinator, SESS_EV_BEGIN_T2_MODAL, SESS_EV_BOOT_CONSOLE, SESS_EV_BOOT_DESKTOP,
     SESS_EV_END_T2_MODAL, SESS_EV_ENTER_DESKTOP, SESS_EV_FOCUS_APP, SESS_EV_LEAVE_DESKTOP,
-    SESS_GUARD_DESKTOP_ALIVE,
+    SESS_FULLSCREEN_CONSOLE, SESS_GUARD_DESKTOP_ALIVE,
 };
 
 #[kani::proof]
@@ -60,6 +60,16 @@ pub fn proof_hsm_gui_pointer_gate_and_illegal_edges_closed() {
         }
         if !c.is_gui_render_active() || c.is_trusted_overlay_active() || !hw_present {
             assert!(!c.is_pointer_driver_armed());
+            assert!(!c.is_cursor_plane_visible());
+        }
+        if c.session.current == SESS_FULLSCREEN_CONSOLE {
+            assert!(c.is_viewport_scroll_active());
+            assert!(!c.is_cursor_plane_visible());
+            assert!(!c.is_pointer_driver_armed());
+        }
+        if c.is_trusted_overlay_active() {
+            assert!(!c.is_viewport_scroll_active());
+            assert!(!c.is_cursor_plane_visible());
         }
         step += 1;
     }

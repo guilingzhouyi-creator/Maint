@@ -159,10 +159,15 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
         let (center_len, center_fg) = if self.scroll_offset > 0 {
             let s = fmt_tag_u64(cbuf, 0, "SCROLL -", self.scroll_offset as u64);
-            (
-                fmt_tag_u64(cbuf, s, "/", self.scrollback_len() as u64),
-                PAL_TOK_COMMAND,
-            )
+            let mut end = fmt_tag_u64(cbuf, s, "/", self.scrollback_len() as u64);
+            if self.unread_live_lines > 0 && end + 4 < cbuf.len() {
+                end = fmt_tag_u64(cbuf, end, " (+", u64::from(self.unread_live_lines));
+                if end < cbuf.len() {
+                    cbuf[end] = b')';
+                    end += 1;
+                }
+            }
+            (end, PAL_TOK_COMMAND)
         } else if let Some(jid) = self.active_job_id {
             (
                 fmt_tag_u64(cbuf, 0, "JOB #", u64::from(jid)),

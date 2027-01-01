@@ -69,6 +69,11 @@ pub const CURSOR_GATE_GUI_POINTER_ACTIVE: u32 = 1 << 0;
 pub const CURSOR_GATE_VIRTUAL_IDLE_HIDE: u32 = 1 << 1;
 /// `1` when high-contrast outline emphasis is active.
 pub const CURSOR_GATE_HIGH_CONTRAST: u32 = 1 << 2;
+/// `1` when interactive viewport scroll-wheel forwarding is permitted (`GuiRing2 | FullscreenConsole`
+/// and no Layer 2 TCB modal); strictly decoupled from `CURSOR_GATE_GUI_POINTER_ACTIVE`.
+pub const CURSOR_GATE_VIEWPORT_SCROLL_ACTIVE: u32 = 1 << 3;
+/// `1` when Domain 4 `CursorLifecycleHsm` allows Tier 6 cursor visibility (strictly `0` in fullscreen console).
+pub const CURSOR_GATE_CURSOR_PLANE_VISIBLE: u32 = 1 << 4;
 
 /// Ring 0 live cursor telemetry status bits (`CursorRuntimeSyncSlot::r0_cursor_status`).
 pub const CURSOR_R0_STATUS_VISIBLE: u32 = 1 << 0;
@@ -451,11 +456,36 @@ impl CursorRuntimeSyncSlot {
         (self.gate_flags.load(Ordering::Acquire) & CURSOR_GATE_GUI_POINTER_ACTIVE) != 0
     }
 
+    #[inline(always)]
+    #[must_use]
+    pub fn viewport_scroll_active_fast(&self) -> bool {
+        (self.gate_flags.load(Ordering::Acquire) & CURSOR_GATE_VIEWPORT_SCROLL_ACTIVE) != 0
+    }
+
     pub fn publish_from_spec(
         &self,
         spec: &CursorConfigSpec,
         base_scale: u16,
         gui_pointer_active: bool,
+        hsm_packed_states: u32,
+    ) {
+        self.publish_from_spec_with_scroll(
+            spec,
+            base_scale,
+            gui_pointer_active,
+            gui_pointer_active,
+            gui_pointer_active,
+            hsm_packed_states,
+        );
+    }
+
+    pub fn publish_from_spec_with_scroll(
+        &self,
+        spec: &CursorConfigSpec,
+        base_scale: u16,
+        gui_pointer_active: bool,
+        viewport_scroll_active: bool,
+        cursor_plane_visible: bool,
         hsm_packed_states: u32,
     ) {
         let cur = self.seq.load(Ordering::Relaxed);
@@ -464,6 +494,12 @@ impl CursorRuntimeSyncSlot {
         let mut gate = 0u32;
         if gui_pointer_active {
             gate |= CURSOR_GATE_GUI_POINTER_ACTIVE;
+        }
+        if viewport_scroll_active {
+            gate |= CURSOR_GATE_VIEWPORT_SCROLL_ACTIVE;
+        }
+        if cursor_plane_visible && gui_pointer_active {
+            gate |= CURSOR_GATE_CURSOR_PLANE_VISIBLE;
         }
         if spec.idle_hide_enabled() {
             gate |= CURSOR_GATE_VIRTUAL_IDLE_HIDE;

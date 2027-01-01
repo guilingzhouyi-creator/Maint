@@ -229,6 +229,48 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.focus_generation
     }
 
+    /// Sync the monotonic Ring 0 focus generation observed via mailbox or incoming events.
+    pub fn set_focus_generation(&mut self, gen_id: u64) {
+        if gen_id > self.focus_generation {
+            self.focus_generation = gen_id;
+        }
+    }
+
+    /// Calibrate the 1200 ms transient scrollbar auto-hide timeout from the authoritative TSC clock.
+    pub fn calibrate_scrollbar_autohide_from_clock(
+        &mut self,
+        clk: &os_abi::clock_abi::AuthoritativeClockSnapshot,
+    ) {
+        let ticks = clk.ms_to_ticks(1_200);
+        if ticks > 0 {
+            self.scrollbar_autohide_ticks = ticks;
+        }
+    }
+
+    /// Count of new live output lines received while anchored in scrollback history.
+    #[inline(always)]
+    #[must_use]
+    pub const fn unread_live_lines(&self) -> u32 {
+        self.unread_live_lines
+    }
+
+    /// Viewport-aware dirty-row preparation replacing raw `grid.prune_unchanged_dirty_rows()`.
+    /// Preserves all scroll-region dirty rows across `scroll_offset` changes (fixing the live-grid
+    /// hash collision that previously suppressed scrolled frame repaints in the console main loop).
+    pub fn prepare_frame_dirty_rows(&mut self) -> usize {
+        if self.scroll_offset == 0 && self.last_committed_scroll_offset == 0 {
+            return self.grid.prune_unchanged_dirty_rows();
+        }
+        if self.scroll_offset != self.last_committed_scroll_offset {
+            self.grid.invalidate_committed_hashes_scroll_region();
+            self.last_committed_scroll_offset = self.scroll_offset;
+            return 0;
+        }
+        // Parked in history (`scroll_offset > 0` unchanged): keep dirty history rows intact while
+        // still letting status-bar hash dedup avoid unnecessary footer repaints.
+        0
+    }
+
     #[must_use]
     pub const fn active_req_seq(&self) -> u32 {
         self.active_req_seq
@@ -354,8 +396,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         {
             return ConsoleLoopEvent::NoOp;
         }
-        if ev.wheel_v != 0 && self.scroll_by_delta_at(ev.wheel_v.saturating_mul(3), now_tick) {
-            return ConsoleLoopEvent::Edited;
+        if ev.focus_generation > self.focus_generation {
+            self.focus_generation = ev.focus_generation;
+        }
+        if ev.wheel_v != 0 {
+            let detents: i16 = if (ev.flags & os_abi::pointer_abi::PTR_FLAG_HIGH_RES_WHEEL) != 0 {
+                // Normalize Linux/VirtIO 1/120 high-res wheel units with remainder retention.
+                self.wheel_hi_res_rem = self.wheel_hi_res_rem.saturating_add(i32::from(ev.wheel_v));
+                let d = (self.wheel_hi_res_rem / 120).clamp(-24, 24);
+                self.wheel_hi_res_rem %= 120;
+                d as i16
+            } else {
+                self.wheel_hi_res_rem = 0;
+                ev.wheel_v.clamp(-24, 24)
+            };
+            if detents != 0 && self.scroll_by_delta_at(detents.saturating_mul(3), now_tick) {
+                return ConsoleLoopEvent::Edited;
+            }
         }
         ConsoleLoopEvent::NoOp
     }
@@ -442,16 +499,28 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     /// Advance the live grid by one line, archiving evicted top rows through hot RLE -> cold LZ77.
+    /// While anchored in scrollback history (`scroll_offset > 0`), preserves the user's current
+    /// reading position (`scroll_offset += 1` clamped to capacity) and increments `unread_live_lines`.
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn newline_scrolled(&mut self) -> usize {
         self.abs_line_counter = self.abs_line_counter.saturating_add(1);
+        let prev_sb = self.scrollback_len();
         let Self {
             grid,
             scrollback,
             cold_history,
             ..
         } = self;
-        newline_scrolled_parts(grid, scrollback, cold_history)
+        let row = newline_scrolled_parts(grid, scrollback, cold_history);
+        let new_sb = self.scrollback_len();
+        if self.scroll_offset > 0 {
+            if new_sb > prev_sb {
+                self.scroll_offset = self.scroll_offset.saturating_add(1).min(new_sb);
+            }
+            self.unread_live_lines = self.unread_live_lines.saturating_add(1);
+            self.paint_pinned_status_bar();
+        }
+        row
     }
 
     /// Scroll history viewport by `delta` lines with explicit tick for transient auto-hide.
@@ -482,8 +551,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if clamped > 0 && self.drawer_overlay_rows > 0 {
             self.restore_drawer_overlay();
         }
-        let was_scrolled = self.scroll_offset > 0;
+        let prev_offset = self.scroll_offset;
+        let was_scrolled = prev_offset > 0;
         self.scroll_offset = clamped;
+        if clamped == 0 {
+            self.unread_live_lines = 0;
+        }
+        let sr = self.grid.scroll_rows() as u16;
+        let cm = self.grid.cell_metrics();
+        self.scroll_canvas.reset_geometry(
+            self.theme.pad_y_px,
+            sr.saturating_mul(cm.cell_h),
+            cm.cell_h,
+        );
+        let delta_i = (prev_offset as isize)
+            .saturating_sub(clamped as isize)
+            .clamp(i16::MIN as isize, i16::MAX as isize) as i16;
+        let _ = self.scroll_canvas.scroll_by(delta_i, sr);
         self.warm_cold_history_for_viewport();
         self.scrollbar_vis = if clamped > 0 {
             ScrollbarVisibility::PinnedHistory
@@ -495,6 +579,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             ScrollbarVisibility::Hidden
         };
         self.grid.cursor_visible = clamped == 0;
+        self.grid.invalidate_committed_hashes_scroll_region();
         self.grid.mark_scroll_region_dirty();
         self.paint_pinned_status_bar();
         true

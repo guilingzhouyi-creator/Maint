@@ -59,6 +59,7 @@ pub struct VirtioInputDecoder {
     acc_dx: i16,
     acc_dy: i16,
     acc_wheel_v: i16,
+    acc_wheel_hi_v: i16,
     acc_wheel_h: i16,
     abs_x: i16,
     abs_y: i16,
@@ -91,6 +92,7 @@ impl VirtioInputDecoder {
             acc_dx: 0,
             acc_dy: 0,
             acc_wheel_v: 0,
+            acc_wheel_hi_v: 0,
             acc_wheel_h: 0,
             abs_x: 0,
             abs_y: 0,
@@ -176,6 +178,7 @@ impl VirtioInputDecoder {
         self.acc_dx = 0;
         self.acc_dy = 0;
         self.acc_wheel_v = 0;
+        self.acc_wheel_hi_v = 0;
         self.acc_wheel_h = 0;
         self.has_rel_pending = false;
         self.has_abs_pending = false;
@@ -221,7 +224,9 @@ impl VirtioInputDecoder {
                         self.has_rel_pending = true;
                     }
                     VIRTIO_REL_WHEEL_HI_RES => {
-                        self.acc_wheel_v = self.acc_wheel_v.saturating_add(v);
+                        // Keep HI_RES (1/120 detent) separate from legacy REL_WHEEL (1 detent)
+                        // so Linux/QEMU dual-event EV_SYN bursts never double-count 1 + 120 = 121.
+                        self.acc_wheel_hi_v = self.acc_wheel_hi_v.saturating_add(v);
                         self.has_rel_pending = true;
                         self.has_hi_res_wheel = true;
                     }
@@ -328,9 +333,14 @@ impl VirtioInputDecoder {
         if !self.has_rel_pending && !self.has_abs_pending && !self.has_btn_pending {
             return None;
         }
+        let wheel_v = if self.has_hi_res_wheel {
+            self.acc_wheel_hi_v
+        } else {
+            self.acc_wheel_v
+        };
         let is_abs = (self.has_abs_pending || (self.has_abs_device && self.has_btn_pending))
             && !self.has_rel_pending;
-        let kind = if self.acc_wheel_v != 0 || self.acc_wheel_h != 0 {
+        let kind = if wheel_v != 0 || self.acc_wheel_h != 0 {
             PointerEventKind::Wheel
         } else if self.has_btn_pending {
             PointerEventKind::Button
@@ -354,7 +364,7 @@ impl VirtioInputDecoder {
             self.pointer_slot,
             dx,
             dy,
-            self.acc_wheel_v,
+            wheel_v,
             self.acc_wheel_h,
             PointerSeatRole::Primary,
             focus_generation,
@@ -362,6 +372,7 @@ impl VirtioInputDecoder {
         self.acc_dx = 0;
         self.acc_dy = 0;
         self.acc_wheel_v = 0;
+        self.acc_wheel_hi_v = 0;
         self.acc_wheel_h = 0;
         self.has_rel_pending = false;
         self.has_abs_pending = false;

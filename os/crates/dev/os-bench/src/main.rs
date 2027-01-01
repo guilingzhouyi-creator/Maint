@@ -327,20 +327,28 @@ fn print_table(
     println!("Bare-Metal Binaries:");
     for b in binaries {
         match b.actual_bytes {
-            Some(sz) if b.is_elf => println!(
-                "  {:<24} size={:>6} B / ceiling {} B  .data={} B  .bss={} B / {} B  W^X={}",
-                b.name,
-                sz,
-                b.max_bytes,
-                b.elf_data_bytes.unwrap_or(0),
-                b.elf_bss_bytes.unwrap_or(0),
-                b.max_bss_bytes,
-                if b.elf_wx_violations == 0 {
-                    "OK"
-                } else {
-                    "FAIL"
-                }
-            ),
+            Some(sz) if b.is_elf => {
+                let text = b.elf_text_bytes.unwrap_or(0);
+                let ro = b.elf_rodata_bytes.unwrap_or(0);
+                let carry_pct = text.saturating_add(ro).saturating_mul(100) / sz.max(1);
+                println!(
+                    "  {:<24} size={:>6} B / {:>6} B  .text={:>5}  .ro={:>5}  carry={:>2}%  .data={}  .bss={:>6}/{}  W^X={}",
+                    b.name,
+                    sz,
+                    b.max_bytes,
+                    text,
+                    ro,
+                    carry_pct,
+                    b.elf_data_bytes.unwrap_or(0),
+                    b.elf_bss_bytes.unwrap_or(0),
+                    b.max_bss_bytes,
+                    if b.elf_wx_violations == 0 {
+                        "OK"
+                    } else {
+                        "FAIL"
+                    }
+                );
+            }
             Some(sz) => println!(
                 "  {:<24} size={:>6} B / ceiling {} B  (PE/UEFI)",
                 b.name, sz, b.max_bytes

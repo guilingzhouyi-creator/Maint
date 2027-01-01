@@ -16,17 +16,18 @@ use os_abi::constants::{
     KERN_CONSOLE_SHM_POINTER_SLOTS,
 };
 use os_abi::input_abi::{
-    KeyAction, KeyCode, KeyEvent, KeyModifiers, match_global_hotkey, serial_byte_to_key_tuple,
+    KeyAction, KeyCode, KeyEvent, KeyModifiers, SerialCsiDecoder, match_global_hotkey,
 };
 use os_abi::inputdrv_shm::{
-    INPUT_GATE_BIT_GUI_POINTER_ACTIVE, INPUTDRV_KEY_RING_SLOTS, INPUTDRV_PTR_RING_SLOTS,
-    INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_HW_TRANSPORT_MASK,
-    INPUTPORTAL_OFF_KEY_CONS_TAIL, INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING,
-    INPUTPORTAL_OFF_PERIPHERAL_GATE, INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD,
-    INPUTPORTAL_OFF_PTR_RING,
+    INPUT_GATE_BIT_GUI_POINTER_ACTIVE, INPUT_GATE_BIT_VIEWPORT_SCROLL, INPUTDRV_KEY_RING_SLOTS,
+    INPUTDRV_PTR_RING_SLOTS, INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN,
+    INPUTPORTAL_OFF_HW_TRANSPORT_MASK, INPUTPORTAL_OFF_KEY_CONS_TAIL,
+    INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_PERIPHERAL_GATE,
+    INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD, INPUTPORTAL_OFF_PTR_RING,
 };
 use os_abi::pointer_abi::{
-    PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent, PointerSeatRole,
+    PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_BTN_LEFT, PTR_FLAG_RELATIVE, PointerEvent, PointerEventKind,
+    PointerSeatRole,
 };
 use os_abi::ps2_emergency::Ps2EmergencyDecoder;
 use os_arch_x86_64::Uart16550;
@@ -42,9 +43,42 @@ fn record_quiesced_ptr_drop(portal_hhdm_va: u64) {
         .fetch_add(1, Ordering::Relaxed);
 }
 
-/// Bare-metal wrapper around `os_abi::ps2_emergency::Ps2EmergencyDecoder`.
+/// Bare-metal wrapper around `os_abi::ps2_emergency::Ps2EmergencyDecoder` + COM1 CSI decoder.
 pub struct InputDecoderState {
     decoder: Ps2EmergencyDecoder,
+    csi: SerialCsiDecoder,
+}
+
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+#[allow(clippy::unnecessary_safety_comment)]
+#[inline(never)]
+// SAFETY: Caller guarantees `key_base_va` is a validated HHDM portal base for the focused viewport.
+unsafe fn dispatch_wheel_only_event(
+    ptr_ev: &PointerEvent,
+    st: &ConsoleBridgeState,
+    key_base_va: u64,
+) -> u64 {
+    if ptr_ev.event_kind != PointerEventKind::Wheel as u8
+        || (ptr_ev.wheel_v == 0 && ptr_ev.wheel_h == 0)
+    {
+        record_quiesced_ptr_drop(st.facts.portal_hhdm_va);
+        return 0;
+    }
+    // Sanitize motion/buttons to zero and NEVER invoke `apply_tier6_pointer_event` so the
+    // Tier 6 virtual mouse cursor stays strictly hidden in `SESS_FULLSCREEN_CONSOLE`.
+    let mut wheel_ev = *ptr_ev;
+    wheel_ev.buttons = 0;
+    wheel_ev.dx = 0;
+    wheel_ev.dy = 0;
+    wheel_ev.focus_generation = st.focus_generation;
+    // SAFETY: `key_base_va` is validated HHDM portal base; `PointerEvent` is 32 B aligned.
+    u64::from(unsafe {
+        push_portal_event(
+            key_base_va,
+            true,
+            core::ptr::from_ref(&wheel_ev).cast::<u64>(),
+        )
+    })
 }
 
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
@@ -85,12 +119,14 @@ pub(crate) unsafe fn drain_inputdrv_shm(
     key_base_va: u64,
     desk_base_va: u64,
     hk_mask: u32,
-    gui_ptr_on: bool,
+    ptr_gate: u8,
 ) -> (u64, u32, u16) {
     let shm = crate::drivers::vtd_blk::inputdrv_shm_hhdm();
     if shm == 0 {
         return (0, 0, 0);
     }
+    let gui_ptr_on = (ptr_gate & 1) != 0;
+    let scroll_on = (ptr_gate & 2) != 0;
     // SAFETY: `shm` is the Ring 0-validated 4 KiB HHDM alias of `InputDrvPortal`.
     unsafe {
         if core::ptr::read_volatile((shm + INPUTPORTAL_OFF_DRIVER_READY as u64) as *const u8) == 0 {
@@ -109,9 +145,11 @@ pub(crate) unsafe fn drain_inputdrv_shm(
         } else {
             k_cons.load(Ordering::Relaxed)
         };
+        let gate_word = (u32::from(gui_ptr_on) * INPUT_GATE_BIT_GUI_POINTER_ACTIVE)
+            | (u32::from(scroll_on) * INPUT_GATE_BIT_VIEWPORT_SCROLL);
         core::ptr::write_volatile(
             (shm + INPUTPORTAL_OFF_PERIPHERAL_GATE as u64) as *mut u32,
-            u32::from(gui_ptr_on) * INPUT_GATE_BIT_GUI_POINTER_ACTIVE,
+            gate_word,
         );
         let mut flags = core::ptr::read_volatile(
             (shm + INPUTPORTAL_OFF_HW_TRANSPORT_MASK as u64) as *const u32,
@@ -148,6 +186,8 @@ pub(crate) unsafe fn drain_inputdrv_shm(
             p_tail = p_tail.wrapping_add(1);
             if gui_ptr_on {
                 pushed += dispatch_ptr_event(ev, st, key_base_va, desk_base_va);
+            } else if scroll_on {
+                pushed += dispatch_wheel_only_event(ev, st, key_base_va);
             } else {
                 record_quiesced_ptr_drop(st.facts.portal_hhdm_va);
             }
@@ -245,20 +285,28 @@ pub(crate) unsafe fn pump_all_inputs(
     key_base_va: u64,
     desk_base_va: u64,
     hotkey_mask: u32,
-    gui_ptr_on: bool,
+    ptr_gate: u8,
 ) -> (u64, u32, u16) {
+    let gui_ptr_on = (ptr_gate & 1) != 0;
+    let scroll_on = (ptr_gate & 2) != 0;
     // SAFETY: Caller validated `key_base_va` and `desk_base_va` under HHDM.
     let (mut pushed, mut hotkey_hit, mut seen_transports) =
-        unsafe { drain_inputdrv_shm(st, key_base_va, desk_base_va, hotkey_mask, gui_ptr_on) };
+        unsafe { drain_inputdrv_shm(st, key_base_va, desk_base_va, hotkey_mask, ptr_gate) };
     let serial = Uart16550::com1();
+    let mut serial_got_byte = false;
     for _ in 0..8 {
         let Some(byte) = serial.try_read_byte() else {
             break;
         };
+        serial_got_byte = true;
         seen_transports |= INPUT_TRANSPORT_FLAG_COM1_SERIAL;
-        if let Some((keycode, modifiers, ascii)) = serial_byte_to_key_tuple(byte) {
+        if let Some((keycode, modifiers, ascii)) = st.decoder.csi.feed_byte(byte) {
             pushed += push_key_tuple(st, key_base_va, keycode, modifiers, ascii);
         }
+    }
+    if !serial_got_byte && let Some((keycode, modifiers, ascii)) = st.decoder.csi.poll_timeout_esc()
+    {
+        pushed += push_key_tuple(st, key_base_va, keycode, modifiers, ascii);
     }
     if hotkey_hit == 0 {
         for _ in 0..64 {
@@ -279,7 +327,7 @@ pub(crate) unsafe fn pump_all_inputs(
                     }
                 }
                 Ps2PortByte::AuxMouse(aux_byte) => {
-                    if !gui_ptr_on {
+                    if !gui_ptr_on && !scroll_on {
                         record_quiesced_ptr_drop(st.facts.portal_hhdm_va);
                         continue;
                     }
@@ -300,8 +348,13 @@ pub(crate) unsafe fn pump_all_inputs(
                             st.focus_generation,
                         );
                         // SAFETY: `key_base_va`/`desk_base_va` are validated HHDM portal bases.
-                        pushed +=
-                            unsafe { dispatch_ptr_event(&ptr_ev, st, key_base_va, desk_base_va) };
+                        pushed += unsafe {
+                            if gui_ptr_on {
+                                dispatch_ptr_event(&ptr_ev, st, key_base_va, desk_base_va)
+                            } else {
+                                dispatch_wheel_only_event(&ptr_ev, st, key_base_va)
+                            }
+                        };
                     }
                 }
             }

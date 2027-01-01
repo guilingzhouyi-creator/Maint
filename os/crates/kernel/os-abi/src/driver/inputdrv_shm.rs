@@ -68,8 +68,13 @@ pub const INPUTPORTAL_OFF_DEV_CLASSES: usize = 2776;
 /// Active hardware transport capability bits (`INPUT_TRANSPORT_FLAG_*`) reported truthfully by `INPUTDRV`.
 pub const INPUTPORTAL_OFF_HW_TRANSPORT_MASK: usize = 2780;
 
-/// Bit inside `INPUTPORTAL_OFF_PERIPHERAL_GATE` permitting `GuiPointer` hardware polling.
+/// Bit inside `INPUTPORTAL_OFF_PERIPHERAL_GATE` permitting `GuiPointer` motion/click polling.
 pub const INPUT_GATE_BIT_GUI_POINTER_ACTIVE: u32 = 1 << 0;
+/// Bit inside `INPUTPORTAL_OFF_PERIPHERAL_GATE` permitting wheel-only viewport scrolling
+/// (enabled in both Ring 2 GUI and `SESS_FULLSCREEN_CONSOLE` while Tier 6 cursor stays hidden).
+pub const INPUT_GATE_BIT_VIEWPORT_SCROLL: u32 = 1 << 1;
+/// Diagnostic mirror bit indicating Domain 4 `CursorLifecycleHsm` permits Tier 6 cursor plane visibility.
+pub const INPUT_GATE_BIT_CURSOR_PLANE_VISIBLE: u32 = 1 << 2;
 
 /// 48-byte PCIe Modern VirtIO-Input BAR/DMA grant descriptor written by Ring 0 into `InputDrvPortal`.
 #[repr(C)]

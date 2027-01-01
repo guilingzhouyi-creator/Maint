@@ -78,6 +78,7 @@ pub struct VirtioInputDeviceCaps {
     pub has_key: bool,
     pub has_rel: bool,
     pub has_abs: bool,
+    pub has_wheel: bool,
     pub abs_x_min: u32,
     pub abs_x_max: u32,
     pub abs_y_min: u32,
@@ -89,6 +90,7 @@ impl VirtioInputDeviceCaps {
         has_key: false,
         has_rel: false,
         has_abs: false,
+        has_wheel: false,
         abs_x_min: 0,
         abs_x_max: 32_767,
         abs_y_min: 0,
@@ -270,6 +272,19 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioInputModernTransport<M, D> {
             VIRTIO_EV_REL as u8,
         ) {
             caps.has_rel = sz > 0;
+            if sz > 0 {
+                // `EV_REL` bitmap starts at `device_off + 8`: bit 6 = HWHEEL, bit 8 = WHEEL, bit 11 = WHEEL_HI_RES.
+                let b0 = mmio
+                    .read(layout.device_off + CFG_OFF_ABS_MIN, MmioWidth::U8)
+                    .unwrap_or(0) as u8;
+                let b1 = if sz >= 2 {
+                    mmio.read(layout.device_off + CFG_OFF_ABS_MIN + 1, MmioWidth::U8)
+                        .unwrap_or(0) as u8
+                } else {
+                    0
+                };
+                caps.has_wheel = (b0 & (1 << 6)) != 0 || (b1 & ((1 << 0) | (1 << 3))) != 0;
+            }
         }
         if let Some(sz) = Self::probe_cfg_select(
             &mmio,

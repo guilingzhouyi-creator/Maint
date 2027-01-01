@@ -396,6 +396,10 @@ pub(crate) fn read_monotonic_ms(portal_hhdm_va: u64) -> u64 {
 pub(crate) fn cursor_gui_pointer_active(portal_hhdm_va: u64) -> bool {
     cursor_sync_slot(portal_hhdm_va).gui_pointer_active_fast()
 }
+#[inline(always)]
+pub(crate) fn cursor_viewport_scroll_active(portal_hhdm_va: u64) -> bool {
+    cursor_sync_slot(portal_hhdm_va).viewport_scroll_active_fast()
+}
 #[inline]
 pub fn has_desktop_pointer_pending() -> bool {
     DESKTOP_PTR_PENDING.load(Ordering::Relaxed)

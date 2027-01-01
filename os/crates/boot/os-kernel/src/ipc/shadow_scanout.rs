@@ -22,7 +22,7 @@ use os_abi::cursor_plane::{
 };
 use os_abi::display::swapchain_abi::ShadowSwapchainPolicy;
 use os_abi::display_abi::{BootFramebufferDesc, DirtyRect};
-use os_abi::display_geom::encode_pixel;
+use os_abi::display_geom::{encode_pixel, push_capped_dirty_rect_4};
 use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::pointer_abi::{PTR_FLAG_RELATIVE, PointerEvent};
 use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
@@ -70,68 +70,6 @@ pub(crate) struct ShadowScanoutState {
     cursor_last_activity_ms: u32,
     present_frames: u64,
     dirty_area_kpx_total: u32,
-}
-
-#[inline(always)]
-fn rect_area_u32(r: DirtyRect) -> u32 {
-    u32::from(r.width) * u32::from(r.height)
-}
-
-#[inline(always)]
-fn rects_overlap(a: DirtyRect, b: DirtyRect) -> bool {
-    u32::from(a.x) < b.right()
-        && u32::from(b.x) < a.right()
-        && u32::from(a.y) < b.bottom()
-        && u32::from(b.y) < a.bottom()
-}
-
-/// Argus-inspired 4-Rect capped damage push: drops contained rects, merges strict overlaps or
-/// zero-waste edge matches (compacting any cascading overlaps), appends up to 4 disjoint rects,
-/// and on 5th-rect overflow merges into the slot with minimum added dead-pixel area.
-#[inline(never)]
-fn push_shadow_dirty_rect(s: &mut ShadowScanoutState, mut rect: DirtyRect) {
-    if rect.is_empty() {
-        return;
-    }
-    let mut n = usize::from(s.dirty_count).min(SHADOW_MAX_DIRTY_RECTS);
-    let mut i = 0usize;
-    while i < n {
-        let cur = s.dirty_rects[i & 3];
-        let merged = cur.union(rect);
-        if merged == cur {
-            return;
-        }
-        if rects_overlap(cur, rect) {
-            rect = merged;
-            n -= 1;
-            s.dirty_rects[i & 3] = s.dirty_rects[n & 3];
-            i = 0;
-            continue;
-        }
-        i += 1;
-    }
-    if n < SHADOW_MAX_DIRTY_RECTS {
-        s.dirty_rects[n & 3] = rect;
-        s.dirty_count = (n + 1) as u8;
-        return;
-    }
-    s.dirty_count = n as u8;
-    let mut best = 0usize;
-    let mut best_u = rect;
-    let mut best_waste = u32::MAX;
-    let mut a = 0usize;
-    while a < SHADOW_MAX_DIRTY_RECTS {
-        let ra = s.dirty_rects[a & 3];
-        let u = ra.union(rect);
-        let waste = rect_area_u32(u).wrapping_sub(rect_area_u32(ra));
-        if waste < best_waste {
-            best_waste = waste;
-            best = a;
-            best_u = u;
-        }
-        a += 1;
-    }
-    s.dirty_rects[best & 3] = best_u;
 }
 
 /// Allocate boot-time contiguous WB-RAM `ShadowScanout` dynamically via `ShadowSwapchainPolicy`:
@@ -233,7 +171,7 @@ fn cursor_bounds_fast(s: &ShadowScanoutState, cx: u16, cy: u16) -> DirtyRect {
     }
 }
 
-#[inline(never)]
+#[inline]
 fn clip_to_screen(s: &ShadowScanoutState, rect: DirtyRect) -> DirtyRect {
     rect.intersect(DirtyRect {
         x: 0,
@@ -521,7 +459,7 @@ pub fn stage_or_blit_rect(
     if let Some(s) = sh_opt {
         (target.dst_fb_va, target.dst_len_bytes, target.dst_stride_px) = saved;
         if res.is_ok() {
-            push_shadow_dirty_rect(s, blit_rect);
+            push_capped_dirty_rect_4(&mut s.dirty_rects, &mut s.dirty_count, blit_rect);
         }
         (true, res)
     } else {
@@ -554,7 +492,7 @@ pub fn present_shadow_dirty_to_fb(
     }
     s.dirty_area_kpx_total = s
         .dirty_area_kpx_total
-        .wrapping_add((rect_area_u32(outer) + 1023) >> 10);
+        .wrapping_add((outer.area_u32() + 1023) >> 10);
     s.present_frames = s.present_frames.wrapping_add(1);
     let (rebake, gate) = sync_cursor_cfg(b.facts.portal_hhdm_va, s);
     let hide_now = modal_active

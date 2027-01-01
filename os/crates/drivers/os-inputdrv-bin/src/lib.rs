@@ -24,13 +24,14 @@ use os_abi::device_abi::PeripheralClass;
 use os_abi::error::KernelErrorCode;
 use os_abi::input_abi::KeyEvent;
 use os_abi::inputdrv_shm::{
-    INPUT_DEV_UID_FLAG_IOMMU, INPUT_GATE_BIT_GUI_POINTER_ACTIVE, INPUTDRV_KEY_RING_SLOTS,
-    INPUTDRV_MAX_DEVICES, INPUTDRV_PORTAL_MAGIC, INPUTDRV_PTR_RING_SLOTS, INPUTDRV_RAW_RING_SLOTS,
-    INPUTDRV_SHM_BYTES, INPUTDRV_STATE_READY, INPUTDRV_TRANSPORT_VIRTIO_INPUT,
-    INPUTDRV_TRANSPORT_VIRTIO_TABLET, INPUTDRV_TRANSPORT_XHCI_HID_KBD,
-    INPUTDRV_TRANSPORT_XHCI_HID_MOUSE, INPUTPORTAL_DEV_GRANT_STRIDE, INPUTPORTAL_OFF_ABI_VER,
-    INPUTPORTAL_OFF_DEV_CLASSES, INPUTPORTAL_OFF_DEV_GRANTS, INPUTPORTAL_OFF_DEVICE_COUNT,
-    INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS,
+    INPUT_DEV_UID_FLAG_IOMMU, INPUT_GATE_BIT_GUI_POINTER_ACTIVE, INPUT_GATE_BIT_VIEWPORT_SCROLL,
+    INPUTDRV_KEY_RING_SLOTS, INPUTDRV_MAX_DEVICES, INPUTDRV_PORTAL_MAGIC, INPUTDRV_PTR_RING_SLOTS,
+    INPUTDRV_RAW_RING_SLOTS, INPUTDRV_SHM_BYTES, INPUTDRV_STATE_READY,
+    INPUTDRV_TRANSPORT_VIRTIO_INPUT, INPUTDRV_TRANSPORT_VIRTIO_TABLET,
+    INPUTDRV_TRANSPORT_XHCI_HID_KBD, INPUTDRV_TRANSPORT_XHCI_HID_MOUSE,
+    INPUTPORTAL_DEV_GRANT_STRIDE, INPUTPORTAL_OFF_ABI_VER, INPUTPORTAL_OFF_DEV_CLASSES,
+    INPUTPORTAL_OFF_DEV_GRANTS, INPUTPORTAL_OFF_DEVICE_COUNT, INPUTPORTAL_OFF_DRIVER_READY,
+    INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS,
     INPUTPORTAL_OFF_HW_TRANSPORT_MASK, INPUTPORTAL_OFF_KEY_CONS_TAIL,
     INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_MAGIC,
     INPUTPORTAL_OFF_MALFORMED_DROPS, INPUTPORTAL_OFF_PERIPHERAL_GATE,
@@ -38,7 +39,7 @@ use os_abi::inputdrv_shm::{
     INPUTPORTAL_OFF_PTR_RING, INPUTPORTAL_OFF_RAW_CONS_TAIL, INPUTPORTAL_OFF_RAW_PROD_HEAD,
     INPUTPORTAL_OFF_RAW_RING, INPUTPORTAL_OFF_STATE, INPUTPORTAL_OFF_TRANSPORT_KIND,
 };
-use os_abi::pointer_abi::PointerEvent;
+use os_abi::pointer_abi::{PointerEvent, PointerEventKind};
 use os_abi::ports::{DRIVER_HOST_KIND_INPUT, DriverHealthDigest, DriverHostPort, DriverHostState};
 use os_arch_x86_64::CheckedMmioWindow;
 use os_drv_input::{
@@ -185,20 +186,33 @@ impl DriverHostPort for InputDrvHostState {
 
 type HwInputTransport = VirtioInputModernTransport<CheckedMmioWindow, WindowDmaRegion>;
 
+fn push_wheel_only_event(shm: &CheckedMmioWindow, ev: &PointerEvent) {
+    if ev.event_kind == PointerEventKind::Wheel as u8 && (ev.wheel_v != 0 || ev.wheel_h != 0) {
+        let mut sanitized = *ev;
+        sanitized.dx = 0;
+        sanitized.dy = 0;
+        sanitized.buttons = 0;
+        push_pointer_event(shm, &sanitized);
+    }
+}
+
 fn init_granted_virtio_inputs(
     shm: &CheckedMmioWindow,
 ) -> (
     [Option<HwInputTransport>; INPUTDRV_MAX_DEVICES],
     [PeripheralClass; INPUTDRV_MAX_DEVICES],
+    [bool; INPUTDRV_MAX_DEVICES],
     bool,
 ) {
     let mut transports: [Option<HwInputTransport>; INPUTDRV_MAX_DEVICES] = [None, None, None];
     let mut classes = [PeripheralClass::PlatformAux; INPUTDRV_MAX_DEVICES];
+    let mut wheel_only = [false; INPUTDRV_MAX_DEVICES];
     let count = (shm
         .read(INPUTPORTAL_OFF_DEVICE_COUNT, MmioWidth::U8)
         .unwrap_or(0) as usize)
         .min(INPUTDRV_MAX_DEVICES);
     let mut abs_active = false;
+    let mut abs_has_wheel = false;
     let mut hw_tr_mask = 0u32;
     let mut i = 0usize;
     while i < count {
@@ -234,23 +248,31 @@ fn init_granted_virtio_inputs(
                     PeripheralClass::classify_virtio_input_caps(c.has_key, c.has_rel, c.has_abs);
                 if tr.supports_abs_pointer() {
                     abs_active = true;
+                    abs_has_wheel |= c.has_wheel;
                 }
                 transports[i] = Some(tr);
             }
         }
         i += 1;
     }
-    // When an `EV_ABS` tablet (`virtio-tablet-pci`) is active, quiesce relative-only mice
-    // (`has_rel && !has_abs && !has_key`) so both devices never fight over the global pointer.
+    // When an `EV_ABS` tablet (`virtio-tablet-pci`) is active, suppress motion from relative mice
+    // (`has_rel && !has_abs && !has_key`). If the tablet lacks wheel capability and the relative
+    // mouse provides wheel axes, retain the relative mouse in `wheel_only` mode instead of killing it.
     let mut cls_packed = 0u32;
     let mut j = 0usize;
     while j < INPUTDRV_MAX_DEVICES {
         if let Some(tr) = transports[j].as_mut() {
             let c = tr.caps();
             if abs_active && c.has_rel && !c.has_abs && !c.has_key {
-                let _ = tr.quiesce_and_reset();
-                transports[j] = None;
-                classes[j] = PeripheralClass::PlatformAux;
+                if !abs_has_wheel && c.has_wheel {
+                    wheel_only[j] = true;
+                    cls_packed |= u32::from(classes[j] as u8) << (j * 8);
+                    hw_tr_mask |= u32::from(INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE);
+                } else {
+                    let _ = tr.quiesce_and_reset();
+                    transports[j] = None;
+                    classes[j] = PeripheralClass::PlatformAux;
+                }
             } else {
                 cls_packed |= u32::from(classes[j] as u8) << (j * 8);
                 if c.has_abs {
@@ -282,7 +304,7 @@ fn init_granted_virtio_inputs(
         MmioWidth::U32,
         u64::from(hw_tr_mask),
     );
-    (transports, classes, abs_active)
+    (transports, classes, wheel_only, abs_active)
 }
 
 /// Safe entry point executed inside isolated CPL3 `INPUTDRV.ELF` (`ASID=5`, `ProcessRealm::DriverHost`).
@@ -303,7 +325,8 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     }
 
-    let (mut hw_transports, hw_classes, _abs_active) = init_granted_virtio_inputs(&shm);
+    let (mut hw_transports, hw_classes, hw_wheel_only, _abs_active) =
+        init_granted_virtio_inputs(&shm);
 
     let _ = shm.write(INPUTPORTAL_OFF_DRIVER_READY, MmioWidth::U8, 1);
     let _ = shm.write(
@@ -334,11 +357,11 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
             .read(INPUTPORTAL_OFF_FOCUS_GEN, MmioWidth::U64)
             .unwrap_or(1)
             .max(1);
-        let gui_ptr_active = (shm
+        let gate_word = shm
             .read(INPUTPORTAL_OFF_PERIPHERAL_GATE, MmioWidth::U32)
-            .unwrap_or(0) as u32
-            & INPUT_GATE_BIT_GUI_POINTER_ACTIVE)
-            != 0;
+            .unwrap_or(0) as u32;
+        let gui_ptr_active = (gate_word & INPUT_GATE_BIT_GUI_POINTER_ACTIVE) != 0;
+        let scroll_active = gui_ptr_active || (gate_word & INPUT_GATE_BIT_VIEWPORT_SCROLL) != 0;
         if (last_focus_gen != 0 && focus_gen != last_focus_gen)
             || (last_gui_ptr_active && !gui_ptr_active)
         {
@@ -352,23 +375,30 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
         let now_tick = sys_clock_read();
         let mut any_work = false;
 
-        // Strictly classify and gate hardware drivers: `GuiPointer` devices are ONLY driven
-        // when Ring 2 GUI rendering is active; otherwise they are quiesced with 0 polling.
+        // Strictly classify and gate hardware drivers:
+        // - Full `GuiPointer` motion/buttons ONLY when `gui_ptr_active` (Ring 2 GUI, no T2 modal);
+        // - Wheel-only scroll events permitted when `scroll_active` (including Fullscreen Console)
+        //   with `dx = 0, dy = 0, buttons = 0` so Tier 6 cursor stays strictly hidden.
         let mut hw_drops = 0u64;
         for (idx, slot) in hw_transports.iter_mut().enumerate() {
             let Some(tr) = slot.as_mut() else {
                 continue;
             };
-            if hw_classes[idx] == PeripheralClass::GuiPointer && !gui_ptr_active {
+            let is_ptr_dev = hw_classes[idx] == PeripheralClass::GuiPointer;
+            if is_ptr_dev && !scroll_active {
                 quiesced_skips = quiesced_skips.wrapping_add(1);
                 continue;
             }
+            let wheel_only_now = hw_wheel_only[idx] || (is_ptr_dev && !gui_ptr_active);
             if let Ok(n) = tr.poll_decoded(focus_gen, now_tick, &mut hw_batch) {
                 for ev in hw_batch.iter().take(n).flatten() {
                     match ev {
                         DecodedInputEvent::Key(k) => push_key_event(&shm, k),
-                        DecodedInputEvent::Pointer(p) if gui_ptr_active => {
+                        DecodedInputEvent::Pointer(p) if !wheel_only_now => {
                             push_pointer_event(&shm, p);
+                        }
+                        DecodedInputEvent::Pointer(p) if scroll_active => {
+                            push_wheel_only_event(&shm, p);
                         }
                         DecodedInputEvent::Pointer(_) => {}
                     }
@@ -409,6 +439,9 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                             Some(DecodedInputEvent::Pointer(p)) if gui_ptr_active => {
                                 push_pointer_event(&shm, &p);
                             }
+                            Some(DecodedInputEvent::Pointer(p)) if scroll_active => {
+                                push_wheel_only_event(&shm, &p);
+                            }
                             _ => {}
                         }
                     }
@@ -418,7 +451,7 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                             push_key_event(&shm, ev);
                         }
                     }
-                    INPUTDRV_TRANSPORT_XHCI_HID_MOUSE if gui_ptr_active => {
+                    INPUTDRV_TRANSPORT_XHCI_HID_MOUSE if scroll_active => {
                         ptr_raw_batch[ptr_raw_n].copy_from_slice(&bytes[..4]);
                         ptr_raw_n += 1;
                         if ptr_raw_n == ptr_raw_batch.len() {
@@ -429,7 +462,11 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                                 &mut ptr_out_batch,
                             );
                             for p in &ptr_out_batch[..out_n] {
-                                push_pointer_event(&shm, p);
+                                if gui_ptr_active {
+                                    push_pointer_event(&shm, p);
+                                } else {
+                                    push_wheel_only_event(&shm, p);
+                                }
                             }
                             ptr_raw_n = 0;
                         }
@@ -455,7 +492,11 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                 &mut ptr_out_batch,
             );
             for p in &ptr_out_batch[..out_n] {
-                push_pointer_event(&shm, p);
+                if gui_ptr_active {
+                    push_pointer_event(&shm, p);
+                } else if scroll_active {
+                    push_wheel_only_event(&shm, p);
+                }
             }
             ptr_raw_n = 0;
         }
