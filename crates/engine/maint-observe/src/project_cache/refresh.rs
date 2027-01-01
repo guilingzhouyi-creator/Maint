@@ -21,10 +21,8 @@ pub fn refresh_units(
         || !previous.complete
         || previous.truncated
         || units.is_empty()
-        || !units.is_sorted()
-        || units
-            .iter()
-            .any(|id| !previous.items.iter().any(|item| item.unit == *id))
+        || units.len() > previous.items.len()
+        || units.windows(2).any(|pair| pair[0] >= pair[1])
     {
         return Ok(None);
     }
@@ -32,14 +30,32 @@ pub fn refresh_units(
     let start = Instant::now();
     let (root, mut walker) = prepare(policy, previous.root_index, cfg, ctx, start)?;
     walker.configure(&root, cfg, false);
+    // Snapshot rows are in rank order, while watch IDs are in discovery order.
+    // Mark positions once, validating all IDs before touching any affected unit.
+    if !walker.charge(previous.items.len()) {
+        return Ok(None);
+    }
+    let mut hits = 0;
+    let affected: Vec<bool> = previous
+        .items
+        .iter()
+        .map(|row| {
+            let dirty = units.binary_search(&row.unit).is_ok();
+            hits += usize::from(dirty);
+            dirty
+        })
+        .collect();
+    if hits != units.len() {
+        return Ok(None);
+    }
     walker.skipped = previous.skipped.clone();
     let now = SystemTime::now();
     let mut items = Vec::new();
-    for item in &previous.items {
+    for (item, dirty) in previous.items.iter().zip(affected) {
         if !walker.running() || !walker.charge(item.charge_bytes()) {
             break;
         }
-        if units.binary_search(&item.unit).is_err() {
+        if !dirty {
             items.push(item.clone());
             continue;
         }
@@ -69,11 +85,11 @@ pub fn refresh_units(
     if walker.has_alias || !watch.unchanged() {
         return Ok(None);
     }
-    items.sort_unstable_by(|a, b| b.cmp(a));
     let complete = walker.stop.is_none() && walker.skipped.incomplete == 0;
     if !complete {
         return Ok(None);
     }
+    items.sort_unstable_by(|a, b| b.cmp(a));
     Ok(Some(Report {
         read_only: true,
         root_index: previous.root_index,

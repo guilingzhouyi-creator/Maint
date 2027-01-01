@@ -246,43 +246,47 @@ fn write_pretty_json_str_atomic(path: &Path, compact: &str, durable_sync: bool) 
 /// Best-effort cleanup of stale sync staging artifacts in `dir`.
 #[must_use]
 pub fn sweep_stale_sync_artifacts_in(dir: &Path, max_age: Duration) -> usize {
-    if !dir.is_dir() {
+    let fs = crate::pal::platform_ports().fs_volume;
+    // An installer may move the staging directory. Never sweep through a link.
+    if dir
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .any(|p| {
+            std::fs::symlink_metadata(p)
+                .map_or(true, |m| !m.is_dir() || fs.path_metadata_is_link(p, &m))
+        })
+    {
         return 0;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
     let now = SystemTime::now();
-    let mut removed = 0usize;
-    for ent in rd.flatten() {
-        let name_lower = ent.file_name().to_string_lossy().to_ascii_lowercase();
-        let is_old_sync = name_lower.ends_with(".old-sync");
-        let is_tmp_sync = name_lower.ends_with(".tmp-sync");
-        if !is_old_sync && !is_tmp_sync {
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        let Some(suffix) = bytes.last_chunk::<9>() else {
+            continue;
+        };
+        let old = suffix.eq_ignore_ascii_case(b".old-sync");
+        if !old && !suffix.eq_ignore_ascii_case(b".tmp-sync") {
             continue;
         }
-        let path = ent.path();
+        let path = entry.path();
+        // One fresh no-follow sample supplies type, link attributes and age.
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_file()
-            || crate::pal::platform_ports()
-                .fs_volume
-                .is_reparse_or_symlink(&path)
-        {
-            continue;
-        }
-        if is_old_sync {
-            if std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-            continue;
-        }
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        if now.duration_since(mtime).is_ok_and(|age| age >= max_age)
-            && std::fs::remove_file(&path).is_ok()
+        if meta.is_file()
+            && !fs.path_metadata_is_link(&path, &meta)
+            && (old
+                || meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= max_age))
+            && std::fs::remove_file(path).is_ok()
         {
             removed += 1;
         }

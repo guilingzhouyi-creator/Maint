@@ -27,6 +27,7 @@ pub(super) struct Scope {
     pub policy: Arc<str>,
     pub root: PathBuf,
     pub index: usize,
+    pub rules: u64,
 }
 pub(super) struct Snapshot {
     pub id: String,
@@ -46,7 +47,10 @@ fn with_store<R>(op: impl FnOnce(&mut VecDeque<Entry>) -> R) -> R {
         if Instant::now() >= e.deadline {
             e.watch = None;
         }
-        e.data.created.elapsed() < LIFETIME
+        e.data.created.elapsed()
+            < e.scope
+                .budget
+                .map_or(LIFETIME, |gc| Duration::from_secs(gc.snapshot_ttl_secs))
     });
     op(&mut entries)
 }
@@ -63,10 +67,11 @@ fn start_reaper() {
         .spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                if with_store(|entries| entries.iter().any(|e| e.scope.budget.is_some()))
-                    && let maint_core::PortOutcome::Ok(sample) = maint_core::platform_ports()
-                        .host_telemetry
-                        .physical_memory()
+                if with_store(|entries| {
+                    entries.len() > 1 && entries.iter().any(|e| e.scope.budget.is_some())
+                }) && let maint_core::PortOutcome::Ok(sample) = maint_core::platform_ports()
+                    .host_telemetry
+                    .physical_memory()
                 {
                     with_store(|entries| {
                         // Retain the newest observation per home during pressure.
@@ -218,19 +223,24 @@ fn publish_inner(
             }
         }
         if data.report.complete {
-            let mut used = entries
-                .iter()
-                .filter(|e| e.scope.home == scope.home)
-                .fold(data.report.budget_bytes, |sum, e| {
-                    sum.saturating_add(e.data.report.budget_bytes)
-                });
-            entries.retain(|e| {
-                if used <= cap || e.scope.home != scope.home {
-                    return true;
+            if let Some(gc) = scope.budget {
+                let mut slots = gc.snapshot_slots - 1;
+                let mut bytes = cap - data.report.budget_bytes;
+                // Preserve a contiguous history of the newest snapshots for this home.
+                for i in (0..entries.len()).rev() {
+                    let e = &entries[i];
+                    if e.scope.home != scope.home {
+                        continue;
+                    }
+                    if slots == 0 || e.data.report.budget_bytes > bytes {
+                        slots = 0;
+                        entries.remove(i);
+                    } else {
+                        bytes -= e.data.report.budget_bytes;
+                        slots -= 1;
+                    }
                 }
-                used = used.saturating_sub(e.data.report.budget_bytes);
-                false
-            });
+            }
             if entries.len() >= SLOTS {
                 entries.pop_front();
             }

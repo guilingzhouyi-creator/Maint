@@ -68,7 +68,6 @@ pub fn delete_path_posix_or_clear_readonly(path: &Path) -> std::io::Result<()> {
         SetFileInformationByHandle,
     };
 
-    let meta = std::fs::symlink_metadata(path)?;
     let wide = to_extended_wide(path);
     // SAFETY: `wide` is NUL-terminated extended UTF-16 path; opens file or directory without following reparse points.
     let h = unsafe {
@@ -109,6 +108,12 @@ pub fn delete_path_posix_or_clear_readonly(path: &Path) -> std::io::Result<()> {
     }
 
     use std::os::windows::fs::MetadataExt;
+    // Disposition by handle needs no metadata round-trip on the normal path.
+    // Only the legacy fallback needs a fresh type and attribute sample.
+    let meta = std::fs::symlink_metadata(path)?;
+    if crate::metadata_is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
     clear_readonly_attr(path, meta.file_attributes());
     if meta.is_dir() {
         std::fs::remove_dir(path)

@@ -2,7 +2,7 @@
 use super::{DispatchErr, invalid, store::Snapshot};
 use maint_core::FastHashMap;
 use maint_observe::project_cache::Candidate;
-use maint_protocol::mcp_contract::project_cache::Request;
+use maint_protocol::mcp_contract::project_cache::{CacheMode, Request};
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Instant;
@@ -37,7 +37,8 @@ struct Metadata<'a> {
     skipped: &'a maint_observe::project_cache::Skipped,
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_id: Option<&'a str>,
-    snapshot_age_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_age_ms: Option<u64>,
     scan_micros: u64,
 }
 
@@ -71,7 +72,7 @@ pub(super) fn render(
     if previous.is_some_and(|p| p.report.truncated || r.truncated || !r.complete) {
         return Err(invalid("delta requires two complete untruncated snapshots"));
     }
-    let scanned = matches!(source, "scan" | "refresh");
+    let scanned = matches!(source, "scan" | "refresh" | "stateless");
     let mut result = maint_core::to_json_value(Metadata {
         read_only: true,
         root_index: r.root_index,
@@ -85,8 +86,10 @@ pub(super) fn render(
         eligible_count: r.eligible_count,
         truncated: r.truncated,
         skipped: &r.skipped,
-        snapshot_id: r.complete.then_some(current.id.as_str()),
-        snapshot_age_ms: current.created.elapsed().as_millis() as u64,
+        snapshot_id: (r.complete && req.mode != CacheMode::Stateless)
+            .then_some(current.id.as_str()),
+        snapshot_age_ms: (req.mode != CacheMode::Stateless)
+            .then(|| current.created.elapsed().as_millis() as u64),
         scan_micros: r.elapsed_micros,
     })?;
     let offset = req.cursor.map_or(0, |(_, n)| n);

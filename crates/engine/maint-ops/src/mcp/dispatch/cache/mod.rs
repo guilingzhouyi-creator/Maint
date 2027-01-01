@@ -3,61 +3,17 @@
 mod blocks;
 mod git;
 mod page;
+mod selection;
 mod store;
 use super::{DispatchErr, McpExposureContext};
-use maint_core::{ExecutionContext, stream::StreamFrameKind};
-use maint_observe::project_cache::{inspect, observe, validated_root};
-use maint_protocol::mcp_contract::project_cache::parse;
+use maint_core::ExecutionContext;
+use maint_observe::project_cache::{inspect, observe_selected, validated_root};
+use maint_protocol::mcp_contract::project_cache::{CacheMode, parse};
 use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Instant};
 
 fn invalid(message: &str) -> DispatchErr {
     DispatchErr::Protocol(-32602, message.to_owned())
-}
-
-fn stream(exec: &mut ExecutionContext<'_>, page: &Value) -> Result<(), DispatchErr> {
-    if !exec.has_sink() {
-        return Ok(());
-    }
-    let mut header = Value::Object(Default::default());
-    header["kind"] = "meta".into();
-    for k in [
-        "rootIndex",
-        "source",
-        "columns",
-        "evidenceByRule",
-        "snapshotId",
-        "afterSnapshot",
-        "complete",
-    ] {
-        if let Some(v) = page.get(k) {
-            header[k] = v.clone();
-        }
-    }
-    exec.emit_value(StreamFrameKind::Meta, &header)?;
-    if let Some(rows) = page["items"].as_array() {
-        for row in rows {
-            exec.check_cancelled("project_caches")?;
-            exec.emit_value(StreamFrameKind::Item, row)?;
-        }
-    }
-    let mut summary = Value::Object(Default::default());
-    summary["kind"] = "summary".into();
-    for k in [
-        "rootIndex",
-        "eligibleCount",
-        "truncated",
-        "windowTruncated",
-        "changeCount",
-        "nextCursor",
-        "stoppedBy",
-    ] {
-        if let Some(v) = page.get(k) {
-            summary[k] = v.clone();
-        }
-    }
-    exec.emit_value(StreamFrameKind::Summary, &summary)?;
-    Ok(())
 }
 
 pub(super) fn run(
@@ -77,7 +33,7 @@ pub(super) fn run(
         ));
     }
     let policy = &config.policy;
-    if req.roots.iter().any(|&i| i >= policy.code_roots.len()) {
+    if req.mode != CacheMode::Rules && req.roots.iter().any(|&i| i >= policy.code_roots.len()) {
         return Err(invalid("select configured code_roots indices"));
     }
     if args["target"] == "git_repositories" {
@@ -86,17 +42,17 @@ pub(super) fn run(
     if !req.extended {
         let report = inspect(policy, req.roots[0], req.limit, exec)?;
         let page = maint_core::to_json_value(report)?;
-        if let Some(size) = req.chunk_size {
-            blocks::emit(exec, &page, size)?;
-        } else {
-            stream(exec, &page)?;
-        }
+        blocks::emit(exec, &page, req.chunk_size)?;
         return Ok(page);
     }
     let cfg = policy
         .project_cache_probe
         .as_ref()
         .ok_or_else(|| invalid("project_cache_probe is not configured"))?;
+    let selected = selection::mask(cfg, &req.rules)?;
+    if req.mode == CacheMode::Rules {
+        return selection::describe(cfg, selected, exec, blocks::chunk(&req));
+    }
     let mut scopes = Vec::with_capacity(req.roots.len());
     for &index in &req.roots {
         let root = validated_root(policy, index, exec)?;
@@ -106,6 +62,7 @@ pub(super) fn run(
             access: *access,
             policy: Arc::clone(&config.fingerprints.core),
             budget: policy.resource_gc,
+            rules: selected,
             root,
             index,
         });
@@ -114,15 +71,31 @@ pub(super) fn run(
     for scope in scopes {
         let start = Instant::now();
         exec.check_cancelled("project_caches")?;
+        if req.mode == CacheMode::Stateless {
+            let page = selection::stateless(&req, policy, &scope, cfg.snapshot_rows, exec, start)?;
+            blocks::emit(exec, &page, Some(blocks::chunk(&req)))?;
+            if !req.batch {
+                return Ok(page);
+            }
+            pages.push(page);
+            continue;
+        }
         let previous = req.after.map(|id| store::lookup(&scope, id)).transpose()?;
         let (current, source) = if let Some((id, _)) = req.cursor {
             (store::lookup(&scope, id)?, "page")
-        } else if req.reuse
+        } else if req.mode == CacheMode::Reuse
             && let Some(hit) = store::reuse(&scope, policy, exec)?
         {
             hit
         } else {
-            let (report, watch) = observe(policy, scope.index, cfg.snapshot_rows, exec, req.reuse)?;
+            let (report, watch) = observe_selected(
+                policy,
+                scope.index,
+                cfg.snapshot_rows,
+                exec,
+                req.mode == CacheMode::Reuse,
+                scope.rules,
+            )?;
             (
                 store::publish(
                     scope,
@@ -134,11 +107,7 @@ pub(super) fn run(
             )
         };
         let page = page::render(&req, &current, previous.as_deref(), source, start)?;
-        if let Some(size) = req.chunk_size {
-            blocks::emit(exec, &page, size)?;
-        } else {
-            stream(exec, &page)?;
-        }
+        blocks::emit(exec, &page, req.chunk_size)?;
         if !req.batch {
             return Ok(page);
         }

@@ -367,6 +367,10 @@ Merge these optional fields into the existing `project_cache_probe` object. Reta
 - Windows skips per-file handle opens unless `check_links` is enabled, and treats WOF/Dedup-compressed regular files as ordinary files rather than links.
 - Topology changes, missing watches, event backlogs, excess directories, incomplete local refreshes and detected aliases trigger full rescans. Notifications can lag; local refreshes keep the original deadline. Use `fresh` when current evidence is required.
 - `memory_budget_kib` accepts 64–16384. `budgetBytes` estimates cumulative charges for names, candidates, link maps, watch indexes and activity sampling. Process RSS, kernel watches and output buffers are separate.
+- Inventory ranks units in a bounded heap and copies policy evidence only for returned candidates. Path storage is reused on replacement. Intermediate partition levels still check every guard.
+- On POSIX builds with the scan pool, a long run of regular files in a unit root can use batches of up to 128 no-follow metadata reads. The caller checks results in traversal order.
+  The worker ceiling respects `hardware_guard.max_scan_threads`, active pool hints and CPU availability. Set the policy ceiling to 1 to disable parallel reads.
+  Watches, activity or link accounting, guard names and low budgets retain sequential reads. The scratch queue counts toward `budgetBytes`.
 - `memoryBudget`, `activityUnavailable` and `changedDuringScan` also set `complete=false`. Incomplete scans do not publish snapshots. Evidence does not authorize deletion.
 
 #### Pages, changes and asynchronous events
@@ -444,6 +448,49 @@ Set `git_probe.executable` to a trusted absolute Git executable outside the scan
 - Opt into `resource_gc` to evict older snapshots at 10% available memory (keeping newest per Maint home, 16,384 KiB budget). Under pressure `maintd-user` trims idle pools at most every 90s.
 - Windows Governor forecasts watched data growth (`>= 12 GiB/day`, 12h window) and scopes recovery to the safe cache zone. Worktree removal requires explicit approval and rechecks base (`autogc.git_gc.base_ref`, `git_probe.base_ref`, or unique remote `HEAD`), bidirectional binding, branch and commit before Git status checks.
 - Run `python benches/support/git_inventory.py <maint-binary>` for the shared-tip benchmark.
+
+### Filtered inventories and short-lived agents
+
+Use the Standard or Full profile. Add this fragment to a policy with an approved `code_roots` list. Merge rules by ID before replacing an array.
+Preview edits with `maint config patch --dry-run` or an authorized `maint_control_plane` call to `config.patch` with `dryRun=true`. Review the diff before approval.
+Inspection is read-only. Finding a candidate grants no permission to remove a directory or branch.
+
+```json
+{
+  "project_cache_probe": {
+    "rules": [{
+      "id": "objects", "markers": ["project.info"], "artifact_dir": "build",
+      "evidence_files": ["cache.tag"], "protect_if_present": ["keep.lock"],
+      "idle_days": 14, "min_files": 100, "max_file_bytes": 8388608
+    }]
+  },
+  "resource_gc": {"snapshot_slots": 2, "snapshot_ttl_secs": 15, "snapshot_budget_kib": 4096}
+}
+```
+
+```sh
+maint config validate
+maint inventory caches --describe
+maint inventory caches --rules objects --columnar --limit 50 --chunk-size 16 --stream
+maint inventory git --root-index 0 --include-caches
+```
+
+```json
+{"name":"maint_observe","arguments":{"action":"inspect","target":"project_caches","cacheMode":"rules"}}
+```
+
+```json
+{"name":"maint_observe","arguments":{"action":"inspect","target":"project_caches","cacheMode":"stateless","ruleIds":["objects"],"columnar":true,"limit":50,"chunkSize":16}}
+```
+
+- Rule discovery reads policy without scanning roots. Use distinct exact IDs in `ruleIds` or comma-separated `--rules`. Unselected output trees stay excluded.
+- `min_files` counts regular files in a unit, including any evidence inside it. One file larger than `max_file_bytes` disqualifies that unit. Both bounds are optional and positive.
+- CLI cache pages use `stateless`. Repeat the selection and pass `nextCursor` as `--cursor` or `pageCursor` with the same mode. Every page rescans the root and checks the ranked window digest.
+  Restart on a stale cursor. Check `complete` and `windowTruncated` before assuming full coverage. A digest does not prove file contents or authorize a write.
+- For repeated reads in one MCP process, choose `fresh` or `reuse`. Use the same rule selection and omit the mode on retained page reads.
+  Each home can lower retention to 1–8 slots and 1–60 seconds. Its byte budget and the shared eight-slot ceiling can evict pages earlier. Stateless pages support no deltas.
+- Read `maint.stream.v1` NDJSON payloads or MCP progress metadata in order. Expect `meta`, zero or more `rows` blocks and `summary` with `emitted` and any continuation.
+  For these calls the default block holds 32 rows. Async clients can replay recent frames. Use the final structured page after a gap and avoid counting rows twice.
 
 ## 4. `22` Canonical Governance Constraints & Persistence Stores
 

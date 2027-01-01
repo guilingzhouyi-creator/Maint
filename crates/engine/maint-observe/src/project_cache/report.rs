@@ -6,6 +6,8 @@ pub struct Skipped {
     pub guarded: usize,
     pub recent: usize,
     pub below_minimum: usize,
+    #[serde(skip_serializing_if = "zero")]
+    pub oversized: usize,
     pub incomplete: usize,
     pub excluded: usize,
     pub links: usize,
@@ -74,10 +76,13 @@ impl Candidate {
             + self.path.len()
             + self.rule_id.len()
             + self.marker.len()
-            + self
-                .evidence_files
-                .iter()
-                .map(|s| s.len() + std::mem::size_of::<String>())
-                .sum::<usize>()
+            + evidence_bytes(&self.evidence_files)
     }
+}
+
+pub(super) fn evidence_bytes(names: &[String]) -> usize {
+    names
+        .iter()
+        .map(|s| s.len() + std::mem::size_of::<String>())
+        .sum()
 }

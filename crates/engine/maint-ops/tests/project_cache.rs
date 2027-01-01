@@ -155,6 +155,69 @@ mod linux {
     }
 
     #[test]
+    fn wide_directory_matches_serial_evidence_caps_and_denials() {
+        let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir();
+        assert!(tmp.is_ok());
+        let Ok(tmp) = tmp else { return };
+        let home = tmp.path();
+        configure(home, json!({}));
+        let dir = home.join("work/out/parts/0");
+        for i in 0..1611 {
+            let f = dir.join(format!("x{i}"));
+            assert!(fs::write(&f, b"x").is_ok());
+            age(&f);
+        }
+        let nested = dir.join("nested");
+        assert!(fs::create_dir(&nested).is_ok());
+        assert!(fs::write(nested.join("leaf"), b"xx").is_ok());
+        age(&nested.join("leaf"));
+        age(&nested);
+        age(&dir);
+        let policy = fs::read(home.join("config/policy.json"));
+        assert!(policy.is_ok());
+        let base: Result<maint_core::Policy, _> =
+            maint_core::from_json_bytes(&policy.unwrap_or_default());
+        assert!(base.is_ok());
+        let Ok(mut p) = base else { return };
+        let run = |p: &maint_core::Policy| {
+            let ctx = ExecutionContext::batch_readonly(None, None);
+            let result = maint_observe::project_cache::inspect(p, 0, 8, &ctx);
+            assert!(result.is_ok());
+            result.ok()
+        };
+        p.hardware_guard.max_scan_threads = 1;
+        let Some(serial) = run(&p) else { return };
+        assert!(serial.complete && serial.eligible_count == 8);
+        assert_eq!(serial.items[0].logical_bytes, 1633);
+        p.hardware_guard.max_scan_threads = 4;
+        let Some(batch) = run(&p) else { return };
+        assert!(batch.complete && batch.items == serial.items);
+        assert_eq!(batch.entries_visited, serial.entries_visited);
+        let Some(probe) = p.project_cache_probe.as_mut() else {
+            return;
+        };
+        probe.max_entries = 1350;
+        let Some(capped) = run(&p) else { return };
+        assert_eq!(capped.stopped_by, Some("maxEntries"));
+        assert_eq!(capped.entries_visited, 1350);
+        assert!(capped.items.is_empty());
+        let Some(probe) = p.project_cache_probe.as_mut() else {
+            return;
+        };
+        probe.max_entries = 50000;
+        probe.memory_budget_kib = 64;
+        assert!(run(&p).is_some_and(|x| x.complete && x.items == serial.items));
+        let Some(probe) = p.project_cache_probe.as_mut() else {
+            return;
+        };
+        probe.memory_budget_kib = 4096;
+        assert!(std::os::unix::fs::symlink(dir.join("blob"), dir.join("link")).is_ok());
+        age(&dir);
+        assert!(run(&p).is_some_and(|x| x.skipped.links == 1 && x.eligible_count == 7));
+    }
+
+    #[test]
     fn events_refresh_one_unit_and_keep_the_old_page_stable() {
         let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir();
@@ -286,4 +349,52 @@ mod linux {
         assert_eq!(data["nextSeq"], 7);
         assert_eq!(data["frames"][5]["frame"], "summary");
     }
+}
+
+#[test]
+fn selected_inventory_scopes_history_and_reclaims_old_slots() {
+    let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir();
+    assert!(temp.is_ok());
+    let Ok(home) = temp else { return };
+    let dir = home.path();
+    let root = dir.join("work");
+    let cfg = dir.join("config");
+    assert!(std::fs::create_dir_all(root.join("other/out")).is_ok());
+    assert!(std::fs::write(root.join("other/project"), "").is_ok());
+    assert!(std::fs::create_dir(&cfg).is_ok());
+    let rule = |id: &str| json!({"id":id,"artifact_dir":id,"markers":["project"],"evidence_files":["tag"],"idle_days":1});
+    let policy = json!({"code_roots":[root],"resource_gc":{"snapshot_slots":1},"project_cache_probe":{"rules":[rule("out"),rule("other")]}});
+    assert!(std::fs::write(cfg.join("policy.json"), policy.to_string()).is_ok());
+    let fetch = |args| call(dir, args)["result"]["structuredContent"].take();
+    let subset = json!(["out"]);
+    let first = fetch(json!({"ruleIds":subset}));
+    let id = &first["snapshotId"];
+    assert!(id.is_string(), "{first}");
+    assert_eq!(first["directoriesRead"], 1);
+    assert_eq!(first["skipped"]["excluded"], 1);
+    for bad in [
+        json!({"ruleIds":[]}),
+        json!({"ruleIds":["out","out"]}),
+        json!({"ruleIds":["absent"]}),
+        json!({"cacheMode":"stateless","afterSnapshot":id}),
+        json!({"cacheMode":"rules","rootIndex":0}),
+        json!({"afterSnapshot":id}),
+        json!({"ruleIds":["other"],"afterSnapshot":id}),
+    ] {
+        let result = call(dir, bad);
+        assert_eq!(result["error"]["code"], -32602, "{result}");
+    }
+    let rules = fetch(json!({"cacheMode":"rules","ruleIds":subset}));
+    assert_eq!(rules["rowCount"], 1);
+    let page = fetch(json!({"cacheMode":"stateless","ruleIds":subset}));
+    assert!(page.get("snapshotId").is_none() && page["digest"].is_string());
+    assert_eq!(
+        fetch(json!({"afterSnapshot":id,"ruleIds":subset}))["changeCount"],
+        0
+    );
+    assert_eq!(
+        call(dir, json!({"afterSnapshot":id,"ruleIds":subset}))["error"]["code"],
+        -32602
+    );
 }

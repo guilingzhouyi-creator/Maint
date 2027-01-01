@@ -130,3 +130,43 @@ fn portable_cli_help_capabilities_config_and_mcp_stdio_roundtrip() {
         assert_eq!(v.pointer("/data/ok").and_then(Value::as_bool), Some(true));
     }
 }
+
+#[test]
+fn inventory_describes_rules_without_a_root_and_refuses_approval() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let cfg = home.path().join("config");
+    std::fs::create_dir(&cfg)?;
+    let rule = |id: &str| serde_json::json!({"id":id,"artifact_dir":id,"markers":["project"],"evidence_files":["tag"],"idle_days":1,"min_files":2,"max_file_bytes":32});
+    let mut policy = serde_json::json!({"project_cache_probe":{"rules":[rule("a"),rule("b")]},"mcp":{"profile":"standard","expose_mutation_tools":false}});
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_maint"))
+            .arg("--home")
+            .arg(home.path())
+            .args(["inventory", "caches", "--describe"])
+            .args(args)
+            .output()
+    };
+    std::fs::write(cfg.join("policy.json"), policy.to_string())?;
+    let response = run(&["--stream", "--rules", "b,a", "--chunk-size", "1"])?;
+    anyhow::ensure!(response.status.success(), "{response:?}");
+    let frames = std::str::from_utf8(&response.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<Value>, _>>()?;
+    anyhow::ensure!(frames.len() == 4);
+    for (n, f) in frames.iter().enumerate() {
+        anyhow::ensure!(
+            f["schema"] == "maint.stream.v1" && f["seq"] == n + 1 && f["opId"] == frames[0]["opId"]
+        );
+    }
+    anyhow::ensure!(frames[0]["payload"]["source"] == "rules");
+    anyhow::ensure!(frames[1]["payload"]["items"][0]["id"] == "a");
+    anyhow::ensure!(frames[2]["payload"]["items"][0]["max_file_bytes"] == 32);
+    anyhow::ensure!(frames[3]["payload"]["emitted"] == 2 && frames[3]["frame"] == "summary");
+    anyhow::ensure!(!run(&["--approve"])?.status.success());
+    anyhow::ensure!(!run(&["--limit", "1"])?.status.success());
+    policy["mcp"]["profile"] = "core".into();
+    std::fs::write(cfg.join("policy.json"), policy.to_string())?;
+    anyhow::ensure!(!run(&[])?.status.success());
+    Ok(())
+}

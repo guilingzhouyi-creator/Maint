@@ -151,6 +151,14 @@ pub struct PosixFsVolumePort;
 
 impl maint_core::FsVolumePort for PosixFsVolumePort {
     #[cfg(unix)]
+    fn prefetch_entry_metadata(&self) -> bool {
+        true
+    }
+    #[cfg(unix)]
+    fn entry_is_link(&self, _entry: &std::fs::DirEntry, meta: &std::fs::Metadata) -> bool {
+        self.metadata_is_link(meta)
+    }
+    #[cfg(unix)]
     fn cheap_file_links(
         &self,
         meta: &std::fs::Metadata,

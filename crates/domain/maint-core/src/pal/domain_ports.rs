@@ -202,6 +202,14 @@ pub trait FsVolumePort: Send + Sync {
     fn metadata_is_link(&self, metadata: &std::fs::Metadata) -> bool {
         metadata.file_type().is_symlink()
     }
+    /// Whether regular directory entries require independent metadata I/O.
+    fn prefetch_entry_metadata(&self) -> bool {
+        false
+    }
+    /// Preserve platform-specific link checks without forcing a path allocation for each leaf.
+    fn entry_is_link(&self, entry: &std::fs::DirEntry, meta: &std::fs::Metadata) -> bool {
+        self.path_metadata_is_link(&entry.path(), meta)
+    }
     fn path_metadata_is_link(&self, _path: &Path, metadata: &std::fs::Metadata) -> bool {
         self.metadata_is_link(metadata)
     }

@@ -74,17 +74,23 @@ impl Walker<'_, '_> {
 
     pub fn account(
         &mut self,
-        path: &Path,
+        entry: &std::fs::DirEntry,
         meta: &Metadata,
         links: &mut SharedLinks,
         total: &mut Total,
     ) -> Option<()> {
-        let Some(identity) = platform_ports().fs_volume.file_links(path, meta) else {
+        let fs = platform_ports().fs_volume;
+        let path = std::cell::OnceCell::new();
+        let resolve = || path.get_or_init(|| entry.path()).as_path();
+        let Some(identity) = fs
+            .cheap_file_links(meta)
+            .or_else(|| fs.file_links(resolve(), meta))
+        else {
             self.skipped.incomplete += 1;
             return None;
         };
         if let Some(activity) = &self.activity {
-            match activity.busy(path, identity.key) {
+            match activity.busy(resolve(), identity.key) {
                 Some(false) => (),
                 Some(true) => {
                     self.skipped.active += 1;

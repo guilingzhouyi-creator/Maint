@@ -345,6 +345,10 @@ JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧�
 - Windows 未开启 `check_links` 时不会逐文件打开句柄，且 WOF/Dedup 压缩的普通文件不会被误判为链接。
 - 目录结构改变、监视失效、事件积压、超出监视上限、局部复查不完整或观察到多链接文件时回退到全扫。事件可能延迟，局部复查不延长原始监视时限；需要最新证据时指定 `fresh`。
 - `memory_budget_kib` 取 64–16384。它限制目录名、候选、链接表、监视索引与活动采样的累计估算分配量。`budgetBytes` 为本次计费值，与进程 RSS、内核监视器和序列化缓冲区分开。
+- 盘点使用有容量上限的堆排序，只为入选候选复制规则证据。替换时复用路径缓冲区。分区中间目录仍检查所有保护标记。
+- 启用扫描线程池的 POSIX 制品在缓存单元根目录连续遇到大量普通文件时，可每批预读最多 128 项元数据。预读不跟随符号链接，调用方按遍历顺序核验。
+  并发度受 `hardware_guard.max_scan_threads`、活动线程池上限和可用 CPU 约束。将策略上限设为 1 可关闭并行读取。
+  监视、活动或链接核算、保护标记及低预算场景保留顺序读取。预读队列计入 `budgetBytes`。
 - `memoryBudget`、`activityUnavailable` 和 `changedDuringScan` 也会使 `complete=false`。不完整扫描不发布快照。结果只供观察，不能直接授权删除。
 
 #### 分页、差量与异步事件
@@ -415,6 +419,49 @@ Standard 和 Full 可调用只读的 `maint_observe`。先将可信本地目录�
 - 可选 `resource_gc` 默认在可用物理内存不高于 10% 时回收旧快照（每主目录保留最新项，默认预算 16,384 KiB）；压力下 `maintd-user` 最短每 90 秒收缩自身空闲池与工作集。
 - Windows Governor 基于受监控数据卷移动平均预测增长（默认日增 `>= 12 GiB`、12 小时窗口）且仅调度安全缓存区回收；工作树移除须明确批准，并在 Git 状态检查前验证基准（`autogc.git_gc.base_ref`、`git_probe.base_ref` 或唯一远端符号 `HEAD`）、双向指针绑定、分支与提交。
 - 可运行 `python benches/support/git_inventory.py <maint-binary>` 复测共享提交场景。
+
+### 规则筛选与短生命周期 Agent
+
+使用 Standard 或 Full 权限档。将下列片段合入已设置 `code_roots` 的策略。替换规则数组前，先按 ID 合并已有规则。
+可用 `maint config patch --dry-run` 或已授权的 `maint_control_plane` 调用 `config.patch` 并设置 `dryRun=true`，检查差异后再审批。
+探测只读，命中规则不会授予目录或分支删除权限。
+
+```json
+{
+  "project_cache_probe": {
+    "rules": [{
+      "id": "objects", "markers": ["project.info"], "artifact_dir": "build",
+      "evidence_files": ["cache.tag"], "protect_if_present": ["keep.lock"],
+      "idle_days": 14, "min_files": 100, "max_file_bytes": 8388608
+    }]
+  },
+  "resource_gc": {"snapshot_slots": 2, "snapshot_ttl_secs": 15, "snapshot_budget_kib": 4096}
+}
+```
+
+```sh
+maint config validate
+maint inventory caches --describe
+maint inventory caches --rules objects --columnar --limit 50 --chunk-size 16 --stream
+maint inventory git --root-index 0 --include-caches
+```
+
+```json
+{"name":"maint_observe","arguments":{"action":"inspect","target":"project_caches","cacheMode":"rules"}}
+```
+
+```json
+{"name":"maint_observe","arguments":{"action":"inspect","target":"project_caches","cacheMode":"stateless","ruleIds":["objects"],"columnar":true,"limit":50,"chunkSize":16}}
+```
+
+- `--describe` 仅读取策略。用 `ruleIds` 或逗号分隔的 `--rules` 指定不重复的精确 ID。未选中规则的输出目录仍然是遍历边界。
+- `min_files` 统计单元内普通文件，含该单元内的证据文件。任一文件超过 `max_file_bytes` 就排除整个单元。两个阈值均可省略，设置时须为正整数。
+- CLI 缓存分页使用 `stateless`。保留筛选参数与模式，将 `nextCursor` 传给 `--cursor` 或 `pageCursor`。每次续页重新扫描并校验排序结果窗口的摘要。
+  游标过期后从第一页重试。检查 `complete` 和 `windowTruncated` 确认覆盖范围。摘要不验证文件内容，也不授予写权限。
+- 同一 MCP 进程重复读取可用 `fresh` 或 `reuse`。已保留快照续页时沿用相同规则选择，省略模式。
+  每个工作目录可将快照保留量设为 1–8 份，时限为 1–60 秒。字节预算和进程共用的 8 个槽位都可能触发提前回收。无状态模式不支持快照差量。
+- 按序消费 `maint.stream.v1` 的 NDJSON 载荷或 MCP 进度元数据。先读 `meta`，再读零或多块 `rows`，最后读 `summary` 的 `emitted` 和可选续页游标。
+  上述调用默认每块 32 行。异步任务可以回放近期帧。遇到回放缺口就使用完整结构化结果，避免重复累计。
 
 ## 4. `22` 项规范治理约束与状态存储清单
 

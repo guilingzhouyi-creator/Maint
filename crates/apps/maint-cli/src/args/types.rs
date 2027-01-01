@@ -220,6 +220,7 @@ pub(crate) enum Cmd {
         without_statistics: bool,
     },
     Capabilities,
+    Inventory(serde_json::Value),
     Schema {
         command: Option<String>,
     },

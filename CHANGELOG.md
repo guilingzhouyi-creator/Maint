@@ -9,6 +9,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Reduced repeat metadata queries and top-K allocation costs in read-only project cache inventories. Wide POSIX directories can share the bounded scan pool.
+- Added read-only `inventory caches` and `inventory git`, MCP rule discovery and stateless paging, optional file count and size filters, and bounded per-home snapshot retention.
 - Added adaptive quarantine volume routing (`clean_behavior.quarantine_placement`, default `"adaptive"` with `"legacy_out_dir"` fallback, `quarantine_fallback_roots`, `quarantine.roots_index`), ownership-verified `.maint-quarantine-owner.json` markers, crash-safe streaming SHA-256 cross-volume transfer with pre-delete `rollback.json` checkpointing, and two-phase external payload purge (`#154`).
 - Added opt-in deferred AutoGC trigger support (`autogc.deferred_gc` default disabled, per-rule `deferredTrigger` / `exitDebounceSec` / `deferredTtlHours` / `deferredCooldownHours`, `autogc.deferred_queue`, `maint autogc --rule-id`) and lightweight `maintd-user` watching gated by `OP_USER_DEFERRED_GC` (`0x2004`); never kills processes and keeps elevated offline rules plan-only (`#156`).
 - Wired `maint_governance::export_cedar_policy_text` to CLI `maint gov export-cedar` and MCP `maint_control_plane(action="governance.export_cedar")`, and wired offline Authenticode verification (`verify_file_signature_offline` + `SignatureCacheStore`) to opt-in `maint verify-prod --verify-signatures`.
