@@ -394,7 +394,7 @@ pub(crate) fn read_monotonic_ms(portal_hhdm_va: u64) -> u64 {
 }
 #[inline(always)]
 pub(crate) fn cursor_gui_pointer_active(portal_hhdm_va: u64) -> bool {
-    portal_hhdm_va != 0 && cursor_sync_slot(portal_hhdm_va).gui_pointer_active_fast()
+    cursor_sync_slot(portal_hhdm_va).gui_pointer_active_fast()
 }
 #[inline]
 pub fn has_desktop_pointer_pending() -> bool {
@@ -446,6 +446,7 @@ pub fn prepare_idl_handoff(
     0
 }
 
+#[inline(never)]
 pub fn portal_hhdm_va() -> u64 {
     if !BRIDGE_READY.load(Ordering::Acquire) {
         return 0;

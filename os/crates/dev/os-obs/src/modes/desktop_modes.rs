@@ -236,7 +236,7 @@ pub fn run_mode_10(cfg: &ModeRunConfig) -> ModeResult {
     sess.send_keys("meta_l-x", 70, 400)?;
     sess.send_keys("u", 70, 600)?;
     let p_t2 = sess.screendump("m10_t2")?;
-    sess.send_keys("a", 70, 600)?;
+    sess.send_halt_confirm_key("a", 70, 600)?;
     let (bundle, dir) = sess.wait_exit_and_audit(33, 12)?;
 
     assert_com1_markers(
@@ -420,7 +420,7 @@ pub fn run_mode_14(cfg: &ModeRunConfig) -> ModeResult {
     sess.send_keys("meta_l-x", 70, 400)?;
     sess.send_keys("u", 70, 600)?;
     let p_t2 = sess.screendump("m14_t2")?;
-    sess.send_keys("a", 70, 600)?;
+    sess.send_halt_confirm_key("a", 70, 600)?;
     let (bundle, dir) = sess.wait_exit_and_audit(33, 12)?;
     assert_no_trap_and_gos1_clean(&bundle, "Mode 14", &dir)?;
 

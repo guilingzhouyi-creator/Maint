@@ -402,6 +402,9 @@ fn dispatch_hotkeys_and_pressure(
 ) -> bool {
     let mut handled_hotkey = false;
     while let Some(hk) = state.pending_hotkeys.pop() {
+        if modal_was_active {
+            continue;
+        }
         handled_hotkey = true;
         state.record_r1_dag(
             os_abi::op_dag::OpDagKind::InputHotkey,

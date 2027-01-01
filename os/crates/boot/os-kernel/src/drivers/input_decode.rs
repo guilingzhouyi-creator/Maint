@@ -34,13 +34,12 @@ use os_arch_x86_64::ps2_port::{Ps2PortByte, init_ps2_intellimouse_nonblocking, t
 
 use crate::ipc::portal_bridge::ConsoleBridgeState;
 
+#[cold]
 #[inline(never)]
 fn record_quiesced_ptr_drop(portal_hhdm_va: u64) {
-    if portal_hhdm_va != 0 {
-        crate::ipc::portal_bridge::cursor_sync_slot(portal_hhdm_va)
-            .r0_pointer_quiesced_drops
-            .fetch_add(1, Ordering::Relaxed);
-    }
+    crate::ipc::portal_bridge::cursor_sync_slot(portal_hhdm_va)
+        .r0_pointer_quiesced_drops
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// Bare-metal wrapper around `os_abi::ps2_emergency::Ps2EmergencyDecoder`.
@@ -79,9 +78,9 @@ unsafe fn dispatch_ptr_event(
 
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: Caller guarantees `key_base_va` and `desk_base_va` are validated HHDM portal bases.
+// SAFETY: Caller guarantees `key_base_va` and `desk_base_va` are validated HHDM portal bases (or `key_base_va == 0` for focus-bump sync+flush).
 #[inline(never)]
-unsafe fn drain_inputdrv_shm(
+pub(crate) unsafe fn drain_inputdrv_shm(
     st: &mut ConsoleBridgeState,
     key_base_va: u64,
     desk_base_va: u64,
@@ -101,6 +100,15 @@ unsafe fn drain_inputdrv_shm(
             (shm + INPUTPORTAL_OFF_FOCUS_GEN as u64) as *mut u64,
             st.focus_generation,
         );
+        let k_head = (*((shm + INPUTPORTAL_OFF_KEY_PROD_HEAD as u64) as *const AtomicU32))
+            .load(Ordering::Acquire);
+        let k_cons = &*((shm + INPUTPORTAL_OFF_KEY_CONS_TAIL as u64) as *const AtomicU32);
+        let mut k_tail = if key_base_va == 0 {
+            k_cons.store(k_head, Ordering::Release);
+            return (0, 0, 0);
+        } else {
+            k_cons.load(Ordering::Relaxed)
+        };
         core::ptr::write_volatile(
             (shm + INPUTPORTAL_OFF_PERIPHERAL_GATE as u64) as *mut u32,
             u32::from(gui_ptr_on) * INPUT_GATE_BIT_GUI_POINTER_ACTIVE,
@@ -109,10 +117,6 @@ unsafe fn drain_inputdrv_shm(
             (shm + INPUTPORTAL_OFF_HW_TRANSPORT_MASK as u64) as *const u32,
         ) as u16;
         let (mut pushed, mut hk_hit) = (0u64, 0u32);
-        let k_head = (*((shm + INPUTPORTAL_OFF_KEY_PROD_HEAD as u64) as *const AtomicU32))
-            .load(Ordering::Acquire);
-        let k_cons = &*((shm + INPUTPORTAL_OFF_KEY_CONS_TAIL as u64) as *const AtomicU32);
-        let mut k_tail = k_cons.load(Ordering::Relaxed);
         while k_tail != k_head {
             let off =
                 INPUTPORTAL_OFF_KEY_RING + ((k_tail as usize) & (INPUTDRV_KEY_RING_SLOTS - 1)) * 32;
@@ -155,7 +159,7 @@ unsafe fn drain_inputdrv_shm(
 
 impl InputDecoderState {
     /// Probe PS/2 AUX IntelliMouse (4-byte wheel vs 3-byte fallback) once at boot.
-    #[cold]
+    #[inline]
     pub fn init_ps2_mouse(&mut self) {
         self.decoder
             .configure_aux_wheel(init_ps2_intellimouse_nonblocking());

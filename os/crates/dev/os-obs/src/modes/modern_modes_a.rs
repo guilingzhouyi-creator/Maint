@@ -415,41 +415,89 @@ fn run_mode_16b(cfg: &ModeRunConfig) -> Result<(u64, std::path::PathBuf, String)
         );
     }
 
-    sess.send_keys("meta_l-x", 90, 500)?;
+    let layout = os_abi::DisplayScaleMetrics::new(2560, 1600).compute_layout(true);
+    let mr = layout.quick_menu_rect;
+    let cr = layout.console_window_rect;
+    let (mx0, my0, mx1, my1) = (
+        u32::from(mr.x),
+        u32::from(mr.y),
+        u32::from(mr.x + mr.width),
+        u32::from(mr.y + mr.height),
+    );
+    // Upper-center Terminal ROI strictly disjoint from bottom-left Quick Menu so Quick Menu
+    // pixels can never false-pass Terminal open (and `"exit\n"` `'e'` can never trigger LeaveDesktop).
+    let (tx0, ty0, tx1, ty1) = (
+        u32::from(cr.x),
+        u32::from(cr.y),
+        u32::from(cr.x + cr.width),
+        u32::from((cr.y + cr.height).min(mr.y)),
+    );
+
+    // 1. Open Win+X Quick Menu and verify it actually painted in `quick_menu_rect`.
+    let mut menu_diff = 0u64;
+    for attempt in 0..2 {
+        sess.send_keys("meta_l-x", 90, 650 + attempt * 350)?;
+        for _ in 0..6 {
+            let p_menu = sess.screendump("m16b_menu")?;
+            menu_diff = sample_diff_box(&p_desk, &p_menu, mx0, my0, mx1, my1, 2);
+            if menu_diff >= 400 {
+                break;
+            }
+            sess.com1.drain(Duration::from_millis(350));
+        }
+        if menu_diff >= 400 {
+            break;
+        }
+    }
+    if menu_diff < 400 {
+        return Err(
+            ModeError::msg(format!("Mode 16B Quick Menu did not paint ({menu_diff})"))
+                .with_bundle(sess.vm.bundle_dir.clone()),
+        );
+    }
+
+    // 2. Launch windowed Terminal `[I]` and verify center ROI painted (strictly disjoint from menu).
     sess.send_keys("i", 90, 1400)?;
     let mut diff_px = 0u64;
-    for _ in 0..8 {
+    for _ in 0..10 {
         let p_term = sess.screendump("m16b_term")?;
-        diff_px = (0..p_desk.rgb.len())
-            .step_by(48)
-            .filter(|&i| p_desk.rgb[i..i + 3] != p_term.rgb[i..i + 3])
-            .count() as u64;
-        if diff_px >= 1_500 {
+        diff_px = sample_diff_box(&p_desk, &p_term, tx0, ty0, tx1, ty1, 4);
+        if diff_px >= 3_000 {
             break;
         }
         sess.com1.drain(Duration::from_millis(500));
     }
-    if diff_px < 1_500 {
+    if diff_px < 3_000 {
         return Err(
             ModeError::msg(format!("Mode 16B Terminal did not paint ({diff_px})"))
                 .with_bundle(sess.vm.bundle_dir.clone()),
         );
     }
-    sess.send_ser("exit\n", 1200)?;
-    // Wait deterministically for the 2560x1600 Desktop to finish repainting after Terminal exit
-    // before sending Tier 7 T2 Halt keys (avoids TCG software-render race on 4.1M-pixel GOP FB).
-    for _ in 0..10 {
-        let p_back = sess.screendump("m16b_back")?;
-        let residual = (0..p_desk.rgb.len())
-            .step_by(96)
-            .filter(|&i| p_desk.rgb[i..i + 3] != p_back.rgb[i..i + 3])
-            .count() as u64;
+
+    // 3. Exit Terminal over COM1 and wait deterministically for 2560x1600 Desktop repaint
+    // before sending Tier 7 T2 Halt keys (avoids 4.1M-pixel software-render races under TCG).
+    let mut residual = u64::MAX;
+    for attempt in 0..2 {
+        sess.send_ser("exit\n", 1200 + attempt * 400)?;
+        for _ in 0..10 {
+            let p_back = sess.screendump("m16b_back")?;
+            residual = sample_diff_box(&p_desk, &p_back, tx0, ty0, tx1, ty1, 4);
+            if residual < 1_000 {
+                break;
+            }
+            sess.com1.drain(Duration::from_millis(450));
+        }
         if residual < 1_000 {
             break;
         }
-        sess.com1.drain(Duration::from_millis(450));
     }
-    let (bundle, dir) = sess.t2_halt_and_audit("meta_l-x", 15)?;
+    if residual >= 1_000 {
+        return Err(ModeError::msg(format!(
+            "Mode 16B Desktop did not repaint after Terminal exit (residual={residual})"
+        ))
+        .with_bundle(sess.vm.bundle_dir.clone()));
+    }
+    let (bundle, dir) = sess.t2_halt_and_audit("meta_l-x", 18)?;
     assert_no_trap_and_gos1_clean(&bundle, "Mode 16B", &dir)?;
     Ok((
         bundle.audit.total_frames,

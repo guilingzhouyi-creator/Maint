@@ -366,10 +366,58 @@ impl InteractiveSession {
         .with_bundle(self.vm.bundle_dir.clone()))
     }
 
+    fn qmp_io_err(&mut self, op: &str, err: io::Error) -> ModeError {
+        let rc = self
+            .vm
+            .child
+            .try_wait()
+            .ok()
+            .flatten()
+            .and_then(|s| s.code());
+        let _ = self.com1.save_to_file(&self.vm.com1_path);
+        ModeError::msg(format!(
+            "QMP {op} failed: {err} (qemu_rc={rc:?}); COM1 tail: {}",
+            tail_str(&self.com1.transcript_lossy(), 400)
+        ))
+        .with_bundle(self.vm.bundle_dir.clone())
+    }
+
     pub fn send_keys(&mut self, chord: &str, hold_ms: u32, wait_ms: u64) -> Result<(), ModeError> {
-        self.qmp.send_key(chord, hold_ms)?;
+        self.qmp
+            .send_key(chord, hold_ms)
+            .map_err(|e| self.qmp_io_err(&format!("send_key({chord})"), e))?;
         self.com1.drain(Duration::from_millis(wait_ms));
         Ok(())
+    }
+
+    /// Send a T2 halt-confirmation key (`a`) expected to trigger immediate `isa-debug-exit` (rc=33).
+    /// Under 2-vCPU TCG scheduling, QEMU's vCPU can execute `power.halt` before the QMP main loop
+    /// flushes `{"return":{}}`, closing the QMP socket with `ECONNRESET`/`EPIPE`/`EOF`; the
+    /// subsequent `wait_exit_and_audit(33, ...)` still strictly enforces rc=33, COM1 & GOS1 audit.
+    pub fn send_halt_confirm_key(
+        &mut self,
+        chord: &str,
+        hold_ms: u32,
+        wait_ms: u64,
+    ) -> Result<(), ModeError> {
+        match self.qmp.send_key(chord, hold_ms) {
+            Ok(()) => {
+                self.com1.drain(Duration::from_millis(wait_ms));
+                Ok(())
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                self.com1.drain(Duration::from_millis(wait_ms.min(200)));
+                Ok(())
+            }
+            Err(e) => Err(self.qmp_io_err(&format!("send_halt_confirm_key({chord})"), e)),
+        }
     }
 
     pub fn send_abs(&mut self, px: u32, py: u32, wait_ms: u64) -> Result<(), ModeError> {
@@ -429,26 +477,32 @@ impl InteractiveSession {
     }
 
     /// Execute authorized Tier 7 T2 Halt (`hotkey` -> `u` -> `a`), wait for exit 33, save COM1,
-    /// and run full COM1 + COM2 `GOS1` audit. Retries the chord once with wider TCG spacing if
-    /// slow software rendering delayed the initial Quick Menu / T2 modal transition.
+    /// and run full COM1 + COM2 `GOS1` audit. Scales TCG spacing for >1080p software GOP FBs and
+    /// retries once with wider spacing if slow software rendering delayed the T2 modal paint.
     pub fn t2_halt_and_audit(
         mut self,
         menu_chord: &str,
         timeout_secs: u64,
     ) -> Result<(RunBundleSnapshot, PathBuf), ModeError> {
-        self.send_keys(menu_chord, 80, 500)?;
-        self.send_keys("u", 80, 650)?;
-        self.send_keys("a", 80, 650)?;
+        let hi_res = u64::from(self.width) * u64::from(self.height) > 2_200_000;
+        let (w_menu, w_u, w_a) = if hi_res {
+            (800, 1_300, 900)
+        } else {
+            (500, 650, 650)
+        };
+        self.send_keys(menu_chord, 80, w_menu)?;
+        self.send_keys("u", 80, w_u)?;
+        self.send_halt_confirm_key("a", 80, w_a)?;
         let first_wait = (timeout_secs / 2).clamp(3, 6);
         let saw_halt = self
             .com1
             .wait_for("OS_USER_CONSOLE_HALT_REQ", Duration::from_secs(first_wait));
         if !saw_halt && self.vm.child.try_wait().ok().flatten().is_none() {
-            // Reset any partially-open menu and retry once with wider TCG-safe spacing.
-            let _ = self.send_keys("esc", 80, 400);
-            let _ = self.send_keys(menu_chord, 90, 900);
-            let _ = self.send_keys("u", 90, 1100);
-            let _ = self.send_keys("a", 90, 1000);
+            // Reset any partially-open menu/modal and retry once with wider TCG-safe spacing.
+            let _ = self.send_keys("esc", 80, 500);
+            let _ = self.send_keys(menu_chord, 90, w_menu + 400);
+            let _ = self.send_keys("u", 90, w_u + 600);
+            let _ = self.send_halt_confirm_key("a", 90, w_a + 400);
         }
         self.wait_exit_and_audit(33, timeout_secs)
     }
@@ -473,8 +527,10 @@ impl InteractiveSession {
                 match load_and_audit_bundle(&self.vm.com1_path, &self.vm.com2_path) {
                     Ok(b) => {
                         let all_evs: Vec<_> = exec_events(&b).collect();
-                        let start = all_evs.len().saturating_sub(6);
-                        let evs: Vec<String> = all_evs[start..]
+                        let hb23 = all_evs.iter().filter(|e| e.event_kind == 23).count();
+                        let sig: Vec<_> = all_evs.iter().filter(|e| e.event_kind != 23).collect();
+                        let start = sig.len().saturating_sub(10);
+                        let evs: Vec<String> = sig[start..]
                             .iter()
                             .map(|e| {
                                 format!(
@@ -485,7 +541,7 @@ impl InteractiveSession {
                             .collect();
                         (
                             b.audit.total_frames,
-                            format!("; GOS1 tail: [{}]", evs.join(", ")),
+                            format!("; GOS1 tail(hb23={hb23}): [{}]", evs.join(", ")),
                         )
                     }
                     Err(_) => (0, String::new()),
