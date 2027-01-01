@@ -93,8 +93,8 @@ impl CursorThemePresetId {
                 70,
                 (CURSOR_COMP_DEFAULT | CURSOR_COMP_ACCENT_RING) as u8,
                 BASE_M | (CUR_FLD_ACCENT as u16),
-                0x00F4_F6FA,
-                0x0005_0810,
+                os_abi::color_abi::CURSOR_DEFAULT_FILL_RGB,
+                os_abi::color_abi::CURSOR_DEFAULT_OUTLINE_RGB,
                 0x00F0_C038,
             ),
             (

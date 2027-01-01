@@ -5,6 +5,28 @@ use os_abi::color_abi::{
     TRUSTED_COLOR_COUNT, TrustedPalette,
 };
 
+/// Layer 2 T2 modal palette SSOT (`[scrim_argb, bg, border, stamp, title, rule, body]`).
+pub const T2_MODAL_DARK_COLORS: [u32; 7] = [
+    0xD908_0B1B,
+    0x005A_0416,
+    0x00FF_1E42,
+    0x0000_E5FF,
+    0x00FF_CC00,
+    0x00FF_8C9E,
+    0x00FF_F1E8,
+];
+
+/// Layer 2 T2 high-contrast modal palette SSOT (`[scrim_argb, bg, border, stamp, title, rule, body]`).
+pub const T2_MODAL_HIGH_CONTRAST_COLORS: [u32; 7] = [
+    0xE600_0000,
+    0x0058_0018,
+    0x00FF_0028,
+    0x0000_BBFF,
+    0x00FF_CC00,
+    0x00FF_8C9E,
+    0x00FF_FFFF,
+];
+
 pub(crate) const SLATE_DARK_CLIENT_COLORS: [u32; CLIENT_COLOR_COUNT] = [
     0x001E_1E2E, // 0: Bg
     0x00CD_D6F4, // 1: Fg
@@ -712,18 +734,22 @@ pub mod linear_color {
     #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub const fn resolve_accessible_fg_rgb(fg_rgb: u32, bg_rgb: u32, min_ratio_x10: u16) -> u32 {
-        let fg = fg_rgb & 0x00FF_FFFF;
+        let fg = fg_rgb & os_abi::color_abi::RGB24_MASK;
         if wcag_contrast_ratio_x10(fg, bg_rgb) >= min_ratio_x10 {
             return fg;
         }
         let dark = wcag_relative_luminance_q12(bg_rgb) < 1400;
-        let target = if dark { 0x00F2_F4FF } else { 0x000B_0F19 };
+        let target = if dark {
+            os_abi::color_abi::WCAG_LIGHT_TARGET_RGB
+        } else {
+            os_abi::color_abi::WCAG_DARK_TARGET_RGB
+        };
         if wcag_contrast_ratio_x10(target, bg_rgb) >= min_ratio_x10 {
             target
         } else if dark {
-            0x00FF_FFFF
+            os_abi::color_abi::RGB24_WHITE
         } else {
-            0x0000_0000
+            os_abi::color_abi::RGB24_BLACK
         }
     }
 }

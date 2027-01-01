@@ -430,25 +430,25 @@ pub mod icons {
     }
 
     pub const T2_MODAL_DARK_SPEC: T2ModalPaletteSpec = T2ModalPaletteSpec {
-        scrim_argb: 0xD908_0B1B,
-        bg_rgb: 0x005A_0416,
-        border_rgb: 0x00FF_1E42,
-        stamp_rgb: 0x0000_E5FF,
-        title_rgb: 0x00FF_CC00,
-        rule_rgb: 0x00FF_8C9E,
-        body_rgb: 0x00FF_F1E8,
+        scrim_argb: crate::palettes::T2_MODAL_DARK_COLORS[0],
+        bg_rgb: crate::palettes::T2_MODAL_DARK_COLORS[1],
+        border_rgb: crate::palettes::T2_MODAL_DARK_COLORS[2],
+        stamp_rgb: crate::palettes::T2_MODAL_DARK_COLORS[3],
+        title_rgb: crate::palettes::T2_MODAL_DARK_COLORS[4],
+        rule_rgb: crate::palettes::T2_MODAL_DARK_COLORS[5],
+        body_rgb: crate::palettes::T2_MODAL_DARK_COLORS[6],
         border_px: 2,
         enter_confirm_allowed: false,
     };
 
     pub const T2_MODAL_HIGH_CONTRAST_SPEC: T2ModalPaletteSpec = T2ModalPaletteSpec {
-        scrim_argb: 0xE600_0000,
-        bg_rgb: 0x0058_0018,
-        border_rgb: 0x00FF_0028,
-        stamp_rgb: 0x0000_BBFF,
-        title_rgb: 0x00FF_CC00,
-        rule_rgb: 0x00FF_8C9E,
-        body_rgb: 0x00FF_FFFF,
+        scrim_argb: crate::palettes::T2_MODAL_HIGH_CONTRAST_COLORS[0],
+        bg_rgb: crate::palettes::T2_MODAL_HIGH_CONTRAST_COLORS[1],
+        border_rgb: crate::palettes::T2_MODAL_HIGH_CONTRAST_COLORS[2],
+        stamp_rgb: crate::palettes::T2_MODAL_HIGH_CONTRAST_COLORS[3],
+        title_rgb: crate::palettes::T2_MODAL_HIGH_CONTRAST_COLORS[4],
+        rule_rgb: crate::palettes::T2_MODAL_HIGH_CONTRAST_COLORS[5],
+        body_rgb: crate::palettes::T2_MODAL_HIGH_CONTRAST_COLORS[6],
         border_px: 2,
         enter_confirm_allowed: false,
     };

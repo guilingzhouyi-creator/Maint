@@ -134,8 +134,8 @@ pub(crate) fn init_shadow_scanout_in(s: &mut ShadowScanoutState, fb: &BootFrameb
         s.cursor_wake_px,
     ) = (sc * 11, sc * 14, sc, sc, 2);
     s.cursor_comp_mask = CURSOR_COMP_DEFAULT;
-    s.cursor_fill_px = 0x00F4_F6FA;
-    s.cursor_outline_px = 0x0005_0810;
+    s.cursor_fill_px = os_abi::color_abi::CURSOR_DEFAULT_FILL_RGB;
+    s.cursor_outline_px = os_abi::color_abi::CURSOR_DEFAULT_OUTLINE_RGB;
     true
 }
 

@@ -1,6 +1,6 @@
 # 镜像上界、启动峰值与实例容量
 
-> **当前主线预算基线（M20 · Epoch-3）**：`os/benches/baseline.json` 当前采用 **`binaryBudgetEpoch = 3`**（14 件裸机成品，Epoch-2 上限扩大 30% 并 1 KiB 对齐，配套 `0 B .data`、`W^X`、`[ELF_CARRYING_DENSITY] >= 68%` 与 `[ELF_RODATA_RATIO] <= 45% / 75%` 有效代码承载率强门禁）；`FONTD.ELF` 通过 `KERN_ASSET_FONT_RO_VA`（96 KiB `RO+NX` 共享物理页）向 `CONSOLE`/`DESKTOP`/`COMPD` 零拷贝发布 A8 字形图集（消除 `os-console-bin` 48 KiB 重复 `.bss`）。下文历史采样表保留原基线证据链。
+> **当前主线预算基线（M20–M24 · Epoch-3）**：`os/benches/baseline.json` 当前采用 **`binaryBudgetEpoch = 3`**（14 件裸机成品，Epoch-2 上限扩大 30% 并 1 KiB 对齐，配套 `0 B .data`、`W^X`、`[ELF_CARRYING_DENSITY] >= 68%` 与 `[ELF_RODATA_RATIO] <= 45% / 75%` 有效代码承载率强门禁）；`FONTD.ELF` 通过 `KERN_ASSET_FONT_RO_VA`（96 KiB `RO+NX` 共享物理页）向 `CONSOLE`/`DESKTOP`/`COMPD` 零拷贝发布 A8 字形图集（消除 `os-console-bin` 48 KiB 重复 `.bss`）；全工作区 29 个受控 crate 已完成 607→0 模块高内聚收敛（`OS_MODULE_SIZE_V2` `LEGACY_MICRO_FILE_BUDGET = 0`，`in_band = 251`，`os-gates` 35/35）。下文历史采样表保留原基线证据链。
 
 `1209596a46611c337d748b5d28fb8c82ca4f32c5`，Windows x64，Rust 1.100.1。复用隔离归档已构建的 `release-baremetal` 成品，按[基线](../benches/baseline.json)的 `binaries` 逐项核账。页长 4096 B。观测值只对这次输入成立，禁止把表中数值抄进生产代码或改成新的阈值。
 

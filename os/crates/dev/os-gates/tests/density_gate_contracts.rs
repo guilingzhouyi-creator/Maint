@@ -107,7 +107,8 @@ fn rejects_sloc_physical_line_density_and_column_cramming() {
     check_file_density("crammed.rs", crammed, &mut v4);
     assert!(v4.iter().any(|g| g.message.contains("packs >")));
 
-    // 5. Micro-file ratchet rejects exceeding LEGACY_MICRO_FILE_BUDGET
+    // 5. Micro-file ratchet is permanently locked at 0 and rejects any regression >= 1
+    assert_eq!(LEGACY_MICRO_FILE_BUDGET, 0);
     let mut v5 = Vec::new();
     let over_ratchet = ModuleSizeRatchetReport {
         governed_files: LEGACY_MICRO_FILE_BUDGET + 2,

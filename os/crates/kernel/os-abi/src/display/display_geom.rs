@@ -493,6 +493,21 @@ pub mod color_abi {
     pub const TRUSTED_COLOR_COUNT: usize = 7;
     /// Minimum RGB Manhattan distance separating every client color from trusted system surfaces.
     pub const TRUSTED_COLOR_MIN_DELTA: u32 = 48;
+    /// 24-bit RGB channel mask (`0x00FF_FFFF`, strips upper padding/alpha byte).
+    pub const RGB24_MASK: u32 = 0x00FF_FFFF;
+    /// Half-luminance channel mask (`0x007F_7F7F`) for branch-free 50% dim veil.
+    pub const RGB24_HALF_DIM_MASK: u32 = 0x007F_7F7F;
+    /// Pure 24-bit white and black contrast endpoints.
+    pub const RGB24_WHITE: u32 = 0x00FF_FFFF;
+    pub const RGB24_BLACK: u32 = 0x0000_0000;
+    /// WCAG 2.2 AA accessible fallback text endpoints (dark-bg light ink / light-bg dark ink).
+    pub const WCAG_LIGHT_TARGET_RGB: u32 = 0x00F2_F4FF;
+    pub const WCAG_DARK_TARGET_RGB: u32 = 0x000B_0F19;
+    /// System-native cursor palette SSOT (`fill`, `outline`, `accent`, `shadow`).
+    pub const CURSOR_DEFAULT_FILL_RGB: u32 = 0x00F4_F6FA;
+    pub const CURSOR_DEFAULT_OUTLINE_RGB: u32 = 0x0005_0810;
+    pub const CURSOR_DEFAULT_ACCENT_RGB: u32 = 0x00E8_9A3C;
+    pub const CURSOR_DEFAULT_SHADOW_RGB: u32 = 0x0000_0000;
     /// Minimum RGB Manhattan contrast between interactive foreground text and background.
     pub const MIN_FG_BG_CONTRAST: u32 = 96;
 
@@ -765,7 +780,7 @@ pub mod color_abi {
     #[inline(always)]
     #[must_use]
     pub const fn dim_pixel_half(px: u32) -> u32 {
-        (px >> 1) & 0x007F_7F7F
+        (px >> 1) & RGB24_HALF_DIM_MASK
     }
 
     /// Sanitize a display byte: strips raw ANSI ESC (`0x1B`) and C0/DEL control bytes before grid write.

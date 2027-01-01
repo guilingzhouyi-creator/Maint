@@ -92,7 +92,7 @@ fn main() -> ExitCode {
     let (violations, size_report) = checks::run_all_gates_with_report(&os_root);
     if violations.is_empty() {
         println!(
-            "os-gates: PASS (0 violations across all 34 boundary gates; module_size_v2: in_band={}, micro={}/{}, exempt={})",
+            "os-gates: PASS (0 violations across all 35 boundary gates; module_size_v2: in_band={}, micro={}/{}, exempt={})",
             size_report.in_band_files,
             size_report.legacy_micro_files,
             os_gates::density::LEGACY_MICRO_FILE_BUDGET,

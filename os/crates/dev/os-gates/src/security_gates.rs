@@ -114,6 +114,98 @@ pub(crate) fn check_jargon_secrets_and_color_isolation(
     check_no_versioned_type_suffix_or_phase_files(os_root, crates, out);
     check_catalog_and_mount_string_hygiene(os_root, crates, out);
     check_ring0_zero_xmm_source_gate(os_root, out);
+    check_no_scattered_magic_colors(os_root, crates, out);
+}
+
+/// Gate #35 `OS_NO_SCATTERED_MAGIC`: forbids duplicated raw cursor RGB hex literals and raw
+/// `*_rgb`/`*_px`/`*_bgrx` color field literals outside the 2 designated color SSOT files
+/// (`os-abi/src/display/display_geom.rs` and `os-gfx-raster/src/palettes.rs`).
+fn check_no_scattered_magic_colors(
+    os_root: &Path,
+    crates: &[(String, String, std::path::PathBuf)],
+    out: &mut Vec<GateViolation>,
+) {
+    const FORBIDDEN_SCATTERED_CURSOR_RGB: &[(&str, &str)] = &[
+        (
+            "0x00F4_F6FA",
+            "use `os_abi::color_abi::CURSOR_DEFAULT_FILL_RGB`",
+        ),
+        (
+            "0x0005_0810",
+            "use `os_abi::color_abi::CURSOR_DEFAULT_OUTLINE_RGB`",
+        ),
+        (
+            "0x00E8_9A3C",
+            "use `os_abi::color_abi::CURSOR_DEFAULT_ACCENT_RGB`",
+        ),
+    ];
+    const FORBIDDEN_RAW_RGB_FIELDS: &[&str] = &[
+        "bg_rgb: 0x00",
+        "border_rgb: 0x00",
+        "stamp_rgb: 0x00",
+        "title_rgb: 0x00",
+        "rule_rgb: 0x00",
+        "body_rgb: 0x00",
+        "fill_px: 0x00",
+        "outline_px: 0x00",
+        "accent_px: 0x00",
+        "fill_bgrx: 0x00",
+        "outline_bgrx: 0x00",
+        "accent_bgrx: 0x00",
+        "shadow_bgrx: 0x00",
+        "cursor_fill_px = 0x00",
+        "cursor_outline_px = 0x00",
+    ];
+    for (tier, pkg, dir) in crates {
+        if tier == "dev" {
+            continue;
+        }
+        let src_dir = dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        for file in collect_rs_files(&src_dir) {
+            let rel = rel_path(os_root, &file);
+            let is_color_ssot = rel == "crates/kernel/os-abi/src/display/display_geom.rs"
+                || rel == "crates/user/os-gfx-raster/src/palettes.rs";
+            if is_color_ssot {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&file) else {
+                continue;
+            };
+            for (idx, line) in raw.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("").trim();
+                if code.is_empty() {
+                    continue;
+                }
+                for (lit, hint) in FORBIDDEN_SCATTERED_CURSOR_RGB {
+                    if code.contains(lit) {
+                        out.push(GateViolation {
+                            code: "OS_NO_SCATTERED_MAGIC",
+                            file: rel.clone(),
+                            line: idx + 1,
+                            message: format!(
+                                "Scattered cursor RGB literal `{lit}` in `{pkg}`; {hint}."
+                            ),
+                        });
+                    }
+                }
+                for pat in FORBIDDEN_RAW_RGB_FIELDS {
+                    if code.contains(pat) {
+                        out.push(GateViolation {
+                            code: "OS_NO_SCATTERED_MAGIC",
+                            file: rel.clone(),
+                            line: idx + 1,
+                            message: format!(
+                                "Raw RGB color field literal `{pat}..` in `{pkg}`; centralize in `os-abi::color_abi` or `os-gfx-raster::palettes`."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Gate #33 `OS_RING0_ELF_ZERO_XMM` (source half): forbids SIMD target features, `_mm*` vector

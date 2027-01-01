@@ -138,13 +138,13 @@ fn read_cursor_style(shm: &CheckedMmioWindow, base_scale: u16) -> CursorRenderSt
         .unwrap_or(255) as u8;
     let fill_px = shm
         .read(cs + GPUCUR_OFF_FILL_BGRX, MmioWidth::U32)
-        .unwrap_or(0x00F4_F6FA) as u32;
-    let outline_px = shm
-        .read(cs + GPUCUR_OFF_OUTLINE_BGRX, MmioWidth::U32)
-        .unwrap_or(0x0005_0810) as u32;
-    let accent_px = shm
-        .read(cs + GPUCUR_OFF_ACCENT_BGRX, MmioWidth::U32)
-        .unwrap_or(0x00E8_9A3C) as u32;
+        .unwrap_or(u64::from(os_abi::color_abi::CURSOR_DEFAULT_FILL_RGB)) as u32;
+    let outline_px =
+        shm.read(cs + GPUCUR_OFF_OUTLINE_BGRX, MmioWidth::U32)
+            .unwrap_or(u64::from(os_abi::color_abi::CURSOR_DEFAULT_OUTLINE_RGB)) as u32;
+    let accent_px =
+        shm.read(cs + GPUCUR_OFF_ACCENT_BGRX, MmioWidth::U32)
+            .unwrap_or(u64::from(os_abi::color_abi::CURSOR_DEFAULT_ACCENT_RGB)) as u32;
     CursorRenderStyle {
         base_scale,
         size_pct: if size_pct == 0 {

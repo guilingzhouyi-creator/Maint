@@ -10,10 +10,11 @@
 | 演进 M15-A `243297602c907d078b5476fe3b8fa89fd0a2450b` | `os` 树 `73434d19`，44 成员。新增 `os-svc-time`，由 sysd 持有时间状态 | 未纳入并行未提交内容。不能将候选当作已合入、实机可用或多一个独立进程 |
 | 演进 M15-B `3f141f53` | 44 成员；落地 4 域分层 HSM、GUI 独占外设门控、`HighHzPointerPoller` 生产实例化、虚拟鼠标 `-30%` 尺寸/空闲隐藏与 7 层 `ConfigDagResolver`；20-Mode QEMU CI 与实机 GUI 通过 | `OutputDamageTracker::plan_damage`、`nvme_async`、强制 RW 挂载、持久回执及新 `GOS1` 遥测在后续提交落地 |
 | 演进 M16–M19 `259a320c` | 45 成员（新增纯 Rust `os-obs`）；落地原生 `GOS1` 二进制遥测、自适应双缓冲与 `SlotDamagePlanner`、NVMe 异步路径与严格 RW 挂载、OS/终端解耦升级与 `GRV1` 持久回执、`LOGD` 审计门控、SMP 离线核回收、SNTPv4 单次校时边界与 `os-obs bench-ab`；`os-gates` 34/34、`os-bench` 128/128、Miri/Kani 与 21-Mode QEMU CI 19/19 通过 | 仍限于模拟与宿主验证；真实硬件网卡/存储控制器实测及后续图形能力留待后续阶段 |
+| 演进 M20–M24（当前分支） | 45 成员；落地 Epoch-3（14-ELF 上限 +30% 且配套 `[ELF_CARRYING_DENSITY] >= 68%` 与 `0 B .data`）、全屏现代化控制台 5 层滚动根治 + 滚轮直通/隐藏 Tier 6 光标 + Mode 22、CPL3 6 核 AVX2 + `FONTD` 96 KiB RO+NX 共享图集 + `TextRef`、5 域分层 HSM（新增 `SESS_TRUSTED_WD_BANNER` 与 Domain 5 `PowerTopologyHsm`）+ 对称驱动 SQ/CQ 环 + 32 进程槽、`WheelGlideQ16` / `SeparatedLayoutCache` / `SingleSourceScene` + 真双 IOVA 乒乓零全屏拷贝 + `AssetPoolLifecycleFsm`、2 MiB PDE / ACPI SLIT / `PcidPool::ZERO` / VT-d 5 步撤权 FSM / 3 级内存降载 + `os-obs` 列存位图 RLE；完成 29 个受控 crate 共 607→0 模块高内聚收敛（`LEGACY_MICRO_FILE_BUDGET = 0`，`in_band = 251`）、循环模块棘轮收紧（46→32）与 Gate #35 `OS_NO_SCATTERED_MAGIC` | 物理裸机 UEFI 实机签收（M25-C）仍需真实硬件测试机外带完成 |
 
 用 `git rev-parse <rev>:os` 判断同树。用 `git diff 9e5e973f 24329760 -- os/crates` 检两端，用 `git grep -n <符号> <rev> -- os/crates` 区分定义、构造、生产调用和测试。相对链接只定位当前检出。工作区变化后重新数制品及消费者。
 
-[裸机预算](IMAGE_BUDGETS.md)对应 **13 个 ELF 加 1 个 EFI**。拆开是内核、sysd、LOGD/STORAGED/COMPD/DEVMGRD/FONTD、BLKDRV/INPUTDRV/GPUDRV、desktop/console/explorer 和 UEFI。每个制品分别验链接、目录条目、装载、注册、实际写权、重启后旧权失效。16 个进程槽需按模式核峰值，不能从制品数推算余量。新窗口实例、守护重启重叠和救援都要占用实际预算。
+[裸机预算](IMAGE_BUDGETS.md)对应 **13 个 ELF 加 1 个 EFI**。拆开是内核、sysd、LOGD/STORAGED/COMPD/DEVMGRD/FONTD、BLKDRV/INPUTDRV/GPUDRV、desktop/console/explorer 和 UEFI。每个制品分别验链接、目录条目、装载、注册、实际写权、重启后旧权失效。32 个进程槽（M21 起由 16 扩至 `MAX_PROCESS_SLOTS = 32`）需按模式核峰值，不能从制品数推算余量。新窗口实例、守护重启重叠和救援都要占用实际预算。
 
 ## 2. 先对齐调用链
 
