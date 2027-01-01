@@ -522,6 +522,15 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         Ok((cw > 0 && ch > 0).then_some((cx, cy, cw, ch)))
     }
 
+    #[inline]
+    const fn next_back_res_id(&self) -> u32 {
+        if self.active_res_id == SCANOUT_RES_A {
+            SCANOUT_RES_B
+        } else {
+            SCANOUT_RES_A
+        }
+    }
+
     /// Transfer one clipped dirty rectangle to host backing without issuing `RESOURCE_FLUSH`.
     pub fn transfer_dirty_rect(
         &mut self,
@@ -532,6 +541,42 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
     ) -> Result<(), KernelErrorCode> {
         if let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? {
             self.transfer_rect(self.active_res_id, cx, cy, cw, ch)?;
+        }
+        Ok(())
+    }
+
+    /// Transfer one clipped dirty rectangle to the inactive ping-pong backbuffer (`next_res`)
+    /// without swapping scanout yet (paired with [`Self::flip_and_flush_back`]).
+    pub fn transfer_dirty_rect_to_back(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<(), KernelErrorCode> {
+        if let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? {
+            let next_res = self.next_back_res_id();
+            self.transfer_rect(next_res, cx, cy, cw, ch)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically swap scanout 0 to the ping-pong backbuffer (`next_res`) and flush `outer`
+    /// after preceding [`Self::transfer_dirty_rect_to_back`] calls (zero full-screen copy).
+    pub fn flip_and_flush_back(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<(), KernelErrorCode> {
+        if let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? {
+            let next_res = self.next_back_res_id();
+            self.set_scanout_res(next_res, self.scanout_w, self.scanout_h)?;
+            self.flush_rect(next_res, cx, cy, cw, ch)?;
+            self.active_res_id = next_res;
+            self.atomic_flips = self.atomic_flips.saturating_add(1);
+            self.frames_flushed = self.frames_flushed.saturating_add(1);
         }
         Ok(())
     }

@@ -29,8 +29,10 @@ pub mod wallpaper;
 pub mod widgets;
 
 pub use asset_pool::{
-    AssetOutputKey, LocalVisualAssetPool, OPTICAL_A8_CACHE_SLOTS, OPTICAL_A8_MAX_DIM,
-    OpticalA8MaskCache, PoolReuseTelemetry, blit_a8_mask_tinted_band, rasterize_optical_icon_a8,
+    AssetLifecycleState, AssetOutputKey, AssetPageSlot, AssetPoolLifecycleFsm, AssetSizeBucket,
+    LocalVisualAssetPool, OPTICAL_A8_CACHE_SLOTS, OPTICAL_A8_MAX_DIM, OpticalA8MaskCache,
+    PoolReuseTelemetry, StagingUploadLease, blit_a8_mask_tinted_band,
+    fill_linear_gradient_row_bayer, rasterize_optical_icon_a8,
 };
 
 pub use aa_font::{
@@ -69,8 +71,12 @@ pub use input_ux::{
     ScrollLockGuard, strip_nested_border_rect,
 };
 pub use layout_geom::{
-    BreakpointClass, COMMAND_TABLE_MAX_COLS, CaptureCancelReason, ChromeSizeMetrics, FocusIdentity,
-    PointerCaptureFsm, RectI32, WindowEdgeMode, anchor_popover_rect, compute_shared_edges,
+    A11ySemanticNode, BreakpointClass, COMMAND_TABLE_MAX_COLS, CaptureCancelReason,
+    ChromeSizeMetrics, FinalLayoutEntry, FocusIdentity, LAYOUT_SCALE_DEADZONE_Q6,
+    MeasureCacheEntry, PointerCaptureFsm, RectI32, SCENE_NODE_DISABLED, SCENE_NODE_FOCUSED,
+    SCENE_NODE_HIT_ENABLED, SCENE_NODE_VISIBLE, SceneDrawCmd, SceneNodeHot, SceneSemanticRole,
+    SeparatedLayoutCache, SingleSourceScene, WheelGlideQ16, WindowEdgeMode, anchor_popover_rect,
+    compute_shared_edges,
 };
 pub use linear_color::{
     SWAR_LIN12_MASK, avg16_swar_lin12, bayer4x4_threshold_q4, blend_linear_rgb_q8,

@@ -425,6 +425,17 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.feed_pointer_event_at(ev, self.last_tick)
     }
 
+    /// Enqueue a critically-damped Q16.16 smooth wheel glide impulse (paired with [`Self::step_wheel_glide`]).
+    pub fn enqueue_wheel_glide_rows(&mut self, delta_rows: i16) {
+        self.wheel_glide.add_impulse_rows(delta_rows);
+    }
+
+    /// Advance the Q16.16 scroll glide integrator by `dt_ms` and apply any whole-row delta to viewport.
+    pub fn step_wheel_glide(&mut self, dt_ms: u16, now_tick: u64, reduced_motion: bool) -> bool {
+        let rows = self.wheel_glide.step_frame(dt_ms, reduced_motion);
+        rows != 0 && self.scroll_by_delta_at(rows, now_tick)
+    }
+
     /// Defer redundant per-keystroke prompt repaints while draining an `InputRing` burst.
     pub fn begin_input_batch(&mut self) {
         self.in_input_batch = true;
@@ -611,6 +622,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// Snap immediately back to live bottom (`scroll_offset = 0`) and hide scrollbar immediately.
     pub fn snap_to_bottom(&mut self) -> bool {
+        self.wheel_glide.reset();
         let changed = self.set_scroll_offset_at(0, self.last_tick);
         self.scrollbar_vis = ScrollbarVisibility::Hidden;
         changed

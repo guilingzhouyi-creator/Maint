@@ -13,16 +13,16 @@ use core::sync::atomic::Ordering;
 
 use os_abi::constants::DOMAIN_COMPOSITOR;
 use os_abi::cursor_config::{
-    CURSOR_COMP_DEFAULT, CURSOR_GATE_GUI_POINTER_ACTIVE, CURSOR_GATE_VIRTUAL_IDLE_HIDE,
-    CURSOR_R0_STATUS_GUI_GATE, CURSOR_R0_STATUS_HW_CURSOR, CURSOR_R0_STATUS_IDLE_HIDDEN,
-    CURSOR_R0_STATUS_VISIBLE,
+    CURSOR_COMP_DEFAULT, CURSOR_GATE_CURSOR_PLANE_VISIBLE, CURSOR_GATE_GUI_POINTER_ACTIVE,
+    CURSOR_GATE_VIRTUAL_IDLE_HIDE, CURSOR_R0_STATUS_GUI_GATE, CURSOR_R0_STATUS_HW_CURSOR,
+    CURSOR_R0_STATUS_IDLE_HIDDEN, CURSOR_R0_STATUS_VISIBLE,
 };
 use os_abi::cursor_plane::{
     composite_sized_cursor_px, integrate_pointer_axis_q16, smooth_epp_gain_q8,
 };
 use os_abi::display::swapchain_abi::ShadowSwapchainPolicy;
 use os_abi::display_abi::{BootFramebufferDesc, DirtyRect};
-use os_abi::display_geom::{encode_pixel, push_capped_dirty_rect_4};
+use os_abi::display_geom::{compute_age2_repair_rects, encode_pixel, push_capped_dirty_rect_4};
 use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::pointer_abi::{PTR_FLAG_RELATIVE, PointerEvent};
 use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
@@ -36,6 +36,8 @@ const CURSOR_FLAG_IDLE_HIDDEN: u8 = 1 << 5;
 const CURSOR_FLAG_WOKE_TICK: u8 = 1 << 6;
 const CURSOR_FLAG_HW_REBAKE_PENDING: u8 = 1 << 7;
 const SHADOW_MAX_DIRTY_RECTS: usize = 4;
+/// Warmup whole-frame flips on dual-IOVA activation/rebind (eliminates stale backbuffer residue).
+const SHADOW_WHOLE_FLIPS_WARMUP: u8 = 4;
 
 #[repr(C, align(64))]
 pub(crate) struct ShadowScanoutState {
@@ -48,8 +50,12 @@ pub(crate) struct ShadowScanoutState {
     pub(crate) height_px: u16,
     pub(crate) pixel_format: u16,
     dirty_count: u8,
+    prev_dirty_count: u8,
+    whole_flips_remaining: u8,
     pub(crate) double_buffered: bool,
+    gpu_pingpong_armed: bool,
     dirty_rects: [DirtyRect; SHADOW_MAX_DIRTY_RECTS],
+    prev_dirty_rects: [DirtyRect; SHADOW_MAX_DIRTY_RECTS],
     cursor_x_q16: i32,
     cursor_y_q16: i32,
     cursor_drawn_x: u16,
@@ -378,7 +384,8 @@ pub fn sync_tier6_cursor(
     }
     let (rebake, gate) = sync_cursor_cfg(portal_hhdm_va, s);
     let gui_active = (gate & CURSOR_GATE_GUI_POINTER_ACTIVE) != 0;
-    let hide_gate = modal_active || !gui_active;
+    let d4_visible = (gate & CURSOR_GATE_CURSOR_PLANE_VISIBLE) != 0;
+    let hide_gate = modal_active || !gui_active || !d4_visible;
     let slot = crate::ipc::portal_bridge::cursor_sync_slot(portal_hhdm_va);
     let idle_ms = slot.idle_wake_pack.load(Ordering::Relaxed) & 0xFFFF;
     let woke = (s.cursor_flags & CURSOR_FLAG_WOKE_TICK) != 0;
@@ -430,6 +437,36 @@ impl ShadowScanoutState {
     }
 }
 
+/// Copy one clipped disjoint buffer-age=2 repair strip from WB-RAM frontbuffer (`src_va`)
+/// into WB-RAM backbuffer (`dst_va`) without touching newly staged pixels or using `rep movsq`.
+#[inline(never)]
+fn copy_shadow_repair_rect(s: &ShadowScanoutState, rect: DirtyRect) {
+    let r = clip_to_screen(s, rect);
+    if r.is_empty() || s.hhdm_va == 0 || s.hhdm_va_alt == 0 {
+        return;
+    }
+    let total_px = s.len_bytes >> 2;
+    let w = usize::from(r.width);
+    // SAFETY: `s.hhdm_va_alt` (front) and `s.hhdm_va` (back) are disjoint page-aligned WB-RAM
+    // buffers of `s.len_bytes` allocated at boot in `init_shadow_scanout_in`.
+    let (src, dst) = unsafe {
+        (
+            core::slice::from_raw_parts(s.hhdm_va_alt as *const u32, total_px),
+            core::slice::from_raw_parts_mut(s.hhdm_va as *mut u32, total_px),
+        )
+    };
+    let mut row = 0usize;
+    while row < usize::from(r.height) {
+        let off = (usize::from(r.y) + row)
+            .saturating_mul(s.stride_px)
+            .saturating_add(usize::from(r.x));
+        if let (Some(sr), Some(dr)) = (src.get(off..off + w), dst.get_mut(off..off + w)) {
+            dr.copy_from_slice(sr);
+        }
+        row += 1;
+    }
+}
+
 /// Stage a clipped screen-space dirty rectangle into WB-RAM `ShadowScanout` (or direct GOP `fb`
 /// fallback when `ShadowScanout` is inactive), returning `(used_shadow, blit_result)`.
 #[inline(never)]
@@ -439,9 +476,30 @@ pub fn stage_or_blit_rect(
     src_stride_px: usize,
     rect: DirtyRect,
 ) -> (bool, Result<usize, os_abi::error::KernelErrorCode>) {
-    let sh_opt = crate::ipc::portal_bridge::bridge_mut()
+    let mut sh_opt = crate::ipc::portal_bridge::bridge_mut()
         .map(|b| &mut b.shadow)
         .filter(|s| s.hhdm_va != 0);
+    if let Some(s) = sh_opt.as_deref_mut()
+        && s.dirty_count == 0
+        && s.double_buffered
+        && s.hhdm_va_alt != 0
+        && !s.gpu_pingpong_armed
+        && (crate::drivers::vtd_gpu::gpu_ready_flags() & 1) != 0
+    {
+        // `GPUDRV.ELF` bound `SCANOUT_RES_A` to the initial buffer (`s.hhdm_va`). Point `s.hhdm_va`
+        // directly at the inactive backbuffer (`SCANOUT_RES_B`) so Ring 2 stages zero-copy into
+        // `next_res` with zero whole-screen `rep movsq` on flip!
+        core::mem::swap(&mut s.hhdm_va, &mut s.hhdm_va_alt);
+        s.gpu_pingpong_armed = true;
+        s.whole_flips_remaining = SHADOW_WHOLE_FLIPS_WARMUP;
+        s.prev_dirty_rects[0] = DirtyRect {
+            x: 0,
+            y: 0,
+            width: s.width_px,
+            height: s.height_px,
+        };
+        s.prev_dirty_count = 1;
+    }
     let saved = (target.dst_fb_va, target.dst_len_bytes, target.dst_stride_px);
     let blit_rect = if let Some(s) = sh_opt.as_deref() {
         let c = clip_to_screen(s, rect);
@@ -468,8 +526,8 @@ pub fn stage_or_blit_rect(
 }
 
 /// Present up to 4 disjoint WB-RAM `ShadowScanout` dirty rectangles atomically to the active
-/// display backend (multi-rect `TRANSFER_TO_HOST_2D` + single `RESOURCE_FLUSH` via `GPUDRV.ELF`
-/// on `virtio-vga`, else streaming 64-bit PAT-WC GOP LFB with post-composite Tier 6 cursor).
+/// display backend via zero-copy dual-IOVA ping-pong + disjoint age-2 differential repair
+/// (`omit_repair` + `WHOLE_FLIPS = 4` warmup), or streaming PAT-WC GOP LFB fallback.
 #[inline(never)]
 pub fn present_shadow_dirty_to_fb(
     fb: &BootFramebufferDesc,
@@ -497,33 +555,69 @@ pub fn present_shadow_dirty_to_fb(
     let (rebake, gate) = sync_cursor_cfg(b.facts.portal_hhdm_va, s);
     let hide_now = modal_active
         || (gate & CURSOR_GATE_GUI_POINTER_ACTIVE) == 0
+        || (gate & CURSOR_GATE_CURSOR_PLANE_VISIBLE) == 0
         || (s.cursor_flags & (CURSOR_FLAG_VISIBLE | CURSOR_FLAG_IDLE_HIDDEN))
             != CURSOR_FLAG_VISIBLE;
     sync_hw_cursor(s, hide_now, rebake);
+    let full_screen = DirtyRect {
+        x: 0,
+        y: 0,
+        width: s.width_px,
+        height: s.height_px,
+    };
     let full_flip =
         atomic_flip && count == 1 && outer.height >= s.height_px && outer.width >= s.width_px;
     let gpu_fl = crate::drivers::vtd_gpu::gpu_ready_flags();
-    let swapped = full_flip && s.hhdm_va_alt != 0 && (gpu_fl & 1) != 0;
-    if swapped {
-        // SAFETY: `s.hhdm_va` and `s.hhdm_va_alt` address disjoint page-aligned `s.len_bytes` WB-RAM scanout buffers.
-        unsafe {
-            core::arch::asm!(
-                "rep movsq",
-                inout("rsi") s.hhdm_va => _,
-                inout("rdi") s.hhdm_va_alt => _,
-                inout("rcx") (s.len_bytes >> 3) => _,
-                options(nostack, preserves_flags)
-            );
+    let pingpong = s.gpu_pingpong_armed && s.hhdm_va_alt != 0 && (gpu_fl & 1) != 0;
+    let mut tx_rects = s.dirty_rects;
+    let mut tx_count = count as u8;
+    let mut tx_outer = outer;
+    let whole_flip = if pingpong {
+        let prev_n = usize::from(s.prev_dirty_count).min(SHADOW_MAX_DIRTY_RECTS);
+        let mut repairs = [DirtyRect::ZERO; 16];
+        let (rep_n, overflowed) = compute_age2_repair_rects(
+            &s.prev_dirty_rects[..prev_n],
+            &s.dirty_rects[..count],
+            &mut repairs,
+        );
+        let mut ri = 0usize;
+        while ri < rep_n {
+            copy_shadow_repair_rect(s, repairs[ri]);
+            push_capped_dirty_rect_4(&mut tx_rects, &mut tx_count, repairs[ri]);
+            tx_outer = tx_outer.union(repairs[ri]);
+            ri += 1;
         }
-    }
+        let want_whole = full_flip || overflowed || s.whole_flips_remaining > 0;
+        if want_whole {
+            tx_rects[0] = full_screen;
+            tx_count = 1;
+            tx_outer = full_screen;
+        }
+        want_whole
+    } else {
+        false
+    };
     let gpu_ok = crate::drivers::vtd_gpu::submit_gpudrv_present_batch(
-        &s.dirty_rects[..count],
-        outer,
-        full_flip,
+        &tx_rects[..usize::from(tx_count).min(SHADOW_MAX_DIRTY_RECTS)],
+        tx_outer,
+        whole_flip,
+        pingpong,
         s.present_frames,
     );
-    if gpu_ok && swapped {
-        core::mem::swap(&mut s.hhdm_va, &mut s.hhdm_va_alt);
+    if pingpong {
+        if gpu_ok {
+            s.prev_dirty_rects = s.dirty_rects;
+            s.prev_dirty_count = count as u8;
+            if s.whole_flips_remaining > 0 {
+                s.whole_flips_remaining -= 1;
+            }
+            core::mem::swap(&mut s.hhdm_va, &mut s.hhdm_va_alt);
+        } else {
+            // `GPUDRV` faulted/reset: disarm ping-pong so GOP fallback owns the current staging buffer.
+            s.gpu_pingpong_armed = false;
+            s.prev_dirty_count = 0;
+            s.whole_flips_remaining = 0;
+        }
     }
     if (gpu_fl & 2) != 0 {
         s.cursor_flags = (s.cursor_flags | CURSOR_FLAG_GOP_STALE) & !CURSOR_FLAG_DRAWN_FB;
@@ -535,12 +629,7 @@ pub fn present_shadow_dirty_to_fb(
     let mut n_blit = count;
     if (s.cursor_flags & CURSOR_FLAG_GOP_STALE) != 0 {
         s.cursor_flags &= !(CURSOR_FLAG_GOP_STALE | CURSOR_FLAG_DRAWN_FB);
-        s.dirty_rects[0] = DirtyRect {
-            x: 0,
-            y: 0,
-            width: s.width_px,
-            height: s.height_px,
-        };
+        s.dirty_rects[0] = full_screen;
         n_blit = 1;
     }
     let mut ok = true;

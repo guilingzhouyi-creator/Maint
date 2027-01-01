@@ -404,3 +404,70 @@ pub const fn encode_pixel(rgb: u32, pixel_format: u16) -> u32 {
         rgb & 0x00FF_FFFF
     }
 }
+
+/// Compute exact non-overlapping buffer-age=2 repair strips (`prev \ cur`) for zero-copy
+/// dual-IOVA ping-pong scanout (`omit_repair` + exact `subtract_occluder`).
+///
+/// Every returned strip in `out[..count]` is guaranteed 100% disjoint from every rectangle in
+/// `cur`, so copying `front -> back` over `out[..count]` NEVER overwrites newly staged pixels.
+/// Returns `(count, overflowed)` where `overflowed == true` only if `> 16` residual fragments
+/// were produced (caller falls back safely to non-overlapping row/pixel filtering).
+/// When `cur` completely covers `prev` (e.g. full-screen flip or same-row typing), returns
+/// `(0, false)` (zero bytes copied, completely eliminating whole-screen `rep movsq`).
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn compute_age2_repair_rects(
+    prev: &[DirtyRect],
+    cur: &[DirtyRect],
+    out: &mut [DirtyRect; 16],
+) -> (usize, bool) {
+    let mut work = [DirtyRect::ZERO; 16];
+    let mut n = 0usize;
+    let mut pi = 0usize;
+    while pi < prev.len() && n < 16 {
+        if !prev[pi].is_empty() {
+            work[n] = prev[pi];
+            n += 1;
+        }
+        pi += 1;
+    }
+    if n == 0 {
+        return (0, false);
+    }
+    let mut overflowed = false;
+    let mut ci = 0usize;
+    while ci < cur.len() && n > 0 {
+        let occ = cur[ci];
+        ci += 1;
+        if occ.is_empty() {
+            continue;
+        }
+        let mut next = [DirtyRect::ZERO; 16];
+        let mut next_n = 0usize;
+        let mut wi = 0usize;
+        while wi < n {
+            let r = work[wi];
+            wi += 1;
+            let (strips, sc) = r.subtract_occluder(occ);
+            let mut si = 0usize;
+            while si < sc {
+                if !strips[si].is_empty() {
+                    if next_n < 16 {
+                        next[next_n] = strips[si];
+                        next_n += 1;
+                    } else {
+                        overflowed = true;
+                    }
+                }
+                si += 1;
+            }
+        }
+        work = next;
+        n = next_n;
+    }
+    let mut k = 0usize;
+    while k < n {
+        out[k] = work[k];
+        k += 1;
+    }
+    (n, overflowed)
+}

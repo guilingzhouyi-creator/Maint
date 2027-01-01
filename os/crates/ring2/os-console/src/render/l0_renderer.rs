@@ -402,6 +402,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             last_committed_scroll_offset: 0,
             unread_live_lines: 0,
             wheel_hi_res_rem: 0,
+            wheel_glide: os_gfx_raster::WheelGlideQ16::ZERO,
             scroll_canvas: crate::render::viewport_scroll::ScrollCanvasRing::ZERO,
             last_scrollbar: ScrollbarMetrics::EMPTY,
             scrollbar_vis: ScrollbarVisibility::Hidden,

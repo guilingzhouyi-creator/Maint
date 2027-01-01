@@ -91,6 +91,7 @@ pub struct InteractiveConsole<
     pub(crate) last_committed_scroll_offset: usize,
     pub(crate) unread_live_lines: u32,
     pub(crate) wheel_hi_res_rem: i32,
+    pub wheel_glide: os_gfx_raster::WheelGlideQ16,
     pub scroll_canvas: crate::render::viewport_scroll::ScrollCanvasRing,
     pub(crate) last_scrollbar: ScrollbarMetrics,
     pub(crate) scrollbar_vis: ScrollbarVisibility,

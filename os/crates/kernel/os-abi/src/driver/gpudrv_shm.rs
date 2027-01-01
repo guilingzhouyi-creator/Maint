@@ -76,6 +76,9 @@ pub const GPUDRV_CMD_FLAG_NO_FLUSH: u8 = 1 << 2;
 pub const GPUDRV_CMD_FLAG_FLUSH_ONLY: u8 = 1 << 3;
 /// Per-command flag on `UPDATE_CURSOR` requesting `64x64` cursor tile rebake from `GPUPORTAL_OFF_CURSOR_SPEC`.
 pub const GPUDRV_CMD_FLAG_REBAKE_CURSOR: u8 = 1 << 4;
+/// Per-command flag directing `TRANSFER_TO_HOST_2D` to the inactive ping-pong backbuffer
+/// (`next_res`) ahead of a dual-IOVA `FLUSH_ONLY | FULL_FLIP` scanout swap.
+pub const GPUDRV_CMD_FLAG_TARGET_BACK: u8 = 1 << 5;
 
 /// Portal header field byte offsets inside the 4 KiB `GpuDrvPortal` page.
 pub const GPUPORTAL_OFF_MAGIC: usize = 0;

@@ -702,3 +702,225 @@ fn bench_m8c_wallpaper_cached_vs_uncached_microbench() {
         "M8C_BENCH_32x32x64_DIRTY uncached_us=(min={du_min},med={du_med},max={du_max}) cached_us=(min={dc_min},med={dc_med},max={dc_max})"
     );
 }
+
+#[test]
+fn m22_view_logic_glide_layout_cache_three_projections_and_asset_fsm() {
+    use os_gfx_raster::{
+        A11ySemanticNode, AssetLifecycleState, AssetPoolLifecycleFsm, AssetSizeBucket,
+        SCENE_NODE_DISABLED, SCENE_NODE_FOCUSED, SCENE_NODE_HIT_ENABLED, SCENE_NODE_VISIBLE,
+        SceneDrawCmd, SceneNodeHot, SceneSemanticRole, SeparatedLayoutCache, SingleSourceScene,
+        StagingUploadLease, WheelGlideQ16, fill_linear_gradient_row_bayer,
+    };
+
+    // 1. WheelGlideQ16: exact convergence in smooth mode & instant snap in reduced_motion.
+    let mut glide = WheelGlideQ16::ZERO;
+    glide.add_impulse_rows(9);
+    let mut total = 0i32;
+    let mut frames = 0u32;
+    while glide.is_active() && frames < 120 {
+        total += i32::from(glide.step_frame(16, false));
+        frames += 1;
+    }
+    assert_eq!(total, 9, "WheelGlideQ16 must converge to exact target rows");
+    assert!(!glide.is_active());
+    glide.add_impulse_rows(-6);
+    assert_eq!(glide.step_frame(16, true), -6);
+    assert!(!glide.is_active());
+
+    // 2. SeparatedLayoutCache: measure vs final isolation, 1/64 px deadzone, font-epoch invalidation.
+    let mut lcache = SeparatedLayoutCache::<16>::ZERO;
+    lcache.sync_font_epoch(1);
+    assert!(lcache.lookup_measure(7, 640 * 64, 480 * 64, 64).is_none());
+    lcache.store_measure(7, 640 * 64, 480 * 64, 64, 240, 32);
+    lcache.store_final(
+        7,
+        64,
+        DirtyRect {
+            x: 10,
+            y: 20,
+            width: 240,
+            height: 32,
+        },
+    );
+    // 1/64 px scale delta hits both caches without jitter rebuild.
+    assert_eq!(
+        lcache.lookup_measure(7, 640 * 64 + 1, 480 * 64, 65),
+        Some((240, 32))
+    );
+    assert!(lcache.lookup_final(7, 65).is_some());
+    // Re-measuring with a different probe constraint does NOT clobber final layout cache.
+    lcache.store_measure(7, 320 * 64, 480 * 64, 64, 200, 48);
+    assert_eq!(lcache.lookup_final(7, 64).map(|r| r.width), Some(240));
+    // Font epoch bump invalidates both caches in O(1).
+    lcache.sync_font_epoch(2);
+    assert!(lcache.lookup_measure(7, 320 * 64, 480 * 64, 64).is_none());
+    assert!(lcache.lookup_final(7, 64).is_none());
+
+    // 3. SingleSourceScene: DrawList + 4,471-point exact rational HitTest (shadow never inflates hit) + A11y.
+    let mut scene = SingleSourceScene::<8>::ZERO;
+    scene.begin_generation(42);
+    // Node 1: background window (z=1)
+    assert!(scene.push_node(SceneNodeHot {
+        node_id: 1,
+        parent_id: 0,
+        paint_rect: DirtyRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        },
+        hit_rect: DirtyRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        },
+        z_order: 1,
+        role: SceneSemanticRole::Window as u8,
+        flags: SCENE_NODE_VISIBLE | SCENE_NODE_HIT_ENABLED,
+        fg_token_idx: 0,
+        bg_token_idx: 1,
+    }));
+    // Node 2: button (z=5) with drop shadow expanding paint_rect by +8px on every edge,
+    // while hit_rect stays strictly [20..60, 20..50).
+    assert!(scene.push_node(SceneNodeHot {
+        node_id: 2,
+        parent_id: 1,
+        paint_rect: DirtyRect {
+            x: 12,
+            y: 12,
+            width: 56,
+            height: 46,
+        },
+        hit_rect: DirtyRect {
+            x: 20,
+            y: 20,
+            width: 40,
+            height: 30,
+        },
+        z_order: 5,
+        role: SceneSemanticRole::Button as u8,
+        flags: SCENE_NODE_VISIBLE | SCENE_NODE_HIT_ENABLED | SCENE_NODE_FOCUSED,
+        fg_token_idx: 2,
+        bg_token_idx: 3,
+    }));
+    // Node 3: disabled overlay (z=9) must NOT swallow pointer hits.
+    assert!(scene.push_node(SceneNodeHot {
+        node_id: 3,
+        parent_id: 1,
+        paint_rect: DirtyRect {
+            x: 25,
+            y: 25,
+            width: 20,
+            height: 10,
+        },
+        hit_rect: DirtyRect {
+            x: 25,
+            y: 25,
+            width: 20,
+            height: 10,
+        },
+        z_order: 9,
+        role: SceneSemanticRole::MenuItem as u8,
+        flags: SCENE_NODE_VISIBLE | SCENE_NODE_HIT_ENABLED | SCENE_NODE_DISABLED,
+        fg_token_idx: 0,
+        bg_token_idx: 0,
+    }));
+
+    let mut draws = [SceneDrawCmd::default(); 8];
+    let dn = scene.project_draw_list(&mut draws);
+    assert_eq!(dn, 3);
+    assert_eq!(
+        [draws[0].node_id, draws[1].node_id, draws[2].node_id],
+        [1, 2, 3]
+    );
+    assert_eq!(draws[0].scene_gen, 42);
+
+    // 4,471 exact rational hit probes across [0..100)^2 with denom=2 (pixel centers & half-edges).
+    let mut probed = 0usize;
+    let mut idx = 0i64;
+    while probed < 4_471 {
+        let px = (idx * 37) % 200;
+        let py = (idx * 73) % 200;
+        let got = scene.hit_test_rational(px, py, 2);
+        let in_btn = (40..120).contains(&px) && (40..100).contains(&py);
+        let expected = Some(if in_btn { 2 } else { 1 });
+        assert_eq!(got, expected, "rational hit mismatch at ({px}/2, {py}/2)");
+        probed += 1;
+        idx += 1;
+    }
+
+    let mut a11y = [A11ySemanticNode::default(); 8];
+    let an = scene.project_a11y_tree(&mut a11y);
+    assert_eq!(an, 3);
+    assert_eq!(a11y[1].role, SceneSemanticRole::Button);
+    assert!(a11y[1].focused && !a11y[1].disabled);
+    assert!(a11y[2].disabled);
+
+    // 4. AssetOutputKey::wallpaper_geom_matches MUST reject scale_px mismatch!
+    let k1 = AssetOutputKey {
+        output_gen: 1,
+        width_px: 1920,
+        height_px: 1080,
+        scale_px: 1,
+        theme_preset_id: 0,
+        variant: WallpaperVariant::Wide,
+        pixel_format: UI_PIXEL_FMT_BGRX8888,
+        policy_locked: false,
+    };
+    let mut k2 = k1;
+    k2.scale_px = 2;
+    assert!(!k1.wallpaper_geom_matches(&k2));
+
+    // 5. AssetPoolLifecycleFsm: in-flight GPU fence & pin protection + bucket classification.
+    assert_eq!(AssetSizeBucket::classify(24, 24), AssetSizeBucket::Small256);
+    assert_eq!(
+        AssetSizeBucket::classify(64, 48),
+        AssetSizeBucket::Medium512
+    );
+    assert_eq!(
+        AssetSizeBucket::classify(1920, 64),
+        AssetSizeBucket::DedicatedBand
+    );
+    let mut fsm = AssetPoolLifecycleFsm::<2>::ZERO;
+    let s0 = fsm.acquire(101, 24, 24, 1024).unwrap_or(99);
+    assert!(s0 < 2 && fsm.prepare(s0) && fsm.publish(s0, 10));
+    let s1 = fsm.acquire(102, 1920, 64, 4096).unwrap_or(99);
+    assert!(s1 < 2 && fsm.prepare(s1) && fsm.publish(s1, 12));
+    // Both pages are GPU in-flight (completed_gpu_fence = 5 < 10, 12) -> acquire & purge MUST fail!
+    fsm.observe_completed_fence(5);
+    assert!(fsm.retire(s0));
+    assert!(!fsm.purge(s0), "in-flight GPU page must NEVER be purged");
+    assert!(fsm.acquire(103, 16, 16, 512).is_none());
+    assert!(fsm.blocked_inflight_evictions >= 2);
+    // Once completed_gpu_fence >= 10, s0 can be purged cleanly, while s1 (fence=12) stays protected.
+    fsm.observe_completed_fence(10);
+    assert!(fsm.purge(s0));
+    assert_eq!(
+        fsm.slot(s0).map(|s| s.state),
+        Some(AssetLifecycleState::Purged)
+    );
+    assert!(fsm.retain(s1, 12));
+    fsm.observe_completed_fence(20);
+    assert_eq!(fsm.trim_cold_pages(), 0, "pinned s1 must survive trim");
+    assert!(fsm.release(s1));
+    assert_eq!(fsm.trim_cold_pages(), 4096);
+
+    // 6. Non-blocking StagingUploadLease & ordered Bayer linear-light gradient row.
+    let mut lease = StagingUploadLease::ZERO;
+    assert!(lease.try_acquire_nonblocking(10, 9));
+    assert!(!lease.try_acquire_nonblocking(11, 9));
+    assert_eq!((lease.staging_hits, lease.direct_fallbacks), (1, 1));
+    assert!(lease.try_acquire_nonblocking(12, 10));
+
+    let mut row = [0u32; 64];
+    fill_linear_gradient_row_bayer(
+        &mut row,
+        0,
+        3,
+        0x000B_0F19,
+        0x001E_293B,
+        UI_PIXEL_FMT_BGRX8888,
+    );
+    assert_ne!(row[0], row[63]);
+}
