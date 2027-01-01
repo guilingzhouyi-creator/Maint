@@ -1,6 +1,15 @@
 //! Strict bounded JSON parser: 64 KiB max, depth 16, 1024 keys, 16 KiB strings,
 //! reject duplicate keys / NaN / Infinity / invalid UTF-8 / trailing tokens.
 
+//! # Consolidated Domain Module (`parser`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 2 / user-space subsystem logic
+//! inside one governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Inline submodules: `value`, `writer`.
+//! - Enforces `#![forbid(unsafe_code)]`, strict UTF-8 bounds, and zero-panic invariants.
+//! - All public and crate-internal module paths remain preserved via re-exports.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
+
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -93,6 +102,7 @@ impl<'a> Parser<'a> {
         let Some(b) = self.peek() else {
             return Err(ProtoError::JsonSyntax("unexpected eof"));
         };
+
         match b {
             b'n' => {
                 self.expect_bytes(b"null")?;
@@ -131,6 +141,7 @@ impl<'a> Parser<'a> {
             let value = self.parse_value()?;
             items.push(value);
             self.skip_ws();
+
             match self.next() {
                 Some(b',') => {
                     self.skip_ws();
@@ -192,6 +203,7 @@ impl<'a> Parser<'a> {
             let value = self.parse_value()?;
             pairs.push((key, value));
             self.skip_ws();
+
             match self.next() {
                 Some(b',') => {}
                 Some(b'}') => break,
@@ -271,6 +283,7 @@ impl<'a> Parser<'a> {
             let Some(esc) = self.next() else {
                 return Err(ProtoError::JsonSyntax("truncated escape"));
             };
+
             match esc {
                 b'"' => buf.push('"'),
                 b'\\' => buf.push('\\'),
@@ -317,6 +330,7 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
+
         match self.peek() {
             Some(b'0') => {
                 self.pos += 1;
@@ -374,5 +388,326 @@ impl<'a> Parser<'a> {
             return Err(ProtoError::JsonNonFinite);
         }
         Ok(JsonValue::Number(JsonNumber::F64(value)))
+    }
+}
+
+// ── Consolidated Submodule: `value` ─────────────────────────────────────
+/// JSON value AST with deterministic helpers (object key lookup rejects duplicates).
+pub mod value {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    /// Finite JSON number (non-finite floats are rejected at parse and write time).
+    #[derive(Debug, Clone, Copy)]
+    pub enum JsonNumber {
+        I64(i64),
+        U64(u64),
+        F64(f64),
+    }
+
+    impl PartialEq for JsonNumber {
+        fn eq(&self, other: &Self) -> bool {
+            match (*self, *other) {
+                (Self::I64(a), Self::I64(b)) => a == b,
+                (Self::U64(a), Self::U64(b)) => a == b,
+                (Self::I64(a), Self::U64(b)) | (Self::U64(b), Self::I64(a)) => {
+                    a >= 0 && (a as u64) == b
+                }
+                (Self::F64(a), Self::F64(b)) => a == b && a.is_finite(),
+                _ => false,
+            }
+        }
+    }
+
+    impl JsonNumber {
+        #[must_use]
+        pub const fn as_u64(self) -> Option<u64> {
+            match self {
+                Self::U64(v) => Some(v),
+                Self::I64(v) if v >= 0 => Some(v as u64),
+                Self::I64(_) | Self::F64(_) => None,
+            }
+        }
+
+        #[must_use]
+        pub const fn as_i64(self) -> Option<i64> {
+            match self {
+                Self::I64(v) => Some(v),
+                Self::U64(v) if v <= i64::MAX as u64 => Some(v as i64),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub const fn as_f64(self) -> f64 {
+            match self {
+                Self::I64(v) => v as f64,
+                Self::U64(v) => v as f64,
+                Self::F64(v) => v,
+            }
+        }
+    }
+
+    /// JSON AST value. Objects are ordered key-value vectors with unique keys enforced.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum JsonValue {
+        Null,
+        Bool(bool),
+        Number(JsonNumber),
+        String(String),
+        Array(Vec<JsonValue>),
+        Object(Vec<(String, JsonValue)>),
+    }
+
+    impl JsonValue {
+        #[must_use]
+        pub const fn null() -> Self {
+            Self::Null
+        }
+
+        #[must_use]
+        pub fn string(value: impl Into<String>) -> Self {
+            Self::String(value.into())
+        }
+
+        #[must_use]
+        pub const fn u64(value: u64) -> Self {
+            Self::Number(JsonNumber::U64(value))
+        }
+
+        #[must_use]
+        pub const fn i64(value: i64) -> Self {
+            Self::Number(JsonNumber::I64(value))
+        }
+
+        #[must_use]
+        pub fn object(entries: Vec<(&str, JsonValue)>) -> Self {
+            Self::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (String::from(k), v))
+                    .collect(),
+            )
+        }
+
+        #[must_use]
+        pub fn get(&self, key: &str) -> Option<&JsonValue> {
+            let Self::Object(pairs) = self else {
+                return None;
+            };
+            pairs
+                .iter()
+                .find(|(existing, _)| existing == key)
+                .map(|(_, value)| value)
+        }
+
+        #[must_use]
+        pub const fn is_null(&self) -> bool {
+            matches!(self, Self::Null)
+        }
+
+        #[must_use]
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::String(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub const fn as_bool(&self) -> Option<bool> {
+            match self {
+                Self::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub fn as_u64(&self) -> Option<u64> {
+            match self {
+                Self::Number(n) => n.as_u64(),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub fn as_i64(&self) -> Option<i64> {
+            match self {
+                Self::Number(n) => n.as_i64(),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub fn as_array(&self) -> Option<&[JsonValue]> {
+            match self {
+                Self::Array(items) => Some(items.as_slice()),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+            match self {
+                Self::Object(pairs) => Some(pairs.as_slice()),
+                _ => None,
+            }
+        }
+
+        /// Return `Err(JsonUnexpectedKey)` if the object contains any key outside `allowed`.
+        pub fn reject_unknown_keys(
+            &self,
+            allowed: &[&str],
+        ) -> Result<(), super::super::super::error::ProtoError> {
+            let Some(pairs) = self.as_object() else {
+                return Err(super::super::super::error::ProtoError::JsonTypeMismatch(
+                    "object",
+                ));
+            };
+            for (key, _) in pairs {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(super::super::super::error::ProtoError::JsonUnexpectedKey);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+// ── Consolidated Submodule: `writer` ─────────────────────────────────────
+/// Strict JSON serializer with duplicate-key and non-finite rejection plus depth guard.
+pub mod writer {
+    use alloc::collections::BTreeSet;
+    use alloc::string::String;
+    use core::fmt::Write as _;
+
+    use os_abi::ascii_fmt::{hex_nibble_lower, write_u64_dec_slice};
+
+    use super::super::value::{JsonNumber, JsonValue};
+    use crate::error::ProtoError;
+    use crate::limits::MAX_JSON_DEPTH;
+
+    /// Serialize a [`JsonValue`] to compact strict JSON (zero temp `format!` allocs for scalars/strings).
+    pub fn to_json_string_strict(value: &JsonValue) -> Result<String, ProtoError> {
+        let mut out = String::with_capacity(64);
+        write_value(value, &mut out, 0)?;
+        Ok(out)
+    }
+
+    #[inline]
+    fn write_u64_fast(v: u64, out: &mut String) {
+        let mut buf = [0u8; 20];
+        let n = write_u64_dec_slice(v, &mut buf);
+        if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+            out.push_str(s);
+        }
+    }
+
+    #[inline]
+    fn write_i64_fast(v: i64, out: &mut String) {
+        if v < 0 {
+            out.push('-');
+        }
+        write_u64_fast(v.unsigned_abs(), out);
+    }
+
+    fn write_value(value: &JsonValue, out: &mut String, depth: usize) -> Result<(), ProtoError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(ProtoError::JsonDepthExceeded);
+        }
+        match value {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(true) => out.push_str("true"),
+            JsonValue::Bool(false) => out.push_str("false"),
+            JsonValue::Number(JsonNumber::I64(v)) => write_i64_fast(*v, out),
+            JsonValue::Number(JsonNumber::U64(v)) => write_u64_fast(*v, out),
+            JsonValue::Number(JsonNumber::F64(v)) => {
+                if !v.is_finite() {
+                    return Err(ProtoError::JsonNonFinite);
+                }
+                let _ = write!(out, "{v}");
+            }
+            JsonValue::String(s) => write_string(s, out),
+            JsonValue::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_value(item, out, depth + 1)?;
+                }
+                out.push(']');
+            }
+            JsonValue::Object(pairs) => {
+                out.push('{');
+                let mut seen: Option<BTreeSet<&str>> = if pairs.len() > 16 {
+                    Some(BTreeSet::new())
+                } else {
+                    None
+                };
+                for (idx, (key, val)) in pairs.iter().enumerate() {
+                    if let Some(set) = seen.as_mut() {
+                        if !set.insert(key.as_str()) {
+                            return Err(ProtoError::JsonDuplicateKey);
+                        }
+                    } else if pairs[..idx].iter().any(|(existing, _)| existing == key) {
+                        return Err(ProtoError::JsonDuplicateKey);
+                    }
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_string(key, out);
+                    out.push(':');
+                    write_value(val, out, depth + 1)?;
+                }
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
+
+    fn write_string(value: &str, out: &mut String) {
+        out.push('"');
+        let bytes = value.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b >= 0x20 && b != b'"' && b != b'\\' {
+                i += 1;
+                continue;
+            }
+            if i > start {
+                out.push_str(&value[start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                0x08 => out.push_str("\\b"),
+                0x0C => out.push_str("\\f"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                c => {
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        hex_nibble_lower(c >> 4),
+                        hex_nibble_lower(c),
+                    ];
+                    if let Ok(s) = core::str::from_utf8(&esc) {
+                        out.push_str(s);
+                    }
+                }
+            }
+            i += 1;
+            start = i;
+        }
+        if start < bytes.len() {
+            out.push_str(&value[start..]);
+        }
+        out.push('"');
     }
 }

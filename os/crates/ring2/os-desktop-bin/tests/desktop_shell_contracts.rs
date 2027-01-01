@@ -257,8 +257,7 @@ fn desktop_rendered_bottom_bar_and_menu_exclude_deferred_files_and_settings() {
     assert!(surface.iter().any(|&px| px != 0));
     for src in [
         include_str!("../src/render.rs"),
-        include_str!("../src/bar.rs"),
-        include_str!("../src/menu.rs"),
+        include_str!("../src/dirty.rs"),
     ] {
         for banned in ["\"Files\"", "\"Explorer\"", "\"Settings\""] {
             assert!(

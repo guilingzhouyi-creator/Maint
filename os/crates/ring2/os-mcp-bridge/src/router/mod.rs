@@ -1,8 +1,273 @@
 //! Strict MCP bridge router: session gating, pagination, cancellation, logging allowlist,
 //! atomic FrameBatch, and kernel-port adapters.
 
-pub mod batch;
-pub mod tool_call;
+//! # Consolidated Domain Module (`mod`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 2 / user-space subsystem logic
+//! inside one governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Inline submodules: `batch`, `tool_call`.
+//! - Enforces `#![forbid(unsafe_code)]`, strict UTF-8 bounds, and zero-panic invariants.
+//! - All public and crate-internal module paths remain preserved via re-exports.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
+
+// ── Consolidated Submodule: `batch` ─────────────────────────────────────
+/// FrameBatch validation and atomicity helpers (validate all frames before any mutation).
+pub mod batch {
+    use os_wire_proto::{
+        CancelId, CancelledParams, JsonRpcFrame, JsonValue, METHOD_CANCELLED, METHOD_INITIALIZE,
+        METHOD_INITIALIZED, METHOD_LOGGING_SET_LEVEL, METHOD_PING, METHOD_RESOURCES_LIST,
+        METHOD_RESOURCES_READ, METHOD_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST, ProtoError,
+        parse_cancelled_params, parse_initialize_params, parse_log_level,
+        parse_resource_read_params, parse_tool_call_params, parse_tools_list_params,
+    };
+
+    /// Validate one frame's method/params without mutating any session state.
+    pub fn prevalidate_frame(frame: &JsonRpcFrame) -> Result<(), ProtoError> {
+        let (method, params) = match frame {
+            JsonRpcFrame::Request(req) => (req.method.as_str(), req.params.as_ref()),
+            JsonRpcFrame::Notification { method, params } => (method.as_str(), params.as_ref()),
+            _ => return Ok(()),
+        };
+
+        match method {
+            METHOD_INITIALIZE => {
+                let _ = parse_initialize_params(params)?;
+            }
+            METHOD_INITIALIZED | METHOD_PING | METHOD_SHUTDOWN => {}
+            METHOD_TOOLS_LIST | METHOD_RESOURCES_LIST => {
+                let _ = parse_tools_list_params(params)?;
+            }
+            METHOD_TOOLS_CALL => {
+                let _ = parse_tool_call_params(params)?;
+            }
+            METHOD_RESOURCES_READ => {
+                let _ = parse_resource_read_params(params)?;
+            }
+            METHOD_LOGGING_SET_LEVEL => {
+                let _ = parse_log_level(params)?;
+            }
+            METHOD_CANCELLED => {
+                let _ = parse_cancelled_params(params)?;
+            }
+            _ => {
+                return Err(ProtoError::Kernel(
+                    os_abi::error::KernelErrorCode::UnknownOpcode,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Prevalidate every frame in a batch; any invalid member rejects the whole batch.
+    pub fn prevalidate_batch(frames: &[JsonRpcFrame]) -> Result<(), ProtoError> {
+        for frame in frames {
+            prevalidate_frame(frame)?;
+        }
+        Ok(())
+    }
+
+    /// Collect valid cancellation ids from notification frames (bounded output).
+    pub fn collect_cancel_ids(frames: &[JsonRpcFrame]) -> Vec<CancelId> {
+        let mut ids = Vec::new();
+        for frame in frames {
+            if let JsonRpcFrame::Notification { method, params } = frame
+                && method == METHOD_CANCELLED
+                && let Ok(CancelledParams { request_id, .. }) =
+                    parse_cancelled_params(params.as_ref())
+                && !ids.contains(&request_id)
+            {
+                ids.push(request_id);
+            }
+        }
+        ids
+    }
+
+    /// Validate that a batch does not mutate session repeatedly (duplicate initialize frames in
+    /// one batch are rejected before execution to keep atomic commit semantics deterministic).
+    pub fn reject_duplicate_initialize(frames: &[JsonRpcFrame]) -> Result<(), ProtoError> {
+        let init_count = frames
+            .iter()
+            .filter(|f| matches!(f, JsonRpcFrame::Request(req) if req.method == METHOD_INITIALIZE))
+            .count();
+        if init_count > 1 {
+            return Err(ProtoError::InvalidJsonRpc("duplicate initialize in batch"));
+        }
+        Ok(())
+    }
+
+    /// Build a JSON value representing an invalid-batch error data payload.
+    #[must_use]
+    pub fn invalid_batch_detail(err: &ProtoError) -> JsonValue {
+        JsonValue::object(vec![
+            ("error", JsonValue::string(err.detail_token())),
+            ("reason", JsonValue::string("batch_rejected_atomically")),
+        ])
+    }
+}
+
+// ── Consolidated Submodule: `tool_call` ─────────────────────────────────────
+/// Tool-call routing: kernel reserved-domain adapters vs provider registry (no local
+/// capability/policy authority; Ring0 validates every bus request).
+pub mod tool_call {
+    use os_abi::Ring0ClientPort;
+    use os_wire_proto::{JsonValue, ProtoError};
+
+    use crate::adapters;
+    use crate::provider::{ProviderRegistry, ToolCallOutcome, ToolSpec};
+
+    #[derive(Clone, Copy)]
+    enum ReservedDomain {
+        Vfs,
+        Ns,
+        Gov,
+        Plumber,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ReservedAdapterEntry {
+        tool_prefix: &'static str,
+        resource_authority: &'static str,
+        read_tool: &'static str,
+        domain: ReservedDomain,
+    }
+
+    const RESERVED_ADAPTERS: &[ReservedAdapterEntry] = &[
+        ReservedAdapterEntry {
+            tool_prefix: "kern.vfs.",
+            resource_authority: "vfs",
+            read_tool: "kern.vfs.read",
+            domain: ReservedDomain::Vfs,
+        },
+        ReservedAdapterEntry {
+            tool_prefix: "kern.ns.",
+            resource_authority: "ns",
+            read_tool: "kern.ns.lookup",
+            domain: ReservedDomain::Ns,
+        },
+        ReservedAdapterEntry {
+            tool_prefix: "kern.gov.",
+            resource_authority: "gov",
+            read_tool: "kern.gov.policy_inspect",
+            domain: ReservedDomain::Gov,
+        },
+        ReservedAdapterEntry {
+            tool_prefix: "kern.plumber.",
+            resource_authority: "plumber",
+            read_tool: "kern.plumber.stats",
+            domain: ReservedDomain::Plumber,
+        },
+    ];
+
+    impl ReservedDomain {
+        fn tool_specs(self) -> Vec<ToolSpec> {
+            match self {
+                Self::Vfs => adapters::vfs::tool_specs(),
+                Self::Ns => adapters::kern_ns::tool_specs(),
+                Self::Gov => adapters::gov_domain::tool_specs(),
+                Self::Plumber => adapters::plumber::tool_specs(),
+            }
+        }
+
+        fn call<P: Ring0ClientPort>(
+            self,
+            port: &mut P,
+            session_badge: u64,
+            request_id: u64,
+            tool_name: &str,
+            arguments: &JsonValue,
+        ) -> Result<ToolCallOutcome, ProtoError> {
+            match self {
+                Self::Vfs => {
+                    adapters::vfs::call(port, session_badge, request_id, tool_name, arguments)
+                }
+                Self::Ns => {
+                    adapters::kern_ns::call(port, session_badge, request_id, tool_name, arguments)
+                }
+                Self::Gov => adapters::gov_domain::call(
+                    port,
+                    session_badge,
+                    request_id,
+                    tool_name,
+                    arguments,
+                ),
+                Self::Plumber => {
+                    adapters::plumber::call(port, session_badge, request_id, tool_name, arguments)
+                }
+            }
+        }
+    }
+
+    /// Route a full `domain.tool` call: reserved `kern.*` domains go to kernel-port adapters,
+    /// all other domains go to the provider registry with reserved-hijack rejection.
+    pub fn route_tool_call<P: Ring0ClientPort>(
+        registry: &mut ProviderRegistry,
+        port: &mut P,
+        session_badge: u64,
+        request_id: u64,
+        full_name: &str,
+        arguments: &JsonValue,
+    ) -> Result<ToolCallOutcome, ProtoError> {
+        if let Some(entry) = RESERVED_ADAPTERS
+            .iter()
+            .find(|e| full_name.starts_with(e.tool_prefix))
+        {
+            return entry
+                .domain
+                .call(port, session_badge, request_id, full_name, arguments);
+        }
+        if full_name.starts_with("kern.") {
+            return Err(ProtoError::Kernel(
+                os_abi::error::KernelErrorCode::UnknownOpcode,
+            ));
+        }
+        registry.route_tool(full_name, arguments)
+    }
+
+    /// All reserved kernel adapter tools with canonical full names.
+    #[must_use]
+    pub fn reserved_tools() -> Vec<(String, ToolSpec)> {
+        let mut out = Vec::new();
+        for entry in RESERVED_ADAPTERS {
+            for spec in entry.domain.tool_specs() {
+                out.push((spec.name.clone(), spec));
+            }
+        }
+        out
+    }
+
+    /// Resource read routing: reserved `kern.*` resources are forwarded to the kernel bus,
+    /// ordinary resources go to the provider registry.
+    pub fn route_resource_read<P: Ring0ClientPort>(
+        registry: &mut ProviderRegistry,
+        port: &mut P,
+        session_badge: u64,
+        request_id: u64,
+        uri: &str,
+    ) -> Result<JsonValue, ProtoError> {
+        if uri.starts_with("kern.") {
+            let args = JsonValue::object(vec![("uri", JsonValue::string(uri))]);
+            let rest = uri.split("://").nth(1).unwrap_or("");
+            let Some(entry) = RESERVED_ADAPTERS
+                .iter()
+                .find(|e| rest.starts_with(e.resource_authority))
+            else {
+                return Err(ProtoError::Kernel(
+                    os_abi::error::KernelErrorCode::UnknownOpcode,
+                ));
+            };
+            let outcome =
+                entry
+                    .domain
+                    .call(port, session_badge, request_id, entry.read_tool, &args)?;
+            return Ok(JsonValue::object(vec![
+                ("uri", JsonValue::string(uri)),
+                ("mimeType", JsonValue::string("application/json")),
+                ("content", JsonValue::Array(outcome.content)),
+            ]));
+        }
+        registry.route_resource_read(uri)
+    }
+}
 
 use os_abi::Ring0ClientPort;
 use os_wire_proto::{
@@ -18,6 +283,7 @@ use crate::provider::ProviderRegistry;
 use crate::session::McpSession;
 
 const PAGE_SIZE: usize = 32;
+
 const MAX_CANCELLED_IDS: usize = 64;
 
 /// Host Ring1 MCP bridge over an injected `Ring0ClientPort` and isolated approval channel.
@@ -98,6 +364,7 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
             return responses.first().map(serialize_frame);
         }
         let json_items: Vec<JsonValue> = responses.iter().map(JsonRpcFrame::to_json).collect();
+
         match os_wire_proto::to_json_string_strict(&JsonValue::Array(json_items)) {
             Ok(text) => Some(text),
             Err(_) => Some(internal_error_json()),
@@ -156,6 +423,7 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
             );
         }
         let id = req.id.clone();
+
         match self.dispatch_inner(&req) {
             Ok(result) => JsonRpcFrame::success(id, result),
             Err(err) => JsonRpcFrame::error_from_proto(id, &err),

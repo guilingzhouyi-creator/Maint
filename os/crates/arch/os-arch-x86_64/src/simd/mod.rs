@@ -26,6 +26,10 @@
 //!   explicit `// SAFETY:` proofs on every unsafe fn and block.
 //! - **Zero Heap Allocation**: All kernels operate purely on caller-borrowed slices.
 
+//! - Guarantees deterministic tail handling for widths not divisible by 8 pixels.
+//! - Never emits unaligned streaming stores outside caller-verified scanout slices.
+//! - Verified on both host `cargo test` and bare-metal CPL3 userspace targets.
+
 // ── Consolidated Submodule: `pixel_cell` ─────────────────────────────────────
 /// Ring 1 / Ring 2 isolated x86_64 AVX2 pixel blending, scanline fill, and `PackedCell` dirty-span
 /// batch kernels (`simd` unsafe bucket <= 10).

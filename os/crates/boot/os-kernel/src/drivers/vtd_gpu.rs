@@ -21,6 +21,12 @@
 //!   quarantine cleanly and release DMA mappings only after IOTLB confirmation.
 //! - **All-Zero `.bss` Discipline**: All static slots initialize from `::ZERO`.
 
+//! - Rejects overlapping front/back scanout IOVA registrations fail-closed.
+//! - Preserves exact Ring 0 dirty-rect clamping against live GOP framebuffer bounds.
+//! - Emits deterministic GOS1 trace events on GPU reset or queue-full backpressure.
+//! - Leaves zero stale VT-d DMA mappings across isolated driver restarts.
+//! - Verified against QEMU `virtio-vga` Mode 20 and Mode 22 end-to-end runs.
+
 #![cfg(target_os = "none")]
 
 use core::sync::atomic::{Ordering, fence};

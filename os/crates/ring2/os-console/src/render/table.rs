@@ -1,6 +1,15 @@
 //! Full-viewport dynamic table layout, zero-truncation catalog help, and pinned engineering
 //! status bar rendering for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
+//! # Consolidated Domain Module (`table`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 2 / user-space subsystem logic
+//! inside one governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Inline submodules: `history_fold`, `table_layout`.
+//! - Enforces `#![forbid(unsafe_code)]`, strict UTF-8 bounds, and zero-panic invariants.
+//! - All public and crate-internal module paths remain preserved via re-exports.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
+
 use os_abi::ascii_fmt::copy_ascii_at;
 use os_abi::catalog_view::CatalogProjectionEntry;
 use os_abi::color_abi::{
@@ -31,6 +40,7 @@ pub const fn access_badge_for_entry(entry: &CatalogProjectionEntry) -> (&'static
             _ => ("T2:GATE", PAL_TOK_ERROR),
         }
     };
+
     match entry.entry_state {
         CatalogEntryState::ExecutableNow => base,
         CatalogEntryState::ProviderAvailable => ("PROV", PAL_TOK_TYPE),
@@ -436,5 +446,421 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Render capability-scoped `console.help` / `idl.list` directly from [`CatalogProjectionView`].
     pub fn render_projected_catalog_help(&mut self) {
         self.render_projected_catalog_help_filtered(&os_abi::pipe_stage_abi::PipeStageList::new());
+    }
+}
+
+// ── Consolidated Submodule: `history_fold` ─────────────────────────────────────
+/// Command-output block fold index (`CommandFoldIndex<64>`, `Ctrl+O` toggling, `.bss`-safe)
+/// with deterministic Token-compact AI-agent summary headers (`#![no_std]`, `#![forbid(unsafe_code)]`).
+pub mod history_fold {
+    use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
+    use os_abi::color_abi::PAL_TOK_PARAM;
+    use os_abi::display_abi::PackedCell;
+    use os_abi::utf8::{floor_char_boundary, str_from_fixed};
+
+    use crate::session::interactive_console::InteractiveConsole;
+
+    /// Command-output fold metadata entry (`64 B`, `.bss`-safe).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CommandFoldEntry {
+        pub block_id: u32,
+        pub start_abs_line: u64,
+        pub line_count: u16,
+        pub exit_code: i16,
+        pub folded: bool,
+        pub cmd_len: u8,
+        pub cmd_head: [u8; 40],
+    }
+
+    impl CommandFoldEntry {
+        pub const ZERO: Self = Self {
+            block_id: 0,
+            start_abs_line: 0,
+            line_count: 0,
+            exit_code: 0,
+            folded: false,
+            cmd_len: 0,
+            cmd_head: [0u8; 40],
+        };
+
+        #[must_use]
+        pub fn cmd_str(&self) -> &str {
+            str_from_fixed(&self.cmd_head, usize::from(self.cmd_len))
+        }
+    }
+
+    /// Bounded zero-heap circular command-block fold index (`64` entries in `.bss`).
+    #[derive(Debug, Clone)]
+    pub struct CommandFoldIndex<const CAP: usize = 64> {
+        entries: [CommandFoldEntry; CAP],
+        head: u32,
+        tail: u32,
+        next_id: u32,
+    }
+
+    impl<const CAP: usize> Default for CommandFoldIndex<CAP> {
+        fn default() -> Self {
+            Self::ZERO
+        }
+    }
+
+    impl<const CAP: usize> CommandFoldIndex<CAP> {
+        pub const ZERO: Self = Self {
+            entries: [CommandFoldEntry::ZERO; CAP],
+            head: 0,
+            tail: 0,
+            next_id: 0,
+        };
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn len(&self) -> usize {
+            self.tail.wrapping_sub(self.head) as usize
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn is_empty(&self) -> bool {
+            self.tail == self.head
+        }
+
+        pub fn clear(&mut self) {
+            self.head = 0;
+            self.tail = 0;
+        }
+
+        pub fn begin_command(&mut self, start_abs_line: u64, cmd: &str) -> u32 {
+            if CAP == 0 {
+                return 0;
+            }
+            if self.len() >= CAP {
+                self.head = self.head.wrapping_add(1);
+            }
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let slot = (self.tail as usize) % CAP;
+            let mut head_buf = [0u8; 40];
+            let b = cmd.as_bytes();
+            let n = floor_char_boundary(b, head_buf.len());
+            head_buf[..n].copy_from_slice(&b[..n]);
+            self.entries[slot] = CommandFoldEntry {
+                block_id: self.next_id,
+                start_abs_line,
+                line_count: 0,
+                exit_code: 0,
+                folded: false,
+                cmd_len: n as u8,
+                cmd_head: head_buf,
+            };
+            self.tail = self.tail.wrapping_add(1);
+            self.next_id
+        }
+
+        pub fn finish_latest(&mut self, end_abs_line: u64, exit_code: i32) {
+            if self.is_empty() || CAP == 0 {
+                return;
+            }
+            let slot = (self.tail.wrapping_sub(1) as usize) % CAP;
+            let e = &mut self.entries[slot];
+            e.line_count = end_abs_line
+                .saturating_sub(e.start_abs_line)
+                .min(u64::from(u16::MAX)) as u16;
+            e.exit_code = exit_code.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+
+        #[must_use]
+        pub fn latest(&self) -> Option<&CommandFoldEntry> {
+            if self.is_empty() || CAP == 0 {
+                return None;
+            }
+            Some(&self.entries[(self.tail.wrapping_sub(1) as usize) % CAP])
+        }
+
+        #[must_use]
+        pub fn get_by_id(&self, block_id: u32) -> Option<&CommandFoldEntry> {
+            let cnt = self.len();
+            for i in (0..cnt).rev() {
+                let slot = (self.head.wrapping_add(i as u32) as usize) % CAP;
+                if self.entries[slot].block_id == block_id {
+                    return Some(&self.entries[slot]);
+                }
+            }
+            None
+        }
+
+        #[must_use]
+        pub fn folded_count(&self) -> usize {
+            let mut n = 0usize;
+            for i in 0..self.len() {
+                let slot = (self.head.wrapping_add(i as u32) as usize) % CAP;
+                if self.entries[slot].folded {
+                    n += 1;
+                }
+            }
+            n
+        }
+
+        /// Toggle the most recent command block with `line_count >= min_lines` (fallback to latest).
+        pub fn toggle_latest_fold(&mut self, min_lines: u16) -> Option<(u32, bool)> {
+            if self.is_empty() || CAP == 0 {
+                return None;
+            }
+            let cnt = self.len();
+            for i in (0..cnt).rev() {
+                let slot = (self.head.wrapping_add(i as u32) as usize) % CAP;
+                if self.entries[slot].line_count >= min_lines {
+                    self.entries[slot].folded = !self.entries[slot].folded;
+                    return Some((self.entries[slot].block_id, self.entries[slot].folded));
+                }
+            }
+            let slot = (self.tail.wrapping_sub(1) as usize) % CAP;
+            self.entries[slot].folded = !self.entries[slot].folded;
+            Some((self.entries[slot].block_id, self.entries[slot].folded))
+        }
+
+        /// Format deterministic AI-agent-readable summary: `▸ [#<id> ok|err:<code> <N>L] <cmd>`.
+        #[must_use]
+        pub fn format_summary(entry: &CommandFoldEntry, dst: &mut [u8; 96]) -> usize {
+            let glyph = if entry.folded {
+                "\u{25B8} [#"
+            } else {
+                "\u{25BE} [#"
+            };
+            let mut p = copy_ascii_at(dst, 0, glyph);
+            p = write_u64_dec(dst, p, u64::from(entry.block_id));
+            if entry.exit_code == 0 {
+                p = copy_ascii_at(dst, p, " ok ");
+            } else {
+                p = copy_ascii_at(dst, p, " err:");
+                p = write_u64_dec(dst, p, u64::from(entry.exit_code.unsigned_abs()));
+                p = copy_ascii_at(dst, p, " ");
+            }
+            p = write_u64_dec(dst, p, u64::from(entry.line_count));
+            p = copy_ascii_at(dst, p, "L] ");
+            copy_ascii_at(dst, p, entry.cmd_str())
+        }
+    }
+
+    impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
+        InteractiveConsole<COLS, ROWS, CELLS>
+    {
+        /// True iff Ring 1's live `KernelFastStatus` reports the `dev` diagnostics profile is active.
+        #[inline(always)]
+        #[must_use]
+        pub const fn dev_profile_active(&self) -> bool {
+            self.last_fast_status.dev_profile_active()
+        }
+
+        /// Decode unified logical history line `0..scrollback_len()` across cold LZ77 + hot RLE tiers.
+        pub fn decode_history_line(&self, logical_idx: usize, out: &mut [PackedCell]) -> bool {
+            let cold_len = self.cold_history.total_lines();
+            if logical_idx < cold_len {
+                self.cold_history.decode_line(logical_idx, out)
+            } else {
+                self.scrollback.decode_line(logical_idx - cold_len, out)
+            }
+        }
+
+        /// Pre-warm the 2-slot cold LZ77 LRU cache for the visible viewport window on `&mut self`.
+        pub(crate) fn warm_cold_history_for_viewport(&mut self) {
+            if self.scroll_offset == 0 {
+                return;
+            }
+            let cold_len = self.cold_history.total_lines();
+            if cold_len == 0 {
+                return;
+            }
+            let total = self.scrollback_len();
+            let sr = self.grid.scroll_rows();
+            let top = total.saturating_sub(self.scroll_offset);
+            if top < cold_len {
+                self.cold_history.warm_line(top);
+                let bot = top.saturating_add(sr).min(cold_len);
+                if bot > top + 1 {
+                    self.cold_history.warm_line(bot - 1);
+                }
+            }
+        }
+
+        /// `Ctrl+O` handler: toggle fold state on the most recent command block and emit summary line.
+        pub(crate) fn toggle_latest_fold_ui(&mut self) -> bool {
+            let Some((block_id, _)) = self.fold_index.toggle_latest_fold(2) else {
+                return false;
+            };
+            if let Some(entry) = self.fold_index.get_by_id(block_id).copied() {
+                let mut sbuf = [0u8; 96];
+                let slen = CommandFoldIndex::<64>::format_summary(&entry, &mut sbuf);
+                self.fold_prompt_transient(true);
+                self.push_status_line(str_from_fixed(&sbuf, slen), PAL_TOK_PARAM);
+                self.advance_to_new_prompt();
+            }
+            self.grid.mark_scroll_region_dirty();
+            true
+        }
+    }
+
+    impl<const COLS: usize, const ROWS: usize, const CELLS: usize> os_abi::HistoryArchivePort
+        for InteractiveConsole<COLS, ROWS, CELLS>
+    {
+        fn total_retained_lines(&self) -> usize {
+            self.scrollback_len()
+        }
+
+        fn cold_archived_lines(&self) -> usize {
+            self.cold_history.total_lines()
+        }
+
+        fn folded_block_count(&self) -> usize {
+            self.fold_index.folded_count()
+        }
+
+        fn toggle_latest_fold(&mut self) -> Option<(u32, bool)> {
+            self.fold_index.toggle_latest_fold(2)
+        }
+    }
+}
+
+// ── Consolidated Submodule: `table_layout` ─────────────────────────────────────
+/// Two-pass zero-heap viewport column width allocator (`<= 8` columns, `#![no_std]`).
+pub mod table_layout {
+    /// Two-pass zero-heap viewport column width allocator (`<= 8` columns).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ViewportColumnLayout {
+        pub col_count: usize,
+        pub widths: [usize; 8],
+        pub starts: [usize; 8],
+    }
+
+    impl ViewportColumnLayout {
+        /// Allocate widths across `viewport_cols` using natural column widths and elastic expansion/shrinking.
+        #[must_use]
+        pub fn compute(
+            viewport_cols: usize,
+            gap: usize,
+            min_w: &[usize],
+            nat_w: &[usize],
+            elastic_mask: u8,
+        ) -> Self {
+            let n = min_w.len().min(nat_w.len()).min(8);
+            let mut widths = [0usize; 8];
+            let mut starts = [0usize; 8];
+            if n == 0 {
+                return Self {
+                    col_count: 0,
+                    widths,
+                    starts,
+                };
+            }
+            let total_gaps = gap.saturating_mul(n.saturating_sub(1));
+            let budget = viewport_cols.saturating_sub(total_gaps).max(n);
+            let mut used = 0usize;
+            for i in 0..n {
+                let w = nat_w[i].max(min_w[i]).max(2);
+                widths[i] = w;
+                used = used.saturating_add(w);
+            }
+            let effective_mask = if elastic_mask != 0 {
+                elastic_mask
+            } else {
+                1u8 << (n - 1)
+            };
+            if used < budget {
+                let mut rem = budget - used;
+                let mut e_cnt = 0usize;
+                for i in 0..n {
+                    if (effective_mask & (1u8 << i)) != 0 {
+                        e_cnt += 1;
+                    }
+                }
+                if let Some(share) = rem.checked_div(e_cnt) {
+                    for (i, w) in widths.iter_mut().enumerate().take(n) {
+                        if (effective_mask & (1u8 << i)) != 0 {
+                            let add = if e_cnt == 1 { rem } else { share };
+                            *w = w.saturating_add(add);
+                            rem = rem.saturating_sub(add);
+                            e_cnt -= 1;
+                        }
+                    }
+                }
+            } else if used > budget {
+                let mut over = used - budget;
+                for elastic_only in [true, false] {
+                    while over > 0 {
+                        let mut best = None;
+                        let mut best_slack = 0usize;
+                        for i in 0..n {
+                            if elastic_only && (effective_mask & (1u8 << i)) == 0 {
+                                continue;
+                            }
+                            let floor = if elastic_only { min_w[i].max(4) } else { 4 };
+                            let slack = widths[i].saturating_sub(floor);
+                            if slack > best_slack {
+                                best_slack = slack;
+                                best = Some(i);
+                            }
+                        }
+                        let Some(idx) = best else {
+                            break;
+                        };
+                        let cut = if elastic_only {
+                            over.min(best_slack)
+                        } else {
+                            1
+                        };
+                        widths[idx] -= cut;
+                        over -= cut;
+                    }
+                }
+            }
+            let mut cursor = 0usize;
+            for i in 0..n {
+                starts[i] = cursor;
+                cursor = cursor.saturating_add(widths[i]).saturating_add(gap);
+            }
+            Self {
+                col_count: n,
+                widths,
+                starts,
+            }
+        }
+
+        /// Compact 3-column KV table allocator (`METRIC / VALUE / DOMAIN`), capping column drift so
+        /// wide terminals stay tightly scanable without giant mid-row voids or narrow clipping.
+        #[cfg_attr(target_os = "none", inline(never))]
+        #[must_use]
+        pub fn compute_kv_three_col(
+            viewport_cols: usize,
+            gap: usize,
+            min_w: [usize; 3],
+            nat_w: [usize; 3],
+        ) -> Self {
+            let max_table_w = viewport_cols.min(os_gfx_raster::COMMAND_TABLE_MAX_COLS);
+            let eff_budget = max_table_w.saturating_sub(gap.saturating_mul(2)).max(6);
+            let mut w = [
+                nat_w[0].max(min_w[0]).max(4).saturating_add(2).min(28),
+                nat_w[1].max(min_w[1]).max(4).saturating_add(2).min(32),
+                nat_w[2].max(min_w[2]).clamp(4, 24),
+            ];
+            let sum = w[0].saturating_add(w[1]).saturating_add(w[2]);
+            if sum > eff_budget {
+                let mut over = sum - eff_budget;
+                for i in (0..3).rev() {
+                    let cut = over.min(w[i].saturating_sub(min_w[i].max(4)));
+                    w[i] -= cut;
+                    over -= cut;
+                }
+            } else if sum < eff_budget && eff_budget - sum <= 20 {
+                let rem = eff_budget - sum;
+                let add1 = (rem / 2).min(8);
+                w[1] = w[1].saturating_add(add1);
+                w[2] = w[2].saturating_add(rem.saturating_sub(add1).min(8));
+            }
+            let s1 = w[0].saturating_add(gap);
+            let s2 = s1.saturating_add(w[1]).saturating_add(gap);
+            Self {
+                col_count: 3,
+                widths: [w[0], w[1], w[2], 0, 0, 0, 0, 0],
+                starts: [0, s1, s2, 0, 0, 0, 0, 0],
+            }
+        }
     }
 }

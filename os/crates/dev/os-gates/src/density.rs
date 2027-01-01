@@ -41,7 +41,7 @@ pub const MAX_GLUE_SLOC: usize = 120;
 pub const MIN_CRATE_SLOC_FOR_FLOOR: usize = 600;
 /// Non-increasing ratchet ceiling on pre-existing micro-files (`< 600 P` or `< 300 E_eff`).
 /// Tightened monotonically across M21 -> M24 consolidation waves until reaching `0`.
-pub const LEGACY_MICRO_FILE_BUDGET: usize = 613;
+pub const LEGACY_MICRO_FILE_BUDGET: usize = 0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModuleSizeRatchetReport {

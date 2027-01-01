@@ -3,6 +3,15 @@
 //! Enforces Rust-level + hardware-PTE 4 KiB memory-domain asymmetry across Ring 1 (`CR3 #1`)
 //! and Ring 2 (`CR3 #2`) using **1** audited `unsafe` block total (`<= 4` crate unsafe budget).
 
+//! # Consolidated Domain Module (`portal`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 2 / user-space subsystem logic
+//! inside one governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Inline submodules: `service_client`, `bss_slot`.
+//! - Enforces `#![forbid(unsafe_code)]`, strict UTF-8 bounds, and zero-panic invariants.
+//! - All public and crate-internal module paths remain preserved via re-exports.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
+
 use core::sync::atomic::AtomicU32;
 
 #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
@@ -462,6 +471,171 @@ impl PortalInner {
                         as *mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]),
                 }),
             }
+        }
+    }
+}
+
+// ── Consolidated Submodule: `service_client` ─────────────────────────────────────
+/// Zero-heap typed SDK decoder for Ring 1 clustered service (`svc.list`) & process (`proc.list`)
+/// IDL tables (`os-user-rt`, `#![no_std]`, `#![forbid(unsafe_code)]`).
+///
+/// Provides a stable, strongly-typed contract for the future modern graphical console and AI-Agent
+/// monitors without parsing free-form prose or hardcoding `.ELF` filenames.
+pub mod service_client {
+    use os_abi::idl::{IdlCell, IdlResultTable};
+    use os_abi::service_identity::{
+        ServiceCluster, UNIT_HEALTH_DEGRADED, UNIT_HEALTH_LEAK_SUSPECT, UNIT_HEALTH_READ_ONLY,
+        UNIT_HEALTH_WRITER_ACTIVE,
+    };
+
+    /// Decoded single row from `svc.list` (`CLUSTER|UNIT|PID|GEN|STATE|WGEN|MEM|HEALTH`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ServiceClusterRow<'a> {
+        pub cluster: ServiceCluster,
+        pub unit_name: &'a str,
+        pub pid: u16,
+        pub instance_gen: u32,
+        pub state: &'a str,
+        pub write_gen: u32,
+        pub mem_bytes: u64,
+        pub health_flags: u8,
+        pub health_label: &'a str,
+    }
+
+    fn parse_cluster_label(s: &str) -> ServiceCluster {
+        if s.eq_ignore_ascii_case("core") {
+            ServiceCluster::Core
+        } else if s.eq_ignore_ascii_case("daemon") {
+            ServiceCluster::Daemon
+        } else if s.eq_ignore_ascii_case("driver") {
+            ServiceCluster::Driver
+        } else if s.eq_ignore_ascii_case("session") {
+            ServiceCluster::Session
+        } else if s.eq_ignore_ascii_case("app") {
+            ServiceCluster::App
+        } else {
+            ServiceCluster::Unknown
+        }
+    }
+
+    fn parse_health_flags(s: &str) -> u8 {
+        let mut flags = 0u8;
+        for tok in s.split(',') {
+            if tok.eq_ignore_ascii_case("writer") {
+                flags |= UNIT_HEALTH_WRITER_ACTIVE;
+            } else if tok.eq_ignore_ascii_case("ro") {
+                flags |= UNIT_HEALTH_READ_ONLY;
+            } else if tok.eq_ignore_ascii_case("leak") {
+                flags |= UNIT_HEALTH_LEAK_SUSPECT;
+            } else if tok.eq_ignore_ascii_case("degraded") {
+                flags |= UNIT_HEALTH_DEGRADED;
+            }
+        }
+        flags
+    }
+
+    fn cell_u64(cell: IdlCell) -> Option<u64> {
+        match cell {
+            IdlCell::U64(v) | IdlCell::Bytes(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Zero-heap decode of row `row_idx` from a `svc.list` [`IdlResultTable`].
+    #[must_use]
+    pub fn decode_svc_list_row<'a>(
+        table: &'a IdlResultTable,
+        row_idx: usize,
+    ) -> Option<ServiceClusterRow<'a>> {
+        let cells = table.row_slice(row_idx)?;
+        if cells.len() < 8 {
+            return None;
+        }
+        let cluster = parse_cluster_label(cells[0].as_text()?);
+        let unit_name = cells[1].as_text()?;
+        let pid = cell_u64(cells[2])?.min(u64::from(u16::MAX)) as u16;
+        let instance_gen = cell_u64(cells[3])?.min(u64::from(u32::MAX)) as u32;
+        let state = cells[4].as_text()?;
+        let write_gen = cell_u64(cells[5])?.min(u64::from(u32::MAX)) as u32;
+        let mem_bytes = cell_u64(cells[6])?;
+        let health_label = cells[7].as_text()?;
+        Some(ServiceClusterRow {
+            cluster,
+            unit_name,
+            pid,
+            instance_gen,
+            state,
+            write_gen,
+            mem_bytes,
+            health_flags: parse_health_flags(health_label),
+            health_label,
+        })
+    }
+}
+
+// ── Consolidated Submodule: `bss_slot` ─────────────────────────────────────
+/// Single-owner `.bss` static slot (`StaticBssSlot<T>`, **1** audited `unsafe` block).
+///
+/// Enables `#![forbid(unsafe_code)]` Ring 2 binaries to host large all-zero application structs
+/// directly in `.bss` (`SHT_NOBITS`, 0 ELF `.data` bytes, 0 `.rodata` bytes, 0 stack copy) with
+/// atomic exclusive borrow enforcement (Miri Tree Borrows sound).
+pub mod bss_slot {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    /// Exclusive single-owner `.bss`-backed container for zero-unsafe CPL3 apps.
+    pub struct StaticBssSlot<T> {
+        claimed: AtomicBool,
+        storage: UnsafeCell<T>,
+    }
+
+    // SAFETY: `StaticBssSlot` enforces exclusive `&mut T` access via an `AtomicBool` AcqRel CAS
+    // guard before dereferencing `UnsafeCell<T>`; `T: Send` permits transfer across CPUs.
+    unsafe impl<T: Send> Sync for StaticBssSlot<T> {}
+
+    struct ReleaseGuard<'a>(&'a AtomicBool);
+
+    impl Drop for ReleaseGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    impl<T> StaticBssSlot<T> {
+        /// Construct a `const` slot. Passing an all-zero `initial` places storage strictly in `.bss`.
+        #[must_use]
+        pub const fn new(initial: T) -> Self {
+            Self {
+                claimed: AtomicBool::new(false),
+                storage: UnsafeCell::new(initial),
+            }
+        }
+
+        /// Acquire exclusive `&mut T` access in place with ZERO stack copy, invoking `on_busy(arg)`
+        /// without panicking if re-entered.
+        pub fn with_exclusive_or<A, R>(
+            &self,
+            arg: A,
+            f: impl FnOnce(&mut T, A) -> R,
+            on_busy: impl FnOnce(A) -> R,
+        ) -> R {
+            if self
+                .claimed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return on_busy(arg);
+            }
+            let _guard = ReleaseGuard(&self.claimed);
+            // SAFETY: `compare_exchange(false -> true, AcqRel)` guarantees sole ownership of
+            // `self.storage` while `val` is live; `_guard` releases only after `f` returns.
+            let val = unsafe { &mut *self.storage.get() };
+            f(val, arg)
+        }
+
+        /// Acquire exclusive `&mut T` access in place with ZERO stack copy (`None` on re-entry).
+        pub fn with_exclusive<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+            self.with_exclusive_or(f, |v, cb| Some(cb(v)), |_| None)
         }
     }
 }

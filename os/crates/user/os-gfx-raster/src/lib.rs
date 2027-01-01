@@ -10,21 +10,21 @@
 
 pub mod aa_font;
 pub mod asset_pool;
-pub mod chrome;
-pub mod cursor_art;
+pub use display_raster::chrome;
+pub use swar_pixel::cursor_art;
 pub mod display_packed_raster;
 pub mod display_raster;
 pub mod glyph_font;
-pub mod icons;
-pub mod input_ux;
+pub use aa_font::input_ux;
+pub use widgets::icons;
 pub mod layout_geom;
-pub mod linear_color;
+pub use palettes::linear_color;
 pub mod palettes;
-pub mod rounded;
-pub mod scaled_raster;
+pub use display_packed_raster::scaled_raster;
+pub use glyph_font::rounded;
 pub mod swar_pixel;
-pub mod tokens;
-pub mod viewport;
+pub use palettes::tokens;
+pub use swar_pixel::viewport;
 pub mod wallpaper;
 pub mod widgets;
 

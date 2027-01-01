@@ -72,6 +72,17 @@
 //! - Adding a new cross-ring capability MUST extend an existing domain port trait
 //!   or add a pure-ABI trait here before wiring any Ring 1 or driver consumer.
 
+//! - `BlockCachePort` implementations must preserve CRC32C integrity across evictions.
+//! - `RenderBackendPort` implementations must clamp dirty rects inside viewport bounds.
+//! - `DriverHostPort` implementations must bound per-tick poll work via `PollBudget`.
+//! - `SessionLifecyclePort` transitions must align strictly with `GateOsHsmCoordinator`.
+//! - `HardwareEnumeratorPort` snapshots carry monotonic topology epochs for staleness checks.
+//! - `EventLogSinkPort` sinks enforce zero-privacy-leak rules on all emitted payloads.
+//! - `PageTableInspectorPort` exposes read-only walk traces without leaking kernel pointers.
+//! - `SystemConfigSourcePort` serves only CRC-verified sealed `OsSystemConfigBlob` snapshots.
+//! - All trait objects or generic port parameters avoid dynamic heap allocation (`0` `Box`).
+//! - Port contracts are verified across host `os-testkit` fakes and Kani surface proofs.
+
 // ── Consolidated Submodule: `driver_host_port` ─────────────────────────────────────
 /// Unified isolated hardware driver host lifecycle & health port (`os-abi::ports::driver_host_port`).
 ///

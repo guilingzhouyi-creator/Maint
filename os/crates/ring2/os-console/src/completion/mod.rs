@@ -1,10 +1,10 @@
 //! Schema-driven 5-state completion, inline prediction, prompt formatting, and draft/drawer state.
 
 pub mod draft_drawer;
-pub mod pipe_complete;
-pub mod prompt_fmt;
+pub use draft_drawer::pipe_complete;
+pub use draft_drawer::prompt_fmt;
 pub mod schema_complete;
-pub mod syntax_predict;
+pub use schema_complete::syntax_predict;
 
 /// Unified Ring 2 capability, session-mode, and profile visibility context for completion,
 /// semantic syntax highlighting, and prediction (eliminates stacked compat wrapper chains).

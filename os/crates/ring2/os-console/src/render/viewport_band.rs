@@ -1,6 +1,15 @@
 //! Pixel-exact auto-hide scrollbar metrics and band-staged viewport rasterization
 //! for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
+//! # Consolidated Domain Module (`viewport_band`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 2 / user-space subsystem logic
+//! inside one governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Inline submodules: `appearance_bind`, `error_card`.
+//! - Enforces `#![forbid(unsafe_code)]`, strict UTF-8 bounds, and zero-panic invariants.
+//! - All public and crate-internal module paths remain preserved via re-exports.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
+
 use os_abi::appearance_abi::BackdropMaterial;
 use os_abi::color_abi::{PAL_BG, PAL_LIST_SEL_BG};
 use os_abi::display_abi::{
@@ -468,5 +477,394 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             coalesce_dirty_rects_exact(&raw_rects[..raw_n], out_rects),
             total_px,
         )
+    }
+}
+
+// ── Consolidated Submodule: `appearance_bind` ─────────────────────────────────────
+/// Lock-free Ring 1 -> Ring 2 [`EffectiveAppearanceSnapshot`] binding for [`InteractiveConsole`]
+/// (`os-console`, `#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+///
+/// Maps live `SurfaceAppearanceSpec` fields (`theme_preset_id`, `padding`, `cursor_shape`,
+/// `cursor_smooth`, `scrollbar_mode`, `unit_format_mode`, `motion_profile`, `corner_radius_px`)
+/// onto console geometry, palette, scrollbar policy, byte formatter, and animation profile.
+pub mod appearance_bind {
+    use os_abi::appearance_abi::{
+        BackdropMaterial, ConfigProvenance, CursorShapeKind, EffectiveAppearanceSnapshot,
+        MotionProfile, ScrollbarMode, SurfaceAppearanceSpec, UnitFormatMode,
+    };
+    use os_abi::color_abi::ConsoleThemePreset;
+    use os_abi::units::ByteFormatStyle;
+    use os_gfx_raster::client_palette_by_preset;
+
+    use crate::render::viewport_scroll::ScrollbarVisibility;
+    use crate::session::interactive_console::InteractiveConsole;
+    use crate::session::status_bar_anim::DEFAULT_STATUSBAR_ANIM_TICKS;
+
+    /// Compact applied appearance cache owned by [`InteractiveConsole`] (`.bss` all-zero safe).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ConsoleAppearanceState {
+        pub last_word: u64,
+        pub last_meta: u64,
+        pub cursor_shape: CursorShapeKind,
+        pub cursor_smooth: bool,
+        pub scrollbar_mode: ScrollbarMode,
+        pub motion_profile: MotionProfile,
+        pub provenance: ConfigProvenance,
+        pub corner_radius_px: u8,
+        pub effective_material: BackdropMaterial,
+        pub opacity_permille: u16,
+        pub blur_radius_step: u8,
+        pub elapsed_threshold_ms: u16,
+    }
+
+    impl ConsoleAppearanceState {
+        pub const ZERO: Self = Self {
+            last_word: 0,
+            last_meta: 0,
+            cursor_shape: CursorShapeKind::Bar,
+            cursor_smooth: false,
+            scrollbar_mode: ScrollbarMode::Auto,
+            motion_profile: MotionProfile::Reduced,
+            provenance: ConfigProvenance::CompiledDefault,
+            corner_radius_px: 0,
+            effective_material: BackdropMaterial::Solid,
+            opacity_permille: 0,
+            blur_radius_step: 0,
+            elapsed_threshold_ms: 0,
+        };
+
+        /// Effective command elapsed display threshold (`0` in `.bss` resolves to `1500ms` default).
+        #[inline]
+        #[must_use]
+        pub const fn effective_elapsed_threshold_ms(&self) -> u16 {
+            if self.elapsed_threshold_ms == 0 {
+                os_abi::appearance_abi::APPEARANCE_DEFAULT_ELAPSED_MS
+            } else {
+                self.elapsed_threshold_ms
+            }
+        }
+
+        /// Effective opacity permille (`0` in uninitialized `.bss` resolves to `1000` opaque).
+        #[inline]
+        #[must_use]
+        pub const fn effective_opacity_permille(&self) -> u16 {
+            if self.opacity_permille == 0 {
+                1000
+            } else {
+                self.opacity_permille
+            }
+        }
+
+        /// Derive cursor bar width in pixels (`Bar = 2px`, `Block = 8px`, `Underline = 1px` sentinel).
+        #[inline]
+        #[must_use]
+        pub const fn cursor_bar_width_px(&self) -> u8 {
+            match self.cursor_shape {
+                CursorShapeKind::Bar => 2,
+                CursorShapeKind::Block => 8,
+                CursorShapeKind::Underline => 1,
+            }
+        }
+
+        /// Derive status bar assembly animation duration in milliseconds from `MotionProfile` + provenance.
+        #[inline]
+        #[must_use]
+        pub const fn status_bar_anim_ms(&self) -> u64 {
+            let base = os_abi::constants::CONSOLE_STATUSBAR_ANIM_MS;
+
+            match self.motion_profile {
+                MotionProfile::Reduced => {
+                    if matches!(self.provenance, ConfigProvenance::CompiledDefault) {
+                        base
+                    } else {
+                        0
+                    }
+                }
+                MotionProfile::Snappy => base,
+                MotionProfile::Gentle => (base * 3) / 2,
+                MotionProfile::Bouncy => (base * 5) / 4,
+            }
+        }
+
+        /// Derive status bar assembly animation duration in ticks from `MotionProfile` + provenance.
+        #[inline]
+        #[must_use]
+        pub const fn status_bar_anim_ticks(&self) -> u64 {
+            match self.motion_profile {
+                MotionProfile::Reduced => {
+                    if matches!(self.provenance, ConfigProvenance::CompiledDefault) {
+                        DEFAULT_STATUSBAR_ANIM_TICKS
+                    } else {
+                        0
+                    }
+                }
+                MotionProfile::Snappy => DEFAULT_STATUSBAR_ANIM_TICKS,
+                MotionProfile::Gentle => (DEFAULT_STATUSBAR_ANIM_TICKS * 3) / 2,
+                MotionProfile::Bouncy => (DEFAULT_STATUSBAR_ANIM_TICKS * 5) / 4,
+            }
+        }
+
+        /// Convert [`UnitFormatMode`] to canonical [`ByteFormatStyle`].
+        #[inline]
+        #[must_use]
+        pub const fn byte_format_style(mode: UnitFormatMode) -> ByteFormatStyle {
+            match mode {
+                UnitFormatMode::Dual => ByteFormatStyle::DualIec,
+                UnitFormatMode::Compact => ByteFormatStyle::Compact,
+                UnitFormatMode::Raw => ByteFormatStyle::Raw,
+            }
+        }
+
+        /// Update cached fields from a decoded [`EffectiveAppearanceSnapshot`]; returns `true` if changed.
+        #[cfg_attr(target_os = "none", inline(never))]
+        pub fn apply_snapshot(
+            &mut self,
+            raw_word: u64,
+            raw_meta: u64,
+            snap: EffectiveAppearanceSnapshot,
+            has_real_backdrop: bool,
+        ) -> bool {
+            let next_mat = snap.effective_material(has_real_backdrop, false);
+            if raw_word == self.last_word
+                && raw_meta == self.last_meta
+                && self.opacity_permille != 0
+                && self.effective_material == next_mat
+            {
+                return false;
+            }
+            self.last_word = raw_word;
+            self.last_meta = raw_meta;
+            self.cursor_shape = snap.spec.cursor_shape_kind();
+            self.cursor_smooth = snap.spec.cursor_smooth != 0;
+            self.scrollbar_mode = snap.spec.scrollbar_mode_kind();
+            self.motion_profile = snap.spec.motion_profile_kind();
+            self.provenance = snap.provenance;
+            self.corner_radius_px = snap.spec.corner_radius_px;
+            self.effective_material = next_mat;
+            self.opacity_permille = snap.spec.opacity_permille;
+            self.blur_radius_step = snap.spec.blur_radius_step;
+            self.elapsed_threshold_ms = snap.spec.elapsed_threshold_ms;
+            true
+        }
+    }
+
+    impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
+        InteractiveConsole<COLS, ROWS, CELLS>
+    {
+        /// Apply a lock-free Ring 1 Domain C2 [`EffectiveAppearanceSnapshot`] without a live backdrop
+        /// sample (anti-fake-transparency: always resolves backdrop material to `Solid`).
+        #[cfg_attr(target_os = "none", inline(never))]
+        pub fn apply_appearance_snapshot(
+            &mut self,
+            raw_word: u64,
+            raw_meta: u64,
+            snap: EffectiveAppearanceSnapshot,
+        ) -> bool {
+            self.apply_appearance_snapshot_with_backdrop(raw_word, raw_meta, snap, false)
+        }
+
+        /// Apply a lock-free Ring 1 Domain C2 [`EffectiveAppearanceSnapshot`] with explicit live
+        /// intra-window backdrop availability (`has_real_backdrop`).
+        ///
+        /// Returns `true` iff any visual property changed (caller should trigger backdrop/dirty flush).
+        #[cfg_attr(target_os = "none", inline(never))]
+        pub fn apply_appearance_snapshot_with_backdrop(
+            &mut self,
+            raw_word: u64,
+            raw_meta: u64,
+            snap: EffectiveAppearanceSnapshot,
+            has_real_backdrop: bool,
+        ) -> bool {
+            if !self
+                .appearance
+                .apply_snapshot(raw_word, raw_meta, snap, has_real_backdrop)
+            {
+                return false;
+            }
+            let preset = ConsoleThemePreset::from_u16(u16::from(snap.theme_preset_id))
+                .unwrap_or(ConsoleThemePreset::SlateDark);
+            let mut next_pal = client_palette_by_preset(preset);
+            let spec: SurfaceAppearanceSpec = snap.spec;
+            if spec.padding_lr_px >= 6 {
+                next_pal.pad_x_px = u16::from(spec.padding_lr_px);
+            }
+            if spec.padding_tb_px >= 4 {
+                next_pal.pad_y_px = u16::from(spec.padding_tb_px);
+            }
+            next_pal.cursor_bar_width_px = self.appearance.cursor_bar_width_px();
+            self.theme = next_pal;
+            self.active_byte_format =
+                ConsoleAppearanceState::byte_format_style(spec.unit_format_kind());
+
+            match self.appearance.scrollbar_mode {
+                ScrollbarMode::Hidden => self.scrollbar_vis = ScrollbarVisibility::Hidden,
+                ScrollbarMode::Visible if self.scrollback_len() > 0 => {
+                    self.scrollbar_vis = ScrollbarVisibility::PinnedHistory;
+                }
+                _ => {}
+            }
+            self.needs_backdrop_flush = true;
+            self.grid.mark_all_dirty();
+            true
+        }
+    }
+}
+
+// ── Consolidated Submodule: `error_card` ─────────────────────────────────────
+/// Structured zero-heap error recovery card driven directly by [`KernelErrorCode`] and the live
+/// Ring 1-projected [`CatalogProjectionView`] (`0` hardcoded verb tables, `0` heap).
+pub mod error_card {
+    use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
+    use os_abi::catalog_view::CatalogProjectionView;
+    use os_abi::color_abi::{
+        PAL_BG, PAL_FG, PAL_TOK_COMMAND, PAL_TOK_ERROR, PAL_TOK_MUTED, PAL_TOK_PARAM,
+    };
+    use os_abi::constants::SVC_TIER_T0_READ_ONLY;
+    use os_abi::error::KernelErrorCode;
+    use os_abi::utf8::{copy_bytes_at, str_from_fixed};
+
+    use crate::render::help_grouped::entry_domain_prefix;
+    use crate::render::terminal_grid::TerminalGridSoA;
+
+    /// Stack-allocated structured error recovery card (`<= 3` live suggested T0 diagnostic verbs).
+    #[derive(Debug, Clone, Copy)]
+    pub struct ErrorRecoveryCard {
+        pub code: KernelErrorCode,
+        pub verb: [u8; 40],
+        pub verb_len: u8,
+        pub suggested: [[u8; 40]; 3],
+        pub suggested_lens: [u8; 3],
+        pub suggested_count: u8,
+    }
+
+    impl ErrorRecoveryCard {
+        #[must_use]
+        pub fn verb_str(&self) -> &str {
+            str_from_fixed(&self.verb, usize::from(self.verb_len))
+        }
+
+        #[must_use]
+        pub fn suggested_verb(&self, idx: usize) -> Option<&str> {
+            if idx < usize::from(self.suggested_count) {
+                Some(str_from_fixed(
+                    &self.suggested[idx],
+                    usize::from(self.suggested_lens[idx]),
+                ))
+            } else {
+                None
+            }
+        }
+
+        /// Actionable recovery guidance keyed strictly on real [`KernelErrorCode`] variants.
+        #[must_use]
+        pub const fn recovery_hint_for(code: KernelErrorCode) -> &'static str {
+            match code {
+                KernelErrorCode::InvalidField | KernelErrorCode::UnknownFlag => "Check flags (F1)",
+                KernelErrorCode::ApprovalRequired | KernelErrorCode::ApprovalExpired => {
+                    "Confirm T2 approval"
+                }
+                KernelErrorCode::TierDenied
+                | KernelErrorCode::PermissionDenied
+                | KernelErrorCode::PrincipalDenied => "Insufficient tier/rights",
+                KernelErrorCode::StalePolicyEpoch | KernelErrorCode::InvalidGeneration => {
+                    "Epoch changed; retry"
+                }
+                KernelErrorCode::BackpressureFull | KernelErrorCode::Busy => "Queue busy; Ctrl+C",
+                KernelErrorCode::ResourceNotFound | KernelErrorCode::ToolNotFound => {
+                    "Not in live catalog"
+                }
+                _ => "See diag.log --source dag",
+            }
+        }
+
+        /// Actionable recovery guidance keyed strictly on real [`KernelErrorCode`] variants.
+        #[must_use]
+        pub const fn recovery_hint(&self) -> &'static str {
+            Self::recovery_hint_for(self.code)
+        }
+    }
+
+    /// Build an [`ErrorRecoveryCard`] from a real [`KernelErrorCode`], failing verb, and live catalog.
+    /// Dynamically harvests up to 3 read-only (`T0`) verbs from the same command domain.
+    #[must_use]
+    pub fn build_error_card<const CAP: usize>(
+        code: KernelErrorCode,
+        verb: &str,
+        catalog: &CatalogProjectionView<CAP>,
+    ) -> ErrorRecoveryCard {
+        let mut card = ErrorRecoveryCard {
+            code,
+            verb: [0u8; 40],
+            verb_len: 0,
+            suggested: [[0u8; 40]; 3],
+            suggested_lens: [0u8; 3],
+            suggested_count: 0,
+        };
+        let vlen = copy_bytes_at(&mut card.verb, 0, verb.as_bytes());
+        card.verb_len = vlen as u8;
+        let dom = entry_domain_prefix(verb);
+        let total = catalog.len();
+        for i in 0..total {
+            if usize::from(card.suggested_count) >= 3 {
+                break;
+            }
+            let Some(entry) = catalog.entry(i) else {
+                break;
+            };
+            if entry.required_tier > SVC_TIER_T0_READ_ONLY {
+                continue;
+            }
+            let ename = entry.name_str();
+            if ename == verb {
+                continue;
+            }
+            if entry_domain_prefix(ename).eq_ignore_ascii_case(dom) {
+                let slot = usize::from(card.suggested_count);
+                let n = copy_bytes_at(&mut card.suggested[slot], 0, ename.as_bytes());
+                card.suggested_lens[slot] = n as u8;
+                card.suggested_count += 1;
+            }
+        }
+        card
+    }
+
+    /// Render an [`ErrorRecoveryCard`] into `grid` starting at `start_row`; returns rows written (`2..=3`).
+    pub fn render_error_card_to_grid<const COLS: usize, const ROWS: usize, const CELLS: usize>(
+        grid: &mut TerminalGridSoA<COLS, ROWS, CELLS>,
+        start_row: usize,
+        card: &ErrorRecoveryCard,
+    ) -> usize {
+        let mut hdr = [0u8; 96];
+        let mut p = copy_ascii_at(&mut hdr, 0, "[ERR #");
+        p = write_u64_dec(&mut hdr, p, card.code as u64);
+        p = copy_ascii_at(&mut hdr, p, "] ");
+        if !card.verb_str().is_empty() {
+            p = copy_ascii_at(&mut hdr, p, card.verb_str());
+            p = copy_ascii_at(&mut hdr, p, ": ");
+        }
+        p = copy_ascii_at(&mut hdr, p, card.recovery_hint());
+        let c0 = grid.write_str_at(start_row, 0, str_from_fixed(&hdr, p), PAL_TOK_ERROR, PAL_BG);
+        grid.clear_row_tail(start_row, c0, PAL_BG);
+        if card.suggested_count == 0 || start_row + 1 >= grid.scroll_rows() {
+            return 1;
+        }
+        let r1 = start_row + 1;
+        let mut col = grid.write_str_at(r1, 2, "Inspect: ", PAL_TOK_MUTED, PAL_BG);
+        for idx in 0..usize::from(card.suggested_count) {
+            if let Some(sv) = card.suggested_verb(idx) {
+                if idx > 0 {
+                    col = grid.write_str_at(r1, col, " | ", PAL_TOK_MUTED, PAL_BG);
+                }
+                let pal = if idx == 0 {
+                    PAL_TOK_COMMAND
+                } else {
+                    PAL_TOK_PARAM
+                };
+                col = grid.write_str_at(r1, col, sv, pal, PAL_BG);
+            }
+        }
+        grid.clear_row_tail(r1, col, PAL_BG);
+        let _ = PAL_FG;
+        2
     }
 }

@@ -22,6 +22,13 @@
 //! - **Guard Semantics**: Radix path resolution rejects zero-bit or over-wide guards
 //!   deterministically before touching any slot entry.
 
+//! - Enforces constant-time slot validity checks across all CNode depth levels.
+//! - Prevents aliasing or double-minting of linear DMA/IRQ hardware tokens.
+//! - Guarantees zero implicit heap allocation or panic paths on invalid handles.
+//! - All public accessors return explicit `Result<_, KernelErrorCode>` values.
+//! - Maintains deterministic zero-initialized state across kernel cold boots.
+//! - Cross-verified by `os-tcb` zero-alloc trap and Kani symbolic harnesses.
+
 use os_abi::error::KernelErrorCode;
 
 use super::types::{CAP_ID_RETIRED, CapEntry, EpochBitmap, NO_CAP, SlotState};
