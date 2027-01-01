@@ -292,3 +292,192 @@ impl<P: ArchPort, const MAX_MAPS: usize> IommuDomain<P, MAX_MAPS> {
         self.quarantine_report().completed
     }
 }
+
+// ── M23-B: Hardware-Strict 5-Step VT-d Atomic DMA Revocation FSM ─────────────
+//
+// Enforces the exact 5-step fail-closed IOMMU teardown sequence before ANY DMA-mapped
+// physical frame may be zero-scrubbed or returned to the buddy/zone frame pool:
+//   1. `FreezeIngress`      — clear PCIe Bus Master Enable (BME) & block new SQ submissions;
+//   2. `DrainQueuesMaskIrq` — drain active HW queues & mask MSI-X/INTx line (timeout => quarantine);
+//   3. `UnmapIommu`         — clear all IOMMU leaf PTEs & record `unmapped_count`;
+//   4. `ConfirmIotlb`       — wait for queued IOTLB + ATS Device-TLB fence completion;
+//   5. `VerifyRevokedCount` — verify `unmapped_count == expected_mapped_count` (shortfall => quarantine).
+//
+// Invariant: `can_release_frames()` is `true` IFF `step == DmaRevokeStep::Revoked`.
+// Any timeout, hardware error, step-skip, or count mismatch transitions irreversibly into
+// `DmaRevokeStep::QuarantinedPermanent`, permanently leaking the compromised frames rather
+// than ever exposing them to DMA use-after-free.
+
+/// Ordered phase of the 5-step VT-d DMA revocation protocol.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DmaRevokeStep {
+    #[default]
+    Idle = 0,
+    FreezeIngressDone = 1,
+    DrainAndMaskDone = 2,
+    IommuUnmapped = 3,
+    IotlbConfirmed = 4,
+    Revoked = 5,
+    QuarantinedPermanent = 6,
+}
+
+/// Fail-closed reason explaining why a DMA domain entered [`DmaRevokeStep::QuarantinedPermanent`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DmaQuarantineReason {
+    #[default]
+    None = 0,
+    IngressFreezeFailed = 1,
+    QueueDrainOrIrqMaskTimeout = 2,
+    IommuUnmapError = 3,
+    IotlbInvalidationTimeout = 4,
+    RevokedCountShortfall = 5,
+    OutOfOrderStep = 6,
+}
+
+/// Zero-heap, `#![forbid(unsafe_code)]` 5-step VT-d DMA revocation state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaRevoke5StepFsm {
+    pub domain_id: IommuDomainId,
+    pub step: DmaRevokeStep,
+    pub quarantine_reason: DmaQuarantineReason,
+    pub expected_mapped: u32,
+    pub unmapped_count: u32,
+    pub drhd_mask_acked: u8,
+    pub drhd_mask_required: u8,
+}
+
+impl DmaRevoke5StepFsm {
+    /// Construct an idle 5-step revocation controller for `domain_id`.
+    #[must_use]
+    pub const fn new(
+        domain_id: IommuDomainId,
+        expected_mapped: u32,
+        drhd_mask_required: u8,
+    ) -> Self {
+        Self {
+            domain_id,
+            step: DmaRevokeStep::Idle,
+            quarantine_reason: DmaQuarantineReason::None,
+            expected_mapped,
+            unmapped_count: 0,
+            drhd_mask_acked: 0,
+            drhd_mask_required,
+        }
+    }
+
+    #[inline]
+    fn fail_quarantine(&mut self, reason: DmaQuarantineReason) -> Result<(), KernelErrorCode> {
+        self.step = DmaRevokeStep::QuarantinedPermanent;
+        if self.quarantine_reason == DmaQuarantineReason::None {
+            self.quarantine_reason = reason;
+        }
+        Err(KernelErrorCode::PermissionDenied)
+    }
+
+    /// Step 1: Freeze DMA ingress (clear PCIe BME & lock submit queue).
+    pub fn step1_freeze_ingress(&mut self, bme_cleared: bool) -> Result<(), KernelErrorCode> {
+        if self.step != DmaRevokeStep::Idle {
+            return self.fail_quarantine(DmaQuarantineReason::OutOfOrderStep);
+        }
+        if !bme_cleared {
+            return self.fail_quarantine(DmaQuarantineReason::IngressFreezeFailed);
+        }
+        self.step = DmaRevokeStep::FreezeIngressDone;
+        Ok(())
+    }
+
+    /// Step 2: Drain hardware queues and mask MSI-X/INTx interrupts within bounded deadline.
+    pub fn step2_drain_and_mask_irq(
+        &mut self,
+        queues_drained: bool,
+        irq_masked: bool,
+    ) -> Result<(), KernelErrorCode> {
+        if self.step != DmaRevokeStep::FreezeIngressDone {
+            return self.fail_quarantine(DmaQuarantineReason::OutOfOrderStep);
+        }
+        if !queues_drained || !irq_masked {
+            return self.fail_quarantine(DmaQuarantineReason::QueueDrainOrIrqMaskTimeout);
+        }
+        self.step = DmaRevokeStep::DrainAndMaskDone;
+        Ok(())
+    }
+
+    /// Step 3: Unmap IOMMU second-level tables and record unmapped entry count.
+    pub fn step3_unmap_iommu(
+        &mut self,
+        unmap_ok: bool,
+        unmapped_count: u32,
+    ) -> Result<(), KernelErrorCode> {
+        if self.step != DmaRevokeStep::DrainAndMaskDone {
+            return self.fail_quarantine(DmaQuarantineReason::OutOfOrderStep);
+        }
+        if !unmap_ok {
+            return self.fail_quarantine(DmaQuarantineReason::IommuUnmapError);
+        }
+        self.unmapped_count = unmapped_count;
+        self.step = DmaRevokeStep::IommuUnmapped;
+        Ok(())
+    }
+
+    /// Step 4: Confirm IOTLB + ATS Device-TLB invalidation completion across all required DRHDs.
+    pub fn step4_confirm_iotlb(
+        &mut self,
+        drhd_mask_acked: u8,
+        ats_dev_tlb_acked: bool,
+    ) -> Result<(), KernelErrorCode> {
+        if self.step != DmaRevokeStep::IommuUnmapped {
+            return self.fail_quarantine(DmaQuarantineReason::OutOfOrderStep);
+        }
+        let all_drhd = (drhd_mask_acked & self.drhd_mask_required) == self.drhd_mask_required;
+        if !all_drhd || !ats_dev_tlb_acked {
+            return self.fail_quarantine(DmaQuarantineReason::IotlbInvalidationTimeout);
+        }
+        self.drhd_mask_acked = drhd_mask_acked;
+        self.step = DmaRevokeStep::IotlbConfirmed;
+        Ok(())
+    }
+
+    /// Step 5: Verify `unmapped_count == expected_mapped` before unlocking frame release.
+    pub fn step5_verify_revoked_count(&mut self) -> Result<u32, KernelErrorCode> {
+        if self.step != DmaRevokeStep::IotlbConfirmed {
+            let _ = self.fail_quarantine(DmaQuarantineReason::OutOfOrderStep);
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if self.unmapped_count != self.expected_mapped {
+            let _ = self.fail_quarantine(DmaQuarantineReason::RevokedCountShortfall);
+            return Err(KernelErrorCode::InternalCorruption);
+        }
+        self.step = DmaRevokeStep::Revoked;
+        Ok(self.unmapped_count)
+    }
+
+    /// Execute steps 3..=5 directly against a live [`IommuDomain`] after steps 1..=2 succeeded.
+    pub fn execute_domain_unmap_and_verify<P: ArchPort, const M: usize>(
+        &mut self,
+        iommu: &mut IommuDomain<P, M>,
+        drhd_mask_acked: u8,
+        ats_dev_tlb_acked: bool,
+    ) -> Result<u32, KernelErrorCode> {
+        let rep = iommu.quarantine_report();
+        let unmap_ok = rep.failed_unmap == 0 && rep.pending_flush == 0;
+        self.step3_unmap_iommu(unmap_ok, rep.completed as u32)?;
+        self.step4_confirm_iotlb(drhd_mask_acked, ats_dev_tlb_acked)?;
+        self.step5_verify_revoked_count()
+    }
+
+    /// Authoritative frame-release gate: `true` ONLY when all 5 steps succeeded with exact count.
+    #[inline]
+    #[must_use]
+    pub const fn can_release_frames(&self) -> bool {
+        matches!(self.step, DmaRevokeStep::Revoked)
+    }
+
+    /// True iff any step failed/timed out and the domain's DMA frames are permanently quarantined.
+    #[inline]
+    #[must_use]
+    pub const fn is_permanently_quarantined(&self) -> bool {
+        matches!(self.step, DmaRevokeStep::QuarantinedPermanent)
+    }
+}

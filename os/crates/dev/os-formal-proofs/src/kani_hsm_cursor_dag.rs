@@ -316,3 +316,76 @@ pub fn proof_daemon_intake_gate_strict_monotonic_single_writer() {
     assert!(gate.require_query(active).is_ok());
     assert!(gate.require_active(call_g, false).is_err());
 }
+
+#[kani::proof]
+#[kani::unwind(8)]
+pub fn proof_dma_revoke_5step_quarantine_on_timeout() {
+    use os_abi::arch_port::IommuDomainId;
+    use os_tcb::objects::{DmaRevoke5StepFsm, DmaRevokeStep};
+
+    let expected: u32 = kani::any();
+    let unmapped: u32 = kani::any();
+    let drhd_req: u8 = kani::any();
+    let drhd_ack: u8 = kani::any();
+    let bme_ok: bool = kani::any();
+    let drain_ok: bool = kani::any();
+    let irq_ok: bool = kani::any();
+    let unmap_ok: bool = kani::any();
+    let ats_ok: bool = kani::any();
+
+    let mut fsm = DmaRevoke5StepFsm::new(IommuDomainId(1), expected, drhd_req);
+    assert!(!fsm.can_release_frames());
+
+    let s1 = fsm.step1_freeze_ingress(bme_ok).is_ok();
+    let s2 = s1 && fsm.step2_drain_and_mask_irq(drain_ok, irq_ok).is_ok();
+    let s3 = s2 && fsm.step3_unmap_iommu(unmap_ok, unmapped).is_ok();
+    let s4 = s3 && fsm.step4_confirm_iotlb(drhd_ack, ats_ok).is_ok();
+    let s5 = s4 && fsm.step5_verify_revoked_count().is_ok();
+
+    let all_drhd = (drhd_ack & drhd_req) == drhd_req;
+    let should_release =
+        bme_ok && drain_ok && irq_ok && unmap_ok && all_drhd && ats_ok && unmapped == expected;
+    assert_eq!(s5, should_release);
+    assert_eq!(fsm.can_release_frames(), should_release);
+    if !should_release {
+        assert!(fsm.is_permanently_quarantined());
+        assert_eq!(fsm.step, DmaRevokeStep::QuarantinedPermanent);
+        assert!(fsm.step5_verify_revoked_count().is_err());
+        assert!(!fsm.can_release_frames());
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+pub fn proof_pcid_generation_no_stale_tlb() {
+    use os_arch_x86_64::mm::pcid::{CR3_PCID_NO_FLUSH, MAX_PCID, PcidPool, PerCpuPcidCache};
+
+    let mut pool = PcidPool::new();
+    let (p1, wrap1) = pool.allocate().unwrap_or((0, false));
+    assert!(p1 >= 1 && p1 <= MAX_PCID && !wrap1);
+
+    let mut cache = PerCpuPcidCache::<4>::new();
+    let vs1: u64 = kani::any();
+    let vs2: u64 = kani::any();
+    kani::assume(vs1 != 0 && vs2 != 0 && vs1 != vs2);
+    let pml4_1 = 0x20_0000u64;
+    let pml4_2 = 0x40_0000u64;
+
+    let plan1 = cache.plan_switch(vs1, pml4_1).unwrap();
+    assert!(!plan1.cache_hit && plan1.flush_pcid_tlb);
+    assert!(plan1.pcid >= 1 && plan1.pcid <= 4);
+    assert_eq!(plan1.cr3_value & CR3_PCID_NO_FLUSH, 0);
+
+    let plan1_hit = cache.plan_switch(vs1, pml4_1).unwrap();
+    assert!(plan1_hit.cache_hit && !plan1_hit.flush_pcid_tlb);
+    assert_eq!(plan1_hit.pcid, plan1.pcid);
+    assert_ne!(plan1_hit.cr3_value & CR3_PCID_NO_FLUSH, 0);
+
+    let plan2 = cache.plan_switch(vs2, pml4_2).unwrap();
+    assert_ne!(plan2.pcid, plan1.pcid);
+
+    assert_eq!(cache.invalidate_vspace(vs1), Some(plan1.pcid));
+    let plan1_after = cache.plan_switch(vs1, pml4_1).unwrap();
+    assert!(!plan1_after.cache_hit && plan1_after.flush_pcid_tlb);
+    assert_eq!(plan1_after.cr3_value & CR3_PCID_NO_FLUSH, 0);
+}

@@ -10,6 +10,12 @@ use os_abi::error::KernelErrorCode;
 
 pub const PAGE_SHIFT: u8 = ABI_PAGE_SHIFT_4K;
 pub const PAGE_BYTES: u64 = ABI_PAGE_BYTES_U64;
+/// 2 MiB x86_64 huge-page shift (`2^21 = 2,097,152` bytes).
+pub const PAGE_SHIFT_2M: u8 = 21;
+/// 2 MiB x86_64 huge-page size in bytes (mapped directly at PDE level with `PTE_HUGE`).
+pub const PAGE_BYTES_2M: u64 = 1u64 << PAGE_SHIFT_2M;
+/// Physical frame mask for 2 MiB-aligned PDE huge-page base addresses (bits 21..51).
+pub const PTE_ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
@@ -279,6 +285,142 @@ pub fn map_page_4k_dyn(
     Ok(())
 }
 
+/// Compute a 2 MiB PDE huge-page leaf entry enforcing 2 MiB physical alignment, W^X,
+/// non-exec device/WC policy, and explicit `PTE_HUGE` (bit 7).
+pub const fn leaf_pde_2m(perms: PagePerms, frame: FrameId) -> Result<u64, KernelErrorCode> {
+    if frame.0 == 0 || (frame.0 & (PAGE_BYTES_2M - 1)) != 0 || (frame.0 & !PTE_ADDR_MASK_2M) != 0 {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    let pte = match leaf_pte(perms, frame) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    Ok((pte & !PTE_ADDR_MASK) | (frame.0 & PTE_ADDR_MASK_2M) | PTE_HUGE)
+}
+
+/// Map a 2 MiB huge page at PDE level (`PML4 -> PDPT -> PD`, skipping leaf PT allocation)
+/// for aligned HHDM, scanout, or read-only shared asset regions.
+///
+/// Enforces 2 MiB VA/PA alignment, W^X, CPL3 vs CPL0 `PTE_USER` isolation, and rejects
+/// overwriting any already-present PDE (whether 4 KiB PT pointer or existing 2 MiB leaf).
+#[cold]
+pub fn map_page_2m_dyn(
+    hhdm_offset: u64,
+    pml4_phys: u64,
+    vaddr: u64,
+    frame: FrameId,
+    perms: PagePerms,
+    allow_user_mmio: bool,
+    alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
+) -> Result<(), KernelErrorCode> {
+    validate_paging_config(hhdm_offset, pml4_phys)?;
+    let _ = phys_to_hhdm(hhdm_offset, pml4_phys)?;
+    if vaddr == 0 || (vaddr & (PAGE_BYTES_2M - 1)) != 0 || !is_canonical_range(vaddr, PAGE_BYTES_2M)
+    {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    let mut leaf = leaf_pde_2m(perms, frame)?;
+    if is_user_canonical_vaddr(vaddr)
+        && ((perms.bits() & KERN_PAGE_PERM_DEVICE) == 0 || allow_user_mmio)
+    {
+        leaf |= PTE_USER;
+    }
+    let user_mid = (leaf & PTE_USER) != 0;
+    let pml4_i = ((vaddr >> 39) & 0x1FF) as usize;
+    let pdpt_phys = ensure_table_alloc_dyn(
+        hhdm_offset,
+        pml4_phys & PTE_ADDR_MASK,
+        pml4_i,
+        user_mid,
+        alloc_frame,
+    )?;
+    let pdpt_i = ((vaddr >> 30) & 0x1FF) as usize;
+    let pd_phys = ensure_table_alloc_dyn(hhdm_offset, pdpt_phys, pdpt_i, user_mid, alloc_frame)?;
+    let pd_i = ((vaddr >> 21) & 0x1FF) as usize;
+    if (read_pte(hhdm_offset, pd_phys, pd_i) & PTE_PRESENT) != 0 {
+        return Err(KernelErrorCode::InvalidRequest);
+    }
+    write_pte(hhdm_offset, pd_phys, pd_i, leaf);
+    invalidate_page(vaddr);
+    Ok(())
+}
+
+/// Unmap a single present 2 MiB PDE huge page and invalidate its TLB entry (`invlpg`).
+/// Fails closed with `InvalidRequest` if the PDE points to a 4 KiB page table instead of a huge page.
+#[cold]
+pub fn unmap_page_2m(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<(), KernelErrorCode> {
+    validate_paging_config(hhdm_offset, pml4_phys)?;
+    if vaddr == 0 || (vaddr & (PAGE_BYTES_2M - 1)) != 0 || !is_canonical_range(vaddr, PAGE_BYTES_2M)
+    {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    let pml4_e = read_pte(
+        hhdm_offset,
+        pml4_phys & PTE_ADDR_MASK,
+        ((vaddr >> 39) & 0x1FF) as usize,
+    );
+    if (pml4_e & PTE_PRESENT) == 0 {
+        return Err(KernelErrorCode::ResourceNotFound);
+    }
+    let pdpt_e = read_pte(
+        hhdm_offset,
+        pml4_e & PTE_ADDR_MASK,
+        ((vaddr >> 30) & 0x1FF) as usize,
+    );
+    if (pdpt_e & PTE_PRESENT) == 0 || (pdpt_e & PTE_HUGE) != 0 {
+        return Err(KernelErrorCode::ResourceNotFound);
+    }
+    let pd_phys = pdpt_e & PTE_ADDR_MASK;
+    let pd_i = ((vaddr >> 21) & 0x1FF) as usize;
+    let pd_e = read_pte(hhdm_offset, pd_phys, pd_i);
+    if (pd_e & PTE_PRESENT) == 0 {
+        return Err(KernelErrorCode::ResourceNotFound);
+    }
+    if (pd_e & PTE_HUGE) == 0 {
+        return Err(KernelErrorCode::InvalidRequest);
+    }
+    write_pte(hhdm_offset, pd_phys, pd_i, 0);
+    invalidate_page(vaddr);
+    Ok(())
+}
+
+/// Read the leaf PDE entry for a 2 MiB-aligned virtual address (`0` if unmapped or 4 KiB PT).
+#[cold]
+pub fn lookup_huge_pde_2m_hhdm(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> u64 {
+    if validate_paging_config(hhdm_offset, pml4_phys).is_err()
+        || (vaddr & (PAGE_BYTES_2M - 1)) != 0
+        || !is_canonical_vaddr(vaddr)
+    {
+        return 0;
+    }
+    let pml4_e = read_pte(
+        hhdm_offset,
+        pml4_phys & PTE_ADDR_MASK,
+        ((vaddr >> 39) & 0x1FF) as usize,
+    );
+    if (pml4_e & PTE_PRESENT) == 0 {
+        return 0;
+    }
+    let pdpt_e = read_pte(
+        hhdm_offset,
+        pml4_e & PTE_ADDR_MASK,
+        ((vaddr >> 30) & 0x1FF) as usize,
+    );
+    if (pdpt_e & PTE_PRESENT) == 0 || (pdpt_e & PTE_HUGE) != 0 {
+        return 0;
+    }
+    let pd_e = read_pte(
+        hhdm_offset,
+        pdpt_e & PTE_ADDR_MASK,
+        ((vaddr >> 21) & 0x1FF) as usize,
+    );
+    if (pd_e & (PTE_PRESENT | PTE_HUGE)) == (PTE_PRESENT | PTE_HUGE) {
+        pd_e
+    } else {
+        0
+    }
+}
+
 /// Map one 4 KiB page allocating missing intermediate tables via `alloc_frame` (W^X + UC MMIO).
 #[inline]
 pub fn map_page_4k_alloc<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
@@ -454,5 +596,10 @@ pub fn zero_frame_ok(hhdm_offset: u64, frame: FrameId) -> bool {
     true
 }
 
-const _: () =
-    assert!(PAGE_SHIFT == 12 && PAGE_BYTES == 4096 && PTE_ADDR_MASK == 0x000F_FFFF_FFFF_F000);
+const _: () = assert!(
+    PAGE_SHIFT == 12
+        && PAGE_BYTES == 4096
+        && PAGE_SHIFT_2M == 21
+        && PAGE_BYTES_2M == 2 * 1024 * 1024
+        && PTE_ADDR_MASK == 0x000F_FFFF_FFFF_F000
+);

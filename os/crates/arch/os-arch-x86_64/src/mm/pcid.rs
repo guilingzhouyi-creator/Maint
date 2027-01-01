@@ -43,6 +43,12 @@ impl Default for PcidPool {
 }
 
 impl PcidPool {
+    /// All-zero `.bss` sentinel (`0 B` ELF `.data`); first `allocate()` initializes `(1, 1)`.
+    pub const ZERO: Self = Self {
+        next_pcid: 0,
+        generation: 0,
+    };
+
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -53,11 +59,19 @@ impl PcidPool {
 
     #[must_use]
     pub const fn generation(&self) -> u64 {
-        self.generation
+        if self.generation == 0 {
+            1
+        } else {
+            self.generation
+        }
     }
 
     /// Allocate the next PCID (`(pcid, needs_global_tlb_flush)`).
     pub fn allocate(&mut self) -> Result<(u16, bool), KernelErrorCode> {
+        if self.next_pcid == 0 {
+            self.next_pcid = 1;
+            self.generation = 1;
+        }
         if self.next_pcid > MAX_PCID {
             self.generation = self
                 .generation

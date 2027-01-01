@@ -20,7 +20,9 @@ use os_abi::constants::{
 use os_abi::operation_abi::ProcessRealm;
 use os_arch_x86_64::context::{XSaveArea832, restore_user_fpu_state, save_user_fpu_state};
 use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
-use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
+use os_arch_x86_64::mm::pcid::{
+    INVPCID_TYPE_ALL_CTX_EXCL_GLOBAL, INVPCID_TYPE_SINGLE_CTX, PcidPool, invpcid_hw,
+};
 use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame, signal_cpl3_selftest_complete};
 use os_tcb::sched::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
@@ -42,6 +44,7 @@ pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub logged_watchdog_ok: bool,
     pub logged_timer_preempt_ok: bool,
     pub exit_reconcile_spins: u8,
+    pub pcid_pool: PcidPool,
     pub xcr0_user_mask: u64,
     pub kernel_pml4_phys: u64,
     pub input_poll_tick: u64,
@@ -91,7 +94,31 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             logged_watchdog_ok: false,
             logged_timer_preempt_ok: false,
             exit_reconcile_spins: 0,
+            pcid_pool: PcidPool::ZERO,
         }
+    }
+
+    /// Allocate a fresh monotonic 12-bit hardware PCID (`1..=4095`) for a newly installed or
+    /// recycled user address space, triggering a global non-global TLB flush on 12-bit wraparound.
+    #[cold]
+    #[inline(never)]
+    pub fn assign_fresh_pcid(&mut self, slot_idx: usize) -> u16 {
+        if !self.pcid_enabled || slot_idx >= N {
+            return (slot_idx as u16) + 1;
+        }
+        let (pcid, wrapped) = self
+            .pcid_pool
+            .allocate()
+            .unwrap_or(((slot_idx as u16) + 1, true));
+        if wrapped {
+            self.ctrl.flush_slot_mask = u64::MAX;
+            if self.invpcid_enabled {
+                // SAFETY: CPL0 global non-global PCID epoch flush on 12-bit PCID pool wraparound.
+                let _ = unsafe { invpcid_hw(INVPCID_TYPE_ALL_CTX_EXCL_GLOBAL, 0, 0) };
+            }
+        }
+        self.ctrl.hot[slot_idx].asid = pcid;
+        pcid
     }
 
     #[cold]

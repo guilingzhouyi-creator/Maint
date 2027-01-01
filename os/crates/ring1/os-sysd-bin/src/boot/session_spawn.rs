@@ -25,6 +25,11 @@ impl SysdRuntimeState {
         windowed: bool,
         preferred_slot: u16,
     ) -> u64 {
+        // Tier 3 critical memory pressure (< 16 MiB): reject non-essential windowed spawns while
+        // keeping SYSD, active console, and rescue/pinned pages protected.
+        if self.mem_pressure_tier >= 3 && windowed {
+            return 0;
+        }
         let is_desktop = image_id == BOOT_IMAGE_ID_DESKTOP;
         let preferred_slot = if preferred_slot != 0 {
             preferred_slot

@@ -35,7 +35,7 @@ pub use display_input::{DisplaySurfaceTable, InputFocusRouter};
 pub use driver_port::{DriverAuthorityTable, DriverQuarantineReport, IrqForwardOutcome};
 pub use firmware_inventory::FirmwareInventoryTable;
 pub use fixed_buf::FixedBufTable;
-pub use iommu::IommuDomain;
+pub use iommu::{DmaQuarantineReason, DmaRevoke5StepFsm, DmaRevokeStep, IommuDomain};
 pub use irq::IrqCapability;
 pub use passthrough::DriverPassthroughTable;
 pub use shm::ShmRingBinding;

@@ -151,6 +151,7 @@ impl SysdRuntimeState {
         cursor_r0_status: 0,
         cursor_r0_idle_hides: 0,
         cursor_r0_quiesced_drops: 0,
+        mem_pressure_tier: 0,
     };
 
     /// Record a Ring 1 causal DAG node and mark the vault dirty for async flush.

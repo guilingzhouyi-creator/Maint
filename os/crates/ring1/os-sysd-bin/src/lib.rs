@@ -185,6 +185,8 @@ pub struct SysdRuntimeState {
     pub cursor_r0_status: u32,
     pub cursor_r0_idle_hides: u32,
     pub cursor_r0_quiesced_drops: u32,
+    /// Active 3-tier memory pressure shedding level (`0=Normal`, `1=<64MiB`, `2=<32MiB`, `3=<16MiB`).
+    pub mem_pressure_tier: u8,
 }
 
 impl Default for SysdRuntimeState {
@@ -366,6 +368,7 @@ impl SysdRuntimeState {
             cursor_r0_status: 0,
             cursor_r0_idle_hides: 0,
             cursor_r0_quiesced_drops: 0,
+            mem_pressure_tier: 0,
         }
     }
 }
