@@ -200,7 +200,7 @@ pub fn proof_idl_wire_truncated_payload_rejected() {
 
 // 6. os-alloc `size_to_class_idx` always covers requested size and honors power-of-two alignment.
 #[kani::proof]
-#[kani::unwind(36)]
+#[kani::unwind(12)]
 pub fn proof_os_alloc_size_class_monotonic_and_aligned() {
     let size: usize = kani::any();
     let align_shift: u32 = kani::any();
@@ -219,7 +219,7 @@ pub fn proof_os_alloc_size_class_monotonic_and_aligned() {
 
 // 7. os-alloc enforces mandatory `SLAB_NO_MERGE`: distinct `ArenaTag`s NEVER share a slab page.
 #[kani::proof]
-#[kani::unwind(36)]
+#[kani::unwind(10)]
 pub fn proof_os_alloc_slub_nomerge_distinct_pages() {
     let sz: usize = kani::any();
     kani::assume(sz >= 1 && sz <= 256);

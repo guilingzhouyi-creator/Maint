@@ -436,7 +436,20 @@ fn run_mode_16b(cfg: &ModeRunConfig) -> Result<(u64, std::path::PathBuf, String)
         );
     }
     sess.send_ser("exit\n", 1200)?;
-    let (bundle, dir) = sess.t2_halt_and_audit("meta_l-x", 12)?;
+    // Wait deterministically for the 2560x1600 Desktop to finish repainting after Terminal exit
+    // before sending Tier 7 T2 Halt keys (avoids TCG software-render race on 4.1M-pixel GOP FB).
+    for _ in 0..10 {
+        let p_back = sess.screendump("m16b_back")?;
+        let residual = (0..p_desk.rgb.len())
+            .step_by(96)
+            .filter(|&i| p_desk.rgb[i..i + 3] != p_back.rgb[i..i + 3])
+            .count() as u64;
+        if residual < 1_000 {
+            break;
+        }
+        sess.com1.drain(Duration::from_millis(450));
+    }
+    let (bundle, dir) = sess.t2_halt_and_audit("meta_l-x", 15)?;
     assert_no_trap_and_gos1_clean(&bundle, "Mode 16B", &dir)?;
     Ok((
         bundle.audit.total_frames,

@@ -566,3 +566,44 @@ fn invalid_dead_rtc_falls_back_to_unseeded_and_accepts_initial_sntp_ipv4_udp_cal
     }
     assert_eq!(tx.tx_frames_emitted, 2);
 }
+
+#[test]
+fn sntp_nonce_is_non_zero_diversified_by_entropy_and_distinct_at_zero_tsc() {
+    let clock = AuthoritativeClockState::new_zeroed();
+    clock.init_from_boot(0, 2_000_000, 0, false);
+    let Some(snap) = clock.read_consistent() else {
+        assert!(clock.read_consistent().is_some());
+        return;
+    };
+    let mut auth_a = TimeAuthorityState::ZERO;
+    let _ = auth_a.init_from_boot(&snap, TimezoneConfig::UTC_DEFAULT);
+    let mut auth_b = TimeAuthorityState::ZERO;
+    let _ = auth_b.init_from_boot(&snap, TimezoneConfig::UTC_DEFAULT);
+    auth_b.seed_nonce_entropy(0xCAFE_BABE_1234_5678);
+
+    let mut tx_a = MockTimeTransport::new(true);
+    let mut tx_b = MockTimeTransport::new(true);
+    let out_a1 = auth_a.step_network_sync(&mut tx_a, &snap, 0);
+    let TimeSyncStepOutcome::RequestSent { nonce: na1, .. } = out_a1 else {
+        assert!(matches!(out_a1, TimeSyncStepOutcome::RequestSent { .. }));
+        return;
+    };
+    let out_b1 = auth_b.step_network_sync(&mut tx_b, &snap, 0);
+    let TimeSyncStepOutcome::RequestSent { nonce: nb1, .. } = out_b1 else {
+        assert!(matches!(out_b1, TimeSyncStepOutcome::RequestSent { .. }));
+        return;
+    };
+    assert_ne!(na1, 0);
+    assert_ne!(nb1, 0);
+    assert_ne!(na1, nb1);
+
+    // Trigger a second attempt on auth_a at same TSC -> nonce must advance cleanly.
+    assert!(auth_a.request_single_shot_calibration(0, false));
+    let out_a2 = auth_a.step_network_sync(&mut tx_a, &snap, 0);
+    let TimeSyncStepOutcome::RequestSent { nonce: na2, .. } = out_a2 else {
+        assert!(matches!(out_a2, TimeSyncStepOutcome::RequestSent { .. }));
+        return;
+    };
+    assert_ne!(na2, 0);
+    assert_ne!(na2, na1);
+}

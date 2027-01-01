@@ -47,7 +47,7 @@ pub struct OfflineReclaimReport {
 }
 
 const HOT_HINT_EMPTY: u8 = u8::MAX;
-const HOT_HINT_SLOTS: usize = NUM_SIZE_CLASSES * 4;
+const HOT_HINT_SLOTS: usize = NUM_SIZE_CLASSES * 8;
 
 /// Zero-unsafe sharded slab engine verifiable by Kani & Miri Tree Borrows.
 ///
@@ -97,7 +97,7 @@ impl<const PAGES: usize, const SLOTS: usize> ShardedSlabCore<PAGES, SLOTS> {
 
     #[inline(always)]
     const fn hint_idx(class_idx: u8, arena_tag: ArenaTag) -> usize {
-        ((class_idx as usize) << 2) | ((arena_tag.0 as usize) & 3)
+        ((class_idx as usize) << 3) | ((arena_tag.0 as usize) & 7)
     }
 
     #[must_use]
@@ -126,18 +126,9 @@ impl<const PAGES: usize, const SLOTS: usize> ShardedSlabCore<PAGES, SLOTS> {
                 && p.owner_thread == thread_id
                 && p.arena_tag == arena_tag
                 && p.size_class == class_idx
+                && p.local_free_head != FREE_LIST_EMPTY
             {
-                if p.local_free_head != FREE_LIST_EMPTY {
-                    return Some(hint);
-                }
-                if p.deferred_free_head != FREE_LIST_EMPTY
-                    || p.load_remote_state().2 != FREE_LIST_EMPTY
-                {
-                    self.harvest_page_cadence(hint);
-                    if self.pages[hint].local_free_head != FREE_LIST_EMPTY {
-                        return Some(hint);
-                    }
-                }
+                return Some(hint);
             }
         }
         let mut mask = self.active_page_mask & Self::PAGE_VALID_MASK;

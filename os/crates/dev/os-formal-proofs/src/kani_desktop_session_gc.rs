@@ -383,7 +383,7 @@ fn proof_client_mailbox_seqlock_even_epoch_and_checked_read() {
 }
 
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(10)]
 fn proof_storage_list_pagination_zero_limit() {
     use os_abi::storage_fs_abi::{
         STORAGE_CURSOR_FLAG_INCLUDE_SELF, STORAGE_CURSOR_FLAG_SELF_DELIVERED, StorageDirEntry,

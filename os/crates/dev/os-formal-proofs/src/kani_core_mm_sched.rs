@@ -390,7 +390,7 @@ pub fn proof_thread_controller_and_optimizer_hfi_bounds() {
 /// 7. `KernelRuntimeTelemetry` (256 B) and `KernelFirmwareSnapshot<8>` (576 B) Seqlock
 ///    roundtrip preserves every packed scheduler/memory/driver/firmware field with zero loss.
 #[kani::proof]
-#[kani::unwind(24)]
+#[kani::unwind(34)]
 pub fn proof_runtime_telemetry_and_firmware_snapshot_seqlock() {
     let rt = os_abi::runtime_telemetry::KernelRuntimeTelemetry::new_zero();
     let timer_irqs: u64 = kani::any();

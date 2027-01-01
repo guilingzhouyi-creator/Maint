@@ -123,6 +123,7 @@ pub struct TimeAuthorityState {
     pub inflight_tx_mono_us: u64,
     pub next_retry_mono_us: u64,
     pub nonce_counter: u64,
+    pub nonce_seed: u64,
     pub calibrations_ok: u32,
     pub anomalies_rejected: u32,
     pub requests_sent: u32,
@@ -153,6 +154,7 @@ impl TimeAuthorityState {
         inflight_tx_mono_us: 0,
         next_retry_mono_us: 0,
         nonce_counter: 0,
+        nonce_seed: 0,
         calibrations_ok: 0,
         anomalies_rejected: 0,
         requests_sent: 0,
@@ -188,6 +190,12 @@ impl TimeAuthorityState {
         self.inflight_tx_tsc = 0;
         self.inflight_tx_mono_us = 0;
         self.next_retry_mono_us = 0;
+        let boot_mix = snap
+            .boot_tsc
+            .wrapping_add(snap.utc_anchor_secs.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ (u64::from(snap.tsc_khz) << 32)
+            ^ u64::from(snap.cal_generation);
+        self.nonce_seed = Self::splitmix64(self.nonce_seed ^ boot_mix);
         ClockCalibrationCommit {
             utc_secs: 0,
             subsec_us: 0,
@@ -360,11 +368,36 @@ impl TimeAuthorityState {
         }
     }
 
+    /// Mix additional hardware or boot entropy (e.g. `RDRAND` / jitter) into the SNTP nonce stream.
+    pub fn seed_nonce_entropy(&mut self, entropy: u64) {
+        self.nonce_seed = Self::splitmix64(self.nonce_seed ^ entropy);
+    }
+
+    #[inline]
+    const fn splitmix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
     fn mint_nonce(&mut self, now_tsc: u64) -> u64 {
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
-        let mixed = now_tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ self.nonce_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        if mixed == 0 { 1 } else { mixed }
+        let state = self
+            .nonce_seed
+            .wrapping_add(now_tsc)
+            .wrapping_add(self.nonce_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        self.nonce_seed = state;
+        let mixed = Self::splitmix64(state);
+        if mixed != 0 {
+            mixed
+        } else {
+            // SplitMix64 is a bijection on u64: if `splitmix64(state) == 0`, advancing
+            // `state` by a non-zero odd Weyl step guarantees a non-zero output with zero
+            // hard-coded fallback literal.
+            let next = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            self.nonce_seed = next;
+            Self::splitmix64(next)
+        }
     }
 
     fn schedule_retry_or_defer(&mut self, now_mono_us: u64) -> TimeSyncStepOutcome {

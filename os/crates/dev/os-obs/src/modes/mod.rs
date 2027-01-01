@@ -25,9 +25,10 @@ use crate::runtime::qemu_runner::{QemuLaunchSpec, RunningQemu, spawn_qemu};
 use crate::runtime::qmp_hub::QmpClient;
 use crate::runtime::serial_mux::{Com1SerialClient, RunBundleSnapshot, load_and_audit_bundle};
 
-/// Canonical GateOS CI mode sequence (`4` runs Mode 4+5, `16` runs Mode 16A+16B -> 21 test cases).
+/// Canonical GateOS CI mode sequence (`4` runs Mode 4+5, `16` runs Mode 16A+16B -> 21 test cases),
+/// ordered Longest-Processing-Time-First so `--parallel 2` avoids tail CPU contention.
 pub const ALL_CI_MODES: &[u8] = &[
-    1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+    2, 7, 16, 19, 20, 15, 17, 14, 18, 12, 13, 11, 9, 4, 21, 10, 1, 6, 8,
 ];
 
 /// Configuration shared across single-mode and full-CI runs.
@@ -428,15 +429,27 @@ impl InteractiveSession {
     }
 
     /// Execute authorized Tier 7 T2 Halt (`hotkey` -> `u` -> `a`), wait for exit 33, save COM1,
-    /// and run full COM1 + COM2 `GOS1` audit.
+    /// and run full COM1 + COM2 `GOS1` audit. Retries the chord once with wider TCG spacing if
+    /// slow software rendering delayed the initial Quick Menu / T2 modal transition.
     pub fn t2_halt_and_audit(
         mut self,
         menu_chord: &str,
         timeout_secs: u64,
     ) -> Result<(RunBundleSnapshot, PathBuf), ModeError> {
-        self.send_keys(menu_chord, 80, 450)?;
-        self.send_keys("u", 80, 600)?;
-        self.send_keys("a", 80, 600)?;
+        self.send_keys(menu_chord, 80, 500)?;
+        self.send_keys("u", 80, 650)?;
+        self.send_keys("a", 80, 650)?;
+        let first_wait = (timeout_secs / 2).clamp(3, 6);
+        let saw_halt = self
+            .com1
+            .wait_for("OS_USER_CONSOLE_HALT_REQ", Duration::from_secs(first_wait));
+        if !saw_halt && self.vm.child.try_wait().ok().flatten().is_none() {
+            // Reset any partially-open menu and retry once with wider TCG-safe spacing.
+            let _ = self.send_keys("esc", 80, 400);
+            let _ = self.send_keys(menu_chord, 90, 900);
+            let _ = self.send_keys("u", 90, 1100);
+            let _ = self.send_keys("a", 90, 1000);
+        }
         self.wait_exit_and_audit(33, timeout_secs)
     }
 
@@ -456,11 +469,34 @@ impl InteractiveSession {
         let _ = self.com1.save_to_file(&self.vm.com1_path);
         let dir = self.vm.bundle_dir.clone();
         if rc != Some(expected_rc) {
-            return Err(ModeError::msg(format!(
-                "expected QEMU exit {expected_rc}, got {rc:?}; COM1 tail: {}",
+            let (gos1_frames, gos1_tail) =
+                match load_and_audit_bundle(&self.vm.com1_path, &self.vm.com2_path) {
+                    Ok(b) => {
+                        let all_evs: Vec<_> = exec_events(&b).collect();
+                        let start = all_evs.len().saturating_sub(6);
+                        let evs: Vec<String> = all_evs[start..]
+                            .iter()
+                            .map(|e| {
+                                format!(
+                                    "#{} k={} c=0x{:X} pid={}",
+                                    e.seq, e.event_kind, e.code, e.pid
+                                )
+                            })
+                            .collect();
+                        (
+                            b.audit.total_frames,
+                            format!("; GOS1 tail: [{}]", evs.join(", ")),
+                        )
+                    }
+                    Err(_) => (0, String::new()),
+                };
+            let mut err = ModeError::msg(format!(
+                "expected QEMU exit {expected_rc}, got {rc:?}{gos1_tail}; COM1 tail: {}",
                 tail_str(&self.com1.transcript_lossy(), 800)
             ))
-            .with_bundle(dir));
+            .with_bundle(dir);
+            err.gos1_frames = gos1_frames;
+            return Err(err);
         }
         let bundle = load_and_audit_bundle(&self.vm.com1_path, &self.vm.com2_path)?;
         Ok((bundle, dir))

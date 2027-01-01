@@ -162,20 +162,22 @@ impl SlabPageMeta {
     /// Batch-steal entire remote free list and pending count in ONE atomic CAS linearization point.
     #[inline]
     pub fn harvest_remote_list(&self) -> (u16, u32) {
+        let mut cur = self.remote_state.load(Ordering::Acquire);
         let mut spins = 0u32;
         loop {
-            let cur = self.remote_state.load(Ordering::Acquire);
             let (gen_tag, count, head) = unpack_remote_state(cur);
             if head == FREE_LIST_EMPTY {
                 return (FREE_LIST_EMPTY, 0);
             }
             let empty = pack_remote_state(gen_tag.wrapping_add(1), 0, FREE_LIST_EMPTY);
-            if self
-                .remote_state
-                .compare_exchange(cur, empty, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return (head, u32::from(count));
+            match self.remote_state.compare_exchange(
+                cur,
+                empty,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return (head, u32::from(count)),
+                Err(observed) => cur = observed,
             }
             spins += 1;
             if spins > 64 {
