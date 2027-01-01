@@ -244,6 +244,7 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64, console_pml4: u64) {
                     let hdr = &mut *(pva as *mut os_abi::compositor_abi::ConsoleShmPortalHeader);
                     hdr.boot_mode_flags |=
                         os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_FONT_ATLAS_RO;
+                    *hdr = hdr.seal();
                 }
             }
         }

@@ -167,6 +167,11 @@ impl GateOsHsmCoordinator {
         self.cursor.dispatch(&CUR_HSM_TOPO, event, g)
     }
 
+    /// Initialize only Domain 5 (`PowerTopologyHsm`) from zeroed `.bss`.
+    pub fn init_power_only(&mut self) {
+        self.power.init(5, PWR_D0_ACTIVE, &PWR_BASE_RULES);
+    }
+
     /// Dispatch a Power & Topology transition event (leaf-first suspend, IOMMU+clock reverify wake).
     pub fn dispatch_power(
         &mut self,

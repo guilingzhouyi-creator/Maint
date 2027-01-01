@@ -528,19 +528,41 @@ fn dispatch_hsm_slices(
         hdr.rejected_edges = hdr.rejected_edges.saturating_add(1);
         return Err(KernelErrorCode::InvalidRequest);
     }
+    let mut chain = [HSM_ROOT; HSM_MAX_DEPTH];
+    let mut chain_len = 0usize;
+    let mut ancestor = from;
+    while usize::from(ancestor) < n && chain_len < HSM_MAX_DEPTH {
+        chain[chain_len] = ancestor;
+        chain_len += 1;
+        let p = nodes[usize::from(ancestor)].parent;
+        if p == HSM_ROOT {
+            break;
+        }
+        ancestor = p;
+    }
+
     let mut best_idx: Option<usize> = None;
     let mut best_hop = u8::MAX;
     let mut best_prio = 0u8;
     let mut guard_denied = false;
 
-    let mut ancestor = from;
-    let mut hop = 0u8;
     let limit = usize::from(hdr.rule_count).min(rules.len());
-    while usize::from(ancestor) < n && usize::from(hop) < HSM_MAX_DEPTH {
-        let mut i = 0usize;
-        while i < limit {
-            let r = rules[i];
-            if r.is_active() && r.from == ancestor && r.event == event {
+    let mut i = 0usize;
+    while i < limit {
+        let r = rules[i];
+        if r.is_active() && r.event == event {
+            let hop = if chain_len > 0 && r.from == chain[0] {
+                0u8
+            } else if chain_len > 1 && r.from == chain[1] {
+                1u8
+            } else if chain_len > 2 && r.from == chain[2] {
+                2u8
+            } else if chain_len > 3 && r.from == chain[3] {
+                3u8
+            } else {
+                u8::MAX
+            };
+            if hop != u8::MAX {
                 let g_ok = (guards & r.guard_req) == r.guard_req && (guards & r.guard_forbid) == 0;
                 if g_ok {
                     if hop < best_hop || (hop == best_hop && r.priority() > best_prio) {
@@ -552,17 +574,8 @@ fn dispatch_hsm_slices(
                     guard_denied = true;
                 }
             }
-            i += 1;
         }
-        if best_idx.is_some() {
-            break;
-        }
-        let p = nodes[usize::from(ancestor)].parent;
-        if p == HSM_ROOT {
-            break;
-        }
-        ancestor = p;
-        hop += 1;
+        i += 1;
     }
 
     let Some(idx) = best_idx else {

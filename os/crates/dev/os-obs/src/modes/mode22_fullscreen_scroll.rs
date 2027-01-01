@@ -22,6 +22,7 @@ pub fn run_mode_22(cfg: &ModeRunConfig) -> ModeResult {
     let mut spec = QemuLaunchSpec::default_for(cfg.os_root.clone(), "mode22", false);
     spec.bootmode_cfg = Some("INTERACTIVE DEV\n".to_owned());
     spec.include_daemons = true;
+    spec.boot_strict_ide = true;
     spec.com1_interactive = true;
     spec.display = DisplayBackend::VirtioVga {
         width: 1280,

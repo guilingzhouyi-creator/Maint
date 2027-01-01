@@ -18,7 +18,7 @@ use os_svc_procmgr::{
 };
 
 #[kani::proof]
-#[kani::unwind(22)]
+#[kani::unwind(31)]
 pub fn proof_hsm_gui_pointer_gate_and_illegal_edges_closed() {
     let mut c = GateOsHsmCoordinator::ZERO;
     let hw_present: bool = kani::any();
@@ -185,63 +185,74 @@ pub fn proof_upcall_ring_offsets_and_cursor_dims_in_bounds() {
 }
 
 #[kani::proof]
-#[kani::unwind(34)]
+#[kani::unwind(31)]
 pub fn proof_hsm_all_states_reach_halt_and_wd_banner_live() {
     use os_svc_procmgr::{
-        PWR_D0_ACTIVE, PWR_D3_SUSPENDED, PWR_EV_BEGIN_SUSPEND, PWR_EV_LEAVES_QUIESCED,
-        PWR_EV_REVERIFY_OK, PWR_EV_WAKE_IRQ, PWR_GUARD_CLOCK_RESYNCED, PWR_GUARD_IOMMU_VERIFIED,
-        PWR_QUIESCING_LEAVES, PWR_S0IX_WAKE_REVERIFY, SESS_EV_BEGIN_WD_BANNER,
-        SESS_EV_END_WD_BANNER, SESS_EV_ENTER_RESCUE, SESS_EV_HALT, SESS_GUI_DESKTOP_IDLE,
-        SESS_HALTING, SESS_RESCUE_TEXT, SESS_TRUSTED_WD_BANNER,
+        SESS_BOOTING, SESS_EV_BEGIN_WD_BANNER, SESS_EV_END_WD_BANNER, SESS_EV_ENTER_RESCUE,
+        SESS_EV_HALT, SESS_GUI_DESKTOP_IDLE, SESS_HALTING, SESS_RESCUE_TEXT, SESS_SUPER_GUI_RING2,
+        SESS_SUPER_NON_GUI, SESS_SUPER_TRUSTED_OVERLAY, SESS_TRUSTED_WD_BANNER,
     };
 
-    // 1. Prove `SESS_TRUSTED_WD_BANNER` is live and strictly disables pointer/cursor/scroll.
     let mut c = GateOsHsmCoordinator::ZERO;
     c.init_runtime(true);
-    assert!(c.dispatch_session(SESS_EV_BOOT_DESKTOP, 0).is_ok());
-    assert!(c.dispatch_session(SESS_EV_BEGIN_WD_BANNER, 0).is_ok());
-    assert_eq!(c.session.current, SESS_TRUSTED_WD_BANNER);
-    assert!(!c.is_pointer_driver_armed());
-    assert!(!c.is_cursor_plane_visible());
-    assert!(!c.is_viewport_scroll_active());
-    assert!(
-        c.dispatch_session(SESS_EV_END_WD_BANNER, SESS_GUARD_DESKTOP_ALIVE)
-            .is_ok()
+    let leaf: u8 = kani::any();
+    kani::assume(
+        leaf >= SESS_BOOTING
+            && leaf <= SESS_TRUSTED_WD_BANNER
+            && leaf != SESS_HALTING
+            && leaf != SESS_SUPER_NON_GUI
+            && leaf != SESS_SUPER_GUI_RING2
+            && leaf != SESS_SUPER_TRUSTED_OVERLAY,
     );
-    assert_eq!(c.session.current, SESS_GUI_DESKTOP_IDLE);
-
-    // 2. For ANY active domain-1 state (non-GUI, GUI, or TrustedOverlay), both RESCUE & HALT
-    // are reachable, and once in terminal `SESS_HALTING`, further transitions fail closed.
-    let mut probe = GateOsHsmCoordinator::ZERO;
-    probe.init_runtime(true);
-    let pick: u8 = kani::any();
-    kani::assume(pick < 4);
-    match pick {
-        0 => {
-            assert!(probe.dispatch_session(SESS_EV_BOOT_CONSOLE, 0).is_ok());
-        }
-        1 => {
-            assert!(probe.dispatch_session(SESS_EV_BOOT_DESKTOP, 0).is_ok());
-        }
-        2 => {
-            assert!(probe.dispatch_session(SESS_EV_BOOT_DESKTOP, 0).is_ok());
-            assert!(probe.dispatch_session(SESS_EV_BEGIN_T2_MODAL, 0).is_ok());
-        }
-        _ => {
-            assert!(probe.dispatch_session(SESS_EV_BOOT_CONSOLE, 0).is_ok());
-            assert!(probe.dispatch_session(SESS_EV_BEGIN_WD_BANNER, 0).is_ok());
-        }
+    let op: u8 = kani::any();
+    kani::assume(op < 3);
+    if op == 0 {
+        // Every active non-terminal leaf across all 3 superstates reaches terminal `SESS_HALTING`,
+        // disarms pointer/cursor, and fails closed on subsequent transitions.
+        c.session.current = leaf;
+        assert!(c.dispatch_session(SESS_EV_HALT, 0).is_ok());
+        assert_eq!(c.session.current, SESS_HALTING);
+        assert!(!c.is_pointer_driver_armed());
+        assert!(!c.is_cursor_plane_visible());
+        assert!(c.dispatch_session(SESS_EV_ENTER_DESKTOP, 0).is_err());
+    } else if op == 1 {
+        // Every active non-terminal leaf across all 3 superstates reaches `SESS_RESCUE_TEXT`.
+        c.session.current = leaf;
+        assert!(c.dispatch_session(SESS_EV_ENTER_RESCUE, 0).is_ok());
+        assert_eq!(c.session.current, SESS_RESCUE_TEXT);
+        assert!(!c.is_pointer_driver_armed());
+        assert!(!c.is_cursor_plane_visible());
+    } else {
+        // `SESS_TRUSTED_WD_BANNER` is live from GUI and returns cleanly via shallow history.
+        c.session.current = SESS_GUI_DESKTOP_IDLE;
+        assert!(c.dispatch_session(SESS_EV_BEGIN_WD_BANNER, 0).is_ok());
+        assert_eq!(c.session.current, SESS_TRUSTED_WD_BANNER);
+        assert!(!c.is_pointer_driver_armed());
+        assert!(!c.is_cursor_plane_visible());
+        assert!(!c.is_viewport_scroll_active());
+        assert!(
+            c.dispatch_session(SESS_EV_END_WD_BANNER, SESS_GUARD_DESKTOP_ALIVE)
+                .is_ok()
+        );
+        assert_eq!(c.session.current, SESS_GUI_DESKTOP_IDLE);
     }
-    if kani::any() {
-        assert!(probe.dispatch_session(SESS_EV_ENTER_RESCUE, 0).is_ok());
-        assert_eq!(probe.session.current, SESS_RESCUE_TEXT);
-        assert!(!probe.is_pointer_driver_armed());
-    }
-    assert!(probe.dispatch_session(SESS_EV_HALT, 0).is_ok());
-    assert_eq!(probe.session.current, SESS_HALTING);
-    assert!(probe.dispatch_session(SESS_EV_ENTER_DESKTOP, 0).is_err());
+}
 
-    // 3. Domain 5 PowerTopologyHsm enforces leaf-first suspend & IOMMU+clock reverify on wake.
+#[kani::proof]
+#[kani::unwind(10)]
+pub fn proof_power_topology_hsm_leaf_suspend_and_reverify_wake() {
+    use os_abi::hsm::DynamicHsm;
+    use os_svc_procmgr::{
+        PWR_D0_ACTIVE, PWR_D3_SUSPENDED, PWR_EV_BEGIN_SUSPEND, PWR_EV_FAULT_ISOLATE,
+        PWR_EV_FAULT_RECOVER, PWR_EV_LEAVES_QUIESCED, PWR_EV_REVERIFY_OK, PWR_EV_WAKE_IRQ,
+        PWR_FAULT_ISOLATED, PWR_GUARD_CLOCK_RESYNCED, PWR_GUARD_IOMMU_VERIFIED,
+        PWR_QUIESCING_LEAVES, PWR_S0IX_WAKE_REVERIFY,
+    };
+
+    let mut c = GateOsHsmCoordinator::ZERO;
+    c.power = DynamicHsm::ZERO;
+    c.init_power_only();
+    let guards: u8 = kani::any();
     assert_eq!(c.power_state(), PWR_D0_ACTIVE);
     assert!(c.dispatch_power(PWR_EV_BEGIN_SUSPEND, 0).is_ok());
     assert_eq!(c.power_state(), PWR_QUIESCING_LEAVES);
@@ -249,18 +260,18 @@ pub fn proof_hsm_all_states_reach_halt_and_wd_banner_live() {
     assert_eq!(c.power_state(), PWR_D3_SUSPENDED);
     assert!(c.dispatch_power(PWR_EV_WAKE_IRQ, 0).is_ok());
     assert_eq!(c.power_state(), PWR_S0IX_WAKE_REVERIFY);
-    // Partial guards MUST fail closed before returning to D0!
-    assert!(
-        c.dispatch_power(PWR_EV_REVERIFY_OK, PWR_GUARD_IOMMU_VERIFIED)
-            .is_err()
-    );
-    assert!(
-        c.dispatch_power(
-            PWR_EV_REVERIFY_OK,
-            PWR_GUARD_IOMMU_VERIFIED | PWR_GUARD_CLOCK_RESYNCED
-        )
-        .is_ok()
-    );
+    let wake_res = c.dispatch_power(PWR_EV_REVERIFY_OK, guards);
+    let req = PWR_GUARD_IOMMU_VERIFIED | PWR_GUARD_CLOCK_RESYNCED;
+    if (guards & req) == req {
+        assert!(wake_res.is_ok());
+        assert_eq!(c.power_state(), PWR_D0_ACTIVE);
+    } else {
+        assert!(wake_res.is_err());
+        assert_eq!(c.power_state(), PWR_S0IX_WAKE_REVERIFY);
+    }
+    assert!(c.dispatch_power(PWR_EV_FAULT_ISOLATE, 0).is_ok());
+    assert_eq!(c.power_state(), PWR_FAULT_ISOLATED);
+    assert!(c.dispatch_power(PWR_EV_FAULT_RECOVER, 0).is_ok());
     assert_eq!(c.power_state(), PWR_D0_ACTIVE);
 }
 
