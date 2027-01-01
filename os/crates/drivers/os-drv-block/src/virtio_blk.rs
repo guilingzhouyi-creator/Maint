@@ -436,3 +436,331 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> BlockTransportP
         Ok(())
     }
 }
+
+// ── Consolidated Submodule: `block_domain` ─────────────────────────────────────
+/// Zero-heap isolated CPL3 block driver domain enforcing IOMMU `DmaWindowTable<16>` bounds
+/// and optional Ring 0 `DriverPassthroughGrant` epoch checks (`#![no_std]`, `#![forbid(unsafe_code)]`).
+pub mod block_domain {
+    use os_abi::arch_port::IommuDomainId;
+    use os_abi::device_abi::DriverClassId;
+    use os_abi::error::KernelErrorCode;
+    use os_abi::passthrough_abi::{DmaWindowTable, DriverPassthroughGrant};
+
+    /// Bounded block I/O submission request validated against IOMMU DMA grants.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct DriverBlockIoReq {
+        pub lba: u64,
+        pub block_count: u32,
+        pub dma_iova: u64,
+        pub len_bytes: u64,
+        pub is_write: bool,
+        pub fua_flush: bool,
+    }
+
+    impl DriverBlockIoReq {
+        #[must_use]
+        pub const fn empty() -> Self {
+            Self {
+                lba: 0,
+                block_count: 0,
+                dma_iova: 0,
+                len_bytes: 0,
+                is_write: false,
+                fua_flush: false,
+            }
+        }
+    }
+
+    /// Zero-heap isolated CPL3 block driver domain backed by SoA `DmaWindowTable<MAX_WINS>`.
+    #[derive(Debug, Clone)]
+    pub struct IsolatedBlockDomain<const MAX_WINS: usize = 16> {
+        class_id: DriverClassId,
+        device_uid: u32,
+        iommu_domain: IommuDomainId,
+        block_size: u32,
+        total_blocks: u64,
+        dma_windows: DmaWindowTable<MAX_WINS>,
+        passthrough_grant: Option<DriverPassthroughGrant>,
+        submitted_ops: u64,
+        flushed_ops: u64,
+    }
+
+    impl<const MAX_WINS: usize> IsolatedBlockDomain<MAX_WINS> {
+        pub fn new(
+            class_id: DriverClassId,
+            device_uid: u32,
+            iommu_domain: IommuDomainId,
+            block_size: u32,
+            total_blocks: u64,
+        ) -> Result<Self, KernelErrorCode> {
+            if !class_id.is_valid()
+                || device_uid == 0
+                || block_size < 512
+                || !block_size.is_power_of_two()
+                || total_blocks == 0
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            Ok(Self {
+                class_id,
+                device_uid,
+                iommu_domain,
+                block_size,
+                total_blocks,
+                dma_windows: DmaWindowTable::new(),
+                passthrough_grant: None,
+                submitted_ops: 0,
+                flushed_ops: 0,
+            })
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn class_id(&self) -> DriverClassId {
+            self.class_id
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn device_uid(&self) -> u32 {
+            self.device_uid
+        }
+
+        /// Update hardware block geometry once controller probe (e.g. NVMe Identify Namespace) completes.
+        pub fn update_geometry(
+            &mut self,
+            block_size: u32,
+            total_blocks: u64,
+        ) -> Result<(), KernelErrorCode> {
+            if block_size < 512 || !block_size.is_power_of_two() || total_blocks == 0 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            self.block_size = block_size;
+            self.total_blocks = total_blocks;
+            Ok(())
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn iommu_domain(&self) -> IommuDomainId {
+            self.iommu_domain
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn dma_window_count(&self) -> usize {
+            self.dma_windows.live_count()
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn stats(&self) -> (u64, u64) {
+            (self.submitted_ops, self.flushed_ops)
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn passthrough_grant(&self) -> Option<&DriverPassthroughGrant> {
+            self.passthrough_grant.as_ref()
+        }
+
+        /// Attach a Ring 0 sealed `DriverPassthroughGrant` matching this block device & class.
+        pub fn attach_passthrough_grant(
+            &mut self,
+            grant: DriverPassthroughGrant,
+        ) -> Result<(), KernelErrorCode> {
+            grant.validate()?;
+            if grant.device_uid != self.device_uid || grant.class_id != self.class_id.0 {
+                return Err(KernelErrorCode::OwnerMismatch);
+            }
+            self.passthrough_grant = Some(grant);
+            Ok(())
+        }
+
+        /// Revoke any attached passthrough grant (fail-closed on fault/quarantine).
+        pub fn revoke_passthrough(&mut self) {
+            self.passthrough_grant = None;
+        }
+
+        pub fn grant_dma_window(
+            &mut self,
+            iova: u64,
+            len_bytes: u64,
+            writable: bool,
+        ) -> Result<(), KernelErrorCode> {
+            let _ = self.dma_windows.grant(iova, len_bytes, writable)?;
+            Ok(())
+        }
+
+        pub fn revoke_dma_window(&mut self, iova: u64) -> Result<(), KernelErrorCode> {
+            self.dma_windows.revoke(iova)
+        }
+
+        pub fn revoke_all_dma_windows(&mut self) {
+            self.dma_windows.revoke_all();
+        }
+
+        /// Submit one block I/O strictly inside an authorized IOMMU DMA window; unmapped targets fail closed.
+        #[inline]
+        pub fn submit_block_io(&mut self, req: &DriverBlockIoReq) -> Result<u64, KernelErrorCode> {
+            if req.block_count == 0 || req.len_bytes == 0 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let needed = u64::from(req.block_count)
+                .checked_mul(u64::from(self.block_size))
+                .ok_or(KernelErrorCode::InvalidField)?;
+            if req.len_bytes < needed {
+                return Err(KernelErrorCode::BufferTooSmall);
+            }
+            let end_lba = req
+                .lba
+                .checked_add(u64::from(req.block_count))
+                .ok_or(KernelErrorCode::InvalidField)?;
+            if end_lba > self.total_blocks {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            // Device writes into host RAM on a host READ (`!req.is_write`), requiring a writable DMA window.
+            if !self
+                .dma_windows
+                .is_authorized(req.dma_iova, req.len_bytes, !req.is_write)
+            {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            self.submitted_ops = self.submitted_ops.saturating_add(1);
+            if req.fua_flush {
+                self.flushed_ops = self.flushed_ops.saturating_add(1);
+            }
+            Ok(self.submitted_ops)
+        }
+    }
+}
+
+// ── Consolidated Submodule: `nvme_spec` ─────────────────────────────────────
+/// NVM Express 1.4 / 2.0 PCIe Controller MMIO Register, Queue, and Command Constants
+/// (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
+pub mod nvme_spec {
+    /// PCIe Class/Subclass/Prog-IF identifying a standard NVMe controller (`0x01_08_02`).
+    pub const NVME_PCI_CLASS_CODE: u32 = 0x0001_0802;
+
+    /// Controller MMIO register offsets (BAR0).
+    pub const NVME_REG_CAP: usize = 0x0000;
+    pub const NVME_REG_VS: usize = 0x0008;
+    pub const NVME_REG_INTMS: usize = 0x000C;
+    pub const NVME_REG_INTMC: usize = 0x0010;
+    pub const NVME_REG_CC: usize = 0x0014;
+    pub const NVME_REG_CSTS: usize = 0x001C;
+    pub const NVME_REG_AQA: usize = 0x0024;
+    pub const NVME_REG_ASQ: usize = 0x0028;
+    pub const NVME_REG_ACQ: usize = 0x0030;
+    pub const NVME_REG_DBL_BASE: usize = 0x1000;
+
+    /// Minimum BAR0 MMIO mapping length covering Admin + QID=1 doorbells (`16 KiB`).
+    pub const NVME_MIN_BAR_BYTES: usize = 0x4000;
+
+    /// Controller Configuration (`CC`) bits.
+    pub const NVME_CC_EN: u32 = 1 << 0;
+    pub const NVME_CC_CSS_NVM: u32 = 0 << 4;
+    pub const NVME_CC_MPS_4K: u32 = 0 << 7;
+    pub const NVME_CC_AMS_RR: u32 = 0 << 11;
+    pub const NVME_CC_SHN_NONE: u32 = 0 << 14;
+    /// I/O Submission Queue Entry Size = `2^6 = 64 B`.
+    pub const NVME_CC_IOSQES_64B: u32 = 6 << 16;
+    /// I/O Completion Queue Entry Size = `2^4 = 16 B`.
+    pub const NVME_CC_IOCQES_16B: u32 = 4 << 20;
+
+    /// Controller Status (`CSTS`) bits.
+    pub const NVME_CSTS_RDY: u32 = 1 << 0;
+    pub const NVME_CSTS_CFS: u32 = 1 << 1;
+
+    /// Admin Command Opcodes.
+    pub const NVME_ADMIN_CREATE_IOSQ: u8 = 0x01;
+    pub const NVME_ADMIN_CREATE_IOCQ: u8 = 0x05;
+    pub const NVME_ADMIN_IDENTIFY: u8 = 0x06;
+
+    /// Identify `CNS` values.
+    pub const NVME_IDENTIFY_CNS_NS: u32 = 0x00;
+
+    /// NVM Command Set Opcodes.
+    pub const NVME_NVM_FLUSH: u8 = 0x00;
+    pub const NVME_NVM_WRITE: u8 = 0x01;
+    pub const NVME_NVM_READ: u8 = 0x02;
+
+    /// NVM Write `CDW12` Force Unit Access (`FUA`) bit.
+    pub const NVME_NVM_CDW12_FUA: u32 = 1 << 30;
+
+    /// Bounded Admin / I/O queue depth (16 entries each; fits inside one 4 KiB page per queue).
+    pub const NVME_QUEUE_DEPTH: u16 = 16;
+    pub const NVME_SQE_BYTES: usize = 64;
+    pub const NVME_CQE_BYTES: usize = 16;
+
+    /// Contiguous 5-page (20 KiB) VT-d IOVA-aligned DMA layout (`ASQ`, `ACQ`, `IOSQ`, `IOCQ`, `DATA`).
+    pub const NVME_ASQ_OFF: usize = 0x0000;
+    pub const NVME_ACQ_OFF: usize = 0x1000;
+    pub const NVME_IOSQ_OFF: usize = 0x2000;
+    pub const NVME_IOCQ_OFF: usize = 0x3000;
+    pub const NVME_DATA_OFF: usize = 0x4000;
+    pub const NVME_MIN_DMA_BYTES: usize = 5 * 4096;
+
+    /// Default bounded poll spin budget for controller ready & command completion.
+    pub const NVME_DEFAULT_POLL_SPINS: u32 = 5_000_000;
+
+    /// Compute doorbell byte offset for queue `qid` (`is_cq = false` -> SQ tail, `true` -> CQ head).
+    #[inline]
+    #[must_use]
+    pub const fn nvme_doorbell_off(qid: u16, is_cq: bool, dstrd: u8) -> usize {
+        let stride = 4usize << (dstrd & 0xF);
+        let idx = (qid as usize) * 2 + if is_cq { 1 } else { 0 };
+        NVME_REG_DBL_BASE + idx * stride
+    }
+
+    /// Encode a 64-byte NVMe Submission Queue Entry (`SQE`) into little-endian bytes.
+    #[inline]
+    #[must_use]
+    pub const fn encode_nvme_sqe(
+        opcode: u8,
+        cid: u16,
+        nsid: u32,
+        prp1: u64,
+        cdw10: u32,
+        cdw11: u32,
+        cdw12: u32,
+    ) -> [u8; NVME_SQE_BYTES] {
+        let mut raw = [0u8; NVME_SQE_BYTES];
+        let cdw0 = (opcode as u32) | ((cid as u32) << 16);
+        let b0 = cdw0.to_le_bytes();
+        let b1 = nsid.to_le_bytes();
+        let b6 = prp1.to_le_bytes();
+        let b10 = cdw10.to_le_bytes();
+        let b11 = cdw11.to_le_bytes();
+        let b12 = cdw12.to_le_bytes();
+        raw[0] = b0[0];
+        raw[1] = b0[1];
+        raw[2] = b0[2];
+        raw[3] = b0[3];
+        raw[4] = b1[0];
+        raw[5] = b1[1];
+        raw[6] = b1[2];
+        raw[7] = b1[3];
+        raw[24] = b6[0];
+        raw[25] = b6[1];
+        raw[26] = b6[2];
+        raw[27] = b6[3];
+        raw[28] = b6[4];
+        raw[29] = b6[5];
+        raw[30] = b6[6];
+        raw[31] = b6[7];
+        raw[40] = b10[0];
+        raw[41] = b10[1];
+        raw[42] = b10[2];
+        raw[43] = b10[3];
+        raw[44] = b11[0];
+        raw[45] = b11[1];
+        raw[46] = b11[2];
+        raw[47] = b11[3];
+        raw[48] = b12[0];
+        raw[49] = b12[1];
+        raw[50] = b12[2];
+        raw[51] = b12[3];
+        raw
+    }
+}

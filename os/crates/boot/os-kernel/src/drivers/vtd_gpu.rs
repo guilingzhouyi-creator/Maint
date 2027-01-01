@@ -1,6 +1,26 @@
 //! Ring 0 Intel VT-d Domain 3 PCIe BAR/DMA authority and `GpuDrvPortal` dispatch bridge
 //! for isolated CPL3 `GPUDRV.ELF` (`SLOT_GPUDRV = 8`, `ASID = 9`, ZERO VirtIO logic in Ring 0!).
 
+//! # Ring 0 VT-d Isolated GPU Scanout & Dual-IOVA Transfer Bridge
+//!
+//! Mediates isolated `GPUDRV.ELF` DMA scanout rings under Intel VT-d IOMMU domain
+//! boundaries without exposing Ring 0 memory or raw PCIe registers to CPL3:
+//!
+//! - **Zero-XMM Kernel Invariant**: Executes strictly integer MMIO/ring bookkeeping;
+//!   all rasterization and SIMD compositing stay strictly in CPL3.
+//! - **Dual-IOVA Ping-Pong Support**: Tracks front/back scanout IOVA targets and
+//!   routes `GPUDRV_CMD_FLAG_TARGET_BACK` dirty transfers + atomic `SET_SCANOUT`
+//!   flips so visible VRAM never tears during partial dirty updates.
+//! - **Bounded Dirty-Rect Admission**: Enforces the Ring 0 4-rect dirty SSOT
+//!   (`push_capped_dirty_rect_4`) and rejects out-of-bounds or overflow rectangles
+//!   fail-closed before posting descriptors to the virtio-gpu command queue.
+//! - **Hardware Cursor Gating**: Synchronizes Domain 4 cursor gate state
+//!   (`CURSOR_GATE_CURSOR_PLANE_VISIBLE`) so hardware cursor overlays remain
+//!   strictly hidden in `SESS_FULLSCREEN_CONSOLE` and T2 modal lockouts.
+//! - **Deterministic Teardown**: Faulted or timed-out GPU submission queues trip
+//!   quarantine cleanly and release DMA mappings only after IOTLB confirmation.
+//! - **All-Zero `.bss` Discipline**: All static slots initialize from `::ZERO`.
+
 #![cfg(target_os = "none")]
 
 use core::sync::atomic::{Ordering, fence};

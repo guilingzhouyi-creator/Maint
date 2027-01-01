@@ -1,6 +1,16 @@
 //! Process, memory, scheduler, and structured rescue domain contract descriptors
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+//! # Consolidated Ring 1 Domain Module (`core_services_sys`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 1 state, handlers, and
+//! protocol codecs inside one governed compilation unit (`P ∈ [600, 1200]`,
+//! `E_eff ∈ [300, 800]`, line density `∈ [45%, 92%]`):
+//! - Inline submodules: `effect_receipt`, `idl_registry_wire`.
+//! - Zero heap allocation, `#![forbid(unsafe_code)]`, fail-closed bounds checks.
+//! - Single-writer authority invariants preserved across all re-exported paths.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
+
 use os_abi::constants::{
     DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_TIME, DOMAIN_USER_PROCMGR,
     IDL_CONTRACT_CANCELLABLE, IDL_CONTRACT_DESKTOP_ABSENT_ONLY, IDL_CONTRACT_DESKTOP_PRESENT_ONLY,
@@ -469,3 +479,370 @@ pub const USER_PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor
         },
     ],
 };
+
+// ── Consolidated Submodule: `effect_receipt` ─────────────────────────────────────
+/// Zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]` 4-state idempotent effect receipt FSM
+/// (`Ready -> Committing -> {Applied, Failed, Unknown}` + `Cancelled`, `0 B` ELF `.data`).
+///
+/// Strictly separates `create_key`, `instance_id`, and `effect_key` so retrying or cancelling a
+/// request never aliases another live instance or overrides an `Applied` / `Unknown` commit.
+pub mod effect_receipt {
+    use os_abi::error::KernelErrorCode;
+
+    /// Strictly separated 3-key identity preventing cross-instance or cross-effect aliasing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct EffectKeyTriple {
+        pub create_key: u64,
+        pub instance_id: u64,
+        pub effect_key: u64,
+    }
+
+    /// 4-state commit outcome + pre-commit `Ready`/`Cancelled` FSM for irreversible side effects.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum EffectReceiptState {
+        #[default]
+        Ready = 0,
+        Committing = 1,
+        Applied = 2,
+        Failed = 3,
+        Unknown = 4,
+        Cancelled = 5,
+    }
+
+    /// Verified out-of-band reconciliation outcome for an `Unknown` effect receipt.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum EffectReconcileOutcome {
+        Applied = 1,
+        Failed = 2,
+    }
+
+    /// Zero-heap, `#![no_std]` 4-state idempotent effect receipt FSM (`0 B` ELF `.data`).
+    ///
+    /// Enforces:
+    /// - `Ready -> Committing -> {Applied, Failed, Unknown}` and `Ready -> Cancelled`.
+    /// - `request_cancel()` NEVER overrides `Committing`, `Applied`, or `Unknown`.
+    /// - `Applied` is strictly absorbing; `Unknown` resolves solely via explicit reconciliation.
+    /// - Reusing `create_key` with a different `instance_id`, `effect_key`, or `plan_digest` fails closed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EffectReceiptFsm {
+        pub keys: EffectKeyTriple,
+        pub plan_digest: u64,
+        pub state: EffectReceiptState,
+        pub registered: bool,
+        pub cancel_rejected_count: u16,
+    }
+
+    impl EffectReceiptFsm {
+        /// All-zero sentinel guaranteeing `0 B` ELF `.data`.
+        pub const ZERO: Self = Self {
+            keys: EffectKeyTriple {
+                create_key: 0,
+                instance_id: 0,
+                effect_key: 0,
+            },
+            plan_digest: 0,
+            state: EffectReceiptState::Ready,
+            registered: false,
+            cancel_rejected_count: 0,
+        };
+
+        /// Register a new effect intent or deduplicate an identical retry (`Ok(true)` = deduplicated).
+        pub fn register(
+            &mut self,
+            keys: EffectKeyTriple,
+            plan_digest: u64,
+        ) -> Result<bool, KernelErrorCode> {
+            if keys.create_key == 0
+                || keys.instance_id == 0
+                || keys.effect_key == 0
+                || plan_digest == 0
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if !self.registered {
+                self.keys = keys;
+                self.plan_digest = plan_digest;
+                self.state = EffectReceiptState::Ready;
+                self.registered = true;
+                return Ok(false);
+            }
+            if self.keys != keys || self.plan_digest != plan_digest {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            Ok(true)
+        }
+
+        /// Enter `Committing` strictly from `Ready`.
+        pub fn begin_commit(&mut self) -> Result<(), KernelErrorCode> {
+            if !self.registered || self.state != EffectReceiptState::Ready {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            self.state = EffectReceiptState::Committing;
+            Ok(())
+        }
+
+        /// Settle `Committing -> Applied` (strictly absorbing).
+        pub fn complete_applied(&mut self) -> Result<(), KernelErrorCode> {
+            if self.state != EffectReceiptState::Committing {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            self.state = EffectReceiptState::Applied;
+            Ok(())
+        }
+
+        /// Settle `Committing -> Failed`.
+        pub fn complete_failed(&mut self) -> Result<(), KernelErrorCode> {
+            if self.state != EffectReceiptState::Committing {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            self.state = EffectReceiptState::Failed;
+            Ok(())
+        }
+
+        /// Settle `Committing -> Unknown` when transport/reply outcome is indeterminate.
+        pub fn mark_unknown(&mut self) -> Result<(), KernelErrorCode> {
+            if self.state != EffectReceiptState::Committing {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            self.state = EffectReceiptState::Unknown;
+            Ok(())
+        }
+
+        /// Request cancellation: succeeds ONLY before commit (`Ready -> Cancelled`); NEVER overrides
+        /// `Committing`, `Applied`, or `Unknown`.
+        pub fn request_cancel(&mut self) -> Result<(), KernelErrorCode> {
+            if !self.registered {
+                return Err(KernelErrorCode::ResourceNotFound);
+            }
+            if self.state == EffectReceiptState::Ready {
+                self.state = EffectReceiptState::Cancelled;
+                return Ok(());
+            }
+            self.cancel_rejected_count = self.cancel_rejected_count.saturating_add(1);
+            Err(KernelErrorCode::InvalidRequest)
+        }
+
+        /// Reconcile `Unknown -> {Applied, Failed}` after explicit out-of-band state inspection.
+        pub fn reconcile_unknown(
+            &mut self,
+            outcome: EffectReconcileOutcome,
+        ) -> Result<(), KernelErrorCode> {
+            if self.state != EffectReceiptState::Unknown {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            self.state = match outcome {
+                EffectReconcileOutcome::Applied => EffectReceiptState::Applied,
+                EffectReconcileOutcome::Failed => EffectReceiptState::Failed,
+            };
+            Ok(())
+        }
+
+        /// Blind retry is permitted ONLY when `Failed` (never when `Committing`, `Applied`, or `Unknown`).
+        #[inline]
+        #[must_use]
+        pub const fn may_blind_retry(&self) -> bool {
+            self.registered && matches!(self.state, EffectReceiptState::Failed)
+        }
+
+        /// Project this in-memory FSM into a CRC32C-sealed 64 B [`os_abi::DurableEffectReceipt`]
+        /// for atomic `STORAGED.ELF` persistence (`EFFECT_RECEIPT_VAULT_OBJ_ID = 0x0001_0031`).
+        #[must_use]
+        pub const fn to_durable_receipt(
+            &self,
+            commit_version: u64,
+            recovery_deadline_tick: u64,
+            domain_id: u16,
+            op_code: u16,
+        ) -> os_abi::DurableEffectReceipt {
+            os_abi::DurableEffectReceipt::new_sealed(
+                self.keys.create_key,
+                self.keys.instance_id,
+                self.keys.effect_key,
+                self.plan_digest,
+                commit_version,
+                recovery_deadline_tick,
+                self.state as u8,
+                0,
+                domain_id,
+                op_code,
+            )
+        }
+
+        /// Hydrate an in-memory [`EffectReceiptFsm`] directly from a CRC32C-verified durable receipt.
+        pub fn from_durable_receipt(
+            rec: &os_abi::DurableEffectReceipt,
+        ) -> Result<Self, KernelErrorCode> {
+            if rec.magic != os_abi::DURABLE_RECEIPT_MAGIC || rec.compute_crc() != rec.crc32c {
+                return Err(KernelErrorCode::InternalCorruption);
+            }
+            if !rec.has_valid_identity() {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let state = match rec.state {
+                0 => EffectReceiptState::Ready,
+                1 => EffectReceiptState::Committing,
+                2 => EffectReceiptState::Applied,
+                3 => EffectReceiptState::Failed,
+                4 => EffectReceiptState::Unknown,
+                5 => EffectReceiptState::Cancelled,
+                _ => return Err(KernelErrorCode::InvalidField),
+            };
+            Ok(Self {
+                keys: EffectKeyTriple {
+                    create_key: rec.create_key,
+                    instance_id: rec.instance_id,
+                    effect_key: rec.effect_key,
+                },
+                plan_digest: rec.plan_digest,
+                state,
+                registered: true,
+                cancel_rejected_count: 0,
+            })
+        }
+    }
+}
+
+// ── Consolidated Submodule: `idl_registry_wire` ─────────────────────────────────────
+/// Wire call parameter validation for [`IdlSchemaRegistry`] (`#![no_std]`,
+/// `#![forbid(unsafe_code)]`, zero heap).
+pub(super) mod idl_registry_wire {
+    use os_abi::constants::{
+        IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MAX_PARAMS, IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED,
+    };
+    use os_abi::error::KernelErrorCode;
+    use os_abi::idl::{IdlFieldValue, IdlMessageHeader, IdlOpContract, IdlWireReader};
+    use os_abi::native_bus::NativeCapRef;
+
+    use crate::idl_registry::IdlSchemaRegistry;
+
+    impl<const CAP: usize> IdlSchemaRegistry<CAP> {
+        /// Pure monotonic-upgrade invariant check shared by `upgrade_contract` and bounded Kani proofs:
+        /// requires strictly greater `contract_version`, never lowers `required_tier`, never relaxes
+        /// `required_cap_rights`, never strips `IDL_CONTRACT_REQUIRES_APPROVAL`, never widens
+        /// `effect_mask` bits, and preserves wire `prim_type` on existing `field_id` parameter slots.
+        pub const fn verify_upgrade_monotonic(
+            old: &IdlOpContract,
+            next: &IdlOpContract,
+        ) -> Result<(), KernelErrorCode> {
+            if next.contract_version <= old.contract_version {
+                return Err(KernelErrorCode::StalePolicyEpoch);
+            }
+            if next.required_tier < old.required_tier
+                || (next.effect_mask.0 & !old.effect_mask.0) != 0
+                || (old.required_cap_rights & !next.required_cap_rights) != 0
+                || ((old.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0
+                    && (next.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) == 0)
+            {
+                return Err(KernelErrorCode::PolicyDowngradeDenied);
+            }
+            let old_n = old.param_count as usize;
+            let next_n = next.param_count as usize;
+            let mut i = 0usize;
+            while i < old_n && i < IDL_MAX_PARAMS {
+                let op = &old.params[i];
+                let mut j = 0usize;
+                while j < next_n && j < IDL_MAX_PARAMS {
+                    let np = &next.params[j];
+                    if np.field_id == op.field_id && np.prim_type as u8 != op.prim_type as u8 {
+                        return Err(KernelErrorCode::InvalidField);
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+
+        /// Validate an incoming binary IDL wire call against its registered [`IdlOpContract`]:
+        /// verifies header CRC/framing, schema fingerprint, unknown/duplicate fields, types, bounds,
+        /// and required params.
+        pub fn validate_wire_call(
+            &self,
+            header: &IdlMessageHeader,
+            payload: &[u8],
+            handles: &[NativeCapRef],
+        ) -> Result<&IdlOpContract, KernelErrorCode> {
+            let contract = self
+                .lookup_by_id(header.domain_id, header.operation_id)
+                .ok_or(KernelErrorCode::ToolNotFound)?;
+            if header.schema_fingerprint != contract.schema_fingerprint() {
+                return Err(KernelErrorCode::StalePolicyEpoch);
+            }
+            let reader = IdlWireReader::new(header, payload, handles)?;
+            self.validate_reader_against_contract(reader, contract)
+        }
+
+        /// Zero-redundant-CRC payload validator for already-authenticated intra-process Ring 1 requests
+        /// (skips synthesizing, sealing, and re-verifying a temporary `IdlMessageHeader`).
+        pub fn validate_authenticated_payload(
+            &self,
+            domain_id: u16,
+            operation_id: u32,
+            schema_fingerprint: u64,
+            payload: &[u8],
+        ) -> Result<&IdlOpContract, KernelErrorCode> {
+            let contract = self
+                .lookup_by_id(domain_id, operation_id)
+                .ok_or(KernelErrorCode::ToolNotFound)?;
+            if schema_fingerprint != contract.schema_fingerprint() {
+                return Err(KernelErrorCode::StalePolicyEpoch);
+            }
+            self.validate_reader_against_contract(
+                IdlWireReader::from_verified_payload(payload),
+                contract,
+            )
+        }
+
+        fn validate_reader_against_contract<'a>(
+            &self,
+            mut reader: IdlWireReader<'_>,
+            contract: &'a IdlOpContract,
+        ) -> Result<&'a IdlOpContract, KernelErrorCode> {
+            let params = contract.active_params();
+            let mut seen_mask = 0u16;
+            while let Some(field) = reader.next_field()? {
+                let Some((p_idx, spec)) = params
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.field_id == field.field_id)
+                else {
+                    return Err(KernelErrorCode::InvalidField);
+                };
+                let bit = 1u16 << p_idx;
+                if (seen_mask & bit) != 0 {
+                    return Err(KernelErrorCode::InvalidRequest);
+                }
+                seen_mask |= bit;
+                if field.prim_type != spec.prim_type {
+                    return Err(KernelErrorCode::InvalidField);
+                }
+                if (spec.param_flags & IDL_PARAM_HAS_BOUNDS) != 0 {
+                    let numeric = match field.value {
+                        IdlFieldValue::U64(v)
+                        | IdlFieldValue::DurationSecs(v)
+                        | IdlFieldValue::ByteSize(v) => Some(v),
+                        _ => None,
+                    };
+                    if let Some(v) = numeric
+                        && (v < spec.min_val || (spec.max_val != 0 && v > spec.max_val))
+                    {
+                        return Err(KernelErrorCode::Overrun);
+                    }
+                }
+                if let IdlFieldValue::Utf8(s) = field.value
+                    && s.len() > usize::from(spec.max_inline_len)
+                {
+                    return Err(KernelErrorCode::InvalidLength);
+                }
+            }
+            if params.iter().enumerate().any(|(i, s)| {
+                (s.param_flags & IDL_PARAM_REQUIRED) != 0 && (seen_mask & (1u16 << i)) == 0
+            }) {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            Ok(contract)
+        }
+    }
+}

@@ -341,3 +341,550 @@ impl<const N: usize> IsolatedEventQueue<N> {
         Ok(Some(KERNEL_EVENT_FRAME_BYTES))
     }
 }
+
+// ── Consolidated Submodule: `fastpath` ─────────────────────────────────────
+/// Path 0 (Zero-Hash Fastpath) and Path 1 (Single-Pass SipHash Transition) Ring 0 dispatcher.
+///
+/// Enforces full capability mediation (`CNode` generation, owner domain, rights bitmask,
+/// O(1) principal ceiling LUT) with ZERO SHA-256, ZERO CRC32C, and ZERO URI parsing:
+/// - Path 0 (authorized read/query): 0× SHA-256, 0× SipHash, 0× permanent audit append
+/// (denials/faults are still audited via single-pass SipHash-128).
+/// - Path 1 (mutating state transition): 0× SHA-256, budget pre-charge + 1× single-pass
+/// SipHash-128 over fixed 80-byte integer metadata into `SeqMacAuditRing`.
+pub mod fastpath {
+    use os_abi::arch_port::ArchPort;
+    use os_abi::codec::pack_u64_pair;
+    use os_abi::constants::SVC_TIER_T1_REVERSIBLE;
+    use os_abi::error::KernelErrorCode;
+    use os_abi::fast_ipc::{FastIpcCapCall, FastIpcReply};
+
+    use crate::cspace::CapEntry;
+    use crate::endpoint_ctx::TrustedEndpointHandle;
+    use crate::state::{AuditRecordInput, KernelState};
+
+    impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
+        KernelState<P, CAPS, AUDIT, APPROVALS>
+    {
+        /// Invoke a same-host integer capability call on the Zero-Hash Fastpath (Path 0) or
+        /// Single-Pass SipHash State-Transition Path (Path 1).
+        pub fn invoke_fast_cap_call(
+            &mut self,
+            caller: TrustedEndpointHandle,
+            call: &FastIpcCapCall,
+            exec_fn: impl FnOnce(&CapEntry) -> Result<[u64; 2], KernelErrorCode>,
+        ) -> Result<FastIpcReply, KernelErrorCode> {
+            call.validate()?;
+            let endpoint = *self.endpoints.authenticate(caller)?;
+            if endpoint.can_approve() {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            let policy_epoch = self.policy.epoch();
+            let principal_kind = endpoint.policy_principal_kind()?;
+            let ceiling = match self.policy.ceiling_for(principal_kind) {
+                Ok(c) => *c,
+                Err(err) => {
+                    return Err(self.audit_fast_reject(call, err, policy_epoch));
+                }
+            };
+            let hot = match self.cspace.verify_hot_access(
+                call.cap_slot,
+                call.cap_generation,
+                call.object_kind,
+                endpoint.owner_domain_id,
+                call.required_rights,
+            ) {
+                Ok(h) => h,
+                Err(err) => return Err(self.audit_fast_reject(call, err, policy_epoch)),
+            };
+            let entry = hot.to_fast_cap_entry(call.cap_slot);
+
+            if !call.is_mutating() {
+                // Path 0: zero SHA-256, zero SipHash, zero CRC32C, zero permanent audit append on Ok.
+                let words = match exec_fn(&entry) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        return Err(self.audit_fast_reject(call, err, policy_epoch));
+                    }
+                };
+                return Ok(FastIpcReply::ok(call.request_id, policy_epoch, 0, words));
+            }
+
+            // Path 1: mutating state transition — tier ceiling + budget pre-charge + 1x SipHash-128.
+            if ceiling.max_tier < SVC_TIER_T1_REVERSIBLE {
+                return Err(self.audit_fast_reject(
+                    call,
+                    KernelErrorCode::TierDenied,
+                    policy_epoch,
+                ));
+            }
+            let charge_bytes = u64::from(call.budget_charge_bytes);
+            if charge_bytes > ceiling.max_bytes {
+                return Err(self.audit_fast_reject(
+                    call,
+                    KernelErrorCode::BudgetExhausted,
+                    policy_epoch,
+                ));
+            }
+            if !self.audit.can_append() {
+                return Err(KernelErrorCode::ReceiptSeqOverflow);
+            }
+            if let Err(err) = self.budget.charge(1, charge_bytes, 0, 0) {
+                return Err(self.audit_fast_reject(call, err, policy_epoch));
+            }
+            let words = match exec_fn(&entry) {
+                Ok(w) => w,
+                Err(err) => {
+                    return Err(self.audit_fast_reject(call, err, policy_epoch));
+                }
+            };
+            let args_prefix = pack_u64_pair(call.words[0], call.words[1]);
+            let uri_prefix = pack_u64_pair(entry.object_ref, call.words[2]);
+            let (seq, _) = self.record_audit(AuditRecordInput {
+                domain_id: call.domain_id,
+                manifest_id: call.operation_id,
+                decision: 1,
+                error_code: KernelErrorCode::Ok,
+                policy_epoch,
+                args_prefix,
+                uri_prefix,
+            })?;
+            Ok(FastIpcReply::ok(call.request_id, policy_epoch, seq, words))
+        }
+
+        /// Amortized single-trap vectorized capability batch dispatcher:
+        /// authenticates `caller` & principal ceiling ONCE per batch, executes all Path-0/Path-1 items
+        /// with per-item CSpace + budget enforcement, and folds all mutating items into ONE single-pass
+        /// SipHash-128 batch audit entry (reducing audit hashing from `O(N)` to `O(1)`).
+        pub fn invoke_fast_cap_batch(
+            &mut self,
+            caller: TrustedEndpointHandle,
+            calls: &[FastIpcCapCall],
+            replies_out: &mut [FastIpcReply],
+            mut exec_fn: impl FnMut(&CapEntry, &FastIpcCapCall) -> Result<[u64; 2], KernelErrorCode>,
+        ) -> Result<usize, KernelErrorCode> {
+            if calls.is_empty() || replies_out.len() < calls.len() {
+                return Err(KernelErrorCode::InvalidLength);
+            }
+            let endpoint = *self.endpoints.authenticate(caller)?;
+            if endpoint.can_approve() {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            let policy_epoch = self.policy.epoch();
+            let principal_kind = endpoint.policy_principal_kind()?;
+            let ceiling = *self.policy.ceiling_for(principal_kind)?;
+
+            let mut succeeded = 0usize;
+            let mut mutated_count = 0u64;
+            let mut fold_args = 0u64;
+            let mut fold_uri = 0u64;
+            let mut last_mut_domain = 0u16;
+            let mut last_mut_op = 0u32;
+
+            let mut i = 0usize;
+            while i < calls.len() {
+                let call = &calls[i];
+                let err_reply = |code: KernelErrorCode| FastIpcReply {
+                    magic: os_abi::constants::ABI_FAST_REPLY_MAGIC,
+                    abi_version: os_abi::constants::ABI_VERSION,
+                    status: code as u16,
+                    request_id: call.request_id,
+                    policy_epoch,
+                    audit_seq: 0,
+                    words: [0, 0],
+                };
+                if let Err(err) = call.validate() {
+                    replies_out[i] = err_reply(err);
+                    i += 1;
+                    continue;
+                }
+                let hot = match self.cspace.verify_hot_access(
+                    call.cap_slot,
+                    call.cap_generation,
+                    call.object_kind,
+                    endpoint.owner_domain_id,
+                    call.required_rights,
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let e = self.audit_batch_reject(call, err, policy_epoch, mutated_count > 0);
+                        replies_out[i] = err_reply(e);
+                        i += 1;
+                        continue;
+                    }
+                };
+                let entry = hot.to_fast_cap_entry(call.cap_slot);
+
+                if !call.is_mutating() {
+                    match exec_fn(&entry, call) {
+                        Ok(words) => {
+                            replies_out[i] =
+                                FastIpcReply::ok(call.request_id, policy_epoch, 0, words);
+                            succeeded += 1;
+                        }
+                        Err(err) => {
+                            let e =
+                                self.audit_batch_reject(call, err, policy_epoch, mutated_count > 0);
+                            replies_out[i] = err_reply(e);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+
+                if ceiling.max_tier < SVC_TIER_T1_REVERSIBLE {
+                    let e = self.audit_batch_reject(
+                        call,
+                        KernelErrorCode::TierDenied,
+                        policy_epoch,
+                        mutated_count > 0,
+                    );
+                    replies_out[i] = err_reply(e);
+                    i += 1;
+                    continue;
+                }
+                let charge_bytes = u64::from(call.budget_charge_bytes);
+                if charge_bytes > ceiling.max_bytes {
+                    let e = self.audit_batch_reject(
+                        call,
+                        KernelErrorCode::BudgetExhausted,
+                        policy_epoch,
+                        mutated_count > 0,
+                    );
+                    replies_out[i] = err_reply(e);
+                    i += 1;
+                    continue;
+                }
+                if mutated_count == 0 && !self.audit.can_append() {
+                    replies_out[i] = err_reply(KernelErrorCode::ReceiptSeqOverflow);
+                    i += 1;
+                    continue;
+                }
+                if let Err(err) = self.budget.charge(1, charge_bytes, 0, 0) {
+                    let e = self.audit_batch_reject(call, err, policy_epoch, mutated_count > 0);
+                    replies_out[i] = err_reply(e);
+                    i += 1;
+                    continue;
+                }
+                match exec_fn(&entry, call) {
+                    Ok(words) => {
+                        fold_args = fold_args.rotate_left(7)
+                            ^ call.words[0]
+                            ^ call.words[1].rotate_left(13);
+                        fold_uri = fold_uri.rotate_left(11) ^ entry.object_ref ^ call.words[2];
+                        last_mut_domain = call.domain_id;
+                        last_mut_op = call.operation_id;
+                        mutated_count = mutated_count.saturating_add(1);
+                        replies_out[i] = FastIpcReply::ok(call.request_id, policy_epoch, 0, words);
+                        succeeded += 1;
+                    }
+                    Err(err) => {
+                        let e = self.audit_batch_reject(call, err, policy_epoch, mutated_count > 0);
+                        replies_out[i] = err_reply(e);
+                    }
+                }
+                i += 1;
+            }
+
+            if mutated_count > 0 {
+                let (seq, _) = self.record_audit(AuditRecordInput {
+                    domain_id: last_mut_domain,
+                    manifest_id: last_mut_op,
+                    decision: 1,
+                    error_code: KernelErrorCode::Ok,
+                    policy_epoch,
+                    args_prefix: pack_u64_pair(mutated_count, fold_args),
+                    uri_prefix: pack_u64_pair(succeeded as u64, fold_uri),
+                })?;
+                for (r, call) in replies_out.iter_mut().zip(calls.iter()) {
+                    if r.status == 0 && call.is_mutating() {
+                        r.audit_seq = seq;
+                    }
+                }
+            }
+            Ok(succeeded)
+        }
+
+        #[cold]
+        fn audit_batch_reject(
+            &mut self,
+            call: &FastIpcCapCall,
+            err: KernelErrorCode,
+            policy_epoch: u64,
+            reserve_folded_slot: bool,
+        ) -> KernelErrorCode {
+            if reserve_folded_slot && self.audit.remaining_normal_slots() <= 1 {
+                return err;
+            }
+            self.audit_fast_reject(call, err, policy_epoch)
+        }
+
+        #[cold]
+        fn audit_fast_reject(
+            &mut self,
+            call: &FastIpcCapCall,
+            err: KernelErrorCode,
+            policy_epoch: u64,
+        ) -> KernelErrorCode {
+            let cap_word = (u64::from(call.cap_slot) << 32) | u64::from(call.cap_generation);
+            let args_prefix = pack_u64_pair(cap_word, call.words[0]);
+            let uri_prefix = pack_u64_pair(call.request_id, call.words[2]);
+            self.audit_reject_raw(
+                call.domain_id,
+                call.operation_id,
+                err,
+                policy_epoch,
+                args_prefix,
+                uri_prefix,
+            )
+        }
+    }
+}
+
+// ── Consolidated Submodule: `native_receipt` ─────────────────────────────────────
+/// Native receipt lookup and cancellation state-machine helpers for `KernelState`
+/// (`#![no_std]`, zero-alloc, `#![forbid(unsafe_code)]`).
+pub(crate) mod native_receipt {
+    use os_abi::arch_port::ArchPort;
+    use os_abi::bus_frame::OperationManifest;
+    use os_abi::constants::{ABI_DOM_ARGS_V1, ABI_DOM_INTENT_V1, SVC_TIER_T0_READ_ONLY};
+    use os_abi::crypto::{domain_hash, sha256_one_block};
+    use os_abi::error::KernelErrorCode;
+    use os_abi::native_bus::{NativeCapRef, NativeOpKind, NativeReply, OperationPhase};
+    use os_abi::uri::CanonicalUri;
+
+    use crate::cspace::CapSpace;
+    use crate::governance::receipt::{ReceiptEntry, ReceiptKey};
+    use crate::manifest::{manifest_is_public_discovery, manifest_required_cap_rights};
+    use crate::state::KernelState;
+
+    /// Domain-separated SHA-256 of kernel-visible canonical TLV args.
+    #[must_use]
+    pub fn args_sha256(args_tlv: &[u8]) -> [u8; 32] {
+        domain_hash(ABI_DOM_ARGS_V1, args_tlv)
+    }
+
+    /// First 16 bytes of a 32-byte digest for compact audit summaries.
+    #[must_use]
+    pub fn prefix16(hash: &[u8; 32]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&hash[..16]);
+        out
+    }
+
+    /// Dispatch options distinguishing native endpoint-bound calls from framed port adapters.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct NativeDispatchOpts {
+        pub(crate) expected_owner: Option<u32>,
+        pub(crate) require_mutating_idempotency_key: bool,
+        pub(crate) confirm_delivery: bool,
+    }
+
+    /// Compute deterministic intent hash binding args, expected CAS version, and mode (1 SHA-256 block).
+    #[must_use]
+    pub const fn compute_intent_sha256(
+        args_hash: &[u8; 32],
+        expected_version: u64,
+        mode: u8,
+    ) -> [u8; 32] {
+        let mut buf = [0u8; 50];
+        let mut i = 0usize;
+        while i < 9 {
+            buf[i] = ABI_DOM_INTENT_V1[i];
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < 32 {
+            buf[9 + j] = args_hash[j];
+            j += 1;
+        }
+        let vb = expected_version.to_le_bytes();
+        let mut k = 0usize;
+        while k < 8 {
+            buf[41 + k] = vb[k];
+            k += 1;
+        }
+        buf[49] = mode;
+        sha256_one_block(&buf)
+    }
+
+    /// Validate EVERY capability reference carried by a request; if ANY slot fails (including
+    /// secondary slots after slot 0), the entire frame is rejected fail-closed.
+    pub(crate) fn validate_all_cap_slots<const CAPS: usize>(
+        cspace: &CapSpace<CAPS, CAPS>,
+        caps: &[NativeCapRef],
+        expected_owner_domain: Option<u32>,
+        manifest: &OperationManifest,
+    ) -> Result<bool, KernelErrorCode> {
+        if caps.len() > usize::from(manifest.max_cap_slots) {
+            return Err(KernelErrorCode::InvalidTransfer);
+        }
+        if caps.is_empty() {
+            return if manifest_is_public_discovery(manifest) {
+                Ok(true)
+            } else {
+                Err(KernelErrorCode::PermissionDenied)
+            };
+        }
+        let required_primary = manifest_required_cap_rights(manifest);
+        for (idx, cap) in caps.iter().enumerate() {
+            cap.validate()?;
+            let Some(entry) = cspace.lookup_hot(cap.slot, cap.generation) else {
+                return Err(KernelErrorCode::InvalidGeneration);
+            };
+            if entry.kind != cap.object_kind {
+                return Err(KernelErrorCode::InvalidObjectKind);
+            }
+            if let Some(owner) = expected_owner_domain
+                && entry.owner_domain_id != owner
+            {
+                return Err(KernelErrorCode::OwnerMismatch);
+            }
+            if (entry.rights & cap.rights_mask) != cap.rights_mask {
+                return Err(KernelErrorCode::InvalidRights);
+            }
+            if idx == 0 && manifest.required_tier != SVC_TIER_T0_READ_ONLY {
+                let has_required = (cap.rights_mask & required_primary) == required_primary
+                    && (entry.rights & required_primary) == required_primary;
+                if !has_required {
+                    return Err(KernelErrorCode::InvalidRights);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Zero-copy borrowed request view shared by native and framed dispatchers (eliminates 512 B
+    /// `args_tlv` copy and duplicate manifest/hash passes).
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct NativeRequestView<'a> {
+        pub(crate) domain_id: u16,
+        pub(crate) operation_id: u32,
+        pub(crate) op_kind: NativeOpKind,
+        pub(crate) request_id: u64,
+        pub(crate) idempotency_key: u64,
+        pub(crate) expected_version: u64,
+        pub(crate) approval_id: u64,
+        pub(crate) target_uri: &'a CanonicalUri,
+        pub(crate) caps: &'a [NativeCapRef],
+        pub(crate) args_slice: &'a [u8],
+    }
+
+    pub(crate) struct NativeCancelCtx {
+        pub(crate) key: ReceiptKey,
+        pub(crate) args_hash: [u8; 32],
+        pub(crate) args_pfx: [u8; 16],
+        pub(crate) uri_pfx: [u8; 16],
+    }
+
+    impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
+        KernelState<P, CAPS, AUDIT, APPROVALS>
+    {
+        /// Read-only `NativeOpKind::QueryReceipt` lookup; never consumes budget or triggers side effects.
+        pub(crate) fn handle_native_query_receipt(
+            &self,
+            req: &NativeRequestView<'_>,
+            session_badge: u64,
+            mut reply: NativeReply,
+        ) -> Result<NativeReply, KernelErrorCode> {
+            if req.idempotency_key == 0 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let key = ReceiptKey {
+                boot_generation: self.boot_generation(),
+                session_badge,
+                domain_id: req.domain_id,
+                tool_id: req.operation_id,
+                uri_sha256: req.target_uri.sha256(),
+                idempotency_key: req.idempotency_key,
+            };
+            let Some(found) = self.receipts.lookup(&key).copied() else {
+                reply.phase = OperationPhase::Unknown;
+                reply.status = KernelErrorCode::ResourceNotFound;
+                return Ok(reply);
+            };
+            reply.status = found.status;
+            reply.phase = found.phase;
+            reply.receipt_seq = found.receipt_seq;
+            reply.audit_chain_prefix = found.audit_chain_prefix;
+            reply.approval_id = found.approval_id;
+            reply.version_before = found.rev_before;
+            reply.version_after = found.rev_after;
+            reply.delivery_confirmed = found.delivery_confirmed;
+            reply.body[..8].copy_from_slice(&found.permit_id.to_le_bytes());
+            Ok(reply)
+        }
+
+        /// Handle `NativeOpKind::Cancel` idempotently and fail-closed: committed receipts never
+        /// report `Cancelled`, and full unconfirmed receipt tables reject before mutating audit state.
+        pub(crate) fn handle_native_cancel(
+            &mut self,
+            req: &NativeRequestView<'_>,
+            ctx: NativeCancelCtx,
+            mut reply: NativeReply,
+        ) -> Result<NativeReply, KernelErrorCode> {
+            if req.idempotency_key != 0 {
+                if let Some(existing) = self.receipts.lookup(&ctx.key).copied() {
+                    if existing.phase != OperationPhase::Cancelled {
+                        let _ = self.record_audit(crate::state::AuditRecordInput {
+                            domain_id: req.domain_id,
+                            manifest_id: req.operation_id,
+                            decision: 0,
+                            error_code: KernelErrorCode::ApprovalConflict,
+                            policy_epoch: self.policy.epoch(),
+                            args_prefix: ctx.args_pfx,
+                            uri_prefix: ctx.uri_pfx,
+                        })?;
+                        reply.status = KernelErrorCode::ApprovalConflict;
+                    } else {
+                        reply.status = existing.status;
+                    }
+                    reply.phase = existing.phase;
+                    reply.receipt_seq = existing.receipt_seq;
+                    reply.audit_chain_prefix = existing.audit_chain_prefix;
+                    reply.approval_id = existing.approval_id;
+                    reply.version_before = existing.rev_before;
+                    reply.version_after = existing.rev_after;
+                    reply.delivery_confirmed = existing.delivery_confirmed;
+                    return Ok(reply);
+                }
+                if !self.receipts.can_record(&ctx.key) {
+                    return Err(KernelErrorCode::QuotaExceeded);
+                }
+            }
+            if !self.audit.can_append() {
+                return Err(KernelErrorCode::ReceiptSeqOverflow);
+            }
+            let (seq, mac) = self.record_audit(crate::state::AuditRecordInput {
+                domain_id: req.domain_id,
+                manifest_id: req.operation_id,
+                decision: 0,
+                error_code: KernelErrorCode::InvalidRequest,
+                policy_epoch: self.policy.epoch(),
+                args_prefix: ctx.args_pfx,
+                uri_prefix: ctx.uri_pfx,
+            })?;
+            let prefix = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
+            if req.idempotency_key != 0 {
+                self.receipts.record(ReceiptEntry {
+                    key: ctx.key,
+                    intent_sha256: compute_intent_sha256(&ctx.args_hash, req.expected_version, 2),
+                    phase: OperationPhase::Cancelled,
+                    status: KernelErrorCode::InvalidRequest,
+                    receipt_seq: seq,
+                    audit_chain_prefix: prefix,
+                    approval_id: req.approval_id,
+                    permit_id: 0,
+                    rev_before: req.expected_version,
+                    rev_after: req.expected_version,
+                    delivery_confirmed: true,
+                    updated_tick: self.tick(),
+                })?;
+            }
+            reply.status = KernelErrorCode::InvalidRequest;
+            reply.phase = OperationPhase::Cancelled;
+            reply.receipt_seq = seq;
+            reply.audit_chain_prefix = prefix;
+            Ok(reply)
+        }
+    }
+}

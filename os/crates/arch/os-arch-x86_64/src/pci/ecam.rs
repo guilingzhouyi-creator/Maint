@@ -436,3 +436,277 @@ impl<R: PciEcamReadPort> BusRootScanPort for McfgBusScanner<'_, R> {
         )
     }
 }
+
+// ── Consolidated Submodule: `ecam_ctrl` ─────────────────────────────────────
+/// Capability-scoped PCIe Command register control (`pci` unsafe bucket: +1 -> 2/2)
+/// and pure-safe 64-bit BAR & PCI Vendor-Specific (`0x09`) capability decoding.
+pub mod ecam_ctrl {
+    use os_abi::constants::{
+        PCI_SPEC_BAR_IS_IO, PCI_SPEC_BAR_MEM_ADDR_MASK, PCI_SPEC_BAR_TYPE_64BIT,
+        PCI_SPEC_CAP_ID_VENDOR, PCI_SPEC_CFG_BAR0, PCI_SPEC_CFG_CAP_PTR, PCI_SPEC_CFG_COMMAND,
+        PCI_SPEC_MAX_CAP_HOPS, PCI_SPEC_STATUS_CAP_LIST, PCI_SPEC_STD_HEADER_BYTES,
+    };
+    use os_abi::error::KernelErrorCode;
+
+    use super::super::ecam::{EcamReadWindow, PciEcamReadPort};
+
+    /// Restricted PCIe ECAM Command-register controller (NEVER writes any register other than `0x04`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EcamControlWindow {
+        read_win: EcamReadWindow,
+    }
+
+    impl EcamControlWindow {
+        #[must_use]
+        pub const fn new(read_win: EcamReadWindow) -> Self {
+            Self { read_win }
+        }
+
+        #[must_use]
+        pub const fn read_window(&self) -> &EcamReadWindow {
+            &self.read_win
+        }
+
+        /// Atomically read-modify-write ONLY the 16-bit PCI Command register (`0x04`) for `(bus, dev, func)`.
+        /// Preserves PCI Status bits (`0x06`, write-1-to-clear) by writing strictly 16 bits at offset `0x04`.
+        pub fn set_command_bits(
+            &self,
+            bus: u8,
+            dev: u8,
+            func: u8,
+            set_bits: u16,
+            clear_bits: u16,
+        ) -> Result<u16, KernelErrorCode> {
+            let cur_dword = self
+                .read_win
+                .read_u32(bus, dev, func, PCI_SPEC_CFG_COMMAND as u16)?;
+            let cur_cmd = (cur_dword & 0xFFFF) as u16;
+            let next_cmd = (cur_cmd | set_bits) & !clear_bits;
+            let addr = self
+                .read_win
+                .checked_addr(bus, dev, func, PCI_SPEC_CFG_COMMAND as u16)?;
+            // SAFETY: `checked_addr` verified `(bus, dev, func)` lies inside a validated ACPI MCFG
+            // ECAM window and `offset == 0x04` (2-byte aligned PCI Command register). Writing 16 bits
+            // modifies ONLY the PCI Command register without disturbing write-1-to-clear Status bits.
+            unsafe {
+                core::ptr::write_volatile(addr as *mut u16, next_cmd);
+            }
+            Ok(next_cmd)
+        }
+    }
+
+    #[inline]
+    fn cfg_r32<R: PciEcamReadPort>(
+        reader: &R,
+        bus: u8,
+        dev: u8,
+        func: u8,
+        off: u16,
+    ) -> Result<u32, KernelErrorCode> {
+        reader.read_u32(bus, dev, func, off)
+    }
+
+    /// Read a 32-bit or 64-bit MMIO BAR physical base address for `bar_idx in 0..6` (0 unsafe).
+    #[cold]
+    pub fn read_bar64_phys<R: PciEcamReadPort>(
+        reader: &R,
+        bus: u8,
+        dev: u8,
+        func: u8,
+        bar_idx: u8,
+    ) -> Result<u64, KernelErrorCode> {
+        if bar_idx >= 6 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let off = (PCI_SPEC_CFG_BAR0 + usize::from(bar_idx) * 4) as u16;
+        let raw_lo = cfg_r32(reader, bus, dev, func, off)?;
+        if raw_lo == 0 || (raw_lo & PCI_SPEC_BAR_IS_IO) != 0 {
+            return Err(KernelErrorCode::Unsupported);
+        }
+        let lo = u64::from(raw_lo & PCI_SPEC_BAR_MEM_ADDR_MASK);
+        let is_64 = (raw_lo & 0x06) == PCI_SPEC_BAR_TYPE_64BIT;
+        let hi = if is_64 {
+            if bar_idx >= 5 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            u64::from(cfg_r32(reader, bus, dev, func, off + 4)?)
+        } else {
+            0
+        };
+        let phys = lo | (hi << 32);
+        if phys == 0 {
+            return Err(KernelErrorCode::ResourceNotFound);
+        }
+        Ok(phys)
+    }
+
+    /// Decoded PCI-SIG Vendor-Specific Capability (`cap_id == 0x09`) header + extended fields.
+    /// Matches standard VirtIO 1.2 PCI capability layout (`cfg_type`, `bar`, `offset`, `length`,
+    /// plus optional `notify_off_multiplier` when `cap_len >= 20`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct PciVendorCapInfo {
+        pub cap_offset: u8,
+        pub cap_len: u8,
+        pub cfg_type: u8,
+        pub bar: u8,
+        pub bar_offset: u32,
+        pub length: u32,
+        pub extra_u32: u32,
+    }
+
+    /// Walk the standard PCI capability linked list (`<= 48` hops) and extract all Vendor-Specific
+    /// (`0x09`) capabilities into `out` (0 unsafe, 0 heap).
+    #[cold]
+    pub fn scan_pci_vendor_caps<R: PciEcamReadPort>(
+        reader: &R,
+        bus: u8,
+        dev: u8,
+        func: u8,
+        out: &mut [PciVendorCapInfo],
+    ) -> Result<usize, KernelErrorCode> {
+        let cmd_status = cfg_r32(reader, bus, dev, func, PCI_SPEC_CFG_COMMAND as u16)?;
+        let status = ((cmd_status >> 16) & 0xFFFF) as u16;
+        if (status & PCI_SPEC_STATUS_CAP_LIST) == 0 {
+            return Ok(0);
+        }
+        let cap_word = cfg_r32(reader, bus, dev, func, PCI_SPEC_CFG_CAP_PTR as u16)?;
+        let mut ptr = (cap_word & 0xFC) as usize;
+        let mut hops = 0u8;
+        let mut count = 0usize;
+
+        while ptr >= 0x40
+            && ptr + 16 <= PCI_SPEC_STD_HEADER_BYTES
+            && hops < PCI_SPEC_MAX_CAP_HOPS
+            && count < out.len()
+        {
+            let w0 = cfg_r32(reader, bus, dev, func, ptr as u16)?;
+            let cap_id = (w0 & 0xFF) as u8;
+            let next = ((w0 >> 8) & 0xFC) as usize;
+            let cap_len = ((w0 >> 16) & 0xFF) as u8;
+            let cfg_type = ((w0 >> 24) & 0xFF) as u8;
+
+            if cap_id == PCI_SPEC_CAP_ID_VENDOR && usize::from(cap_len) >= 16 {
+                let mut words = [0u32; 4];
+                let count_w = if usize::from(cap_len) >= 20 && ptr + 20 <= PCI_SPEC_STD_HEADER_BYTES
+                {
+                    4usize
+                } else {
+                    3usize
+                };
+                for (k, slot) in words.iter_mut().take(count_w).enumerate() {
+                    *slot = cfg_r32(reader, bus, dev, func, (ptr + 4 + k * 4) as u16)?;
+                }
+                out[count] = PciVendorCapInfo {
+                    cap_offset: ptr as u8,
+                    cap_len,
+                    cfg_type,
+                    bar: (words[0] & 0xFF) as u8,
+                    bar_offset: words[1],
+                    length: words[2],
+                    extra_u32: words[3],
+                };
+                count += 1;
+            }
+            if next == 0 || next == ptr {
+                break;
+            }
+            ptr = next;
+            hops += 1;
+        }
+        Ok(count)
+    }
+}
+
+// ── Consolidated Submodule: `enumerator` ─────────────────────────────────────
+/// Unified DMAR-bound PCIe ECAM hardware enumerator (`EcamTopologyEnumerator`, `0` unsafe,
+/// `#![no_std]`, zero heap).
+///
+/// Combines bridge-pruned ECAM discovery with ACPI DMAR DRHD scope resolution and deterministic
+/// `stable_device_uid` assignment, implementing `os_abi::ports::HardwareEnumeratorPort`.
+pub mod enumerator {
+    use os_abi::constants::{BUS_KIND_PCIE_ECAM, SVC_DEV_FLAG_IOMMU_PROTECTED};
+    use os_abi::device_abi::{BusKind, DeviceDesc};
+    use os_abi::error::KernelErrorCode;
+    use os_abi::hw_inventory_snapshot::stable_device_uid;
+    use os_abi::ports::HardwareEnumeratorPort;
+
+    use crate::acpi::{DmarInfo, McfgSegment};
+    use crate::pci::ecam::{PciEcamReadPort, scan_mcfg_segment_readonly};
+
+    /// DMAR-aware bridge-pruned PCIe segment scan assigning deterministic `stable_device_uid`s and
+    /// authoritative per-BDF `iommu_unit_idx` + `SVC_DEV_FLAG_IOMMU_PROTECTED` flags (`0` unsafe).
+    #[cold]
+    #[inline(never)]
+    pub fn scan_mcfg_segment_with_dmar<R: PciEcamReadPort>(
+        reader: &R,
+        segment: McfgSegment,
+        dmar: Option<&DmarInfo>,
+        out: &mut [DeviceDesc],
+    ) -> Result<usize, KernelErrorCode> {
+        let count = scan_mcfg_segment_readonly(reader, segment, 0, false, 1, out)?;
+        for desc in &mut out[..count] {
+            let bdf = desc.bus_addr_bdf as u16;
+            let bus = (bdf >> 8) as u8;
+            let dev = ((bdf >> 3) & 0x1F) as u8;
+            let func = (bdf & 0x07) as u8;
+            desc.device_uid = stable_device_uid(
+                BUS_KIND_PCIE_ECAM,
+                segment.segment_group,
+                desc.bus_addr_bdf,
+                desc.vendor_id,
+                desc.device_id,
+                desc.revision,
+            );
+            if let Some(unit_idx) = dmar
+                .and_then(|d| d.resolve_iommu_unit_for_bdf(segment.segment_group, bus, dev, func))
+            {
+                desc.iommu_unit_idx = unit_idx;
+                desc.flags |= SVC_DEV_FLAG_IOMMU_PROTECTED;
+            } else {
+                desc.iommu_unit_idx = 0;
+                desc.flags &= !SVC_DEV_FLAG_IOMMU_PROTECTED;
+            }
+            *desc = desc.seal();
+        }
+        Ok(count)
+    }
+
+    /// Unified `HardwareEnumeratorPort` adapter binding an `MCFG` ECAM window and optional `DMAR` info.
+    pub struct EcamTopologyEnumerator<'a, R: PciEcamReadPort> {
+        pub reader: &'a R,
+        pub segment: McfgSegment,
+        pub dmar: Option<&'a DmarInfo>,
+        pub epoch: u32,
+    }
+
+    impl<'a, R: PciEcamReadPort> EcamTopologyEnumerator<'a, R> {
+        #[must_use]
+        pub const fn new(
+            reader: &'a R,
+            segment: McfgSegment,
+            dmar: Option<&'a DmarInfo>,
+            epoch: u32,
+        ) -> Self {
+            Self {
+                reader,
+                segment,
+                dmar,
+                epoch,
+            }
+        }
+    }
+
+    impl<R: PciEcamReadPort> HardwareEnumeratorPort for EcamTopologyEnumerator<'_, R> {
+        fn bus_kind(&self) -> BusKind {
+            BusKind::PCIE_ECAM
+        }
+
+        fn topology_epoch(&self) -> u32 {
+            self.epoch
+        }
+
+        fn enumerate_devices(&self, out: &mut [DeviceDesc]) -> usize {
+            scan_mcfg_segment_with_dmar(self.reader, self.segment, self.dmar, out).unwrap_or(0)
+        }
+    }
+}

@@ -1,6 +1,35 @@
 //! Hardware-neutral strongly-typed input events and focus-generation-bound queue grants
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero POSIX tty/pty/evdev leakage).
 
+//! # GateOS Keyboard, Scancode Set 1, and Global Hotkey ABI Architecture
+//!
+//! Defines the zero-heap, `#![forbid(unsafe_code)]` input event wire contract shared
+//! across Ring 0 (`os-kernel`), isolated `INPUTDRV.ELF`, Ring 1 `SYSD.ELF`, and
+//! Ring 2 interactive clients (`os-console-bin` / `os-desktop-bin`):
+//!
+//! - **Canonical KeyCode & Modifiers**: Every keyboard input (PS/2 Set 1, virtio-input,
+//!   xHCI HID boot keyboard, or serial VT/CSI fallback) normalizes into a single
+//!   fixed-layout `KeyEvent` with explicit `KeyAction` (`Press`/`Repeat`/`Release`)
+//!   and `KeyModifiers` bitmask (`Shift`/`Ctrl`/`Alt`/`Meta`).
+//! - **Single-Authority Global Hotkey Table**: `match_global_hotkey` is the sole SSOT
+//!   for system-level shortcuts (`Alt+Tab`, `Alt+F4`, `Ctrl+Alt+Esc`, `Meta+Space`,
+//!   `F1..F12` rescue/expose bindings); Ring 2 clients cannot intercept reserved
+//!   Ring 1 supervisor hotkeys.
+//! - **Fullscreen Console Scroll Discipline**: Navigation keys (`PageUp`/`PageDown`,
+//!   `Shift+Up`/`Shift+Down`, `Ctrl+Home`/`Ctrl+End`) and serial CSI sequences
+//!   (`\x1b[5~`/`\x1b[6~`) route deterministically into the Ring 2 viewport history
+//!   without activating the Tier 6 GUI mouse cursor plane.
+//! - **Zero-PTY Non-POSIX Guarantee**: Input rings deliver structured `KeyEvent`
+//!   frames directly through shared-memory SPSC queues (`InputQueueGrant`) with
+//!   explicit sequence numbers and drop counters — never byte-stream TTY line
+//!   disciplines or implicit `termios` echo loops.
+//! - **Fail-Closed Decode**: Unknown scancodes, truncated escape sequences, and
+//!   corrupted modifier bits decode to `None` without panicking or stalling the ring.
+//! - **Bounded Queue Grants**: `InputQueueGrant` enforces power-of-two slot counts
+//!   and cache-line-aligned head/tail cursors verified by host and Kani contracts.
+//! - **Repeat Rate Determinism**: Software key-repeat synthesis uses monotonic tick
+//!   intervals so held navigation keys scroll smoothly under both KVM and TCG.
+
 use crate::codec::Crc32cHasher;
 use crate::constants::{
     ABI_INPUT_GRANT_MAGIC, ABI_KEY_EVENT_MAGIC, ABI_VERSION, GLOBAL_HOTKEY_BIT_ALT_TAB,
@@ -559,4 +588,19 @@ pub const fn ps2_set1_to_ascii(code: u8, shift: bool) -> Option<u8> {
     }
     let b = if shift { UPPER[idx] } else { LOWER[idx] };
     if b >= 0x20 && b < 0x7F { Some(b) } else { None }
+}
+
+#[doc(hidden)]
+pub(crate) mod root_exports {
+    pub use super::super::input_abi::{
+        InputQueueGrant, KeyAction, KeyCode, KeyEvent, KeyModifiers, match_global_hotkey,
+        ps2_set1_to_ascii, serial_byte_to_key_event,
+    };
+    pub use super::super::pointer_abi::{
+        INPUT_CAP_ALL, INPUT_CAP_KEYBOARD, INPUT_CAP_MULTI_TOUCH, INPUT_CAP_POINTER_ABS,
+        INPUT_CAP_POINTER_REL, INPUT_CAP_WHEEL_H, INPUT_CAP_WHEEL_V, MultiPointerMode,
+        PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_BTN_ALL, PTR_BTN_LEFT, PTR_BTN_MIDDLE, PTR_BTN_RIGHT,
+        PTR_BTN_SIDE4, PTR_BTN_SIDE5, PTR_FLAG_ALL, PTR_FLAG_COALESCED, PTR_FLAG_HIGH_RES_WHEEL,
+        PTR_FLAG_RELATIVE, PointerEvent, PointerEventKind, PointerSeatRole,
+    };
 }

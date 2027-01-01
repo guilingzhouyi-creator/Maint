@@ -2,8 +2,8 @@
 
 pub mod cdt;
 pub mod cnode;
-pub mod ops;
-pub mod types;
+pub use cdt::ops;
+pub use cnode::types;
 
 pub use cdt::Cdt;
 pub use cnode::{CNode, ColdCapMeta, HotCapSlot};

@@ -1,18 +1,18 @@
 //! Display geometry, color isolation palettes, compositor layers, surface leases, and streaming.
 
-pub mod anim_curve;
+pub use display_scale::anim_curve;
 pub mod appearance_abi;
-pub mod color_abi;
-pub mod compositor_abi;
+pub use appearance_abi::compositor_abi;
+pub use display_geom::color_abi;
 pub mod cursor_config;
 pub mod cursor_plane;
-pub mod display_abi;
+pub use swapchain_abi::display_abi;
 pub mod display_geom;
 pub mod display_scale;
-pub mod display_scale_spec;
-pub mod focus_lease;
-pub mod render_partition;
-pub mod stream_abi;
+pub use cursor_config::display_scale_spec;
+pub use cursor_plane::stream_abi;
+pub use surface_lease::focus_lease;
+pub use surface_lease::render_partition;
 pub mod surface_lease;
 pub mod swapchain_abi;
-pub mod ui_contract;
+pub use display_scale::ui_contract;

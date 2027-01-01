@@ -463,3 +463,300 @@ pub const fn verify_hmac_sha256_domain(
     let computed = hmac_sha256_domain(key, domain, data);
     ct_eq(&computed, expected_tag)
 }
+
+// ── Consolidated Submodule: `tlv` ─────────────────────────────────────
+/// Canonical ascending-tag TLV argument codec and single-pass dispatch metadata extraction
+/// (`#![no_std]`, zero-alloc, panic-free).
+pub mod tlv {
+    use crate::bus_payload::PayloadCursor;
+    use crate::constants::{ABI_TLV_TAG_APPROVAL_ID, ABI_TLV_TAG_OP_MODE, ABI_TLV_TAG_TOOL_ID};
+    use crate::error::KernelErrorCode;
+
+    /// Maximum number of TLV items accepted in canonical args.
+    pub const KERN_MAX_ARGS_TLV_ITEMS: usize = 32;
+
+    /// Validate canonical TLV argument bytes: ascending unique tags, bounded sizes/items.
+    pub fn validate_args_tlv(bytes: &[u8]) -> Result<usize, KernelErrorCode> {
+        let mut cursor = PayloadCursor::new(bytes);
+        let mut prev_tag = 0u16;
+        let mut count = 0usize;
+        while cursor.remaining() > 0 {
+            if count >= KERN_MAX_ARGS_TLV_ITEMS {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            let tag = cursor.read_u16_le()?;
+            if tag == 0 || (count > 0 && tag <= prev_tag) {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let len = usize::from(cursor.read_u16_le()?);
+            let _ = cursor.read_bytes(len)?;
+            prev_tag = tag;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Encode canonical TLV arguments from ordered `(tag, value)` slices.
+    pub fn encode_args_tlv(
+        items: &[(u16, &[u8])],
+        out: &mut [u8],
+    ) -> Result<usize, KernelErrorCode> {
+        if items.len() > KERN_MAX_ARGS_TLV_ITEMS {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        let mut pos = 0usize;
+        let mut prev_tag = 0u16;
+        for (idx, (tag, value)) in items.iter().enumerate() {
+            if *tag == 0 || (idx > 0 && *tag <= prev_tag) {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let vlen = u16::try_from(value.len()).map_err(|_| KernelErrorCode::InvalidLength)?;
+            let end = pos
+                .checked_add(4)
+                .and_then(|p| p.checked_add(value.len()))
+                .ok_or(KernelErrorCode::InvalidLength)?;
+            let dst = out
+                .get_mut(pos..end)
+                .ok_or(KernelErrorCode::BufferTooSmall)?;
+            dst[0..2].copy_from_slice(&tag.to_le_bytes());
+            dst[2..4].copy_from_slice(&vlen.to_le_bytes());
+            dst[4..].copy_from_slice(value);
+            pos = end;
+            prev_tag = *tag;
+        }
+        Ok(pos)
+    }
+
+    /// Lookup a single canonical TLV tag after validating canonical ordering and bounds.
+    pub fn find_tlv_value(bytes: &[u8], target_tag: u16) -> Result<Option<&[u8]>, KernelErrorCode> {
+        if target_tag == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let mut cursor = PayloadCursor::new(bytes);
+        let mut prev_tag = 0u16;
+        let mut count = 0usize;
+        let mut found = None;
+        while cursor.remaining() > 0 {
+            if count >= KERN_MAX_ARGS_TLV_ITEMS {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            let tag = cursor.read_u16_le()?;
+            if tag == 0 || (count > 0 && tag <= prev_tag) {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let len = usize::from(cursor.read_u16_le()?);
+            let value = cursor.read_bytes(len)?;
+            if tag == target_tag {
+                found = Some(value);
+            }
+            prev_tag = tag;
+            count += 1;
+        }
+        Ok(found)
+    }
+
+    /// Read an optional little-endian `u8` from a canonical TLV tag (rejects wrong lengths).
+    pub fn read_tlv_u8(bytes: &[u8], target_tag: u16) -> Result<Option<u8>, KernelErrorCode> {
+        match find_tlv_value(bytes, target_tag)? {
+            None => Ok(None),
+            Some([v]) => Ok(Some(*v)),
+            Some(_) => Err(KernelErrorCode::InvalidLength),
+        }
+    }
+
+    /// Read an optional little-endian `u32` from a canonical TLV tag (rejects wrong lengths).
+    pub fn read_tlv_u32(bytes: &[u8], target_tag: u16) -> Result<Option<u32>, KernelErrorCode> {
+        match find_tlv_value(bytes, target_tag)? {
+            None => Ok(None),
+            Some(r) if r.len() == 4 => Ok(Some(u32::from_le_bytes([r[0], r[1], r[2], r[3]]))),
+            Some(_) => Err(KernelErrorCode::InvalidLength),
+        }
+    }
+
+    /// Read an optional little-endian `u64` from a canonical TLV tag (rejects wrong lengths).
+    pub fn read_tlv_u64(bytes: &[u8], target_tag: u16) -> Result<Option<u64>, KernelErrorCode> {
+        match find_tlv_value(bytes, target_tag)? {
+            None => Ok(None),
+            Some(r) if r.len() == 8 => Ok(Some(u64::from_le_bytes([
+                r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+            ]))),
+            Some(_) => Err(KernelErrorCode::InvalidLength),
+        }
+    }
+
+    /// Typed kernel dispatch metadata extracted in a single canonical TLV pass.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct DispatchTlvMeta {
+        pub tool_id: Option<u32>,
+        pub op_mode: Option<u8>,
+        pub approval_id: Option<u64>,
+    }
+
+    /// Validate canonical TLV ordering + item cap while extracting `(tool_id, op_mode, approval_id)`
+    /// in a single linear pass (replaces 4 separate TLV scans on the syscall hot path).
+    pub fn parse_dispatch_tlv_meta(bytes: &[u8]) -> Result<DispatchTlvMeta, KernelErrorCode> {
+        let mut cursor = PayloadCursor::new(bytes);
+        let mut prev_tag = 0u16;
+        let mut count = 0usize;
+        let mut meta = DispatchTlvMeta::default();
+        while cursor.remaining() > 0 {
+            if count >= KERN_MAX_ARGS_TLV_ITEMS {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            let tag = cursor.read_u16_le()?;
+            if tag == 0 || (count > 0 && tag <= prev_tag) {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let len = usize::from(cursor.read_u16_le()?);
+            let v = cursor.read_bytes(len)?;
+            match tag {
+                ABI_TLV_TAG_TOOL_ID => {
+                    if v.len() != 4 {
+                        return Err(KernelErrorCode::InvalidLength);
+                    }
+                    meta.tool_id = Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]));
+                }
+                ABI_TLV_TAG_OP_MODE => {
+                    if v.len() != 1 {
+                        return Err(KernelErrorCode::InvalidLength);
+                    }
+                    meta.op_mode = Some(v[0]);
+                }
+                ABI_TLV_TAG_APPROVAL_ID => {
+                    if v.len() != 8 {
+                        return Err(KernelErrorCode::InvalidLength);
+                    }
+                    meta.approval_id = Some(u64::from_le_bytes([
+                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                    ]));
+                }
+                _ => {}
+            }
+            prev_tag = tag;
+            count += 1;
+        }
+        Ok(meta)
+    }
+}
+
+// ── Consolidated Submodule: `codec_bytes` ─────────────────────────────────────
+/// Panic-free `#![no_std]` little-endian byte, range, and ring-index helpers re-exported by `codec`.
+pub(crate) mod codec_bytes {
+    /// Panic-free little-endian `u16` reader (returns 0 if out of bounds).
+    #[inline]
+    #[must_use]
+    pub const fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+        if let Some(end) = off.checked_add(2)
+            && end <= buf.len()
+        {
+            return u16::from_le_bytes([buf[off], buf[off + 1]]);
+        }
+        0
+    }
+
+    /// Panic-free little-endian `u32` reader.
+    #[inline]
+    #[must_use]
+    pub const fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+        if let Some(end) = off.checked_add(4)
+            && end <= buf.len()
+        {
+            return u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        }
+        0
+    }
+
+    /// Panic-free little-endian `u64` reader.
+    #[inline]
+    #[must_use]
+    pub const fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+        if let Some(end) = off.checked_add(8)
+            && end <= buf.len()
+        {
+            return u64::from_le_bytes([
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+            ]);
+        }
+        0
+    }
+
+    /// Copy `src` into `dst[off..off + src.len()]` if it fits; returns `true` on success.
+    #[inline]
+    pub const fn write_bytes(dst: &mut [u8], off: usize, src: &[u8]) -> bool {
+        let Some(end) = off.checked_add(src.len()) else {
+            return false;
+        };
+        if end > dst.len() {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < src.len() {
+            dst[off + i] = src[i];
+            i += 1;
+        }
+        true
+    }
+
+    /// Pack two `u64` words into a 16-byte little-endian summary buffer (single source of truth).
+    #[inline(always)]
+    #[must_use]
+    pub const fn pack_u64_pair(a: u64, b: u64) -> [u8; 16] {
+        let (lo, hi) = (a.to_le_bytes(), b.to_le_bytes());
+        [
+            lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3],
+            hi[4], hi[5], hi[6], hi[7],
+        ]
+    }
+
+    /// True iff every byte in `bytes` is zero.
+    #[inline]
+    #[must_use]
+    pub const fn is_all_zero(bytes: &[u8]) -> bool {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Word-at-a-time runtime zero check (`8 B/step` SWAR OR, zero `unsafe`).
+    #[inline]
+    #[must_use]
+    pub fn is_all_zero_fast(bytes: &[u8]) -> bool {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        let mut acc = 0u64;
+        for chunk in chunks {
+            acc |= u64::from_ne_bytes(*chunk);
+        }
+        if acc != 0 {
+            return false;
+        }
+        let mut tail = 0u8;
+        for &b in rem {
+            tail |= b;
+        }
+        tail == 0
+    }
+
+    /// Zero-division ring index wrap helper (power-of-two compiles to single bitmask AND).
+    #[inline(always)]
+    #[must_use]
+    pub const fn wrap_ring_index<const CAP: usize>(idx: usize) -> usize {
+        assert!(CAP > 0);
+        if CAP.is_power_of_two() {
+            idx & (CAP - 1)
+        } else {
+            idx % CAP
+        }
+    }
+}

@@ -312,6 +312,7 @@ dependencies = [
  "maint-primitives",
  "os-abi",
  "os-alloc",
+ "os-arch-x86_64",
  "os-console",
  "os-drv-accel",
  "os-drv-block",

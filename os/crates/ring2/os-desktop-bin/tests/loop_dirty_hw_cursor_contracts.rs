@@ -157,6 +157,7 @@ fn hw_cursor_active_exits_software_cursor_drawing_and_skips_motion_dirty() {
         appearance_word: 0,
         appearance_meta: 0,
         backdrop_pixels: None,
+        shared_font_atlas_ro: None,
         surface: &mut surface,
         out_rects: &mut out,
     };
@@ -227,6 +228,7 @@ fn desktop_menu_toggle_preserves_visual_gen_and_keeps_wallpaper_cache_warm() {
             appearance_word: 0,
             appearance_meta: 0,
             backdrop_pixels: None,
+            shared_font_atlas_ro: None,
             surface: &mut surface,
             out_rects: &mut out,
         };
@@ -251,6 +253,7 @@ fn desktop_menu_toggle_preserves_visual_gen_and_keeps_wallpaper_cache_warm() {
             appearance_word: 0,
             appearance_meta: 0,
             backdrop_pixels: None,
+            shared_font_atlas_ro: None,
             surface: &mut surface,
             out_rects: &mut out,
         };

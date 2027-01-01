@@ -387,3 +387,494 @@ impl BoundAdvice {
         Ok(())
     }
 }
+
+// ── Consolidated Submodule: `weighted_mesh` ─────────────────────────────────────
+/// Pure-function ATG Tier A bounded weighted-mesh cost model (`shared-fanout-weighted-mesh-bounded-v1`).
+/// `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, strictly advisory/offline (not wired to prod).
+///
+/// Uses authoritative non-negative additive per-cut axis weights (`x_link_weights`, `y_link_weights`)
+/// with O(1) prefix-sum span queries and optional per-replica queue/energy/failure overhead.
+/// Reduces bit-for-bit to `shared-fanout-hpwl-xy-yx-v1` when all link weights are 1 and overheads are 0.
+pub mod weighted_mesh {
+    use os_abi::error::KernelErrorCode;
+
+    use super::super::cost_model::{
+        CostBreakdown, FanoutCostModel, ProofLevel, SupportSummary, VerifiedPlan,
+    };
+    use super::super::{AxisSpans, GridPoint, MAX_REPLICAS, Receiver, Span, Trunk, TypedOpGraph};
+
+    /// Distinct versioned identifier for the bounded weighted-mesh model (never reuses v1 ID).
+    pub const WEIGHTED_ALGORITHM_ID: &str = "shared-fanout-weighted-mesh-bounded-v1";
+
+    /// Maximum authoritative coordinate dimension per axis (`0..64` -> up to 4,096 mesh nodes).
+    pub const MAX_WEIGHTED_AXIS: usize = 64;
+
+    /// Authoritative per-replica fixed overhead components (non-negative, checked for overflow).
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct ReplicaCostProfile {
+        pub queue_units: u64,
+        pub energy_proxy_units: u64,
+        pub failure_reserve_units: u64,
+    }
+
+    impl ReplicaCostProfile {
+        #[must_use]
+        pub const fn zero() -> Self {
+            Self {
+                queue_units: 0,
+                energy_proxy_units: 0,
+                failure_reserve_units: 0,
+            }
+        }
+
+        pub const fn total_checked(&self) -> Result<u64, KernelErrorCode> {
+            let Some(a) = self.queue_units.checked_add(self.energy_proxy_units) else {
+                return Err(KernelErrorCode::QuotaExceeded);
+            };
+            let Some(b) = a.checked_add(self.failure_reserve_units) else {
+                return Err(KernelErrorCode::QuotaExceeded);
+            };
+            Ok(b)
+        }
+    }
+
+    /// Bounded zero-heap authoritative weighted 2D mesh cost model (`ProofLevel::P2BoundedExact`).
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct WeightedMeshBoundedV1 {
+        width: u16,
+        height: u16,
+        x_prefix: [u64; MAX_WEIGHTED_AXIS],
+        y_prefix: [u64; MAX_WEIGHTED_AXIS],
+        replica_profiles: [ReplicaCostProfile; MAX_REPLICAS],
+        replica_profile_count: usize,
+    }
+
+    impl WeightedMeshBoundedV1 {
+        /// Construct from authoritative inter-column `x_link_weights` (`W - 1` cuts) and
+        /// inter-row `y_link_weights` (`H - 1` cuts) with zero per-replica overhead.
+        pub fn new(
+            x_link_weights: &[u64],
+            y_link_weights: &[u64],
+        ) -> Result<Self, KernelErrorCode> {
+            Self::with_replica_profiles(x_link_weights, y_link_weights, &[])
+        }
+
+        /// Construct with authoritative axis cut weights and optional per-replica overhead profiles.
+        /// Fails closed on dimension out-of-bounds or prefix-sum / profile arithmetic overflow.
+        pub fn with_replica_profiles(
+            x_link_weights: &[u64],
+            y_link_weights: &[u64],
+            profiles: &[ReplicaCostProfile],
+        ) -> Result<Self, KernelErrorCode> {
+            let width = x_link_weights
+                .len()
+                .checked_add(1)
+                .ok_or(KernelErrorCode::QuotaExceeded)?;
+            let height = y_link_weights
+                .len()
+                .checked_add(1)
+                .ok_or(KernelErrorCode::QuotaExceeded)?;
+            if width > MAX_WEIGHTED_AXIS
+                || height > MAX_WEIGHTED_AXIS
+                || profiles.len() > MAX_REPLICAS
+            {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+
+            let mut x_prefix = [0u64; MAX_WEIGHTED_AXIS];
+            for (i, &w) in x_link_weights.iter().enumerate() {
+                x_prefix[i + 1] = x_prefix[i]
+                    .checked_add(w)
+                    .ok_or(KernelErrorCode::QuotaExceeded)?;
+            }
+
+            let mut y_prefix = [0u64; MAX_WEIGHTED_AXIS];
+            for (i, &w) in y_link_weights.iter().enumerate() {
+                y_prefix[i + 1] = y_prefix[i]
+                    .checked_add(w)
+                    .ok_or(KernelErrorCode::QuotaExceeded)?;
+            }
+
+            let mut replica_profiles = [ReplicaCostProfile::zero(); MAX_REPLICAS];
+            for (i, &prof) in profiles.iter().enumerate() {
+                let _ = prof.total_checked()?;
+                replica_profiles[i] = prof;
+            }
+
+            Ok(Self {
+                width: width as u16,
+                height: height as u16,
+                x_prefix,
+                y_prefix,
+                replica_profiles,
+                replica_profile_count: profiles.len(),
+            })
+        }
+
+        #[must_use]
+        pub const fn width(&self) -> u16 {
+            self.width
+        }
+
+        #[must_use]
+        pub const fn height(&self) -> u16 {
+            self.height
+        }
+
+        #[inline]
+        fn check_point(&self, p: GridPoint) -> Result<(), KernelErrorCode> {
+            if p.x >= self.width || p.y >= self.height {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            Ok(())
+        }
+
+        #[inline]
+        fn check_support_bounds(&self, support: &SupportSummary) -> Result<(), KernelErrorCode> {
+            if support.max_x >= self.width || support.max_y >= self.height {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            Ok(())
+        }
+
+        #[inline]
+        const fn x_span_cost(&self, span: Span) -> u64 {
+            self.x_prefix[span.high as usize] - self.x_prefix[span.low as usize]
+        }
+
+        #[inline]
+        const fn y_span_cost(&self, span: Span) -> u64 {
+            self.y_prefix[span.high as usize] - self.y_prefix[span.low as usize]
+        }
+
+        #[inline]
+        const fn profile_for(&self, replica_index: usize) -> ReplicaCostProfile {
+            if replica_index < self.replica_profile_count {
+                self.replica_profiles[replica_index]
+            } else {
+                ReplicaCostProfile::zero()
+            }
+        }
+
+        fn weighted_branches(
+            &self,
+            source: GridPoint,
+            trunk: Trunk,
+            x_spans: &AxisSpans,
+            y_spans: &AxisSpans,
+        ) -> Result<u64, KernelErrorCode> {
+            let mut total = 0u64;
+            match trunk {
+                Trunk::X => {
+                    for &span in x_spans.spans() {
+                        let ext = span.extend(source.y);
+                        total = total
+                            .checked_add(self.y_span_cost(ext))
+                            .ok_or(KernelErrorCode::QuotaExceeded)?;
+                    }
+                }
+                Trunk::Y => {
+                    for &span in y_spans.spans() {
+                        let ext = span.extend(source.x);
+                        total = total
+                            .checked_add(self.x_span_cost(ext))
+                            .ok_or(KernelErrorCode::QuotaExceeded)?;
+                    }
+                }
+            }
+            Ok(total)
+        }
+
+        /// Evaluate a single explicit `(replica_index, source, trunk)` route for shadow/oracle comparison.
+        pub fn evaluate_reference_route(
+            &self,
+            replica_index: usize,
+            source: GridPoint,
+            trunk: Trunk,
+            receivers: &[Receiver],
+        ) -> Result<CostBreakdown, KernelErrorCode> {
+            let x_spans = AxisSpans::build(receivers, Trunk::X);
+            let y_spans = AxisSpans::build(receivers, Trunk::Y);
+            let support = SupportSummary::from_receivers(receivers, &x_spans, &y_spans)?;
+            self.evaluate_exact(
+                replica_index,
+                source,
+                trunk,
+                receivers,
+                &support,
+                &x_spans,
+                &y_spans,
+            )
+        }
+    }
+
+    impl FanoutCostModel for WeightedMeshBoundedV1 {
+        fn algorithm_id(&self) -> &'static str {
+            WEIGHTED_ALGORITHM_ID
+        }
+
+        fn proof_level(&self) -> ProofLevel {
+            ProofLevel::P2BoundedExact
+        }
+
+        fn lower_bound(
+            &self,
+            replica_index: usize,
+            source: GridPoint,
+            support: &SupportSummary,
+        ) -> Result<u64, KernelErrorCode> {
+            self.check_point(source)?;
+            self.check_support_bounds(support)?;
+            let dx = self.x_span_cost(support.x_span().extend(source.x));
+            let dy = self.y_span_cost(support.y_span().extend(source.y));
+            let transfer_lb = dx.checked_add(dy).ok_or(KernelErrorCode::QuotaExceeded)?;
+            let prof_total = self.profile_for(replica_index).total_checked()?;
+            transfer_lb
+                .checked_add(prof_total)
+                .ok_or(KernelErrorCode::QuotaExceeded)
+        }
+
+        fn evaluate_exact(
+            &self,
+            replica_index: usize,
+            source: GridPoint,
+            trunk: Trunk,
+            _receivers: &[Receiver],
+            support: &SupportSummary,
+            x_spans: &AxisSpans,
+            y_spans: &AxisSpans,
+        ) -> Result<CostBreakdown, KernelErrorCode> {
+            self.check_point(source)?;
+            self.check_support_bounds(support)?;
+            let trunk_cost = match trunk {
+                Trunk::X => self.x_span_cost(support.x_span().extend(source.x)),
+                Trunk::Y => self.y_span_cost(support.y_span().extend(source.y)),
+            };
+            let branch_cost = if support.coincident {
+                match trunk {
+                    Trunk::X => self.y_span_cost(support.y_span().extend(source.y)),
+                    Trunk::Y => self.x_span_cost(support.x_span().extend(source.x)),
+                }
+            } else {
+                self.weighted_branches(source, trunk, x_spans, y_spans)?
+            };
+            let transfer_units = trunk_cost
+                .checked_add(branch_cost)
+                .ok_or(KernelErrorCode::QuotaExceeded)?;
+            let prof = self.profile_for(replica_index);
+            let breakdown = CostBreakdown {
+                transfer_units,
+                queue_units: prof.queue_units,
+                energy_proxy_units: prof.energy_proxy_units,
+                failure_reserve_units: prof.failure_reserve_units,
+            };
+            let _ = breakdown.total_checked()?;
+            Ok(breakdown)
+        }
+    }
+
+    impl<const N: usize, const E: usize> TypedOpGraph<N, E> {
+        /// Plan advisory replica & trunk selection under an authoritative [`WeightedMeshBoundedV1`]
+        /// cost model after running full graph budget/type/cancellation/edge-bijection validation.
+        /// Advisory-only; never alters transport, authority, or logical budgets.
+        pub fn plan_weighted_fanout_verified(
+            &self,
+            source_node: u16,
+            receivers: &[Receiver],
+            replicas: &[GridPoint],
+            model: &WeightedMeshBoundedV1,
+            max_targets: u64,
+            max_bytes: u64,
+        ) -> Result<VerifiedPlan, KernelErrorCode> {
+            self.plan_with_cost_model(
+                source_node,
+                receivers,
+                replicas,
+                model,
+                max_targets,
+                max_bytes,
+            )
+        }
+    }
+}
+
+// ── Consolidated Submodule: `sampler` ─────────────────────────────────────
+/// A3-sim default-OFF, bounded, aggregate-only read-only shadow sampler.
+/// Zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, `os-abi`-only.
+/// Never stores ObjectId, GridPoint, capabilities, or payloads, and never affects dispatch.
+pub mod sampler {
+    use os_abi::error::KernelErrorCode;
+
+    use super::super::ALGORITHM_ID;
+    use super::super::shadow::ShadowStats;
+
+    /// Explicit sampling mode; defaults strictly to `Off`.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum SamplingMode {
+        #[default]
+        Off,
+        ReadOnlyShadow,
+    }
+
+    /// Bounded per-window read-only sampling policy.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct SamplingPolicy {
+        pub mode: SamplingMode,
+        pub window_budget: u32,
+    }
+
+    /// Outcome of one non-blocking sampling attempt.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum SampleStatus {
+        Disabled,
+        BudgetExhausted,
+        Recorded,
+        Skipped,
+        Denied(KernelErrorCode),
+    }
+
+    /// Aggregate-only counters; contains no endpoints, coordinates, objects, caps, or payloads.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct ShadowAggregate {
+        pub algorithm: &'static str,
+        pub sampled: u64,
+        pub skipped: u64,
+        pub budget_dropped: u64,
+        pub denied: u64,
+        pub zero_ref_cases: u64,
+        pub sum_ref_units: u64,
+        pub sum_best_units: u64,
+        pub sum_saved_units: u64,
+        pub max_saved_units: u32,
+    }
+
+    impl ShadowAggregate {
+        #[must_use]
+        pub const fn empty() -> Self {
+            Self {
+                algorithm: ALGORITHM_ID,
+                sampled: 0,
+                skipped: 0,
+                budget_dropped: 0,
+                denied: 0,
+                zero_ref_cases: 0,
+                sum_ref_units: 0,
+                sum_best_units: 0,
+                sum_saved_units: 0,
+                max_saved_units: 0,
+            }
+        }
+    }
+
+    /// Non-blocking, default-OFF read-only Ring 1 shadow sampler.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ShadowSampler {
+        mode: SamplingMode,
+        remaining_budget: u32,
+        aggregate: ShadowAggregate,
+    }
+
+    impl Default for ShadowSampler {
+        fn default() -> Self {
+            Self::new_off()
+        }
+    }
+
+    impl ShadowSampler {
+        #[must_use]
+        pub const fn new_off() -> Self {
+            Self {
+                mode: SamplingMode::Off,
+                remaining_budget: 0,
+                aggregate: ShadowAggregate::empty(),
+            }
+        }
+
+        #[must_use]
+        pub const fn with_policy(policy: SamplingPolicy) -> Self {
+            Self {
+                mode: policy.mode,
+                remaining_budget: policy.window_budget,
+                aggregate: ShadowAggregate::empty(),
+            }
+        }
+
+        pub fn set_policy(&mut self, policy: SamplingPolicy) {
+            self.mode = policy.mode;
+            self.remaining_budget = policy.window_budget;
+        }
+
+        pub fn reset_window_budget(&mut self, budget: u32) {
+            self.remaining_budget = budget;
+        }
+
+        #[must_use]
+        pub const fn mode(&self) -> SamplingMode {
+            self.mode
+        }
+
+        #[must_use]
+        pub const fn remaining_budget(&self) -> u32 {
+            self.remaining_budget
+        }
+
+        #[must_use]
+        pub const fn aggregate(&self) -> ShadowAggregate {
+            self.aggregate
+        }
+
+        /// Invoke `sample_fn` only when enabled and within budget.
+        /// When `Off` or budget-exhausted, `sample_fn` is never called (zero snapshot work).
+        pub fn observe_with<F>(&mut self, sample_fn: F) -> SampleStatus
+        where
+            F: FnOnce() -> Result<Option<ShadowStats>, KernelErrorCode>,
+        {
+            if self.mode == SamplingMode::Off {
+                return SampleStatus::Disabled;
+            }
+            if self.remaining_budget == 0 {
+                self.aggregate.budget_dropped = self.aggregate.budget_dropped.saturating_add(1);
+                return SampleStatus::BudgetExhausted;
+            }
+            self.remaining_budget -= 1;
+            match sample_fn() {
+                Ok(Some(stats)) => {
+                    if stats.algorithm != ALGORITHM_ID || stats.best_units > stats.reference_units {
+                        self.aggregate.denied = self.aggregate.denied.saturating_add(1);
+                        return SampleStatus::Denied(KernelErrorCode::InternalCorruption);
+                    }
+                    let saved = stats.reference_units - stats.best_units;
+                    self.aggregate.sampled = self.aggregate.sampled.saturating_add(1);
+                    if stats.reference_units == 0 {
+                        self.aggregate.zero_ref_cases =
+                            self.aggregate.zero_ref_cases.saturating_add(1);
+                    }
+                    self.aggregate.sum_ref_units = self
+                        .aggregate
+                        .sum_ref_units
+                        .saturating_add(u64::from(stats.reference_units));
+                    self.aggregate.sum_best_units = self
+                        .aggregate
+                        .sum_best_units
+                        .saturating_add(u64::from(stats.best_units));
+                    self.aggregate.sum_saved_units = self
+                        .aggregate
+                        .sum_saved_units
+                        .saturating_add(u64::from(saved));
+                    if saved > self.aggregate.max_saved_units {
+                        self.aggregate.max_saved_units = saved;
+                    }
+                    SampleStatus::Recorded
+                }
+                Ok(None) => {
+                    self.aggregate.skipped = self.aggregate.skipped.saturating_add(1);
+                    SampleStatus::Skipped
+                }
+                Err(err) => {
+                    self.aggregate.denied = self.aggregate.denied.saturating_add(1);
+                    SampleStatus::Denied(err)
+                }
+            }
+        }
+    }
+}

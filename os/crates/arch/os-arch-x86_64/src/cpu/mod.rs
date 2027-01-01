@@ -1,14 +1,14 @@
 //! x86_64 CPU privilege boundary primitives: GDT/TSS/IST, 256-entry IDT, PerCpu GSBASE & SYSCALL/SYSRET.
 
-pub mod clock;
-pub mod fast_hw;
-pub mod features;
-pub mod gdt_tss;
-pub mod idt;
+pub use msr::clock;
+pub use msr::fast_hw;
+pub use msr::idt;
+pub use syscall::features;
+pub use syscall::gdt_tss;
 pub mod msr;
-pub mod security;
+pub use syscall::security;
 pub mod syscall;
-pub mod topology;
+pub use msr::topology;
 
 #[cfg(target_os = "none")]
 pub use crate::context::write_cr3_with_pcid;

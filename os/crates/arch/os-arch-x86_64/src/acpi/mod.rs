@@ -1,7 +1,7 @@
 //! ACPI static table parsers (`MADT`, `MCFG`, `DMAR`, `SRAT`, `FADT`, `HPET`, `TPM2`) and
 //! bounded HHDM `RSDP -> XSDT` hardware discovery walker.
 
-pub mod firmware;
+pub use hhdm_walk::firmware;
 pub mod hhdm_walk;
 pub mod tables;
 

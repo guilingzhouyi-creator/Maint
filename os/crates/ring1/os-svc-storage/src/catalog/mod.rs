@@ -1,10 +1,10 @@
 //! Hierarchical catalog tree, CRC32C catalog journal, volume mount table, and live query views.
 
-pub mod growth_ledger;
+pub use mount_table::growth_ledger;
 pub mod journal;
 pub mod mount_table;
-pub(crate) mod mount_types;
-pub mod query;
+pub(crate) use journal::mount_types;
+pub use tree::query;
 pub mod tree;
 
 pub use growth_ledger::{GrowthLedgerSlot, GrowthPurposeKind, StorageGrowthLedger};

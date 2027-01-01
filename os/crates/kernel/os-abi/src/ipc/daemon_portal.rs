@@ -644,3 +644,84 @@ impl DaemonIntakeGate {
         f
     }
 }
+
+#[doc(hidden)]
+pub(crate) mod root_exports {
+    pub use super::super::async_abi::{
+        ASYNC_CQE_FLAG_ALL, ASYNC_CQE_FLAG_CANCELLED, ASYNC_SLOT_HINT_NONE, ASYNC_SQE_FLAG_ALL,
+        ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqe, AsyncEventKind,
+        AsyncPriorityClass, AsyncSqe, KERN_TIMER_WHEEL_LEVELS, KERN_TIMER_WHEEL_MAX_SPAN_TICKS,
+        KERN_TIMER_WHEEL_SHIFT_PER_LEVEL, KERN_TIMER_WHEEL_SLOTS_PER_LEVEL, WaitInterestMask,
+        WaitWakeOutcome, WaitWakeReason,
+    };
+    pub use super::super::batch_ipc::{
+        BatchCqe, BatchSqe, FIXED_BUF_FLAG_ALL, FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ,
+        FIXED_BUF_FLAG_WRITE, FixedBufDesc, KERN_BATCH_SQE_FLAG_ALL, KERN_BATCH_SQE_FLAG_FIXED_BUF,
+        KERN_BATCH_SQE_FLAG_MUTATING, KERN_BATCH_SQE_FLAG_WRITE_BUF, KERN_MAX_BATCH_OPS,
+    };
+    pub use super::super::bus_frame::{BusFrameHeader, OperationManifest, Ring0ClientPort};
+    pub use super::super::bus_payload::{
+        ActionPayloadView, ElicitationRespondPayload, PayloadCursor, encode_args_tlv,
+        find_tlv_value, read_tlv_u8, read_tlv_u32, read_tlv_u64, validate_args_tlv,
+    };
+    pub use super::super::bus_reply::{BusReplyHeader, CapTransferDesc};
+    pub use super::super::client_mailbox::{
+        ClientControlMailbox, MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE,
+        MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_TOGGLE_QUICK_MENU, MAILBOX_EVENT_WINDOW_RESIZED,
+        MAILBOX_WIN_FLAG_BAR_VISIBLE, MAILBOX_WIN_FLAG_FOCUSED, MAILBOX_WIN_FLAG_WINDOWED,
+    };
+    pub use super::super::console_shm::{
+        ConsoleDirtyBatch, ConsoleIpcReply, ConsoleIpcRequest, KERN_USER_EXIT_PORTAL_ERR,
+        KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_RING2_TERMINATED, KERN_USER_EXIT_SELFCHECK_OK,
+        KERN_USER_EXIT_SYSCALL_OP, KERN_WAIT_FLAG_COMMIT_DIRTY, SHM_INPUT_RING_CONS_TAIL_OFF,
+        SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF, SHM_UPCALL_RING_BYTES,
+        SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_DROPPED_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
+        SHM_UPCALL_RING_SLOTS_OFF, SYSD_WAKE_DAEMON_FAULT, SYSD_WAKE_DAEMON_REPLY,
+        SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_IDLE_TICK, SYSD_WAKE_RING2_EXITED,
+        SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
+    };
+    pub use super::super::daemon_portal::{
+        ABI_DAEMON_PORTAL_MAGIC, COMPD_OP_QUERY_DAMAGE_STATS, DAEMON_OP_ACTIVATE_GEN,
+        DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_PORTAL_PAGE_PERMS, DAEMON_SERVICE_COMPD,
+        DAEMON_SERVICE_DEVMGRD, DAEMON_SERVICE_FONTD, DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED,
+        DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DEVMGR_ENTRY_WIRE_BYTES, DEVMGRD_OP_BIND_DEVICE,
+        DEVMGRD_OP_QUARANTINE_DEVICE, DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_QUERY_REGISTRY_TABLE,
+        DEVMGRD_OP_RECORD_DRV_HEALTH, DEVMGRD_OP_SYNC_INVENTORY, DIAG_SELFCHECK_SENTINEL_OBJ_ID,
+        DaemonCallFrame, DaemonReplyFrame, FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8,
+        FONTD_OP_BAKE_ICON_A8, FONTD_OP_EXPORT_SHARED_ATLAS, FONTD_OP_QUERY_DIGEST,
+        LOGD_FLAG_AUDIT_CRITICAL, LOGD_FLAG_CAP_EXPORT, LOGD_FLAG_CAP_READ,
+        LOGD_FLAG_EMERGENCY_REVOKE, LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL,
+        LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_GOS1, LOGD_OP_RECORD_OP_DAG,
+        LOGD_OP_SET_DURABILITY_STATE, STORAGED_FLAG_SYS_JOURNAL_INTERNAL,
+        STORAGED_OP_RECEIPT_QUERY, STORAGED_OP_RECEIPT_UPSERT, STORAGED_OP_UPGRADE_CTL,
+        STORAGED_USER_OBJ_ID_MIN, decode_devmgr_entry_16, encode_devmgr_entry_16,
+        is_storaged_system_metadata_obj,
+    };
+    pub use super::super::descriptors::{
+        EndpointDesc, FaultFrame, IpcBufferDesc, MsgTag, NotificationDesc, ReplyDesc,
+    };
+    pub use super::super::fast_ipc::{FastIpcCapCall, FastIpcReply};
+    pub use super::super::lease::{
+        CallScopedLease, LEASE_FLAG_ALL, LEASE_FLAG_READ, LEASE_FLAG_WRITE,
+    };
+    pub use super::super::native_bus::{
+        ApprovalAuthority, FrontendKind, LocalHandle, NativeCapRef, NativeOpKind,
+        NativeOperationSpec, NativePrincipalRole, NativeReply, NativeRequest, ObjectId,
+        ObjectVersion, OperationPhase, approval_action_sha256,
+    };
+    pub use super::super::operation_abi::{
+        AuthenticatedPeer, CatalogEntryState, DataFreshness, DependencyNodeState, MountAccessMode,
+        MountLifetime, PLAN_LIFECYCLE_FSM, PlanLifecyclePhase, PrivilegeRing, ProcessRealm,
+        ResourceKind, TerminalLifecycleAnchor, TypedResourceRef,
+    };
+    pub use super::super::pipe_stage_abi::{MAX_SELECT_COLS, PipeStageList, PipeStageSpec};
+    pub use super::super::pipeline_abi::{
+        PipeCmpOp, PipeStageOpKind, UserJobState, UserSessionScope,
+    };
+    pub use super::super::service_channel::{
+        CachePersistPort, DigestAccelPort, NoopCachePersist, SERVICE_CHAN_FLAG_ALL,
+        SERVICE_CHAN_FLAG_FIXED_BUF, SERVICE_CHAN_FLAG_ISOLATED_DMA, SERVICE_CHAN_FLAG_MUTATING,
+        ServiceChannelDesc, ServiceState, SoftDigestAccel,
+    };
+    pub use super::super::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
+}

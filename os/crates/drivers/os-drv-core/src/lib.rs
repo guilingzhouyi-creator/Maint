@@ -7,10 +7,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub mod dma_guard;
+pub use host_engine::dma_guard;
 pub mod host_engine;
-pub mod moderation;
-pub mod traits;
+pub use host_engine::moderation_sub as moderation;
+pub use host_engine::traits;
 
 pub use dma_guard::DmaWindowGuard;
 pub use host_engine::{DriverAdapterHost, DriverTelemetrySnapshot};

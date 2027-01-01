@@ -1,7 +1,7 @@
 //! First-write storage purpose contracts, capability views, and legacy FAT read-only projection.
 
 pub mod purpose;
-pub mod views;
+pub use purpose::views;
 
 pub use purpose::{StoragePurposeCap, StoragePurposeId};
 pub use views::{

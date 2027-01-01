@@ -2,16 +2,16 @@
 //! strict zero-overcommit, CoW isolation, non-evictable pinning, and single-charged shared regions.
 
 pub mod commit_pool;
-pub mod compaction;
-pub mod controller;
-pub mod coordinator;
+pub use commit_pool::coordinator;
+pub use leak_detector::controller;
+pub use zone_pool::compaction;
 pub mod demand_paging;
 pub mod leak_detector;
-pub mod page_ledger;
+pub use page_pool::page_ledger;
 pub mod page_pool;
-pub mod shared_ops;
-pub mod types;
-pub mod vma_index;
+pub use demand_paging::shared_ops;
+pub use page_pool::types;
+pub use zone_pool::vma_index;
 pub mod zone_pool;
 
 pub use commit_pool::MemoryCommitController;

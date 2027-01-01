@@ -6,21 +6,20 @@
 #![doc(hidden)]
 
 pub mod async_sched;
-mod async_sched_types;
-pub mod dag;
+pub use async_sched::dag;
+use reconcile::async_sched_types;
 pub mod fractal_tree;
-pub mod hsm_runtime;
+pub use reconcile::hsm_runtime;
 mod hsm_specs;
-pub mod loop_engine;
-pub mod manager;
+pub use fractal_tree::loop_engine;
+pub use session_activation::manager;
 pub mod reconcile;
 pub mod session_activation;
-mod session_activation_drain;
-mod session_activation_types;
-pub mod session_config;
+pub use async_sched::session_config;
+use session_mode::session_activation_types;
 pub mod session_mode;
 pub mod single_writer_cutover;
-pub mod unit_types;
+pub use fractal_tree::unit_types;
 
 pub use async_sched::{AsyncSchedStats, AsyncTaskScheduler, AsyncTaskSpec};
 pub use dag::BitDependencyDag;
