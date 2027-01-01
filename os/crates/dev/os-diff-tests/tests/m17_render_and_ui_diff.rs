@@ -353,7 +353,7 @@ fn t08_asset_output_key_invalidation_across_all_fields() {
         scale_px: 150,
         ..base
     };
-    assert!(base.wallpaper_geom_matches(&base) && base.wallpaper_geom_matches(&diff_scale));
+    assert!(base.wallpaper_geom_matches(&base) && !base.wallpaper_geom_matches(&diff_scale));
 
     let mut mutated = [base; 9];
     mutated[0].theme_preset_id = 2;
@@ -369,7 +369,9 @@ fn t08_asset_output_key_invalidation_across_all_fields() {
     let mut pool = Box::new(LocalVisualAssetPool::ZERO);
     pool.sync_output_key(base);
     pool.sync_output_key(diff_scale);
-    assert_eq!(pool.telemetry().invalidations, 0);
+    assert_eq!(pool.telemetry().invalidations, 1);
+    pool.sync_output_key(diff_scale);
+    assert_eq!(pool.telemetry().invalidations, 1);
 
     for (idx, &key) in mutated.iter().enumerate() {
         assert!(

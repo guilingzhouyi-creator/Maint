@@ -92,12 +92,14 @@ fn t12_text_ref_and_fixed_string_pool_utf8_control_and_bounds_negatives() {
         }
     }
 
-    // Forged FixedStringPool handles: mid-UTF-8 char split, overrun, and u16::MAX wrap.
+    // Forged FixedStringPool handles: unregistered mid-UTF-8/sub-slice handle, overrun, and u16::MAX wrap.
     let mut utf: FixedStringPool<32, 4> = FixedStringPool::ZERO;
     assert_eq!(utf.init_zeroed(4), Ok(()));
     assert!(utf.intern("\u{4E2D}").is_ok());
-    assert_eq!(utf.get(ghandle(4, 1, 0, 2)), Err(E::InternalCorruption));
-    assert_eq!(utf.get(ghandle(4, 1, 0, 4)), Err(E::Overrun));
+    assert!(utf.intern("ab").is_ok());
+    assert_eq!(utf.get(ghandle(4, 1, 0, 2)), Err(E::InvalidField));
+    assert_eq!(utf.get(ghandle(4, 1, 3, 1)), Err(E::InvalidField));
+    assert_eq!(utf.get(ghandle(4, 1, 0, 6)), Err(E::Overrun));
     assert_eq!(utf.get(ghandle(4, 1, u16::MAX, 1)), Err(E::Overrun));
 }
 
