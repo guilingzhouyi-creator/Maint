@@ -368,9 +368,11 @@ Merge these optional fields into the existing `project_cache_probe` object. Reta
 - Topology changes, missing watches, event backlogs, excess directories, incomplete local refreshes and detected aliases trigger full rescans. Notifications can lag; local refreshes keep the original deadline. Use `fresh` when current evidence is required.
 - `memory_budget_kib` accepts 64–16384. `budgetBytes` estimates cumulative charges for names, candidates, link maps, watch indexes and activity sampling. Process RSS, kernel watches and output buffers are separate.
 - Inventory ranks units in a bounded heap and copies policy evidence only for returned candidates. Path storage is reused on replacement. Intermediate partition levels still check every guard.
-- On POSIX builds with the scan pool, a long run of regular files in a unit root can use batches of up to 128 no-follow metadata reads. The caller checks results in traversal order.
-  The worker ceiling respects `hardware_guard.max_scan_threads`, active pool hints and CPU availability. Set the policy ceiling to 1 to disable parallel reads.
-  Watches, activity or link accounting, guard names and low budgets retain sequential reads. The scratch queue counts toward `budgetBytes`.
+- POSIX builds with the scan pool can read up to 256 no-follow samples per batch after 1,024 consecutive regular files in a unit root. The caller samples one slice and consumes the results in discovery order.
+- Sets of at least 256 partitions can be measured in groups of 64. Each worker uses the same traversal checks. A partition that exceeds its local entry allowance and all remaining partitions are examined serially with the unconsumed global budget. Only committed results contribute to counters and ranking.
+- Parallelism is capped by `hardware_guard.max_scan_threads`, active pool hints and half the available CPUs rounded up. Set the policy ceiling to 1 for serial reads. With `resource_gc`, a low physical memory sample before pool acquisition disables batching for that request. Watches, local refreshes, link or activity checks, guard names and insufficient scratch space also keep reads serial. Both scratch buffers count toward `budgetBytes`.
+- Linux coalesces consecutive writes to one watched unit. A drain reaching 1,024 events, more than 256 runs, an unknown watch or a topology change forces discovery. A local refresh checks cheap link counts even with `check_links=false`. A superseded refresh cannot replace a newer snapshot. A quiet hit requires an unexpired watch.
+- Evicted snapshots and retired watches are released outside the registry lock. Pressure sampling runs only when a budgeted snapshot has a newer observation in the same home.
 - `memoryBudget`, `activityUnavailable` and `changedDuringScan` also set `complete=false`. Incomplete scans do not publish snapshots. Evidence does not authorize deletion.
 
 #### Pages, changes and asynchronous events

@@ -18,6 +18,8 @@ mod host_ports;
 mod ipc_uds;
 pub mod proc_probes;
 mod rule_catalog;
+#[cfg(target_os = "linux")]
+mod staging;
 mod telemetry_ports;
 
 pub use host_ports::{

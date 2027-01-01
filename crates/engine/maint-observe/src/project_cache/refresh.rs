@@ -30,6 +30,8 @@ pub fn refresh_units(
     let start = Instant::now();
     let (root, mut walker) = prepare(policy, previous.root_index, cfg, ctx, start)?;
     walker.configure(&root, cfg, false);
+    // The caller owns the live watch until we finish validation.
+    walker.refreshing = true;
     // Snapshot rows are in rank order, while watch IDs are in discovery order.
     // Mark positions once, validating all IDs before touching any affected unit.
     if !walker.charge(previous.items.len()) {
@@ -50,7 +52,7 @@ pub fn refresh_units(
     }
     walker.skipped = previous.skipped.clone();
     let now = SystemTime::now();
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(previous.items.len());
     for (item, dirty) in previous.items.iter().zip(affected) {
         if !walker.running() || !walker.charge(item.charge_bytes()) {
             break;

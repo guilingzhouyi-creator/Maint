@@ -12,6 +12,13 @@ use std::{
 pub(super) const SECONDS_PER_DAY: u64 = 86_400;
 const MAX_UNIT_DEPTH: usize = 64;
 
+// Retain only fields consumed by the unguarded file path. The serial
+// identity path also keeps the original no-follow metadata on the stack.
+pub(super) struct LeafSample {
+    pub modified: SystemTime,
+    pub bytes: u64,
+}
+
 pub(super) struct Total {
     pub bytes: u64,
     pub unique: Option<u64>,
@@ -22,7 +29,7 @@ pub(super) struct Walker<'a, 'sink> {
     pub(super) ctx: &'a ExecutionContext<'sink>,
     #[cfg(feature = "rayon-pool")]
     pub(super) batch: super::prefetch::Prefetch,
-    protected: PathPrefixTrie,
+    pub(super) protected: std::sync::Arc<PathPrefixTrie>,
     pub(super) cap: usize,
     pub(super) deadline: Instant,
     pub(super) remaining: usize,
@@ -31,6 +38,7 @@ pub(super) struct Walker<'a, 'sink> {
     pub(super) watch: Option<super::Watch>,
     pub(super) watch_limit: usize,
     pub(super) unit: Option<usize>,
+    pub(super) refreshing: bool,
     pub(super) has_alias: bool,
     pub stop: Option<&'static str>,
     pub visited: usize,
@@ -41,7 +49,7 @@ pub(super) struct Walker<'a, 'sink> {
 impl<'a, 'sink> Walker<'a, 'sink> {
     pub fn new(
         ctx: &'a ExecutionContext<'sink>,
-        protected: PathPrefixTrie,
+        protected: std::sync::Arc<PathPrefixTrie>,
         cap: usize,
         deadline: Instant,
     ) -> Self {
@@ -58,6 +66,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             watch: None,
             watch_limit: 0,
             unit: None,
+            refreshing: false,
             has_alias: false,
             stop: None,
             visited: 0,
@@ -232,7 +241,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         let cutoff = now.checked_sub(std::time::Duration::from_secs(
             u64::from(rule.idle_days) * SECONDS_PER_DAY,
         ));
-        let mut newest = self.modified(&root_meta, cutoff)?;
+        let mut newest = self.modified(root_meta.modified(), cutoff)?;
         let mut evidence = 0;
         // Keep one iterator per depth instead of one owned path per pending file.
         let mut stream = self.open_checked(dir)?;
@@ -263,7 +272,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 stream.next().map(|e| (e, None))
             };
             #[cfg(not(feature = "rayon-pool"))]
-            let next = stream.next().map(|e| (e, None));
+            let next = stream.next().map(|e| (e, None::<io::Result<LeafSample>>));
             let Some((next, sampled)) = next else {
                 let Some(parent) = parents.pop() else { break };
                 stream = parent;
@@ -282,51 +291,59 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 self.skipped.guarded += 1;
                 return None;
             }
-            let meta = sampled
-                .unwrap_or_else(|| entry.metadata())
-                .ok()
-                .or_else(|| self.incomplete())?;
-            if fs.entry_is_link(&entry, &meta) {
-                self.skipped.links += 1;
-                return None;
-            }
-            newest = newest.max(self.modified(&meta, cutoff)?);
-            if meta.is_dir() {
-                #[cfg(feature = "rayon-pool")]
-                {
-                    run = 0;
-                }
-                if parents.len() >= MAX_UNIT_DEPTH {
-                    return self.incomplete();
-                }
-                parents.push(stream);
-                stream = self.open(&entry.path())?;
-            } else if meta.is_file() {
-                if rule.max_file_bytes.is_some_and(|max| meta.len() > max) {
-                    self.skipped.oversized += 1;
+            let meta;
+            let (bytes, observed) = if let Some(sample) = sampled {
+                let leaf = sample.ok().or_else(|| self.incomplete())?;
+                newest = newest.max(self.modified(Ok(leaf.modified), cutoff)?);
+                (leaf.bytes, None)
+            } else {
+                meta = entry.metadata().ok().or_else(|| self.incomplete())?;
+                if fs.entry_is_link(&entry, &meta) {
+                    self.skipped.links += 1;
                     return None;
                 }
-                if need_evidence
-                    && name.is_some_and(|n| rule.evidence_files.iter().any(|s| n == s.as_str()))
-                {
-                    evidence += 1;
+                newest = newest.max(self.modified(meta.modified(), cutoff)?);
+                if meta.is_dir() {
+                    #[cfg(feature = "rayon-pool")]
+                    {
+                        run = 0;
+                    }
+                    if parents.len() >= MAX_UNIT_DEPTH {
+                        return self.incomplete();
+                    }
+                    parents.push(stream);
+                    stream = self.open(&entry.path())?;
+                    continue;
                 }
+                if !meta.is_file() {
+                    return self.incomplete();
+                }
+                (meta.len(), Some(&meta))
+            };
+            if rule.max_file_bytes.is_some_and(|max| bytes > max) {
+                self.skipped.oversized += 1;
+                return None;
+            }
+            if need_evidence
+                && name.is_some_and(|n| rule.evidence_files.iter().any(|s| n == s.as_str()))
+            {
+                evidence += 1;
+            }
+            if let Some(meta) = observed {
                 if self.check_links {
-                    self.account(&entry, &meta, &mut links, &mut total)?;
+                    self.account(&entry, meta, &mut links, &mut total)?;
                 } else {
-                    self.check_watch_alias(&meta);
+                    self.check_watch_alias(meta);
                 }
-                total.bytes = total
-                    .bytes
-                    .checked_add(meta.len())
-                    .or_else(|| self.incomplete())?;
-                total.files += 1;
-                #[cfg(feature = "rayon-pool")]
-                if parents.is_empty() {
-                    run += 1;
-                }
-            } else {
-                return self.incomplete();
+            }
+            total.bytes = total
+                .bytes
+                .checked_add(bytes)
+                .or_else(|| self.incomplete())?;
+            total.files += 1;
+            #[cfg(feature = "rayon-pool")]
+            if parents.is_empty() {
+                run += 1;
             }
         }
         if verify && evidence != rule.evidence_files.len() {
@@ -350,8 +367,12 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         total.days = now.duration_since(newest).unwrap_or_default().as_secs() / SECONDS_PER_DAY;
         Some(total)
     }
-    fn modified(&mut self, meta: &fs::Metadata, cutoff: Option<SystemTime>) -> Option<SystemTime> {
-        let modified = meta.modified().ok().or_else(|| self.incomplete())?;
+    fn modified(
+        &mut self,
+        time: io::Result<SystemTime>,
+        cutoff: Option<SystemTime>,
+    ) -> Option<SystemTime> {
+        let modified = time.ok().or_else(|| self.incomplete())?;
         if cutoff.is_none_or(|limit| modified > limit) {
             self.skipped.recent += 1;
             return None;

@@ -243,10 +243,48 @@ fn write_pretty_json_str_atomic(path: &Path, compact: &str, durable_sync: bool) 
     }
 }
 
+/// Shared name and age policy for portable and descriptor-relative sweeps.
+pub struct StageSweep {
+    cutoff: Option<SystemTime>,
+}
+
+pub enum StageAge {
+    Retired,
+    ModifiedBy(SystemTime),
+}
+
+impl StageAge {
+    pub fn permits(self, modified: Option<SystemTime>) -> bool {
+        match self {
+            Self::Retired => true,
+            Self::ModifiedBy(limit) => modified.is_some_and(|time| time <= limit),
+        }
+    }
+}
+
+impl StageSweep {
+    pub fn select(&self, name: &[u8]) -> Option<StageAge> {
+        let suffix = name.last_chunk::<9>()?;
+        if suffix.eq_ignore_ascii_case(b".old-sync") {
+            Some(StageAge::Retired)
+        } else if suffix.eq_ignore_ascii_case(b".tmp-sync") {
+            self.cutoff.map(StageAge::ModifiedBy)
+        } else {
+            None
+        }
+    }
+}
+
 /// Best-effort cleanup of stale sync staging artifacts in `dir`.
 #[must_use]
 pub fn sweep_stale_sync_artifacts_in(dir: &Path, max_age: Duration) -> usize {
     let fs = crate::pal::platform_ports().fs_volume;
+    let policy = StageSweep {
+        cutoff: SystemTime::now().checked_sub(max_age),
+    };
+    if let Some(count) = fs.sweep_staging(dir, &policy) {
+        return count;
+    }
     // An installer may move the staging directory. Never sweep through a link.
     if dir
         .ancestors()
@@ -261,18 +299,11 @@ pub fn sweep_stale_sync_artifacts_in(dir: &Path, max_age: Duration) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
-    let now = SystemTime::now();
     let mut removed = 0;
     for entry in rd.flatten() {
-        let name = entry.file_name();
-        let bytes = name.as_encoded_bytes();
-        let Some(suffix) = bytes.last_chunk::<9>() else {
+        let Some(cutoff) = policy.select(entry.file_name().as_encoded_bytes()) else {
             continue;
         };
-        let old = suffix.eq_ignore_ascii_case(b".old-sync");
-        if !old && !suffix.eq_ignore_ascii_case(b".tmp-sync") {
-            continue;
-        }
         let path = entry.path();
         // One fresh no-follow sample supplies type, link attributes and age.
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -280,12 +311,7 @@ pub fn sweep_stale_sync_artifacts_in(dir: &Path, max_age: Duration) -> usize {
         };
         if meta.is_file()
             && !fs.path_metadata_is_link(&path, &meta)
-            && (old
-                || meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| now.duration_since(t).ok())
-                    .is_some_and(|age| age >= max_age))
+            && cutoff.permits(meta.modified().ok())
             && std::fs::remove_file(path).is_ok()
         {
             removed += 1;

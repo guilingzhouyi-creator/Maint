@@ -119,13 +119,13 @@ mod linux {
         time::{Duration, SystemTime},
     };
 
-    fn age(path: &Path) {
+    pub(super) fn age(path: &Path) {
         let result = fs::File::open(path)
             .and_then(|f| f.set_modified(SystemTime::now() - Duration::from_secs(45 * 86400)));
         assert!(result.is_ok(), "{result:?}");
     }
 
-    fn configure(home: &Path, options: Value) {
+    pub(super) fn configure(home: &Path, options: Value) {
         maint_posix::init_posix_pal_ports();
         let cfg = home.join("config");
         let project = home.join("work");
@@ -148,7 +148,7 @@ mod linux {
         assert!(fs::write(cfg.join("policy.json"), policy.to_string()).is_ok());
     }
 
-    fn read(home: &Path, options: Value) -> Value {
+    pub(super) fn read(home: &Path, options: Value) -> Value {
         let value = call(home, options);
         assert_eq!(value["result"]["isError"], false, "{value}");
         value["result"]["structuredContent"].clone()
@@ -442,3 +442,7 @@ fn global_eviction_preserves_single_snapshot_of_other_home() {
         -32602
     );
 }
+
+#[cfg(target_os = "linux")]
+#[path = "project_cache/refresh.rs"]
+mod refresh;
