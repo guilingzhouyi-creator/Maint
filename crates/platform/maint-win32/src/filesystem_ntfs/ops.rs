@@ -111,7 +111,7 @@ pub fn delete_path_posix_or_clear_readonly(path: &Path) -> std::io::Result<()> {
     // Disposition by handle needs no metadata round-trip on the normal path.
     // Only the legacy fallback needs a fresh type and attribute sample.
     let meta = std::fs::symlink_metadata(path)?;
-    if crate::metadata_is_reparse_or_symlink(&meta) {
+    if crate::os_env::path_metadata_is_link_or_reparse(path, &meta) {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
     clear_readonly_attr(path, meta.file_attributes());

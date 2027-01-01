@@ -177,6 +177,19 @@ pub(super) fn publish(
     publish_inner(scope, report, watch, deadline, None)
 }
 
+fn pick_global_eviction_idx(entries: &VecDeque<Entry>) -> usize {
+    entries
+        .iter()
+        .position(|cand| {
+            entries
+                .iter()
+                .filter(|other| other.scope.home == cand.scope.home)
+                .count()
+                > 1
+        })
+        .unwrap_or(0)
+}
+
 fn publish_inner(
     scope: Scope,
     mut report: Report,
@@ -207,22 +220,22 @@ fn publish_inner(
 
     let mut need_reaper = false;
     with_store(|entries| {
-        let superseded = refresh_of.is_some_and(|base_id| {
-            entries
-                .iter()
-                .rev()
-                .find(|e| e.scope == scope)
-                .is_some_and(|latest| latest.data.id != base_id && latest.watch.is_some())
-        });
-        if superseded {
-            // A concurrent full scan already installed a newer watch; never clobber it.
-            watch = None;
-        } else {
-            for e in entries.iter_mut().filter(|e| e.scope == scope) {
-                e.watch = None;
-            }
-        }
         if data.report.complete {
+            let superseded = refresh_of.is_some_and(|base_id| {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.scope == scope)
+                    .is_some_and(|latest| latest.data.id != base_id && latest.watch.is_some())
+            });
+            if superseded {
+                // A concurrent full scan already installed a newer watch; never clobber it.
+                watch = None;
+            } else {
+                for e in entries.iter_mut().filter(|e| e.scope == scope) {
+                    e.watch = None;
+                }
+            }
             if let Some(gc) = scope.budget {
                 let mut slots = gc.snapshot_slots - 1;
                 let mut bytes = cap - data.report.budget_bytes;
@@ -242,7 +255,8 @@ fn publish_inner(
                 }
             }
             if entries.len() >= SLOTS {
-                entries.pop_front();
+                let evict = pick_global_eviction_idx(entries);
+                entries.remove(evict);
             }
             need_reaper = true;
             entries.push_back(Entry {
