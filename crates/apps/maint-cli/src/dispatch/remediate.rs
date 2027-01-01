@@ -125,6 +125,7 @@ pub(super) fn cmd_autogc_dispatch(args: AutogcCliArgs, rc: &CmdRunCtx<'_>) -> an
         include_wsl,
         skip_context_audit,
         ids,
+        rule_ids,
         categories,
         only_zones,
         watermark_mode,
@@ -144,6 +145,7 @@ pub(super) fn cmd_autogc_dispatch(args: AutogcCliArgs, rc: &CmdRunCtx<'_>) -> an
     ag_opts.auto_compact_cold = auto_compact_cold;
     ag_opts.skip_context_audit = skip_context_audit;
     ag_opts.ids = ids;
+    ag_opts.rule_ids = rule_ids;
     ag_opts.categories = categories;
     ag_opts.only_zone_ids = only_zones;
     ag_opts.compact_only = compact_only;

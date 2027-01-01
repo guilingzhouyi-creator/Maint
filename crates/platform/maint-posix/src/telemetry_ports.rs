@@ -353,9 +353,37 @@ fn read_linux_hwmon_max_celsius() -> Option<f64> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PosixNetworkProbeAndConfigPort;
 
+mod tz_bias;
+pub use tz_bias::parse_posix_tz_offset_minutes;
+#[cfg(unix)]
+use tz_bias::read_etc_localtime_posix_tz_footer;
+
 impl NetworkProbeAndConfigPort for PosixNetworkProbeAndConfigPort {
     fn is_supported(&self) -> bool {
         cfg!(unix)
+    }
+
+    fn current_tz_utc_bias_minutes(&self) -> PortOutcome<i32> {
+        if let Ok(tz_env) = std::env::var("TZ")
+            && let Some(mins) = parse_posix_tz_offset_minutes(&tz_env)
+        {
+            return PortOutcome::Ok(mins);
+        }
+        #[cfg(unix)]
+        {
+            if let Some(footer) = read_etc_localtime_posix_tz_footer()
+                && let Some(mins) = parse_posix_tz_offset_minutes(&footer)
+            {
+                return PortOutcome::Ok(mins);
+            }
+            PortOutcome::Ok(0)
+        }
+        #[cfg(not(unix))]
+        PortOutcome::Unsupported(maint_core::CapabilityUnavailable {
+            capability: "network.tz_utc_bias",
+            platform_id: POSIX_PLATFORM_IDENTITY.id,
+            reason: "/etc/localtime requires Unix host".to_owned(),
+        })
     }
 
     #[cfg(target_os = "linux")]

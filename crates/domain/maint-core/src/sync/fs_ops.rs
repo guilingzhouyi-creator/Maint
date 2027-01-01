@@ -42,20 +42,68 @@ pub fn read_json_no_bom<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(crate::json_val::from_json_bytes(&raw)?)
 }
 
-/// Locate the workspace repository root (`Cargo.toml` + `crates/`) near `cwd` or an ancestor of `hint`.
+fn is_valid_git_marker(repo_dir: &Path) -> bool {
+    let git_path = repo_dir.join(".git");
+    if git_path.is_dir() {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(&git_path) else {
+        return false;
+    };
+    let Some(target) = raw
+        .lines()
+        .next()
+        .and_then(|l| l.trim().strip_prefix("gitdir:"))
+    else {
+        return false;
+    };
+    let t = target.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let resolved = if Path::new(t).is_absolute() {
+        PathBuf::from(t)
+    } else {
+        repo_dir.join(t)
+    };
+    resolved.is_dir()
+}
+
+fn is_workspace_layout(dir: &Path) -> bool {
+    dir.join(crate::config::catalog::FILE_CARGO_TOML).is_file() && dir.join("crates").is_dir()
+}
+
+/// Strictly locate a Git repository root (supports normal `.git/` directories and linked worktree
+/// `.git` files with `gitdir:` pointers) among ancestors of `hint` without falling back to `cwd`.
+#[must_use]
+pub fn find_git_repo_root_in_ancestors(hint: &Path) -> Option<PathBuf> {
+    let abs_hint = std::path::absolute(hint).unwrap_or_else(|_| hint.to_path_buf());
+    abs_hint
+        .ancestors()
+        .find(|p| is_workspace_layout(p) && is_valid_git_marker(p))
+        .map(Path::to_path_buf)
+}
+
+/// Locate the workspace repository root (`Cargo.toml` + `crates/`), preferring ancestors of `hint`
+/// (and valid `.git` dir/`gitdir:` worktree markers) before falling back to `current_dir`.
 #[must_use]
 pub fn find_repo_root_near(hint: &Path) -> Option<PathBuf> {
+    let abs_hint = std::path::absolute(hint).unwrap_or_else(|_| hint.to_path_buf());
+    if let Some(found) = abs_hint
+        .ancestors()
+        .find(|p| is_workspace_layout(p) && is_valid_git_marker(p))
+    {
+        return Some(found.to_path_buf());
+    }
+    if let Some(found) = abs_hint.ancestors().find(|p| is_workspace_layout(p)) {
+        return Some(found.to_path_buf());
+    }
     if let Ok(cwd) = std::env::current_dir()
-        && cwd.join(crate::config::catalog::FILE_CARGO_TOML).is_file()
-        && cwd.join("crates").is_dir()
+        && is_workspace_layout(&cwd)
     {
         return Some(cwd);
     }
-    hint.ancestors()
-        .find(|p| {
-            p.join(crate::config::catalog::FILE_CARGO_TOML).is_file() && p.join("crates").is_dir()
-        })
-        .map(Path::to_path_buf)
+    None
 }
 
 /// Self-cleaning staging directory using deterministic unique op-ID suffix.
@@ -198,43 +246,47 @@ fn write_pretty_json_str_atomic(path: &Path, compact: &str, durable_sync: bool) 
 /// Best-effort cleanup of stale sync staging artifacts in `dir`.
 #[must_use]
 pub fn sweep_stale_sync_artifacts_in(dir: &Path, max_age: Duration) -> usize {
-    if !dir.is_dir() {
+    let fs = crate::pal::platform_ports().fs_volume;
+    // An installer may move the staging directory. Never sweep through a link.
+    if dir
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .any(|p| {
+            std::fs::symlink_metadata(p)
+                .map_or(true, |m| !m.is_dir() || fs.path_metadata_is_link(p, &m))
+        })
+    {
         return 0;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
     let now = SystemTime::now();
-    let mut removed = 0usize;
-    for ent in rd.flatten() {
-        let name_lower = ent.file_name().to_string_lossy().to_ascii_lowercase();
-        let is_old_sync = name_lower.ends_with(".old-sync");
-        let is_tmp_sync = name_lower.ends_with(".tmp-sync");
-        if !is_old_sync && !is_tmp_sync {
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        let Some(suffix) = bytes.last_chunk::<9>() else {
+            continue;
+        };
+        let old = suffix.eq_ignore_ascii_case(b".old-sync");
+        if !old && !suffix.eq_ignore_ascii_case(b".tmp-sync") {
             continue;
         }
-        let path = ent.path();
+        let path = entry.path();
+        // One fresh no-follow sample supplies type, link attributes and age.
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_file()
-            || crate::pal::platform_ports()
-                .fs_volume
-                .is_reparse_or_symlink(&path)
-        {
-            continue;
-        }
-        if is_old_sync {
-            if std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-            continue;
-        }
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        if now.duration_since(mtime).is_ok_and(|age| age >= max_age)
-            && std::fs::remove_file(&path).is_ok()
+        if meta.is_file()
+            && !fs.path_metadata_is_link(&path, &meta)
+            && (old
+                || meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= max_age))
+            && std::fs::remove_file(path).is_ok()
         {
             removed += 1;
         }

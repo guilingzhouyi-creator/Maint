@@ -1,5 +1,6 @@
 mod build_cmd;
 mod build_cmd_ops;
+mod inventory;
 mod specs_admin;
 mod specs_config;
 mod specs_core;
@@ -28,6 +29,7 @@ use build_cmd::build_cmd;
 pub static ROOT_SUBCOMMANDS: &[CmdSpec] = &[
     specs_core::CMD_INIT,
     specs_core::CMD_CAPABILITIES,
+    inventory::SPEC,
     specs_core::CMD_SCHEMA,
     specs_core::CMD_PLAN,
     specs_core::CMD_APPLY,
@@ -75,6 +77,9 @@ impl Cli {
         let (globals, root, sub, parsed) =
             parse_cli_tokens(&tokens, GLOBAL_ARGS, ROOT_SUBCOMMANDS)?;
         let cmd = build_cmd(root, sub, &parsed)?;
+        if globals.approve && matches!(cmd, Cmd::Inventory(_)) {
+            return Err(CliParseError::error("inventory is read-only"));
+        }
         Ok(Self {
             main_dir: globals.main_dir,
             out_dir: globals.out_dir,

@@ -1,4 +1,4 @@
-//! Pull-only workflow frames. Each task owns a bounded replay window.
+//! Pull-only observation frames. Each task owns a bounded replay window.
 use super::{McpExposureContext, TaskRecord, global_task_registry};
 use maint_core::stream::{NdjsonFrameV1, STREAM_SCHEMA_V1, StreamFrameKind, StreamSink};
 use serde_json::Value;
@@ -87,7 +87,7 @@ pub(crate) fn page(
         .journal
         .as_ref()
         .filter(|j| after <= j.seq && (1..=RETAINED).contains(&limit))
-        .ok_or_else(|| (-32602, "invalid workflow cursor or limit".to_owned()))?;
+        .ok_or_else(|| (-32602, "invalid task stream cursor or limit".to_owned()))?;
     let base = journal.seq - journal.frames.len() as u64;
     let start = after.max(base);
     let frames: Vec<_> = journal

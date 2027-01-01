@@ -1,6 +1,11 @@
+mod deferred_gc;
 mod git_gc;
 
-pub use git_gc::{CleanBehaviorCfg, GitGcCfg};
+pub use deferred_gc::{
+    DeferredGcCfg, DeferredTriggerMode, MAX_DEFERRED_COOLDOWN_HOURS, MAX_DEFERRED_DEBOUNCE_SEC,
+    MAX_DEFERRED_TTL_HOURS, validate_autogc_rule_deferred_fields,
+};
+pub use git_gc::{CleanBehaviorCfg, GitGcCfg, QuarantinePlacementMode};
 
 use super::*;
 
@@ -83,6 +88,7 @@ pub struct AutoGcCfg {
     pub project_discovery_max_depth: usize,
     pub cold_asset_max_depth: usize,
     pub hotspot_drilldown_depth: usize,
+    pub deferred_gc: DeferredGcCfg,
 }
 
 impl AutoGcCfg {
@@ -213,7 +219,10 @@ impl AutoGcCfg {
                 }
                 "cold_asset_max_depth" => assign_field(&mut out.cold_asset_max_depth, v),
                 "hotspot_drilldown_depth" => assign_field(&mut out.hotspot_drilldown_depth, v),
-                _ => Ok(()),
+                "deferred_gc" => {
+                    crate::config::compact_de::assign_serde_field(&mut out.deferred_gc, v)
+                }
+                other => Err(format!("unknown autogc field `{other}`")),
             };
             if let Err(msg) = r {
                 return Err(field_err(&k, msg));
@@ -317,6 +326,7 @@ impl Default for AutoGcCfg {
             project_discovery_max_depth: DEFAULT_PROJECT_DISCOVERY_MAX_DEPTH,
             cold_asset_max_depth: DEFAULT_COLD_ASSET_MAX_DEPTH,
             hotspot_drilldown_depth: DEFAULT_HOTSPOT_DRILLDOWN_DEPTH,
+            deferred_gc: DeferredGcCfg::default(),
         }
     }
 }
@@ -586,6 +596,7 @@ impl AutoGcCfg {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.deferred_gc.validate()?;
         for (name, v) in [
             ("autogc.watermark_yellow_gb", self.watermark_yellow_gb),
             ("autogc.watermark_red_gb", self.watermark_red_gb),

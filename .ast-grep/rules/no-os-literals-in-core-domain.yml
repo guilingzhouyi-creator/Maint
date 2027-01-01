@@ -1,7 +1,7 @@
 id: no-os-literals-in-core-domain
 language: Rust
 severity: error
-message: "OS-specific path/env/registry/driver literals are forbidden in OS-agnostic `core`, `domain`, and `experimental` crates."
+message: "OS-specific path/env/registry/driver literals are forbidden in OS-agnostic `core` and `domain` crates."
 note: "Route OS defaults through `PlatformProfilePort` / `HostPathsPort` / `SemanticAnchor` and isolate OS literals inside `maint-win32` or `maint-posix`."
 files:
   - "crates/core/**/src/**/*.rs"

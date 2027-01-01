@@ -22,7 +22,7 @@ use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 #[cfg(windows)]
 use maint_ops::deploy::detect_target_toolchain;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -624,23 +624,6 @@ pub fn run_changelog_lint(
         return Ok(lint_bilingual_changelogs(&text, &zh_text, expected));
     }
     Ok(lint_changelog_text(&text, expected))
-}
-
-pub fn run_changelog_lint_commit(file: &Path) -> anyhow::Result<Value> {
-    let rep =
-        run_commit_spec_lint_file(file, crate::commit_spec::CommitSpecMode::Commit, None, None)?;
-    if !rep.ok {
-        return Err(MaintError::InvalidConfig(format!(
-            "commit message failed unified specification:\n{}",
-            crate::commit_spec::format_violations_summary(&rep)
-        ))
-        .into());
-    }
-    Ok(json!({
-        "ok": true,
-        "file": file.display().to_string(),
-        "report": rep,
-    }))
 }
 
 pub fn run_commit_spec_lint_file(

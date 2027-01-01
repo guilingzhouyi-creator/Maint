@@ -180,8 +180,61 @@ pub trait FsVolumePort: Send + Sync {
                 .to_owned(),
         })
     }
+    fn cheap_file_links(&self, _meta: &std::fs::Metadata) -> Option<super::cache::FileLinks> {
+        None
+    }
+    fn file_links(
+        &self,
+        _path: &Path,
+        _meta: &std::fs::Metadata,
+    ) -> Option<super::cache::FileLinks> {
+        None
+    }
+    fn directory_watch(&self, _root: &Path) -> Option<Box<dyn super::cache::DirectoryWatch>> {
+        None
+    }
+    fn file_activity(
+        &self,
+        _budget: super::cache::ActivityBudget,
+    ) -> Option<Box<dyn super::cache::FileActivity>> {
+        None
+    }
+    fn metadata_is_link(&self, metadata: &std::fs::Metadata) -> bool {
+        metadata.file_type().is_symlink()
+    }
+    /// Whether regular directory entries require independent metadata I/O.
+    fn prefetch_entry_metadata(&self) -> bool {
+        false
+    }
+    /// Preserve platform-specific link checks without forcing a path allocation for each leaf.
+    fn entry_is_link(&self, entry: &std::fs::DirEntry, meta: &std::fs::Metadata) -> bool {
+        self.path_metadata_is_link(&entry.path(), meta)
+    }
+    fn path_metadata_is_link(&self, _path: &Path, metadata: &std::fs::Metadata) -> bool {
+        self.metadata_is_link(metadata)
+    }
+    fn canonical_local_path(&self, path: &Path) -> Option<std::path::PathBuf> {
+        let canon = std::fs::canonicalize(path).ok()?;
+        if let Some(text) = canon.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\'
+                {
+                    return Some(std::path::PathBuf::from(rest));
+                }
+                return None;
+            }
+            if text.starts_with(r"\\") {
+                return None;
+            }
+        }
+        Some(canon)
+    }
     fn is_reparse_or_symlink(&self, path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        std::fs::symlink_metadata(path).is_ok_and(|m| self.path_metadata_is_link(path, &m))
     }
 }
 

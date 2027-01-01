@@ -42,6 +42,8 @@ pub struct GitGcCfg {
     pub extra_repo_roots: Vec<String>,
     pub worktree_parent_roots: Vec<String>,
     pub detect_merged_stale_worktrees: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     pub stale_worktree_idle_hours: f64,
     pub stale_worktree_min_report_mb: u64,
     pub safe_auto_clean_orphan_empty_dirs: bool,
@@ -67,6 +69,7 @@ impl Default for GitGcCfg {
             extra_repo_roots: Vec::new(),
             worktree_parent_roots: Vec::new(),
             detect_merged_stale_worktrees: false,
+            base_ref: None,
             stale_worktree_idle_hours: DEFAULT_GIT_STALE_WORKTREE_IDLE_HOURS,
             stale_worktree_min_report_mb: DEFAULT_GIT_STALE_WORKTREE_MIN_REPORT_MB,
             safe_auto_clean_orphan_empty_dirs: false,
@@ -182,6 +185,13 @@ impl GitGcCfg {
             "autogc.git_gc.worktree_parent_roots",
             &self.worktree_parent_roots,
         )?;
+        if let Some(r) = self.base_ref.as_deref()
+            && !super::super::git_probe::valid_base_ref(r)
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "autogc.git_gc.base_ref must be a valid refs/heads/* or refs/remotes/* ref (got `{r}`)"
+            )));
+        }
         for vcs in &self.include_vcs_dirs {
             let t = vcs.trim();
             if !t.is_empty() && (t.contains('\\') || t.contains('/') || t.contains("..")) {
@@ -194,6 +204,15 @@ impl GitGcCfg {
     }
 }
 
+/// Quarantine placement strategy for `maint plan apply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantinePlacementMode {
+    #[default]
+    Adaptive,
+    LegacyOutDir,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CleanBehaviorCfg {
@@ -204,6 +223,11 @@ pub struct CleanBehaviorCfg {
     pub skip_dirs: Vec<String>,
     pub quarantine_plan_ttl_days: u32,
     pub quarantine_max_total_mb: u64,
+    pub quarantine_placement: QuarantinePlacementMode,
+    pub quarantine_fallback_roots: Vec<String>,
+    pub quarantine_same_vol_meta_headroom_mb: u64,
+    pub quarantine_copy_safety_factor: f64,
+    pub quarantine_cross_vol_headroom_gb: f64,
 }
 
 impl CleanBehaviorCfg {
@@ -215,6 +239,83 @@ impl CleanBehaviorCfg {
     #[must_use]
     pub fn resolved_quarantine_max_total_mb(&self) -> u64 {
         self.quarantine_max_total_mb.max(128)
+    }
+
+    #[must_use]
+    pub fn resolved_same_vol_meta_headroom_bytes(&self) -> u64 {
+        self.quarantine_same_vol_meta_headroom_mb
+            .max(16)
+            .saturating_mul(1_048_576)
+    }
+
+    #[must_use]
+    pub fn resolved_copy_safety_factor(&self) -> f64 {
+        if self.quarantine_copy_safety_factor.is_finite() {
+            self.quarantine_copy_safety_factor.clamp(1.0, 4.0)
+        } else {
+            1.25
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_cross_vol_headroom_bytes(&self) -> u64 {
+        let gb = if self.quarantine_cross_vol_headroom_gb.is_finite() {
+            self.quarantine_cross_vol_headroom_gb.max(0.25)
+        } else {
+            2.0
+        };
+        (gb * 1_073_741_824.0).round() as u64
+    }
+
+    pub fn validate(&self, policy: &super::Policy) -> Result<()> {
+        if !self.quarantine_copy_safety_factor.is_finite()
+            || !(1.0..=4.0).contains(&self.quarantine_copy_safety_factor)
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "clean_behavior.quarantine_copy_safety_factor must be finite in [1.0, 4.0] (got {})",
+                self.quarantine_copy_safety_factor
+            )));
+        }
+        if !self.quarantine_cross_vol_headroom_gb.is_finite()
+            || self.quarantine_cross_vol_headroom_gb < 0.0
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "clean_behavior.quarantine_cross_vol_headroom_gb must be finite and >= 0 (got {})",
+                self.quarantine_cross_vol_headroom_gb
+            )));
+        }
+        for raw in &self.quarantine_fallback_roots {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.contains("..") {
+                return Err(MaintError::InvalidConfig(format!(
+                    "clean_behavior.quarantine_fallback_roots cannot contain '..': {t}"
+                )));
+            }
+            let p = std::path::PathBuf::from(crate::config::expand_env_vars(t));
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "clean_behavior.quarantine_fallback_roots expanded path cannot contain '..': {}",
+                    p.display()
+                )));
+            }
+            if crate::rules::is_shallow_system_root(&p) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "clean_behavior.quarantine_fallback_roots refuses shallow OS/drive root `{}`",
+                    p.display()
+                )));
+            }
+            if policy.is_protected_path(&p) {
+                return Err(MaintError::ProtectedPath {
+                    path: p.display().to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -228,6 +329,11 @@ impl Default for CleanBehaviorCfg {
             skip_dirs: Vec::new(),
             quarantine_plan_ttl_days: 7,
             quarantine_max_total_mb: 2048,
+            quarantine_placement: QuarantinePlacementMode::Adaptive,
+            quarantine_fallback_roots: Vec::new(),
+            quarantine_same_vol_meta_headroom_mb: 64,
+            quarantine_copy_safety_factor: 1.25,
+            quarantine_cross_vol_headroom_gb: 2.0,
         }
     }
 }

@@ -290,6 +290,7 @@ pub fn project_mcp_tools(projection: McpToolProjection<'_>) -> Value {
                         "scope.check",
                         "governance.presets",
                         "governance.inspect",
+                        "governance.export_cedar",
                         "governance.plan_apply",
                     ]
                 };

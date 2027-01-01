@@ -9,15 +9,16 @@
       "probes": {
         "description": "Ordered read-only probes. Digest reads cached data only.",
         "items": {
-          "enum": [
-            "memory",
-            "uptime",
-            "logs_health",
-            "digest"
-          ],
-          "type": "string"
-        },
-        "maxItems": 4,
+            "enum": [
+              "memory",
+              "uptime",
+              "logs_health",
+              "digest",
+              "network_envelope"
+            ],
+            "type": "string"
+          },
+          "maxItems": 5,
         "minItems": 1,
         "type": "array",
         "uniqueItems": true
@@ -185,12 +186,60 @@
             {
               "additionalProperties": false,
               "properties": {
+                "data": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "cusumDriftAlerts": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "errorSamples": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "p95Ms": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "totalSamples": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "totalSamples",
+                    "errorSamples",
+                    "cusumDriftAlerts",
+                    "p95Ms"
+                  ],
+                  "type": "object"
+                },
+                "probe": {
+                  "const": "network_envelope"
+                },
+                "status": {
+                  "const": "ok"
+                }
+              },
+              "required": [
+                "probe",
+                "status",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
                 "probe": {
                   "enum": [
                     "memory",
                     "uptime",
                     "logs_health",
-                    "digest"
+                    "digest",
+                    "network_envelope"
                   ]
                 },
                 "status": {
@@ -211,7 +260,7 @@
             }
           ]
         },
-        "maxItems": 4,
+        "maxItems": 5,
         "minItems": 1,
         "type": "array"
       },

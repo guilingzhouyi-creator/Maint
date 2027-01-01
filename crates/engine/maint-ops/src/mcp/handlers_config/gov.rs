@@ -46,6 +46,7 @@ pub(crate) fn handle_gov_control_action(
     main_dir: &Path,
     out_dir: &Path,
     default_dry_run: bool,
+    parent_ctx: &maint_core::ExecutionContext<'_>,
 ) -> std::result::Result<Value, DispatchErr> {
     let expected_etag = json_args
         .get("preconditionEtag")
@@ -60,11 +61,14 @@ pub(crate) fn handle_gov_control_action(
         .get("dryRun")
         .and_then(Value::as_bool)
         .unwrap_or(!approve || default_dry_run);
-    let is_readonly = matches!(sub_action, "presets" | "inspect" | "plan_apply");
+    let is_readonly = matches!(
+        sub_action,
+        "presets" | "inspect" | "export_cedar" | "plan_apply"
+    );
     let mut exec_ctx = maint_core::ExecutionContext::enter(
-        None,
-        None,
-        None,
+        (!parent_ctx.trace_id.is_empty()).then_some(parent_ctx.trace_id.as_str()),
+        (!parent_ctx.op_id.is_empty()).then_some(parent_ctx.op_id.as_str()),
+        Some(parent_ctx.cancel.clone()),
         ExposurePolicy {
             tier: if is_readonly || dry_run {
                 AccessTier::ReadOnly
@@ -84,6 +88,9 @@ pub(crate) fn handle_gov_control_action(
             .map_err(DispatchErr::from),
         "inspect" => HostOpsRuntime
             .gov_inspect(&mut exec_ctx, main_dir, out_dir)
+            .map_err(DispatchErr::from),
+        "export_cedar" => HostOpsRuntime
+            .gov_export_cedar(&mut exec_ctx, main_dir, out_dir)
             .map_err(DispatchErr::from),
         "plan_apply" => {
             let candidate = resolve_candidate_profile(json_args)?;

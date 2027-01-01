@@ -23,19 +23,19 @@ required-features = ["full-scanners"]
 workspace = true
 
 [features]
-default = ["sqlite-sessions", "telemetry-digest", "full-scanners", "regex-rules", "memcache-report", "md-reports"]
-md-reports = []
+default = ["sqlite-sessions", "telemetry-digest", "full-scanners", "regex-rules", "memory-file-cache-report"]
 rayon-pool = ["dep:rayon"]
 sqlite-sessions = ["maint-core/sqlite", "dep:maint-sessions", "maint-sessions/sqlite-sessions", "rayon-pool"]
 telemetry-digest = []
 full-scanners = ["maint-core/gzip-logs", "maint-core/regex-rules", "dep:regex", "rayon-pool", "maint-win32/win32-admin-com", "maint-win32/win32-tasks", "maint-win32/win32-firewall", "maint-win32/parallel-walk"]
 regex-rules = ["maint-core/regex-rules", "dep:regex"]
-memcache-report = []
-zero-pty = ["maint-core/zero-pty"]
+memory-file-cache-report = []
+zero-pty = []
 
 [dependencies]
 maint-core = { workspace = true, default-features = false }
 maint-data.workspace = true
+maint-governance-core.workspace = true
 maint-sessions = { workspace = true, optional = true }
 memchr.workspace = true
 rayon = { workspace = true, optional = true }
@@ -54,4 +54,4 @@ tempfile.workspace = true
 [[bench]]
 name = "observe_hotpaths"
 harness = false
-required-features = ["sqlite-sessions", "full-scanners", "telemetry-digest", "memcache-report"]
+required-features = ["sqlite-sessions", "full-scanners", "telemetry-digest", "memory-file-cache-report"]

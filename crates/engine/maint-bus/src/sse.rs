@@ -26,8 +26,8 @@ struct SseConnectedEvent<'a, K: Serialize> {
     latest_kpis: Option<K>,
 }
 
-const MAX_SSE_CLIENTS: usize = 8;
-use maint_core::open_bus::TELEMETRY_PAGE_SIZE as SSE_BATCH_LIMIT;
+use maint_core::config::catalog::BUS_MAX_SSE_CLIENTS as MAX_SSE_CLIENTS;
+use maint_core::config::catalog::BUS_SSE_BATCH_LIMIT as SSE_BATCH_LIMIT;
 
 #[derive(Default)]
 struct Subscription {

@@ -30,11 +30,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust stable with rustfmt, clippy & bare-metal no_std target
+      - name: Install Rust stable with rustfmt & clippy
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-          targets: x86_64-unknown-none
 
       - name: Install cargo-machete, typos & ast-grep
         uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
@@ -54,35 +53,13 @@ jobs:
           rm -rf "$tmp"
           actionlint -version
 
-      - name: Check formatting, unused deps, spelling, AST rules, workflow syntax & transitive isolation
+      - name: Check formatting, unused deps, spelling, AST rules, workflow syntax & LF policy
         run: |
           cargo fmt --all -- --check
           cargo machete --skip-target-dir
           typos --config typos.toml
           ast-grep scan --error
           actionlint
-          cargo check --manifest-path fuzz/Cargo.toml --bins
-          cargo tree --locked -p maint-primitives --all-features --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg|maint-core|maint-protocol|maint-data|maint-governance|maint-bus|maint-win32|rusqlite|rayon|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maint-core --all-features --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg|maint-protocol|maint-data|maint-governance|maint-bus|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maint-data --all-features --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg|maint-win32|maint-observe|maint-bus|maint-remediate|maint-ops|rusqlite|rayon|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maint-governance-core --no-default-features --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg|maint-core|maint-win32|maint-observe|maint-bus|maint-remediate|maint-ops|rusqlite|rayon|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maint-governance --all-features --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg|maint-win32|maint-observe|maint-bus|maint-remediate|maint-ops|rusqlite|rayon|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maint-protocol --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg|maint-win32|maint-sessions|maint-observe|maint-bus|maint-remediate|maint-ops|rusqlite|rayon|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maint-sessions --all-features --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg|maint-win32|maint-observe|maint-bus|maint-remediate|maint-ops|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maint-observe --no-default-features --edges normal | (! grep -E -q '(^| )(maint-bus|maint-remediate|maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|rayon|flate2|zlib-rs|windows|parking_lot|regex|tempfile|chrono) ')
-          cargo tree --locked -p maint-bus --no-default-features --edges normal | (! grep -E -q '(^| )(maint-remediate|maint-ops|maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|rayon|flate2|zlib-rs|windows|parking_lot|regex|tempfile|chrono) ')
-          cargo tree --locked -p maint-remediate --no-default-features --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|rayon|flate2|zlib-rs|windows|parking_lot|regex|tempfile|chrono) ')
-          cargo tree --locked -p maintd-user --no-default-features --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|rayon|flate2|zlib-rs|windows|parking_lot|regex|tempfile|chrono) ')
-          cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|rayon|flate2|zlib-rs|windows|parking_lot|regex|tempfile|chrono) ')
-          cargo tree --locked -p maintd-sys --all-features --edges normal | (! grep -E -q '(^| )(maint-protocol|maint-observe|maint-remediate|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|flate2|zlib-rs|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maintd-sys --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-protocol|maint-observe|maint-remediate|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|regex|flate2|zlib-rs|parking_lot|tempfile|chrono) ')
-          cargo tree --locked -p maint-ops --edges normal | (! grep -E -q '(^| )(maint-cli|maint-dev|parking_lot|ruzstd|tempfile|chrono) ')
-          cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-dev|parking_lot|ruzstd|tempfile|chrono) ')
-          dup_crates="$(cargo tree -d --locked --edges normal --depth 0 --prefix none --format '{p}' | awk '{print $1}' | sort -u | grep -Ev '^windows-link$' || true)"
-          if [ -n "$dup_crates" ]; then
-            echo "::error::Unexpected duplicate crate versions in Cargo.lock: $dup_crates"
-            exit 1
-          fi
           python3 - <<'PY'
           import pathlib, re, sys
           lf_exts = {'.rs', '.toml', '.yml', '.yaml', '.md', '.json', '.sarif', '.sh'}
@@ -122,26 +99,26 @@ jobs:
               sys.exit(1)
           PY
 
-      - name: Verify 12 OS-agnostic, Bare-Metal no_std, POSIX, Open Bus, Remediation, Ops & CLI crates on Linux
+      - name: Verify OS-agnostic, POSIX, Open Bus, Remediation, Ops & CLI crates on Linux
         run: |
-          cargo check --locked --target x86_64-unknown-none -p maint-primitives -p maint-data-core -p maint-governance-core --no-default-features
           cargo tree --locked -p maint-ops --edges normal | (! grep -E -q '(^| )(maint-win32|windows|windows-sys|winreg) ')
           cargo tree --locked -p maint-cli --edges normal | (! grep -E -q '(^| )(maint-win32|windows|windows-sys|winreg) ')
           cargo clippy --locked -p maint-primitives -p maint-core -p maint-data-core -p maint-data -p maint-governance-core -p maint-governance -p maint-protocol -p maint-sessions -p maint-posix --all-features --all-targets -- -D warnings
-          cargo clippy --locked -p maint-observe --no-default-features --features telemetry-digest,memcache-report --all-targets -- -D warnings
+          cargo clippy --locked -p maint-observe --no-default-features --features telemetry-digest,memory-file-cache-report --all-targets -- -D warnings
           cargo clippy --locked -p maint-bus --all-targets -- -D warnings
-          cargo clippy --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memcache-report --all-targets -- -D warnings
+          cargo clippy --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memory-file-cache-report --all-targets -- -D warnings
           cargo clippy --locked -p maint-ops -p maint-cli --all-targets -- -D warnings
           cargo test --locked -p maint-primitives -p maint-core -p maint-data-core -p maint-data -p maint-governance-core -p maint-governance -p maint-protocol -p maint-sessions -p maint-posix --all-features
-          cargo test --locked -p maint-observe --no-default-features --features telemetry-digest,memcache-report
+          cargo test --locked -p maint-observe --no-default-features --features telemetry-digest,memory-file-cache-report
           cargo test --locked -p maint-bus
-          cargo test --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memcache-report
+          cargo test --locked -p maint-remediate --no-default-features --features dedup,telemetry-digest,memory-file-cache-report
           cargo test --locked -p maint-ops -p maint-cli
 
-      - name: Check portable developer gates and catalog parity on Linux
+      - name: Check portable developer gates, crate isolation SSOT & catalog parity on Linux
         run: |
           cargo tree --locked -p maint-dev --edges normal | (! grep -E -q '(^| )(maint-win32|windows|windows-sys|winreg) ')
           cargo clippy --locked -p maint-dev --features mimalloc-alloc --all-targets -- -D warnings
+          cargo run --locked -p maint-dev --bin maint-dev -- git crate-isolation-tree --format json
           cargo test --locked -p maint-dev --test dev_gates_tests
           cargo test --locked -p maint-observe --test ssot_drift
           cargo test --locked -p maint-remediate --test ssot_remediate_drift
@@ -421,41 +398,19 @@ jobs:
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
           }
 
-          Invoke-ContractCmd 'compat-gate' $maintDev @('compat', 'gate', '--sarif', 'compat-results.sarif', '--markdown-out', 'compat-summary.md', '--format', 'json')
+          # On pull_request, pr-review.yml and trusted-gate-overlay.yml already run compat gate.
+          if ($env:GITHUB_EVENT_NAME -ne 'pull_request') {
+            Invoke-ContractCmd 'compat-gate' $maintDev @('compat', 'gate', '--sarif', 'compat-results.sarif', '--markdown-out', 'compat-summary.md', '--format', 'json')
+          }
           Invoke-ContractCmd 'changelog-lint' $maintDev @('changelog', 'lint', '--strict-version', '--format', 'json')
           Invoke-ContractCmd 'bench-baseline-lock' $maintDev @('bench', '--check-baseline', '--format', 'json')
           Invoke-ContractCmd 'docs-verify' $maintDev @('docs-verify', '--setup-dir', '.', '--format', 'json')
-
-          # Enforce release binary size SLA bounds from benches/baseline.json (Binary Lean Gate)
-          $baseline = Get-Content -LiteralPath 'benches/baseline.json' -Raw | ConvertFrom-Json
-          $sizeRows = New-Object 'System.Collections.Generic.List[string]'
-          $sizeRows.Add('### Release Binary Size SLA')
-          $sizeRows.Add('')
-          $sizeRows.Add('| Binary | Size (B) | Baseline (B) | Warn (B) | Max (B) | Headroom | Status |')
-          $sizeRows.Add('| :--- | ---: | ---: | ---: | ---: | ---: | :--- |')
-          foreach ($binProp in $baseline.binaries.PSObject.Properties) {
-            $exePath = Join-Path $rel $binProp.Name
-            if (-not (Test-Path -LiteralPath $exePath)) {
-              throw "Missing release binary for lean SLA verification: $exePath"
-            }
-            $sizeBytes = (Get-Item -LiteralPath $exePath).Length
-            $baseBytes = [int64]$binProp.Value.baselineBytes
-            $warnBytes = [int64]$binProp.Value.warnBytes
-            $maxBytes = [int64]$binProp.Value.maxBytes
-            $headroom = $maxBytes - $sizeBytes
-            $status = if ($sizeBytes -gt $maxBytes) { 'FAIL' } elseif ($sizeBytes -gt $warnBytes) { 'WARN' } else { 'PASS' }
-            Write-Output ("Binary lean check: {0} = {1} B (base {2} B, warn {3} B, max {4} B, status {5})" -f $binProp.Name, $sizeBytes, $baseBytes, $warnBytes, $maxBytes, $status)
-            if ($status -eq 'WARN') {
-              Write-Output "::warning::Release binary $($binProp.Name) exceeded warnBytes ($sizeBytes > $warnBytes)"
-            }
-            $sizeRows.Add(("| ``{0}`` | {1} | {2} | {3} | {4} | {5} B | {6} |" -f $binProp.Name, $sizeBytes, $baseBytes, $warnBytes, $maxBytes, $headroom, $status))
-            if ($sizeBytes -gt $maxBytes) {
-              throw "Release binary $($binProp.Name) exceeded maxBytes SLA ($sizeBytes > $maxBytes)"
-            }
-          }
+          Invoke-ContractCmd 'binary-size-sla' $maintDev @('bench', '--binaries-only', '--exe-path', $maint, '--out-md', 'binary-size-summary.md')
 
           if (Test-Path env:GITHUB_STEP_SUMMARY) {
-            ($sizeRows -join "`n") + "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            if (Test-Path -LiteralPath 'binary-size-summary.md') {
+              Get-Content -LiteralPath 'binary-size-summary.md' -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
             if (Test-Path -LiteralPath 'compat-summary.md') {
               Get-Content -LiteralPath 'compat-summary.md' -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             }

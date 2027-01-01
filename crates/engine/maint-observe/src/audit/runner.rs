@@ -16,7 +16,7 @@ use super::runner_types::{check_audit_cancelled, emit_audit_summary_frame, resol
 use crate::context_telemetry::invoke_context_audit;
 use crate::json_extract::{probe_inference_health, resolve_inference_base_url, val_f64};
 use crate::logs::{LogFilterOpts, get_maint_log_analytics};
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use crate::memory_file_cache::build_maint_memory_file_cache_report;
 use crate::storage_reclaim::build_maint_storage_reclaim_report;
 use maint_core::UtcTimestamp;
@@ -138,13 +138,13 @@ pub fn run_audit_with_sink(
         let h_gc = (!is_focused_domain).then(|| {
             scope.spawn(|| build_maint_storage_reclaim_report(&out_dir, opts.main_dir).ok())
         });
-        #[cfg(feature = "memcache-report")]
+        #[cfg(feature = "memory-file-cache-report")]
         let h_mc = (!is_focused_domain).then(|| {
             scope.spawn(|| {
                 build_maint_memory_file_cache_report(&out_dir, opts.main_dir, 48, None).ok()
             })
         });
-        #[cfg(not(feature = "memcache-report"))]
+        #[cfg(not(feature = "memory-file-cache-report"))]
         let h_mc: Option<
             std::thread::ScopedJoinHandle<
                 '_,

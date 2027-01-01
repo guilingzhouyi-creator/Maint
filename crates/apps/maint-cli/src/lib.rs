@@ -46,7 +46,7 @@ pub fn run_cli_entrypoint() -> i32 {
     });
     if !matches!(
         cli.cmd,
-        Cmd::Capabilities | Cmd::Schema { .. } | Cmd::McpServe { .. }
+        Cmd::Capabilities | Cmd::Inventory(_) | Cmd::Schema { .. } | Cmd::McpServe { .. }
     ) {
         let _ = maint_core::sync::sweep_stale_sync_artifacts();
     }

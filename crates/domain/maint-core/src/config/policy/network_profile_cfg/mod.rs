@@ -138,7 +138,7 @@ impl NetworkProfileCfg {
                 "doh_policy" => assign_field(&mut out.doh_policy, v),
                 "supervisor_policy" => assign_field(&mut out.supervisor_policy, v),
                 "https_probe" => assign_serde_field(&mut out.https_probe, v),
-                _ => Ok(()),
+                other => Err(format!("unknown network profile field `{other}`")),
             };
             if let Err(msg) = r {
                 return Err(field_err(&k, msg));

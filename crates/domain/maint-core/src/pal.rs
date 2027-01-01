@@ -1,3 +1,4 @@
+pub mod cache;
 #[path = "pal/core_ports.rs"]
 mod core_ports;
 #[path = "pal/domain_ports.rs"]
@@ -112,7 +113,6 @@ pub struct PlatformPorts {
     pub process_control: &'static dyn ProcessControlPort,
     pub network_probe: &'static dyn NetworkProbeAndConfigPort,
     pub task_elevation: &'static dyn TaskAndElevationPort,
-    pub submission_ring: &'static dyn crate::submission_ring::TypedSubmissionRingPort,
 }
 
 impl PlatformPorts {
@@ -136,7 +136,6 @@ impl PlatformPorts {
                 "networkProbe": self.network_probe.is_supported(),
                 "taskAndElevation": self.task_elevation.is_supported(),
                 "ruleCatalog": self.rule_catalog.is_supported(),
-                "typedSubmissionRing": self.submission_ring.is_supported(),
             }
         })
     }
@@ -164,8 +163,6 @@ static STD_HOST_TELEMETRY_PORT: StdHostTelemetryPort = StdHostTelemetryPort;
 static STD_PROCESS_CONTROL_PORT: StdProcessControlPort = StdProcessControlPort;
 static STD_NETWORK_PROBE_PORT: StdNetworkProbeAndConfigPort = StdNetworkProbeAndConfigPort;
 static STD_TASK_ELEVATION_PORT: StdTaskAndElevationPort = StdTaskAndElevationPort;
-static STD_SUBMISSION_RING_PORT: crate::submission_ring::StdTypedSubmissionRingPort =
-    crate::submission_ring::StdTypedSubmissionRingPort;
 static STD_PLATFORM_PORTS: PlatformPorts = PlatformPorts {
     backend: PalBackendKind::StdFallback,
     identity: PlatformIdentity::STD_FALLBACK,
@@ -188,7 +185,6 @@ static STD_PLATFORM_PORTS: PlatformPorts = PlatformPorts {
     process_control: &STD_PROCESS_CONTROL_PORT,
     network_probe: &STD_NETWORK_PROBE_PORT,
     task_elevation: &STD_TASK_ELEVATION_PORT,
-    submission_ring: &STD_SUBMISSION_RING_PORT,
 };
 
 #[must_use]

@@ -2,7 +2,7 @@ id: no-manual-alias-match
 language: Rust
 severity: error
 message: "Hand-written multi-alias `from_str`/`parse` match arms bypass canonical zero-alias governance."
-note: "Match only canonical v5 identifiers; place one-shot v4 migration aliases exclusively in `maint-ops/src/config/migrate.rs`."
+note: "Match only canonical v5 identifiers; remove legacy multi-alias fallbacks."
 files:
   - "crates/core/maint-primitives/src/**/*.rs"
   - "crates/core/maint-data-core/src/**/*.rs"
@@ -24,7 +24,6 @@ files:
 ignores:
   - "crates/engine/maint-ops/src/config/targets.rs"
   - "crates/engine/maint-observe/src/facade/config_read.rs"
-  - "crates/engine/maint-ops/src/config/migrate.rs"
 rule:
   kind: or_pattern
   has:

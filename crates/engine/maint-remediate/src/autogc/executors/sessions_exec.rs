@@ -240,11 +240,11 @@ pub(super) fn execute_ai_session_pipeline(
                             mib: mb_r,
                             target: sample_path.clone(),
                         });
-                        st.executed.push(AutoGcExecutedEntry {
-                            id: cid.clone(),
-                            status: "EXECUTED".to_owned(),
-                            reclaimed_mb: mb_r,
-                        });
+                        st.executed.push(AutoGcExecutedEntry::simple(
+                            cid.clone(),
+                            "EXECUTED",
+                            mb_r,
+                        ));
                         append_gc_log(
                             log_file,
                             &format!(
@@ -298,11 +298,11 @@ pub(super) fn execute_ai_session_pipeline(
                     lzx_exec_ms = lzx_sw.elapsed().as_millis() as u64;
                     saved_mb = round_n(lzx_stats.saved_bytes as f64 / BYTES_PER_MIB, 1);
                     ex = true;
-                    st.executed.push(AutoGcExecutedEntry {
-                        id: id.clone(),
-                        status: "EXECUTED".to_owned(),
-                        reclaimed_mb: saved_mb,
-                    });
+                    st.executed.push(AutoGcExecutedEntry::simple(
+                        id.clone(),
+                        "EXECUTED",
+                        saved_mb,
+                    ));
                     let title_str = format!("多助手冷库 LZX 无损压缩 ({} 文件)", paths.len());
                     let before_mb_disp = round_n(lzx_stats.bytes_before as f64 / BYTES_PER_MIB, 1);
                     let after_mb_disp = round_n(lzx_stats.bytes_after as f64 / BYTES_PER_MIB, 1);

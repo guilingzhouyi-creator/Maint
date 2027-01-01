@@ -1,4 +1,5 @@
 use crate::cli::verify_admin_or_exit;
+use crate::gov_gate::{OP_SYS_DOH_TICK, OP_SYS_PROXY_HARDEN, authorize_sys_numeric_op};
 use maint_core::config::{NetworkConfig, Policy};
 use maint_win32::constants::{
     EVENT_SYS_DOH_FALLBACK, EVENT_SYS_MEM_RESCUE_FALLBACK, EVENT_SYS_RELOAD_FALLBACK,
@@ -27,6 +28,9 @@ pub(crate) struct ElevatedIpcGuards {
 }
 
 pub(crate) fn run_apply_dns_over_https_check(
+    policy: &Policy,
+    main_dir: &Path,
+    policy_epoch: u64,
     setup_dir: &Path,
     archive_dir: &Path,
     net_cfg_path: &Path,
@@ -34,7 +38,19 @@ pub(crate) fn run_apply_dns_over_https_check(
 ) {
     let wake_name = network.profile.resolved_sys_wake_event();
     let signaled = NamedEvent::signal_existing(wake_name);
-    if !signaled && is_current_process_admin() && network.profile.enabled {
+    if !signaled
+        && is_current_process_admin()
+        && network.profile.enabled
+        && authorize_sys_numeric_op(
+            policy,
+            main_dir,
+            None,
+            policy_epoch,
+            OP_SYS_DOH_TICK,
+            "sys.doh_check",
+            "sys://network/doh",
+        )
+    {
         let paths = DohPaths::with_files(setup_dir, archive_dir, net_cfg_path, net_cfg_path);
         let _ = ensure_doh_tick_for_network(&paths, network, true, true);
     }
@@ -99,11 +115,34 @@ pub(crate) fn init_elevated_ipc(
     })
 }
 
-pub(crate) fn apply_initial_network_hardening(network: &NetworkConfig, svc_log: &Path) {
+pub(crate) fn apply_initial_network_hardening(
+    policy: &Policy,
+    main_dir: &Path,
+    policy_epoch: u64,
+    network: &NetworkConfig,
+    svc_log: &Path,
+) {
     if network.profile.enabled {
-        let _ = apply_proxy_hardening_with(&network.profile);
-        optimize_tcp_stack_once(&network.profile.supervisor_policy, svc_log);
+        if authorize_sys_numeric_op(
+            policy,
+            main_dir,
+            None,
+            policy_epoch,
+            OP_SYS_PROXY_HARDEN,
+            "sys.network_hardening",
+            "sys://network/proxy-tcp",
+        ) {
+            let _ = apply_proxy_hardening_with(&network.profile);
+            optimize_tcp_stack_once(&network.profile.supervisor_policy, svc_log);
+        }
     } else {
-        cleanup_wsl_portproxy_for_setup(network, &network.profile.supervisor_policy, svc_log);
+        cleanup_wsl_portproxy_for_setup(
+            policy,
+            main_dir,
+            policy_epoch,
+            network,
+            &network.profile.supervisor_policy,
+            svc_log,
+        );
     }
 }

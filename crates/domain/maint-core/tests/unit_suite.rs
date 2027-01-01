@@ -2700,6 +2700,19 @@ mod sync {
             return;
         }
 
+        #[cfg(unix)]
+        {
+            let alias = dir.join("linked");
+            assert!(std::os::unix::fs::symlink(dir, &alias).is_ok());
+            assert!(std::fs::write(old_dir.join("kept.old-sync"), b"safe").is_ok());
+            assert_eq!(
+                sweep_stale_sync_artifacts_in(&alias.join("dir.old-sync"), Duration::ZERO),
+                0
+            );
+            assert!(old_dir.join("kept.old-sync").is_file());
+            let link = dir.join("alias.OLD-sync");
+            assert!(std::os::unix::fs::symlink(&prod_file, &link).is_ok());
+        }
         let swept = sweep_stale_sync_artifacts_in(dir, Duration::from_secs(60));
         assert_eq!(swept, 2);
         assert!(!old_file.exists());

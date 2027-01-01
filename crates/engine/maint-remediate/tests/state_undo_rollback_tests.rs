@@ -44,6 +44,10 @@ fn state_undo_item_roundtrips_cleanly() {
             value_name: "Flag".to_owned(),
             old_value: RegistryValueSnapshot::Dword(7),
         }),
+        placement_mode: None,
+        quarantine_root: None,
+        volume_id: None,
+        sha256: None,
     };
     let json = serde_json::to_string(&item);
     assert!(json.is_ok());

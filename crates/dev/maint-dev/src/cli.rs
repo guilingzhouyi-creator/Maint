@@ -10,7 +10,8 @@ use crate::changelog::{
 use crate::compat::render_compat_markdown;
 use crate::compat_ops::run_compat_audit_with_opts;
 use crate::git::{
-    GitPushOpts, run_git_install_hooks, run_git_preflight, run_git_push, verify_preflight_stamp,
+    GitPushOpts, run_crate_isolation_tree, run_duplicate_crates_audit, run_git_install_hooks,
+    run_git_preflight, run_git_push, verify_preflight_stamp,
 };
 use crate::release::{ReleaseOpts, run_release};
 use crate::review::{ReviewOpts, render_review_markdown, run_review};
@@ -85,7 +86,7 @@ fn help_text() -> &'static str {
        stats        [--limit <N>] [--since-ver <X.Y.Z>] [--out-md <FILE>]\n\
        hotspot      [size | deps | alloc | cpu | timings]\n\
        docs-verify  [--setup-dir <DIR>]\n\
-       git          [install-hooks | preflight | route | check-range | integrate | merge-pr | push]\n\
+       git          [install-hooks | preflight | crate-isolation-tree | route | check-range | integrate | merge-pr | push]\n\
        release      [readiness | cut-tag | verify-live | --bump-patch | --bump-minor | --bump-major | --set-version X.Y.Z | --keep-version]\n"
 }
 
@@ -557,7 +558,7 @@ fn run_git_cmd(
 ) -> anyhow::Result<i32> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "USAGE: maint-dev git <install-hooks|preflight|route|check-range|integrate|merge-pr|push> ..."
+            "USAGE: maint-dev git <install-hooks|preflight|crate-isolation-tree|route|check-range|integrate|merge-pr|push> ..."
         );
         return Ok(0);
     }
@@ -641,6 +642,26 @@ fn run_git_cmd(
             let rep = run_git_preflight(main_dir, out_dir, full, skip_tests, check_release_size)?;
             print_val(&rep, out_fmt)?;
             Ok(if rep.ok { 0 } else { 1 })
+        }
+        "crate-isolation-tree" => {
+            let root = resolve_repo_root()?;
+            let tree = run_crate_isolation_tree(&root);
+            let dups = run_duplicate_crates_audit(&root);
+            let ok = tree.ok && dups.ok;
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct IsolationTreeReport {
+                ok: bool,
+                checks: Vec<crate::git::GitGateCheck>,
+            }
+            print_val(
+                &IsolationTreeReport {
+                    ok,
+                    checks: vec![tree, dups],
+                },
+                out_fmt,
+            )?;
+            Ok(if ok { 0 } else { 1 })
         }
         "route" => {
             let root = resolve_repo_root()?;

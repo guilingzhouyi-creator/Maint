@@ -13,9 +13,12 @@ use std::sync::{Arc, RwLock};
 mod autogc_cfg;
 mod companion_cfg;
 mod domain_cfgs;
+pub mod git_probe;
 #[doc(hidden)]
 pub mod https_probe_cfg;
 mod network_profile_cfg;
+pub mod project_cache;
+pub mod resource_gc;
 mod runtime_cfg;
 #[doc(hidden)]
 pub mod task_catalog_cfg;
@@ -25,7 +28,9 @@ mod validate;
 pub use autogc_cfg::*;
 pub use companion_cfg::*;
 pub use domain_cfgs::*;
-pub use https_probe_cfg::{HttpsProbeCfg, HttpsProbeTarget, parse_https_probe_target};
+pub use https_probe_cfg::{
+    HttpsProbeCfg, HttpsProbeMode, HttpsProbeTarget, parse_https_probe_target,
+};
 pub use network_profile_cfg::*;
 pub use runtime_cfg::*;
 pub use task_catalog_cfg::*;
@@ -72,6 +77,12 @@ pub struct Policy {
     pub agent_adapters: Vec<AgentAdapterSpec>,
     pub custom_measures: Vec<CustomCommandMeasureSpec>,
     pub custom_project_markers: Vec<CustomProjectMarkerSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_probe: Option<git_probe::GitProbe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_gc: Option<resource_gc::ResourceGc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_cache_probe: Option<project_cache::ProjectCacheProbe>,
     pub custom_ledger_category_rules: Vec<LedgerCategoryRuleSpec>,
     pub blindspot_vendor_safelist_extra: Vec<String>,
     pub dev_drive_skip_dirs_extra: Vec<String>,
@@ -138,6 +149,9 @@ impl Policy {
                 "agent_adapters" => assign_field(&mut out.agent_adapters, v),
                 "custom_measures" => assign_field(&mut out.custom_measures, v),
                 "custom_project_markers" => assign_serde_field(&mut out.custom_project_markers, v),
+                "resource_gc" => assign_serde_field(&mut out.resource_gc, v),
+                "git_probe" => assign_serde_field(&mut out.git_probe, v),
+                "project_cache_probe" => assign_serde_field(&mut out.project_cache_probe, v),
                 "custom_ledger_category_rules" => {
                     assign_serde_field(&mut out.custom_ledger_category_rules, v)
                 }
@@ -154,7 +168,8 @@ impl Policy {
                 "clean_behavior" => assign_serde_field(&mut out.clean_behavior, v),
                 "governance_runtime" => assign_serde_field(&mut out.governance_runtime, v),
                 "process_families" => assign_field(&mut out.process_families, v),
-                _ => Ok(()),
+                "$schema" => Ok(()),
+                other => Err(format!("unknown policy field `{other}`")),
             };
             if let Err(msg) = r {
                 return Err(field_err(&k, msg));

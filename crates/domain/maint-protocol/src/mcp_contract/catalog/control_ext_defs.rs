@@ -32,22 +32,22 @@ pub(super) fn control_plane_input_schema(
     let build_ro_props = || {
         let mut props = Map::new();
         let ro_part = json!({
-            "action": { "type": "string", "default": "config.inventory", "description": "Control plane action to execute" },
-            "target": { "type": "string", "description": "Config file or task target" },
-            "domain": { "type": "string", "enum": ["core_host", "storage_gc", "network", "observability_logs", "daemon_runtime", "sessions_memory", "governance_ssot", "user_extensions"], "description": "Logical configuration domain identifier" },
-            "pointer": { "type": "string", "description": "RFC 6901 JSON Pointer path" },
-            "view": { "type": "string", "enum": ["effective", "base", "local_overlay"], "default": "effective", "description": "Merged or layer-specific config view" },
-            "fix": { "type": "boolean", "default": false, "description": "Apply configuration doctor repairs" },
-            "preset": { "type": "string", "enum": ["neutral", "auto_proxy", "local_ports", "relay_doh"], "description": "Network configuration posture preset" },
-            "governancePreset": { "type": "string", "enum": ["strict_noninteractive", "agent_sandbox", "headless_server", "microkernel_minimal"], "description": "Built-in capability governance profile preset" },
+            "action": { "type": "string", "default": "config.inventory", "description": "Control plane action name" },
+            "target": { "type": "string", "description": "Config file or task" },
+            "domain": { "type": "string", "enum": ["core_host", "storage_gc", "network", "observability_logs", "daemon_runtime", "sessions_memory", "governance_ssot", "user_extensions"], "description": "Logical config domain ID" },
+            "pointer": { "type": "string", "description": "RFC 6901 JSON Pointer" },
+            "view": { "type": "string", "enum": ["effective", "base", "local_overlay"], "default": "effective", "description": "Effective or overlay view" },
+            "fix": { "type": "boolean", "default": false, "description": "Apply config doctor repairs" },
+            "preset": { "type": "string", "enum": ["neutral", "auto_proxy", "local_ports", "relay_doh"], "description": "Network config posture preset" },
+            "governancePreset": { "type": "string", "enum": ["strict_noninteractive", "agent_sandbox", "headless_server", "microkernel_minimal"], "description": "Built-in governance profile preset" },
             "lastKnownGoodGeneration": { "type": "integer", "minimum": 1, "maximum": 7, "description": "Last-known-good network generation index" },
-            "stackId": { "type": "string", "description": "Managed network stack identifier" },
-            "generation": { "type": "integer", "minimum": 1, "description": "Governance profile generation for rollback" },
-            "userScope": { "type": "boolean", "default": false, "description": "Scope operation to user store" },
-            "includeElevated": { "type": "boolean", "default": false, "description": "Include elevated system scheduled tasks" },
-            "includeDigestTask": { "type": "boolean", "default": false, "description": "Include telemetry digest scheduled task" },
-            "peerId": { "type": "string", "description": "Registered federated peer server identifier" },
-            "path": { "type": "string", "description": "Filesystem path checked against scope" }
+            "stackId": { "type": "string", "description": "Managed network stack ID" },
+            "generation": { "type": "integer", "minimum": 1, "description": "Governance generation for rollback" },
+            "userScope": { "type": "boolean", "default": false, "description": "Target user config store" },
+            "includeElevated": { "type": "boolean", "default": false, "description": "Include elevated scheduled tasks" },
+            "includeDigestTask": { "type": "boolean", "default": false, "description": "Include digest scheduled task" },
+            "peerId": { "type": "string", "description": "Federated peer server ID" },
+            "path": { "type": "string", "description": "Path checked against scope" }
         });
         if let Value::Object(m) = ro_part {
             props.extend(m);
@@ -71,29 +71,29 @@ pub(super) fn control_plane_input_schema(
         .get_or_init(|| {
             let mut props = build_ro_props();
             let mut_part = json!({
-                "value": { "description": "JSON value or patch object" },
-                "mergeObjects": { "type": "boolean", "default": true, "description": "Deep-merge objects when patching" },
-                "governanceProfile": { "$ref": "#/$defs/GovernanceProfile", "description": "Custom declarative capability governance profile" },
-                "preconditionEtag": { "type": "string", "description": "Expected profile SHA-256 lock tag" },
-                "networkProfile": { "$ref": "#/$defs/NetworkProfilePatch", "description": "Network profile runtime settings patch" },
-                "portsConfig": { "$ref": "#/$defs/PortsConfigPatch", "description": "Local port band map patch" },
-                "dnsDohConfig": { "$ref": "#/$defs/DnsDohPatch", "description": "DNS-over-HTTPS resolver settings patch" },
-                "processFamilies": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Executable to family label map" },
-                "networkStack": { "$ref": "#/$defs/NetworkStackSpec", "description": "Managed network stack specification" },
-                "task": { "$ref": "#/$defs/ScheduledTaskSpec", "description": "Scheduled task registration specification" },
-                "registerElevation": { "type": "boolean", "default": false, "description": "Register task with elevated privileges" },
-                "removeConfig": { "type": "boolean", "default": true, "description": "Remove task entry from config" },
-                "optional": { "type": "boolean", "default": false, "description": "Mark scheduled task as optional" },
-                "owner": { "type": "string", "description": "Owning subsystem component name string" },
-                "logComponent": { "type": "string", "description": "Component name for log routing" },
-                "tool": { "type": "string", "description": "Tool name invoked on peer" },
-                "toolArgs": { "type": "object", "additionalProperties": true, "description": "Arguments forwarded to peer tool" },
-                "topic": { "type": "string", "description": "Asynchronous wake notification topic string" },
-                "reason": { "type": "string", "description": "Audit trail reason for mutation" },
-                "urgency": { "type": "string", "enum": ["normal", "high"], "description": "Async wake delivery priority level" },
-                "idempotencyKey": { "type": "string", "description": "Deduplication key for mutating dispatch" },
-                "dryRun": { "type": "boolean", "default": true, "description": "Preview changes without persisting state" },
-                "approve": { "type": "boolean", "default": false, "description": "Explicit authorization for control mutation" }
+                "value": { "description": "JSON value or patch" },
+                "mergeObjects": { "type": "boolean", "default": true, "description": "Deep-merge objects on patch" },
+                "governanceProfile": { "$ref": "#/$defs/GovernanceProfile", "description": "Declarative capability governance profile" },
+                "preconditionEtag": { "type": "string", "description": "Expected profile SHA-256 tag" },
+                "networkProfile": { "$ref": "#/$defs/NetworkProfilePatch", "description": "Network profile settings patch" },
+                "portsConfig": { "$ref": "#/$defs/PortsConfigPatch", "description": "Local port map patch" },
+                "dnsDohConfig": { "$ref": "#/$defs/DnsDohPatch", "description": "DoH resolver settings patch" },
+                "processFamilies": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Executable to family map" },
+                "networkStack": { "$ref": "#/$defs/NetworkStackSpec", "description": "Managed network stack spec" },
+                "task": { "$ref": "#/$defs/ScheduledTaskSpec", "description": "Scheduled task registration spec" },
+                "registerElevation": { "type": "boolean", "default": false, "description": "Register elevated scheduled task" },
+                "removeConfig": { "type": "boolean", "default": true, "description": "Remove task from config" },
+                "optional": { "type": "boolean", "default": false, "description": "Mark task as optional" },
+                "owner": { "type": "string", "description": "Owning subsystem component name" },
+                "logComponent": { "type": "string", "description": "Component name for logs" },
+                "tool": { "type": "string", "description": "Tool invoked on peer" },
+                "toolArgs": { "type": "object", "additionalProperties": true, "description": "Args forwarded to peer" },
+                "topic": { "type": "string", "description": "Async wake notification topic" },
+                "reason": { "type": "string", "description": "Audit trail mutation reason" },
+                "urgency": { "type": "string", "enum": ["normal", "high"], "description": "Async wake delivery priority" },
+                "idempotencyKey": { "type": "string", "description": "Mutating dispatch dedup key" },
+                "dryRun": { "type": "boolean", "default": true, "description": "Preview without persisting state" },
+                "approve": { "type": "boolean", "default": false, "description": "Authorize control plane mutation" }
             });
             if let Value::Object(m) = mut_part {
                 props.extend(m);
@@ -115,7 +115,8 @@ pub(super) fn control_plane_input_schema(
                             "maxDelegationDepth": { "type": "integer", "minimum": 0, "maximum": 8 },
                             "principalCeilings": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
                             "protectedUriPrefixes": { "type": "array", "items": { "type": "string" } },
-                            "allowedMutationUriPrefixes": { "type": "array", "items": { "type": "string" } }
+                            "allowedMutationUriPrefixes": { "type": "array", "items": { "type": "string" } },
+                            "namespaceBindings": { "type": "array", "items": { "type": "object", "additionalProperties": true } }
                         }
                     },
                     "NetworkProfilePatch": {
@@ -181,17 +182,17 @@ pub(super) fn extensions_input_schema(
     let build_ro_props = || {
         let mut props = Map::new();
         let ro_part = json!({
-            "action": { "type": "string", "default": "list", "description": "Extension or companion lifecycle action" },
-            "id": { "type": "string", "description": "Extension or companion identifier string" },
-            "userScope": { "type": "boolean", "default": false, "description": "Target user-scoped extensions store" },
-            "noLiveness": { "type": "boolean", "default": false, "description": "Skip HTTP liveness during list_companions" },
-            "includeAppLogs": { "type": "boolean", "default": false, "description": "Include companion application stderr logs" },
-            "clusterErrors": { "type": "boolean", "default": false, "description": "Group repeated log error entries" },
-            "lines": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum log lines to return" },
-            "adapterId": { "type": "string", "description": "Target agent adapter identifier string" },
-            "ruleId": { "type": "string", "description": "Target adapter rule identifier string" },
-            "agents": { "type": "array", "items": { "type": "string" }, "description": "Filter lifecycle preview by agents" },
-            "reclaimCategories": { "type": "array", "items": { "type": "string" }, "description": "Session artifact categories for preview" }
+            "action": { "type": "string", "default": "list", "description": "Extension or companion action" },
+            "id": { "type": "string", "description": "Extension or companion ID" },
+            "userScope": { "type": "boolean", "default": false, "description": "Target user extensions store" },
+            "noLiveness": { "type": "boolean", "default": false, "description": "Skip HTTP liveness probe" },
+            "includeAppLogs": { "type": "boolean", "default": false, "description": "Include companion stderr logs" },
+            "clusterErrors": { "type": "boolean", "default": false, "description": "Group repeated log errors" },
+            "lines": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Max log lines returned" },
+            "adapterId": { "type": "string", "description": "Target agent adapter ID" },
+            "ruleId": { "type": "string", "description": "Target adapter rule ID" },
+            "agents": { "type": "array", "items": { "type": "string" }, "description": "Filter preview by agents" },
+            "reclaimCategories": { "type": "array", "items": { "type": "string" }, "description": "Session categories for preview" }
         });
         if let Value::Object(m) = ro_part {
             props.extend(m);
@@ -215,32 +216,32 @@ pub(super) fn extensions_input_schema(
         .get_or_init(|| {
             let mut props = build_ro_props();
             let mut_part = json!({
-                "enabled": { "type": "boolean", "description": "Enable or disable target entry" },
-                "force": { "type": "boolean", "default": false, "description": "Force stop or overwrite entry" },
-                "mergeObjects": { "type": "boolean", "default": true, "description": "Deep-merge objects when updating" },
-                "adapter": { "$ref": "#/$defs/IdSpec", "description": "Agent workspace adapter specification object" },
-                "measure": { "$ref": "#/$defs/CustomMeasureSpec", "description": "Allowlisted custom command measure spec" },
-                "customMarker": { "$ref": "#/$defs/ProjectMarkerSpec", "description": "Custom project marker discovery spec" },
-                "companion": { "$ref": "#/$defs/CompanionSpec", "description": "Background companion supervisor specification object" },
-                "waitSec": { "type": "integer", "maximum": maint_core::companion::MAX_WAIT_SECONDS, "minimum": 0, "description": "Seconds to wait for transition" },
-                "stopIfDepDown": { "type": "boolean", "default": false, "description": "Stop companion if dependency fails" },
-                "ttlSec": { "type": "integer", "minimum": 0, "description": "Temporary pause duration in seconds" },
-                "reason": { "type": "string", "description": "Audit trail reason for mutation" },
-                "component": { "type": "string", "enum": ["memory_bridge", "context_governance", "inference_governance", "session_governance", "session_auto_lifecycle", "subagent_gc", "agent_storage_governance", "telemetry_digest", "extras"], "description": "Optional subsystem component name selector" },
-                "config": { "type": "object", "additionalProperties": true, "description": "Optional component configuration patch object" },
-                "sessionPolicy": { "$ref": "#/$defs/SessionPolicySpec", "description": "Session lifecycle policy patch object" },
-                "subagentGcPolicy": { "$ref": "#/$defs/SubagentGcPolicySpec", "description": "Subagent cleanup policy settings object" },
-                "subagentGcMode": { "type": "string", "enum": ["off", "trim_artifacts", "quarantine_after_distill", "seal_cold_vault"], "description": "Subagent workspace cleanup strategy mode" },
-                "subagentMinAgeDays": { "type": "integer", "minimum": 1, "description": "Minimum age days before cleanup" },
-                "preset": { "type": "string", "enum": ["disabled_readonly", "distill_and_lzx", "balanced_hygiene", "full_lifecycle_vault"], "description": "Built-in session lifecycle preset name" },
-                "adapterOverride": { "$ref": "#/$defs/IdSpec", "description": "Partial override for existing adapter" },
-                "ruleOverride": { "$ref": "#/$defs/IdSpec", "description": "Override for built-in adapter rule" },
-                "extraRule": { "$ref": "#/$defs/IdSpec", "description": "Custom rule appended to adapter" },
-                "includeL1Compact": { "type": "boolean", "description": "Compact hot-tier session transcripts" },
-                "includeL4Seal": { "type": "boolean", "description": "Seal cold archive vault bundles" },
-                "syncMemoryBridge": { "type": "boolean", "description": "Synchronize summaries to memory bridge" },
-                "dryRun": { "type": "boolean", "default": true, "description": "Preview changes without persisting config" },
-                "approve": { "type": "boolean", "default": false, "description": "Explicit authorization for extension mutation" }
+                "enabled": { "type": "boolean", "description": "Enable or disable entry" },
+                "force": { "type": "boolean", "default": false, "description": "Force stop or overwrite" },
+                "mergeObjects": { "type": "boolean", "default": true, "description": "Deep-merge objects on update" },
+                "adapter": { "$ref": "#/$defs/IdSpec", "description": "Agent workspace adapter spec" },
+                "measure": { "$ref": "#/$defs/CustomMeasureSpec", "description": "Allowlisted custom measure spec" },
+                "customMarker": { "$ref": "#/$defs/ProjectMarkerSpec", "description": "Custom project marker spec" },
+                "companion": { "$ref": "#/$defs/CompanionSpec", "description": "Background companion supervisor spec" },
+                "waitSec": { "type": "integer", "maximum": maint_core::companion::MAX_WAIT_SECONDS, "minimum": 0, "description": "Transition wait timeout seconds" },
+                "stopIfDepDown": { "type": "boolean", "default": false, "description": "Stop when dependency fails" },
+                "ttlSec": { "type": "integer", "minimum": 0, "description": "Temporary pause TTL seconds" },
+                "reason": { "type": "string", "description": "Audit trail mutation reason" },
+                "component": { "type": "string", "enum": ["memory_bridge", "context_governance", "inference_governance", "session_governance", "session_auto_lifecycle", "subagent_gc", "agent_storage_governance", "telemetry_digest", "extras"], "description": "Optional subsystem component selector" },
+                "config": { "type": "object", "additionalProperties": true, "description": "Optional component config patch" },
+                "sessionPolicy": { "$ref": "#/$defs/SessionPolicySpec", "description": "Session lifecycle policy patch" },
+                "subagentGcPolicy": { "$ref": "#/$defs/SubagentGcPolicySpec", "description": "Subagent cleanup policy settings" },
+                "subagentGcMode": { "type": "string", "enum": ["off", "trim_artifacts", "quarantine_after_distill", "seal_cold_vault"], "description": "Subagent workspace cleanup mode" },
+                "subagentMinAgeDays": { "type": "integer", "minimum": 1, "description": "Min age days cleanup" },
+                "preset": { "type": "string", "enum": ["disabled_readonly", "distill_and_lzx", "balanced_hygiene", "full_lifecycle_vault"], "description": "Built-in session lifecycle preset" },
+                "adapterOverride": { "$ref": "#/$defs/IdSpec", "description": "Partial override for adapter" },
+                "ruleOverride": { "$ref": "#/$defs/IdSpec", "description": "Override for built-in rule" },
+                "extraRule": { "$ref": "#/$defs/IdSpec", "description": "Custom rule for adapter" },
+                "includeL1Compact": { "type": "boolean", "description": "Compact hot session transcripts" },
+                "includeL4Seal": { "type": "boolean", "description": "Seal cold archive bundles" },
+                "syncMemoryBridge": { "type": "boolean", "description": "Sync summaries to bridge" },
+                "dryRun": { "type": "boolean", "default": true, "description": "Preview without persisting config" },
+                "approve": { "type": "boolean", "default": false, "description": "Authorize extension config mutation" }
             });
             if let Value::Object(m) = mut_part {
                 props.extend(m);

@@ -404,16 +404,18 @@ impl DirChangeWatcher {
 
     #[must_use]
     pub fn start_with_subtree(dir: &std::path::Path, watch_subtree: bool) -> Option<Self> {
+        Self::start_filtered(
+            dir,
+            watch_subtree,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+        )
+    }
+
+    fn start_filtered(dir: &std::path::Path, watch_subtree: bool, filter: u32) -> Option<Self> {
         let dir_str = dir.to_string_lossy();
         let h = with_wide_nul(&dir_str, |wp| {
             // SAFETY: NUL-terminated UTF-16 directory path; monitors config file renames/writes without polling.
-            unsafe {
-                FindFirstChangeNotificationW(
-                    wp,
-                    i32::from(watch_subtree),
-                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
-                )
-            }
+            unsafe { FindFirstChangeNotificationW(wp, i32::from(watch_subtree), filter) }
         });
         if h.is_null() || h == INVALID_HANDLE_VALUE {
             None
@@ -430,6 +432,37 @@ impl DirChangeWatcher {
     pub fn rearm(&mut self) -> bool {
         // SAFETY: `self.handle` is a live notification handle returned by `FindFirstChangeNotificationW`.
         unsafe { FindNextChangeNotification(self.handle) != 0 }
+    }
+}
+
+impl DirChangeWatcher {
+    pub(crate) fn watch_cache(root: &std::path::Path) -> Option<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
+        };
+        root.to_str()?;
+        Self::start_filtered(
+            root,
+            true,
+            FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_LAST_WRITE
+                | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_SIZE
+                | FILE_NOTIFY_CHANGE_SECURITY
+                | FILE_NOTIFY_CHANGE_CREATION,
+        )
+    }
+}
+
+impl maint_core::pal::cache::DirectoryWatch for DirChangeWatcher {
+    fn include(&mut self, _: &std::path::Path, _: Option<usize>) -> bool {
+        true
+    }
+    fn unchanged(&mut self) -> bool {
+        // SAFETY: this owner keeps the notification handle alive during the nonblocking check.
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
     }
 }
 

@@ -15,11 +15,12 @@ bench = false
 workspace = true
 
 [features]
-default = ["memcache-report"]
-memcache-report = ["maint-observe/memcache-report"]
+default = ["memory-file-cache-report"]
+memory-file-cache-report = ["maint-observe/memory-file-cache-report"]
 
 [dependencies]
 maint-core = { workspace = true, default-features = false }
+maint-governance-core.workspace = true
 maint-protocol.workspace = true
 maint-observe = { workspace = true, default-features = false, features = ["telemetry-digest"] }
 serde.workspace = true

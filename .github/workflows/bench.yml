@@ -85,7 +85,7 @@ jobs:
             Write-Output "Non-runtime files only ($($changed.Count) changed); skipping 3-layer build & SLA benchmark."
             "run_bench=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             if (Test-Path env:GITHUB_STEP_SUMMARY) {
-              "### 3-Layer Micro & Sandbox SLA Gate (Skipped)`n`nOnly non-runtime files changed ($($changed.Count) file(s)); skipped release build and 167-metric SLA suite.`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+              "### 3-Layer Micro & Sandbox SLA Gate (Skipped)`n`nOnly non-runtime files changed ($($changed.Count) file(s)); skipped release build and 112-metric SLA suite.`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             }
           }
 
@@ -118,7 +118,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:EVENT_NAME -eq 'pull_request' -and -not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
-            git fetch origin $env:BASE_REF --depth=1
             .\target\release-dev\maint-dev.exe bench --check-baseline --base "origin/$($env:BASE_REF)" --format json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {

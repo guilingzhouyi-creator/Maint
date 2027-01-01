@@ -779,6 +779,32 @@ mod tests {
         assert!(out2.is_ok());
         let seq2 = out2.map(|o| o.seq).unwrap_or(0);
         assert_eq!(seq2, seq1 + 1);
+
+        // Simulate an external writer appending a higher `maintseq` to push-stream.jsonl.
+        let stream_p = maint_core::OutPaths::new(out_dir.path()).telemetry_push_stream_jsonl();
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&stream_p) {
+            use std::io::Write as _;
+            let mut ext_ev = bad_ev;
+            ext_ev.id = "ce-ext-500".to_owned();
+            ext_ev.maintseq = seq2 + 500;
+            ext_ev.dataschema =
+                "https://maint.local/schemas/telemetry-v1.schema.json#/$defs/TelemetryCloudEventDataV1"
+                    .to_owned();
+            if let Ok(line) = serde_json::to_string(&ext_ev) {
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }
+        let out3 = emit_lifecycle_cloud_event(
+            out_dir.path(),
+            main_dir.path(),
+            maint_core::open_bus::CLOUD_EVENT_AUDIT_COMPLETED,
+            "Quick",
+            vec!["ok3".to_owned()],
+            &cfg,
+        );
+        assert!(out3.is_ok());
+        assert_eq!(out3.map(|o| o.seq).unwrap_or(0), seq2 + 501);
     }
 
     #[test]

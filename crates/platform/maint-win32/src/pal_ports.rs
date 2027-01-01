@@ -321,7 +321,49 @@ impl maint_core::ProcessSpawnPort for Win32ProcessSpawnPort {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32FsVolumePort;
 
+impl maint_core::pal::cache::FileActivity for Win32FsVolumePort {
+    fn busy(&self, path: &std::path::Path, _: maint_core::pal::cache::FileKey) -> Option<bool> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // Never deny other readers/writers. Detect only handles denying shared reads.
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(_) => Some(false),
+            Err(e)
+                if e.raw_os_error()
+                    == Some(crate::constants::ERROR_SHARING_VIOLATION_U32 as i32) =>
+            {
+                Some(true)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 impl maint_core::FsVolumePort for Win32FsVolumePort {
+    fn file_links(
+        &self,
+        path: &std::path::Path,
+        _: &std::fs::Metadata,
+    ) -> Option<maint_core::pal::cache::FileLinks> {
+        crate::filesystem_ntfs::query_cache_links(path)
+    }
+    fn directory_watch(
+        &self,
+        root: &std::path::Path,
+    ) -> Option<Box<dyn maint_core::pal::cache::DirectoryWatch>> {
+        Some(Box::new(crate::sync::DirChangeWatcher::watch_cache(root)?))
+    }
+    fn file_activity(
+        &self,
+        _: maint_core::pal::cache::ActivityBudget,
+    ) -> Option<Box<dyn maint_core::pal::cache::FileActivity>> {
+        Some(Box::new(Self))
+    }
+
     fn is_supported(&self) -> bool {
         true
     }
@@ -353,8 +395,25 @@ impl maint_core::FsVolumePort for Win32FsVolumePort {
         maint_core::PortOutcome::Ok(true)
     }
 
+    fn metadata_is_link(&self, metadata: &std::fs::Metadata) -> bool {
+        crate::metadata_is_reparse_or_symlink(metadata)
+    }
+    fn entry_is_link(&self, entry: &std::fs::DirEntry, meta: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        let flags = crate::constants::FILE_ATTR_REPARSE_POINT_U32
+            | crate::constants::FILE_ATTR_CLOUD_PLACEHOLDER_MASK;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & flags != 0
+                && self.path_metadata_is_link(&entry.path(), meta))
+    }
+    fn path_metadata_is_link(&self, path: &Path, metadata: &std::fs::Metadata) -> bool {
+        crate::os_env::path_metadata_is_link_or_reparse(path, metadata)
+    }
+    fn canonical_local_path(&self, path: &Path) -> Option<std::path::PathBuf> {
+        crate::os_env::canonical_local_disk_path(path)
+    }
     fn is_reparse_or_symlink(&self, path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| crate::metadata_is_reparse_or_symlink(&m))
+        std::fs::symlink_metadata(path).is_ok_and(|m| self.path_metadata_is_link(path, &m))
     }
 }
 
@@ -445,19 +504,39 @@ impl maint_core::HostTelemetryPort for Win32HostTelemetryPort {
         let (_, up_sec, _) = crate::query_os_boot_and_uptime();
         let temp_celsius = crate::query_max_nvme_temp_c_cached(60.0).map(|t| t as f64);
         let system = read_win32_system_identity();
+        let if_counters = crate::network_win::traffic::read_interface_counters_by_index();
+        let traffic_totals = crate::network_win::traffic::read_traffic().ok();
+        let mut fallback_rx = 0u64;
+        let mut fallback_tx = 0u64;
         let network_interfaces = crate::query_active_adapters()
             .into_iter()
             .take(32)
-            .map(|a| maint_core::NetworkInterfaceSummary {
-                name: a.name,
-                state: "up".to_owned(),
-                mac: None,
-                speed_mbps: (a.speed_mbps > 0).then_some(a.speed_mbps),
-                rx_bytes: None,
-                tx_bytes: None,
-                is_virtual: None,
+            .map(|a| {
+                let c = if_counters.get(&a.if_index).copied();
+                if let Some(cnt) = c {
+                    fallback_rx = fallback_rx.saturating_add(cnt.rx_bytes);
+                    fallback_tx = fallback_tx.saturating_add(cnt.tx_bytes);
+                }
+                let is_virt = c.map_or(a.is_virtual, |cnt| a.is_virtual || !cnt.is_hardware);
+                maint_core::NetworkInterfaceSummary {
+                    name: a.name,
+                    state: "up".to_owned(),
+                    mac: a.mac,
+                    speed_mbps: (a.speed_mbps > 0).then_some(a.speed_mbps),
+                    rx_bytes: c.map(|cnt| cnt.rx_bytes),
+                    tx_bytes: c.map(|cnt| cnt.tx_bytes),
+                    rx_packets: c.map(|cnt| cnt.rx_packets),
+                    tx_packets: c.map(|cnt| cnt.tx_packets),
+                    rx_errors: c.map(|cnt| cnt.rx_errors),
+                    tx_errors: c.map(|cnt| cnt.tx_errors),
+                    rx_drops: c.map(|cnt| cnt.rx_drops),
+                    tx_drops: c.map(|cnt| cnt.tx_drops),
+                    is_virtual: Some(is_virt),
+                }
             })
             .collect();
+        let (net_rx_bytes, net_tx_bytes) =
+            traffic_totals.map_or((fallback_rx, fallback_tx), |t| (t.rx_bytes, t.tx_bytes));
         let accelerators = read_win32_accelerators();
         maint_core::PortOutcome::Ok(maint_core::HostHardwareQuick {
             cpu_model: cpu.name,
@@ -471,8 +550,8 @@ impl maint_core::HostTelemetryPort for Win32HostTelemetryPort {
             load_avg_15m: 0.0,
             cpu_busy_pct,
             temp_celsius,
-            net_rx_bytes: 0,
-            net_tx_bytes: 0,
+            net_rx_bytes,
+            net_tx_bytes,
             uptime_secs: up_sec.max(0.0) as u64,
             system,
             block_devices: Vec::new(),
@@ -762,7 +841,6 @@ pub fn init_win32_pal_ports() {
         process_control: &WIN32_PROCESS_CONTROL_PORT,
         network_probe: &WIN32_NETWORK_PROBE_PORT,
         task_elevation: &WIN32_TASK_ELEVATION_PORT,
-        ..maint_core::default_std_platform_ports()
     });
 }
 

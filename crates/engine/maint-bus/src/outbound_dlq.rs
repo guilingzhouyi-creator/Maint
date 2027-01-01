@@ -44,6 +44,42 @@ struct PushDlqRecord {
     reason: String,
 }
 
+pub(crate) fn record_push_outcome(
+    out_dir: &Path,
+    sink: &str,
+    endpoint: &str,
+    event_type: &str,
+    seq: u64,
+    result: &std::result::Result<u32, String>,
+) -> bool {
+    let latency_us = PUSH_LAST_LATENCY_US.load(Ordering::Relaxed);
+    let (ok, status, error) = match result {
+        Ok(st) => {
+            record_push_delivered();
+            (true, u16::try_from(*st).ok(), None)
+        }
+        Err(reason) => {
+            record_push_dropped();
+            append_push_dlq(out_dir, sink, endpoint, event_type, seq, reason);
+            (false, None, Some(reason.clone()))
+        }
+    };
+    let _ = maint_core::network_envelope::append_network_probe_sample(
+        out_dir,
+        maint_core::network_envelope::NetworkProbeSample {
+            ts_utc: now_iso_utc(),
+            target_id: maint_core::redaction::redact_text_cow(endpoint).into_owned(),
+            probe_kind: format!("outbound_{sink}"),
+            ok,
+            elapsed_ms: latency_us as f64 / 1000.0,
+            http_status: status,
+            error_code: error,
+            trace_id: None,
+        },
+    );
+    ok
+}
+
 pub(crate) fn append_push_dlq(
     out_dir: &Path,
     sink: &str,

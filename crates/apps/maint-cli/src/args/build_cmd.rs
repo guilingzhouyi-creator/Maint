@@ -28,6 +28,7 @@ pub(super) fn build_cmd(
             without_statistics: a.flag("without-statistics"),
         }),
         ("capabilities", None) => Ok(Cmd::Capabilities),
+        ("inventory", Some(sub)) => super::inventory::parse(sub, a),
         ("schema", None) => Ok(Cmd::Schema {
             command: a.opt_pos(0),
         }),
@@ -105,6 +106,7 @@ pub(super) fn build_cmd(
             include_wsl: a.flag("include-wsl"),
             skip_context_audit: a.flag("skip-context-audit"),
             ids: a.vec("ids"),
+            rule_ids: a.vec("rule-id"),
             categories: a.vec("categories"),
             only_zones: a.vec("only-zones"),
             watermark_mode: a.opt_str("watermark-mode"),

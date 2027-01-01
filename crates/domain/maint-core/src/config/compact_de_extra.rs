@@ -70,6 +70,10 @@ compact_json_struct!(AutoGcPathRuleSpec {
     "lockProcs" => lock_procs,
     "wofCompressOnly" => wof_compress_only,
     "minAgeDays" => min_age_days,
+    "deferredTrigger" => deferred_trigger,
+    "exitDebounceSec" => exit_debounce_sec,
+    "deferredTtlHours" => deferred_ttl_hours,
+    "deferredCooldownHours" => deferred_cooldown_hours,
     "note" => note,
     "enabled" => enabled;
     serde:
@@ -177,6 +181,7 @@ compact_json_struct!(GitGcCfg {
     "extra_repo_roots" => extra_repo_roots,
     "worktree_parent_roots" => worktree_parent_roots,
     "detect_merged_stale_worktrees" => detect_merged_stale_worktrees,
+    "base_ref" => base_ref,
     "stale_worktree_idle_hours" => stale_worktree_idle_hours,
     "stale_worktree_min_report_mb" => stale_worktree_min_report_mb,
     "safe_auto_clean_orphan_empty_dirs" => safe_auto_clean_orphan_empty_dirs,

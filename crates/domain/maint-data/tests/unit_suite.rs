@@ -172,7 +172,7 @@ mod catalog {
         );
         assert!(find_dataset("governance.profile").is_some());
         assert!(find_dataset("config.docs_contract").is_some());
-        assert_eq!(DATASET_CATALOG.len(), 25);
+        assert_eq!(DATASET_CATALOG.len(), 28);
     }
 
     #[test]
@@ -220,76 +220,5 @@ mod lkg_ring {
         // Corrupt primary generation -> seamlessly falls back to prev1 (rev 1)
         assert!(std::fs::write(ring.latest_path(), b"{broken-json").is_ok());
         assert_eq!(ring.load_latest_valid(), Some(CfgSnap { rev: 1 }));
-    }
-}
-
-mod upcast {
-    use maint_data::upcast::*;
-    use serde_json::{Value, json};
-
-    #[test]
-    fn upcaster_chain_evolves_v1_to_v3_deterministically_on_read() {
-        let mut chain = UpcasterChain::new();
-        assert!(
-            chain
-                .register(FnUpcaster::new("audit_record", 1, 2, |mut v| {
-                    if let Some(obj) = v.as_object_mut() {
-                        let legacy = obj
-                            .remove("drive")
-                            .unwrap_or_else(|| Value::String("C:".to_owned()));
-                        obj.insert("volume".to_owned(), legacy);
-                    }
-                    Ok(v)
-                }))
-                .is_ok()
-        );
-        assert!(
-            chain
-                .register(FnUpcaster::new("audit_record", 2, 3, |mut v| {
-                    if let Some(obj) = v.as_object_mut() {
-                        obj.insert("schemaTag".to_owned(), Value::String("v3".to_owned()));
-                    }
-                    Ok(v)
-                }))
-                .is_ok()
-        );
-
-        let v1 = VersionedEnvelope::new(1, "audit_record", json!({"drive": "R:", "ok": true}));
-        let out = chain.upcast_to(v1, 3);
-        assert!(out.is_ok());
-        if let Ok(res) = out {
-            assert_eq!(res.original_version, 1);
-            assert_eq!(res.steps_applied, 2);
-            assert_eq!(res.envelope.schema_version, 3);
-            assert_eq!(res.envelope.payload["volume"], "R:");
-            assert_eq!(res.envelope.payload["schemaTag"], "v3");
-            assert!(res.envelope.payload.get("drive").is_none());
-        }
-
-        // Already at v3 -> idempotent 0-hop pass.
-        let v3 = VersionedEnvelope::new(3, "audit_record", json!({"volume": "C:"}));
-        let noop = chain.upcast_latest(v3);
-        assert_eq!(noop.ok().map(|r| r.steps_applied), Some(0));
-    }
-
-    #[test]
-    fn upcaster_chain_rejects_downgrades_gaps_and_duplicates() {
-        let mut chain = UpcasterChain::new();
-        assert!(chain.register(FnUpcaster::new("x", 2, 2, Ok)).is_err());
-        assert!(chain.register(FnUpcaster::new("x", 1, 2, Ok)).is_ok());
-        assert!(chain.register(FnUpcaster::new("x", 1, 3, Ok)).is_err());
-
-        // Downgrade rejected.
-        assert!(
-            chain
-                .upcast_to(VersionedEnvelope::new(3, "x", json!({})), 2)
-                .is_err()
-        );
-        // Missing hop v2 -> v3 rejected.
-        assert!(
-            chain
-                .upcast_to(VersionedEnvelope::new(1, "x", json!({})), 3)
-                .is_err()
-        );
     }
 }

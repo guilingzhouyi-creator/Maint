@@ -103,14 +103,14 @@ impl SemanticAnchor {
     #[must_use]
     pub fn from_uri_segment(seg: &str) -> Option<Self> {
         match seg.trim().to_ascii_lowercase().as_str() {
-            "system_root" | "sysroot" => Some(Self::SystemRoot),
-            "system_data" | "sysdata" => Some(Self::SystemData),
-            "system_temp" | "systemp" => Some(Self::SystemTemp),
-            "user_home" | "home" => Some(Self::UserHome),
-            "user_config" | "config" => Some(Self::UserConfig),
-            "user_data" | "data" => Some(Self::UserData),
-            "user_cache" | "cache" => Some(Self::UserCache),
-            "dev_workspace" | "dev" => Some(Self::DevWorkspace),
+            "system_root" => Some(Self::SystemRoot),
+            "system_data" => Some(Self::SystemData),
+            "system_temp" => Some(Self::SystemTemp),
+            "user_home" => Some(Self::UserHome),
+            "user_config" => Some(Self::UserConfig),
+            "user_data" => Some(Self::UserData),
+            "user_cache" => Some(Self::UserCache),
+            "dev_workspace" => Some(Self::DevWorkspace),
             _ => None,
         }
     }
@@ -293,6 +293,14 @@ pub struct AutoGcPathRuleSpec {
     pub wof_compress_only: bool,
     #[serde(rename = "minAgeDays", default)]
     pub min_age_days: Option<u32>,
+    #[serde(rename = "deferredTrigger", default)]
+    pub deferred_trigger: String,
+    #[serde(rename = "exitDebounceSec", default)]
+    pub exit_debounce_sec: Option<u64>,
+    #[serde(rename = "deferredTtlHours", default)]
+    pub deferred_ttl_hours: Option<u64>,
+    #[serde(rename = "deferredCooldownHours", default)]
+    pub deferred_cooldown_hours: Option<u64>,
     pub note: String,
     pub enabled: bool,
 }
@@ -317,6 +325,10 @@ impl Default for AutoGcPathRuleSpec {
             lock_procs: Vec::new(),
             wof_compress_only: false,
             min_age_days: None,
+            deferred_trigger: String::new(),
+            exit_debounce_sec: None,
+            deferred_ttl_hours: None,
+            deferred_cooldown_hours: None,
             note: String::new(),
             enabled: true,
         }

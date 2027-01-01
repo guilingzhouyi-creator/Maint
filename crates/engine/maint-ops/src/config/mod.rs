@@ -18,7 +18,7 @@ pub use infra::{
 };
 pub use ops::{
     ConfigPatchReq, compute_top_level_diff, config_domains, config_get, config_inventory,
-    config_patch_or_set, config_set,
+    config_patch_or_set, config_set, preview_overlay_patch_json,
 };
 pub use ops_extra::{config_diff, config_reset_overlay, config_schema_summary, config_validate};
 pub use targets::{

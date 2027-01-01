@@ -53,6 +53,7 @@ pub mod logging;
 pub mod manual;
 pub mod math;
 pub mod net_url;
+pub mod network_envelope;
 pub mod network_stacks;
 pub mod open_bus;
 pub mod pal;
@@ -92,20 +93,20 @@ pub use config::{
     CleanBehaviorCfg, CleanCatalogOverrideCfg, CliLeakCategoryRule, CompanionLivenessProbeSpec,
     CompanionReadinessCheckSpec, CompanionSupervisorSpec, CompanionWatchReloadCfg, ContextGovCfg,
     CustomCommandMeasureSpec, CustomProjectMarkerSpec, DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR,
-    DEFAULT_WSL_PROXY_SCRIPT, DeployPipelineCfg, DetectedProxyEndpoint, DnsDohConfig,
-    DnsHealthState, DocsContractCfg, DomainClassifierRuleSpec, ElevationRegistry,
-    ElevationRegistryOverrideCfg, ExternalReadOnlySourceSpec, GovernanceMatrix,
+    DEFAULT_WSL_PROXY_SCRIPT, DeferredGcCfg, DeferredTriggerMode, DeployPipelineCfg,
+    DetectedProxyEndpoint, DnsDohConfig, DnsHealthState, DocsContractCfg, DomainClassifierRuleSpec,
+    ElevationRegistry, ElevationRegistryOverrideCfg, ExternalReadOnlySourceSpec, GovernanceMatrix,
     GovernanceMatrixOverrideCfg, GovernanceRuntimeCfg, HardwareGuardCfg, HomePaths, HotReloadCfg,
     InferenceGovCfg, LedgerCategoryRuleSpec, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg,
     MonitoredPluginSpec, NetworkConfig, NormalizedPortEntry, NormalizedPortMap,
     NormalizedPortSummary, ObservabilityConfig, OrphanPruneRuleSpec, OutPaths, PathPrefixTrie,
     PluginProbeSpec, Policy, PortAppCategory, PortAppRuleOverrideSpec, PortClassification,
     PortsConfig, ProcessIsolationCfg, ProxySetupPaths, ProxyStackCatalogOverrideCfg,
-    ProxyStackOverrideSpec, ProxyTransportKind, RepoPaths, RuntimeMonCfg, RuntimePoolsCfg,
-    ScheduledTaskTemplateSpec, TaskEventTriggerSpec, TaskHealthPolicyCfg, TaskPathBinding,
-    TasksCatalogCfg, TelemetryDigestCfg, ThirdPartyLogCfg, ToolchainProbeSpec, WslCleanRuleSpec,
-    WslGovCfg, catalog, classify_observed_listener, detect_proxy_stack_for_process,
-    expand_env_vars, expand_home_and_env, normalize_win_path,
+    ProxyStackOverrideSpec, ProxyTransportKind, QuarantinePlacementMode, RepoPaths, RuntimeMonCfg,
+    RuntimePoolsCfg, ScheduledTaskTemplateSpec, TaskEventTriggerSpec, TaskHealthPolicyCfg,
+    TaskPathBinding, TasksCatalogCfg, TelemetryDigestCfg, ThirdPartyLogCfg, ToolchainProbeSpec,
+    WslCleanRuleSpec, WslGovCfg, catalog, classify_observed_listener,
+    detect_proxy_stack_for_process, expand_env_vars, expand_home_and_env, normalize_win_path,
 };
 pub use config_plane::{
     CONFIG_DOMAIN_SPECS, ConfigDomainFingerprints, ConfigDomainId, ConfigDomainSpec,
@@ -241,17 +242,15 @@ pub use stream::{
 pub use strings::{
     ApprovalMode, HEX_PAIRS, Severity, encode_hex_lower, push_hex_lower, push_hex_lower_32,
 };
-pub use submission_ring::{
-    StdTypedSubmissionRingPort, TypedIoCqe, TypedIoSqe, TypedSubmissionRingPort,
-};
+pub use submission_ring::{TypedIoCqe, TypedIoSqe};
 pub use sync::{
     Sha256Writer, TempStageDir, ZipExtractLimits, camel_to_snake_key, contains_ignore_ascii_case,
-    contains_local_file_uri, extract_zip_archive_safe, find_repo_root_near, is_safe_op_id,
-    lexically_normalize_abs, named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom,
-    sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_parts_hex_into,
-    sha256_reader_raw, starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
-    sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, write_json_atomic,
-    write_json_atomic_no_sync,
+    contains_local_file_uri, extract_zip_archive_safe, find_git_repo_root_in_ancestors,
+    find_repo_root_near, is_safe_op_id, lexically_normalize_abs, named_mutex_key, path_mutex_name,
+    read_json_no_bom, read_utf8_no_bom, sha256_bytes_raw, sha256_file_raw, sha256_hex_bytes,
+    sha256_hex_file, sha256_parts_hex_into, sha256_reader_raw, starts_with_ignore_ascii_case,
+    strip_utf8_bom, sweep_stale_sync_artifacts, sweep_stale_sync_artifacts_in,
+    truncate_chars_ellipsis, write_atomic_utf8, write_json_atomic, write_json_atomic_no_sync,
 };
 pub use third_party::effective_policy_with_user_extensions;
 pub use third_party::{

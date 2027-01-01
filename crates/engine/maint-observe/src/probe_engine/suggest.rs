@@ -321,6 +321,10 @@ pub fn discover_autogc_candidate_paths(
             lock_procs: Vec::new(),
             wof_compress_only: false,
             min_age_days: None,
+            deferred_trigger: String::new(),
+            exit_debounce_sec: None,
+            deferred_ttl_hours: None,
+            deferred_cooldown_hours: None,
             note,
             enabled: true,
         };
@@ -379,6 +383,10 @@ pub fn discover_autogc_candidate_paths(
                 lock_procs: Vec::new(),
                 wof_compress_only: false,
                 min_age_days: Some(min_days.round().max(1.0) as u32),
+                deferred_trigger: String::new(),
+                exit_debounce_sec: None,
+                deferred_ttl_hours: None,
+                deferred_cooldown_hours: None,
                 note: h.reason,
                 enabled: true,
             };

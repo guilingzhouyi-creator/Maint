@@ -37,6 +37,22 @@ pub(super) fn kernel_error_to_maint_error(
 pub(super) struct HostPolicyKernelAdapter<'a> {
     pub(super) inner: &'a dyn GovernancePolicyPort,
     pub(super) policy_epoch: u64,
+    pub(super) compiled: Option<maint_governance_core::CompiledGovernancePolicy>,
+    pub(super) compiled_materialized: bool,
+    pub(super) allow_config_overlay_under_protected: bool,
+}
+
+fn is_control_plane_config_file(path: &Path) -> bool {
+    let is_json = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".json"));
+    let in_config_dir = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("config"));
+    is_json && in_config_dir
 }
 
 impl maint_governance_core::KernelPolicyPort for HostPolicyKernelAdapter<'_> {
@@ -55,17 +71,23 @@ impl maint_governance_core::KernelPolicyPort for HostPolicyKernelAdapter<'_> {
     fn require_mutation_safelist(
         &self,
     ) -> std::result::Result<(), maint_governance_core::KernelPolicyDenial> {
-        self.inner.require_mutation_safelist().map_err(|d| match d {
-            GovernancePolicyDenial::SafelistMissing(m) => {
-                maint_governance_core::KernelPolicyDenial::SafelistMissing(m)
-            }
-            GovernancePolicyDenial::ProtectedPath { path } => {
-                maint_governance_core::KernelPolicyDenial::ProtectedTarget { uri: path }
-            }
-            GovernancePolicyDenial::InvalidPolicy(m) => {
-                maint_governance_core::KernelPolicyDenial::InvalidPolicy(m)
-            }
-        })
+        self.inner
+            .require_mutation_safelist()
+            .map_err(|d| match d {
+                GovernancePolicyDenial::SafelistMissing(m) => {
+                    maint_governance_core::KernelPolicyDenial::SafelistMissing(m)
+                }
+                GovernancePolicyDenial::ProtectedPath { path } => {
+                    maint_governance_core::KernelPolicyDenial::ProtectedTarget { uri: path }
+                }
+                GovernancePolicyDenial::InvalidPolicy(m) => {
+                    maint_governance_core::KernelPolicyDenial::InvalidPolicy(m)
+                }
+            })?;
+        if let Some(ref compiled) = self.compiled {
+            compiled.require_mutation_safelist()?;
+        }
+        Ok(())
     }
 
     fn check_target_allowed(
@@ -73,7 +95,31 @@ impl maint_governance_core::KernelPolicyPort for HostPolicyKernelAdapter<'_> {
         target_uri: &str,
         destructive: bool,
     ) -> std::result::Result<(), maint_governance_core::KernelPolicyDenial> {
+        if let Some(ref compiled) = self.compiled {
+            match compiled.evaluate_uri(target_uri) {
+                maint_primitives::KleeneVerdict::Deny => {
+                    return Err(maint_governance_core::KernelPolicyDenial::ProtectedTarget {
+                        uri: target_uri.to_owned(),
+                    });
+                }
+                maint_primitives::KleeneVerdict::Unmatched
+                    if self.compiled_materialized
+                        && destructive
+                        && (target_uri.starts_with("kern.")
+                            || target_uri.starts_with("maint://")) =>
+                {
+                    compiled.check_target_allowed(target_uri, true)?;
+                }
+                _ => {}
+            }
+        }
         let target_path = Path::new(target_uri);
+        if self.allow_config_overlay_under_protected
+            && !destructive
+            && is_control_plane_config_file(target_path)
+        {
+            return Ok(());
+        }
         let check_result = if destructive {
             self.inner.check_safe_to_delete_tree(target_path)
         } else {

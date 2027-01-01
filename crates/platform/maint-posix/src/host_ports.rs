@@ -150,6 +150,51 @@ impl ProcessSpawnPort for PosixProcessSpawnPort {}
 pub struct PosixFsVolumePort;
 
 impl maint_core::FsVolumePort for PosixFsVolumePort {
+    #[cfg(unix)]
+    fn prefetch_entry_metadata(&self) -> bool {
+        true
+    }
+    #[cfg(unix)]
+    fn entry_is_link(&self, _entry: &std::fs::DirEntry, meta: &std::fs::Metadata) -> bool {
+        self.metadata_is_link(meta)
+    }
+    #[cfg(unix)]
+    fn cheap_file_links(
+        &self,
+        meta: &std::fs::Metadata,
+    ) -> Option<maint_core::pal::cache::FileLinks> {
+        use std::os::unix::fs::MetadataExt;
+        Some(maint_core::pal::cache::FileLinks {
+            key: maint_core::pal::cache::FileKey {
+                volume: meta.dev(),
+                index: meta.ino(),
+            },
+            count: meta.nlink(),
+        })
+    }
+    #[cfg(unix)]
+    fn file_links(
+        &self,
+        _path: &std::path::Path,
+        meta: &std::fs::Metadata,
+    ) -> Option<maint_core::pal::cache::FileLinks> {
+        self.cheap_file_links(meta)
+    }
+    #[cfg(target_os = "linux")]
+    fn directory_watch(
+        &self,
+        _root: &std::path::Path,
+    ) -> Option<Box<dyn maint_core::pal::cache::DirectoryWatch>> {
+        crate::cache::watch()
+    }
+    #[cfg(target_os = "linux")]
+    fn file_activity(
+        &self,
+        budget: maint_core::pal::cache::ActivityBudget,
+    ) -> Option<Box<dyn maint_core::pal::cache::FileActivity>> {
+        crate::cache::activity(budget)
+    }
+
     fn is_supported(&self) -> bool {
         cfg!(unix)
     }

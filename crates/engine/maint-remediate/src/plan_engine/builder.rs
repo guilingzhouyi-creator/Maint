@@ -95,6 +95,8 @@ pub struct PlanBuildOpts<'a> {
     pub max_temp_days: i64,
     pub include_cold_seal: Option<bool>,
     pub reclaim_categories: &'a [String],
+    pub only_zones: &'a [String],
+    pub all_zones: bool,
     pub dedup_root: Option<&'a Path>,
     pub dedup_min_kb: Option<u64>,
     pub dedup_mode: Option<&'a str>,
@@ -116,6 +118,8 @@ pub fn build_plan_from_scan(
         max_temp_days,
         include_cold_seal: None,
         reclaim_categories: &[],
+        only_zones: &[],
+        all_zones: false,
         dedup_root: None,
         dedup_min_kb: None,
         dedup_mode: None,
@@ -178,6 +182,8 @@ pub fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<MaintPlan> 
         plan_ag.out_dir_override = Some(out_dir);
         plan_ag.dry_run = true;
         plan_ag.ignore_boot_quiet = true;
+        plan_ag.only_zone_ids = opts.only_zones.to_vec();
+        plan_ag.all_zones = opts.all_zones;
         let ag = run_auto_gc(&plan_ag)?;
         for cand in ag.candidates {
             if !cand.safe_auto || cand.locked || cand.reclaimable_bytes == 0 {

@@ -27,17 +27,13 @@ pub(super) fn read_memory_file_cache_resource(
     main_dir: &Path,
     out_dir: &Path,
 ) -> std::result::Result<(String, String), (i64, String)> {
-    let mut hours = 24_i64;
-    if let Some((_, qs)) = uri.split_once('?') {
-        for pair in qs.split('&').filter(|s| !s.is_empty()) {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if k.eq_ignore_ascii_case("hours")
-                && let Ok(h) = v.trim().parse::<i64>()
-            {
-                hours = h.clamp(1, 24 * 30);
-            }
-        }
-    }
+    let parsed = maint_protocol::parse_maint_resource_uri(uri);
+    let hours = parsed
+        .query
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("hours"))
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+        .map_or(24, |h| h.clamp(1, 24 * 30));
     let built = maint_observe::memory_file_cache::build_maint_memory_file_cache_report(
         out_dir, main_dir, hours, None,
     )
@@ -296,6 +292,25 @@ pub(super) fn read_telemetry_resource(
                     maint_observe::telemetry_digest::TELEMETRY_JSON_SCHEMA_2020_12_STR.to_owned()
                 });
             Ok(("application/schema+json".to_owned(), txt))
+        }
+        "maint://telemetry/network" => {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct NetworkTelemetryResource {
+                ok: bool,
+                uri: &'static str,
+                network_health: maint_core::network_envelope::NetworkProbeEnvelopeSummary,
+            }
+            let summary =
+                maint_core::network_envelope::summarize_network_probe_envelope(out_dir, None, None);
+            json_compact(
+                "network",
+                &NetworkTelemetryResource {
+                    ok: true,
+                    uri: "maint://telemetry/network",
+                    network_health: summary,
+                },
+            )
         }
         "maint://telemetry/endpoints" | "maint://telemetry/discovery" => {
             let (live_ep, live_pipe) = crate::agent_ops::read_live_telemetry_binding(out_dir);

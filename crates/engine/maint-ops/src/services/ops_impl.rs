@@ -224,6 +224,42 @@ impl ControlPlaneService for HostOpsRuntime {
         Ok(maint_core::to_json_value(envelope)?)
     }
 
+    fn gov_export_cedar(
+        &self,
+        exec_ctx: &mut ExecutionContext<'_>,
+        main_dir: &Path,
+        out_dir: &Path,
+    ) -> Result<Value> {
+        exec_ctx.check_cancelled("control.governance.export_cedar")?;
+        let active_policy = maint_core::pool::global_policy_pool()
+            .snapshot_for(main_dir)
+            .map(|snapshot| snapshot.policy)
+            .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
+        let inspect_view =
+            GovernanceProfileStore::inspect_with_cfg(out_dir, &active_policy.governance_runtime);
+        let cedar_text = maint_governance::export_cedar_policy_text(&inspect_view.profile);
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CedarExportData {
+            profile_id: String,
+            policy_epoch: u64,
+            etag: String,
+            cedar_policy: String,
+        }
+        let envelope = ServiceEnvelope::ok(
+            "maint.control.governance.cedar.v5",
+            exec_ctx.op_id.clone(),
+            exec_ctx.trace_id.clone(),
+            CedarExportData {
+                profile_id: inspect_view.profile.profile_id,
+                policy_epoch: inspect_view.policy_epoch,
+                etag: inspect_view.precondition_etag,
+                cedar_policy: cedar_text,
+            },
+        );
+        Ok(maint_core::to_json_value(envelope)?)
+    }
+
     fn gov_plan_apply(
         &self,
         exec_ctx: &mut ExecutionContext<'_>,
@@ -237,10 +273,12 @@ impl ControlPlaneService for HostOpsRuntime {
             .snapshot_for(main_dir)
             .map(|snapshot| snapshot.policy)
             .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
-        let outcome = GovernanceProfileStore::plan_apply_with_cfg(
+        let allow_downgrade = exec_ctx.exposure.tier >= AccessTier::ElevatedSystem;
+        let outcome = GovernanceProfileStore::plan_apply_with_guard(
             out_dir,
             candidate,
             expected_etag,
+            allow_downgrade,
             &active_policy.governance_runtime,
         );
         let envelope = ServiceEnvelope::ok(
@@ -282,12 +320,14 @@ impl ControlPlaneService for HostOpsRuntime {
                 },
             )?;
         }
-        let outcome = GovernanceProfileStore::apply_with_cfg(
+        let allow_downgrade = exec_ctx.exposure.tier >= AccessTier::ElevatedSystem;
+        let outcome = GovernanceProfileStore::apply_with_guard(
             out_dir,
             candidate,
             expected_etag,
             exec_ctx.exposure.dry_run,
             exec_ctx.exposure.approve,
+            allow_downgrade,
             &active_policy.governance_runtime,
         )?;
         let envelope = ServiceEnvelope::ok(
@@ -328,11 +368,13 @@ impl ControlPlaneService for HostOpsRuntime {
                 },
             )?;
         }
-        let outcome = GovernanceProfileStore::rollback_with_cfg(
+        let allow_downgrade = exec_ctx.exposure.tier >= AccessTier::ElevatedSystem;
+        let outcome = GovernanceProfileStore::rollback_with_guard(
             out_dir,
             generation,
             exec_ctx.exposure.dry_run,
             exec_ctx.exposure.approve,
+            allow_downgrade,
             &active_policy.governance_runtime,
         )?;
         let envelope = ServiceEnvelope::ok(

@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 降低项目缓存只读盘点中的重复元数据查询和前 K 项排序分配开销。POSIX 大目录可复用受限扫描线程池。
+- 新增只读 `inventory caches` 和 `inventory git`、MCP 规则发现与无状态续页、文件数与单文件大小筛选，以及按工作目录配置的快照回收上限。
+- 新增自适应隔离区卷路由（`clean_behavior.quarantine_placement`，默认 `"adaptive"` 并保留 `"legacy_out_dir"` 开关、`quarantine_fallback_roots`、`quarantine.roots_index`），补充 `.maint-quarantine-owner.json` 所有权校验、单遍流式 SHA-256 跨卷转移（删源前原子 checkpoint `rollback.json`）与双阶段外部载荷清理（`#154`）。
+- 新增默认关闭的延迟 AutoGC 触发机制（`autogc.deferred_gc`、规则级 `deferredTrigger` / `exitDebounceSec` / `deferredTtlHours` / `deferredCooldownHours`、`autogc.deferred_queue`、`maint autogc --rule-id`）与受 `OP_USER_DEFERRED_GC`（`0x2004`）门控的 `maintd-user` 轻量巡检；绝不强杀进程且离线提权项仅发射 `deferred_gc_plan_ready` 计划就绪事件（`#156`）。
+- 将 `maint_governance::export_cedar_policy_text` 接入 CLI `maint gov export-cedar` 与 MCP `maint_control_plane(action="governance.export_cedar")`，并将离线 Authenticode 签名校验（`verify_file_signature_offline` + `SignatureCacheStore`）接入可选开关 `maint verify-prod --verify-signatures`。
+- 新增统计型网络探针包络遥测（基于 `DdSketch` p50/p95/p99、`EwmaTracker` 抖动与 `CusumDetector` 变点告警），持久化于有界环形集 `analytics/network-envelope.jsonl`（`telemetry.network_envelope`），并通过 `maint_observe(action=collect, probes=["network_envelope"])`、`maint_telemetry(kind="network")`、`maint://telemetry/network`、第五摘要域 `networkHealth`、OTLP 延迟直方图（`maint.network.probe.latency`）及 OpenMetrics 网络/未消耗许可指标对外暴露。
+- 扩展 Win32 与 POSIX 网络探针：补齐 `FilterInterface` 去重、单网卡 MAC/虚拟标识/包/错包/丢包计数、`query_host_hardware_quick` 真实流量计数、TCP `time_wait`/`close_wait` 摘要、POSIX `current_tz_utc_bias_minutes`、`HttpsProbeMode`（`http_proxy`/`socks5`/`direct`）与结构化 `DohProbeSample` 延迟采样。
+- 新增 Git 仓库、主干、孤立历史和工作树缓存只读探测，支持分块推送、列式分页、内存压力回收和 Windows 数据卷预测。收紧自动清理范围与工作树移除检查。
+- 新增可选的 MCP 项目缓存只读探测，支持配置文件证据、扫描预算和分单元未写入时间。Windows 项目标记匹配改用索引。详见[智能体契约](docs/agent-telemetry-contract.zh-CN.md)。
+- 项目缓存探测支持按事件复查、输入依赖、占用与共享文件保护、快照分页、差量、异步多根任务和列式结果。
+
+### 修复
+
+- 修复 `maint config patch/set` 在加固目录触发 UAC 回退时误注入已废弃顶层 `"updated"` 字段导致 `uac-worker` 严格校验失败的问题，并补齐防符号链接、脱敏且限长的 `.done` 早期失败详情回传（`#157`）。
+- 修复 AutoGC `PlanQuarantine` 与 `CompactNtfsPaths` 发现/执行判定漂移（`GovernancePermit` 统一清理、物理字节口径对齐、共享有界 `WofDiscoveryPrefilter`、`AutoGcExecutedEntry` 结构化诊断），并修复 `find_repo_root_near` / `find_git_repo_root_in_ancestors` 优先识别 `hint` 祖先与 linked `git worktree` `.git` `gitdir:` 指针以确保 `maint deploy` 记录准确 `gitCommit`（`#155`）。
+- 在 `Policy`/`AutoGcCfg`/`NetworkProfileCfg::from_json_map` 中落地严格未知字段拒绝（与 Draft 2020-12 `additionalProperties: false` 对齐，保留顶层 `$schema`），收口隐藏多别名解析器（`SemanticAnchor`、`WorkspaceRoleScope`、`validate_protocol_str`、`DedupExecutionMode`），移除无用 Cargo 特性（`md-reports`、冗余 `zero-pty`/`gzip-logs`、空 `[features]` 块）并将 `memcache-report` 规范重命名为 `memory-file-cache-report`，删除无调用的 `TypedSubmissionRingPort`/`ColumnarSegmentStore`/`maint-data::UpcasterChain` 及零调用死函数，并统一去重 `validate_reports_kind_section`、`read_tail_lines`、`parse_maint_resource_uri` 与 `BUS_MAX_SSE_CLIENTS`。
+- 收敛冗余 AST/兼容/审查/CI 门禁并补齐防注水盲区：移除 7 条已被编译器/Cargo 100% 强制的 `.ast-grep/rules/*.yml` 规则，清理 `compat/scanners.rs` 重复扫描并退休 `REV001`–`REV003`（同步删除 `maint-win32` 中 7 处 `#[allow(clippy::unnecessary_safety_comment)]` 补丁），将跨包依赖隔离统一收口至 `maint-dev git crate-isolation-tree`，补全 `MONITORED_SUPPRESSION_KEYS` 剩余 9 条 `deny` lint，在 `compat diff` 中同步启用 `module_size_gate` 与扩展 `dead_code` 检查，校验 `.ast-grep` 具体 `ignores:` 路径防腐烂，锁定 `check_baseline_contract` 中的 `*DriftPct` 与 `baseline*` 防注水字段，清理死分支 `refMad*`/`measure_cmd_median_ms` 并将 `BenchGateReport.schema` 修正为 `4`，同时扩展 `trusted-gate-overlay.yml` 与 `review_antigaming.rs` 覆盖 `Cargo.toml`、`clippy.toml`、`deny.toml` 和 `benches/baseline.json`。
+- 补全宿主侧治理内核 PEP 闭环：将实时 `CompiledGovernancePolicy` 接入 `GovernanceKernel::authorize_with_runtime`，在 `GovernanceProfileStore` 增加跨进程锁、`check_anti_downgrade_compiled` 反降级与回滚 SHA-256 校验，修复账本漏写、动态 `ledger_max_rows` 轮转校验与受控 `repair-ledger`，封堵 `maint-ops`/`maint-remediate`/`uac-worker`/`bus.wake`/`set_governance_policy` 绕过点，升级 `maint-bus` `POST /mcp` 为带并发在途保护的 `IdempotencyLedger`，并在 `maintd-sys`/`maintd-user` 接入零分配 `authorize_numeric` 门控。
+- 对齐 MCP `tools/list` `$defs` 与 Rust 存储/治理反序列化字段，统一 Open Bus 与 `maint-ops` 的全部 8 类 `ConfigTargetKind` 目标，在 Stdio MCP 暴露 `logs_health` 与 `telemetry_discovery`，修正 `OPERATION_REGISTRY` 目标名、接通 `PlanArgs` 分区过滤参数、修正 Open Bus 提示窗口与非 Windows `deployments` 键名，并将 CLI `maint daemon reload` 接入治理门控。
+
 ## [5.5.1] - 2026-12-30
 
 ### 新增

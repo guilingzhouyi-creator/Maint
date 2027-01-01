@@ -165,6 +165,24 @@ pub fn compute_telemetry_digest(
         aggregate_audit_history(out_dir, &pol, &win, &mut storage_curves);
     let (ai_sessions, ai_curves) =
         aggregate_ai_domain(out_dir, &win, obs.telemetry_digest.compare_previous_period);
+    let net_env = maint_core::network_envelope::summarize_network_probe_envelope(
+        out_dir,
+        Some(win.from_utc),
+        Some(win.to_utc),
+    );
+    let network_health = super::types::DigestNetworkDomain {
+        total_samples: net_env.total_samples,
+        ok_samples: net_env.ok_samples,
+        error_samples: net_env.error_samples,
+        timeout_samples: net_env.timeout_samples,
+        availability_pct: net_env.availability_pct,
+        p50_ms: net_env.p50_ms,
+        p95_ms: net_env.p95_ms,
+        p99_ms: net_env.p99_ms,
+        cusum_drift_alerts: net_env.cusum_drift_alerts,
+        targets: net_env.targets,
+        raw_latency_samples: net_env.raw_latency_samples,
+    };
 
     let mut curves = Vec::new();
     curves.extend(storage_curves);
@@ -203,6 +221,7 @@ pub fn compute_telemetry_digest(
             memory_file_cache,
             audit_health,
             ai_sessions,
+            network_health,
         },
         curves,
         insights,

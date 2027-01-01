@@ -1,4 +1,5 @@
 mod init_plan;
+mod inventory;
 mod observe_reports;
 mod remediate;
 
@@ -92,6 +93,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             },
         }),
         Cmd::Capabilities => cmd_capabilities(&home_res, &out_dir, g_fmt, g_agent),
+        Cmd::Inventory(args) => inventory::run(&args, main_dir, &out_dir, g_stream, out_fmt),
         Cmd::Schema { command } => cmd_schema(command.as_deref(), g_fmt, g_agent),
         Cmd::Plan(plan_args) => cmd_plan(*plan_args, main_dir, &out_dir, out_fmt, g_stream),
         Cmd::PlanPurge { older_than_days } => cmd_plan_purge(
@@ -103,7 +105,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             g_approve,
         ),
         Cmd::Apply { plan } => cmd_apply_plan(plan, &out_dir, out_fmt, g_dry, g_approve),
-        Cmd::Rollback { plan } => cmd_rollback_plan(plan, &out_dir, out_fmt, g_dry),
+        Cmd::Rollback { plan } => cmd_rollback_plan(plan, &out_dir, out_fmt, g_dry, g_approve),
         Cmd::Daemon { action } => match action {
             DaemonCmd::Status => cmd_daemon_status(main_dir, &out_dir, g_fmt, g_agent),
             DaemonCmd::Reload => cmd_daemon_reload(main_dir, &out_dir, g_fmt, g_agent),

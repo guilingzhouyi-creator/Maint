@@ -198,6 +198,44 @@ pub(super) fn handle_set_governance_policy(
     }
     simulated.validate()?;
     simulated.require_mutation_safelist()?;
+    if patches.iter().any(|(k, _)| *k == "protected_prefixes") {
+        let norm = |p: &str| {
+            p.trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let next_norm: Vec<String> = simulated
+            .protected_prefixes
+            .iter()
+            .map(|p| norm(p))
+            .filter(|s| !s.is_empty())
+            .collect();
+        for existing in &current_pol.protected_prefixes {
+            let ex_norm = norm(existing);
+            if ex_norm.is_empty() {
+                continue;
+            }
+            let covered = next_norm.iter().any(|cand| {
+                cand == &ex_norm
+                    || (ex_norm.starts_with(cand.as_str())
+                        && ex_norm.as_bytes().get(cand.len()) == Some(&b'\\'))
+            });
+            if !covered {
+                let code = maint_governance::GovernanceErrorCode::PolicyDowngradeDenied;
+                return Err(MaintError::GovernanceDenied {
+                    code_num: code.as_u16(),
+                    error_code: maint_core::strings::ERROR_CODE_GOVERNANCE_DENIED,
+                    exit_code: code.canonical_exit_code(),
+                    retryable: false,
+                    detail: format!(
+                        "set_governance_policy cannot drop protected prefix `{existing}` (anti-downgrade)"
+                    ),
+                }
+                .into());
+            }
+        }
+    }
 
     let (mutated, hot_reload) = commit_overlay_with_reload(main_dir, &patches, dry_run, approve)?;
     Ok(maint_core::to_json_value(SetGovernancePolicyReply {

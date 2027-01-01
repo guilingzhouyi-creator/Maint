@@ -1782,6 +1782,7 @@ mod verify {
             out_dir_override: None,
             expect_daemons: false,
             expect_network_proxy: false,
+            verify_signatures: false,
         });
         assert!(rep.is_ok());
         if let Ok(r) = rep {
@@ -1814,6 +1815,7 @@ mod verify {
             out_dir_override: None,
             expect_daemons: false,
             expect_network_proxy: false,
+            verify_signatures: false,
         });
         assert!(rep.is_ok());
         if let Ok(r) = rep {
@@ -1822,6 +1824,76 @@ mod verify {
                 r.errors.iter().any(
                     |e| e.contains("SHA-256") || e.contains("Missing deployed version dossier")
                 )
+            );
+        }
+    }
+
+    #[test]
+    fn gov_export_cedar_returns_valid_policy_document() {
+        use maint_core::ExecutionContext;
+        use maint_ops::services::{ControlPlaneService, HostOpsRuntime};
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path();
+        let out = home.join("out");
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = fs::create_dir_all(&out);
+        let rt = HostOpsRuntime::bootstrap_with_ports(maint_core::default_std_platform_ports());
+        let mut ctx =
+            ExecutionContext::batch_readonly(Some("trace-cedar-test"), Some("op-cedar-test"));
+        let res = rt.gov_export_cedar(&mut ctx, home, &out);
+        assert!(res.is_ok(), "gov_export_cedar failed: {res:?}");
+        if let Ok(val) = res {
+            let cedar = val
+                .pointer("/data/cedarPolicy")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            assert!(
+                cedar.contains("permit (") || cedar.contains("forbid ("),
+                "unexpected cedar export output: {cedar}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_telemetry_reports_network_kind_dispatches_cleanly() {
+        use maint_core::ExecutionContext;
+        use maint_ops::mcp::{McpExposureProfile, handle_jsonrpc_value_with_ctx};
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path();
+        let out = home.join("out");
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = fs::create_dir_all(&out);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"},
+                "name": "maint_telemetry",
+                "arguments": {"action": "reports", "kind": "network"}
+            }
+        });
+        let mut ctx = ExecutionContext::batch_readonly(None, None);
+        let resp = handle_jsonrpc_value_with_ctx(
+            &req,
+            home,
+            &out,
+            Some(McpExposureProfile::Standard),
+            None,
+            &mut ctx,
+        );
+        assert!(resp.is_some(), "expected jsonrpc response");
+        if let Some(r) = resp {
+            assert!(r.get("error").is_none(), "unexpected error: {r}");
+            assert_eq!(
+                r.pointer("/result/structuredContent/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("network"),
+                "unexpected network report payload: {r}"
             );
         }
     }
@@ -2542,5 +2614,132 @@ mod v5_config_and_ops_contracts {
             Some(0),
             "unexpected config_doctor issues after fresh init: {doc:?}"
         );
+    }
+
+    #[test]
+    fn config_patch_policy_overlay_omits_updated_and_passes_strict_parse() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path().join("home");
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = maint_core::sync::write_json_atomic(
+            &home.join("config/policy.json"),
+            &Policy::default(),
+        );
+        let patch_val = serde_json::json!({ "auto_safe_tier1": true });
+        let preview = maint_ops::config::preview_overlay_patch_json(
+            &home,
+            maint_ops::config::ConfigTargetKind::Policy,
+            "/autogc",
+            &patch_val,
+            true,
+        );
+        assert!(
+            preview.is_ok(),
+            "preview_overlay_patch_json should succeed: {preview:?}"
+        );
+        let Ok((next_ov, next_eff)) = preview else {
+            return;
+        };
+        assert!(
+            next_ov.get("updated").is_none(),
+            "UAC fallback overlay must not inject deprecated `updated` key: {next_ov}"
+        );
+        assert!(
+            next_eff.get("updated").is_none(),
+            "merged policy must not contain `updated`: {next_eff}"
+        );
+        let parsed = maint_core::from_json_value::<Policy>(next_eff);
+        assert!(
+            parsed.is_ok(),
+            "strict Policy parse must accept patched overlay: {parsed:?}"
+        );
+        assert!(parsed.is_ok_and(|p| p.autogc.auto_safe_tier1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uac_worker_early_failure_writes_sanitized_done_report() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let home = td.path().join("home");
+        let _ = fs::create_dir_all(home.join("config"));
+        let _ = maint_core::sync::write_json_atomic(
+            &home.join("config/policy.json"),
+            &Policy::default(),
+        );
+        let staged_local = td.path().join("0_policy.local.json");
+        let _ = maint_core::sync::write_atomic_utf8(
+            &staged_local,
+            r#"{"updated":"2026-12-31T00:00:00Z"}"#,
+        );
+        let plan_path = td.path().join("uac-plan.json");
+        let plan = maint_ops::uac_worker::UacPlan {
+            schema: 2,
+            op_id: "cfgpatch_test_01".to_owned(),
+            main_dir: home.display().to_string(),
+            sync_pairs: vec![maint_ops::uac_worker::SyncPair {
+                src: staged_local.display().to_string(),
+                dst: home.join("config/policy.local.json").display().to_string(),
+            }],
+            ..Default::default()
+        };
+        let _ = maint_core::sync::write_json_atomic(&plan_path, &plan);
+        let err_res = maint_ops::uac_worker::execute_uac_plan_inner(&plan_path);
+        assert!(
+            err_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("unknown policy field")),
+            "unknown policy field `updated` must fail closed: {err_res:?}"
+        );
+        let Some(err) = err_res.err() else {
+            return;
+        };
+        assert!(maint_ops::uac_worker::write_early_failure_done(&plan_path, &err).is_ok());
+        let done_path = plan_path.with_extension("done");
+        let done_res: maint_core::Result<maint_ops::uac_worker::UacDoneReport> =
+            read_json_no_bom(&done_path);
+        assert!(
+            done_res.is_ok(),
+            "done report should deserialize: {done_res:?}"
+        );
+        if let Ok(done) = done_res {
+            assert!(!done.ok);
+            assert_eq!(done.op_id, "cfgpatch_test_01");
+            assert!(
+                done.errors
+                    .first()
+                    .is_some_and(|m| m.contains("unknown policy field")),
+                "done.errors must preserve validation detail: {:?}",
+                done.errors
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uac_worker_early_failure_refuses_symlink_done_path() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let plan_path = td.path().join("uac-plan.json");
+        let _ = maint_core::sync::write_atomic_utf8(&plan_path, "{}");
+        let target = td.path().join("victim.txt");
+        let _ = maint_core::sync::write_atomic_utf8(&target, "untouched");
+        let done_path = plan_path.with_extension("done");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &done_path).is_ok();
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&target, &done_path).is_ok();
+        if !linked {
+            // Unprivileged Windows without Developer Mode may forbid symlink creation; skip cleanly.
+            return;
+        }
+        let err = maint_core::MaintError::InvalidConfig("boom".to_owned());
+        assert!(maint_ops::uac_worker::write_early_failure_done(&plan_path, &err).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap_or_default(), "untouched");
     }
 }

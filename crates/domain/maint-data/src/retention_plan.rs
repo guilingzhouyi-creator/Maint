@@ -173,7 +173,8 @@ pub fn plan_quarantine_fifo_eviction(
         let ref_mt = receipt_mt.or_else(|| meta.modified().ok());
         let mtime_utc = ref_mt.map(UtcTimestamp::from).unwrap_or(now_utc);
         let age_secs = (now_utc - mtime_utc).num_seconds().max(0);
-        let bytes = crate::catalog::recursive_dir_bytes(&path, 0);
+        let bytes = crate::catalog::recursive_dir_bytes(&path, 0)
+            .saturating_add(external_quarantine_payload_bytes(out_dir, &name, &path));
         total_bytes = total_bytes.saturating_add(bytes);
         entries.push(EntryInfo {
             path,
@@ -219,4 +220,58 @@ pub fn plan_quarantine_fifo_eviction(
         });
     }
     plan
+}
+
+fn external_quarantine_payload_bytes(out_dir: &Path, plan_id: &str, plan_dir: &Path) -> u64 {
+    let idx_path = maint_core::OutPaths::new(out_dir)
+        .quarantine_dir()
+        .join(maint_core::config::catalog::FILE_QUARANTINE_ROOTS_INDEX_JSON);
+    let Ok(idx_val) = maint_core::read_json_no_bom::<serde_json::Value>(&idx_path) else {
+        return 0;
+    };
+    let Some(indexed_roots) = idx_val.get("entries").and_then(serde_json::Value::as_array) else {
+        return 0;
+    };
+    let allowed: Vec<PathBuf> = indexed_roots
+        .iter()
+        .filter_map(|e| e.get("rootPath").and_then(serde_json::Value::as_str))
+        .map(PathBuf::from)
+        .collect();
+    if allowed.is_empty() {
+        return 0;
+    }
+    let receipt_path = plan_dir.join(maint_core::config::catalog::FILE_ROLLBACK_JSON);
+    let Ok(rec_val) = maint_core::read_json_no_bom::<serde_json::Value>(&receipt_path) else {
+        return 0;
+    };
+    let Some(items) = rec_val.get("items").and_then(serde_json::Value::as_array) else {
+        return 0;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    for item in items {
+        let Some(raw) = item
+            .get("quarantineRoot")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let ext = PathBuf::from(raw);
+        if ext == plan_dir
+            || ext.file_name().and_then(|s| s.to_str()) != Some(plan_id)
+            || !seen.insert(ext.clone())
+        {
+            continue;
+        }
+        let Some(container) = ext.parent() else {
+            continue;
+        };
+        if allowed.iter().any(|r| r == container)
+            && std::fs::symlink_metadata(&ext)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            total = total.saturating_add(crate::catalog::recursive_dir_bytes(&ext, 0));
+        }
+    }
+    total
 }

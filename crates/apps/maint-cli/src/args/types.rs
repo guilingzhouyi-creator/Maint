@@ -154,6 +154,7 @@ pub(crate) struct AutogcCliArgs {
     pub(crate) include_wsl: bool,
     pub(crate) skip_context_audit: bool,
     pub(crate) ids: Vec<String>,
+    pub(crate) rule_ids: Vec<String>,
     pub(crate) categories: Vec<String>,
     pub(crate) only_zones: Vec<String>,
     pub(crate) watermark_mode: Option<String>,
@@ -219,6 +220,7 @@ pub(crate) enum Cmd {
         without_statistics: bool,
     },
     Capabilities,
+    Inventory(serde_json::Value),
     Schema {
         command: Option<String>,
     },
@@ -309,6 +311,7 @@ pub(crate) enum Cmd {
     VerifyProd {
         expect_daemons: bool,
         expect_network_proxy: bool,
+        verify_signatures: bool,
     },
     Deploy {
         source_bin_dir: Option<PathBuf>,

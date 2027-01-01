@@ -33,9 +33,9 @@ impl DedupExecutionMode {
             .to_ascii_lowercase()
             .as_str()
         {
-            "refs_clone" | "refs" => Self::RefsClone,
-            "ntfs_immutable_hardlink" | "ntfs_hardlink" | "hardlink" => Self::NtfsImmutableHardlink,
-            "auto_by_volume" | "auto" => Self::AutoByVolume,
+            "refs_clone" => Self::RefsClone,
+            "ntfs_immutable_hardlink" => Self::NtfsImmutableHardlink,
+            "auto_by_volume" => Self::AutoByVolume,
             _ => Self::DryRun,
         }
     }
@@ -49,6 +49,7 @@ pub struct DedupOpts {
     pub execution_mode: DedupExecutionMode,
     pub dry_run: bool,
     pub ignore_hw_guard: bool,
+    pub out_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub scan_backend: VolumeScanBackend,
     pub max_groups_reported: usize,

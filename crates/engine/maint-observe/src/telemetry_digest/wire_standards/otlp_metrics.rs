@@ -278,7 +278,30 @@ pub fn build_otlp_metrics_json(d: &MaintTelemetryDigestV1) -> Value {
             }],
         }],
     };
-    maint_core::to_json_value(req).unwrap_or(Value::Null)
+    let mut root = maint_core::to_json_value(req).unwrap_or(Value::Null);
+    if !d.domains.network_health.raw_latency_samples.is_empty() {
+        let samples: Vec<(f64, Option<&str>, Option<&str>)> = d
+            .domains
+            .network_health
+            .raw_latency_samples
+            .iter()
+            .map(|(ms, tid)| (*ms, tid.as_deref(), None))
+            .collect();
+        let hist = build_otlp_latency_histogram(
+            "maint.network.probe.latency",
+            "Network probe latency distribution (HTTPS, DoH, Peer, Push) in seconds",
+            &samples,
+            &start_time_nano,
+            &time_nano,
+        );
+        if let Some(arr) = root
+            .pointer_mut("/resourceMetrics/0/scopeMetrics/0/metrics")
+            .and_then(Value::as_array_mut)
+        {
+            arr.push(hist);
+        }
+    }
+    root
 }
 
 /// Build a standard OTLP/HTTP JSON `histogram` metric in UCUM base unit seconds (`s`) with optional causal exemplars.

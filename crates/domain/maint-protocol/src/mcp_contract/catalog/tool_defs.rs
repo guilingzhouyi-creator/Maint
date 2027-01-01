@@ -43,65 +43,63 @@ pub(super) fn observe_input_schema(actions: &[&str], targets: &[&str]) -> Value 
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "default": "audit", "description": "Audit host or inspect subsystem" },
-                    "cachedOnly": { "type": "boolean", "default": false, "description": "Read latest cached audit snapshot" },
-                    "scope": { "type": "string", "enum": ["Quick", "Full", "Security", "Network", "Context"], "default": "Quick", "description": "Host audit depth scope selector" },
-                    "noWsl": { "type": "boolean", "default": true, "description": "Skip Linux guest filesystem checks" },
-                    "includeContext": { "type": "boolean", "default": false, "description": "Include instruction context budget scan" },
-                    "allZones": { "type": "boolean", "default": false, "description": "Scan every configured zone depth" },
-                    "target": { "type": "string", "description": "Subsystem target to inspect dynamically" },
-                    "path": { "type": "string", "description": "Filesystem path for rule probe" },
-                    "mode": { "type": "string", "enum": ["audit", "storage_reclaim"], "default": "audit", "description": "Candidate rule probe evaluation mode" },
-                    "rule": { "$ref": "#/$defs/RecognitionRule", "description": "Inline recognition rule specification object" },
-                    "reclaimRule": { "$ref": "#/$defs/ReclaimRule", "description": "Inline storage reclaim rule specification" },
-                    "matcher": { "$ref": "#/$defs/CandidateMatcher", "description": "Inline project marker matcher object" },
-                    "minKb": { "type": "integer", "minimum": 1, "default": 64, "description": "Minimum duplicate file size KiB" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100, "description": "Maximum result rows to return" },
-                    "maxGroups": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Maximum duplicate hash groups reported" },
-                    "hours": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 168, "description": "Trailing lookback window in hours" },
-                    "forceRefresh": { "type": "boolean", "default": false, "description": "Bypass cache and recompute ledger" },
-                    "inspectAction": { "type": "string", "enum": ["list", "show", "discover_optional"], "default": "list", "description": "Sub-action for compatibility rule inspector" },
-                    "version": { "type": "string", "description": "Release version identifier to inspect" },
-                    "since": { "type": "string", "description": "Start date or revision reference" },
-                    "to": { "type": "string", "description": "End date or revision reference" },
-                    "setupDir": { "type": "string", "description": "Repository setup root directory path" },
-                    "deep": { "type": "boolean", "default": false, "description": "Execute deep network egress probe" },
-                    "expectDaemons": { "type": "boolean", "default": false, "description": "Require live background daemon processes" },
-                    "expectNetworkProxy": { "type": "boolean", "default": false, "description": "Require active network proxy verification" }
+                    "action": { "type": "string", "default": "audit", "description": "Audit or inspect action" },
+                    "cachedOnly": { "type": "boolean", "default": false, "description": "Read cached audit snapshot" },
+                    "scope": { "type": "string", "enum": ["Quick", "Full", "Security", "Network", "Context"], "default": "Quick", "description": "Host audit depth scope" },
+                    "noWsl": { "type": "boolean", "default": true, "description": "Skip Linux guest checks" },
+                    "includeContext": { "type": "boolean", "default": false, "description": "Include context budget scan" },
+                    "allZones": { "type": "boolean", "default": false, "description": "Scan every configured zone" },
+                    "target": { "type": "string", "description": "Subsystem target to inspect" },
+                    "path": { "type": "string", "description": "Path for rule probe" },
+                    "mode": { "type": "string", "enum": ["audit", "storage_reclaim"], "default": "audit", "description": "Candidate rule probe mode" },
+                    "rule": { "$ref": "#/$defs/RecognitionRule", "description": "Inline recognition rule spec" },
+                    "reclaimRule": { "$ref": "#/$defs/ReclaimRule", "description": "Inline storage reclaim rule" },
+                    "matcher": { "$ref": "#/$defs/CandidateMatcher", "description": "Inline project marker matcher" },
+                    "minKb": { "type": "integer", "minimum": 1, "default": 64, "description": "Min duplicate size KiB" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100, "description": "Max result rows returned" },
+                    "maxGroups": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Max duplicate hash groups" },
+                    "hours": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 168, "description": "Trailing lookback window hours" },
+                    "forceRefresh": { "type": "boolean", "default": false, "description": "Bypass cache recompute ledger" },
+                    "inspectAction": { "type": "string", "enum": ["list", "show", "discover_optional"], "default": "list", "description": "Compat rule inspector action" },
+                    "version": { "type": "string", "description": "Release version to inspect" },
+                    "since": { "type": "string", "description": "Start date or revision" },
+                    "to": { "type": "string", "description": "End date or revision" },
+                    "setupDir": { "type": "string", "description": "Repository setup root path" },
+                    "deep": { "type": "boolean", "default": false, "description": "Run deep egress probe" },
+                    "expectDaemons": { "type": "boolean", "default": false, "description": "Require live daemon processes" },
+                    "expectNetworkProxy": { "type": "boolean", "default": false, "description": "Require active network proxy" }
                 },
                 "$defs": {
                     "RecognitionRule": {
                         "type": "object",
-                        "additionalProperties": false,
-                        "required": ["id", "pathPattern"],
+                        "additionalProperties": true,
+                        "required": ["id"],
                         "properties": {
                             "id": { "type": "string", "minLength": 1 },
-                            "pathPattern": { "type": "string", "minLength": 1 },
-                            "zone": { "type": "string" },
-                            "minMib": { "type": "integer", "minimum": 0 },
+                            "zoneId": { "type": "string" },
+                            "name": { "type": "string" },
+                            "matcher": { "$ref": "#/$defs/CandidateMatcher" },
                             "enabled": { "type": "boolean" }
                         }
                     },
                     "ReclaimRule": {
                         "type": "object",
-                        "additionalProperties": false,
-                        "required": ["id", "root"],
+                        "additionalProperties": true,
+                        "required": ["id"],
                         "properties": {
                             "id": { "type": "string", "minLength": 1 },
-                            "root": { "type": "string", "minLength": 1 },
-                            "maxAgeDays": { "type": "integer", "minimum": 1 },
-                            "algorithm": { "type": "string", "enum": ["delete", "quarantine", "compress"] },
+                            "zoneId": { "type": "string" },
+                            "category": { "type": "string" },
+                            "matcher": { "$ref": "#/$defs/CandidateMatcher" },
                             "enabled": { "type": "boolean" }
                         }
                     },
                     "CandidateMatcher": {
                         "type": "object",
-                        "additionalProperties": false,
-                        "required": ["id", "markers"],
+                        "additionalProperties": true,
+                        "required": ["kind"],
                         "properties": {
-                            "id": { "type": "string", "minLength": 1 },
-                            "markers": { "type": "array", "items": { "type": "string" } },
-                            "category": { "type": "string" }
+                            "kind": { "type": "string", "minLength": 1 }
                         }
                     }
                 }
@@ -110,6 +108,9 @@ pub(super) fn observe_input_schema(actions: &[&str], targets: &[&str]) -> Value 
         .clone();
     set_prop_enum(&mut schema, "action", actions);
     set_prop_enum(&mut schema, "target", targets);
+    if targets.contains(&"project_caches") {
+        super::super::project_cache::extend(&mut schema);
+    }
     if actions.contains(&"collect") {
         let spec = super::super::collect::schema();
         schema["properties"]["probes"] = spec["input"]["properties"]["probes"].clone();
@@ -129,8 +130,8 @@ pub(super) fn telemetry_input_schema(read_only_push: bool) -> Value {
     static RO_TEMPLATE: OnceLock<Value> = OnceLock::new();
     static RW_TEMPLATE: OnceLock<Value> = OnceLock::new();
     let build = |ro: bool| {
-        let mut refresh = json!({ "type": "boolean", "default": false, "description": "Recompute digest snapshot before returning" });
-        let mut push = json!({ "type": "boolean", "default": false, "description": "Dispatch telemetry push to subscribers" });
+        let mut refresh = json!({ "type": "boolean", "default": false, "description": "Recompute digest before returning" });
+        let mut push = json!({ "type": "boolean", "default": false, "description": "Dispatch push to subscribers" });
         if ro {
             if let Some(m) = refresh.as_object_mut() {
                 m.insert("enum".to_owned(), json!([false]));
@@ -143,28 +144,28 @@ pub(super) fn telemetry_input_schema(read_only_push: bool) -> Value {
             "type": "object",
             "required": ["kind"],
             "properties": {
-                "kind": { "type": "string", "enum": ["logs", "memory_file_cache", "storage_reclaim", "sessions", "digest"], "description": "Telemetry domain report category selector" },
-                "section": { "type": "string", "enum": ["summary", "agent", "trace", "categories", "daily", "recent", "insights", "kpis", "curves", "domains", "openmetrics", "otlp", "schema", "all", "tiers", "reclaim", "subagents", "search", "archives", "gateway", "health"], "default": "summary", "description": "Report subsection or export format" },
-                "domain": { "type": "string", "description": "Filter report by logical domain" },
-                "level": { "type": "string", "enum": ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"], "description": "Filter log entries by severity" },
-                "component": { "type": "string", "description": "Filter logs by emitting component" },
-                "opId": { "type": "string", "description": "Filter logs by operation identifier" },
-                "traceId": { "type": "string", "description": "Filter logs by trace identifier" },
-                "scope": { "type": "string", "enum": ["all", "core", "third_party"], "default": "all", "description": "Filter by component origin scope" },
-                "compact": { "type": "boolean", "default": true, "description": "Omit verbose raw payload details" },
-                "includeExternal": { "type": "boolean", "default": false, "description": "Include external log source summaries" },
-                "includeLive": { "type": "boolean", "default": false, "description": "Include currently active session files" },
-                "syncHistory": { "type": "boolean", "default": false, "description": "Synchronize historical ledger before reading" },
-                "query": { "type": "string", "description": "Full-text search query for sessions" },
-                "agent": { "type": "string", "description": "Filter telemetry metrics by agent" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20, "description": "Maximum rows returned per section" },
-                "hours": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 24, "description": "Trailing lookback window in hours" },
-                "window": { "type": "string", "enum": ["24h", "7d", "14d", "30d", "calendar_week", "custom"], "description": "Named telemetry aggregation time window" },
-                "days": { "type": "number", "minimum": 0.05, "maximum": 3650, "description": "Custom lookback duration in days" },
-                "fromUtc": { "type": "string", "description": "Custom window start UTC timestamp" },
-                "toUtc": { "type": "string", "description": "Custom window end UTC timestamp" },
+                "kind": { "type": "string", "enum": ["logs", "memory_file_cache", "storage_reclaim", "sessions", "digest", "network"], "description": "Telemetry report category selector" },
+                "section": { "type": "string", "enum": ["summary", "agent", "trace", "categories", "daily", "recent", "insights", "kpis", "curves", "domains", "openmetrics", "otlp", "schema", "all", "tiers", "reclaim", "subagents", "search", "archives", "gateway", "health", "targets"], "default": "summary", "description": "Report subsection or format" },
+                "domain": { "type": "string", "description": "Filter by logical domain" },
+                "level": { "type": "string", "enum": ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"], "description": "Filter logs by severity" },
+                "component": { "type": "string", "description": "Filter by emitting component" },
+                "opId": { "type": "string", "description": "Filter by operation ID" },
+                "traceId": { "type": "string", "description": "Filter by trace ID" },
+                "scope": { "type": "string", "enum": ["all", "core", "third_party"], "default": "all", "description": "Filter by component scope" },
+                "compact": { "type": "boolean", "default": true, "description": "Omit verbose payload details" },
+                "includeExternal": { "type": "boolean", "default": false, "description": "Include external log summaries" },
+                "includeLive": { "type": "boolean", "default": false, "description": "Include active session files" },
+                "syncHistory": { "type": "boolean", "default": false, "description": "Sync historical ledger first" },
+                "query": { "type": "string", "description": "Session search query text" },
+                "agent": { "type": "string", "description": "Filter metrics by agent" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20, "description": "Max rows per section" },
+                "hours": { "type": "integer", "minimum": 1, "maximum": 8760, "default": 24, "description": "Trailing lookback window hours" },
+                "window": { "type": "string", "enum": ["24h", "7d", "14d", "30d", "calendar_week", "custom"], "description": "Named aggregation time window" },
+                "days": { "type": "number", "minimum": 0.05, "maximum": 3650, "description": "Custom lookback duration days" },
+                "fromUtc": { "type": "string", "description": "Custom window start UTC" },
+                "toUtc": { "type": "string", "description": "Custom window end UTC" },
                 "bucket": { "type": "string", "enum": ["auto", "hour", "day"], "description": "Time-series aggregation bucket size" },
-                "tzOffsetMinutes": { "type": "integer", "minimum": -720, "maximum": 840, "description": "Local timezone offset in minutes" },
+                "tzOffsetMinutes": { "type": "integer", "minimum": -720, "maximum": 840, "description": "Local timezone offset minutes" },
                 "refresh": refresh,
                 "push": push
             }
@@ -201,8 +202,9 @@ pub(super) fn remediate_input_schema(
                         "allZones": { "type": "boolean", "default": false, "description": "Scan every configured zone depth" },
                         "dedupRoot": { "type": "string", "description": "Root path for duplicate scan" },
                         "dedupMinKb": { "type": "integer", "minimum": 1, "default": 256, "description": "Minimum duplicate file size KiB" },
-                        "mode": { "type": "string", "enum": ["auto", "auto_by_volume", "refs_clone", "ntfs_immutable_hardlink", "dry_run"], "default": "dry_run", "description": "Deduplication link planning strategy mode" },
+                        "mode": { "type": "string", "enum": ["auto_by_volume", "refs_clone", "ntfs_immutable_hardlink", "dry_run"], "default": "dry_run", "description": "Deduplication link planning strategy mode" },
                         "categories": { "type": "array", "items": { "type": "string" }, "description": "Filter cleanup rules by category" },
+                        "reclaimCategories": { "type": "array", "items": { "type": "string" }, "description": "Session categories to reclaim" },
                         "reason": { "type": "string", "default": "mcp", "description": "Audit trail reason annotation string" }
                     }
                 })
@@ -216,69 +218,69 @@ pub(super) fn remediate_input_schema(
         .get_or_init(|| {
             let mut props = Map::new();
             let part1 = json!({
-                "action": { "type": "string", "default": "plan", "description": "Remediation operation to execute" },
-                "target": { "type": "string", "enum": ["clean", "storage_reclaim", "dedup", "sessions", "all"], "default": "clean", "description": "Target domain for plan generation" },
-                "planPath": { "type": "string", "description": "Saved plan JSON file path" },
-                "olderThanDays": { "type": "integer", "minimum": 1, "description": "Minimum quarantine age in days" },
-                "dryRun": { "type": "boolean", "default": true, "description": "Preview changes without disk writes" },
-                "approve": { "type": "boolean", "default": false, "description": "Explicit authorization for mutating execution" },
-                "summaryOnly": { "type": "boolean", "default": false, "description": "Return compact step count summary" },
-                "maxSteps": { "type": "integer", "minimum": 1, "maximum": 500, "default": 25, "description": "Maximum plan steps in response" },
-                "includeColdSeal": { "type": "boolean", "description": "Include cold vault archival steps" },
-                "dedupRoot": { "type": "string", "description": "Root path for plan dedup" },
-                "dedupMinKb": { "type": "integer", "minimum": 1, "default": 256, "description": "Minimum plan dedup size KiB" },
-                "categories": { "type": "array", "items": { "type": "string" }, "description": "Filter cleanup rules by category" },
-                "onlyZones": { "type": "array", "items": { "type": "string" }, "description": "Restrict scan to listed zones" },
-                "allZones": { "type": "boolean", "default": false, "description": "Scan every configured zone depth (plan/storage_reclaim; ignored by clean)" },
-                "allSafe": { "type": "boolean", "default": true, "description": "Apply all reversible cleanup rules" },
-                "autoCompactCold": { "type": "boolean", "default": false, "description": "Transparently compress stale build artifacts" },
-                "includeDormantScan": { "type": "boolean", "default": false, "description": "Include dormant workspace artifact scan" },
-                "includeGit": { "type": "boolean", "default": false, "description": "Pack eligible repository Git objects" },
-                "forceCargoSweep": { "type": "boolean", "default": false, "description": "Bypass cargo artifact freshness threshold" },
-                "compactOnly": { "type": "boolean", "default": false, "description": "Compress files without deleting anything" },
-                "ignoreBootQuiet": { "type": "boolean", "default": false, "description": "Bypass post-boot stabilization delay" },
-                "ignoreHwGuard": { "type": "boolean", "default": false, "description": "Bypass thermal and busy guard" },
-                "includeWsl": { "type": "boolean", "default": false, "description": "Include Linux guest artifact cleanup" },
-                "maxTempDays": { "type": "integer", "minimum": 1, "default": 7, "description": "Minimum temp file retention days" },
-                "path": { "type": "string", "description": "Target root directory for dedup" },
-                "minKb": { "type": "integer", "minimum": 1, "default": 64, "description": "Minimum file size KiB dedup" },
-                "scanBackend": { "type": "string", "enum": ["auto", "mft", "worksteal"], "default": "auto", "description": "Filesystem volume scan backend strategy" }
+                "action": { "type": "string", "default": "plan", "description": "Remediation action to run" },
+                "target": { "type": "string", "enum": ["clean", "storage_reclaim", "dedup", "sessions", "all"], "default": "clean", "description": "Plan target domain selector" },
+                "planPath": { "type": "string", "description": "Saved plan JSON path" },
+                "olderThanDays": { "type": "integer", "minimum": 1, "description": "Min quarantine age days" },
+                "dryRun": { "type": "boolean", "default": true, "description": "Preview without disk writes" },
+                "approve": { "type": "boolean", "default": false, "description": "Authorize mutating execution run" },
+                "summaryOnly": { "type": "boolean", "default": false, "description": "Return step count summary" },
+                "maxSteps": { "type": "integer", "minimum": 1, "maximum": 500, "default": 25, "description": "Max plan steps returned" },
+                "includeColdSeal": { "type": "boolean", "description": "Include cold vault steps" },
+                "dedupRoot": { "type": "string", "description": "Plan dedup root path" },
+                "dedupMinKb": { "type": "integer", "minimum": 1, "default": 256, "description": "Min plan dedup KiB" },
+                "categories": { "type": "array", "items": { "type": "string" }, "description": "Filter rules by category" },
+                "onlyZones": { "type": "array", "items": { "type": "string" }, "description": "Restrict to listed zones" },
+                "allZones": { "type": "boolean", "default": false, "description": "Scan all zones (plan/reclaim)" },
+                "allSafe": { "type": "boolean", "default": true, "description": "Apply all reversible rules" },
+                "autoCompactCold": { "type": "boolean", "default": false, "description": "Compress stale build artifacts" },
+                "includeDormantScan": { "type": "boolean", "default": false, "description": "Include dormant workspace scan" },
+                "includeGit": { "type": "boolean", "default": false, "description": "Pack eligible Git objects" },
+                "forceCargoSweep": { "type": "boolean", "default": false, "description": "Bypass cargo age threshold" },
+                "compactOnly": { "type": "boolean", "default": false, "description": "Compress files without deletion" },
+                "ignoreBootQuiet": { "type": "boolean", "default": false, "description": "Bypass post-boot quiet delay" },
+                "ignoreHwGuard": { "type": "boolean", "default": false, "description": "Bypass thermal busy guard" },
+                "includeWsl": { "type": "boolean", "default": false, "description": "Include Linux guest cleanup" },
+                "maxTempDays": { "type": "integer", "minimum": 1, "default": 7, "description": "Min temp retention days" },
+                "path": { "type": "string", "description": "Dedup target root dir" },
+                "minKb": { "type": "integer", "minimum": 1, "default": 64, "description": "Min dedup file KiB" },
+                "scanBackend": { "type": "string", "enum": ["auto", "mft", "worksteal"], "default": "auto", "description": "Volume scan backend mode" }
             });
             if let Value::Object(m) = part1 {
                 props.extend(m);
             }
             let part2 = json!({
-                "maxGroupsReported": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Maximum duplicate hash groups reported" },
-                "watermarkMode": { "type": "string", "enum": ["gb", "pct"], "description": "Volume space pressure watermark unit" },
-                "yellowGb": { "type": "number", "minimum": 0, "description": "Warning free GiB watermark override" },
-                "redGb": { "type": "number", "minimum": 0, "description": "Critical free GiB watermark override" },
-                "yellowPct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Warning free percent watermark override" },
-                "redPct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Critical free percent watermark override" },
-                "forceMemoryFileCacheReport": { "type": "boolean", "default": false, "description": "Force cache report generation pass" },
-                "forceLogDistill": { "type": "boolean", "default": false, "description": "Force diagnostic log distillation run" },
-                "skipWsl": { "type": "boolean", "default": false, "description": "Skip Linux guest memory trim" },
-                "wslOnly": { "type": "boolean", "default": false, "description": "Run Linux guest governor only" },
-                "inferenceOnly": { "type": "boolean", "default": false, "description": "Run inference worker check only" },
-                "immediateIfIdle": { "type": "boolean", "default": false, "description": "Unload idle inference worker immediately" },
-                "skipGateway": { "type": "boolean", "default": false, "description": "Skip gateway archive compaction pass" },
-                "fullLedgerSync": { "type": "boolean", "default": false, "description": "Resync full session usage ledger" },
-                "mode": { "type": "string", "enum": ["audit", "distill", "clean", "export-ir", "seal", "restore", "auto", "auto_by_volume", "refs_clone", "ntfs_immutable_hardlink", "dry_run"], "default": "audit", "description": "Distillation or deduplication execution mode" },
-                "agent": { "type": "string", "description": "Filter operation by agent name" },
-                "sessionId": { "type": "string", "description": "Target specific session identifier string" },
-                "archiveId": { "type": "string", "description": "Archive bundle identifier to restore" },
-                "query": { "type": "string", "description": "Search filter for session selection" },
-                "sources": { "type": "array", "items": { "type": "string" }, "description": "Explicit source paths for distillation" },
-                "lifecycleAuto": { "type": "boolean", "default": false, "description": "Execute configured session lifecycle policy" },
-                "forceInterval": { "type": "boolean", "default": false, "description": "Bypass minimum interval cooldown guard" },
-                "agents": { "type": "array", "items": { "type": "string" }, "description": "Target AI agents for lifecycle" },
-                "reclaimCategories": { "type": "array", "items": { "type": "string" }, "description": "Session artifact categories to reclaim" },
-                "includeL1Compact": { "type": "boolean", "description": "Compact hot-tier session transcripts" },
-                "includeL4Seal": { "type": "boolean", "description": "Seal cold archive vault bundles" },
-                "syncMemoryBridge": { "type": "boolean", "description": "Synchronize summaries to memory bridge" },
-                "subagentGcMode": { "type": "string", "enum": ["off", "trim_artifacts", "quarantine_after_distill", "seal_cold_vault"], "description": "Subagent workspace cleanup strategy mode" },
-                "subagentMinAgeDays": { "type": "integer", "minimum": 1, "description": "Minimum age days before cleanup" },
-                "backfillFtsLimit": { "type": "integer", "minimum": 0, "description": "Maximum FTS backfill session count" },
-                "reason": { "type": "string", "default": "mcp", "description": "Audit trail reason annotation string" }
+                "maxGroupsReported": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Max duplicate hash groups" },
+                "watermarkMode": { "type": "string", "enum": ["gb", "pct"], "description": "Volume space watermark unit" },
+                "yellowGb": { "type": "number", "minimum": 0, "description": "Warn free GiB override" },
+                "redGb": { "type": "number", "minimum": 0, "description": "Critical free GiB override" },
+                "yellowPct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Warn free % override" },
+                "redPct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Critical free % override" },
+                "forceMemoryFileCacheReport": { "type": "boolean", "default": false, "description": "Force cache report pass" },
+                "forceLogDistill": { "type": "boolean", "default": false, "description": "Force log distillation run" },
+                "skipWsl": { "type": "boolean", "default": false, "description": "Skip Linux guest trim" },
+                "wslOnly": { "type": "boolean", "default": false, "description": "Linux guest governor only" },
+                "inferenceOnly": { "type": "boolean", "default": false, "description": "Run inference check only" },
+                "immediateIfIdle": { "type": "boolean", "default": false, "description": "Unload idle worker now" },
+                "skipGateway": { "type": "boolean", "default": false, "description": "Skip gateway archive pass" },
+                "fullLedgerSync": { "type": "boolean", "default": false, "description": "Resync full usage ledger" },
+                "mode": { "type": "string", "enum": ["audit", "distill", "clean", "export-ir", "seal", "restore", "auto_by_volume", "refs_clone", "ntfs_immutable_hardlink", "dry_run"], "default": "audit", "description": "Distill or dedup mode" },
+                "agent": { "type": "string", "description": "Filter by agent name" },
+                "sessionId": { "type": "string", "description": "Target specific session ID" },
+                "archiveId": { "type": "string", "description": "Archive bundle ID string" },
+                "query": { "type": "string", "description": "Session search filter query" },
+                "sources": { "type": "array", "items": { "type": "string" }, "description": "Explicit distillation source paths" },
+                "lifecycleAuto": { "type": "boolean", "default": false, "description": "Run session lifecycle policy" },
+                "forceInterval": { "type": "boolean", "default": false, "description": "Bypass interval cooldown guard" },
+                "agents": { "type": "array", "items": { "type": "string" }, "description": "Target AI agent list" },
+                "reclaimCategories": { "type": "array", "items": { "type": "string" }, "description": "Session categories to reclaim" },
+                "includeL1Compact": { "type": "boolean", "description": "Compact hot session transcripts" },
+                "includeL4Seal": { "type": "boolean", "description": "Seal cold archive bundles" },
+                "syncMemoryBridge": { "type": "boolean", "description": "Sync to memory bridge" },
+                "subagentGcMode": { "type": "string", "enum": ["off", "trim_artifacts", "quarantine_after_distill", "seal_cold_vault"], "description": "Subagent GC strategy mode" },
+                "subagentMinAgeDays": { "type": "integer", "minimum": 1, "description": "Min subagent age days" },
+                "backfillFtsLimit": { "type": "integer", "minimum": 0, "description": "Max FTS backfill count" },
+                "reason": { "type": "string", "default": "mcp", "description": "Audit trail reason text" }
             });
             if let Value::Object(m) = part2 {
                 props.extend(m);
@@ -302,51 +304,56 @@ pub(super) fn storage_policy_input_schema(actions: &[&str], default_dry_run: boo
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "default": "list", "description": "Storage zone or policy action" },
-                    "dryRun": { "type": "boolean", "default": true, "description": "Preview changes without persisting policy" },
-                    "approve": { "type": "boolean", "default": false, "description": "Explicit authorization to persist policy" },
-                    "zone": { "$ref": "#/$defs/RecognitionZone", "description": "Recognition zone definition to register" },
-                    "rule": { "$ref": "#/$defs/RecognitionRule", "description": "Cleanup rule specification to register" },
-                    "reclaimRule": { "$ref": "#/$defs/ReclaimRule", "description": "Storage reclaim rule to register" },
-                    "wslPolicy": { "$ref": "#/$defs/WslPolicy", "description": "Linux guest artifact cleanup policy" },
-                    "reclaimPolicy": { "$ref": "#/$defs/ReclaimPolicy", "description": "Automated storage reclaim policy patch" },
-                    "preset": { "type": "string", "enum": ["read_only", "silent_hygiene", "dev_aggressive"], "description": "Predefined disk governance posture preset" },
-                    "governancePolicy": { "$ref": "#/$defs/StorageGovPolicy", "description": "Storage governance threshold patch object" },
-                    "id": { "type": "string", "description": "Zone or rule identifier string" },
-                    "name": { "type": "string", "description": "Human-readable zone or rule name" }
+                    "action": { "type": "string", "default": "list", "description": "Storage policy action selector" },
+                    "dryRun": { "type": "boolean", "default": true, "description": "Preview without persisting policy" },
+                    "approve": { "type": "boolean", "default": false, "description": "Authorize policy persistence write" },
+                    "zone": { "$ref": "#/$defs/RecognitionZone", "description": "Recognition zone spec object" },
+                    "rule": { "$ref": "#/$defs/RecognitionRule", "description": "Cleanup rule spec object" },
+                    "reclaimRule": { "$ref": "#/$defs/ReclaimRule", "description": "Storage reclaim rule spec" },
+                    "wslPolicy": { "$ref": "#/$defs/WslPolicy", "description": "Linux guest cleanup policy" },
+                    "reclaimPolicy": { "$ref": "#/$defs/ReclaimPolicy", "description": "Storage reclaim policy patch" },
+                    "preset": { "type": "string", "enum": ["read_only", "silent_hygiene", "dev_aggressive"], "description": "Predefined disk governance preset" },
+                    "governancePolicy": { "$ref": "#/$defs/StorageGovPolicy", "description": "Storage governance policy patch" },
+                    "id": { "type": "string", "description": "Zone or rule ID" },
+                    "name": { "type": "string", "description": "Zone or rule name" }
                 },
                 "$defs": {
                     "RecognitionZone": {
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["id", "root"],
+                        "required": ["id"],
                         "properties": {
                             "id": { "type": "string", "minLength": 1 },
-                            "root": { "type": "string", "minLength": 1 },
-                            "kind": { "type": "string", "enum": ["build", "cache", "logs", "sessions", "custom"] },
-                            "maxDepth": { "type": "integer", "minimum": 1, "maximum": 32 }
+                            "label": { "type": "string" },
+                            "ttlHours": { "type": "number", "minimum": 0 },
+                            "heavy": { "type": "boolean" },
+                            "usesDevDrive": { "type": "boolean" },
+                            "requiresCapabilities": { "type": "array", "items": { "type": "string" } },
+                            "blindspotSkipNames": { "type": "array", "items": { "type": "string" } },
+                            "replaceBlindspotSkipNames": { "type": "boolean" },
+                            "usnWatchPrefixes": { "type": "array", "items": { "type": "string" } },
+                            "enabled": { "type": "boolean" }
                         }
                     },
                     "RecognitionRule": {
                         "type": "object",
-                        "additionalProperties": false,
-                        "required": ["id", "pathPattern"],
+                        "additionalProperties": true,
+                        "required": ["id"],
                         "properties": {
                             "id": { "type": "string", "minLength": 1 },
-                            "pathPattern": { "type": "string", "minLength": 1 },
-                            "zone": { "type": "string" },
-                            "minMib": { "type": "integer", "minimum": 0 },
+                            "zoneId": { "type": "string" },
+                            "name": { "type": "string" },
                             "enabled": { "type": "boolean" }
                         }
                     },
                     "ReclaimRule": {
                         "type": "object",
-                        "additionalProperties": false,
-                        "required": ["id", "root"],
+                        "additionalProperties": true,
+                        "required": ["id"],
                         "properties": {
                             "id": { "type": "string", "minLength": 1 },
-                            "root": { "type": "string", "minLength": 1 },
-                            "maxAgeDays": { "type": "integer", "minimum": 1 },
+                            "zoneId": { "type": "string" },
+                            "category": { "type": "string" },
                             "enabled": { "type": "boolean" }
                         }
                     },
@@ -354,28 +361,38 @@ pub(super) fn storage_policy_input_schema(actions: &[&str], default_dry_run: boo
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
-                            "enabled": { "type": "boolean" },
-                            "distro": { "type": "string" },
-                            "tempRetentionDays": { "type": "integer", "minimum": 1 }
+                            "includeInClean": { "type": "boolean" },
+                            "includeInAutogc": { "type": "boolean" },
+                            "cleanMergedWorktrees": { "type": "boolean" },
+                            "keepVscVersions": { "type": "integer", "minimum": 0 },
+                            "keepNvmVersions": { "type": "integer", "minimum": 0 },
+                            "cleanOpencodeEvents": { "type": "boolean" },
+                            "protectedPrefixes": { "type": "array", "items": { "type": "string" } },
+                            "rules": { "type": "array", "items": { "type": "object", "additionalProperties": true } }
                         }
                     },
                     "ReclaimPolicy": {
                         "type": "object",
-                        "additionalProperties": false,
+                        "additionalProperties": true,
                         "properties": {
-                            "autoSafe": { "type": "boolean" },
-                            "watermarkMode": { "type": "string", "enum": ["gb", "pct"] },
-                            "yellowGb": { "type": "number", "minimum": 0 },
-                            "redGb": { "type": "number", "minimum": 0 }
+                            "auto_safe_tier1": { "type": "boolean" },
+                            "watermark_mode": { "type": "string", "enum": ["gb", "pct"] },
+                            "watermark_yellow_gb": { "type": "number", "minimum": 0 },
+                            "watermark_red_gb": { "type": "number", "minimum": 0 }
                         }
                     },
                     "StorageGovPolicy": {
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
-                            "hotWindowDays": { "type": "integer", "minimum": 1 },
-                            "ntfsCompressAfterDays": { "type": "integer", "minimum": 1 },
-                            "healthyTotalDiskGb": { "type": "number", "minimum": 0 }
+                            "codeRoots": { "type": "array", "items": { "type": "string" } },
+                            "protectedPrefixes": { "type": "array", "items": { "type": "string" } },
+                            "watchedDataDrives": { "type": "array", "items": { "type": "string" } },
+                            "hardwareGuard": { "type": "object", "additionalProperties": true },
+                            "scanZones": { "type": "object", "additionalProperties": true },
+                            "thresholds": { "type": "object", "additionalProperties": true },
+                            "daemonSchedule": { "type": "object", "additionalProperties": true },
+                            "mcp": { "type": "object", "additionalProperties": true }
                         }
                     }
                 }

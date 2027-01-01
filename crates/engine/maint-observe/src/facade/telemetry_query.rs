@@ -281,6 +281,32 @@ pub fn query_telemetry_report(
             let v = sessions_provider.query_sessions(main_dir, out_dir, &sq)?;
             Ok((v, Some("maint://analytics/sessions")))
         }
+        "network" => {
+            let now = maint_core::UtcTimestamp::now();
+            let from = if req.hours > 0 {
+                Some(now - maint_core::TimeDelta::hours(req.hours))
+            } else {
+                None
+            };
+            let env =
+                maint_core::network_envelope::summarize_network_probe_envelope(out_dir, from, None);
+            let payload = match req.section {
+                "targets" => serde_json::json!({
+                    "ok": true,
+                    "kind": "network",
+                    "section": "targets",
+                    "totalSamples": env.total_samples,
+                    "targets": env.targets,
+                }),
+                _ => serde_json::json!({
+                    "ok": true,
+                    "kind": "network",
+                    "section": req.section,
+                    "networkHealth": env,
+                }),
+            };
+            Ok((payload, Some("maint://telemetry/network")))
+        }
         #[cfg(feature = "telemetry-digest")]
         "digest" => {
             let q = DigestWindowQuery {

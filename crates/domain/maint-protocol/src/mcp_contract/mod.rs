@@ -4,6 +4,7 @@
 
 pub mod catalog;
 mod collect;
+pub mod project_cache;
 pub use collect::{collect_probes, parse_probes};
 mod discovery;
 pub mod dispatch;

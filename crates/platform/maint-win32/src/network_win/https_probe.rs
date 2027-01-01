@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use maint_core::config::HttpsProbeCfg;
+use maint_core::config::{HttpsProbeCfg, HttpsProbeMode};
 use maint_core::error::MaintError;
 use serde::Serialize;
 
@@ -129,6 +129,41 @@ pub struct Sample {
 }
 
 impl Sample {
+    #[must_use]
+    pub fn elapsed_ms(&self) -> u128 {
+        self.elapsed_ms
+    }
+
+    #[must_use]
+    pub fn http_status(&self) -> Option<u16> {
+        self.http_status
+    }
+
+    #[must_use]
+    pub fn error(&self) -> Option<&'static str> {
+        self.error
+    }
+
+    #[must_use]
+    pub fn sampled_at_utc(&self) -> &str {
+        &self.sampled_at_utc
+    }
+
+    #[doc(hidden)]
+    pub fn from_result_with_mode(
+        mode: HttpsProbeMode,
+        elapsed_ms: u128,
+        result: maint_core::error::Result<u16>,
+    ) -> Self {
+        let mut s = Self::from_result(elapsed_ms, result);
+        s.proxy_path = match mode {
+            HttpsProbeMode::HttpProxy => "explicit_http_proxy",
+            HttpsProbeMode::Socks5 => "explicit_socks5_proxy",
+            HttpsProbeMode::Direct => "direct_egress",
+        };
+        s
+    }
+
     #[doc(hidden)]
     pub fn from_result(elapsed_ms: u128, result: maint_core::error::Result<u16>) -> Self {
         let (http_status, error, win_http_code) = match result {
@@ -258,13 +293,56 @@ impl ProbeWorkerHandle {
                             break;
                         }
                         let start = Instant::now();
-                        let result = crate::network_win::probe_https_headers_with_cfg(
-                            &job.cfg.proxy,
-                            &target.url,
-                            job.timeout_ms,
-                            &job.user_agent,
-                        );
-                        samples.push(Sample::from_result(start.elapsed().as_millis(), result));
+                        let result = match job.cfg.mode {
+                            HttpsProbeMode::HttpProxy => {
+                                crate::network_win::probe_https_headers_with_cfg(
+                                    &job.cfg.proxy,
+                                    &target.url,
+                                    job.timeout_ms,
+                                    &job.user_agent,
+                                )
+                            }
+                            HttpsProbeMode::Direct => {
+                                let hdr = format!("User-Agent: {}\r\n", job.user_agent);
+                                crate::network_win::winhttp_request(
+                                    "HEAD",
+                                    &target.url,
+                                    None,
+                                    Some(&hdr),
+                                    i32::try_from(job.timeout_ms).unwrap_or(5_000),
+                                )
+                                .map(|resp| u16::try_from(resp.status).unwrap_or(0))
+                            }
+                            HttpsProbeMode::Socks5 => {
+                                match job.cfg.proxy.parse::<std::net::SocketAddr>() {
+                                    Ok(addr) => {
+                                        let host_str = addr.ip().to_string();
+                                        let ok = crate::network_win::test_socks5_upstream(
+                                            &host_str,
+                                            addr.port(),
+                                            job.timeout_ms,
+                                        );
+                                        if ok {
+                                            Ok(200u16)
+                                        } else {
+                                            Err(MaintError::Win32 {
+                                                api: "socks5_probe",
+                                                code: crate::constants::WINHTTP_ERROR_CANNOT_CONNECT_U32,
+                                                detail: "socks5 proxy probe failed".to_owned(),
+                                            })
+                                        }
+                                    }
+                                    Err(_) => Err(MaintError::InvalidConfig(
+                                        "invalid socks5 proxy address".to_owned(),
+                                    )),
+                                }
+                            }
+                        };
+                        samples.push(Sample::from_result_with_mode(
+                            job.cfg.mode,
+                            start.elapsed().as_millis(),
+                            result,
+                        ));
                     }
                     if let Ok(mut st) = lock.lock() {
                         st.in_flight = false;

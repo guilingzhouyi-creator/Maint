@@ -154,8 +154,8 @@ pub use memory_pdh::{
     terminate_process_pid, trim_process_working_set, trim_process_working_set_measured,
 };
 pub use network_win::{
-    ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState, DefaultRouteRow, HttpResponse,
-    IpInterfaceWatcher, NetworkAdapterInfo, ProxyHygieneReport, ProxyHygieneSnapshot,
+    ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState, DefaultRouteRow, DohProbeSample,
+    HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, ProxyHygieneReport, ProxyHygieneSnapshot,
     ScopedServicePauseGuard, TcpRow, TcpStatsSummary, UdpEndpointRow, WinServiceState,
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
     classify_tun_adapter_name, classify_tun_adapter_name_with, cleanup_cascade_proxy_artifacts,
@@ -164,15 +164,15 @@ pub use network_win::{
     invalidate_winhttp_sessions, is_http_proxy_connect_response, is_known_proxy_process_lower,
     is_known_proxy_process_lower_with_overrides, is_loopback_http_reachable,
     notify_wininet_proxy_changed, parse_curlrc_loopback_proxy, parse_loopback_http_port,
-    parse_loopback_proxy_port, probe_dns_udp_server, probe_proxy_hygiene,
-    probe_proxy_port_protocol, query_active_adapters, query_best_ipv4_interface_index,
-    query_best_ipv4_interface_index_for, query_default_routes, query_listening_port_set,
-    query_service_state, query_tcp_listener_rows, query_tcp_table, query_udp_v4_table,
-    read_cascade_proxy_state, set_interface_dns_servers, set_service_demand_start,
-    set_winhttp_session_pool_max_entries, socks5_http_get, start_service_by_name,
-    tcp_connect_probe, test_doh_template_endpoint_for, test_http_proxy_connect,
-    test_socks5_upstream, winhttp_download_to_file, winhttp_post_json, winhttp_request,
-    write_cascade_proxy_state,
+    parse_loopback_proxy_port, probe_dns_udp_server, probe_doh_template_endpoint_for,
+    probe_proxy_hygiene, probe_proxy_port_protocol, query_active_adapters,
+    query_best_ipv4_interface_index, query_best_ipv4_interface_index_for, query_default_routes,
+    query_listening_port_set, query_service_state, query_tcp_listener_rows, query_tcp_table,
+    query_udp_v4_table, read_cascade_proxy_state, set_interface_dns_servers,
+    set_service_demand_start, set_winhttp_session_pool_max_entries, socks5_http_get,
+    start_service_by_name, tcp_connect_probe, test_doh_template_endpoint_for,
+    test_http_proxy_connect, test_socks5_upstream, winhttp_download_to_file, winhttp_post_json,
+    winhttp_request, write_cascade_proxy_state,
 };
 pub use ntfs_dedup::{
     NtfsImmutableLinkOutcome, link_immutable_duplicate_ntfs,
@@ -204,6 +204,8 @@ pub use pipe_auth::{
 };
 pub use pnp_watch::{DiskInterfaceWatcher, disk_interface_generation, take_disk_interface_dirty};
 pub use refs_clone::{RefsCloneOutcome, clone_file_extents_refs};
+#[cfg(feature = "win32-tasks")]
+pub use reg_helpers::scan_task_script_orphans;
 pub use reg_helpers::{
     OrphanAuditSummary, OrphanSystemEntry, TargetExistence, apply_memory_mgmt_and_hiberboot_tuning,
     classify_metadata_result, classify_target_existence, enable_win32_long_paths,
@@ -211,8 +213,6 @@ pub use reg_helpers::{
     prune_dead_hklm_uninstall_subkey, reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff,
     reg_set_u64_if_diff, scan_orphan_registry_and_path,
 };
-#[cfg(feature = "win32-tasks")]
-pub use reg_helpers::{scan_orphan_registry_tasks_and_path, scan_task_script_orphans};
 pub use signatures::verify_file_signature_offline;
 pub use simd_utf16::{
     SimdDispatchMode, active_simd_isa, current_simd_mode, set_global_simd_mode,

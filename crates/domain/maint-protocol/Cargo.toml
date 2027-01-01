@@ -13,9 +13,6 @@ bench = false
 [lints]
 workspace = true
 
-[features]
-default = []
-
 [dependencies]
 maint-core.workspace = true
 maint-governance-core.workspace = true

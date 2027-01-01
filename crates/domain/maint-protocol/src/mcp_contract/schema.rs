@@ -5,65 +5,7 @@ pub(super) use super::output_schema::canonical_tool_output_schema_ref;
 pub use super::output_schema::{build_output_schema, canonical_tool_output_schema};
 use serde_json::Value;
 
-/// Canonical SSOT validation for `maint_telemetry(kind, section)` using v5 vocabulary.
-pub fn validate_reports_kind_section(kind: &str, section: &str) -> std::result::Result<(), String> {
-    let valid: &[&str] = match kind {
-        "logs" => &[
-            "summary",
-            "agent",
-            "trace",
-            "categories",
-            "recent",
-            "insights",
-            "health",
-            "all",
-        ],
-        "memory_file_cache" => &["summary", "kpis", "curves", "recent", "insights", "all"],
-        "storage_reclaim" => &[
-            "summary",
-            "categories",
-            "daily",
-            "recent",
-            "insights",
-            "all",
-        ],
-        "sessions" => &[
-            "summary",
-            "agent",
-            "tiers",
-            "reclaim",
-            "subagents",
-            "search",
-            "archives",
-            "gateway",
-            "all",
-        ],
-        "digest" => &[
-            "summary",
-            "kpis",
-            "curves",
-            "domains",
-            "insights",
-            "openmetrics",
-            "otlp",
-            "schema",
-            "all",
-        ],
-        other => {
-            return Err(format!(
-                "unknown report kind `{other}`; expected: logs, memory_file_cache, storage_reclaim, sessions, digest"
-            ));
-        }
-    };
-    if valid.contains(&section) {
-        Ok(())
-    } else {
-        Err(format!(
-            "section `{section}` is invalid for kind `{kind}`; valid sections: {}",
-            valid.join(", ")
-        ))
-    }
-}
+pub use maint_core::open_bus::validate_reports_kind_section;
 
 fn has_non_empty_str(args: &Value, key: &str) -> bool {
     args.get(key)
@@ -333,6 +275,9 @@ pub fn validate_clustered_action_args(
     action: &str,
     args: &Value,
 ) -> std::result::Result<(), String> {
+    if tool_name == "maint_observe" {
+        super::project_cache::validate(action, args)?;
+    }
     if tool_name == "maint_extensions" {
         super::catalog::companion_schema::validate(action, args)?;
     }

@@ -65,14 +65,20 @@ pub fn sample_linux_network(net_raw: &str, sys_class_net: &Path) -> LinuxNetwork
         .into_iter()
         .map(|name| read_interface(sys_class_net, name))
         .collect();
-    let (rx_bytes, tx_bytes) = proc_probes::visit_net_dev(
+    let (rx_bytes, tx_bytes) = proc_probes::visit_net_dev_full(
         net_raw,
         loopback.as_deref().unwrap_or(proc_probes::DEFAULT_LOOPBACK),
-        |name, rx, tx| {
+        |name, c| {
             if let Ok(index) = interfaces.binary_search_by(|nic| nic.name.as_str().cmp(name)) {
                 let nic = &mut interfaces[index];
-                nic.rx_bytes = Some(rx);
-                nic.tx_bytes = Some(tx);
+                nic.rx_bytes = Some(c.rx_bytes);
+                nic.tx_bytes = Some(c.tx_bytes);
+                nic.rx_packets = Some(c.rx_packets);
+                nic.tx_packets = Some(c.tx_packets);
+                nic.rx_errors = Some(c.rx_errors);
+                nic.tx_errors = Some(c.tx_errors);
+                nic.rx_drops = Some(c.rx_drops);
+                nic.tx_drops = Some(c.tx_drops);
             }
         },
     );
@@ -129,6 +135,12 @@ fn read_interface(sys_class_net: &Path, name: String) -> NetworkInterfaceSummary
         speed_mbps,
         rx_bytes: None,
         tx_bytes: None,
+        rx_packets: None,
+        tx_packets: None,
+        rx_errors: None,
+        tx_errors: None,
+        rx_drops: None,
+        tx_drops: None,
         is_virtual,
     }
 }

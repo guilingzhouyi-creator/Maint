@@ -28,9 +28,17 @@ pub struct OcapAuthorizationMeta<'a> {
     pub actual_etag: Option<&'a str>,
     pub idempotency_key: Option<&'a str>,
     pub estimated_bytes: u64,
+    pub requested_subprocesses: u32,
+    pub cap_binding: Option<maint_governance_core::CapBinding>,
     pub policy_epoch: u64,
     pub domain_id: u32,
     pub manifest_id: u64,
+}
+
+/// Process-wide count of linear [`GovernancePermit`] tokens dropped without consumption (leak monitor).
+#[must_use]
+pub fn unconsumed_dropped_count() -> u64 {
+    maint_governance_core::unconsumed_dropped_count()
 }
 
 fn paths_match_normalized(left_path: &Path, right_path: &Path) -> bool {
@@ -264,6 +272,19 @@ impl GovernancePermit {
 
     /// Validate an individual target inside a batch-scoped linear permit without consuming `self`.
     pub fn verify_target_item(&self, expected_action: &str, target: &Path) -> Result<()> {
+        if self.inner.is_dry_run() {
+            return Err(MaintError::GovernanceDenied {
+                code_num: GovernanceErrorCode::DryRunNotExecutable.as_u16(),
+                error_code: strings::ERROR_CODE_GOVERNANCE_DENIED,
+                exit_code: GovernanceErrorCode::DryRunNotExecutable.canonical_exit_code(),
+                retryable: false,
+                detail: format!(
+                    "governance permit `{}` is dry-run only and cannot authorize execution on `{}`",
+                    self.inner.decision_id(),
+                    target.display()
+                ),
+            });
+        }
         if self.inner.action_name() != expected_action {
             return Err(MaintError::GovernanceDenied {
                 code_num: GovernanceErrorCode::PermitActionMismatch.as_u16(),
@@ -307,17 +328,17 @@ impl GovernancePermit {
         Ok(())
     }
 
-    /// Consume this linear capability token by value with full kernel TOCTOU, dry-run,
-    /// policy-epoch, domain, target-URI scope, and expiry enforcement.
-    pub fn consume_for_execution(
+    /// Consume this linear capability token by value with explicit expected `policy_epoch` and
+    /// `domain_id` checks (eliminating self-fed epoch/domain tautologies).
+    pub fn consume_for_execution_bound(
         self,
         expected_action: &str,
         expected_args_sha256: Option<&str>,
         expected_target: Option<&Path>,
+        expected_policy_epoch: u64,
+        expected_domain_id: u32,
     ) -> Result<ConsumedPermitReceipt> {
         let expected_uri = expected_target.map(path_to_kernel_uri);
-        let policy_epoch = self.inner.policy_epoch();
-        let domain_id = self.inner.domain_id();
         let receipt = self
             .inner
             .consume_for_execution_checked(
@@ -326,8 +347,8 @@ impl GovernancePermit {
                 expected_uri.as_deref(),
                 &PalClockAdapter,
                 None,
-                policy_epoch,
-                domain_id,
+                expected_policy_epoch,
+                expected_domain_id,
             )
             .map_err(kernel_error_to_maint_error)?;
         Ok(ConsumedPermitReceipt {
@@ -336,6 +357,25 @@ impl GovernancePermit {
             action_name: receipt.action_name,
             consumed_utc: now_iso_utc(),
         })
+    }
+
+    /// Consume this linear capability token by value with full kernel TOCTOU, dry-run,
+    /// target-URI scope, and expiry enforcement.
+    pub fn consume_for_execution(
+        self,
+        expected_action: &str,
+        expected_args_sha256: Option<&str>,
+        expected_target: Option<&Path>,
+    ) -> Result<ConsumedPermitReceipt> {
+        let policy_epoch = self.inner.policy_epoch();
+        let domain_id = self.inner.domain_id();
+        self.consume_for_execution_bound(
+            expected_action,
+            expected_args_sha256,
+            expected_target,
+            policy_epoch,
+            domain_id,
+        )
     }
 
     /// Consume a `dry_run` plan-only permit without executing side effects.

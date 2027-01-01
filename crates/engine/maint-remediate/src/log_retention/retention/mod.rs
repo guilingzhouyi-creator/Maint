@@ -80,6 +80,7 @@ pub fn invoke_maint_log_retention(
         let rb_keep_secs = cfg.rollback_backup_keep_days * 86_400;
         let hot_gz_secs = 86_400i64;
         let mut loose_root_gzs: Vec<(PathBuf, String, u64, UtcTimestamp)> = Vec::new();
+        let mut pre_delete_candidates: Vec<(PathBuf, u64)> = Vec::new();
         for (dir_idx, dir_path) in [&log_dir, &rep_dir].into_iter().enumerate() {
             let is_root_log = dir_idx == 0;
             let Ok(rd) = std::fs::read_dir(dir_path) else {
@@ -107,12 +108,8 @@ pub fn invoke_maint_log_retention(
                             compressed += 1;
                             saved_bytes += sv;
                         }
-                    } else if ext == "gz"
-                        && age_secs > rb_keep_secs
-                        && std::fs::remove_file(&p).is_ok()
-                    {
-                        reclaimed += 1;
-                        saved_bytes += f_len;
+                    } else if ext == "gz" && age_secs > rb_keep_secs {
+                        pre_delete_candidates.push((p, f_len));
                     }
                     continue;
                 }
@@ -132,10 +129,7 @@ pub fn invoke_maint_log_retention(
                     continue;
                 }
                 if rec_plain_secs > 0 && age_secs > rec_plain_secs && ext == "txt" {
-                    if std::fs::remove_file(&p).is_ok() {
-                        reclaimed += 1;
-                        saved_bytes += f_len;
-                    }
+                    pre_delete_candidates.push((p, f_len));
                     continue;
                 }
                 let is_large_closed =
@@ -174,15 +168,12 @@ pub fn invoke_maint_log_retention(
                         .map(UtcTimestamp::from);
                     let dest_nonempty = dest_meta.as_ref().is_some_and(|m| m.len() > 0);
                     if dest_nonempty && dest_mt.is_none_or(|d| d >= mt_utc) {
-                        if std::fs::remove_file(&p).is_ok() {
-                            reclaimed += 1;
-                            saved_bytes += src_len;
-                        }
+                        pre_delete_candidates.push((p, src_len));
                     } else if src_len > 0 && std::fs::rename(&p, &dest).is_ok() {
                         reclaimed += 1;
                     }
                 } else if std::fs::rename(&p, &dest).is_err() && std::fs::copy(&p, &dest).is_ok() {
-                    let _ = std::fs::remove_file(&p);
+                    pre_delete_candidates.push((p, 0));
                 }
             }
         }
@@ -233,7 +224,8 @@ pub fn invoke_maint_log_retention(
                 }
             }
         }
-        let mut delete_plan: Vec<(PathBuf, u64)> = expired_candidates;
+        let mut delete_plan: Vec<(PathBuf, u64)> = pre_delete_candidates;
+        delete_plan.extend(expired_candidates);
         if cur_sum > max_cap_bytes {
             all_stored.sort_by_key(|a| (a.0, a.1));
             for (_, _, len, p) in all_stored {

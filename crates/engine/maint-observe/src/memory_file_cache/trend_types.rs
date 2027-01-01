@@ -1,20 +1,20 @@
 pub(crate) use maint_core::OptF32;
 use maint_core::UtcTimestamp;
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 use maint_core::config::Policy;
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 use serde_json::Value;
 
 /// 1-byte bitfield packing `TrendPt` classification flags and tri-state `copy_active`.
-// ALLOW_REASON: flag accessors used across memcache-report and telemetry-digest profiles.
-#[cfg_attr(not(feature = "memcache-report"), allow(dead_code))]
+// ALLOW_REASON: flag accessors used across memory-file-cache-report and telemetry-digest profiles.
+#[cfg_attr(not(feature = "memory-file-cache-report"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TrendFlags(u8);
 
-// ALLOW_REASON: flag accessors used across memcache-report and telemetry-digest profiles.
-#[cfg_attr(not(feature = "memcache-report"), allow(dead_code))]
+// ALLOW_REASON: flag accessors used across memory-file-cache-report and telemetry-digest profiles.
+#[cfg_attr(not(feature = "memory-file-cache-report"), allow(dead_code))]
 impl TrendFlags {
     const COLD_EMPTY: u8 = 1 << 0;
     const SB_SQUEEZED: u8 = 1 << 1;
@@ -100,7 +100,7 @@ impl TrendFlags {
 pub(crate) struct IsoHour13([u8; 13]);
 
 impl IsoHour13 {
-    #[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+    #[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
     #[inline]
     pub(crate) fn from_iso_z(s: &str) -> Self {
         let mut buf = *b"1970-01-01T00";
@@ -110,7 +110,7 @@ impl IsoHour13 {
         Self(buf)
     }
 
-    #[cfg(feature = "memcache-report")]
+    #[cfg(feature = "memory-file-cache-report")]
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap_or("1970-01-01T00")
@@ -118,18 +118,18 @@ impl IsoHour13 {
 }
 
 /// Compact interned string pool for recurring process/family driver names in `runtime-trend.jsonl`.
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
-// ALLOW_REASON: interner methods are exercised under memcache-report while telemetry-digest shares TrendPt.
-#[cfg_attr(not(feature = "memcache-report"), allow(dead_code))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
+// ALLOW_REASON: interner methods are exercised under memory-file-cache-report while telemetry-digest shares TrendPt.
+#[cfg_attr(not(feature = "memory-file-cache-report"), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct DriverNameInterner {
     names: Vec<Box<str>>,
     index: maint_core::FastHashMap<Box<str>, u16>,
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
-// ALLOW_REASON: interner methods are exercised under memcache-report while telemetry-digest shares TrendPt.
-#[cfg_attr(not(feature = "memcache-report"), allow(dead_code))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
+// ALLOW_REASON: interner methods are exercised under memory-file-cache-report while telemetry-digest shares TrendPt.
+#[cfg_attr(not(feature = "memory-file-cache-report"), allow(dead_code))]
 impl DriverNameInterner {
     pub(crate) fn intern(&mut self, name: &str) -> u16 {
         if let Some(&id) = self.index.get(name) {
@@ -151,8 +151,8 @@ impl DriverNameInterner {
     }
 }
 
-// ALLOW_REASON: shared runtime-trend fields populated by trend_io even when memcache-report formatting is disabled.
-#[cfg_attr(not(feature = "memcache-report"), allow(dead_code))]
+// ALLOW_REASON: shared runtime-trend fields populated by trend_io even when memory-file-cache-report formatting is disabled.
+#[cfg_attr(not(feature = "memory-file-cache-report"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct TrendPt {
@@ -180,14 +180,14 @@ pub struct TrendPt {
     pub(crate) flags: TrendFlags,
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 const HOUR_LABELS: [&str; 24] = [
     "00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00",
     "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00",
     "20:00", "21:00", "22:00", "23:00",
 ];
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 impl TrendPt {
     #[inline]
     pub(crate) fn day_slice(&self) -> &str {
@@ -218,8 +218,8 @@ impl TrendPt {
     }
 }
 
-// ALLOW_REASON: shared threshold knobs parsed from Policy for trend classification even when memcache-report is disabled.
-#[cfg_attr(not(feature = "memcache-report"), allow(dead_code))]
+// ALLOW_REASON: shared threshold knobs parsed from Policy for trend classification even when memory-file-cache-report is disabled.
+#[cfg_attr(not(feature = "memory-file-cache-report"), allow(dead_code))]
 pub(crate) struct McThresholds {
     pub(crate) copy_warn_pct: f64,
     pub(crate) copy_min_ops: f64,
@@ -234,7 +234,7 @@ pub(crate) struct McThresholds {
     pub(crate) creep_slope_lim: f64,
 }
 
-#[cfg(any(feature = "telemetry-digest", feature = "memcache-report"))]
+#[cfg(any(feature = "telemetry-digest", feature = "memory-file-cache-report"))]
 impl McThresholds {
     pub(crate) fn from_policy(pol: &Policy) -> Self {
         let m = &pol.runtime_monitoring;
@@ -256,7 +256,7 @@ impl McThresholds {
     }
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct McSpikeMemRaw {
@@ -273,7 +273,7 @@ pub(crate) struct McSpikeMemRaw {
     pub regime: Option<String>,
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct McSpikeRawRow {
@@ -283,7 +283,7 @@ pub(crate) struct McSpikeRawRow {
     pub mem: Option<McSpikeMemRaw>,
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct McBootFamilyRaw {
@@ -291,7 +291,7 @@ pub(crate) struct McBootFamilyRaw {
     pub priv_mb: Option<f64>,
 }
 
-#[cfg(feature = "memcache-report")]
+#[cfg(feature = "memory-file-cache-report")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct McBootRawRow {

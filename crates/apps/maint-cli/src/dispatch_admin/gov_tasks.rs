@@ -22,7 +22,7 @@ pub(super) fn dispatch_gov_cmd(
     let effective_dry_run = global_dry_run || !global_approve;
     let is_readonly = matches!(
         action,
-        GovCmd::Presets | GovCmd::Inspect | GovCmd::PlanApply { .. }
+        GovCmd::Presets | GovCmd::Inspect | GovCmd::ExportCedar | GovCmd::PlanApply { .. }
     );
     let mut exec_ctx = maint_core::ExecutionContext::enter(
         None,
@@ -43,6 +43,7 @@ pub(super) fn dispatch_gov_cmd(
     let response_value = match action {
         GovCmd::Presets => HostOpsRuntime.gov_presets(&mut exec_ctx)?,
         GovCmd::Inspect => HostOpsRuntime.gov_inspect(&mut exec_ctx, main_dir, out_dir)?,
+        GovCmd::ExportCedar => HostOpsRuntime.gov_export_cedar(&mut exec_ctx, main_dir, out_dir)?,
         GovCmd::PlanApply {
             preset,
             profile_file,
@@ -85,11 +86,30 @@ pub(super) fn dispatch_gov_cmd(
             snapshot_generation,
         } => HostOpsRuntime.gov_rollback(&mut exec_ctx, main_dir, out_dir, snapshot_generation)?,
         GovCmd::RepairLedger => {
-            let rep = maint_ops::services::repair_governance_ledger(
+            let mut repair_ctx = maint_core::ExecutionContext::enter(
+                None,
+                None,
+                None,
+                maint_core::ExposurePolicy {
+                    tier: if effective_dry_run {
+                        AccessTier::ReadOnly
+                    } else {
+                        AccessTier::ElevatedSystem
+                    },
+                    dry_run: effective_dry_run,
+                    approve: global_approve,
+                    ..Default::default()
+                },
+                None,
+            );
+            let rep = maint_ops::services::repair_governance_ledger_with_ctx(
+                &repair_ctx,
+                main_dir,
                 out_dir,
-                exec_ctx.exposure.dry_run,
-                exec_ctx.exposure.approve,
+                repair_ctx.exposure.dry_run,
+                repair_ctx.exposure.approve,
             )?;
+            let _ = &mut repair_ctx;
             maint_core::to_json_value(rep)?
         }
     };

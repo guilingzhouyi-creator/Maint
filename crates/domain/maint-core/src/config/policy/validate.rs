@@ -17,6 +17,16 @@ pub fn validate_non_neg(name: &str, v: f64) -> Result<()> {
 pub(super) fn validate_policy_body(policy: &Policy) -> Result<()> {
     let t = &policy.thresholds;
     policy.autogc.validate()?;
+    policy.clean_behavior.validate(policy)?;
+    if let Some(gc) = &policy.resource_gc {
+        gc.validate()?;
+    }
+    if let Some(git) = &policy.git_probe {
+        git.validate(policy.code_roots.len())?;
+    }
+    if let Some(probe) = &policy.project_cache_probe {
+        probe.validate()?;
+    }
     policy.hardware_guard.validate()?;
     policy.session_governance.validate()?;
     policy.mcp.validate()?;

@@ -13,15 +13,6 @@ use maint_core::error::Result;
 use maint_core::math::round_n;
 use std::path::Path;
 
-/// Compute pure read-only context analytics report (zero disk writes).
-pub fn build_context_analytics(
-    home: &Path,
-    out_dir: &Path,
-    policy: &Policy,
-) -> Result<ContextTelemetryReport> {
-    build_context_analytics_for_main_dir(home, out_dir, None, policy)
-}
-
 /// Compute pure read-only context analytics using explicit `main_dir` for catalog overlays.
 pub fn build_context_analytics_for_main_dir(
     home: &Path,

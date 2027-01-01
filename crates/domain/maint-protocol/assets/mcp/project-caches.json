@@ -1,0 +1,13 @@
+{
+  "properties": {
+    "includeCaches": {"type":"boolean","description":"Attach cache totals to worktrees"},
+    "chunkSize": {"type":"integer","minimum":1,"maximum":64,"description":"Rows per stream block"},
+    "rootIndex": {"type":"integer","minimum":0,"default":0,"description":"Configured code root index"},
+    "rootIndices": {"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"integer","minimum":0},"description":"Ordered code root indices"},
+    "cacheMode": {"enum":["fresh","reuse","stateless","rules"],"description":"Snapshots, revalidated pages without retention, or rule discovery"},
+    "ruleIds": {"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"},"description":"Select configured project cache rules"},
+    "columnar": {"type":"boolean","description":"Encode compact columnar rows"},
+    "afterSnapshot": {"type":"string","pattern":"^[a-f0-9]{32}$","description":"Delta base snapshot ID"},
+    "pageCursor": {"type":"string","pattern":"^[a-f0-9]{32}\\.[1-9][0-9]{0,3}(\\.[a-f0-9]{32})?$","description":"Opaque page continuation cursor"}
+  }
+}

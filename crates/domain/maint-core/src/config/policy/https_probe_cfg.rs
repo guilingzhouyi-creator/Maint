@@ -4,10 +4,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
+/// Transport mode for periodic HTTPS connectivity probes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpsProbeMode {
+    #[default]
+    HttpProxy,
+    Socks5,
+    Direct,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpsProbeCfg {
     pub enabled: bool,
+    pub mode: HttpsProbeMode,
     pub proxy: String,
     pub targets: Vec<HttpsProbeTarget>,
     pub interval_secs: u64,
@@ -27,6 +38,7 @@ impl Default for HttpsProbeCfg {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: HttpsProbeMode::HttpProxy,
             proxy: String::new(),
             targets: Vec::new(),
             interval_secs: 60,
@@ -53,7 +65,8 @@ impl HttpsProbeCfg {
         if self.slow_threshold_ms == Some(0) {
             return Err(invalid("slow_threshold_ms must be positive when set"));
         }
-        if self.enabled || !self.proxy.is_empty() {
+        let needs_proxy = !matches!(self.mode, HttpsProbeMode::Direct);
+        if (needs_proxy && self.enabled) || !self.proxy.is_empty() {
             let valid_proxy = self
                 .proxy
                 .parse::<SocketAddr>()

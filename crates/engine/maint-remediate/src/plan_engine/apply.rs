@@ -3,7 +3,6 @@ use maint_core::config::catalog::FILE_ROLLBACK_JSON;
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::write_atomic_utf8;
 use maint_sessions::archive::{SealColdSessionOpts, seal_cold_session};
-use maint_win32::move_to_quarantine_resilient;
 use maint_win32::refs_clone::{RefsCloneOutcome, clone_file_extents_refs};
 use maint_win32::wof::{
     DEFAULT_LZX_MIN_BYTES, WofAlgorithm, WofCompressOpts, compress_file_wof, compress_tree_wof,
@@ -42,6 +41,22 @@ pub struct RollbackItem {
     pub archive_id: String,
     #[serde(rename = "stateUndo", default, skip_serializing_if = "Option::is_none")]
     pub state_undo: Option<maint_core::StateUndoEntry>,
+    #[serde(
+        rename = "placementMode",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub placement_mode: Option<String>,
+    #[serde(
+        rename = "quarantineRoot",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quarantine_root: Option<String>,
+    #[serde(rename = "volumeId", default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(rename = "sha256", default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +91,10 @@ struct PlanStepOutcome<'a> {
     target: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quarantined_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quarantine_root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     moved_files: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,6 +159,10 @@ pub fn apply_plan_file(
             .iter()
             .map(|s| PathBuf::from(&s.target_path))
             .collect();
+        let has_delete_or_seal = !step_targets.is_empty()
+            && plan.steps.iter().any(|s| {
+                s.kind == PLAN_KIND_QUARANTINE_CLEAN || s.kind == PLAN_KIND_SEAL_COLD_ARCHIVE
+            });
         let _receipt = crate::authorize_remediate_and_consume(
             None,
             &policy,
@@ -152,11 +175,12 @@ pub fn apply_plan_file(
                 approve: true,
                 target_paths: &step_targets,
                 requires_safelist: true,
-                requires_delete_tree_guard: false,
+                requires_delete_tree_guard: has_delete_or_seal,
             },
         )?;
     }
     let q_dir = quarantine_root(out_dir, &plan.plan_id);
+    let receipt_path = q_dir.join(FILE_ROLLBACK_JSON);
     let mut rollback_items = Vec::new();
     let mut step_results: Vec<PlanStepOutcome<'_>> = Vec::new();
 
@@ -186,32 +210,41 @@ pub fn apply_plan_file(
             }
             match step.kind.as_str() {
                 PLAN_KIND_QUARANTINE_CLEAN => {
-                    let dst = q_dir.join("items").join(&step.step_id);
-                    let transfer = move_to_quarantine_resilient(target, &dst)?;
-                    if transfer.moved_files > 0 || dst.exists() {
-                        rollback_items.push(RollbackItem {
-                            step_id: step.step_id.clone(),
-                            item_kind: "quarantine".to_owned(),
-                            original_path: step.target_path.clone(),
-                            quarantined_path: dst.display().to_string(),
-                            archive_id: String::new(),
-                            state_undo: None,
-                        });
-                    }
-                    if transfer.is_clean() {
+                    let est_bytes = (step.estimated_mb.max(0.0) * 1_048_576.0).round() as u64;
+                    let req = super::placement::PlacementRequest {
+                        main_dir: Path::new(&plan.maint_home),
+                        out_dir,
+                        plan_id: &plan.plan_id,
+                        target_path: target,
+                        estimated_bytes: est_bytes,
+                        allow_same_volume: true,
+                    };
+                    let out = super::placement_exec::execute_quarantine_step_adaptive(
+                        &req,
+                        &policy,
+                        &step.step_id,
+                        &receipt_path,
+                        &mut rollback_items,
+                    )?;
+                    let pm = Some(out.decision.mode.as_str().to_owned());
+                    let qr = Some(out.decision.plan_dir.display().to_string());
+                    if out.report.is_clean() {
                         step_results.push(PlanStepOutcome {
                             target: Some(&step.target_path),
-                            quarantined_path: Some(dst.display().to_string()),
+                            quarantined_path: Some(out.dst_path.display().to_string()),
+                            placement_mode: pm,
+                            quarantine_root: qr,
                             ..PlanStepOutcome::status(&step.step_id, "QUARANTINED")
                         });
                     } else {
-                        let status = if transfer.moved_files > 0 {
+                        let status = if out.report.moved_files > 0 {
                             "PARTIAL_QUARANTINED"
                         } else {
                             "SKIPPED_LOCKED"
                         };
-                        let locked_count = transfer.skipped_locked.len();
-                        let locked_samples: Vec<LockedSample> = transfer
+                        let locked_count = out.report.skipped_locked.len();
+                        let locked_samples: Vec<LockedSample> = out
+                            .report
                             .skipped_locked
                             .iter()
                             .take(5)
@@ -223,10 +256,15 @@ pub fn apply_plan_file(
                             .collect();
                         step_results.push(PlanStepOutcome {
                             target: Some(&step.target_path),
-                            moved_files: Some(transfer.moved_files),
+                            moved_files: Some(out.report.moved_files),
                             locked_count: Some(locked_count),
                             locked_samples: Some(locked_samples),
-                            quarantined_path: dst.exists().then(|| dst.display().to_string()),
+                            quarantined_path: out
+                                .dst_path
+                                .exists()
+                                .then(|| out.dst_path.display().to_string()),
+                            placement_mode: pm,
+                            quarantine_root: qr,
                             ..PlanStepOutcome::status(&step.step_id, status)
                         });
                     }
@@ -307,6 +345,10 @@ pub fn apply_plan_file(
                         quarantined_path: String::new(),
                         archive_id: receipt.archive_id.clone(),
                         state_undo: None,
+                        placement_mode: None,
+                        quarantine_root: None,
+                        volume_id: None,
+                        sha256: None,
                     });
                     step_results.push(PlanStepOutcome {
                         archive_id: Some(receipt.archive_id),
@@ -375,7 +417,6 @@ pub fn apply_plan_file(
         Ok(())
     })();
 
-    let receipt_path = q_dir.join(FILE_ROLLBACK_JSON);
     if !effective_dry_run && !rollback_items.is_empty() {
         let receipt = RollbackReceipt {
             schema_version: PLAN_SCHEMA_VERSION,

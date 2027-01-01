@@ -830,29 +830,6 @@ pub fn compose_release_body_with_diff(
     compose_release_body_with_diff_localized(changelog_text, commits, changes, allow_empty, false)
 }
 
-/// Compose release notes by fusing curated `## [Unreleased]` content with deduplicated commit sections.
-pub fn compose_release_body(
-    changelog_text: &str,
-    commits: &[ParsedCommit],
-    allow_empty: bool,
-) -> Result<String> {
-    compose_release_body_with_diff_localized(changelog_text, commits, None, allow_empty, false)
-}
-
-/// Sync new unreleased commits idempotently into `## [Unreleased]` of `CHANGELOG.md` without duplicate headings.
-pub fn sync_unreleased_section(changelog_path: &Path, commits: &[ParsedCommit]) -> Result<bool> {
-    sync_unreleased_section_with_diff_localized(changelog_path, commits, None, false)
-}
-
-/// Sync new unreleased commits (plus diff scope when sparse) idempotently into `## [Unreleased]` without duplicate headings.
-pub fn sync_unreleased_section_with_diff(
-    changelog_path: &Path,
-    commits: &[ParsedCommit],
-    changes: Option<&crate::release_report::ReleaseChangeSummary>,
-) -> Result<bool> {
-    sync_unreleased_section_with_diff_localized(changelog_path, commits, changes, false)
-}
-
 /// Sync new unreleased commits (localized EN or ZH-CN) idempotently into `## [Unreleased]` without duplicate headings.
 pub fn sync_unreleased_section_with_diff_localized(
     changelog_path: &Path,

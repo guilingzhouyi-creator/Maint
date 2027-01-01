@@ -54,10 +54,15 @@ pub fn authorize_ops_mutation_with_policy_req(
             )
         })
         .collect();
+    let principal_kind = if req.ctx.is_some() {
+        maint_governance::PrincipalKind::AiAgentMcp
+    } else {
+        maint_governance::PrincipalKind::HumanCli
+    };
     let ocap_meta = maint_governance::OcapAuthorizationMeta {
         principal: maint_governance::PrincipalContext {
             principal_id: maint_core::strings::PRINCIPAL_MAINT_OPS.to_owned(),
-            kind: maint_governance::PrincipalKind::AiAgentMcp,
+            kind: principal_kind,
             ..Default::default()
         },
         target_uris: &target_uris,
@@ -69,15 +74,19 @@ pub fn authorize_ops_mutation_with_policy_req(
         required_tier: req.required_tier,
         dry_run: false,
         approve: req.approve,
-        target_paths: if req.requires_safelist {
-            req.target_paths
-        } else {
-            &[]
-        },
+        target_paths: req.target_paths,
         requires_safelist: req.requires_safelist,
         requires_delete_tree_guard: false,
     };
-    let ledger_path = out_dir.map(maint_governance::governance_decisions_path);
+    let fallback_out = if out_dir.is_none() {
+        let resolved = policy.resolved_output_dir();
+        (!resolved.as_os_str().is_empty()).then_some(resolved)
+    } else {
+        None
+    };
+    let ledger_path = out_dir
+        .or(fallback_out.as_deref())
+        .map(maint_governance::governance_decisions_path);
     let permit = if let Some(exec_ctx) = req.ctx {
         GovernanceKernel::authorize_with_runtime(
             exec_ctx,

@@ -16,6 +16,8 @@ struct PlanArgs {
     target: Option<String>,
     categories: Option<Vec<String>>,
     reclaim_categories: Option<Vec<String>>,
+    only_zones: Option<Vec<String>>,
+    all_zones: Option<bool>,
     include_cold_seal: Option<bool>,
     dedup_root: Option<String>,
     dedup_min_kb: Option<u64>,
@@ -29,6 +31,8 @@ impl FromJsonArgs for PlanArgs {
             target: a.opt_str("target")?,
             categories: a.opt_str_vec("categories")?,
             reclaim_categories: a.opt_str_vec("reclaimCategories")?,
+            only_zones: a.opt_str_vec("onlyZones")?,
+            all_zones: a.opt_bool("allZones")?,
             include_cold_seal: a.opt_bool("includeColdSeal")?,
             dedup_root: a.opt_str("dedupRoot")?,
             dedup_min_kb: a.opt_u64("dedupMinKb")?,
@@ -82,6 +86,8 @@ pub(super) fn dispatch_remediate(
             };
             let cats = a.categories.unwrap_or_default();
             let reclaim_cats = a.reclaim_categories.unwrap_or_default();
+            let only_zones = a.only_zones.unwrap_or_default();
+            let all_zones = a.all_zones.unwrap_or(false);
             let dedup_root_buf = a
                 .dedup_root
                 .as_deref()
@@ -108,6 +114,8 @@ pub(super) fn dispatch_remediate(
                         max_temp_days: default_temp_days,
                         include_cold_seal: a.include_cold_seal,
                         reclaim_categories: &reclaim_cats,
+                        only_zones: &only_zones,
+                        all_zones,
                         dedup_root: dedup_root_buf.as_deref(),
                         dedup_min_kb: a.dedup_min_kb,
                         dedup_mode: a.mode.as_deref(),
@@ -142,6 +150,8 @@ pub(super) fn dispatch_remediate(
                     tgt,
                     cats,
                     reclaim_cats,
+                    only_zones,
+                    all_zones,
                     dedup_root_buf,
                     summary_only,
                     max_steps,

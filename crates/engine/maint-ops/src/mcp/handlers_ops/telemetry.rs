@@ -41,7 +41,7 @@ pub(in crate::mcp) fn handle_maint_reports(
     let compact = parsed.compact.unwrap_or(true);
     if matches!(
         kind,
-        "logs" | "memory_file_cache" | "storage_reclaim" | "sessions"
+        "logs" | "memory_file_cache" | "storage_reclaim" | "sessions" | "network"
     ) {
         let req = maint_observe::facade::TelemetryQueryReq {
             kind,

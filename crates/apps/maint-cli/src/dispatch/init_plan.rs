@@ -249,6 +249,8 @@ pub(super) fn cmd_plan(
             max_temp_days: resolved_temp_days,
             include_cold_seal: include_cold_seal.then_some(true),
             reclaim_categories: &reclaim_categories,
+            only_zones: &[],
+            all_zones: false,
             dedup_root: dedup_root.as_deref(),
             dedup_min_kb: dedup_min_kib,
             dedup_mode: dedup_mode.as_deref(),
@@ -394,18 +396,20 @@ pub(super) fn cmd_rollback_plan(
     out_dir: &Path,
     out_fmt: Option<CliOutputFormat>,
     g_dry: bool,
+    g_approve: bool,
 ) -> anyhow::Result<i32> {
     #[cfg(windows)]
     {
-        let val = maint_ops::services::remediate_api::plan_engine::rollback_plan_file(
-            &plan, out_dir, g_dry,
-        )?;
+        let val =
+            maint_ops::services::remediate_api::plan_engine::rollback_plan_file_with_approval(
+                &plan, out_dir, g_dry, g_approve,
+            )?;
         print_value(&val, out_fmt)?;
         Ok(0)
     }
     #[cfg(not(windows))]
     {
-        let _ = (plan, out_dir, out_fmt, g_dry);
+        let _ = (plan, out_dir, out_fmt, g_dry, g_approve);
         Err(maint_core::MaintError::InvalidConfig(
             "rollback requires full-scanners platform adapter".to_owned(),
         )

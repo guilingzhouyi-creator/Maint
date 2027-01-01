@@ -85,6 +85,10 @@ pub(super) const CMD_VERIFY_PROD: CmdSpec = CmdSpec {
             "expect-network-proxy",
             "Fail if managed network proxy bindings are inactive",
         ),
+        ArgSpec::flag(
+            "verify-signatures",
+            "Require valid offline Authenticode/catalog signatures on deployed binaries",
+        ),
     ],
     subcommands: &[],
 };

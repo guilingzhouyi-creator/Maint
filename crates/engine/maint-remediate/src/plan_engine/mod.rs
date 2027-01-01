@@ -2,6 +2,9 @@
 
 mod apply;
 mod builder;
+pub mod placement;
+pub mod placement_exec;
+pub mod placement_roots;
 mod quarantine;
 mod rollback;
 mod sessions;
@@ -21,10 +24,22 @@ pub use builder::{
     PlanStep, PlanTarget, build_plan_from_scan, build_plan_from_scan_opts,
     compute_plan_fingerprint_sha256, load_and_validate_plan, quarantine_root,
 };
-pub use quarantine::{
-    QuarantinePurgeItem, QuarantinePurgeReport, measure_quarantine_usage,
-    purge_expired_plan_quarantines, purge_expired_plan_quarantines_for_home,
-    purge_expired_plan_quarantines_with_policy, purge_quarantine_dir_with_permit,
+pub use placement::{
+    HostVolumeProbe, PlacementDecision, PlacementDiagnostic, PlacementMode, PlacementRequest,
+    VolumeProbePort, select_quarantine_placement,
 };
-pub use rollback::rollback_plan_file;
+pub use placement_exec::{QuarantineTransferOutcome, execute_quarantine_step_adaptive};
+pub use placement_roots::{
+    QuarantineRootEntry, QuarantineRootsIndex, collect_external_plan_roots, home_owner_hash,
+    is_authorized_plan_quarantine_root, load_roots_index, measure_plan_total_quarantine_bytes,
+    register_quarantine_root, remove_plan_with_external_roots, roots_index_path,
+    verify_owner_marker_matches,
+};
+pub use quarantine::{
+    QuarantinePurgeItem, QuarantinePurgeReport, QuarantineRemovalOutcome,
+    measure_quarantine_dir_bytes, measure_quarantine_usage, purge_expired_plan_quarantines,
+    purge_expired_plan_quarantines_for_home, purge_expired_plan_quarantines_with_policy,
+    purge_quarantine_dir_with_permit, remove_quarantine_dir_with_report,
+};
+pub use rollback::{rollback_plan_file, rollback_plan_file_with_approval};
 pub use sessions::{SessionLifecyclePlanOpts, run_session_lifecycle_op};

@@ -168,12 +168,14 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         Cmd::VerifyProd {
             expect_daemons,
             expect_network_proxy,
+            verify_signatures,
         } => {
             let rep = run_verify_prod(&VerifyProdOpts {
                 main_dir: main_dir.to_owned(),
                 out_dir_override,
                 expect_daemons,
                 expect_network_proxy,
+                verify_signatures,
             })?;
             if g_fmt.is_some() || g_agent {
                 print_value(&rep, out_fmt)?;

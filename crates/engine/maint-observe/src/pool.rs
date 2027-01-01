@@ -19,7 +19,7 @@ fn bounded_pools() -> &'static PoolCacheMap {
     POOLS.get_or_init(|| Mutex::new(Default::default()))
 }
 
-fn acquire_bounded_pool(
+pub(crate) fn acquire_bounded_pool(
     threads: usize,
     bg_priority: bool,
 ) -> (bool, Option<Arc<rayon::ThreadPool>>) {

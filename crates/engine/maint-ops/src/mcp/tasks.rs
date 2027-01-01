@@ -165,7 +165,10 @@ pub(super) fn spawn_mcp_tool_task(
         .unwrap_or(DEFAULT_TASK_TTL_MS)
         .clamp(5_000, MAX_TASK_TTL_MS);
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let streaming = tool_name == "maint_observe" && args["action"] == "workflow";
+    let streaming = tool_name == "maint_observe"
+        && (args["action"] == "workflow"
+            || (args["action"] == "inspect"
+                && (args["target"] == "project_caches" || args["target"] == "git_repositories")));
     let record = TaskRecord {
         owner: (main_dir.into(), out_dir.into(), ctx),
         journal: streaming.then(events::Journal::default),

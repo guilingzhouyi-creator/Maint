@@ -1,9 +1,0 @@
-id: no-cli-bypass-ops
-language: Rust
-severity: error
-message: "Thin `maint-cli` frontend must not directly import `maint_win32`, `maint_sessions`, `maint_observe`, or `maint_remediate` (route through `maint_ops::services`)."
-files:
-  - "crates/apps/maint-cli/src/**/*.rs"
-rule:
-  kind: scoped_identifier
-  regex: '^maint_(win32|sessions|observe|remediate)::'

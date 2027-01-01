@@ -148,7 +148,6 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
             min_delta: base.tolerance.binary_min_delta_bytes,
             p95: None,
             mad: None,
-            ref_mad: None,
             iqr: None,
             cv_pct: None,
             samples: None,
@@ -285,7 +284,6 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
             let warn_val = spec.get("warnUs").and_then(Value::as_f64);
-            let ref_mad = spec.get("refMadUs").and_then(Value::as_f64);
             let max_val = spec
                 .get("maxUs")
                 .and_then(Value::as_f64)
@@ -303,7 +301,6 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 min_delta: base.tolerance.micro_min_delta_us,
                 p95: cur_p95,
                 mad: sample.mad,
-                ref_mad,
                 iqr: sample.iqr,
                 cv_pct: sample.cv_pct,
                 samples: sample.samples,
@@ -796,7 +793,6 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
             let warn_val = spec.get("warnMs").and_then(Value::as_f64);
-            let ref_mad = spec.get("refMadMs").and_then(Value::as_f64);
             let max_val = spec
                 .get("maxMs")
                 .and_then(Value::as_f64)
@@ -814,7 +810,6 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                 min_delta: base.tolerance.cli_min_delta_ms,
                 p95: Some(summary.p95),
                 mad: Some(summary.mad),
-                ref_mad,
                 iqr: Some(summary.iqr),
                 cv_pct: Some(summary.robust_cv_pct),
                 samples: Some(summary.samples),
@@ -988,7 +983,6 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
                 let warn_val = spec.get("warnMs").and_then(Value::as_f64);
-                let ref_mad = spec.get("refMadMs").and_then(Value::as_f64);
                 let max_val = spec
                     .get("maxMs")
                     .and_then(Value::as_f64)
@@ -1006,7 +1000,6 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     min_delta: base.tolerance.cli_min_delta_ms,
                     p95: Some(summary.p95),
                     mad: Some(summary.mad),
-                    ref_mad,
                     iqr: Some(summary.iqr),
                     cv_pct: Some(summary.robust_cv_pct),
                     samples: Some(summary.samples),
@@ -1047,7 +1040,7 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
     };
     let rep = BenchGateReport {
         ok: acc.fail_count == 0 || opts.record,
-        schema: 2,
+        schema: 4,
         generated_utc: maint_core::now_iso_utc(),
         mode: mode_str.to_owned(),
         runner_class,

@@ -1,6 +1,7 @@
 mod collectors;
 mod collectors_extra;
 mod collectors_wof;
+mod options;
 mod preflight;
 mod report;
 mod report_emit;
@@ -15,14 +16,13 @@ use maint_core::error::{MaintError, Result};
 use maint_core::logging::new_op_id;
 use maint_core::sync::{named_mutex_key, read_json_no_bom, write_atomic_utf8};
 use maint_core::{StreamFrameKind, StreamSink, emit_typed_frame};
-use maint_observe::scan_zones::ScanZone;
 use maint_win32::sync::NamedMutex;
 use report_types::{AutoGcActiveLock, AutoGcMetaFrame, AutoGcProgressFrame, AutoGcSummaryFrame};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use collectors::collect_all_candidates;
@@ -35,72 +35,8 @@ use report::{
     dev_vol_free_from_list, dev_vol_size_from_list, finalize_and_emit_report,
 };
 
-#[derive(Debug, Clone)]
-pub struct AutoGcOpts<'a> {
-    pub main_dir: &'a Path,
-    pub out_dir_override: Option<&'a Path>,
-    pub approve: bool,
-    pub auto_safe_tier1: bool,
-    pub dry_run: bool,
-    pub include_dormant_scan: bool,
-    pub include_git: bool,
-    pub force_cargo_sweep: bool,
-    pub auto_compact_cold: bool,
-    pub skip_context_audit: bool,
-    pub ids: Vec<String>,
-    pub categories: Vec<String>,
-    pub compact_only: bool,
-    pub include_soft_locked: bool,
-    pub interleaved: bool,
-    pub all_zones: bool,
-    pub ignore_boot_quiet: bool,
-    pub ignore_hw_guard: bool,
-    pub include_wsl: bool,
-    pub only_zones: Vec<ScanZone>,
-    pub only_zone_ids: Vec<String>,
-    pub watermark_mode_override: Option<&'a str>,
-    pub yellow_gb_override: Option<f64>,
-    pub red_gb_override: Option<f64>,
-    pub yellow_pct_override: Option<f64>,
-    pub red_pct_override: Option<f64>,
-}
-
-impl<'a> AutoGcOpts<'a> {
-    /// Default safe options anchored to `main_dir` (DRY_RUN must still be opted in explicitly).
-    #[must_use]
-    pub fn new(main_dir: &'a Path) -> Self {
-        Self {
-            main_dir,
-            out_dir_override: None,
-            approve: false,
-            auto_safe_tier1: false,
-            dry_run: false,
-            include_dormant_scan: false,
-            include_git: false,
-            force_cargo_sweep: false,
-            auto_compact_cold: false,
-            skip_context_audit: true,
-            ids: Vec::new(),
-            categories: Vec::new(),
-            compact_only: false,
-            include_soft_locked: false,
-            interleaved: false,
-            all_zones: false,
-            ignore_boot_quiet: false,
-            ignore_hw_guard: false,
-            include_wsl: false,
-            only_zones: Vec::new(),
-            only_zone_ids: Vec::new(),
-            watermark_mode_override: None,
-            yellow_gb_override: None,
-            red_gb_override: None,
-            yellow_pct_override: None,
-            red_pct_override: None,
-        }
-    }
-}
-
 pub use maint_observe::autogc_scan::AutoGcCandidate;
+pub use options::AutoGcOpts;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutoGcExecutedEntry {
@@ -108,6 +44,28 @@ pub struct AutoGcExecutedEntry {
     pub status: String,
     #[serde(rename = "reclaimedMb")]
     pub reclaimed_mb: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(rename = "bytesBefore", skip_serializing_if = "Option::is_none")]
+    pub bytes_before: Option<u64>,
+    #[serde(rename = "bytesAfter", skip_serializing_if = "Option::is_none")]
+    pub bytes_after: Option<u64>,
+    #[serde(rename = "skippedCount", skip_serializing_if = "Option::is_none")]
+    pub skipped_count: Option<u32>,
+}
+
+impl AutoGcExecutedEntry {
+    pub(crate) fn simple(id: String, status: &str, reclaimed_mb: f64) -> Self {
+        Self {
+            id,
+            status: status.to_owned(),
+            reclaimed_mb,
+            reason: None,
+            bytes_before: None,
+            bytes_after: None,
+            skipped_count: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -141,8 +99,45 @@ pub struct AutoGcReport {
     pub reconcile: Option<Value>,
     #[serde(rename = "deferredReason", skip_serializing_if = "Option::is_none")]
     pub deferred_reason: Option<String>,
+    #[serde(rename = "wouldQueueDeferred", skip_serializing_if = "Vec::is_empty")]
+    pub would_queue_deferred: Vec<String>,
     pub candidates: Vec<AutoGcCandidate>,
     pub executed: Vec<AutoGcExecutedEntry>,
+}
+
+impl AutoGcReport {
+    pub(super) fn deferred(
+        mode: String,
+        duration_sec: f64,
+        watermark: String,
+        drives: Value,
+        summary: Value,
+        timings_ms: Value,
+        reason: String,
+    ) -> Self {
+        Self {
+            schema_version: "2.2".to_owned(),
+            generated_at: maint_core::now_iso_utc(),
+            mode,
+            duration_sec,
+            watermark,
+            active_processes: Value::Object(serde_json::Map::new()),
+            drives,
+            dev_drive_breakdown_gb: BTreeMap::new(),
+            total_reclaimable_gb: 0.0,
+            pre_scan_summary: Value::Object(serde_json::Map::new()),
+            triage: Value::Object(serde_json::Map::new()),
+            summary,
+            context_audit: None,
+            sidecar_paths: String::new(),
+            timings_ms,
+            reconcile: None,
+            deferred_reason: Some(reason),
+            would_queue_deferred: Vec::new(),
+            candidates: Vec::new(),
+            executed: Vec::new(),
+        }
+    }
 }
 
 struct ActiveLockFileGuard(PathBuf);
@@ -395,14 +390,16 @@ pub fn run_auto_gc_with_sink(
     );
 
     let mut acc = PostExecMutationAcc::from(exec_out);
-    append_wsl_and_custom_executions(
-        opts,
-        &policy,
-        &out_dir,
-        &mut collected.candidates,
-        &mut collected.next_id,
-        &mut acc,
-    );
+    if !opts.cache_zone_only() {
+        append_wsl_and_custom_executions(
+            opts,
+            &policy,
+            &out_dir,
+            &mut collected.candidates,
+            &mut collected.next_id,
+            &mut acc,
+        );
+    }
 
     let rep = finalize_and_emit_report(AutoGcReportInput {
         ctx: &ctx,

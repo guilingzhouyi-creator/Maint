@@ -1,3 +1,9 @@
+use super::config_integrations::catalog_overrides_view_json;
+pub use super::config_integrations::{
+    FILE_GOVERNANCE_PROFILE_JSON, FILE_GOVERNANCE_PROFILE_LOCAL_JSON, FILE_INTEGRATIONS_JSON,
+    FILE_INTEGRATIONS_LOCAL_JSON, IntegrationExternalSourceCfg, IntegrationMcpServerCfg,
+    IntegrationMemoryBridgeCfg, IntegrationOtlpCfg, IntegrationWebhookCfg, IntegrationsCfg,
+};
 use maint_core::config::{CatalogOverridesDoc, LoggingPolicy, NetworkConfig, merge_json_overlay};
 use maint_core::config_plane::{
     ConfigDomainId, build_domain_inventory, domain_spec, global_config_plane_pool,
@@ -5,11 +11,12 @@ use maint_core::config_plane::{
 use maint_core::pool::read_json_pointer_value;
 use maint_core::sync::read_json_no_bom;
 use maint_core::{HomePaths, MaintError, OutPaths, Policy, Result};
+use maint_governance_core::{GovernancePresetId, SecurityGovernanceProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Consolidated 5-target configuration plane identifiers.
+/// Consolidated 8-target host configuration plane identifiers (SSOT shared by Observe, Open Bus, and Ops).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigTargetKind {
     Policy,
@@ -17,46 +24,64 @@ pub enum ConfigTargetKind {
     LoggingPolicy,
     CatalogOverrides,
     ThirdPartyExtensions,
+    GovernanceProfile,
+    DocsContract,
+    Integrations,
 }
 
 impl ConfigTargetKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Policy,
         Self::Network,
         Self::LoggingPolicy,
         Self::CatalogOverrides,
         Self::ThirdPartyExtensions,
+        Self::GovernanceProfile,
+        Self::DocsContract,
+        Self::Integrations,
     ];
 
     #[must_use]
-    pub fn id(self) -> &'static str {
+    pub const fn id(self) -> &'static str {
         match self {
             Self::Policy => "policy",
             Self::Network => "network",
             Self::LoggingPolicy => "logging_policy",
             Self::CatalogOverrides => "catalog_overrides",
             Self::ThirdPartyExtensions => "third_party_extensions",
+            Self::GovernanceProfile => "governance_profile",
+            Self::DocsContract => "docs_contract",
+            Self::Integrations => "integrations",
         }
     }
 
     #[must_use]
-    pub fn has_local_overlay(self) -> bool {
-        matches!(self, Self::Policy | Self::Network | Self::LoggingPolicy)
+    pub const fn has_local_overlay(self) -> bool {
+        matches!(
+            self,
+            Self::Policy
+                | Self::Network
+                | Self::LoggingPolicy
+                | Self::GovernanceProfile
+                | Self::Integrations
+        )
     }
 
     #[must_use]
-    pub fn is_overlay_only_target(self) -> bool {
+    pub const fn is_overlay_only_target(self) -> bool {
         matches!(self, Self::CatalogOverrides)
     }
 
     #[must_use]
-    pub fn default_domain_id(self) -> &'static str {
+    pub const fn default_domain_id(self) -> &'static str {
         match self {
             Self::Policy => ConfigDomainId::CoreHost.id(),
             Self::Network => ConfigDomainId::Network.id(),
             Self::LoggingPolicy => ConfigDomainId::ObservabilityLogs.id(),
-            Self::CatalogOverrides => ConfigDomainId::GovernanceSsot.id(),
-            Self::ThirdPartyExtensions => ConfigDomainId::UserExtensions.id(),
+            Self::CatalogOverrides | Self::GovernanceProfile | Self::DocsContract => {
+                ConfigDomainId::GovernanceSsot.id()
+            }
+            Self::ThirdPartyExtensions | Self::Integrations => ConfigDomainId::UserExtensions.id(),
         }
     }
 
@@ -74,8 +99,13 @@ impl ConfigTargetKind {
             | "third-party-extensions"
             | "extensions"
             | "third-party-extensions.json" => Ok(Self::ThirdPartyExtensions),
+            "governance_profile" | "governance-profile" | "governance-profile.json" => {
+                Ok(Self::GovernanceProfile)
+            }
+            "docs_contract" | "docs-contract" | "docs-contract.json" => Ok(Self::DocsContract),
+            "integrations" | "integrations.json" => Ok(Self::Integrations),
             other => Err(MaintError::InvalidConfig(format!(
-                "unknown config target `{other}` (expected policy|network|logging_policy|catalog_overrides|third_party_extensions)"
+                "unknown config target `{other}` (expected policy|network|logging_policy|catalog_overrides|third_party_extensions|governance_profile|docs_contract|integrations)"
             ))),
         }
     }
@@ -113,7 +143,7 @@ impl ConfigReadView {
 }
 
 #[must_use]
-pub fn target_from_domain(domain: ConfigDomainId) -> ConfigTargetKind {
+pub const fn target_from_domain(domain: ConfigDomainId) -> ConfigTargetKind {
     match domain {
         ConfigDomainId::CoreHost
         | ConfigDomainId::StorageGc
@@ -139,7 +169,15 @@ pub fn resolve_target_and_domain(
         let implied = target_from_domain(d);
         if let Some(t_raw) = target_opt.map(str::trim).filter(|s| !s.is_empty()) {
             let explicit = ConfigTargetKind::parse(t_raw)?;
-            if explicit != implied {
+            let compatible = explicit == implied
+                || (d == ConfigDomainId::GovernanceSsot
+                    && matches!(
+                        explicit,
+                        ConfigTargetKind::GovernanceProfile | ConfigTargetKind::DocsContract
+                    ))
+                || (d == ConfigDomainId::UserExtensions
+                    && explicit == ConfigTargetKind::Integrations);
+            if !compatible {
                 return Err(MaintError::InvalidConfig(format!(
                     "domain `{}` maps to target `{}`, conflicting with explicit target `{}`",
                     d.id(),
@@ -147,8 +185,10 @@ pub fn resolve_target_and_domain(
                     explicit.id()
                 )));
             }
+            explicit
+        } else {
+            implied
         }
-        implied
     } else if let Some(t_raw) = target_opt.map(str::trim).filter(|s| !s.is_empty()) {
         ConfigTargetKind::parse(t_raw)?
     } else {
@@ -165,6 +205,7 @@ pub fn resolve_target_paths_with_out(
     target: ConfigTargetKind,
 ) -> (PathBuf, PathBuf) {
     let hp = HomePaths::new(main_dir);
+    let cfg_dir = hp.config_dir();
     match target {
         ConfigTargetKind::Policy => (hp.policy(), hp.policy_local()),
         ConfigTargetKind::Network => (hp.network(), hp.network_local()),
@@ -176,37 +217,19 @@ pub fn resolve_target_paths_with_out(
             let p = OutPaths::new(out_dir).third_party_extensions();
             (p.clone(), p)
         }
+        ConfigTargetKind::GovernanceProfile => (
+            cfg_dir.join(FILE_GOVERNANCE_PROFILE_JSON),
+            cfg_dir.join(FILE_GOVERNANCE_PROFILE_LOCAL_JSON),
+        ),
+        ConfigTargetKind::DocsContract => {
+            let p = hp.docs_contract();
+            (p.clone(), p)
+        }
+        ConfigTargetKind::Integrations => (
+            cfg_dir.join(FILE_INTEGRATIONS_JSON),
+            cfg_dir.join(FILE_INTEGRATIONS_LOCAL_JSON),
+        ),
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogOverridesView<'a, A, G, E, PS, PR, TP> {
-    schema: u32,
-    updated: &'a str,
-    agent_catalog: A,
-    governance_matrix: G,
-    elevation_registry: E,
-    proxy_stacks: &'a PS,
-    port_app_rules: &'a PR,
-    toolchain_probes: &'a TP,
-}
-
-fn catalog_overrides_view_json(main_dir: &Path, ov_doc: &CatalogOverridesDoc) -> Value {
-    let net_enabled = global_config_plane_pool()
-        .snapshot_for(main_dir)
-        .is_ok_and(|s| s.network.profile.enabled);
-    maint_core::to_json_value(CatalogOverridesView {
-        schema: ov_doc.schema,
-        updated: &ov_doc.updated,
-        agent_catalog: ov_doc.apply_to_agent_catalog(),
-        governance_matrix: ov_doc.apply_to_governance_matrix(),
-        elevation_registry: ov_doc.apply_to_elevation_registry(net_enabled, main_dir),
-        proxy_stacks: &ov_doc.proxy_stacks,
-        port_app_rules: &ov_doc.port_app_rules,
-        toolchain_probes: &ov_doc.toolchain_probes,
-    })
-    .unwrap_or(Value::Null)
 }
 
 pub fn load_default_json(main_dir: &Path, target: ConfigTargetKind) -> Result<Value> {
@@ -220,6 +243,17 @@ pub fn load_default_json(main_dir: &Path, target: ConfigTargetKind) -> Result<Va
         ConfigTargetKind::ThirdPartyExtensions => {
             maint_core::to_json_value(maint_core::ThirdPartyExtensionsDoc::default())?
         }
+        ConfigTargetKind::GovernanceProfile => maint_core::to_json_value(
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::AgentSandbox),
+        )?,
+        ConfigTargetKind::DocsContract => {
+            let mut dc = maint_core::config::DocsContractCfg::default();
+            if dc.schema == 0 {
+                dc.schema = 1;
+            }
+            maint_core::to_json_value(dc)?
+        }
+        ConfigTargetKind::Integrations => maint_core::to_json_value(IntegrationsCfg::default())?,
     };
     Ok(val)
 }
@@ -229,7 +263,9 @@ pub fn load_base_json(
     target: ConfigTargetKind,
     base_path: &Path,
 ) -> Result<Value> {
-    if target.has_local_overlay() && base_path.is_file() {
+    if (target.has_local_overlay() || target == ConfigTargetKind::DocsContract)
+        && base_path.is_file()
+    {
         return read_json_no_bom(base_path);
     }
     if target == ConfigTargetKind::ThirdPartyExtensions

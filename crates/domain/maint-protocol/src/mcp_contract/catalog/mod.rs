@@ -153,6 +153,7 @@ pub const MCP_TOOL_CATALOG: [McpToolCatalogEntry; 6] = [
             "scope.check",
             "governance.presets",
             "governance.inspect",
+            "governance.export_cedar",
             "governance.plan_apply",
             "governance.apply",
             "governance.rollback",

@@ -155,9 +155,6 @@ pub fn set_windows_tz(win_tz: &str) -> bool {
 }
 
 // Win32 `ucal_getWindowsTimeZoneID` signature exported by `icu.dll`.
-// ALLOW_REASON: satisfy base-branch REV001_UNSAFE_SAFETY diff check for relocated Win32 ABI function pointer type.
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: ABI-pinned `icu.dll` `ucal_getWindowsTimeZoneID` signature.
 type FnIcuGetWinId = unsafe extern "system" fn(
     id: *const u16,
     id_len: i32,
@@ -166,9 +163,6 @@ type FnIcuGetWinId = unsafe extern "system" fn(
     status: *mut i32,
 ) -> i32;
 // Win32 `ucal_getTimeZoneIDForWindowsID` signature exported by `icu.dll`.
-// ALLOW_REASON: satisfy base-branch REV001_UNSAFE_SAFETY diff check for relocated Win32 ABI function pointer type.
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: ABI-pinned `icu.dll` `ucal_getTimeZoneIDForWindowsID` signature.
 type FnIcuGetIanaId = unsafe extern "system" fn(
     win_id: *const u16,
     win_len: i32,

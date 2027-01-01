@@ -332,6 +332,27 @@ mod filesystem_ntfs_tests {
         assert!(delete_path_posix_or_clear_readonly(&ro_renamed).is_ok());
         assert!(!ro_renamed.exists());
 
+        // Tag-aware fallback guard must allow WOF-backed regular files on NTFS while still deleting cleanly.
+        let wof_file = td.path().join("wof_item.bin");
+        assert!(std::fs::write(&wof_file, vec![b'W'; 64 * 1024]).is_ok());
+        if let Some((fs_name, _)) = maint_win32::wof::query_volume_fs_flags_by_handle(&wof_file)
+            && fs_name.eq_ignore_ascii_case("NTFS")
+            && let Ok(out) = maint_win32::wof::compress_file_wof(
+                &wof_file,
+                maint_win32::wof::WofAlgorithm::Lzx,
+                None,
+            )
+            && out.compressed
+            && let Ok(meta) = std::fs::symlink_metadata(&wof_file)
+        {
+            assert!(
+                !maint_win32::os_env::path_metadata_is_link_or_reparse(&wof_file, &meta),
+                "WOF-backed regular file must not be treated as a link/reparse redirect"
+            );
+        }
+        assert!(delete_path_posix_or_clear_readonly(&wof_file).is_ok());
+        assert!(!wof_file.exists());
+
         // Verify resilient quarantine transfers unlocked siblings even if one child is exclusively locked.
         let src_dir = td.path().join("uv_cache_sim");
         let dst_dir = td.path().join("quar_out");
@@ -1615,6 +1636,7 @@ mod network_win_https_probe {
     fn worker_thread_is_reused_and_identical_steady_state_sample_keeps_changed_false() {
         let replay_cfg = HttpsProbeCfg {
             enabled: true,
+            mode: maint_core::config::HttpsProbeMode::HttpProxy,
             proxy: "http://127.0.0.1:1".into(),
             interval_secs: 60,
             failure_threshold: 3,
