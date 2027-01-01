@@ -171,6 +171,8 @@ pub fn classify_repo_area(rel_path: &str) -> &'static str {
         "maint-remediate"
     } else if norm.starts_with("crates/engine/maint-ops/") {
         "maint-ops"
+    } else if norm.starts_with("crates/apps/maint-desk/") {
+        "maint-desk"
     } else if norm.starts_with("crates/apps/maint-cli/") {
         "maint-cli"
     } else if norm.starts_with("crates/dev/maint-dev/") {
