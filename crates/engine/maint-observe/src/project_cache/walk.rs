@@ -19,9 +19,11 @@ pub(super) struct Total {
     pub days: u64,
 }
 pub(super) struct Walker<'a, 'sink> {
-    ctx: &'a ExecutionContext<'sink>,
+    pub(super) ctx: &'a ExecutionContext<'sink>,
+    #[cfg(feature = "rayon-pool")]
+    pub(super) batch: super::prefetch::Prefetch,
     protected: PathPrefixTrie,
-    cap: usize,
+    pub(super) cap: usize,
     pub(super) deadline: Instant,
     pub(super) remaining: usize,
     pub(super) activity: Option<Box<dyn maint_core::pal::cache::FileActivity>>,
@@ -45,6 +47,8 @@ impl<'a, 'sink> Walker<'a, 'sink> {
     ) -> Self {
         Self {
             ctx,
+            #[cfg(feature = "rayon-pool")]
+            batch: Default::default(),
             protected,
             cap,
             deadline,
@@ -82,36 +86,42 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         }
         true
     }
-    pub fn regular(&mut self, path: &Path) -> bool {
-        self.check_kind(path, fs::Metadata::is_file)
+    pub fn regular(&mut self, path: &Path) -> Option<fs::Metadata> {
+        self.checked(path, fs::Metadata::is_file)
     }
-    fn check_kind(&mut self, path: &Path, expected: fn(&fs::Metadata) -> bool) -> bool {
+    fn checked(
+        &mut self,
+        path: &Path,
+        expected: fn(&fs::Metadata) -> bool,
+    ) -> Option<fs::Metadata> {
         if self.protected.contains_or_is_descendant(path) {
             self.skipped.guarded += 1;
-            return false;
+            return None;
         }
-        // An entry can disappear or change type between enumeration and use.
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            self.skipped.incomplete += 1;
-            return false;
-        };
+        // A fresh no-follow sample supplies both the type and the timestamp.
+        let meta = fs::symlink_metadata(path)
+            .ok()
+            .or_else(|| self.incomplete())?;
         if platform_ports()
             .fs_volume
             .path_metadata_is_link(path, &meta)
         {
             self.skipped.links += 1;
-            return false;
-        }
-        if !expected(&meta) {
-            self.skipped.incomplete += 1;
-            return false;
-        }
-        true
-    }
-    pub fn open(&mut self, dir: &Path) -> Option<ReadDir> {
-        if !self.running() || !self.check_kind(dir, fs::Metadata::is_dir) {
             return None;
         }
+        if !expected(&meta) {
+            return self.incomplete();
+        }
+        Some(meta)
+    }
+    pub fn open(&mut self, dir: &Path) -> Option<ReadDir> {
+        if !self.running() {
+            return None;
+        }
+        self.checked(dir, fs::Metadata::is_dir)?;
+        self.open_checked(dir)
+    }
+    fn open_checked(&mut self, dir: &Path) -> Option<ReadDir> {
         if self.watch.is_some() && !self.charge(48) {
             return None;
         }
@@ -141,8 +151,15 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         self.visited += 1;
         next.ok().or_else(|| self.incomplete())
     }
-    pub fn children(&mut self, dir: &Path, rule: &CacheRule, verify: bool) -> Option<Vec<String>> {
+    pub fn children(
+        &mut self,
+        dir: &Path,
+        rule: &CacheRule,
+        verify: bool,
+        required: Option<&str>,
+    ) -> Option<Vec<String>> {
         let mut directories = Vec::new();
+        let mut found = false;
         let mut evidence = 0;
         for entry in self.open(dir)? {
             let entry = self.entry(entry)?;
@@ -165,6 +182,12 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 continue;
             }
             if ty.is_dir() {
+                // An intermediate partition level needs just one membership bit.
+                // Continue to the end to detect late guards and enumeration failures.
+                if let Some(part) = required {
+                    found |= part == name;
+                    continue;
+                }
                 if !self.charge_name(&name) {
                     return None;
                 }
@@ -172,12 +195,12 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             } else if verify
                 && ty.is_file()
                 && rule.evidence_files.contains(&name)
-                && self.regular(&entry.path())
+                && self.regular(&entry.path()).is_some()
             {
                 evidence += 1;
             }
         }
-        if verify && evidence != rule.evidence_files.len() {
+        if (required.is_some() && !found) || (verify && evidence != rule.evidence_files.len()) {
             self.skipped.missing_evidence += 1;
             return None;
         }
@@ -201,24 +224,18 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             files: 0,
             days: u64::MAX,
         };
-        let root_meta = fs::symlink_metadata(dir)
-            .ok()
-            .or_else(|| self.incomplete())?;
-        if platform_ports()
-            .fs_volume
-            .path_metadata_is_link(dir, &root_meta)
-        {
-            self.skipped.links += 1;
+        if !self.running() {
             return None;
         }
-        if !root_meta.is_dir() {
-            return self.incomplete();
-        }
+        let root_meta = self.checked(dir, fs::Metadata::is_dir)?;
         let mut links = super::precision::SharedLinks::default();
-        self.sample(&root_meta, now, rule, &mut total)?;
+        let cutoff = now.checked_sub(std::time::Duration::from_secs(
+            u64::from(rule.idle_days) * SECONDS_PER_DAY,
+        ));
+        let mut newest = self.modified(&root_meta, cutoff)?;
         let mut evidence = 0;
         // Keep one iterator per depth instead of one owned path per pending file.
-        let stream = self.open(dir)?;
+        let mut stream = self.open_checked(dir)?;
         // A missing sentinel can reject a wide tree before touching its leaves.
         // Register the watch first. Positive evidence still requires exact names
         // and regular files in the enumeration below (including on Windows).
@@ -232,14 +249,29 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             return None;
         }
         let fs = platform_ports().fs_volume;
-        let mut stack = vec![stream];
-        while let Some(stream) = stack.last_mut() {
-            let Some(next) = stream.next() else {
-                stack.pop();
+        // Most units are flat. Allocate the parent stack only on descent.
+        let mut parents = Vec::new();
+        #[cfg(feature = "rayon-pool")]
+        let parallel = self.start_run(!rule.protect_if_present.is_empty());
+        #[cfg(feature = "rayon-pool")]
+        let mut run = 0;
+        loop {
+            #[cfg(feature = "rayon-pool")]
+            let next = if parallel && parents.is_empty() {
+                self.next_batch(&mut stream, &mut run)
+            } else {
+                stream.next().map(|e| (e, None))
+            };
+            #[cfg(not(feature = "rayon-pool"))]
+            let next = stream.next().map(|e| (e, None));
+            let Some((next, sampled)) = next else {
+                let Some(parent) = parents.pop() else { break };
+                stream = parent;
                 continue;
             };
             let entry = self.entry(next)?;
-            let need_evidence = verify && stack.len() == 1 && evidence < rule.evidence_files.len();
+            let need_evidence =
+                verify && parents.is_empty() && evidence < rule.evidence_files.len();
             let name =
                 (need_evidence || !rule.protect_if_present.is_empty()).then(|| entry.file_name());
             if name.as_ref().is_some_and(|n| {
@@ -250,17 +282,25 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 self.skipped.guarded += 1;
                 return None;
             }
-            let meta = entry.metadata().ok().or_else(|| self.incomplete())?;
+            let meta = sampled
+                .unwrap_or_else(|| entry.metadata())
+                .ok()
+                .or_else(|| self.incomplete())?;
             if fs.entry_is_link(&entry, &meta) {
                 self.skipped.links += 1;
                 return None;
             }
-            self.sample(&meta, now, rule, &mut total)?;
+            newest = newest.max(self.modified(&meta, cutoff)?);
             if meta.is_dir() {
-                if stack.len() > MAX_UNIT_DEPTH {
+                #[cfg(feature = "rayon-pool")]
+                {
+                    run = 0;
+                }
+                if parents.len() >= MAX_UNIT_DEPTH {
                     return self.incomplete();
                 }
-                stack.push(self.open(&entry.path())?);
+                parents.push(stream);
+                stream = self.open(&entry.path())?;
             } else if meta.is_file() {
                 if rule.max_file_bytes.is_some_and(|max| meta.len() > max) {
                     self.skipped.oversized += 1;
@@ -281,6 +321,10 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                     .checked_add(meta.len())
                     .or_else(|| self.incomplete())?;
                 total.files += 1;
+                #[cfg(feature = "rayon-pool")]
+                if parents.is_empty() {
+                    run += 1;
+                }
             } else {
                 return self.incomplete();
             }
@@ -302,22 +346,16 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             self.skipped.below_minimum += 1;
             return None;
         }
+        // Min whole-day age equals the age of the latest entry. Round just once.
+        total.days = now.duration_since(newest).unwrap_or_default().as_secs() / SECONDS_PER_DAY;
         Some(total)
     }
-    fn sample(
-        &mut self,
-        meta: &fs::Metadata,
-        now: SystemTime,
-        rule: &CacheRule,
-        total: &mut Total,
-    ) -> Option<()> {
+    fn modified(&mut self, meta: &fs::Metadata, cutoff: Option<SystemTime>) -> Option<SystemTime> {
         let modified = meta.modified().ok().or_else(|| self.incomplete())?;
-        let age = now.duration_since(modified).unwrap_or_default().as_secs() / SECONDS_PER_DAY;
-        if age < u64::from(rule.idle_days) {
+        if cutoff.is_none_or(|limit| modified > limit) {
             self.skipped.recent += 1;
             return None;
         }
-        total.days = total.days.min(age);
-        Some(())
+        Some(modified)
     }
 }

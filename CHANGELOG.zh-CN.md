@@ -8,6 +8,7 @@
 
 ### 新增
 
+- 降低项目缓存只读盘点中的重复元数据查询和前 K 项排序分配开销。POSIX 大目录可复用受限扫描线程池。
 - 新增只读 `inventory caches` 和 `inventory git`、MCP 规则发现与无状态续页、文件数与单文件大小筛选，以及按工作目录配置的快照回收上限。
 - 新增自适应隔离区卷路由（`clean_behavior.quarantine_placement`，默认 `"adaptive"` 并保留 `"legacy_out_dir"` 开关、`quarantine_fallback_roots`、`quarantine.roots_index`），补充 `.maint-quarantine-owner.json` 所有权校验、单遍流式 SHA-256 跨卷转移（删源前原子 checkpoint `rollback.json`）与双阶段外部载荷清理（`#154`）。
 - 新增默认关闭的延迟 AutoGC 触发机制（`autogc.deferred_gc`、规则级 `deferredTrigger` / `exitDebounceSec` / `deferredTtlHours` / `deferredCooldownHours`、`autogc.deferred_queue`、`maint autogc --rule-id`）与受 `OP_USER_DEFERRED_GC`（`0x2004`）门控的 `maintd-user` 轻量巡检；绝不强杀进程且离线提权项仅发射 `deferred_gc_plan_ready` 计划就绪事件（`#156`）。

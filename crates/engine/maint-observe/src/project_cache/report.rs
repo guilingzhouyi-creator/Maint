@@ -76,10 +76,13 @@ impl Candidate {
             + self.path.len()
             + self.rule_id.len()
             + self.marker.len()
-            + self
-                .evidence_files
-                .iter()
-                .map(|s| s.len() + std::mem::size_of::<String>())
-                .sum::<usize>()
+            + evidence_bytes(&self.evidence_files)
     }
+}
+
+pub(super) fn evidence_bytes(names: &[String]) -> usize {
+    names
+        .iter()
+        .map(|s| s.len() + std::mem::size_of::<String>())
+        .sum()
 }

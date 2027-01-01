@@ -155,6 +155,69 @@ mod linux {
     }
 
     #[test]
+    fn wide_directory_matches_serial_evidence_caps_and_denials() {
+        let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir();
+        assert!(tmp.is_ok());
+        let Ok(tmp) = tmp else { return };
+        let home = tmp.path();
+        configure(home, json!({}));
+        let dir = home.join("work/out/parts/0");
+        for i in 0..1611 {
+            let f = dir.join(format!("x{i}"));
+            assert!(fs::write(&f, b"x").is_ok());
+            age(&f);
+        }
+        let nested = dir.join("nested");
+        assert!(fs::create_dir(&nested).is_ok());
+        assert!(fs::write(nested.join("leaf"), b"xx").is_ok());
+        age(&nested.join("leaf"));
+        age(&nested);
+        age(&dir);
+        let policy = fs::read(home.join("config/policy.json"));
+        assert!(policy.is_ok());
+        let base: Result<maint_core::Policy, _> =
+            maint_core::from_json_bytes(&policy.unwrap_or_default());
+        assert!(base.is_ok());
+        let Ok(mut p) = base else { return };
+        let run = |p: &maint_core::Policy| {
+            let ctx = ExecutionContext::batch_readonly(None, None);
+            let result = maint_observe::project_cache::inspect(p, 0, 8, &ctx);
+            assert!(result.is_ok());
+            result.ok()
+        };
+        p.hardware_guard.max_scan_threads = 1;
+        let Some(serial) = run(&p) else { return };
+        assert!(serial.complete && serial.eligible_count == 8);
+        assert_eq!(serial.items[0].logical_bytes, 1633);
+        p.hardware_guard.max_scan_threads = 4;
+        let Some(batch) = run(&p) else { return };
+        assert!(batch.complete && batch.items == serial.items);
+        assert_eq!(batch.entries_visited, serial.entries_visited);
+        let Some(probe) = p.project_cache_probe.as_mut() else {
+            return;
+        };
+        probe.max_entries = 1350;
+        let Some(capped) = run(&p) else { return };
+        assert_eq!(capped.stopped_by, Some("maxEntries"));
+        assert_eq!(capped.entries_visited, 1350);
+        assert!(capped.items.is_empty());
+        let Some(probe) = p.project_cache_probe.as_mut() else {
+            return;
+        };
+        probe.max_entries = 50000;
+        probe.memory_budget_kib = 64;
+        assert!(run(&p).is_some_and(|x| x.complete && x.items == serial.items));
+        let Some(probe) = p.project_cache_probe.as_mut() else {
+            return;
+        };
+        probe.memory_budget_kib = 4096;
+        assert!(std::os::unix::fs::symlink(dir.join("blob"), dir.join("link")).is_ok());
+        age(&dir);
+        assert!(run(&p).is_some_and(|x| x.skipped.links == 1 && x.eligible_count == 7));
+    }
+
+    #[test]
     fn events_refresh_one_unit_and_keep_the_old_page_stable() {
         let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir();

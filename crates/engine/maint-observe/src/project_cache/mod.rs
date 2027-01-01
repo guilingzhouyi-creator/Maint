@@ -1,6 +1,9 @@
 //! Read-only evidence from configured project roots. No command execution,
 //! cleanup registration, content reads or implicit host discovery.
 mod precision;
+#[cfg(feature = "rayon-pool")]
+mod prefetch;
+mod rank;
 mod refresh;
 pub use refresh::refresh_units;
 mod walk;
@@ -15,8 +18,6 @@ use maint_core::{
 mod report;
 pub use report::{Candidate, Report, Skipped};
 use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
     path::{Component, Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -65,8 +66,7 @@ struct Scan<'a, 'sink> {
     root: &'a Path,
     walker: Walker<'a, 'sink>,
     now: SystemTime,
-    limit: usize,
-    top: BinaryHeap<Reverse<Candidate>>,
+    top: rank::Window,
     matched: usize,
     eligible: usize,
     ordinal: usize,
@@ -130,8 +130,7 @@ pub fn observe_selected(
         selected,
         walker,
         now: SystemTime::now(),
-        limit,
-        top: BinaryHeap::new(),
+        top: rank::Window::new(limit),
         matched: 0,
         eligible: 0,
         ordinal: 0,
@@ -145,6 +144,7 @@ pub fn observe_selected(
         eligible,
         ..
     } = scan;
+    let items = top.finish(cfg, &mut walker);
     let watch = walker.finish_watch();
     let report = Report {
         read_only: true,
@@ -159,7 +159,7 @@ pub fn observe_selected(
         elapsed_micros: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
         budget_bytes: cfg.memory_budget_kib * 1024 - walker.remaining,
         skipped: walker.skipped,
-        items: top.into_sorted_vec().into_iter().map(|v| v.0).collect(),
+        items,
     };
     Ok((report, watch))
 }
@@ -192,6 +192,12 @@ fn prepare<'a, 'sink>(
         cfg.max_entries,
         start + Duration::from_millis(cfg.timeout_ms),
     );
+    #[cfg(feature = "rayon-pool")]
+    let walker = {
+        let mut walker = walker;
+        walker.batch.max_threads = policy.hardware_guard.max_scan_threads;
+        walker
+    };
     if !walker.root_allowed(&root) {
         return Err(invalid("project root is protected, linked or unavailable"));
     }
@@ -212,12 +218,11 @@ impl Scan<'_, '_> {
             let Some(entry) = self.walker.entry(entry) else {
                 return;
             };
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
+            let Ok(name) = entry.file_name().into_string() else {
                 self.walker.skipped.incomplete += 1;
                 return;
             };
-            let signal = self.plan.signals.get(name);
+
             if !self.plan.guards.is_empty() {
                 if name.bytes().any(|b| b.is_ascii_uppercase()) {
                     guarded |= self
@@ -227,7 +232,12 @@ impl Scan<'_, '_> {
                         .copied()
                         .unwrap_or_default();
                 } else {
-                    guarded |= self.plan.guards.get(name).copied().unwrap_or_default();
+                    guarded |= self
+                        .plan
+                        .guards
+                        .get(name.as_str())
+                        .copied()
+                        .unwrap_or_default();
                 }
             }
             let Ok(kind) = entry.file_type() else {
@@ -243,25 +253,21 @@ impl Scan<'_, '_> {
                     .cfg
                     .exclude_dirs
                     .iter()
-                    .any(|e| e.eq_ignore_ascii_case(name))
+                    .any(|e| e.eq_ignore_ascii_case(&name))
                 {
                     self.walker.skipped.excluded += 1;
                     continue;
                 }
-                if !self.walker.charge_name(name) {
+                if !self.walker.charge_name(&name) {
                     return;
                 }
-                dirs.push(name.to_owned());
+                dirs.push(name);
             } else if kind.is_file()
-                && let Some(sig) = signal
-                && self.walker.regular(&entry.path())
+                && let Some((&canonical, sig)) = self.plan.signals.get_key_value(name.as_str())
+                && let Some(meta) = self.walker.regular(&entry.path())
             {
                 let mut required = sig.dependencies;
                 if required != 0 {
-                    let Ok(meta) = entry.metadata() else {
-                        self.walker.skipped.incomplete += 1;
-                        return;
-                    };
                     let Ok(modified) = meta.modified() else {
                         self.walker.skipped.incomplete += 1;
                         return;
@@ -284,9 +290,7 @@ impl Scan<'_, '_> {
                 let mut mask = sig.markers;
                 while mask != 0 {
                     let i = mask.trailing_zeros() as usize;
-                    if let Some(m) = self.cfg.rules[i].markers.iter().find(|s| *s == name) {
-                        markers[i] = Some(markers[i].map_or(m.as_str(), |old: &str| old.min(m)));
-                    }
+                    markers[i] = Some(markers[i].map_or(canonical, |old: &str| old.min(canonical)));
                     mask &= mask - 1;
                 }
                 found |= sig.markers;
@@ -318,7 +322,11 @@ impl Scan<'_, '_> {
                     self.walker.skipped.dependency += 1;
                     continue;
                 }
-                self.artifact(&path, &self.cfg.rules[id], marker);
+                let Some(evidence) = rank::Evidence::resolve(self.cfg, id, marker) else {
+                    self.walker.skipped.incomplete += 1;
+                    return;
+                };
+                self.artifact(&path, &self.cfg.rules[id], evidence);
             } else if depth < self.cfg.max_depth {
                 self.discover(&path, depth + 1);
             } else {
@@ -327,36 +335,38 @@ impl Scan<'_, '_> {
         }
     }
 
-    fn artifact(&mut self, path: &Path, rule: &CacheRule, marker: &str) {
+    fn artifact(&mut self, path: &Path, rule: &CacheRule, evidence: rank::Evidence) {
         if let Some(parts) = &rule.partition_dir {
             if !self.walker.allowed_tree(path) {
                 return;
             }
             let mut dir = path.to_owned();
             for part in parts.split('/') {
-                let Some(children) = self.walker.children(&dir, rule, dir == path) else {
-                    return;
-                };
-                if !children.iter().any(|child| child == part) {
-                    self.walker.skipped.missing_evidence += 1;
+                if self
+                    .walker
+                    .children(&dir, rule, dir == path, Some(part))
+                    .is_none()
+                {
                     return;
                 }
                 dir.push(part);
             }
-            let Some(children) = self.walker.children(&dir, rule, false) else {
+            let Some(children) = self.walker.children(&dir, rule, false, None) else {
                 return;
             };
             for child in children {
                 if !self.walker.running() {
                     break;
                 }
-                self.measure(&dir.join(child), rule, marker, false);
+                dir.push(child);
+                self.measure(&dir, rule, evidence, false);
+                dir.pop();
             }
         } else {
-            self.measure(path, rule, marker, true)
+            self.measure(path, rule, evidence, true)
         }
     }
-    fn measure(&mut self, path: &Path, rule: &CacheRule, marker: &str, verify: bool) {
+    fn measure(&mut self, path: &Path, rule: &CacheRule, evidence: rank::Evidence, verify: bool) {
         let unit = self.ordinal;
         self.ordinal += 1;
         self.walker.unit = Some(unit);
@@ -377,32 +387,7 @@ impl Scan<'_, '_> {
             return;
         }
         self.eligible += 1;
-        if self.top.len() == self.limit
-            && self
-                .top
-                .peek()
-                .is_some_and(|smallest| smallest.0.logical_bytes > total.bytes)
-        {
-            return;
-        }
-        let candidate = Candidate {
-            unit,
-            unique_bytes: total.unique,
-            path: rel.replace(std::path::MAIN_SEPARATOR, "/"),
-            logical_bytes: total.bytes,
-            files: total.files,
-            idle_days: total.days,
-            rule_id: rule.id.clone(),
-            marker: marker.to_owned(),
-            evidence_files: rule.evidence_files.clone(),
-        };
-        if !self.walker.charge(candidate.charge_bytes()) {
-            return;
-        }
-        self.top.push(Reverse(candidate));
-        if self.top.len() > self.limit {
-            self.top.pop();
-        }
+        self.top.offer(&mut self.walker, total, rel, evidence, unit);
     }
 }
 

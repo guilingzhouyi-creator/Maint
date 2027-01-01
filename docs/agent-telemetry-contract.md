@@ -367,6 +367,10 @@ Merge these optional fields into the existing `project_cache_probe` object. Reta
 - Windows skips per-file handle opens unless `check_links` is enabled, and treats WOF/Dedup-compressed regular files as ordinary files rather than links.
 - Topology changes, missing watches, event backlogs, excess directories, incomplete local refreshes and detected aliases trigger full rescans. Notifications can lag; local refreshes keep the original deadline. Use `fresh` when current evidence is required.
 - `memory_budget_kib` accepts 64–16384. `budgetBytes` estimates cumulative charges for names, candidates, link maps, watch indexes and activity sampling. Process RSS, kernel watches and output buffers are separate.
+- Inventory ranks units in a bounded heap and copies policy evidence only for returned candidates. Path storage is reused on replacement. Intermediate partition levels still check every guard.
+- On POSIX builds with the scan pool, a long run of regular files in a unit root can use batches of up to 128 no-follow metadata reads. The caller checks results in traversal order.
+  The worker ceiling respects `hardware_guard.max_scan_threads`, active pool hints and CPU availability. Set the policy ceiling to 1 to disable parallel reads.
+  Watches, activity or link accounting, guard names and low budgets retain sequential reads. The scratch queue counts toward `budgetBytes`.
 - `memoryBudget`, `activityUnavailable` and `changedDuringScan` also set `complete=false`. Incomplete scans do not publish snapshots. Evidence does not authorize deletion.
 
 #### Pages, changes and asynchronous events

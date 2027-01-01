@@ -306,3 +306,130 @@ fn whole_unit_thresholds_and_missing_evidence_bound_the_scan() {
     assert!(report.complete && report.items.is_empty() && report.entries_visited < 8);
     assert_eq!(report.skipped.missing_evidence, 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn small_rank_window_survives_replacements_under_tight_budget() {
+    let tmp = tempfile::tempdir();
+    assert!(tmp.is_ok());
+    let Ok(tmp) = tmp else { return };
+    let root = tmp.path();
+    fixture(root);
+    for i in 0..384 {
+        part(root, &format!("p{i:04}"), 16 + i / 16);
+    }
+    let mut p = policy(root);
+    let Some(full) = run(&p, 500) else { return };
+    assert!(full.complete);
+    assert_eq!(full.items.len(), 384);
+    let Some(cfg) = p.project_cache_probe.as_mut() else {
+        return;
+    };
+    cfg.memory_budget_kib = 64;
+    let Some(page) = run(&p, 8) else { return };
+    assert!(page.complete, "{:?} {}", page.stopped_by, page.budget_bytes);
+    assert!(page.truncated);
+    assert_eq!(page.eligible_count, 384);
+    assert_eq!(page.items.len(), 8);
+    assert!(page.items.iter().eq(full.items.iter().take(8)));
+    assert!(page.budget_bytes < 32768);
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_units_use_discovery_ids_and_preserve_old_ranked_rows() {
+    use maint_observe::project_cache::{Watch, refresh_units};
+    struct Stable;
+    impl maint_core::pal::cache::DirectoryWatch for Stable {
+        fn include(&mut self, _: &Path, _: Option<usize>) -> bool {
+            true
+        }
+        fn unchanged(&mut self) -> bool {
+            true
+        }
+    }
+    let tmp = tempfile::tempdir();
+    assert!(tmp.is_ok());
+    let Ok(tmp) = tmp else { return };
+    let root = tmp.path();
+    fixture(root);
+    let p = policy(root);
+    for (name, len) in [("a", 10), ("b", 20), ("c", 30), ("d", 40)] {
+        part(root, name, len)
+    }
+    let Some(first) = run(&p, 10) else { return };
+    let mut watch: Watch = Box::new(Stable);
+    let mut refresh = |ids: &[usize]| {
+        let result = refresh_units(&p, &first, ids, &ctx(), &mut watch);
+        assert!(result.is_ok());
+        result.ok().flatten()
+    };
+    part(root, "a", 100);
+    part(root, "c", 5);
+    assert!(refresh(&[0, 4]).is_none());
+    assert!(refresh(&[2, 0]).is_none());
+    assert!(refresh(&[0, 0]).is_none());
+    let delta = refresh(&[0, 2]);
+    assert!(delta.is_some());
+    let (Some(delta), Some(full)) = (delta, run(&p, 10)) else {
+        return;
+    };
+    assert!(delta.items == full.items);
+    assert_eq!(delta.directories_read, 2);
+    assert_eq!(delta.eligible_count, 3);
+    assert_eq!(delta.items[0].logical_bytes, 100);
+    assert_eq!(first.items[0].logical_bytes, 40);
+}
+
+#[cfg(unix)]
+#[test]
+fn partition_prefix_does_not_store_irrelevant_siblings_or_miss_guards() {
+    let tmp = tempfile::tempdir();
+    assert!(tmp.is_ok());
+    let Ok(tmp) = tmp else { return };
+    let root = tmp.path();
+    fixture(root);
+    part(root, "valid", 42);
+    let prefix = root.join("output/profile");
+    for i in 0..512 {
+        assert!(fs::create_dir(prefix.join(format!("{i:096}"))).is_ok());
+    }
+    let mut p = policy(root);
+    let Some(cfg) = p.project_cache_probe.as_mut() else {
+        return;
+    };
+    cfg.memory_budget_kib = 64;
+    assert!(run(&p, 1).is_some_and(|r| r.complete && r.eligible_count == 1));
+    assert!(fs::write(prefix.join("ACTIVE.lock"), b"").is_ok());
+    assert!(run(&p, 1).is_some_and(|r| r.complete && r.items.is_empty() && r.skipped.guarded == 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn complete_window_fits_preexisting_budget_and_uses_canonical_marker() {
+    let tmp = tempfile::tempdir();
+    assert!(tmp.is_ok());
+    let Ok(tmp) = tmp else { return };
+    let root = tmp.path();
+    fixture(root);
+    for i in 0..140 {
+        part(root, &format!("p{i:03}"), 32);
+    }
+    let mut p = policy(root);
+    let Some(cfg) = p.project_cache_probe.as_mut() else {
+        return;
+    };
+    cfg.memory_budget_kib = 64;
+    cfg.rules[0].markers.reverse();
+    let Some(page) = run(&p, 140) else { return };
+    assert!(
+        page.complete && !page.truncated,
+        "{:?} {}",
+        page.stopped_by,
+        page.budget_bytes
+    );
+    assert_eq!(page.items.len(), 140);
+    assert!(page.items.iter().all(|row| row.marker == "project.info"
+        && row.unique_bytes.is_none()
+        && row.rule_id == "compiler"));
+}
