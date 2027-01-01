@@ -68,7 +68,7 @@ jobs:
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-tcb -p os-wire-proto -p os-mcp-bridge
               ;;
             ring1-services)
-              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-compositor -p os-svc-procmgr -p os-svc-devmgr -p os-user-procmgr --all-targets
+              cargo +nightly miri test --manifest-path os/Cargo.toml -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-compositor -p os-svc-procmgr -p os-svc-devmgr -p os-svc-time -p os-user-procmgr --all-targets
               ;;
             ring2-console-a)
               cargo +nightly miri test --manifest-path os/Cargo.toml -p os-console \
@@ -148,6 +148,8 @@ jobs:
             filter: "kani_gos1_codec_and_seq_map::"
           - shard: upgrade-receipt-audit
             filter: "kani_upgrade_receipt_and_audit::"
+          - shard: smp-alloc-clock
+            filter: "kani_smp_alloc_and_clock::"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

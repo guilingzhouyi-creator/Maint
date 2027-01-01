@@ -19,6 +19,10 @@ use os_obs::frame::exporter::FrameStreamExporter;
 use os_obs::frame::ppm_diff::{PpmImage, RoiRect, diff_frames};
 use os_obs::modes::{ModeRunConfig, run_all_modes, run_single_mode};
 use os_obs::monitor::tui::run_live_monitor;
+use os_obs::runtime::bench_ab::{
+    parse_bench_mode_id, parse_bench_pairs, parse_offline_sample_pair, parse_tol_pct,
+    run_alternating_mode_ab, summarize_offline_samples,
+};
 use os_obs::runtime::qemu_runner::{QemuLaunchSpec, spawn_qemu};
 use os_obs::runtime::qmp_hub::{QmpClient, QmpMuxServer};
 use os_obs::runtime::replay::{execute_replay_steps, read_recording_jsonl};
@@ -53,6 +57,7 @@ fn dispatch(args: &[String]) -> io::Result<i32> {
         "gui-record" => cmd_gui(&args[1..], true, true),
         "replay" => cmd_replay(&args[1..]),
         "ci" => cmd_ci(&args[1..]),
+        "bench-ab" => cmd_bench_ab(&args[1..]),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unknown subcommand `{other}` (run `os-obs --help`)"),
@@ -464,6 +469,132 @@ fn cmd_ci(args: &[String]) -> io::Result<i32> {
     Ok(if summary.failed == 0 { 0 } else { 1 })
 }
 
+/// Strict single-pass value extraction for `bench-ab` rejecting missing, flag-like, or duplicate args.
+fn take_unique_flag_val(
+    args: &[String],
+    idx: &mut usize,
+    name: &str,
+    inline: Option<&str>,
+    slot: &mut Option<String>,
+) -> io::Result<()> {
+    if slot.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("duplicate flag `{name}`"),
+        ));
+    }
+    let val = if let Some(v) = inline {
+        v.to_owned()
+    } else {
+        let next = args.get(*idx + 1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("missing value for `{name}`"),
+            )
+        })?;
+        if next.starts_with("--") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("missing value for `{name}` before `{next}`"),
+            ));
+        }
+        *idx += 1;
+        next.clone()
+    };
+    *slot = Some(val);
+    Ok(())
+}
+
+/// Run paired alternating A/B QEMU benchmarks or offline paired sample analysis.
+fn cmd_bench_ab(args: &[String]) -> io::Result<i32> {
+    let mut mode_raw = None;
+    let mut pairs_raw = None;
+    let mut tol_raw = None;
+    let mut root_raw = None;
+    let mut root_a_raw = None;
+    let mut root_b_raw = None;
+    let mut samples_a = None;
+    let mut samples_b = None;
+    let (mut a_tcg, mut b_tcg, mut both_tcg, mut keep_bundles, mut json_out) =
+        (false, false, false, false, false);
+
+    // Strict single-pass flag parser: rejects unknown, misspelled, duplicate, or valueless flags.
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        let (key, inline) = tok
+            .split_once('=')
+            .map_or((tok, None), |(k, v)| (k, Some(v)));
+        match key {
+            "--mode" => take_unique_flag_val(args, &mut i, key, inline, &mut mode_raw)?,
+            "--pairs" => take_unique_flag_val(args, &mut i, key, inline, &mut pairs_raw)?,
+            "--tol-pct" => take_unique_flag_val(args, &mut i, key, inline, &mut tol_raw)?,
+            "--os-root" => take_unique_flag_val(args, &mut i, key, inline, &mut root_raw)?,
+            "--os-root-a" => take_unique_flag_val(args, &mut i, key, inline, &mut root_a_raw)?,
+            "--os-root-b" => take_unique_flag_val(args, &mut i, key, inline, &mut root_b_raw)?,
+            "--samples-a" => take_unique_flag_val(args, &mut i, key, inline, &mut samples_a)?,
+            "--samples-b" => take_unique_flag_val(args, &mut i, key, inline, &mut samples_b)?,
+            "--a-tcg" if inline.is_none() => a_tcg = true,
+            "--b-tcg" if inline.is_none() => b_tcg = true,
+            "--tcg" if inline.is_none() => both_tcg = true,
+            "--keep-bundles" if inline.is_none() => keep_bundles = true,
+            "--json" if inline.is_none() => json_out = true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown or invalid bench-ab argument `{tok}`"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let tol_pct = parse_tol_pct(tol_raw.as_deref())?;
+
+    // Offline paired sample analysis bypasses QEMU for deterministic statistical checks.
+    let summary = match (samples_a, samples_b) {
+        (Some(raw_a), Some(raw_b)) => {
+            let (a_ms, b_ms) = parse_offline_sample_pair(&raw_a, &raw_b)?;
+            summarize_offline_samples("offline-samples", &a_ms, &b_ms, tol_pct)
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--samples-a and --samples-b must both be provided",
+            ));
+        }
+        (None, None) => {
+            let mode_id = parse_bench_mode_id(mode_raw.as_deref())?;
+            let pairs = parse_bench_pairs(pairs_raw.as_deref())?;
+            let default_root = root_raw
+                .map(PathBuf::from)
+                .unwrap_or_else(|| resolve_os_root(&[]));
+            let cfg_a = ModeRunConfig {
+                os_root: root_a_raw
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| default_root.clone()),
+                parallel: 1,
+                force_tcg: a_tcg || both_tcg,
+                keep_bundles,
+            };
+            let cfg_b = ModeRunConfig {
+                os_root: root_b_raw.map(PathBuf::from).unwrap_or(default_root),
+                parallel: 1,
+                force_tcg: b_tcg || both_tcg,
+                keep_bundles,
+            };
+            run_alternating_mode_ab(pairs, mode_id, &cfg_a, &cfg_b, tol_pct)
+        }
+    };
+
+    if json_out {
+        print!("{}", summary.to_json());
+    } else {
+        print!("{}", summary.format_human());
+    }
+    Ok(summary.verdict.exit_code())
+}
+
 fn print_usage() {
     println!(
         "os-obs — GateOS Million-Scale Pure-Rust GOS1 Observability & 21-Mode QEMU CI Engine\n\
@@ -478,6 +609,8 @@ fn print_usage() {
          \tos-obs monitor <com2.gos1> [--flight-dir DIR] [--duration-secs N] [--plain]\n\
          \tos-obs gui|gui-mon|gui-record [--bootmode desktop|console] [--tcg] [--detach] [--plain]\n\
          \tos-obs replay <recording.jsonl> [--bootmode desktop]\n\
-         \tos-obs ci [--mode 1..=21] [--parallel N] [--tcg] [--keep-bundles]"
+         \tos-obs ci [--mode 1..=21] [--parallel N] [--tcg] [--keep-bundles]\n\
+         \tos-obs bench-ab [--mode 1..=21] [--pairs N] [--tol-pct P] [--os-root-a DIR] [--os-root-b DIR]\n\
+         \t       [--a-tcg] [--b-tcg] [--samples-a CSV --samples-b CSV] [--json]"
     );
 }

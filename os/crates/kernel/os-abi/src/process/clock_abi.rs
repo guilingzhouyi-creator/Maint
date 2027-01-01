@@ -7,9 +7,9 @@ use crate::constants::ABI_VERSION;
 use crate::error::KernelErrorCode;
 
 pub use crate::process::clock_iso::{
-    CivilDateTime, SNTP_MINIMAL_PACKET_BYTES, SNTP_UNIX_EPOCH_DELTA_SECS, SntpMinimalPacket,
-    SntpReplySample, TimeSyncTransportPort, civil_to_unix_secs, parse_tz_offset_mins,
-    unix_secs_to_civil,
+    CivilDateTime, SNTP_IPV4_UDP_FRAME_BYTES, SNTP_MINIMAL_PACKET_BYTES, SNTP_UDP_PORT,
+    SNTP_UNIX_EPOCH_DELTA_SECS, SntpMinimalPacket, SntpReplySample, SntpUdpEndpoint, SntpUdpFrame,
+    TimeSyncTransportPort, civil_to_unix_secs, parse_tz_offset_mins, unix_secs_to_civil,
 };
 
 /// Magic identifying a verified 64 B [`AuthoritativeClockState`] (`"CLK1"`).
@@ -278,10 +278,36 @@ impl AuthoritativeClockState {
         self.abi_src_flags.store(next_meta, Ordering::Relaxed);
         self.drift_ppb.store(dr, Ordering::Relaxed);
         self.tz_packed.store(tz_pack, Ordering::Relaxed);
-        let g = self.cal_generation.load(Ordering::Relaxed).wrapping_add(1);
+        let g = self
+            .cal_generation
+            .load(Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
         self.cal_generation.store(g, Ordering::Relaxed);
         self.seq.store(s.wrapping_add(1), Ordering::Release);
         true
+    }
+
+    /// Bump authoritative `cal_generation` atomically on sleep/wake resume without altering
+    /// `boot_tsc` or stepping UTC backward, signaling readers and Ring 1 time authority.
+    #[cold]
+    #[inline(never)]
+    pub fn notify_sleep_wake_generation(&self) -> u32 {
+        let cur_seq = self.seq.load(Ordering::Acquire);
+        if self.magic.load(Ordering::Relaxed) != ABI_CLOCK_STATE_MAGIC {
+            return 0;
+        }
+        let s = cur_seq.wrapping_add(1) | 1;
+        self.seq.store(s, Ordering::Release);
+        fence(Ordering::Release);
+        let next_gen = self
+            .cal_generation
+            .load(Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
+        self.cal_generation.store(next_gen, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        next_gen
     }
 
     /// Lock-free wait-free bounded consistent snapshot read (0 RMWs, safe across Ring 0/1/2).

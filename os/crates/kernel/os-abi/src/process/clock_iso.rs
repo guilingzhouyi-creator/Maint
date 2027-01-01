@@ -6,6 +6,10 @@ use crate::error::KernelErrorCode;
 
 /// Fixed minimal SNTPv4 wire packet length (`48 B`, zero OS/host metadata leakage).
 pub const SNTP_MINIMAL_PACKET_BYTES: usize = 48;
+/// Canonical IANA UDP port for SNTPv4 (`123`).
+pub const SNTP_UDP_PORT: u16 = 123;
+/// Exact IPv4 (20 B) + UDP (8 B) + minimal SNTPv4 (48 B) datagram size (`76 B`).
+pub const SNTP_IPV4_UDP_FRAME_BYTES: usize = 20 + 8 + SNTP_MINIMAL_PACKET_BYTES;
 /// Seconds between NTP epoch (`1900-01-01T00:00:00Z`) and Unix epoch (`1970-01-01T00:00:00Z`).
 pub const SNTP_UNIX_EPOCH_DELTA_SECS: u64 = 2_208_988_800;
 
@@ -286,6 +290,225 @@ pub trait TimeSyncTransportPort {
         &mut self,
         out: &mut [u8; SNTP_MINIMAL_PACKET_BYTES],
     ) -> Result<bool, KernelErrorCode>;
+}
+
+/// Strictly bounded IPv4/UDP endpoint binding for isolated one-shot SNTPv4 wire framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SntpUdpEndpoint {
+    pub local_ipv4: [u8; 4],
+    pub server_ipv4: [u8; 4],
+    pub local_port: u16,
+}
+
+impl SntpUdpEndpoint {
+    #[inline]
+    const fn is_valid_unicast_ipv4(ip: [u8; 4]) -> bool {
+        let all_zero = (ip[0] | ip[1] | ip[2] | ip[3]) == 0;
+        let all_ones = (ip[0] & ip[1] & ip[2] & ip[3]) == 0xFF;
+        let multicast = (ip[0] & 0xF0) == 0xE0;
+        !all_zero && !all_ones && !multicast
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.local_port != 0
+            && Self::is_valid_unicast_ipv4(self.local_ipv4)
+            && Self::is_valid_unicast_ipv4(self.server_ipv4)
+    }
+}
+
+/// Zero-heap IPv4 (20 B) + UDP (8 B) + minimal SNTPv4 (48 B) datagram codec (`76 B` exact).
+pub struct SntpUdpFrame;
+
+impl SntpUdpFrame {
+    /// Encode a strictly bounded 76 B IPv4/UDP/SNTPv4 single-shot request with RFC 791/768 checksums.
+    pub const fn encode_ipv4_udp_request(
+        ep: &SntpUdpEndpoint,
+        transmit_nonce: u64,
+    ) -> Result<[u8; SNTP_IPV4_UDP_FRAME_BYTES], KernelErrorCode> {
+        if !ep.is_valid() || transmit_nonce == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let sntp = SntpMinimalPacket::encode_client_request(transmit_nonce);
+        let mut frame = [0u8; SNTP_IPV4_UDP_FRAME_BYTES];
+        // IPv4 header (20 B, IHL=5, Total=76, DF=1, TTL=64, Proto=17 UDP).
+        frame[0] = 0x45;
+        frame[2] = ((SNTP_IPV4_UDP_FRAME_BYTES as u16) >> 8) as u8;
+        frame[3] = (SNTP_IPV4_UDP_FRAME_BYTES as u16) as u8;
+        frame[6] = 0x40;
+        frame[8] = 64;
+        frame[9] = 17;
+        frame[12] = ep.local_ipv4[0];
+        frame[13] = ep.local_ipv4[1];
+        frame[14] = ep.local_ipv4[2];
+        frame[15] = ep.local_ipv4[3];
+        frame[16] = ep.server_ipv4[0];
+        frame[17] = ep.server_ipv4[1];
+        frame[18] = ep.server_ipv4[2];
+        frame[19] = ep.server_ipv4[3];
+        let ip_csum = ipv4_checksum_20(&frame);
+        frame[10] = (ip_csum >> 8) as u8;
+        frame[11] = ip_csum as u8;
+
+        // UDP header (8 B, src=local_port, dst=123, len=56) + 48 B SNTP payload.
+        let udp_len = (8 + SNTP_MINIMAL_PACKET_BYTES) as u16;
+        frame[20] = (ep.local_port >> 8) as u8;
+        frame[21] = ep.local_port as u8;
+        frame[22] = (SNTP_UDP_PORT >> 8) as u8;
+        frame[23] = SNTP_UDP_PORT as u8;
+        frame[24] = (udp_len >> 8) as u8;
+        frame[25] = udp_len as u8;
+        let mut i = 0usize;
+        while i < SNTP_MINIMAL_PACKET_BYTES {
+            frame[28 + i] = sntp[i];
+            i += 1;
+        }
+        let udp_csum =
+            udp_ipv4_checksum(ep.local_ipv4, ep.server_ipv4, &frame, 20, udp_len as usize);
+        frame[26] = (udp_csum >> 8) as u8;
+        frame[27] = udp_csum as u8;
+        Ok(frame)
+    }
+
+    /// Verify IPv4/UDP headers, checksums, and endpoint binding, extracting the 48 B SNTP payload.
+    pub const fn extract_verified_sntp_payload(
+        raw: &[u8],
+        ep: &SntpUdpEndpoint,
+    ) -> Result<[u8; SNTP_MINIMAL_PACKET_BYTES], KernelErrorCode> {
+        if !ep.is_valid() || raw.len() < SNTP_IPV4_UDP_FRAME_BYTES {
+            return Err(KernelErrorCode::InvalidLength);
+        }
+        if (raw[0] >> 4) != 4 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let ihl_bytes = ((raw[0] & 0x0F) as usize) * 4;
+        if ihl_bytes < 20 || ihl_bytes + 8 + SNTP_MINIMAL_PACKET_BYTES > raw.len() {
+            return Err(KernelErrorCode::InvalidLength);
+        }
+        let total_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+        let frag = u16::from_be_bytes([raw[6], raw[7]]);
+        if total_len != ihl_bytes + 8 + SNTP_MINIMAL_PACKET_BYTES
+            || total_len > raw.len()
+            || (frag & 0xBFFF) != 0
+            || raw[9] != 17
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if ipv4_checksum_slice(raw, ihl_bytes) != 0 {
+            return Err(KernelErrorCode::InternalCorruption);
+        }
+        if raw[12] != ep.server_ipv4[0]
+            || raw[13] != ep.server_ipv4[1]
+            || raw[14] != ep.server_ipv4[2]
+            || raw[15] != ep.server_ipv4[3]
+            || raw[16] != ep.local_ipv4[0]
+            || raw[17] != ep.local_ipv4[1]
+            || raw[18] != ep.local_ipv4[2]
+            || raw[19] != ep.local_ipv4[3]
+        {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        let src_port = u16::from_be_bytes([raw[ihl_bytes], raw[ihl_bytes + 1]]);
+        let dst_port = u16::from_be_bytes([raw[ihl_bytes + 2], raw[ihl_bytes + 3]]);
+        let udp_len = u16::from_be_bytes([raw[ihl_bytes + 4], raw[ihl_bytes + 5]]) as usize;
+        let udp_csum_hdr = u16::from_be_bytes([raw[ihl_bytes + 6], raw[ihl_bytes + 7]]);
+        if src_port != SNTP_UDP_PORT
+            || dst_port != ep.local_port
+            || udp_len != 8 + SNTP_MINIMAL_PACKET_BYTES
+            || ihl_bytes + udp_len > total_len
+        {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if udp_csum_hdr == 0
+            || udp_ipv4_checksum_verify(ep.server_ipv4, ep.local_ipv4, raw, ihl_bytes, udp_len) != 0
+        {
+            return Err(KernelErrorCode::InternalCorruption);
+        }
+        let mut sntp = [0u8; SNTP_MINIMAL_PACKET_BYTES];
+        let base = ihl_bytes + 8;
+        let mut i = 0usize;
+        while i < SNTP_MINIMAL_PACKET_BYTES {
+            sntp[i] = raw[base + i];
+            i += 1;
+        }
+        Ok(sntp)
+    }
+
+    /// Strictly verify IPv4 header, RFC 791/768 checksums, endpoint binding, and decode 48 B SNTPv4 reply.
+    pub const fn decode_ipv4_udp_reply(
+        raw: &[u8],
+        ep: &SntpUdpEndpoint,
+        expected_nonce: u64,
+    ) -> Result<SntpReplySample, KernelErrorCode> {
+        let sntp = match Self::extract_verified_sntp_payload(raw, ep) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        SntpMinimalPacket::decode_server_reply(&sntp, expected_nonce)
+    }
+}
+
+const fn fold_ones_complement(mut sum: u32) -> u16 {
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+const fn sum_be16_range(buf: &[u8], start: usize, len: usize) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while i + 1 < len {
+        sum += u16::from_be_bytes([buf[start + i], buf[start + i + 1]]) as u32;
+        i += 2;
+    }
+    if i < len {
+        sum += (buf[start + i] as u32) << 8;
+    }
+    sum
+}
+
+const fn ipv4_checksum_20(frame: &[u8; SNTP_IPV4_UDP_FRAME_BYTES]) -> u16 {
+    fold_ones_complement(sum_be16_range(frame, 0, 20))
+}
+
+const fn ipv4_checksum_slice(raw: &[u8], ihl_bytes: usize) -> u16 {
+    fold_ones_complement(sum_be16_range(raw, 0, ihl_bytes))
+}
+
+const fn udp_pseudo_sum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_len: usize) -> u32 {
+    (u16::from_be_bytes([src_ip[0], src_ip[1]]) as u32)
+        + (u16::from_be_bytes([src_ip[2], src_ip[3]]) as u32)
+        + (u16::from_be_bytes([dst_ip[0], dst_ip[1]]) as u32)
+        + (u16::from_be_bytes([dst_ip[2], dst_ip[3]]) as u32)
+        + 17u32
+        + (udp_len as u32)
+}
+
+const fn udp_ipv4_checksum(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    buf: &[u8],
+    udp_off: usize,
+    udp_len: usize,
+) -> u16 {
+    let c = fold_ones_complement(
+        udp_pseudo_sum(src_ip, dst_ip, udp_len) + sum_be16_range(buf, udp_off, udp_len),
+    );
+    if c == 0 { 0xFFFF } else { c }
+}
+
+const fn udp_ipv4_checksum_verify(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    buf: &[u8],
+    udp_off: usize,
+    udp_len: usize,
+) -> u16 {
+    fold_ones_complement(
+        udp_pseudo_sum(src_ip, dst_ip, udp_len) + sum_be16_range(buf, udp_off, udp_len),
+    )
 }
 
 const fn is_leap_year(year: u16) -> bool {

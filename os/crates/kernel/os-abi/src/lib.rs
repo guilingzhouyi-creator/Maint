@@ -139,9 +139,10 @@ pub use clock_abi::{
     ABI_CLOCK_STATE_MAGIC, AuthoritativeClockSnapshot, AuthoritativeClockState,
     CLOCK_DEFAULT_FALLBACK_TSC_KHZ, CLOCK_FLAG_ANOMALY_FLAGGED, CLOCK_FLAG_MONOTONIC_CALIBRATED,
     CLOCK_FLAG_NET_CALIBRATED, CLOCK_FLAG_UTC_VALID, CLOCK_MAX_DRIFT_PPB, CLOCK_MAX_TZ_OFFSET_MINS,
-    CLOCK_MIN_TZ_OFFSET_MINS, CivilDateTime, ClockSourceKind, SNTP_MINIMAL_PACKET_BYTES,
-    SntpMinimalPacket, SntpReplySample, TimeSyncTransportPort, TimezoneConfig, civil_to_unix_secs,
-    parse_tz_offset_mins, unix_secs_to_civil,
+    CLOCK_MIN_TZ_OFFSET_MINS, CivilDateTime, ClockSourceKind, SNTP_IPV4_UDP_FRAME_BYTES,
+    SNTP_MINIMAL_PACKET_BYTES, SNTP_UDP_PORT, SntpMinimalPacket, SntpReplySample, SntpUdpEndpoint,
+    SntpUdpFrame, TimeSyncTransportPort, TimezoneConfig, civil_to_unix_secs, parse_tz_offset_mins,
+    unix_secs_to_civil,
 };
 pub use codec::crc32c::{
     Crc32cHasher, crc32c_abi, crc32c_const, crc32c_step_u32, crc32c_step_u64, crc32c_update,

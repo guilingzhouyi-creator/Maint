@@ -1,7 +1,7 @@
 //! Cache-line-aligned out-of-band `SlabPageMeta` (`64 B`), mandatory `SLAB_NO_MERGE` `ArenaTag`,
 //! and `DomainTreasuryPort` (backs CPL3 arenas with Ring 0 `ClosedSyscallOp::MemCommitOp`).
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use os_abi::error::KernelErrorCode;
 
@@ -22,17 +22,22 @@ impl ArenaTag {
     pub const SECRET_ZEROIZE: Self = Self(5);
 }
 
-/// Packed `(tag_gen: u16, head_slot: u16)` preventing ABA races on lock-free remote-free CAS.
+/// Packed `(gen_tag: u32, pending_count: u16, head_slot: u16)` providing a single 64-bit
+/// atomic linearization point for lock-free remote-free push & batch harvest (zero split-atomic race).
 #[inline(always)]
 #[must_use]
-pub const fn pack_remote_head(gen_tag: u16, head_slot: u16) -> u32 {
-    ((gen_tag as u32) << 16) | (head_slot as u32)
+pub const fn pack_remote_state(gen_tag: u32, pending_count: u16, head_slot: u16) -> u64 {
+    ((gen_tag as u64) << 32) | ((pending_count as u64) << 16) | (head_slot as u64)
 }
 
 #[inline(always)]
 #[must_use]
-pub const fn unpack_remote_head(packed: u32) -> (u16, u16) {
-    ((packed >> 16) as u16, (packed & 0xFFFF) as u16)
+pub const fn unpack_remote_state(packed: u64) -> (u32, u16, u16) {
+    (
+        (packed >> 32) as u32,
+        ((packed >> 16) & 0xFFFF) as u16,
+        (packed & 0xFFFF) as u16,
+    )
 }
 
 /// Backing physical-page treasury implemented by CPL3 services over Ring 0 `MemCommitOp`.
@@ -114,8 +119,7 @@ pub struct SlabPageMeta {
     pub used_count: u16,
     pub local_free_head: u16,
     pub deferred_free_head: u16,
-    pub remote_free_head: AtomicU32,
-    pub remote_pending_count: AtomicU32,
+    pub remote_state: AtomicU64,
     pub page_base_va: u64,
     pub local_allocs: u64,
     pub remote_harvests: u64,
@@ -141,8 +145,7 @@ impl SlabPageMeta {
             used_count: 0,
             local_free_head: FREE_LIST_EMPTY,
             deferred_free_head: FREE_LIST_EMPTY,
-            remote_free_head: AtomicU32::new(pack_remote_head(0, FREE_LIST_EMPTY)),
-            remote_pending_count: AtomicU32::new(0),
+            remote_state: AtomicU64::new(pack_remote_state(0, 0, FREE_LIST_EMPTY)),
             page_base_va: 0,
             local_allocs: 0,
             remote_harvests: 0,
@@ -150,24 +153,34 @@ impl SlabPageMeta {
         }
     }
 
-    /// Lock-free atomic read of current remote-free head (`Acquire`).
+    /// Lock-free atomic read of `(gen_tag, pending_count, head_slot)` (`Acquire`).
     #[inline]
-    pub fn load_remote_packed(&self) -> u32 {
-        self.remote_free_head.load(Ordering::Acquire)
+    pub fn load_remote_state(&self) -> (u32, u16, u16) {
+        unpack_remote_state(self.remote_state.load(Ordering::Acquire))
     }
 
-    /// Batch-steal entire remote free list in ONE atomic `swap` (`mimalloc` Temporal Cadence).
+    /// Batch-steal entire remote free list and pending count in ONE atomic CAS linearization point.
     #[inline]
     pub fn harvest_remote_list(&self) -> (u16, u32) {
-        let cur = self.remote_free_head.load(Ordering::Relaxed);
-        let (gen_tag, head) = unpack_remote_head(cur);
-        if head == FREE_LIST_EMPTY {
-            return (FREE_LIST_EMPTY, 0);
+        let mut spins = 0u32;
+        loop {
+            let cur = self.remote_state.load(Ordering::Acquire);
+            let (gen_tag, count, head) = unpack_remote_state(cur);
+            if head == FREE_LIST_EMPTY {
+                return (FREE_LIST_EMPTY, 0);
+            }
+            let empty = pack_remote_state(gen_tag.wrapping_add(1), 0, FREE_LIST_EMPTY);
+            if self
+                .remote_state
+                .compare_exchange(cur, empty, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return (head, u32::from(count));
+            }
+            spins += 1;
+            if spins > 64 {
+                return (FREE_LIST_EMPTY, 0);
+            }
         }
-        let empty = pack_remote_head(gen_tag.wrapping_add(1), FREE_LIST_EMPTY);
-        let prev = self.remote_free_head.swap(empty, Ordering::AcqRel);
-        let (_, stolen_head) = unpack_remote_head(prev);
-        let stolen_count = self.remote_pending_count.swap(0, Ordering::AcqRel);
-        (stolen_head, stolen_count)
     }
 }

@@ -6,6 +6,10 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+pub mod sntp_udp;
+
+pub use sntp_udp::SntpIpv4Transport;
+
 use os_abi::clock_abi::{
     AuthoritativeClockSnapshot, CLOCK_FLAG_ANOMALY_FLAGGED, CLOCK_FLAG_NET_CALIBRATED,
     CLOCK_MAX_DRIFT_PPB, CLOCK_MAX_TZ_OFFSET_MINS, CLOCK_MIN_TZ_OFFSET_MINS, CivilDateTime,
@@ -125,6 +129,7 @@ pub struct TimeAuthorityState {
     pub last_rtt_us: u32,
     pub last_offset_us: i64,
     pub last_calibrated_utc_secs: u64,
+    pub wake_epochs: u32,
 }
 
 impl Default for TimeAuthorityState {
@@ -154,6 +159,7 @@ impl TimeAuthorityState {
         last_rtt_us: 0,
         last_offset_us: 0,
         last_calibrated_utc_secs: 0,
+        wake_epochs: 0,
     };
 
     /// Hydrate Ring 1 time authority from Ring 0's boot clock anchor and persisted `SET1` TZ/drift.
@@ -233,6 +239,23 @@ impl TimeAuthorityState {
         self.inflight_nonce = 0;
         self.next_retry_mono_us = now_mono_us;
         true
+    }
+
+    /// Handle a system sleep/wake resume transition: bumps `wake_epochs`, discards any stale
+    /// inflight nonce / prior `force_next_step`, and if online re-arms ONE single-shot network
+    /// calibration (zero polling; remains completely silent when offline).
+    pub fn on_sleep_wake(&mut self, now_mono_us: u64) -> bool {
+        self.wake_epochs = self.wake_epochs.saturating_add(1);
+        self.inflight_nonce = 0;
+        self.retry_count = 0;
+        if self.link_was_online {
+            self.force_next_step = false;
+            self.state = TimeSyncState::PendingNetRecovery;
+            self.next_retry_mono_us = now_mono_us;
+            true
+        } else {
+            false
+        }
     }
 
     /// Consume pending UTC hardware RTC writeback after a verified network calibration (M18-B hook).
@@ -355,6 +378,7 @@ impl TimeAuthorityState {
                 next_attempt: self.retry_count.saturating_add(1),
             }
         } else {
+            self.force_next_step = false;
             self.state = TimeSyncState::CalibrationDeferred;
             TimeSyncStepOutcome::DeferredExhausted
         }
@@ -449,6 +473,7 @@ impl TimeAuthorityState {
     }
 
     fn reject_anomaly(&mut self, reason: KernelErrorCode) -> TimeSyncStepOutcome {
+        self.force_next_step = false;
         self.anomaly_flagged = true;
         self.anomalies_rejected = self.anomalies_rejected.saturating_add(1);
         self.state = TimeSyncState::CalibrationDeferred;

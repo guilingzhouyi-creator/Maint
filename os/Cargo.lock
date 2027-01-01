@@ -324,6 +324,7 @@ dependencies = [
  "os-svc-governance",
  "os-svc-procmgr",
  "os-svc-storage",
+ "os-svc-time",
  "os-tcb",
  "os-user-procmgr",
  "os-wire-proto",
