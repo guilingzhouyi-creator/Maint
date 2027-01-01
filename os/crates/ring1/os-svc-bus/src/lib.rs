@@ -36,7 +36,7 @@ pub use core_services::{
     CORE_DOMAIN_CONTRACT_COUNT, CORE_DOMAIN_SERVICES, CoreDomainDescriptor, DEVMGR_SERVICE_DESC,
     FIRMWARE_SERVICE_DESC, GOV_SERVICE_DESC, IDL_SERVICE_DESC, INPUT_SERVICE_DESC,
     MEMORY_SERVICE_DESC, NS_SERVICE_DESC, PROCMGR_SERVICE_DESC, RESCUE_SERVICE_DESC,
-    SCHED_SERVICE_DESC, STORAGE_SERVICE_DESC, USER_PROCMGR_SERVICE_DESC,
+    SCHED_SERVICE_DESC, STORAGE_SERVICE_DESC, TIME_SERVICE_DESC, USER_PROCMGR_SERVICE_DESC,
     register_core_domain_services,
 };
 pub use dep_graph::{DepBlocker, DepEdge, DepNode, DependencyGraph, DependencyResolutionReport};
@@ -44,6 +44,7 @@ pub use effect_receipt::{
     EffectKeyTriple, EffectReceiptFsm, EffectReceiptState, EffectReconcileOutcome,
 };
 pub use idl_registry::IdlSchemaRegistry;
+pub use os_abi::config_dag;
 pub use receipt_ledger::{
     ExecutionReceipt, IdempotencyScopeKey, LedgerRegisterOutcome, MAX_RECEIPT_TARGETS,
     OperationReceiptLedger, TargetOutcome, TargetReceiptMask, TargetTransition,

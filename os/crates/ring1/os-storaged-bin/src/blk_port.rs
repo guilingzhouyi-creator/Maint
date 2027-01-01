@@ -39,6 +39,7 @@ pub struct StoragedBlkHandle {
     pub next_seq: u32,
     pub total_sectors: u64,
     pub supports_flush: bool,
+    pub read_only: bool,
 }
 
 impl StoragedBlkHandle {
@@ -49,6 +50,7 @@ impl StoragedBlkHandle {
         next_seq: 0,
         total_sectors: 0,
         supports_flush: false,
+        read_only: false,
     };
 
     #[inline]

@@ -2,7 +2,9 @@
 
 pub mod bitset_pool;
 pub mod circuit_breaker;
+pub mod config_dag;
 pub mod fixed_ring;
+pub mod hsm;
 pub mod lockfree;
 pub mod mpsc_ring;
 pub mod shared_epoch;

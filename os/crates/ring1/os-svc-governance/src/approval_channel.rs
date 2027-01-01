@@ -131,7 +131,7 @@ impl<const N: usize> Ring1ApprovalChannel<N> {
     }
 
     /// Returns `true` iff `approval_id` was independently verified & consumed by Ring 1 for the exact
-    /// `(session_id, domain_id, operation_id, current_policy_epoch)` binding.
+    /// `(session_id, domain_id, operation_id, current_policy_epoch, bound_args_sha256)` binding.
     #[must_use]
     pub fn has_consumed_permit(
         &self,
@@ -140,6 +140,7 @@ impl<const N: usize> Ring1ApprovalChannel<N> {
         domain_id: u16,
         operation_id: u32,
         current_policy_epoch: u64,
+        expected_args_sha256: &[u8; 32],
     ) -> bool {
         approval_id != 0
             && self.slots.iter().any(|s| {
@@ -150,6 +151,7 @@ impl<const N: usize> Ring1ApprovalChannel<N> {
                     && s.domain_id == domain_id
                     && s.operation_id == operation_id
                     && s.policy_epoch == current_policy_epoch
+                    && ct_eq(&s.bound_args_sha256, expected_args_sha256)
             })
     }
 

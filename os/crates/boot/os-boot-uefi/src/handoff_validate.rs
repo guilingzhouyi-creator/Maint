@@ -151,15 +151,19 @@ fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
 
 /// Strictly parse `\EFI\OS\BOOTMODE.CFG` using exact ASCII whitespace-delimited tokens.
 ///
-/// Format: `<DESKTOP|INTERACTIVE|DIRECT_CONSOLE|SELFCHECK> [WxH] [DEV|PROD]`
+/// Accepts either:
+/// - Positional form: `<DESKTOP|INTERACTIVE|DIRECT_CONSOLE|SELFCHECK> [WxH] [DEV|PROD]`
+/// - Strict KV form: `mode=<...> [res=WxH] [profile=DEV|PROD]` (rejects unknown/duplicate keys)
+///
 /// Returns `(mode_flags, req_w, req_h)` where bit 7 (`0x80`) enables `dev_mode` ONLY when an
-/// exact `DEV` token is present without any conflicting `PROD` or unknown token (least privilege).
+/// exact `DEV` token/profile is present without any conflicting `PROD` or unknown token.
 #[inline(never)]
 #[must_use]
 pub fn parse_bootmode_cfg_strict(raw: &[u8]) -> (u8, u16, u16) {
     let (mut i, n) = (0usize, raw.len());
-    let (mut mode, mut tok_idx) = (0u8, 0u8);
+    let (mut mode, mut mode_set, mut tok_idx) = (0u8, false, 0u8);
     let (mut rw, mut rh) = (0u16, 0u16);
+    let (mut saw_kv, mut saw_pos, mut profile_set) = (false, false, false);
     let mut flags = 0u8; // bit0=DEV, bit1=PROD, bit2=INVALID
     while i < n {
         while i < n && raw[i] <= b' ' {
@@ -173,34 +177,99 @@ pub fn parse_bootmode_cfg_strict(raw: &[u8]) -> (u8, u16, u16) {
             break;
         }
         let tok = &raw[start..i];
-        if tok_idx == 0 {
-            mode = if eq_bytes(tok, b"DESKTOP") {
-                2
-            } else if eq_bytes(tok, b"INTERACTIVE") || eq_bytes(tok, b"DIRECT_CONSOLE") {
-                1
-            } else if eq_bytes(tok, b"SELFCHECK") {
-                0
-            } else {
+        if let Some((k, v)) = split_kv_token(tok) {
+            if saw_pos {
                 return (0, 0, 0);
-            };
-        } else if eq_bytes(tok, b"PROD") {
-            flags |= 2;
-        } else if eq_bytes(tok, b"DEV") {
-            flags |= 1;
-        } else if rw == 0
-            && let Some((w, h)) = parse_res_token(tok)
-        {
-            rw = w;
-            rh = h;
+            }
+            saw_kv = true;
+            if eq_bytes(k, b"mode") {
+                if mode_set {
+                    return (0, 0, 0);
+                }
+                let Some(m) = parse_mode_value(v) else {
+                    return (0, 0, 0);
+                };
+                mode = m;
+                mode_set = true;
+            } else if eq_bytes(k, b"res") {
+                if rw != 0 {
+                    return (0, 0, 0);
+                }
+                let Some((w, h)) = parse_res_token(v) else {
+                    return (0, 0, 0);
+                };
+                rw = w;
+                rh = h;
+            } else if eq_bytes(k, b"profile") {
+                if profile_set {
+                    return (0, 0, 0);
+                }
+                profile_set = true;
+                if eq_bytes(v, b"PROD") {
+                    flags |= 2;
+                } else if eq_bytes(v, b"DEV") {
+                    flags |= 1;
+                } else {
+                    return (0, 0, 0);
+                }
+            } else {
+                flags |= 4;
+            }
         } else {
-            flags |= 4;
+            if saw_kv {
+                return (0, 0, 0);
+            }
+            saw_pos = true;
+            if tok_idx == 0 && !mode_set {
+                let Some(m) = parse_mode_value(tok) else {
+                    return (0, 0, 0);
+                };
+                mode = m;
+                mode_set = true;
+            } else if eq_bytes(tok, b"PROD") {
+                flags |= 2;
+            } else if eq_bytes(tok, b"DEV") {
+                flags |= 1;
+            } else if rw == 0
+                && let Some((w, h)) = parse_res_token(tok)
+            {
+                rw = w;
+                rh = h;
+            } else {
+                flags |= 4;
+            }
         }
         tok_idx = tok_idx.saturating_add(1);
     }
-    if tok_idx == 0 {
+    if tok_idx == 0 || !mode_set {
         return (0, 0, 0);
     }
     (mode | if flags == 1 { 0x80 } else { 0 }, rw, rh)
+}
+
+#[inline(never)]
+fn parse_mode_value(tok: &[u8]) -> Option<u8> {
+    if eq_bytes(tok, b"DESKTOP") {
+        Some(2)
+    } else if eq_bytes(tok, b"INTERACTIVE") || eq_bytes(tok, b"DIRECT_CONSOLE") {
+        Some(1)
+    } else if eq_bytes(tok, b"SELFCHECK") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn split_kv_token(tok: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut eq = 0usize;
+    while eq < tok.len() {
+        if tok[eq] == b'=' {
+            return (eq > 0 && eq + 1 < tok.len()).then_some((&tok[..eq], &tok[eq + 1..]));
+        }
+        eq += 1;
+    }
+    None
 }
 
 #[inline(never)]

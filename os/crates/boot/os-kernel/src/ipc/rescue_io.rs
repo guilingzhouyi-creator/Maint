@@ -4,12 +4,13 @@
 #![cfg(target_os = "none")]
 
 use os_abi::constants::KERN_CONSOLE_SHM_RESCUE_DIAG_OFF;
+use os_abi::gos1::GOS1_MAGIC;
 use os_abi::rescue_diag::{
     RESCUE_FLAG_QUARANTINED, RESCUE_FLAG_RECOVERABLE, RESCUE_FLAG_RESTARTED, RescueDiagClass,
     RescueDiagnosticRing, RescueHintCode, RescueLayer,
 };
 
-use crate::boot::arch_bringup::{is_com2_ready, log_com1, set_active_uart_com2, write_uart_bytes};
+use crate::boot::arch_bringup::{boot_gen_full, log_com1, write_uart_bytes, write_uart_port};
 pub use crate::ipc::crash_xray::{pack_r0_dag_meta, record_r0_dag};
 
 /// Write a decimal (`hex_nibbles == 0`) or fixed-width uppercase hex `val` after `key` on active UART.
@@ -55,30 +56,41 @@ pub(crate) fn emit_hex_list(prefix: &str, sep: &[u8], vals: &[u64]) {
     write_uart_bytes(b"\n");
 }
 
-#[cold]
-pub(crate) fn emit_hex_list_pfx(prefix: &str, vals: &[u64]) {
-    emit_hex_list(prefix, b" 0x", vals);
-}
-
-/// Emit a 4-word machine telemetry frame (`is_mem_ledger`: `MEM_LEDGER` vs `TELEM_EVT`/`LIFECYCLE_EVT`)
-/// to dedicated COM2 (`0x2F8`) when present, and to COM1 when lifecycle or COM2 is absent.
+/// Emit one Castagnoli-CRC32C-framed `GOS1` binary record strictly to COM2 (`0x2F8`).
+/// `meta_hi`: `kind:8 | flags:8<<8 | plen:8<<16 | origin:8<<24 | stream_gen:16<<32` (`rdi >> 8`).
 #[cold]
 #[inline(never)]
-pub(crate) fn emit_telem_words(is_mem_ledger: bool, vals: &[u64; 4]) {
-    let pfx = if is_mem_ledger {
-        "MEM_LEDGER"
-    } else {
-        "TELEM_EVT"
-    };
-    if is_com2_ready() {
-        set_active_uart_com2(true);
-        emit_hex_list_pfx(pfx, vals);
-        set_active_uart_com2(false);
-        if is_mem_ledger {
-            return;
-        }
+pub(crate) fn emit_gos1_raw(meta_hi: u64, tick_lo: u32, words: &[u64; 5]) -> u64 {
+    const _: () = assert!(os_abi::gos1::GOS1_FLAG_ALL == 0x3F);
+    let k = meta_hi as u8;
+    let body_words = 6usize + usize::from(k != 4);
+    if k.wrapping_sub(1) >= 7
+        || (meta_hi & 0xFFFF_0000_0000_C000) != 0
+        || ((meta_hi >> 16) as u8) != (((body_words - 2) << 3) as u8)
+    {
+        return u64::MAX;
     }
-    emit_hex_list_pfx(if is_mem_ledger { pfx } else { "LIFECYCLE_EVT" }, vals);
+    let mut raw = [
+        u64::from(u32::from_le_bytes(GOS1_MAGIC)) | (meta_hi << 32),
+        u64::from(tick_lo)
+            | (u64::from((boot_gen_full() as u16) | 1) << 32)
+            | ((meta_hi & 0xFFFF_0000_0000) << 16),
+        words[0],
+        words[1],
+        words[2],
+        words[3],
+        words[4],
+        0,
+    ];
+    let body_len = body_words << 3;
+    // SAFETY: `raw` is initialized 64 B little-endian stack buffer (`body_len` is 48 or 56).
+    let crc = unsafe { crate::ipc::shm_io::crc32c_raw_prefix(raw.as_ptr().cast::<u8>(), body_len) };
+    raw[body_words & 7] = u64::from(crc);
+    // SAFETY: `body_len + 4` is 52 or 60 bytes within the 64 B `raw` buffer.
+    let ok = write_uart_port(true, unsafe {
+        core::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), body_len + 4)
+    });
+    u64::from(!ok)
 }
 
 /// Pack `(sub, err, pid, slot, sev)` into one `u64` and push to Domain B `KernelDiagRing<16>`.
@@ -226,22 +238,13 @@ pub fn publish_cpl3_fault_diag(
         if hhdm != 0 && active_pml4 != 0 {
             let leaf =
                 crate::ipc::crash_xray::walk_leaf_pte_hhdm(hhdm, active_pml4, fault_cr2, false);
-            emit_hex_list_pfx("RESCUE_PT", &[active_pml4, leaf]);
+            emit_hex_list("RESCUE_PT", b" 0x", &[active_pml4, leaf]);
         }
     }
 }
 
-#[inline(always)]
-pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
-    crate::ipc::portal_bridge::push_domain_upcall(
-        os_abi::upcall_abi::KernelUpcallKind::DomainFault,
-        dom,
-        pid,
-        vec,
-    );
-}
-
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
     crate::ipc::portal_bridge::push_domain_upcall(
         os_abi::upcall_abi::KernelUpcallKind::SecurityViolation,

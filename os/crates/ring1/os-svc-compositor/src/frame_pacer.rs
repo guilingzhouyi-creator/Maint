@@ -270,6 +270,14 @@ impl FramePacer {
         }
     }
 
+    /// Clear dirty/urgent commit flags after a verified zero-write empty-damage skip
+    /// without falsely inflating `frames_submitted` / `frames_presented` / `buffers_released`.
+    #[inline(always)]
+    pub fn clear_clean_skip(&mut self) {
+        self.pending_commits = 0;
+        self.urgent_overlay = false;
+    }
+
     /// Record explicit scanout buffer release confirmation from the presentation backend.
     #[inline(always)]
     pub fn record_buffer_released(&mut self) {

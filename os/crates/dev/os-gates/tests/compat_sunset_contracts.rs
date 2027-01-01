@@ -121,6 +121,23 @@ fn b(data: &[u8]) {
         "crates/boot/os-kernel/src/d.rs",
         "fn d() { let _ = console_bridge::register_client_portal(1, 0); }\n",
     );
+    tree.write(
+        "crates/ring2/os-console/src/e.rs",
+        r#"
+fn e(st: PipeStageSpec) {
+    let _ = parse_typed_command();
+    let _: ParsedConsoleCommand;
+    let _ = release_and_reap_by_owner(1, true);
+    if matches!(st, PipeStageSpec::FilterWhere { .. }) {
+        continue;
+    }
+    let _ = "approval-id|token|secret|password|data";
+    let _ = "LIFECYCLE_EVT";
+    let _ = "TELEM_EVT";
+    let _ = TRACE_V2_MARKER_BIT;
+}
+"#,
+    );
     let report = evaluate_os_compat_sunset(tree.path());
     assert!(!report.passed());
     assert_eq!(
@@ -159,6 +176,18 @@ fn rejects_expired_over_ttl_and_dangling_registry_entries() {
     assert!(!report.passed());
     assert_eq!(report.counters.expired_entries, 1);
     assert!(report.violations.len() >= 4);
+}
+
+#[test]
+fn rejects_reintroduced_retired_qemu_or_trace_replay_scripts() {
+    let tree = TempOsTree::new("retired_scripts");
+    tree.write("crates/ring1/sample/src/lib.rs", "pub fn clean() {}\n");
+    tree.write("scripts/run-qemu-console.sh", "#!/usr/bin/env bash\n");
+    tree.write("scripts/trace_replay.py", "# retired\n");
+    tree.write("scripts/test_trace_replay.py", "# retired\n");
+    let report = evaluate_os_compat_sunset(tree.path());
+    assert!(!report.passed());
+    assert_eq!(report.counters.retired_protocol_hits, 3);
 }
 
 #[test]

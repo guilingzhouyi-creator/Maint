@@ -402,3 +402,64 @@ pub const fn hex_nibble(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Pure `#![no_std]`, zero-alloc RFC 2104 HMAC-SHA256 over `(key, domain, data)`.
+/// Domain separation prevents cross-protocol tag reuse (`domain || 0x00 || data`).
+#[must_use]
+pub const fn hmac_sha256_domain(key: &[u8], domain: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut kh = Sha256::new();
+        kh.update(key);
+        let digest = kh.finalize();
+        let mut i = 0usize;
+        while i < 32 {
+            k_block[i] = digest[i];
+            i += 1;
+        }
+    } else {
+        let mut i = 0usize;
+        while i < key.len() {
+            k_block[i] = key[i];
+            i += 1;
+        }
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5Cu8; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+        i += 1;
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    if !domain.is_empty() {
+        inner.update(domain);
+        inner.update(&[0u8]);
+    }
+    inner.update(data);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize()
+}
+
+/// Pure `#![no_std]` RFC 2104 HMAC-SHA256 (`hmac_sha256_domain(key, b"", data)`).
+#[must_use]
+pub const fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    hmac_sha256_domain(key, b"", data)
+}
+
+/// Constant-time verification of domain-separated HMAC-SHA256 tag.
+#[must_use]
+pub const fn verify_hmac_sha256_domain(
+    key: &[u8],
+    domain: &[u8],
+    data: &[u8],
+    expected_tag: &[u8; 32],
+) -> bool {
+    let computed = hmac_sha256_domain(key, domain, data);
+    ct_eq(&computed, expected_tag)
+}

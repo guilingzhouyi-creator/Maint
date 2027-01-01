@@ -21,7 +21,7 @@ pub use governed_treasury::GovernedZoneTreasury;
 pub use page_meta::{
     ArenaTag, BoundedMockTreasury, DomainTreasuryPort, FREE_LIST_EMPTY, SlabPageMeta,
 };
-pub use sharded_core::{AllocStats, ShardedSlabCore, SlabAllocHandle};
+pub use sharded_core::{AllocStats, OfflineReclaimReport, ShardedSlabCore, SlabAllocHandle};
 pub use size_class::{
     MAX_SLAB_CLASS_BYTES, NUM_SIZE_CLASSES, SIZE_CLASS_BYTES, SLAB_PAGE_BYTES, size_to_class_idx,
     slots_for_class,

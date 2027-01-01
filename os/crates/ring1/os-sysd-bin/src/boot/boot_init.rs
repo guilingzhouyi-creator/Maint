@@ -21,6 +21,7 @@ pub(crate) fn init_sysd_boot(
     if state.init_default().is_err() {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     }
+    state.refresh_domain_a_from_portal(portal);
     state.seed_boot_theme_id(hdr.theme_preset_id);
     let l0_rect = state.current_layout(hdr).canvas_rect;
     let selfcheck_mode =
@@ -30,6 +31,14 @@ pub(crate) fn init_sysd_boot(
     state
         .session
         .init_boot(desktop_boot, selfcheck_mode, 1, RING2_CONSOLE_CLIENT_PID);
+    let boot_ev = if selfcheck_mode {
+        os_svc_procmgr::SESS_EV_BOOT_SELFCHECK
+    } else if desktop_boot {
+        os_svc_procmgr::SESS_EV_BOOT_DESKTOP
+    } else {
+        os_svc_procmgr::SESS_EV_BOOT_CONSOLE
+    };
+    state.dispatch_session_hsm(portal, hdr, boot_ev, 0);
     state.register_client_surface(
         portal,
         hdr,
@@ -64,49 +73,47 @@ pub(crate) fn init_sysd_boot(
     } else if state.try_cutover_storaged_boot(false) {
         state.hydrate_runtime_from_storaged(portal, hdr);
     }
+    let boot_clk = portal.read_clock_snapshot();
+    state.clock_snapshot = boot_clk;
+    state
+        .watchdog
+        .set_config(os_svc_governance::RenderWatchdogConfig::for_tsc_khz(
+            u64::from(boot_clk.effective_tsc_khz()),
+        ));
+    let init_clock_commit = state
+        .time_authority
+        .init_from_boot(&boot_clk, state.config.settings.timezone_config());
+    state.apply_clock_commit_to_ring0(portal, init_clock_commit);
     let _ = state.try_cutover_compd_boot(portal, hdr, selfcheck_mode);
     let _ = state.try_cutover_devmgrd_boot();
     let _ = state.try_cutover_fontd_boot();
-    // Bring up isolated CPL3 `drv.input` (`INPUTDRV.ELF`, ASID=5) when VirtIO-Input hardware
-    // is present on PCIe ECAM; silently stays on Ring 0 Tier-0 PS/2 when absent or selfcheck.
+    // Bring up isolated CPL3 `drv.input` (`INPUTDRV.ELF`, ASID=5) and `drv.gpu` (`GPUDRV.ELF`, ASID=9).
     if !selfcheck_mode {
-        let spawned = os_user_rt::sys_proc_spawn_image(
-            os_abi::boot_image_catalog::BOOT_IMAGE_ID_INPUTDRV,
-            os_abi::operation_abi::ProcessRealm::DriverHost as u8,
-            4,
-            os_abi::display_abi::DirtyRect::ZERO,
-        );
-        if spawned != u64::MAX {
-            state.hot.inputdrv_pid = (spawned & 0xFFFF) as u16;
-            let slot = (spawned >> 16) & 0xFFFF;
-            let _ = os_user_rt::sys_driver_grant_bind(
-                slot,
-                os_abi::blkdrv_shm::DRV_GRANT_CMD_STEP,
-                0,
-                0,
-            );
-            state.notify_devmgrd_driver_health(slot as u16, state.hot.inputdrv_pid, 0x01, 0);
-        }
-        // Bring up isolated CPL3 `drv.gpu` (`GPUDRV.ELF`, ASID=9) when VirtIO-GPU hardware
-        // (`virtio-vga` or `virtio-gpu-pci`) is present; seamlessly stays on GOP ShadowScanout if absent.
-        let gpu_spawned = os_user_rt::sys_proc_spawn_image(
-            os_abi::boot_image_catalog::BOOT_IMAGE_ID_GPUDRV,
-            os_abi::operation_abi::ProcessRealm::DriverHost as u8,
-            8,
-            os_abi::display_abi::DirtyRect::ZERO,
-        );
-        if gpu_spawned != u64::MAX {
-            state.hot.gpudrv_pid = (gpu_spawned & 0xFFFF) as u16;
-            let slot = (gpu_spawned >> 16) & 0xFFFF;
-            let _ = os_user_rt::sys_driver_grant_bind(
-                slot,
-                os_abi::blkdrv_shm::DRV_GRANT_CMD_STEP,
-                0,
-                0,
-            );
-            state.notify_devmgrd_driver_health(slot as u16, state.hot.gpudrv_pid, 0x01, 0);
-        }
+        state.hot.inputdrv_pid =
+            spawn_boot_driver(state, os_abi::boot_image_catalog::BOOT_IMAGE_ID_INPUTDRV, 4);
+        state.hot.gpudrv_pid =
+            spawn_boot_driver(state, os_abi::boot_image_catalog::BOOT_IMAGE_ID_GPUDRV, 8);
         state.poll_input_transport_telemetry(portal);
     }
+    state.emit_gos1_boot_epoch(hdr);
     (selfcheck_mode, desktop_boot)
+}
+
+#[cold]
+#[inline(never)]
+fn spawn_boot_driver(state: &mut SysdRuntimeState, image_id: u16, slot_hint: u16) -> u16 {
+    let spawned = os_user_rt::sys_proc_spawn_image(
+        image_id,
+        os_abi::operation_abi::ProcessRealm::DriverHost as u8,
+        slot_hint,
+        os_abi::display_abi::DirtyRect::ZERO,
+    );
+    if spawned == u64::MAX {
+        return 0;
+    }
+    let pid = (spawned & 0xFFFF) as u16;
+    let slot = (spawned >> 16) & 0xFFFF;
+    let _ = os_user_rt::sys_driver_grant_bind(slot, os_abi::blkdrv_shm::DRV_GRANT_CMD_STEP, 0, 0);
+    state.notify_devmgrd_driver_health(slot as u16, pid, 0x01, 0);
+    pid
 }

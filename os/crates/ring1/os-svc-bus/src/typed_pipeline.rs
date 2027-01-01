@@ -245,22 +245,23 @@ impl Plan9TypedPipeline {
         self.eval_stage_plan_inner(
             input,
             Some(&mut |rule_id_ev, active_len| {
-                if let Some(router) = plumber.as_deref_mut() {
-                    let _ = router.dispatch_ref(
-                        rule_id_ev.0,
-                        auth_domain,
-                        sender_badge,
-                        0,
-                        0,
-                        active_len,
-                        &PlumberDispatch {
-                            event_kind: rule_id_ev.1,
-                            requires_approval: false,
-                            destructive: false,
-                            hops_so_far: 0,
-                        },
-                    )?;
-                }
+                let Some(router) = plumber.as_deref_mut() else {
+                    return Err(KernelErrorCode::InvalidRequest);
+                };
+                let _ = router.dispatch_ref(
+                    rule_id_ev.0,
+                    auth_domain,
+                    sender_badge,
+                    0,
+                    0,
+                    active_len,
+                    &PlumberDispatch {
+                        event_kind: rule_id_ev.1,
+                        requires_approval: false,
+                        destructive: false,
+                        hops_so_far: 0,
+                    },
+                )?;
                 Ok(())
             }),
         )
@@ -305,11 +306,11 @@ impl Plan9TypedPipeline {
                     let mut k = 0usize;
                     while k < active_len {
                         let row_idx = order[k];
-                        if input
+                        if let Some(cell) = input
                             .rows
                             .get(usize::from(row_idx))
                             .and_then(|r| r.get(cidx))
-                            .is_some_and(|cell| cell_matches(cell, *cmp, vbytes, *val_u64))
+                            && cell_matches(cell, *cmp, vbytes, *val_u64)?
                         {
                             order[write] = row_idx;
                             write += 1;
@@ -382,9 +383,10 @@ impl Plan9TypedPipeline {
                     rule_id,
                     event_kind,
                 } => {
-                    if let Some(cb) = on_plumb.as_deref_mut() {
-                        cb((*rule_id, *event_kind), active_len as u32)?;
-                    }
+                    let Some(cb) = on_plumb.as_deref_mut() else {
+                        return Err(KernelErrorCode::InvalidRequest);
+                    };
+                    cb((*rule_id, *event_kind), active_len as u32)?;
                 }
                 PipeStageSpec::FormatUnits { .. } => {}
             }

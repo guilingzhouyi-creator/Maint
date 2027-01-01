@@ -223,12 +223,6 @@ impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
         reaped
     }
 
-    /// Release all leases held by `owner_key` and transition any matching instance to `Reaped`/`Quarantined`.
-    #[inline]
-    pub fn release_and_reap_by_owner(&mut self, owner_key: u32, teardown_ok: bool) -> u32 {
-        self.release_and_reap_by_owner_gen(owner_key, 0, teardown_ok)
-    }
-
     /// Register and immediately activate a spawned `UserApplication` client directly into `Ready`
     /// with one active lease (compact Ring 1 fast-path equivalent to `request_activation` + `mark_ready`).
     #[cfg_attr(target_os = "none", inline(never))]

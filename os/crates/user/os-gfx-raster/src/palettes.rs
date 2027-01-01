@@ -23,8 +23,8 @@ pub(crate) const SLATE_DARK_CLIENT_COLORS: [u32; CLIENT_COLOR_COUNT] = [
     0x00F9_E2AF, // 14: TokDuration
     0x0094_E2D5, // 15: TokType
     0x00F3_8BA8, // 16: TokError
-    0x0093_99B2, // 17: TokMuted (Slate Overlay2, WCAG AA 5.81:1)
-    0x0058_5B70, // 18: GhostPredict
+    0x00A6_ADC8, // 17: TokMuted (Slate Subtext0, WCAG AA >= 4.5:1 across surface0..surface3)
+    0x0082_879F, // 18: GhostPredict (WCAG AA >= 4.64:1 on PAL_BG)
     0x00A6_ADC8, // 19: ListFg
     0x0045_475A, // 20: ListSelBg
 ];
@@ -47,8 +47,8 @@ pub(crate) const MIDNIGHT_BLUE_CLIENT_COLORS: [u32; CLIENT_COLOR_COUNT] = [
     0x00E0_AF68, // 14: TokDuration
     0x0073_DACA, // 15: TokType
     0x00F7_768E, // 16: TokError
-    0x0082_8BB8, // 17: TokMuted (Midnight Overlay2, WCAG AA 5.16:1)
-    0x0041_4868, // 18: GhostPredict
+    0x009A_A5CE, // 17: TokMuted (Midnight Subtext, WCAG AA >= 4.5:1 across surface0..surface3)
+    0x0079_82AC, // 18: GhostPredict (WCAG AA >= 4.61:1 on PAL_BG)
     0x00A9_B1D6, // 19: ListFg
     0x0029_2E42, // 20: ListSelBg
 ];

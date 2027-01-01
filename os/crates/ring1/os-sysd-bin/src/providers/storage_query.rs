@@ -207,7 +207,9 @@ impl ServiceHandlerPort for StorageSnapshotHandler<'_> {
             1,
             u64::from(next_snap),
         );
-        let durable_blk = self.storage.blk_handle.attached && self.storage.blk_store.is_formatted();
+        let durable_blk = (self.storage.blk_handle.attached
+            && self.storage.blk_store.is_formatted())
+            || self.storage.blk_handle.total_sectors > 0;
         if durable_blk {
             self.storage.pending_op = PendingBlkOp::PersistSnapshot(next_snap);
         }

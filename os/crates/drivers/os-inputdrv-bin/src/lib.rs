@@ -16,36 +16,42 @@ mod dma_window;
 use core::sync::atomic::{Ordering, fence};
 
 use os_abi::block_abi::{MmioWidth, MmioWindowPort};
-use os_abi::constants::{ABI_VERSION, KERN_DRV_INPUT_SHM_VA};
+use os_abi::constants::{
+    ABI_VERSION, INPUT_TRANSPORT_FLAG_VIRTIO_KBD, INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE,
+    INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS, KERN_DRV_INPUT_SHM_VA,
+};
+use os_abi::device_abi::PeripheralClass;
 use os_abi::error::KernelErrorCode;
 use os_abi::input_abi::KeyEvent;
 use os_abi::inputdrv_shm::{
-    INPUT_DEV_UID_FLAG_IOMMU, INPUTDRV_KEY_RING_SLOTS, INPUTDRV_MAX_DEVICES, INPUTDRV_PORTAL_MAGIC,
-    INPUTDRV_PTR_RING_SLOTS, INPUTDRV_RAW_RING_SLOTS, INPUTDRV_SHM_BYTES, INPUTDRV_STATE_READY,
-    INPUTDRV_TRANSPORT_VIRTIO_INPUT, INPUTDRV_TRANSPORT_VIRTIO_TABLET,
-    INPUTDRV_TRANSPORT_XHCI_HID_KBD, INPUTDRV_TRANSPORT_XHCI_HID_MOUSE,
-    INPUTPORTAL_DEV_GRANT_STRIDE, INPUTPORTAL_OFF_ABI_VER, INPUTPORTAL_OFF_DEV_GRANTS,
-    INPUTPORTAL_OFF_DEVICE_COUNT, INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN,
-    INPUTPORTAL_OFF_KEY_CONS_TAIL, INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING,
-    INPUTPORTAL_OFF_MAGIC, INPUTPORTAL_OFF_MALFORMED_DROPS, INPUTPORTAL_OFF_PROCESSED_EVENTS,
-    INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD, INPUTPORTAL_OFF_PTR_RING,
-    INPUTPORTAL_OFF_RAW_CONS_TAIL, INPUTPORTAL_OFF_RAW_PROD_HEAD, INPUTPORTAL_OFF_RAW_RING,
-    INPUTPORTAL_OFF_STATE, INPUTPORTAL_OFF_TRANSPORT_KIND,
+    INPUT_DEV_UID_FLAG_IOMMU, INPUT_GATE_BIT_GUI_POINTER_ACTIVE, INPUTDRV_KEY_RING_SLOTS,
+    INPUTDRV_MAX_DEVICES, INPUTDRV_PORTAL_MAGIC, INPUTDRV_PTR_RING_SLOTS, INPUTDRV_RAW_RING_SLOTS,
+    INPUTDRV_SHM_BYTES, INPUTDRV_STATE_READY, INPUTDRV_TRANSPORT_VIRTIO_INPUT,
+    INPUTDRV_TRANSPORT_VIRTIO_TABLET, INPUTDRV_TRANSPORT_XHCI_HID_KBD,
+    INPUTDRV_TRANSPORT_XHCI_HID_MOUSE, INPUTPORTAL_DEV_GRANT_STRIDE, INPUTPORTAL_OFF_ABI_VER,
+    INPUTPORTAL_OFF_DEV_CLASSES, INPUTPORTAL_OFF_DEV_GRANTS, INPUTPORTAL_OFF_DEVICE_COUNT,
+    INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS,
+    INPUTPORTAL_OFF_HW_TRANSPORT_MASK, INPUTPORTAL_OFF_KEY_CONS_TAIL,
+    INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_MAGIC,
+    INPUTPORTAL_OFF_MALFORMED_DROPS, INPUTPORTAL_OFF_PERIPHERAL_GATE,
+    INPUTPORTAL_OFF_PROCESSED_EVENTS, INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD,
+    INPUTPORTAL_OFF_PTR_RING, INPUTPORTAL_OFF_RAW_CONS_TAIL, INPUTPORTAL_OFF_RAW_PROD_HEAD,
+    INPUTPORTAL_OFF_RAW_RING, INPUTPORTAL_OFF_STATE, INPUTPORTAL_OFF_TRANSPORT_KIND,
 };
 use os_abi::pointer_abi::PointerEvent;
 use os_abi::ports::{DRIVER_HOST_KIND_INPUT, DriverHealthDigest, DriverHostPort, DriverHostState};
 use os_arch_x86_64::CheckedMmioWindow;
 use os_drv_input::{
-    DecodedInputEvent, VIRTIO_INPUT_DMA_BYTES, VirtioInputBarLayout, VirtioInputDecoder,
-    VirtioInputModernTransport, XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder,
-    XhciHidMouseDecoder,
+    DecodedInputEvent, HighHzPointerPoller, VIRTIO_INPUT_DMA_BYTES, VirtioInputBarLayout,
+    VirtioInputDecoder, VirtioInputModernTransport, XHCI_HID_MAX_EVENTS_PER_REPORT,
+    XhciHidKeyboardDecoder, XhciHidMouseDecoder,
 };
 use os_user_rt::{sys_clock_read, sys_exit_console, sys_wait_notify};
 
 use crate::dma_window::WindowDmaRegion;
 
 fn write_key_event(shm: &CheckedMmioWindow, slot: usize, ev: &KeyEvent) {
-    let base = INPUTPORTAL_OFF_KEY_RING + (slot % INPUTDRV_KEY_RING_SLOTS) * 32;
+    let base = INPUTPORTAL_OFF_KEY_RING + (slot & (INPUTDRV_KEY_RING_SLOTS - 1)) * 32;
     let w0 =
         u64::from(ev.magic) | (u64::from(ev.abi_version) << 32) | (u64::from(ev.keycode) << 48);
     let w1 = u64::from(ev.action)
@@ -59,7 +65,7 @@ fn write_key_event(shm: &CheckedMmioWindow, slot: usize, ev: &KeyEvent) {
 }
 
 fn write_pointer_event(shm: &CheckedMmioWindow, slot: usize, ev: &PointerEvent) {
-    let base = INPUTPORTAL_OFF_PTR_RING + (slot % INPUTDRV_PTR_RING_SLOTS) * 32;
+    let base = INPUTPORTAL_OFF_PTR_RING + (slot & (INPUTDRV_PTR_RING_SLOTS - 1)) * 32;
     let w0 = u64::from(ev.magic)
         | (u64::from(ev.abi_version) << 32)
         | (u64::from(ev.event_kind) << 48)
@@ -181,13 +187,19 @@ type HwInputTransport = VirtioInputModernTransport<CheckedMmioWindow, WindowDmaR
 
 fn init_granted_virtio_inputs(
     shm: &CheckedMmioWindow,
-) -> ([Option<HwInputTransport>; INPUTDRV_MAX_DEVICES], bool) {
+) -> (
+    [Option<HwInputTransport>; INPUTDRV_MAX_DEVICES],
+    [PeripheralClass; INPUTDRV_MAX_DEVICES],
+    bool,
+) {
     let mut transports: [Option<HwInputTransport>; INPUTDRV_MAX_DEVICES] = [None, None, None];
+    let mut classes = [PeripheralClass::PlatformAux; INPUTDRV_MAX_DEVICES];
     let count = (shm
         .read(INPUTPORTAL_OFF_DEVICE_COUNT, MmioWidth::U8)
         .unwrap_or(0) as usize)
         .min(INPUTDRV_MAX_DEVICES);
     let mut abs_active = false;
+    let mut hw_tr_mask = 0u32;
     let mut i = 0usize;
     while i < count {
         let off = INPUTPORTAL_OFF_DEV_GRANTS + i * INPUTPORTAL_DEV_GRANT_STRIDE;
@@ -217,6 +229,9 @@ fn init_granted_virtio_inputs(
                 device_off,
             };
             if let Ok(tr) = HwInputTransport::init(mmio, dma, layout, dev_uid, i as u8, req_iommu) {
+                let c = tr.caps();
+                classes[i] =
+                    PeripheralClass::classify_virtio_input_caps(c.has_key, c.has_rel, c.has_abs);
                 if tr.supports_abs_pointer() {
                     abs_active = true;
                 }
@@ -227,23 +242,47 @@ fn init_granted_virtio_inputs(
     }
     // When an `EV_ABS` tablet (`virtio-tablet-pci`) is active, quiesce relative-only mice
     // (`has_rel && !has_abs && !has_key`) so both devices never fight over the global pointer.
-    if abs_active {
-        for slot in &mut transports {
-            if let Some(tr) = slot.as_mut() {
-                let c = tr.caps();
-                if c.has_rel && !c.has_abs && !c.has_key {
-                    let _ = tr.quiesce_and_reset();
-                    *slot = None;
+    let mut cls_packed = 0u32;
+    let mut j = 0usize;
+    while j < INPUTDRV_MAX_DEVICES {
+        if let Some(tr) = transports[j].as_mut() {
+            let c = tr.caps();
+            if abs_active && c.has_rel && !c.has_abs && !c.has_key {
+                let _ = tr.quiesce_and_reset();
+                transports[j] = None;
+                classes[j] = PeripheralClass::PlatformAux;
+            } else {
+                cls_packed |= u32::from(classes[j] as u8) << (j * 8);
+                if c.has_abs {
+                    hw_tr_mask |= u32::from(INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS);
+                } else if c.has_rel && !c.has_key {
+                    hw_tr_mask |= u32::from(INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE);
+                }
+                if c.has_key && !c.has_abs {
+                    hw_tr_mask |= u32::from(INPUT_TRANSPORT_FLAG_VIRTIO_KBD);
                 }
             }
         }
+        j += 1;
+    }
+    if abs_active {
         let _ = shm.write(
             INPUTPORTAL_OFF_TRANSPORT_KIND,
             MmioWidth::U16,
             u64::from(INPUTDRV_TRANSPORT_VIRTIO_TABLET),
         );
     }
-    (transports, abs_active)
+    let _ = shm.write(
+        INPUTPORTAL_OFF_DEV_CLASSES,
+        MmioWidth::U32,
+        u64::from(cls_packed),
+    );
+    let _ = shm.write(
+        INPUTPORTAL_OFF_HW_TRANSPORT_MASK,
+        MmioWidth::U32,
+        u64::from(hw_tr_mask),
+    );
+    (transports, classes, abs_active)
 }
 
 /// Safe entry point executed inside isolated CPL3 `INPUTDRV.ELF` (`ASID=5`, `ProcessRealm::DriverHost`).
@@ -264,7 +303,7 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     }
 
-    let (mut hw_transports, _abs_active) = init_granted_virtio_inputs(&shm);
+    let (mut hw_transports, hw_classes, _abs_active) = init_granted_virtio_inputs(&shm);
 
     let _ = shm.write(INPUTPORTAL_OFF_DRIVER_READY, MmioWidth::U8, 1);
     let _ = shm.write(
@@ -277,9 +316,16 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
     let mut virtio = VirtioInputDecoder::default();
     let mut hid_kbd = XhciHidKeyboardDecoder::new();
     let mut hid_mouse = XhciHidMouseDecoder::default();
+    let mut ptr_poller = HighHzPointerPoller::new_1000hz();
     let mut processed = 0u64;
     let mut kbd_batch = [KeyEvent::empty(); XHCI_HID_MAX_EVENTS_PER_REPORT];
-    let mut hw_batch: [Option<DecodedInputEvent>; 8] = [None; 8];
+    let mut hw_batch: [Option<DecodedInputEvent>; 32] = [None; 32];
+    let mut ptr_raw_batch = [[0u8; 4]; 8];
+    let mut ptr_raw_n = 0usize;
+    let mut ptr_out_batch = [PointerEvent::empty(); 8];
+    let mut last_focus_gen = 0u64;
+    let mut last_gui_ptr_active = false;
+    let mut quiesced_skips = 0u32;
 
     let _ = sys_wait_notify(0);
     loop {
@@ -288,22 +334,56 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
             .read(INPUTPORTAL_OFF_FOCUS_GEN, MmioWidth::U64)
             .unwrap_or(1)
             .max(1);
+        let gui_ptr_active = (shm
+            .read(INPUTPORTAL_OFF_PERIPHERAL_GATE, MmioWidth::U32)
+            .unwrap_or(0) as u32
+            & INPUT_GATE_BIT_GUI_POINTER_ACTIVE)
+            != 0;
+        if (last_focus_gen != 0 && focus_gen != last_focus_gen)
+            || (last_gui_ptr_active && !gui_ptr_active)
+        {
+            for tr in hw_transports.iter_mut().flatten() {
+                tr.reset_transient_state();
+            }
+            virtio.reset_transient_state();
+        }
+        last_focus_gen = focus_gen;
+        last_gui_ptr_active = gui_ptr_active;
         let now_tick = sys_clock_read();
         let mut any_work = false;
 
+        // Strictly classify and gate hardware drivers: `GuiPointer` devices are ONLY driven
+        // when Ring 2 GUI rendering is active; otherwise they are quiesced with 0 polling.
         let mut hw_drops = 0u64;
-        for tr in hw_transports.iter_mut().flatten() {
+        for (idx, slot) in hw_transports.iter_mut().enumerate() {
+            let Some(tr) = slot.as_mut() else {
+                continue;
+            };
+            if hw_classes[idx] == PeripheralClass::GuiPointer && !gui_ptr_active {
+                quiesced_skips = quiesced_skips.wrapping_add(1);
+                continue;
+            }
             if let Ok(n) = tr.poll_decoded(focus_gen, now_tick, &mut hw_batch) {
                 for ev in hw_batch.iter().take(n).flatten() {
                     match ev {
                         DecodedInputEvent::Key(k) => push_key_event(&shm, k),
-                        DecodedInputEvent::Pointer(p) => push_pointer_event(&shm, p),
+                        DecodedInputEvent::Pointer(p) if gui_ptr_active => {
+                            push_pointer_event(&shm, p);
+                        }
+                        DecodedInputEvent::Pointer(_) => {}
                     }
                     processed = processed.saturating_add(1);
                     any_work = true;
                 }
             }
             hw_drops = hw_drops.saturating_add(tr.malformed_drops());
+        }
+        if !gui_ptr_active {
+            let _ = shm.write(
+                INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS,
+                MmioWidth::U32,
+                u64::from(quiesced_skips),
+            );
         }
 
         let head = shm
@@ -317,8 +397,8 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                 .read(INPUTPORTAL_OFF_TRANSPORT_KIND, MmioWidth::U16)
                 .unwrap_or(0) as u16;
             while tail != head {
-                let off =
-                    INPUTPORTAL_OFF_RAW_RING + ((tail as usize) % INPUTDRV_RAW_RING_SLOTS) * 8;
+                let off = INPUTPORTAL_OFF_RAW_RING
+                    + ((tail as usize) & (INPUTDRV_RAW_RING_SLOTS - 1)) * 8;
                 let raw_u64 = shm.read(off, MmioWidth::U64).unwrap_or(0);
                 let bytes = raw_u64.to_le_bytes();
                 match transport {
@@ -326,8 +406,10 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                         let pkt = VirtioInputDecoder::parse_raw_bytes(bytes);
                         match virtio.feed_raw(pkt, focus_gen, now_tick) {
                             Some(DecodedInputEvent::Key(k)) => push_key_event(&shm, &k),
-                            Some(DecodedInputEvent::Pointer(p)) => push_pointer_event(&shm, &p),
-                            None => {}
+                            Some(DecodedInputEvent::Pointer(p)) if gui_ptr_active => {
+                                push_pointer_event(&shm, &p);
+                            }
+                            _ => {}
                         }
                     }
                     INPUTDRV_TRANSPORT_XHCI_HID_KBD => {
@@ -336,9 +418,20 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                             push_key_event(&shm, ev);
                         }
                     }
-                    INPUTDRV_TRANSPORT_XHCI_HID_MOUSE => {
-                        if let Some(p) = hid_mouse.decode_report(&bytes[..4], focus_gen) {
-                            push_pointer_event(&shm, &p);
+                    INPUTDRV_TRANSPORT_XHCI_HID_MOUSE if gui_ptr_active => {
+                        ptr_raw_batch[ptr_raw_n].copy_from_slice(&bytes[..4]);
+                        ptr_raw_n += 1;
+                        if ptr_raw_n == ptr_raw_batch.len() {
+                            let out_n = ptr_poller.ingest_xhci_burst(
+                                &mut hid_mouse,
+                                &ptr_raw_batch[..ptr_raw_n],
+                                focus_gen,
+                                &mut ptr_out_batch,
+                            );
+                            for p in &ptr_out_batch[..out_n] {
+                                push_pointer_event(&shm, p);
+                            }
+                            ptr_raw_n = 0;
                         }
                     }
                     _ => {}
@@ -353,6 +446,18 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                 MmioWidth::U32,
                 u64::from(tail),
             );
+        }
+        if ptr_raw_n > 0 {
+            let out_n = ptr_poller.ingest_xhci_burst(
+                &mut hid_mouse,
+                &ptr_raw_batch[..ptr_raw_n],
+                focus_gen,
+                &mut ptr_out_batch,
+            );
+            for p in &ptr_out_batch[..out_n] {
+                push_pointer_event(&shm, p);
+            }
+            ptr_raw_n = 0;
         }
 
         if any_work {

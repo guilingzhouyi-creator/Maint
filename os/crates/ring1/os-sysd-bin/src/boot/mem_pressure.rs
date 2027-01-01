@@ -4,7 +4,7 @@ use os_abi::client_mailbox::MAILBOX_EVENT_MEM_TRIM;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
 use os_abi::ports::LogSeverity;
-use os_user_rt::{Ring1PortalView, sys_proc_compact_mem, sys_proc_terminate_slot};
+use os_user_rt::{Ring1PortalView, sys_proc_compact_mem, sys_proc_terminate_slot_gen};
 
 use crate::SysdRuntimeState;
 
@@ -35,6 +35,40 @@ impl SysdRuntimeState {
             folded as u16,
             now_tick,
         );
+        let pseq = self.emit_trace_with_site(
+            crate::storage::trace_sink::trace_meta(
+                os_abi::trace_log::TraceEventKind::MemPressureTier,
+                if lvl >= 3 {
+                    LogSeverity::Error
+                } else {
+                    LogSeverity::Warn
+                },
+                lvl,
+            ),
+            crate::storage::trace_sink::trace_pid_code(0, u16::from(lvl)),
+            crate::storage::trace_sink::trace_u64_pair(budget, folded as u32),
+            0,
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                os_abi::diag_site::DiagSiteId::R1MemPressureCompact,
+            ),
+        );
+        if folded > 0 {
+            let _ = self.emit_trace_with_site(
+                crate::storage::trace_sink::trace_meta(
+                    os_abi::trace_log::TraceEventKind::MemCompactPages,
+                    LogSeverity::Info,
+                    lvl,
+                ),
+                crate::storage::trace_sink::trace_pid_code(0, folded as u16),
+                u64::from(folded as u32),
+                crate::storage::trace_sink::trace_u64_pair(pseq, 0),
+                crate::storage::trace_sink::trace_origin_site(
+                    os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                    os_abi::diag_site::DiagSiteId::R1MemPressureCompact,
+                ),
+            );
+        }
         if lvl >= 2 {
             self.broadcast_clients_mailbox(portal, false, false, MAILBOX_EVENT_MEM_TRIM, None);
         }
@@ -43,7 +77,15 @@ impl SysdRuntimeState {
         }
         // Sweep any orphan windowed Ring 2 child or crashed/quarantined Ring 2 slot.
         let target = if let Some((oslot, opid)) = self.session.find_orphan_console() {
-            let _ = sys_proc_terminate_slot(oslot, LifecycleFailureReason::OrphanReaped as u16);
+            let ogen = self
+                .session
+                .find_client_by_pid(opid)
+                .map_or(0, |c| c.generation);
+            let _ = sys_proc_terminate_slot_gen(
+                oslot,
+                LifecycleFailureReason::OrphanReaped as u16,
+                ogen,
+            );
             Some((
                 oslot,
                 opid,

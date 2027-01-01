@@ -36,6 +36,12 @@ pub struct ThemeTokenRecord {
     pub fg_muted: u32,
 }
 
+/// Authoritative cool-slate desktop chrome RGB table (SSOT shared across `os-desktop-bin`
+/// and WCAG 2.2 AA verification; zero per-app hardcoded chrome tables).
+pub const DESKTOP_COOL_CHROME_RGB: [u32; 8] = [
+    0x18_1825, 0x30_334B, 0x22_2238, 0x45_475A, 0x60_6581, 0x89_B4FA, 0x33_364B, 0x62_6681,
+];
+
 /// Canonical 5-preset visual token table (`0` hardcoded RGB duplication across Ring 2 apps).
 pub const THEME_TOKENS: [ThemeTokenRecord; 5] = [
     // 0: SlateDark
@@ -54,7 +60,7 @@ pub const THEME_TOKENS: [ThemeTokenRecord; 5] = [
         specular_rim: 0x0058_6380,
         accent: 0x004C_C2FF,
         fg_primary: 0x00EC_EFF4,
-        fg_muted: 0x0093_99B2,
+        fg_muted: 0x00A6_ADC8,
     },
     // 1: MidnightBlue
     ThemeTokenRecord {
@@ -72,7 +78,7 @@ pub const THEME_TOKENS: [ThemeTokenRecord; 5] = [
         specular_rim: 0x004E_5D82,
         accent: 0x0056_B6F7,
         fg_primary: 0x00E6_EDF3,
-        fg_muted: 0x0082_8BB8,
+        fg_muted: 0x009A_A5CE,
     },
     // 2: HighContrast
     ThemeTokenRecord {

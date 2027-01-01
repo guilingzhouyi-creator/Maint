@@ -6,7 +6,7 @@ use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::display_abi::{DirtyRect, encode_pixel};
 
 use crate::linear_color::{
-    avg16_swar_lin12, bayer4x4_threshold_q4, blend_swar_lin12_q8, rgb_to_swar_lin12,
+    avg16_swar_lin12, blend_swar_lin12_q8, dither_1d_row_q4, rgb_to_swar_lin12,
     swar_lin12_to_rgb_biased,
 };
 use crate::swar_pixel::blend_argb32_scalar;
@@ -462,13 +462,11 @@ fn shade_pixel(
         let a = ((u32::from(v_q8 - 183) * 754) >> 8) as u8;
         lin = blend_swar_lin12_q8(lin, env.veil_lin, a);
     }
+    let _ = x_rel;
     let thresh = if env.low_color {
         8u32
     } else {
-        u32::from(bayer4x4_threshold_q4(
-            usize::from(x_rel),
-            usize::from(y_rel),
-        ))
+        u32::from(dither_1d_row_q4(usize::from(y_rel)))
     };
     encode_pixel(swar_lin12_to_rgb_biased(lin, thresh), env.pf)
 }

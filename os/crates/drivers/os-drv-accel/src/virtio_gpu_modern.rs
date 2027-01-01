@@ -11,75 +11,23 @@ use os_abi::codec::{read_u16_le, read_u32_le};
 use os_abi::constants::UI_PIXEL_FMT_RGBX8888;
 use os_abi::error::KernelErrorCode;
 use os_abi::gpudrv_shm::{
-    VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_MOVE_CURSOR,
-    VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
-    VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
-    VIRTIO_GPU_CMD_UPDATE_CURSOR, VIRTIO_GPU_CURSOR_DIM_PX, VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
-    VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM,
-    VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
+    VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+    VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_SET_SCANOUT,
+    VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+    VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM, VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
 };
 
-const COMMON_DEV_FEATURE_SELECT: usize = 0x00;
-const COMMON_DEV_FEATURE: usize = 0x04;
-const COMMON_DRV_FEATURE_SELECT: usize = 0x08;
-const COMMON_DRV_FEATURE: usize = 0x0C;
-const COMMON_DEV_STATUS: usize = 0x14;
-const COMMON_QUEUE_SELECT: usize = 0x16;
-const COMMON_QUEUE_SIZE: usize = 0x18;
-const COMMON_QUEUE_ENABLE: usize = 0x1C;
-const COMMON_QUEUE_NOTIFY_OFF: usize = 0x1E;
-const COMMON_QUEUE_DESC_LO: usize = 0x20;
-const COMMON_QUEUE_DESC_HI: usize = 0x24;
-const COMMON_QUEUE_DRIVER_LO: usize = 0x28;
-const COMMON_QUEUE_DRIVER_HI: usize = 0x2C;
-const COMMON_QUEUE_DEVICE_LO: usize = 0x30;
-const COMMON_QUEUE_DEVICE_HI: usize = 0x34;
-
-const STATUS_ACKNOWLEDGE: u8 = 1;
-const STATUS_DRIVER: u8 = 2;
-const STATUS_DRIVER_OK: u8 = 4;
-const STATUS_FEATURES_OK: u8 = 8;
-
-const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0;
-const VIRTIO_F_ACCESS_PLATFORM_HI: u32 = 1 << 1;
-
-const VRING_DESC_F_NEXT: u16 = 1;
-const VRING_DESC_F_WRITE: u16 = 2;
-
-/// Minimum 2-page DMA aperture (8 KiB) hosting `controlq #0` (page 0) + `cursorq #1` (page 1).
-pub const VIRTIO_GPU_DMA_BYTES: usize = 8192;
-const CTRL_Q_SIZE: u16 = 16;
-const CUR_Q_SIZE: u16 = 8;
-const CTRL_PAGE_OFF: usize = 0x0000;
-const CUR_PAGE_OFF: usize = 0x1000;
-
-const DESC_OFF: usize = 0x000;
-const AVAIL_OFF: usize = 0x200;
-const USED_OFF: usize = 0x400;
-const REQ_BUF_OFF: usize = 0x600;
-const RESP_BUF_OFF: usize = 0x900;
-
-const SCANOUT_RES_A: u32 = 1;
-const SCANOUT_RES_B: u32 = 2;
-const CURSOR_RES_ID: u32 = 3;
-const CMD_POLL_SPINS: usize = 500_000;
-
-/// BAR capability offsets discovered by Ring 0 PCIe ECAM for one VirtIO-GPU function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtioGpuBarLayout {
-    pub common_off: usize,
-    pub notify_off: usize,
-    pub notify_off_multiplier: u32,
-    pub device_off: usize,
-}
-
-/// Probed display geometry returned by `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` for scanout 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct VirtioGpuDisplayInfo {
-    pub width: u32,
-    pub height: u32,
-    pub enabled: bool,
-}
+use crate::virtio_gpu_regs::{
+    AVAIL_OFF, CMD_POLL_SPINS, COMMON_DEV_FEATURE, COMMON_DEV_FEATURE_SELECT, COMMON_DEV_STATUS,
+    COMMON_DRV_FEATURE, COMMON_DRV_FEATURE_SELECT, COMMON_QUEUE_DESC_HI, COMMON_QUEUE_DESC_LO,
+    COMMON_QUEUE_DEVICE_HI, COMMON_QUEUE_DEVICE_LO, COMMON_QUEUE_DRIVER_HI, COMMON_QUEUE_DRIVER_LO,
+    COMMON_QUEUE_ENABLE, COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE,
+    CTRL_PAGE_OFF, CTRL_Q_SIZE, CUR_PAGE_OFF, CUR_Q_SIZE, DESC_OFF, REQ_BUF_OFF, RESP_BUF_OFF,
+    SCANOUT_RES_A, SCANOUT_RES_B, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
+    STATUS_FEATURES_OK, USED_OFF, VIRTIO_F_ACCESS_PLATFORM_HI, VIRTIO_F_VERSION_1_HI,
+    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+};
+pub use crate::virtio_gpu_regs::{VIRTIO_GPU_DMA_BYTES, VirtioGpuBarLayout, VirtioGpuDisplayInfo};
 
 #[derive(Debug, Clone, Copy)]
 struct QueueState {
@@ -93,19 +41,19 @@ struct QueueState {
 
 /// Zero-unsafe Modern VirtIO 1.2 GPU 2D `controlq #0` + `cursorq #1` transport.
 pub struct VirtioGpuModernTransport<M: MmioWindowPort, D: DmaRegionPort> {
-    mmio: M,
+    pub(crate) mmio: M,
     dma: D,
-    layout: VirtioGpuBarLayout,
+    pub(crate) layout: VirtioGpuBarLayout,
     ctrl_q: QueueState,
     cursor_q: QueueState,
     scanout_w: u16,
     scanout_h: u16,
     scanout_stride_px: u16,
-    active_res_id: u32,
-    cursor_ready: bool,
-    ready: bool,
-    frames_flushed: u64,
-    atomic_flips: u64,
+    pub(crate) active_res_id: u32,
+    pub(crate) cursor_ready: bool,
+    pub(crate) ready: bool,
+    pub(crate) frames_flushed: u64,
+    pub(crate) atomic_flips: u64,
 }
 
 impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
@@ -279,12 +227,16 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         })
     }
 
-    fn write_ctrl_hdr(dst: &mut [u8], cmd_type: u32) {
+    pub(crate) fn write_ctrl_hdr(dst: &mut [u8], cmd_type: u32) {
         dst[0..4].copy_from_slice(&cmd_type.to_le_bytes());
         dst[4..24].fill(0);
     }
 
-    fn submit_ctrl_sync(&mut self, req: &[u8], resp: &mut [u8]) -> Result<u32, KernelErrorCode> {
+    pub(crate) fn submit_ctrl_sync(
+        &mut self,
+        req: &[u8],
+        resp: &mut [u8],
+    ) -> Result<u32, KernelErrorCode> {
         if !self.ready || req.len() > 768 || resp.len() < 24 || resp.len() > 768 {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -307,7 +259,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
 
         self.dma.write_bytes(q.page_off + DESC_OFF, &d0)?;
         self.dma.write_bytes(q.page_off + DESC_OFF + 16, &d1)?;
-        let slot = usize::from(q.avail_idx % q.q_size);
+        let slot = usize::from(q.avail_idx & (q.q_size - 1));
         self.dma
             .write_bytes(q.page_off + AVAIL_OFF + 4 + slot * 2, &0u16.to_le_bytes())?;
         q.avail_idx = q.avail_idx.wrapping_add(1);
@@ -333,7 +285,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         Err(KernelErrorCode::Overrun)
     }
 
-    fn submit_cursor_sync(&mut self, req: &[u8; 56]) -> Result<(), KernelErrorCode> {
+    pub(crate) fn submit_cursor_sync(&mut self, req: &[u8; 56]) -> Result<(), KernelErrorCode> {
         if !self.ready {
             return Err(KernelErrorCode::InvalidRequest);
         }
@@ -344,7 +296,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         d0[0..8].copy_from_slice(&(base_iova + REQ_BUF_OFF as u64).to_le_bytes());
         d0[8..12].copy_from_slice(&(req.len() as u32).to_le_bytes());
         self.dma.write_bytes(q.page_off + DESC_OFF, &d0)?;
-        let slot = usize::from(q.avail_idx % q.q_size);
+        let slot = usize::from(q.avail_idx & (q.q_size - 1));
         self.dma
             .write_bytes(q.page_off + AVAIL_OFF + 4 + slot * 2, &0u16.to_le_bytes())?;
         q.avail_idx = q.avail_idx.wrapping_add(1);
@@ -385,7 +337,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         })
     }
 
-    fn create_and_attach_resource(
+    pub(crate) fn create_and_attach_resource(
         &mut self,
         res_id: u32,
         format: u32,
@@ -442,7 +394,37 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         scanout_iova: u64,
         scanout_bytes: u32,
     ) -> Result<(), KernelErrorCode> {
-        if width == 0 || height == 0 || stride_px < width || scanout_iova == 0 || scanout_bytes == 0
+        self.init_double_buffered_scanout_dual(
+            width,
+            height,
+            stride_px,
+            pixel_format,
+            scanout_iova,
+            scanout_iova,
+            scanout_bytes,
+        )
+    }
+
+    /// Create true dual-IOVA ping-pong scanout resources (`1` -> `scanout_iova_a`,
+    /// `2` -> `scanout_iova_b`), perform initial full transfer, and bind scanout 0 atomically.
+    // ALLOW_REASON: bare-metal VirtIO-GPU scanout setup forwards flat geometry & dual IOVA addresses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_double_buffered_scanout_dual(
+        &mut self,
+        width: u16,
+        height: u16,
+        stride_px: u16,
+        pixel_format: u16,
+        scanout_iova_a: u64,
+        scanout_iova_b: u64,
+        scanout_bytes: u32,
+    ) -> Result<(), KernelErrorCode> {
+        if width == 0
+            || height == 0
+            || stride_px < width
+            || scanout_iova_a == 0
+            || scanout_iova_b == 0
+            || scanout_bytes == 0
         {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -458,7 +440,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
             fmt,
             res_w,
             res_h,
-            scanout_iova,
+            scanout_iova_a,
             scanout_bytes,
         )?;
         self.create_and_attach_resource(
@@ -466,7 +448,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
             fmt,
             res_w,
             res_h,
-            scanout_iova,
+            scanout_iova_b,
             scanout_bytes,
         )?;
         self.scanout_w = width;
@@ -476,24 +458,6 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         self.transfer_rect(SCANOUT_RES_A, 0, 0, width, height)?;
         self.set_scanout_res(SCANOUT_RES_A, width, height)?;
         self.flush_rect(SCANOUT_RES_A, 0, 0, width, height)
-    }
-
-    /// Create and attach the dedicated `64x64` RGBA8888 hardware cursor resource (`3`).
-    pub fn init_cursor_resource(&mut self, cursor_iova: u64) -> Result<(), KernelErrorCode> {
-        if cursor_iova == 0 || !os_abi::constants::is_page_aligned(cursor_iova) {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        let dim = u32::from(VIRTIO_GPU_CURSOR_DIM_PX);
-        self.create_and_attach_resource(
-            CURSOR_RES_ID,
-            VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
-            dim,
-            dim,
-            cursor_iova,
-            dim * dim * 4,
-        )?;
-        self.cursor_ready = true;
-        Ok(())
     }
 
     fn transfer_rect(
@@ -542,6 +506,51 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         Ok(())
     }
 
+    #[inline]
+    fn clip_scanout_rect(
+        &self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<Option<(u16, u16, u16, u16)>, KernelErrorCode> {
+        if self.active_res_id == 0 || w == 0 || h == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let (cx, cy) = (x.min(self.scanout_w), y.min(self.scanout_h));
+        let (cw, ch) = (w.min(self.scanout_w - cx), h.min(self.scanout_h - cy));
+        Ok((cw > 0 && ch > 0).then_some((cx, cy, cw, ch)))
+    }
+
+    /// Transfer one clipped dirty rectangle to host backing without issuing `RESOURCE_FLUSH`.
+    pub fn transfer_dirty_rect(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<(), KernelErrorCode> {
+        if let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? {
+            self.transfer_rect(self.active_res_id, cx, cy, cw, ch)?;
+        }
+        Ok(())
+    }
+
+    /// Flush one clipped union rectangle after preceding [`transfer_dirty_rect`] batches.
+    pub fn flush_dirty_rect(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<(), KernelErrorCode> {
+        if let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? {
+            self.flush_rect(self.active_res_id, cx, cy, cw, ch)?;
+            self.frames_flushed = self.frames_flushed.saturating_add(1);
+        }
+        Ok(())
+    }
+
     /// Present one clipped rectangle; full-screen flips atomically swap ping-pong scanout resources.
     pub fn present_rect(
         &mut self,
@@ -551,9 +560,9 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
         h: u16,
         full_flip: bool,
     ) -> Result<(), KernelErrorCode> {
-        if self.active_res_id == 0 || w == 0 || h == 0 {
-            return Err(KernelErrorCode::InvalidField);
-        }
+        let Some((cx, cy, cw, ch)) = self.clip_scanout_rect(x, y, w, h)? else {
+            return Ok(());
+        };
         if full_flip && x == 0 && y == 0 && w >= self.scanout_w && h >= self.scanout_h {
             let next_res = if self.active_res_id == SCANOUT_RES_A {
                 SCANOUT_RES_B
@@ -566,80 +575,11 @@ impl<M: MmioWindowPort, D: DmaRegionPort> VirtioGpuModernTransport<M, D> {
             self.active_res_id = next_res;
             self.atomic_flips = self.atomic_flips.saturating_add(1);
         } else {
-            let cx = x.min(self.scanout_w);
-            let cy = y.min(self.scanout_h);
-            let cw = w.min(self.scanout_w.saturating_sub(cx));
-            let ch = h.min(self.scanout_h.saturating_sub(cy));
-            if cw == 0 || ch == 0 {
-                return Ok(());
-            }
             let res = self.active_res_id;
             self.transfer_rect(res, cx, cy, cw, ch)?;
             self.flush_rect(res, cx, cy, cw, ch)?;
         }
         self.frames_flushed = self.frames_flushed.saturating_add(1);
         Ok(())
-    }
-
-    /// Upload (`is_update = true`) or move (`is_update = false`) the hardware cursor on `cursorq #1`.
-    pub fn set_cursor(
-        &mut self,
-        is_update: bool,
-        x: u16,
-        y: u16,
-        hot_x: u16,
-        hot_y: u16,
-    ) -> Result<(), KernelErrorCode> {
-        if !self.cursor_ready {
-            return Err(KernelErrorCode::InvalidRequest);
-        }
-        if is_update {
-            let dim = VIRTIO_GPU_CURSOR_DIM_PX;
-            let mut tx = [0u8; 56];
-            Self::write_ctrl_hdr(&mut tx, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
-            tx[32..36].copy_from_slice(&u32::from(dim).to_le_bytes());
-            tx[36..40].copy_from_slice(&u32::from(dim).to_le_bytes());
-            tx[48..52].copy_from_slice(&CURSOR_RES_ID.to_le_bytes());
-            let mut resp = [0u8; 24];
-            if self.submit_ctrl_sync(&tx, &mut resp)? != VIRTIO_GPU_RESP_OK_NODATA {
-                return Err(KernelErrorCode::InvalidRequest);
-            }
-        }
-        let mut req = [0u8; 56];
-        Self::write_ctrl_hdr(
-            &mut req,
-            if is_update {
-                VIRTIO_GPU_CMD_UPDATE_CURSOR
-            } else {
-                VIRTIO_GPU_CMD_MOVE_CURSOR
-            },
-        );
-        req[28..32].copy_from_slice(&u32::from(x).to_le_bytes());
-        req[32..36].copy_from_slice(&u32::from(y).to_le_bytes());
-        req[40..44].copy_from_slice(&CURSOR_RES_ID.to_le_bytes());
-        req[44..48].copy_from_slice(&u32::from(hot_x).to_le_bytes());
-        req[48..52].copy_from_slice(&u32::from(hot_y).to_le_bytes());
-        self.submit_cursor_sync(&req)
-    }
-
-    #[must_use]
-    pub const fn active_resource_id(&self) -> u32 {
-        self.active_res_id
-    }
-
-    #[must_use]
-    pub const fn frames_flushed(&self) -> u64 {
-        self.frames_flushed
-    }
-
-    #[must_use]
-    pub const fn atomic_flips(&self) -> u64 {
-        self.atomic_flips
-    }
-
-    pub fn quiesce_and_reset(&mut self) -> Result<(), KernelErrorCode> {
-        self.ready = false;
-        self.mmio
-            .write(self.layout.common_off + COMMON_DEV_STATUS, MmioWidth::U8, 0)
     }
 }

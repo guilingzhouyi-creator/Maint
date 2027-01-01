@@ -92,6 +92,21 @@ impl SysdRuntimeState {
         logd_digest: [0; 4],
         local_trace_writer_locked: false,
         logd_forward_failures: 0,
+        trace_com2_drops: 0,
+        trace_seq_monotonic: 0,
+        trace_stream_gen: 0,
+        next_corr_id: 0,
+        recent_corr_ring: [(0, 0); 8],
+        recent_corr_head: 0,
+        dataflow_sample_seq: 0,
+        logd_unresolved_edges: 0,
+        boot_epoch_emitted: false,
+        last_health_pulse_tick: 0,
+        last_compd_presents_seen: 0,
+        audit_critical_failures: 0,
+        logd_last_audit_ack_seq: 0,
+        logd_last_audit_flushed_seq: 0,
+        mount_effect_fsm: os_svc_bus::EffectReceiptFsm::ZERO,
         storaged_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
         storaged_req_seq: 0,
         storaged_digest: [0; 4],
@@ -104,6 +119,31 @@ impl SysdRuntimeState {
         fontd_cutover: os_svc_procmgr::SingleWriterCutoverFsm::new_zero(),
         fontd_req_seq: 0,
         fontd_digest: [0; 4],
+        time_authority: os_svc_time::TimeAuthorityState::ZERO,
+        clock_snapshot: os_abi::clock_abi::AuthoritativeClockSnapshot {
+            source_kind: os_abi::clock_abi::ClockSourceKind::Unseeded,
+            flags: 0,
+            boot_tsc: 0,
+            utc_anchor_tsc: 0,
+            utc_anchor_secs: 0,
+            tsc_khz: 0,
+            utc_anchor_subsec_us: 0,
+            drift_ppb: 0,
+            tz_offset_mins: 0,
+            tz_flags: 0,
+            cal_generation: 0,
+            last_sync_mono_secs: 0,
+        },
+        pending_clock_ctl_active: false,
+        pending_clock_ctl: os_svc_time::ClockCalibrationCommit::ZERO,
+        hsm: os_svc_procmgr::GateOsHsmCoordinator::ZERO,
+        cursor_lib: os_svc_compositor::CursorConfigLibrary::ZERO,
+        cursor_cfg: os_abi::cursor_config::CursorConfigSpec::ZERO,
+        pending_cursor_sync: false,
+        pending_cursor_persist: false,
+        cursor_r0_status: 0,
+        cursor_r0_idle_hides: 0,
+        cursor_r0_quiesced_drops: 0,
     };
 
     /// Record a Ring 1 causal DAG node and mark the vault dirty for async flush.
@@ -147,6 +187,25 @@ impl SysdRuntimeState {
                         .hot
                         .pending_mem_pressure
                         .max((ev.detail_code as u8).max(1));
+                } else if k == K::DomainFault {
+                    let _ = self.emit_trace_with_site(
+                        crate::storage::trace_sink::trace_meta_ring(
+                            os_abi::trace_log::TraceRing::Driver,
+                            os_abi::trace_log::TraceEventKind::DriverFault,
+                            os_abi::ports::LogSeverity::Error,
+                            0,
+                        ),
+                        crate::storage::trace_sink::trace_pid_code(
+                            ev.subject_id as u16,
+                            ev.source_domain_id as u16,
+                        ),
+                        crate::storage::trace_sink::trace_u64_pair(ev.detail_code, ev.seq as u32),
+                        0,
+                        crate::storage::trace_sink::trace_origin_site(
+                            os_abi::diag_site::TelemetryOriginId::Kernel,
+                            os_abi::diag_site::DiagSiteId::R1DriverFault,
+                        ),
+                    );
                 }
                 self.proc_loop.record_watchdog_tick();
             }
@@ -171,7 +230,39 @@ impl SysdRuntimeState {
 
     #[inline(never)]
     pub(crate) fn drain_diag_ring(&mut self, ring: &os_abi::process::kernel_diag::KernelDiagRing) {
-        let _ = ring.drain_into_log(&mut self.sys_log);
+        let drained = ring.drain_into_log(&mut self.sys_log);
+        if drained > 0 {
+            let _ = self.emit_trace_with_site(
+                crate::storage::trace_sink::trace_meta_ring(
+                    os_abi::trace_log::TraceRing::Ring0,
+                    os_abi::trace_log::TraceEventKind::Ring2Fault,
+                    os_abi::ports::LogSeverity::Warn,
+                    0,
+                ),
+                crate::storage::trace_sink::trace_pid_code(
+                    self.session.focused_pid,
+                    drained as u16,
+                ),
+                crate::storage::trace_sink::trace_u64_pair(
+                    drained as u32,
+                    self.runtime_telem.diag_ring_overwrites,
+                ),
+                0,
+                crate::storage::trace_sink::trace_origin_site(
+                    os_abi::diag_site::TelemetryOriginId::Kernel,
+                    os_abi::diag_site::DiagSiteId::R0KernelDiagDrain,
+                ),
+            );
+        }
+    }
+
+    /// Refresh all Domain A snapshots directly from `portal` (single projection call site).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub(crate) fn refresh_domain_a_from_portal(
+        &mut self,
+        portal: &mut os_user_rt::Ring1PortalView,
+    ) {
+        portal.with_regions(|r| self.refresh_domain_a_snapshots(&r));
     }
 
     /// Refresh all Domain A snapshots with per-source validity tracking (`Live`/`Stale`/`Unavailable`).
@@ -206,8 +297,87 @@ impl SysdRuntimeState {
         self.rescue_diag_count = r.rescue_diag.snapshot_latest(&mut self.rescue_diags) as u8;
         self.mem_sample_count = r.mem_monitor.read_recent_into(&mut self.mem_samples) as u8;
         self.drain_diag_ring(r.diag_ring);
+        if let Some(clk) = r.clock_state.read_consistent() {
+            self.clock_snapshot = clk;
+        }
         let (ncnt, _) = r.public_notify.snapshot_active(&mut self.notify_snapshot);
         self.notify_snapshot_count = ncnt as u8;
+        self.cursor_r0_status = r
+            .cursor_sync
+            .r0_cursor_status
+            .load(core::sync::atomic::Ordering::Relaxed);
+        self.cursor_r0_idle_hides = r
+            .cursor_sync
+            .r0_idle_hides
+            .load(core::sync::atomic::Ordering::Relaxed);
+        self.cursor_r0_quiesced_drops = r
+            .cursor_sync
+            .r0_pointer_quiesced_drops
+            .load(core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Publish authoritative virtual cursor config + strict Ring 2 GUI pointer gate into Domain B.
+    #[inline(never)]
+    pub(crate) fn sync_cursor_runtime_to_ring0(
+        &self,
+        portal: &mut os_user_rt::Ring1PortalView,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
+    ) {
+        let base_scale = os_abi::display_scale::DisplayScaleMetrics::new(
+            hdr.fb_width as u16,
+            hdr.fb_height as u16,
+        )
+        .pointer_scale_px();
+        let gui_ptr_active = self.hsm.is_pointer_driver_armed() && !self.pending_modal.active;
+        let packed = self.hsm.packed_states_u32();
+        portal.with_regions(|r| {
+            r.cursor_sync
+                .publish_from_spec(&self.cursor_cfg, base_scale, gui_ptr_active, packed);
+        });
+    }
+
+    /// Advance `SessionPresentationHsm` with automatic cascading to peripheral/cursor domains,
+    /// immediate Domain B Ring 0 sync, and causal HSM telemetry emission.
+    #[inline(never)]
+    pub(crate) fn dispatch_session_hsm(
+        &mut self,
+        portal: &mut os_user_rt::Ring1PortalView,
+        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
+        event: u16,
+        guards: u8,
+    ) {
+        let prev = self.hsm.packed_states_u32();
+        let res = self.hsm.dispatch_session(event, guards);
+        self.sync_cursor_runtime_to_ring0(portal, hdr);
+        let next = self.hsm.packed_states_u32();
+        if res.is_err() || prev != next {
+            let (kind, sev, site) = if res.is_ok() {
+                (
+                    os_abi::trace_log::TraceEventKind::HsmTransition,
+                    os_abi::ports::LogSeverity::Info,
+                    os_abi::diag_site::DiagSiteId::R1HsmFocusEdge,
+                )
+            } else {
+                (
+                    os_abi::trace_log::TraceEventKind::HsmIllegalEdge,
+                    os_abi::ports::LogSeverity::Warn,
+                    os_abi::diag_site::DiagSiteId::R1HsmIllegalEdge,
+                )
+            };
+            let _ = self.emit_trace_with_site(
+                crate::storage::trace_sink::trace_meta(kind, sev, event as u8),
+                crate::storage::trace_sink::trace_pid_code(
+                    self.session.focused_pid,
+                    u16::from(self.hsm.is_pointer_driver_armed()),
+                ),
+                crate::storage::trace_sink::trace_u64_pair(prev, next),
+                u64::from(guards),
+                crate::storage::trace_sink::trace_origin_site(
+                    os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                    site,
+                ),
+            );
+        }
     }
 
     /// Detect `input_transport_flags` edge transitions and emit `InputTransportSwitch` on COM2.
@@ -279,6 +449,7 @@ impl SysdRuntimeState {
         self.render_epoch = 1;
         self.focus_gen = 1;
         self.nonce_counter = 1;
+        self.trace_stream_gen = 1;
         for (fsm, kind, mask) in [
             (
                 &mut self.logd_cutover,
@@ -317,6 +488,11 @@ impl SysdRuntimeState {
         );
         self.color_pipeline
             .set_preset(self.config.active_theme_preset());
+        self.hsm.init_runtime(true);
+        self.cursor_lib.init_native();
+        self.cursor_cfg = self.cursor_lib.active_spec;
+        self.pending_cursor_sync = false;
+        self.pending_cursor_persist = false;
     }
 
     #[inline]
@@ -419,6 +595,13 @@ impl SysdRuntimeState {
         &mut self,
         manifest: &SysdBootManifest<'_>,
     ) -> Result<(), KernelErrorCode> {
+        if self.cursor_lib.epoch == 0 {
+            self.cursor_lib.init_native();
+            self.cursor_cfg = self.cursor_lib.active_spec;
+        }
+        if self.hsm.session.domain_id == 0 {
+            self.hsm.init_runtime(true);
+        }
         let _ = register_core_domain_services(&mut self.registry)?;
         self.storage.ensure_catalog_seeded();
         services::register_core_query_routes(&mut self.query_routes)?;

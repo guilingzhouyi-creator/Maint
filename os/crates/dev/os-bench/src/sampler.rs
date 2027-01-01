@@ -87,11 +87,20 @@ where
     let p99 = slice[rounds - 1];
     let iqr_ratio = (p75 - p25) / p50.max(0.01);
 
+    let mut abs_devs = [0.0f64; FAST_ROUNDS];
+    for i in 0..rounds {
+        abs_devs[i] = (slice[i] - p50).abs();
+    }
+    let dev_slice = &mut abs_devs[..rounds];
+    dev_slice.sort_by(f64::total_cmp);
+    let mad_ns = dev_slice[rounds / 2];
+
     MetricSample {
         name,
         p50_ns: p50,
         p95_ns: p95,
         p99_ns: p99,
+        mad_ns,
         cycles_per_op: cyc_slice[rounds / 2],
         iqr_ratio,
         ok_count: total_ok,

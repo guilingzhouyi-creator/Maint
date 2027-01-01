@@ -348,7 +348,7 @@ impl<'a> Ring2LoopHost<'a> {
                         staged_multi = true;
                     }
                     let (staged, first_rect) = self.portal.with_regions(|mut r| {
-                        if full_backdrop {
+                        if full_backdrop && !app.covers_full_band() {
                             let lim = usize::from(cur_h)
                                 .saturating_mul(stride)
                                 .min(r.surface.len());

@@ -81,7 +81,7 @@ impl SysdRuntimeState {
                     user_monotonic_ticks(),
                 ))
         {
-            let _ = sys_proc_terminate_slot(slot_idx, 1);
+            let _ = sys_proc_terminate_slot_gen(slot_idx, 1, instance_gen);
             if sys_proc_reap_slot(slot_idx, instance_gen) == u64::MAX {
                 self.emit_reap_quarantine_fault(slot_idx, pid, instance_gen);
             }
@@ -103,20 +103,31 @@ impl SysdRuntimeState {
             .read_fast_status()
             .map_or(0, |s| s.attached_domains_mask);
         let mut dv = None;
+        let has_gop =
+            (hdr.boot_mode_flags & os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_HAS_GOP) != 0;
+        let menu_ep = self.hot.quick_menu_epoch;
+        let init_shell_flags = (u32::from(has_gop) * SHELL_STATE_HW_CURSOR_ACTIVE)
+            | (u32::from(self.notify_snapshot_count > 0) * SHELL_STATE_TOAST_VISIBLE);
         if let Some(view) = self.open_client_portal(primary_portal, slot_idx, &mut dv) {
             self.project_catalog_to_portal(view, hdr, domains);
             view.with_regions(|r| {
                 self.publish_appearance_to_mailbox(r.mailbox);
-                if !is_desktop {
-                    let wf = MAILBOX_WIN_FLAG_FOCUSED
-                        | (u16::from(windowed) * MAILBOX_WIN_FLAG_WINDOWED);
-                    r.mailbox
-                        .init_viewport(pid, instance_gen, rect, wf, lay.scale_factor * 100);
+                let wf = MAILBOX_WIN_FLAG_FOCUSED
+                    | if is_desktop {
+                        u16::from(self.session.config.bottom_bar_visible)
+                            * MAILBOX_WIN_FLAG_BAR_VISIBLE
+                    } else {
+                        u16::from(windowed) * MAILBOX_WIN_FLAG_WINDOWED
+                    };
+                r.mailbox
+                    .init_viewport(pid, instance_gen, rect, wf, lay.scale_factor * 100);
+                if is_desktop {
+                    r.mailbox.publish_shell_state(init_shell_flags, menu_ep);
                 }
             });
         }
 
-        // Register compositor surface layer and emit causal TRACE_V2 spawn event.
+        // Register compositor surface layer and emit causal GOS1 spawn event.
         self.register_client_surface(
             primary_portal,
             hdr,
@@ -129,11 +140,15 @@ impl SysdRuntimeState {
             is_desktop,
             MAILBOX_EVENT_CONFIG_SYNC | MAILBOX_EVENT_FOCUS_CHANGED,
         );
-        let _ = self.emit_trace_packed(
+        let _ = self.emit_trace_with_site(
             trace_meta(TraceEventKind::ProcSpawn, LogSeverity::Info, slot_idx as u8),
             trace_pid_code(pid, image_id),
             trace_u64_pair(u32::from(windowed), sid),
             u64::from(instance_gen),
+            crate::storage::trace_sink::trace_origin_site(
+                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                os_abi::diag_site::DiagSiteId::R1ProcSpawn,
+            ),
         );
         packed
     }
@@ -175,7 +190,10 @@ impl SysdRuntimeState {
                 mode = 1;
             }
             ConsoleLaunchPlan::ReplaceExisting { old, target_idx } => {
-                pseq = self.emit_trace_packed(
+                let _ = self
+                    .hsm
+                    .dispatch_session(os_svc_procmgr::SESS_EV_BEGIN_REPLACE, 0);
+                pseq = self.emit_trace_with_site(
                     trace_meta(
                         TraceEventKind::ConsoleReplaceBegin,
                         LogSeverity::Info,
@@ -184,6 +202,10 @@ impl SysdRuntimeState {
                     trace_pid_code(old.pid, 0),
                     u64::from(target_idx as u32),
                     u64::from(old.generation),
+                    crate::storage::trace_sink::trace_origin_site(
+                        os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                        os_abi::diag_site::DiagSiteId::R1ConsoleReplaceBegin,
+                    ),
                 );
                 if let Some(freed) = self.terminate_and_reap_console_slot(target_idx, 10) {
                     if self.runtime_telem.pressure_level >= 1 {
@@ -199,6 +221,9 @@ impl SysdRuntimeState {
                     );
                     if spawned != 0 {
                         mode = 1;
+                        let _ = self
+                            .hsm
+                            .dispatch_session(os_svc_procmgr::SESS_EV_END_REPLACE_APP, 0);
                         t_meta = trace_meta(
                             TraceEventKind::ConsoleReplaceDone,
                             LogSeverity::Info,
@@ -207,11 +232,32 @@ impl SysdRuntimeState {
                         t_pc = trace_pid_code(spawned as u16, 0);
                         t_a = trace_u64_pair(freed as u32, u32::from(old.pid));
                         t_b = trace_u64_pair(pseq, (spawned >> 32) as u32);
+                        diag_site = os_abi::diag_site::DiagSiteId::R1ConsoleReplaceDone;
                     } else {
+                        let _ = self
+                            .hsm
+                            .dispatch_session(os_svc_procmgr::SESS_EV_END_REPLACE_DESKTOP, 0);
                         err_code = os_abi::error::KernelErrorCode::QuotaExceeded.as_u16();
                         diag_site = os_abi::diag_site::DiagSiteId::R1SessionSpawnReplaceFail;
+                        let _ = self.emit_trace_with_site(
+                            trace_meta(
+                                TraceEventKind::MemQuotaReject,
+                                LogSeverity::Warn,
+                                old.slot_idx as u8,
+                            ),
+                            trace_pid_code(old.pid, err_code),
+                            u64::from(BOOT_IMAGE_ID_CONSOLE),
+                            trace_u64_pair(pseq, old.generation),
+                            crate::storage::trace_sink::trace_origin_site(
+                                os_abi::diag_site::TelemetryOriginId::SysGovernance,
+                                os_abi::diag_site::DiagSiteId::R1MemQuotaReject,
+                            ),
+                        );
                     }
                 } else {
+                    let _ = self
+                        .hsm
+                        .dispatch_session(os_svc_procmgr::SESS_EV_END_REPLACE_DESKTOP, 0);
                     err_code = os_abi::error::KernelErrorCode::InvalidGeneration.as_u16();
                     diag_site = os_abi::diag_site::DiagSiteId::R1SessionSpawnInvalidGen;
                 }

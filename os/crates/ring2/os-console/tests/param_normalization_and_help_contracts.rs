@@ -14,7 +14,8 @@ use os_console::parse::idl_codec::parse_idl_command;
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view, register_core_domain_services};
 
 fn build_catalog() -> CatalogProjectionView {
-    let mut reg: IdlSchemaRegistry<72> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<{ os_abi::constants::CONSOLE_CATALOG_CAP }> =
+        IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut view = CatalogProjectionView::new();
     assert!(

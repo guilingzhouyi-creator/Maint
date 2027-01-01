@@ -1,0 +1,15 @@
+id: no-float-or-xmm-intrinsics-in-os-kernel
+language: Rust
+severity: error
+message: "Floating-point types (`f32`/`f64`), SSE/AVX intrinsics (`_mm*`), and SIMD-lowering string searches (`split_once`/`memchr`) are forbidden inside Ring 0 `os-kernel`."
+note: "Ring 0 `os-kernel` executes on soft-float `-sse,-sse2` without kernel FPU/XMM state; inline `core::arch::asm!` and scalar `_rdtsc`/`__cpuid` remain permitted."
+files:
+  - "crates/boot/os-kernel/src/**/*.rs"
+rule:
+  any:
+    - kind: primitive_type
+      regex: '^(f32|f64)$'
+    - kind: identifier
+      regex: '^(_mm_|_mm256_|_mm512_|__m128|__m256|__m512|memchr)'
+    - kind: field_identifier
+      regex: '^split_once$'

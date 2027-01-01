@@ -1,10 +1,12 @@
-//! Streaming per-event tail-latency probe backed by `maint_primitives::stats::DdSketch`
-//! (1% relative accuracy, isolated from `baseline.json` 97 batch-average metrics).
+//! Streaming per-event tail-latency hard gate backed by `maint_primitives::stats::DdSketch`
+//! (1% relative accuracy, gated on per-event `p99` ceilings in `os-bench` Schema v3).
 
 use std::hint::black_box;
 use std::time::Instant;
 
 use maint_primitives::stats::DdSketch;
+use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeader};
+use os_arch_x86_64::simd::blend_a8_mask_row_simd;
 use os_svc_bus::IdlSchemaRegistry;
 use os_tcb::objects::SchedulingContext;
 use os_tcb::sched::{EevdfRunQueue, PerCpuRunQueue, RefillEntry, RefillQueue};
@@ -17,9 +19,10 @@ pub struct TailProbeRow {
     pub p99_ns: f64,
     pub p999_ns: f64,
     pub max_ns: f64,
+    pub max_p99_ns: f64,
 }
 
-fn probe_per_event<F>(name: &'static str, count: usize, mut op: F) -> TailProbeRow
+fn probe_per_event<F>(name: &'static str, count: usize, max_p99_ns: f64, mut op: F) -> TailProbeRow
 where
     F: FnMut(usize),
 {
@@ -44,15 +47,16 @@ where
         p99_ns: sketch.quantile(0.99).unwrap_or(0.0),
         p999_ns: sketch.quantile(0.999).unwrap_or(0.0),
         max_ns: sketch.max().unwrap_or(0.0),
+        max_p99_ns,
     }
 }
 
-pub fn run_and_print_ddsketch_tail_probes() {
+pub fn run_and_check_ddsketch_tail_probes(print_table: bool) -> Vec<String> {
     let mut eevdf: EevdfRunQueue<16> = EevdfRunQueue::new();
     for i in 0..8u16 {
         let _ = eevdf.enqueue(i, 20, 100, None);
     }
-    let r_eevdf = probe_per_event("eevdf_pick_requeue_single", 20_000, |_| {
+    let r_eevdf = probe_per_event("eevdf_pick_requeue_single", 20_000, 20_000.0, |_| {
         if let Some((tid, _)) = eevdf.pick_next() {
             black_box(tid);
             let _ = eevdf.finish_quantum_and_requeue(10);
@@ -64,7 +68,7 @@ pub fn run_and_print_ddsketch_tail_probes() {
     let mut scs: Vec<SchedulingContext> = (1u32..=32)
         .filter_map(|id| SchedulingContext::new(id, 1, 100, 100, 0, 8).ok())
         .collect();
-    let r_refill = probe_per_event("refill_heap_sched_drain_single", 20_000, |i| {
+    let r_refill = probe_per_event("refill_heap_sched_drain_single", 20_000, 20_000.0, |i| {
         let tid = (i & 31) as u16;
         let _ = refill.schedule_refill(RefillEntry {
             tcb_idx: tid,
@@ -77,23 +81,60 @@ pub fn run_and_print_ddsketch_tail_probes() {
         let _ = rq.remove(tid);
     });
 
-    let reg = IdlSchemaRegistry::<72>::with_builtins().unwrap_or_default();
-    let r_idl = probe_per_event("idl_registry_lookup_single", 20_000, |_| {
+    let reg = IdlSchemaRegistry::<{ os_abi::constants::CONSOLE_CATALOG_CAP }>::with_builtins()
+        .unwrap_or_default();
+    let r_idl = probe_per_event("idl_registry_lookup_single", 20_000, 20_000.0, |_| {
         black_box(
             reg.lookup_by_name(black_box("storage.mount"))
                 .map(|c| c.operation_id),
         );
     });
 
-    println!("\nDdSketch Per-Event Tail Latency (alpha=0.01, timer-quantized on host QPC):");
-    println!(
-        "  {:<30} {:>7} {:>9} {:>9} {:>10} {:>10}",
-        "Probe", "samples", "p50(ns)", "p99(ns)", "p99.9(ns)", "max(ns)"
-    );
-    for r in [r_eevdf, r_refill, r_idl] {
-        println!(
-            "  {:<30} {:>7} {:>9.1} {:>9.1} {:>10.1} {:>10.1}",
-            r.name, r.samples, r.p50_ns, r.p99_ns, r.p999_ns, r.max_ns
-        );
+    let mut dst_px = [0x001E_1E2Eu32; 64];
+    let mask_px = [192u8; 64];
+    let r_a8 = probe_per_event("a8_glyph_row_blend_single", 20_000, 20_000.0, |_| {
+        blend_a8_mask_row_simd(black_box(&mut dst_px), black_box(&mask_px), 0x00D8_E2F8);
+        black_box(dst_px[0]);
+    });
+
+    let ring_hdr = ShmRingHeader::new(64, 256, 16384);
+    let mut prod = LocalSpscProducer::<64>::new(&ring_hdr).ok();
+    let mut cons = LocalSpscConsumer::<64>::new(&ring_hdr).ok();
+    let r_spsc = probe_per_event("spsc_ring_push_pop_single", 20_000, 20_000.0, |_| {
+        if let (Some(p), Some(c)) = (prod.as_mut(), cons.as_mut()) {
+            if let Some((slot, _)) = p.try_reserve_batch(1) {
+                black_box(slot);
+                p.commit();
+            }
+            if let Some((slot, _)) = c.try_reserve_batch(1) {
+                black_box(slot);
+                c.commit();
+            }
+        }
+    });
+
+    let rows = [r_eevdf, r_refill, r_idl, r_a8, r_spsc];
+    let mut failures = Vec::new();
+    for r in rows {
+        if r.p99_ns > r.max_p99_ns {
+            failures.push(format!(
+                "[TAIL_P99_MAX] {}: p99={:.1} ns > maxP99={:.1} ns (p50={:.1} ns)",
+                r.name, r.p99_ns, r.max_p99_ns, r.p50_ns
+            ));
+        }
     }
+    if print_table {
+        println!("\nDdSketch Per-Event Tail Latency Gate (alpha=0.01, Schema v3):");
+        println!(
+            "  {:<30} {:>7} {:>9} {:>9} {:>10} {:>10} {:>10}",
+            "Probe", "samples", "p50(ns)", "p99(ns)", "p99.9(ns)", "max(ns)", "capP99(ns)"
+        );
+        for r in rows {
+            println!(
+                "  {:<30} {:>7} {:>9.1} {:>9.1} {:>10.1} {:>10.1} {:>10.1}",
+                r.name, r.samples, r.p50_ns, r.p99_ns, r.p999_ns, r.max_ns, r.max_p99_ns
+            );
+        }
+    }
+    failures
 }

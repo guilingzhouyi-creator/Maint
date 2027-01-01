@@ -9,7 +9,10 @@ pub mod tree;
 
 pub use growth_ledger::{GrowthLedgerSlot, GrowthPurposeKind, StorageGrowthLedger};
 
-pub use mount_table::{ActiveMount, MemoryVolume, MemoryVolumeTable, MountPlan};
+pub use mount_table::{
+    ActiveMount, MOUNT_NS_PERM_READ, MOUNT_NS_PERM_WRITE, MemoryVolume, MemoryVolumeTable,
+    MountNsBinding, MountPlan,
+};
 pub use query::{DiskStorageQueryService, StorageGrowthAttributionEntry};
 pub use tree::{
     CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, CatalogTreeSizeSummary, validate_entry_name,

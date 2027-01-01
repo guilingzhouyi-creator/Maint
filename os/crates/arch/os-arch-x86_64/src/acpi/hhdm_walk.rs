@@ -273,6 +273,7 @@ pub struct BootAcpiSummary {
     pub xsdt_valid: bool,
     pub tables_verified: u16,
     pub lapic_phys_base: u64,
+    pub ioapic_phys_base: u64,
     pub lapic_ids: [u32; 8],
     pub lapic_count: u16,
     pub mcfg_segments: [McfgSegment; 4],
@@ -295,6 +296,7 @@ impl BootAcpiSummary {
             xsdt_valid: false,
             tables_verified: 0,
             lapic_phys_base: 0,
+            ioapic_phys_base: 0,
             lapic_ids: [0; 8],
             lapic_count: 0,
             mcfg_segments: [McfgSegment {
@@ -367,6 +369,8 @@ fn parse_boot_sdt_inplace(report: &mut BootAcpiSummary, raw: &[u8]) {
             if ty == 0 && rl >= 8 && (read_u32_le(raw, off + 4) & 1) != 0 && cnt < 8 {
                 report.lapic_ids[cnt] = u32::from(raw[off + 3]);
                 cnt += 1;
+            } else if ty == 1 && rl >= 12 && report.ioapic_phys_base == 0 {
+                report.ioapic_phys_base = u64::from(read_u32_le(raw, off + 4));
             } else if ty == 5 && rl >= 12 {
                 report.lapic_phys_base = read_u64_le(raw, off + 4);
             } else if ty == 9 && rl >= 16 && (read_u32_le(raw, off + 8) & 1) != 0 && cnt < 8 {

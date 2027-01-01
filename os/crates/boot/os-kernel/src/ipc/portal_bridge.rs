@@ -10,7 +10,11 @@ use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
 use os_abi::compositor_abi::{
     ConsoleShmPortalHeader, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease, SurfaceLeaseSyncSlot,
 };
-use os_abi::constants::{KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_SURFACE_LEASES_OFF};
+use os_abi::constants::{
+    KERN_CONSOLE_SHM_CLOCK_STATE_OFF, KERN_CONSOLE_SHM_CURSOR_SYNC_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+    KERN_CONSOLE_SHM_SURFACE_LEASES_OFF,
+};
+use os_abi::cursor_config::CursorRuntimeSyncSlot;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
 use os_abi::upcall_abi::KernelUpcallKind;
 use os_tcb::ipc::PinnedChannelTable;
@@ -18,7 +22,7 @@ use os_tcb::ipc::PinnedChannelTable;
 use crate::drivers::input_decode::InputDecoderState;
 pub use crate::ipc::input_pump::{handle_input_focus_bump, pump_input_events};
 pub use crate::ipc::rescue_io::{
-    pack_r0_diag, read_and_validate_portal_header_into, record_driver_fault, record_kernel_diag,
+    pack_r0_diag, read_and_validate_portal_header_into, record_kernel_diag,
     record_security_violation,
 };
 pub use crate::ipc::shm_io::BridgeInitFacts;
@@ -29,13 +33,7 @@ use crate::ipc::shm_io::{
 
 const MAX_BRIDGE_CLIENTS: usize = 16;
 
-#[derive(Clone, Copy)]
-struct ClientPortalBinding {
-    pid: u16,
-    priv_hhdm_va: u64,
-}
-
-#[repr(C)]
+#[repr(C, align(64))]
 pub(crate) struct ConsoleBridgeState {
     pub(crate) upcall_seq: u64,
     pub(crate) focus_generation: u64,
@@ -46,12 +44,15 @@ pub(crate) struct ConsoleBridgeState {
     pub(crate) pending_click_xy: u32,
     pub(crate) surface_lease_count: u8,
     pub(crate) ptr_left_down: bool,
+    client_pids: [u16; MAX_BRIDGE_CLIENTS],
+    client_priv_hhdm_addrs: [u64; MAX_BRIDGE_CLIENTS],
+    batch_lane_gen: [u32; 8],
+    batch_lane_done: [u32; 8],
     pub(crate) decoder: InputDecoderState,
     pub(crate) shadow: crate::ipc::shadow_scanout::ShadowScanoutState,
     pub(crate) stats: FastStatusDyn,
     pub(crate) facts: BridgeInitFacts,
     pub(crate) portal_hdr: ConsoleShmPortalHeader,
-    clients: [ClientPortalBinding; MAX_BRIDGE_CLIENTS],
     channels: PinnedChannelTable<MAX_BRIDGE_CLIENTS>,
     surface_leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
 }
@@ -135,18 +136,24 @@ fn publish_bridge_status(
     st.stats.req_seq = req_seq;
     st.stats.mem_event_kind = mem_event_kind;
     st.stats.surface_pages = ((st.portal_hdr.surface_bytes >> 12) as u16).wrapping_mul(n);
-    publish_fast_status(&st.facts, &st.portal_hdr, &st.stats);
+    publish_fast_status(
+        &st.facts,
+        &st.portal_hdr,
+        &st.stats,
+        st.shadow.telemetry_word(),
+    );
 }
 
 #[inline(never)]
 pub(crate) fn resolve_client_va(st: &ConsoleBridgeState, fallback: u64, pid: u16) -> u64 {
     if pid != 0 {
-        for c in &st.clients {
-            if c.pid == pid && c.priv_hhdm_va != 0 {
-                return c
-                    .priv_hhdm_va
+        let mut i = 0usize;
+        while i < MAX_BRIDGE_CLIENTS {
+            if st.client_pids[i] == pid && st.client_priv_hhdm_addrs[i] != 0 {
+                return st.client_priv_hhdm_addrs[i]
                     .wrapping_sub(os_abi::constants::CLIENT_PORTAL_PRIV_BASE_OFFSET);
             }
+            i += 1;
         }
     }
     fallback
@@ -185,7 +192,8 @@ pub fn handle_surface_commit(
         return u64::MAX;
     }
     let slot = lease_sync_slot(portal_hhdm_va);
-    if slot.is_trusted_modal_active() && !is_gov {
+    let modal_active = slot.is_trusted_modal_active();
+    if modal_active && !is_gov {
         record_kernel_diag(
             portal_hhdm_va,
             os_abi::kernel_diag::DIAG_SITE_SURFACE_MODAL_DROP,
@@ -228,6 +236,7 @@ pub fn handle_surface_commit(
         caller_pid,
         caller_gen,
         cnt_and_flags,
+        modal_active || ov != 0,
     )
 }
 
@@ -242,16 +251,25 @@ pub fn handle_preauth_batch_submit(
         || lane_gen == 0
         || sqe_count == 0
         || (sqe_count as usize) > KERN_MAX_BATCH_OPS
-        || lane_slot >= 64
+        || lane_slot >= 8
     {
         return u64::MAX;
     }
     bridge_mut().map_or(u64::MAX, |st| {
+        let idx = lane_slot as usize;
+        if lane_gen < st.batch_lane_gen[idx] {
+            return u64::MAX;
+        }
+        if lane_gen > st.batch_lane_gen[idx] {
+            st.batch_lane_gen[idx] = lane_gen;
+            st.batch_lane_done[idx] = 0;
+        }
+        st.batch_lane_done[idx] = st.batch_lane_done[idx].wrapping_add(sqe_count);
         st.stats.async_completed_count = st
             .stats
             .async_completed_count
             .wrapping_add(u64::from(sqe_count));
-        u64::from(sqe_count)
+        u64::from(sqe_count) | (u64::from(st.batch_lane_done[idx]) << 32)
     })
 }
 #[cold]
@@ -315,27 +333,37 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
         return false;
     };
     let ok = st.channels.revoke_by_process(pid, 0) > 0;
-    for c in &mut st.clients {
-        if c.pid == pid {
-            (c.pid, c.priv_hhdm_va) = (0, 0);
+    let mut i = 0usize;
+    while i < MAX_BRIDGE_CLIENTS {
+        let slot = i & (MAX_BRIDGE_CLIENTS - 1);
+        if st.client_pids[slot] == pid {
+            st.client_pids[slot] = 0;
+            st.client_priv_hhdm_addrs[slot] = 0;
         }
+        i += 1;
     }
     for l in &mut st.surface_leases {
         if l.owner_pid == pid {
             (l.active, l.owner_pid) = (0, 0);
         }
     }
+    st.ptr_left_down = false;
+    st.pending_click_xy = 0;
     ok
 }
 
 #[cold]
 pub fn register_client_portal(pid: u16, priv_hhdm_va: u64) -> bool {
     let Some(st) = bridge_mut() else { return false };
-    for c in &mut st.clients {
-        if c.pid == 0 {
-            *c = ClientPortalBinding { pid, priv_hhdm_va };
+    let mut i = 0usize;
+    while i < MAX_BRIDGE_CLIENTS {
+        let slot = i & (MAX_BRIDGE_CLIENTS - 1);
+        if st.client_pids[slot] == 0 {
+            st.client_pids[slot] = pid;
+            st.client_priv_hhdm_addrs[slot] = priv_hhdm_va;
             return true;
         }
+        i += 1;
     }
     false
 }
@@ -343,8 +371,30 @@ pub fn register_client_portal(pid: u16, priv_hhdm_va: u64) -> bool {
 #[inline(always)]
 pub(crate) fn lease_sync_slot(portal_hhdm_va: u64) -> &'static SurfaceLeaseSyncSlot {
     let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_SURFACE_LEASES_OFF as u64);
-    // SAFETY: Domain B Page 1 (`6144..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
+    // SAFETY: Domain B Page 1 (`5824..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
     unsafe { &*(va as *const SurfaceLeaseSyncSlot) }
+}
+#[inline(always)]
+pub(crate) fn cursor_sync_slot(portal_hhdm_va: u64) -> &'static CursorRuntimeSyncSlot {
+    let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_CURSOR_SYNC_OFF as u64);
+    // SAFETY: Domain B Page 1 (`7488..7552`, R2 UNMAPPED) holds `CursorRuntimeSyncSlot` under HHDM.
+    unsafe { &*(va as *const CursorRuntimeSyncSlot) }
+}
+#[inline(never)]
+pub(crate) fn read_monotonic_ms(portal_hhdm_va: u64) -> u64 {
+    if portal_hhdm_va == 0 {
+        return 0;
+    }
+    let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_CLOCK_STATE_OFF as u64);
+    // SAFETY: Domain A Page 0 (`3840..3904`) holds `AuthoritativeClockState` under HHDM; RDTSC is side-effect-free.
+    unsafe {
+        let clk = &*(va as *const os_abi::clock_abi::AuthoritativeClockState);
+        clk.monotonic_ms_fast(core::arch::x86_64::_rdtsc())
+    }
+}
+#[inline(always)]
+pub(crate) fn cursor_gui_pointer_active(portal_hhdm_va: u64) -> bool {
+    cursor_sync_slot(portal_hhdm_va).gui_pointer_active_fast()
 }
 #[inline]
 pub fn has_desktop_pointer_pending() -> bool {
@@ -396,6 +446,7 @@ pub fn prepare_idl_handoff(
     0
 }
 
+#[inline(never)]
 pub fn portal_hhdm_va() -> u64 {
     if !BRIDGE_READY.load(Ordering::Acquire) {
         return 0;

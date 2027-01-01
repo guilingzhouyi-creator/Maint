@@ -9,6 +9,7 @@ use os_abi::constants::{UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888};
 use os_abi::display_abi::{PackedCell, PackedGridBandParams};
 use os_abi::display_geom::{DirtyRect, encode_pixel};
 
+use crate::aa_font::{LinearAaRamp17, PrebakedAsciiA8Atlas, raster_glyph_a8_slice_band};
 use crate::blend_argb32_scalar;
 #[cfg(not(target_os = "none"))]
 use crate::display_raster::write_glyph_row_8px;
@@ -199,10 +200,23 @@ fn raster_cell_host(
 
 /// Band-aware packed-cell rasterizer reusing a caller-hoisted [`BandPaletteCache`] (eliminates
 /// per-row palette encoding & contrast setup on scrolled multi-row bands; supports 1x/1.5x/2x/3x).
-#[cfg_attr(target_os = "none", inline(never))]
+#[inline]
 pub fn rasterize_packed_grid_band_with_cache(
     params: &PackedGridBandParams<'_>,
     pal_cache: &BandPaletteCache,
+    pixels: &mut [u32],
+    out_rects: &mut [DirtyRect],
+) -> (usize, u64) {
+    rasterize_packed_grid_band_with_atlas(params, pal_cache, None, pixels, out_rects)
+}
+
+/// Band-aware packed-cell rasterizer with optional pre-baked [`PrebakedAsciiA8Atlas`] (`0` divisions
+/// per pixel + hoisted [`LinearAaRamp17`] per color run on `>= 1.25x` smooth A8 fonts).
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn rasterize_packed_grid_band_with_atlas(
+    params: &PackedGridBandParams<'_>,
+    pal_cache: &BandPaletteCache,
+    atlas: Option<&PrebakedAsciiA8Atlas>,
     pixels: &mut [u32],
     out_rects: &mut [DirtyRect],
 ) -> (usize, u64) {
@@ -248,7 +262,9 @@ pub fn rasterize_packed_grid_band_with_cache(
     );
     let status_vis_row = params.visible_rows.saturating_sub(1);
     let has_status_bar = !params.status_bar.is_empty() && params.scroll_rows < params.visible_rows;
+    let atlas_ready = atlas.filter(|a| !is_1x && gw > 8 && gh > 16 && a.is_ready_for(gw, gh));
     let (mut last_fg_slot, mut last_bg_slot, mut fg, mut bg) = (u8::MAX, u8::MAX, 0u32, 0u32);
+    let mut aa_ramp = LinearAaRamp17::ZERO;
     let (mut rects_written, mut px_count) = (0usize, 0u64);
     let mut row_bits = params.dirty_rows;
     while let Some(vis_row) = row_bits.pop_next() {
@@ -359,6 +375,9 @@ pub fn rasterize_packed_grid_band_with_cache(
             if fg_slot != last_fg_slot || bg_slot != last_bg_slot {
                 (fg, bg) = pal_cache.resolve_pair(fg_slot, bg_slot);
                 (last_fg_slot, last_bg_slot) = (fg_slot, bg_slot);
+                if atlas_ready.is_some() {
+                    aa_ramp = LinearAaRamp17::build(bg, fg);
+                }
             }
             let eff_bg = if overlay_status_glyph {
                 BG_TRANSPARENT
@@ -366,40 +385,44 @@ pub fn rasterize_packed_grid_band_with_cache(
                 bg
             };
             let (ry, ys, ye, sc) = (row_rel_y, row_y_start, row_y_end, cm.scale_x2);
-            #[cfg(target_os = "none")]
-            let drawn = {
-                let _ = full_1x_cell;
-                if cp == 0x20 {
-                    fill_blank_cell_scaled(pixels, stride, px, ry, ys, ye, gw, eff_bg)
-                } else {
+            let drawn = if cp == 0x20 && !overlay_status_glyph {
+                fill_blank_cell_scaled(pixels, stride, px, ry, ys, ye, gw, eff_bg)
+            } else if let Some(mask) = atlas_ready.and_then(|a| a.glyph_mask(cp)) {
+                raster_glyph_a8_slice_band(
+                    pixels, stride, px, ry, ys, ye, gw, mask, eff_bg, fg, &aa_ramp,
+                )
+            } else {
+                #[cfg(target_os = "none")]
+                {
+                    let _ = full_1x_cell;
                     let bits = glyph_8x16_ref(cp);
                     raster_glyph_scaled_band(
                         pixels, stride, px, ry, ys, ye, gw, gh, sc, bits, eff_bg, fg,
                     )
                 }
-            };
-            #[cfg(not(target_os = "none"))]
-            let drawn = if overlay_status_glyph {
-                let bits = glyph_8x16_ref(cp);
-                raster_glyph_scaled_band(
-                    pixels, stride, px, ry, ys, ye, gw, gh, sc, bits, eff_bg, fg,
-                )
-            } else {
-                raster_cell_host(
-                    pixels,
-                    stride,
-                    px,
-                    ry,
-                    ys,
-                    ye,
-                    gw,
-                    gh,
-                    sc,
-                    full_1x_cell,
-                    cp,
-                    eff_bg,
-                    fg,
-                )
+                #[cfg(not(target_os = "none"))]
+                if overlay_status_glyph {
+                    let bits = glyph_8x16_ref(cp);
+                    raster_glyph_scaled_band(
+                        pixels, stride, px, ry, ys, ye, gw, gh, sc, bits, eff_bg, fg,
+                    )
+                } else {
+                    raster_cell_host(
+                        pixels,
+                        stride,
+                        px,
+                        ry,
+                        ys,
+                        ye,
+                        gw,
+                        gh,
+                        sc,
+                        full_1x_cell,
+                        cp,
+                        eff_bg,
+                        fg,
+                    )
+                }
             };
             if !is_status {
                 px_count = px_count.saturating_add(drawn);

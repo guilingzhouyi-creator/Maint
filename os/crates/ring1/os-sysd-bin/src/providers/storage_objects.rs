@@ -56,6 +56,7 @@ pub(crate) fn handle_storage_object_read(
 
 pub(crate) fn handle_storage_object_mutation(
     storage: &mut SysdStorageState,
+    volumes: &os_svc_storage::MemoryVolumeTable<8, 16>,
     ctx: &HandlerContext<'_>,
 ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode> {
     if !matches!(
@@ -67,6 +68,12 @@ pub(crate) fn handle_storage_object_mutation(
     let entry_id = read_arg_u64_or(ctx.wire_args, 1, 0)?;
     let arg2 = read_req_str(ctx.wire_args, 2)?;
     let preview = ctx.is_preview();
+    if !preview && !storage.catalog_state.allows_mutation() {
+        return Err(KernelErrorCode::PermissionDenied);
+    }
+    if !preview && volumes.find_volume_by_id(1).is_some() {
+        let _ = volumes.verify_rw_mount_active(1, ctx.peer.session_id)?;
+    }
     let mut w = MsgWriter::new();
     if ctx.operation_id == OP_STORAGE_RENAME {
         if preview {
@@ -123,6 +130,7 @@ pub(crate) fn handle_storage_object_mutation(
             storage.pending_op = PendingBlkOp::PersistObject {
                 entry_id,
                 slot_idx: slot,
+                session_id: ctx.peer.session_id,
             };
             storage.record_watch(StorageWatchKind::EntryUpdated, 1, ent.parent_id, entry_id);
             w.s(" sha=").hex4(&sha);

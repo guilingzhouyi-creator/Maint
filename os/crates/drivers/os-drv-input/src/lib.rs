@@ -21,9 +21,12 @@ pub use host_loop::InputDriverHost;
 pub use pointer_fsm::{PointerSample, Ps2IntelliMouseFsm, VirtioPointerDecoder};
 pub use pointer_monitor::{DualPointerArbitrator, PointerDeviceSlot};
 pub use scancode_fsm::{ScancodeSet1Fsm, VirtioInputEventRaw, keycode_to_ascii};
-pub use virtio_input::{DecodedInputEvent, VirtioInputDecoder, map_evdev_to_keycode};
+pub use virtio_input::{
+    DecodedInputEvent, VIRTIO_SYN_DROPPED, VirtioInputDecoder, map_evdev_to_keycode,
+};
 pub use virtio_mmio::{
-    VIRTIO_INPUT_DMA_BYTES, VIRTIO_INPUT_QUEUE_SIZE, VirtioInputBarLayout, VirtioInputDeviceCaps,
+    VIRTIO_INPUT_DMA_BYTES, VIRTIO_INPUT_EVENT_BUFS_OFF, VIRTIO_INPUT_QUEUE_SIZE,
+    VIRTIO_INPUT_USED_RING_OFF, VirtioInputBarLayout, VirtioInputDeviceCaps,
     VirtioInputModernTransport,
 };
 pub use xhci_hid::{

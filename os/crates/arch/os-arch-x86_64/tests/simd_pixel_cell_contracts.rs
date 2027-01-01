@@ -1,8 +1,8 @@
 //! Bit-exactness contracts for `os-arch-x86_64::simd` AVX2 vs scalar pixel & cell kernels.
 
 use os_arch_x86_64::simd::{
-    blend_argb32_row_scalar, blend_argb32_row_simd, diff_packed_cells_scalar,
-    diff_packed_cells_simd, fill_u32_row_simd,
+    blend_a8_mask_row_scalar, blend_a8_mask_row_simd, blend_argb32_row_scalar,
+    blend_argb32_row_simd, diff_packed_cells_scalar, diff_packed_cells_simd, fill_u32_row_simd,
 };
 
 #[test]
@@ -38,6 +38,36 @@ fn avx2_blend_fill_and_cell_diff_match_scalar_bit_for_bit() {
                 diff_packed_cells_scalar(&base, &mod_row)
             );
             assert_eq!(diff_packed_cells_simd(&base, &mod_row), Some((0, len - 1)));
+        }
+    }
+}
+
+#[test]
+fn avx2_a8_mask_blend_matches_scalar_bit_for_bit() {
+    let alphas_seed = [0u8, 1, 17, 64, 127, 128, 192, 254, 255];
+    for len in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 65, 257] {
+        let base: Vec<u32> = (0..len)
+            .map(|i| {
+                (((i * 31 + 7) & 0xFF) << 16 | ((i * 73 + 11) & 0xFF) << 8 | ((i * 19 + 5) & 0xFF))
+                    as u32
+            })
+            .collect();
+        let mask: Vec<u8> = (0..len)
+            .map(|i| alphas_seed[(i * 5 + 3) % alphas_seed.len()])
+            .collect();
+        for fg in [0x0000_0000u32, 0x00FF_FFFF, 0x00D8_E2F8, 0x007C_A8FF] {
+            let mut got = base.clone();
+            let mut exp = base.clone();
+            blend_a8_mask_row_simd(&mut got, &mask, fg);
+            blend_a8_mask_row_scalar(&mut exp, &mask, fg);
+            assert_eq!(got, exp, "a8 blend mismatch len={len} fg={fg:#x}");
+            for (i, &a) in mask.iter().enumerate() {
+                if a == 0 {
+                    assert_eq!(got[i], base[i] & 0x00FF_FFFF);
+                } else if a == 255 {
+                    assert_eq!(got[i], fg & 0x00FF_FFFF);
+                }
+            }
         }
     }
 }

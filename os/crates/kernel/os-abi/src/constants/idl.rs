@@ -3,9 +3,9 @@
 /// Maximum parameter descriptors embedded in a single `IdlOpContract` (compact DOD bound; max core op uses 5).
 pub const IDL_MAX_PARAMS: usize = 6;
 /// Default projected IDL operation capacity in `CatalogProjectionView`.
-pub const CONSOLE_CATALOG_CAP: usize = 72;
+pub const CONSOLE_CATALOG_CAP: usize = 76;
 /// DOD flat SoA parameter pool capacity shared across all projected catalog entries.
-pub const CATALOG_PARAM_POOL_CAP: usize = 180;
+pub const CATALOG_PARAM_POOL_CAP: usize = 176;
 /// Maximum out-of-band capability handles carried in a single IDL message.
 pub const IDL_MAX_HANDLES: usize = 4;
 /// Maximum nested container depth accepted by `IdlWireReader`.
@@ -62,7 +62,10 @@ pub const IDL_CONTRACT_DEV_DIAG_ONLY: u16 = 1 << 8;
 pub const IDL_CONTRACT_WINDOWED_CONSOLE_ONLY: u16 = 1 << 9;
 /// Operation is eligible for asynchronous deferrable T2 approval queueing (non-focus-stealing).
 pub const IDL_CONTRACT_ASYNC_APPROVAL_ELIGIBLE: u16 = 1 << 10;
-pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x07FF;
+/// Product visibility gate: excluded from Ring 2 GUI recommendations (`Ctrl+K` palette) while
+/// remaining authorized for explicit typed CLI commands, SDK, and service calls.
+pub const IDL_CONTRACT_NO_GUI_RECOMMEND: u16 = 1 << 11;
+pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x0FFF;
 
 /// IDL parameter constraint flags (`IdlParamSpec::param_flags`).
 pub const IDL_PARAM_REQUIRED: u8 = 1 << 0;

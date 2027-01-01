@@ -79,7 +79,11 @@ impl Ring2AppCore for ConsoleApp {
     ) -> Result<(), KernelErrorCode> {
         let preset = ConsoleThemePreset::from_u16(hdr.theme_preset_id)
             .unwrap_or(ConsoleThemePreset::SlateDark);
-        let vp = regions.mailbox.read_viewport();
+        let vp = regions
+            .mailbox
+            .read_viewport_checked()
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| regions.mailbox.read_viewport());
         self.windowed = (vp.win_flags & MAILBOX_WIN_FLAG_WINDOWED) != 0 && !vp.rect.is_empty();
         self.focused = !self.windowed || (vp.win_flags & MAILBOX_WIN_FLAG_FOCUSED) != 0;
         let phys_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
@@ -115,7 +119,11 @@ impl Ring2AppCore for ConsoleApp {
             self.apply_viewport_geometry(fb_w, fb_h, 0);
             self.console.reset_fullscreen_header();
         } else {
-            let ticks = self.console.appearance.status_bar_anim_ticks();
+            let clk = regions
+                .clock_state
+                .read_consistent()
+                .unwrap_or_else(os_abi::clock_abi::AuthoritativeClockSnapshot::fallback);
+            let ticks = clk.ms_to_ticks(self.console.appearance.status_bar_anim_ms());
             self.console
                 .start_status_bar_assembly_with_duration(user_monotonic_ticks(), ticks);
         }

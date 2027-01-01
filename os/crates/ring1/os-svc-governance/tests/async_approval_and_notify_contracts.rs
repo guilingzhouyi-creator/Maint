@@ -132,3 +132,55 @@ fn public_notification_ring_publishes_orders_newest_first_and_dismisses() {
     let (cnt3, _) = ring.snapshot_active(&mut out);
     assert_eq!(cnt3, 0);
 }
+
+#[test]
+fn utc_backward_jump_never_extends_monotonic_approval_deadlines() {
+    use os_abi::clock_abi::{AuthoritativeClockState, ClockSourceKind, civil_to_unix_secs};
+
+    let clock = AuthoritativeClockState::new_zeroed();
+    let tsc_khz = 2_000_000u32; // 2_000_000 ticks/ms
+    let utc_start = civil_to_unix_secs(2027, 1, 1, 10, 0, 0).unwrap_or(0);
+    clock.init_from_boot(1_000_000, tsc_khz, utc_start, true);
+    let Some(snap0) = clock.read_consistent() else {
+        assert!(clock.read_consistent().is_some());
+        return;
+    };
+
+    let mut q = PendingAsyncApprovalQueue::<4>::ZERO;
+    let t0_tsc = 1_000_000 + snap0.ms_to_ticks(1_000);
+    let now_ms_0 = snap0.monotonic_ms(t0_tsc);
+    let id = q
+        .enqueue(
+            DOMAIN_STORAGE,
+            OP_STORAGE_MOUNT,
+            21,
+            StateObjectRef::ZERO,
+            b"monotonic ttl check",
+            now_ms_0,
+            500, // expires at now_ms_0 + 500 ms
+        )
+        .ok()
+        .unwrap_or(0);
+    assert_eq!(id, 1);
+
+    // Force a 2-hour BACKWARD UTC jump at +200 ms monotonic!
+    let t1_tsc = t0_tsc + snap0.ms_to_ticks(200);
+    let utc_backward = utc_start - 7_200;
+    let meta = u64::from(ClockSourceKind::NetCalibrated as u8) << 32;
+    assert!(clock.apply_ring1_control(t1_tsc, utc_backward, meta, 0, 1));
+    let Some(snap1) = clock.read_consistent() else {
+        assert!(clock.read_consistent().is_some());
+        return;
+    };
+    assert_eq!(snap1.utc_anchor_secs, utc_backward);
+    assert_eq!(snap1.monotonic_ms(t1_tsc), now_ms_0 + 200);
+
+    // At +500 ms monotonic (despite UTC having jumped backward by 2 hours!), ticket MUST expire!
+    let t2_tsc = t0_tsc + snap1.ms_to_ticks(500);
+    let now_ms_2 = snap1.monotonic_ms(t2_tsc);
+    assert_eq!(now_ms_2, now_ms_0 + 500);
+    assert_eq!(
+        q.decide(id, true, 0, 1, now_ms_2),
+        Err(KernelErrorCode::ApprovalExpired)
+    );
+}

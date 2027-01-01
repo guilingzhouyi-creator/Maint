@@ -31,7 +31,8 @@ fn init_console(windowed: bool) -> Box<InteractiveConsole<160, 50, 8000>> {
         ..UserSessionScope::empty()
     }
     .seal();
-    let mut reg: IdlSchemaRegistry<72> = IdlSchemaRegistry::new();
+    let mut reg: IdlSchemaRegistry<{ os_abi::constants::CONSOLE_CATALOG_CAP }> =
+        IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
     let mut cat = CatalogProjectionView::new();
     assert!(

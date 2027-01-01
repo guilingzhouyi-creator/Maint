@@ -192,6 +192,10 @@ ISR_ERR   21
 ISR_NOERR 32
 ISR_NOERR 33
 ISR_NOERR 36
+ISR_NOERR 48
+ISR_NOERR 49
+ISR_NOERR 50
+ISR_NOERR 253
 ISR_NOERR 254
 ISR_NOERR 255
 
@@ -270,6 +274,10 @@ os_arch_isr_offsets:
     .short isr_stub_32 - os_arch_isr_base
     .short isr_stub_33 - os_arch_isr_base
     .short isr_stub_36 - os_arch_isr_base
+    .short isr_stub_48 - os_arch_isr_base
+    .short isr_stub_49 - os_arch_isr_base
+    .short isr_stub_50 - os_arch_isr_base
+    .short isr_stub_253 - os_arch_isr_base
     .short isr_stub_254 - os_arch_isr_base
     .short isr_stub_255 - os_arch_isr_base
 "#
@@ -285,7 +293,7 @@ unsafe extern "C" {
         user_arg0_rdi: u64,
     ) -> u64;
     fn os_arch_isr_base();
-    static os_arch_isr_offsets: [u16; 27];
+    static os_arch_isr_offsets: [u16; 31];
 }
 
 /// Virtual address of the naked `SYSCALL` entry trampoline for `IA32_LSTAR`.
@@ -295,19 +303,20 @@ pub fn syscall_entry_addr() -> u64 {
     os_arch_syscall_entry as *const () as usize as u64
 }
 
-/// Populate `IdtTable256` with all audited exception (`0..=21`) and IRQ (`0x20/0x21/0x24/0xFE/0xFF`) stubs.
+/// Populate `IdtTable256` with all audited exception (`0..=21`) and IRQ/MSI/IPI
+/// (`0x20/0x21/0x24/0x30..=0x32/0xFD/0xFE/0xFF`) stubs.
 #[cold]
 #[cfg(target_os = "none")]
 pub fn install_default_isr_stubs(idt: &mut crate::cpu::IdtTable256) {
-    static ISR_VECS: [u8; 27] = [
+    static ISR_VECS: [u8; 31] = [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 32, 33, 36,
-        254, 255,
+        48, 49, 50, 253, 254, 255,
     ];
     let base = os_arch_isr_base as *const () as usize as u64;
-    // SAFETY: `os_arch_isr_offsets` is a relocation-free PIE `.rodata` array of 27 offsets from `base`.
+    // SAFETY: `os_arch_isr_offsets` is a relocation-free PIE `.rodata` array of 31 offsets from `base`.
     let offsets = unsafe { &os_arch_isr_offsets };
     let mut idx = 0usize;
-    while idx < 27 {
+    while idx < 31 {
         let _ = idt.set_handler(ISR_VECS[idx], base + u64::from(offsets[idx]));
         idx += 1;
     }

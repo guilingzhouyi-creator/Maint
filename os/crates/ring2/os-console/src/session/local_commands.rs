@@ -29,6 +29,12 @@ use crate::session::headless_session::ConsoleLoopEvent;
 use crate::session::interactive_console::InteractiveConsole;
 use crate::session::stream_consumer::StreamConsumeOutcome;
 
+/// Compact Ring 2 local built-in dispatch (single source for dispatch & syntax highlight).
+#[inline(always)]
+pub(crate) fn is_local_exit_verb(tok: &[u8]) -> bool {
+    tok == b"exit"
+}
+
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
@@ -307,7 +313,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let raw_source = &line[..parsed_pipe.source_end];
         let leading_ws = raw_source.len() - raw_source.trim_ascii_start().len();
         let source_line = raw_source.trim_ascii();
-        if source_line == "exit" && parsed_pipe.stages.is_empty() {
+        if is_local_exit_verb(source_line.as_bytes()) && parsed_pipe.stages.is_empty() {
             return self.handle_local_console_exit(now_tick, preview_only);
         }
         if !preview_only && source_line.starts_with("console.help ") {

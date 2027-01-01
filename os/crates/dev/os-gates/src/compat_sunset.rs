@@ -5,7 +5,7 @@
 //! - `CURRENT_OS_COMPAT_BUDGET`: all-zero ceiling across unregistered shims, retired protocols,
 //!   `#[deprecated]`, `#[serde(alias)]`, undocumented `#[allow(...)]`, active entries, and expired
 //!   entries.
-//! - `OS_PROTOCOL_SUNSET_SCHEDULE`: hard ban list of retired legacy contracts (`OS-SUNSET-001..009`)
+//! - `OS_PROTOCOL_SUNSET_SCHEDULE`: hard ban list of retired legacy contracts (`OS-SUNSET-001..013`)
 //!   that must never re-enter `os/` production sources.
 
 use std::fmt::Write as _;
@@ -217,6 +217,81 @@ pub const OS_PROTOCOL_SUNSET_SCHEDULE: &[OsProtocolSunsetRule] = &[
         },
         replacement: "Strict whitespace-delimited token matching via parse_bootmode_cfg_strict",
     },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-010",
+        category: OsCompatCategory::WireProtocol,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("parse_typed_command"),
+        replacement: "parse_idl_command bounded-enum strongly typed parser",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-010B",
+        category: OsCompatCategory::WireProtocol,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("ParsedConsoleCommand"),
+        replacement: "ParsedIdlInvocation bounded-enum invocation",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-011",
+        category: OsCompatCategory::SessionLifecycle,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("release_and_reap_by_owner("),
+        replacement: "release_and_reap_by_owner_gen with explicit instance generation",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-012",
+        category: OsCompatCategory::WireProtocol,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: Some("os-console/src/"),
+        pattern: SunsetPatternKind::WindowPair {
+            first: "PipeStageSpec::FilterWhere",
+            second: "continue;",
+            max_line_gap: 2,
+        },
+        replacement: "Explicit Result fail-closed for unsupported local pipe stages",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-013",
+        category: OsCompatCategory::WireProtocol,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: Some("os-console/src/"),
+        pattern: SunsetPatternKind::SingleToken("approval-id|token|secret|password|data"),
+        replacement: "Schema-driven IDL_PARAM_SECRET_REDACT across all core_services*.rs",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-014",
+        category: OsCompatCategory::TelemetryTrace,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("LIFECYCLE_EVT"),
+        replacement: "Native GOS1 binary telemetry stream strictly on COM2",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-015",
+        category: OsCompatCategory::TelemetryTrace,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("TELEM_EVT"),
+        replacement: "Native GOS1 binary telemetry stream strictly on COM2",
+    },
+    OsProtocolSunsetRule {
+        id: "OS-SUNSET-016",
+        category: OsCompatCategory::TelemetryTrace,
+        sunset_ver: OsSemVer3::new(0, 1, 0),
+        path_filter: None,
+        pattern: SunsetPatternKind::SingleToken("TRACE_V2_MARKER_BIT"),
+        replacement: "Native Gos1ExecEvent (full 32-bit seq/parent_seq/corr_id) via LOGD_OP_RECORD_GOS1",
+    },
+];
+
+/// Retired legacy shell/Python QEMU & telemetry scripts permanently replaced by `crates/dev/os-obs`.
+const FORBIDDEN_RETIRED_SCRIPT_PATHS: &[&str] = &[
+    "scripts/run-qemu-console.sh",
+    "scripts/trace_replay.py",
+    "scripts/test_trace_replay.py",
 ];
 
 /// Forbidden compatibility shim tokens (excludes legitimate hardware PCI/ACPI `compat_hash*`).
@@ -301,6 +376,20 @@ pub fn evaluate_os_compat_sunset_with_registry(
     let mut registry_hits = vec![0usize; registry.len()];
     for entry in registry {
         validate_registry_entry(os_root, entry, current_ver, &mut report);
+    }
+
+    for retired in FORBIDDEN_RETIRED_SCRIPT_PATHS {
+        if os_root.join(retired).exists() {
+            report.counters.retired_protocol_hits += 1;
+            report.violations.push(GateViolation {
+                code: "OS_COMPAT_SUNSET_STRICT",
+                file: (*retired).to_owned(),
+                line: 1,
+                message: format!(
+                    "Retired legacy observability/QEMU script `{retired}` is permanently banned; use `crates/dev/os-obs` (`just os-ci` / `just os-gui-mon`)."
+                ),
+            });
+        }
     }
 
     let crates_root = os_root.join("crates");

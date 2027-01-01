@@ -12,7 +12,6 @@ use os_user_rt::Ring1PortalView;
 
 use crate::storage::blk_transport::{BOOT_PERSIST_POOL_UUID, BlkDrvHandle};
 
-pub(crate) const SNAPSHOT_OBJECT_ID_BASE: u64 = 0x534E_4150_0000_0000;
 /// Reserved durable object ID holding the CRC32C-sealed `<4 KiB` catalog journal.
 pub const CATALOG_JOURNAL_OBJ_ID: u64 = 0x4341_544C_0000_0001;
 /// Base durable object ID for user catalog objects (`USER_OBJECT_ID_BASE | entry_id`).
@@ -27,7 +26,11 @@ pub enum PendingBlkOp {
     FlushBlk0,
     PersistSnapshot(u32),
     PersistCatalogJournal,
-    PersistObject { entry_id: u64, slot_idx: u8 },
+    PersistObject {
+        entry_id: u64,
+        slot_idx: u8,
+        session_id: u32,
+    },
 }
 
 /// Persistent zero-`.data` Ring 1 storage state owned by `SysdRuntimeState` (`SHT_NOBITS` `.bss`).
@@ -328,6 +331,7 @@ impl SysdStorageState {
     }
 
     /// Record the outcome of an explicit block flush so Ring 1 propagates failures instead of swallowing them.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn record_flush_result(&mut self, res: Result<(), os_abi::error::KernelErrorCode>) {
         match res {
             Ok(()) => self.last_flush_err = 0,

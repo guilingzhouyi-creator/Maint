@@ -207,9 +207,49 @@ os-build-prod:
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-gpudrv-bin --bin os-gpudrv-bin --no-default-features
     cargo build --manifest-path os/Cargo.toml --profile release-baremetal -p os-boot-uefi --bin os-boot-uefi --target x86_64-unknown-uefi
 
-# Run headless Dual-CPL3 QEMU/OVMF end-to-end console regression (ci|gui; requires qemu-system-x86_64 + OVMF on Linux/WSL)
-qemu-console mode="ci" ovmf="/usr/share/OVMF/OVMF_CODE_4M.fd":
-    OVMF_CODE="{{ovmf}}" bash os/scripts/run-qemu-console.sh "{{mode}}"
+# Run pure-Rust `os-obs` million-scale perf, fault-injection, frame-diff, and flight-recorder tests
+os-obs-test:
+    cargo test --manifest-path os/Cargo.toml --release -p os-obs -- --nocapture
+
+# Launch live GateOS Desktop GUI (`virtio-vga` 1920x1080 + dual COM1/COM2 GOS1 + QMP; Linux/WSL2)
+os-gui res="1920x1080" bootmode="DESKTOP":
+    cargo run --manifest-path os/Cargo.toml --release -p os-obs -- gui --res {{res}} --bootmode {{bootmode}}
+
+# Launch live GateOS GUI paired with real-time dual-plane GOS1 TUI monitor & anomaly flight recorder
+os-gui-mon res="1920x1080" bootmode="DESKTOP":
+    cargo run --manifest-path os/Cargo.toml --release -p os-obs -- gui-mon --res {{res}} --bootmode {{bootmode}}
+
+# Launch live GateOS GUI with TUI monitor + SHA-256 deduplicated frame-stream recorder
+os-gui-record res="1920x1080" bootmode="DESKTOP":
+    cargo run --manifest-path os/Cargo.toml --release -p os-obs -- gui-record --res {{res}} --bootmode {{bootmode}}
+
+# Run full 21-Mode QEMU/OVMF bare-metal + GOS1 regression suite (sequential)
+os-ci ovmf="/usr/share/OVMF/OVMF_CODE_4M.fd":
+    OVMF_CODE="{{ovmf}}" cargo run --manifest-path os/Cargo.toml --release -p os-obs -- ci
+
+# Run a single QEMU/OVMF CI mode (`1, 2, 4|5, 6..=21`)
+os-ci-mode mode="21" ovmf="/usr/share/OVMF/OVMF_CODE_4M.fd":
+    OVMF_CODE="{{ovmf}}" cargo run --manifest-path os/Cargo.toml --release -p os-obs -- ci --mode {{mode}}
+
+# Run full 21-Mode QEMU/OVMF CI in parallel (default 2 workers)
+os-ci-parallel workers="2" ovmf="/usr/share/OVMF/OVMF_CODE_4M.fd":
+    OVMF_CODE="{{ovmf}}" cargo run --manifest-path os/Cargo.toml --release -p os-obs -- ci --parallel {{workers}}
+
+# AI-Agent one-shot O(1) GOS1 + COM1 bundle audit (semantic exit 0/10/20/30)
+os-triage gos1:
+    cargo run --manifest-path os/Cargo.toml --release -p os-obs -- audit "{{gos1}}"
+
+# Zone-map indexed GOS1 slice query (`--exec-flow`, `--data-flow`, `--around-seq S:R`, `--by-pid P`)
+os-query gos1 *args:
+    cargo run --manifest-path os/Cargo.toml --release -p os-obs -- query "{{gos1}}" {{args}}
+
+# Text-first RGB24 PPM frame diff (`bbox`, `changed_px`, `changed_rows`, zero PNG tokens)
+os-frame-diff a b *args:
+    cargo run --manifest-path os/Cargo.toml --release -p os-obs -- frame-diff "{{a}}" "{{b}}" {{args}}
+
+# Deterministic headless QMP timed replay from `recording.jsonl`
+os-replay recording bootmode="DESKTOP":
+    cargo run --manifest-path os/Cargo.toml --release -p os-obs -- replay "{{recording}}" --bootmode {{bootmode}}
 
 # Fast iterative os-bench run using ThinLTO release-dev profile (skips bare-metal binary size check)
 os-bench-fast base="HEAD":

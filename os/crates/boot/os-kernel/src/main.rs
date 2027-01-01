@@ -16,6 +16,7 @@ mod drivers {
     pub mod driver_slots;
     pub mod input_decode;
     pub mod vtd_blk;
+    pub mod vtd_common;
     pub mod vtd_gpu;
 }
 #[cfg(target_os = "none")]
@@ -255,6 +256,14 @@ mod baremetal_entry {
         // SAFETY: Two consecutive RDTSC reads verify real hardware monotonic TSC progression.
         let (r0, r1) = unsafe { (core::arch::x86_64::_rdtsc(), core::arch::x86_64::_rdtsc()) };
         fail_if(r1 < r0, 5);
+        crate::boot::arch_bringup::store_boot_gen(
+            u32::from_le_bytes([
+                boot_info.entropy_seed[0],
+                boot_info.entropy_seed[1],
+                boot_info.entropy_seed[2],
+                boot_info.entropy_seed[3],
+            ]) ^ (r1 as u32),
+        );
         log_com1(KERN_TAG_KERNEL_HW_SELFCHECK_OK);
         log_com1(KERN_TAG_KERNEL_HIGHER_HALF_OK);
         (boot_info, features)
@@ -269,16 +278,20 @@ mod baremetal_entry {
         let (boot_info, features) = verify_boot_and_cpu(boot_info_ptr);
 
         let boot_va = boot_info_ptr as u64;
-        static EMPTY_ACPI: BootAcpiSummary = BootAcpiSummary::empty();
-        // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
+        let mut empty_acpi = core::mem::MaybeUninit::<BootAcpiSummary>::uninit();
         let acpi: &BootAcpiSummary = if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_ACPI_SUMMARY)
             != 0
         {
+            // SAFETY: Bootloader wrote validated `BootAcpiSummary` (`<= 256 B`) at `boot_info + 1536`.
             unsafe {
                 &*(boot_va.wrapping_add(KERN_BOOT_INFO_ACPI_SUMMARY_OFF) as *const BootAcpiSummary)
             }
         } else {
-            &EMPTY_ACPI
+            // SAFETY: Zero-initializing `MaybeUninit<BootAcpiSummary>` yields exact `BootAcpiSummary::empty()`.
+            unsafe {
+                core::ptr::write_bytes(empty_acpi.as_mut_ptr(), 0, 1);
+                empty_acpi.assume_init_ref()
+            }
         };
         let lapic_phys =
             if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {
@@ -288,7 +301,8 @@ mod baremetal_entry {
             };
 
         // Bring up real GDT/TSS/IST/IDT/PAT-WC/SMEP/SMAP/APIC/SYSCALL + verify real CPL3 roundtrip!
-        let (fb_desc, cpl3_tick) = bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys);
+        let (fb_desc, cpl3_tick) =
+            bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys, acpi.ioapic_phys_base);
         fail_if(cpl3_tick == 0, 6);
         log_if(true, 0);
         log_if(fb_desc.is_some(), 1);
@@ -407,7 +421,23 @@ mod baremetal_entry {
                     f.mem_committed_pages,
                     f.mem_total_pages,
                 ) = (hw_topology_epoch, committed_pages, usable_pages);
-                init_bridge()
+                let ok = init_bridge();
+                if ok {
+                    let clk_va = portal_hhdm
+                        .wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_CLOCK_STATE_OFF as u64);
+                    // SAFETY: `portal_hhdm` is 4 KiB-aligned (`+ 3840` is 64 B-aligned), mapped
+                    // RW inside Domain A Page 0 `[3840..3904)`, and initialized once on BSP boot.
+                    (&*(clk_va as *const os_abi::clock_abi::AuthoritativeClockState))
+                        .init_from_boot(
+                            core::arch::x86_64::_rdtsc(),
+                            crate::boot::arch_bringup::boot_tsc_khz_raw(),
+                            boot_info.boot_epoch_secs,
+                            (boot_info.boot_flags
+                                & os_abi::constants::KERN_BOOT_FLAG_RTC_UTC_VALID)
+                                != 0,
+                        );
+                }
+                ok
             };
             if !bridge_ok {
                 qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);

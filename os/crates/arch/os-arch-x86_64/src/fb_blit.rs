@@ -197,13 +197,23 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
         // (or single contiguous full-width span) is in-bounds and disjoint WB -> PAT-WC.
         unsafe {
             #[cfg(target_os = "none")]
-            core::arch::asm!(
-                "rep movsd",
-                inout("rsi") src_pixels.as_ptr().add(src_off) => _,
-                inout("rdi") (dst_fb_va as *mut u32).add(dst_off) => _,
-                inout("rcx") row_px => _,
-                options(nostack, preserves_flags)
-            );
+            {
+                let mut sp = src_pixels.as_ptr().add(src_off);
+                let mut dp = (dst_fb_va as *mut u32).add(dst_off);
+                let qwords = row_px >> 1;
+                if qwords != 0 {
+                    core::arch::asm!(
+                        "rep movsq",
+                        inout("rsi") sp,
+                        inout("rdi") dp,
+                        inout("rcx") qwords => _,
+                        options(nostack, preserves_flags)
+                    );
+                }
+                if (row_px & 1) != 0 {
+                    core::ptr::write_volatile(dp, *sp);
+                }
+            }
             #[cfg(not(target_os = "none"))]
             core::ptr::copy_nonoverlapping(
                 src_pixels.as_ptr().add(src_off),

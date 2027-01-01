@@ -14,7 +14,36 @@ use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::{MountAccessMode, MountLifetime, ResourceKind, TypedResourceRef};
 use os_abi::path_name::{MountTargetPath, VolumeAlias};
 
-pub use crate::catalog::mount_types::{ActiveMount, MemoryVolume, MountPlan};
+pub use crate::catalog::mount_types::{
+    ActiveMount, MOUNT_NS_PERM_READ, MOUNT_NS_PERM_WRITE, MemoryVolume, MountNsBinding, MountPlan,
+};
+
+#[cold]
+fn find_mount_slot_by_target(
+    mounts: &[ActiveMount],
+    target_ns_id: u64,
+    target_path: &str,
+    session_id: u32,
+) -> Result<usize, KernelErrorCode> {
+    if session_id == 0 {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    let parsed = MountTargetPath::parse_strict(target_path)?;
+    let Some((idx, m)) = mounts.iter().enumerate().find(|(_, m)| {
+        m.occupied
+            && m.target_bytes() == parsed.as_bytes()
+            && (target_ns_id == 0 || m.namespace_ref.resource_id == target_ns_id)
+    }) else {
+        return Err(KernelErrorCode::ResourceNotFound);
+    };
+    if m.session_id != session_id {
+        return Err(KernelErrorCode::PermissionDenied);
+    }
+    if m.active_refs > 0 {
+        return Err(KernelErrorCode::BackpressureFull);
+    }
+    Ok(idx)
+}
 
 /// Bounded zero-heap Ring 1 memory volume & atomic mount table.
 #[derive(Debug, Clone)]
@@ -52,6 +81,39 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             ns_version: 1,
             next_mount_id: 1,
         }
+    }
+
+    /// Resolve a synchronized namespace mount binding by exact path & non-zero `session_id`.
+    pub fn resolve_ns_binding(
+        &self,
+        namespace_id: u64,
+        target_path: &str,
+        session_id: u32,
+    ) -> Result<MountNsBinding, KernelErrorCode> {
+        if session_id == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let parsed = MountTargetPath::parse_strict(target_path)?;
+        let Some(m) = self.mounts.iter().find(|m| {
+            m.occupied
+                && !m.draining
+                && m.target_bytes() == parsed.as_bytes()
+                && (namespace_id == 0 || m.namespace_ref.resource_id == namespace_id)
+        }) else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
+        if m.session_id != session_id {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        Ok(MountNsBinding::from_active(m, self.ns_version))
+    }
+
+    #[must_use]
+    pub fn active_ns_binding_count(&self) -> usize {
+        self.mounts
+            .iter()
+            .filter(|m| m.occupied && !m.draining)
+            .count()
     }
 
     #[must_use]
@@ -309,43 +371,14 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             target.map_or(([0u8; 48], 0u8), MountTargetPath::to_fixed_parts);
         let mut h = Sha256::new();
         h.update(ABI_DOM_STORAGE_MOUNT_PLAN_V1);
-        let v_id = vol_ref.resource_id.to_le_bytes();
-        let v_gen = vol_ref.generation.to_le_bytes();
-        let n_id = ns_ref.resource_id.to_le_bytes();
-        let n_ver = self.ns_version.to_le_bytes();
-        let sid = session_id.to_le_bytes();
-        let raw = [
-            v_id[0],
-            v_id[1],
-            v_id[2],
-            v_id[3],
-            v_id[4],
-            v_id[5],
-            v_id[6],
-            v_id[7],
-            v_gen[0],
-            v_gen[1],
-            v_gen[2],
-            v_gen[3],
-            n_id[0],
-            n_id[1],
-            n_id[2],
-            n_id[3],
-            n_id[4],
-            n_id[5],
-            n_id[6],
-            n_id[7],
-            n_ver[0],
-            n_ver[1],
-            n_ver[2],
-            n_ver[3],
-            mode as u8,
-            lifetime as u8,
-            sid[0],
-            sid[1],
-            sid[2],
-            sid[3],
-        ];
+        let mut raw = [0u8; 30];
+        raw[0..8].copy_from_slice(&vol_ref.resource_id.to_le_bytes());
+        raw[8..12].copy_from_slice(&vol_ref.generation.to_le_bytes());
+        raw[12..20].copy_from_slice(&ns_ref.resource_id.to_le_bytes());
+        raw[20..24].copy_from_slice(&self.ns_version.to_le_bytes());
+        raw[24] = mode as u8;
+        raw[25] = lifetime as u8;
+        raw[26..30].copy_from_slice(&session_id.to_le_bytes());
         h.update(&raw);
         if target_len > 0 {
             h.update(&[target_len]);
@@ -398,7 +431,7 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         };
         let mid = self.next_mount_id;
         self.next_mount_id = self.next_mount_id.wrapping_add(1);
-        self.ns_version = self.ns_version.wrapping_add(1);
+        self.ns_version = self.ns_version.saturating_add(1);
         self.mounts[free] = ActiveMount {
             occupied: true,
             mount_id: mid,
@@ -421,24 +454,38 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         ))
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn clear_mount_slot(
+        &mut self,
+        idx: usize,
+        session_id: u32,
+    ) -> Result<(u64, bool), KernelErrorCode> {
+        if self.mounts[idx].session_id != session_id {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        self.mounts[idx].draining = true;
+        if self.mounts[idx].active_refs > 0 {
+            return Err(KernelErrorCode::BackpressureFull);
+        }
+        let res = (
+            self.mounts[idx].volume_ref.resource_id,
+            self.mounts[idx].mode == MountAccessMode::ReadWrite,
+        );
+        self.mounts[idx] = ActiveMount::empty();
+        self.ns_version = self.ns_version.saturating_add(1);
+        Ok(res)
+    }
+
     /// Orderly unmount: blocks new references, fails closed if `active_refs > 0` (no force-delete).
     pub fn unmount(&mut self, mount_id: u64, session_id: u32) -> Result<(), KernelErrorCode> {
-        let Some(m) = self
+        let Some(idx) = self
             .mounts
-            .iter_mut()
-            .find(|m| m.occupied && m.mount_id == mount_id)
+            .iter()
+            .position(|m| m.occupied && m.mount_id == mount_id)
         else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
-        if m.session_id != session_id {
-            return Err(KernelErrorCode::PermissionDenied);
-        }
-        m.draining = true;
-        if m.active_refs > 0 {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        *m = ActiveMount::empty();
-        self.ns_version = self.ns_version.saturating_add(1);
+        let _ = self.clear_mount_slot(idx, session_id)?;
         Ok(())
     }
 
@@ -468,16 +515,16 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         target: &str,
     ) -> Result<(), KernelErrorCode> {
         let parsed = MountTargetPath::parse_strict(target)?;
-        let Some(m) = self
+        let Some(idx) = self
             .mounts
-            .iter_mut()
-            .find(|m| m.occupied && m.mount_id == mount_id)
+            .iter()
+            .position(|m| m.occupied && m.mount_id == mount_id)
         else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
         let (buf, len) = parsed.to_fixed_parts();
-        m.target_path = buf;
-        m.target_len = len;
+        self.mounts[idx].target_path = buf;
+        self.mounts[idx].target_len = len;
         Ok(())
     }
 
@@ -488,25 +535,32 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         target_ns_id: u64,
         session_id: u32,
     ) -> Result<(u64, bool), KernelErrorCode> {
-        let Some(m) = self
+        let Some(idx) = self
             .mounts
-            .iter_mut()
-            .find(|m| m.occupied && m.namespace_ref.resource_id == target_ns_id)
+            .iter()
+            .position(|m| m.occupied && m.namespace_ref.resource_id == target_ns_id)
         else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
-        if m.session_id != session_id {
-            return Err(KernelErrorCode::PermissionDenied);
-        }
-        m.draining = true;
-        if m.active_refs > 0 {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        let vol_id = m.volume_ref.resource_id;
-        let was_rw = m.mode == MountAccessMode::ReadWrite;
-        *m = ActiveMount::empty();
-        self.ns_version = self.ns_version.saturating_add(1);
-        Ok((vol_id, was_rw))
+        self.clear_mount_slot(idx, session_id)
+    }
+
+    /// Read-only pre-flight lookup verifying target namespace, full 48 B target path, owner
+    /// `session_id`, and zero active references BEFORE flushing media and committing unmount.
+    /// Returns `(volume_id, is_read_write)` without mutating mount table state.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn peek_mount_by_target_path(
+        &self,
+        target_ns_id: u64,
+        target_path: &str,
+        session_id: u32,
+    ) -> Result<(u64, bool), KernelErrorCode> {
+        let idx = find_mount_slot_by_target(&self.mounts, target_ns_id, target_path, session_id)?;
+        let m = &self.mounts[idx];
+        Ok((
+            m.volume_ref.resource_id,
+            m.mode == MountAccessMode::ReadWrite,
+        ))
     }
 
     /// Orderly unmount verifying BOTH namespace target ID AND exact full-byte target path.
@@ -517,31 +571,12 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         target_path: &str,
         session_id: u32,
     ) -> Result<(u64, bool), KernelErrorCode> {
-        if session_id == 0 {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        let parsed = MountTargetPath::parse_strict(target_path)?;
-        let m = self
-            .mounts
-            .iter_mut()
-            .find(|m| {
-                m.occupied
-                    && m.target_bytes() == parsed.as_bytes()
-                    && (target_ns_id == 0 || m.namespace_ref.resource_id == target_ns_id)
-            })
-            .ok_or(KernelErrorCode::ResourceNotFound)?;
-        if m.session_id != session_id {
-            return Err(KernelErrorCode::PermissionDenied);
-        }
-        m.draining = true;
-        if m.active_refs > 0 {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
+        let idx = find_mount_slot_by_target(&self.mounts, target_ns_id, target_path, session_id)?;
         let res = (
-            m.volume_ref.resource_id,
-            m.mode == MountAccessMode::ReadWrite,
+            self.mounts[idx].volume_ref.resource_id,
+            self.mounts[idx].mode == MountAccessMode::ReadWrite,
         );
-        *m = ActiveMount::empty();
+        self.mounts[idx] = ActiveMount::empty();
         self.ns_version = self.ns_version.saturating_add(1);
         Ok(res)
     }

@@ -9,7 +9,7 @@ use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::op_dag::{LifecycleFailureReason, OpDagEdge, OpDagKind};
 use os_abi::ports::LogSeverity;
 use os_abi::stream_abi::RenderWatchdogAction;
-use os_user_rt::{Ring1PortalView, sys_proc_terminate_slot};
+use os_user_rt::{Ring1PortalView, sys_proc_terminate_slot_gen};
 
 use crate::SysdRuntimeState;
 
@@ -34,13 +34,14 @@ impl SysdRuntimeState {
         }) else {
             return;
         };
-        portal.with_regions(|r| {
-            if selfcheck_mode && selfcheck_watchdog_injected {
+        if selfcheck_mode && selfcheck_watchdog_injected {
+            portal.with_regions(|r| {
                 let next = r.heartbeat.requested_rerender_epoch().wrapping_add(1);
                 r.heartbeat.request_rerender_epoch(next);
-            }
-            self.drain_diag_ring(r.diag_ring);
-        });
+            });
+        }
+        self.refresh_domain_a_from_portal(portal);
+        self.emit_periodic_observability_pulse();
         let (_, Some(directive)) =
             self.sync_focused_client_heartbeat(portal, slot_idx, pid, generation, Some(now_tick))
         else {
@@ -51,7 +52,8 @@ impl SysdRuntimeState {
             &mut self.sys_log,
             now_tick.saturating_sub(os_abi::constants::SYSLOG_NORMAL_TTL_TICKS),
         );
-        let want_diag = self.sys_log.stats().pending_flush_anomalies > 0;
+        let want_diag = self.sys_log.stats().pending_flush_anomalies > 0
+            || self.logd_last_audit_ack_seq > self.logd_last_audit_flushed_seq;
         let want_dag = self.op_dag_dirty && self.op_dag.total_recorded() > 0;
         if want_diag || want_dag {
             let (d_ok, g_ok) = self.flush_persisted_vaults_to_storaged(want_diag, want_dag);
@@ -75,9 +77,10 @@ impl SysdRuntimeState {
             if is_l3 && !selfcheck_mode && slot_idx > 0 {
                 let allow_respawn =
                     !is_windowed && self.watchdog.can_auto_restart(slot_idx, now_tick);
-                let _ = sys_proc_terminate_slot(
+                let _ = sys_proc_terminate_slot_gen(
                     slot_idx,
                     LifecycleFailureReason::WatchdogL3HungKill as u16,
+                    generation,
                 );
                 if allow_respawn || is_windowed {
                     self.reap_exited_client(portal, hdr, pid);
@@ -225,7 +228,7 @@ impl SysdRuntimeState {
                 &[
                     u64::from(slot_idx),
                     u64::from(kind as u8) | (u64::from(curve as u8) << 8),
-                    u64::from(dur_ms) * 1_000_000,
+                    u64::from(dur_ms) * 1_000,
                     os_abi::syscall_abi::pack_dirty_rect_u64(full),
                     u64::from(anim_on),
                 ],

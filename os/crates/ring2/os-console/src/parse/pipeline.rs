@@ -202,23 +202,38 @@ fn parse_single_stage(seg_str: &str, base_off: usize) -> Result<PipeStageSpec, C
             let (col_off, col_tok) = req_tok(&mut cur, off0, op_tok.len())?;
             let col_str = &seg_str[col_off..col_off + col_tok.len()];
             scan_forbidden_chars(col_str)?;
-            let desc = next_token_span(seg, &mut cur)
-                .is_some_and(|(_, dir)| dir.eq_ignore_ascii_case(b"desc"));
+            let desc = match next_token_span(seg, &mut cur) {
+                None => false,
+                Some((_, dir)) if dir.eq_ignore_ascii_case(b"asc") => false,
+                Some((_, dir)) if dir.eq_ignore_ascii_case(b"desc") => true,
+                Some((doff, dtok)) => {
+                    return Err(mk_err(
+                        ConsoleParseErrorKind::ValueOutOfRange,
+                        base_off + doff,
+                        dtok.len(),
+                    ));
+                }
+            };
             Ok(PipeStageSpec::sort_by(col_str, desc))
         }
         3 | 9 => {
             let (voff, val_tok) = req_tok(&mut cur, off0, op_tok.len())?;
-            let n = parse_ascii_u64(val_tok).ok_or_else(|| {
-                mk_err(
-                    ConsoleParseErrorKind::ValueOutOfRange,
-                    base_off + voff,
-                    val_tok.len(),
-                )
-            })?;
+            let max = if stage_idx == 3 {
+                u64::from(u8::MAX)
+            } else {
+                u64::from(u32::MAX)
+            };
+            let n = parse_ascii_u64(val_tok)
+                .filter(|&v| v > 0 && v <= max)
+                .ok_or_else(|| {
+                    mk_err(
+                        ConsoleParseErrorKind::ValueOutOfRange,
+                        base_off + voff,
+                        val_tok.len(),
+                    )
+                })?;
             Ok(if stage_idx == 3 {
-                PipeStageSpec::LimitHead {
-                    max_rows: n.min(u64::from(u8::MAX)) as u8,
-                }
+                PipeStageSpec::LimitHead { max_rows: n as u8 }
             } else {
                 PipeStageSpec::PlumbTee {
                     rule_id: n as u32,

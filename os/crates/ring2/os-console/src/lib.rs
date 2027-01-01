@@ -25,6 +25,7 @@ pub use completion::syntax_predict::{
     PredictionResult, PredictionViewMode, StyledTokenSpan, compute_predictions,
     format_compact_ns_path, highlight_input_line, is_sensitive_history_line,
 };
+pub use os_gfx_raster::PrebakedAsciiA8Atlas;
 pub use os_gfx_raster::{
     ChromeSizeMetrics, OpticalIconKind, ThemeTokenRecord, WindowEdgeMode,
     apply_rounded_corners_band, blend_argb32_row_solid_swar, blend_or_fill_rect_band,
@@ -64,7 +65,45 @@ pub use render::unit_fmt::{
     format_bytes_fit_for_mode, format_bytes_for_mode, format_dual_parts_for_mode,
     style_for_unit_mode,
 };
-pub use render::viewport_scroll::{DEFAULT_SCROLLBAR_AUTOHIDE_TICKS, ScrollbarVisibility};
+pub use render::viewport_scroll::{
+    DEFAULT_SCROLLBAR_AUTOHIDE_TICKS, ScrollCanvasRing, ScrollbarVisibility,
+};
 pub use session::headless_session::{ConsoleLoopEvent, HeadlessConsoleSession};
 pub use session::interactive_console::InteractiveConsole;
 pub use session::stream_consumer::{StreamConsumeOutcome, StreamOutputConsumer};
+
+/// Modernized Terminal (`os-console`) independent release version (`1.0.0`, decoupled from OS).
+pub const GATEOS_TERMINAL_VERSION: os_abi::SemVerPacked = os_abi::SemVerPacked::new(1, 0, 0);
+/// Minimum OS version required by this modernized Terminal build.
+pub const GATEOS_TERMINAL_MIN_OS_VERSION: os_abi::SemVerPacked = os_abi::SemVerPacked::new(5, 5, 0);
+/// Independent L0 terminal renderer revision counter.
+pub const GATEOS_TERMINAL_RENDERER_REV: u16 = 2;
+
+/// Build the authoritative CRC32C-sealed Terminal descriptor independently of OS release version.
+#[must_use]
+pub const fn terminal_version_desc(
+    active_slot: u8,
+    lkg_slot: u8,
+    security_epoch: u32,
+) -> os_abi::TerminalVersionDesc {
+    os_abi::TerminalVersionDesc::new_sealed(
+        GATEOS_TERMINAL_VERSION,
+        GATEOS_TERMINAL_MIN_OS_VERSION,
+        GATEOS_TERMINAL_RENDERER_REV,
+        active_slot,
+        lkg_slot,
+        security_epoch,
+        os_abi::TERM_CAPS_ALL_M18,
+        os_abi::TERM_CAPS_ALL_M18,
+        [0; 16],
+    )
+}
+
+/// Negotiate compatibility between this independent Terminal bundle and a live [`os_abi::OsVersionDesc`].
+#[must_use]
+pub const fn negotiate_terminal_with_os(
+    os_desc: &os_abi::OsVersionDesc,
+) -> os_abi::VersionCompatVerdict {
+    let term = terminal_version_desc(0, 0, 1);
+    os_abi::negotiate_os_terminal_compat(os_desc, &term)
+}

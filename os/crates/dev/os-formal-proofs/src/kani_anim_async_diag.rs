@@ -388,9 +388,8 @@ pub fn verify_memcg_watermarks_policy_monotonic_and_overflow_safe() {
 #[kani::proof]
 #[kani::unwind(10)]
 pub fn proof_proc_snapshot_identity_and_mem_ledger_roundtrip() {
-    use os_abi::diag_site::{
-        DiagSiteId, MemLedgerWire, TelemetryOriginId, pack_telem_aux_word, unpack_telem_aux_word,
-    };
+    use os_abi::diag_site::{DiagSiteId, TelemetryOriginId};
+    use os_abi::gos1::{Gos1Header, Gos1Kind, Gos1MemLedger};
     use os_abi::proc_snapshot::ProcessSnapshotEntry;
     use os_abi::service_identity::{CanonicalUnitId, UNIT_HEALTH_MASK};
 
@@ -411,32 +410,27 @@ pub fn proof_proc_snapshot_identity_and_mem_ledger_roundtrip() {
 
     let tick: u32 = kani::any();
     let origin_raw: u8 = kani::any();
-    kani::assume(origin_raw <= 9);
-    let drop_wm: u8 = kani::any();
+    kani::assume(origin_raw <= 11);
     let origin = TelemetryOriginId::from_u8(origin_raw);
-    let aux = pack_telem_aux_word(tick, origin, DiagSiteId::R0MemLedgerReap, drop_wm);
-    let (t2, o2, s2, d2) = unpack_telem_aux_word(aux);
-    assert_eq!(t2, tick);
-    assert_eq!(o2, origin);
-    assert_eq!(s2, DiagSiteId::R0MemLedgerReap);
-    assert_eq!(d2, drop_wm);
+    let hdr = Gos1Header::new(Gos1Kind::MemLedger, 0x05, origin as u8, tick, 1, 2);
+    assert_eq!(Gos1Header::from_bytes(&hdr.to_bytes()), Some(hdr));
 
-    let ledger = MemLedgerWire {
+    let ledger = Gos1MemLedger {
         used_pages: kani::any(),
         free_pages: kani::any(),
+        slot_committed_pages: kani::any(),
+        instance_gen: inst_gen,
+        total_managed_pages: kani::any(),
         quarantined_pages: kani::any(),
         scrubbed_pages_lo: kani::any(),
-        slot_committed_pages: kani::any(),
+        pid: kani::any(),
+        site_id: DiagSiteId::R0MemLedgerSpawn as u16,
         slot_idx: kani::any(),
         event_kind: kani::any(),
-        pid: kani::any(),
-        instance_gen: inst_gen,
-        tick_lo: tick,
-        origin,
-        site: DiagSiteId::R0MemLedgerSpawn,
         leak_verdict: kani::any(),
+        reserved: 0,
     };
-    assert_eq!(MemLedgerWire::unpack_words(ledger.pack_words()), ledger);
+    assert_eq!(Gos1MemLedger::from_words(ledger.to_words()), ledger);
 
     // M9-A UI click telemetry packing bijection & 16-slot Domain A/B snapshot slot boundary.
     use os_abi::diag_site::{UiHitTargetKind, pack_pointer_click_code, unpack_pointer_click_code};
@@ -607,4 +601,28 @@ pub fn proof_wallpaper_column_cache_and_aa_bounds() {
     let mut k3 = k1;
     k3.policy_locked = !k1.policy_locked;
     assert!(!k1.wallpaper_geom_matches(&k3));
+    let mut k4 = k1;
+    k4.theme_preset_id = k1.theme_preset_id.wrapping_add(1);
+    assert!(!k1.wallpaper_geom_matches(&k4));
+    let mut k5 = k1;
+    k5.pixel_format = k1.pixel_format.wrapping_add(1);
+    assert!(!k1.wallpaper_geom_matches(&k5));
+
+    // 4. ShadowSwapchainPolicy is adaptive across 720p..4K with zero resolution-threshold cliff.
+    let free_pages: u32 = kani::any();
+    let reclaimable: u32 = kani::any();
+    kani::assume(free_pages <= 524_288 && reclaimable <= 65_536);
+    let pol = os_abi::display::swapchain_abi::ShadowSwapchainPolicy::DEFAULT;
+    let d = pol.decide_allocation(u32::from(cw), u32::from(ch), free_pages, reclaimable);
+    if let Some(bp) = os_abi::display::swapchain_abi::ShadowSwapchainPolicy::single_buffer_pages(
+        u32::from(cw),
+        u32::from(ch),
+    ) {
+        if free_pages >= bp.saturating_mul(2).saturating_add(pol.reserve_pages) {
+            assert!(matches!(
+                d,
+                os_abi::display::swapchain_abi::ShadowAllocDecision::DoubleBufferDirect { .. }
+            ));
+        }
+    }
 }

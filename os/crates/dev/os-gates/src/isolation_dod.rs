@@ -26,6 +26,8 @@ const PURE_DATA_SERVICE_CRATES: &[&str] = &[
     "os-svc-procmgr",
     "os-svc-rescue",
     "os-svc-compositor",
+    "os-svc-devmgr",
+    "os-svc-time",
 ];
 
 const FORBIDDEN_RAW_HW_IN_DATA_SERVICES: &[(&str, &str)] = &[
@@ -37,7 +39,7 @@ const FORBIDDEN_RAW_HW_IN_DATA_SERVICES: &[(&str, &str)] = &[
     ("Uart16550", "raw UART hardware port driver"),
 ];
 
-const MAX_KERNEL_STATIC_MUT: usize = 16;
+const MAX_KERNEL_STATIC_MUT: usize = 12;
 
 const FORBIDDEN_SCATTERED_ARCH_LITERALS: &[(&str, &str)] = &[
     (
@@ -70,6 +72,7 @@ const STRICT_ZERO_HEAP_RING1_CRATES: &[&str] = &[
     "os-svc-procmgr",
     "os-svc-rescue",
     "os-svc-storage",
+    "os-svc-time",
     "os-sysd-bin",
     "os-storaged-bin",
     "os-logd-bin",
@@ -145,6 +148,24 @@ const BAREMETAL_ELF_BUILD_SCRIPTS: &[&str] = &[
     "crates/drivers/os-inputdrv-bin/build.rs",
     "crates/drivers/os-gpudrv-bin/build.rs",
 ];
+
+/// True only for actual `static mut NAME` item declarations (excludes `&'static mut T` borrows).
+fn is_static_mut_item_decl(code: &str) -> bool {
+    let mut rest = code;
+    while let Some(pos) = rest.find("static mut ") {
+        let before = &rest[..pos];
+        let is_lifetime = before.ends_with('\'');
+        let prev_ok = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '\'');
+        if !is_lifetime && prev_ok {
+            return true;
+        }
+        rest = &rest[pos + "static mut ".len()..];
+    }
+    false
+}
 
 fn check_manifest_prod_deps(
     os_root: &Path,
@@ -308,7 +329,7 @@ pub(crate) fn check_data_driver_isolation_and_dod(
                         ),
                     });
                 }
-                if code.contains("static mut ") {
+                if is_static_mut_item_decl(code) {
                     if pkg == "os-kernel" {
                         kernel_static_mut_count += 1;
                     } else {

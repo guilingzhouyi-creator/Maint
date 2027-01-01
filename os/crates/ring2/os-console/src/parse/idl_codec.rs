@@ -79,23 +79,11 @@ pub fn format_redacted_command_summary<const CAP: usize>(
         }
         if !in_pipe && tb.len() > 2 && tb[0] == b'-' && tb[1] == b'-' {
             let fname = &tb[2..];
-            let schema_secret = entry.is_some_and(|e| {
+            redact_next = entry.is_some_and(|e| {
                 catalog.entry_params(e).iter().any(|p| {
                     p.name_bytes() == fname && (p.param_flags & IDL_PARAM_SECRET_REDACT) != 0
                 })
             });
-            let mut name_secret = false;
-            crate::completion::schema_complete::for_each_pipe_choice(
-                "approval-id|token|secret|password|data",
-                |k| {
-                    if fname.eq_ignore_ascii_case(k.as_bytes()) {
-                        name_secret = true;
-                        return false;
-                    }
-                    true
-                },
-            );
-            redact_next = schema_secret || name_secret;
         }
         pos = copy_ascii_at(out, pos, tok);
     }
@@ -111,9 +99,9 @@ fn idl_err(kind: ConsoleParseErrorKind, offset: usize, len: usize) -> ConsolePar
 /// validates verb, named `--param` flags, primitive types, numeric bounds, required params,
 /// and encodes directly into an 8-byte aligned [`IdlMessageHeader`] binary frame.
 #[inline(never)]
-pub fn parse_idl_command<const CAP: usize>(
+pub fn parse_idl_command<const CAP: usize, const PARAMS: usize, const HINTS: usize>(
     input: &str,
-    catalog: &CatalogProjectionView<CAP>,
+    catalog: &CatalogProjectionView<CAP, PARAMS, HINTS>,
     wire_out: &mut [u8],
 ) -> Result<ParsedIdlInvocation, ConsoleParseError> {
     if input.len() > MAX_CONSOLE_LINE_BYTES {
@@ -283,9 +271,9 @@ pub fn parse_idl_command<const CAP: usize>(
 }
 
 /// Capability-scoped Tab completion directly against [`CatalogProjectionView`].
-pub fn complete_idl_prefix<const CAP: usize>(
+pub fn complete_idl_prefix<const CAP: usize, const PARAMS: usize, const HINTS: usize>(
     prefix: &str,
-    catalog: &CatalogProjectionView<CAP>,
+    catalog: &CatalogProjectionView<CAP, PARAMS, HINTS>,
     max_tier: u8,
     held_rights: u32,
     out: &mut [CatalogProjectionEntry],

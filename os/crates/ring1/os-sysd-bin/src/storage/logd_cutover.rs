@@ -8,36 +8,38 @@ use os_abi::constants::DOMAIN_GOV;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_PING, DAEMON_SERVICE_COMPD, DAEMON_SERVICE_DEVMGRD,
     DAEMON_SERVICE_FONTD, DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED, LOGD_FLAG_AUDIT_CRITICAL,
-    LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_TRACE_V2,
+    LOGD_FLAG_CAP_READ, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER,
+    LOGD_OP_RECORD_GOS1, LOGD_OP_SET_DURABILITY_STATE,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
+use os_abi::gos1::GOS1_PLANE_EXEC;
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::ports::LogSeverity;
-use os_abi::trace_log::{TRACE_V2_MARKER_BIT, TraceEventKind};
+use os_abi::trace_log::{TraceEventKind, TraceRing};
 use os_svc_procmgr::{CutoverServiceKind, REVOKE_MASK_LOGD, SingleWriterCutoverFsm};
 use os_user_rt::{
     DaemonPortalClientView, sys_proc_reap_slot, sys_proc_spawn_image, sys_proc_step_daemon,
-    sys_proc_terminate_slot,
+    sys_proc_terminate_slot_gen,
 };
 
 use crate::SysdRuntimeState;
 
-/// Canonical `TRACE_V2` code emitted upon verified 5-step `LOGD.ELF` single-writer cutover.
+/// Canonical `GOS1` trace code emitted upon verified 5-step `LOGD.ELF` single-writer cutover.
 pub(crate) const TRACE_CODE_LOGD_CUTOVER_OK: u16 = 0xD006;
 
 /// Shared clean teardown helper for failed daemon preflight/cutover.
 #[cold]
 #[inline(never)]
 pub(crate) fn reap_daemon_slot(slot: u16, dgen: u32) {
-    let _ = sys_proc_terminate_slot(slot, 0);
+    let _ = sys_proc_terminate_slot_gen(slot, 0, dgen);
     let _ = sys_proc_reap_slot(slot, dgen);
 }
 
 impl SysdRuntimeState {
     #[cold]
     #[inline(never)]
-    fn daemon_ctrl_mut(
+    pub(crate) fn daemon_ctrl_mut(
         &mut self,
         svc: u8,
     ) -> (&mut SingleWriterCutoverFsm, &mut u32, &mut [u32; 4]) {
@@ -143,28 +145,36 @@ impl SysdRuntimeState {
                         return;
                     }
                     let b = &r.reply.digest;
-                    digest = [
-                        read_u32_le(b, 0),
-                        read_u32_le(b, 4),
-                        read_u32_le(b, 8),
-                        r.reply.results[3] as u32,
-                    ];
+                    let mut k = 0usize;
+                    while k < 3 {
+                        digest[k] = read_u32_le(b, k * 4);
+                        k += 1;
+                    }
+                    digest[3] = r.reply.results[3] as u32;
                     let out_n = (r.reply.payload_len as usize).min(r.payload.len());
-                    if let Some(dst) = payload_out {
+                    let ret_n = if let Some(dst) = payload_out {
                         let copy_n = out_n.min(dst.len());
                         if copy_n > 0 {
                             let _ = write_bytes(dst, 0, &r.payload[..copy_n]);
                         }
-                    }
-                    res = Ok((r.reply.results, out_n));
+                        copy_n
+                    } else {
+                        out_n
+                    };
+                    res = Ok((r.reply.results, ret_n));
                 });
             }
         }
+        let mut storaged_faulted = false;
         if res.is_ok() {
             *digest_out = digest;
         } else if res.err() == Some(u16::MAX) && fsm.old_writer_revoked {
             let _ = fsm.record_fault();
             reap_daemon_slot(slot, dgen);
+            storaged_faulted = svc == DAEMON_SERVICE_STORAGED;
+        }
+        if storaged_faulted {
+            self.sync_logd_durability_state(false, 0);
         }
         res
     }
@@ -259,41 +269,49 @@ impl SysdRuntimeState {
         Some((pid, slot, dgen))
     }
 
+    // ALLOW_REASON: compact packed daemon cutover trace helper avoids duplicating bit-shifts across 5 daemons.
+    #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
-    pub(crate) fn emit_daemon_trace(
+    pub(crate) fn emit_daemon_trace_packed(
         &mut self,
         pid: u16,
         slot: u16,
         dgen: u32,
         code: u16,
-        arg0_arg1: u64,
+        new_gen: u32,
+        lo_a: u32,
+        lo_b: u32,
     ) {
-        let (origin, site) = match code {
-            0xD006 => (
-                os_abi::diag_site::TelemetryOriginId::SvcLogd,
-                os_abi::diag_site::DiagSiteId::R1LogdCutover,
+        const DAEMON_META: [(u8, u16); 5] = [
+            (
+                os_abi::diag_site::TelemetryOriginId::SvcLogd as u8,
+                os_abi::diag_site::DiagSiteId::R1LogdCutover as u16,
             ),
-            0xD007..=0xD009 => (
-                os_abi::diag_site::TelemetryOriginId::SvcStoraged,
-                os_abi::diag_site::DiagSiteId::R1StoragedCutover,
+            (
+                os_abi::diag_site::TelemetryOriginId::SvcStoraged as u8,
+                os_abi::diag_site::DiagSiteId::R1StoragedCutover as u16,
             ),
-            0xD00A..=0xD00C => (
-                os_abi::diag_site::TelemetryOriginId::SvcCompd,
-                os_abi::diag_site::DiagSiteId::R1CompdCutover,
+            (
+                os_abi::diag_site::TelemetryOriginId::SvcCompd as u8,
+                os_abi::diag_site::DiagSiteId::R1CompdCutover as u16,
             ),
-            0xD00D => (
-                os_abi::diag_site::TelemetryOriginId::SvcDevmgr,
-                os_abi::diag_site::DiagSiteId::R1DevmgrCutover,
+            (
+                os_abi::diag_site::TelemetryOriginId::SvcDevmgr as u8,
+                os_abi::diag_site::DiagSiteId::R1DevmgrCutover as u16,
             ),
-            0xD00E => (
-                os_abi::diag_site::TelemetryOriginId::SvcFont,
-                os_abi::diag_site::DiagSiteId::R1FontdCutover,
+            (
+                os_abi::diag_site::TelemetryOriginId::SvcFont as u8,
+                os_abi::diag_site::DiagSiteId::R1FontdCutover as u16,
             ),
-            _ => (
-                os_abi::diag_site::TelemetryOriginId::SysGovernance,
-                os_abi::diag_site::DiagSiteId::Unspecified,
-            ),
+        ];
+        let (origin_u8, site_u16) = match code {
+            0xD006 => DAEMON_META[0],
+            0xD007..=0xD009 => DAEMON_META[1],
+            0xD00A..=0xD00C => DAEMON_META[2],
+            0xD00D => DAEMON_META[3],
+            0xD00E => DAEMON_META[4],
+            _ => (os_abi::diag_site::TelemetryOriginId::SysGovernance as u8, 0),
         };
         let _ = self.emit_trace_with_site(
             crate::storage::trace_sink::trace_meta(
@@ -302,9 +320,12 @@ impl SysdRuntimeState {
                 slot as u8,
             ),
             crate::storage::trace_sink::trace_pid_code(pid, code),
-            arg0_arg1,
+            crate::storage::trace_sink::trace_u64_pair(
+                (new_gen << 16) | (lo_a & 0xFFFF),
+                (u32::from(slot) << 16) | (lo_b & 0xFFFF),
+            ),
             crate::storage::trace_sink::trace_u64_pair(0, dgen),
-            crate::storage::trace_sink::trace_origin_site(origin, site),
+            (u32::from(origin_u8) << 16) | u32::from(site_u16),
         );
     }
 
@@ -321,18 +342,34 @@ impl SysdRuntimeState {
         };
         let local_n = self.trace_ring.total_recorded();
         self.local_trace_writer_locked = true;
+        self.trace_stream_gen = self.trace_stream_gen.wrapping_add(1).max(1);
+        let boot_gen = (self.runtime_telem.boot_gen_full as u16) | 1;
+        let sg = self.trace_stream_gen;
+        let hdr_pack = u64::from(os_abi::diag_site::TelemetryOriginId::SysGovernance as u8)
+            | (u64::from(GOS1_PLANE_EXEC) << 8)
+            | (u64::from(boot_gen) << 16)
+            | (u64::from(sg) << 32);
+        let w2 = u64::from(os_abi::diag_site::DiagSiteId::R1LogdCutover as u16)
+            | (u64::from(pid) << 16)
+            | (u64::from(TRACE_CODE_LOGD_CUTOVER_OK) << 32)
+            | (u64::from(TraceEventKind::ProcSpawn as u8) << 48)
+            | (u64::from(slot as u8) << 56);
+        let w3 = u64::from(TraceRing::Ring1 as u8) | (u64::from(LogSeverity::Info as u8) << 8);
         let probe = [
-            1u64 | (1u64 << 32),
-            TRACE_V2_MARKER_BIT | (1u64 << 20),
-            u64::from(dgen),
-            2u64 << 32,
+            hdr_pack,
+            1,
+            1,
+            1 | (u64::from(dgen) << 32),
+            u64::from(slot),
+            w2,
+            w3,
         ];
         let finished = self
             .run_daemon_cutover_steps(
                 DAEMON_SERVICE_LOGD,
                 local_n,
                 REVOKE_MASK_LOGD,
-                LOGD_OP_RECORD_TRACE_V2,
+                LOGD_OP_RECORD_GOS1,
                 &probe,
             )
             .and_then(|new_gen| {
@@ -341,7 +378,7 @@ impl SysdRuntimeState {
                     || !self
                         .rpc_daemon_simple(
                             DAEMON_SERVICE_LOGD,
-                            LOGD_OP_RECORD_TRACE_V2,
+                            LOGD_OP_RECORD_GOS1,
                             new_gen,
                             &probe,
                         )
@@ -350,13 +387,17 @@ impl SysdRuntimeState {
                     return None;
                 }
                 let qr = self
-                    .rpc_daemon_simple(
+                    .rpc_daemon_flags(
                         DAEMON_SERVICE_LOGD,
                         LOGD_OP_QUERY_DIGEST_AND_TAIL,
+                        LOGD_FLAG_CAP_READ,
                         new_gen,
                         &[4],
+                        &[],
+                        None,
                     )
                     .ok()
+                    .map(|(r, _)| r)
                     .filter(|r| r[1] >= 1 && r[3] >= 1)?;
                 self.finish_daemon_publish(DAEMON_SERVICE_LOGD, new_gen)
                     .map(|g| (g, qr[1] as u32, qr[3] as u32))
@@ -364,36 +405,55 @@ impl SysdRuntimeState {
         let Some((new_gen, r1, r3)) = finished else {
             return self.fail_daemon_cutover(DAEMON_SERVICE_LOGD, slot, dgen);
         };
-        self.emit_daemon_trace(
-            pid,
-            slot,
-            dgen,
-            TRACE_CODE_LOGD_CUTOVER_OK,
-            crate::storage::trace_sink::trace_u64_pair(
-                (new_gen << 16) | (r1 & 0xFFFF),
-                (u32::from(slot) << 16) | (r3 & 0xFFFF),
-            ),
-        );
+        self.emit_daemon_trace_packed(pid, slot, dgen, TRACE_CODE_LOGD_CUTOVER_OK, new_gen, r1, r3);
         true
     }
 
-    /// Forward one `TRACE_V2` wire triple to isolated `LOGD.ELF` without blocking on faults.
+    /// Forward one native `GOS1` execution event to isolated `LOGD.ELF` with real provenance.
     #[cfg_attr(target_os = "none", inline(never))]
-    pub(crate) fn forward_trace_v2_to_logd(&mut self, words: [u64; 3]) -> u32 {
+    pub(crate) fn forward_gos1_to_logd(
+        &mut self,
+        origin_id: u8,
+        flags: u8,
+        boot_gen: u16,
+        stream_gen: u16,
+        tick_lo: u32,
+        w: &[u64; 5],
+    ) -> u32 {
         if self.logd_cutover.is_active_new_writer() {
             let g = self.logd_cutover.new_write_gen;
+            let hdr_pack = u64::from(origin_id)
+                | (u64::from(flags) << 8)
+                | (u64::from(boot_gen) << 16)
+                | (u64::from(stream_gen) << 32);
             if let Ok(r) = self.rpc_daemon_simple(
                 DAEMON_SERVICE_LOGD,
-                LOGD_OP_RECORD_TRACE_V2,
+                LOGD_OP_RECORD_GOS1,
                 g,
-                &[1u64 | (1u64 << 32), words[0], words[1], words[2]],
+                &[hdr_pack, u64::from(tick_lo), w[0], w[1], w[2], w[3], w[4]],
             ) {
+                self.logd_unresolved_edges = r[2] as u32;
                 return r[0] as u32;
             }
         }
         self.logd_forward_failures = self.logd_forward_failures.saturating_add(1);
         self.logd_cutover.record_dropped();
         0
+    }
+
+    /// Inform isolated `LOGD.ELF` of durable storage readiness and flushed ACK watermark.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sync_logd_durability_state(&mut self, ready: bool, flushed_seq: u32) {
+        if self.logd_cutover.is_active_new_writer() {
+            let g = self.logd_cutover.new_write_gen;
+            let _ = self.rpc_daemon_simple(
+                DAEMON_SERVICE_LOGD,
+                LOGD_OP_SET_DURABILITY_STATE,
+                g,
+                &[u64::from(ready), u64::from(flushed_seq)],
+            );
+        }
     }
 
     /// Record an audit-critical event with fail-closed `LOGD` ACK semantics: once `LOGD` cutover
@@ -417,7 +477,7 @@ impl SysdRuntimeState {
             let g = self.logd_cutover.new_write_gen;
             let a0 =
                 u64::from(sev as u8) | (u64::from(subsystem) << 16) | (u64::from(err_code) << 32);
-            return self
+            let ack = self
                 .rpc_daemon_flags(
                     DAEMON_SERVICE_LOGD,
                     LOGD_OP_RECORD_DUAL_TIER,
@@ -429,7 +489,9 @@ impl SysdRuntimeState {
                 )
                 .ok()
                 .and_then(|(r, _)| (r[1] >= 1).then_some(r[1] as u32))
-                .ok_or(KernelErrorCode::Suspended);
+                .ok_or(KernelErrorCode::Suspended)?;
+            self.logd_last_audit_ack_seq = ack;
+            return Ok(ack);
         }
         if self.logd_cutover.old_writer_revoked {
             return Err(KernelErrorCode::Suspended);

@@ -8,6 +8,116 @@ use os_abi::pipe_stage_abi::PipeStageList;
 use crate::session::headless_session::ConsoleLoopEvent;
 use crate::session::interactive_console::InteractiveConsole;
 
+/// Compact 20-byte Argus-inspired wrapped vertical scroll canvas ring (`0` heap, `0 B` `.data`).
+/// Tracks physical wrapped row origin (`head_row`) and incremental scroll delta so scrolling
+/// by `k` rows updates only the newly exposed `k` rows without `memmove` of unchanged rows.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollCanvasRing {
+    pub y_origin_px: u16,
+    pub viewport_h_px: u16,
+    pub row_h_px: u16,
+    pub head_row: u16,
+    pub scroll_delta_rows: i16,
+    pub valid_rows: u16,
+    pub generation: u32,
+    pub scroll_blits: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ScrollCanvasRing>() == 20);
+
+impl ScrollCanvasRing {
+    pub const ZERO: Self = Self {
+        y_origin_px: 0,
+        viewport_h_px: 0,
+        row_h_px: 0,
+        head_row: 0,
+        scroll_delta_rows: 0,
+        valid_rows: 0,
+        generation: 0,
+        scroll_blits: 0,
+    };
+
+    /// Reset wrapped ring geometry when viewport height or cell row height changes.
+    #[inline]
+    pub fn reset_geometry(&mut self, y_origin_px: u16, viewport_h_px: u16, row_h_px: u16) {
+        if self.y_origin_px != y_origin_px
+            || self.viewport_h_px != viewport_h_px
+            || self.row_h_px != row_h_px
+        {
+            self.y_origin_px = y_origin_px;
+            self.viewport_h_px = viewport_h_px;
+            self.row_h_px = row_h_px;
+            self.head_row = 0;
+            self.scroll_delta_rows = 0;
+            self.valid_rows = 0;
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Advance wrapped ring by `delta_rows` (`>0` scroll down/new lines at bottom, `<0` scroll up).
+    /// Returns the count of newly exposed rows needing rasterization (`0..=vis_rows`).
+    #[inline]
+    pub fn scroll_by(&mut self, delta_rows: i16, vis_rows: u16) -> u16 {
+        if vis_rows == 0 || delta_rows == 0 {
+            return 0;
+        }
+        let abs_d = delta_rows.unsigned_abs();
+        if abs_d >= vis_rows {
+            self.head_row = 0;
+            self.valid_rows = 0;
+            self.scroll_delta_rows = 0;
+            self.generation = self.generation.wrapping_add(1).max(1);
+            return vis_rows;
+        }
+        let vr = u32::from(vis_rows);
+        let head = if self.head_row >= vis_rows {
+            u32::from(self.head_row % vis_rows)
+        } else {
+            u32::from(self.head_row)
+        };
+        let d = u32::from(abs_d);
+        let next = if delta_rows >= 0 {
+            let s = head + d;
+            (if s >= vr { s - vr } else { s }) as u16
+        } else if head >= d {
+            (head - d) as u16
+        } else {
+            (head + vr - d) as u16
+        };
+        self.head_row = next;
+        self.scroll_delta_rows = self.scroll_delta_rows.saturating_add(delta_rows);
+        self.valid_rows = self.valid_rows.saturating_sub(abs_d);
+        self.scroll_blits = self.scroll_blits.wrapping_add(1);
+        abs_d
+    }
+
+    /// Map a logical viewport row `0..vis_rows` into its physical wrapped ring slot (division-free).
+    #[inline]
+    #[must_use]
+    pub const fn physical_row(&self, logical_row: u16, vis_rows: u16) -> u16 {
+        if vis_rows == 0 {
+            return 0;
+        }
+        let vr = vis_rows as u32;
+        let sum = (self.head_row as u32) + (logical_row as u32);
+        if sum < vr {
+            sum as u16
+        } else if sum < (vr << 1) {
+            (sum - vr) as u16
+        } else {
+            (sum % vr) as u16
+        }
+    }
+
+    /// Mark all visible rows valid after frame commit and clear pending scroll delta.
+    #[inline]
+    pub fn mark_committed(&mut self, vis_rows: u16) {
+        self.valid_rows = vis_rows;
+        self.scroll_delta_rows = 0;
+    }
+}
+
 /// Zero-copy `.bss`-safe optional slot (`present: false` + all-zero `value` stays `SHT_NOBITS`,
 /// and `emplace_with` mutates `value` in place without constructing a stack temporary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

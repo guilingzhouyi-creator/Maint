@@ -52,6 +52,7 @@ pub fn register_user_scratch_vma(slot: usize, mem_domain_id: u16) -> bool {
 }
 
 #[cold]
+#[inline(never)]
 fn unmap_and_free(
     hhdm: u64,
     pml4_phys: u64,

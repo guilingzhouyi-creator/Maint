@@ -4,6 +4,10 @@
 //! Replaces the legacy 1-bit `10x14` bitmap cursor with analytical Q8 sub-pixel signed-distance
 //! coverage + 2px soft translucent shadow + crisp high-contrast outline across `1x/2x/3x` DPI.
 
+use os_abi::cursor_plane::{
+    CURSOR_ARROW_SPRITE, CURSOR_SCALE_INV, CURSOR_TONE_ALPHA, integrate_pointer_axis_q16,
+    smooth_epp_gain_q8,
+};
 use os_abi::display_abi::DirtyRect;
 
 use crate::swar_pixel::blend_argb32_scalar;
@@ -73,14 +77,7 @@ impl PointerBallisticsQ16 {
         if self.profile == PointerBallisticsProfile::Raw1To1 as u8 {
             return base;
         }
-        let speed = i32::from(dx.unsigned_abs().max(dy.unsigned_abs()));
-        let curve = if speed <= 1 {
-            192
-        } else if speed <= 4 {
-            256
-        } else {
-            (256 + (speed - 4) * 16).min(576)
-        };
+        let curve = smooth_epp_gain_q8(dx, dy);
         (curve * base) >> 8
     }
 
@@ -96,25 +93,10 @@ impl PointerBallisticsQ16 {
     ) -> (u16, u16) {
         self.ensure_init(fb_w, fb_h);
         let g = if relative { self.gain_q8(dx, dy) } else { 0 };
-        self.x_q16 = integrate_axis_q16(self.x_q16, dx, fb_w, g, relative);
-        self.y_q16 = integrate_axis_q16(self.y_q16, dy, fb_h, g, relative);
+        self.x_q16 = integrate_pointer_axis_q16(self.x_q16, dx, fb_w, g, relative);
+        self.y_q16 = integrate_pointer_axis_q16(self.y_q16, dy, fb_h, g, relative);
         self.pixel_pos()
     }
-}
-
-#[cfg_attr(target_os = "none", inline(never))]
-fn integrate_axis_q16(q: i32, d: i16, dim: u16, g: i32, relative: bool) -> i32 {
-    let max_px = u64::from(dim.saturating_sub(1));
-    let hi = (max_px as i32) << 16;
-    let next = if relative {
-        q.saturating_add((i32::from(d) * g) << 8)
-    } else {
-        // Exact 0..=32767 -> 0..=(dim-1) Q16.16 mapping with symmetric half-pixel rounding
-        // (0 px drift across full viewport, bypassing SmoothEpp acceleration).
-        let clamped = u64::from(d.max(0) as u16);
-        ((((clamped * max_px) << 16) + (32_767u64 << 15)) / 32_767) as i32
-    };
-    next.clamp(0, hi)
 }
 
 /// Canonical polymorphic desktop/compositor cursor shapes.
@@ -188,20 +170,8 @@ impl CursorShape {
 //   4..=6 = anti-aliased dark outline (30%, 65%, 100%)
 //   7..=10 = anti-aliased outline-to-fill edge (25%, 50%, 75%, 100% fill)
 const CURSOR_SPRITES: [[u8; 160]; 5] = [
-    // Arrow
-    [
-        0x65, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x76, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x96, 0x68, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x96, 0x8A, 0x26, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x96, 0xAA, 0x58, 0x02, 0x00, 0x00, 0x00, 0x00, 0x96, 0xAA, 0x8A, 0x25, 0x00,
-        0x00, 0x00, 0x00, 0x96, 0xAA, 0xAA, 0x58, 0x01, 0x00, 0x00, 0x00, 0x96, 0xAA, 0xAA, 0x8A,
-        0x15, 0x00, 0x00, 0x00, 0x96, 0xAA, 0xAA, 0xAA, 0x57, 0x01, 0x00, 0x00, 0x96, 0xAA, 0xAA,
-        0xAA, 0x7A, 0x15, 0x00, 0x00, 0x96, 0xAA, 0xAA, 0xAA, 0xAA, 0x57, 0x01, 0x00, 0x96, 0xAA,
-        0xAA, 0xAA, 0xAA, 0x7A, 0x15, 0x00, 0x96, 0xAA, 0xA9, 0x69, 0x66, 0x66, 0x25, 0x01, 0x96,
-        0x8A, 0xA6, 0x6A, 0x45, 0x44, 0x33, 0x02, 0x96, 0x68, 0x96, 0x9A, 0x36, 0x33, 0x33, 0x02,
-        0x76, 0x35, 0x75, 0xAA, 0x46, 0x22, 0x22, 0x00, 0x54, 0x33, 0x63, 0xA9, 0x58, 0x12, 0x00,
-        0x00, 0x32, 0x33, 0x52, 0xA7, 0x6A, 0x23, 0x00, 0x00, 0x31, 0x23, 0x21, 0x86, 0x68, 0x23,
-        0x00, 0x00, 0x10, 0x11, 0x10, 0x54, 0x45, 0x23, 0x01, 0x00,
-    ],
+    // Arrow (SSOT from `os_abi::cursor_plane::CURSOR_ARROW_SPRITE`)
+    CURSOR_ARROW_SPRITE,
     // TextIBeam
     [
         0x00, 0x00, 0x44, 0x44, 0x44, 0x04, 0x00, 0x00, 0x00, 0x50, 0x66, 0x66, 0x66, 0x56, 0x01,
@@ -260,12 +230,7 @@ const CURSOR_SPRITES: [[u8; 160]; 5] = [
     ],
 ];
 
-// Per-tone blend alpha (`0..=255`) for 4-bit nibble tones `0..=15` (16-entry power-of-2 table: 0 bounds checks).
-const TONE_ALPHA: [u8; 16] = [
-    0, 32, 66, 108, 76, 166, 255, 64, 128, 192, 255, 0, 0, 0, 0, 0,
-];
-
-const CURSOR_SCALE_INV: [u32; 4] = [0, 256, 128, 86];
+const TONE_ALPHA: [u8; 16] = CURSOR_TONE_ALPHA;
 
 /// Render a polymorphic AA soft-shadowed cursor directly into a `64x64` RGBA8888 hardware
 /// cursor tile (VirtIO-GPU `UPDATE_CURSOR`, zero heap, zero FPU).

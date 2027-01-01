@@ -77,6 +77,7 @@ fn acquire_mem_domain() -> &'static mut KernelMemoryDomainGlue {
 }
 
 #[cold]
+#[inline(never)]
 fn zero_frames_run(hhdm: u64, base: u64, count: usize) {
     let mut i = 0usize;
     while i < count {
@@ -144,6 +145,7 @@ pub fn init_kernel_memory_domains(hhdm: u64, zones: &UsableZoneTable, _total_usa
 }
 
 /// Allocate `count` physically contiguous zeroed 4 KiB frames charged against `domain_id` (`0` on failure).
+#[cold]
 #[inline(never)]
 pub fn alloc_contiguous_zeroed_frames_phys(domain_id: u16, count: usize) -> u64 {
     let state = acquire_mem_domain();
@@ -245,7 +247,7 @@ pub fn record_compaction_pass(folded: u32) {
 }
 
 /// Unified Ring 0 physical memory pool & leak-detector accounting (`0 B .data`, `.bss`-hosted).
-/// `kind` packed in byte 1 of `slot_kind_realm_pid`: `0` = periodic leak sample, `1` = Spawn, `2` = Reap.
+/// `kind` packed in byte 1 of `slot_kind_realm_pid`: `1` = Spawn, `2` = Reap, `3` = Compact, `4` = periodic leak sample.
 #[cold]
 #[inline(never)]
 pub fn on_slot_mem_transition(
@@ -260,8 +262,11 @@ pub fn on_slot_mem_transition(
 
     let is_sample = kind == 4;
     let state = acquire_mem_domain();
+    let is_compact = kind == 3;
     let ld = state.controller.leak_detector_mut();
-    let verdict = if is_sample {
+    let verdict = if is_compact {
+        0
+    } else if is_sample {
         ld.observe_sample(slot_idx, pages, 0) as u8
     } else {
         let meta = if kind == 1 {
@@ -284,24 +289,30 @@ pub fn on_slot_mem_transition(
     MEM_DOMAIN_LOCK.store(false, Ordering::Release);
 
     if !is_sample || verdict >= 2 {
-        // DiagSiteId codes: R0MemLeakSuspected=0x0101, Quarantine=0x0102, Spawn=0x0103, Reap=0x0104.
-        let site: u64 = 0x0100
-            | u64::from(if is_sample {
+        // DiagSiteId codes: R0MemLeakSuspected=0x0101, Quarantine=0x0102, Spawn=0x0103, Reap=0x0104, Compact=0x0106.
+        let site: u16 = 0x0100
+            | u16::from(if is_sample {
                 verdict.wrapping_sub(1)
+            } else if is_compact {
+                6
             } else {
                 2u8.wrapping_add(kind)
             });
-        let w0 = u64::from(used_pages) | (u64::from(total_pages.saturating_sub(used_pages)) << 32);
-        let w1 = u64::from(quar_pages as u16)
-            | (u64::from(scrub_pages as u16) << 16)
-            | (u64::from(pages) << 32);
-        let words = [
-            w0,
-            w1,
-            u64::from(slot_kind_realm_pid as u32) | (u64::from(gen_id) << 32),
-            u64::from(tick_lo) | (site << 40) | (u64::from(verdict) << 56),
+        let lw = [
+            u64::from(used_pages) | (u64::from(total_pages.saturating_sub(used_pages)) << 32),
+            u64::from(pages) | (u64::from(gen_id) << 32),
+            u64::from(total_pages)
+                | (u64::from(quar_pages as u16) << 32)
+                | (u64::from(scrub_pages as u16) << 48),
+            u64::from(pid)
+                | (u64::from(site) << 16)
+                | (u64::from(slot_idx as u8) << 32)
+                | (u64::from(kind) << 40)
+                | (u64::from(verdict) << 48),
+            0,
         ];
-        crate::ipc::rescue_io::emit_telem_words(true, &words);
+        let _ =
+            crate::ipc::rescue_io::emit_gos1_raw(4u64 | (1u64 << 8) | (32u64 << 16), tick_lo, &lw);
         if is_sample {
             crate::ipc::portal_bridge::push_domain_upcall(
                 os_abi::upcall_abi::KernelUpcallKind::MemoryPressure,
@@ -314,6 +325,8 @@ pub fn on_slot_mem_transition(
     if !is_sample {
         crate::ipc::portal_bridge::record_mem_event(if kind == 1 {
             os_abi::mem_monitor::KernelMemEventKind::Spawn
+        } else if is_compact {
+            os_abi::mem_monitor::KernelMemEventKind::GcReclaim
         } else {
             os_abi::mem_monitor::KernelMemEventKind::Reap
         });
@@ -327,6 +340,19 @@ pub fn live_used_pages() -> u64 {
     let ptr = &raw const MEM_DOMAIN;
     // SAFETY: Single-core BSP read of `.bss` counter updated under `MEM_DOMAIN_LOCK`.
     unsafe { u64::from((*ptr).controller.pool().used_pages()) }
+}
+
+/// Live free physical pages available for dynamic adaptive swapchain allocation.
+#[inline]
+pub fn live_free_pages() -> u32 {
+    let ptr = &raw const MEM_DOMAIN;
+    // SAFETY: Single-core BSP read of `.bss` pool counters updated under `MEM_DOMAIN_LOCK`.
+    unsafe {
+        let p = (*ptr).controller.pool();
+        p.total_pages()
+            .saturating_sub(p.used_pages())
+            .saturating_sub(p.quarantined_pages())
+    }
 }
 
 /// Store live page-pool telemetry into `KernelRuntimeTelemetry` words `11..15`, and when
@@ -364,6 +390,7 @@ pub fn store_pool_telemetry(
                 | (u64::from(ps.pressure as u8) << 48)
                 | (u64::from(facts.iommu_units) << 56),
         );
+        rt.store_word(27, u64::from(ps.quarantined_pages));
         if mem_event_kind != u8::MAX && facts.portal_hhdm_va != 0 {
             let ring = &*(facts
                 .portal_hhdm_va

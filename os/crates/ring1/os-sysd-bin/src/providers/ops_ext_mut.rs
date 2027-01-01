@@ -286,6 +286,7 @@ impl ExtendedMutHandler<'_> {
         Ok(msg_out("settings reset", !preview))
     }
 
+    #[inline(never)]
     fn handle_drv_toggle(
         &mut self,
         ctx: &HandlerContext<'_>,
@@ -293,11 +294,25 @@ impl ExtendedMutHandler<'_> {
         is_bind: bool,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
         let uid = read_req_u64(ctx.wire_args, 1)? as u32;
-        if preview {
+        if !self.state.devmgrd_cutover.can_old_writer_commit() {
             self.state
+                .rpc_devmgrd_mutate_device(uid, preview, is_bind)?;
+        } else if preview {
+            let ent = self
+                .state
                 .drv_registry
                 .lookup(uid)
                 .ok_or(KernelErrorCode::ResourceNotFound)?;
+            if matches!(
+                ent.isolation_tier,
+                os_abi::device_abi::DriverIsolationTier::Tier0EmergencyRing0
+            ) {
+                return Err(if is_bind {
+                    KernelErrorCode::InvalidRequest
+                } else {
+                    KernelErrorCode::PermissionDenied
+                });
+            }
         } else if is_bind {
             let _ = self.state.drv_registry.bind_device(uid)?;
         } else {

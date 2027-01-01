@@ -6,6 +6,7 @@
 //! Ring 2 System Settings GUI so every configuration mutation is live-applied and cold-boot durable.
 
 use crate::appearance_abi::SurfaceAppearanceSpec;
+use crate::clock_abi::TimezoneConfig;
 use crate::codec::crc32c_abi;
 use crate::color_abi::CONSOLE_THEME_PRESET_MAX_ID;
 use crate::constants::{
@@ -194,7 +195,11 @@ impl SystemSettingsBlob {
         let w0 = self.reserved1[0];
         let valid_w0 = self.reserved1[1] == 0
             && (w0 == 0 || (((w0 >> 54) & 0x1FF) == 0 && (w0 & (1u64 << 63)) != 0));
-        self.reserved1 = [if valid_w0 { w0 } else { 0 }, 0, 0];
+        let w2 = match TimezoneConfig::unpack_set1_word(self.reserved1[2]) {
+            Ok(cfg) => cfg.pack_set1_word(),
+            Err(_) => 0,
+        };
+        self.reserved1 = [if valid_w0 { w0 } else { 0 }, 0, w2];
         self.reserved_tail = 0;
         self
     }
@@ -278,10 +283,11 @@ impl SystemSettingsBlob {
         let w0 = read_u64_le(raw, 32);
         let w1 = read_u64_le(raw, 40);
         let w2 = read_u64_le(raw, 48);
-        if raw[31] != 0 || w2 != 0 {
+        if raw[31] != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
         let _ = SurfaceAppearanceSpec::unpack_set1_words([w0, w1])?;
+        let _ = TimezoneConfig::unpack_set1_word(w2)?;
         let blob = Self {
             magic,
             abi_version,
@@ -356,15 +362,12 @@ impl SystemSettingsBlob {
     /// Store a canonical 64-bit [`SurfaceAppearanceSpec`] mailbox word into `SET1` (`0` = default).
     #[inline]
     pub const fn set_appearance_word(&mut self, word: u64) {
-        self.reserved1 = [
-            if word == SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD {
-                0
-            } else {
-                word
-            },
-            0,
-            0,
-        ];
+        self.reserved1[0] = if word == SurfaceAppearanceSpec::DEFAULT_MAILBOX_WORD {
+            0
+        } else {
+            word
+        };
+        self.reserved1[1] = 0;
     }
 
     /// Decode the data-driven [`SurfaceAppearanceSpec`] stored in `SET1` (`reserved1[0..2]`).
@@ -383,7 +386,22 @@ impl SystemSettingsBlob {
         let words = spec.pack_set1_words();
         self.reserved1[0] = words[0];
         self.reserved1[1] = words[1];
-        self.reserved1[2] = 0;
+    }
+
+    /// Decode persisted offline [`TimezoneConfig`] stored in `SET1` (`reserved1[2]`).
+    #[inline]
+    #[must_use]
+    pub const fn timezone_config(&self) -> TimezoneConfig {
+        match TimezoneConfig::unpack_set1_word(self.reserved1[2]) {
+            Ok(cfg) => cfg,
+            Err(_) => TimezoneConfig::UTC_DEFAULT,
+        }
+    }
+
+    /// Persist normalized offline [`TimezoneConfig`] into `SET1` (`reserved1[2]`, 0 struct bloat).
+    #[inline]
+    pub const fn set_timezone_config(&mut self, cfg: TimezoneConfig) {
+        self.reserved1[2] = cfg.pack_set1_word();
     }
 }
 

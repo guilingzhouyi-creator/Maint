@@ -29,6 +29,7 @@ pub struct KernelMcpBridge<P: Ring0ClientPort, A: ApprovalTransport> {
     pub session_badge: u64,
     next_request_id: u64,
     cancelled: Vec<CancelId>,
+    init_error: Option<ProtoError>,
 }
 
 impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
@@ -42,6 +43,7 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
             session_badge,
             next_request_id: 1,
             cancelled: Vec::new(),
+            init_error: None,
         }
     }
 
@@ -102,6 +104,12 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
         }
     }
 
+    /// Last protocol error raised by `notifications/initialized`, if any.
+    #[must_use]
+    pub fn last_init_error(&self) -> Option<&ProtoError> {
+        self.init_error.as_ref()
+    }
+
     fn record_cancel(&mut self, id: CancelId) {
         if self.cancelled.contains(&id) {
             return;
@@ -123,7 +131,11 @@ impl<P: Ring0ClientPort, A: ApprovalTransport> KernelMcpBridge<P, A> {
     fn handle_notification(&mut self, method: &str, params: Option<&JsonValue>) {
         match method {
             METHOD_INITIALIZED => {
-                let _ = self.session.handle_initialized();
+                if let Err(err) = self.session.handle_initialized() {
+                    self.init_error = Some(err);
+                } else {
+                    self.init_error = None;
+                }
             }
             METHOD_CANCELLED => {
                 if let Ok(parsed) = parse_cancelled_params(params) {

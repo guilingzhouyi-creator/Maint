@@ -71,6 +71,7 @@ pub struct DesktopShellApp {
     pub(crate) launch_inflight: bool,
     pub(crate) pointer: DesktopPointerState,
     pub(crate) layout_epoch: UiLayoutEpoch,
+    pub(crate) visual_gen: u32,
     pub(crate) pending_intent: UiActionIntent,
     pub(crate) pending_actions: PendingActionQueue<4>,
     pub(crate) hw_cursor_active: bool,
@@ -83,6 +84,7 @@ pub struct DesktopShellApp {
     pub(crate) fp_power_halt: u64,
     pub(crate) fp_desktop_menu: u64,
     pub(crate) last_notify_seq: u32,
+    pub(crate) toast_ttl_ticks: u64,
     pub(crate) toast_expire_tick: u64,
     pub(crate) toast_len: u8,
     pub(crate) toast_msg: [u8; 32],
@@ -102,6 +104,7 @@ impl DesktopShellApp {
         launch_inflight: false,
         pointer: DesktopPointerState::ZERO,
         layout_epoch: UiLayoutEpoch::ZERO,
+        visual_gen: 0,
         pending_intent: UiActionIntent::ZERO,
         pending_actions: PendingActionQueue::ZERO,
         hw_cursor_active: false,
@@ -114,6 +117,7 @@ impl DesktopShellApp {
         fp_power_halt: 0,
         fp_desktop_menu: 0,
         last_notify_seq: 0,
+        toast_ttl_ticks: 0,
         toast_expire_tick: 0,
         toast_len: 0,
         toast_msg: [0u8; 32],
@@ -208,7 +212,11 @@ impl Ring2AppCore for DesktopShellApp {
         *self = Self::ZERO;
         let fb_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
         let fb_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;
-        let vp = regions.mailbox.read_viewport();
+        let vp = regions
+            .mailbox
+            .read_viewport_checked()
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| regions.mailbox.read_viewport());
         self.metrics = DisplayScaleMetrics::new(fb_w, fb_h);
         self.theme_preset_id = hdr.theme_preset_id;
         self.bottom_bar_visible = true;
@@ -216,6 +224,11 @@ impl Ring2AppCore for DesktopShellApp {
         let sh = regions.mailbox.read_shell_state();
         self.hw_cursor_active = sh.hw_cursor_active;
         self.shell_menu_epoch = sh.menu_state_epoch;
+        self.toast_ttl_ticks = regions
+            .clock_state
+            .read_consistent()
+            .unwrap_or_else(os_abi::clock_abi::AuthoritativeClockSnapshot::fallback)
+            .ms_to_ticks(3_000);
         let cat = regions.catalog;
         self.fp_launch_console = cat
             .lookup_by_id(DOMAIN_PROCMGR, OP_PROCMGR_SESSION_LAUNCH_CONSOLE)

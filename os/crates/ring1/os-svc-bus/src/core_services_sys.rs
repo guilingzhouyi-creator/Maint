@@ -2,18 +2,19 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use os_abi::constants::{
-    DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_USER_PROCMGR,
+    DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_TIME, DOMAIN_USER_PROCMGR,
     IDL_CONTRACT_CANCELLABLE, IDL_CONTRACT_DESKTOP_ABSENT_ONLY, IDL_CONTRACT_DESKTOP_PRESENT_ONLY,
     IDL_CONTRACT_IDEMPOTENT, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REVERSIBLE,
-    IDL_CONTRACT_SUPPORTS_PREVIEW, IDL_EFFECT_MUTATE_PERSISTENT, IDL_EFFECT_READ_ONLY,
-    IDL_EFFECT_WRITE_EPHEMERAL, IDL_PARAM_HAS_BOUNDS, IDL_PARAM_NAME_BYTES, IDL_PARAM_REQUIRED,
-    KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ, OP_PROCMGR_INSPECT,
-    OP_PROCMGR_MEM_MONITOR, OP_PROCMGR_MEM_STATS, OP_PROCMGR_PROC_INSPECT,
+    IDL_CONTRACT_SUPPORTS_PREVIEW, IDL_EFFECT_MUTATE_PERSISTENT, IDL_EFFECT_NETWORK_EGRESS,
+    IDL_EFFECT_READ_ONLY, IDL_EFFECT_WRITE_EPHEMERAL, IDL_PARAM_HAS_BOUNDS, IDL_PARAM_NAME_BYTES,
+    IDL_PARAM_REQUIRED, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ,
+    OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_MONITOR, OP_PROCMGR_MEM_STATS, OP_PROCMGR_PROC_INSPECT,
     OP_PROCMGR_PROC_TERMINATE, OP_PROCMGR_SCHED_POLICY, OP_PROCMGR_SCHED_STATS,
     OP_PROCMGR_SESSION_CLOSE_CLIENT, OP_PROCMGR_SESSION_ENTER_DESKTOP,
     OP_PROCMGR_SESSION_LAUNCH_CONSOLE, OP_PROCMGR_SESSION_LEAVE_DESKTOP, OP_PROCMGR_SESSION_STATUS,
-    OP_PROCMGR_SVC_LIST, OP_RESCUE_DIAG, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST,
-    SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE,
+    OP_PROCMGR_SVC_LIST, OP_RESCUE_DIAG, OP_TIME_CALIBRATE, OP_TIME_NOW, OP_TIME_STATUS,
+    OP_TIME_TZ_SET, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY,
+    SVC_TIER_T1_REVERSIBLE,
 };
 use os_abi::idl::{IdlParamSpec, IdlPrimitiveType as T, copy_fixed_ascii};
 use os_abi::native_bus::NativeOpKind;
@@ -381,6 +382,57 @@ pub const RESCUE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
     )
     .with_hints("\x01R0|R1|R2|DR|BOOT\x1FLayer\x02\x1FLimit")
     .dev_only()],
+};
+
+const P_TIME_NOW: &[ParamDef] = &[param_spec(1, "tz", T::BoundedUtf8, 0, 0, 16)];
+const P_TIME_TZ_SET: &[ParamDef] = &[
+    param_spec(1, "offset", T::BoundedUtf8, REQ, 1, 16),
+    param_spec(2, "persist", T::Bool, 0, 0, 1),
+];
+const P_TIME_CALIBRATE: &[ParamDef] = &[param_spec(1, "force", T::Bool, 0, 0, 1)];
+
+pub const TIME_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
+    domain_id: DOMAIN_TIME,
+    service_name: "ring1.time",
+    ops: &[
+        ro(
+            "time.now",
+            "Current UTC & local ISO time",
+            DOMAIN_TIME,
+            OP_TIME_NOW,
+            NativeOpKind::Read,
+            P_TIME_NOW,
+        )
+        .with_hints("\x01UTC|+08:00|-05:00\x1FTZ"),
+        ro(
+            "time.status",
+            "Clock source, drift & sync state",
+            DOMAIN_TIME,
+            OP_TIME_STATUS,
+            NativeOpKind::Read,
+            &[],
+        ),
+        t1(
+            "time.tz.set",
+            "Set offline dynamic TZ offset",
+            DOMAIN_TIME,
+            OP_TIME_TZ_SET,
+            F_PERSIST_T1,
+            F_SESS_T1,
+            P_TIME_TZ_SET,
+            "\x01UTC|+08:00|-05:00|+09:00\x1FOffset\x02true|false\x1FPersist",
+        ),
+        t1(
+            "time.calibrate",
+            "Single-shot UTC net calibration",
+            DOMAIN_TIME,
+            OP_TIME_CALIBRATE,
+            (IDL_EFFECT_WRITE_EPHEMERAL | IDL_EFFECT_NETWORK_EGRESS) as u8,
+            F_SESS_T1,
+            P_TIME_CALIBRATE,
+            "\x01true|false\x1FForce",
+        ),
+    ],
 };
 
 pub const USER_PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {

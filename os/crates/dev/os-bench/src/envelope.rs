@@ -1,6 +1,11 @@
-//! Schema v2 6D baseline envelope types, strict zero-dep JSON codec, and verification engine.
+//! Schema v3 6D baseline envelope types, MAD noise-floor guards, `.bss`/W^X ELF security checks,
+//! strict zero-dep JSON codec, and verification engine.
 
 use std::fmt::Write as _;
+
+/// Minimum absolute spread (`ns`) before ratio-based jitter warnings fire, suppressing
+/// quantization noise on `< 2 ns` batch-average micro-metrics while keeping real spikes visible.
+const JITTER_ABS_FLOOR_NS: f64 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct MetricSample {
@@ -8,6 +13,7 @@ pub struct MetricSample {
     pub p50_ns: f64,
     pub p95_ns: f64,
     pub p99_ns: f64,
+    pub mad_ns: f64,
     pub cycles_per_op: f64,
     pub iqr_ratio: f64,
     pub ok_count: u64,
@@ -42,9 +48,11 @@ pub struct BinaryCheck {
     pub name: &'static str,
     pub rel_path: &'static str,
     pub max_bytes: u64,
+    pub max_bss_bytes: u64,
     pub actual_bytes: Option<u64>,
     pub is_elf: bool,
     pub elf_data_bytes: Option<u64>,
+    pub elf_bss_bytes: Option<u64>,
     pub elf_wx_violations: u32,
 }
 
@@ -69,7 +77,7 @@ pub fn build_baseline_json(
     prev_metrics: Option<&[MetricBaseline]>,
 ) -> String {
     let mut out =
-        String::from("{\n  \"schemaVersion\": 2,\n  \"binaryBudgetEpoch\": 2,\n  \"metrics\": [\n");
+        String::from("{\n  \"schemaVersion\": 3,\n  \"binaryBudgetEpoch\": 2,\n  \"metrics\": [\n");
     for (i, s) in samples.iter().enumerate() {
         let mut baseline_ns = s.p50_ns;
         let mut warn_ns = (s.p50_ns * 1.45).max(s.p50_ns + 6.0).min(s.target_max_ns);
@@ -175,17 +183,17 @@ pub fn check_against_baseline(
         }
         if s.p50_ns > 0.1 {
             let ratio95 = s.p95_ns / s.p50_ns;
-            if ratio95 > b.p95_ratio_warn {
+            if (s.p95_ns - s.p50_ns) > JITTER_ABS_FLOOR_NS && ratio95 > b.p95_ratio_warn {
                 warnings.push(format!(
-                    "[JITTER_WARN] {}: p95/p50={:.2}x > {:.2}x (iqr={:.2}x)",
-                    s.name, ratio95, b.p95_ratio_warn, s.iqr_ratio
+                    "[JITTER_WARN] {}: p95/p50={:.2}x > {:.2}x (mad={:.2}ns, iqr={:.2}x)",
+                    s.name, ratio95, b.p95_ratio_warn, s.mad_ns, s.iqr_ratio
                 ));
             }
             let ratio99 = s.p99_ns / s.p50_ns;
-            if ratio99 > b.p99_ratio_warn {
+            if (s.p99_ns - s.p50_ns) > JITTER_ABS_FLOOR_NS && ratio99 > b.p99_ratio_warn {
                 warnings.push(format!(
-                    "[TAIL_JITTER_WARN] {}: p99/p50={:.2}x > {:.2}x (iqr={:.2}x)",
-                    s.name, ratio99, b.p99_ratio_warn, s.iqr_ratio
+                    "[TAIL_JITTER_WARN] {}: p99/p50={:.2}x > {:.2}x (mad={:.2}ns, iqr={:.2}x)",
+                    s.name, ratio99, b.p99_ratio_warn, s.mad_ns, s.iqr_ratio
                 ));
             }
         }
@@ -247,6 +255,15 @@ pub fn check_against_baseline(
                 failures.push(format!(
                     "[ELF_NONZERO_DATA] {}: .data section is {} B (must be 0 B for DOD zero-initialized .bss layout)",
                     bin.name, data_sz
+                ));
+            }
+            if let Some(bss_sz) = bin.elf_bss_bytes
+                && bin.max_bss_bytes > 0
+                && bss_sz > bin.max_bss_bytes
+            {
+                failures.push(format!(
+                    "[ELF_BSS_BUDGET] {}: .bss section is {} B > ceiling {} B",
+                    bin.name, bss_sz, bin.max_bss_bytes
                 ));
             }
         }

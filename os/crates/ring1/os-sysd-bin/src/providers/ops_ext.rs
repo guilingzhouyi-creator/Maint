@@ -4,9 +4,10 @@
 use os_abi::constants::{
     DOMAIN_GOV, GLOBAL_HOTKEY_BIT_ALT_X, GLOBAL_HOTKEY_BIT_SUPER_X,
     INPUT_TRANSPORT_FLAG_COM1_SERIAL, INPUT_TRANSPORT_FLAG_PS2_TIER0,
-    INPUT_TRANSPORT_FLAG_VIRTIO_KBD, INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE, OP_COMPOSITOR_DISPLAY_INFO,
-    OP_DEVMGR_DEV_INSPECT, OP_DEVMGR_DRV_LIST, OP_GOV_AUDIT_TAIL, OP_GOV_SETTINGS_GET,
-    OP_INPUT_DEVICE_STAT, OP_PROCMGR_PROC_INSPECT,
+    INPUT_TRANSPORT_FLAG_VIRTIO_KBD, INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE,
+    INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS, OP_COMPOSITOR_DISPLAY_INFO, OP_DEVMGR_DEV_INSPECT,
+    OP_DEVMGR_DRV_LIST, OP_GOV_AUDIT_TAIL, OP_GOV_SETTINGS_GET, OP_INPUT_DEVICE_STAT,
+    OP_PROCMGR_PROC_INSPECT,
 };
 use os_abi::device_abi::DriverClassCluster;
 use os_abi::display_scale::DisplayScaleMetrics;
@@ -27,7 +28,7 @@ use crate::providers::telemetry::{
     push_kv_u64_packed, read_choice_arg, reset_kv_table,
 };
 
-const DRV_COLS: &[u8] = b"UID\x0aCLUSTER\x0cDRIVER\x0cTIER\x08POLICY\x0aSTATE\x0bEPOCH\x06";
+const DRV_COLS: &[u8] = b"UID\x0aPCLASS\x0eDRIVER\x0bACT_POL\x0fTIER\x08STATE\x0bEPOCH\x06";
 const AUDIT_COLS: &[u8] = b"RECEIPT\x08DOM\x04OP\x0aPHASE\x0cREQ\x05TICK\x08";
 
 pub(crate) const SCHED_CHOICES: &str = "balanced|low-latency|throughput";
@@ -249,10 +250,10 @@ impl ExtendedQueryProvider<'_> {
             }
             if let Some(mut w) = out.begin_row() {
                 w.hex32(ent.device_uid)
-                    .str(ent.cluster.label())
+                    .str(ent.peripheral_class.label())
                     .str(ent.driver_label())
+                    .str(ent.activation_policy.label())
                     .str(ent.isolation_tier.label())
-                    .str(ent.mount_policy.label())
                     .str(ent.state_label())
                     .u64(u64::from(ent.grant_epoch));
             }
@@ -304,9 +305,11 @@ impl ExtendedQueryProvider<'_> {
             push_kv_text_packed(
                 out,
                 dom1(DOM_DEVMGR),
-                "cluster|driver|isolation_tier|mount_policy|state",
+                "cluster|peripheral_class|activation_policy|driver|isolation_tier|mount_policy|state",
                 &[
                     ent.cluster.label(),
+                    ent.peripheral_class.label(),
+                    ent.activation_policy.label(),
                     ent.driver_label(),
                     ent.isolation_tier.label(),
                     ent.mount_policy.label(),
@@ -341,12 +344,23 @@ impl ExtendedQueryProvider<'_> {
         push_kv_bool_packed(
             out,
             dom1(DOM_R0_INPUT),
-            "ps2_tier0_active|com1_serial_active|virtio_kbd_active|virtio_mouse_active",
+            "ps2_tier0_active|com1_serial_active|virtio_kbd_active|virtio_mouse_active|virtio_tablet_active|gui_pointer_armed",
             &[
                 (f & INPUT_TRANSPORT_FLAG_PS2_TIER0) != 0,
                 (f & INPUT_TRANSPORT_FLAG_COM1_SERIAL) != 0,
                 (f & INPUT_TRANSPORT_FLAG_VIRTIO_KBD) != 0,
                 (f & INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE) != 0,
+                (f & INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS) != 0,
+                st.hsm.is_pointer_driver_armed(),
+            ],
+        );
+        push_kv_u64_packed(
+            out,
+            dom1(DOM_R0_INPUT),
+            "pointer_quiesced_drops|cursor_idle_hides",
+            &[
+                u64::from(st.cursor_r0_quiesced_drops),
+                u64::from(st.cursor_r0_idle_hides),
             ],
         );
         push_kv_text_packed(

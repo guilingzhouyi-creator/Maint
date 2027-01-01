@@ -12,16 +12,24 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-use os_abi::codec::write_bytes;
+use os_abi::codec::{crc32c_update, write_bytes};
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
 use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_FONTD,
     DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
-    FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8, FONTD_OP_QUERY_DIGEST,
+    FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8,
+    FONTD_OP_EXPORT_SHARED_ATLAS, FONTD_OP_QUERY_DIGEST,
+};
+use os_abi::display::swapchain_abi::{
+    FONT_SHARED_ATLAS_BYTES, FONT_SHARED_GLYPH_COUNT, FONT_SHARED_HEADER_BYTES,
+    FONT_SHARED_MAX_MASK_BYTES, SharedGlyphAtlasHeader,
 };
 use os_abi::error::KernelErrorCode;
-use os_gfx_raster::{OpticalA8MaskCache, OpticalIconKind, glyph_8x16, rasterize_glyph_a8_mask};
+use os_gfx_raster::{
+    ASCII_ATLAS_COUNT, OpticalA8MaskCache, OpticalIconKind, PrebakedAsciiA8Atlas, glyph_8x16,
+    rasterize_glyph_a8_mask,
+};
 use os_user_rt::{DaemonPortalServerView, StaticBssSlot, sys_exit_console, sys_wait_notify};
 
 const GLYPH_CACHE_SLOTS: usize = 12;
@@ -71,6 +79,7 @@ pub struct FontDaemonService {
     pub glyph_bakes: u32,
     pub icon_bakes: u32,
     pub cache_hits: u32,
+    pub shared_atlas_epoch: u32,
     pub service_ticks: u64,
 }
 
@@ -88,6 +97,7 @@ impl FontDaemonService {
         glyph_bakes: 0,
         icon_bakes: 0,
         cache_hits: 0,
+        shared_atlas_epoch: 0,
         service_ticks: 0,
     };
 
@@ -302,6 +312,111 @@ impl FontDaemonService {
                         Ok(())
                     })
             }
+            FONTD_OP_BAKE_ASCII_ATLAS => {
+                self.require_active_gen(call.write_gen, false)
+                    .and_then(|()| {
+                        let cw = call.args[0] as usize;
+                        let ch = call.args[1] as usize;
+                        let baked = FONTD_ASCII_ATLAS
+                            .with_exclusive(|atlas| {
+                                let hit = atlas.is_ready_for(cw, ch);
+                                if !atlas.ensure_baked(cw, ch) {
+                                    return None;
+                                }
+                                let active_bytes = atlas.active_bytes();
+                                let mut aa_edges = 0u32;
+                                if let Some(m) = atlas.glyph_mask(u16::from(b'A')) {
+                                    for &a in m {
+                                        if a > 0 && a < 255 {
+                                            aa_edges = aa_edges.saturating_add(1);
+                                        }
+                                    }
+                                }
+                                Some((active_bytes, aa_edges, hit))
+                            })
+                            .flatten();
+                        let Some((active_bytes, aa_edges, hit)) = baked else {
+                            return Err(KernelErrorCode::InvalidField);
+                        };
+                        if hit {
+                            self.cache_hits = self.cache_hits.saturating_add(1);
+                        } else {
+                            self.glyph_bakes =
+                                self.glyph_bakes.saturating_add(ASCII_ATLAS_COUNT as u32);
+                        }
+                        self.last_req_seq = call.req_seq;
+                        rep.results = [
+                            active_bytes as u64,
+                            ASCII_ATLAS_COUNT as u64,
+                            u64::from(aa_edges),
+                            (cw as u64) | ((ch as u64) << 16) | (u64::from(hit) << 32),
+                        ];
+                        Ok(())
+                    })
+            }
+            FONTD_OP_EXPORT_SHARED_ATLAS => self
+                .require_active_gen(call.write_gen, false)
+                .and_then(|()| {
+                    let cw = call.args[0] as usize;
+                    let ch = call.args[1] as usize;
+                    let stride = cw.checked_mul(ch).unwrap_or(0);
+                    let masks_bytes = stride.checked_mul(FONT_SHARED_GLYPH_COUNT).unwrap_or(0);
+                    if cw == 0
+                        || ch == 0
+                        || cw > 16
+                        || ch > 32
+                        || masks_bytes == 0
+                        || masks_bytes > FONT_SHARED_MAX_MASK_BYTES
+                    {
+                        return Err(KernelErrorCode::InvalidField);
+                    }
+                    let exported = FONTD_ASCII_ATLAS
+                        .with_exclusive(|atlas| {
+                            let hit = atlas.is_ready_for(cw, ch);
+                            if !atlas.ensure_baked(cw, ch) {
+                                return None;
+                            }
+                            let mut crc = 0u32;
+                            let mut cp = 0x20u16;
+                            while cp <= 0x7Eu16 {
+                                let mask = atlas.glyph_mask(cp)?;
+                                crc = crc32c_update(crc, mask);
+                                cp += 1;
+                            }
+                            Some((crc, hit))
+                        })
+                        .flatten();
+                    let Some((masks_crc, hit)) = exported else {
+                        return Err(KernelErrorCode::InvalidField);
+                    };
+                    if hit {
+                        self.cache_hits = self.cache_hits.saturating_add(1);
+                    } else {
+                        self.glyph_bakes =
+                            self.glyph_bakes.saturating_add(ASCII_ATLAS_COUNT as u32);
+                    }
+                    if !hit || self.shared_atlas_epoch == 0 {
+                        self.shared_atlas_epoch = self.shared_atlas_epoch.wrapping_add(1).max(1);
+                    }
+                    let hdr = SharedGlyphAtlasHeader::seal_for(
+                        cw as u8,
+                        ch as u8,
+                        self.shared_atlas_epoch,
+                        masks_bytes as u32,
+                        masks_crc,
+                    );
+                    let raw_hdr = hdr.to_le_bytes();
+                    let _ = write_bytes(payload, 0, &raw_hdr);
+                    self.last_req_seq = call.req_seq;
+                    rep.payload_len = FONT_SHARED_HEADER_BYTES as u32;
+                    rep.results = [
+                        FONT_SHARED_ATLAS_BYTES as u64,
+                        masks_bytes as u64,
+                        u64::from(masks_crc),
+                        u64::from(self.shared_atlas_epoch) | (u64::from(hit) << 32),
+                    ];
+                    Ok(())
+                }),
             FONTD_OP_QUERY_DIGEST => {
                 if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
                     self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
@@ -329,6 +444,8 @@ impl FontDaemonService {
 }
 
 static FONTD_STATE: StaticBssSlot<FontDaemonService> = StaticBssSlot::new(FontDaemonService::ZERO);
+static FONTD_ASCII_ATLAS: StaticBssSlot<PrebakedAsciiA8Atlas> =
+    StaticBssSlot::new(PrebakedAsciiA8Atlas::ZERO);
 static PORTAL_STAGE: StaticBssSlot<[u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]> =
     StaticBssSlot::new([0; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]);
 

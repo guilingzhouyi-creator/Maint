@@ -10,6 +10,12 @@ use crate::cpu::msr::{
 };
 
 pub const LAPIC_TIMER_VECTOR: u8 = 0x20;
+pub const LAPIC_IRQ_PS2_VECTOR: u8 = 0x21;
+pub const LAPIC_IRQ_COM1_VECTOR: u8 = 0x24;
+pub const LAPIC_MSI_INPUT_VECTOR: u8 = 0x30;
+pub const LAPIC_MSI_GPU_VECTOR: u8 = 0x31;
+pub const LAPIC_MSI_BLK_VECTOR: u8 = 0x32;
+pub const LAPIC_SMP_WAKEUP_VECTOR: u8 = 0xFD;
 pub const LAPIC_TLB_SHOOTDOWN_VECTOR: u8 = 0xFE;
 /// Default x86_64 Local APIC physical MMIO base when ACPI MADT omits an override.
 pub const LAPIC_DEFAULT_PHYS_BASE: u64 = 0xFEE0_0000;

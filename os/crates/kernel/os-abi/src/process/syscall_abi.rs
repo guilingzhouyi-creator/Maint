@@ -40,8 +40,9 @@ pub const PROC_LIFECYCLE_SUBOP_REAP_SLOT: u64 = 3;
 pub const PROC_LIFECYCLE_SUBOP_SET_FOCUS: u64 = 4;
 pub const PROC_LIFECYCLE_SUBOP_QUERY_EXIT: u64 = 5;
 pub const PROC_LIFECYCLE_SUBOP_COMPACT_MEM: u64 = 6;
-pub const PROC_LIFECYCLE_SUBOP_EMIT_LOG: u64 = 7;
+pub const PROC_LIFECYCLE_SUBOP_EMIT_GOS1: u64 = 7;
 pub const PROC_LIFECYCLE_SUBOP_STEP_DAEMON: u64 = 8;
+pub const PROC_LIFECYCLE_SUBOP_CLOCK_CTL: u64 = 9;
 
 /// Interaction channel classification for Ring 0 <-> Ring 1/2 primitives.
 #[repr(u8)]

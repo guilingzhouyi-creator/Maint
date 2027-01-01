@@ -1,8 +1,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use os_abi::catalog_view::CatalogProjectionView;
 use os_console::console::{
-    ConsoleParseErrorKind, parse_byte_size, parse_duration_secs, parse_typed_command,
+    ConsoleParseErrorKind, parse_byte_size, parse_duration_secs, parse_idl_command,
 };
 use os_svc_storage::storage_views::LegacyFatVolume;
 
@@ -16,7 +17,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let _ = parse_duration_secs(text);
     let _ = parse_byte_size(text);
-    let parsed = parse_typed_command(text);
+    let catalog = CatalogProjectionView::<8>::new();
+    let mut wire = [0u8; 128];
+    let parsed = parse_idl_command(text, &catalog, &mut wire);
     if text
         .as_bytes()
         .iter()

@@ -31,13 +31,24 @@ pub const DAEMON_OP_ACTIVATE_GEN: u16 = 0x0002;
 pub const DAEMON_OP_FREEZE_AND_DRAIN: u16 = 0x0003;
 
 /// Typed `LOGD.ELF` service opcodes (`service_kind == DAEMON_SERVICE_LOGD`).
-pub const LOGD_OP_RECORD_TRACE_V2: u16 = 0x0101;
+pub const LOGD_OP_RECORD_GOS1: u16 = 0x0101;
 pub const LOGD_OP_RECORD_OP_DAG: u16 = 0x0102;
 pub const LOGD_OP_RECORD_DUAL_TIER: u16 = 0x0103;
 pub const LOGD_OP_ENCODE_VAULTS: u16 = 0x0104;
 pub const LOGD_OP_QUERY_DIGEST_AND_TAIL: u16 = 0x0105;
+/// Inform `LOGD.ELF` whether the durable audit persistence sink (`STORAGED.ELF`) is ready
+/// and advance the durably flushed audit watermark (`args[0] = ready_u64`, `args[1] = flushed_seq`).
+pub const LOGD_OP_SET_DURABILITY_STATE: u16 = 0x0106;
 /// `DaemonCallFrame::flags` bit marking an audit-critical governance record requiring durable ACK.
 pub const LOGD_FLAG_AUDIT_CRITICAL: u8 = 1 << 0;
+/// `DaemonCallFrame::flags` bit marking an emergency revocation/halt audit record that MUST remain
+/// unblocked even when durable persistence is temporarily unavailable (`TRACE_AND_RECOVERY.md §2`).
+pub const LOGD_FLAG_EMERGENCY_REVOKE: u8 = 1 << 1;
+/// `DaemonCallFrame::flags` capability bit authorizing log digest/tail READ (`QUERY_DIGEST_AND_TAIL`).
+pub const LOGD_FLAG_CAP_READ: u8 = 1 << 2;
+/// `DaemonCallFrame::flags` capability bit authorizing bulk vault EXPORT (`ENCODE_VAULTS`),
+/// strictly separated from READ authorization (`TRACE_AND_RECOVERY.md §2`).
+pub const LOGD_FLAG_CAP_EXPORT: u8 = 1 << 3;
 
 /// Typed `STORAGED.ELF` service opcodes (`service_kind == DAEMON_SERVICE_STORAGED`).
 pub const STORAGED_OP_ATTACH_RECOVER: u16 = 0x0201;
@@ -53,8 +64,40 @@ pub const STORAGED_OP_STAT_MEDIA: u16 = 0x020A;
 pub const STORAGED_OP_FORMAT_EXPLICIT: u16 = 0x020B;
 pub const STORAGED_OP_SNAPSHOT_CREATE: u16 = 0x020C;
 pub const STORAGED_OP_SNAPSHOT_READ: u16 = 0x020D;
+/// Durably upsert an idempotent 64 B `DurableEffectReceipt` into CoW `0x0001_0031` + flush.
+pub const STORAGED_OP_RECEIPT_UPSERT: u16 = 0x020E;
+/// Query or explicitly reconcile an `Unknown` persisted `DurableEffectReceipt` across reboots.
+pub const STORAGED_OP_RECEIPT_QUERY: u16 = 0x020F;
+/// Control & durably persist decoupled OS / Terminal A/B upgrade FSM (`0x0001_0030`).
+pub const STORAGED_OP_UPGRADE_CTL: u16 = 0x0210;
 /// `DaemonCallFrame::flags` bit requiring an active RW mount before any object/catalog mutation.
 pub const STORAGED_FLAG_REQUIRE_RW_MOUNT: u8 = 1 << 0;
+/// `DaemonCallFrame::flags` bit strictly scoping Ring 1 internal system metadata persistence.
+/// Rejected (`PermissionDenied`) whenever `obj_id` is not an allowlisted system metadata object.
+pub const STORAGED_FLAG_SYS_JOURNAL_INTERNAL: u8 = 1 << 1;
+/// Lower bound of user/volume object IDs that unconditionally require a verified active RW mount.
+pub const STORAGED_USER_OBJ_ID_MIN: u64 = 0x2000;
+/// Reserved internal system metadata sentinel ID for Ring 1 boot persistence selfchecks.
+pub const DIAG_SELFCHECK_SENTINEL_OBJ_ID: u64 = 0x0001_000F;
+
+/// Returns `true` strictly for Ring 1 allowlisted internal system metadata object IDs.
+/// Every other object ID (including user volume objects `>= 0x2000` and `0x4F42_4A31_*`)
+/// unconditionally requires an active verified RW mount (`verify_rw_mount_active`).
+#[inline]
+#[must_use]
+pub const fn is_storaged_system_metadata_obj(obj_id: u64) -> bool {
+    matches!(
+        obj_id,
+        0 | 0x1002
+            | 0x1003
+            | 0x0001_0001
+            | 0x0001_0002
+            | DIAG_SELFCHECK_SENTINEL_OBJ_ID
+            | 0x0001_0020..=0x0001_0023
+            | 0x0001_0030..=0x0001_003F
+            | 0x4341_544C_0000_0001
+    )
+}
 
 /// Typed `COMPD.ELF` service opcodes (`service_kind == DAEMON_SERVICE_COMPD`).
 pub const COMPD_OP_UPSERT_LAYER: u16 = 0x0301;
@@ -69,16 +112,74 @@ pub const COMPD_OP_MOVE_CURSOR: u16 = 0x0309;
 pub const COMPD_OP_SET_REFRESH_HZ: u16 = 0x030A;
 pub const COMPD_OP_SET_SHELL_LAYER: u16 = 0x030B;
 pub const COMPD_OP_HIT_TEST: u16 = 0x030C;
+pub const COMPD_OP_QUERY_DAMAGE_STATS: u16 = 0x030D;
 
 /// Typed `DEVMGRD.ELF` (`svc.devmgr`) service opcodes (`service_kind == DAEMON_SERVICE_DEVMGRD`).
 pub const DEVMGRD_OP_SYNC_INVENTORY: u16 = 0x0401;
 pub const DEVMGRD_OP_RECORD_DRV_HEALTH: u16 = 0x0402;
 pub const DEVMGRD_OP_QUERY_DIGEST: u16 = 0x0403;
+pub const DEVMGRD_OP_BIND_DEVICE: u16 = 0x0404;
+pub const DEVMGRD_OP_QUARANTINE_DEVICE: u16 = 0x0405;
+pub const DEVMGRD_OP_QUERY_REGISTRY_TABLE: u16 = 0x0406;
+
+/// Packed 16-byte wire record for one `DEVMGRD.ELF` authoritative driver registry entry
+/// (`24 x 16 B = 384 B` inside Page 3 bulk payload).
+pub const DEVMGR_ENTRY_WIRE_BYTES: usize = 16;
+
+/// Decoded tuple for one 16-byte `DEVMGRD.ELF` registry wire record:
+/// `(device_uid, grant_epoch, cluster, mount_policy, isolation_tier, state, restart_count, flags)`.
+pub type DecodedDevmgrEntry16 = (u32, u32, u8, u8, u8, u8, u16, u16);
+
+/// Encode one authoritative device binding record into `out[..16]`.
+// ALLOW_REASON: flat zero-alloc bare-metal wire encoder avoids constructing an intermediate struct.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_devmgr_entry_16(
+    device_uid: u32,
+    grant_epoch: u32,
+    cluster: u8,
+    mount_policy: u8,
+    isolation_tier: u8,
+    state: u8,
+    restart_count: u16,
+    flags: u16,
+    out: &mut [u8],
+) -> bool {
+    if out.len() < DEVMGR_ENTRY_WIRE_BYTES {
+        return false;
+    }
+    let _ = write_bytes(out, 0, &device_uid.to_le_bytes());
+    let _ = write_bytes(out, 4, &grant_epoch.to_le_bytes());
+    out[8] = cluster;
+    out[9] = mount_policy;
+    out[10] = isolation_tier;
+    out[11] = state;
+    let _ = write_bytes(out, 12, &restart_count.to_le_bytes());
+    let _ = write_bytes(out, 14, &flags.to_le_bytes());
+    true
+}
+
+/// Decode one authoritative 16-byte device binding record exported by `DEVMGRD.ELF`.
+#[must_use]
+pub fn decode_devmgr_entry_16(src: &[u8]) -> Option<DecodedDevmgrEntry16> {
+    let b = src.first_chunk::<DEVMGR_ENTRY_WIRE_BYTES>()?;
+    Some((
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        u16::from_le_bytes([b[12], b[13]]),
+        u16::from_le_bytes([b[14], b[15]]),
+    ))
+}
 
 /// Typed `FONTD.ELF` (`svc.font`) read-only A8 glyph & optical icon mask service opcodes.
 pub const FONTD_OP_BAKE_GLYPH_A8: u16 = 0x0501;
 pub const FONTD_OP_BAKE_ICON_A8: u16 = 0x0502;
 pub const FONTD_OP_QUERY_DIGEST: u16 = 0x0503;
+pub const FONTD_OP_BAKE_ASCII_ATLAS: u16 = 0x0504;
+pub const FONTD_OP_EXPORT_SHARED_ATLAS: u16 = 0x0505;
 
 /// Exact wire size of one full 64 B `SurfaceLease` record inside Page 3 (`8 x 64 B = 512 B`).
 pub const SURFACE_LEASE_WIRE_BYTES: usize = 64;

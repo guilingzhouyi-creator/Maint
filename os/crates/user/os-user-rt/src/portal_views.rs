@@ -4,6 +4,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use os_abi::clock_abi::AuthoritativeClockSnapshot;
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::constants::KERN_CONSOLE_SHM_POINTER_SLOTS;
 #[cfg(feature = "ring1-broker")]
@@ -96,6 +97,18 @@ impl Ring1PortalView {
 
     pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
         self.with_regions(|r| r.fast_status.read_consistent())
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn read_clock_snapshot(&mut self) -> AuthoritativeClockSnapshot {
+        self.with_regions(|r| r.clock_state.read_consistent())
+            .unwrap_or_else(AuthoritativeClockSnapshot::fallback)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn monotonic_us(&mut self) -> u64 {
+        let now = crate::syscall::user_monotonic_ticks();
+        self.read_clock_snapshot().monotonic_us(now)
     }
 
     pub fn read_runtime_telemetry(&mut self) -> Option<KernelRuntimeTelemetrySnapshot> {
@@ -209,6 +222,18 @@ impl Ring2PortalView {
         self.with_regions(|r| r.fast_status.read_consistent())
     }
 
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn read_clock_snapshot(&mut self) -> AuthoritativeClockSnapshot {
+        self.with_regions(|r| r.clock_state.read_consistent())
+            .unwrap_or_else(AuthoritativeClockSnapshot::fallback)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn monotonic_us(&mut self) -> u64 {
+        let now = crate::syscall::user_monotonic_ticks();
+        self.read_clock_snapshot().monotonic_us(now)
+    }
+
     pub fn stage_dirty_rects(&mut self, rects: &[DirtyRect], frame_seq: u64) -> u16 {
         self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
     }
@@ -281,6 +306,18 @@ impl DaemonPortalServerView {
 
     pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
         self.with_regions(|r| r.fast_status.read_consistent())
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn read_clock_snapshot(&mut self) -> AuthoritativeClockSnapshot {
+        self.with_regions(|r| r.clock_state.read_consistent())
+            .unwrap_or_else(AuthoritativeClockSnapshot::fallback)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn monotonic_us(&mut self) -> u64 {
+        let now = crate::syscall::user_monotonic_ticks();
+        self.read_clock_snapshot().monotonic_us(now)
     }
 
     pub fn read_call(&mut self) -> DaemonCallFrame {

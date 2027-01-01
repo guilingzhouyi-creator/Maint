@@ -68,7 +68,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "maint-data-core"
-version = "5.3.1"
+version = "5.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "maint-governance-core"
-version = "5.3.1"
+version = "5.5.1"
 dependencies = [
  "maint-primitives",
  "serde",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "maint-primitives"
-version = "5.3.1"
+version = "5.5.1"
 dependencies = [
  "serde",
 ]
@@ -224,6 +224,10 @@ dependencies = [
  "os-abi",
  "os-boot-uefi",
  "os-drv-block",
+ "os-fontd-bin",
+ "os-gfx-raster",
+ "os-storaged-bin",
+ "os-svc-compositor",
  "os-svc-storage",
 ]
 
@@ -320,6 +324,7 @@ dependencies = [
  "os-svc-governance",
  "os-svc-procmgr",
  "os-svc-storage",
+ "os-svc-time",
  "os-tcb",
  "os-user-procmgr",
  "os-wire-proto",
@@ -393,6 +398,13 @@ dependencies = [
 
 [[package]]
 name = "os-native-runtime"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+]
+
+[[package]]
+name = "os-obs"
 version = "0.1.0"
 dependencies = [
  "os-abi",
@@ -474,6 +486,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-svc-time"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+]
+
+[[package]]
 name = "os-sysd-bin"
 version = "0.1.0"
 dependencies = [
@@ -484,6 +503,7 @@ dependencies = [
  "os-svc-governance",
  "os-svc-procmgr",
  "os-svc-storage",
+ "os-svc-time",
  "os-user-rt",
 ]
 

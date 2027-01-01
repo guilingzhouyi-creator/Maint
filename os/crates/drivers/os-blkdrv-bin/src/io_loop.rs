@@ -98,27 +98,19 @@ impl DriverHostPort for BlkDrvHostState {
     }
 }
 
-fn copy_sector_shm_to_buf(
-    shm: &CheckedMmioWindow,
-    base_off: usize,
-    dst: &mut [u8; 512],
-) -> Result<(), KernelErrorCode> {
+fn copy_shm_to_slice(shm: &CheckedMmioWindow, dst: &mut [u8]) -> Result<(), KernelErrorCode> {
     let mut i = 0usize;
-    while i < 512 {
-        let w = shm.read(BLKDRV_SHM_DATA_OFF + base_off + i, MmioWidth::U64)?;
+    while i < dst.len() {
+        let w = shm.read(BLKDRV_SHM_DATA_OFF + i, MmioWidth::U64)?;
         dst[i..i + 8].copy_from_slice(&w.to_le_bytes());
         i += 8;
     }
     Ok(())
 }
 
-fn copy_sector_buf_to_shm(
-    shm: &CheckedMmioWindow,
-    base_off: usize,
-    src: &[u8; 512],
-) -> Result<(), KernelErrorCode> {
+fn copy_slice_to_shm(shm: &CheckedMmioWindow, src: &[u8]) -> Result<(), KernelErrorCode> {
     let mut i = 0usize;
-    while i < 512 {
+    while i < src.len() {
         let w = u64::from_le_bytes([
             src[i],
             src[i + 1],
@@ -129,18 +121,41 @@ fn copy_sector_buf_to_shm(
             src[i + 6],
             src[i + 7],
         ]);
-        shm.write(BLKDRV_SHM_DATA_OFF + base_off + i, MmioWidth::U64, w)?;
+        shm.write(BLKDRV_SHM_DATA_OFF + i, MmioWidth::U64, w)?;
         i += 8;
     }
     Ok(())
 }
 
+/// Extension hook allowing NVMe transports to pipeline multi-sector (`<= 4096 B`) requests
+/// concurrently across hardware queues while VirtIO-Blk cleanly uses sector transfer.
+pub(crate) trait PipelinedBlockTransport: BlockTransportPort {
+    fn transfer_batch(
+        &mut self,
+        lba: u64,
+        buf: &mut [u8],
+        is_write: bool,
+    ) -> Result<(), KernelErrorCode> {
+        let n_sec = buf.len() / 512;
+        for s in 0..n_sec {
+            let sec_lba = lba.checked_add(s as u64).ok_or(KernelErrorCode::Overrun)?;
+            let chunk = &mut buf[s * 512..(s + 1) * 512];
+            if is_write {
+                self.write_sectors(sec_lba, chunk, false)?;
+            } else {
+                self.read_sectors(sec_lba, chunk)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Process one pending `BlkDrvPortal` request if `req_seq != resp_seq`; returns `true` when serviced.
-pub(crate) fn step_portal_request<T: BlockTransportPort>(
+pub(crate) fn step_portal_request<T: PipelinedBlockTransport>(
     shm: &CheckedMmioWindow,
     transport: &mut T,
     host: &mut BlkDrvHostState,
-    sector_buf: &mut [u8; 512],
+    io_buf_4k: &mut [u8; 4096],
 ) -> bool {
     fence(Ordering::Acquire);
     let req_seq = shm.read(BLKPORTAL_OFF_REQ_SEQ, MmioWidth::U32).unwrap_or(0) as u32;
@@ -167,23 +182,15 @@ pub(crate) fn step_portal_request<T: BlockTransportPort>(
                     Err(KernelErrorCode::InvalidLength)
                 } else {
                     let is_write = req_op == BLKDRV_REQ_WRITE;
-                    let mut ok = Ok(());
-                    for s in 0..(req_len / 512) {
-                        let step = if is_write {
-                            copy_sector_shm_to_buf(shm, s * 512, sector_buf).and_then(|()| {
-                                transport.write_sectors(req_lba + s as u64, sector_buf, false)
-                            })
-                        } else {
-                            transport
-                                .read_sectors(req_lba + s as u64, sector_buf)
-                                .and_then(|()| copy_sector_buf_to_shm(shm, s * 512, sector_buf))
-                        };
-                        if let Err(e) = step {
-                            ok = Err(e);
-                            break;
-                        }
+                    let slice = &mut io_buf_4k[..req_len];
+                    if is_write {
+                        copy_shm_to_slice(shm, slice)
+                            .and_then(|()| transport.transfer_batch(req_lba, slice, true))
+                    } else {
+                        transport
+                            .transfer_batch(req_lba, slice, false)
+                            .and_then(|()| copy_slice_to_shm(shm, slice))
                     }
-                    ok
                 }
             }
             BLKDRV_REQ_FLUSH => transport.flush(),
