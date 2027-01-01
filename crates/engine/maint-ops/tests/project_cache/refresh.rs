@@ -86,6 +86,17 @@ fn partition_batches_match_serial_at_caps_and_after_skips() -> std::io::Result<(
             fs::write(&extra, [1])?;
             age(&extra);
         }
+        // Exercise a reused worker across nested, empty and rejected units.
+        // The 340 partitions also leave a partial batch at the end.
+        if i % 17 == 0 {
+            let nested = unit.join("nested");
+            fs::create_dir(&nested)?;
+            fs::write(nested.join("leaf"), [1; 4])?;
+            age(&nested.join("leaf"));
+            age(&nested);
+        } else if i % 19 == 0 {
+            fs::remove_file(&file)?;
+        }
         age(&unit);
     }
     let mut policy: maint_core::Policy =
@@ -109,6 +120,14 @@ fn partition_batches_match_serial_at_caps_and_after_skips() -> std::io::Result<(
         if cap != 50000 {
             check(&serial, "entriesVisited", cap)?;
             check(&serial, "stoppedBy", "maxEntries")?;
+        } else {
+            for key in ["links", "recent", "belowMinimum"] {
+                if serial["skipped"][key].as_u64().unwrap_or_default() == 0 {
+                    return Err(std::io::Error::other(format!(
+                        "missing skip coverage for {key}"
+                    )));
+                }
+            }
         }
         let batch = scan(4)?;
         if batch != serial {
