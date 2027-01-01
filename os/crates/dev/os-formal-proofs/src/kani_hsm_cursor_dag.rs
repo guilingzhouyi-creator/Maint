@@ -371,21 +371,33 @@ pub fn proof_pcid_generation_no_stale_tlb() {
     let pml4_1 = 0x20_0000u64;
     let pml4_2 = 0x40_0000u64;
 
-    let plan1 = cache.plan_switch(vs1, pml4_1).unwrap();
+    let Ok(plan1) = cache.plan_switch(vs1, pml4_1) else {
+        assert!(false, "fresh slot switch must succeed");
+        return;
+    };
     assert!(!plan1.cache_hit && plan1.flush_pcid_tlb);
     assert!(plan1.pcid >= 1 && plan1.pcid <= 4);
     assert_eq!(plan1.cr3_value & CR3_PCID_NO_FLUSH, 0);
 
-    let plan1_hit = cache.plan_switch(vs1, pml4_1).unwrap();
+    let Ok(plan1_hit) = cache.plan_switch(vs1, pml4_1) else {
+        assert!(false, "cached switch must succeed");
+        return;
+    };
     assert!(plan1_hit.cache_hit && !plan1_hit.flush_pcid_tlb);
     assert_eq!(plan1_hit.pcid, plan1.pcid);
     assert_ne!(plan1_hit.cr3_value & CR3_PCID_NO_FLUSH, 0);
 
-    let plan2 = cache.plan_switch(vs2, pml4_2).unwrap();
+    let Ok(plan2) = cache.plan_switch(vs2, pml4_2) else {
+        assert!(false, "second vspace switch must succeed");
+        return;
+    };
     assert_ne!(plan2.pcid, plan1.pcid);
 
     assert_eq!(cache.invalidate_vspace(vs1), Some(plan1.pcid));
-    let plan1_after = cache.plan_switch(vs1, pml4_1).unwrap();
+    let Ok(plan1_after) = cache.plan_switch(vs1, pml4_1) else {
+        assert!(false, "post-invalidate switch must succeed");
+        return;
+    };
     assert!(!plan1_after.cache_hit && plan1_after.flush_pcid_tlb);
     assert_eq!(plan1_after.cr3_value & CR3_PCID_NO_FLUSH, 0);
 }
