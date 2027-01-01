@@ -100,6 +100,7 @@ pub fn proof_gos1_payload_words_roundtrip_all_kinds() {
 
 #[kani::proof]
 #[kani::unwind(68)]
+// ALLOW_REASON: Linear GF(2) byte-flip-sensitive CRC stub bounds CBMC loop complexity for framing/resync proofs; real Castagnoli CRC32C polynomial is verified by golden vectors in `os-abi` tests.
 #[kani::stub(os_abi::codec::crc32c::crc32c_abi, stub_crc32c_gos1)]
 pub fn proof_gos1_frame_codec_resync_and_crc_bitflip() {
     let is_mem: bool = kani::any();

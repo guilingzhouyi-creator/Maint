@@ -36,6 +36,7 @@ fn stub_crc32c_o1(bytes: &[u8]) -> u32 {
 
 #[kani::proof]
 #[kani::unwind(68)]
+// ALLOW_REASON: O(1) spread-byte CRC stub avoids CBMC loop explosion on structural version-negotiation proofs; real Castagnoli CRC32C is verified by golden vectors in `os-abi` tests.
 #[kani::stub(os_abi::codec::crc32c::crc32c_abi, stub_crc32c_o1)]
 pub fn proof_decoupled_version_negotiation_fail_closed() {
     let os_maj: u16 = kani::any();
@@ -151,6 +152,7 @@ pub fn proof_decoupled_version_negotiation_fail_closed() {
 
 #[kani::proof]
 #[kani::unwind(12)]
+// ALLOW_REASON: O(1) spread-byte CRC stub avoids CBMC loop explosion on durable receipt idempotency/roundtrip proofs; real Castagnoli CRC32C is verified by golden vectors in `os-abi` tests.
 #[kani::stub(os_abi::codec::crc32c::crc32c_abi, stub_crc32c_o1)]
 pub fn proof_durable_effect_receipt_idempotency_and_reconcile() {
     let ck: u64 = kani::any();
@@ -249,6 +251,7 @@ pub fn proof_durable_effect_receipt_idempotency_and_reconcile() {
 
 #[kani::proof]
 #[kani::unwind(12)]
+// ALLOW_REASON: O(1) spread-byte CRC stub avoids CBMC loop explosion on durable receipt idempotency/roundtrip proofs; real Castagnoli CRC32C is verified by golden vectors in `os-abi` tests.
 #[kani::stub(os_abi::codec::crc32c::crc32c_abi, stub_crc32c_o1)]
 pub fn proof_durable_effect_receipt_vault_cross_reboot_roundtrip() {
     let ck: u64 = kani::any();
@@ -314,6 +317,7 @@ fn assert_track_unchanged(
 
 #[kani::proof]
 #[kani::unwind(36)]
+// ALLOW_REASON: O(1) spread-byte CRC stub avoids CBMC loop explosion on decoupled A/B upgrade FSM and GUV1 vault proofs; real Castagnoli CRC32C is verified by golden vectors in `os-abi` tests.
 #[kani::stub(os_abi::codec::crc32c::crc32c_abi, stub_crc32c_o1)]
 pub fn proof_ab_upgrade_fsm_decoupled_t2_and_lkg_auto_rollback() {
     let budget_raw: u8 = kani::any();
