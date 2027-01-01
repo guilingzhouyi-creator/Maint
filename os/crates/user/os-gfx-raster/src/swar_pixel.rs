@@ -4,6 +4,47 @@
 /// 7-stop nonlinear alpha fade curve (`y ~= x^1.5`, Q8 `0..=255`) for smooth viewport scroll fades.
 pub const SCROLL_FADE_7STOP_Q8: [u8; 8] = [0, 13, 38, 77, 128, 179, 217, 255];
 
+/// Safe zero-`unsafe` row-level pixel kernel dispatch table (`RowSimdOps::SCALAR` default for
+/// `-sse` Ring 0/1; overridden with runtime-verified AVX2 kernels in CPL3 Ring 2 binaries).
+#[derive(Clone, Copy)]
+pub struct RowSimdOps {
+    pub fill_u32: fn(&mut [u32], u32),
+    pub blend_argb32: fn(&mut [u32], &[u32], u8),
+    pub blend_a8_mask: fn(&mut [u32], &[u8], u32),
+}
+
+fn fill_u32_row_scalar_fallback(dst: &mut [u32], val: u32) {
+    dst.fill(val);
+}
+
+fn blend_a8_mask_row_scalar_fallback(dst: &mut [u32], alpha_mask: &[u8], fg_rgb: u32) {
+    let n = dst.len().min(alpha_mask.len());
+    let fg_r = (fg_rgb >> 16) & 0xFF;
+    let fg_g = (fg_rgb >> 8) & 0xFF;
+    let fg_b = fg_rgb & 0xFF;
+    let mut i = 0usize;
+    while i < n {
+        let raw_a = u32::from(alpha_mask[i]);
+        let a = raw_a + (raw_a >> 7);
+        let inv = 256u32 - a;
+        let d = dst[i];
+        let r = ((fg_r * a + ((d >> 16) & 0xFF) * inv) >> 8) & 0xFF;
+        let g = ((fg_g * a + ((d >> 8) & 0xFF) * inv) >> 8) & 0xFF;
+        let b = ((fg_b * a + (d & 0xFF) * inv) >> 8) & 0xFF;
+        dst[i] = (r << 16) | (g << 8) | b;
+        i += 1;
+    }
+}
+
+impl RowSimdOps {
+    /// Portable zero-SIMD SWAR/scalar baseline (safe for `-sse` bare-metal and Ring 1).
+    pub const SCALAR: Self = Self {
+        fill_u32: fill_u32_row_scalar_fallback,
+        blend_argb32: blend_argb32_row_swar,
+        blend_a8_mask: blend_a8_mask_row_scalar_fallback,
+    };
+}
+
 const RB_MASK_64: u64 = 0x00FF_00FF_00FF_00FF;
 const G_MASK_64: u64 = 0x0000_FF00_0000_FF00;
 const HALF_MASK_64: u64 = 0x007F_7F7F_007F_7F7F;

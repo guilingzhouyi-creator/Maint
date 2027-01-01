@@ -202,6 +202,18 @@ impl Ring2PortalView {
         })
     }
 
+    /// Attach Ring 0-mapped 96 KiB read-only shared A8 glyph atlas window (`KERN_ASSET_FONT_RO_VA`).
+    pub fn attach_shared_font_atlas_ro(&mut self, atlas_va: u64) -> Result<(), KernelErrorCode> {
+        if atlas_va == 0
+            || !atlas_va.is_multiple_of(4096)
+            || atlas_va as usize == self.inner.base_va
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        self.inner.shared_font_va = atlas_va as usize;
+        Ok(())
+    }
+
     #[inline]
     #[must_use]
     pub const fn header(&self) -> &ConsoleShmPortalHeader {
@@ -279,6 +291,31 @@ impl DaemonPortalServerView {
         Ok(Self {
             inner: PortalInner::from_daemon_va(portal_va)?,
         })
+    }
+
+    /// Attach `FONTD.ELF`-exclusive 96 KiB writable shared A8 glyph atlas window (`KERN_ASSET_FONT_RO_VA`)
+    /// iff Domain A Page 0 confirms Ring 0 mapped the shared RO/RW atlas pages.
+    pub fn attach_shared_font_atlas_rw_if_mapped(
+        &mut self,
+        atlas_va: u64,
+    ) -> Result<bool, KernelErrorCode> {
+        if atlas_va == 0
+            || !atlas_va.is_multiple_of(4096)
+            || atlas_va as usize == self.inner.base_va
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let mapped = match self.inner.project(PortalMode::ReadHeader) {
+            ProjectedPortal::Header(hdr) => {
+                (hdr.boot_mode_flags & os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_FONT_ATLAS_RO)
+                    != 0
+            }
+            _ => false,
+        };
+        if mapped {
+            self.inner.shared_font_va = atlas_va as usize;
+        }
+        Ok(mapped)
     }
 
     /// Attach isolated `STORAGED.ELF`-only `BlkDrvPortal` SHM VA (`KERN_DRV_BLK_SHM_VA`) after Ring 0 transfer.

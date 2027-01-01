@@ -143,6 +143,7 @@ pub struct FrameBandContext<'a> {
     pub appearance_word: u64,
     pub appearance_meta: u64,
     pub backdrop_pixels: Option<&'a [u32]>,
+    pub shared_font_atlas_ro: Option<&'a [u8]>,
     pub surface: &'a mut [u32],
     pub out_rects: &'a mut [DirtyRect],
 }

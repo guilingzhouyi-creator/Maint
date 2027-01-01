@@ -281,8 +281,66 @@ impl<const BYTES: usize, const SLOTS: usize> FixedStringPool<BYTES, SLOTS> {
         if off > used || len > used - off {
             return Err(KernelErrorCode::Overrun);
         }
+        // Reject cross-entry slice forgery (e.g. interning `"ab"` and `"cd"` then forging `"bc"`):
+        // every resolved handle must match an actual interned `(offset, len)` slot record.
+        let active_slots = usize::from(self.count).min(SLOTS);
+        let mut slot_found = false;
+        let mut si = 0usize;
+        while si < active_slots {
+            let slot = self.slots[si];
+            if slot.offset == handle.offset && slot.len == handle.len {
+                slot_found = true;
+                break;
+            }
+            si += 1;
+        }
+        if !slot_found {
+            return Err(KernelErrorCode::InvalidField);
+        }
         core::str::from_utf8(&self.buf[off..off + len])
             .map_err(|_| KernelErrorCode::InternalCorruption)
+    }
+
+    /// Project a verified [`GenStringHandle`] into a 16-byte cross-domain [`TextRef`].
+    pub fn to_text_ref(&self, handle: GenStringHandle) -> Result<TextRef, KernelErrorCode> {
+        let _ = self.get(handle)?;
+        Ok(TextRef {
+            region_id: u32::from(handle.pool_id),
+            generation: u32::from(handle.generation),
+            offset: u32::from(handle.offset),
+            length: u32::from(handle.len),
+        })
+    }
+
+    /// Resolve a [`TextRef`] strictly against this pool's region ID, live generation, and interned slots.
+    pub fn resolve_text_ref(&self, tref: TextRef) -> Result<&str, KernelErrorCode> {
+        if self.pool_id == 0 || self.generation == 0 {
+            return Err(KernelErrorCode::NotInitialized);
+        }
+        if tref.region_id != u32::from(self.pool_id) {
+            return Err(KernelErrorCode::OwnerMismatch);
+        }
+        if self.retired {
+            return Err(KernelErrorCode::CapRetired);
+        }
+        if tref.generation != u32::from(self.generation) {
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        if tref.offset > u32::from(u16::MAX) || tref.length > u32::from(u16::MAX) {
+            return Err(KernelErrorCode::Overrun);
+        }
+        let handle = GenStringHandle {
+            pool_id: tref.region_id as u16,
+            generation: tref.generation as u16,
+            offset: tref.offset as u16,
+            len: tref.length as u16,
+        };
+        let _ = tref.validate_in_region(
+            u32::from(self.pool_id),
+            u32::from(self.generation),
+            &self.buf[..usize::from(self.used_bytes)],
+        )?;
+        self.get(handle)
     }
 
     /// Scrub all stored bytes and advance generation (retiring permanently at `u16::MAX`).

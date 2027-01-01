@@ -35,8 +35,9 @@ pub use asset_pool::{
 
 pub use aa_font::{
     ASCII_ATLAS_COUNT, ASCII_ATLAS_FIRST, ASCII_ATLAS_GLYPH_STRIDE_MAX, ASCII_ATLAS_MAX_CELL_H,
-    ASCII_ATLAS_MAX_CELL_W, ASCII_ATLAS_POOL_BYTES, LinearAaRamp17, PrebakedAsciiA8Atlas,
-    raster_glyph_a8_slice_band, rasterize_glyph_a8_mask, sample_glyph_a8,
+    ASCII_ATLAS_MAX_CELL_W, ASCII_ATLAS_POOL_BYTES, GlyphAtlasRef, LinearAaRamp17,
+    PrebakedAsciiA8Atlas, raster_glyph_a8_slice_band, raster_glyph_a8_slice_band_ops,
+    rasterize_glyph_a8_mask, sample_glyph_a8,
 };
 pub use chrome::{
     blend_or_fill_rect_band, draw_ascii_bytes_scaled_band, draw_ascii_scaled_band,
@@ -49,7 +50,7 @@ pub use cursor_art::{
 pub use display_packed_raster::{
     BandPaletteCache, CONTRAST_OK_MASK, ENCODED_CLIENT_PALETTES, encode_palette_lut,
     rasterize_packed_grid_band, rasterize_packed_grid_band_with_atlas,
-    rasterize_packed_grid_band_with_cache,
+    rasterize_packed_grid_band_with_atlas_ref_ops, rasterize_packed_grid_band_with_cache,
 };
 pub use display_raster::{
     coalesce_dirty_rects, coalesce_dirty_rects_exact, draw_ascii_clipped, draw_ascii_clipped_band,
@@ -86,7 +87,7 @@ pub use rounded::{
 };
 pub use scaled_raster::write_glyph_row_scaled;
 pub use swar_pixel::{
-    SCROLL_FADE_7STOP_Q8, blend_argb32_pair_swar, blend_argb32_row_solid_swar,
+    RowSimdOps, SCROLL_FADE_7STOP_Q8, blend_argb32_pair_swar, blend_argb32_row_solid_swar,
     blend_argb32_row_swar, blend_argb32_scalar, box_blur_horizontal_u32, diff_u32_span_swar,
     dim_scanline_50pct_swar, fade_scanline_7stop_swar,
 };

@@ -268,6 +268,12 @@ pub fn check_against_baseline(
                     bin.name, bss_sz, bin.max_bss_bytes
                 ));
             }
+            if bin.elf_text_bytes.is_none() {
+                failures.push(format!(
+                    "[ELF_INVALID] {}: ELF64 binary unreadable or missing .text section",
+                    bin.name
+                ));
+            }
             if let (Some(sz), Some(text_sz), Some(ro_sz)) =
                 (bin.actual_bytes, bin.elf_text_bytes, bin.elf_rodata_bytes)
             {
@@ -275,13 +281,15 @@ pub fn check_against_baseline(
                 // High Effective Code Carrying Capacity gate (Epoch-3 anti-bloat invariant):
                 // 1) For ELFs >= 24 KiB, (.text + .rodata) must carry >= 68% of file size (no padding/junk bloat).
                 if sz >= 24_576 && payload.saturating_mul(100) < sz.saturating_mul(68) {
+                    let tenths = payload.saturating_mul(1000) / sz.max(1);
                     failures.push(format!(
-                        "[ELF_CARRYING_DENSITY] {}: (.text {} + .rodata {}) / file {} B = {}% < 68% min effective carrying density",
+                        "[ELF_CARRYING_DENSITY] {}: (.text {} + .rodata {}) / file {} B = {}.{}% < 68.0% min effective carrying density",
                         bin.name,
                         text_sz,
                         ro_sz,
                         sz,
-                        payload.saturating_mul(100) / sz.max(1)
+                        tenths / 10,
+                        tenths % 10
                     ));
                 }
                 // 2) Keep .rodata share bounded (<= 45% for logic ELFs; <= 75% for font/asset daemon `os-fontd-bin`).
@@ -289,12 +297,14 @@ pub fn check_against_baseline(
                 if payload >= 8_192
                     && ro_sz.saturating_mul(100) > payload.saturating_mul(max_ro_pct)
                 {
+                    let tenths = ro_sz.saturating_mul(1000) / payload.max(1);
                     failures.push(format!(
-                        "[ELF_RODATA_RATIO] {}: .rodata {} B / payload {} B = {}% > {}% cap (move static tables to shared assets)",
+                        "[ELF_RODATA_RATIO] {}: .rodata {} B / payload {} B = {}.{}% > {}.0% cap (move static tables to shared assets)",
                         bin.name,
                         ro_sz,
                         payload,
-                        ro_sz.saturating_mul(100) / payload.max(1),
+                        tenths / 10,
+                        tenths % 10,
                         max_ro_pct
                     ));
                 }

@@ -107,14 +107,18 @@ impl DrawEnv<'_, '_> {
         for py in y0..y1 {
             if let Some(row) = self.ctx.surface.get_mut(off + x0..off + x1) {
                 if has_bd && (py == ry0 || py + 1 == ry1) {
-                    row.fill(bd_px);
+                    os_arch_x86_64::simd::fill_u32_row_simd(row, bd_px);
                 } else {
                     let row_px = if solid {
                         top_px
                     } else {
                         blend_argb32_scalar(top_px, bot_px, (((py - ry0) * 255) / rh) as u8)
                     };
-                    blend_argb32_row_solid_swar(row, row_px, alpha_q8);
+                    if alpha_q8 == 255 {
+                        os_arch_x86_64::simd::fill_u32_row_simd(row, row_px & 0x00FF_FFFF);
+                    } else {
+                        blend_argb32_row_solid_swar(row, row_px, alpha_q8);
+                    }
                     if has_bd {
                         if x0 == rx0
                             && let Some(first) = row.first_mut()

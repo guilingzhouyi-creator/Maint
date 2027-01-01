@@ -14,6 +14,7 @@ use os_abi::service_identity::{
     CanonicalUnitId, ServiceCluster, UNIT_HEALTH_DEGRADED, UNIT_HEALTH_READ_ONLY,
     UNIT_HEALTH_WRITER_ACTIVE,
 };
+use os_abi::text_ref::FixedStringPool;
 use os_abi::utf8::str_from_fixed;
 use os_svc_bus::{
     HandlerContext, QueryContext, QueryProviderPort, ServiceDispatchOutcome, ServiceHandlerPort,
@@ -140,6 +141,9 @@ impl ProcAndRescueQueryProvider<'_> {
     ) -> Result<bool, KernelErrorCode> {
         let cluster_filter = parse_cluster_filter(ctx.wire_args, 1)?;
         out.reset_with_packed_columns(b"SERVICE CLUSTERS", SVC_COLS);
+        // Zero-heap generational TextRef pool isolating service/cluster string projections (M20-C4).
+        let mut str_pool: FixedStringPool<256, 24> = FixedStringPool::ZERO;
+        let _ = str_pool.init_zeroed(DOMAIN_PROCMGR);
         let st = self.state;
         for cid in 1u8..=5u8 {
             let target_cluster = ServiceCluster::from_u8(cid);
@@ -176,9 +180,23 @@ impl ProcAndRescueQueryProvider<'_> {
                     | (u8::from(p.state >= ProcessSnapshotState::Crashed as u8)
                         * UNIT_HEALTH_DEGRADED);
                 let mut hbuf = [0u8; 16];
+                let c_ref = str_pool
+                    .intern(target_cluster.label())
+                    .and_then(|h| str_pool.to_text_ref(h))
+                    .ok();
+                let u_ref = str_pool
+                    .intern(p.name_str())
+                    .and_then(|h| str_pool.to_text_ref(h))
+                    .ok();
+                let cluster_lbl = c_ref
+                    .and_then(|tr| str_pool.resolve_text_ref(tr).ok())
+                    .unwrap_or_else(|| target_cluster.label());
+                let unit_lbl = u_ref
+                    .and_then(|tr| str_pool.resolve_text_ref(tr).ok())
+                    .unwrap_or_else(|| p.name_str());
                 if let Some(mut w) = out.begin_row() {
-                    w.str(target_cluster.label())
-                        .str(p.name_str())
+                    w.str(cluster_lbl)
+                        .str(unit_lbl)
                         .u64(u64::from(p.pid))
                         .u64(u64::from(p.instance_gen()))
                         .str(p.state_enum().label())

@@ -774,9 +774,52 @@ fn compd_damage_planner_enforces_whole_flips_and_zero_write_empty_skip() {
         );
         assert_eq!(r.status, 0);
         assert_eq!(r.results[0], 2);
+        assert!(
+            r.payload_len >= 8,
+            "COMPD_OP_COMMIT_FRAME must export non-empty packed planned DirtyRects in payload"
+        );
+        let raw_rect = u64::from_le_bytes(page3[0..8].try_into().unwrap_or([0; 8]));
+        let decoded = os_abi::syscall_abi::unpack_dirty_rect_u64(raw_rect);
+        assert!(
+            !decoded.is_empty(),
+            "exported planned rect must be non-empty"
+        );
         tick += 20_000;
     }
     assert_eq!(commits, 4);
+
+    // Syncing an active Layer 2 modal calls omit_repair and queues modal rect without leaking Layer 2 authority.
+    let modal_r = os_abi::display_abi::DirtyRect {
+        x: 100,
+        y: 100,
+        width: 400,
+        height: 240,
+    };
+    let modal_rep = svc.handle_portal_call(
+        &make_call(
+            os_abi::daemon_portal::COMPD_OP_SYNC_MODAL_STATE,
+            2,
+            9,
+            [
+                1,
+                os_abi::syscall_abi::pack_dirty_rect_u64(modal_r),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        ),
+        &mut page3,
+        &mut |_| commits,
+        &mut || true,
+        tick,
+    );
+    assert_eq!(modal_rep.status, 0);
+    assert!(!svc.pending_damage.is_empty());
+    svc.pending_damage = os_svc_compositor::DamageRectList::EMPTY;
+    let _ = svc.set_trusted_modal_exclusive(false, os_abi::display_abi::DirtyRect::ZERO);
 
     // Empty pending damage with force_due=0 after warmup -> zero-write skip (0 backend commits!).
     svc.frame_pacer.mark_surface_dirty(tick, false);

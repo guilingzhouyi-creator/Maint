@@ -1,4 +1,13 @@
 //! Ultra-compact Ring 0 dynamic CPL3 process instantiation & Zero-on-Free reclamation (`#![cfg(target_os = "none")]`).
+//!
+//! Responsibilities & invariants:
+//! - Validates the external `GEX2` boot image catalog (header CRC32C, non-overlapping entries,
+//!   and explicit target-realm matching).
+//! - Allocates Ring 1's exclusive 256 KiB `TrustedOverlaySurface` (`SYSD` only; R2 UNMAPPED)
+//!   and the unified 96 KiB `GFA1` shared font atlas (`FONTD` RW+NX; `SYSD`/`COMPD`/GUI RO+NX).
+//! - Spawns isolated per-process PML4 address spaces with zero-initialized private portals,
+//!   chained `ProcessPageLedger` tracking, and targeted PCID / multi-CPU TLB shootdown on reap.
+//! - Quarantines physical frames permanently if remote TLB shootdown ever times out.
 
 #![cfg(target_os = "none")]
 
@@ -91,6 +100,7 @@ pub(crate) struct ProcLifecycleState {
     pub(crate) ext_catalog_count: u16,
     pub(crate) spawn_alloc_slot: usize,
     pub(crate) ext_catalog_va: u64,
+    pub(crate) font_ro_atlas_phys: u64,
     pub(crate) ledgers: [ProcessPageLedger<INLINE_LEDGER_CAP>; MAX_CPL3_SLOTS],
 }
 
@@ -185,9 +195,10 @@ pub fn is_desktop_boot_session() -> bool {
     crate::proc::context_switch::proc_lifecycle_mut().desktop_boot_session
 }
 
-/// Allocate and map Ring 1's exclusive 256 KiB `TrustedOverlaySurface` strictly into `sysd_pml4`.
+/// Allocate and map Ring 1's exclusive 256 KiB `TrustedOverlaySurface` strictly into `sysd_pml4`,
+/// plus the unified 96 KiB `GFA1` shared font atlas (`RO+NX` into `sysd_pml4` & boot `console_pml4`).
 #[cold]
-pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
+pub fn init_ring1_trusted_overlay(sysd_pml4: u64, console_pml4: u64) {
     let hhdm = mem_domain::hhdm_offset();
     let pages = os_abi::constants::KERN_RING1_TRUSTED_OVERLAY_PAGES;
     let base_phys =
@@ -195,6 +206,7 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
     if base_phys == 0 {
         return;
     }
+    let ro = u32::from(os_abi::constants::KERN_PAGE_PERM_READ);
     let rw =
         u32::from(os_abi::constants::KERN_PAGE_PERM_READ | os_abi::constants::KERN_PAGE_PERM_WRITE);
     if crate::drivers::vtd_blk::map_run_kernel(
@@ -204,6 +216,37 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
         (pages as u32) | (rw << 16),
     ) {
         console_bridge::register_trusted_overlay(hhdm.wrapping_add(base_phys));
+    }
+    let font_pages = os_abi::constants::KERN_ASSET_FONT_RO_PAGES;
+    let font_phys =
+        mem_domain::alloc_contiguous_zeroed_frames_phys(os_abi::constants::DOMAIN_GOV, font_pages);
+    if font_phys != 0 {
+        let ro_spec = (font_pages as u32) | (ro << 16);
+        let mapped_sysd = crate::drivers::vtd_blk::map_run_kernel(
+            sysd_pml4,
+            os_abi::constants::KERN_ASSET_FONT_RO_VA,
+            font_phys,
+            ro_spec,
+        );
+        let mapped_con = console_pml4 == 0
+            || crate::drivers::vtd_blk::map_run_kernel(
+                console_pml4,
+                os_abi::constants::KERN_ASSET_FONT_RO_VA,
+                font_phys,
+                ro_spec,
+            );
+        if mapped_sysd && mapped_con {
+            crate::proc::context_switch::proc_lifecycle_mut().font_ro_atlas_phys = font_phys;
+            let pva = console_bridge::portal_hhdm_va();
+            if pva != 0 {
+                // SAFETY: `pva` is Ring 0's RW HHDM alias of Domain A Page 0 before CPL3 execution.
+                unsafe {
+                    let hdr = &mut *(pva as *mut os_abi::compositor_abi::ConsoleShmPortalHeader);
+                    hdr.boot_mode_flags |=
+                        os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_FONT_ATLAS_RO;
+                }
+            }
+        }
     }
     // Pre-wire all 16 per-slot Ring 1 client-portal alias leaf PT pages once at cold boot so
     // runtime Spawn -> Reap cycles incur 0 lazy sysd_pml4 PT allocations (exact 0-page drift).
@@ -409,8 +452,33 @@ fn spawn_from_image(
     } else {
         true
     };
+    let font_bound = if pml4 != 0 && lc.font_ro_atlas_phys != 0 {
+        let is_fontd = image_id == os_abi::boot_image_catalog::BOOT_IMAGE_ID_FONTD;
+        let is_compd = image_id == os_abi::boot_image_catalog::BOOT_IMAGE_ID_COMPD;
+        if is_fontd || is_gui || is_compd {
+            let perm = if is_fontd {
+                u32::from(
+                    os_abi::constants::KERN_PAGE_PERM_READ
+                        | os_abi::constants::KERN_PAGE_PERM_WRITE,
+                )
+            } else {
+                u32::from(os_abi::constants::KERN_PAGE_PERM_READ)
+            };
+            crate::drivers::vtd_blk::map_run_kernel(
+                pml4,
+                os_abi::constants::KERN_ASSET_FONT_RO_VA,
+                lc.font_ro_atlas_phys,
+                (os_abi::constants::KERN_ASSET_FONT_RO_PAGES as u32) | (perm << 16),
+            )
+        } else {
+            true
+        }
+    } else {
+        true
+    };
     let instance_gen = if pml4 != 0
         && drv_bound
+        && font_bound
         && (!is_gui || console_bridge::register_client_portal(pid, priv_hhdm_va))
     {
         st.exit_latch.arm_slot_generation(slot_idx).unwrap_or(0)
@@ -491,6 +559,13 @@ fn spawn_from_image(
 }
 
 /// Dispatch Ring 1-only `ClosedSyscallOp::ProcLifecycleOp` (#17).
+///
+/// Sub-operations handled:
+/// - `PROC_LIFECYCLE_SUBOP_EMIT_GOS1`: emit a structured binary telemetry frame to COM2.
+/// - `PROC_LIFECYCLE_SUBOP_CLOCK_CTL`: apply bounded Ring 1 SNTPv4/RTC clock control update.
+/// - `PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE`: instantiate a validated `GEX2` image in a free slot.
+/// - `PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT` / `REAP_SLOT`: generation-checked teardown & scrub.
+/// - `PROC_LIFECYCLE_SUBOP_QUERY_EXIT` / `SET_FOCUS` / `COMPACT_MEM`: lifecycle & memory queries.
 #[cold]
 #[inline(never)]
 pub fn handle_proc_lifecycle_op(

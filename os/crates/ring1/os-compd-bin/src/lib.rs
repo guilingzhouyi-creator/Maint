@@ -91,6 +91,8 @@ pub struct CompositorDaemonService {
     pub cursor_plane: CursorPlaneState,
     pub damage_planner: SlotDamagePlanner<2, 4, 8>,
     pub pending_damage: DamageRectList<8>,
+    pub last_planned_damage: DamageRectList<8>,
+    pub modal_rect: DirtyRect,
     pub fence_tracker: FenceStageTracker,
     pub active_swap_slot: u8,
     pub active_write_gen: u32,
@@ -114,6 +116,8 @@ impl CompositorDaemonService {
         cursor_plane: CursorPlaneState::ZERO,
         damage_planner: SlotDamagePlanner::ZERO,
         pending_damage: DamageRectList::EMPTY,
+        last_planned_damage: DamageRectList::EMPTY,
+        modal_rect: DirtyRect::ZERO,
         fence_tracker: FenceStageTracker::ZERO,
         active_swap_slot: 0,
         active_write_gen: 0,
@@ -138,6 +142,8 @@ impl CompositorDaemonService {
         self.damage_planner
             .set_output_geometry(OSCFG_DEFAULT_RES_W, OSCFG_DEFAULT_RES_H);
         self.pending_damage = DamageRectList::EMPTY;
+        self.last_planned_damage = DamageRectList::EMPTY;
+        self.modal_rect = DirtyRect::ZERO;
         self.fence_tracker = FenceStageTracker::ZERO;
         self.active_swap_slot = 0;
         self.initialized = true;
@@ -219,7 +225,19 @@ impl CompositorDaemonService {
 
     /// Toggle Layer 2 trusted human-approval modal exclusivity; returns updated epoch.
     pub fn set_trusted_modal_exclusive(&mut self, active: bool, rect: DirtyRect) -> u32 {
+        self.modal_rect = if active { rect } else { DirtyRect::ZERO };
         CompositorPartitionPort::set_trusted_modal_exclusive(&mut self.partitions, active, rect)
+    }
+
+    /// Collect active top-down opaque occluder rectangles (Layer 2 modal when exclusive).
+    #[must_use]
+    pub fn collect_opaque_occluders(&self, out: &mut [DirtyRect; 4]) -> usize {
+        if self.partitions.is_trusted_modal_exclusive() && !self.modal_rect.is_empty() {
+            out[0] = self.modal_rect;
+            1
+        } else {
+            0
+        }
     }
 
     /// Submit a declarative Q16.16 animation channel for `client_slot`.

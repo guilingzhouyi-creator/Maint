@@ -1,5 +1,12 @@
 //! Zero-`.data` `.bss` initialization and bounded subsystem loop orchestration for `SysdRuntimeState`
-//! (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, `<= 450` lines).
+//! (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, `OS_MODULE_SIZE_V2` governed module).
+//!
+//! Responsibilities & invariants:
+//! - Defines `SysdRuntimeState::ZERO` (all-zero `.bss` sentinel, `0 B` ELF `.data`, zero stack copy).
+//! - Initializes core IDL schema/query/handler registries, governance matrix, and 4-domain HSM.
+//! - Bridges authoritative Ring 1 HSM/cursor policy (`D1..D4`) to Ring 0 Domain B (`CursorRuntimeSyncSlot`)
+//!   so fullscreen console keeps Tier 6 cursor hidden while permitting viewport scroll-wheel forwarding.
+//! - Advances bounded supervisor subsystem ticks (process, device, governance, audit) without blocking.
 
 use os_abi::arch_port::ArchPort;
 use os_abi::async_abi::AsyncSqe;
@@ -316,7 +323,11 @@ impl SysdRuntimeState {
             .load(core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Publish authoritative virtual cursor config + strict Ring 2 GUI pointer gate into Domain B.
+    /// Publish authoritative virtual cursor config + orthogonal Ring 2 GUI/scroll/cursor gates
+    /// into Domain B (`CursorRuntimeSyncSlot`) for Ring 0 execution:
+    /// - `gui_ptr_active`: full GUI pointer motion/buttons (active GUI session, no T2 modal).
+    /// - `viewport_scroll_active`: wheel-only scrolling (GUI or `SESS_FULLSCREEN_CONSOLE`, no T2 modal).
+    /// - `cursor_visible`: Tier 6 cursor plane visibility (`false` in `SESS_FULLSCREEN_CONSOLE` & T2 modal).
     #[inline(never)]
     pub(crate) fn sync_cursor_runtime_to_ring0(
         &self,

@@ -97,7 +97,11 @@ pub const KERN_RING1_PRIVATE_VA: u64 = 0x0000_0080_003F_0000;
 pub const KERN_RING1_PRIVATE_PAGES: usize = 4;
 /// Ring 1 exclusive Layer 2 trusted overlay staging aperture (Page 0 = private `ConsoleDirtyBatch`,
 /// Pages 1..64 = 252 KiB pixel band; strictly UNMAPPED in every Ring 2 PML4).
+/// Dedicated Ring 1 exclusive 256 KiB `TrustedOverlaySurface` VA (`SYSD` only; R2 UNMAPPED).
 pub const KERN_RING1_TRUSTED_OVERLAY_VA: u64 = 0x0000_0080_0180_0000;
+/// Unified 96 KiB (24 x 4 KiB pages) read-only shared A8 glyph atlas window (`FONTD` RW+NX, clients RO+NX).
+pub const KERN_ASSET_FONT_RO_VA: u64 = 0x0000_0080_0140_0000;
+pub const KERN_ASSET_FONT_RO_PAGES: usize = 24;
 pub const KERN_RING1_TRUSTED_OVERLAY_PAGES: usize = 64;
 pub const KERN_RING1_TRUSTED_OVERLAY_PIXELS_OFF: usize = ABI_PAGE_BYTES;
 pub const KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES: usize =

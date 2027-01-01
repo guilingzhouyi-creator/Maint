@@ -78,12 +78,20 @@ pub(crate) fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
-/// Scan raw input for forbidden shell metacharacters or terminal/ANSI control characters (LUT).
+/// Scan raw input for forbidden shell metacharacters or terminal/ANSI control characters (AVX2 + LUT).
 #[cfg_attr(not(target_os = "none"), inline)]
 #[cfg_attr(target_os = "none", inline(never))]
 pub fn scan_forbidden_chars(input: &str) -> Result<(), ConsoleParseError> {
     let bytes = input.as_bytes();
     let mut idx = 0usize;
+    // Fast-path: `is_forbidden_ascii` is a strict superset of `CHAR_CLASS_LUT` rejects, so
+    // `None` from 32 B/cycle AVX2 scan guarantees zero shell metacharacters or control bytes.
+    if bytes.len() >= 32 {
+        match os_arch_x86_64::simd::scan_forbidden_ascii_simd(bytes) {
+            None => return Ok(()),
+            Some((pos, _)) => idx = pos,
+        }
+    }
     while idx < bytes.len() {
         let cls = CHAR_CLASS_LUT[usize::from(bytes[idx])];
         if cls != CHAR_OK {

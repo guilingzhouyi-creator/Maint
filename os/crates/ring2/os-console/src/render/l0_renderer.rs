@@ -141,6 +141,42 @@ pub fn rasterize_l0_scrollbar_op(
     }
 }
 
+/// Locate the inclusive dirty column span `(first_col, last_col)` between two `PackedCell` rows
+/// using CPL3 AVX2 8-cell comparison (`diff_packed_cells_simd`, zero-XMM scalar fallback on `-sse`).
+#[must_use]
+pub fn diff_packed_cell_rows_simd(
+    prev: &[PackedCell],
+    cur: &[PackedCell],
+) -> Option<(usize, usize)> {
+    let n = prev.len().min(cur.len());
+    if n == 0 {
+        return None;
+    }
+    const CHUNK: usize = 64;
+    let mut a_buf = [0u32; CHUNK];
+    let mut b_buf = [0u32; CHUNK];
+    let mut first = usize::MAX;
+    let mut last = 0usize;
+    let mut base = 0usize;
+    while base < n {
+        let len = (n - base).min(CHUNK);
+        let mut i = 0usize;
+        while i < len {
+            a_buf[i] = prev[base + i].0;
+            b_buf[i] = cur[base + i].0;
+            i += 1;
+        }
+        if let Some((lo, hi)) =
+            os_arch_x86_64::simd::diff_packed_cells_simd(&a_buf[..len], &b_buf[..len])
+        {
+            first = first.min(base + lo);
+            last = base + hi;
+        }
+        base += len;
+    }
+    (first <= last).then_some((first, last))
+}
+
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<COLS, ROWS, CELLS> {
     /// Compute 32-bit FNV-1a row hash bounded to `row_used_len` + cursor col (2-cell SWAR pairs).
     #[must_use]

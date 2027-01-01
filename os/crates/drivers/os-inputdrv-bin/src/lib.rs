@@ -348,6 +348,7 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
     let mut ptr_out_batch = [PointerEvent::empty(); 8];
     let mut last_focus_gen = 0u64;
     let mut last_gui_ptr_active = false;
+    let mut last_scroll_active = false;
     let mut quiesced_skips = 0u32;
 
     let _ = sys_wait_notify(0);
@@ -364,6 +365,7 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
         let scroll_active = gui_ptr_active || (gate_word & INPUT_GATE_BIT_VIEWPORT_SCROLL) != 0;
         if (last_focus_gen != 0 && focus_gen != last_focus_gen)
             || (last_gui_ptr_active && !gui_ptr_active)
+            || (last_scroll_active && !scroll_active)
         {
             for tr in hw_transports.iter_mut().flatten() {
                 tr.reset_transient_state();
@@ -372,6 +374,7 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
         }
         last_focus_gen = focus_gen;
         last_gui_ptr_active = gui_ptr_active;
+        last_scroll_active = scroll_active;
         let now_tick = sys_clock_read();
         let mut any_work = false;
 
@@ -389,12 +392,12 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                 quiesced_skips = quiesced_skips.wrapping_add(1);
                 continue;
             }
-            let wheel_only_now = hw_wheel_only[idx] || (is_ptr_dev && !gui_ptr_active);
+            let wheel_only_now = hw_wheel_only[idx] || !gui_ptr_active;
             if let Ok(n) = tr.poll_decoded(focus_gen, now_tick, &mut hw_batch) {
                 for ev in hw_batch.iter().take(n).flatten() {
                     match ev {
                         DecodedInputEvent::Key(k) => push_key_event(&shm, k),
-                        DecodedInputEvent::Pointer(p) if !wheel_only_now => {
+                        DecodedInputEvent::Pointer(p) if gui_ptr_active && !wheel_only_now => {
                             push_pointer_event(&shm, p);
                         }
                         DecodedInputEvent::Pointer(p) if scroll_active => {

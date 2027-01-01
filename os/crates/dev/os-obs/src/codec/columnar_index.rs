@@ -325,6 +325,24 @@ impl Gix1Index {
         })
     }
 
+    /// Locate a `GIX1` block by exact `file_offset` using runtime-verified AVX2 `find_u64_key_simd`.
+    #[must_use]
+    pub fn find_block_by_file_offset(&self, target_offset: u64) -> Option<usize> {
+        let mut chunk = [0u64; 64];
+        let mut base = 0usize;
+        while base < self.blocks.len() {
+            let n = (self.blocks.len() - base).min(chunk.len());
+            for i in 0..n {
+                chunk[i] = self.blocks[base + i].file_offset;
+            }
+            if let Some(rel) = os_arch_x86_64::simd::find_u64_key_simd(&chunk[..n], target_offset) {
+                return Some(base + rel);
+            }
+            base += n;
+        }
+        None
+    }
+
     /// Execute a zone-map pruned scan over `gos1_path`, only reading matching 4,096-frame blocks.
     /// Returns `(blocks_scanned, frames_emitted)`.
     pub fn scan_filtered(

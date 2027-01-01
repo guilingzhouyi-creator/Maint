@@ -7,8 +7,15 @@ use os_abi::display_abi::{
     DirtyRect, DirtyRowMask128, PackedCell, PackedGridBandParams, ScrollbarDrawOp, ScrollbarMetrics,
 };
 use os_gfx_raster::{
-    BandPaletteCache, PrebakedAsciiA8Atlas, blend_argb32_scalar, fade_scanline_7stop_swar,
-    rasterize_packed_grid_band_with_atlas, viewport_pad_x, viewport_row_y_bounds,
+    BandPaletteCache, GlyphAtlasRef, PrebakedAsciiA8Atlas, RowSimdOps, blend_argb32_scalar,
+    fade_scanline_7stop_swar, rasterize_packed_grid_band_with_atlas_ref_ops, viewport_pad_x,
+    viewport_row_y_bounds,
+};
+
+const CPL3_SIMD_ROW_OPS: RowSimdOps = RowSimdOps {
+    fill_u32: os_arch_x86_64::simd::fill_u32_row_simd,
+    blend_argb32: os_arch_x86_64::simd::blend_argb32_row_simd,
+    blend_a8_mask: os_arch_x86_64::simd::blend_a8_mask_row_simd,
 };
 
 use crate::render::l0_renderer::{
@@ -237,7 +244,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// (`0` divisions/pixel + 17-entry linear-light ramp on `>= 1.25x` smooth A8 fonts).
     // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "none", inline(never))]
+    #[inline]
     pub fn rasterize_viewport_band_with_atlas(
         &self,
         fb_width: u16,
@@ -248,6 +255,38 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         pixel_format: u16,
         scrollbar_op: ScrollbarDrawOp,
         atlas: Option<&PrebakedAsciiA8Atlas>,
+        pixels: &mut [u32],
+        out_rects: &mut [DirtyRect],
+    ) -> (usize, u64) {
+        self.rasterize_viewport_band_with_atlas_ref(
+            fb_width,
+            fb_height,
+            fb_stride,
+            band_y_origin,
+            band_height_px,
+            pixel_format,
+            scrollbar_op,
+            atlas.map(GlyphAtlasRef::Local),
+            pixels,
+            out_rects,
+        )
+    }
+
+    /// Rasterize dirty grid rows + optional scrollbar using either a local or `FONTD` RO shared
+    /// [`GlyphAtlasRef`] plus CPL3 runtime-verified AVX2 [`RowSimdOps`].
+    // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn rasterize_viewport_band_with_atlas_ref(
+        &self,
+        fb_width: u16,
+        fb_height: u16,
+        fb_stride: usize,
+        band_y_origin: u16,
+        band_height_px: u16,
+        pixel_format: u16,
+        scrollbar_op: ScrollbarDrawOp,
+        atlas: Option<GlyphAtlasRef<'_>>,
         pixels: &mut [u32],
         out_rects: &mut [DirtyRect],
     ) -> (usize, u64) {
@@ -270,10 +309,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let pad_y = self.theme.pad_y_px;
         let (mut raw_n, mut total_px) = if self.scroll_offset == 0 {
             if !base_params.dirty_rows.is_empty() {
-                rasterize_packed_grid_band_with_atlas(
+                rasterize_packed_grid_band_with_atlas_ref_ops(
                     &base_params,
                     &pal_cache,
                     atlas,
+                    CPL3_SIMD_ROW_OPS,
+                    true,
                     pixels,
                     &mut raw_rects,
                 )
@@ -324,8 +365,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                     ..base_params
                 };
                 let mut tmp = [DirtyRect::default(); 2];
-                let (rn, px) = rasterize_packed_grid_band_with_atlas(
-                    &params, &pal_cache, atlas, pixels, &mut tmp,
+                let (rn, px) = rasterize_packed_grid_band_with_atlas_ref_ops(
+                    &params,
+                    &pal_cache,
+                    atlas,
+                    CPL3_SIMD_ROW_OPS,
+                    true,
+                    pixels,
+                    &mut tmp,
                 );
                 total_px = total_px.saturating_add(px);
                 for &rect in &tmp[..rn] {

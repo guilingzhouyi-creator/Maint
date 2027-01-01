@@ -38,6 +38,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.fold_index.clear();
         self.abs_line_counter = 0;
         self.scroll_offset = 0;
+        self.last_committed_scroll_offset = 0;
+        self.unread_live_lines = 0;
+        self.wheel_hi_res_rem = 0;
+        self.scroll_canvas = crate::ScrollCanvasRing::ZERO;
         self.scrollbar_vis = crate::render::viewport_scroll::ScrollbarVisibility::Hidden;
         self.listview_drawn_rows = 0;
         self.drawer_upward = false;

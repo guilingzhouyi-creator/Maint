@@ -12,16 +12,24 @@ pub struct GateViolation {
 }
 
 pub fn run_all_gates(os_root: &Path) -> Vec<GateViolation> {
+    run_all_gates_with_report(os_root).0
+}
+
+pub fn run_all_gates_with_report(
+    os_root: &Path,
+) -> (Vec<GateViolation>, crate::density::ModuleSizeRatchetReport) {
     let mut out = Vec::new();
+    let mut size_ratchet = crate::density::ModuleSizeRatchetReport::default();
     let crates_root = os_root.join("crates");
     if !crates_root.is_dir() {
-        return out;
+        return (out, size_ratchet);
     }
     let crates = discover_crates(&crates_root);
     for (tier, pkg, dir) in &crates {
         check_manifest_boundaries(os_root, tier, pkg, dir, &mut out);
-        check_crate_sources(os_root, tier, pkg, dir, &mut out);
+        check_crate_sources(os_root, tier, pkg, dir, &mut size_ratchet, &mut out);
     }
+    crate::density::check_micro_file_ratchet(&size_ratchet, &mut out);
     check_os_baseline_invariants(os_root, &mut out);
     crate::driver_hygiene::check_driver_tier_and_hygiene(os_root, &crates, &mut out);
     crate::user_idl_gates::check_user_alloc_idl_and_arch_literals(os_root, &crates, &mut out);
@@ -35,7 +43,7 @@ pub fn run_all_gates(os_root: &Path) -> Vec<GateViolation> {
     crate::compat_sunset::check_os_compat_sunset_gate(os_root, &mut out);
     crate::obs_hygiene::check_module_cycle_ratchet(os_root, &crates, &mut out);
     crate::obs_hygiene::check_telemetry_privacy_boundary(os_root, &crates, &mut out);
-    out
+    (out, size_ratchet)
 }
 
 fn extract_json_f64(line: &str, key: &str) -> Option<f64> {
@@ -260,15 +268,21 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
         },
         "ring2" => match pkg {
             "os-mcp-bridge" => matches!(dep, "os-abi" | "os-wire-proto"),
-            "os-console" => matches!(dep, "os-abi" | "os-gfx-raster" | "os-user-procmgr"),
+            "os-console" => matches!(
+                dep,
+                "os-abi" | "os-gfx-raster" | "os-user-procmgr" | "os-arch-x86_64"
+            ),
             "os-console-bin" => {
                 matches!(
                     dep,
-                    "os-abi" | "os-gfx-raster" | "os-console" | "os-user-rt"
+                    "os-abi" | "os-gfx-raster" | "os-console" | "os-user-rt" | "os-arch-x86_64"
                 )
             }
             "os-explorer-bin" | "os-desktop-bin" => {
-                matches!(dep, "os-abi" | "os-gfx-raster" | "os-user-rt")
+                matches!(
+                    dep,
+                    "os-abi" | "os-gfx-raster" | "os-user-rt" | "os-arch-x86_64"
+                )
             }
             _ => dep == "os-abi",
         },
@@ -357,6 +371,7 @@ fn check_crate_sources(
     tier: &str,
     pkg: &str,
     dir: &Path,
+    size_ratchet: &mut crate::density::ModuleSizeRatchetReport,
     out: &mut Vec<GateViolation>,
 ) {
     let src_dir = dir.join("src");
@@ -412,6 +427,15 @@ fn check_crate_sources(
     }
 
     let files = collect_rs_files(&src_dir);
+    let crate_total_sloc: usize = if governed_size {
+        files
+            .iter()
+            .filter_map(|f| fs::read_to_string(f).ok())
+            .map(|r| crate::density::compute_file_density_metrics(&r).effective_sloc)
+            .sum()
+    } else {
+        0
+    };
     for file in files {
         let Ok(raw) = fs::read_to_string(&file) else {
             continue;
@@ -419,7 +443,7 @@ fn check_crate_sources(
         let rel = rel_path(os_root, &file);
         let lines: Vec<&str> = raw.lines().collect();
         if governed_size {
-            crate::density::check_file_density(&rel, &raw, out);
+            crate::density::check_file_density_v2(&rel, &raw, crate_total_sloc, size_ratchet, out);
         }
         let is_boot_handoff = rel.ends_with("boot_handoff.rs") || rel.ends_with("boot_info.rs");
         for (idx, line) in lines.iter().enumerate() {

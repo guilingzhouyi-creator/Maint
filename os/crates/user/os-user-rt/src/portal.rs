@@ -71,6 +71,7 @@ use os_abi::rescue_diag::RescueDiagnosticRing;
 use os_abi::runtime_telemetry::KernelRuntimeTelemetry;
 use os_abi::storage_fs_abi::StorageWatchRing;
 use os_abi::stream_abi::StreamRenderHeartbeat;
+use os_abi::swapchain_abi::FONT_SHARED_ATLAS_BYTES;
 #[cfg(feature = "ring1-broker")]
 use os_abi::upcall_abi::KernelUpcallEvent;
 
@@ -86,6 +87,7 @@ pub struct DaemonServerRegions<'a> {
     pub call: &'a DaemonCallFrame,
     pub reply: &'a mut DaemonReplyFrame,
     pub payload: &'a mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+    pub shared_font_atlas_rw: Option<&'a mut [u8]>,
     #[cfg(feature = "daemon-blk-client")]
     pub blkdrv_shm: Option<(&'a mut BlkDrvPortal, &'a mut [u8; 4096])>,
 }
@@ -162,6 +164,7 @@ pub struct Ring2PortalRegions<'a> {
     pub typed_table: &'a ConsoleTypedTableReply,
     pub catalog: &'a CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     pub locale_bytes: &'a [u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
+    pub shared_font_atlas_ro: Option<&'a [u8]>,
     pub surface: &'a mut [u32],
 }
 
@@ -191,6 +194,7 @@ pub(crate) enum ProjectedPortal<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct PortalInner {
     pub(crate) base_va: usize,
+    pub(crate) shared_font_va: usize,
     #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
     pub(crate) blkdrv_va: usize,
     #[cfg(feature = "ring1-broker")]
@@ -206,6 +210,7 @@ impl PortalInner {
         }
         let mut probe = Self {
             base_va: portal_va as usize,
+            shared_font_va: 0,
             #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
             blkdrv_va: 0,
             #[cfg(feature = "ring1-broker")]
@@ -227,6 +232,7 @@ impl PortalInner {
         }
         Ok(Self {
             base_va: portal_va as usize,
+            shared_font_va: 0,
             #[cfg(any(feature = "ring1-broker", feature = "daemon-blk-client"))]
             blkdrv_va: 0,
             #[cfg(feature = "ring1-broker")]
@@ -406,6 +412,14 @@ impl PortalInner {
                             as *const CatalogProjectionView<CONSOLE_CATALOG_CAP>),
                         locale_bytes: &*((base + KERN_CONSOLE_SHM_LOCALE_OFF)
                             as *const [u8; KERN_CONSOLE_SHM_LOCALE_BYTES]),
+                        shared_font_atlas_ro: if self.shared_font_va != 0 {
+                            Some(core::slice::from_raw_parts(
+                                self.shared_font_va as *const u8,
+                                FONT_SHARED_ATLAS_BYTES,
+                            ))
+                        } else {
+                            None
+                        },
                         surface: core::slice::from_raw_parts_mut(surf_ptr, surf_len),
                     })
                 }
@@ -422,6 +436,14 @@ impl PortalInner {
                     reply: &mut *((base + KERN_DAEMON_PORTAL_REPLY_OFF) as *mut DaemonReplyFrame),
                     payload: &mut *((base + KERN_DAEMON_PORTAL_PAYLOAD_OFF)
                         as *mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES]),
+                    shared_font_atlas_rw: if self.shared_font_va != 0 {
+                        Some(core::slice::from_raw_parts_mut(
+                            self.shared_font_va as *mut u8,
+                            FONT_SHARED_ATLAS_BYTES,
+                        ))
+                    } else {
+                        None
+                    },
                     #[cfg(feature = "daemon-blk-client")]
                     blkdrv_shm: if self.blkdrv_va != 0 {
                         Some((

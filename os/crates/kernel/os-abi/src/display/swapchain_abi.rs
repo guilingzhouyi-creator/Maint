@@ -2,11 +2,12 @@
 //! 96 KiB read-only shared A8 glyph page ABI (`os-abi`, `#![no_std]`, `#![forbid(unsafe_code)]`,
 //! `0` heap, `0 B` `.data`).
 
-use crate::codec::{crc32c_abi, read_u16_le, read_u32_le, write_bytes};
-use crate::constants::ABI_PAGE_BYTES;
+use crate::codec::{crc32c_abi, crc32c_update, read_u16_le, read_u32_le, write_bytes};
+use crate::constants::{ABI_PAGE_BYTES, KERN_ASSET_FONT_RO_PAGES};
 
 /// Unified 96 KiB (24 × 4 KiB pages) read-only shared A8 glyph atlas page budget (`FONTD` -> clients).
 pub const FONT_SHARED_ATLAS_BYTES: usize = 96 * 1024;
+const _: () = assert!(KERN_ASSET_FONT_RO_PAGES * ABI_PAGE_BYTES == FONT_SHARED_ATLAS_BYTES);
 /// Wire magic for [`SharedGlyphAtlasHeader`] (`"GFA1"`).
 pub const FONT_SHARED_ATLAS_MAGIC: u32 = u32::from_le_bytes(*b"GFA1");
 /// Printable ASCII range `0x20..=0x7E` (95 glyphs) packed inside the 96 KiB RO shared page.
@@ -347,4 +348,134 @@ impl SharedGlyphAtlasHeader {
             reserved: [0; 8],
         })
     }
+}
+
+/// Verified zero-copy read-only view over the 96 KiB `GFA1` shared A8 glyph atlas (`RO+NX`).
+#[derive(Clone, Copy)]
+pub struct SharedGlyphAtlasRef<'a> {
+    bytes: &'a [u8],
+    header: SharedGlyphAtlasHeader,
+    glyph_stride: usize,
+}
+
+impl<'a> SharedGlyphAtlasRef<'a> {
+    /// Validate header magic, CRC32C, and bounds fail-closed before exposing zero-copy glyph masks.
+    #[must_use]
+    pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() < FONT_SHARED_ATLAS_BYTES {
+            return None;
+        }
+        let header = SharedGlyphAtlasHeader::decode_and_verify(bytes)?;
+        let stride = usize::from(header.cell_w).checked_mul(usize::from(header.cell_h))?;
+        let end = (header.masks_offset as usize).checked_add(header.masks_bytes as usize)?;
+        if stride == 0 || end > bytes.len() {
+            return None;
+        }
+        Some(Self {
+            bytes,
+            header,
+            glyph_stride: stride,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> SharedGlyphAtlasHeader {
+        self.header
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn epoch(&self) -> u32 {
+        self.header.epoch
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_ready_for(&self, cell_w: usize, cell_h: usize) -> bool {
+        self.header.cell_w as usize == cell_w && self.header.cell_h as usize == cell_h
+    }
+
+    /// O(1) zero-copy lookup of a pre-baked `cell_w x cell_h` A8 glyph mask for printable ASCII `cp`.
+    #[inline]
+    #[must_use]
+    pub fn glyph_mask(&self, cp: u16) -> Option<&'a [u8]> {
+        if !(0x20..=0x7E).contains(&cp) {
+            return None;
+        }
+        let idx = usize::from(cp - 0x20);
+        let start = (self.header.masks_offset as usize).checked_add(idx * self.glyph_stride)?;
+        let end = start.checked_add(self.glyph_stride)?;
+        self.bytes.get(start..end)
+    }
+
+    /// Full payload CRC32C verification against `header.masks_crc32c`.
+    #[must_use]
+    pub fn verify_masks_crc32c(&self) -> bool {
+        let start = self.header.masks_offset as usize;
+        let end = start.saturating_add(self.header.masks_bytes as usize);
+        self.bytes
+            .get(start..end)
+            .is_some_and(|s| crc32c_abi(s) == self.header.masks_crc32c)
+    }
+}
+
+/// Publish all 95 printable ASCII (`0x20..=0x7E`) A8 glyph masks into a 96 KiB shared atlas window.
+///
+/// Clears magic `[0..4]` before writing payload, populates `[64..824)` descriptors and packed masks,
+/// writes sealed header bytes `[4..64]`, and stamps magic `"GFA1"` last for atomic publication.
+pub fn write_shared_glyph_atlas<'b>(
+    dst: &mut [u8],
+    cell_w: u8,
+    cell_h: u8,
+    epoch: u32,
+    mut get_mask: impl FnMut(u16) -> Option<&'b [u8]>,
+) -> Option<SharedGlyphAtlasHeader> {
+    let stride = usize::from(cell_w).checked_mul(usize::from(cell_h))?;
+    let masks_bytes = stride.checked_mul(FONT_SHARED_GLYPH_COUNT)?;
+    if cell_w == 0
+        || cell_h == 0
+        || stride == 0
+        || masks_bytes > FONT_SHARED_MAX_MASK_BYTES
+        || dst.len() < FONT_SHARED_ATLAS_BYTES
+    {
+        return None;
+    }
+    // Invalidate header magic before mutating payload so concurrent readers fail closed cleanly.
+    let _ = write_bytes(dst, 0, &[0u8; 4]);
+    let mut crc = 0u32;
+    let mut idx = 0usize;
+    while idx < FONT_SHARED_GLYPH_COUNT {
+        let cp = 0x20u16 + (idx as u16);
+        let mask = get_mask(cp)?;
+        if mask.len() < stride {
+            return None;
+        }
+        let m = &mask[..stride];
+        let mask_off = FONT_SHARED_MASKS_OFF + idx * stride;
+        let _ = write_bytes(dst, mask_off, m);
+        crc = crc32c_update(crc, m);
+        let mut aa_px = 0u8;
+        let mut solid_px = 0u8;
+        for &a in m {
+            if a == 255 {
+                solid_px = solid_px.saturating_add(1);
+            } else if a != 0 {
+                aa_px = aa_px.saturating_add(1);
+            }
+        }
+        let desc_off = FONT_SHARED_HEADER_BYTES + idx * FONT_SHARED_DESC_BYTES;
+        let _ = write_bytes(dst, desc_off, &(mask_off as u32).to_le_bytes());
+        let _ = write_bytes(dst, desc_off + 4, &(stride as u16).to_le_bytes());
+        dst[desc_off + 6] = aa_px;
+        dst[desc_off + 7] = solid_px;
+        idx += 1;
+    }
+    let hdr = SharedGlyphAtlasHeader::seal_for(cell_w, cell_h, epoch, masks_bytes as u32, crc);
+    let raw = hdr.to_le_bytes();
+    let _ = write_bytes(dst, 4, &raw[4..FONT_SHARED_HEADER_BYTES]);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    let _ = write_bytes(dst, 0, &raw[0..4]);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    Some(hdr)
 }

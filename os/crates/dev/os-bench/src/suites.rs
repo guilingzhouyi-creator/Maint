@@ -736,10 +736,16 @@ fn inspect_elf64_sections(bytes: &[u8]) -> ElfSectionInfo {
                 if let Some(rest) = strtab.get(name_off..) {
                     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
                     match &rest[..end] {
-                        b".text" => text_bytes = Some(sh_size),
-                        b".rodata" => rodata_bytes = Some(sh_size),
-                        b".data" => data_bytes = Some(sh_size),
-                        b".bss" => bss_bytes = Some(sh_size),
+                        b".text" => {
+                            text_bytes = Some(text_bytes.unwrap_or(0).saturating_add(sh_size))
+                        }
+                        b".rodata" => {
+                            rodata_bytes = Some(rodata_bytes.unwrap_or(0).saturating_add(sh_size))
+                        }
+                        b".data" => {
+                            data_bytes = Some(data_bytes.unwrap_or(0).saturating_add(sh_size))
+                        }
+                        b".bss" => bss_bytes = Some(bss_bytes.unwrap_or(0).saturating_add(sh_size)),
                         _ => {}
                     }
                 }

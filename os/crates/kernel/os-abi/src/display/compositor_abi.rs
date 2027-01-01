@@ -120,7 +120,9 @@ pub const CONSOLE_PORTAL_FLAG_WINDOWED: u32 = 1 << 4;
 pub const CONSOLE_PORTAL_FLAG_DESKTOP_SHELL: u32 = 1 << 5;
 /// Boot entered Developer Mode (read-only Domain A hardware flag; `0` locks Production Mode).
 pub const CONSOLE_PORTAL_FLAG_DEV_MODE: u32 = 1 << 6;
-pub const CONSOLE_PORTAL_FLAG_ALL: u32 = 0x007F;
+/// Ring 0 allocated & mapped the unified 96 KiB `GFA1` shared font atlas at `KERN_ASSET_FONT_RO_VA`.
+pub const CONSOLE_PORTAL_FLAG_FONT_ATLAS_RO: u32 = 1 << 7;
+pub const CONSOLE_PORTAL_FLAG_ALL: u32 = 0x00FF;
 
 /// Flags for `SurfaceLayerDesc::flags`.
 pub const SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE: u16 = 1 << 0;

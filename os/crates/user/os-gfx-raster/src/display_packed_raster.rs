@@ -9,7 +9,7 @@ use os_abi::constants::{UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888};
 use os_abi::display_abi::{PackedCell, PackedGridBandParams};
 use os_abi::display_geom::{DirtyRect, encode_pixel};
 
-use crate::aa_font::{LinearAaRamp17, PrebakedAsciiA8Atlas, raster_glyph_a8_slice_band};
+use crate::aa_font::{LinearAaRamp17, PrebakedAsciiA8Atlas};
 use crate::blend_argb32_scalar;
 #[cfg(not(target_os = "none"))]
 use crate::display_raster::write_glyph_row_8px;
@@ -212,11 +212,34 @@ pub fn rasterize_packed_grid_band_with_cache(
 
 /// Band-aware packed-cell rasterizer with optional pre-baked [`PrebakedAsciiA8Atlas`] (`0` divisions
 /// per pixel + hoisted [`LinearAaRamp17`] per color run on `>= 1.25x` smooth A8 fonts).
-#[cfg_attr(target_os = "none", inline(never))]
+#[inline]
 pub fn rasterize_packed_grid_band_with_atlas(
     params: &PackedGridBandParams<'_>,
     pal_cache: &BandPaletteCache,
     atlas: Option<&PrebakedAsciiA8Atlas>,
+    pixels: &mut [u32],
+    out_rects: &mut [DirtyRect],
+) -> (usize, u64) {
+    rasterize_packed_grid_band_with_atlas_ref_ops(
+        params,
+        pal_cache,
+        atlas.map(crate::aa_font::GlyphAtlasRef::Local),
+        crate::swar_pixel::RowSimdOps::SCALAR,
+        false,
+        pixels,
+        out_rects,
+    )
+}
+
+/// Band-aware packed-cell rasterizer accepting either a local or `FONTD` RO shared [`GlyphAtlasRef`]
+/// plus CPL3-dispatched [`RowSimdOps`] (AVX2 scanline fill & transparent A8 mask blending).
+#[cfg_attr(target_os = "none", inline(never))]
+pub fn rasterize_packed_grid_band_with_atlas_ref_ops(
+    params: &PackedGridBandParams<'_>,
+    pal_cache: &BandPaletteCache,
+    atlas: Option<crate::aa_font::GlyphAtlasRef<'_>>,
+    simd_ops: crate::swar_pixel::RowSimdOps,
+    use_simd_a8: bool,
     pixels: &mut [u32],
     out_rects: &mut [DirtyRect],
 ) -> (usize, u64) {
@@ -309,7 +332,7 @@ pub fn rasterize_packed_grid_band_with_atlas(
                 };
                 let off = (y - band_y0) * stride;
                 if let Some(dst) = pixels.get_mut(off..off + fb_w) {
-                    dst.fill(row_px);
+                    (simd_ops.fill_u32)(dst, row_px);
                 }
             }
             px_count = px_count.saturating_add(((clip_y1 - clip_y0) * fb_w) as u64);
@@ -388,8 +411,19 @@ pub fn rasterize_packed_grid_band_with_atlas(
             let drawn = if cp == 0x20 && !overlay_status_glyph {
                 fill_blank_cell_scaled(pixels, stride, px, ry, ys, ye, gw, eff_bg)
             } else if let Some(mask) = atlas_ready.and_then(|a| a.glyph_mask(cp)) {
-                raster_glyph_a8_slice_band(
-                    pixels, stride, px, ry, ys, ye, gw, mask, eff_bg, fg, &aa_ramp,
+                crate::aa_font::raster_glyph_a8_slice_band_ops(
+                    pixels,
+                    stride,
+                    px,
+                    ry,
+                    ys,
+                    ye,
+                    gw,
+                    mask,
+                    eff_bg,
+                    fg,
+                    &aa_ramp,
+                    use_simd_a8.then_some(simd_ops),
                 )
             } else {
                 #[cfg(target_os = "none")]

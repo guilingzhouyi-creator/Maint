@@ -4,7 +4,7 @@
 use os_abi::client_mailbox::{ClientShellState, ClientViewportSnapshot, MAILBOX_WIN_FLAG_WINDOWED};
 use os_abi::compositor_abi::*;
 use os_abi::console_shm::*;
-use os_abi::constants::KERN_USER_CONSOLE_SHM_VA;
+use os_abi::constants::{KERN_ASSET_FONT_RO_VA, KERN_USER_CONSOLE_SHM_VA};
 use os_abi::display_abi::DirtyRect;
 use os_abi::display_geom::encode_pixel;
 use os_abi::stream_abi::StreamRenderHeartbeat;
@@ -244,6 +244,7 @@ impl<'a> Ring2LoopHost<'a> {
             appearance_word,
             appearance_meta,
             backdrop_pixels: None,
+            shared_font_atlas_ro: r.shared_font_atlas_ro,
             surface: r.surface,
             out_rects: &mut r.dirty_batch.rects,
         }
@@ -449,6 +450,9 @@ pub fn run_ring2_app_loop<A: Ring2AppCore + Ring2RenderSurface>(portal_va: u64, 
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     };
     let hdr = *portal.header();
+    if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_FONT_ATLAS_RO) != 0 {
+        let _ = portal.attach_shared_font_atlas_ro(KERN_ASSET_FONT_RO_VA);
+    }
     #[cfg(feature = "dev-mode")]
     let boot_flags = hdr.boot_mode_flags;
     if portal.with_regions(|r| app.init(hdr, &r)).is_err() {

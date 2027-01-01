@@ -348,7 +348,7 @@ pub fn push_capped_dirty_rect_4(rects: &mut [DirtyRect; 4], count: &mut u8, mut 
 
 /// General capped dirty-rectangle coalescer for variable-capacity Ring 1/2 damage lists.
 pub fn push_capped_dirty_rect(rects: &mut [DirtyRect], count: &mut u8, mut rect: DirtyRect) {
-    let cap = rects.len();
+    let cap = rects.len().min(usize::from(u8::MAX));
     if rect.is_empty() || cap == 0 {
         return;
     }

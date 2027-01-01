@@ -232,6 +232,7 @@ impl Ring2AppCore for ConsoleApp {
         }
         if (events & MAILBOX_EVENT_MEM_TRIM) != 0 {
             self.console.cold_history.clear();
+            self.console.clamp_scroll_offset();
         }
         if (events & (MAILBOX_EVENT_EXPOSE_DAMAGE | MAILBOX_EVENT_APPEARANCE_SYNC)) != 0 {
             self.console.grid.mark_all_dirty();

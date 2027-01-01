@@ -369,7 +369,9 @@ pub struct SerialCsiDecoder {
     p1: u8,
     has_semi: u8,
     esc_idle_polls: u8,
-    _pad: [u8; 3],
+    csi_len: u8,
+    csi_unknown: u8,
+    _pad: u8,
 }
 
 const _: () = assert!(core::mem::size_of::<SerialCsiDecoder>() == 8);
@@ -381,7 +383,9 @@ impl SerialCsiDecoder {
         p1: 0,
         has_semi: 0,
         esc_idle_polls: 0,
-        _pad: [0; 3],
+        csi_len: 0,
+        csi_unknown: 0,
+        _pad: 0,
     };
 
     #[inline]
@@ -391,15 +395,18 @@ impl SerialCsiDecoder {
         self.p1 = 0;
         self.has_semi = 0;
         self.esc_idle_polls = 0;
+        self.csi_len = 0;
+        self.csi_unknown = 0;
     }
 
     #[inline]
     #[must_use]
     pub const fn has_pending_esc(&self) -> bool {
-        self.state == 1
+        self.state != 0
     }
 
-    /// Flush a lone `ESC` byte as `KEY_ESC` once no follow-up `[` arrives within 2 idle polls.
+    /// Flush a lone `ESC` byte as `KEY_ESC` once no follow-up `[` arrives within 2 idle polls,
+    /// and abort any truncated `ESC [` sequence cleanly after 4 idle polls so input never wedges.
     #[inline]
     pub fn poll_timeout_esc(&mut self) -> Option<(u16, u8, u8)> {
         if self.state == 1 {
@@ -407,6 +414,11 @@ impl SerialCsiDecoder {
             if self.esc_idle_polls >= 2 {
                 self.reset();
                 return Some((KEY_ESC, 0, 0));
+            }
+        } else if self.state == 2 {
+            self.esc_idle_polls = self.esc_idle_polls.saturating_add(1);
+            if self.esc_idle_polls >= 4 {
+                self.reset();
             }
         }
         None
@@ -434,6 +446,9 @@ impl SerialCsiDecoder {
                     self.p0 = 0;
                     self.p1 = 0;
                     self.has_semi = 0;
+                    self.esc_idle_polls = 0;
+                    self.csi_len = 0;
+                    self.csi_unknown = 0;
                     None
                 } else if byte == 0x1B {
                     self.esc_idle_polls = 0;
@@ -444,21 +459,37 @@ impl SerialCsiDecoder {
                 }
             }
             _ => {
-                if byte.is_ascii_digit() {
-                    let d = byte - b'0';
-                    if self.has_semi == 0 {
-                        self.p0 = self.p0.saturating_mul(10).saturating_add(d);
+                self.esc_idle_polls = 0;
+                if byte == 0x1B {
+                    self.reset();
+                    self.state = 1;
+                    return None;
+                }
+                if (0x20..=0x3F).contains(&byte) {
+                    if self.csi_len >= 16 {
+                        self.reset();
+                        return None;
+                    }
+                    self.csi_len = self.csi_len.saturating_add(1);
+                    if byte.is_ascii_digit() && self.csi_unknown == 0 {
+                        let d = byte - b'0';
+                        if self.has_semi == 0 {
+                            self.p0 = self.p0.saturating_mul(10).saturating_add(d);
+                        } else {
+                            self.p1 = self.p1.saturating_mul(10).saturating_add(d);
+                        }
+                    } else if byte == b';' && self.has_semi == 0 && self.csi_unknown == 0 {
+                        self.has_semi = 1;
                     } else {
-                        self.p1 = self.p1.saturating_mul(10).saturating_add(d);
+                        self.csi_unknown = 1;
                     }
                     return None;
                 }
-                if byte == b';' && self.has_semi == 0 {
-                    self.has_semi = 1;
+                let (p0, p1, unknown) = (self.p0, self.p1, self.csi_unknown);
+                self.reset();
+                if unknown != 0 || !(0x40..=0x7E).contains(&byte) {
                     return None;
                 }
-                let (p0, p1) = (self.p0, self.p1);
-                self.reset();
                 let mods = if p1 >= 2 {
                     let m = p1 - 1;
                     let mut out = 0u8;

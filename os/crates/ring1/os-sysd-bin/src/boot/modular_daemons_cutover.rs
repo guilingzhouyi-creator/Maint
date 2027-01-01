@@ -7,7 +7,8 @@ use os_abi::daemon_portal::{
     DAEMON_SERVICE_DEVMGRD, DAEMON_SERVICE_FONTD, DEVMGR_ENTRY_WIRE_BYTES, DEVMGRD_OP_BIND_DEVICE,
     DEVMGRD_OP_QUARANTINE_DEVICE, DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_QUERY_REGISTRY_TABLE,
     DEVMGRD_OP_RECORD_DRV_HEALTH, DEVMGRD_OP_SYNC_INVENTORY, FONTD_OP_BAKE_GLYPH_A8,
-    FONTD_OP_BAKE_ICON_A8, FONTD_OP_QUERY_DIGEST, decode_devmgr_entry_16,
+    FONTD_OP_BAKE_ICON_A8, FONTD_OP_EXPORT_SHARED_ATLAS, FONTD_OP_QUERY_DIGEST,
+    decode_devmgr_entry_16,
 };
 use os_abi::device_abi::DeviceLifecycleState;
 use os_svc_procmgr::{CutoverServiceKind, REVOKE_MASK_DEVMGRD, REVOKE_MASK_FONTD};
@@ -239,6 +240,13 @@ impl SysdRuntimeState {
                     )
                     .ok()
                     .filter(|r| r[0] == 20 * 20 && r[1] == 20)?;
+                // Publish 12x24 smooth A8 ASCII atlas into the 96 KiB RO+NX shared window (`GFA1`).
+                let _ = self.rpc_daemon_simple(
+                    DAEMON_SERVICE_FONTD,
+                    FONTD_OP_EXPORT_SHARED_ATLAS,
+                    new_gen,
+                    &[12, 24],
+                );
                 let q = self
                     .rpc_daemon_simple(DAEMON_SERVICE_FONTD, FONTD_OP_QUERY_DIGEST, new_gen, &[])
                     .ok()

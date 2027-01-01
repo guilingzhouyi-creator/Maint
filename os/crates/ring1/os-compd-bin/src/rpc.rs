@@ -200,6 +200,10 @@ pub(crate) fn dispatch_portal_call(
             let active = call.args[0] != 0;
             let rect = unpack_rect(call.args[1]);
             let ep = svc.set_trusted_modal_exclusive(active, rect);
+            if active && !rect.is_empty() {
+                let _ = svc.damage_planner.omit_repair(rect);
+                svc.pending_damage.push_coalesced(rect);
+            }
             rep.results = [u64::from(ep), u64::from(active), 0, 0];
         }),
 
@@ -276,13 +280,16 @@ pub(crate) fn dispatch_portal_call(
                     FramePaceDecision::PresentNow { frame_seq, .. } => {
                         let saved_planner = svc.damage_planner;
                         let pending_slice = svc.pending_damage.as_slice();
-                        let (_planned, zero_write) = svc.damage_planner.plan_for_slot(
+                        let mut occ = [DirtyRect::ZERO; 4];
+                        let occ_n = svc.collect_opaque_occluders(&mut occ);
+                        let (planned, zero_write) = svc.damage_planner.plan_for_slot(
                             usize::from(svc.active_swap_slot),
                             pending_slice,
-                            &[],
+                            &occ[..occ_n],
                         );
                         if zero_write && !force_due {
                             svc.frame_pacer.clear_clean_skip();
+                            svc.last_planned_damage = os_svc_compositor::DamageRectList::EMPTY;
                             rep.results = [
                                 0,
                                 u64::from(svc.display_epoch),
@@ -311,6 +318,19 @@ pub(crate) fn dispatch_portal_call(
                             FRAME_STAGE_RELEASED,
                         );
                         svc.frame_pacer.record_commit_stages(all_stages);
+                        svc.last_planned_damage = planned;
+                        let mut ppos = 0usize;
+                        for &r in planned.as_slice() {
+                            if ppos + 8 <= payload.len() {
+                                let _ = os_abi::codec::write_bytes(
+                                    payload,
+                                    ppos,
+                                    &pack_dirty_rect_u64(r).to_le_bytes(),
+                                );
+                                ppos += 8;
+                            }
+                        }
+                        rep.payload_len = ppos as u32;
                         svc.pending_damage = os_svc_compositor::DamageRectList::EMPTY;
                         svc.active_swap_slot ^= 1;
                         rep.results = [

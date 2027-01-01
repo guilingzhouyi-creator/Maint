@@ -500,11 +500,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// Advance the live grid by one line, archiving evicted top rows through hot RLE -> cold LZ77.
     /// While anchored in scrollback history (`scroll_offset > 0`), preserves the user's current
-    /// reading position (`scroll_offset += 1` clamped to capacity) and increments `unread_live_lines`.
+    /// reading position (`scroll_offset += 1` whenever a live line enters scrollback) and ALWAYS
+    /// clamps `scroll_offset <= scrollback_len()` even if `ColdHistoryArchive` evicted an old block.
     #[cfg_attr(target_os = "none", inline(never))]
     pub(crate) fn newline_scrolled(&mut self) -> usize {
         self.abs_line_counter = self.abs_line_counter.saturating_add(1);
-        let prev_sb = self.scrollback_len();
+        let prev_tail = self.scrollback.tail;
         let Self {
             grid,
             scrollback,
@@ -514,13 +515,31 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let row = newline_scrolled_parts(grid, scrollback, cold_history);
         let new_sb = self.scrollback_len();
         if self.scroll_offset > 0 {
-            if new_sb > prev_sb {
-                self.scroll_offset = self.scroll_offset.saturating_add(1).min(new_sb);
+            if self.scrollback.tail != prev_tail {
+                self.scroll_offset = self.scroll_offset.saturating_add(1);
             }
+            self.scroll_offset = self.scroll_offset.min(new_sb);
             self.unread_live_lines = self.unread_live_lines.saturating_add(1);
+            if self.scroll_offset == 0 {
+                self.unread_live_lines = 0;
+            }
             self.paint_pinned_status_bar();
         }
         row
+    }
+
+    /// Re-clamp `scroll_offset` after external history trimming (`MAILBOX_EVENT_MEM_TRIM`).
+    pub fn clamp_scroll_offset(&mut self) {
+        let max_off = self.scrollback_len();
+        if self.scroll_offset > max_off {
+            self.scroll_offset = max_off;
+            if self.scroll_offset == 0 {
+                self.unread_live_lines = 0;
+            }
+            self.grid.invalidate_committed_hashes_scroll_region();
+            self.grid.mark_all_dirty();
+            self.paint_pinned_status_bar();
+        }
     }
 
     /// Scroll history viewport by `delta` lines with explicit tick for transient auto-hide.

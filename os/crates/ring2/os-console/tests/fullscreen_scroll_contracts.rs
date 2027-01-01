@@ -207,4 +207,36 @@ fn serial_csi_decodes_pgup_pgdn_and_shift_arrows() {
         feed_seq(&mut dec, b"\x1b[1;5F"),
         Some((KEY_END, KEY_MOD_CTRL, 0))
     );
+    // Truncated `ESC [` must time out cleanly without wedging subsequent input.
+    assert_eq!(dec.feed_byte(0x1B), None);
+    assert_eq!(dec.feed_byte(b'['), None);
+    for _ in 0..4 {
+        assert_eq!(dec.poll_timeout_esc(), None);
+    }
+    assert!(!dec.has_pending_esc());
+    // Unknown private CSI (`ESC [ ? 2 5 h`) must be consumed without leaking literal bytes.
+    for &b in b"\x1b[?25h" {
+        assert_eq!(dec.feed_byte(b), None);
+    }
+    // Embedded `ESC` restarts CSI cleanly so following `ESC [ 5 ~` still yields PgUp.
+    assert_eq!(dec.feed_byte(0x1B), None);
+    assert_eq!(dec.feed_byte(b'['), None);
+    assert_eq!(dec.feed_byte(0x1B), None);
+    assert_eq!(dec.feed_byte(b'['), None);
+    assert_eq!(dec.feed_byte(b'5'), None);
+    assert_eq!(dec.feed_byte(b'~'), Some((KEY_PGUP, 0, 0)));
+
+    // SIMD packed cell row diff parity check (`diff_packed_cell_rows_simd`).
+    let a = [os_abi::display_abi::PackedCell::SPACE_DEFAULT; 32];
+    let mut b = a;
+    assert_eq!(
+        os_console::render::l0_renderer::diff_packed_cell_rows_simd(&a, &b),
+        None
+    );
+    b[5] = os_abi::display_abi::PackedCell::new(u16::from(b'X'), 1, 0, 0);
+    b[29] = os_abi::display_abi::PackedCell::new(u16::from(b'Y'), 1, 0, 0);
+    assert_eq!(
+        os_console::render::l0_renderer::diff_packed_cell_rows_simd(&a, &b),
+        Some((5, 29))
+    );
 }

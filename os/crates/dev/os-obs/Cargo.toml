@@ -10,6 +10,7 @@ description = "Million-scale zero-external-dep Pure-Rust GateOS GOS1 observabili
 
 [dependencies]
 os-abi = { workspace = true }
+os-arch-x86_64 = { workspace = true }
 
 [lints]
 workspace = true

@@ -60,6 +60,7 @@ unsafe fn dispatch_wheel_only_event(
 ) -> u64 {
     if ptr_ev.event_kind != PointerEventKind::Wheel as u8
         || (ptr_ev.wheel_v == 0 && ptr_ev.wheel_h == 0)
+        || (ptr_ev.focus_generation != 0 && ptr_ev.focus_generation < st.focus_generation)
     {
         record_quiesced_ptr_drop(st.facts.portal_hhdm_va);
         return 0;
@@ -139,12 +140,19 @@ pub(crate) unsafe fn drain_inputdrv_shm(
         let k_head = (*((shm + INPUTPORTAL_OFF_KEY_PROD_HEAD as u64) as *const AtomicU32))
             .load(Ordering::Acquire);
         let k_cons = &*((shm + INPUTPORTAL_OFF_KEY_CONS_TAIL as u64) as *const AtomicU32);
+        let p_head = (*((shm + INPUTPORTAL_OFF_PTR_PROD_HEAD as u64) as *const AtomicU32))
+            .load(Ordering::Acquire);
+        let p_cons = &*((shm + INPUTPORTAL_OFF_PTR_CONS_TAIL as u64) as *const AtomicU32);
         let mut k_tail = if key_base_va == 0 {
             k_cons.store(k_head, Ordering::Release);
+            p_cons.store(p_head, Ordering::Release);
             return (0, 0, 0);
         } else {
             k_cons.load(Ordering::Relaxed)
         };
+        if k_head.wrapping_sub(k_tail) > INPUTDRV_KEY_RING_SLOTS as u32 {
+            k_tail = k_head;
+        }
         let gate_word = (u32::from(gui_ptr_on) * INPUT_GATE_BIT_GUI_POINTER_ACTIVE)
             | (u32::from(scroll_on) * INPUT_GATE_BIT_VIEWPORT_SCROLL);
         core::ptr::write_volatile(
@@ -155,7 +163,9 @@ pub(crate) unsafe fn drain_inputdrv_shm(
             (shm + INPUTPORTAL_OFF_HW_TRANSPORT_MASK as u64) as *const u32,
         ) as u16;
         let (mut pushed, mut hk_hit) = (0u64, 0u32);
-        while k_tail != k_head {
+        let mut k_budget = INPUTDRV_KEY_RING_SLOTS;
+        while k_tail != k_head && k_budget > 0 {
+            k_budget -= 1;
             let off =
                 INPUTPORTAL_OFF_KEY_RING + ((k_tail as usize) & (INPUTDRV_KEY_RING_SLOTS - 1)) * 32;
             let ev = &*((shm + off as u64) as *const KeyEvent);
@@ -175,11 +185,13 @@ pub(crate) unsafe fn drain_inputdrv_shm(
         }
         k_cons.store(k_tail, Ordering::Release);
 
-        let p_head = (*((shm + INPUTPORTAL_OFF_PTR_PROD_HEAD as u64) as *const AtomicU32))
-            .load(Ordering::Acquire);
-        let p_cons = &*((shm + INPUTPORTAL_OFF_PTR_CONS_TAIL as u64) as *const AtomicU32);
         let mut p_tail = p_cons.load(Ordering::Relaxed);
-        while p_tail != p_head {
+        if p_head.wrapping_sub(p_tail) > INPUTDRV_PTR_RING_SLOTS as u32 {
+            p_tail = p_head;
+        }
+        let mut p_budget = INPUTDRV_PTR_RING_SLOTS;
+        while p_tail != p_head && p_budget > 0 {
+            p_budget -= 1;
             let off =
                 INPUTPORTAL_OFF_PTR_RING + ((p_tail as usize) & (INPUTDRV_PTR_RING_SLOTS - 1)) * 32;
             let ev = &*((shm + off as u64) as *const PointerEvent);

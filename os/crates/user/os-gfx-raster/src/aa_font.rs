@@ -301,6 +301,99 @@ impl PrebakedAsciiA8Atlas {
     }
 }
 
+/// Unified zero-copy A8 glyph atlas reference backed either by a process-local `.bss` atlas or
+/// by `FONTD`'s 96 KiB hardware-`RO+NX` shared physical page (`KERN_ASSET_FONT_RO_VA`).
+#[derive(Clone, Copy)]
+pub enum GlyphAtlasRef<'a> {
+    Local(&'a PrebakedAsciiA8Atlas),
+    SharedRo(os_abi::swapchain_abi::SharedGlyphAtlasRef<'a>),
+}
+
+impl<'a> GlyphAtlasRef<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn is_ready_for(&self, cell_w: usize, cell_h: usize) -> bool {
+        match *self {
+            Self::Local(a) => a.is_ready_for(cell_w, cell_h),
+            Self::SharedRo(s) => s.is_ready_for(cell_w, cell_h),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn glyph_mask(&self, cp: u16) -> Option<&'a [u8]> {
+        match *self {
+            Self::Local(a) => a.glyph_mask(cp),
+            Self::SharedRo(s) => s.glyph_mask(cp),
+        }
+    }
+}
+
+/// Zero-division band blit of a pre-baked `cell_w x cell_h` A8 glyph mask with optional SIMD row ops.
+#[cfg_attr(target_os = "none", inline(never))]
+// ALLOW_REASON: bare-metal pre-baked A8 glyph blit accepts flat scalar coordinates without heap structs.
+#[allow(clippy::too_many_arguments)]
+pub fn raster_glyph_a8_slice_band_ops(
+    pixels: &mut [u32],
+    stride: usize,
+    px: usize,
+    rel_y: usize,
+    y_start: usize,
+    y_end: usize,
+    cell_w: usize,
+    mask: &[u8],
+    bg: u32,
+    fg: u32,
+    ramp: &LinearAaRamp17,
+    simd_ops: Option<crate::swar_pixel::RowSimdOps>,
+) -> u64 {
+    let transparent = bg == BG_TRANSPARENT;
+    let fg_lin = if transparent && simd_ops.is_none() {
+        rgb_to_swar_lin12(fg)
+    } else {
+        0
+    };
+    let mut drawn = 0u64;
+    let mut r = y_start;
+    while r < y_end {
+        let m_off = r * cell_w;
+        let off = (rel_y + (r - y_start)) * stride + px;
+        if let (Some(dst), Some(m_row)) = (
+            pixels.get_mut(off..off + cell_w),
+            mask.get(m_off..m_off + cell_w),
+        ) {
+            if transparent {
+                if let Some(ops) = simd_ops {
+                    (ops.blend_a8_mask)(dst, m_row, fg);
+                } else {
+                    let mut dx = 0usize;
+                    while dx < cell_w {
+                        let a = m_row[dx];
+                        if a == 255 {
+                            dst[dx] = fg;
+                        } else if a != 0 {
+                            let dl = rgb_to_swar_lin12(dst[dx]);
+                            dst[dx] =
+                                swar_lin12_to_rgb_biased(blend_swar_lin12_q8(dl, fg_lin, a), 8);
+                        }
+                        dx += 1;
+                    }
+                }
+            } else {
+                let mut dx = 0usize;
+                while dx < cell_w {
+                    let a = m_row[dx];
+                    dst[dx] = ramp.0[(usize::from(a) + 8) >> 4];
+                    dx += 1;
+                }
+            }
+            drawn += cell_w as u64;
+        }
+        r += 1;
+    }
+    drawn
+}
+
 /// Zero-division band blit of a pre-baked `cell_w x cell_h` A8 glyph mask using a hoisted
 /// [`LinearAaRamp17`] (opaque background: 1 table load/pixel; transparent: straight-alpha SWAR).
 #[cfg_attr(target_os = "none", inline(never))]

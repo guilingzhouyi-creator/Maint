@@ -109,7 +109,10 @@ pub unsafe fn prepare_multi_cpl3(
         }
         register_boot_drivers(st);
         waitset::reset_all();
-        crate::proc::proc_lifecycle::init_ring1_trusted_overlay(sysd_desc.page_table_root_phys);
+        crate::proc::proc_lifecycle::init_ring1_trusted_overlay(
+            sysd_desc.page_table_root_phys,
+            console_desc.page_table_root_phys,
+        );
         // Register lazy-backed 256 KiB RW+NX user scratch VMA above CONSOLE stack.
         let _vma_ok = demand_paging::register_user_scratch_vma(
             SLOT_CONSOLE,

@@ -14,7 +14,7 @@
 
 use os_abi::codec::{crc32c_update, write_bytes};
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
-use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
+use os_abi::constants::{KERN_ASSET_FONT_RO_VA, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_FONTD,
     DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
@@ -23,7 +23,7 @@ use os_abi::daemon_portal::{
 };
 use os_abi::display::swapchain_abi::{
     FONT_SHARED_ATLAS_BYTES, FONT_SHARED_GLYPH_COUNT, FONT_SHARED_HEADER_BYTES,
-    FONT_SHARED_MAX_MASK_BYTES, SharedGlyphAtlasHeader,
+    FONT_SHARED_MAX_MASK_BYTES, SharedGlyphAtlasHeader, write_shared_glyph_atlas,
 };
 use os_abi::error::KernelErrorCode;
 use os_gfx_raster::{
@@ -238,6 +238,15 @@ impl FontDaemonService {
         call: &DaemonCallFrame,
         payload: &mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
     ) -> DaemonReplyFrame {
+        self.handle_portal_call_with_shared(call, payload, None)
+    }
+
+    pub fn handle_portal_call_with_shared(
+        &mut self,
+        call: &DaemonCallFrame,
+        payload: &mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+        mut shared_atlas_rw: Option<&mut [u8]>,
+    ) -> DaemonReplyFrame {
         let mut rep = DaemonReplyFrame::empty();
         rep.service_kind = DAEMON_SERVICE_FONTD;
         rep.resp_seq = call.req_seq;
@@ -370,11 +379,27 @@ impl FontDaemonService {
                     {
                         return Err(KernelErrorCode::InvalidField);
                     }
+                    let next_epoch = self.shared_atlas_epoch.wrapping_add(1).max(1);
                     let exported = FONTD_ASCII_ATLAS
                         .with_exclusive(|atlas| {
                             let hit = atlas.is_ready_for(cw, ch);
                             if !atlas.ensure_baked(cw, ch) {
                                 return None;
+                            }
+                            let pub_epoch = if !hit || self.shared_atlas_epoch == 0 {
+                                next_epoch
+                            } else {
+                                self.shared_atlas_epoch
+                            };
+                            if let Some(dst) = shared_atlas_rw.as_deref_mut() {
+                                let hdr = write_shared_glyph_atlas(
+                                    dst,
+                                    cw as u8,
+                                    ch as u8,
+                                    pub_epoch,
+                                    |cp| atlas.glyph_mask(cp),
+                                )?;
+                                return Some((hdr.masks_crc32c, hit, pub_epoch));
                             }
                             let mut crc = 0u32;
                             let mut cp = 0x20u16;
@@ -383,10 +408,10 @@ impl FontDaemonService {
                                 crc = crc32c_update(crc, mask);
                                 cp += 1;
                             }
-                            Some((crc, hit))
+                            Some((crc, hit, pub_epoch))
                         })
                         .flatten();
-                    let Some((masks_crc, hit)) = exported else {
+                    let Some((masks_crc, hit, pub_epoch)) = exported else {
                         return Err(KernelErrorCode::InvalidField);
                     };
                     if hit {
@@ -395,9 +420,7 @@ impl FontDaemonService {
                         self.glyph_bakes =
                             self.glyph_bakes.saturating_add(ASCII_ATLAS_COUNT as u32);
                     }
-                    if !hit || self.shared_atlas_epoch == 0 {
-                        self.shared_atlas_epoch = self.shared_atlas_epoch.wrapping_add(1).max(1);
-                    }
+                    self.shared_atlas_epoch = pub_epoch;
                     let hdr = SharedGlyphAtlasHeader::seal_for(
                         cw as u8,
                         ch as u8,
@@ -454,13 +477,15 @@ pub fn run_fontd(portal_va: u64) -> ! {
     let Ok(mut portal) = DaemonPortalServerView::from_user_va(portal_va) else {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     };
+    let _ = portal.attach_shared_font_atlas_rw_if_mapped(KERN_ASSET_FONT_RO_VA);
     let _ = FONTD_STATE.with_exclusive(|svc| {
         let _ = PORTAL_STAGE.with_exclusive(|stage| {
             loop {
                 let call = portal.read_call();
-                let rep = svc.handle_portal_call(&call, stage);
-                let rep_len = (rep.payload_len as usize).min(stage.len());
                 portal.with_regions(|r| {
+                    let rep =
+                        svc.handle_portal_call_with_shared(&call, stage, r.shared_font_atlas_rw);
+                    let rep_len = (rep.payload_len as usize).min(stage.len());
                     if rep_len > 0 {
                         let _ = write_bytes(r.payload, 0, &stage[..rep_len]);
                     }
