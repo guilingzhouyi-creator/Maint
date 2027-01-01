@@ -277,9 +277,7 @@ pub mod cpl3_table {
     use os_abi::operation_abi::ProcessRealm;
     use os_arch_x86_64::context::{XSaveArea832, restore_user_fpu_state, save_user_fpu_state};
     use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
-    use os_arch_x86_64::mm::pcid::{
-        INVPCID_TYPE_ALL_CTX_EXCL_GLOBAL, INVPCID_TYPE_SINGLE_CTX, PcidPool, invpcid_hw,
-    };
+    use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, PcidPool, invpcid_hw};
     use os_arch_x86_64::trap::{
         TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame, signal_cpl3_selftest_complete,
     };
@@ -357,27 +355,48 @@ pub mod cpl3_table {
             }
         }
 
-        /// Allocate a fresh monotonic 12-bit hardware PCID (`1..=4095`) for a newly installed or
-        /// recycled user address space, triggering a global non-global TLB flush on 12-bit wraparound.
+        /// Allocate a fresh monotonic 12-bit hardware PCID (`1..=4095`) disjoint from all live
+        /// slots (`SLOT_SYSD`, boot slots, and active dynamic slots), broadcasting a full SMP
+        /// non-global TLB shootdown across all online cores on 12-bit pool wraparound.
         #[cold]
         #[inline(never)]
         pub fn assign_fresh_pcid(&mut self, slot_idx: usize) -> u16 {
             if !self.pcid_enabled || slot_idx >= N {
                 return (slot_idx as u16) + 1;
             }
-            let (pcid, wrapped) = self
-                .pcid_pool
-                .allocate()
-                .unwrap_or(((slot_idx as u16) + 1, true));
-            if wrapped {
-                self.ctrl.flush_slot_mask = u64::MAX;
-                if self.invpcid_enabled {
-                    // SAFETY: CPL0 global non-global PCID epoch flush on 12-bit PCID pool wraparound.
-                    let _ = unsafe { invpcid_hw(INVPCID_TYPE_ALL_CTX_EXCL_GLOBAL, 0, 0) };
+            let mut chosen = (slot_idx as u16) + 1;
+            let mut wrapped_any = false;
+            let mut attempts = 0usize;
+            while attempts <= usize::from(os_arch_x86_64::mm::pcid::MAX_PCID) {
+                let (cand, wrapped) = self
+                    .pcid_pool
+                    .allocate()
+                    .unwrap_or(((slot_idx as u16) + 1, true));
+                wrapped_any |= wrapped;
+                let mut collision = false;
+                let mut j = 0usize;
+                while j < N {
+                    if j != slot_idx
+                        && self.ctrl.hot[j].root_table_phys != 0
+                        && self.ctrl.hot[j].asid == cand
+                    {
+                        collision = true;
+                        break;
+                    }
+                    j += 1;
                 }
+                if !collision {
+                    chosen = cand;
+                    break;
+                }
+                attempts += 1;
             }
-            self.ctrl.hot[slot_idx].asid = pcid;
-            pcid
+            if wrapped_any {
+                self.ctrl.flush_slot_mask = u64::MAX;
+                let _ = crate::boot::smp::shootdown_all_online_cpus(0);
+            }
+            self.ctrl.hot[slot_idx].asid = chosen;
+            chosen
         }
 
         #[cold]

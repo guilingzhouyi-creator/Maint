@@ -726,6 +726,15 @@ fn m22_view_logic_glide_layout_cache_three_projections_and_asset_fsm() {
     glide.add_impulse_rows(-6);
     assert_eq!(glide.step_frame(16, true), -6);
     assert!(!glide.is_active());
+    // Regression (P1-2): saturating target_q16 at i32::MIN must never overflow or flip sign.
+    glide.add_impulse_rows(i16::MIN);
+    glide.add_impulse_rows(i16::MIN);
+    let min_delta = glide.step_frame(16, true);
+    assert!(
+        min_delta < 0,
+        "i32::MIN snap must stay negative, got {min_delta}"
+    );
+    assert!(!glide.is_active());
 
     // 2. SeparatedLayoutCache: measure vs final isolation, 1/64 px deadzone, font-epoch invalidation.
     let mut lcache = SeparatedLayoutCache::<16>::ZERO;
@@ -905,6 +914,12 @@ fn m22_view_logic_glide_layout_cache_three_projections_and_asset_fsm() {
     assert_eq!(fsm.trim_cold_pages(), 0, "pinned s1 must survive trim");
     assert!(fsm.release(s1));
     assert_eq!(fsm.trim_cold_pages(), 4096);
+    // Regression (P2-5): fence == u64::MAX must still be evictable once completed_gpu_fence == u64::MAX.
+    let mut fsm_max = AssetPoolLifecycleFsm::<1>::ZERO;
+    let sm = fsm_max.acquire(77, 32, 32, 4096).unwrap();
+    assert!(fsm_max.prepare(sm) && fsm_max.publish(sm, u64::MAX));
+    fsm_max.observe_completed_fence(u64::MAX);
+    assert_eq!(fsm_max.acquire(78, 32, 32, 4096), Some(0));
 
     // 6. Non-blocking StagingUploadLease & ordered Bayer linear-light gradient row.
     let mut lease = StagingUploadLease::ZERO;

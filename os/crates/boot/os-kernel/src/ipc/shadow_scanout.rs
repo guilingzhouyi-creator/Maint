@@ -467,6 +467,65 @@ fn copy_shadow_repair_rect(s: &ShadowScanoutState, rect: DirtyRect) {
     }
 }
 
+/// Fallback age-2 repair when `compute_age2_repair_rects` overflows its 16-rect strip buffer:
+/// copies pixels in `prev_rects` that fall outside every `cur_rects` rectangle from frontbuffer
+/// (`hhdm_va_alt`) into backbuffer (`hhdm_va`) so whole-screen flip never exposes stale pixels.
+#[cold]
+#[inline(never)]
+fn copy_shadow_overflow_repair_fallback(
+    s: &ShadowScanoutState,
+    prev_rects: &[DirtyRect],
+    cur_rects: &[DirtyRect],
+) {
+    if s.hhdm_va == 0 || s.hhdm_va_alt == 0 {
+        return;
+    }
+    let total_px = s.len_bytes >> 2;
+    // SAFETY: `hhdm_va_alt` (front) and `hhdm_va` (back) are disjoint page-aligned WB-RAM buffers.
+    let (src, dst) = unsafe {
+        (
+            core::slice::from_raw_parts(s.hhdm_va_alt as *const u32, total_px),
+            core::slice::from_raw_parts_mut(s.hhdm_va as *mut u32, total_px),
+        )
+    };
+    let mut pi = 0usize;
+    while pi < prev_rects.len() {
+        let r = clip_to_screen(s, prev_rects[pi]);
+        let y_end = r.y.saturating_add(r.height);
+        let x_end = r.x.saturating_add(r.width);
+        let mut y = r.y;
+        while y < y_end {
+            let row_base = usize::from(y).saturating_mul(s.stride_px);
+            let mut x = r.x;
+            while x < x_end {
+                let mut covered = false;
+                let mut ci = 0usize;
+                while ci < cur_rects.len() {
+                    let c = cur_rects[ci];
+                    if x >= c.x
+                        && x < c.x.saturating_add(c.width)
+                        && y >= c.y
+                        && y < c.y.saturating_add(c.height)
+                    {
+                        covered = true;
+                        break;
+                    }
+                    ci += 1;
+                }
+                if !covered {
+                    let idx = row_base.saturating_add(usize::from(x));
+                    if let (Some(&px), Some(slot)) = (src.get(idx), dst.get_mut(idx)) {
+                        *slot = px;
+                    }
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        pi += 1;
+    }
+}
+
 /// Stage a clipped screen-space dirty rectangle into WB-RAM `ShadowScanout` (or direct GOP `fb`
 /// fallback when `ShadowScanout` is inactive), returning `(used_shadow, blit_result)`.
 #[inline(never)]
@@ -580,12 +639,20 @@ pub fn present_shadow_dirty_to_fb(
             &s.dirty_rects[..count],
             &mut repairs,
         );
-        let mut ri = 0usize;
-        while ri < rep_n {
-            copy_shadow_repair_rect(s, repairs[ri]);
-            push_capped_dirty_rect_4(&mut tx_rects, &mut tx_count, repairs[ri]);
-            tx_outer = tx_outer.union(repairs[ri]);
-            ri += 1;
+        if overflowed {
+            copy_shadow_overflow_repair_fallback(
+                s,
+                &s.prev_dirty_rects[..prev_n],
+                &s.dirty_rects[..count],
+            );
+        } else {
+            let mut ri = 0usize;
+            while ri < rep_n {
+                copy_shadow_repair_rect(s, repairs[ri]);
+                push_capped_dirty_rect_4(&mut tx_rects, &mut tx_count, repairs[ri]);
+                tx_outer = tx_outer.union(repairs[ri]);
+                ri += 1;
+            }
         }
         let want_whole = full_flip || overflowed || s.whole_flips_remaining > 0;
         if want_whole {
@@ -612,8 +679,9 @@ pub fn present_shadow_dirty_to_fb(
                 s.whole_flips_remaining -= 1;
             }
             core::mem::swap(&mut s.hhdm_va, &mut s.hhdm_va_alt);
-        } else {
-            // `GPUDRV` faulted/reset: disarm ping-pong so GOP fallback owns the current staging buffer.
+        } else if (crate::drivers::vtd_gpu::gpu_ready_flags() & 1) == 0 {
+            // `GPUDRV` actually reset/disconnected (not transient ring-full backpressure):
+            // disarm ping-pong so GOP fallback owns the current staging buffer without polarity inversion.
             s.gpu_pingpong_armed = false;
             s.prev_dirty_count = 0;
             s.whole_flips_remaining = 0;

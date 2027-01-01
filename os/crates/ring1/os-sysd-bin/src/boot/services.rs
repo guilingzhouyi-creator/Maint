@@ -553,6 +553,18 @@ pub mod mem_pressure {
     }
 
     impl SysdRuntimeState {
+        /// Recompute active memory pressure shedding tier (`0..=3`) from live Ring 0 telemetry
+        /// so `mem_pressure_tier` smoothly de-escalates once free pages recover above watermarks.
+        #[inline]
+        pub fn refresh_mem_pressure_tier(&mut self) {
+            if self.runtime_telem.pool_free_pages > 0 {
+                self.mem_pressure_tier = classify_pressure_tier(
+                    self.runtime_telem.pool_free_pages,
+                    self.runtime_telem.pressure_level,
+                );
+            }
+        }
+
         /// Closed-loop Ring 1 3-tier memory pressure response (`L1 < 64 MiB`, `L2 < 32 MiB`, `L3 < 16 MiB`):
         /// - Tier 1 (`lvl == 1`): bounded zero-page folding compaction (DMA/in-flight/rescue frames stay pinned).
         /// - Tier 2 (`lvl == 2`): compaction + advisory `MAILBOX_EVENT_MEM_TRIM` (trims Ring 2 cold history).

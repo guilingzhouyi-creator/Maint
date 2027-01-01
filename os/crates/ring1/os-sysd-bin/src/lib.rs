@@ -624,6 +624,8 @@ fn dispatch_hotkeys_and_pressure(
     if state.hot.pending_mem_pressure > 0 {
         let lvl = core::mem::take(&mut state.hot.pending_mem_pressure);
         state.handle_memory_pressure(portal, hdr, lvl, now_tick);
+    } else {
+        state.refresh_mem_pressure_tier();
     }
     handled_hotkey
 }

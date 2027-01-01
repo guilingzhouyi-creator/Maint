@@ -19,7 +19,11 @@ pub const fn encode_cr3_with_pcid(
     pcid: u16,
     no_flush: bool,
 ) -> Result<u64, KernelErrorCode> {
-    if pml4_phys == 0 || !pml4_phys.is_multiple_of(PAGE_BYTES) || pcid > MAX_PCID {
+    if pml4_phys == 0
+        || !pml4_phys.is_multiple_of(PAGE_BYTES)
+        || (pml4_phys & !os_abi::constants::ABI_PAGE_FRAME_MASK_52) != 0
+        || pcid > MAX_PCID
+    {
         return Err(KernelErrorCode::InvalidField);
     }
     let mut val = (pml4_phys & os_abi::constants::ABI_PAGE_FRAME_MASK_52) | (pcid as u64);
@@ -847,15 +851,14 @@ pub mod atomic_guard {
             #[cfg(target_os = "none")]
             let was_enabled = {
                 let rflags: u64;
-                // SAFETY: Reading RFLAGS and executing `cli` is valid at CPL0 on x86_64; the guard
-                // restores IF on drop if and only if IF (bit 9) was originally set.
+                // SAFETY: Reading RFLAGS via `pushfq; pop` (touches stack) and masking interrupts
+                // via `cli` is valid at CPL0; omitting `nomem` preserves the compiler memory barrier.
                 unsafe {
                     core::arch::asm!(
                         "pushfq",
                         "pop {r}",
                         "cli",
-                        r = out(reg) rflags,
-                        options(nomem)
+                        r = out(reg) rflags
                     );
                 }
                 (rflags & (1 << 9)) != 0
@@ -888,10 +891,10 @@ pub mod atomic_guard {
         fn drop(&mut self) {
             #[cfg(target_os = "none")]
             if self.was_enabled {
-                // SAFETY: IF was set upon entering this guard; re-enabling interrupts restores exact
-                // prior CPU interrupt mask state before returning to the caller.
+                // SAFETY: IF was set upon entering this guard; omitting `nomem` preserves the
+                // compiler memory barrier before re-enabling interrupts.
                 unsafe {
-                    core::arch::asm!("sti", options(nomem, nostack));
+                    core::arch::asm!("sti", options(nostack));
                 }
             }
         }

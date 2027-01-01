@@ -531,7 +531,11 @@ pub mod driver_slots {
                     }
                     st.flush_slot_mask |=
                         (1u64 << (SLOT_SYSD as u32)) | (1u64 << (target_slot as u32));
-                    crate::proc::proc_lifecycle::flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
+                    crate::proc::proc_lifecycle::flush_sysd_tlb_now(
+                        sysd_pml4,
+                        st.hot[SLOT_SYSD].asid,
+                        st.pcid_enabled,
+                    );
                 } else {
                     vtd_blk::quiesce_driver_grant(false, false);
                 }

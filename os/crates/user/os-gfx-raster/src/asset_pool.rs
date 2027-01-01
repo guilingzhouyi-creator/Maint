@@ -556,7 +556,9 @@ impl<const MAX_PAGES: usize> AssetPoolLifecycleFsm<MAX_PAGES> {
                 free_idx = Some(i);
                 break;
             }
-            if s.is_evictable(self.completed_gpu_fence) && s.last_used_fence < oldest_fence {
+            if s.is_evictable(self.completed_gpu_fence)
+                && (evict_idx.is_none() || s.last_used_fence < oldest_fence)
+            {
                 oldest_fence = s.last_used_fence;
                 evict_idx = Some(i);
             }

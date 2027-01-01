@@ -445,4 +445,11 @@ fn sched_mem_gov_and_sys_status_reflect_live_runtime_telemetry() {
     let req_bad_g = make_req(&state, 17, DOMAIN_GOV, OP_GOV_INSPECT, &wv[..wv_len]);
     assert!(!state.dispatch_request(&req_bad_g, peer(), telem, 207, &[], &mut tt, &mut reply));
     assert_eq!(reply.status, KernelErrorCode::InvalidField as u16);
+
+    // 6. Regression (P1-3): mem_pressure_tier de-escalates cleanly from Tier 3 once free pages recover.
+    state.mem_pressure_tier = 3;
+    state.runtime_telem.pool_free_pages = 32_768;
+    state.runtime_telem.pressure_level = 0;
+    state.refresh_mem_pressure_tier();
+    assert_eq!(state.mem_pressure_tier, 0);
 }

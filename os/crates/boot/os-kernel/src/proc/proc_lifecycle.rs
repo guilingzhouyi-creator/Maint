@@ -270,15 +270,11 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64, console_pml4: u64) {
 /// Immediately invalidate `SLOT_SYSD`'s TLB after mutating `sysd_pml4` while executing in `SYSD`.
 #[cold]
 #[inline(never)]
-pub(crate) fn flush_sysd_tlb_now(sysd_pml4: u64, pcid_enabled: bool) {
+pub(crate) fn flush_sysd_tlb_now(sysd_pml4: u64, sysd_asid: u16, pcid_enabled: bool) {
     if sysd_pml4 == 0 {
         return;
     }
-    let pcid = if pcid_enabled {
-        (SLOT_SYSD as u16) + 1
-    } else {
-        0
-    };
+    let pcid = if pcid_enabled { sysd_asid } else { 0 };
     // SAFETY: `sysd_pml4` is the active validated Ring 1 PML4 root; reloading CR3 with `no_flush=false`
     // flushes stale entries for the current `SLOT_SYSD` before `SYSRET`.
     unsafe {
@@ -299,8 +295,10 @@ fn reclaim_slot_alias_and_ledger(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     lc: &mut ProcLifecycleState,
     slot_idx: usize,
+    reaped_asid: u16,
 ) -> usize {
     let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
+    let sysd_asid = st.hot[SLOT_SYSD].asid;
     let hhdm = mem_domain::hhdm_offset();
     let ledger = &mut lc.ledgers[slot_idx & (MAX_CPL3_SLOTS - 1)];
     crate::drivers::vtd_blk::unmap_pages_kernel(
@@ -309,16 +307,16 @@ fn reclaim_slot_alias_and_ledger(
         usize::from(ledger.ring1_portal_pages),
     );
     st.flush_slot_mask |= 1u64 << (SLOT_SYSD as u32);
-    flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
+    flush_sysd_tlb_now(sysd_pml4, sysd_asid, st.pcid_enabled);
     let target_cpus =
         st.vspace_cpu_masks[slot_idx & (MAX_CPL3_SLOTS - 1)] | st.vspace_cpu_masks[SLOT_SYSD];
     st.vspace_cpu_masks[slot_idx & (MAX_CPL3_SLOTS - 1)] = 0;
     // If `SLOT_SYSD` ever executed remotely, invalidate all PCIDs (`pcid = 0`) so its unmapped
-    // `ring1_portal_va` alias is also evicted; otherwise target strictly `slot_idx`'s PCID.
+    // `ring1_portal_va` alias is also evicted; otherwise target strictly the reaped slot's `asid`.
     let slot_pcid = if (st.vspace_cpu_masks[SLOT_SYSD] & !1u64) != 0 || !st.pcid_enabled {
         0
     } else {
-        (slot_idx as u16) + 1
+        reaped_asid
     };
     let acc = HhdmLedgerAccess(hhdm);
     let free_fn: fn(u16, FrameId) -> bool =
@@ -487,7 +485,7 @@ fn spawn_from_image(
         0
     };
     if instance_gen == 0 {
-        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
+        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx, 0);
         return u64::MAX;
     }
     let stack_top = entry
@@ -528,7 +526,7 @@ fn spawn_from_image(
     write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
     crate::proc::cpl3_table::init_clean_xsave_area(&mut st.saved_xsave[slot_idx]);
     st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
-    flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
+    flush_sysd_tlb_now(sysd_pml4, st.hot[SLOT_SYSD].asid, st.pcid_enabled);
     if is_gui {
         let client_va = priv_hhdm_va.wrapping_sub(CLIENT_PORTAL_PRIV_BASE_OFFSET);
         let wflags = MAILBOX_WIN_FLAG_FOCUSED
@@ -647,7 +645,7 @@ pub fn handle_proc_lifecycle_op(
             };
             crate::drivers::vtd_blk::revoke_blk_owner_slot(slot_idx, h.root_table_phys);
             crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, reaped_pid);
-            let freed = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
+            let freed = reclaim_slot_alias_and_ledger(st, lc, slot_idx, h.asid);
             let _ = mem_domain::on_slot_mem_transition(
                 (slot_idx as u64) | (2u64 << 8) | (u64::from(reaped_pid) << 16),
                 freed as u32,

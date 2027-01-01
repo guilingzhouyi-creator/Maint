@@ -460,6 +460,9 @@ impl DmaRevoke5StepFsm {
         drhd_mask_acked: u8,
         ats_dev_tlb_acked: bool,
     ) -> Result<u32, KernelErrorCode> {
+        if self.step != DmaRevokeStep::DrainAndMaskDone {
+            self.fail_quarantine(DmaQuarantineReason::OutOfOrderStep)?;
+        }
         let rep = iommu.quarantine_report();
         let unmap_ok = rep.failed_unmap == 0 && rep.pending_flush == 0;
         self.step3_unmap_iommu(unmap_ok, rep.completed as u32)?;

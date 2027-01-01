@@ -582,16 +582,20 @@ impl RowSelection {
             }
             (Self::Runs { total_rows, runs }, other_sel)
             | (other_sel, Self::Runs { total_rows, runs }) => {
+                let other_total = match other_sel {
+                    Self::Runs { total_rows: t, .. } | Self::Bitmap { total_rows: t, .. } => *t,
+                };
+                let merged_total = (*total_rows).min(other_total);
                 let mut out_rows = Vec::new();
                 for &(s, l) in runs {
-                    let end = s.saturating_add(l).min(*total_rows);
+                    let end = s.saturating_add(l).min(merged_total);
                     for r in s..end {
                         if other_sel.contains(r) {
                             out_rows.push(r);
                         }
                     }
                 }
-                Self::from_sorted_rows(*total_rows, &out_rows)
+                Self::from_sorted_rows(merged_total, &out_rows)
             }
         }
     }

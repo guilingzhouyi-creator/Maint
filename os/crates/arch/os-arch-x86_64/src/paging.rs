@@ -350,6 +350,7 @@ pub fn map_page_2m_dyn(
 #[cold]
 pub fn unmap_page_2m(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<(), KernelErrorCode> {
     validate_paging_config(hhdm_offset, pml4_phys)?;
+    let _ = phys_to_hhdm(hhdm_offset, pml4_phys)?;
     if vaddr == 0 || (vaddr & (PAGE_BYTES_2M - 1)) != 0 || !is_canonical_range(vaddr, PAGE_BYTES_2M)
     {
         return Err(KernelErrorCode::InvalidField);

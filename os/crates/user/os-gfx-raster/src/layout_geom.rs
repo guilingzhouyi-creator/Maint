@@ -501,7 +501,9 @@ impl WheelGlideQ16 {
             let clamped_pos = next_pos.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let clamped_vel = next_vel.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let rem = self.target_q16.saturating_sub(clamped_pos);
-            if rem.abs() <= Self::SNAP_EPS_Q16 && clamped_vel.abs() <= (1 << 15) {
+            if rem.unsigned_abs() <= (Self::SNAP_EPS_Q16 as u32)
+                && clamped_vel.unsigned_abs() <= (1u32 << 15)
+            {
                 self.pos_q16 = self.target_q16;
                 self.vel_q16 = 0;
             } else {
@@ -509,10 +511,11 @@ impl WheelGlideQ16 {
                 self.vel_q16 = clamped_vel;
             }
         }
-        let cur_rows = if self.pos_q16 >= 0 {
-            (self.pos_q16.saturating_add(1 << 15)) >> 16
+        let p64 = i64::from(self.pos_q16);
+        let cur_rows = if p64 >= 0 {
+            ((p64 + (1i64 << 15)) >> 16) as i32
         } else {
-            -((-self.pos_q16).saturating_add(1 << 15) >> 16)
+            -((-p64 + (1i64 << 15)) >> 16) as i32
         };
         let delta = cur_rows
             .saturating_sub(self.emitted_rows)
