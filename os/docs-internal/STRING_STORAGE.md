@@ -1,5 +1,7 @@
 # 字符串表示、复用和性能验收
 
+`9e5e973f` 优先检查 [FixedStringPool 与 GenStringHandle](../crates/kernel/os-abi/src/codec/text_ref.rs)。[原生数据契约](NATIVE_DATA_PLANE.md)规定 UTF-8、代次耗尽与共享页冻结。以下宿主 arena 实验只用于说明偏移失效，不能作为跨域句柄方案。
+
 先按[字段契约](STRING_CONTRACTS.md)明确能否丢失信息，再决定是否共享。默认借用有效切片，跨生命周期才复制。静态表、动态注册表、编辑缓冲和共享页各有所有者。没有新增全局字符串进程、编解码依赖或镜像段。
 
 ## 1. 成熟实现能解决什么问题

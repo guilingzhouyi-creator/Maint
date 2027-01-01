@@ -4,12 +4,16 @@
 
 ## 生产交付入口
 
-先从[产品任务、服务构造与交付顺序](DELIVERY_PLAN.md)选一条任务。主线取样 `218c6afc`，三个守护进程和设备能力查[接线与未验证项](SYSTEM_IMPLEMENTATION_DELTA.md)。本地文档底稿为 `2d7d492c`，相对链接随检出变化。跨版本用 `git grep -n <符号> 218c6afc -- os/crates`。历史目录 `0ab5e3a6`、光栅 `3372912b` 和镜像 `1209596a` 的测量只对各自版本有效。
+先看[主线与演进的能力差异和交付顺序](MODERN_SYSTEM_BASELINE.md)，再从[产品任务](DELIVERY_PLAN.md)选一条端到端路径。主线取样 `9e5e973f`，候选 `24329760` 单独验证。相对链接随检出变化，跨版本用 `git grep -n <符号> <提交> -- os/crates`。`218c6afc` 的[三服务接线](SYSTEM_IMPLEMENTATION_DELTA.md)及更早测量仅对各自版本有效。
+
+- [渲染管线与组件契约](RENDER_COMPONENT_PIPELINE.md)覆盖从输入、字形、纹理到设备可见和辅助技术的共同验收。
+- [UTF-8、ABI、分配和数据访问](NATIVE_DATA_PLANE.md)规定复用边界与大批量读取的成本核算。
+- [新增上游和 Argus 源码对照](MODERN_SOURCE_INDEX.md)联查[新增机器清单](modern-upstream-index.json)和[原有清单](upstream-index.json)。
 
 | 先回答的问题 | 规范入口 | 必交证据 |
 |---|---|---|
 | 如何跨域传递名称和文本 | [字段语义与校验](STRING_CONTRACTS.md)、[字符串池和选型](STRING_STORAGE.md) | 编码、容量、身份、快照寿命、同名碰撞及回收 |
-| 目录能否完整重挂 | [目录名恢复实测](CATALOG_NAME_RECOVERY.md) | 原名与 ID 往返、同父唯一性、单页容量、恢复失败保留旧代 |
+| 目录能否完整重挂 | [目录名恢复实测](CATALOG_NAME_RECOVERY.md) | 原名与 ID 往返、同父唯一性、多区段容量、恢复失败保留旧代 |
 | 壁纸、图标与字形怎么复用 | [纹理折叠与无损压缩](TEXTURE_REUSE.md) | 原向对照、逆变换、展开峰值与失败回退 |
 | 哪些像素必须重画，点击属于谁 | [局部绘制与精确命中](DAMAGE_AND_HIT_TESTING.md) | 同代布局、按目标恢复、边界反例、输入撤销和设备确认 |
 | 目标版本已接通哪些路径 | [引导目录与守护进程增量](SYSTEM_IMPLEMENTATION_DELTA.md) | 交接字节、装载集合、撤权回读及测试范围 |

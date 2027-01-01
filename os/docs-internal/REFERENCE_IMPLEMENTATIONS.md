@@ -1,6 +1,6 @@
 # GateOS 成熟实现参考目录与禁止重造清单
 
-新选型先核[组件建设表](SYSTEM_COMPONENT_ROADMAP.md)的采用层，再按[固定源码与包清单](UPSTREAM_SOURCE_INDEX.md)查许可和特性。对照算法必须保留本地授权、故障语义和可测的回退路径。
+渲染、内存、UTF-8 与大数据路径优先查[新增 22 个来源与 Argus](MODERN_SOURCE_INDEX.md)。新选型先核[组件建设表](SYSTEM_COMPONENT_ROADMAP.md)的采用层，再按[固定源码与包清单](UPSTREAM_SOURCE_INDEX.md)查许可和特性。对照算法必须保留本地授权、故障语义和可测的回退路径。
 
 **按 `1209596a` 复用**　先追踪实际调用者。拆分时对比[系统源码](SYSTEM_REFERENCE_IMPLEMENTATIONS.md)中的服务监督、驱动与存储机制，按[接管条件](SERVICE_OWNERSHIP.md)补本地证明。仅借鉴能说明失败归属的部分。Windows 服务状态不能直接替代实例租约，传统 PID 不能替代实例代，历史合成器的提交统计不能替代本机扫描输出。对照版本、平台假设、放弃的兼容行为及本地反例须一起记录。
 

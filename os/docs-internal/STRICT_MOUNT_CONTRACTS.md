@@ -6,6 +6,10 @@
 
 ## 1. 生产路径取证
 
+**`9e5e973f` 与 `24329760`**　[持久化 RPC](../crates/ring1/os-storaged-bin/src/rpc.rs) 在要求 RW 时已拒绝零卷、零会话及无法转为 u32 的会话。挂载检查仍由标志选择。核实服务端如何区分系统对象与会话请求，并覆盖目录专用对象 ID 和目录序列化两条路径的 `allows_mutation`。块介质恢复、目录可变、写者代与挂载权限均需分别举证。
+
+**重要差异**　主线 `STORAGED_OP_UNMOUNT` 先移除再 flush。演进版先 `peek_mount_by_target_path`，RW 成功 `flush_and_record` 后才移除，RO 免刷。演进版显式格式化也拒绝零卷。注入刷盘失败须保留原挂载供查询或重试，检查失败后代次、未持久数据、旧句柄和写入计数。下段仅为历史。
+
 **`218c6afc`**　`os-storaged-bin/src/rpc.rs` 的 `STORAGED_OP_PERSIST_JOURNAL` 先验写者代与已恢复介质，带 `STORAGED_FLAG_REQUIRE_RW_MOUNT` 才走 `verify_rw_mount_active`。该分支用 `args[2].max(1)` 取卷，`args[3] as u32` 取会话。卷表中会话零不限定会话。`storaged_cutover.rs` 的 Mode 9 自检有显式带标志拒绝。常规 `storaged_persist_object` 调 `rpc_daemon`，后者传零标志。两条路径必须分开签收。
 
 - 会话写从服务端已授权的挂载实例推导卷、会话、命名空间代和有效模式。缺标志、零身份、超宽截断、跨会话借 RW、同卷两个不同模式的挂载、卸载后旧句柄都要验证。任何受限写到块层前须被阻断，并核设备写计数和重挂内容。

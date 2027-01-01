@@ -1,5 +1,7 @@
 # GateOS 上游源码索引与采用边界
 
+本表保留第一批清单。与[第二批和 Argus](MODERN_SOURCE_INDEX.md)按本地问题交叉使用，两批共 58 个上游，83 个入口。第二批[机器清单](modern-upstream-index.json)使用独立字段和 `modern/` 缓存子目录。
+
 [机器清单](upstream-index.json)锁定 36 个仓库的 61 个入口。27 个浅裸仓可离线追踪同提交的其他文件，另 9 个大型仓库仅保存 34 份定点文件。每行链接到固定提交，清单 `url` 直接到源行。用[系统建设表](SYSTEM_COMPONENT_ROADMAP.md)选择消费者，再查[本地优先目录](REFERENCE_IMPLEMENTATIONS.md)与[系统机制对照](SYSTEM_REFERENCE_IMPLEMENTATIONS.md)。
 
 ## 决策先于依赖
