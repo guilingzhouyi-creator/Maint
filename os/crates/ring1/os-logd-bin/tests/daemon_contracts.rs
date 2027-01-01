@@ -185,7 +185,7 @@ fn logd_portal_rpc_enforces_write_gen_freeze_and_gos1_tail_roundtrip() {
     .seal();
     let rep = svc.handle_portal_call(&pre_write, &mut payload, 12);
     assert_eq!(rep.status, KernelErrorCode::InvalidGeneration.as_u16());
-    assert_eq!(svc.rejected_stale_gen, 1);
+    assert_eq!(svc.intake.rejected_stale_gen, 1);
 
     // 3. ACTIVATE_GEN(2) activates daemon; non-monotonic ACTIVATE_GEN(2) rejected.
     let act = DaemonCallFrame {

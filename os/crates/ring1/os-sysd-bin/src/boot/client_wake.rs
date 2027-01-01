@@ -331,10 +331,10 @@ impl SysdRuntimeState {
         slot_idx: u16,
         scratch: &'a mut Option<Ring1PortalView>,
     ) -> Option<&'a mut Ring1PortalView> {
-        if slot_idx == 1 && (self.mapped_secondary_slots_mask & (1u16 << 1)) == 0 {
+        if slot_idx == 1 && (self.mapped_secondary_slots_mask & (1u32 << 1)) == 0 {
             return Some(primary);
         }
-        if slot_idx >= 16 || (self.mapped_secondary_slots_mask & (1u16 << slot_idx)) == 0 {
+        if slot_idx >= 32 || (self.mapped_secondary_slots_mask & (1u32 << slot_idx)) == 0 {
             return None;
         }
         let va = os_abi::constants::KERN_RING1_CLIENT_PORTAL_BASE_VA.wrapping_add(

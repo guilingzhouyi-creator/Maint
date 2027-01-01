@@ -11,8 +11,6 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-mod dma_window;
-
 use core::sync::atomic::{Ordering, fence};
 
 use os_abi::block_abi::{MmioWidth, MmioWindowPort};
@@ -24,15 +22,18 @@ use os_abi::device_abi::PeripheralClass;
 use os_abi::error::KernelErrorCode;
 use os_abi::input_abi::KeyEvent;
 use os_abi::inputdrv_shm::{
+    INPUT_CTRL_OP_GATE_SYNC, INPUT_CTRL_OP_QUERY_HEALTH, INPUT_CTRL_OP_RESET_TRANSIENT,
     INPUT_DEV_UID_FLAG_IOMMU, INPUT_GATE_BIT_GUI_POINTER_ACTIVE, INPUT_GATE_BIT_VIEWPORT_SCROLL,
-    INPUTDRV_KEY_RING_SLOTS, INPUTDRV_MAX_DEVICES, INPUTDRV_PORTAL_MAGIC, INPUTDRV_PTR_RING_SLOTS,
-    INPUTDRV_RAW_RING_SLOTS, INPUTDRV_SHM_BYTES, INPUTDRV_STATE_READY,
+    INPUTDRV_CTRL_RING_SLOTS, INPUTDRV_KEY_RING_SLOTS, INPUTDRV_MAX_DEVICES, INPUTDRV_PORTAL_MAGIC,
+    INPUTDRV_PTR_RING_SLOTS, INPUTDRV_RAW_RING_SLOTS, INPUTDRV_SHM_BYTES, INPUTDRV_STATE_READY,
     INPUTDRV_TRANSPORT_VIRTIO_INPUT, INPUTDRV_TRANSPORT_VIRTIO_TABLET,
     INPUTDRV_TRANSPORT_XHCI_HID_KBD, INPUTDRV_TRANSPORT_XHCI_HID_MOUSE,
-    INPUTPORTAL_DEV_GRANT_STRIDE, INPUTPORTAL_OFF_ABI_VER, INPUTPORTAL_OFF_DEV_CLASSES,
-    INPUTPORTAL_OFF_DEV_GRANTS, INPUTPORTAL_OFF_DEVICE_COUNT, INPUTPORTAL_OFF_DRIVER_READY,
-    INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS,
-    INPUTPORTAL_OFF_HW_TRANSPORT_MASK, INPUTPORTAL_OFF_KEY_CONS_TAIL,
+    INPUTPORTAL_DEV_GRANT_STRIDE, INPUTPORTAL_OFF_ABI_VER, INPUTPORTAL_OFF_CTRL_ACK_EPOCH,
+    INPUTPORTAL_OFF_CTRL_CQ_HEAD, INPUTPORTAL_OFF_CTRL_CQ_RING, INPUTPORTAL_OFF_CTRL_CQ_TAIL,
+    INPUTPORTAL_OFF_CTRL_SQ_HEAD, INPUTPORTAL_OFF_CTRL_SQ_RING, INPUTPORTAL_OFF_CTRL_SQ_TAIL,
+    INPUTPORTAL_OFF_DEV_CLASSES, INPUTPORTAL_OFF_DEV_GRANTS, INPUTPORTAL_OFF_DEVICE_COUNT,
+    INPUTPORTAL_OFF_DRIVER_READY, INPUTPORTAL_OFF_FOCUS_GEN, INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS,
+    INPUTPORTAL_OFF_HOST_STATE, INPUTPORTAL_OFF_HW_TRANSPORT_MASK, INPUTPORTAL_OFF_KEY_CONS_TAIL,
     INPUTPORTAL_OFF_KEY_PROD_HEAD, INPUTPORTAL_OFF_KEY_RING, INPUTPORTAL_OFF_MAGIC,
     INPUTPORTAL_OFF_MALFORMED_DROPS, INPUTPORTAL_OFF_PERIPHERAL_GATE,
     INPUTPORTAL_OFF_PROCESSED_EVENTS, INPUTPORTAL_OFF_PTR_CONS_TAIL, INPUTPORTAL_OFF_PTR_PROD_HEAD,
@@ -41,7 +42,7 @@ use os_abi::inputdrv_shm::{
 };
 use os_abi::pointer_abi::{PointerEvent, PointerEventKind};
 use os_abi::ports::{DRIVER_HOST_KIND_INPUT, DriverHealthDigest, DriverHostPort, DriverHostState};
-use os_arch_x86_64::CheckedMmioWindow;
+use os_arch_x86_64::{CheckedMmioWindow, WindowDmaRegion};
 use os_drv_input::{
     DecodedInputEvent, HighHzPointerPoller, VIRTIO_INPUT_DMA_BYTES, VirtioInputBarLayout,
     VirtioInputDecoder, VirtioInputModernTransport, XHCI_HID_MAX_EVENTS_PER_REPORT,
@@ -49,8 +50,15 @@ use os_drv_input::{
 };
 use os_user_rt::{sys_clock_read, sys_exit_console, sys_wait_notify};
 
-use crate::dma_window::WindowDmaRegion;
+// ── SPSC Key & Pointer Event Ring Emitters ───────────────────────────────────
+//
+// Ring 1.5 `INPUTDRV.ELF` publishes decoded `KeyEvent` (32 B) and `PointerEvent` (32 B)
+// frames into dedicated lock-free SPSC rings inside `InputDrvPortal` (4 KiB SHM).
+// Each ring maintains cacheline-ordered producer head / consumer tail indices with an
+// explicit `Release` fence before publishing `prod_head`, ensuring Ring 0 observes a
+// fully initialized descriptor without locks or heap allocation.
 
+/// Serialize a 32-byte `KeyEvent` into the `slot % 32` entry of `InputDrvPortal::KeyEventRing`.
 fn write_key_event(shm: &CheckedMmioWindow, slot: usize, ev: &KeyEvent) {
     let base = INPUTPORTAL_OFF_KEY_RING + (slot & (INPUTDRV_KEY_RING_SLOTS - 1)) * 32;
     let w0 =
@@ -65,6 +73,7 @@ fn write_key_event(shm: &CheckedMmioWindow, slot: usize, ev: &KeyEvent) {
     let _ = shm.write(base + 24, MmioWidth::U64, ev.timestamp_ticks);
 }
 
+/// Serialize a 32-byte `PointerEvent` into the `slot % 32` entry of `InputDrvPortal::PtrEventRing`.
 fn write_pointer_event(shm: &CheckedMmioWindow, slot: usize, ev: &PointerEvent) {
     let base = INPUTPORTAL_OFF_PTR_RING + (slot & (INPUTDRV_PTR_RING_SLOTS - 1)) * 32;
     let w0 = u64::from(ev.magic)
@@ -86,6 +95,7 @@ fn write_pointer_event(shm: &CheckedMmioWindow, slot: usize, ev: &PointerEvent) 
     let _ = shm.write(base + 24, MmioWidth::U64, ev.focus_generation);
 }
 
+/// Enqueue one `KeyEvent` onto the lock-free `KeyEventRing` if capacity remains.
 fn push_key_event(shm: &CheckedMmioWindow, ev: &KeyEvent) {
     let head = shm
         .read(INPUTPORTAL_OFF_KEY_PROD_HEAD, MmioWidth::U32)
@@ -105,6 +115,10 @@ fn push_key_event(shm: &CheckedMmioWindow, ev: &KeyEvent) {
     );
 }
 
+/// Enqueue one `PointerEvent` onto the lock-free `PtrEventRing` if capacity remains.
+///
+/// Only invoked when `INPUT_GATE_BIT_GUI_POINTER_ACTIVE` is armed (Ring 2 GUI with no
+/// active Layer 2 T2 modal). Fullscreen Console uses `push_wheel_only_event` instead.
 fn push_pointer_event(shm: &CheckedMmioWindow, ev: &PointerEvent) {
     let head = shm
         .read(INPUTPORTAL_OFF_PTR_PROD_HEAD, MmioWidth::U32)
@@ -307,6 +321,96 @@ fn init_granted_virtio_inputs(
     (transports, classes, wheel_only, abs_active)
 }
 
+fn drain_input_ctrl_sq(
+    shm: &CheckedMmioWindow,
+    host: &InputDrvHostState,
+    hw_transports: &mut [Option<HwInputTransport>; INPUTDRV_MAX_DEVICES],
+    virtio: &mut VirtioInputDecoder,
+) -> bool {
+    let sq_head = shm
+        .read(INPUTPORTAL_OFF_CTRL_SQ_HEAD, MmioWidth::U32)
+        .unwrap_or(0) as u32;
+    let mut sq_tail = shm
+        .read(INPUTPORTAL_OFF_CTRL_SQ_TAIL, MmioWidth::U32)
+        .unwrap_or(0) as u32;
+    if sq_head == sq_tail {
+        return false;
+    }
+    let mut cq_head = shm
+        .read(INPUTPORTAL_OFF_CTRL_CQ_HEAD, MmioWidth::U32)
+        .unwrap_or(0) as u32;
+    let cq_tail = shm
+        .read(INPUTPORTAL_OFF_CTRL_CQ_TAIL, MmioWidth::U32)
+        .unwrap_or(0) as u32;
+    let dev_mask = shm
+        .read(INPUTPORTAL_OFF_HW_TRANSPORT_MASK, MmioWidth::U32)
+        .unwrap_or(0) as u32;
+    let mut budget = INPUTDRV_CTRL_RING_SLOTS;
+    while sq_tail != sq_head && budget > 0 {
+        budget -= 1;
+        let s_off = INPUTPORTAL_OFF_CTRL_SQ_RING
+            + ((sq_tail as usize) & (INPUTDRV_CTRL_RING_SLOTS - 1)) * 32;
+        let w0 = shm.read(s_off, MmioWidth::U64).unwrap_or(0);
+        let req_seq = w0 as u32;
+        let opcode = (w0 >> 32) as u16;
+        let gate_epoch = shm.read(s_off + 24, MmioWidth::U32).unwrap_or(0) as u32;
+        let status: u16 = match opcode {
+            INPUT_CTRL_OP_RESET_TRANSIENT => {
+                for tr in hw_transports.iter_mut().flatten() {
+                    tr.reset_transient_state();
+                }
+                virtio.reset_transient_state();
+                0
+            }
+            INPUT_CTRL_OP_GATE_SYNC | INPUT_CTRL_OP_QUERY_HEALTH | 0 => 0,
+            _ => KernelErrorCode::Unsupported.as_u16(),
+        };
+        if gate_epoch != 0 {
+            let _ = shm.write(
+                INPUTPORTAL_OFF_CTRL_ACK_EPOCH,
+                MmioWidth::U32,
+                u64::from(gate_epoch),
+            );
+        }
+        if cq_head.wrapping_sub(cq_tail) < INPUTDRV_CTRL_RING_SLOTS as u32 {
+            let c_off = INPUTPORTAL_OFF_CTRL_CQ_RING
+                + ((cq_head as usize) & (INPUTDRV_CTRL_RING_SLOTS - 1)) * 32;
+            let _ = shm.write(
+                c_off,
+                MmioWidth::U64,
+                u64::from(req_seq) | (u64::from(gate_epoch) << 32),
+            );
+            let _ = shm.write(
+                c_off + 8,
+                MmioWidth::U64,
+                u64::from(dev_mask)
+                    | (u64::from(status) << 32)
+                    | (u64::from(host.state as u16) << 48),
+            );
+            let _ = shm.write(
+                c_off + 16,
+                MmioWidth::U64,
+                u64::from(host.processed_events as u32) << 32,
+            );
+            let _ = shm.write(c_off + 24, MmioWidth::U64, 0);
+            cq_head = cq_head.wrapping_add(1);
+        }
+        sq_tail = sq_tail.wrapping_add(1);
+    }
+    fence(Ordering::Release);
+    let _ = shm.write(
+        INPUTPORTAL_OFF_CTRL_SQ_TAIL,
+        MmioWidth::U32,
+        u64::from(sq_tail),
+    );
+    let _ = shm.write(
+        INPUTPORTAL_OFF_CTRL_CQ_HEAD,
+        MmioWidth::U32,
+        u64::from(cq_head),
+    );
+    true
+}
+
 /// Safe entry point executed inside isolated CPL3 `INPUTDRV.ELF` (`ASID=5`, `ProcessRealm::DriverHost`).
 pub fn run_inputdrv(shm_va: u64) -> ! {
     let base = if shm_va != 0 {
@@ -325,6 +429,8 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     }
 
+    let mut host = InputDrvHostState::ZERO;
+    let _ = host.init_host(1);
     let (mut hw_transports, hw_classes, hw_wheel_only, _abs_active) =
         init_granted_virtio_inputs(&shm);
 
@@ -333,6 +439,11 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
         INPUTPORTAL_OFF_STATE,
         MmioWidth::U16,
         u64::from(INPUTDRV_STATE_READY),
+    );
+    let _ = shm.write(
+        INPUTPORTAL_OFF_HOST_STATE,
+        MmioWidth::U32,
+        u64::from(host.state as u8),
     );
     fence(Ordering::Release);
 
@@ -419,6 +530,12 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
             );
         }
 
+        // ── Raw SHM Fallback Ring (Legacy / Synthetic QMP / xHCI HID Reports) ──
+        //
+        // Drains up to `INPUTDRV_RAW_RING_SLOTS` raw 8-byte packets injected via Ring 0
+        // SHM fallback when PCI modern VirtIO transports are not directly attached.
+        // Enforces identical GUI pointer vs wheel-only viewport scroll gating as hardware
+        // VirtIO transports so fullscreen console never exposes Tier 6 cursor motion.
         let head = shm
             .read(INPUTPORTAL_OFF_RAW_PROD_HEAD, MmioWidth::U32)
             .unwrap_or(0) as u32;
@@ -487,6 +604,10 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
                 u64::from(tail),
             );
         }
+        // ── Flush Buffered xHCI Mouse Burst & Update DriverHostPort Telemetry ──
+        //
+        // Coalesced high-Hz mouse bursts are flushed before updating processed/drop counters
+        // and draining the symmetric 16-slot `InputCtrlSqRing -> InputCtrlCqRing` control plane.
         if ptr_raw_n > 0 {
             let out_n = ptr_poller.ingest_xhci_burst(
                 &mut hid_mouse,
@@ -508,10 +629,14 @@ pub fn run_inputdrv(shm_va: u64) -> ! {
             let drops = hw_drops
                 .saturating_add(virtio.malformed_drops())
                 .saturating_add(hid_kbd.rollover_drops());
+            host.processed_events = processed;
+            host.malformed_drops = drops.min(u64::from(u32::MAX)) as u32;
+            let _ = host.step_once();
             let _ = shm.write(INPUTPORTAL_OFF_PROCESSED_EVENTS, MmioWidth::U64, processed);
             let _ = shm.write(INPUTPORTAL_OFF_MALFORMED_DROPS, MmioWidth::U64, drops);
             fence(Ordering::Release);
         }
+        let _ = drain_input_ctrl_sq(&shm, &host, &mut hw_transports, &mut virtio);
         let _ = sys_wait_notify(0);
     }
 }

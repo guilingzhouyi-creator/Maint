@@ -3,7 +3,9 @@
 //! Works identically over Ring 0 higher-half UC mappings and CPL3 user-mapped device BAR pages
 //! because it uses strictly volatile memory loads/stores with zero privileged instructions.
 
-use os_abi::block_abi::{MmioWidth, MmioWindowPort};
+use core::sync::atomic::{Ordering, fence};
+
+use os_abi::block_abi::{DmaRegionPort, MmioWidth, MmioWindowPort};
 use os_abi::error::KernelErrorCode;
 
 /// Validated MMIO register aperture (`[base_va, base_va + len)`).
@@ -117,5 +119,100 @@ impl MmioWindowPort for CheckedMmioWindow {
             }
         }
         Ok(())
+    }
+}
+
+/// Bounded zero-unsafe `DmaRegionPort` adapter backed by [`CheckedMmioWindow`].
+///
+/// Enables `#![forbid(unsafe_code)]` isolated CPL3 drivers (`BLKDRV`/`GPUDRV`/`INPUTDRV`)
+/// to operate over Ring 0-mapped VT-d DMA pages with zero duplicated adapter modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowDmaRegion {
+    iova_base: u64,
+    win: CheckedMmioWindow,
+}
+
+impl WindowDmaRegion {
+    /// Construct a page-aligned DMA region over a validated user-mapped window.
+    pub const fn new(iova_base: u64, win: CheckedMmioWindow) -> Result<Self, KernelErrorCode> {
+        if iova_base == 0 || !os_abi::constants::is_page_aligned(iova_base) {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        Ok(Self { iova_base, win })
+    }
+}
+
+impl DmaRegionPort for WindowDmaRegion {
+    #[inline]
+    fn iova_base(&self) -> u64 {
+        self.iova_base
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.win.len()
+    }
+
+    fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), KernelErrorCode> {
+        let end = offset
+            .checked_add(dst.len())
+            .ok_or(KernelErrorCode::InvalidField)?;
+        if end > self.win.len() {
+            return Err(KernelErrorCode::BufferTooSmall);
+        }
+        let mut i = 0usize;
+        while i < dst.len() {
+            let off = offset + i;
+            if (off & 7) == 0 && (dst.len() - i) >= 8 {
+                let w = self.win.read(off, MmioWidth::U64)?;
+                dst[i..i + 8].copy_from_slice(&w.to_le_bytes());
+                i += 8;
+            } else {
+                dst[i] = self.win.read(off, MmioWidth::U8)? as u8;
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, offset: usize, src: &[u8]) -> Result<(), KernelErrorCode> {
+        let end = offset
+            .checked_add(src.len())
+            .ok_or(KernelErrorCode::InvalidField)?;
+        if end > self.win.len() {
+            return Err(KernelErrorCode::BufferTooSmall);
+        }
+        let mut i = 0usize;
+        while i < src.len() {
+            let off = offset + i;
+            if (off & 7) == 0 && (src.len() - i) >= 8 {
+                let w = u64::from_le_bytes([
+                    src[i],
+                    src[i + 1],
+                    src[i + 2],
+                    src[i + 3],
+                    src[i + 4],
+                    src[i + 5],
+                    src[i + 6],
+                    src[i + 7],
+                ]);
+                self.win.write(off, MmioWidth::U64, w)?;
+                i += 8;
+            } else {
+                self.win.write(off, MmioWidth::U8, u64::from(src[i]))?;
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn fence_release(&self) {
+        fence(Ordering::Release);
+    }
+
+    #[inline]
+    fn fence_acquire(&self) {
+        fence(Ordering::Acquire);
     }
 }

@@ -18,6 +18,19 @@ use crate::syscall_abi::pack_dirty_rect_u64;
 /// Magic identifying `DaemonCallFrame` and `DaemonReplyFrame` (`"GDM1"`).
 pub const ABI_DAEMON_PORTAL_MAGIC: u32 = u32::from_le_bytes(*b"GDM1");
 
+/// `GDM2` 8-slot pipelined Call/Reply ring offsets inside existing Page 1 & Page 2 (`+0` extra pages).
+/// Slot 0 at offset `0` remains 100% backward-compatible with `GDM1` single-shot RPC.
+pub const GDM2_PIPE_RING_SLOTS: usize = 8;
+pub const GDM2_PIPE_RING_OFF: usize = 128;
+pub const GDM2_PIPE_PROD_HEAD_OFF: usize = 128 + GDM2_PIPE_RING_SLOTS * 128;
+pub const GDM2_PIPE_CONS_TAIL_OFF: usize = GDM2_PIPE_PROD_HEAD_OFF + 64;
+
+const _: () = {
+    assert!(GDM2_PIPE_PROD_HEAD_OFF == 1152);
+    assert!(GDM2_PIPE_CONS_TAIL_OFF == 1216);
+    assert!(GDM2_PIPE_CONS_TAIL_OFF + 64 <= 4096);
+};
+
 /// Canonical isolated Ring 1 service daemon kinds.
 pub const DAEMON_SERVICE_LOGD: u8 = 1;
 pub const DAEMON_SERVICE_STORAGED: u8 = 2;
@@ -540,5 +553,94 @@ impl DaemonReplyFrame {
         let n = dst.len().min(32);
         let _ = write_bytes(dst, 0, &self.digest[..n]);
         n
+    }
+}
+
+/// Unified single-writer generation & freeze admission gate shared by all 5 isolated Ring 1 daemons
+/// (`LOGD`, `STORAGED`, `COMPD`, `DEVMGRD`, `FONTD`).
+///
+/// Enforces strict monotonic generation promotion (`new_gen > active_write_gen && new_gen != 0`),
+/// exact-generation write admission (`!frozen && call_gen == active_write_gen`), and fail-closed
+/// stale-generation accounting (`0 B` ELF `.data` via `ZERO`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DaemonIntakeGate {
+    pub active_write_gen: u32,
+    pub rejected_stale_gen: u32,
+    pub frozen: bool,
+    pub _pad: [u8; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<DaemonIntakeGate>() == 12);
+
+impl DaemonIntakeGate {
+    pub const ZERO: Self = Self {
+        active_write_gen: 0,
+        rejected_stale_gen: 0,
+        frozen: false,
+        _pad: [0; 3],
+    };
+
+    /// Strictly promote to a higher non-zero single-writer generation and unfreeze intake.
+    pub fn promote(&mut self, new_gen: u32) -> Result<u32, KernelErrorCode> {
+        if new_gen == 0 || new_gen <= self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        self.active_write_gen = new_gen;
+        self.frozen = false;
+        Ok(new_gen)
+    }
+
+    /// Enforce active single-writer generation match and optional non-frozen mutation gate.
+    pub fn require_active(
+        &mut self,
+        call_gen: u32,
+        allow_frozen: bool,
+    ) -> Result<(), KernelErrorCode> {
+        if self.active_write_gen == 0 || call_gen != self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        if self.frozen && !allow_frozen {
+            return Err(KernelErrorCode::BackpressureFull);
+        }
+        Ok(())
+    }
+
+    /// Enforce read-only query admission (permits gen=0 before first activation; exact match once active).
+    pub fn require_query(&mut self, call_gen: u32) -> Result<(), KernelErrorCode> {
+        if self.active_write_gen != 0 && call_gen != self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        Ok(())
+    }
+
+    /// Freeze intake under the active single-writer generation (rejects stale writers).
+    pub fn freeze(&mut self, call_gen: u32) -> Result<(), KernelErrorCode> {
+        self.require_active(call_gen, true)?;
+        self.frozen = true;
+        Ok(())
+    }
+
+    /// Freeze intake permitting pre-activation drain (`active_write_gen == 0`) as used by `LOGD`.
+    pub fn freeze_allow_unactivated(&mut self, call_gen: u32) -> Result<(), KernelErrorCode> {
+        self.require_query(call_gen)?;
+        self.frozen = true;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn state_flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.active_write_gen != 0 {
+            f |= DAEMON_STATE_ACTIVE;
+        }
+        if self.frozen {
+            f |= DAEMON_STATE_FROZEN;
+        }
+        f
     }
 }

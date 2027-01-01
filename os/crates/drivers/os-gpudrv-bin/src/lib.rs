@@ -9,8 +9,6 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-mod dma_window;
-
 use core::sync::atomic::{Ordering, fence};
 
 use os_abi::block_abi::{MmioWidth, MmioWindowPort};
@@ -20,34 +18,35 @@ use os_abi::cursor_plane::{CursorRenderStyle, sample_custom_cursor_bgra};
 use os_abi::display_scale::DisplayScaleMetrics;
 use os_abi::error::KernelErrorCode;
 use os_abi::gpudrv_shm::{
-    GPUCUR_OFF_ACCENT_BGRX, GPUCUR_OFF_COMP_MASK, GPUCUR_OFF_FILL_BGRX, GPUCUR_OFF_HOT_XY,
-    GPUCUR_OFF_OPACITY, GPUCUR_OFF_OUTLINE_BGRX, GPUCUR_OFF_SHADOW_ALPHA, GPUCUR_OFF_SIZE_PCT,
-    GPUDRV_BACKEND_NONE, GPUDRV_BACKEND_VIRTIO_GPU_2D, GPUDRV_CMD_FLAG_FLUSH_ONLY,
-    GPUDRV_CMD_FLAG_FULL_FLIP, GPUDRV_CMD_FLAG_HIDE_CURSOR, GPUDRV_CMD_FLAG_NO_FLUSH,
-    GPUDRV_CMD_FLAG_REBAKE_CURSOR, GPUDRV_CMD_RING_SLOTS, GPUDRV_HW_FLAG_HW_CURSOR,
-    GPUDRV_HW_FLAG_IOMMU_REQUIRED, GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_READY,
-    GPUDRV_STATE_TDR_RESET, GPUHW_OFF_BAR_LEN_BYTES, GPUHW_OFF_BAR_VA, GPUHW_OFF_COMMON_OFF,
-    GPUHW_OFF_CTRL_DMA_IOVA, GPUHW_OFF_CTRL_DMA_VA, GPUHW_OFF_CURSOR_DMA_IOVA,
-    GPUHW_OFF_CURSOR_DMA_VA, GPUHW_OFF_DEVICE_OFF, GPUHW_OFF_FLAGS, GPUHW_OFF_NOTIFY_MULT,
-    GPUHW_OFF_NOTIFY_OFF, GPUHW_OFF_PIXEL_FMT, GPUHW_OFF_SCANOUT_BYTES, GPUHW_OFF_SCANOUT_H,
-    GPUHW_OFF_SCANOUT_IOVA, GPUHW_OFF_SCANOUT_IOVA_ALT, GPUHW_OFF_SCANOUT_STRIDE_PX,
-    GPUHW_OFF_SCANOUT_W, GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND,
-    GPUPORTAL_OFF_CMD_CONS_TAIL, GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING,
-    GPUPORTAL_OFF_COMPLETED_FENCE, GPUPORTAL_OFF_CURSOR_SPEC, GPUPORTAL_OFF_DRIVER_READY,
-    GPUPORTAL_OFF_FRAMES_FLUSHED, GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE,
+    GPU_CQE_STAGE_FLUSH_ACKED, GPU_CQE_STAGE_PRESENTED, GPU_CQE_STAGE_RELEASED,
+    GPU_CQE_STAGE_SUBMITTED, GPUCUR_OFF_ACCENT_BGRX, GPUCUR_OFF_COMP_MASK, GPUCUR_OFF_FILL_BGRX,
+    GPUCUR_OFF_HOT_XY, GPUCUR_OFF_OPACITY, GPUCUR_OFF_OUTLINE_BGRX, GPUCUR_OFF_SHADOW_ALPHA,
+    GPUCUR_OFF_SIZE_PCT, GPUDRV_BACKEND_NONE, GPUDRV_BACKEND_VIRTIO_GPU_2D,
+    GPUDRV_CMD_FLAG_FLUSH_ONLY, GPUDRV_CMD_FLAG_FULL_FLIP, GPUDRV_CMD_FLAG_HIDE_CURSOR,
+    GPUDRV_CMD_FLAG_NO_FLUSH, GPUDRV_CMD_FLAG_REBAKE_CURSOR, GPUDRV_CMD_RING_SLOTS,
+    GPUDRV_CQE_RING_SLOTS, GPUDRV_HW_FLAG_HW_CURSOR, GPUDRV_HW_FLAG_IOMMU_REQUIRED,
+    GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_READY, GPUDRV_STATE_TDR_RESET,
+    GPUHW_OFF_BAR_LEN_BYTES, GPUHW_OFF_BAR_VA, GPUHW_OFF_COMMON_OFF, GPUHW_OFF_CTRL_DMA_IOVA,
+    GPUHW_OFF_CTRL_DMA_VA, GPUHW_OFF_CURSOR_DMA_IOVA, GPUHW_OFF_CURSOR_DMA_VA,
+    GPUHW_OFF_DEVICE_OFF, GPUHW_OFF_FLAGS, GPUHW_OFF_NOTIFY_MULT, GPUHW_OFF_NOTIFY_OFF,
+    GPUHW_OFF_PIXEL_FMT, GPUHW_OFF_SCANOUT_BYTES, GPUHW_OFF_SCANOUT_H, GPUHW_OFF_SCANOUT_IOVA,
+    GPUHW_OFF_SCANOUT_IOVA_ALT, GPUHW_OFF_SCANOUT_STRIDE_PX, GPUHW_OFF_SCANOUT_W,
+    GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND, GPUPORTAL_OFF_CMD_CONS_TAIL,
+    GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_COMPLETED_FENCE,
+    GPUPORTAL_OFF_CQE_CONS_TAIL, GPUPORTAL_OFF_CQE_PROD_HEAD, GPUPORTAL_OFF_CQE_RING,
+    GPUPORTAL_OFF_CURSOR_SPEC, GPUPORTAL_OFF_DRIVER_READY, GPUPORTAL_OFF_FRAMES_FLUSHED,
+    GPUPORTAL_OFF_HOST_STATE, GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE,
     GPUPORTAL_OFF_TDR_RESETS, VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
     VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_CMD_UPDATE_CURSOR, VIRTIO_GPU_CURSOR_DIM_PX,
 };
 use os_abi::ports::{
     DRIVER_HOST_KIND_GPU, DriverHealthDigest, DriverHostPort, DriverHostState, GpuQueuePort,
 };
-use os_arch_x86_64::CheckedMmioWindow;
+use os_arch_x86_64::{CheckedMmioWindow, WindowDmaRegion};
 use os_drv_accel::{
     MultiEngineGpuScheduler, VIRTIO_GPU_DMA_BYTES, VirtioGpuBarLayout, VirtioGpuModernTransport,
 };
 use os_user_rt::{sys_clock_read, sys_exit_console, sys_wait_notify};
-
-use crate::dma_window::WindowDmaRegion;
 
 /// Zero-heap lifecycle & health state implementing [`DriverHostPort`] for `os-gpudrv-bin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +291,42 @@ fn init_granted_virtio_gpu(shm: &CheckedMmioWindow) -> (Option<HwGpuTransport>, 
     (Some(tr), cursor_va, cur_scale)
 }
 
+fn push_gpu_cqe(
+    shm: &CheckedMmioWindow,
+    fence_seq: u64,
+    present_ts_us: u64,
+    stage_mask: u8,
+    active_slot: u8,
+    status: u16,
+    err_code: u32,
+    revocation_epoch: u32,
+) {
+    let head = shm
+        .read(GPUPORTAL_OFF_CQE_PROD_HEAD, MmioWidth::U32)
+        .unwrap_or(0) as u32;
+    let tail = shm
+        .read(GPUPORTAL_OFF_CQE_CONS_TAIL, MmioWidth::U32)
+        .unwrap_or(0) as u32;
+    if head.wrapping_sub(tail) >= GPUDRV_CQE_RING_SLOTS as u32 {
+        return;
+    }
+    let off = GPUPORTAL_OFF_CQE_RING + ((head as usize) & (GPUDRV_CQE_RING_SLOTS - 1)) * 32;
+    let meta = u64::from(stage_mask)
+        | (u64::from(active_slot) << 8)
+        | (u64::from(status) << 16)
+        | (u64::from(err_code) << 32);
+    let _ = shm.write(off, MmioWidth::U64, fence_seq);
+    let _ = shm.write(off + 8, MmioWidth::U64, present_ts_us);
+    let _ = shm.write(off + 16, MmioWidth::U64, meta);
+    let _ = shm.write(off + 24, MmioWidth::U64, u64::from(revocation_epoch));
+    fence(Ordering::Release);
+    let _ = shm.write(
+        GPUPORTAL_OFF_CQE_PROD_HEAD,
+        MmioWidth::U32,
+        u64::from(head.wrapping_add(1)),
+    );
+}
+
 /// Safe entry point executed inside isolated CPL3 `GPUDRV.ELF` (`ASID=9`, `ProcessRealm::DriverHost`).
 pub fn run_gpudrv(shm_va: u64) -> ! {
     let base = if shm_va != 0 {
@@ -308,6 +343,8 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
         sys_exit_console(os_abi::KERN_USER_EXIT_PORTAL_ERR);
     }
 
+    let mut host = GpuDrvHostState::ZERO;
+    let _ = host.init_host(1);
     let (mut hw_gpu, cursor_va, cur_scale) = init_granted_virtio_gpu(&shm);
     let backend_kind = if hw_gpu.is_some() {
         GPUDRV_BACKEND_VIRTIO_GPU_2D
@@ -324,6 +361,11 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
         GPUPORTAL_OFF_STATE,
         MmioWidth::U16,
         u64::from(GPUDRV_STATE_READY),
+    );
+    let _ = shm.write(
+        GPUPORTAL_OFF_HOST_STATE,
+        MmioWidth::U8,
+        u64::from(host.state as u8),
     );
     fence(Ordering::Release);
 
@@ -343,6 +385,13 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
         let now_tick = sys_clock_read();
         if head == tail {
             if sched.poll_completions(now_tick).is_err() {
+                host.state = DriverHostState::Faulted;
+                host.tdr_resets = host.tdr_resets.saturating_add(1);
+                let _ = shm.write(
+                    GPUPORTAL_OFF_HOST_STATE,
+                    MmioWidth::U8,
+                    u64::from(host.state as u8),
+                );
                 let _ = shm.write(
                     GPUPORTAL_OFF_TDR_RESETS,
                     MmioWidth::U64,
@@ -357,7 +406,9 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
             let _ = sys_wait_notify(0);
             continue;
         }
-        while tail != head {
+        let mut budget = GPUDRV_CMD_RING_SLOTS;
+        while tail != head && budget > 0 {
+            budget -= 1;
             let slot_off =
                 GPUPORTAL_OFF_CMD_RING + ((tail as usize) & (GPUDRV_CMD_RING_SLOTS - 1)) * 64;
             let opcode = shm.read(slot_off, MmioWidth::U32).unwrap_or(0) as u32;
@@ -369,6 +420,7 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
             let rect_h = shm.read(slot_off + 22, MmioWidth::U16).unwrap_or(0) as u16;
             let engine_class = shm.read(slot_off + 24, MmioWidth::U8).unwrap_or(0) as u8;
             let flags = shm.read(slot_off + 25, MmioWidth::U8).unwrap_or(0) as u8;
+            let rev_epoch = shm.read(slot_off + 28, MmioWidth::U32).unwrap_or(0) as u32;
             let vram_bytes = shm.read(slot_off + 32, MmioWidth::U64).unwrap_or(0);
             let fence_seq = shm.read(slot_off + 40, MmioWidth::U64).unwrap_or(0);
             if opcode == VIRTIO_GPU_CMD_RESOURCE_FLUSH
@@ -376,6 +428,7 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
             {
                 let no_flush = (flags & GPUDRV_CMD_FLAG_NO_FLUSH) != 0;
                 let flush_only = (flags & GPUDRV_CMD_FLAG_FLUSH_ONLY) != 0;
+                let full_flip = (flags & GPUDRV_CMD_FLAG_FULL_FLIP) != 0;
                 let mut gpu_failed = false;
                 if let Some(gpu) = hw_gpu.as_mut() {
                     let res = if no_flush {
@@ -383,7 +436,6 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
                     } else if flush_only {
                         gpu.flush_dirty_rect(rect_x, rect_y, rect_w, rect_h)
                     } else {
-                        let full_flip = (flags & GPUDRV_CMD_FLAG_FULL_FLIP) != 0;
                         gpu.present_rect(rect_x, rect_y, rect_w, rect_h, full_flip)
                     };
                     if res.is_err() {
@@ -393,6 +445,13 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
                 }
                 if gpu_failed {
                     hw_gpu = None;
+                    host.state = DriverHostState::Faulted;
+                    host.tdr_resets = host.tdr_resets.saturating_add(1);
+                    let _ = shm.write(
+                        GPUPORTAL_OFF_HOST_STATE,
+                        MmioWidth::U8,
+                        u64::from(host.state as u8),
+                    );
                     let _ = shm.write(GPUPORTAL_OFF_DRIVER_READY, MmioWidth::U8, 0);
                     let _ = shm.write(
                         GPUPORTAL_OFF_BACKEND_KIND,
@@ -409,9 +468,37 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
                         MmioWidth::U64,
                         sched.total_tdr_resets().saturating_add(1),
                     );
+                    push_gpu_cqe(
+                        &shm,
+                        fence_seq,
+                        now_tick,
+                        GPU_CQE_STAGE_SUBMITTED,
+                        u8::from(full_flip),
+                        1,
+                        KernelErrorCode::Busy as u32,
+                        rev_epoch,
+                    );
                     fence(Ordering::Release);
-                } else if !no_flush {
-                    frames_flushed = frames_flushed.saturating_add(1);
+                } else {
+                    let stages = if no_flush {
+                        GPU_CQE_STAGE_SUBMITTED
+                    } else {
+                        frames_flushed = frames_flushed.saturating_add(1);
+                        GPU_CQE_STAGE_SUBMITTED
+                            | GPU_CQE_STAGE_FLUSH_ACKED
+                            | GPU_CQE_STAGE_PRESENTED
+                            | GPU_CQE_STAGE_RELEASED
+                    };
+                    push_gpu_cqe(
+                        &shm,
+                        fence_seq,
+                        now_tick,
+                        stages,
+                        u8::from(full_flip),
+                        0,
+                        0,
+                        rev_epoch,
+                    );
                 }
                 if fence_seq > completed_fence {
                     completed_fence = fence_seq;
@@ -441,9 +528,22 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
             {
                 let _ = sched.signal_completion(domain_id, pasid, seq, vram_bytes);
                 completed_fence = completed_fence.max(seq);
+                push_gpu_cqe(
+                    &shm,
+                    seq,
+                    now_tick,
+                    GPU_CQE_STAGE_SUBMITTED | GPU_CQE_STAGE_RELEASED,
+                    0,
+                    0,
+                    0,
+                    rev_epoch,
+                );
             }
             tail = tail.wrapping_add(1);
         }
+        host.completed_fence = completed_fence;
+        host.frames_flushed = frames_flushed;
+        let _ = host.step_once();
         let _ = shm.write(
             GPUPORTAL_OFF_COMPLETED_FENCE,
             MmioWidth::U64,

@@ -57,7 +57,7 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
     rep.resp_seq = call.req_seq;
     if let Err(err) = call.validate(DAEMON_SERVICE_STORAGED) {
         rep.status = err.as_u16();
-        rep.write_gen = svc.active_write_gen;
+        rep.write_gen = svc.intake.active_write_gen;
         rep.state_flags = svc.state_flags();
         rep.digest = svc.health_digest().to_le_bytes();
         return rep.seal();
@@ -68,27 +68,18 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 u64::from(svc.blk_handle.media_state as u8),
                 svc.blk_store.gen_epoch(),
                 u64::from(svc.catalog.catalog_epoch()),
-                u64::from(svc.rejected_stale_gen),
+                u64::from(svc.intake.rejected_stale_gen),
             ];
             Ok(())
         }
 
         // Single-writer generation lifecycle controls (`ACTIVATE_GEN` / `FREEZE_AND_DRAIN`).
-        DAEMON_OP_ACTIVATE_GEN => {
-            if call.write_gen == 0 || call.write_gen < svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                svc.active_write_gen = call.write_gen;
-                svc.frozen = false;
-                svc.last_req_seq = call.req_seq;
-                rep.results[0] = u64::from(svc.active_write_gen);
-                Ok(())
-            }
-        }
+        DAEMON_OP_ACTIVATE_GEN => svc.intake.promote(call.write_gen).map(|g| {
+            svc.last_req_seq = call.req_seq;
+            rep.results[0] = u64::from(g);
+        }),
         // Lifecycle freeze & drain: reject subsequent mutations after flushing recovered media.
-        DAEMON_OP_FREEZE_AND_DRAIN => svc.require_active_gen(call.write_gen, true).and_then(|()| {
-            svc.frozen = true;
+        DAEMON_OP_FREEZE_AND_DRAIN => svc.intake.freeze(call.write_gen).and_then(|()| {
             if svc.blk_handle.media_state == DiskMediaState::Recovered && blk.is_some() {
                 flush_and_record(svc, blk.as_deref_mut())?;
             }
@@ -108,21 +99,15 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 })
         }
         // Health digest telemetry query (allowed while frozen if write_gen matches).
-        STORAGED_OP_QUERY_DIGEST => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                let d = svc.health_digest();
-                rep.results = [
-                    d.pool_epoch,
-                    d.live_physical_bytes,
-                    u64::from(d.catalog_epoch),
-                    u64::from(svc.rejected_stale_gen),
-                ];
-                Ok(())
-            }
-        }
+        STORAGED_OP_QUERY_DIGEST => svc.intake.require_query(call.write_gen).map(|()| {
+            let d = svc.health_digest();
+            rep.results = [
+                d.pool_epoch,
+                d.live_physical_bytes,
+                u64::from(d.catalog_epoch),
+                u64::from(svc.intake.rejected_stale_gen),
+            ];
+        }),
         // Catalog object / collection creation under active single-writer generation.
         STORAGED_OP_CREATE_ENTRY => svc
             .require_active_gen(call.write_gen, false)
@@ -393,38 +378,33 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 })
         }
         // Read an object strictly as it existed at a pinned RO snapshot generation.
-        STORAGED_OP_SNAPSHOT_READ => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                let obj_id = call.args[1];
-                let pin_opt = u32::try_from(call.args[0])
-                    .ok()
-                    .and_then(|sid| svc.blk_store.get_ro_snapshot(sid).map(|p| (sid, p)));
-                match (pin_opt, obj_id, blk) {
-                    (Some((sid, pin)), oid, Some(b)) if oid != 0 => svc
-                        .blk_store
-                        .read_verified_at_snapshot(
-                            b,
-                            sid,
-                            oid,
-                            &mut svc.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
-                        )
-                        .map(|n| {
-                            let _ = write_bytes(payload, 0, &svc.io_scratch[..n]);
-                            rep.payload_len = n as u32;
-                            rep.results = [
-                                n as u64,
-                                pin.pinned_gen_epoch,
-                                u64::from(os_abi::codec::crc32c_abi(&svc.io_scratch[..n])),
-                                0,
-                            ];
-                        }),
-                    _ => Err(KernelErrorCode::ResourceNotFound),
-                }
+        STORAGED_OP_SNAPSHOT_READ => svc.intake.require_query(call.write_gen).and_then(|()| {
+            let obj_id = call.args[1];
+            let pin_opt = u32::try_from(call.args[0])
+                .ok()
+                .and_then(|sid| svc.blk_store.get_ro_snapshot(sid).map(|p| (sid, p)));
+            match (pin_opt, obj_id, blk) {
+                (Some((sid, pin)), oid, Some(b)) if oid != 0 => svc
+                    .blk_store
+                    .read_verified_at_snapshot(
+                        b,
+                        sid,
+                        oid,
+                        &mut svc.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+                    )
+                    .map(|n| {
+                        let _ = write_bytes(payload, 0, &svc.io_scratch[..n]);
+                        rep.payload_len = n as u32;
+                        rep.results = [
+                            n as u64,
+                            pin.pinned_gen_epoch,
+                            u64::from(os_abi::codec::crc32c_abi(&svc.io_scratch[..n])),
+                            0,
+                        ];
+                    }),
+                _ => Err(KernelErrorCode::ResourceNotFound),
             }
-        }
+        }),
         STORAGED_OP_RECEIPT_UPSERT => {
             crate::upgrade_receipt_rpc::handle_receipt_upsert(svc, call, payload, blk, &mut rep)
         }
@@ -435,11 +415,8 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
             crate::upgrade_receipt_rpc::handle_upgrade_ctl(svc, call, payload, blk, &mut rep)
         }
         // Read-only media stats or CRC32C-verified CoW object readback.
-        STORAGED_OP_STAT_MEDIA => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else if call.args[0] != 0 {
+        STORAGED_OP_STAT_MEDIA => svc.intake.require_query(call.write_gen).and_then(|()| {
+            if call.args[0] != 0 {
                 match blk {
                     None => Err(KernelErrorCode::ResourceNotFound),
                     Some(b) => svc
@@ -471,13 +448,13 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 ];
                 Ok(())
             }
-        }
+        }),
         _ => Err(KernelErrorCode::Unsupported),
     };
     if let Err(err) = res {
         rep.status = err.as_u16();
     }
-    rep.write_gen = svc.active_write_gen;
+    rep.write_gen = svc.intake.active_write_gen;
     rep.state_flags = svc.state_flags();
     rep.digest = svc.health_digest().to_le_bytes();
     rep.seal()

@@ -19,9 +19,7 @@ use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLayerDesc, SurfaceLease};
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
 use os_abi::constants::{FRAME_PACER_60HZ_US, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
-use os_abi::daemon_portal::{
-    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
-};
+use os_abi::daemon_portal::{DaemonCallFrame, DaemonIntakeGate, DaemonReplyFrame};
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::ports::{CompositorPartitionPort, SurfaceAppearancePort};
@@ -95,10 +93,8 @@ pub struct CompositorDaemonService {
     pub modal_rect: DirtyRect,
     pub fence_tracker: FenceStageTracker,
     pub active_swap_slot: u8,
-    pub active_write_gen: u32,
-    pub frozen: bool,
+    pub intake: DaemonIntakeGate,
     pub last_req_seq: u32,
-    pub rejected_stale_gen: u32,
     pub display_epoch: u32,
     pub overlay_escalation_blocked: bool,
     pub initialized: bool,
@@ -120,10 +116,8 @@ impl CompositorDaemonService {
         modal_rect: DirtyRect::ZERO,
         fence_tracker: FenceStageTracker::ZERO,
         active_swap_slot: 0,
-        active_write_gen: 0,
-        frozen: false,
+        intake: DaemonIntakeGate::ZERO,
         last_req_seq: 0,
-        rejected_stale_gen: 0,
         display_epoch: 0,
         overlay_escalation_blocked: false,
         initialized: false,
@@ -160,14 +154,7 @@ impl CompositorDaemonService {
         call_gen: u32,
         allow_frozen: bool,
     ) -> Result<(), KernelErrorCode> {
-        if self.active_write_gen == 0 || call_gen != self.active_write_gen {
-            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-            return Err(KernelErrorCode::InvalidGeneration);
-        }
-        if self.frozen && !allow_frozen {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        Ok(())
+        self.intake.require_active(call_gen, allow_frozen)
     }
 
     /// Upsert one client surface layer with explicit `(pid, owner_gen)` and partition entry.
@@ -278,14 +265,7 @@ impl CompositorDaemonService {
 
     #[must_use]
     pub const fn state_flags(&self) -> u8 {
-        let mut f = 0u8;
-        if self.active_write_gen != 0 {
-            f |= DAEMON_STATE_ACTIVE;
-        }
-        if self.frozen {
-            f |= DAEMON_STATE_FROZEN;
-        }
-        f
+        self.intake.state_flags()
     }
 
     /// Export a fixed 32-byte health & telemetry digest.

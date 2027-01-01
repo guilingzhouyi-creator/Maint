@@ -18,5 +18,5 @@ pub use moderation::InterruptModerationController;
 pub use os_abi::passthrough_abi::DmaWindowTable;
 pub use traits::{
     DmaCoherencyPolicy, DmaTransferPort, DriverCapabilityManifest, HardwareDriverAdapter,
-    IrqDispatcherPort, MmioRegisterPort,
+    IrqDispatcherPort, MmioRegisterPort, virtio_modern,
 };

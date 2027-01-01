@@ -15,8 +15,7 @@ use os_abi::codec::{read_u16_le, read_u32_le, read_u64_le, write_bytes};
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
 use os_abi::constants::{BLK_SECTOR_BYTES, DOMAIN_STORAGE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
 use os_abi::daemon_portal::{
-    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
-    STORAGED_OP_ATTACH_RECOVER,
+    DaemonCallFrame, DaemonIntakeGate, DaemonReplyFrame, STORAGED_OP_ATTACH_RECOVER,
 };
 use os_abi::durable_receipt::DurableEffectReceiptLedger;
 use os_abi::error::KernelErrorCode;
@@ -113,10 +112,8 @@ pub struct StorageDaemonService {
     pub partitions: [PartitionDesc; 8],
     pub partition_count: u8,
     pub partition_scheme: PartitionScheme,
-    pub active_write_gen: u32,
-    pub frozen: bool,
+    pub intake: DaemonIntakeGate,
     pub last_req_seq: u32,
-    pub rejected_stale_gen: u32,
     pub last_flush_err: u16,
     pub service_ticks: u64,
     pub initialized: bool,
@@ -138,10 +135,8 @@ impl StorageDaemonService {
         partitions: [PartitionDesc::ZERO; 8],
         partition_count: 0,
         partition_scheme: PartitionScheme::Raw,
-        active_write_gen: 0,
-        frozen: false,
+        intake: DaemonIntakeGate::ZERO,
         last_req_seq: 0,
-        rejected_stale_gen: 0,
         last_flush_err: 0,
         service_ticks: 0,
         initialized: false,
@@ -172,14 +167,7 @@ impl StorageDaemonService {
         call_gen: u32,
         allow_frozen: bool,
     ) -> Result<(), KernelErrorCode> {
-        if self.active_write_gen == 0 || call_gen != self.active_write_gen {
-            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-            return Err(KernelErrorCode::InvalidGeneration);
-        }
-        if self.frozen && !allow_frozen {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        Ok(())
+        self.intake.require_active(call_gen, allow_frozen)
     }
 
     /// Recover existing CoW media or classify it without EVER implicitly formatting non-blank media.
@@ -392,14 +380,7 @@ impl StorageDaemonService {
 
     #[must_use]
     pub const fn state_flags(&self) -> u8 {
-        let mut f = 0u8;
-        if self.active_write_gen != 0 {
-            f |= DAEMON_STATE_ACTIVE;
-        }
-        if self.frozen {
-            f |= DAEMON_STATE_FROZEN;
-        }
-        f
+        self.intake.state_flags()
     }
 
     /// Export a fixed 32-byte health & telemetry digest.

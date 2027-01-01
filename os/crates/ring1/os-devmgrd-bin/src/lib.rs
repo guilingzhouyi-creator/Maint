@@ -16,9 +16,9 @@ use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
 use os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_DEVMGRD,
-    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DEVMGR_ENTRY_WIRE_BYTES, DEVMGRD_OP_BIND_DEVICE,
-    DEVMGRD_OP_QUARANTINE_DEVICE, DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_QUERY_REGISTRY_TABLE,
-    DEVMGRD_OP_RECORD_DRV_HEALTH, DEVMGRD_OP_SYNC_INVENTORY, DaemonCallFrame, DaemonReplyFrame,
+    DEVMGR_ENTRY_WIRE_BYTES, DEVMGRD_OP_BIND_DEVICE, DEVMGRD_OP_QUARANTINE_DEVICE,
+    DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_QUERY_REGISTRY_TABLE, DEVMGRD_OP_RECORD_DRV_HEALTH,
+    DEVMGRD_OP_SYNC_INVENTORY, DaemonCallFrame, DaemonIntakeGate, DaemonReplyFrame,
     encode_devmgr_entry_16,
 };
 use os_abi::device_abi::DeviceDesc;
@@ -89,11 +89,9 @@ impl SupervisedDriverSlot {
 pub struct DevmgrDaemonService {
     pub drv_registry: DriverClusterRegistry,
     supervised: [SupervisedDriverSlot; MAX_SUPERVISED_DRIVERS],
-    pub active_write_gen: u32,
-    pub frozen: bool,
+    pub intake: DaemonIntakeGate,
     pub initialized: bool,
     pub last_req_seq: u32,
-    pub rejected_stale_gen: u32,
     pub discovered_devs: u16,
     pub iommu_units: u16,
     pub hw_topology_epoch: u32,
@@ -106,11 +104,9 @@ impl DevmgrDaemonService {
     pub const ZERO: Self = Self {
         drv_registry: DriverClusterRegistry::ZERO,
         supervised: [SupervisedDriverSlot::EMPTY; MAX_SUPERVISED_DRIVERS],
-        active_write_gen: 0,
-        frozen: false,
+        intake: DaemonIntakeGate::ZERO,
         initialized: false,
         last_req_seq: 0,
-        rejected_stale_gen: 0,
         discovered_devs: 0,
         iommu_units: 0,
         hw_topology_epoch: 0,
@@ -134,14 +130,7 @@ impl DevmgrDaemonService {
         call_gen: u32,
         allow_frozen: bool,
     ) -> Result<(), KernelErrorCode> {
-        if self.active_write_gen == 0 || call_gen != self.active_write_gen {
-            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-            return Err(KernelErrorCode::InvalidGeneration);
-        }
-        if self.frozen && !allow_frozen {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        Ok(())
+        self.intake.require_active(call_gen, allow_frozen)
     }
 
     /// Reconcile live Domain A hardware devices into `DriverClusterRegistry`.
@@ -241,14 +230,7 @@ impl DevmgrDaemonService {
 
     #[must_use]
     pub const fn state_flags(&self) -> u8 {
-        let mut f = 0u8;
-        if self.active_write_gen != 0 {
-            f |= DAEMON_STATE_ACTIVE;
-        }
-        if self.frozen {
-            f |= DAEMON_STATE_FROZEN;
-        }
-        f
+        self.intake.state_flags()
     }
 
     #[must_use]
@@ -284,7 +266,7 @@ impl DevmgrDaemonService {
         rep.resp_seq = call.req_seq;
         if let Err(err) = call.validate(DAEMON_SERVICE_DEVMGRD) {
             rep.status = err.as_u16();
-            rep.write_gen = self.active_write_gen;
+            rep.write_gen = self.intake.active_write_gen;
             rep.state_flags = self.state_flags();
             rep.digest = self.health_digest().to_le_bytes();
             return rep.seal();
@@ -295,24 +277,15 @@ impl DevmgrDaemonService {
                     u64::from(self.discovered_devs),
                     u64::from(self.active_driver_count()),
                     self.sync_passes,
-                    u64::from(self.rejected_stale_gen),
+                    u64::from(self.intake.rejected_stale_gen),
                 ];
                 Ok(())
             }
-            DAEMON_OP_ACTIVATE_GEN => {
-                if call.write_gen == 0 || call.write_gen < self.active_write_gen {
-                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-                    Err(KernelErrorCode::InvalidGeneration)
-                } else {
-                    self.active_write_gen = call.write_gen;
-                    self.frozen = false;
-                    self.last_req_seq = call.req_seq;
-                    rep.results[0] = u64::from(self.active_write_gen);
-                    Ok(())
-                }
-            }
-            DAEMON_OP_FREEZE_AND_DRAIN => self.require_active_gen(call.write_gen, true).map(|()| {
-                self.frozen = true;
+            DAEMON_OP_ACTIVATE_GEN => self.intake.promote(call.write_gen).map(|g| {
+                self.last_req_seq = call.req_seq;
+                rep.results[0] = u64::from(g);
+            }),
+            DAEMON_OP_FREEZE_AND_DRAIN => self.intake.freeze(call.write_gen).map(|()| {
                 rep.results[0] = self.sync_passes;
             }),
             DEVMGRD_OP_SYNC_INVENTORY => {
@@ -425,10 +398,7 @@ impl DevmgrDaemonService {
                     Ok(())
                 }),
             DEVMGRD_OP_QUERY_REGISTRY_TABLE => {
-                if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
-                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-                    Err(KernelErrorCode::InvalidGeneration)
-                } else {
+                self.intake.require_query(call.write_gen).map(|()| {
                     let mut n = 0usize;
                     for ent in self.drv_registry.active_slice() {
                         let off = n * DEVMGR_ENTRY_WIRE_BYTES;
@@ -456,29 +426,22 @@ impl DevmgrDaemonService {
                         u64::from(self.fault_restarts_total),
                         u64::from(self.active_driver_count()),
                     ];
-                    Ok(())
-                }
+                })
             }
-            DEVMGRD_OP_QUERY_DIGEST => {
-                if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
-                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-                    Err(KernelErrorCode::InvalidGeneration)
-                } else {
-                    rep.results = [
-                        u64::from(self.discovered_devs),
-                        u64::from(self.active_driver_count()),
-                        u64::from(self.fault_restarts_total),
-                        u64::from(self.rejected_stale_gen),
-                    ];
-                    Ok(())
-                }
-            }
+            DEVMGRD_OP_QUERY_DIGEST => self.intake.require_query(call.write_gen).map(|()| {
+                rep.results = [
+                    u64::from(self.discovered_devs),
+                    u64::from(self.active_driver_count()),
+                    u64::from(self.fault_restarts_total),
+                    u64::from(self.intake.rejected_stale_gen),
+                ];
+            }),
             _ => Err(KernelErrorCode::Unsupported),
         };
         if let Err(err) = res {
             rep.status = err.as_u16();
         }
-        rep.write_gen = self.active_write_gen;
+        rep.write_gen = self.intake.active_write_gen;
         rep.state_flags = self.state_flags();
         rep.digest = self.health_digest().to_le_bytes();
         rep.seal()

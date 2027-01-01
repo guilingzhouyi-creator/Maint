@@ -7,8 +7,8 @@ use os_abi::service_identity::CanonicalUnitId;
 
 use super::process_controller::ProcessSlotController;
 
-/// Canonical CPL3 process slot capacity (scalable up to 64 via 64-bit masks; boot slots `0..=5`).
-pub const MAX_PROCESS_SLOTS: usize = 16;
+/// Canonical CPL3 process slot capacity (expanded to 32 in M21; scalable up to 64 via 64-bit masks).
+pub const MAX_PROCESS_SLOTS: usize = 32;
 pub const SLOT_SYSD: usize = 0;
 pub const SLOT_CONSOLE: usize = 1;
 pub const SLOT_BLKDRV: usize = 2;
@@ -16,6 +16,9 @@ pub const SLOT_EXPLORER: usize = 3;
 pub const SLOT_INPUTDRV: usize = 4;
 pub const SLOT_DESKTOP: usize = 5;
 pub const SLOT_GPUDRV: usize = 8;
+pub const SLOT_NETDRV: usize = 10;
+pub const SLOT_NETD: usize = 11;
+pub const SLOT_USBDRV: usize = 12;
 
 /// Lifecycle state of an installed Ring 1 / Ring 2 / Tier 1 process slot.
 #[repr(u8)]

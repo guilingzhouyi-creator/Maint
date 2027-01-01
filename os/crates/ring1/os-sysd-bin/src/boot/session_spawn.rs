@@ -96,8 +96,8 @@ impl SysdRuntimeState {
             self.session
                 .record_console_spawned(cidx, slot_idx, pid, instance_gen, windowed)
         };
-        if (1..16).contains(&slot_idx) {
-            self.mapped_secondary_slots_mask |= 1u16 << slot_idx;
+        if (1..32).contains(&slot_idx) {
+            self.mapped_secondary_slots_mask |= 1u32 << slot_idx;
         }
         let domains = primary_portal
             .read_fast_status()

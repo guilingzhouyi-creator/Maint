@@ -17,18 +17,7 @@ use os_user_rt::{DaemonPortalServerView, sys_driver_grant_bind};
 const SLOT_BLKDRV: u64 = 2;
 const SECTORS_PER_4K_BLOCK: u64 = (ABI_PAGE_BYTES as u64) / BLK_SECTOR_BYTES_U64;
 
-/// Verified media ownership & recovery classification (`SUBSYSTEM_CONTRACTS.md §2.7`).
-/// Cold start is strictly `Detached`; writes are permitted ONLY in `Recovered`.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DiskMediaState {
-    #[default]
-    Detached = 0,
-    Recovered = 1,
-    BlankUninitialized = 2,
-    ForeignPool = 3,
-    CorruptOrIoError = 4,
-}
+pub use os_abi::blkdrv_shm::DiskMediaState;
 
 /// Persistent zero-`.data` handle to the Ring 0-transferred `BLKDRV.ELF` transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -54,6 +54,178 @@ pub const fn validate_mmio_access(
     Ok(())
 }
 
+/// Canonical VirtIO 1.2 PCI Modern common-configuration register offsets (VirtIO 1.2 §4.1.4.3).
+pub mod virtio_modern {
+    use os_abi::block_abi::{MmioWidth, MmioWindowPort};
+    use os_abi::error::KernelErrorCode;
+
+    pub const COMMON_OFF_DEV_FEAT_SEL: usize = 0x00;
+    pub const COMMON_OFF_DEV_FEAT: usize = 0x04;
+    pub const COMMON_OFF_DRV_FEAT_SEL: usize = 0x08;
+    pub const COMMON_OFF_DRV_FEAT: usize = 0x0C;
+    pub const COMMON_OFF_NUM_QUEUES: usize = 0x12;
+    pub const COMMON_OFF_DEV_STATUS: usize = 0x14;
+    pub const COMMON_OFF_QUEUE_SEL: usize = 0x16;
+    pub const COMMON_OFF_QUEUE_SIZE: usize = 0x18;
+    pub const COMMON_OFF_QUEUE_ENABLE: usize = 0x1C;
+    pub const COMMON_OFF_QUEUE_NOTIFY_OFF: usize = 0x1E;
+    pub const COMMON_OFF_QUEUE_DESC_LO: usize = 0x20;
+    pub const COMMON_OFF_QUEUE_DESC_HI: usize = 0x24;
+    pub const COMMON_OFF_QUEUE_AVAIL_LO: usize = 0x28;
+    pub const COMMON_OFF_QUEUE_AVAIL_HI: usize = 0x2C;
+    pub const COMMON_OFF_QUEUE_USED_LO: usize = 0x30;
+    pub const COMMON_OFF_QUEUE_USED_HI: usize = 0x34;
+
+    pub const STATUS_ACKNOWLEDGE: u8 = 0x01;
+    pub const STATUS_DRIVER: u8 = 0x02;
+    pub const STATUS_DRIVER_OK: u8 = 0x04;
+    pub const STATUS_FEATURES_OK: u8 = 0x08;
+    pub const STATUS_FAILED: u8 = 0x80;
+
+    /// VirtIO 1.2 feature bit 32 (`VIRTIO_F_VERSION_1`) and bit 33 (`VIRTIO_F_ACCESS_PLATFORM`).
+    pub const FEAT_HI_VERSION_1: u32 = 1 << 0;
+    pub const FEAT_HI_ACCESS_PLATFORM: u32 = 1 << 1;
+
+    /// Execute the canonical VirtIO 1.2 §3.1.1 5-step initialization handshake
+    /// (`RESET -> ACKNOWLEDGE -> DRIVER -> negotiate features -> FEATURES_OK readback`).
+    /// Caller configures virtqueues and then invokes [`finish_driver_ok`].
+    pub fn begin_modern_init<M: MmioWindowPort>(
+        bar: &M,
+        common_off: usize,
+        req_lo: u32,
+        opt_lo: u32,
+        require_iommu: bool,
+    ) -> Result<(u32, u32), KernelErrorCode> {
+        // Step 1: Reset device (`status = 0`) and confirm quiescence.
+        bar.write(common_off + COMMON_OFF_DEV_STATUS, MmioWidth::U8, 0)?;
+        let _ = bar.read(common_off + COMMON_OFF_DEV_STATUS, MmioWidth::U8)?;
+        // Step 2 & 3: ACKNOWLEDGE | DRIVER.
+        let mut st = u64::from(STATUS_ACKNOWLEDGE);
+        bar.write(common_off + COMMON_OFF_DEV_STATUS, MmioWidth::U8, st)?;
+        st |= u64::from(STATUS_DRIVER);
+        bar.write(common_off + COMMON_OFF_DEV_STATUS, MmioWidth::U8, st)?;
+        // Step 4: Read & negotiate 64-bit feature vectors.
+        bar.write(common_off + COMMON_OFF_DEV_FEAT_SEL, MmioWidth::U32, 0)?;
+        let dev_lo = bar.read(common_off + COMMON_OFF_DEV_FEAT, MmioWidth::U32)? as u32;
+        bar.write(common_off + COMMON_OFF_DEV_FEAT_SEL, MmioWidth::U32, 1)?;
+        let dev_hi = bar.read(common_off + COMMON_OFF_DEV_FEAT, MmioWidth::U32)? as u32;
+        let req_hi = FEAT_HI_VERSION_1
+            | if require_iommu {
+                FEAT_HI_ACCESS_PLATFORM
+            } else {
+                0
+            };
+        if (dev_lo & req_lo) != req_lo || (dev_hi & req_hi) != req_hi {
+            let _ = bar.write(
+                common_off + COMMON_OFF_DEV_STATUS,
+                MmioWidth::U8,
+                u64::from(STATUS_FAILED),
+            );
+            return Err(KernelErrorCode::Unsupported);
+        }
+        let drv_lo = req_lo | (dev_lo & opt_lo);
+        let drv_hi = req_hi | (dev_hi & FEAT_HI_ACCESS_PLATFORM);
+        bar.write(common_off + COMMON_OFF_DRV_FEAT_SEL, MmioWidth::U32, 0)?;
+        bar.write(
+            common_off + COMMON_OFF_DRV_FEAT,
+            MmioWidth::U32,
+            u64::from(drv_lo),
+        )?;
+        bar.write(common_off + COMMON_OFF_DRV_FEAT_SEL, MmioWidth::U32, 1)?;
+        bar.write(
+            common_off + COMMON_OFF_DRV_FEAT,
+            MmioWidth::U32,
+            u64::from(drv_hi),
+        )?;
+        // Step 5: Set FEATURES_OK and verify device did not clear it.
+        st |= u64::from(STATUS_FEATURES_OK);
+        bar.write(common_off + COMMON_OFF_DEV_STATUS, MmioWidth::U8, st)?;
+        let rb = bar.read(common_off + COMMON_OFF_DEV_STATUS, MmioWidth::U8)? as u8;
+        if (rb & STATUS_FEATURES_OK) == 0 {
+            let _ = bar.write(
+                common_off + COMMON_OFF_DEV_STATUS,
+                MmioWidth::U8,
+                u64::from(STATUS_FAILED),
+            );
+            return Err(KernelErrorCode::Unsupported);
+        }
+        Ok((drv_lo, drv_hi))
+    }
+
+    /// Finalize VirtIO 1.2 device activation (`DRIVER_OK`) after virtqueues are programmed.
+    pub fn finish_driver_ok<M: MmioWindowPort>(
+        bar: &M,
+        common_off: usize,
+    ) -> Result<(), KernelErrorCode> {
+        let st = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK;
+        bar.write(
+            common_off + COMMON_OFF_DEV_STATUS,
+            MmioWidth::U8,
+            u64::from(st),
+        )
+    }
+
+    /// Program a split virtqueue's 64-bit descriptor/avail/used IOVAs and enable it.
+    pub fn program_split_virtqueue<M: MmioWindowPort>(
+        bar: &M,
+        common_off: usize,
+        queue_idx: u16,
+        desc_iova: u64,
+        avail_iova: u64,
+        used_iova: u64,
+        max_size: u16,
+    ) -> Result<(u16, u16), KernelErrorCode> {
+        bar.write(
+            common_off + COMMON_OFF_QUEUE_SEL,
+            MmioWidth::U16,
+            u64::from(queue_idx),
+        )?;
+        let hw_sz = bar.read(common_off + COMMON_OFF_QUEUE_SIZE, MmioWidth::U16)? as u16;
+        if hw_sz == 0 {
+            return Err(KernelErrorCode::ResourceNotFound);
+        }
+        let qsz = hw_sz.min(max_size);
+        bar.write(
+            common_off + COMMON_OFF_QUEUE_SIZE,
+            MmioWidth::U16,
+            u64::from(qsz),
+        )?;
+        let notify_off = bar.read(common_off + COMMON_OFF_QUEUE_NOTIFY_OFF, MmioWidth::U16)? as u16;
+        bar.write(
+            common_off + COMMON_OFF_QUEUE_DESC_LO,
+            MmioWidth::U32,
+            desc_iova & 0xFFFF_FFFF,
+        )?;
+        bar.write(
+            common_off + COMMON_OFF_QUEUE_DESC_HI,
+            MmioWidth::U32,
+            desc_iova >> 32,
+        )?;
+        bar.write(
+            common_off + COMMON_OFF_QUEUE_AVAIL_LO,
+            MmioWidth::U32,
+            avail_iova & 0xFFFF_FFFF,
+        )?;
+        bar.write(
+            common_off + COMMON_OFF_QUEUE_AVAIL_HI,
+            MmioWidth::U32,
+            avail_iova >> 32,
+        )?;
+        bar.write(
+            common_off + COMMON_OFF_QUEUE_USED_LO,
+            MmioWidth::U32,
+            used_iova & 0xFFFF_FFFF,
+        )?;
+        bar.write(
+            common_off + COMMON_OFF_QUEUE_USED_HI,
+            MmioWidth::U32,
+            used_iova >> 32,
+        )?;
+        bar.write(common_off + COMMON_OFF_QUEUE_ENABLE, MmioWidth::U16, 1)?;
+        Ok((qsz, notify_off))
+    }
+}
+
 /// Portable IOMMU-bounded DMA validation and cache-coherency sync port.
 pub trait DmaTransferPort {
     /// Return whether this device uses hardware-coherent or explicit-sync streaming DMA.

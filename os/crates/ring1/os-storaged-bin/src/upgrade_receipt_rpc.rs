@@ -150,10 +150,7 @@ pub(crate) fn handle_receipt_query<B: BlockTransportPort>(
     let create_key = call.args[0];
     let action = call.args[1];
     if action == 0 {
-        if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-            svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-            return Err(KernelErrorCode::InvalidGeneration);
-        }
+        svc.intake.require_query(call.write_gen)?;
         let (_, rec) = svc
             .receipt_ledger
             .find_by_create_key(create_key)
@@ -215,10 +212,7 @@ pub(crate) fn handle_upgrade_ctl<B: BlockTransportPort>(
     match sub {
         // Export sealed OS + Terminal version descriptors and live negotiated verdict.
         UpgradeCtlSubOp::Status => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                return Err(KernelErrorCode::InvalidGeneration);
-            }
+            svc.intake.require_query(call.write_gen)?;
             let target = parse_target_arg(call.args[1])?;
             let tr = *svc.upgrade_fsm.track(target);
             let os_desc = svc.upgrade_fsm.live_os_desc();

@@ -67,6 +67,59 @@ pub const INPUTPORTAL_OFF_GUI_QUIESCED_SKIPS: usize = 2772;
 pub const INPUTPORTAL_OFF_DEV_CLASSES: usize = 2776;
 /// Active hardware transport capability bits (`INPUT_TRANSPORT_FLAG_*`) reported truthfully by `INPUTDRV`.
 pub const INPUTPORTAL_OFF_HW_TRANSPORT_MASK: usize = 2780;
+/// Symmetric 16-slot control SQ/CQ header & ring offsets inside existing 4 KiB page (`2784..3840`, +0 pages).
+pub const INPUTDRV_CTRL_RING_SLOTS: usize = 16;
+pub const INPUTPORTAL_OFF_CTRL_SQ_HEAD: usize = 2784;
+pub const INPUTPORTAL_OFF_CTRL_SQ_TAIL: usize = 2788;
+pub const INPUTPORTAL_OFF_CTRL_CQ_HEAD: usize = 2792;
+pub const INPUTPORTAL_OFF_CTRL_CQ_TAIL: usize = 2796;
+pub const INPUTPORTAL_OFF_CTRL_ACK_EPOCH: usize = 2800;
+pub const INPUTPORTAL_OFF_HOST_STATE: usize = 2804;
+pub const INPUTPORTAL_OFF_CTRL_SQ_RING: usize = 2816;
+pub const INPUTPORTAL_OFF_CTRL_CQ_RING: usize = 3328;
+
+/// Symmetric `InputCtrlSqeDesc::opcode` values (`Ring 0/1 -> INPUTDRV`).
+pub const INPUT_CTRL_OP_NOP: u16 = 0;
+pub const INPUT_CTRL_OP_GATE_SYNC: u16 = 1;
+pub const INPUT_CTRL_OP_RESET_TRANSIENT: u16 = 2;
+pub const INPUT_CTRL_OP_QUERY_HEALTH: u16 = 3;
+
+/// 32-byte symmetric control SQE submitted to `INPUTDRV.ELF` (`16 x 32 B = 512 B`).
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputCtrlSqeDesc {
+    pub req_seq: u32,
+    pub opcode: u16,
+    pub flags: u16,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub gate_epoch: u32,
+    pub reserved: u32,
+}
+
+/// 32-byte symmetric control CQE completed by `INPUTDRV.ELF` (`16 x 32 B = 512 B`).
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputCtrlCqeDesc {
+    pub req_seq: u32,
+    pub ack_epoch: u32,
+    pub dev_mask: u32,
+    pub status: u16,
+    pub host_state: u16,
+    pub err_code: u32,
+    pub processed_lo: u32,
+    pub reserved: [u32; 2],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<InputCtrlSqeDesc>() == 32);
+    assert!(core::mem::size_of::<InputCtrlCqeDesc>() == 32);
+    assert!(
+        INPUTPORTAL_OFF_CTRL_SQ_RING + INPUTDRV_CTRL_RING_SLOTS * 32
+            == INPUTPORTAL_OFF_CTRL_CQ_RING
+    );
+    assert!(INPUTPORTAL_OFF_CTRL_CQ_RING + INPUTDRV_CTRL_RING_SLOTS * 32 <= INPUTDRV_SHM_BYTES);
+};
 
 /// Bit inside `INPUTPORTAL_OFF_PERIPHERAL_GATE` permitting `GuiPointer` motion/click polling.
 pub const INPUT_GATE_BIT_GUI_POINTER_ACTIVE: u32 = 1 << 0;

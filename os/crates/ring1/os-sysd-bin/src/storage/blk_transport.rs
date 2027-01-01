@@ -19,18 +19,7 @@ const SLOT_BLKDRV: u64 = 2;
 pub const BOOT_PERSIST_POOL_UUID: u64 = 0x4741_5445_4F53_5132;
 const SECTORS_PER_4K_BLOCK: u64 = (ABI_PAGE_BYTES as u64) / BLK_SECTOR_BYTES_U64;
 
-/// Verified media ownership & recovery classification (`SUBSYSTEM_CONTRACTS.md §2.7`).
-/// Regular writes are permitted ONLY when `DiskMediaState::Recovered`.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DiskMediaState {
-    #[default]
-    Detached = 0,
-    Recovered = 1,
-    BlankUninitialized = 2,
-    ForeignPool = 3,
-    CorruptOrIoError = 4,
-}
+pub use os_abi::blkdrv_shm::DiskMediaState;
 
 /// Persistent zero-`.data` value handle to the live CPL3 `BLKDRV.ELF` transport (`0` heap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

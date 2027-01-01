@@ -88,6 +88,12 @@ pub const GPUPORTAL_OFF_CMD_CONS_TAIL: usize = 20;
 pub const GPUPORTAL_OFF_COMPLETED_FENCE: usize = 24;
 pub const GPUPORTAL_OFF_TDR_RESETS: usize = 32;
 pub const GPUPORTAL_OFF_FRAMES_FLUSHED: usize = 40;
+/// Producer head of the 32-slot symmetric [`GpuCompletionDesc`] ring (`GPUDRV -> Ring 0/COMPD`).
+pub const GPUPORTAL_OFF_CQE_PROD_HEAD: usize = 48;
+/// Consumer tail of the 32-slot symmetric [`GpuCompletionDesc`] ring (`Ring 0/COMPD -> GPUDRV`).
+pub const GPUPORTAL_OFF_CQE_CONS_TAIL: usize = 52;
+/// Live [`os_abi::ports::DriverHostState`] mirrored by `GPUDRV.ELF` (`0..=4`).
+pub const GPUPORTAL_OFF_HOST_STATE: usize = 56;
 pub const GPUPORTAL_OFF_CMD_RING: usize = 64;
 
 /// Ring 0 hardware BAR/DMA/scanout grant block inside `GpuDrvPortal` (`2112..2208`, 96 B).
@@ -148,12 +154,53 @@ pub struct GpuCommandDesc {
     pub backing_phys: u64,
 }
 
+/// Symmetric 32-slot completion ring (`32 x 32 B = 1,024 B` at `2240..3264`, +0 extra pages).
+pub const GPUPORTAL_OFF_CQE_RING: usize = 2240;
+pub const GPUDRV_CQE_RING_SLOTS: usize = 32;
+
+/// `GpuCompletionDesc::stage_mask` 4-stage presentation fence bits.
+pub const GPU_CQE_STAGE_SUBMITTED: u8 = 1 << 0;
+pub const GPU_CQE_STAGE_FLUSH_ACKED: u8 = 1 << 1;
+pub const GPU_CQE_STAGE_PRESENTED: u8 = 1 << 2;
+pub const GPU_CQE_STAGE_RELEASED: u8 = 1 << 3;
+
+/// 32-byte symmetric GPU completion entry written by `GPUDRV.ELF` into `GPUPORTAL_OFF_CQE_RING`.
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuCompletionDesc {
+    pub fence_seq: u64,
+    pub present_ts_us: u64,
+    pub stage_mask: u8,
+    pub active_slot: u8,
+    pub status: u16,
+    pub err_code: u32,
+    pub revocation_epoch: u32,
+    pub reserved: u32,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<GpuCommandDesc>() == 64);
     assert!(core::mem::align_of::<GpuCommandDesc>() == 64);
+    assert!(core::mem::size_of::<GpuCompletionDesc>() == 32);
+    assert!(core::mem::align_of::<GpuCompletionDesc>() == 32);
     assert!(GPUPORTAL_OFF_CMD_RING + GPUDRV_CMD_RING_SLOTS * 64 == GPUPORTAL_OFF_HW_GRANT);
-    assert!(GPUPORTAL_OFF_HW_GRANT + GPUHW_GRANT_BYTES <= GPUDRV_SHM_BYTES);
+    assert!(GPUPORTAL_OFF_HW_GRANT + GPUHW_GRANT_BYTES <= GPUPORTAL_OFF_CURSOR_SPEC);
+    assert!(GPUPORTAL_OFF_CURSOR_SPEC + 32 == GPUPORTAL_OFF_CQE_RING);
+    assert!(GPUPORTAL_OFF_CQE_RING + GPUDRV_CQE_RING_SLOTS * 32 <= GPUDRV_SHM_BYTES);
 };
+
+impl GpuCompletionDesc {
+    pub const ZERO: Self = Self {
+        fence_seq: 0,
+        present_ts_us: 0,
+        stage_mask: 0,
+        active_slot: 0,
+        status: 0,
+        err_code: 0,
+        revocation_epoch: 0,
+        reserved: 0,
+    };
+}
 
 impl GpuCommandDesc {
     pub const ZERO: Self = Self {

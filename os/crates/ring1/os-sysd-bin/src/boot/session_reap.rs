@@ -74,8 +74,8 @@ impl SysdRuntimeState {
             self.emit_reap_quarantine_fault(slot_idx, pid, generation);
             return Err(KernelErrorCode::InvalidGeneration);
         }
-        if slot_idx < 16 {
-            self.mapped_secondary_slots_mask &= !(1u16 << slot_idx);
+        if slot_idx < 32 {
+            self.mapped_secondary_slots_mask &= !(1u32 << slot_idx);
         }
         self.watchdog.remove_client(slot_idx);
         let exposed = self

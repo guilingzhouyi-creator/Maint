@@ -381,7 +381,7 @@ impl DaemonPortalClientView {
     }
 
     pub fn from_slot_idx(slot_idx: usize) -> Result<Self, KernelErrorCode> {
-        if slot_idx == 0 || slot_idx >= 16 {
+        if slot_idx == 0 || slot_idx >= 32 {
             return Err(KernelErrorCode::SlotNotFound);
         }
         let va = KERN_RING1_CLIENT_PORTAL_BASE_VA

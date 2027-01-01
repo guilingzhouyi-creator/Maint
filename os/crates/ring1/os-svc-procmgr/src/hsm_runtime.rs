@@ -20,13 +20,14 @@ pub struct HsmDomainSnapshot {
     pub rejected_edges_total: u32,
 }
 
-/// Zero-heap, all-zero `.bss` 4-domain orthogonal HSM coordinator hosted by Ring 1 `SYSD.ELF`.
+/// Zero-heap, all-zero `.bss` 5-domain orthogonal HSM coordinator hosted by Ring 1 `SYSD.ELF`.
 #[derive(Debug, Clone, Copy)]
 pub struct GateOsHsmCoordinator {
-    pub session: DynamicHsm<15, 28>,
+    pub session: DynamicHsm<15, 32>,
     pub proc_sup: DynamicHsm<11, 16>,
     pub pointer_drv: DynamicHsm<6, 10>,
     pub cursor: DynamicHsm<7, 14>,
+    pub power: DynamicHsm<7, 12>,
     pub latch_reconciles_total: u32,
     pub latch_fallback_reaps: u32,
     pub daemon_fault_reaps: u32,
@@ -39,13 +40,14 @@ impl GateOsHsmCoordinator {
         proc_sup: DynamicHsm::ZERO,
         pointer_drv: DynamicHsm::ZERO,
         cursor: DynamicHsm::ZERO,
+        power: DynamicHsm::ZERO,
         latch_reconciles_total: 0,
         latch_fallback_reaps: 0,
         daemon_fault_reaps: 0,
         livelock_breaks: 0,
     };
 
-    /// Initialize all four orthogonal HSM domains from zeroed `.bss`.
+    /// Initialize all five orthogonal HSM domains from zeroed `.bss`.
     pub fn init_runtime(&mut self, pointer_hw_present: bool) {
         self.session.init(
             HsmDomainId::SessionPresentation as u8,
@@ -67,6 +69,7 @@ impl GateOsHsmCoordinator {
             CUR_DISABLED_NON_GUI,
             &CUR_BASE_RULES,
         );
+        self.power.init(5, PWR_D0_ACTIVE, &PWR_BASE_RULES);
         self.latch_reconciles_total = 0;
         self.latch_fallback_reaps = 0;
         self.daemon_fault_reaps = 0;
@@ -162,6 +165,27 @@ impl GateOsHsmCoordinator {
             g |= CUR_GUARD_IDLE_HIDE_ON;
         }
         self.cursor.dispatch(&CUR_HSM_TOPO, event, g)
+    }
+
+    /// Dispatch a Power & Topology transition event (leaf-first suspend, IOMMU+clock reverify wake).
+    pub fn dispatch_power(
+        &mut self,
+        event: u16,
+        guards: u8,
+    ) -> Result<HsmStepOutcome, KernelErrorCode> {
+        self.power.dispatch(&PWR_HSM_TOPO, event, guards)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn power_state(&self) -> u8 {
+        self.power.current
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_power_suspended(&self) -> bool {
+        PWR_HSM_TOPO.is_in(self.power.current, PWR_SUPER_SUSPENDED)
     }
 
     /// Enforce strict cross-domain invariants whenever Domain 1 (`SessionPresentation`) changes.

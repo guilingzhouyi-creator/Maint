@@ -139,7 +139,7 @@ pub struct SysdRuntimeState {
     pub pending_session_action: providers::session_provider::PendingSessionAction,
     pub pending_exited_pids: storage::diag_persist::Ring8U32,
     pub pending_hotkeys: storage::diag_persist::Ring8U32,
-    pub mapped_secondary_slots_mask: u16,
+    pub mapped_secondary_slots_mask: u32,
     pub boot_dev_mode: bool,
     pub logd_cutover: os_svc_procmgr::SingleWriterCutoverFsm,
     pub logd_req_seq: u32,

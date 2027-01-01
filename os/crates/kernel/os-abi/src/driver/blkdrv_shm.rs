@@ -22,6 +22,19 @@ pub const BLKDRV_STATE_READY: u16 = 1;
 pub const BLKDRV_STATE_FAULTED: u16 = 2;
 pub const BLKDRV_STATE_QUARANTINED: u16 = 3;
 
+/// Canonical verified block media ownership & recovery state shared by `SYSD` and `STORAGED`.
+/// Cold start is strictly `Detached`; regular writes are permitted ONLY in `Recovered`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiskMediaState {
+    #[default]
+    Detached = 0,
+    Recovered = 1,
+    BlankUninitialized = 2,
+    ForeignPool = 3,
+    CorruptOrIoError = 4,
+}
+
 /// `BlkDrvPortal::req_op` block driver request opcodes.
 pub const BLKDRV_REQ_NOP: u32 = 0;
 pub const BLKDRV_REQ_READ: u32 = 1;
@@ -79,6 +92,59 @@ pub const BLKPORTAL_OFF_RESP_STATUS: usize = 108;
 pub const BLKPORTAL_OFF_RESP_EPOCH: usize = 112;
 pub const BLKPORTAL_OFF_RESERVED2: usize = 116;
 pub const BLKPORTAL_OFF_COMPLETED_OPS: usize = 120;
+
+/// Symmetric QD=16 async SQ/CQ ring offsets inside existing `BlkDrvPortal` Page 0 (`128..1792`, +0 pages).
+pub const BLKDRV_SQ_RING_SLOTS: usize = 16;
+pub const BLKDRV_CQ_RING_SLOTS: usize = 16;
+pub const BLKPORTAL_OFF_SQ_HEAD: usize = 128;
+pub const BLKPORTAL_OFF_CQ_TAIL: usize = 132;
+/// Consumer tail placed on a separate 64 B cache line (`+192`) to prevent cross-core false sharing.
+pub const BLKPORTAL_OFF_SQ_TAIL: usize = 192;
+pub const BLKPORTAL_OFF_CQ_HEAD: usize = 196;
+pub const BLKPORTAL_OFF_SQ_RING: usize = 256;
+pub const BLKPORTAL_OFF_CQ_RING: usize = 1280;
+
+/// `BlkSqeDesc::flags` durability bits.
+pub const BLK_SQE_FLAG_FUA: u16 = 1 << 0;
+pub const BLK_SQE_FLAG_FLUSH: u16 = 1 << 1;
+pub const BLK_SQE_FLAG_BARRIER: u16 = 1 << 2;
+
+/// 64-byte cache-line-aligned async block submission descriptor (`16 x 64 B = 1,024 B`).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlkSqeDesc {
+    pub req_seq: u32,
+    pub op: u16,
+    pub flags: u16,
+    pub grant_epoch: u32,
+    pub buf_slot: u16,
+    pub sector_cnt: u16,
+    pub lba: u64,
+    pub byte_len: u32,
+    pub submit_tsc_lo: u32,
+    pub reserved: [u64; 4],
+}
+
+/// 32-byte async block completion descriptor (`16 x 32 B = 512 B`).
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlkCqeDesc {
+    pub req_seq: u32,
+    pub grant_epoch: u32,
+    pub status: u32,
+    pub io_us: u32,
+    pub media_gen: u32,
+    pub err_detail: u32,
+    pub completed_bytes: u32,
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<BlkSqeDesc>() == 64);
+    assert!(core::mem::size_of::<BlkCqeDesc>() == 32);
+    assert!(BLKPORTAL_OFF_SQ_RING + BLKDRV_SQ_RING_SLOTS * 64 == BLKPORTAL_OFF_CQ_RING);
+    assert!(BLKPORTAL_OFF_CQ_RING + BLKDRV_CQ_RING_SLOTS * 32 <= 4096);
+};
 
 /// 128-byte aligned shared mailbox header between `SYSD.ELF` (`CR3 #1`) and `BLKDRV.ELF` (`CR3 #3`).
 #[repr(C, align(64))]

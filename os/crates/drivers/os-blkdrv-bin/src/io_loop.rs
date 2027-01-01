@@ -4,10 +4,12 @@
 use core::sync::atomic::{Ordering, fence};
 
 use os_abi::blkdrv_shm::{
-    BLKDRV_REQ_FAULT_INJECT, BLKDRV_REQ_FLUSH, BLKDRV_REQ_QUIESCE, BLKDRV_REQ_READ,
-    BLKDRV_REQ_WRITE, BLKDRV_SHM_DATA_OFF, BLKPORTAL_OFF_COMPLETED_OPS, BLKPORTAL_OFF_REQ_EPOCH,
-    BLKPORTAL_OFF_REQ_LBA, BLKPORTAL_OFF_REQ_LEN, BLKPORTAL_OFF_REQ_OP, BLKPORTAL_OFF_REQ_SEQ,
-    BLKPORTAL_OFF_RESP_EPOCH, BLKPORTAL_OFF_RESP_SEQ, BLKPORTAL_OFF_RESP_STATUS,
+    BLKDRV_CQ_RING_SLOTS, BLKDRV_REQ_FAULT_INJECT, BLKDRV_REQ_FLUSH, BLKDRV_REQ_QUIESCE,
+    BLKDRV_REQ_READ, BLKDRV_REQ_WRITE, BLKDRV_SHM_DATA_OFF, BLKDRV_SQ_RING_SLOTS,
+    BLKPORTAL_OFF_COMPLETED_OPS, BLKPORTAL_OFF_CQ_HEAD, BLKPORTAL_OFF_CQ_RING,
+    BLKPORTAL_OFF_CQ_TAIL, BLKPORTAL_OFF_REQ_EPOCH, BLKPORTAL_OFF_REQ_LBA, BLKPORTAL_OFF_REQ_LEN,
+    BLKPORTAL_OFF_REQ_OP, BLKPORTAL_OFF_REQ_SEQ, BLKPORTAL_OFF_RESP_EPOCH, BLKPORTAL_OFF_RESP_SEQ,
+    BLKPORTAL_OFF_RESP_STATUS, BLKPORTAL_OFF_SQ_HEAD, BLKPORTAL_OFF_SQ_RING, BLKPORTAL_OFF_SQ_TAIL,
 };
 use os_abi::block_abi::{BlockTransportPort, MmioWidth, MmioWindowPort};
 use os_abi::error::KernelErrorCode;
@@ -163,7 +165,7 @@ pub(crate) fn step_portal_request<T: PipelinedBlockTransport>(
         .read(BLKPORTAL_OFF_RESP_SEQ, MmioWidth::U32)
         .unwrap_or(0) as u32;
     if req_seq == 0 || req_seq == resp_seq {
-        return false;
+        return step_sq_ring_batch(shm, transport, host, io_buf_4k) > 0;
     }
 
     let req_op = shm.read(BLKPORTAL_OFF_REQ_OP, MmioWidth::U32).unwrap_or(0) as u32;
@@ -223,5 +225,94 @@ pub(crate) fn step_portal_request<T: PipelinedBlockTransport>(
     );
     fence(Ordering::Release);
     let _ = shm.write(BLKPORTAL_OFF_RESP_SEQ, MmioWidth::U32, u64::from(req_seq));
+    let _ = step_sq_ring_batch(shm, transport, host, io_buf_4k);
     true
+}
+
+/// Drain up to `BLKDRV_SQ_RING_SLOTS` (16) pipelined async [`BlkSqeDesc`] requests and publish
+/// symmetric [`BlkCqeDesc`] completions inside existing Page 0 (`BLKPORTAL_OFF_SQ_RING/CQ_RING`).
+pub(crate) fn step_sq_ring_batch<T: PipelinedBlockTransport>(
+    shm: &CheckedMmioWindow,
+    transport: &mut T,
+    host: &mut BlkDrvHostState,
+    io_buf_4k: &mut [u8; 4096],
+) -> usize {
+    fence(Ordering::Acquire);
+    let sq_head = shm.read(BLKPORTAL_OFF_SQ_HEAD, MmioWidth::U32).unwrap_or(0) as u32;
+    let mut sq_tail = shm.read(BLKPORTAL_OFF_SQ_TAIL, MmioWidth::U32).unwrap_or(0) as u32;
+    if sq_head == sq_tail {
+        return 0;
+    }
+    let mut cq_head = shm.read(BLKPORTAL_OFF_CQ_HEAD, MmioWidth::U32).unwrap_or(0) as u32;
+    let cq_tail = shm.read(BLKPORTAL_OFF_CQ_TAIL, MmioWidth::U32).unwrap_or(0) as u32;
+    let mut serviced = 0usize;
+    let mut budget = BLKDRV_SQ_RING_SLOTS;
+    while sq_tail != sq_head && budget > 0 {
+        budget -= 1;
+        let s_off = BLKPORTAL_OFF_SQ_RING + ((sq_tail as usize) & (BLKDRV_SQ_RING_SLOTS - 1)) * 64;
+        let w0 = shm.read(s_off, MmioWidth::U64).unwrap_or(0);
+        let req_seq = w0 as u32;
+        let req_op = ((w0 >> 32) & 0xFFFF) as u32;
+        let req_epoch = shm.read(s_off + 8, MmioWidth::U32).unwrap_or(0) as u32;
+        let req_lba = shm.read(s_off + 16, MmioWidth::U64).unwrap_or(0);
+        let req_len = shm.read(s_off + 24, MmioWidth::U32).unwrap_or(0) as usize;
+        let res: Result<u32, KernelErrorCode> = if req_epoch != host.grant_epoch {
+            Err(KernelErrorCode::OwnerMismatch)
+        } else {
+            match req_op {
+                BLKDRV_REQ_READ | BLKDRV_REQ_WRITE => {
+                    if req_len == 0 || req_len > 4096 || !req_len.is_multiple_of(512) {
+                        Err(KernelErrorCode::InvalidLength)
+                    } else {
+                        let is_write = req_op == BLKDRV_REQ_WRITE;
+                        let slice = &mut io_buf_4k[..req_len];
+                        let io_res = if is_write {
+                            copy_shm_to_slice(shm, slice)
+                                .and_then(|()| transport.transfer_batch(req_lba, slice, true))
+                        } else {
+                            transport
+                                .transfer_batch(req_lba, slice, false)
+                                .and_then(|()| copy_slice_to_shm(shm, slice))
+                        };
+                        io_res.map(|()| req_len as u32)
+                    }
+                }
+                BLKDRV_REQ_FLUSH => transport.flush().map(|()| 0),
+                BLKDRV_REQ_QUIESCE => {
+                    let r = transport.quiesce_and_reset();
+                    let _ = host.quiesce_host();
+                    r.map(|()| 0)
+                }
+                _ => Err(KernelErrorCode::InvalidRequest),
+            }
+        };
+        let (status, done_bytes) = match res {
+            Ok(n) => (host.record_outcome(Ok(())), n),
+            Err(e) => (host.record_outcome(Err(e)), 0),
+        };
+        if cq_head.wrapping_sub(cq_tail) < BLKDRV_CQ_RING_SLOTS as u32 {
+            let c_off =
+                BLKPORTAL_OFF_CQ_RING + ((cq_head as usize) & (BLKDRV_CQ_RING_SLOTS - 1)) * 32;
+            let _ = shm.write(
+                c_off,
+                MmioWidth::U64,
+                u64::from(req_seq) | (u64::from(host.grant_epoch) << 32),
+            );
+            let _ = shm.write(c_off + 8, MmioWidth::U64, u64::from(status));
+            let _ = shm.write(c_off + 16, MmioWidth::U64, 0);
+            let _ = shm.write(c_off + 24, MmioWidth::U64, u64::from(done_bytes));
+            cq_head = cq_head.wrapping_add(1);
+        }
+        sq_tail = sq_tail.wrapping_add(1);
+        serviced += 1;
+    }
+    let _ = shm.write(
+        BLKPORTAL_OFF_COMPLETED_OPS,
+        MmioWidth::U64,
+        host.ops_completed,
+    );
+    fence(Ordering::Release);
+    let _ = shm.write(BLKPORTAL_OFF_SQ_TAIL, MmioWidth::U32, u64::from(sq_tail));
+    let _ = shm.write(BLKPORTAL_OFF_CQ_HEAD, MmioWidth::U32, u64::from(cq_head));
+    serviced
 }

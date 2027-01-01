@@ -33,7 +33,7 @@ pub use crc_hw::{crc32c_gpr, crc32c_gpr_compact, has_hw_crc32c};
 pub use fb_blit::{
     WcBlitTarget, blit_dirty_rect_band_slice, blit_dirty_rect_slice, blit_dirty_rect_wc,
 };
-pub use mmio::CheckedMmioWindow;
+pub use mmio::{CheckedMmioWindow, WindowDmaRegion};
 pub use ps2_port::try_read_ps2_scancode;
 pub use serial::Uart16550;
 pub use sha256_hw::{

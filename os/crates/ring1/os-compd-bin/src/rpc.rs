@@ -84,7 +84,7 @@ pub(crate) fn dispatch_portal_call(
     rep.resp_seq = call.req_seq;
     if let Err(err) = call.validate(DAEMON_SERVICE_COMPD) {
         rep.status = err.as_u16();
-        rep.write_gen = svc.active_write_gen;
+        rep.write_gen = svc.intake.active_write_gen;
         rep.state_flags = svc.state_flags();
         rep.digest = svc.health_digest().to_le_bytes();
         return rep.seal();
@@ -97,28 +97,19 @@ pub(crate) fn dispatch_portal_call(
                 u64::from(svc.engine.scene().layer_count() as u32),
                 u64::from(svc.display_epoch),
                 svc.frame_pacer.frames_presented(),
-                u64::from(svc.rejected_stale_gen),
+                u64::from(svc.intake.rejected_stale_gen),
             ];
             Ok(())
         }
 
         // Single-writer generation activation and freeze controls.
-        DAEMON_OP_ACTIVATE_GEN => {
-            if call.write_gen == 0 || call.write_gen < svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                svc.active_write_gen = call.write_gen;
-                svc.frozen = false;
-                svc.last_req_seq = call.req_seq;
-                rep.results[0] = u64::from(svc.active_write_gen);
-                Ok(())
-            }
-        }
+        DAEMON_OP_ACTIVATE_GEN => svc.intake.promote(call.write_gen).map(|g| {
+            svc.last_req_seq = call.req_seq;
+            rep.results[0] = u64::from(g);
+        }),
 
         // Freeze intake while still permitting read-only digest queries.
-        DAEMON_OP_FREEZE_AND_DRAIN => svc.require_active_gen(call.write_gen, true).map(|()| {
-            svc.frozen = true;
+        DAEMON_OP_FREEZE_AND_DRAIN => svc.intake.freeze(call.write_gen).map(|()| {
             rep.results[0] = svc.frame_pacer.frames_presented();
         }),
 
@@ -153,7 +144,7 @@ pub(crate) fn dispatch_portal_call(
                     meta_packed,
                     rect,
                     call.args[3],
-                    u64::from(owner_gen.max(svc.active_write_gen)),
+                    u64::from(owner_gen.max(svc.intake.active_write_gen)),
                 );
                 svc.register_client_layer_gen(
                     &layer,
@@ -417,7 +408,7 @@ pub(crate) fn dispatch_portal_call(
                         meta_packed,
                         rect,
                         call.args[3],
-                        u64::from(owner_gen.max(svc.active_write_gen)),
+                        u64::from(owner_gen.max(svc.intake.active_write_gen)),
                     );
                     svc.register_client_layer_gen(&layer, pid, owner_gen, slot_idx, false, 0)?;
                     svc.pending_damage.push_coalesced(rect);
@@ -482,48 +473,36 @@ pub(crate) fn dispatch_portal_call(
         }),
 
         // Read-only damage planner & 4-stage fence telemetry snapshot (`COMPD_OP_QUERY_DAMAGE_STATS`).
-        COMPD_OP_QUERY_DAMAGE_STATS => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                let packed = u64::from(svc.damage_planner.whole_flips_remaining())
-                    | (u64::from(svc.active_swap_slot) << 8)
-                    | (u64::from(svc.fence_tracker.late_completions_rejected()) << 16)
-                    | (svc.damage_planner.rects_culled() << 48);
-                rep.results = [
-                    svc.damage_planner.total_frames(),
-                    svc.damage_planner.zero_write_skips(),
-                    svc.damage_planner.full_resets(),
-                    packed,
-                ];
-                Ok(())
-            }
-        }
+        COMPD_OP_QUERY_DAMAGE_STATS => svc.intake.require_query(call.write_gen).map(|()| {
+            let packed = u64::from(svc.damage_planner.whole_flips_remaining())
+                | (u64::from(svc.active_swap_slot) << 8)
+                | (u64::from(svc.fence_tracker.late_completions_rejected()) << 16)
+                | (svc.damage_planner.rects_culled() << 48);
+            rep.results = [
+                svc.damage_planner.total_frames(),
+                svc.damage_planner.zero_write_skips(),
+                svc.damage_planner.full_resets(),
+                packed,
+            ];
+        }),
 
         // Read-only health digest query (allowed while frozen if write_gen matches).
-        COMPD_OP_QUERY_DIGEST => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                let d = svc.health_digest();
-                rep.results = [
-                    u64::from(d.active_layers),
-                    d.frames_presented,
-                    u64::from(svc.display_epoch),
-                    u64::from(svc.rejected_stale_gen),
-                ];
-                Ok(())
-            }
-        }
+        COMPD_OP_QUERY_DIGEST => svc.intake.require_query(call.write_gen).map(|()| {
+            let d = svc.health_digest();
+            rep.results = [
+                u64::from(d.active_layers),
+                d.frames_presented,
+                u64::from(svc.display_epoch),
+                u64::from(svc.intake.rejected_stale_gen),
+            ];
+        }),
         _ => Err(KernelErrorCode::Unsupported),
     };
 
     if let Err(err) = res {
         rep.status = err.as_u16();
     }
-    rep.write_gen = svc.active_write_gen;
+    rep.write_gen = svc.intake.active_write_gen;
     rep.state_flags = svc.state_flags();
     rep.digest = svc.health_digest().to_le_bytes();
     rep.seal()

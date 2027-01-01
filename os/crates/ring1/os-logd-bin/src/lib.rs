@@ -20,7 +20,7 @@ use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
 use os_abi::constants::SYSLOG_NORMAL_TTL_TICKS;
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_LOGD,
-    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
+    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonIntakeGate, DaemonReplyFrame,
     LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL, LOGD_OP_RECORD_DUAL_TIER,
     LOGD_OP_RECORD_GOS1, LOGD_OP_RECORD_OP_DAG, LOGD_OP_SET_DURABILITY_STATE,
 };
@@ -46,10 +46,8 @@ pub struct LogDaemonService {
     pub sys_log: DualTierSystemLog<64, 32>,
     source_seq_map: SourceSeqMap<128>,
     pub unresolved_parent_edges: u32,
-    pub active_write_gen: u32,
-    pub frozen: bool,
+    pub intake: DaemonIntakeGate,
     pub last_req_seq: u32,
-    pub rejected_stale_gen: u32,
     pub audit: LogdAuditBoundary,
     pub service_ticks: u64,
 }
@@ -62,10 +60,8 @@ impl LogDaemonService {
         sys_log: DualTierSystemLog::new_zero(),
         source_seq_map: SourceSeqMap::ZERO,
         unresolved_parent_edges: 0,
-        active_write_gen: 0,
-        frozen: false,
+        intake: DaemonIntakeGate::ZERO,
         last_req_seq: 0,
-        rejected_stale_gen: 0,
         audit: LogdAuditBoundary::ZERO,
         service_ticks: 0,
     };
@@ -223,11 +219,15 @@ impl LogDaemonService {
 
     #[inline]
     const fn state_flags(&self) -> u8 {
-        (if self.active_write_gen != 0 && !self.frozen {
+        (if self.intake.active_write_gen != 0 && !self.intake.frozen {
             DAEMON_STATE_ACTIVE
         } else {
             0
-        }) | (if self.frozen { DAEMON_STATE_FROZEN } else { 0 })
+        }) | (if self.intake.frozen {
+            DAEMON_STATE_FROZEN
+        } else {
+            0
+        })
     }
 
     fn require_active_gen(
@@ -235,14 +235,15 @@ impl LogDaemonService {
         write_gen: u32,
         allow_frozen: bool,
     ) -> Result<(), KernelErrorCode> {
-        if self.active_write_gen == 0 || write_gen != self.active_write_gen {
-            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-            return Err(KernelErrorCode::InvalidGeneration);
-        }
-        if !allow_frozen && self.frozen {
-            return Err(KernelErrorCode::Suspended);
-        }
-        Ok(())
+        self.intake
+            .require_active(write_gen, allow_frozen)
+            .map_err(|e| {
+                if e == KernelErrorCode::BackpressureFull {
+                    KernelErrorCode::Suspended
+                } else {
+                    e
+                }
+            })
     }
 
     /// Execute one CRC32C-validated `DaemonCallFrame` against `LogDaemonService`, returning a
@@ -256,7 +257,7 @@ impl LogDaemonService {
         let mut rep = DaemonReplyFrame {
             service_kind: DAEMON_SERVICE_LOGD,
             resp_seq: call.req_seq,
-            write_gen: self.active_write_gen,
+            write_gen: self.intake.active_write_gen,
             ..DaemonReplyFrame::empty()
         };
         if let Err(err) = call.validate(DAEMON_SERVICE_LOGD) {
@@ -271,31 +272,20 @@ impl LogDaemonService {
                     u64::from(d.trace_total),
                     u64::from(d.dag_total),
                     u64::from(d.anomaly_count),
-                    u64::from(self.rejected_stale_gen),
+                    u64::from(self.intake.rejected_stale_gen),
                 ];
                 Ok(())
             }
-            DAEMON_OP_ACTIVATE_GEN => {
-                if call.write_gen == 0 || call.write_gen <= self.active_write_gen {
-                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-                    Err(KernelErrorCode::InvalidGeneration)
-                } else {
-                    self.active_write_gen = call.write_gen;
-                    self.frozen = false;
-                    self.last_req_seq = call.req_seq;
-                    rep.write_gen = self.active_write_gen;
-                    Ok(())
-                }
-            }
+            DAEMON_OP_ACTIVATE_GEN => self.intake.promote(call.write_gen).map(|g| {
+                self.last_req_seq = call.req_seq;
+                rep.write_gen = g;
+            }),
             DAEMON_OP_FREEZE_AND_DRAIN => {
-                if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
-                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-                    Err(KernelErrorCode::InvalidGeneration)
-                } else {
-                    self.frozen = true;
-                    self.step_tick(now_tick);
-                    Ok(())
-                }
+                self.intake
+                    .freeze_allow_unactivated(call.write_gen)
+                    .map(|()| {
+                        self.step_tick(now_tick);
+                    })
             }
             LOGD_OP_RECORD_GOS1 => self
                 .require_active_gen(call.write_gen, false)
@@ -364,7 +354,7 @@ impl LogDaemonService {
                     let r3 = if audit_crit {
                         u64::from(self.audit.commit_audit_record(emerg_revoke))
                     } else {
-                        u64::from(self.rejected_stale_gen)
+                        u64::from(self.intake.rejected_stale_gen)
                     };
                     rep.results = [
                         u64::from(local_seq),
@@ -449,10 +439,7 @@ impl LogDaemonService {
                     Ok(())
                 }),
             LOGD_OP_QUERY_DIGEST_AND_TAIL => {
-                if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
-                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-                    Err(KernelErrorCode::InvalidGeneration)
-                } else {
+                self.intake.require_query(call.write_gen).and_then(|()| {
                     self.audit.require_read_cap(call.flags).map(|()| {
                         let max_recs = (call.args[0] as usize).clamp(1, 16);
                         let mut emitted = 0usize;
@@ -486,17 +473,17 @@ impl LogDaemonService {
                             emitted as u64,
                             u64::from(d.trace_total),
                             u64::from(d.dag_total),
-                            u64::from(self.rejected_stale_gen),
+                            u64::from(self.intake.rejected_stale_gen),
                         ];
                     })
-                }
+                })
             }
             _ => Err(KernelErrorCode::Unsupported),
         };
         if let Err(err) = res {
             rep.status = err.as_u16();
         }
-        rep.write_gen = self.active_write_gen;
+        rep.write_gen = self.intake.active_write_gen;
         rep.state_flags = self.state_flags();
         rep.digest = self.health_digest().to_le_bytes();
         rep.seal()
