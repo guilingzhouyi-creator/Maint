@@ -361,3 +361,67 @@ fn ring0_tcb_vopr_interleaved_state_machine_200_seeds() {
         assert!(audit.verify_chain());
     }
 }
+
+#[test]
+fn m23_vopr_500_seeds_vtd_5step_revoke_never_releases_frames_on_fault_or_shortfall() {
+    use os_tcb::objects::{DmaQuarantineReason, DmaRevoke5StepFsm, DmaRevokeStep};
+
+    let mut clean_revokes = 0u32;
+    let mut quarantined = 0u32;
+    for seed in 1u64..=500 {
+        let mut x = (seed ^ 0xA5A5_5A5A_1234_5678).max(1);
+        let mut next_u64 = || -> u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let expected = ((next_u64() % 16) + 1) as u32;
+        let drhd_req = (((next_u64() % 7) + 1) as u8) & 0x0F;
+        let mut fsm = DmaRevoke5StepFsm::new(IommuDomainId(seed), expected, drhd_req);
+
+        // Inject deterministic faults across BME freeze, drain/IRQ mask, unmap, IOTLB/ATS, and count shortfall.
+        let bme_ok = (next_u64() % 10) != 0;
+        let drain_ok = (next_u64() % 10) != 0;
+        let irq_ok = (next_u64() % 10) != 0;
+        let unmap_ok = (next_u64() % 10) != 0;
+        let drhd_ack = if (next_u64() % 10) == 0 {
+            drhd_req & (drhd_req - 1) // Drop one required DRHD unit!
+        } else {
+            drhd_req
+        };
+        let ats_ok = (next_u64() % 10) != 0;
+        let unmapped = if (next_u64() % 10) == 0 {
+            expected - 1 // Shortfall!
+        } else {
+            expected
+        };
+
+        let ok = fsm.step1_freeze_ingress(bme_ok).is_ok()
+            && fsm.step2_drain_and_mask_irq(drain_ok, irq_ok).is_ok()
+            && fsm.step3_unmap_iommu(unmap_ok, unmapped).is_ok()
+            && fsm.step4_confirm_iotlb(drhd_ack, ats_ok).is_ok()
+            && fsm.step5_verify_revoked_count().is_ok();
+
+        let all_clean = bme_ok
+            && drain_ok
+            && irq_ok
+            && unmap_ok
+            && (drhd_ack & drhd_req) == drhd_req
+            && ats_ok
+            && unmapped == expected;
+        assert_eq!(ok, all_clean, "5-step outcome diverged at seed={seed}");
+        assert_eq!(fsm.can_release_frames(), all_clean);
+        if all_clean {
+            clean_revokes += 1;
+            assert_eq!(fsm.step, DmaRevokeStep::Revoked);
+            assert_eq!(fsm.quarantine_reason, DmaQuarantineReason::None);
+        } else {
+            quarantined += 1;
+            assert!(fsm.is_permanently_quarantined());
+            assert_ne!(fsm.quarantine_reason, DmaQuarantineReason::None);
+            assert!(!fsm.can_release_frames());
+        }
+    }
+    assert!(clean_revokes > 100 && quarantined > 100);
+}

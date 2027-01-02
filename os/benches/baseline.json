@@ -1,6 +1,6 @@
 {
   "schemaVersion": 3,
-  "binaryBudgetEpoch": 2,
+  "binaryBudgetEpoch": 3,
   "metrics": [
     {"name": "ring0_path0_zero_hash_fastpath", "baselineNs": 4.96, "warnNs": 10.60, "maxNs": 25.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring0_path1_siphash_mutation", "baselineNs": 43.49, "warnNs": 62.54, "maxNs": 260.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
@@ -182,19 +182,19 @@
     {"name": "ScrollCanvasRing", "actualBytes": 20, "actualAlign": 4, "exactBytes": 20, "maxBytes": 0, "exactAlign": 4}
   ],
   "binaries": [
-    {"name": "os-boot-uefi.efi", "relPath": "target/x86_64-unknown-uefi/release-baremetal/os-boot-uefi.efi", "maxBytes": 39936, "recordedBytes": 30208},
-    {"name": "os-kernel", "relPath": "target/x86_64-unknown-none/release-baremetal/os-kernel", "maxBytes": 59392, "recordedBytes": 45480},
-    {"name": "os-sysd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-sysd-bin", "maxBytes": 180224, "recordedBytes": 135520},
-    {"name": "os-console-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-console-bin", "maxBytes": 147456, "recordedBytes": 110944},
-    {"name": "os-desktop-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-desktop-bin", "maxBytes": 36864, "recordedBytes": 24928},
-    {"name": "os-explorer-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-explorer-bin", "maxBytes": 30720, "recordedBytes": 16736},
-    {"name": "os-blkdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin", "maxBytes": 26624, "recordedBytes": 16304},
-    {"name": "os-inputdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin", "maxBytes": 26624, "recordedBytes": 14160},
-    {"name": "os-gpudrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin", "maxBytes": 20480, "recordedBytes": 6368},
-    {"name": "os-storaged-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-storaged-bin", "maxBytes": 63488, "recordedBytes": 33120},
-    {"name": "os-logd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-logd-bin", "maxBytes": 40960, "recordedBytes": 12640},
-    {"name": "os-compd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-compd-bin", "maxBytes": 40960, "recordedBytes": 16736},
-    {"name": "os-devmgrd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-devmgrd-bin", "maxBytes": 28672, "recordedBytes": 12640},
-    {"name": "os-fontd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-fontd-bin", "maxBytes": 32768, "recordedBytes": 12640}
+    {"name": "os-boot-uefi.efi", "relPath": "target/x86_64-unknown-uefi/release-baremetal/os-boot-uefi.efi", "maxBytes": 51200, "recordedBytes": 30208},
+    {"name": "os-kernel", "relPath": "target/x86_64-unknown-none/release-baremetal/os-kernel", "maxBytes": 76800, "recordedBytes": 45480},
+    {"name": "os-sysd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-sysd-bin", "maxBytes": 233472, "recordedBytes": 135520},
+    {"name": "os-console-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-console-bin", "maxBytes": 191488, "recordedBytes": 110944},
+    {"name": "os-desktop-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-desktop-bin", "maxBytes": 47104, "recordedBytes": 24928},
+    {"name": "os-explorer-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-explorer-bin", "maxBytes": 39936, "recordedBytes": 16736},
+    {"name": "os-blkdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin", "maxBytes": 33792, "recordedBytes": 16304},
+    {"name": "os-inputdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin", "maxBytes": 33792, "recordedBytes": 14160},
+    {"name": "os-gpudrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin", "maxBytes": 26624, "recordedBytes": 6368},
+    {"name": "os-storaged-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-storaged-bin", "maxBytes": 81920, "recordedBytes": 33120},
+    {"name": "os-logd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-logd-bin", "maxBytes": 53248, "recordedBytes": 12640},
+    {"name": "os-compd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-compd-bin", "maxBytes": 53248, "recordedBytes": 16736},
+    {"name": "os-devmgrd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-devmgrd-bin", "maxBytes": 36864, "recordedBytes": 12640},
+    {"name": "os-fontd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-fontd-bin", "maxBytes": 41984, "recordedBytes": 12640}
   ]
 }

@@ -115,6 +115,7 @@ pub(crate) fn stub_crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
 #[must_use]
 pub const fn verified_os_surface_anchors() -> usize {
     core::mem::size_of::<os_abi::ZnsObjectZoneHint>()
+        + core::mem::size_of::<os_arch_x86_64::mm::pcid::PcidPool>()
         + core::mem::size_of::<os_tcb::cspace::CapEntry>()
         + core::mem::size_of::<os_alloc::SlabPageMeta>()
         + core::mem::size_of::<os_svc_bus::QueryProviderRegistry<4>>()

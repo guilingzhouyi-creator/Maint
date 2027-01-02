@@ -418,3 +418,349 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
         }
     }
 }
+
+// ── Consolidated Submodule: `dag` ─────────────────────────────────────
+/// Zero-allocation 64-node bitset dependency DAG (`BitDependencyDag<N>`)
+/// with O(1) bitmask readiness checks and Kahn's topological cycle rejection.
+pub mod dag {
+    use os_abi::bitset_pool::valid_mask_u64;
+    use os_abi::error::KernelErrorCode;
+
+    /// Fixed-capacity bitset dependency graph (`1 <= N <= 64`, 0 heap, O(1) readiness & reverse lookup).
+    #[repr(C, align(64))]
+    #[derive(Debug, Clone)]
+    pub struct BitDependencyDag<const N: usize = 64> {
+        present_mask: u64,
+        deps: [u64; N],
+        rdeps: [u64; N],
+    }
+
+    impl<const N: usize> Default for BitDependencyDag<N> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<const N: usize> BitDependencyDag<N> {
+        const VALID_MASK: u64 = {
+            assert!(N > 0 && N <= 64);
+            valid_mask_u64(N)
+        };
+
+        #[must_use]
+        pub const fn new() -> Self {
+            let _ = Self::VALID_MASK;
+            Self {
+                present_mask: 0,
+                deps: [0u64; N],
+                rdeps: [0u64; N],
+            }
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn node_count(&self) -> usize {
+            self.present_mask.count_ones() as usize
+        }
+
+        /// True iff any node reachable from `idx` along reverse edges (`rdeps`) intersects `target_mask`.
+        #[inline]
+        fn reaches_any(&self, idx: usize, target_mask: u64) -> bool {
+            let mut frontier = self.rdeps[idx] & self.present_mask;
+            if frontier == 0 {
+                return false;
+            }
+            let mut visited = frontier;
+            while frontier != 0 {
+                if (frontier & target_mask) != 0 {
+                    return true;
+                }
+                let mut next = 0u64;
+                let mut scan = frontier;
+                while scan != 0 {
+                    let u = scan.trailing_zeros() as usize;
+                    scan &= scan - 1;
+                    next |= self.rdeps[u] & self.present_mask & !visited;
+                }
+                visited |= next;
+                frontier = next;
+            }
+            false
+        }
+
+        /// Register node `idx` with hard dependency bitmask `dep_mask`; rejects self-loops & cycles fail-closed.
+        pub fn set_node(&mut self, idx: usize, dep_mask: u64) -> Result<(), KernelErrorCode> {
+            if idx >= N || (dep_mask & !Self::VALID_MASK) != 0 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let bit = 1u64 << idx;
+            if (dep_mask & bit) != 0 {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            if dep_mask != 0 && self.reaches_any(idx, dep_mask) {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            let prev_deps = self.deps[idx];
+            let mut removed = prev_deps & !dep_mask;
+            while removed != 0 {
+                let u = removed.trailing_zeros() as usize;
+                removed &= removed - 1;
+                self.rdeps[u] &= !bit;
+            }
+            let mut added = dep_mask & !prev_deps;
+            while added != 0 {
+                let u = added.trailing_zeros() as usize;
+                added &= added - 1;
+                self.rdeps[u] |= bit;
+            }
+            self.present_mask |= bit;
+            self.deps[idx] = dep_mask;
+            Ok(())
+        }
+
+        /// Remove a bitmask of nodes in one pass, maintaining forward and reverse adjacency bitmaps.
+        #[inline]
+        pub fn remove_nodes_mask(&mut self, mut remove_mask: u64) {
+            remove_mask &= self.present_mask;
+            if remove_mask == 0 {
+                return;
+            }
+            self.present_mask &= !remove_mask;
+            let keep_present = self.present_mask;
+            let mut scan = remove_mask;
+            if keep_present == 0 {
+                while scan != 0 {
+                    let idx = scan.trailing_zeros() as usize;
+                    scan &= scan - 1;
+                    let bit = 1u64 << idx;
+                    let mut dep_parents = self.deps[idx] & !remove_mask;
+                    while dep_parents != 0 {
+                        let u = dep_parents.trailing_zeros() as usize;
+                        dep_parents &= dep_parents - 1;
+                        self.rdeps[u] &= !bit;
+                    }
+                    self.deps[idx] = 0;
+                    self.rdeps[idx] = 0;
+                }
+                return;
+            }
+            while scan != 0 {
+                let idx = scan.trailing_zeros() as usize;
+                scan &= scan - 1;
+                let bit = 1u64 << idx;
+                let mut dep_parents = self.deps[idx] & !remove_mask;
+                while dep_parents != 0 {
+                    let u = dep_parents.trailing_zeros() as usize;
+                    dep_parents &= dep_parents - 1;
+                    self.rdeps[u] &= !bit;
+                }
+                let mut dep_children = self.rdeps[idx] & keep_present;
+                while dep_children != 0 {
+                    let v = dep_children.trailing_zeros() as usize;
+                    dep_children &= dep_children - 1;
+                    self.deps[v] &= !bit;
+                }
+                self.deps[idx] = 0;
+                self.rdeps[idx] = 0;
+            }
+        }
+
+        /// Remove node `idx` and clear incoming dependency bits referencing it.
+        pub fn remove_node(&mut self, idx: usize) -> Result<(), KernelErrorCode> {
+            if idx >= N {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            self.remove_nodes_mask(1u64 << idx);
+            Ok(())
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn deps_of(&self, idx: usize) -> u64 {
+            if idx < N { self.deps[idx] } else { 0 }
+        }
+
+        /// O(1) single-instruction check: true iff every hard dependency of `idx` is set in `ready_mask`.
+        #[inline(always)]
+        #[must_use]
+        pub const fn is_ready(&self, idx: usize, ready_mask: u64) -> bool {
+            if idx >= N || ((self.present_mask >> idx) & 1) == 0 {
+                return false;
+            }
+            let need = self.deps[idx];
+            (ready_mask & need) == need
+        }
+
+        /// Compute the bitmask of all nodes present in the DAG whose dependencies are satisfied by `ready_mask`.
+        #[inline]
+        #[must_use]
+        pub fn runnable_mask(&self, ready_mask: u64) -> u64 {
+            let mut out = 0u64;
+            let mut mask = self.present_mask & !ready_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let need = self.deps[idx];
+                if (ready_mask & need) == need {
+                    out |= 1u64 << idx;
+                }
+            }
+            out
+        }
+
+        /// Return bitmask of present nodes depending directly on `failed_idx` in O(1).
+        #[inline(always)]
+        #[must_use]
+        pub const fn direct_dependents(&self, failed_idx: usize) -> u64 {
+            if failed_idx >= N {
+                0
+            } else {
+                self.rdeps[failed_idx] & self.present_mask
+            }
+        }
+
+        /// Zero-alloc Kahn's topological sweep: returns `true` iff any cycle exists among present nodes.
+        #[must_use]
+        pub fn has_cycle(&self) -> bool {
+            let mut remaining = self.present_mask;
+            while remaining != 0 {
+                let mut progressed = false;
+                let mut scan = remaining;
+                while scan != 0 {
+                    let idx = scan.trailing_zeros() as usize;
+                    scan &= scan - 1;
+                    if (self.deps[idx] & remaining) == 0 {
+                        remaining &= !(1u64 << idx);
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+// ── Consolidated Submodule: `session_config` ─────────────────────────────────────
+/// Authoritative Ring 1 desktop shell presentation, hotkey, and persistent settings config
+/// (`#![no_std]`, `#![forbid(unsafe_code)]`, `.bss`-safe).
+pub mod session_config {
+    use os_abi::constants::{
+        GLOBAL_HOTKEY_BIT_ALT_TAB, GLOBAL_HOTKEY_BIT_ALT_X, GLOBAL_HOTKEY_BIT_SUPER_X,
+    };
+    use os_abi::display_scale::{
+        CANVAS_RATIO_DEFAULT_PERMILLE, DisplayScaleMetrics, WINDOW_HEIGHT_DEFAULT_PERMILLE,
+        WINDOW_WIDTH_DEFAULT_PERMILLE,
+    };
+    use os_abi::system_settings::{
+        SETTINGS_FLAG_BOTTOM_BAR_VISIBLE, SETTINGS_FLAG_COMPACT_AGENT_OUTPUT,
+        SETTINGS_FLAG_DEV_PROFILE_ACTIVE, SystemSettingsBlob,
+    };
+
+    /// Authoritative Ring 1 desktop shell presentation, profile & hotkey configuration.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DesktopShellConfig {
+        pub bottom_bar_visible: bool,
+        pub dev_profile_active: bool,
+        pub compact_agent_output: bool,
+        /// `0 = Both Win+X & Alt+X (default)`, `1 = Alt+X only`, `2 = Super+X only`.
+        pub menu_hotkey_mode: u8,
+        pub canvas_ratio_permille: u16,
+        pub window_w_permille: u16,
+        pub window_h_permille: u16,
+        pub ui_scale_x100: u16,
+    }
+
+    impl DesktopShellConfig {
+        pub const ZERO: Self = Self {
+            bottom_bar_visible: false,
+            dev_profile_active: false,
+            compact_agent_output: false,
+            menu_hotkey_mode: 0,
+            canvas_ratio_permille: 0,
+            window_w_permille: 0,
+            window_h_permille: 0,
+            ui_scale_x100: 0,
+        };
+
+        pub const DEFAULT: Self = Self {
+            bottom_bar_visible: true,
+            dev_profile_active: false,
+            compact_agent_output: false,
+            menu_hotkey_mode: 0,
+            canvas_ratio_permille: CANVAS_RATIO_DEFAULT_PERMILLE,
+            window_w_permille: WINDOW_WIDTH_DEFAULT_PERMILLE,
+            window_h_permille: WINDOW_HEIGHT_DEFAULT_PERMILLE,
+            ui_scale_x100: 0,
+        };
+
+        #[inline]
+        #[must_use]
+        pub const fn hotkey_enable_mask(self) -> u32 {
+            let menu_bits = match self.menu_hotkey_mode {
+                1 => GLOBAL_HOTKEY_BIT_ALT_X,
+                2 => GLOBAL_HOTKEY_BIT_SUPER_X,
+                _ => GLOBAL_HOTKEY_BIT_SUPER_X | GLOBAL_HOTKEY_BIT_ALT_X,
+            };
+            menu_bits | GLOBAL_HOTKEY_BIT_ALT_TAB
+        }
+
+        /// Synchronize runtime desktop shell config from a validated persisted [`SystemSettingsBlob`].
+        pub fn apply_settings_blob(&mut self, blob: &SystemSettingsBlob) {
+            self.bottom_bar_visible = blob.bottom_bar_visible();
+            self.dev_profile_active = blob.dev_profile_active();
+            self.compact_agent_output = blob.compact_agent_output();
+            let has_super = (blob.hotkey_enable_mask & GLOBAL_HOTKEY_BIT_SUPER_X) != 0;
+            let has_alt = (blob.hotkey_enable_mask & GLOBAL_HOTKEY_BIT_ALT_X) != 0;
+            self.menu_hotkey_mode = match (has_super, has_alt) {
+                (false, true) => 1,
+                (true, false) => 2,
+                _ => 0,
+            };
+            self.canvas_ratio_permille = blob.canvas_ratio_permille;
+            self.window_w_permille = blob.window_w_permille;
+            self.window_h_permille = blob.window_h_permille;
+            self.ui_scale_x100 = blob.ui_scale_x100;
+        }
+
+        /// Project current runtime desktop config back into a [`SystemSettingsBlob`] before sealing.
+        pub fn write_into_settings_blob(&self, blob: &mut SystemSettingsBlob) {
+            if self.bottom_bar_visible {
+                blob.flags |= SETTINGS_FLAG_BOTTOM_BAR_VISIBLE;
+            } else {
+                blob.flags &= !SETTINGS_FLAG_BOTTOM_BAR_VISIBLE;
+            }
+            if self.dev_profile_active {
+                blob.flags |= SETTINGS_FLAG_DEV_PROFILE_ACTIVE;
+            } else {
+                blob.flags &= !SETTINGS_FLAG_DEV_PROFILE_ACTIVE;
+            }
+            if self.compact_agent_output {
+                blob.flags |= SETTINGS_FLAG_COMPACT_AGENT_OUTPUT;
+            } else {
+                blob.flags &= !SETTINGS_FLAG_COMPACT_AGENT_OUTPUT;
+            }
+            blob.hotkey_enable_mask = self.hotkey_enable_mask();
+            blob.canvas_ratio_permille = self.canvas_ratio_permille;
+            blob.window_w_permille = self.window_w_permille;
+            blob.window_h_permille = self.window_h_permille;
+            blob.ui_scale_x100 = self.ui_scale_x100;
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn scale_metrics(self, fb_w: u16, fb_h: u16) -> DisplayScaleMetrics {
+            DisplayScaleMetrics {
+                fb_width: fb_w,
+                fb_height: fb_h,
+                canvas_ratio_permille: self.canvas_ratio_permille,
+                window_w_permille: self.window_w_permille,
+                window_h_permille: self.window_h_permille,
+                ui_scale_x100: self.ui_scale_x100,
+            }
+            .normalized()
+        }
+    }
+}

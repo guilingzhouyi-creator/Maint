@@ -11,7 +11,6 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-mod dma_window;
 pub mod io_loop;
 
 use core::sync::atomic::{Ordering, fence};
@@ -31,14 +30,13 @@ use os_abi::constants::{ABI_VERSION, KERN_DRV_BLK_SHM_VA};
 use os_abi::device_abi::DriverClassId;
 use os_abi::error::KernelErrorCode;
 use os_abi::ports::DriverHostPort;
-use os_arch_x86_64::CheckedMmioWindow;
+use os_arch_x86_64::{CheckedMmioWindow, WindowDmaRegion};
 use os_drv_block::{
     IsolatedBlockDomain, NVME_MIN_DMA_BYTES, NvmePciTransport, VIRTQ_MIN_DMA_BYTES,
     VirtioBlkBarLayout, VirtioBlkModernTransport,
 };
 use os_user_rt::{sys_exit_console, sys_wait_notify};
 
-use crate::dma_window::WindowDmaRegion;
 pub use crate::io_loop::BlkDrvHostState;
 use crate::io_loop::PipelinedBlockTransport;
 

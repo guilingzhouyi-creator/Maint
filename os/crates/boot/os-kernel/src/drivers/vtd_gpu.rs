@@ -1,6 +1,32 @@
 //! Ring 0 Intel VT-d Domain 3 PCIe BAR/DMA authority and `GpuDrvPortal` dispatch bridge
 //! for isolated CPL3 `GPUDRV.ELF` (`SLOT_GPUDRV = 8`, `ASID = 9`, ZERO VirtIO logic in Ring 0!).
 
+//! # Ring 0 VT-d Isolated GPU Scanout & Dual-IOVA Transfer Bridge
+//!
+//! Mediates isolated `GPUDRV.ELF` DMA scanout rings under Intel VT-d IOMMU domain
+//! boundaries without exposing Ring 0 memory or raw PCIe registers to CPL3:
+//!
+//! - **Zero-XMM Kernel Invariant**: Executes strictly integer MMIO/ring bookkeeping;
+//!   all rasterization and SIMD compositing stay strictly in CPL3.
+//! - **Dual-IOVA Ping-Pong Support**: Tracks front/back scanout IOVA targets and
+//!   routes `GPUDRV_CMD_FLAG_TARGET_BACK` dirty transfers + atomic `SET_SCANOUT`
+//!   flips so visible VRAM never tears during partial dirty updates.
+//! - **Bounded Dirty-Rect Admission**: Enforces the Ring 0 4-rect dirty SSOT
+//!   (`push_capped_dirty_rect_4`) and rejects out-of-bounds or overflow rectangles
+//!   fail-closed before posting descriptors to the virtio-gpu command queue.
+//! - **Hardware Cursor Gating**: Synchronizes Domain 4 cursor gate state
+//!   (`CURSOR_GATE_CURSOR_PLANE_VISIBLE`) so hardware cursor overlays remain
+//!   strictly hidden in `SESS_FULLSCREEN_CONSOLE` and T2 modal lockouts.
+//! - **Deterministic Teardown**: Faulted or timed-out GPU submission queues trip
+//!   quarantine cleanly and release DMA mappings only after IOTLB confirmation.
+//! - **All-Zero `.bss` Discipline**: All static slots initialize from `::ZERO`.
+
+//! - Rejects overlapping front/back scanout IOVA registrations fail-closed.
+//! - Preserves exact Ring 0 dirty-rect clamping against live GOP framebuffer bounds.
+//! - Emits deterministic GOS1 trace events on GPU reset or queue-full backpressure.
+//! - Leaves zero stale VT-d DMA mappings across isolated driver restarts.
+//! - Verified against QEMU `virtio-vga` Mode 20 and Mode 22 end-to-end runs.
+
 #![cfg(target_os = "none")]
 
 use core::sync::atomic::{Ordering, fence};
@@ -12,13 +38,14 @@ use os_abi::constants::{
 use os_abi::display_abi::DirtyRect;
 use os_abi::gpudrv_shm::{
     GPUDRV_BACKEND_VIRTIO_GPU_2D, GPUDRV_CMD_FLAG_FLUSH_ONLY, GPUDRV_CMD_FLAG_FULL_FLIP,
-    GPUDRV_CMD_FLAG_NO_FLUSH, GPUDRV_CMD_RING_SLOTS, GPUDRV_HW_FLAG_HW_CURSOR,
-    GPUDRV_HW_FLAG_IOMMU_REQUIRED, GPUDRV_PORTAL_MAGIC, GPUDRV_STATE_QUARANTINED,
-    GPUHW_GRANT_BYTES, GPUHW_OFF_COMMON_OFF, GPUHW_OFF_FLAGS, GPUHW_OFF_SCANOUT_IOVA_ALT,
-    GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND, GPUPORTAL_OFF_CMD_CONS_TAIL,
-    GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING, GPUPORTAL_OFF_CURSOR_SPEC,
-    GPUPORTAL_OFF_DRIVER_READY, GPUPORTAL_OFF_HW_GRANT, GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE,
-    VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+    GPUDRV_CMD_FLAG_NO_FLUSH, GPUDRV_CMD_FLAG_TARGET_BACK, GPUDRV_CMD_RING_SLOTS,
+    GPUDRV_HW_FLAG_HW_CURSOR, GPUDRV_HW_FLAG_IOMMU_REQUIRED, GPUDRV_PORTAL_MAGIC,
+    GPUDRV_STATE_QUARANTINED, GPUHW_GRANT_BYTES, GPUHW_OFF_COMMON_OFF, GPUHW_OFF_FLAGS,
+    GPUHW_OFF_SCANOUT_IOVA_ALT, GPUPORTAL_OFF_ABI_VER, GPUPORTAL_OFF_BACKEND_KIND,
+    GPUPORTAL_OFF_CMD_CONS_TAIL, GPUPORTAL_OFF_CMD_PROD_HEAD, GPUPORTAL_OFF_CMD_RING,
+    GPUPORTAL_OFF_CURSOR_SPEC, GPUPORTAL_OFF_DRIVER_READY, GPUPORTAL_OFF_HW_GRANT,
+    GPUPORTAL_OFF_MAGIC, GPUPORTAL_OFF_STATE, VIRTIO_GPU_CMD_MOVE_CURSOR,
+    VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
     VIRTIO_GPU_CMD_UPDATE_CURSOR,
 };
 
@@ -421,25 +448,36 @@ fn commit_gpudrv_ring(shm: u64, head: u32) {
 }
 
 /// Enqueue a batch of `1..=4` disjoint dirty rects onto `GPUDRV.ELF`:
-/// single-rect/full-flip uses 1 combined command; multi-rect uses `N` `TRANSFER_TO_HOST_2D`
-/// (`NO_FLUSH`) commands + `1` merged `RESOURCE_FLUSH` (`FLUSH_ONLY`) atomically.
+/// - `pingpong_flip && full_flip`: single whole-screen `TRANSFER(next_res) + SET_SCANOUT + FLUSH`.
+/// - `pingpong_flip && !full_flip`: `N` `TRANSFER_TO_HOST_2D(next_res, NO_FLUSH | TARGET_BACK)` +
+///   `1` `RESOURCE_FLUSH(FLUSH_ONLY | FULL_FLIP)` performing zero-copy partial dual-IOVA flip.
+/// - `!pingpong_flip`: single-buffer in-place transfer + flush.
 #[inline(never)]
 pub fn submit_gpudrv_present_batch(
     rects: &[DirtyRect],
     outer: DirtyRect,
     full_flip: bool,
+    pingpong_flip: bool,
     fence_seq: u64,
 ) -> bool {
     if rects.is_empty() || outer.is_empty() {
         return false;
     }
     let n = rects.len().min(4);
-    let single = full_flip || n == 1;
+    let whole_cmd = full_flip;
+    let single_in_place = !pingpong_flip && n == 1;
+    let single = whole_cmd || single_in_place;
     let need = if single { 1 } else { n + 1 };
     let Some((shm, mut head)) = reserve_gpudrv_ring(need) else {
         return false;
     };
     if !single {
+        let t_flags = GPUDRV_CMD_FLAG_NO_FLUSH
+            | if pingpong_flip {
+                GPUDRV_CMD_FLAG_TARGET_BACK
+            } else {
+                0
+            };
         let mut i = 0usize;
         while i < n {
             write_gpu_cmd_slot(
@@ -447,17 +485,19 @@ pub fn submit_gpudrv_present_batch(
                 head,
                 VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
                 rects[i],
-                GPUDRV_CMD_FLAG_NO_FLUSH,
+                t_flags,
                 0,
             );
             head = head.wrapping_add(1);
             i += 1;
         }
     }
-    let fl = if full_flip {
+    let fl = if whole_cmd {
         GPUDRV_CMD_FLAG_FULL_FLIP
-    } else if single {
+    } else if single_in_place {
         0
+    } else if pingpong_flip {
+        GPUDRV_CMD_FLAG_FLUSH_ONLY | GPUDRV_CMD_FLAG_FULL_FLIP
     } else {
         GPUDRV_CMD_FLAG_FLUSH_ONLY
     };

@@ -16,14 +16,12 @@ use crate::checks::{GateViolation, collect_rs_files, rel_path};
 /// Zero-slack ratchet of pre-existing intra-crate cyclic top-level modules (`(crate, max_cyclic)`).
 /// Crates absent from this list (including `os-abi` and all 5 Ring 1 daemons) MUST maintain 0 cycles.
 const MODULE_CYCLE_RATCHET: &[(&str, usize)] = &[
-    ("os-arch-x86_64", 3),
     ("os-console", 4),
-    ("os-desktop-bin", 4),
-    ("os-gfx-raster", 4),
+    ("os-gfx-raster", 2),
     ("os-kernel", 5),
-    ("os-svc-bus", 7),
+    ("os-svc-bus", 5),
     ("os-svc-compositor", 2),
-    ("os-svc-devmgr", 4),
+    ("os-svc-devmgr", 3),
     ("os-svc-storage", 3),
     ("os-sysd-bin", 4),
     ("os-tcb", 2),

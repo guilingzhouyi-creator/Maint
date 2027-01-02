@@ -420,3 +420,78 @@ fn post_sync_ascii_truncated_tail_stream_gen_isolation_and_anomaly_flags_fail_cl
         EXIT_ANOMALY
     );
 }
+
+#[test]
+fn m23_columnar_row_selection_bounded_rle_and_raii_memory_budget_500_seeds() {
+    use os_obs::codec::columnar_index::{
+        AtomicMemoryBudget, RowSelection, decode_bounded_rle_into, encode_bounded_rle_into,
+    };
+
+    // 1. RowSelection auto-crossover (sparse runs < 15%, dense bitmap >= 15%) & exact intersections.
+    let sparse_rows: Vec<u32> = (0..10).chain(50..55).collect();
+    let sel_sparse = RowSelection::from_sorted_rows(1_000, &sparse_rows);
+    assert!(matches!(sel_sparse, RowSelection::Runs { .. }));
+    assert_eq!(sel_sparse.selected_count(), 15);
+
+    let dense_rows: Vec<u32> = (0..1_000).filter(|r| r % 4 == 0).collect();
+    let sel_dense = RowSelection::from_sorted_rows(1_000, &dense_rows);
+    assert!(matches!(sel_dense, RowSelection::Bitmap { .. }));
+    assert_eq!(sel_dense.selected_count(), 250);
+
+    let inter = sel_sparse.intersect(&sel_dense);
+    assert_eq!(inter.selected_count(), 4); // 0, 4, 8, 52
+    for expected in [0u32, 4, 8, 52] {
+        assert!(inter.contains(expected));
+    }
+    assert!(!inter.contains(12));
+
+    // 2. Caller-buffer RLE round-trip & zip-bomb rejection.
+    let payload: Vec<u8> = [0xAAu8; 64]
+        .into_iter()
+        .chain(0u8..20)
+        .chain([0x55u8; 40])
+        .collect();
+    let mut enc = [0u8; 256];
+    let enc_res = encode_bounded_rle_into(&payload, &mut enc);
+    assert!(enc_res.is_ok(), "RLE encode failed: {enc_res:?}");
+    let Ok(enc_n) = enc_res else {
+        return;
+    };
+    assert!(enc_n < payload.len());
+    let mut dec = vec![0u8; payload.len()];
+    let dec_res = decode_bounded_rle_into(&enc[..enc_n], &mut dec);
+    assert!(dec_res.is_ok(), "RLE decode failed: {dec_res:?}");
+    let Ok(dec_n) = dec_res else {
+        return;
+    };
+    assert_eq!(&dec[..dec_n], &payload[..]);
+    // Zip-bomb / caller buffer overflow MUST fail closed!
+    let mut tiny = [0u8; 16];
+    assert!(decode_bounded_rle_into(&enc[..enc_n], &mut tiny).is_err());
+
+    // 3. 500-seed deterministic VOPR over AtomicMemoryBudget + RAII MemoryReservation Drop guard.
+    let budget = AtomicMemoryBudget::new(64 * 1024);
+    for seed in 1u64..=500 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let req = ((x as usize) % 16_384) + 1;
+            if let Ok(g) = budget.try_reserve(req) {
+                assert!(budget.used_bytes() <= budget.limit_bytes());
+                held.push(g);
+            }
+            if (x & 3) == 0 && !held.is_empty() {
+                held.pop();
+            }
+        }
+        drop(held);
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "RAII Drop leaked bytes on seed={seed}"
+        );
+    }
+}

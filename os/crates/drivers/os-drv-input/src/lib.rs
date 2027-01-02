@@ -5,11 +5,11 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-pub mod class_mgr;
-pub mod host_loop;
-pub mod pointer_fsm;
-pub mod pointer_monitor;
-pub mod scancode_fsm;
+pub use virtio_input::scancode_fsm;
+pub use virtio_mmio::class_mgr;
+pub use virtio_mmio::pointer_fsm;
+pub use xhci_hid::host_loop;
+pub use xhci_hid::pointer_monitor;
 pub mod virtio_input;
 pub mod virtio_mmio;
 pub mod xhci_hid;

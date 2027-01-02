@@ -1,13 +1,13 @@
 //! Interactive console session loop, local built-ins, local pipe filtering, history & streams.
 
 pub mod headless_session;
-pub mod history;
+pub use user_iface::history;
 pub mod interactive_console;
 pub mod local_commands;
-pub mod local_pipe;
-pub mod palette_bind;
-pub mod status_bar;
-pub mod status_bar_anim;
-pub mod stream_consumer;
+pub use headless_session::local_pipe;
+pub use headless_session::palette_bind;
+pub use interactive_console::stream_consumer;
+pub use local_commands::status_bar_anim;
+pub use user_iface::status_bar;
 pub mod user_iface;
-pub mod viewport_layout;
+pub use headless_session::viewport_layout;

@@ -349,3 +349,311 @@ impl<M: Copy, const MAX_DEVS: usize> BoundDeviceTable<M, MAX_DEVS> {
 }
 
 pub use crate::driver_id::{ClassBindProfile, DriverIdAllocator};
+
+// ── Consolidated Submodule: `dma_nvme` ─────────────────────────────────────
+/// Strict V2 DMA scatter-gather, IOMMU mapping, and NVMe FDP/queue descriptors.
+pub mod dma_nvme {
+    use crate::codec::{crc32c_abi, read_u16_le, read_u32_le, read_u64_le, write_bytes};
+    use crate::constants::{
+        ABI_DMA_SG_MAGIC, ABI_IOMMU_MAP_MAGIC, ABI_PAGE_SHIFT_4K, ABI_VERSION,
+        KERN_MAX_DMA_XFER_BYTES, KERN_PAGE_PERM_ALL, KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_WRITE,
+    };
+    use crate::error::KernelErrorCode;
+
+    /// 64 B DMA scatter-gather entry (validated against IOMMU domain capability).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DmaSgEntry {
+        pub magic: u32,
+        pub abi_version: u16,
+        pub flags: u16,
+        pub iommu_domain_cap_id: u32,
+        pub iommu_domain_cap_generation: u32,
+        pub frame_cap_id: u32,
+        pub frame_cap_generation: u32,
+        pub iova: u64,
+        pub byte_len: u64,
+        pub pcie_bdf: u16,
+        pub reserved0: u16,
+        pub perms: u8,
+        pub direction: u8,
+        pub reserved1: [u8; 2],
+        pub reserved2: u64,
+        pub crc32c: u32,
+        pub reserved3: u32,
+    }
+
+    const _: () = {
+        assert!(core::mem::size_of::<DmaSgEntry>() == 64);
+        assert!(core::mem::align_of::<DmaSgEntry>() == 8);
+        assert!(core::mem::offset_of!(DmaSgEntry, crc32c) == 56);
+    };
+
+    impl DmaSgEntry {
+        #[must_use]
+        pub fn to_le_bytes(&self) -> [u8; 64] {
+            let mut out = [0u8; 64];
+            let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
+            let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
+            let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
+            let _ = write_bytes(&mut out, 8, &self.iommu_domain_cap_id.to_le_bytes());
+            let _ = write_bytes(
+                &mut out,
+                12,
+                &self.iommu_domain_cap_generation.to_le_bytes(),
+            );
+            let _ = write_bytes(&mut out, 16, &self.frame_cap_id.to_le_bytes());
+            let _ = write_bytes(&mut out, 20, &self.frame_cap_generation.to_le_bytes());
+            let _ = write_bytes(&mut out, 24, &self.iova.to_le_bytes());
+            let _ = write_bytes(&mut out, 32, &self.byte_len.to_le_bytes());
+            let _ = write_bytes(&mut out, 40, &self.pcie_bdf.to_le_bytes());
+            let _ = write_bytes(&mut out, 42, &self.reserved0.to_le_bytes());
+            let _ = write_bytes(&mut out, 44, &[self.perms, self.direction]);
+            let _ = write_bytes(&mut out, 46, &self.reserved1);
+            let _ = write_bytes(&mut out, 48, &self.reserved2.to_le_bytes());
+            let _ = write_bytes(&mut out, 60, &self.reserved3.to_le_bytes());
+            let crc = crc32c_abi(&out[..56]);
+            let _ = write_bytes(&mut out, 56, &crc.to_le_bytes());
+            out
+        }
+
+        #[must_use]
+        pub fn from_le_bytes(buf: &[u8; 64]) -> Self {
+            let mut reserved1 = [0u8; 2];
+            let _ = write_bytes(&mut reserved1, 0, &buf[46..48]);
+            Self {
+                magic: read_u32_le(buf, 0),
+                abi_version: read_u16_le(buf, 4),
+                flags: read_u16_le(buf, 6),
+                iommu_domain_cap_id: read_u32_le(buf, 8),
+                iommu_domain_cap_generation: read_u32_le(buf, 12),
+                frame_cap_id: read_u32_le(buf, 16),
+                frame_cap_generation: read_u32_le(buf, 20),
+                iova: read_u64_le(buf, 24),
+                byte_len: read_u64_le(buf, 32),
+                pcie_bdf: read_u16_le(buf, 40),
+                reserved0: read_u16_le(buf, 42),
+                perms: *buf.get(44).unwrap_or(&0),
+                direction: *buf.get(45).unwrap_or(&0),
+                reserved1,
+                reserved2: read_u64_le(buf, 48),
+                crc32c: read_u32_le(buf, 56),
+                reserved3: read_u32_le(buf, 60),
+            }
+        }
+
+        pub fn validate(&self) -> Result<(), KernelErrorCode> {
+            if self.magic != ABI_DMA_SG_MAGIC {
+                return Err(KernelErrorCode::InvalidMagic);
+            }
+            if self.abi_version != ABI_VERSION {
+                return Err(KernelErrorCode::UnsupportedVersion);
+            }
+            if self.iommu_domain_cap_id == 0
+                || self.iommu_domain_cap_generation == 0
+                || self.frame_cap_id == 0
+                || self.frame_cap_generation == 0
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if self.byte_len == 0 || self.byte_len > KERN_MAX_DMA_XFER_BYTES {
+                return Err(KernelErrorCode::InvalidLength);
+            }
+            if !self.iova.is_multiple_of(1u64 << ABI_PAGE_SHIFT_4K)
+                || self.iova.checked_add(self.byte_len).is_none()
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if self.pcie_bdf == 0xFFFF || self.direction > 1 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if self.perms == 0 || (self.perms & !KERN_PAGE_PERM_ALL) != 0 {
+                return Err(KernelErrorCode::InvalidRights);
+            }
+            if (self.perms & KERN_PAGE_PERM_WRITE) != 0 && (self.perms & KERN_PAGE_PERM_EXEC) != 0 {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            if self.flags != 0
+                || self.reserved0 != 0
+                || self.reserved1.iter().any(|b| *b != 0)
+                || self.reserved2 != 0
+                || self.reserved3 != 0
+            {
+                return Err(KernelErrorCode::ReservedNonZero);
+            }
+            let bytes = self.to_le_bytes();
+            if crc32c_abi(&bytes[..56]) != self.crc32c {
+                return Err(KernelErrorCode::InvalidCrc);
+            }
+            Ok(())
+        }
+    }
+
+    /// 64 B IOMMU map descriptor.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct IommuMapDesc {
+        pub magic: u32,
+        pub abi_version: u16,
+        pub flags: u16,
+        pub domain_cap_id: u32,
+        pub domain_cap_generation: u32,
+        pub frame_cap_id: u32,
+        pub frame_cap_generation: u32,
+        pub iova: u64,
+        pub len: u64,
+        pub pcie_bdf: u16,
+        pub reserved0: u16,
+        pub perms: u8,
+        pub reserved1: [u8; 3],
+        pub reserved2: u64,
+        pub crc32c: u32,
+        pub reserved3: u32,
+    }
+
+    const _: () = {
+        assert!(core::mem::size_of::<IommuMapDesc>() == 64);
+        assert!(core::mem::align_of::<IommuMapDesc>() == 8);
+        assert!(core::mem::offset_of!(IommuMapDesc, crc32c) == 56);
+    };
+
+    impl IommuMapDesc {
+        #[must_use]
+        pub fn to_le_bytes(&self) -> [u8; 64] {
+            let mut out = [0u8; 64];
+            let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
+            let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
+            let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
+            let _ = write_bytes(&mut out, 8, &self.domain_cap_id.to_le_bytes());
+            let _ = write_bytes(&mut out, 12, &self.domain_cap_generation.to_le_bytes());
+            let _ = write_bytes(&mut out, 16, &self.frame_cap_id.to_le_bytes());
+            let _ = write_bytes(&mut out, 20, &self.frame_cap_generation.to_le_bytes());
+            let _ = write_bytes(&mut out, 24, &self.iova.to_le_bytes());
+            let _ = write_bytes(&mut out, 32, &self.len.to_le_bytes());
+            let _ = write_bytes(&mut out, 40, &self.pcie_bdf.to_le_bytes());
+            let _ = write_bytes(&mut out, 42, &self.reserved0.to_le_bytes());
+            let _ = write_bytes(&mut out, 44, &[self.perms]);
+            let _ = write_bytes(&mut out, 45, &self.reserved1);
+            let _ = write_bytes(&mut out, 48, &self.reserved2.to_le_bytes());
+            let _ = write_bytes(&mut out, 60, &self.reserved3.to_le_bytes());
+            let crc = crc32c_abi(&out[..56]);
+            let _ = write_bytes(&mut out, 56, &crc.to_le_bytes());
+            out
+        }
+
+        #[must_use]
+        pub fn from_le_bytes(buf: &[u8; 64]) -> Self {
+            let mut reserved1 = [0u8; 3];
+            let _ = write_bytes(&mut reserved1, 0, &buf[45..48]);
+            Self {
+                magic: read_u32_le(buf, 0),
+                abi_version: read_u16_le(buf, 4),
+                flags: read_u16_le(buf, 6),
+                domain_cap_id: read_u32_le(buf, 8),
+                domain_cap_generation: read_u32_le(buf, 12),
+                frame_cap_id: read_u32_le(buf, 16),
+                frame_cap_generation: read_u32_le(buf, 20),
+                iova: read_u64_le(buf, 24),
+                len: read_u64_le(buf, 32),
+                pcie_bdf: read_u16_le(buf, 40),
+                reserved0: read_u16_le(buf, 42),
+                perms: *buf.get(44).unwrap_or(&0),
+                reserved1,
+                reserved2: read_u64_le(buf, 48),
+                crc32c: read_u32_le(buf, 56),
+                reserved3: read_u32_le(buf, 60),
+            }
+        }
+
+        pub fn validate(&self) -> Result<(), KernelErrorCode> {
+            if self.magic != ABI_IOMMU_MAP_MAGIC {
+                return Err(KernelErrorCode::InvalidMagic);
+            }
+            if self.abi_version != ABI_VERSION {
+                return Err(KernelErrorCode::UnsupportedVersion);
+            }
+            if self.domain_cap_id == 0
+                || self.domain_cap_generation == 0
+                || self.frame_cap_id == 0
+                || self.frame_cap_generation == 0
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if self.len == 0 || self.len > KERN_MAX_DMA_XFER_BYTES || !self.len.is_power_of_two() {
+                return Err(KernelErrorCode::InvalidLength);
+            }
+            if !self.iova.is_multiple_of(self.len) || self.iova.checked_add(self.len).is_none() {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if self.pcie_bdf == 0xFFFF || self.perms == 0 || (self.perms & !KERN_PAGE_PERM_ALL) != 0
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if (self.perms & KERN_PAGE_PERM_WRITE) != 0 && (self.perms & KERN_PAGE_PERM_EXEC) != 0 {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            if self.flags != 0
+                || self.reserved0 != 0
+                || self.reserved1.iter().any(|b| *b != 0)
+                || self.reserved2 != 0
+                || self.reserved3 != 0
+            {
+                return Err(KernelErrorCode::ReservedNonZero);
+            }
+            let bytes = self.to_le_bytes();
+            if crc32c_abi(&bytes[..56]) != self.crc32c {
+                return Err(KernelErrorCode::InvalidCrc);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[doc(hidden)]
+pub(crate) mod root_exports {
+    pub use super::super::accel_grant::{AccelQueueGrant, TimelineFence};
+    pub use super::super::blkdrv_shm::{
+        BLKDRV_MARKER_DRIVER_RESTART, BLKDRV_MARKER_PERSIST_RECOVER, BLKDRV_MARKER_PERSIST_WRITE,
+        BLKDRV_PORTAL_MAGIC, BLKDRV_REQ_FAULT_INJECT, BLKDRV_REQ_FLUSH, BLKDRV_REQ_NOP,
+        BLKDRV_REQ_QUIESCE, BLKDRV_REQ_READ, BLKDRV_REQ_WRITE, BLKDRV_SHM_BYTES,
+        BLKDRV_SHM_DATA_OFF, BLKDRV_STATE_FAULTED, BLKDRV_STATE_QUARANTINED, BLKDRV_STATE_READY,
+        BLKDRV_STATE_UNBOUND, BlkDrvPortal, DRV_GRANT_CMD_BIND, DRV_GRANT_CMD_LOG_MARKER,
+        DRV_GRANT_CMD_QUERY, DRV_GRANT_CMD_REVOKE, DRV_GRANT_CMD_STEP, DiskMediaState,
+        MAX_DRIVER_RESTARTS,
+    };
+    pub use super::super::block_abi::{
+        BLK_DMA_SUBOP_FLUSH, BLK_DMA_SUBOP_LOG_PERSIST_MARKER, BLK_DMA_SUBOP_QUERY_SECTORS,
+        BLK_DMA_SUBOP_READ_SECTORS, BLK_DMA_SUBOP_WRITE_SECTORS, BlockGeometry, BlockTransportPort,
+        DmaRegionPort, IO_REQUEST_FSM, IoRequestPhase, MmioWidth, MmioWindowPort, SliceDmaRegion,
+    };
+    pub use super::super::device_abi::{
+        BusEnumeratorPort, BusKind, DeviceAdmissionPort, DeviceDesc, DeviceLifecycleState,
+        DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
+    };
+    pub use super::super::dma_nvme::{DmaSgEntry, IommuMapDesc};
+    pub use super::super::driver_grant::{
+        DRIVER_GRANT_FLAG_ALL, DRIVER_GRANT_FLAG_HAS_DMA, DRIVER_GRANT_FLAG_HAS_IRQ,
+        DRIVER_GRANT_FLAG_HAS_MMIO, DriverGrantBundle,
+    };
+    pub use super::super::driver_loop::{
+        DriverControlCmd, DriverDomainLoop, DriverHostControlState, DriverHostHealth,
+        DriverHostPort, DriverLoopState, DriverTickBudget, DriverTickReport, PollBudget,
+    };
+    pub use super::super::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
+    pub use super::super::gpudrv_shm::{
+        GPUDRV_CMD_RING_SLOTS, GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_QUARANTINED,
+        GPUDRV_STATE_READY, GPUDRV_STATE_TDR_RESET, GPUDRV_STATE_UNBOUND,
+        GPUHW_OFF_SCANOUT_IOVA_ALT, GpuCommandDesc, GpuEngineClass,
+        VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+        VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+        VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SET_SCANOUT,
+        VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_RESP_OK_NODATA,
+    };
+    pub use super::super::hw_inventory_snapshot::{
+        HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,
+    };
+    pub use super::super::nvme::{NvmeFdpZoneDesc, NvmeQueueCapDesc, ZnsObjectZoneHint};
+    pub use super::super::passthrough_abi::{
+        DmaWindowTable, DriverPassthroughGrant, PassthroughMode,
+    };
+}

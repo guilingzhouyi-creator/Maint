@@ -8,13 +8,13 @@
 #![doc(hidden)]
 
 pub mod app_rt;
-pub mod bss_slot;
-pub mod headless;
-pub mod idl_client;
+pub use app_rt::idl_client;
+pub use portal::bss_slot;
+pub use portal_views::headless;
 pub mod portal;
 mod portal_views;
-pub mod service_client;
-pub mod storage;
+pub use portal::service_client;
+pub use syscall::storage;
 pub mod syscall;
 
 /// Emit the canonical bare-metal `#[panic_handler]` for CPL3 GateOS ELF64 binaries.

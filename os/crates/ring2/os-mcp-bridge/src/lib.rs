@@ -6,10 +6,10 @@
 
 pub mod adapters;
 pub mod approval;
-pub mod provider;
+pub use approval::provider;
 pub mod router;
-pub mod session;
-pub mod supervisor_channel;
+pub use approval::session;
+pub use approval::supervisor_channel;
 pub mod transport;
 
 pub use approval::{ApprovalTemplate, KernelApprovalSink, PortApprovalSink, forward_one_approval};

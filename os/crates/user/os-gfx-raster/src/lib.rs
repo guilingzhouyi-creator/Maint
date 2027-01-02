@@ -10,33 +10,36 @@
 
 pub mod aa_font;
 pub mod asset_pool;
-pub mod chrome;
-pub mod cursor_art;
+pub use display_raster::chrome;
+pub use swar_pixel::cursor_art;
 pub mod display_packed_raster;
 pub mod display_raster;
 pub mod glyph_font;
-pub mod icons;
-pub mod input_ux;
+pub use aa_font::input_ux;
+pub use widgets::icons;
 pub mod layout_geom;
-pub mod linear_color;
+pub use palettes::linear_color;
 pub mod palettes;
-pub mod rounded;
-pub mod scaled_raster;
+pub use display_packed_raster::scaled_raster;
+pub use glyph_font::rounded;
 pub mod swar_pixel;
-pub mod tokens;
-pub mod viewport;
+pub use palettes::tokens;
+pub use swar_pixel::viewport;
 pub mod wallpaper;
 pub mod widgets;
 
 pub use asset_pool::{
-    AssetOutputKey, LocalVisualAssetPool, OPTICAL_A8_CACHE_SLOTS, OPTICAL_A8_MAX_DIM,
-    OpticalA8MaskCache, PoolReuseTelemetry, blit_a8_mask_tinted_band, rasterize_optical_icon_a8,
+    AssetLifecycleState, AssetOutputKey, AssetPageSlot, AssetPoolLifecycleFsm, AssetSizeBucket,
+    LocalVisualAssetPool, OPTICAL_A8_CACHE_SLOTS, OPTICAL_A8_MAX_DIM, OpticalA8MaskCache,
+    PoolReuseTelemetry, StagingUploadLease, blit_a8_mask_tinted_band,
+    fill_linear_gradient_row_bayer, rasterize_optical_icon_a8,
 };
 
 pub use aa_font::{
     ASCII_ATLAS_COUNT, ASCII_ATLAS_FIRST, ASCII_ATLAS_GLYPH_STRIDE_MAX, ASCII_ATLAS_MAX_CELL_H,
-    ASCII_ATLAS_MAX_CELL_W, ASCII_ATLAS_POOL_BYTES, LinearAaRamp17, PrebakedAsciiA8Atlas,
-    raster_glyph_a8_slice_band, rasterize_glyph_a8_mask, sample_glyph_a8,
+    ASCII_ATLAS_MAX_CELL_W, ASCII_ATLAS_POOL_BYTES, GlyphAtlasRef, LinearAaRamp17,
+    PrebakedAsciiA8Atlas, raster_glyph_a8_slice_band, raster_glyph_a8_slice_band_ops,
+    rasterize_glyph_a8_mask, sample_glyph_a8,
 };
 pub use chrome::{
     blend_or_fill_rect_band, draw_ascii_bytes_scaled_band, draw_ascii_scaled_band,
@@ -49,7 +52,7 @@ pub use cursor_art::{
 pub use display_packed_raster::{
     BandPaletteCache, CONTRAST_OK_MASK, ENCODED_CLIENT_PALETTES, encode_palette_lut,
     rasterize_packed_grid_band, rasterize_packed_grid_band_with_atlas,
-    rasterize_packed_grid_band_with_cache,
+    rasterize_packed_grid_band_with_atlas_ref_ops, rasterize_packed_grid_band_with_cache,
 };
 pub use display_raster::{
     coalesce_dirty_rects, coalesce_dirty_rects_exact, draw_ascii_clipped, draw_ascii_clipped_band,
@@ -68,8 +71,12 @@ pub use input_ux::{
     ScrollLockGuard, strip_nested_border_rect,
 };
 pub use layout_geom::{
-    BreakpointClass, COMMAND_TABLE_MAX_COLS, CaptureCancelReason, ChromeSizeMetrics, FocusIdentity,
-    PointerCaptureFsm, RectI32, WindowEdgeMode, anchor_popover_rect, compute_shared_edges,
+    A11ySemanticNode, BreakpointClass, COMMAND_TABLE_MAX_COLS, CaptureCancelReason,
+    ChromeSizeMetrics, FinalLayoutEntry, FocusIdentity, LAYOUT_SCALE_DEADZONE_Q6,
+    MeasureCacheEntry, PointerCaptureFsm, RectI32, SCENE_NODE_DISABLED, SCENE_NODE_FOCUSED,
+    SCENE_NODE_HIT_ENABLED, SCENE_NODE_VISIBLE, SceneDrawCmd, SceneNodeHot, SceneSemanticRole,
+    SeparatedLayoutCache, SingleSourceScene, WheelGlideQ16, WindowEdgeMode, anchor_popover_rect,
+    compute_shared_edges,
 };
 pub use linear_color::{
     SWAR_LIN12_MASK, avg16_swar_lin12, bayer4x4_threshold_q4, blend_linear_rgb_q8,
@@ -86,7 +93,7 @@ pub use rounded::{
 };
 pub use scaled_raster::write_glyph_row_scaled;
 pub use swar_pixel::{
-    SCROLL_FADE_7STOP_Q8, blend_argb32_pair_swar, blend_argb32_row_solid_swar,
+    RowSimdOps, SCROLL_FADE_7STOP_Q8, blend_argb32_pair_swar, blend_argb32_row_solid_swar,
     blend_argb32_row_swar, blend_argb32_scalar, box_blur_horizontal_u32, diff_u32_span_swar,
     dim_scanline_50pct_swar, fade_scanline_7stop_swar,
 };

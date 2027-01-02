@@ -1,13 +1,13 @@
 //! Zero-heap physical frame allocators (`BuddyFrameAllocator`, `PerCpuFrameMagazine`,
 //! `PreZeroedFramePool`, `HysteresisFrameMagazine`) and 12-bit x86_64 PCID cache (`INVPCID`).
 
-pub mod buddy_alloc;
+pub use cache_ops::buddy_alloc;
 pub mod cache_ops;
-pub mod cluster_pool;
+pub use cache_ops::cluster_pool;
 pub mod pcid;
-pub mod prezero_pool;
-pub mod pt_xray;
-pub mod remote_inbox;
+pub use cache_ops::pt_xray;
+pub use pcid::prezero_pool;
+pub use pcid::remote_inbox;
 
 pub use buddy_alloc::{
     BUDDY_MAX_ORDER, BUDDY_ZONE_PAGES, BuddyFrameAllocator, PerCpuFrameMagazine,

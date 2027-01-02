@@ -199,6 +199,13 @@ fn virtio_gpu_modern_transport_double_buffers_scanout_and_drives_cursorq() {
     assert_eq!(tr.active_resource_id(), 1);
     assert_eq!(tr.atomic_flips(), 2);
 
+    // M22-B zero-copy partial ping-pong flip: transfer directly to backbuffer (2), then flip+flush.
+    assert!(tr.transfer_dirty_rect_to_back(16, 32, 256, 24).is_ok());
+    assert_eq!(tr.active_resource_id(), 1);
+    assert!(tr.flip_and_flush_back(16, 32, 256, 24).is_ok());
+    assert_eq!(tr.active_resource_id(), 2);
+    assert_eq!(tr.atomic_flips(), 3);
+
     // Hardware cursor upload + move on CursorQ #1.
     assert!(tr.set_cursor(true, 640, 360, 1, 1).is_ok());
     assert!(tr.set_cursor(false, 700, 420, 1, 1).is_ok());

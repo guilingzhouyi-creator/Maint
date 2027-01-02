@@ -2,6 +2,15 @@
 //! UTF-8 scalar-boundary cursor editing, 256-byte hard-cap invalidation, multi-line paste
 //! isolation, and ANSI + Unicode Bidi visible escaping (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+//! # Consolidated Domain Module (`draft_drawer`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 2 / user-space subsystem logic
+//! inside one governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Inline submodules: `pipe_complete`, `prompt_fmt`.
+//! - Enforces `#![forbid(unsafe_code)]`, strict UTF-8 bounds, and zero-panic invariants.
+//! - All public and crate-internal module paths remain preserved via re-exports.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
+
 use os_abi::ascii_fmt::{copy_ascii_at, write_hex_byte_upper};
 use os_abi::utf8::{floor_char_boundary, str_from_fixed};
 
@@ -437,5 +446,331 @@ impl DraftState {
         let ok = self.replace_token(start, str_from_fixed(&tok_copy, n), self.cand_append_space);
         self.drawer = ActiveDrawer::None;
         ok
+    }
+}
+
+// ── Consolidated Submodule: `pipe_complete` ─────────────────────────────────────
+/// Pipeline stage (`PipeStage`) and typed column/operator/flag (`PipeArg`) completion helpers
+/// (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
+pub mod pipe_complete {
+    use os_abi::ascii_fmt::copy_ascii_at;
+    use os_abi::utf8::str_from_fixed;
+
+    use crate::completion::schema_complete::{CompletionKind, CompletionPlan};
+
+    pub(crate) const PIPE_STAGES: &[(&str, &str)] = &[
+        ("where", "Filter rows by field predicate"),
+        ("select", "Project named table columns"),
+        ("sort", "Order rows by column"),
+        ("limit", "Cap rows to first N"),
+        ("count", "Reduce table to row count"),
+        ("human", "Human units [--si|--dual]"),
+        ("raw", "Exact raw integers"),
+        ("compact", "Compact TSV/KV output"),
+        ("format", "Style (compact|human|raw|dual)"),
+        ("plumb", "Forward row to plumber"),
+    ];
+
+    const PIPE_COLS: &[(&str, &str)] = &[
+        ("pid", "Process ID"),
+        ("name", "Object/proc name"),
+        ("ring", "Ring (0/1/2/dr)"),
+        ("state", "Lifecycle state"),
+        ("bus", "HW bus kind"),
+        ("cluster", "Driver cluster"),
+        ("tier", "Isolation tier"),
+        ("uid", "Stable UID"),
+        ("domain", "Service domain"),
+        ("size", "Byte commit"),
+        ("metric", "Metric key"),
+        ("value", "Metric value"),
+    ];
+
+    const PIPE_OPS: &[(&str, &str)] = &[
+        ("==", "Exact typed equality"),
+        ("!=", "Not equal"),
+        (">", "Strictly greater than"),
+        (">=", "Greater than or equal"),
+        ("<", "Strictly less than"),
+        ("<=", "Less than or equal"),
+        ("contains", "Substring match"),
+        ("prefix", "Prefix match"),
+    ];
+
+    const HUMAN_FLAGS: &[(&str, &str)] = &[
+        ("--si", "Use decimal SI units (kB/MB/GB)"),
+        ("--dual", "Show human unit + raw bytes"),
+    ];
+
+    const FORMAT_STYLES: &[(&str, &str)] = &[
+        ("compact", "Zero-padding TSV/KV output for AI agents"),
+        ("human", "Human IEC units (KiB/MiB/GiB)"),
+        ("raw", "Exact unscaled byte/second integers"),
+        ("dual", "Human unit plus raw byte count"),
+    ];
+
+    #[inline(never)]
+    pub(crate) fn complete_static_list_into(
+        kind: CompletionKind,
+        tag: &str,
+        items: &[(&str, &str)],
+        replace_start: usize,
+        prefix: &str,
+        plan: &mut CompletionPlan,
+    ) {
+        plan.reset();
+        plan.kind = kind;
+        plan.replace_start = replace_start as u16;
+        plan.unique_append_space = true;
+        for &(op, desc) in items {
+            if op.starts_with(prefix) {
+                let mut mbuf = [0u8; 64];
+                let mut mp = copy_ascii_at(&mut mbuf, 0, tag);
+                mp = copy_ascii_at(&mut mbuf, mp, desc);
+                plan.push_candidate(op, prefix.len(), str_from_fixed(&mbuf, mp));
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn complete_pipeline_tail_into(
+        input: &str,
+        bytes: &[u8],
+        toks: &[(usize, usize)],
+        pi: usize,
+        trailing_space: bool,
+        plan: &mut CompletionPlan,
+    ) {
+        let tok_n = toks.len();
+        let after_pipe = tok_n - 1 - pi;
+        if after_pipe == 0 && trailing_space {
+            complete_static_list_into(
+                CompletionKind::PipeStage,
+                "[PIPE] ",
+                PIPE_STAGES,
+                bytes.len(),
+                "",
+                plan,
+            );
+            return;
+        }
+        if after_pipe == 1 && !trailing_space {
+            let (off, len) = toks[pi + 1];
+            complete_static_list_into(
+                CompletionKind::PipeStage,
+                "[PIPE] ",
+                PIPE_STAGES,
+                off,
+                &input[off..off + len],
+                plan,
+            );
+            return;
+        }
+        if after_pipe >= 1 {
+            let (soff, slen) = toks[pi + 1];
+            let stage = &bytes[soff..soff + slen];
+            let (rep, pfx, arg_pos) = if trailing_space {
+                (bytes.len(), "", after_pipe - 1)
+            } else {
+                let (off, len) = toks[tok_n - 1];
+                (off, &input[off..off + len], after_pipe - 2)
+            };
+            if stage.eq_ignore_ascii_case(b"human") {
+                complete_static_list_into(
+                    CompletionKind::PipeArg,
+                    "[OPT] ",
+                    HUMAN_FLAGS,
+                    rep,
+                    pfx,
+                    plan,
+                );
+            } else if stage.eq_ignore_ascii_case(b"format") {
+                complete_static_list_into(
+                    CompletionKind::PipeArg,
+                    "[FMT] ",
+                    FORMAT_STYLES,
+                    rep,
+                    pfx,
+                    plan,
+                );
+            } else if stage.eq_ignore_ascii_case(b"where") && arg_pos == 1 {
+                complete_static_list_into(
+                    CompletionKind::PipeArg,
+                    "[OP] ",
+                    PIPE_OPS,
+                    rep,
+                    pfx,
+                    plan,
+                );
+            } else if (stage.eq_ignore_ascii_case(b"where") && arg_pos == 0)
+                || stage.eq_ignore_ascii_case(b"select")
+                || stage.eq_ignore_ascii_case(b"sort")
+            {
+                complete_static_list_into(
+                    CompletionKind::PipeArg,
+                    "[COL] ",
+                    PIPE_COLS,
+                    rep,
+                    pfx,
+                    plan,
+                );
+            }
+        }
+    }
+}
+
+// ── Consolidated Submodule: `prompt_fmt` ─────────────────────────────────────
+/// Compact namespace URI folding and prompt metadata label formatters (`#![no_std]`,
+/// `#![forbid(unsafe_code)]`, zero heap).
+pub mod prompt_fmt {
+    use os_abi::utf8::{copy_bytes_at, floor_char_boundary, str_from_fixed};
+
+    /// Compile-time compact namespace URI folding into a fixed `[u8; N]` buffer.
+    #[must_use]
+    pub const fn format_compact_ns_path_fixed<const N: usize>(uri: &str) -> ([u8; N], usize) {
+        let b = uri.as_bytes();
+        let mut out = [0u8; N];
+        let mut scheme_pos = None;
+        let mut i = 0usize;
+        while i + 3 <= b.len() {
+            if b[i] == b':' && b[i + 1] == b'/' && b[i + 2] == b'/' {
+                scheme_pos = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(sp) = scheme_pos else {
+            let n = floor_char_boundary(b, N);
+            let mut k = 0;
+            while k < n {
+                out[k] = b[k];
+                k += 1;
+            }
+            return (out, n);
+        };
+        let rest_start = sp + 3;
+        let mut last_slash = None;
+        let mut slashes = 0usize;
+        let mut j = rest_start;
+        while j < b.len() {
+            if b[j] == b'/' {
+                slashes += 1;
+                last_slash = Some(j);
+            }
+            j += 1;
+        }
+        if slashes <= 1 || b.len() <= 28 {
+            let n = floor_char_boundary(b, N);
+            let mut k = 0;
+            while k < n {
+                out[k] = b[k];
+                k += 1;
+            }
+            return (out, n);
+        }
+        let Some(ls) = last_slash else {
+            let n = floor_char_boundary(b, N);
+            let mut k = 0;
+            while k < n {
+                out[k] = b[k];
+                k += 1;
+            }
+            return (out, n);
+        };
+        let mut pos = 0usize;
+        let mut k = 0usize;
+        while k < rest_start && pos < N {
+            out[pos] = b[k];
+            pos += 1;
+            k += 1;
+        }
+        let mid = b"../";
+        let mut m = 0usize;
+        while m < mid.len() && pos < N {
+            out[pos] = mid[m];
+            pos += 1;
+            m += 1;
+        }
+        let mut t = ls + 1;
+        while t < b.len() && pos < N {
+            out[pos] = b[t];
+            pos += 1;
+            t += 1;
+        }
+        let final_len = floor_char_boundary(&out, pos);
+        (out, final_len)
+    }
+
+    /// Fold a native namespace URI into compact POSIX-neutral forward-slash form.
+    pub fn format_compact_ns_path(uri: &str, out: &mut [u8]) -> usize {
+        let b = uri.as_bytes();
+        let Some(scheme_pos) = find_subslice(b, b"://") else {
+            let n = floor_char_boundary(b, out.len());
+            return copy_bytes_at(out, 0, &b[..n]);
+        };
+        let rest_start = scheme_pos + 3;
+        let rest = &b[rest_start..];
+        let mut last_slash = None;
+        let mut slashes = 0usize;
+        for (i, &ch) in rest.iter().enumerate() {
+            if ch == b'/' {
+                slashes += 1;
+                last_slash = Some(i);
+            }
+        }
+        if slashes <= 1 || b.len() <= 28 {
+            let n = floor_char_boundary(b, out.len());
+            return copy_bytes_at(out, 0, &b[..n]);
+        }
+        let mut pos = copy_bytes_at(out, 0, &b[..rest_start]);
+        pos = copy_bytes_at(out, pos, b"../");
+        if let Some(ls) = last_slash {
+            let tail = &rest[ls + 1..];
+            let tn = floor_char_boundary(tail, out.len().saturating_sub(pos));
+            pos = copy_bytes_at(out, pos, &tail[..tn]);
+        }
+        pos
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || needle.len() > haystack.len() {
+            return None;
+        }
+        let last = haystack.len() - needle.len();
+        let mut i = 0usize;
+        while i <= last {
+            if &haystack[i..i + needle.len()] == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) const fn principal_label(kind: u8) -> &'static str {
+        match kind {
+            os_abi::constants::SVC_PRINCIPAL_HUMAN_CLI => "human",
+            os_abi::constants::SVC_PRINCIPAL_AI_AGENT => "agent",
+            os_abi::constants::SVC_PRINCIPAL_DAEMON_USER => "daemon",
+            os_abi::constants::SVC_PRINCIPAL_DAEMON_SYS => "sysd",
+            os_abi::constants::SVC_PRINCIPAL_KERNEL_SERVICE => "svc",
+            os_abi::constants::SVC_PRINCIPAL_USER_APP => "app",
+            os_abi::constants::SVC_PRINCIPAL_AUTOMATION => "auto",
+            _ => "scope",
+        }
+    }
+
+    pub(crate) const fn tier_envelope_label(max_tier: u8) -> (&'static str, u8) {
+        match max_tier {
+            0 => ("T0-RO", os_abi::color_abi::PAL_PROMPT_OK),
+            1 => ("T0..T1", os_abi::color_abi::PAL_TOK_PARAM),
+            _ => ("T0..T2", os_abi::color_abi::PAL_TOK_PARAM),
+        }
+    }
+
+    pub(crate) fn format_epoch_tag(epoch: u64, buf: &mut [u8; 24]) -> &str {
+        buf[..3].copy_from_slice(b"ep:");
+        let n = os_abi::ascii_fmt::write_u64_dec_slice(epoch, &mut buf[3..]);
+        str_from_fixed(buf, 3 + n)
     }
 }

@@ -301,3 +301,375 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> NvmePciTranspor
         Ok(())
     }
 }
+
+// ── Consolidated Submodule: `io_request` ─────────────────────────────────────
+/// Fixed-capacity single-completer `IoRequest` table (`SYSTEM_ARCHITECTURE.md §6.2`).
+/// `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, driven strictly by `os_abi::IO_REQUEST_FSM`.
+pub mod io_request {
+    use os_abi::bitset_pool::valid_mask_u64;
+    use os_abi::block_abi::{IO_REQUEST_FSM, IoRequestPhase};
+    use os_abi::error::KernelErrorCode;
+
+    /// One bounded block I/O request lifecycle slot with single-completer accounting.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct IoRequestSlot {
+        pub active: bool,
+        pub req_id: u32,
+        pub lba: u64,
+        pub sector_count: u32,
+        pub dma_iova: u64,
+        pub is_write: bool,
+        pub flush_fua: bool,
+        pub phase: IoRequestPhase,
+        pub completed_once: bool,
+    }
+
+    impl IoRequestSlot {
+        const fn empty() -> Self {
+            Self {
+                active: false,
+                req_id: 0,
+                lba: 0,
+                sector_count: 0,
+                dma_iova: 0,
+                is_write: false,
+                flush_fua: false,
+                phase: IoRequestPhase::Created,
+                completed_once: false,
+            }
+        }
+    }
+
+    /// Fixed-capacity `IoRequest` state-machine table (`1 <= Q <= 64`, O(1) bitmask alloc, 0 heap).
+    #[derive(Debug, Clone)]
+    pub struct IoRequestTable<const Q: usize = 32> {
+        active_mask: u64,
+        slots: [IoRequestSlot; Q],
+        next_req_id: u32,
+        completed_total: u64,
+        cancelled_total: u64,
+        recovered_total: u64,
+    }
+
+    impl<const Q: usize> Default for IoRequestTable<Q> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<const Q: usize> IoRequestTable<Q> {
+        #[must_use]
+        pub const fn new() -> Self {
+            assert!(Q > 0 && Q <= 64);
+            Self {
+                active_mask: 0,
+                slots: [const { IoRequestSlot::empty() }; Q],
+                next_req_id: 1,
+                completed_total: 0,
+                cancelled_total: 0,
+                recovered_total: 0,
+            }
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn active_count(&self) -> usize {
+            self.active_mask.count_ones() as usize
+        }
+
+        #[must_use]
+        pub const fn stats(&self) -> (u64, u64, u64) {
+            (
+                self.completed_total,
+                self.cancelled_total,
+                self.recovered_total,
+            )
+        }
+
+        #[must_use]
+        pub fn slot(&self, idx: usize) -> Option<&IoRequestSlot> {
+            self.slots.get(idx).filter(|s| s.active)
+        }
+
+        /// Allocate a new request slot in `IoRequestPhase::Created` (`O(1)` `tzcnt` alloc).
+        pub fn create(
+            &mut self,
+            lba: u64,
+            sector_count: u32,
+            dma_iova: u64,
+            is_write: bool,
+            flush_fua: bool,
+        ) -> Result<usize, KernelErrorCode> {
+            let free = (!self.active_mask) & valid_mask_u64(Q);
+            if free == 0 {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            let idx = free.trailing_zeros() as usize;
+            let req_id = self.next_req_id;
+            self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+            self.active_mask |= 1u64 << idx;
+            self.slots[idx] = IoRequestSlot {
+                active: true,
+                req_id,
+                lba,
+                sector_count,
+                dma_iova,
+                is_write,
+                flush_fua,
+                phase: IoRequestPhase::Created,
+                completed_once: false,
+            };
+            Ok(idx)
+        }
+
+        /// Advance a slot strictly along `IO_REQUEST_FSM` (rejects illegal jumps and double completion).
+        pub fn transition(
+            &mut self,
+            idx: usize,
+            next: IoRequestPhase,
+        ) -> Result<IoRequestPhase, KernelErrorCode> {
+            let Some(slot) = self.slots.get_mut(idx) else {
+                return Err(KernelErrorCode::ResourceNotFound);
+            };
+            if !slot.active {
+                return Err(KernelErrorCode::ResourceNotFound);
+            }
+            let _ = IO_REQUEST_FSM.transition(slot.phase as u8, next as u8)?;
+            if matches!(
+                next,
+                IoRequestPhase::Completed | IoRequestPhase::Cancelled | IoRequestPhase::Recovered
+            ) {
+                if slot.completed_once {
+                    return Err(KernelErrorCode::InvalidRequest);
+                }
+                slot.completed_once = true;
+                match next {
+                    IoRequestPhase::Completed => {
+                        self.completed_total = self.completed_total.saturating_add(1);
+                    }
+                    IoRequestPhase::Cancelled => {
+                        self.cancelled_total = self.cancelled_total.saturating_add(1);
+                    }
+                    IoRequestPhase::Recovered => {
+                        self.recovered_total = self.recovered_total.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+            slot.phase = next;
+            Ok(next)
+        }
+
+        /// Record hardware completion as single completer (wins even if `CancelRequested` raced).
+        pub fn complete_hardware(&mut self, idx: usize) -> Result<(), KernelErrorCode> {
+            let _ = self.transition(idx, IoRequestPhase::Completed)?;
+            Ok(())
+        }
+
+        /// Request cancellation (fails closed if already `Completed` — never rewrites committed effect).
+        pub fn request_cancel(&mut self, idx: usize) -> Result<IoRequestPhase, KernelErrorCode> {
+            self.transition(idx, IoRequestPhase::CancelRequested)
+        }
+
+        /// Reclaim a slot ONLY after it reaches an absorbing terminal state (`Completed/Cancelled/Recovered`).
+        /// Prevents reclaiming DMA buffers while `InFlight`, `TimedOut`, `Failed`, or `Quiescing`.
+        pub fn reclaim_terminal(&mut self, idx: usize) -> Result<IoRequestPhase, KernelErrorCode> {
+            let Some(slot) = self.slots.get_mut(idx) else {
+                return Err(KernelErrorCode::ResourceNotFound);
+            };
+            if !slot.active {
+                return Err(KernelErrorCode::ResourceNotFound);
+            }
+            if !IO_REQUEST_FSM.is_terminal(slot.phase as u8) {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            let terminal = slot.phase;
+            *slot = IoRequestSlot::empty();
+            self.active_mask &= !(1u64 << idx);
+            Ok(terminal)
+        }
+
+        /// Force every non-terminal active request through `Quiescing -> Recovered` during device reset.
+        pub fn quiesce_and_recover_all(&mut self) -> usize {
+            let mut recovered = 0usize;
+            let mut m = self.active_mask;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let slot = &mut self.slots[idx];
+                if !IO_REQUEST_FSM.is_terminal(slot.phase as u8) {
+                    if slot.phase != IoRequestPhase::Quiescing
+                        && IO_REQUEST_FSM
+                            .transition(slot.phase as u8, IoRequestPhase::Quiescing as u8)
+                            .is_ok()
+                    {
+                        slot.phase = IoRequestPhase::Quiescing;
+                    }
+                    slot.phase = IoRequestPhase::Recovered;
+                    slot.completed_once = true;
+                    self.recovered_total = self.recovered_total.saturating_add(1);
+                    recovered += 1;
+                }
+                *slot = IoRequestSlot::empty();
+            }
+            self.active_mask = 0;
+            recovered
+        }
+    }
+}
+
+// ── Consolidated Submodule: `class_mgr` ─────────────────────────────────────
+/// Open Block Storage Driver Class Manager (`BlockClassManager`, `DriverClassId::BLOCK`)
+/// backed by `os_abi::BoundDeviceTable` and declarative PCI-SIG / VirtIO match rules.
+pub mod class_mgr {
+    use os_abi::bitset_pool::GenHandle;
+    use os_abi::constants::{
+        BUS_KIND_PCIE_ECAM, BUS_KIND_VIRTIO_MMIO, DOMAIN_STORAGE, DRV_CLASS_BLOCK,
+        PCI_SPEC_CLASS_MASS_STORAGE, PCI_SPEC_PROGIF_NVME, PCI_SPEC_SUBCLASS_NVME,
+        SVC_COMPAT_VIRTIO_BLK, SVC_MATCH_BUS, SVC_MATCH_CLASS, SVC_MATCH_COMPAT_HASH,
+        SVC_MATCH_PROGIF, SVC_MATCH_REQUIRE_ACS, SVC_MATCH_SUBCLASS,
+    };
+    use os_abi::device_abi::{
+        DeviceDesc, DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
+    };
+    use os_abi::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
+    use os_abi::error::KernelErrorCode;
+    use os_abi::service_channel::ServiceChannelDesc;
+    use os_abi::thread_abi::TaskPlacementClass;
+
+    /// Declarative match rules registered by `BlockClassManager` into `os-svc-devmgr::DriverMatchTable`.
+    #[must_use]
+    pub const fn default_block_match_rules(image_hash_prefix: u64) -> [DriverMatchRule; 2] {
+        [
+            DriverMatchRule {
+                rule_id: 1001,
+                class_id: DRV_CLASS_BLOCK,
+                bus_kind: BUS_KIND_PCIE_ECAM,
+                match_mask: SVC_MATCH_BUS
+                    | SVC_MATCH_CLASS
+                    | SVC_MATCH_SUBCLASS
+                    | SVC_MATCH_PROGIF
+                    | SVC_MATCH_REQUIRE_ACS,
+                class_code: PCI_SPEC_CLASS_MASS_STORAGE,
+                subclass: PCI_SPEC_SUBCLASS_NVME,
+                prog_if: PCI_SPEC_PROGIF_NVME,
+                driver_image_hash_prefix: image_hash_prefix,
+                priority: 120,
+                max_dma_budget_mb: 64,
+                service_id_hint: 500,
+                ..DriverMatchRule::empty()
+            }
+            .seal(),
+            DriverMatchRule {
+                rule_id: 1002,
+                class_id: DRV_CLASS_BLOCK,
+                bus_kind: BUS_KIND_VIRTIO_MMIO,
+                match_mask: SVC_MATCH_BUS | SVC_MATCH_COMPAT_HASH,
+                compat_hash: SVC_COMPAT_VIRTIO_BLK,
+                driver_image_hash_prefix: image_hash_prefix,
+                priority: 100,
+                max_dma_budget_mb: 32,
+                service_id_hint: 501,
+                ..DriverMatchRule::empty()
+            }
+            .seal(),
+        ]
+    }
+
+    /// Reference Open Driver Class Manager #1: Block Storage (`DriverClassId::BLOCK`).
+    #[derive(Debug, Clone)]
+    pub struct BlockClassManager<const MAX_DEVS: usize = 8> {
+        id_alloc: DriverIdAllocator,
+        bound: BoundDeviceTable<(), MAX_DEVS>,
+    }
+
+    impl<const MAX_DEVS: usize> Default for BlockClassManager<MAX_DEVS> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<const MAX_DEVS: usize> BlockClassManager<MAX_DEVS> {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self::with_id_allocator(DriverIdAllocator::new(
+                1001,
+                (DOMAIN_STORAGE as u32) * 100,
+                500,
+            ))
+        }
+
+        #[must_use]
+        pub const fn with_id_allocator(id_alloc: DriverIdAllocator) -> Self {
+            Self {
+                id_alloc,
+                bound: BoundDeviceTable::new(()),
+            }
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn bound_count(&self) -> usize {
+            self.bound.bound_count()
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn fault_events(&self) -> u32 {
+            self.bound.fault_events()
+        }
+
+        #[must_use]
+        pub fn channel_for(&self, device_uid: u32) -> Option<(GenHandle, ServiceChannelDesc)> {
+            let (_, handle, ch) = self.bound.get(device_uid)?;
+            Some((handle, ch))
+        }
+    }
+
+    const BLOCK_BIND_PROFILE: ClassBindProfile = ClassBindProfile {
+        class_id: DriverClassId::BLOCK,
+        placement: TaskPlacementClass::RtLatencyPinned,
+        min_dma_mb: 4,
+        min_bar0_len: 4096,
+        forbid_dma: false,
+        require_pasid: false,
+    };
+
+    impl<const MAX_DEVS: usize> DriverClassManagerPort for BlockClassManager<MAX_DEVS> {
+        fn class_id(&self) -> DriverClassId {
+            DriverClassId::BLOCK
+        }
+
+        fn display_name(&self) -> &'static str {
+            "BLOCK"
+        }
+
+        fn build_bind_plan(
+            &mut self,
+            dev: &DeviceDesc,
+            rule: &DriverMatchRule,
+        ) -> Result<DriverBindPlan, KernelErrorCode> {
+            self.id_alloc
+                .build_standard_bind_plan(&BLOCK_BIND_PROFILE, dev, rule, 0)
+        }
+
+        fn on_bound(
+            &mut self,
+            device_uid: u32,
+            proc_handle: GenHandle,
+            channel: ServiceChannelDesc,
+        ) -> Result<(), KernelErrorCode> {
+            let _ = self.bound.bind(device_uid, proc_handle, channel, ())?;
+            Ok(())
+        }
+
+        fn on_fault_or_unplug(
+            &mut self,
+            device_uid: u32,
+            _reason: u16,
+        ) -> Result<(), KernelErrorCode> {
+            self.bound.unbind_on_fault(device_uid);
+            Ok(())
+        }
+    }
+}

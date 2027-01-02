@@ -1,7 +1,7 @@
 //! Audited x86_64 trap, exception, IRQ, and `SYSCALL`/`SYSRETQ`/`IRETQ` trampoline primitives.
 
 pub mod entry_asm;
-pub mod frame;
+pub use entry_asm::frame;
 
 pub use entry_asm::{TrapRustFn, register_trap_handlers};
 #[cfg(target_os = "none")]

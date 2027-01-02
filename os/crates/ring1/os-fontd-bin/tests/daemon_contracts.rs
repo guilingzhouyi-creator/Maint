@@ -163,4 +163,33 @@ fn fontd_bakes_smooth_a8_glyph_and_optical_icon_masks_with_cache_hits() {
     assert!(
         SharedGlyphAtlasHeader::decode_and_verify(&payload[..FONT_SHARED_HEADER_BYTES]).is_none()
     );
+
+    // Full end-to-end 96 KiB RO shared page publish -> zero-copy SharedGlyphAtlasRef read + CRC32C check.
+    use os_abi::display::swapchain_abi::SharedGlyphAtlasRef;
+    let mut shared_page = vec![0u8; FONT_SHARED_ATLAS_BYTES];
+    let exp_ro = svc.handle_portal_call_with_shared(
+        &call_fontd(
+            FONTD_OP_EXPORT_SHARED_ATLAS,
+            2,
+            13,
+            [12, 24, 0, 0, 0, 0, 0, 0],
+        ),
+        &mut payload,
+        Some(shared_page.as_mut_slice()),
+    );
+    assert_eq!(exp_ro.status, 0);
+    let view = SharedGlyphAtlasRef::from_bytes(&shared_page);
+    assert!(view.is_some());
+    if let Some(v) = view {
+        assert!(v.is_ready_for(12, 24));
+        assert!(v.verify_masks_crc32c());
+        let a_mask = v.glyph_mask(u16::from(b'A')).unwrap_or(&[]);
+        assert_eq!(a_mask.len(), 12 * 24);
+        assert!(a_mask.iter().filter(|&&a| a > 0 && a < 255).count() >= 8);
+    }
+    // Tampering with mask payload must fail CRC32C check.
+    shared_page[1024] ^= 0x55;
+    if let Some(v) = SharedGlyphAtlasRef::from_bytes(&shared_page) {
+        assert!(!v.verify_masks_crc32c());
+    }
 }

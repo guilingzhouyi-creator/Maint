@@ -108,6 +108,7 @@ fn desktop_band_rasterizer_paints_gradient_bar_and_quick_menu_without_overflow()
         appearance_word: 0,
         appearance_meta: 0,
         backdrop_pixels: None,
+        shared_font_atlas_ro: None,
         surface: &mut surface,
         out_rects: &mut rects,
     };
@@ -221,6 +222,7 @@ fn desktop_high_contrast_policy_locked_renders_flat_solid_surface() {
         appearance_word: word,
         appearance_meta: meta,
         backdrop_pixels: None,
+        shared_font_atlas_ro: None,
         surface: &mut surface,
         out_rects: &mut rects,
     };
@@ -247,6 +249,7 @@ fn desktop_rendered_bottom_bar_and_menu_exclude_deferred_files_and_settings() {
         appearance_word: 0,
         appearance_meta: 0,
         backdrop_pixels: None,
+        shared_font_atlas_ro: None,
         surface: &mut surface,
         out_rects: &mut rects,
     };
@@ -254,8 +257,7 @@ fn desktop_rendered_bottom_bar_and_menu_exclude_deferred_files_and_settings() {
     assert!(surface.iter().any(|&px| px != 0));
     for src in [
         include_str!("../src/render.rs"),
-        include_str!("../src/bar.rs"),
-        include_str!("../src/menu.rs"),
+        include_str!("../src/dirty.rs"),
     ] {
         for banned in ["\"Files\"", "\"Explorer\"", "\"Settings\""] {
             assert!(
@@ -429,6 +431,7 @@ fn desktop_m8c_pooled_wallpaper_and_menu_chrome_reuse_and_partial_dirty_parity()
             appearance_word: 0,
             appearance_meta: 0,
             backdrop_pixels: None,
+            shared_font_atlas_ro: None,
             surface: &mut full_fb[off..off + len],
             out_rects: &mut out_rects,
         };
@@ -476,6 +479,7 @@ fn desktop_m8c_pooled_wallpaper_and_menu_chrome_reuse_and_partial_dirty_parity()
         appearance_word: 0,
         appearance_meta: 0,
         backdrop_pixels: None,
+        shared_font_atlas_ro: None,
         surface: &mut band_surf,
         out_rects: &mut out_rects,
     };

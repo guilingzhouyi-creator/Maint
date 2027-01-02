@@ -2,11 +2,11 @@
 //! Option-B keyed symmetric MAC audit ledger (`SeqMacAuditRing`), and permit-minting gate.
 
 pub mod approval;
-pub mod approval_record;
+pub use approval::approval_record;
 pub mod gate;
-pub mod receipt;
+pub use seq_mac_audit::receipt;
 pub mod seq_mac_audit;
-pub mod static_policy;
+pub use gate::static_policy;
 
 pub use approval::{
     APPROVAL_APPROVED, APPROVAL_CANCELLED, APPROVAL_CONSUMED, APPROVAL_DENIED, APPROVAL_EXPIRED,

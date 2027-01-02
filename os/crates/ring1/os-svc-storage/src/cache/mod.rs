@@ -1,6 +1,6 @@
 //! Bounded data-window staging and scan-resistant zero-heap block/object cache layer.
 
-pub mod data_window;
+pub use s3_fifo::data_window;
 pub mod s3_fifo;
 
 pub use data_window::StorageDataWindow;

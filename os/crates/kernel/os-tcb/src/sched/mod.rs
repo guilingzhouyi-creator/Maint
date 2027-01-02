@@ -1,25 +1,25 @@
 //! O(1) multi-core MCS scheduler, seL4-style Direct IPC switch, and coalesced TLB shootdown
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation, strictly arch-neutral).
 
-pub mod controller;
-pub mod direct_ipc;
-pub mod dual_band;
+pub use eevdf::controller;
+pub use eevdf::dual_band;
+pub use runqueue::direct_ipc;
 pub mod eevdf;
-pub mod eevdf_types;
+pub use timer_wheel::eevdf_types;
 pub mod hybrid_smp;
-pub mod job_tree;
-pub mod kernel_tick;
+pub use hybrid_smp::job_tree;
+pub use process::kernel_tick;
 pub mod process;
 pub mod process_controller;
 pub mod process_lifecycle;
 pub mod runqueue;
-pub mod smp_steal;
+pub use process_controller::smp_steal;
 pub mod thread_arena;
-pub mod thread_controller;
-pub mod thread_optimizer;
+pub use process_lifecycle::thread_optimizer;
+pub use runqueue::thread_controller;
 pub mod timer_wheel;
-pub mod tlb_shootdown;
-pub mod wakeup_inbox;
+pub use process::wakeup_inbox;
+pub use thread_arena::tlb_shootdown;
 
 pub use controller::{CpuCoreScheduler, KernelThreadEngine, SchedTelemetrySnapshot};
 pub use direct_ipc::{DirectIpcScheduler, IpcTcbMeta, SwitchDecision, TcbSchedState};

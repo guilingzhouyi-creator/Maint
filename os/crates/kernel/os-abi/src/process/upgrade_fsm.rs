@@ -614,3 +614,163 @@ impl AbUpgradeFsm {
         Ok(())
     }
 }
+
+#[doc(hidden)]
+pub(crate) mod root_exports {
+    pub use super::super::addressing::{DiagFrame, GlobalObjectRef};
+    pub use super::super::arch_port::{
+        ArchPort, ArchStub, AsidPoolId, BusRootScanPort, FrameId, InterruptCtrlPort, IommuDomainId,
+        MonotonicClockKind, MonotonicTimerPort, PagePerms, VSpaceId,
+    };
+    pub use super::super::boot::{BootCNodeDesc, BootRingTable, MemoryMapEntry};
+    pub use super::super::boot_handoff::{
+        BOOT_NULL_PAGE_BYTES, ELF_PF_R, ELF_PF_W, ELF_PF_X, ElfSegmentDesc,
+        UefiExitBootServicesMachine, UefiExitState, normalize_memory_map, validate_acpi_rsdp_v2,
+        validate_acpi_sdt_table, validate_boot_info_with_memmap, validate_elf_wx_segments,
+    };
+    pub use super::super::boot_image_catalog::{
+        ABI_BOOT_IMAGE_CATALOG_MAGIC, ABI_EXT_CATALOG_MAGIC, BOOT_IMAGE_CATALOG_CAP,
+        BOOT_IMAGE_ID_COMPD, BOOT_IMAGE_ID_CONSOLE, BOOT_IMAGE_ID_DESKTOP, BOOT_IMAGE_ID_DEVMGRD,
+        BOOT_IMAGE_ID_EXPLORER, BOOT_IMAGE_ID_FONTD, BOOT_IMAGE_ID_GPUDRV, BOOT_IMAGE_ID_INPUTDRV,
+        BOOT_IMAGE_ID_LOGD, BOOT_IMAGE_ID_STORAGED, BootImageCatalog, BootImageEntry,
+        EXT_CATALOG_ENTRY_STRIDE, EXT_CATALOG_HEADER_BYTES, EXT_CATALOG_MAX_PAGES,
+        EXT_CATALOG_PAGE_CAP, EXT_CATALOG_PROTO_V1, EXT_CATALOG_SUPPORTED_REQ_CAPS,
+        ExternalBootCatalogHeader,
+    };
+    pub use super::super::boot_info::{FirmwareAttest, HwTopologyDesc, KernelBootInfo};
+    pub use super::super::cap_obj::{CapSlotDesc, rights_mask_allowed_for_kind};
+    pub use super::super::clock_abi::{
+        ABI_CLOCK_STATE_MAGIC, AuthoritativeClockSnapshot, AuthoritativeClockState,
+        CLOCK_DEFAULT_FALLBACK_TSC_KHZ, CLOCK_FLAG_ANOMALY_FLAGGED,
+        CLOCK_FLAG_MONOTONIC_CALIBRATED, CLOCK_FLAG_NET_CALIBRATED, CLOCK_FLAG_UTC_VALID,
+        CLOCK_MAX_DRIFT_PPB, CLOCK_MAX_TZ_OFFSET_MINS, CLOCK_MIN_TZ_OFFSET_MINS, CivilDateTime,
+        ClockSourceKind, SNTP_IPV4_UDP_FRAME_BYTES, SNTP_MINIMAL_PACKET_BYTES, SNTP_UDP_PORT,
+        SntpMinimalPacket, SntpReplySample, SntpUdpEndpoint, SntpUdpFrame, TimeSyncTransportPort,
+        TimezoneConfig, civil_to_unix_secs, parse_tz_offset_mins, unix_secs_to_civil,
+    };
+    pub use super::super::diag_site::{
+        DiagSiteId, FocusSwitchReason, MenuSyncSource, PointerClickOutcome, TelemetryOriginId,
+        UiHitTargetKind, pack_pointer_click_code, unpack_pointer_click_code,
+    };
+    pub use super::super::durable_receipt::{
+        DURABLE_RECEIPT_BYTES, DURABLE_RECEIPT_MAGIC, DurableEffectReceipt,
+        DurableEffectReceiptLedger, EFFECT_STATE_APPLIED, EFFECT_STATE_CANCELLED,
+        EFFECT_STATE_COMMITTING, EFFECT_STATE_FAILED, EFFECT_STATE_READY, EFFECT_STATE_UNKNOWN,
+        LOGD_MAX_UNFLUSHED_AUDIT, LogdAuditBoundary, RECEIPT_FLAG_FLUSHED, RECEIPT_FLAG_PERSISTED,
+        RECEIPT_FLAG_RECONCILED, RECEIPT_VAULT_MAGIC, ReceiptUpsertOutcome,
+    };
+    pub use super::super::fast_status::{
+        SESSION_FLAG_BOTTOM_BAR_VISIBLE, SESSION_FLAG_COMPACT_AGENT_OUTPUT,
+        SESSION_FLAG_CONSOLE_FULLSCREEN, SESSION_FLAG_DESKTOP_ALIVE,
+        SESSION_FLAG_DEV_PROFILE_ACTIVE, SESSION_FLAG_QUICK_MENU_OPEN, SessionModeKind,
+    };
+    pub use super::super::firmware_abi::{
+        FW_SNAPSHOT_DEFAULT_MAX_NODES, FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort,
+        KernelFirmwareSnapshot,
+    };
+    pub use super::super::gos1::{
+        GOS1_ABI_VERSION, GOS1_FLAG_ALL, GOS1_FLAG_DECODE_DROP_SEEN, GOS1_FLAG_RING_OVERWRITTEN,
+        GOS1_FLAG_TRUSTED_TIME, GOS1_FLAG_TX_DROP_SEEN, GOS1_HEADER_BYTES, GOS1_MAGIC,
+        GOS1_MAX_FRAME_BYTES, GOS1_MAX_PAYLOAD_BYTES, GOS1_PLANE_AUDIT, GOS1_PLANE_DATA,
+        GOS1_PLANE_EXEC, GOS1_PLANE_MASK, GOS1_PLANE_RECEIPT, GOS1_TRAILER_BYTES, Gos1AuditReceipt,
+        Gos1BootEpoch, Gos1DataChannel, Gos1DataFlow, Gos1DecodeErr, Gos1ExecEvent, Gos1Frame,
+        Gos1Header, Gos1Kind, Gos1MemLedger, Gos1Payload, Gos1ScanStep, Gos1StageBatch,
+        Gos1StageSample, Gos1SysHealth, encode_gos1_frame, encode_gos1_words, scan_next_gos1,
+    };
+    pub use super::super::mem_monitor::{
+        KernelMemEventKind, KernelMemMonitorRing, KernelMemMonitorSummary, KernelMemSample,
+        MEM_MONITOR_RING_SLOTS, PSI_EXP_10S, PSI_EXP_60S, PSI_EXP_300S, PSI_FIXED_ONE,
+        classify_pressure_2048, psi_ewma_step_2048,
+    };
+    pub use super::super::op_dag::{
+        DAG_VAULT_MAGIC, DIAG_DAG_VAULT_OBJ_ID, LifecycleFailureReason, OP_DAG_RING_DEFAULT_SLOTS,
+        OpDagEdge, OpDagKind, OpDagNode, OpDagRing, decode_op_dag_vault, encode_op_dag_vault,
+    };
+    pub use super::super::page_grant::{PageGrantDesc, UntypedDesc};
+    pub use super::super::proc_snapshot::{
+        KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
+        ProcessSnapshotState, ProcessTableView,
+    };
+    pub use super::super::proc_snapshot_ext::{
+        KernelProcessTableExtSlots, PROC_SNAPSHOT_EXT_ENTRIES, ProcessTableView16,
+        read_consistent_into_16, write_slot_words_16,
+    };
+    pub use super::super::procmgr_abi::{
+        DeviceAdmissionReq, DeviceAdmissionVerdict, DomainTeardownHookPort, HeartbeatFrame,
+        KernelLoopTelemetry, ManagedUnitKind, ProcControlPort, ProcExitNotify, ProcSpawnRequest,
+    };
+    pub use super::super::pt_xray::{
+        ABI_PT_XRAY_MAGIC, PageTableFaultSnapshot, VmaFaultVerdict, classify_pt_fault,
+    };
+    pub use super::super::rescue_diag::{
+        RESCUE_DIAG_RING_SLOTS, RESCUE_ERR_PAYLOAD_BYTES, RESCUE_FLAG_QUARANTINED,
+        RESCUE_FLAG_RECOVERABLE, RESCUE_FLAG_RESTARTED, RescueDiagClass, RescueDiagnosticRecord,
+        RescueDiagnosticRing, RescueErrorPayload, RescueHintCode, RescueLayer,
+    };
+    pub use super::super::rescue_port::{
+        RESCUE_FRAME_HEADER_BYTES, RESCUE_FRAME_TRAILER_BYTES, RESCUE_MAX_FRAME_BYTES,
+        RESCUE_MAX_PAYLOAD_BYTES, RescueFrame, RescueOpcode, RescueTransportPort,
+    };
+    pub use super::super::runtime_telemetry::{
+        KernelRuntimeTelemetry, KernelRuntimeTelemetrySnapshot, RT_ACPI_FLAG_DMAR,
+        RT_ACPI_FLAG_FADT, RT_ACPI_FLAG_HPET, RT_ACPI_FLAG_MADT, RT_ACPI_FLAG_MCFG,
+        RT_ACPI_FLAG_RSDP, RT_ACPI_FLAG_SRAT, RT_ACPI_FLAG_XSDT, RT_CPU_FLAG_HYBRID,
+        RT_CPU_FLAG_INVPCID, RT_CPU_FLAG_PCID, RT_CPU_FLAG_SMAP, RT_CPU_FLAG_SMEP,
+        RT_CPU_FLAG_WAITPKG,
+    };
+    pub use super::super::service_identity::{
+        CanonicalUnitId, ServiceCluster, UNIT_HEALTH_DEGRADED, UNIT_HEALTH_LEAK_SUSPECT,
+        UNIT_HEALTH_MASK, UNIT_HEALTH_READ_ONLY, UNIT_HEALTH_WRITER_ACTIVE,
+    };
+    pub use super::super::sys_config::{
+        ABI_SYS_CONFIG_MAGIC, OSCFG_DEFAULT_AUTO_FOLD_LINES, OSCFG_DEFAULT_BAND_HEIGHT_PX,
+        OSCFG_DEFAULT_COLD_ARCHIVE_BLOCKS, OSCFG_DEFAULT_MAX_RENDER_PAGES,
+        OSCFG_DEFAULT_MAX_WINDOWS, OSCFG_DEFAULT_MEM_SAMPLE_TICKS, OSCFG_DEFAULT_RES_H,
+        OSCFG_DEFAULT_RES_W, OSCFG_DEFAULT_VEIL_DIM_SHIFT, OSCFG_MAX_MEM_SAMPLE_TICKS,
+        OSCFG_MAX_T2_TTL_SECS, OsSystemConfigBlob, PLATFORM_FLAG_DEFAULT,
+        PLATFORM_FLAG_EXPOSE_DAMAGE_ATOMIC, PLATFORM_FLAG_STRICT_ZERO_ON_FREE, SYS_CONFIG_OBJ_ID,
+    };
+    pub use super::super::sys_log::{
+        ABI_ANOMALY_LOG_MAGIC, AnomalyLogRecord, DualLogStats, DualTierSystemLog, NormalLogEntry,
+    };
+    pub use super::super::syscall_abi::{
+        ClosedSyscallOp, KERN_SYS_AUDIT_ACK, KERN_SYS_AUDIT_DRAIN, KERN_SYS_BUDGET_DERIVE,
+        KERN_SYS_CAP_ATTENUATE, KERN_SYS_CAP_INVOKE_BATCH, KERN_SYS_CAP_INVOKE_FAST,
+        KERN_SYS_CAP_REVOKE, KERN_SYS_CLOCK_READ, KERN_SYS_DEVICE_INVENTORY_QUERY,
+        KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_DRIVER_GRANT_BIND, KERN_SYS_FIRMWARE_QUERY,
+        KERN_SYS_IDL_CHANNEL_CALL, KERN_SYS_INPUT_QUEUE_OP, KERN_SYS_IRQ_ACK_WAIT, KERN_SYS_MAX_OP,
+        KERN_SYS_MEM_COMMIT_OP, KERN_SYS_PREAUTH_BATCH_SUBMIT, KERN_SYS_PROC_LIFECYCLE_OP,
+        KERN_SYS_RESCUE_PROBE, KERN_SYS_SERVICE_BIND_CHANNEL, KERN_SYS_SURFACE_COMMIT_OP,
+        KERN_SYS_THREAD_SCHED_OP, KERN_SYS_TOPOLOGY_QUERY, KERN_SYS_USER_WAIT_NOTIFY,
+        RingInteractionClass, SyscallFastFrame, pack_dirty_rect_u64, unpack_dirty_rect_u64,
+    };
+    pub use super::super::thread_abi::{
+        SchedBand, TaskPlacementClass, ThreadSpawnDesc, ThreadState,
+    };
+    pub use super::super::topology::{
+        CPU_CORE_FLAG_ALL, CPU_CORE_FLAG_HAS_HFI, CPU_CORE_FLAG_HAS_WAITPKG, CPU_CORE_FLAG_ONLINE,
+        CoreTopologyTable, CpuCoreClass, CpuCoreDesc, FULL_CORE_CAPACITY_1024, MAX_LLC_CLUSTERS,
+        MAX_NUMA_NODES, MAX_TOPOLOGY_CPUS,
+    };
+    pub use super::super::upgrade_fsm::{
+        AbSlotTrack, AbUpgradeFsm, BootCheckOutcome, UPGRADE_DEFAULT_BOOT_BUDGET,
+        UPGRADE_REVOKED_KEY_CAP, UPGRADE_VAULT_WIRE_BYTES, UpgradeKeyRing, UpgradeKeySlot,
+    };
+    pub use super::super::version_upgrade::{
+        AbTrackPhase, EFFECT_RECEIPT_VAULT_OBJ_ID, GATEOS_DEFAULT_TERMINAL_VERSION,
+        GATEOS_OS_MAX_TERMINAL_MAJOR, GATEOS_OS_MIN_TERMINAL_VERSION, GATEOS_OS_VERSION,
+        OS_CAP_AB_UPGRADE, OS_CAP_DAEMON_PORTAL, OS_CAP_DECOUPLED_TERMINAL,
+        OS_CAP_DURABLE_RECEIPTS, OS_CAP_GOS1_TELEMETRY, OS_CAP_SHADOW_SWAPCHAIN, OS_CAPS_ALL_M18,
+        OS_VERSION_DESC_BYTES, OS_VERSION_DESC_MAGIC, OsVersionDesc, PROTO_CAP_A11Y_TREE,
+        PROTO_CAP_DECOUPLED_UPGRADE, PROTO_CAP_SHARED_GLYPH_ATLAS, PROTO_CAP_STREAM_CHUNKS,
+        PROTO_CAP_T2_APPROVAL_MODAL, PROTO_CAP_ZERO_PTY_RPC, PROTO_CAPS_ALL_M18, SemVerPacked,
+        SignedUpgradeManifest, TERM_CAP_A11Y_TREE, TERM_CAP_DECOUPLED_UPGRADE,
+        TERM_CAP_SHARED_GLYPH_ATLAS, TERM_CAP_STREAM_CHUNKS, TERM_CAP_T2_APPROVAL_MODAL,
+        TERM_CAP_ZERO_PTY, TERM_CAPS_ALL_M18, TERMINAL_VERSION_DESC_BYTES,
+        TERMINAL_VERSION_DESC_MAGIC, TerminalVersionDesc, UPGRADE_HEALTH_BIT_DAEMONS,
+        UPGRADE_HEALTH_BIT_KERNEL, UPGRADE_HEALTH_BIT_SELFCHECK, UPGRADE_MANIFEST_BYTES,
+        UPGRADE_MANIFEST_MAGIC, UPGRADE_REQUIRED_HEALTH_MASK, UPGRADE_SIG_DOMAIN,
+        UPGRADE_STATE_VAULT_OBJ_ID, UPGRADE_VAULT_MAGIC, UpgradeCtlSubOp, UpgradeTargetKind,
+        VersionCompatReason, VersionCompatVerdict, negotiate_os_terminal_compat,
+    };
+}

@@ -12,21 +12,21 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-pub mod animation;
-pub mod clip;
-pub mod color_pipeline;
+pub use cursor_config_lib::color_pipeline;
+pub use partition::animation;
+pub use pipeline::clip;
 pub mod cursor_config_lib;
 pub mod cursor_config_parse;
-pub mod cursor_plane;
+pub use cursor_config_parse::cursor_plane;
 pub mod damage_tracker;
+pub use damage_tracker::frame_pacer;
 pub use os_abi::display::focus_lease;
-pub mod frame_pacer;
-pub mod glyph_atlas;
+pub use partition::glyph_atlas;
 pub mod partition;
 pub mod pipeline;
 pub mod scene;
-pub mod trusted_attention;
-pub mod ui_primitives;
+pub use pipeline::trusted_attention;
+pub use scene::ui_primitives;
 
 pub use animation::{
     AnimBatchFrame, AnimSchedulerStats, AnimationScheduler, AnimationTrack, eval_curve_q16,

@@ -8,14 +8,14 @@
 extern crate alloc;
 
 pub mod approval;
-pub mod error;
+pub use policy_convert::error;
 pub mod json;
-pub mod limits;
-pub mod mcp;
-pub mod payload;
+pub use approval::payload;
+pub use policy_convert::limits;
+pub use rpc::frame::mcp_wire as mcp;
 pub mod policy_convert;
 pub mod rpc;
-pub mod transport;
+pub use approval::transport;
 
 pub use approval::{
     APPROVAL_SCHEMA_VERSION, ApprovalDecision, ApprovalDecisionKind, ApprovalRequest,

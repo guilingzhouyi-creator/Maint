@@ -125,6 +125,7 @@ fn ostd_frame_allocator_pcid_context_and_xsave_contracts() {
     assert_eq!(pcids.allocate(), Ok((1, false)));
     assert!(encode_cr3_with_pcid(0x2000, 1, true).is_ok());
     assert!(encode_cr3_with_pcid(0x2000, 4096, false).is_err());
+    assert!(encode_cr3_with_pcid(1u64 << 52, 1, false).is_err());
 
     assert!(ContextFrame::new_entry(0xFFFF_8000_0010_0000, 0xFFFF_8000_0020_0000).is_ok());
     assert!(ContextFrame::new_entry(0x1000, 0x2008).is_err());

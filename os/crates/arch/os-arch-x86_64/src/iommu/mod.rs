@@ -1,7 +1,7 @@
 //! Intel VT-d (`DMAR`) / AMD-Vi (`IVRS`) default-deny IOMMU domain & second-level page table manager.
 
-pub mod multi_drhd;
-pub mod pasid;
+pub use vtd::multi_drhd;
+pub use vtd::pasid;
 pub mod vtd;
 pub mod vtd_hw;
 

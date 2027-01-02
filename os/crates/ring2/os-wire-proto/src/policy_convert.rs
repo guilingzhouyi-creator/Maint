@@ -1,5 +1,14 @@
 //! Strict JSON <-> `StaticPolicyDesc` conversion with deny-unknown-key semantics.
 
+//! # Consolidated Domain Module (`policy_convert`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 2 / user-space subsystem logic
+//! inside one governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Inline submodules: `error`, `limits`.
+//! - Enforces `#![forbid(unsafe_code)]`, strict UTF-8 bounds, and zero-panic invariants.
+//! - All public and crate-internal module paths remain preserved via re-exports.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -49,6 +58,7 @@ fn parse_tier(value: &JsonValue) -> Result<u8, ProtoError> {
         }
         return Ok(n as u8);
     }
+
     match value.as_str() {
         Some("t0_read_only") => Ok(0),
         Some("t1_reversible") => Ok(1),
@@ -421,4 +431,221 @@ pub fn static_policy_to_json(desc: &StaticPolicyDesc) -> Result<JsonValue, Proto
     }
     pairs.reverse();
     Ok(JsonValue::Object(pairs))
+}
+
+// ── Consolidated Submodule: `error` ─────────────────────────────────────
+/// Closed-set protocol error taxonomy mapping cleanly to JSON-RPC / MCP error codes.
+pub mod error {
+    use alloc::string::String;
+    use os_abi::error::KernelErrorCode;
+
+    /// JSON-RPC 2.0 standard error codes.
+    pub const RPC_ERR_PARSE: i32 = -32700;
+
+    pub const RPC_ERR_INVALID_REQUEST: i32 = -32600;
+
+    pub const RPC_ERR_METHOD_NOT_FOUND: i32 = -32601;
+
+    pub const RPC_ERR_INVALID_PARAMS: i32 = -32602;
+
+    pub const RPC_ERR_INTERNAL: i32 = -32603;
+    /// MCP server error: request received before `initialize` completed.
+    pub const MCP_ERR_NOT_INITIALIZED: i32 = -32002;
+    /// MCP server error: governance/capability denial reported from Ring0.
+    pub const MCP_ERR_GOVERNANCE_DENIED: i32 = -32003;
+    /// MCP request cancelled (numeric or string id).
+    pub const MCP_ERR_REQUEST_CANCELLED: i32 = -32800;
+
+    /// Wire-protocol error type (deterministic, no panics).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ProtoError {
+        Kernel(KernelErrorCode),
+        JsonSyntax(&'static str),
+        JsonDepthExceeded,
+        JsonTooLarge,
+        JsonDuplicateKey,
+        JsonInvalidUtf8,
+        JsonNonFinite,
+        JsonTooManyKeys,
+        JsonStringTooLong,
+        JsonUnexpectedKey,
+        JsonMissingField(&'static str),
+        JsonTypeMismatch(&'static str),
+        JsonOutOfRange(&'static str),
+        InvalidJsonRpc(&'static str),
+        UnsupportedProtocolVersion,
+        InvalidParams(&'static str),
+        InvalidCursor,
+        PayloadEncode(KernelErrorCode),
+        PayloadDecode(KernelErrorCode),
+        PolicyReject(KernelErrorCode),
+        ApprovalMalformed(&'static str),
+        Transport(KernelErrorCode),
+        NotInitialized,
+    }
+
+    impl From<KernelErrorCode> for ProtoError {
+        fn from(code: KernelErrorCode) -> Self {
+            Self::Kernel(code)
+        }
+    }
+
+    impl ProtoError {
+        /// Map this error to the deterministic JSON-RPC 2.0 / MCP error code.
+        #[must_use]
+        pub const fn json_rpc_code(&self) -> i32 {
+            match self {
+                Self::JsonSyntax(_)
+                | Self::JsonDepthExceeded
+                | Self::JsonTooLarge
+                | Self::JsonDuplicateKey
+                | Self::JsonInvalidUtf8
+                | Self::JsonNonFinite
+                | Self::JsonTooManyKeys
+                | Self::JsonStringTooLong => RPC_ERR_PARSE,
+                Self::InvalidJsonRpc(_) | Self::JsonUnexpectedKey => RPC_ERR_INVALID_REQUEST,
+                Self::JsonMissingField(_)
+                | Self::JsonTypeMismatch(_)
+                | Self::JsonOutOfRange(_)
+                | Self::InvalidParams(_)
+                | Self::InvalidCursor
+                | Self::UnsupportedProtocolVersion
+                | Self::ApprovalMalformed(_) => RPC_ERR_INVALID_PARAMS,
+                Self::NotInitialized => MCP_ERR_NOT_INITIALIZED,
+                Self::PayloadEncode(_) | Self::PayloadDecode(_) | Self::PolicyReject(_) => {
+                    RPC_ERR_INVALID_PARAMS
+                }
+                Self::Kernel(code) => kernel_error_to_rpc(*code),
+                Self::Transport(code) => match code {
+                    KernelErrorCode::EntropyUnavailable => RPC_ERR_INTERNAL,
+                    other => kernel_error_to_rpc(*other),
+                },
+            }
+        }
+
+        #[must_use]
+        pub const fn json_rpc_message(&self) -> &'static str {
+            match self {
+                Self::JsonSyntax(_)
+                | Self::JsonDepthExceeded
+                | Self::JsonTooLarge
+                | Self::JsonDuplicateKey
+                | Self::JsonInvalidUtf8
+                | Self::JsonNonFinite
+                | Self::JsonTooManyKeys
+                | Self::JsonStringTooLong => "Parse error",
+                Self::InvalidJsonRpc(_) | Self::JsonUnexpectedKey => "Invalid Request",
+                Self::UnsupportedProtocolVersion => "Unsupported protocol version",
+                Self::NotInitialized => "Server not initialized",
+                Self::Kernel(_) | Self::Transport(_) => "Kernel request failed",
+                _ => "Invalid params",
+            }
+        }
+
+        /// Stable machine-readable detail token for JSON-RPC `error.data.error`.
+        #[must_use]
+        pub fn detail_token(&self) -> String {
+            match self {
+                Self::Kernel(code)
+                | Self::PayloadEncode(code)
+                | Self::PayloadDecode(code)
+                | Self::PolicyReject(code)
+                | Self::Transport(code) => {
+                    alloc::format!("kernel.{:?}", code)
+                }
+                Self::JsonSyntax(msg)
+                | Self::InvalidJsonRpc(msg)
+                | Self::JsonMissingField(msg)
+                | Self::JsonTypeMismatch(msg)
+                | Self::JsonOutOfRange(msg)
+                | Self::InvalidParams(msg)
+                | Self::ApprovalMalformed(msg) => (*msg).into(),
+                Self::JsonDepthExceeded => "json.depth".into(),
+                Self::JsonTooLarge => "json.too_large".into(),
+                Self::JsonDuplicateKey => "json.duplicate_key".into(),
+                Self::JsonInvalidUtf8 => "json.invalid_utf8".into(),
+                Self::JsonNonFinite => "json.non_finite".into(),
+                Self::JsonTooManyKeys => "json.too_many_keys".into(),
+                Self::JsonStringTooLong => "json.string_too_long".into(),
+                Self::JsonUnexpectedKey => "json.unexpected_key".into(),
+                Self::UnsupportedProtocolVersion => "mcp.unsupported_version".into(),
+                Self::InvalidCursor => "params.invalid_cursor".into(),
+                Self::NotInitialized => "mcp.not_initialized".into(),
+            }
+        }
+    }
+
+    const fn kernel_error_to_rpc(code: KernelErrorCode) -> i32 {
+        match code {
+            KernelErrorCode::UnknownOpcode | KernelErrorCode::ResourceNotFound => {
+                RPC_ERR_METHOD_NOT_FOUND
+            }
+            KernelErrorCode::InternalCorruption | KernelErrorCode::EntropyUnavailable => {
+                RPC_ERR_INTERNAL
+            }
+            KernelErrorCode::InvalidField
+            | KernelErrorCode::InvalidLength
+            | KernelErrorCode::InvalidUri
+            | KernelErrorCode::InvalidCrc
+            | KernelErrorCode::InvalidMagic
+            | KernelErrorCode::UnsupportedVersion
+            | KernelErrorCode::ReservedNonZero
+            | KernelErrorCode::UnknownFlag
+            | KernelErrorCode::InvalidTransfer
+            | KernelErrorCode::BufferTooSmall
+            | KernelErrorCode::InvalidRequest => RPC_ERR_INVALID_PARAMS,
+            _ => MCP_ERR_GOVERNANCE_DENIED,
+        }
+    }
+}
+
+// ── Consolidated Submodule: `limits` ─────────────────────────────────────
+/// Hard bounds for the strict JSON / JSON-RPC / MCP wire layer (no unbounded growth).
+pub mod limits {
+    /// Maximum raw JSON document size accepted from the wire (64 KiB).
+    pub const MAX_JSON_BYTES: usize = 65_536;
+    /// Maximum JSON container nesting depth.
+    pub const MAX_JSON_DEPTH: usize = 16;
+    /// Maximum cumulative object keys across one document.
+    pub const MAX_JSON_KEYS: usize = 1_024;
+    /// Maximum decoded UTF-8 string length (16 KiB).
+    pub const MAX_JSON_STRING_BYTES: usize = 16_384;
+    /// Maximum frames in a JSON-RPC batch.
+    pub const MAX_RPC_BATCH_FRAMES: usize = 64;
+    /// Maximum JSON-RPC method name bytes.
+    pub const MAX_RPC_METHOD_BYTES: usize = 128;
+    /// Maximum pagination cursor bytes.
+    pub const MAX_CURSOR_BYTES: usize = 256;
+    /// Maximum tool / resource name bytes.
+    pub const MAX_TOOL_NAME_BYTES: usize = 128;
+    /// Maximum logging level token bytes.
+    pub const MAX_LOG_LEVEL_BYTES: usize = 16;
+    /// Maximum tool-call arguments JSON size.
+    pub const MAX_ARGS_JSON_BYTES: usize = 16_384;
+    /// Maximum approval tool-name / target-URI display bytes.
+    pub const MAX_APPROVAL_SUMMARY_BYTES: usize = 512;
+
+    /// Immutable JSON parser limits (configurable for property/fuzz tests).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct JsonLimits {
+        pub max_bytes: usize,
+        pub max_depth: usize,
+        pub max_keys: usize,
+        pub max_string_bytes: usize,
+    }
+
+    impl Default for JsonLimits {
+        fn default() -> Self {
+            Self::STRICT
+        }
+    }
+
+    impl JsonLimits {
+        pub const STRICT: Self = Self {
+            max_bytes: MAX_JSON_BYTES,
+            max_depth: MAX_JSON_DEPTH,
+            max_keys: MAX_JSON_KEYS,
+            max_string_bytes: MAX_JSON_STRING_BYTES,
+        };
+    }
 }

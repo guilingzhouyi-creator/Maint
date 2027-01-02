@@ -4,6 +4,28 @@
 //! - `snmalloc` domain treasury backing & empty-page hysteresis decommit.
 //! - Mandatory `SLAB_NO_MERGE` (`ArenaTag` strict compartment isolation; rejects Linux SLUB merging).
 
+//! # SMP 8-Tag Sharded Slab Core Allocator (`os-alloc::sharded_core`)
+//!
+//! Implements the `#![no_std]`, `#![forbid(unsafe_code)]` sharded slab allocation
+//! engine inspired by `mimalloc` / `scudo` per-CPU page sharding with strict
+//! capability treasury budgets:
+//!
+//! - **8-Tag Per-Shard Isolation**: Up to 8 independent shard tags (`ShardTag`)
+//!   partition slab pages across concurrent workloads to eliminate false sharing
+//!   and cross-domain contention under SMP (`-smp 2+`).
+//! - **Lock-Free Remote Free Inbox**: Cross-shard deallocations enqueue into a
+//!   bounded atomic remote-free inbox and are reclaimed lazily on the owning shard's
+//!   next local allocation or explicit drain pass.
+//! - **Governed Treasury Ceiling**: Every slab page acquisition checks the caller's
+//!   `GovernedTreasury` page ceiling fail-closed before minting new backing pages;
+//!   exhaustion returns `None` cleanly without panicking.
+//! - **Zero-Unsafe Core**: All pointer arithmetic and `GlobalAlloc` wiring stay
+//!   strictly isolated in `global_shim.rs` (`OS_USER_ALLOC_ISOLATION`).
+//! - **Deterministic Reclamation**: Freed blocks are scrubbed/poisoned according to
+//!   policy flags and returned to their exact `SizeClass` free list in O(1) time.
+//! - **Formal Verification**: Cross-checked by `os-formal-proofs::kani_smp_alloc_and_clock`
+//!   and Miri Tree Borrows suites for aliasing and leak-freedom.
+
 use core::sync::atomic::Ordering;
 
 use os_abi::bitset_pool::valid_mask_u64;

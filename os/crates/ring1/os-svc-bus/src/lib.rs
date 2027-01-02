@@ -5,26 +5,25 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-pub mod contract_sidecar;
+pub use typed_pipeline::contract_sidecar;
 pub mod core_services;
 #[cfg(target_os = "none")]
-mod core_services_packed;
+use core_services_platform::core_services_packed;
 mod core_services_platform;
 mod core_services_storage;
 mod core_services_sys;
-pub mod dep_graph;
-pub mod effect_receipt;
+pub use core_services_sys::effect_receipt;
+pub use receipt_ledger::dep_graph;
 pub mod graph;
 pub mod idl_registry;
-mod idl_registry_wire;
-mod kahn;
-mod pipe_ops;
-pub mod plumber;
+use core_services::pipe_ops;
+pub use core_services_storage::plumber;
+use idl_registry::kahn;
 pub mod receipt_ledger;
-pub mod route_table;
-pub mod service_port;
-pub mod stream_producer;
-pub mod target_receipt;
+pub use graph::route_table;
+pub use graph::service_port;
+pub use idl_registry::stream_producer;
+pub use receipt_ledger::target_receipt;
 pub mod typed_pipeline;
 
 pub use contract_sidecar::{

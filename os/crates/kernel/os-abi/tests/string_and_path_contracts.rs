@@ -383,6 +383,36 @@ fn fixed_string_pool_dedup_cross_pool_anti_aba_and_retirement() {
     assert!(pool_a.is_retired());
     assert_eq!(pool_a.get(h_last), Err(KernelErrorCode::CapRetired));
     assert_eq!(pool_a.intern("new"), Err(KernelErrorCode::CapRetired));
+
+    // Negative security test: cross-entry slice forgery ("ab" + "cd" -> forged "bc") MUST fail!
+    let mut pool_f: FixedStringPool<64, 4> = FixedStringPool::ZERO;
+    assert_eq!(pool_f.init_zeroed(42), Ok(()));
+    let hab = pool_f.intern("ab").unwrap_or(GenStringHandle::ZERO);
+    let hcd = pool_f.intern("cd").unwrap_or(GenStringHandle::ZERO);
+    assert_eq!(pool_f.get(hab), Ok("ab"));
+    assert_eq!(pool_f.get(hcd), Ok("cd"));
+    let tab = pool_f.to_text_ref(hab).unwrap_or(TextRef::ZERO);
+    assert_eq!(pool_f.resolve_text_ref(tab), Ok("ab"));
+    let forged_handle = GenStringHandle {
+        pool_id: hab.pool_id,
+        generation: hab.generation,
+        offset: 1,
+        len: 2,
+    };
+    assert_eq!(
+        pool_f.get(forged_handle),
+        Err(KernelErrorCode::InvalidField)
+    );
+    let forged_ref = TextRef {
+        region_id: tab.region_id,
+        generation: tab.generation,
+        offset: 1,
+        length: 2,
+    };
+    assert_eq!(
+        pool_f.resolve_text_ref(forged_ref),
+        Err(KernelErrorCode::InvalidField)
+    );
 }
 
 #[test]

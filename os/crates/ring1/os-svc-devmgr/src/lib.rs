@@ -13,14 +13,14 @@
 #![doc(hidden)]
 
 pub mod cluster_registry;
-pub mod composite;
-pub mod loop_engine;
+pub use cluster_registry::composite;
+pub use matcher::loop_engine;
 pub mod matcher;
 pub mod orchestrator;
-mod orchestrator_lifecycle;
-pub mod orchestrator_types;
+pub use orchestrator::orchestrator_types;
+use prober::orchestrator_lifecycle;
 pub mod prober;
-pub mod tree_query;
+pub use cluster_registry::tree_query;
 
 pub use cluster_registry::{DriverClusterEntry, DriverClusterRegistry, seed_default_cluster_rules};
 pub use composite::{

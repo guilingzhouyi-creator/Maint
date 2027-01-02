@@ -223,7 +223,7 @@ fn demand_paging_fold_zero_pages_and_compaction_engine_pressure_edges() {
 
 #[test]
 fn process_slot_controller_64bit_masks_slots_ge_8_and_job_tree_orphan_subtree_kill() {
-    const { assert!(MAX_PROCESS_SLOTS >= 16) };
+    const { assert!(MAX_PROCESS_SLOTS == 32) };
     let mut ctrl = ProcessSlotController::<MAX_PROCESS_SLOTS>::new_zero();
     let desc = InitUserProcessDesc {
         magic: ABI_INIT_USER_MAGIC,
@@ -246,7 +246,16 @@ fn process_slot_controller_64bit_masks_slots_ge_8_and_job_tree_orphan_subtree_ki
         reserved1: [0; 4],
         crc32c: 0,
     };
-    let high_slot = 11usize;
+    // Verify high slot 31 (top boundary of 32-slot table) works and slot 32 (OOB) fails closed.
+    let top_slot = MAX_PROCESS_SLOTS - 1;
+    assert!(!ctrl.install_slot(
+        MAX_PROCESS_SLOTS,
+        &desc,
+        22,
+        ProcessRealm::UserApplication,
+        ProcessSlotState::Runnable,
+    ));
+    let high_slot = top_slot;
     assert!(ctrl.install_slot(
         high_slot,
         &desc,

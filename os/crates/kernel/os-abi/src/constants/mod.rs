@@ -4,22 +4,22 @@
 //! open bus/driver-class IDs, loop quanta, and PCI-SIG specification constants live here.
 
 pub mod boot;
-pub mod console;
-pub mod crypto_domains;
-pub mod device;
-pub mod display;
-pub mod domains;
-pub mod firmware;
-pub mod idl;
-pub mod input;
-pub mod kernel;
-pub mod magic;
+pub use boot::console;
+pub use boot::crypto_domains;
+pub use boot::device;
+pub use boot::display;
+pub use boot::input;
+pub use memory::domains;
+pub use memory::firmware;
+pub use memory::idl;
+pub use memory::kernel;
+pub use memory::magic;
 pub mod memory;
-pub mod pci_spec;
-pub mod pipeline;
-pub mod slots;
-pub mod telemetry;
-pub mod timing;
+pub use boot::pci_spec;
+pub use boot::telemetry;
+pub use memory::pipeline;
+pub use memory::slots;
+pub use memory::timing;
 
 /// Strict ABI version (single canonical wire version, no legacy aliases).
 pub const ABI_VERSION: u16 = 2;

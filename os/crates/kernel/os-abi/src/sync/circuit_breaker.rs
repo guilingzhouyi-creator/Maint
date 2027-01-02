@@ -346,3 +346,432 @@ impl CircuitBreakerCell {
         self.allows_execution()
     }
 }
+
+// ── Consolidated Submodule: `lockfree` ─────────────────────────────────────
+/// Lock-free & wait-free bare-metal primitives (`#![no_std]`, `#![forbid(unsafe_code)]`).
+///
+/// - [`AtomicBitPool64`]: wait-free/lock-free 64-slot allocator using a single `AtomicU64` bitset.
+/// - [`SeqLockWords`]: cache-line-aligned double-checked atomic-word SeqLock with zero reader RMWs,
+///   zero cache-line bouncing across SMP readers, and 100% UB-free safe atomics (Miri-clean).
+pub mod lockfree {
+    use core::ops::{Deref, DerefMut};
+    use core::sync::atomic::{AtomicU64, Ordering, fence};
+
+    use crate::bitset_pool::valid_mask_u64;
+
+    /// 64-byte cache-line-isolated wrapper preventing SMP false sharing (`#![forbid(unsafe_code)]`).
+    #[repr(C, align(64))]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct CachePadded<T>(pub T);
+
+    impl<T> CachePadded<T> {
+        #[inline(always)]
+        #[must_use]
+        pub const fn new(value: T) -> Self {
+            Self(value)
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub fn into_inner(self) -> T {
+            self.0
+        }
+    }
+
+    impl<T> Deref for CachePadded<T> {
+        type Target = T;
+
+        #[inline(always)]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl<T> DerefMut for CachePadded<T> {
+        #[inline(always)]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    /// Cache-line-isolated 64-slot lock-free bitmask pool (`O(1)` claim via `trailing_zeros`).
+    #[repr(C, align(64))]
+    #[derive(Debug)]
+    pub struct AtomicBitPool64 {
+        free_mask: AtomicU64,
+        capacity: u8,
+    }
+
+    impl AtomicBitPool64 {
+        /// Construct a pool with `capacity` (`0..=64`) initially free slots `[0..capacity)`.
+        #[must_use]
+        pub const fn new_all_free(capacity: usize) -> Self {
+            let cap = if capacity > 64 { 64 } else { capacity };
+            let mask = valid_mask_u64(cap);
+            Self {
+                free_mask: AtomicU64::new(mask),
+                capacity: cap as u8,
+            }
+        }
+
+        /// Construct an empty pool (all slots marked claimed).
+        #[must_use]
+        pub const fn new_empty(capacity: usize) -> Self {
+            let cap = if capacity > 64 { 64 } else { capacity };
+            Self {
+                free_mask: AtomicU64::new(0),
+                capacity: cap as u8,
+            }
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn capacity(&self) -> usize {
+            self.capacity as usize
+        }
+
+        #[inline]
+        #[must_use]
+        pub fn free_count(&self) -> u32 {
+            self.free_mask.load(Ordering::Relaxed).count_ones()
+        }
+
+        /// Claim the lowest available slot index (`0..capacity`) via single-word CAS loop.
+        #[inline]
+        pub fn try_claim(&self) -> Option<usize> {
+            let mut cur = self.free_mask.load(Ordering::Acquire);
+            while cur != 0 {
+                let idx = cur.trailing_zeros() as usize;
+                let bit = 1u64 << idx;
+                match self.free_mask.compare_exchange_weak(
+                    cur,
+                    cur & !bit,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(idx),
+                    Err(observed) => cur = observed,
+                }
+            }
+            None
+        }
+
+        /// Attempt to claim a specific slot `idx`; returns `true` iff it transitioned free -> claimed.
+        #[inline]
+        pub fn try_claim_specific(&self, idx: usize) -> bool {
+            if idx >= self.capacity as usize {
+                return false;
+            }
+            let bit = 1u64 << idx;
+            (self.free_mask.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+        }
+
+        /// Release slot `idx` back to the pool; returns `true` iff it was previously claimed
+        /// (returns `false` on out-of-range or double-free).
+        #[inline]
+        pub fn release(&self, idx: usize) -> bool {
+            if idx >= self.capacity as usize {
+                return false;
+            }
+            let bit = 1u64 << idx;
+            (self.free_mask.fetch_or(bit, Ordering::Release) & bit) == 0
+        }
+    }
+
+    /// Cache-line-aligned atomic-word SeqLock (`W` 64-bit words).
+    ///
+    /// Readers execute ZERO atomic RMWs (`mov` loads + sequence fence check), allowing arbitrary
+    /// concurrent SMP cores to read shared snapshots (monotonic clock calibration, policy epoch,
+    /// driver quarantine epoch) without invalidating the cache line.
+    ///
+    /// Writer protocol requires external single-writer serialization (e.g., per-CPU timer tick or
+    /// governance writer lock); all payload words use `AtomicU64` so concurrent reads are 100%
+    /// data-race-free under Rust's memory model.
+    #[repr(C, align(64))]
+    #[derive(Debug)]
+    pub struct SeqLockWords<const W: usize> {
+        seq: AtomicU64,
+        words: [AtomicU64; W],
+    }
+
+    impl<const W: usize> SeqLockWords<W> {
+        /// Create a SeqLock initialized to `initial` at even sequence `0`.
+        #[must_use]
+        pub const fn new(initial: [u64; W]) -> Self {
+            let mut words = [const { AtomicU64::new(0) }; W];
+            let mut i = 0usize;
+            while i < W {
+                words[i] = AtomicU64::new(initial[i]);
+                i += 1;
+            }
+            Self {
+                seq: AtomicU64::new(0),
+                words,
+            }
+        }
+
+        /// Current even/odd sequence counter (odd means write in progress).
+        #[inline]
+        #[must_use]
+        pub fn sequence(&self) -> u64 {
+            self.seq.load(Ordering::Acquire)
+        }
+
+        /// Publish a new snapshot (single-writer). Increments `seq` by 2 across the write window.
+        pub fn write(&self, data: &[u64; W]) {
+            let s = self.seq.load(Ordering::Relaxed);
+            let writing = s.wrapping_add(1) | 1;
+            self.seq.store(writing, Ordering::Release);
+            fence(Ordering::Release);
+            let mut i = 0usize;
+            while i < W {
+                self.words[i].store(data[i], Ordering::Relaxed);
+                i += 1;
+            }
+            self.seq.store(writing.wrapping_add(1), Ordering::Release);
+        }
+
+        /// Single-attempt consistent snapshot read (wait-free; returns `None` iff a writer overlapped).
+        #[inline(always)]
+        #[must_use]
+        pub fn try_read_consistent(&self) -> Option<([u64; W], u64)> {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                return None;
+            }
+            let mut out = [0u64; W];
+            let mut i = 0usize;
+            while i < W {
+                out[i] = self.words[i].load(Ordering::Relaxed);
+                i += 1;
+            }
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 { Some((out, s1)) } else { None }
+        }
+
+        /// Bounded consistent read retrying up to `max_attempts` spins before failing closed (`None`).
+        #[inline]
+        #[must_use]
+        pub fn read_bounded(&self, max_attempts: usize) -> Option<([u64; W], u64)> {
+            let limit = if max_attempts == 0 { 1 } else { max_attempts };
+            let mut attempt = 0usize;
+            while attempt < limit {
+                if let Some(snap) = self.try_read_consistent() {
+                    return Some(snap);
+                }
+                core::hint::spin_loop();
+                attempt += 1;
+            }
+            None
+        }
+    }
+
+    const _: () = {
+        assert!(core::mem::align_of::<CachePadded<u8>>() == 64);
+        assert!(core::mem::size_of::<CachePadded<u8>>() == 64);
+        assert!(core::mem::align_of::<AtomicBitPool64>() == 64);
+        assert!(core::mem::align_of::<SeqLockWords<4>>() == 64);
+    };
+}
+
+// ── Consolidated Submodule: `fixed_ring` ─────────────────────────────────────
+/// Zero-heap power-of-two single-owner FIFO ring buffer (`FixedRing<T, CAP>`, `#![no_std]`,
+/// `#![forbid(unsafe_code)]`, zero runtime `%` division, zero `Option<T>` padding bloat).
+pub mod fixed_ring {
+    use crate::error::KernelErrorCode;
+
+    /// Bounded single-owner FIFO ring buffer with compile-time power-of-two bitmask wrap.
+    ///
+    /// Stores `[T; CAP]` directly (eliminating `Option<T>` alignment doubling on 64 B descriptors)
+    /// while remaining 100% safe `#![forbid(unsafe_code)]` and `const fn`-constructible.
+    #[derive(Debug, Clone)]
+    pub struct FixedRing<T: Copy, const CAP: usize> {
+        buf: [T; CAP],
+        head: usize,
+        len: usize,
+    }
+
+    impl<T: Copy + Default, const CAP: usize> Default for FixedRing<T, CAP> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<T: Copy + Default, const CAP: usize> FixedRing<T, CAP> {
+        /// Construct an empty ring using `T::default()` as the backing slot filler.
+        #[must_use]
+        pub fn new() -> Self {
+            Self::new_filled(T::default())
+        }
+    }
+
+    impl<T: Copy, const CAP: usize> FixedRing<T, CAP> {
+        const MASK: usize = {
+            assert!(CAP > 0 && CAP.is_power_of_two());
+            CAP - 1
+        };
+
+        /// Construct an empty ring in `const` context using `empty` as the backing slot filler.
+        #[must_use]
+        pub const fn new_filled(empty: T) -> Self {
+            let _ = Self::MASK;
+            Self {
+                buf: [empty; CAP],
+                head: 0,
+                len: 0,
+            }
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn capacity(&self) -> usize {
+            CAP
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn is_full(&self) -> bool {
+            self.len >= CAP
+        }
+
+        /// Push to tail; fails closed with `BackpressureFull` if at capacity.
+        #[inline(always)]
+        pub fn push(&mut self, item: T) -> Result<(), KernelErrorCode> {
+            if self.len >= CAP {
+                return Err(KernelErrorCode::BackpressureFull);
+            }
+            let idx = (self.head + self.len) & Self::MASK;
+            self.buf[idx] = item;
+            self.len += 1;
+            Ok(())
+        }
+
+        /// Reserve and return a mutable reference to the tail slot for direct in-place construction.
+        #[inline(always)]
+        pub fn push_slot_mut(&mut self) -> Result<&mut T, KernelErrorCode> {
+            if self.len >= CAP {
+                return Err(KernelErrorCode::BackpressureFull);
+            }
+            let idx = (self.head + self.len) & Self::MASK;
+            self.len += 1;
+            Ok(&mut self.buf[idx])
+        }
+
+        /// Discard the oldest element in `O(1)` without copying `T`. Returns `true` if non-empty.
+        #[inline(always)]
+        pub fn drop_oldest(&mut self) -> bool {
+            if self.len == 0 {
+                return false;
+            }
+            self.head = (self.head + 1) & Self::MASK;
+            self.len -= 1;
+            true
+        }
+
+        /// Drain up to `out.len()` elements in FIFO order using at most two contiguous slice copies.
+        #[inline]
+        pub fn drain_into(&mut self, out: &mut [T]) -> usize {
+            let n = self.len.min(out.len());
+            if n == 0 {
+                return 0;
+            }
+            let first = n.min(CAP - self.head);
+            out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+            if first < n {
+                let second = n - first;
+                out[first..n].copy_from_slice(&self.buf[..second]);
+            }
+            self.head = (self.head + n) & Self::MASK;
+            self.len -= n;
+            n
+        }
+
+        /// Push to tail, evicting the oldest element when full. Returns `true` iff an eviction occurred.
+        #[inline(always)]
+        pub fn push_overwrite(&mut self, item: T) -> bool {
+            let evicted = self.len >= CAP;
+            let idx = (self.head + self.len) & Self::MASK;
+            self.buf[idx] = item;
+            if evicted {
+                self.head = (self.head + 1) & Self::MASK;
+            } else {
+                self.len += 1;
+            }
+            evicted
+        }
+
+        /// Borrow the oldest element without removing it.
+        #[inline(always)]
+        #[must_use]
+        pub fn peek(&self) -> Option<&T> {
+            if self.len == 0 {
+                None
+            } else {
+                Some(&self.buf[self.head])
+            }
+        }
+
+        /// Borrow the element at logical FIFO `offset` (`0` = oldest).
+        #[inline(always)]
+        #[must_use]
+        pub fn get(&self, offset: usize) -> Option<&T> {
+            if offset >= self.len {
+                None
+            } else {
+                Some(&self.buf[(self.head + offset) & Self::MASK])
+            }
+        }
+
+        /// Pop the oldest element in `O(1)`.
+        #[inline(always)]
+        pub fn pop(&mut self) -> Option<T> {
+            if self.len == 0 {
+                return None;
+            }
+            let item = self.buf[self.head];
+            self.head = (self.head + 1) & Self::MASK;
+            self.len -= 1;
+            Some(item)
+        }
+
+        /// Pop the oldest element and overwrite its backing slot with `scrub` (clears stale payload).
+        #[inline(always)]
+        pub fn pop_scrub(&mut self, scrub: T) -> Option<T> {
+            if self.len == 0 {
+                return None;
+            }
+            let item = self.buf[self.head];
+            self.buf[self.head] = scrub;
+            self.head = (self.head + 1) & Self::MASK;
+            self.len -= 1;
+            Some(item)
+        }
+
+        /// Drop all queued items in `O(1)`.
+        #[inline(always)]
+        pub fn clear(&mut self) {
+            self.head = 0;
+            self.len = 0;
+        }
+
+        /// Drop all queued items and zero/overwrite backing slots with `scrub`.
+        pub fn clear_scrub(&mut self, scrub: T) {
+            self.buf = [scrub; CAP];
+            self.head = 0;
+            self.len = 0;
+        }
+    }
+}

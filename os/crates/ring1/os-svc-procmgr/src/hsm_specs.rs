@@ -1,19 +1,42 @@
-//! Static hierarchical topologies and base transition rule tables for the four orthogonal
+//! Static hierarchical topologies and base transition rule tables for the five orthogonal
 //! GateOS HSM domains (`os-svc-procmgr`, `#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//!
+//! Architecture summary:
+//! - **Domain 1 (`SessionHsm`, 15 states)**: Owns authoritative UI presentation superstates
+//!   (`NonGuiSession`, `GuiRing2Session` with shallow history, `TrustedTcbOverlay`). Both
+//!   `SESS_EV_ENTER_RESCUE` and `SESS_EV_HALT` are wired on every active superstate so no
+//!   state can ever trap rescue entry or graceful shutdown.
+//! - **Domain 2 (`PeripheralHsm`, 8 states)**: Strict GUI-only pointer gating plus orthogonal
+//!   wheel-only scroll forwarding in `SESS_FULLSCREEN_CONSOLE` while keeping Tier 6 hidden.
+//! - **Domain 3 (`ServiceTopologyHsm`, 10 states)**: Tracks single-writer cutover epochs for
+//!   isolated Ring 1 daemons (`COMPD`/`DEVMGRD`/`FONTD`/`STORAGED`/`LOGD`).
+//! - **Domain 4 (`CursorLifecycleHsm`, 7 states)**: Single authority for Tier 6 hardware/GOP
+//!   cursor visibility, virtual-mouse idle auto-hide, and appearance rebake transitions.
+//! - **Domain 5 (`PowerTopologyHsm`, 7 states)**: Leaf-first suspend (`D0 -> QuiescingLeaves
+//!   -> D3Suspended -> S0ixWakeReverify`) guarding wake on both IOMMU re-verification and
+//!   monotonic clock resynchronization before restoring `D0Active`.
 
 use os_abi::hsm::{
     HSM_FLAG_SHALLOW_HISTORY, HSM_FLAG_TERMINAL, HsmRule, HsmStateNode, HsmTopology,
 };
 
+/// Shorthand constructor for an unguarded HSM transition rule.
 const fn r(from: u8, ev: u16, to: u8, act: u8, prio: u8) -> HsmRule {
     HsmRule::new(from, ev, to, act, prio)
 }
 
+/// Shorthand constructor for a guarded HSM transition rule with optional shallow-history entry.
 const fn rg(from: u8, ev: u16, to: u8, guards: (u8, u8), act: u8, prio: u8, hist: bool) -> HsmRule {
     HsmRule::new(from, ev, to, act, prio).with_guards(guards.0, guards.1, hist)
 }
 
 // ── Domain 1: Session & Presentation HSM (15 states, 2–3 levels) ─────────────
+//
+// Superstate hierarchy:
+//   - `SESS_SUPER_NON_GUI` (`Booting`, `FullscreenConsole`, `SelfcheckDirect`, `RescueText`, `Halting`)
+//   - `SESS_SUPER_GUI_RING2` [SHALLOW_HISTORY] (`DesktopIdle`, `QuickMenuOpen`, `AppFocused`,
+//     `ExposeRestore`, `AtomicReplace`)
+//   - `SESS_SUPER_TRUSTED_OVERLAY` (`TrustedT2Modal`, `TrustedWdBanner`; preempts all Ring 2 UI)
 
 pub const SESS_SUPER_NON_GUI: u8 = 0;
 pub const SESS_BOOTING: u8 = 1;
@@ -49,6 +72,8 @@ pub const SESS_EV_BEGIN_T2_MODAL: u16 = 0x010F;
 pub const SESS_EV_END_T2_MODAL: u16 = 0x0110;
 pub const SESS_EV_ENTER_RESCUE: u16 = 0x0111;
 pub const SESS_EV_HALT: u16 = 0x0112;
+pub const SESS_EV_BEGIN_WD_BANNER: u16 = 0x0113;
+pub const SESS_EV_END_WD_BANNER: u16 = 0x0114;
 
 /// Guard bit indicating desktop shell is alive when exiting `TrustedTcbOverlay`.
 pub const SESS_GUARD_DESKTOP_ALIVE: u8 = 1 << 0;
@@ -71,7 +96,7 @@ pub const SESSION_HSM_TOPO: HsmTopology<15> = HsmTopology::new([
     HsmStateNode::child(SESS_TRUSTED_WD_BANNER, SESS_SUPER_TRUSTED_OVERLAY, 1, 0),
 ]);
 
-pub(crate) const SESSION_BASE_RULES: [HsmRule; 20] = [
+pub(crate) const SESSION_BASE_RULES: [HsmRule; 29] = [
     r(
         SESS_BOOTING,
         SESS_EV_BOOT_DESKTOP,
@@ -184,6 +209,13 @@ pub(crate) const SESSION_BASE_RULES: [HsmRule; 20] = [
         15,
         20,
     ),
+    r(
+        SESS_TRUSTED_WD_BANNER,
+        SESS_EV_BEGIN_T2_MODAL,
+        SESS_TRUSTED_T2_MODAL,
+        15,
+        22,
+    ),
     rg(
         SESS_TRUSTED_T2_MODAL,
         SESS_EV_END_T2_MODAL,
@@ -203,13 +235,67 @@ pub(crate) const SESSION_BASE_RULES: [HsmRule; 20] = [
         false,
     ),
     r(
+        SESS_SUPER_GUI_RING2,
+        SESS_EV_BEGIN_WD_BANNER,
+        SESS_TRUSTED_WD_BANNER,
+        20,
+        18,
+    ),
+    r(
+        SESS_FULLSCREEN_CONSOLE,
+        SESS_EV_BEGIN_WD_BANNER,
+        SESS_TRUSTED_WD_BANNER,
+        20,
+        18,
+    ),
+    rg(
+        SESS_TRUSTED_WD_BANNER,
+        SESS_EV_END_WD_BANNER,
+        SESS_SUPER_GUI_RING2,
+        (1, 0),
+        21,
+        18,
+        true,
+    ),
+    rg(
+        SESS_TRUSTED_WD_BANNER,
+        SESS_EV_END_WD_BANNER,
+        SESS_FULLSCREEN_CONSOLE,
+        (0, 1),
+        22,
+        15,
+        false,
+    ),
+    r(
         SESS_SUPER_NON_GUI,
         SESS_EV_ENTER_RESCUE,
         SESS_RESCUE_TEXT,
         18,
         25,
     ),
+    r(
+        SESS_SUPER_GUI_RING2,
+        SESS_EV_ENTER_RESCUE,
+        SESS_RESCUE_TEXT,
+        18,
+        25,
+    ),
+    r(
+        SESS_SUPER_TRUSTED_OVERLAY,
+        SESS_EV_ENTER_RESCUE,
+        SESS_RESCUE_TEXT,
+        18,
+        25,
+    ),
     r(SESS_SUPER_NON_GUI, SESS_EV_HALT, SESS_HALTING, 19, 30),
+    r(SESS_SUPER_GUI_RING2, SESS_EV_HALT, SESS_HALTING, 19, 30),
+    r(
+        SESS_SUPER_TRUSTED_OVERLAY,
+        SESS_EV_HALT,
+        SESS_HALTING,
+        19,
+        30,
+    ),
 ];
 
 // ── Domain 2: Process Supervision & Reap-Reconcile HSM (11 states) ───────────
@@ -526,5 +612,109 @@ pub(crate) const CUR_BASE_RULES: [HsmRule; 9] = [
         7,
         15,
         false,
+    ),
+];
+
+// ── Domain 5: Power & Topology Transition HSM (7 states) ─────────────────────
+//
+// Coordinates system power transitions with strict bottom-up device quiesce ordering and
+// fail-closed wake verification:
+//   1. `PWR_D0_ACTIVE --[BEGIN_SUSPEND]--> PWR_QUIESCING_LEAVES` (drain DMA & mask leaf IRQs)
+//   2. `PWR_QUIESCING_LEAVES --[LEAVES_QUIESCED]--> PWR_D3_SUSPENDED`
+//   3. `PWR_D3_SUSPENDED --[WAKE_IRQ]--> PWR_S0IX_WAKE_REVERIFY`
+//   4. `PWR_S0IX_WAKE_REVERIFY --[REVERIFY_OK if IOMMU_VERIFIED & CLOCK_RESYNCED]--> PWR_D0_ACTIVE`
+// Any hardware fault from active or suspended superstates isolates immediately into
+// `PWR_FAULT_ISOLATED` until explicit recovery clears fault latches.
+
+/// Root superstate covering active and draining D0 states.
+pub const PWR_SUPER_ACTIVE: u8 = 0;
+/// Normal full-power operation with verified IOMMU domains and active clocks.
+pub const PWR_D0_ACTIVE: u8 = 1;
+/// Bottom-up leaf quiesce phase draining DMA rings and masking device interrupts.
+pub const PWR_QUIESCING_LEAVES: u8 = 2;
+/// Root superstate covering low-power suspend and pre-resume verification states.
+pub const PWR_SUPER_SUSPENDED: u8 = 3;
+/// Suspended D3/S0ix state with all leaf DMA endpoints parked.
+pub const PWR_D3_SUSPENDED: u8 = 4;
+/// Post-wake verification barrier requiring IOMMU + clock confirmation before D0 return.
+pub const PWR_S0IX_WAKE_REVERIFY: u8 = 5;
+/// Fail-closed fault quarantine state entered on suspend/wake hardware timeout or violation.
+pub const PWR_FAULT_ISOLATED: u8 = 6;
+
+/// Event IDs for Domain 5 (`PowerTopologyHsm`).
+pub const PWR_EV_BEGIN_SUSPEND: u16 = 0x0501;
+pub const PWR_EV_LEAVES_QUIESCED: u16 = 0x0502;
+pub const PWR_EV_WAKE_IRQ: u16 = 0x0503;
+pub const PWR_EV_REVERIFY_OK: u16 = 0x0504;
+pub const PWR_EV_FAULT_ISOLATE: u16 = 0x0505;
+pub const PWR_EV_FAULT_RECOVER: u16 = 0x0506;
+
+/// Guard bit: DMAR/IOMMU root tables and device context entries re-verified after wake.
+pub const PWR_GUARD_IOMMU_VERIFIED: u8 = 1 << 0;
+/// Guard bit: TSC/HPET monotonic clock source resynchronized after wake.
+pub const PWR_GUARD_CLOCK_RESYNCED: u8 = 1 << 1;
+
+/// Static 7-node hierarchy for Domain 5 (`PowerTopologyHsm`).
+pub const PWR_HSM_TOPO: HsmTopology<7> = HsmTopology::new([
+    HsmStateNode::root_super(PWR_SUPER_ACTIVE, 0),
+    HsmStateNode::child(PWR_D0_ACTIVE, PWR_SUPER_ACTIVE, 1, 0),
+    HsmStateNode::child(PWR_QUIESCING_LEAVES, PWR_SUPER_ACTIVE, 1, 0),
+    HsmStateNode::root_super(PWR_SUPER_SUSPENDED, 0),
+    HsmStateNode::child(PWR_D3_SUSPENDED, PWR_SUPER_SUSPENDED, 1, 0),
+    HsmStateNode::child(PWR_S0IX_WAKE_REVERIFY, PWR_SUPER_SUSPENDED, 1, 0),
+    HsmStateNode::root_super(PWR_FAULT_ISOLATED, 0),
+]);
+
+pub(crate) const PWR_BASE_RULES: [HsmRule; 7] = [
+    r(
+        PWR_D0_ACTIVE,
+        PWR_EV_BEGIN_SUSPEND,
+        PWR_QUIESCING_LEAVES,
+        1,
+        15,
+    ),
+    r(
+        PWR_QUIESCING_LEAVES,
+        PWR_EV_LEAVES_QUIESCED,
+        PWR_D3_SUSPENDED,
+        2,
+        15,
+    ),
+    r(
+        PWR_D3_SUSPENDED,
+        PWR_EV_WAKE_IRQ,
+        PWR_S0IX_WAKE_REVERIFY,
+        3,
+        20,
+    ),
+    rg(
+        PWR_S0IX_WAKE_REVERIFY,
+        PWR_EV_REVERIFY_OK,
+        PWR_D0_ACTIVE,
+        (PWR_GUARD_IOMMU_VERIFIED | PWR_GUARD_CLOCK_RESYNCED, 0),
+        4,
+        20,
+        false,
+    ),
+    r(
+        PWR_SUPER_ACTIVE,
+        PWR_EV_FAULT_ISOLATE,
+        PWR_FAULT_ISOLATED,
+        5,
+        25,
+    ),
+    r(
+        PWR_SUPER_SUSPENDED,
+        PWR_EV_FAULT_ISOLATE,
+        PWR_FAULT_ISOLATED,
+        5,
+        25,
+    ),
+    r(
+        PWR_FAULT_ISOLATED,
+        PWR_EV_FAULT_RECOVER,
+        PWR_D0_ACTIVE,
+        6,
+        10,
     ),
 ];

@@ -356,3 +356,134 @@ fn d4_idl_cell_display_width_surface_lease_mask_and_catalog_lcp() {
     assert_eq!(&idxs[..2], &[0, 1]);
     assert_eq!(&lcp[..l], b"storage.");
 }
+
+#[test]
+fn m22_age2_repair_rects_pixel_exact_equivalence_and_zero_copy_full_flip() {
+    use os_abi::display_abi::DirtyRect;
+    use os_abi::display_geom::compute_age2_repair_rects;
+
+    let screen = DirtyRect {
+        x: 0,
+        y: 0,
+        width: 64,
+        height: 48,
+    };
+    let mut repairs = [DirtyRect::ZERO; 16];
+
+    // 1. Full-screen flip -> 0 repair strips (0 bytes copied; eliminates rep movsq).
+    let (n_full, ovf_full) = compute_age2_repair_rects(
+        &[DirtyRect {
+            x: 4,
+            y: 4,
+            width: 32,
+            height: 20,
+        }],
+        &[screen],
+        &mut repairs,
+    );
+    assert_eq!((n_full, ovf_full), (0, false));
+
+    // 2. Same-rect typing -> 0 repair strips (0 bytes copied).
+    let row = DirtyRect {
+        x: 0,
+        y: 16,
+        width: 64,
+        height: 8,
+    };
+    assert_eq!(
+        compute_age2_repair_rects(&[row], &[row], &mut repairs),
+        (0, false)
+    );
+
+    // 3. Partial overlap & multi-rect ping-pong simulation: prove dual-buffer + repair is
+    //    100% bit-identical to a single reference framebuffer across 4 consecutive frames.
+    const W: usize = 64;
+    const H: usize = 48;
+    let mut ref_fb = vec![0x0010_2030u32; W * H];
+    let mut buf_a = ref_fb.clone();
+    let mut buf_b = ref_fb.clone();
+    let mut front_is_a = true;
+    let mut prev_dirty: Vec<DirtyRect> = Vec::new();
+    let frames: [(&[DirtyRect], u32); 4] = [
+        (
+            &[
+                DirtyRect {
+                    x: 4,
+                    y: 4,
+                    width: 24,
+                    height: 16,
+                },
+                DirtyRect {
+                    x: 40,
+                    y: 28,
+                    width: 18,
+                    height: 12,
+                },
+            ],
+            0x00AA_1122,
+        ),
+        (
+            &[DirtyRect {
+                x: 12,
+                y: 10,
+                width: 24,
+                height: 16,
+            }],
+            0x0033_BB44,
+        ),
+        (
+            &[
+                DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width: 16,
+                    height: 16,
+                },
+                DirtyRect {
+                    x: 20,
+                    y: 20,
+                    width: 30,
+                    height: 20,
+                },
+            ],
+            0x0055_66CC,
+        ),
+        (&[screen], 0x0077_8899),
+    ];
+
+    for (cur_rects, color) in frames {
+        // Stage current frame into inactive backbuffer AND reference FB.
+        let (front, back) = if front_is_a {
+            (&buf_a, &mut buf_b)
+        } else {
+            (&buf_b, &mut buf_a)
+        };
+        for &r in cur_rects {
+            for y in usize::from(r.y)..usize::from(r.bottom() as u16) {
+                for x in usize::from(r.x)..usize::from(r.right() as u16) {
+                    ref_fb[y * W + x] = color;
+                    back[y * W + x] = color;
+                }
+            }
+        }
+        let (rep_n, ovf) = compute_age2_repair_rects(&prev_dirty, cur_rects, &mut repairs);
+        assert!(!ovf);
+        // Every repair strip MUST be strictly disjoint from every current dirty rect.
+        for &rr in &repairs[..rep_n] {
+            for &cr in cur_rects {
+                assert!(
+                    !rr.overlaps_strict(cr),
+                    "repair strip {rr:?} overlapped current dirty rect {cr:?}"
+                );
+            }
+            for y in usize::from(rr.y)..usize::from(rr.bottom() as u16) {
+                for x in usize::from(rr.x)..usize::from(rr.right() as u16) {
+                    back[y * W + x] = front[y * W + x];
+                }
+            }
+        }
+        assert_eq!(back, &ref_fb, "ping-pong backbuffer diverged from ref FB");
+        front_is_a = !front_is_a;
+        prev_dirty = cur_rects.to_vec();
+    }
+}

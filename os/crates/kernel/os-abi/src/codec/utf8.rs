@@ -478,3 +478,319 @@ pub fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     }
     false
 }
+
+// ── Consolidated Submodule: `path_name` ─────────────────────────────────────
+/// Strict single-component object names, mount target paths, and volume aliases (`os-abi`).
+///
+/// Zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]` identity validators enforcing:
+/// - Exact UTF-8 byte bounds with zero silent truncation.
+/// - Zero implicit trimming, case-folding, or Unicode normalization.
+/// - Strict rejection of path traversal, separators, C0/DEL/C1 controls, and Bidi overrides.
+pub mod path_name {
+    use crate::crc32c::crc32c_abi;
+    use crate::error::KernelErrorCode;
+    use crate::utf8::{contains_forbidden_control_or_bidi, str_from_fixed};
+
+    /// Maximum UTF-8 byte length of a single catalog entry name (`StorageDirEntry::name`).
+    pub const ENTRY_NAME_MAX_BYTES: usize = 43;
+
+    /// Maximum UTF-8 byte length of a strict canonical mount target path (`ActiveMount::target_path`).
+    pub const MOUNT_TARGET_PATH_MAX_BYTES: usize = 48;
+
+    /// Maximum UTF-8 byte length of a strict volume alias (`MemoryVolume::alias`).
+    pub const VOLUME_ALIAS_MAX_BYTES: usize = 24;
+
+    /// Strictly validate a single catalog entry name (`1..=43 B` UTF-8).
+    ///
+    /// Distinguishes empty (`InvalidField`), over-limit (`InvalidLength`), and forbidden syntax or
+    /// control/Bidi bytes (`InvalidUri`). Never trims, case-folds, or normalizes.
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn validate_entry_name_strict(name: &str) -> Result<(), KernelErrorCode> {
+        validate_entry_name_verified_utf8(name.as_bytes())
+    }
+
+    /// Strictly validate raw UTF-8 entry name bytes (`1..=43 B`, valid UTF-8, no separators/C0/C1/Bidi).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn validate_entry_name_bytes(bytes: &[u8]) -> Result<(), KernelErrorCode> {
+        if bytes.is_empty() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if bytes.len() > ENTRY_NAME_MAX_BYTES {
+            return Err(KernelErrorCode::InvalidLength);
+        }
+        if !crate::utf8::is_valid_utf8_bytes(bytes) {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        validate_entry_name_verified_utf8(bytes)
+    }
+
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn validate_entry_name_verified_utf8(bytes: &[u8]) -> Result<(), KernelErrorCode> {
+        if bytes.is_empty() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if bytes.len() > ENTRY_NAME_MAX_BYTES {
+            return Err(KernelErrorCode::InvalidLength);
+        }
+        if bytes == b"." || bytes == b".." || contains_forbidden_control_or_bidi(bytes) {
+            return Err(KernelErrorCode::InvalidUri);
+        }
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'/' || b == b'\\' || b == b':' {
+                return Err(KernelErrorCode::InvalidUri);
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Compute a non-zero 64-bit candidate index hash from CRC32C and exact byte length.
+    ///
+    /// Strictly an acceleration key; callers MUST verify full-byte equality on every match.
+    #[must_use]
+    fn candidate_path_hash_u64(bytes: &[u8]) -> u64 {
+        let lo = crc32c_abi(bytes);
+        let hi = lo.rotate_left(13) ^ (bytes.len() as u32);
+        let combined = (u64::from(hi) << 32) | u64::from(lo);
+        if combined == 0 { 1 } else { combined }
+    }
+
+    /// Strictly validated, canonical, non-root absolute mount target path (`2..=48 B` UTF-8).
+    ///
+    /// Invariants enforced by [`Self::parse_strict`]:
+    /// - Starts with `'/'`, is not `"/"`, and does not end with `'/'`.
+    /// - Contains no empty segments (`"//"`), no dot segments (`"."`, `".."`), no `'\\'` or `':'`.
+    /// - Contains no C0/DEL/C1 controls or Bidi directional overrides/isolates.
+    /// - Every path segment satisfies [`validate_entry_name_strict`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MountTargetPath {
+        bytes: [u8; MOUNT_TARGET_PATH_MAX_BYTES],
+        len: u8,
+    }
+
+    impl Default for MountTargetPath {
+        fn default() -> Self {
+            Self::ZERO
+        }
+    }
+
+    impl MountTargetPath {
+        /// All-zero sentinel allowing `.bss` (`SHT_NOBITS`) placement.
+        pub const ZERO: Self = Self {
+            bytes: [0u8; MOUNT_TARGET_PATH_MAX_BYTES],
+            len: 0,
+        };
+
+        /// Parse and strictly validate an absolute mount target path without truncation or rewriting.
+        #[cfg_attr(target_os = "none", inline(never))]
+        pub fn parse_strict(raw: &str) -> Result<Self, KernelErrorCode> {
+            let b = raw.as_bytes();
+            if b.is_empty() {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if b.len() > MOUNT_TARGET_PATH_MAX_BYTES {
+                return Err(KernelErrorCode::InvalidLength);
+            }
+            if b[0] != b'/' || b.len() < 2 || b[b.len() - 1] == b'/' {
+                return Err(KernelErrorCode::InvalidUri);
+            }
+            if contains_forbidden_control_or_bidi(b) {
+                return Err(KernelErrorCode::InvalidUri);
+            }
+            let mut seg_start = 1usize;
+            let mut i = 1usize;
+            while i <= b.len() {
+                if i == b.len() || b[i] == b'/' {
+                    let seg = &b[seg_start..i];
+                    if seg.is_empty() {
+                        return Err(KernelErrorCode::InvalidUri);
+                    }
+                    validate_entry_name_verified_utf8(seg)?;
+                    seg_start = i + 1;
+                }
+                i += 1;
+            }
+            let mut bytes = [0u8; MOUNT_TARGET_PATH_MAX_BYTES];
+            let mut k = 0usize;
+            while k < b.len() {
+                bytes[k] = b[k];
+                k += 1;
+            }
+            Ok(Self {
+                bytes,
+                len: b.len() as u8,
+            })
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn len(&self) -> usize {
+            self.len as usize
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        #[must_use]
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.bytes[..self.len()]
+        }
+
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> &str {
+            str_from_fixed(&self.bytes, self.len())
+        }
+
+        /// Copy the fixed `[u8; 48]` wire buffer and byte length.
+        #[inline]
+        #[must_use]
+        pub const fn to_fixed_parts(&self) -> ([u8; MOUNT_TARGET_PATH_MAX_BYTES], u8) {
+            (self.bytes, self.len)
+        }
+
+        /// Deterministic non-zero 64-bit candidate index key (never a substitute for full-byte equality).
+        #[inline]
+        #[must_use]
+        pub fn candidate_hash_u64(&self) -> u64 {
+            candidate_path_hash_u64(self.as_bytes())
+        }
+    }
+
+    /// Strictly validated volume alias (`1..=24 B` UTF-8, single identifier without whitespace or slashes).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct VolumeAlias {
+        bytes: [u8; VOLUME_ALIAS_MAX_BYTES],
+        len: u8,
+    }
+
+    impl Default for VolumeAlias {
+        fn default() -> Self {
+            Self::ZERO
+        }
+    }
+
+    impl VolumeAlias {
+        /// All-zero sentinel allowing `.bss` (`SHT_NOBITS`) placement.
+        pub const ZERO: Self = Self {
+            bytes: [0u8; VOLUME_ALIAS_MAX_BYTES],
+            len: 0,
+        };
+
+        /// Parse and strictly validate a volume alias without truncation or normalization.
+        #[cfg_attr(target_os = "none", inline(never))]
+        pub fn parse_strict(raw: &str) -> Result<Self, KernelErrorCode> {
+            if raw.is_empty() {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            if raw.len() > VOLUME_ALIAS_MAX_BYTES {
+                return Err(KernelErrorCode::InvalidLength);
+            }
+            validate_entry_name_strict(raw)?;
+            if raw.bytes().any(|b| b == b' ') {
+                return Err(KernelErrorCode::InvalidUri);
+            }
+            let b = raw.as_bytes();
+            let mut bytes = [0u8; VOLUME_ALIAS_MAX_BYTES];
+            let mut k = 0usize;
+            while k < b.len() {
+                bytes[k] = b[k];
+                k += 1;
+            }
+            Ok(Self {
+                bytes,
+                len: b.len() as u8,
+            })
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn len(&self) -> usize {
+            self.len as usize
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        #[must_use]
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.bytes[..self.len()]
+        }
+
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> &str {
+            str_from_fixed(&self.bytes, self.len())
+        }
+
+        /// Copy the fixed `[u8; 24]` wire buffer and byte length.
+        #[inline]
+        #[must_use]
+        pub const fn to_fixed_parts(&self) -> ([u8; VOLUME_ALIAS_MAX_BYTES], u8) {
+            (self.bytes, self.len)
+        }
+    }
+}
+
+#[doc(hidden)]
+pub(crate) mod root_exports {
+    pub use super::super::audit::{MacAuditEntry, fast_summary16, siphash24_128};
+    pub use super::super::crc32c::{
+        Crc32cHasher, crc32c_abi, crc32c_const, crc32c_step_u32, crc32c_step_u64, crc32c_update,
+        crc32c_update_const, is_all_zero, is_all_zero_fast, pack_u64_pair, ranges_overlap_u64,
+        wrap_ring_index,
+    };
+    pub use super::super::crypto::{
+        Sha256, ct_eq, domain_hash, hex_nibble, hmac_sha256, hmac_sha256_domain,
+        is_entropy_healthy, sha256, verify_hmac_sha256_domain,
+    };
+    pub use super::super::error::KernelErrorCode;
+    pub use super::super::locale_abi::{
+        ABI_LOCALE_PACK_MAGIC, BinaryLocalePackView, EnglishDefaultLocale, FontAtlasPort,
+        LOCALE_ENTRY_BYTES, LOCALE_HEADER_BYTES, LOCALE_MAX_ENTRIES, LOCALE_PACK_VERSION,
+        LocaleCatalogPort, LocaleEntryV1, LocaleMessageId, LocalePackHeaderV1,
+        LocalePackStagingPort, MSG_ERR_DUPLICATE_FLAG, MSG_ERR_INVALID_SYNTAX,
+        MSG_ERR_INVALID_VALUE, MSG_ERR_LINE_TOO_LONG, MSG_ERR_MISSING_FLAG, MSG_ERR_MISSING_VALUE,
+        MSG_ERR_OUT_OF_RANGE, MSG_ERR_SHELL_META, MSG_ERR_TRAILING_ARGS, MSG_ERR_UNKNOWN_FLAG,
+        MSG_ERR_UNKNOWN_VERB, MSG_F1_DEFAULT_HELP, MSG_HELP_TITLE, MSG_OVERFLOW_WARN,
+        MSG_STATUS_HINTS, MSG_WATCHDOG_RERENDER, OverlayLocaleCatalog, ShmLocaleStagingBuffer,
+        encode_locale_pack_v1, english_default_message,
+    };
+    pub use super::super::name_index::{
+        NameBucketIndex128, fnv1a32_bucket_128, inline_prefix4, inline_prefix4_mask,
+    };
+    pub use super::super::path_name::{
+        ENTRY_NAME_MAX_BYTES, MOUNT_TARGET_PATH_MAX_BYTES, MountTargetPath, VOLUME_ALIAS_MAX_BYTES,
+        VolumeAlias, validate_entry_name_bytes, validate_entry_name_strict,
+    };
+    pub use super::super::policy::{
+        BudgetContextDesc, PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix,
+    };
+    pub use super::super::policy_desc::{SVC_POLICY_DESC_BYTES, StaticPolicyDesc};
+    pub use super::super::text_ref::{FixedStringPool, GenStringHandle, TextRef};
+    pub use super::super::units::{
+        ByteFormatStyle, bytes_styled_width, duration_human_width, format_bytes_dual_parts,
+        format_bytes_iec, format_bytes_iec_compact, format_bytes_raw, format_bytes_si,
+        format_bytes_styled, format_duration_human, parse_byte_size, parse_duration_secs,
+    };
+    pub use super::super::uri::{
+        CanonicalUri, MAX_CANONICAL_URI_BYTES, bytes_eq, prefix_bytes_match, prefix_covers,
+        rewrite_uri_for_binding, uri_matches_prefix,
+    };
+    pub use super::super::utf8::{
+        BoundedStrWriter, contains_ascii_ci, contains_forbidden_control_or_bidi, copy_bytes_at,
+        copy_fixed_utf8, copy_utf8_at, floor_char_boundary, is_ascii_swar,
+        is_forbidden_control_or_bidi_char, is_valid_utf8_bytes, sanitize_display_utf8,
+        str_from_fixed, trim_nul_swar, try_copy_fixed_utf8, try_str_from_fixed,
+    };
+}
