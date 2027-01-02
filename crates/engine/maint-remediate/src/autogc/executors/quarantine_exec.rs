@@ -149,9 +149,9 @@ pub(super) fn execute_plan_quarantine_candidate(
 
     let plan_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let outcome = if plan_name.starts_with("plan-") {
-        crate::plan_engine::remove_plan_with_external_roots(out_dir, dir, plan_name)
+        crate::quarantine_placement::remove_plan_with_external_roots(out_dir, dir, plan_name)
     } else {
-        crate::plan_engine::remove_quarantine_dir_with_report(dir)
+        crate::quarantine_placement::remove_quarantine_dir_with_report(dir)
     };
     let _ = permit.consume_once("plan.purge_quarantine");
     let freed_b = outcome.bytes_before.saturating_sub(outcome.bytes_after);

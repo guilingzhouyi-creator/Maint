@@ -2113,7 +2113,12 @@ mod log_retention_retention {
     }
 }
 
-#[cfg(all(windows, feature = "full-scanners"))]
+#[cfg(all(
+    windows,
+    feature = "sqlite-sessions",
+    feature = "dedup",
+    feature = "full-scanners"
+))]
 mod plan_engine {
     use maint_core::capabilities::{ProbeSnapshot, build_capability_registry, init_maint_home};
     use maint_core::{OutPaths, TimeDelta, UtcTimestamp};

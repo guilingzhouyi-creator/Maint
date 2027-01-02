@@ -1,5 +1,5 @@
 use maint_core::config::Policy;
-use maint_core::config::catalog::{self, ACCESS_TIER_REVERSIBLE_LOCAL};
+use maint_core::config::catalog::ACCESS_TIER_REVERSIBLE_LOCAL;
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::sha256_json_canonical;
 use maint_core::{OutPaths, TimeDelta, UtcTimestamp, is_safe_op_id};
@@ -13,12 +13,9 @@ use crate::dedup::{DedupExecutionMode, DedupOpts, run_dedup};
 
 use super::sessions::append_session_plan_steps;
 use super::{
-    PLAN_KIND_NTFS_HARDLINK_DEDUP, PLAN_KIND_QUARANTINE_CLEAN, PLAN_KIND_REFS_CLONE_DEDUP,
-    PLAN_KIND_SEAL_COLD_ARCHIVE,
+    DEFAULT_TTL_MINUTES, PLAN_KIND_NTFS_HARDLINK_DEDUP, PLAN_KIND_QUARANTINE_CLEAN,
+    PLAN_KIND_REFS_CLONE_DEDUP, PLAN_KIND_SEAL_COLD_ARCHIVE, PLAN_SCHEMA_VERSION,
 };
-
-pub const PLAN_SCHEMA_VERSION: u32 = 1;
-pub const DEFAULT_TTL_MINUTES: i64 = catalog::DEFAULT_PLAN_TTL_MINUTES;
 
 pub use maint_core::platform_dto::PlanTarget;
 
@@ -79,11 +76,6 @@ pub struct PlanFingerprintPayload<'a> {
 /// Stream canonical JSON payload straight into `Sha256Writer` via `&mut dyn Write` (zero full-JSON String allocation).
 pub fn compute_plan_fingerprint_sha256(payload: &PlanFingerprintPayload<'_>) -> Result<String> {
     Ok(sha256_json_canonical(payload)?)
-}
-
-#[must_use]
-pub fn quarantine_root(out_dir: &Path, plan_id: &str) -> PathBuf {
-    OutPaths::new(out_dir).quarantine_dir().join(plan_id)
 }
 
 /// Optional filters for building remediation and session lifecycle plans.

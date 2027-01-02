@@ -1,12 +1,11 @@
 //! Adaptive quarantine step execution with pre-delete rollback receipt checkpointing.
 
-use super::apply::{RollbackItem, RollbackReceipt};
-use super::builder::PLAN_SCHEMA_VERSION;
 use super::placement::{
     HostVolumeProbe, PlacementDecision, PlacementMode, PlacementRequest,
     select_quarantine_placement,
 };
 use super::placement_roots::register_quarantine_root;
+use super::{PLAN_SCHEMA_VERSION, RollbackItem, RollbackReceipt};
 use maint_core::UtcTimestamp;
 use maint_core::config::Policy;
 use maint_core::error::Result;
@@ -23,15 +22,25 @@ pub struct QuarantineTransferOutcome {
     pub report: QuarantineTransferReport,
 }
 
+/// Optional receipt metadata recorded atomically during pre-delete checkpointing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AdaptiveStepMeta<'a> {
+    pub maint_home: Option<&'a Path>,
+    pub orphan_wal_opt_in_bypass: bool,
+    pub rule_id: Option<&'a str>,
+}
+
 fn write_rollback_checkpoint(
     receipt_path: &Path,
     plan_id: &str,
+    maint_home: Option<&Path>,
     items: &[RollbackItem],
 ) -> std::io::Result<()> {
     let receipt = RollbackReceipt {
         schema_version: PLAN_SCHEMA_VERSION,
         plan_id: plan_id.to_owned(),
         applied_at_utc: UtcTimestamp::now().to_rfc3339(),
+        maint_home: maint_home.map(|p| p.display().to_string()),
         items: items.to_vec(),
     };
     let mut s =
@@ -49,7 +58,10 @@ fn make_item(
     dst: &Path,
     decision: &PlacementDecision,
     sha256: Option<String>,
+    meta: Option<AdaptiveStepMeta<'_>>,
 ) -> RollbackItem {
+    let orphan = meta.is_some_and(|m| m.orphan_wal_opt_in_bypass);
+    let rule_id = meta.and_then(|m| m.rule_id).map(str::to_owned);
     RollbackItem {
         step_id: step_id.to_owned(),
         item_kind: "quarantine".to_owned(),
@@ -61,6 +73,8 @@ fn make_item(
         quarantine_root: Some(decision.plan_dir.display().to_string()),
         volume_id: Some(decision.volume_id.clone()),
         sha256,
+        orphan_wal_opt_in_bypass: orphan.then_some(true),
+        rule_id,
     }
 }
 
@@ -73,7 +87,28 @@ pub fn execute_quarantine_step_adaptive(
     receipt_path: &Path,
     rollback_items: &mut Vec<RollbackItem>,
 ) -> Result<QuarantineTransferOutcome> {
+    execute_quarantine_step_adaptive_with_meta(
+        req,
+        policy,
+        step_id,
+        receipt_path,
+        rollback_items,
+        None,
+    )
+}
+
+/// Variant of [`execute_quarantine_step_adaptive`] that attaches caller receipt metadata
+/// (e.g. `maintHome` and orphan-WAL opt-in audit flags) atomically before deletion.
+pub fn execute_quarantine_step_adaptive_with_meta(
+    req: &PlacementRequest<'_>,
+    policy: &Policy,
+    step_id: &str,
+    receipt_path: &Path,
+    rollback_items: &mut Vec<RollbackItem>,
+    meta: Option<AdaptiveStepMeta<'_>>,
+) -> Result<QuarantineTransferOutcome> {
     let probe = HostVolumeProbe;
+    let maint_home = meta.and_then(|m| m.maint_home);
     let mut decision = select_quarantine_placement(req, policy, &probe)?;
     register_quarantine_root(
         req.out_dir,
@@ -92,8 +127,15 @@ pub fn execute_quarantine_step_adaptive(
         }
         match rename_posix_or_std(req.target_path, &dst) {
             Ok(()) => {
-                rollback_items.push(make_item(step_id, req.target_path, &dst, &decision, None));
-                write_rollback_checkpoint(receipt_path, req.plan_id, rollback_items)?;
+                rollback_items.push(make_item(
+                    step_id,
+                    req.target_path,
+                    &dst,
+                    &decision,
+                    None,
+                    meta,
+                ));
+                write_rollback_checkpoint(receipt_path, req.plan_id, maint_home, rollback_items)?;
                 return Ok(QuarantineTransferOutcome {
                     decision,
                     dst_path: dst,
@@ -136,8 +178,9 @@ pub fn execute_quarantine_step_adaptive(
             &dst,
             &decision,
             Some(sha.to_owned()),
+            meta,
         ));
-        write_rollback_checkpoint(receipt_path, req.plan_id, &staged)
+        write_rollback_checkpoint(receipt_path, req.plan_id, maint_home, &staged)
     })?;
     if report.moved_files > 0 || dst.exists() {
         rollback_items.push(make_item(
@@ -146,6 +189,7 @@ pub fn execute_quarantine_step_adaptive(
             &dst,
             &decision,
             agg_sha,
+            meta,
         ));
     }
     Ok(QuarantineTransferOutcome {

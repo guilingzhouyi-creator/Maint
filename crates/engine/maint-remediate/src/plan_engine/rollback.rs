@@ -9,8 +9,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
-use super::apply::{RollbackItem, RollbackReceipt};
-use super::builder::quarantine_root;
+use super::{RollbackItem, RollbackReceipt, quarantine_root};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -386,6 +385,7 @@ pub fn rollback_plan_file_with_approval(
                 schema_version: receipt.schema_version,
                 plan_id: receipt.plan_id,
                 applied_at_utc: receipt.applied_at_utc,
+                maint_home: receipt.maint_home,
                 items: remaining,
             };
             let _ = write_atomic_utf8(&receipt_path, &maint_core::to_pretty_json(&updated)?);

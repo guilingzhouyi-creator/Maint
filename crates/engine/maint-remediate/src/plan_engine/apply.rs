@@ -7,68 +7,18 @@ use maint_win32::refs_clone::{RefsCloneOutcome, clone_file_extents_refs};
 use maint_win32::wof::{
     DEFAULT_LZX_MIN_BYTES, WofAlgorithm, WofCompressOpts, compress_file_wof, compress_tree_wof,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::builder::{PLAN_SCHEMA_VERSION, load_and_validate_plan, quarantine_root};
+use super::builder::load_and_validate_plan;
 use super::sessions::parse_seal_action_id;
 use super::{
     PLAN_KIND_LZX_COMPRESS, PLAN_KIND_NTFS_HARDLINK_DEDUP, PLAN_KIND_QUARANTINE_CLEAN,
     PLAN_KIND_REFS_CLONE_DEDUP, PLAN_KIND_SEAL_COLD_ARCHIVE, PLAN_KIND_XPRESS4K_COMPRESS,
+    PLAN_SCHEMA_VERSION, RollbackItem, RollbackReceipt, quarantine_root,
 };
-
-fn default_rollback_kind() -> String {
-    "quarantine".to_owned()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RollbackItem {
-    #[serde(rename = "stepId")]
-    pub step_id: String,
-    #[serde(rename = "itemKind", default = "default_rollback_kind")]
-    pub item_kind: String,
-    #[serde(rename = "originalPath")]
-    pub original_path: String,
-    #[serde(rename = "quarantinedPath", default)]
-    pub quarantined_path: String,
-    #[serde(
-        rename = "archiveId",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub archive_id: String,
-    #[serde(rename = "stateUndo", default, skip_serializing_if = "Option::is_none")]
-    pub state_undo: Option<maint_core::StateUndoEntry>,
-    #[serde(
-        rename = "placementMode",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub placement_mode: Option<String>,
-    #[serde(
-        rename = "quarantineRoot",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub quarantine_root: Option<String>,
-    #[serde(rename = "volumeId", default, skip_serializing_if = "Option::is_none")]
-    pub volume_id: Option<String>,
-    #[serde(rename = "sha256", default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RollbackReceipt {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(rename = "planId")]
-    pub plan_id: String,
-    #[serde(rename = "appliedAtUtc")]
-    pub applied_at_utc: String,
-    pub items: Vec<RollbackItem>,
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -349,6 +299,8 @@ pub fn apply_plan_file(
                         quarantine_root: None,
                         volume_id: None,
                         sha256: None,
+                        orphan_wal_opt_in_bypass: None,
+                        rule_id: None,
                     });
                     step_results.push(PlanStepOutcome {
                         archive_id: Some(receipt.archive_id),
@@ -422,6 +374,7 @@ pub fn apply_plan_file(
             schema_version: PLAN_SCHEMA_VERSION,
             plan_id: plan.plan_id.clone(),
             applied_at_utc: UtcTimestamp::now().to_rfc3339(),
+            maint_home: None,
             items: rollback_items,
         };
         let mut s = maint_core::to_pretty_json(&receipt)?;

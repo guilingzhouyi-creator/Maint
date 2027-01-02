@@ -382,7 +382,7 @@ pub(super) fn collect_expired_plan_quarantine_candidates(
     state: &mut CollectedCandidates,
 ) {
     let ttl_days = policy.clean_behavior.resolved_quarantine_plan_ttl_days();
-    let Ok(rep) = crate::plan_engine::purge_expired_plan_quarantines_with_policy(
+    let Ok(rep) = crate::quarantine_placement::purge_expired_plan_quarantines_with_policy(
         out_dir, policy, ttl_days, true,
     ) else {
         return;

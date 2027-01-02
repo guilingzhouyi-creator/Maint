@@ -194,6 +194,7 @@ fn external_root_owner_guard_and_two_phase_purge() {
         schema_version: 1,
         plan_id: plan_id.to_owned(),
         applied_at_utc: "2026-12-31T00:00:00Z".to_owned(),
+        maint_home: None,
         items: vec![RollbackItem {
             step_id: "s1".to_owned(),
             item_kind: "quarantine".to_owned(),
@@ -205,6 +206,8 @@ fn external_root_owner_guard_and_two_phase_purge() {
             quarantine_root: Some(ext_plan.display().to_string()),
             volume_id: Some("D:".to_owned()),
             sha256: None,
+            orphan_wal_opt_in_bypass: None,
+            rule_id: None,
         }],
     };
     assert!(
