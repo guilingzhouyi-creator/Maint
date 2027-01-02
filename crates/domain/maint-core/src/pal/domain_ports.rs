@@ -180,6 +180,11 @@ pub trait FsVolumePort: Send + Sync {
                 .to_owned(),
         })
     }
+    /// Return None only for unsupported platforms. A failed native open or
+    /// partial sweep must never be retried through a path-based implementation.
+    fn sweep_staging(&self, _dir: &Path, _policy: &crate::sync::StageSweep) -> Option<usize> {
+        None
+    }
     fn cheap_file_links(&self, _meta: &std::fs::Metadata) -> Option<super::cache::FileLinks> {
         None
     }

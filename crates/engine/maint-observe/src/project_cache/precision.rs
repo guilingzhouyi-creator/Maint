@@ -39,12 +39,13 @@ impl Walker<'_, '_> {
     pub fn check_watch_alias(&mut self, meta: &Metadata) {
         // Only inspect hardlink counts during watch-only scans when the platform provides O(1) metadata
         // (avoids per-file handle open storms on Windows when `check_links` is explicitly disabled).
-        if self.watch.is_some()
+        if (self.watch.is_some() || self.refreshing)
             && platform_ports()
                 .fs_volume
                 .cheap_file_links(meta)
                 .is_some_and(|id| id.count != 1)
         {
+            self.has_alias = true;
             self.watch = None;
         }
     }

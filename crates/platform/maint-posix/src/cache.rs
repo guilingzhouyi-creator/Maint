@@ -37,19 +37,24 @@ impl DirectoryWatch for Watch {
         let mut units = Vec::new();
         // Never infer an incremental update from topology changes or lost events.
         let safe = Event::MODIFY | Event::CLOSE_WRITE | Event::ATTRIB;
-        for _ in 0..256 {
+        // Charge the drain per event, but only retain distinct unit IDs.
+        // Keep the small working set sorted for incremental refresh.
+        const EVENT_LIMIT: usize = 1024;
+        const UNIT_LIMIT: usize = 256;
+        for _ in 0..EVENT_LIMIT {
             match reader.next() {
                 Err(rustix::io::Errno::AGAIN) if units.is_empty() => return Changes::Quiet,
-                Err(rustix::io::Errno::AGAIN) => {
-                    units.sort_unstable();
-                    units.dedup();
-                    return Changes::Units(units);
-                }
+                Err(rustix::io::Errno::AGAIN) => return Changes::Units(units),
                 Ok(e) if safe.contains(e.events()) && e.file_name().is_some() => {
                     let Some(Some(id)) = self.1.get(&e.wd()) else {
                         return Changes::Reset;
                     };
-                    units.push(*id);
+                    if let Err(position) = units.binary_search(id) {
+                        if units.len() == UNIT_LIMIT {
+                            return Changes::Reset;
+                        }
+                        units.insert(position, *id);
+                    }
                 }
                 _ => return Changes::Reset,
             }

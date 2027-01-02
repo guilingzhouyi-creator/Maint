@@ -150,6 +150,10 @@ impl ProcessSpawnPort for PosixProcessSpawnPort {}
 pub struct PosixFsVolumePort;
 
 impl maint_core::FsVolumePort for PosixFsVolumePort {
+    #[cfg(target_os = "linux")]
+    fn sweep_staging(&self, dir: &Path, policy: &maint_core::sync::StageSweep) -> Option<usize> {
+        Some(crate::staging::sweep(dir, policy))
+    }
     #[cfg(unix)]
     fn prefetch_entry_metadata(&self) -> bool {
         true

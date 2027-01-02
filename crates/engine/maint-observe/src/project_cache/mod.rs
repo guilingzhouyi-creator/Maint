@@ -1,5 +1,7 @@
 //! Read-only evidence from configured project roots. No command execution,
 //! cleanup registration, content reads or implicit host discovery.
+#[cfg(feature = "rayon-pool")]
+mod partitions;
 mod precision;
 #[cfg(feature = "rayon-pool")]
 mod prefetch;
@@ -187,8 +189,8 @@ fn prepare<'a, 'sink>(
 ) -> Result<(PathBuf, Walker<'a, 'sink>)> {
     let (root, protected) = code_root(policy, root_index)?;
     let walker = Walker::new(
-        ctx,
-        protected,
+        walk::Cancellation::Request(ctx),
+        protected.into(),
         cfg.max_entries,
         start + Duration::from_millis(cfg.timeout_ms),
     );
@@ -196,6 +198,7 @@ fn prepare<'a, 'sink>(
     let walker = {
         let mut walker = walker;
         walker.batch.max_threads = policy.hardware_guard.max_scan_threads;
+        walker.batch.gc = policy.resource_gc;
         walker
     };
     if !walker.root_allowed(&root) {
@@ -354,6 +357,8 @@ impl Scan<'_, '_> {
             let Some(children) = self.walker.children(&dir, rule, false, None) else {
                 return;
             };
+            #[cfg(feature = "rayon-pool")]
+            let children = self.prefetch_partitions(&mut dir, rule, evidence, &children);
             for child in children {
                 if !self.walker.running() {
                     break;
@@ -375,6 +380,10 @@ impl Scan<'_, '_> {
         let Some(total) = measured else {
             return;
         };
+        self.accept(path, evidence, total, unit);
+    }
+
+    fn accept(&mut self, path: &Path, evidence: rank::Evidence, total: walk::Total, unit: usize) {
         let Ok(rel) = path.strip_prefix(self.root) else {
             return;
         };

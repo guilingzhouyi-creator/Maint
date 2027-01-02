@@ -41,18 +41,52 @@ struct Entry {
     deadline: Instant,
 }
 
-fn with_store<R>(op: impl FnOnce(&mut VecDeque<Entry>) -> R) -> R {
-    let mut entries = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    entries.retain_mut(|e| {
-        if Instant::now() >= e.deadline {
-            e.watch = None;
+// Closing the last watch or releasing thousands of strings can block other
+// homes. Keep ownership until after unlocking. Quiet lookups allocate nothing.
+#[derive(Default)]
+struct Retired {
+    watches: Vec<Watch>,
+    entries: Vec<Entry>,
+}
+impl Retired {
+    fn revoke(&mut self, e: &mut Entry) {
+        if let Some(watch) = e.watch.take() {
+            self.watches.push(watch);
         }
-        e.data.created.elapsed()
-            < e.scope
-                .budget
-                .map_or(LIFETIME, |gc| Duration::from_secs(gc.snapshot_ttl_secs))
-    });
-    op(&mut entries)
+    }
+    fn evict(&mut self, entries: &mut VecDeque<Entry>, index: usize) {
+        if let Some(entry) = entries.remove(index) {
+            self.entries.push(entry);
+        }
+    }
+}
+
+fn with_store<R>(op: impl FnOnce(&mut VecDeque<Entry>, &mut Retired) -> R) -> R {
+    let mut retired = Retired::default();
+    let mut entries = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    for i in (0..entries.len()).rev() {
+        let e = &mut entries[i];
+        let ttl = e
+            .scope
+            .budget
+            .map_or(LIFETIME, |gc| Duration::from_secs(gc.snapshot_ttl_secs));
+        if now.duration_since(e.data.created) >= ttl {
+            retired.evict(&mut entries, i);
+        } else if now >= e.deadline {
+            retired.revoke(e);
+        }
+    }
+    let result = op(&mut entries, &mut retired);
+    drop(entries);
+    result
+}
+
+fn has_newer(entries: &VecDeque<Entry>, i: usize) -> bool {
+    entries
+        .iter()
+        .skip(i + 1)
+        .any(|new| new.scope.home == entries[i].scope.home)
 }
 
 // One short-lived worker also drops watches when a long-lived MCP host goes idle.
@@ -67,28 +101,28 @@ fn start_reaper() {
         .spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                if with_store(|entries| {
-                    entries.len() > 1 && entries.iter().any(|e| e.scope.budget.is_some())
+                if with_store(|entries, _| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .any(|(i, e)| e.scope.budget.is_some() && has_newer(entries, i))
                 }) && let maint_core::PortOutcome::Ok(sample) = maint_core::platform_ports()
                     .host_telemetry
                     .physical_memory()
                 {
-                    with_store(|entries| {
+                    with_store(|entries, retired| {
                         // Retain the newest observation per home during pressure.
                         for i in (0..entries.len()).rev() {
                             let e = &entries[i];
                             if e.scope.budget.is_some_and(|gc| gc.memory_low(&sample))
-                                && entries
-                                    .iter()
-                                    .skip(i + 1)
-                                    .any(|new| new.scope.home == e.scope.home)
+                                && has_newer(entries, i)
                             {
-                                entries.remove(i);
+                                retired.evict(entries, i);
                             }
                         }
                     });
                 }
-                if with_store(|entries| {
+                if with_store(|entries, _| {
                     if entries.is_empty() {
                         REAPER.store(false, Ordering::Release);
                         true
@@ -106,7 +140,7 @@ fn start_reaper() {
 }
 
 pub(super) fn lookup(scope: &Scope, id: &str) -> Result<Arc<Snapshot>, DispatchErr> {
-    with_store(|entries| {
+    with_store(|entries, _| {
         entries
             .iter()
             .find(|e| &e.scope == scope && e.data.id == id)
@@ -123,13 +157,13 @@ pub(super) fn reuse(
     use maint_core::pal::cache::Changes;
     // Move dirty watches out of the registry. No consumer can reuse an
     // observation whose change events have been consumed.
-    let pending = with_store(|entries| {
+    let pending = with_store(|entries, retired| {
         let entry = entries.iter_mut().rev().find(|e| &e.scope == scope)?;
         let current = Arc::clone(&entry.data);
         match entry.watch.as_mut()?.changes() {
-            Changes::Quiet => Some((current, None)),
-            Changes::Reset => {
-                entry.watch = None;
+            Changes::Quiet if Instant::now() < entry.deadline => Some((current, None)),
+            Changes::Quiet | Changes::Reset => {
+                retired.revoke(entry);
                 None
             }
             Changes::Units(ids) => {
@@ -156,16 +190,14 @@ pub(super) fn reuse(
     if Instant::now() >= deadline {
         return Ok(None);
     }
-    Ok(Some((
-        publish_inner(
-            scope.clone(),
-            report,
-            Some(watch),
-            deadline,
-            Some(&current.id),
-        ),
-        "refresh",
-    )))
+    let (data, published) = publish_inner(
+        scope.clone(),
+        report,
+        Some(watch),
+        deadline,
+        Some(&current.id),
+    );
+    Ok(published.then_some((data, "refresh")))
 }
 
 pub(super) fn publish(
@@ -174,7 +206,7 @@ pub(super) fn publish(
     watch: Option<Watch>,
     deadline: Instant,
 ) -> Arc<Snapshot> {
-    publish_inner(scope, report, watch, deadline, None)
+    publish_inner(scope, report, watch, deadline, None).0
 }
 
 fn pick_global_eviction_idx(entries: &VecDeque<Entry>) -> usize {
@@ -193,10 +225,10 @@ fn pick_global_eviction_idx(entries: &VecDeque<Entry>) -> usize {
 fn publish_inner(
     scope: Scope,
     mut report: Report,
-    mut watch: Option<Watch>,
+    watch: Option<Watch>,
     deadline: Instant,
     refresh_of: Option<&str>,
-) -> Arc<Snapshot> {
+) -> (Arc<Snapshot>, bool) {
     let cap = scope
         .budget
         .map(|g| g.snapshot_budget_kib * 1024)
@@ -218,23 +250,22 @@ fn publish_inner(
         created,
     });
 
-    let mut need_reaper = false;
-    with_store(|entries| {
+    let mut watch = watch;
+    let published = with_store(|entries, retired| {
         if data.report.complete {
-            let superseded = refresh_of.is_some_and(|base_id| {
-                entries
-                    .iter()
-                    .rev()
-                    .find(|e| e.scope == scope)
-                    .is_some_and(|latest| latest.data.id != base_id && latest.watch.is_some())
-            });
-            if superseded {
-                // A concurrent full scan already installed a newer watch; never clobber it.
-                watch = None;
-            } else {
-                for e in entries.iter_mut().filter(|e| e.scope == scope) {
-                    e.watch = None;
-                }
+            // A late refresh must not hide a newer scan, even with one slot.
+            if let Some(id) = refresh_of
+                && (Instant::now() >= deadline
+                    || entries
+                        .iter()
+                        .rev()
+                        .find(|e| e.scope == scope)
+                        .is_none_or(|latest| latest.data.id != id))
+            {
+                return false;
+            }
+            for e in entries.iter_mut().filter(|e| e.scope == scope) {
+                retired.revoke(e);
             }
             if let Some(gc) = scope.budget {
                 let mut slots = gc.snapshot_slots - 1;
@@ -247,7 +278,7 @@ fn publish_inner(
                     }
                     if slots == 0 || e.data.report.budget_bytes > bytes {
                         slots = 0;
-                        entries.remove(i);
+                        retired.evict(entries, i);
                     } else {
                         bytes -= e.data.report.budget_bytes;
                         slots -= 1;
@@ -256,19 +287,19 @@ fn publish_inner(
             }
             if entries.len() >= SLOTS {
                 let evict = pick_global_eviction_idx(entries);
-                entries.remove(evict);
+                retired.evict(entries, evict);
             }
-            need_reaper = true;
             entries.push_back(Entry {
                 scope,
                 data: Arc::clone(&data),
-                watch,
+                watch: watch.take(),
                 deadline,
             });
         }
+        data.report.complete
     });
-    if need_reaper {
+    if published {
         start_reaper();
     }
-    data
+    (data, published)
 }
