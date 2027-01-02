@@ -447,6 +447,10 @@ fn global_eviction_preserves_single_snapshot_of_other_home() {
 #[path = "project_cache/refresh.rs"]
 mod refresh;
 
+#[cfg(target_os = "linux")]
+#[path = "project_cache/wide.rs"]
+mod wide;
+
 #[cfg(windows)]
 mod win_watch {
     use super::*;
