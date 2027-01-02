@@ -11,9 +11,9 @@ pub mod runner;
 mod runner_types;
 pub mod triage;
 
-pub use docs::{
-    DocCheckItem, DocsVerifyReport, verify_docs_contract, verify_docs_contract_with_jargon,
-};
+#[cfg(feature = "dev-docs-hooks")]
+pub use docs::verify_docs_contract_with_jargon;
+pub use docs::{DocCheckItem, DocsVerifyReport, verify_docs_contract};
 pub use evaluator::classify_constraints;
 pub use net_sec::{
     ManagedTaskHealthItem, SCHED_NON_FAILURE_CODES, TaskCatalogHealthSummary, WslAuditSnapshot,

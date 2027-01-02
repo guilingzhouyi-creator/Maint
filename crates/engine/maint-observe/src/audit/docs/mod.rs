@@ -32,19 +32,34 @@ pub struct DocsVerifyReport {
     pub checks: Vec<DocCheckItem>,
 }
 
-/// Optional dev-only documentation jargon scanner callback (`maint-dev`).
+/// Optional dev-only documentation jargon scanner callback (`maint-dev`, `dev-docs-hooks` feature).
+#[cfg(feature = "dev-docs-hooks")]
 pub type JargonChecker<'a> = &'a dyn Fn(&str) -> Vec<String>;
 
 /// Verify repository/home documentation contract across UTF-8, budgets, dates, density, placeholders, links, and history anchors.
 pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result<DocsVerifyReport> {
-    verify_docs_contract_with_jargon(setup_dir, main_dir, None)
+    verify_docs_contract_inner(
+        setup_dir,
+        main_dir,
+        #[cfg(feature = "dev-docs-hooks")]
+        None,
+    )
 }
 
 /// Verify documentation contract with optional dev-only jargon scanner callback (`maint-dev`).
+#[cfg(feature = "dev-docs-hooks")]
 pub fn verify_docs_contract_with_jargon(
     setup_dir: &Path,
     main_dir: Option<&Path>,
     jargon_checker: Option<JargonChecker<'_>>,
+) -> Result<DocsVerifyReport> {
+    verify_docs_contract_inner(setup_dir, main_dir, jargon_checker)
+}
+
+fn verify_docs_contract_inner(
+    setup_dir: &Path,
+    main_dir: Option<&Path>,
+    #[cfg(feature = "dev-docs-hooks")] jargon_checker: Option<JargonChecker<'_>>,
 ) -> Result<DocsVerifyReport> {
     let retired_ports: Vec<u16> = main_dir
         .and_then(|md| {
@@ -105,6 +120,7 @@ pub fn verify_docs_contract_with_jargon(
             hist_rel,
             contract.as_ref(),
             &rxs,
+            #[cfg(feature = "dev-docs-hooks")]
             jargon_checker,
             &mut items,
         );

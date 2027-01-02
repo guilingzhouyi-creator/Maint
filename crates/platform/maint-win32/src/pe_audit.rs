@@ -364,6 +364,14 @@ const M_DHAT_PROF: &[u8] = &xor_encode(b"MAINT_DHAT_OUT");
 const M_DHAT_JSON: &[u8] = &xor_encode(b"dhat-heap.json");
 const M_TRACE_CHROME: &[u8] = &xor_encode(b"MAINT_TRACE_OUT");
 const M_TRACE_CHROME_JSON: &[u8] = &xor_encode(b"trace-chrome.json");
+const M_DEV_DOCS_HOOKS: &[u8] = &xor_encode(b"dev-docs-hooks");
+const M_DEV_JARGON_CHECK: &[u8] = &xor_encode(b"no_internal_jargon");
+const M_DEV_MAINT_PROF: &[u8] = &xor_encode(b"maint-prof");
+const M_DEV_MOD_DEV: &[u8] = &xor_encode(b"maint_dev::");
+const M_DEV_MOD_TESTKIT: &[u8] = &xor_encode(b"maint_testkit::");
+const M_DEV_MOD_PROF: &[u8] = &xor_encode(b"maint_prof::");
+const M_DEV_MOD_FORMAL: &[u8] = &xor_encode(b"maint_formal_proofs::");
+const M_DEV_KANI_UNWIND: &[u8] = &xor_encode(b"kani::unwind");
 
 /// Inspect raw PE bytes and reject leaked `testing` harness/mock/self-test markers.
 /// Needles are XOR-encoded at compile time so LLVM/LLD literal pooling cannot emit contiguous marker bytes in `.rdata`.
@@ -382,6 +390,14 @@ pub fn inspect_prod_pe_markers(bytes: &[u8], label: &str, is_daemon: bool) -> Re
         M_DHAT_JSON,
         M_TRACE_CHROME,
         M_TRACE_CHROME_JSON,
+        M_DEV_DOCS_HOOKS,
+        M_DEV_JARGON_CHECK,
+        M_DEV_MAINT_PROF,
+        M_DEV_MOD_DEV,
+        M_DEV_MOD_TESTKIT,
+        M_DEV_MOD_PROF,
+        M_DEV_MOD_FORMAL,
+        M_DEV_KANI_UNWIND,
     ];
     const DAEMON_MARKERS: &[&[u8]] = &[M_MOCK_STATE];
 

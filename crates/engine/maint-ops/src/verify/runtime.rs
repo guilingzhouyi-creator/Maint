@@ -112,6 +112,8 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
                             && !nm.contains("release")
                             && !nm.contains("bench")
                             && !schema_s.contains("\"changelog\"")
+                            && !schema_s.contains("dev-docs-hooks")
+                            && !schema_s.contains("no_internal_jargon")
                     })
             });
     check(

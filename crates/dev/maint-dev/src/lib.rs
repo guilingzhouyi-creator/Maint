@@ -14,6 +14,7 @@ pub mod cli;
 pub mod commit_spec;
 pub mod compat;
 pub mod compat_ops;
+pub mod dev_domain_purity;
 pub mod git;
 pub mod git_integrate;
 pub mod git_merge_pr;

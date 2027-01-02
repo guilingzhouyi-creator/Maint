@@ -646,8 +646,9 @@ fn run_git_cmd(
         "crate-isolation-tree" => {
             let root = resolve_repo_root()?;
             let tree = run_crate_isolation_tree(&root);
+            let purity = crate::dev_domain_purity::run_dev_domain_purity(&root);
             let dups = run_duplicate_crates_audit(&root);
-            let ok = tree.ok && dups.ok;
+            let ok = tree.ok && purity.ok && dups.ok;
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]
             struct IsolationTreeReport {
@@ -657,7 +658,7 @@ fn run_git_cmd(
             print_val(
                 &IsolationTreeReport {
                     ok,
-                    checks: vec![tree, dups],
+                    checks: vec![tree, purity, dups],
                 },
                 out_fmt,
             )?;
