@@ -442,8 +442,8 @@ fn m23_hugepage_2m_pde_and_slit_hybrid_topology_contracts() {
     #[repr(C, align(4096))]
     #[derive(Clone, Copy)]
     struct AlignedPage([u8; 4096]);
-    let mem = vec![AlignedPage([0u8; 4096]); 6].into_boxed_slice();
-    let base_va = mem.as_ptr() as u64;
+    let mut mem = vec![AlignedPage([0u8; 4096]); 6].into_boxed_slice();
+    let base_va = mem.as_mut_ptr().expose_provenance() as u64;
     let fake_hhdm = base_va - 0x1000;
     let pml4_phys = 0x1000u64;
     let next_frame = core::cell::Cell::new(0x2000u64);
@@ -505,6 +505,7 @@ fn m23_hugepage_2m_pde_and_slit_hybrid_topology_contracts() {
     );
     assert!(unmap_page_2m(fake_hhdm, pml4_phys, va_2m).is_ok());
     assert_eq!(lookup_huge_pde_2m_hhdm(fake_hhdm, pml4_phys, va_2m), 0);
+    drop(mem);
 
     // 2. ACPI SLIT parser + CoreTopologyTable NUMA proximity & Hybrid P/E core weighting.
     let mut raw_slit = vec![0u8; 36 + 8 + 4];
