@@ -7,6 +7,7 @@
 //!   [`handle_scan`], [`handle_scan_host`].
 //! - **Constants (SSOT)**: [`constants`], [`nt_constants`].
 
+pub mod cache_watch;
 pub mod companion;
 pub mod constants;
 pub mod daemon_rt;

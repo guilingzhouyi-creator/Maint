@@ -163,6 +163,10 @@ impl maint_core::FsVolumePort for PosixFsVolumePort {
         self.metadata_is_link(meta)
     }
     #[cfg(unix)]
+    fn supports_cheap_file_links(&self) -> bool {
+        true
+    }
+    #[cfg(unix)]
     fn cheap_file_links(
         &self,
         meta: &std::fs::Metadata,

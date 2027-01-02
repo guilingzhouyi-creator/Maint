@@ -67,6 +67,7 @@ pub(super) struct Walker<'a, 'sink> {
     pub(super) watch_limit: usize,
     pub(super) unit: Option<usize>,
     pub(super) refreshing: bool,
+    pub(super) verify_dirty_alias: bool,
     pub(super) has_alias: bool,
     pub stop: Option<&'static str>,
     pub visited: usize,
@@ -95,6 +96,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             watch_limit: 0,
             unit: None,
             refreshing: false,
+            verify_dirty_alias: false,
             has_alias: false,
             stop: None,
             visited: 0,
@@ -361,7 +363,7 @@ impl<'a, 'sink> Walker<'a, 'sink> {
                 if self.check_links {
                     self.account(&entry, meta, &mut links, &mut total)?;
                 } else {
-                    self.check_watch_alias(meta);
+                    self.check_watch_alias(&entry, meta);
                 }
             }
             total.bytes = total

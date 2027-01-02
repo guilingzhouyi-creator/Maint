@@ -32,6 +32,12 @@ pub fn refresh_units(
     walker.configure(&root, cfg, false);
     // The caller owns the live watch until we finish validation.
     walker.refreshing = true;
+    walker.verify_dirty_alias = !cfg.check_links
+        && !maint_core::platform_ports()
+            .fs_volume
+            .supports_cheap_file_links()
+        && cfg.watch_alias_policy
+            == maint_core::config::policy::project_cache::WatchAliasPolicy::VerifyDirtyUnit;
     // Snapshot rows are in rank order, while watch IDs are in discovery order.
     // Mark positions once, validating all IDs before touching any affected unit.
     if !walker.charge(previous.items.len()) {
