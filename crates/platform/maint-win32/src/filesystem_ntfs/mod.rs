@@ -647,10 +647,12 @@ impl CasLinkSample {
 mod nt_walk;
 mod ops;
 mod quarantine_transfer;
+mod staging_sweep;
 mod wof_sparse;
 
 pub use nt_walk::*;
 pub use ops::*;
 pub use quarantine_transfer::*;
+pub use staging_sweep::sweep_staging_win32;
 use wof_sparse::get_physical_file_size_wide;
 pub use wof_sparse::*;

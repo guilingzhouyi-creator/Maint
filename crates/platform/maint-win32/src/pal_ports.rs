@@ -364,6 +364,10 @@ impl maint_core::FsVolumePort for Win32FsVolumePort {
         Some(Box::new(Self))
     }
 
+    fn sweep_staging(&self, dir: &Path, policy: &maint_core::sync::StageSweep) -> Option<usize> {
+        Some(crate::filesystem_ntfs::sweep_staging_win32(dir, policy))
+    }
+
     fn is_supported(&self) -> bool {
         true
     }
