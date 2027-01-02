@@ -1,13 +1,12 @@
 //! Asymmetric multi-domain extent pool, CoW extent records, crash recovery, superblock, and indexes.
 
 pub mod asymmetric_pool;
-#[cfg(feature = "alloc-bridge")]
 pub mod core_index;
 pub mod extent_pool;
-pub mod extent_record;
-pub mod recovery;
-pub mod superblock;
-pub mod types;
+pub use asymmetric_pool::types;
+pub use core_index::extent_record;
+pub use core_index::recovery;
+pub use extent_pool::superblock;
 
 pub use asymmetric_pool::NativeStoragePool;
 #[cfg(feature = "alloc-bridge")]

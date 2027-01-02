@@ -11,10 +11,10 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod global_shim;
-pub mod governed_treasury;
-pub mod page_meta;
+pub use global_shim::governed_treasury;
+pub use global_shim::page_meta;
 pub mod sharded_core;
-pub mod size_class;
+pub use global_shim::size_class;
 
 pub use global_shim::OsDomainAllocator;
 pub use governed_treasury::GovernedZoneTreasury;

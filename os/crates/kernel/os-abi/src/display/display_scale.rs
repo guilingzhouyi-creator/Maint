@@ -555,3 +555,246 @@ const fn clamp_permille(raw: u16, min: u16, default_val: u16) -> u16 {
         raw
     }
 }
+
+// ── Consolidated Submodule: `ui_contract` ─────────────────────────────────────
+/// Layer 0 versioned Ring 2 UI node identity, component state flags, data-freshness
+/// degradation states, and immutable action intents (`#![no_std]`, `#![forbid(unsafe_code)]`).
+///
+/// Strictly dependency-free POD contracts shared between `os-gfx-raster`, `os-user-rt`,
+/// `os-console`, and `os-desktop-bin` per `RING2_UI_CONTRACTS.md` & `GUI_DESIGN_SYSTEM.md`.
+pub mod ui_contract {
+    /// Stable instance-local UI node identifier (never reused as a transient list index).
+    #[repr(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct UiNodeId(pub u32);
+
+    impl UiNodeId {
+        pub const NONE: Self = Self(0);
+
+        #[inline]
+        #[must_use]
+        pub const fn is_valid(self) -> bool {
+            self.0 != 0
+        }
+    }
+
+    /// Monotonic layout revision shared across measurement, drawing, hit-testing, and semantics.
+    #[repr(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct UiLayoutEpoch(pub u32);
+
+    impl UiLayoutEpoch {
+        pub const ZERO: Self = Self(0);
+
+        #[inline]
+        #[must_use]
+        pub const fn next(self) -> Self {
+            let n = self.0.wrapping_add(1);
+            if n == 0 { Self(1) } else { Self(n) }
+        }
+    }
+
+    /// Bitmask encoding interactive visual/accessibility states (`GUI_DESIGN_SYSTEM.md §5`).
+    #[repr(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct UiComponentState(pub u16);
+
+    impl UiComponentState {
+        pub const NORMAL: Self = Self(0);
+        pub const FOCUSED: Self = Self(1 << 0);
+        pub const HOVERED: Self = Self(1 << 1);
+        pub const PRESSED: Self = Self(1 << 2);
+        pub const SELECTED: Self = Self(1 << 3);
+        pub const DISABLED: Self = Self(1 << 4);
+        pub const BUSY: Self = Self(1 << 5);
+        pub const ERROR: Self = Self(1 << 6);
+        pub const READ_ONLY: Self = Self(1 << 7);
+        pub const MIXED: Self = Self(1 << 8);
+        pub const HIGH_CONTRAST: Self = Self(1 << 9);
+
+        #[inline]
+        #[must_use]
+        pub const fn contains(self, flag: Self) -> bool {
+            (self.0 & flag.0) == flag.0
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn with(self, flag: Self) -> Self {
+            Self(self.0 | flag.0)
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn is_interactive(self) -> bool {
+            !self.contains(Self::DISABLED) && !self.contains(Self::BUSY)
+        }
+    }
+
+    /// Explicit Ring 2 projection freshness / degradation state (`RING2_UI_CONTRACTS.md §2/§3`).
+    /// Distinguishes unchanged ticks from seqlock contention, stale caches, and revoked scopes.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum UiFreshnessState {
+        #[default]
+        Unchanged = 0,
+        Live = 1,
+        Stale = 2,
+        Contended = 3,
+        Revoked = 4,
+        Unavailable = 5,
+    }
+
+    impl UiFreshnessState {
+        #[inline]
+        #[must_use]
+        pub const fn is_computable(self) -> bool {
+            matches!(self, Self::Unchanged | Self::Live)
+        }
+    }
+
+    /// Input channel that originated a [`UiActionIntent`].
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum UiActionSource {
+        #[default]
+        None = 0,
+        Keyboard = 1,
+        Pointer = 2,
+        SystemMailbox = 3,
+        Assistive = 4,
+    }
+
+    /// Immutable UI action intent produced by stateless widgets and dispatched solely by the
+    /// owning instance runtime (`RING2_UI_CONTRACTS.md §1`: widgets NEVER perform syscalls/IPC).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct UiActionIntent {
+        pub node_id: UiNodeId,
+        pub layout_epoch: UiLayoutEpoch,
+        pub action_code: u16,
+        pub source: UiActionSource,
+        pub reserved0: u8,
+        pub trigger_seq: u32,
+    }
+
+    impl UiActionIntent {
+        pub const ZERO: Self = Self {
+            node_id: UiNodeId::NONE,
+            layout_epoch: UiLayoutEpoch::ZERO,
+            action_code: 0,
+            source: UiActionSource::None,
+            reserved0: 0,
+            trigger_seq: 0,
+        };
+
+        #[inline]
+        #[must_use]
+        pub const fn new(
+            node_id: UiNodeId,
+            layout_epoch: UiLayoutEpoch,
+            action_code: u16,
+            source: UiActionSource,
+            trigger_seq: u32,
+        ) -> Self {
+            Self {
+                node_id,
+                layout_epoch,
+                action_code,
+                source,
+                reserved0: 0,
+                trigger_seq,
+            }
+        }
+
+        #[inline]
+        #[must_use]
+        pub const fn is_empty(self) -> bool {
+            !self.node_id.is_valid() || self.action_code == 0
+        }
+
+        /// Reject stale intents produced against a superseded layout generation.
+        #[inline]
+        #[must_use]
+        pub const fn matches_layout(self, current_epoch: UiLayoutEpoch) -> bool {
+            !self.is_empty() && self.layout_epoch.0 == current_epoch.0 && current_epoch.0 != 0
+        }
+    }
+
+    const _: () = {
+        assert!(core::mem::size_of::<UiActionIntent>() == 16);
+        assert!(core::mem::align_of::<UiActionIntent>() == 4);
+    };
+}
+
+// ── Consolidated Submodule: `anim_curve` ─────────────────────────────────────
+/// Shared zero-FPU `Q16.16` fixed-point animation easing curves (`#![no_std]`, `#![forbid(unsafe_code)]`).
+///
+/// Single source of truth reused by Ring 1 `os-svc-compositor::AnimationScheduler` and Ring 2
+/// `os-console::StatusBarAssemblyAnim` (zero duplicate LUTs, zero heap, zero floating point).
+pub mod anim_curve {
+    use crate::display::render_partition::{ANIM_Q16_ONE, AnimEasingCurve};
+
+    /// 17-point exact `ease-out-cubic` LUT (`1 - (1 - t)^3`, `t = k/16`) in `Q16.16`.
+    const CUBIC_OUT_LUT_Q16: [i32; 17] = [
+        0, 11_536, 21_632, 30_384, 37_888, 44_240, 49_536, 53_872, 57_344, 60_048, 62_080, 63_536,
+        64_512, 65_104, 65_408, 65_520, 65_536,
+    ];
+
+    /// 17-point exact `ease-in-out-cubic` LUT in `Q16.16`.
+    const CUBIC_IN_OUT_LUT_Q16: [i32; 17] = [
+        0, 64, 512, 1_728, 4_096, 8_000, 13_824, 21_952, 32_768, 43_584, 51_712, 57_536, 61_440,
+        63_808, 65_024, 65_472, 65_536,
+    ];
+
+    /// 17-point critically-damped Win11-style spring response table (gentle ~3% settle, `Q16.16`).
+    const SPRING_DAMPED_LUT_Q16: [i32; 17] = [
+        0, 9_800, 21_500, 33_400, 44_200, 53_100, 59_800, 64_200, 66_600, 67_400, 67_100, 66_400,
+        65_900, 65_650, 65_560, 65_540, 65_536,
+    ];
+
+    /// Evaluate `curve` at normalized progress `t_q16` (`0..=ANIM_Q16_ONE`) with zero FPU.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[must_use]
+    pub const fn eval_curve_q16(curve: AnimEasingCurve, t_q16: i32) -> i32 {
+        let clamped = if t_q16 <= 0 {
+            return 0;
+        } else if t_q16 >= ANIM_Q16_ONE {
+            return ANIM_Q16_ONE;
+        } else {
+            t_q16
+        };
+        let lut = match curve {
+            AnimEasingCurve::Linear => return clamped,
+            AnimEasingCurve::EaseOutCubic => &CUBIC_OUT_LUT_Q16,
+            AnimEasingCurve::EaseInOutCubic => &CUBIC_IN_OUT_LUT_Q16,
+            AnimEasingCurve::SpringDamped => &SPRING_DAMPED_LUT_Q16,
+        };
+        let seg = ((clamped as u32) >> 12) as usize;
+        let frac = (clamped & 0x0FFF) as i64;
+        let a = lut[seg] as i64;
+        let b = lut[seg + 1] as i64;
+        (a + (((b - a) * frac) >> 12)) as i32
+    }
+
+    /// Evaluate a staggered sub-phase progress in `Q16.16` for modular assembly animations.
+    /// `delay_q16` is the start offset (`0..ANIM_Q16_ONE`), `span_q16` is the active duration (`> 0`).
+    #[inline]
+    #[must_use]
+    pub const fn eval_staggered_phase_q16(
+        curve: AnimEasingCurve,
+        global_t_q16: i32,
+        delay_q16: i32,
+        span_q16: i32,
+    ) -> i32 {
+        if global_t_q16 <= delay_q16 || span_q16 <= 0 {
+            return 0;
+        }
+        let rel = global_t_q16.saturating_sub(delay_q16);
+        if rel >= span_q16 {
+            return ANIM_Q16_ONE;
+        }
+        let local_t = (((rel as i64) << 16) / (span_q16 as i64)) as i32;
+        eval_curve_q16(curve, local_t)
+    }
+}

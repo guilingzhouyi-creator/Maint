@@ -109,10 +109,22 @@ impl SurfaceLease {
 }
 
 #[inline(always)]
-fn push_clipped_strip(dst: &mut [DirtyRect; 16], next_n: &mut usize, rect: DirtyRect) {
+fn push_clipped_strip_xywh(
+    dst: &mut [DirtyRect; 16],
+    next_n: &mut usize,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+) {
     let idx = *next_n;
-    if !rect.is_empty() && idx < 16 {
-        dst[idx] = rect;
+    if width != 0 && height != 0 && idx < 16 {
+        dst[idx] = DirtyRect {
+            x,
+            y,
+            width,
+            height,
+        };
         *next_n = idx + 1;
     }
 }
@@ -147,9 +159,7 @@ pub fn clip_rect_against_lease(
     bufs[0][0] = base;
     let (mut cur_n, mut cur_buf, mut oi) = (1usize, 0usize, 0usize);
     while oi < occ_n {
-        let Some(&occ) = lease.occluders.get(oi) else {
-            break;
-        };
+        let occ = lease.occluders[oi];
         oi += 1;
         if occ.is_empty() {
             continue;
@@ -161,13 +171,12 @@ pub fn clip_rect_against_lease(
             (&second[0], &mut first[0])
         };
         let (mut next_n, mut ci) = (0usize, 0usize);
-        let limit = cur_n.min(16);
-        while ci < limit {
+        while ci < cur_n {
             let r = src[ci & 15];
             ci += 1;
             let inter = r.intersect(occ);
             if inter.is_empty() {
-                push_clipped_strip(dst, &mut next_n, r);
+                push_clipped_strip_xywh(dst, &mut next_n, r.x, r.y, r.width, r.height);
             } else {
                 let (sx0, sy0, sx1, sy1) = (r.x, r.y, r.right() as u16, r.bottom() as u16);
                 let (cx0, cy0, cx1, cy1) = (
@@ -177,40 +186,13 @@ pub fn clip_rect_against_lease(
                     inter.bottom() as u16,
                 );
                 let (sw, ch) = (sx1 - sx0, cy1 - cy0);
-                let pieces = [
-                    DirtyRect {
-                        x: sx0,
-                        y: sy0,
-                        width: sw,
-                        height: cy0 - sy0,
-                    },
-                    DirtyRect {
-                        x: sx0,
-                        y: cy1,
-                        width: sw,
-                        height: sy1 - cy1,
-                    },
-                    DirtyRect {
-                        x: sx0,
-                        y: cy0,
-                        width: cx0 - sx0,
-                        height: ch,
-                    },
-                    DirtyRect {
-                        x: cx1,
-                        y: cy0,
-                        width: sx1 - cx1,
-                        height: ch,
-                    },
-                ];
-                let mut pi = 0usize;
-                while pi < 4 {
-                    push_clipped_strip(dst, &mut next_n, pieces[pi]);
-                    pi += 1;
-                }
+                push_clipped_strip_xywh(dst, &mut next_n, sx0, sy0, sw, cy0 - sy0);
+                push_clipped_strip_xywh(dst, &mut next_n, sx0, cy1, sw, sy1 - cy1);
+                push_clipped_strip_xywh(dst, &mut next_n, sx0, cy0, cx0 - sx0, ch);
+                push_clipped_strip_xywh(dst, &mut next_n, cx1, cy0, sx1 - cx1, ch);
             }
         }
-        cur_n = next_n.min(16);
+        cur_n = next_n;
         if cur_n == 0 {
             return 0;
         }
@@ -542,5 +524,306 @@ impl SurfaceLeaseSyncSlot {
             ((hi >> 9) & 1) != 0,
             (hi >> 16) as u16,
         )
+    }
+}
+
+// ── Consolidated Submodule: `render_partition` ─────────────────────────────────────
+/// Authoritative 4-ring × 5-zone memory/render partition contract and lock-free Domain C2
+/// declarative animation intent/progress slot (`ClientAnimStateSlot`, exact 64 B, `#![no_std]`,
+/// `#![forbid(unsafe_code)]`, zero heap, `+0 B` extra SHM RAM).
+pub mod render_partition {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::constants::KERN_CONSOLE_SHM_ANIM_STATE_OFF;
+
+    /// Canonical 5-zone structural division enforced across every logical ring (Ring 0 / Tier 1 / Ring 1 / Ring 2).
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RingRegionClass {
+        /// Hardware register/DMA or driver orchestration zone.
+        DriverDomain = 0,
+        /// Compositor scene graph, animation scheduler, or declarative client raster zone (forbidden in Ring 0).
+        RenderPipeline = 1,
+        /// Glyph atlas, partition dirty cache, config blob, or scrollback cache zone.
+        CacheAtlas = 2,
+        /// Fixed-size band pixel buffer, DMA ring, or typed IPC byte stream zone.
+        ByteBandBuffer = 3,
+        /// Heartbeat, fast status Seqlock, watchdog, and multi-ring diagnostic telemetry zone.
+        MonitorResponse = 4,
+    }
+
+    /// Declarative UI animation intent submitted by Ring 2 clients to Ring 1 `AnimationScheduler`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum AnimIntentKind {
+        None = 0,
+        TaskbarPillEnter = 1,
+        TaskbarPillExit = 2,
+        QuickMenuReveal = 3,
+        QuickMenuHide = 4,
+        WindowOpen = 5,
+        WindowClose = 6,
+        TrustedVeilFade = 7,
+    }
+
+    impl AnimIntentKind {
+        #[must_use]
+        pub const fn from_u8(raw: u8) -> Self {
+            match raw {
+                1 => Self::TaskbarPillEnter,
+                2 => Self::TaskbarPillExit,
+                3 => Self::QuickMenuReveal,
+                4 => Self::QuickMenuHide,
+                5 => Self::WindowOpen,
+                6 => Self::WindowClose,
+                7 => Self::TrustedVeilFade,
+                _ => Self::None,
+            }
+        }
+    }
+
+    /// Fixed-point (`Q16.16`, zero-FPU) animation easing curve selector.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum AnimEasingCurve {
+        Linear = 0,
+        EaseOutCubic = 1,
+        EaseInOutCubic = 2,
+        SpringDamped = 3,
+    }
+
+    impl AnimEasingCurve {
+        #[must_use]
+        pub const fn from_u8(raw: u8) -> Self {
+            match raw {
+                1 => Self::EaseOutCubic,
+                2 => Self::EaseInOutCubic,
+                3 => Self::SpringDamped,
+                _ => Self::Linear,
+            }
+        }
+    }
+
+    /// `Q16.16` unity constant (`1.0` in 16.16 signed fixed-point).
+    pub const ANIM_Q16_ONE: i32 = 65_536;
+
+    /// Lock-free 64-byte Domain C2 declarative animation intent & progress slot (`13376..13440`).
+    ///
+    /// - Ring 2 submits intents via [`Self::submit_intent`] without syscalls or busy timers.
+    /// - Ring 1 `AnimationScheduler` consumes intents, evaluates active tracks in lockstep with
+    ///   `FramePacer` (60 Hz), and publishes `Q16.16` progress values via [`Self::publish_progress`].
+    #[repr(C, align(64))]
+    pub struct ClientAnimStateSlot {
+        /// Monotonic sequence incremented by Ring 2 whenever a new intent is staged.
+        intent_seq: AtomicU32,
+        /// Packed `intent_kind: u8 | (curve: u8 << 8) | (duration_ms: u16 << 16)`.
+        intent_packed: AtomicU32,
+        /// Monotonic sequence acknowledged by Ring 1 `AnimationScheduler`.
+        acked_intent_seq: AtomicU32,
+        /// Monotonic frame epoch bumped by Ring 1 whenever any track advances.
+        anim_epoch: AtomicU32,
+        /// Bitmask of currently animating `AnimIntentKind` slots (`0` = completely idle, 0 wakeups).
+        active_tracks_mask: AtomicU32,
+        /// Current taskbar `[Terminal]` pill progress (`0..=65536`).
+        pill_progress_q16: AtomicU32,
+        /// Current `Win+X` quick-menu reveal progress (`0..=65536`).
+        menu_progress_q16: AtomicU32,
+        /// Current client window open/close scale progress (`0..=65536`).
+        window_progress_q16: AtomicU32,
+        /// Current Layer 2 trusted dim veil progress (`0..=65536`).
+        veil_progress_q16: AtomicU32,
+        reserved: [AtomicU32; 7],
+    }
+
+    const _: () = {
+        assert!(core::mem::size_of::<ClientAnimStateSlot>() == 64);
+        assert!(core::mem::align_of::<ClientAnimStateSlot>() == 64);
+        assert!(KERN_CONSOLE_SHM_ANIM_STATE_OFF + 64 <= 16_384);
+    };
+
+    /// Snapshot of Ring 1-evaluated `Q16.16` animation progress values for a Ring 2 client.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct ClientAnimProgress {
+        pub anim_epoch: u32,
+        pub active_tracks_mask: u32,
+        pub pill_q16: u32,
+        pub menu_q16: u32,
+        pub window_q16: u32,
+        pub veil_q16: u32,
+    }
+
+    impl Default for ClientAnimStateSlot {
+        fn default() -> Self {
+            Self::new_zeroed()
+        }
+    }
+
+    impl ClientAnimStateSlot {
+        #[must_use]
+        pub const fn new_zeroed() -> Self {
+            Self {
+                intent_seq: AtomicU32::new(0),
+                intent_packed: AtomicU32::new(0),
+                acked_intent_seq: AtomicU32::new(0),
+                anim_epoch: AtomicU32::new(0),
+                active_tracks_mask: AtomicU32::new(0),
+                pill_progress_q16: AtomicU32::new(0),
+                menu_progress_q16: AtomicU32::new(0),
+                window_progress_q16: AtomicU32::new(0),
+                veil_progress_q16: AtomicU32::new(0),
+                reserved: [const { AtomicU32::new(0) }; 7],
+            }
+        }
+
+        /// Ring 2 submits a declarative animation intent (0 syscalls, 0 busy-wait).
+        pub fn submit_intent(
+            &self,
+            kind: AnimIntentKind,
+            curve: AnimEasingCurve,
+            duration_ms: u16,
+        ) {
+            let packed = u32::from(kind as u8)
+                | (u32::from(curve as u8) << 8)
+                | (u32::from(duration_ms) << 16);
+            self.intent_packed.store(packed, Ordering::Relaxed);
+            self.intent_seq.fetch_add(1, Ordering::Release);
+        }
+
+        /// Ring 1 polls a newly submitted Ring 2 animation intent if `intent_seq != acked_intent_seq`.
+        #[must_use]
+        pub fn poll_intent(&self) -> Option<(AnimIntentKind, AnimEasingCurve, u16)> {
+            let seq = self.intent_seq.load(Ordering::Acquire);
+            let ack = self.acked_intent_seq.load(Ordering::Relaxed);
+            if seq == ack {
+                return None;
+            }
+            let packed = self.intent_packed.load(Ordering::Acquire);
+            self.acked_intent_seq.store(seq, Ordering::Release);
+            let kind = AnimIntentKind::from_u8((packed & 0xFF) as u8);
+            let curve = AnimEasingCurve::from_u8(((packed >> 8) & 0xFF) as u8);
+            let dur = ((packed >> 16) & 0xFFFF) as u16;
+            (kind != AnimIntentKind::None).then_some((kind, curve, dur))
+        }
+
+        /// Ring 1 publishes coalesced `Q16.16` frame progress back to the client.
+        pub fn publish_progress(
+            &self,
+            active_mask: u32,
+            pill_q16: u32,
+            menu_q16: u32,
+            window_q16: u32,
+            veil_q16: u32,
+        ) {
+            self.active_tracks_mask
+                .store(active_mask, Ordering::Relaxed);
+            self.pill_progress_q16.store(pill_q16, Ordering::Relaxed);
+            self.menu_progress_q16.store(menu_q16, Ordering::Relaxed);
+            self.window_progress_q16
+                .store(window_q16, Ordering::Relaxed);
+            self.veil_progress_q16.store(veil_q16, Ordering::Relaxed);
+            self.anim_epoch.fetch_add(1, Ordering::Release);
+        }
+
+        /// Ring 2 reads the latest `Q16.16` animation progress snapshot (0 syscalls).
+        #[must_use]
+        pub fn read_progress(&self) -> ClientAnimProgress {
+            let anim_epoch = self.anim_epoch.load(Ordering::Acquire);
+            ClientAnimProgress {
+                anim_epoch,
+                active_tracks_mask: self.active_tracks_mask.load(Ordering::Relaxed),
+                pill_q16: self.pill_progress_q16.load(Ordering::Relaxed),
+                menu_q16: self.menu_progress_q16.load(Ordering::Relaxed),
+                window_q16: self.window_progress_q16.load(Ordering::Relaxed),
+                veil_q16: self.veil_progress_q16.load(Ordering::Relaxed),
+            }
+        }
+    }
+}
+
+// ── Consolidated Submodule: `focus_lease` ─────────────────────────────────────
+/// Zero-alloc fixed-capacity focus-free background edit lease table (`FocusLeaseTable`).
+pub mod focus_lease {
+    use crate::bitset_pool::valid_mask_u64;
+    use crate::error::KernelErrorCode;
+
+    /// Zero-alloc fixed-capacity focus-free background edit lease table (`FocusLeaseTable`, `1 <= N <= 64`).
+    #[derive(Debug, Clone)]
+    pub struct FocusLeaseTable<const N: usize = 16> {
+        human_focused_window: Option<u32>,
+        occupied_mask: u64,
+        object_ids: [u64; N],
+        agent_ids: [u32; N],
+    }
+
+    impl<const N: usize> Default for FocusLeaseTable<N> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<const N: usize> FocusLeaseTable<N> {
+        #[must_use]
+        pub const fn new() -> Self {
+            assert!(N > 0 && N <= 64);
+            Self {
+                human_focused_window: None,
+                occupied_mask: 0,
+                object_ids: [0u64; N],
+                agent_ids: [0u32; N],
+            }
+        }
+
+        pub fn set_human_focus(&mut self, window_id: u32) {
+            self.human_focused_window = Some(window_id);
+        }
+
+        #[must_use]
+        pub const fn human_focused_window(&self) -> Option<u32> {
+            self.human_focused_window
+        }
+
+        pub fn acquire_background_agent_edit(
+            &mut self,
+            agent_id: u32,
+            object_id: u64,
+        ) -> Result<(), KernelErrorCode> {
+            if agent_id == 0 || object_id == 0 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let mut m = self.occupied_mask;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.object_ids[i] == object_id {
+                    if self.agent_ids[i] != agent_id {
+                        return Err(KernelErrorCode::ProviderConflict);
+                    }
+                    return Ok(());
+                }
+            }
+            let free = (!self.occupied_mask) & valid_mask_u64(N);
+            if free == 0 {
+                return Err(KernelErrorCode::BackpressureFull);
+            }
+            let slot = free.trailing_zeros() as usize;
+            self.occupied_mask |= 1u64 << slot;
+            self.object_ids[slot] = object_id;
+            self.agent_ids[slot] = agent_id;
+            Ok(())
+        }
+
+        pub fn release_background_agent_edit(&mut self, agent_id: u32, object_id: u64) {
+            let mut m = self.occupied_mask;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.object_ids[i] == object_id && self.agent_ids[i] == agent_id {
+                    self.occupied_mask &= !(1u64 << i);
+                    self.object_ids[i] = 0;
+                    self.agent_ids[i] = 0;
+                    return;
+                }
+            }
+        }
     }
 }

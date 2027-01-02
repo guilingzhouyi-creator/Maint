@@ -1,10 +1,9 @@
 //! Media-agnostic block backend, GPT/MBR read-only partition prober, and unified storage engine.
 
 pub mod block_backend;
-#[cfg(feature = "alloc-bridge")]
 pub mod engine;
-pub mod engine_static;
-pub mod gpt_probe;
+pub use block_backend::gpt_probe;
+pub use engine::engine_static;
 
 pub use block_backend::{
     BLOCK_POOL_DATA_START_LBA, BLOCK_POOL_LOG_START_LBA, BLOCK_POOL_MAX_OBJECT_BYTES,

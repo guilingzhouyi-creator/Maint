@@ -18,20 +18,18 @@
 #[cfg(feature = "alloc-bridge")]
 extern crate alloc;
 
-pub mod approval_channel;
-pub mod async_approval;
-pub mod audit_merkle;
+pub use audit_seal::audit_merkle;
+pub use policy_bridge::async_approval;
+pub use radix_bridge::approval_channel;
 pub mod audit_seal;
-pub mod client_watchdog;
-pub mod dev_policy;
-pub mod loop_engine;
+pub use audit_seal::dev_policy;
+pub use policy_bridge::client_watchdog;
+pub use policy_bridge::loop_engine;
 #[cfg(feature = "alloc-bridge")]
-pub mod meta_bridge;
-#[cfg(feature = "alloc-bridge")]
+pub use radix_bridge::meta_bridge;
 pub mod policy_bridge;
-#[cfg(feature = "alloc-bridge")]
 pub mod radix_bridge;
-pub mod render_watchdog;
+pub use radix_bridge::render_watchdog;
 
 pub use approval_channel::{
     ConsumedApprovalPermit, Ring1ApprovalChannel, StageApprovalSpec, StagedApprovalIntent,

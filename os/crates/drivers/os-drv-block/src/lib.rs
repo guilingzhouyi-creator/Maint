@@ -10,15 +10,15 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-pub mod block_domain;
-pub mod class_mgr;
-pub mod host_loop;
-pub mod io_request;
+pub use nvme::host_loop;
+pub use nvme_async::class_mgr;
+pub use nvme_async::io_request;
+pub use virtio_blk::block_domain;
 pub mod nvme;
 mod nvme_async;
-pub mod nvme_spec;
+pub use virtio_blk::nvme_spec;
 pub mod virtio_blk;
-pub mod virtio_spec;
+pub use nvme::virtio_spec;
 
 pub use block_domain::{DriverBlockIoReq, IsolatedBlockDomain};
 pub use class_mgr::{BlockClassManager, default_block_match_rules};

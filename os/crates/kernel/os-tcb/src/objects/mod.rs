@@ -1,21 +1,20 @@
 //! Kernel object models: VSpace/ArchPort, IOMMU, IRQ, MCS budget/scheduling contexts,
 //! caller grant regions, affine hardware tokens, and SHM rings.
 
-pub mod accel_port;
-pub mod affine_tokens;
-pub mod atomic_guard;
+pub use driver_port::affine_tokens;
+pub use driver_port::atomic_guard;
+pub use passthrough::accel_port;
 pub mod budget;
-pub mod caller_grant;
-pub mod device_inventory;
-pub mod display_input;
+pub use budget::display_input;
+pub use vspace::caller_grant;
+pub use vspace::device_inventory;
 pub mod driver_port;
-mod driver_quarantine;
-pub mod firmware_inventory;
-pub mod fixed_buf;
+pub use iommu::firmware_inventory;
+pub use iommu::fixed_buf;
 pub mod iommu;
-pub mod irq;
+pub use passthrough::irq;
 pub mod passthrough;
-pub mod shm;
+pub use budget::shm;
 pub mod vspace;
 
 pub use accel_port::{AccelAuthorityTable, AccelQuarantineReport};
@@ -35,7 +34,7 @@ pub use display_input::{DisplaySurfaceTable, InputFocusRouter};
 pub use driver_port::{DriverAuthorityTable, DriverQuarantineReport, IrqForwardOutcome};
 pub use firmware_inventory::FirmwareInventoryTable;
 pub use fixed_buf::FixedBufTable;
-pub use iommu::IommuDomain;
+pub use iommu::{DmaQuarantineReason, DmaRevoke5StepFsm, DmaRevokeStep, IommuDomain};
 pub use irq::IrqCapability;
 pub use passthrough::DriverPassthroughTable;
 pub use shm::ShmRingBinding;

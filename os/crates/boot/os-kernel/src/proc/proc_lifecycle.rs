@@ -1,4 +1,13 @@
 //! Ultra-compact Ring 0 dynamic CPL3 process instantiation & Zero-on-Free reclamation (`#![cfg(target_os = "none")]`).
+//!
+//! Responsibilities & invariants:
+//! - Validates the external `GEX2` boot image catalog (header CRC32C, non-overlapping entries,
+//!   and explicit target-realm matching).
+//! - Allocates Ring 1's exclusive 256 KiB `TrustedOverlaySurface` (`SYSD` only; R2 UNMAPPED)
+//!   and the unified 96 KiB `GFA1` shared font atlas (`FONTD` RW+NX; `SYSD`/`COMPD`/GUI RO+NX).
+//! - Spawns isolated per-process PML4 address spaces with zero-initialized private portals,
+//!   chained `ProcessPageLedger` tracking, and targeted PCID / multi-CPU TLB shootdown on reap.
+//! - Quarantines physical frames permanently if remote TLB shootdown ever times out.
 
 #![cfg(target_os = "none")]
 
@@ -91,6 +100,7 @@ pub(crate) struct ProcLifecycleState {
     pub(crate) ext_catalog_count: u16,
     pub(crate) spawn_alloc_slot: usize,
     pub(crate) ext_catalog_va: u64,
+    pub(crate) font_ro_atlas_phys: u64,
     pub(crate) ledgers: [ProcessPageLedger<INLINE_LEDGER_CAP>; MAX_CPL3_SLOTS],
 }
 
@@ -185,9 +195,10 @@ pub fn is_desktop_boot_session() -> bool {
     crate::proc::context_switch::proc_lifecycle_mut().desktop_boot_session
 }
 
-/// Allocate and map Ring 1's exclusive 256 KiB `TrustedOverlaySurface` strictly into `sysd_pml4`.
+/// Allocate and map Ring 1's exclusive 256 KiB `TrustedOverlaySurface` strictly into `sysd_pml4`,
+/// plus the unified 96 KiB `GFA1` shared font atlas (`RO+NX` into `sysd_pml4` & boot `console_pml4`).
 #[cold]
-pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
+pub fn init_ring1_trusted_overlay(sysd_pml4: u64, console_pml4: u64) {
     let hhdm = mem_domain::hhdm_offset();
     let pages = os_abi::constants::KERN_RING1_TRUSTED_OVERLAY_PAGES;
     let base_phys =
@@ -195,6 +206,7 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
     if base_phys == 0 {
         return;
     }
+    let ro = u32::from(os_abi::constants::KERN_PAGE_PERM_READ);
     let rw =
         u32::from(os_abi::constants::KERN_PAGE_PERM_READ | os_abi::constants::KERN_PAGE_PERM_WRITE);
     if crate::drivers::vtd_blk::map_run_kernel(
@@ -204,6 +216,38 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
         (pages as u32) | (rw << 16),
     ) {
         console_bridge::register_trusted_overlay(hhdm.wrapping_add(base_phys));
+    }
+    let font_pages = os_abi::constants::KERN_ASSET_FONT_RO_PAGES;
+    let font_phys =
+        mem_domain::alloc_contiguous_zeroed_frames_phys(os_abi::constants::DOMAIN_GOV, font_pages);
+    if font_phys != 0 {
+        let ro_spec = (font_pages as u32) | (ro << 16);
+        let mapped_sysd = crate::drivers::vtd_blk::map_run_kernel(
+            sysd_pml4,
+            os_abi::constants::KERN_ASSET_FONT_RO_VA,
+            font_phys,
+            ro_spec,
+        );
+        let mapped_con = console_pml4 == 0
+            || crate::drivers::vtd_blk::map_run_kernel(
+                console_pml4,
+                os_abi::constants::KERN_ASSET_FONT_RO_VA,
+                font_phys,
+                ro_spec,
+            );
+        if mapped_sysd && mapped_con {
+            crate::proc::context_switch::proc_lifecycle_mut().font_ro_atlas_phys = font_phys;
+            let pva = console_bridge::portal_hhdm_va();
+            if pva != 0 {
+                // SAFETY: `pva` is Ring 0's RW HHDM alias of Domain A Page 0 before CPL3 execution.
+                unsafe {
+                    let hdr = &mut *(pva as *mut os_abi::compositor_abi::ConsoleShmPortalHeader);
+                    hdr.boot_mode_flags |=
+                        os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_FONT_ATLAS_RO;
+                    *hdr = hdr.seal();
+                }
+            }
+        }
     }
     // Pre-wire all 16 per-slot Ring 1 client-portal alias leaf PT pages once at cold boot so
     // runtime Spawn -> Reap cycles incur 0 lazy sysd_pml4 PT allocations (exact 0-page drift).
@@ -226,15 +270,11 @@ pub fn init_ring1_trusted_overlay(sysd_pml4: u64) {
 /// Immediately invalidate `SLOT_SYSD`'s TLB after mutating `sysd_pml4` while executing in `SYSD`.
 #[cold]
 #[inline(never)]
-pub(crate) fn flush_sysd_tlb_now(sysd_pml4: u64, pcid_enabled: bool) {
+pub(crate) fn flush_sysd_tlb_now(sysd_pml4: u64, sysd_asid: u16, pcid_enabled: bool) {
     if sysd_pml4 == 0 {
         return;
     }
-    let pcid = if pcid_enabled {
-        (SLOT_SYSD as u16) + 1
-    } else {
-        0
-    };
+    let pcid = if pcid_enabled { sysd_asid } else { 0 };
     // SAFETY: `sysd_pml4` is the active validated Ring 1 PML4 root; reloading CR3 with `no_flush=false`
     // flushes stale entries for the current `SLOT_SYSD` before `SYSRET`.
     unsafe {
@@ -255,8 +295,10 @@ fn reclaim_slot_alias_and_ledger(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
     lc: &mut ProcLifecycleState,
     slot_idx: usize,
+    reaped_asid: u16,
 ) -> usize {
     let sysd_pml4 = st.hot[SLOT_SYSD].root_table_phys;
+    let sysd_asid = st.hot[SLOT_SYSD].asid;
     let hhdm = mem_domain::hhdm_offset();
     let ledger = &mut lc.ledgers[slot_idx & (MAX_CPL3_SLOTS - 1)];
     crate::drivers::vtd_blk::unmap_pages_kernel(
@@ -265,16 +307,16 @@ fn reclaim_slot_alias_and_ledger(
         usize::from(ledger.ring1_portal_pages),
     );
     st.flush_slot_mask |= 1u64 << (SLOT_SYSD as u32);
-    flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
+    flush_sysd_tlb_now(sysd_pml4, sysd_asid, st.pcid_enabled);
     let target_cpus =
         st.vspace_cpu_masks[slot_idx & (MAX_CPL3_SLOTS - 1)] | st.vspace_cpu_masks[SLOT_SYSD];
     st.vspace_cpu_masks[slot_idx & (MAX_CPL3_SLOTS - 1)] = 0;
     // If `SLOT_SYSD` ever executed remotely, invalidate all PCIDs (`pcid = 0`) so its unmapped
-    // `ring1_portal_va` alias is also evicted; otherwise target strictly `slot_idx`'s PCID.
+    // `ring1_portal_va` alias is also evicted; otherwise target strictly the reaped slot's `asid`.
     let slot_pcid = if (st.vspace_cpu_masks[SLOT_SYSD] & !1u64) != 0 || !st.pcid_enabled {
         0
     } else {
-        (slot_idx as u16) + 1
+        reaped_asid
     };
     let acc = HhdmLedgerAccess(hhdm);
     let free_fn: fn(u16, FrameId) -> bool =
@@ -409,8 +451,33 @@ fn spawn_from_image(
     } else {
         true
     };
+    let font_bound = if pml4 != 0 && lc.font_ro_atlas_phys != 0 {
+        let is_fontd = image_id == os_abi::boot_image_catalog::BOOT_IMAGE_ID_FONTD;
+        let is_compd = image_id == os_abi::boot_image_catalog::BOOT_IMAGE_ID_COMPD;
+        if is_fontd || is_gui || is_compd {
+            let perm = if is_fontd {
+                u32::from(
+                    os_abi::constants::KERN_PAGE_PERM_READ
+                        | os_abi::constants::KERN_PAGE_PERM_WRITE,
+                )
+            } else {
+                u32::from(os_abi::constants::KERN_PAGE_PERM_READ)
+            };
+            crate::drivers::vtd_blk::map_run_kernel(
+                pml4,
+                os_abi::constants::KERN_ASSET_FONT_RO_VA,
+                lc.font_ro_atlas_phys,
+                (os_abi::constants::KERN_ASSET_FONT_RO_PAGES as u32) | (perm << 16),
+            )
+        } else {
+            true
+        }
+    } else {
+        true
+    };
     let instance_gen = if pml4 != 0
         && drv_bound
+        && font_bound
         && (!is_gui || console_bridge::register_client_portal(pid, priv_hhdm_va))
     {
         st.exit_latch.arm_slot_generation(slot_idx).unwrap_or(0)
@@ -418,7 +485,7 @@ fn spawn_from_image(
         0
     };
     if instance_gen == 0 {
-        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
+        let _ = reclaim_slot_alias_and_ledger(st, lc, slot_idx, 0);
         return u64::MAX;
     }
     let stack_top = entry
@@ -453,10 +520,13 @@ fn spawn_from_image(
     let unit =
         os_abi::service_identity::CanonicalUnitId::from_boot_image_and_realm(image_id, realm);
     st.set_slot_identity(slot_idx, unit, 0);
+    // Assign a fresh monotonic 12-bit hardware PCID (`PcidPool`) for this newly instantiated
+    // address space so recycled process slots never inherit stale TLB translations.
+    let _ = st.assign_fresh_pcid(slot_idx);
     write_initial_user_frame(&mut st.saved_frames[slot_idx], &st.ctrl.cold[slot_idx]);
     crate::proc::cpl3_table::init_clean_xsave_area(&mut st.saved_xsave[slot_idx]);
     st.flush_slot_mask |= (1u64 << (slot_idx as u32)) | (1u64 << (SLOT_SYSD as u32));
-    flush_sysd_tlb_now(sysd_pml4, st.pcid_enabled);
+    flush_sysd_tlb_now(sysd_pml4, st.hot[SLOT_SYSD].asid, st.pcid_enabled);
     if is_gui {
         let client_va = priv_hhdm_va.wrapping_sub(CLIENT_PORTAL_PRIV_BASE_OFFSET);
         let wflags = MAILBOX_WIN_FLAG_FOCUSED
@@ -491,6 +561,13 @@ fn spawn_from_image(
 }
 
 /// Dispatch Ring 1-only `ClosedSyscallOp::ProcLifecycleOp` (#17).
+///
+/// Sub-operations handled:
+/// - `PROC_LIFECYCLE_SUBOP_EMIT_GOS1`: emit a structured binary telemetry frame to COM2.
+/// - `PROC_LIFECYCLE_SUBOP_CLOCK_CTL`: apply bounded Ring 1 SNTPv4/RTC clock control update.
+/// - `PROC_LIFECYCLE_SUBOP_SPAWN_IMAGE`: instantiate a validated `GEX2` image in a free slot.
+/// - `PROC_LIFECYCLE_SUBOP_TERMINATE_SLOT` / `REAP_SLOT`: generation-checked teardown & scrub.
+/// - `PROC_LIFECYCLE_SUBOP_QUERY_EXIT` / `SET_FOCUS` / `COMPACT_MEM`: lifecycle & memory queries.
 #[cold]
 #[inline(never)]
 pub fn handle_proc_lifecycle_op(
@@ -568,7 +645,7 @@ pub fn handle_proc_lifecycle_op(
             };
             crate::drivers::vtd_blk::revoke_blk_owner_slot(slot_idx, h.root_table_phys);
             crate::proc::cpl3_table::release_user_slot_ephemeral(st, slot_idx, reaped_pid);
-            let freed = reclaim_slot_alias_and_ledger(st, lc, slot_idx);
+            let freed = reclaim_slot_alias_and_ledger(st, lc, slot_idx, h.asid);
             let _ = mem_domain::on_slot_mem_transition(
                 (slot_idx as u64) | (2u64 << 8) | (u64::from(reaped_pid) << 16),
                 freed as u32,

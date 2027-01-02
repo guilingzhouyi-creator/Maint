@@ -181,6 +181,7 @@ name = "os-console"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-arch-x86_64",
  "os-gfx-raster",
  "os-svc-bus",
  "os-svc-compositor",
@@ -203,6 +204,7 @@ name = "os-desktop-bin"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-arch-x86_64",
  "os-gfx-raster",
  "os-user-rt",
 ]
@@ -309,6 +311,7 @@ dependencies = [
  "maint-primitives",
  "os-abi",
  "os-alloc",
+ "os-arch-x86_64",
  "os-console",
  "os-drv-accel",
  "os-drv-block",
@@ -408,6 +411,7 @@ name = "os-obs"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-arch-x86_64",
 ]
 
 [[package]]

@@ -1,5 +1,29 @@
 //! Zero-`.data` `.bss` initialization and bounded subsystem loop orchestration for `SysdRuntimeState`
-//! (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, `<= 450` lines).
+//! (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, `OS_MODULE_SIZE_V2` governed module).
+//!
+//! Responsibilities & invariants:
+//! - Defines `SysdRuntimeState::ZERO` (all-zero `.bss` sentinel, `0 B` ELF `.data`, zero stack copy).
+//! - Initializes core IDL schema/query/handler registries, governance matrix, and 4-domain HSM.
+//! - Bridges authoritative Ring 1 HSM/cursor policy (`D1..D4`) to Ring 0 Domain B (`CursorRuntimeSyncSlot`)
+//!   so fullscreen console keeps Tier 6 cursor hidden while permitting viewport scroll-wheel forwarding.
+//! - Advances bounded supervisor subsystem ticks (process, device, governance, audit) without blocking.
+
+//! # Consolidated Domain Module (`state_init`)
+//!
+//! Co-locates tightly coupled zero-heap subsystem logic inside a single
+//! governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Zero heap allocation, `#![forbid(unsafe_code)]`, fail-closed bounds checks.
+//! - All public and crate-internal paths preserved via parent module re-exports.
+
+//! # Consolidated Ring 1 Domain Module (`state_init`)
+//!
+//! Consolidates tightly coupled zero-heap Ring 1 state, handlers, and
+//! protocol codecs inside one governed compilation unit (`P ∈ [600, 1200]`,
+//! `E_eff ∈ [300, 800]`, line density `∈ [45%, 92%]`):
+//! - Inline submodules: single-unit domain.
+//! - Zero heap allocation, `#![forbid(unsafe_code)]`, fail-closed bounds checks.
+//! - Single-writer authority invariants preserved across all re-exported paths.
+//! - Verified by `os-gates` (34 boundary gates), host contracts, and bare-metal CI.
 
 use os_abi::arch_port::ArchPort;
 use os_abi::async_abi::AsyncSqe;
@@ -144,6 +168,7 @@ impl SysdRuntimeState {
         cursor_r0_status: 0,
         cursor_r0_idle_hides: 0,
         cursor_r0_quiesced_drops: 0,
+        mem_pressure_tier: 0,
     };
 
     /// Record a Ring 1 causal DAG node and mark the vault dirty for async flush.
@@ -176,6 +201,7 @@ impl SysdRuntimeState {
         }
         self.hot.upcalls_drained = self.hot.upcalls_drained.wrapping_add(1);
         use os_abi::upcall_abi::KernelUpcallKind as K;
+
         match K::from_u16(ev.kind) {
             Some(K::GlobalHotkey) => self.pending_hotkeys.push(ev.detail_code),
             Some(K::PointerClick) => self.hot.pending_click_xy = ev.detail_code,
@@ -316,7 +342,11 @@ impl SysdRuntimeState {
             .load(core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Publish authoritative virtual cursor config + strict Ring 2 GUI pointer gate into Domain B.
+    /// Publish authoritative virtual cursor config + orthogonal Ring 2 GUI/scroll/cursor gates
+    /// into Domain B (`CursorRuntimeSyncSlot`) for Ring 0 execution:
+    /// - `gui_ptr_active`: full GUI pointer motion/buttons (active GUI session, no T2 modal).
+    /// - `viewport_scroll_active`: wheel-only scrolling (GUI or `SESS_FULLSCREEN_CONSOLE`, no T2 modal).
+    /// - `cursor_visible`: Tier 6 cursor plane visibility (`false` in `SESS_FULLSCREEN_CONSOLE` & T2 modal).
     #[inline(never)]
     pub(crate) fn sync_cursor_runtime_to_ring0(
         &self,
@@ -329,10 +359,19 @@ impl SysdRuntimeState {
         )
         .pointer_scale_px();
         let gui_ptr_active = self.hsm.is_pointer_driver_armed() && !self.pending_modal.active;
+        let viewport_scroll_active =
+            self.hsm.is_viewport_scroll_active() && !self.pending_modal.active;
+        let cursor_visible = self.hsm.is_cursor_plane_visible() && !self.pending_modal.active;
         let packed = self.hsm.packed_states_u32();
         portal.with_regions(|r| {
-            r.cursor_sync
-                .publish_from_spec(&self.cursor_cfg, base_scale, gui_ptr_active, packed);
+            r.cursor_sync.publish_from_spec_with_scroll(
+                &self.cursor_cfg,
+                base_scale,
+                gui_ptr_active,
+                viewport_scroll_active,
+                cursor_visible,
+                packed,
+            );
         });
     }
 

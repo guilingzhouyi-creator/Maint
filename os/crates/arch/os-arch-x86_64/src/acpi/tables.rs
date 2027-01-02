@@ -368,3 +368,283 @@ pub fn parse_srat(raw: &[u8]) -> Result<SratInfo, KernelErrorCode> {
     }
     Ok(info)
 }
+
+// ── M23-A: ACPI `SLIT` Distance Matrix & Hybrid `CoreTopologyTable` ──────────
+
+/// ACPI System Locality Distance Information Table (`"SLIT"`) signature.
+pub const ACPI_SIG_SLIT: &[u8; 4] = b"SLIT";
+/// Maximum NUMA proximity domains tracked in zero-heap [`SlitDistanceTable`].
+pub const MAX_NUMA_DOMAINS: usize = 8;
+/// Normalized local-node distance mandated by ACPI 6.5 §5.2.17 (`10`).
+pub const SLIT_SELF_DISTANCE: u8 = 10;
+/// Fallback remote-node distance when `SLIT` is absent (`20` = 2x local latency).
+pub const SLIT_DEFAULT_REMOTE_DISTANCE: u8 = 20;
+
+/// Bounded zero-alloc ACPI `SLIT` relative memory-access latency matrix (`<= 8` domains).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlitDistanceTable {
+    pub locality_count: usize,
+    pub matrix: [[u8; MAX_NUMA_DOMAINS]; MAX_NUMA_DOMAINS],
+}
+
+impl SlitDistanceTable {
+    /// Uniform UMA default (`1` locality with self-distance `10`).
+    pub const UMA_DEFAULT: Self = Self {
+        locality_count: 1,
+        matrix: [[SLIT_DEFAULT_REMOTE_DISTANCE; MAX_NUMA_DOMAINS]; MAX_NUMA_DOMAINS],
+    };
+
+    /// Query normalized ACPI distance (`>= 10`) between proximity domains `from` and `to`.
+    #[inline]
+    #[must_use]
+    pub const fn distance(&self, from: u32, to: u32) -> u8 {
+        if from == to {
+            return SLIT_SELF_DISTANCE;
+        }
+        let fi = from as usize;
+        let ti = to as usize;
+        if fi < self.locality_count && ti < self.locality_count {
+            let d = self.matrix[fi][ti];
+            if d >= SLIT_SELF_DISTANCE {
+                d
+            } else {
+                SLIT_DEFAULT_REMOTE_DISTANCE
+            }
+        } else {
+            SLIT_DEFAULT_REMOTE_DISTANCE
+        }
+    }
+}
+
+/// Parse ACPI `SLIT` (`"SLIT"`) NUMA relative distance matrix after SDT checksum verification.
+/// Enforces ACPI 6.5 §5.2.17 invariants: `locality_count > 0`, diagonal `matrix[i][i] == 10`,
+/// and every entry `>= 10`.
+#[cold]
+pub fn parse_slit(raw: &[u8]) -> Result<SlitDistanceTable, KernelErrorCode> {
+    validate_acpi_sdt_table(raw, ACPI_SIG_SLIT)?;
+    if raw.len() < ACPI_SDT_HEADER_BYTES + 8 {
+        return Err(KernelErrorCode::InvalidLength);
+    }
+    let count_u64 = read_u64_le(raw, ACPI_SDT_HEADER_BYTES);
+    if count_u64 == 0 || count_u64 > MAX_NUMA_DOMAINS as u64 {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    let n = count_u64 as usize;
+    let body_start = ACPI_SDT_HEADER_BYTES + 8;
+    let needed = body_start
+        .checked_add(n.saturating_mul(n))
+        .ok_or(KernelErrorCode::InvalidLength)?;
+    if raw.len() < needed {
+        return Err(KernelErrorCode::InvalidLength);
+    }
+    let mut tbl = SlitDistanceTable {
+        locality_count: n,
+        matrix: [[SLIT_DEFAULT_REMOTE_DISTANCE; MAX_NUMA_DOMAINS]; MAX_NUMA_DOMAINS],
+    };
+    let mut r = 0usize;
+    while r < n {
+        let mut c = 0usize;
+        while c < n {
+            let val = raw[body_start + r * n + c];
+            if val < SLIT_SELF_DISTANCE || (r == c && val != SLIT_SELF_DISTANCE) {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            tbl.matrix[r][c] = val;
+            c += 1;
+        }
+        r += 1;
+    }
+    Ok(tbl)
+}
+
+/// Heterogeneous x86_64 core performance class (Intel Hybrid `CPUID.1AH` / AMD Zen c-core).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HybridCoreClass {
+    /// Performance core (default when `CPUID.1AH` hybrid leaf is absent; weight `1024`).
+    #[default]
+    PCore = 0,
+    /// Efficiency core (`CPUID.1AH` Atom/E-core; EEVDF capacity weight `640`).
+    ECore = 1,
+    /// Low-power island efficiency core (EEVDF capacity weight `384`).
+    LpECore = 2,
+}
+
+impl HybridCoreClass {
+    /// Relative EEVDF scheduler capacity weight (`1024` = nominal P-core).
+    #[inline]
+    #[must_use]
+    pub const fn eevdf_capacity_1024(self) -> u16 {
+        match self {
+            Self::PCore => 1024,
+            Self::ECore => 640,
+            Self::LpECore => 384,
+        }
+    }
+}
+
+/// Per-CPU entry inside [`CoreTopologyTable`], strictly separating logical CPU index,
+/// hardware APIC ID, NUMA proximity domain (from `SRAT`), and hybrid core class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CoreTopologyEntry {
+    pub hw_apic_id: u32,
+    pub proximity_domain: u32,
+    pub core_class: HybridCoreClass,
+    pub online: bool,
+}
+
+/// Zero-heap ACPI `SRAT` + `SLIT` + Hybrid CPU topology table (never conflates CPU ID with NUMA).
+#[derive(Debug, Clone, Copy)]
+pub struct CoreTopologyTable<const MAX_CPUS: usize = 64> {
+    pub cpus: [CoreTopologyEntry; MAX_CPUS],
+    pub cpu_count: usize,
+    pub mem_ranges: [SratMemAffinity; 16],
+    pub mem_count: usize,
+    pub slit: SlitDistanceTable,
+}
+
+impl<const MAX_CPUS: usize> CoreTopologyTable<MAX_CPUS> {
+    pub const EMPTY: Self = Self {
+        cpus: [CoreTopologyEntry {
+            hw_apic_id: 0,
+            proximity_domain: 0,
+            core_class: HybridCoreClass::PCore,
+            online: false,
+        }; MAX_CPUS],
+        cpu_count: 0,
+        mem_ranges: [SratMemAffinity {
+            base_phys: 0,
+            len_bytes: 0,
+            proximity_domain: 0,
+        }; 16],
+        mem_count: 0,
+        slit: SlitDistanceTable::UMA_DEFAULT,
+    };
+
+    /// Build a fused topology table from parsed `SRAT` and optional `SLIT` tables.
+    pub fn from_srat_slit(srat: &SratInfo, slit: Option<SlitDistanceTable>) -> Self {
+        let mut t = Self::EMPTY;
+        t.slit = slit.unwrap_or(SlitDistanceTable::UMA_DEFAULT);
+        let n_cpu = srat.cpu_count.min(MAX_CPUS);
+        let mut i = 0usize;
+        while i < n_cpu {
+            t.cpus[i] = CoreTopologyEntry {
+                hw_apic_id: srat.cpus[i].hw_apic_id,
+                proximity_domain: srat.cpus[i].proximity_domain,
+                core_class: HybridCoreClass::PCore,
+                online: true,
+            };
+            i += 1;
+        }
+        t.cpu_count = n_cpu;
+        let n_mem = srat.mem_count.min(t.mem_ranges.len());
+        let mut m = 0usize;
+        while m < n_mem {
+            t.mem_ranges[m] = srat.mem_ranges[m];
+            m += 1;
+        }
+        t.mem_count = n_mem;
+        t
+    }
+
+    /// Record heterogeneous core class discovered via `CPUID.1AH` for `hw_apic_id`.
+    pub fn set_core_class(&mut self, hw_apic_id: u32, class: HybridCoreClass) -> bool {
+        let mut i = 0usize;
+        while i < self.cpu_count {
+            if self.cpus[i].hw_apic_id == hw_apic_id {
+                self.cpus[i].core_class = class;
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Resolve the authoritative NUMA proximity domain of `hw_apic_id` (NEVER logical CPU index).
+    #[must_use]
+    pub fn proximity_domain_for_apic(&self, hw_apic_id: u32) -> Option<u32> {
+        let mut i = 0usize;
+        while i < self.cpu_count {
+            if self.cpus[i].hw_apic_id == hw_apic_id {
+                return Some(self.cpus[i].proximity_domain);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Resolve the closest available memory range index (`0..mem_count`) for `hw_apic_id` using `SLIT`.
+    #[must_use]
+    pub fn nearest_mem_range_for_apic(&self, hw_apic_id: u32) -> Option<usize> {
+        if self.mem_count == 0 {
+            return None;
+        }
+        let cpu_dom = self.proximity_domain_for_apic(hw_apic_id).unwrap_or(0);
+        let mut best_idx = 0usize;
+        let mut best_dist = u8::MAX;
+        let mut i = 0usize;
+        while i < self.mem_count {
+            let d = self
+                .slit
+                .distance(cpu_dom, self.mem_ranges[i].proximity_domain);
+            if d < best_dist {
+                best_dist = d;
+                best_idx = i;
+            }
+            i += 1;
+        }
+        Some(best_idx)
+    }
+}
+
+// ── Consolidated Submodule: `time/clock` ────────────────────────
+/// Dual monotonic clock (`ActiveOnly` vs `IncludeSleep`) with backward-jump clamping (zero unsafe).
+pub mod clock {
+    use os_abi::arch_port::MonotonicClockKind;
+
+    /// Tracks both active-only monotonic ticks (CPU/MCS budgets) and sleep-inclusive monotonic ticks
+    /// (lease/approval TTLs and audit timestamps) with strict non-decreasing guarantees.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct DualMonotonicClock {
+        active_offset: u64,
+        last_active: u64,
+        sleep_accumulated: u64,
+    }
+
+    impl DualMonotonicClock {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self {
+                active_offset: 0,
+                last_active: 0,
+                sleep_accumulated: 0,
+            }
+        }
+
+        /// Observe raw monotonic hardware counter (e.g. invariant TSC) and return clamped active ticks.
+        pub fn sample_active(&mut self, raw_counter: u64) -> u64 {
+            let candidate = raw_counter.wrapping_add(self.active_offset);
+            if candidate < self.last_active {
+                self.last_active
+            } else {
+                self.last_active = candidate;
+                candidate
+            }
+        }
+
+        /// Record elapsed platform sleep duration from an always-on timer (HPET / RTC / ACPI PM)
+        /// upon resume so `IncludeSleep` leases & approvals expire accurately across S3/S0ix sleep.
+        pub fn account_sleep_delta(&mut self, sleep_ticks: u64) {
+            self.sleep_accumulated = self.sleep_accumulated.saturating_add(sleep_ticks);
+        }
+
+        #[must_use]
+        pub fn read_kind(&mut self, raw_counter: u64, kind: MonotonicClockKind) -> u64 {
+            let active = self.sample_active(raw_counter);
+            match kind {
+                MonotonicClockKind::ActiveOnly => active,
+                MonotonicClockKind::IncludeSleep => active.saturating_add(self.sleep_accumulated),
+            }
+        }
+    }
+}

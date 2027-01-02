@@ -1,9 +1,9 @@
 //! x86_64 interrupt controller primitives: legacy 8259 PIC mask, x2APIC/xAPIC, TSC-Deadline, IOAPIC.
 
-pub mod ioapic;
+pub use lapic::ioapic;
 pub mod lapic;
-pub mod pic8259;
-pub mod smp_boot;
+pub use lapic::pic8259;
+pub use lapic::smp_boot;
 
 pub use ioapic::{
     IOAPIC_REDIR_MASKED, X86_MSI_ADDR_BASE, encode_ioapic_redir, encode_x86_msi_msg,

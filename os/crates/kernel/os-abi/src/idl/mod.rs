@@ -1,10 +1,10 @@
 //! Language-neutral Native OS IDL module (`os-abi::idl`, zero-dep, `#![no_std]`, zero unsafe).
 
 pub mod catalog_view;
-pub mod prim;
-pub mod session_filter;
-pub mod table;
-pub mod typed_table_reply;
+pub use catalog_view::prim;
+pub use catalog_view::session_filter;
+pub use types::table;
+pub use wire::typed_table_reply;
 pub mod types;
 pub mod wire;
 

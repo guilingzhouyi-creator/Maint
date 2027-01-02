@@ -115,14 +115,15 @@ impl Ring2AppCore for ConsoleApp {
         let (aw, am) = regions.mailbox.read_appearance_raw();
         let _ = self.sync_appearance_raw(aw, am);
         self.console.set_windowed(self.windowed);
+        let clk = regions
+            .clock_state
+            .read_consistent()
+            .unwrap_or_else(os_abi::clock_abi::AuthoritativeClockSnapshot::fallback);
+        self.console.calibrate_scrollbar_autohide_from_clock(&clk);
         if self.windowed {
             self.apply_viewport_geometry(fb_w, fb_h, 0);
             self.console.reset_fullscreen_header();
         } else {
-            let clk = regions
-                .clock_state
-                .read_consistent()
-                .unwrap_or_else(os_abi::clock_abi::AuthoritativeClockSnapshot::fallback);
             let ticks = clk.ms_to_ticks(self.console.appearance.status_bar_anim_ms());
             self.console
                 .start_status_bar_assembly_with_duration(user_monotonic_ticks(), ticks);
@@ -231,6 +232,7 @@ impl Ring2AppCore for ConsoleApp {
         }
         if (events & MAILBOX_EVENT_MEM_TRIM) != 0 {
             self.console.cold_history.clear();
+            self.console.clamp_scroll_offset();
         }
         if (events & (MAILBOX_EVENT_EXPOSE_DAMAGE | MAILBOX_EVENT_APPEARANCE_SYNC)) != 0 {
             self.console.grid.mark_all_dirty();

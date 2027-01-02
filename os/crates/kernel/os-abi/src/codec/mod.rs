@@ -1,19 +1,19 @@
 //! CRC32C/SHA-256 codecs, TLV, URI, UTF-8/ASCII formatting, units, localization, audit & policy.
 
-pub mod ascii_fmt;
+pub use units::ascii_fmt;
 pub mod audit;
-pub(crate) mod codec_bytes;
+pub(crate) use crypto::codec_bytes;
 pub mod crc32c;
 pub mod crypto;
-pub mod error;
-pub mod locale_abi;
-pub(crate) mod locale_messages;
-pub mod name_index;
-pub mod path_name;
+pub use audit::error;
+pub use audit::name_index;
+pub(crate) use units::locale_messages;
+pub use uri::locale_abi;
+pub use utf8::path_name;
 pub mod policy;
-pub mod policy_desc;
-pub mod text_ref;
-pub mod tlv;
+pub use crc32c::policy_desc;
+pub use crypto::tlv;
+pub use policy::text_ref;
 pub mod units;
 pub mod uri;
 pub mod utf8;

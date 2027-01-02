@@ -59,6 +59,7 @@ pub struct VirtioInputDecoder {
     acc_dx: i16,
     acc_dy: i16,
     acc_wheel_v: i16,
+    acc_wheel_hi_v: i16,
     acc_wheel_h: i16,
     abs_x: i16,
     abs_y: i16,
@@ -91,6 +92,7 @@ impl VirtioInputDecoder {
             acc_dx: 0,
             acc_dy: 0,
             acc_wheel_v: 0,
+            acc_wheel_hi_v: 0,
             acc_wheel_h: 0,
             abs_x: 0,
             abs_y: 0,
@@ -176,6 +178,7 @@ impl VirtioInputDecoder {
         self.acc_dx = 0;
         self.acc_dy = 0;
         self.acc_wheel_v = 0;
+        self.acc_wheel_hi_v = 0;
         self.acc_wheel_h = 0;
         self.has_rel_pending = false;
         self.has_abs_pending = false;
@@ -221,7 +224,9 @@ impl VirtioInputDecoder {
                         self.has_rel_pending = true;
                     }
                     VIRTIO_REL_WHEEL_HI_RES => {
-                        self.acc_wheel_v = self.acc_wheel_v.saturating_add(v);
+                        // Keep HI_RES (1/120 detent) separate from legacy REL_WHEEL (1 detent)
+                        // so Linux/QEMU dual-event EV_SYN bursts never double-count 1 + 120 = 121.
+                        self.acc_wheel_hi_v = self.acc_wheel_hi_v.saturating_add(v);
                         self.has_rel_pending = true;
                         self.has_hi_res_wheel = true;
                     }
@@ -328,9 +333,14 @@ impl VirtioInputDecoder {
         if !self.has_rel_pending && !self.has_abs_pending && !self.has_btn_pending {
             return None;
         }
+        let wheel_v = if self.has_hi_res_wheel {
+            self.acc_wheel_hi_v
+        } else {
+            self.acc_wheel_v
+        };
         let is_abs = (self.has_abs_pending || (self.has_abs_device && self.has_btn_pending))
             && !self.has_rel_pending;
-        let kind = if self.acc_wheel_v != 0 || self.acc_wheel_h != 0 {
+        let kind = if wheel_v != 0 || self.acc_wheel_h != 0 {
             PointerEventKind::Wheel
         } else if self.has_btn_pending {
             PointerEventKind::Button
@@ -354,7 +364,7 @@ impl VirtioInputDecoder {
             self.pointer_slot,
             dx,
             dy,
-            self.acc_wheel_v,
+            wheel_v,
             self.acc_wheel_h,
             PointerSeatRole::Primary,
             focus_generation,
@@ -362,6 +372,7 @@ impl VirtioInputDecoder {
         self.acc_dx = 0;
         self.acc_dy = 0;
         self.acc_wheel_v = 0;
+        self.acc_wheel_hi_v = 0;
         self.acc_wheel_h = 0;
         self.has_rel_pending = false;
         self.has_abs_pending = false;
@@ -414,5 +425,264 @@ pub const fn map_evdev_to_keycode(code: u16) -> u16 {
         126 => KEY_RSUPER,
         127 => KEY_MENU,
         _ => 0,
+    }
+}
+
+// ── Consolidated Submodule: `scancode_fsm` ─────────────────────────────────────
+/// Bounded zero-alloc PS/2 Set 1 & `virtio-input` scancode state machine (`0` unsafe, `0` alloc).
+///
+/// Decodes multi-byte `0xE0` / `0xE1` extended sequences, maintains modifier bitmasks
+/// (`Shift/Ctrl/Alt/CapsLock`), and emits focus-generation-stamped [`KeyEvent`] frames.
+pub mod scancode_fsm {
+    use os_abi::constants::{
+        KEY_CAPSLOCK, KEY_ENTER, KEY_LALT, KEY_LCTRL, KEY_LSHIFT, KEY_LSUPER, KEY_MOD_ALT,
+        KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_MOD_SUPER, KEY_RALT, KEY_RSHIFT, KEY_RSUPER,
+        KEY_TAB,
+    };
+    use os_abi::input::ps2_emergency::ps2_e0_scancode_to_keycode;
+    use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers, ps2_set1_to_ascii};
+
+    /// Raw VirtIO 1.2 `virtio_input_event` wire record (8 B, `EV_KEY = 1`).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct VirtioInputEventRaw {
+        pub ev_type: u16,
+        pub code: u16,
+        pub value: u32,
+    }
+
+    const VIRTIO_EV_KEY: u16 = 1;
+
+    const fn build_e0_keycode_lut() -> [u16; 128] {
+        let mut lut = [0u16; 128];
+        let mut code = 0usize;
+        while code < 128 {
+            lut[code] = ps2_e0_scancode_to_keycode(code as u8);
+            code += 1;
+        }
+        lut
+    }
+
+    const fn build_mod_bit_lut() -> [u8; 128] {
+        let mut lut = [0u8; 128];
+        lut[KEY_LSHIFT as usize] = KEY_MOD_SHIFT;
+        lut[KEY_RSHIFT as usize] = KEY_MOD_SHIFT;
+        lut[KEY_LCTRL as usize] = KEY_MOD_CTRL;
+        lut[KEY_LALT as usize] = KEY_MOD_ALT;
+        lut[KEY_RALT as usize] = KEY_MOD_ALT;
+        lut[KEY_LSUPER as usize] = KEY_MOD_SUPER;
+        lut[KEY_RSUPER as usize] = KEY_MOD_SUPER;
+        lut[KEY_CAPSLOCK as usize] = KEY_MOD_CAPS;
+        lut
+    }
+
+    static E0_KEYCODE_LUT: [u16; 128] = build_e0_keycode_lut();
+    static MOD_BIT_LUT: [u8; 128] = build_mod_bit_lut();
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    enum ExtState {
+        #[default]
+        Base,
+        E0,
+        E1Skip(u8),
+    }
+
+    /// Pure safe PS/2 Set 1 scancode decoder (default x86/QEMU translated scancode stream).
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct ScancodeSet1Fsm {
+        state: ExtState,
+        modifiers: u8,
+        malformed_bytes: u64,
+    }
+
+    impl ScancodeSet1Fsm {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self {
+                state: ExtState::Base,
+                modifiers: 0,
+                malformed_bytes: 0,
+            }
+        }
+
+        #[must_use]
+        pub const fn modifiers(&self) -> KeyModifiers {
+            KeyModifiers(self.modifiers)
+        }
+
+        #[must_use]
+        pub const fn malformed_bytes(&self) -> u64 {
+            self.malformed_bytes
+        }
+
+        /// Feed one raw PS/2 Set 1 byte; self-heals cleanly on truncated/malformed sequences.
+        #[inline]
+        pub fn feed_byte(
+            &mut self,
+            byte: u8,
+            focus_generation: u64,
+            now_tick: u64,
+        ) -> Option<KeyEvent> {
+            match self.state {
+                ExtState::E1Skip(rem) => {
+                    self.state = if rem <= 1 {
+                        ExtState::Base
+                    } else {
+                        ExtState::E1Skip(rem - 1)
+                    };
+                    return None;
+                }
+                ExtState::Base => {
+                    if byte == 0xE0 {
+                        self.state = ExtState::E0;
+                        return None;
+                    }
+                    if byte == 0xE1 {
+                        self.state = ExtState::E1Skip(2);
+                        return None;
+                    }
+                    if byte == 0x00 || byte == 0xFF {
+                        self.malformed_bytes = self.malformed_bytes.saturating_add(1);
+                        return None;
+                    }
+                }
+                ExtState::E0 => {}
+            }
+
+            let is_ext = self.state == ExtState::E0;
+            self.state = ExtState::Base;
+            let released = (byte & 0x80) != 0;
+            let make = byte & 0x7F;
+            let action = if released {
+                KeyAction::Release
+            } else {
+                KeyAction::Press
+            };
+
+            let keycode = if is_ext {
+                let mapped = E0_KEYCODE_LUT[usize::from(make)];
+                if mapped == 0 {
+                    self.malformed_bytes = self.malformed_bytes.saturating_add(1);
+                    return None;
+                }
+                mapped
+            } else {
+                u16::from(make)
+            };
+
+            self.update_modifiers(keycode, released);
+            let ascii = if released {
+                0
+            } else {
+                keycode_to_ascii(keycode, self.modifiers)
+            };
+            Some(KeyEvent::new(
+                KeyCode(keycode),
+                action,
+                KeyModifiers(self.modifiers),
+                u32::from(ascii),
+                focus_generation,
+                now_tick,
+            ))
+        }
+
+        /// Translate a raw `virtio-input` `EV_KEY` record into the exact same [`KeyEvent`].
+        pub fn feed_virtio_event(
+            &mut self,
+            raw: VirtioInputEventRaw,
+            focus_generation: u64,
+            now_tick: u64,
+        ) -> Option<KeyEvent> {
+            if raw.ev_type != VIRTIO_EV_KEY {
+                return None;
+            }
+            let action = match raw.value {
+                0 => KeyAction::Release,
+                1 => KeyAction::Press,
+                2 => KeyAction::Repeat,
+                _ => return None,
+            };
+            self.update_modifiers(raw.code, action == KeyAction::Release);
+            let ascii = if action == KeyAction::Release {
+                0
+            } else {
+                keycode_to_ascii(raw.code, self.modifiers)
+            };
+            Some(KeyEvent::new(
+                KeyCode(raw.code),
+                action,
+                KeyModifiers(self.modifiers),
+                u32::from(ascii),
+                focus_generation,
+                now_tick,
+            ))
+        }
+
+        #[inline(always)]
+        fn update_modifiers(&mut self, keycode: u16, released: bool) {
+            if keycode >= 128 {
+                return;
+            }
+            let bit = MOD_BIT_LUT[usize::from(keycode)];
+            if bit == 0 {
+                return;
+            }
+            if bit == KEY_MOD_CAPS {
+                if !released {
+                    self.modifiers ^= KEY_MOD_CAPS;
+                }
+                return;
+            }
+            if released {
+                self.modifiers &= !bit;
+            } else {
+                self.modifiers |= bit;
+            }
+        }
+    }
+
+    const fn build_keycode_ascii_lut() -> [[u8; 58]; 4] {
+        let mut lut = [[0u8; 58]; 4];
+        let mut mode = 0usize;
+        while mode < 4 {
+            let shift = (mode & 1) != 0;
+            let caps = (mode & 2) != 0;
+            let mut kc = 0usize;
+            while kc < 58 {
+                let b = if kc == KEY_TAB as usize {
+                    b'\t'
+                } else if kc == KEY_ENTER as usize {
+                    b'\n'
+                } else if let Some(ch) = ps2_set1_to_ascii(kc as u8, shift) {
+                    if caps && ch >= b'a' && ch <= b'z' {
+                        ch - 32
+                    } else if caps && ch >= b'A' && ch <= b'Z' {
+                        ch + 32
+                    } else {
+                        ch
+                    }
+                } else {
+                    0
+                };
+                lut[mode][kc] = b;
+                kc += 1;
+            }
+            mode += 1;
+        }
+        lut
+    }
+
+    static KEYCODE_ASCII_LUT: [[u8; 58]; 4] = build_keycode_ascii_lut();
+
+    /// Map standard US QWERTY logical keycode + modifier mask to printable ASCII via `os_abi::ps2_set1_to_ascii` SSOT.
+    #[inline(always)]
+    #[must_use]
+    pub const fn keycode_to_ascii(keycode: u16, modifiers: u8) -> u8 {
+        if keycode >= 58 {
+            return 0;
+        }
+        let mode = (((modifiers & KEY_MOD_SHIFT) != 0) as usize)
+            | ((((modifiers & KEY_MOD_CAPS) != 0) as usize) << 1);
+        KEYCODE_ASCII_LUT[mode][keycode as usize]
     }
 }

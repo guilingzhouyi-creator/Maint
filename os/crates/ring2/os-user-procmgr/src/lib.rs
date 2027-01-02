@@ -13,11 +13,10 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-mod eviction;
+use job_types::eviction;
 pub mod job_mgr;
-mod job_table;
 pub mod job_types;
-pub mod session;
+pub use job_types::session;
 
 pub use job_mgr::UserProcessManager;
 pub use job_types::{

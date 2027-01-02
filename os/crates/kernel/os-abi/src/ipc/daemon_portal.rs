@@ -18,6 +18,19 @@ use crate::syscall_abi::pack_dirty_rect_u64;
 /// Magic identifying `DaemonCallFrame` and `DaemonReplyFrame` (`"GDM1"`).
 pub const ABI_DAEMON_PORTAL_MAGIC: u32 = u32::from_le_bytes(*b"GDM1");
 
+/// `GDM2` 8-slot pipelined Call/Reply ring offsets inside existing Page 1 & Page 2 (`+0` extra pages).
+/// Slot 0 at offset `0` remains 100% backward-compatible with `GDM1` single-shot RPC.
+pub const GDM2_PIPE_RING_SLOTS: usize = 8;
+pub const GDM2_PIPE_RING_OFF: usize = 128;
+pub const GDM2_PIPE_PROD_HEAD_OFF: usize = 128 + GDM2_PIPE_RING_SLOTS * 128;
+pub const GDM2_PIPE_CONS_TAIL_OFF: usize = GDM2_PIPE_PROD_HEAD_OFF + 64;
+
+const _: () = {
+    assert!(GDM2_PIPE_PROD_HEAD_OFF == 1152);
+    assert!(GDM2_PIPE_CONS_TAIL_OFF == 1216);
+    assert!(GDM2_PIPE_CONS_TAIL_OFF + 64 <= 4096);
+};
+
 /// Canonical isolated Ring 1 service daemon kinds.
 pub const DAEMON_SERVICE_LOGD: u8 = 1;
 pub const DAEMON_SERVICE_STORAGED: u8 = 2;
@@ -541,4 +554,174 @@ impl DaemonReplyFrame {
         let _ = write_bytes(dst, 0, &self.digest[..n]);
         n
     }
+}
+
+/// Unified single-writer generation & freeze admission gate shared by all 5 isolated Ring 1 daemons
+/// (`LOGD`, `STORAGED`, `COMPD`, `DEVMGRD`, `FONTD`).
+///
+/// Enforces strict monotonic generation promotion (`new_gen > active_write_gen && new_gen != 0`),
+/// exact-generation write admission (`!frozen && call_gen == active_write_gen`), and fail-closed
+/// stale-generation accounting (`0 B` ELF `.data` via `ZERO`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DaemonIntakeGate {
+    pub active_write_gen: u32,
+    pub rejected_stale_gen: u32,
+    pub frozen: bool,
+    pub _pad: [u8; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<DaemonIntakeGate>() == 12);
+
+impl DaemonIntakeGate {
+    pub const ZERO: Self = Self {
+        active_write_gen: 0,
+        rejected_stale_gen: 0,
+        frozen: false,
+        _pad: [0; 3],
+    };
+
+    /// Strictly promote to a higher non-zero single-writer generation and unfreeze intake.
+    pub fn promote(&mut self, new_gen: u32) -> Result<u32, KernelErrorCode> {
+        if new_gen == 0 || new_gen <= self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        self.active_write_gen = new_gen;
+        self.frozen = false;
+        Ok(new_gen)
+    }
+
+    /// Enforce active single-writer generation match and optional non-frozen mutation gate.
+    pub fn require_active(
+        &mut self,
+        call_gen: u32,
+        allow_frozen: bool,
+    ) -> Result<(), KernelErrorCode> {
+        if self.active_write_gen == 0 || call_gen != self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        if self.frozen && !allow_frozen {
+            return Err(KernelErrorCode::BackpressureFull);
+        }
+        Ok(())
+    }
+
+    /// Enforce read-only query admission (permits gen=0 before first activation; exact match once active).
+    pub fn require_query(&mut self, call_gen: u32) -> Result<(), KernelErrorCode> {
+        if self.active_write_gen != 0 && call_gen != self.active_write_gen {
+            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        Ok(())
+    }
+
+    /// Freeze intake under the active single-writer generation (rejects stale writers).
+    pub fn freeze(&mut self, call_gen: u32) -> Result<(), KernelErrorCode> {
+        self.require_active(call_gen, true)?;
+        self.frozen = true;
+        Ok(())
+    }
+
+    /// Freeze intake permitting pre-activation drain (`active_write_gen == 0`) as used by `LOGD`.
+    pub fn freeze_allow_unactivated(&mut self, call_gen: u32) -> Result<(), KernelErrorCode> {
+        self.require_query(call_gen)?;
+        self.frozen = true;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn state_flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.active_write_gen != 0 {
+            f |= DAEMON_STATE_ACTIVE;
+        }
+        if self.frozen {
+            f |= DAEMON_STATE_FROZEN;
+        }
+        f
+    }
+}
+
+#[doc(hidden)]
+pub(crate) mod root_exports {
+    pub use super::super::async_abi::{
+        ASYNC_CQE_FLAG_ALL, ASYNC_CQE_FLAG_CANCELLED, ASYNC_SLOT_HINT_NONE, ASYNC_SQE_FLAG_ALL,
+        ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqe, AsyncEventKind,
+        AsyncPriorityClass, AsyncSqe, KERN_TIMER_WHEEL_LEVELS, KERN_TIMER_WHEEL_MAX_SPAN_TICKS,
+        KERN_TIMER_WHEEL_SHIFT_PER_LEVEL, KERN_TIMER_WHEEL_SLOTS_PER_LEVEL, WaitInterestMask,
+        WaitWakeOutcome, WaitWakeReason,
+    };
+    pub use super::super::batch_ipc::{
+        BatchCqe, BatchSqe, FIXED_BUF_FLAG_ALL, FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ,
+        FIXED_BUF_FLAG_WRITE, FixedBufDesc, KERN_BATCH_SQE_FLAG_ALL, KERN_BATCH_SQE_FLAG_FIXED_BUF,
+        KERN_BATCH_SQE_FLAG_MUTATING, KERN_BATCH_SQE_FLAG_WRITE_BUF, KERN_MAX_BATCH_OPS,
+    };
+    pub use super::super::bus_frame::{BusFrameHeader, OperationManifest, Ring0ClientPort};
+    pub use super::super::bus_payload::{
+        ActionPayloadView, ElicitationRespondPayload, PayloadCursor, encode_args_tlv,
+        find_tlv_value, read_tlv_u8, read_tlv_u32, read_tlv_u64, validate_args_tlv,
+    };
+    pub use super::super::bus_reply::{BusReplyHeader, CapTransferDesc};
+    pub use super::super::client_mailbox::{
+        ClientControlMailbox, MAILBOX_EVENT_CONFIG_SYNC, MAILBOX_EVENT_EXPOSE_DAMAGE,
+        MAILBOX_EVENT_FOCUS_CHANGED, MAILBOX_EVENT_TOGGLE_QUICK_MENU, MAILBOX_EVENT_WINDOW_RESIZED,
+        MAILBOX_WIN_FLAG_BAR_VISIBLE, MAILBOX_WIN_FLAG_FOCUSED, MAILBOX_WIN_FLAG_WINDOWED,
+    };
+    pub use super::super::console_shm::{
+        ConsoleDirtyBatch, ConsoleIpcReply, ConsoleIpcRequest, KERN_USER_EXIT_PORTAL_ERR,
+        KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_RING2_TERMINATED, KERN_USER_EXIT_SELFCHECK_OK,
+        KERN_USER_EXIT_SYSCALL_OP, KERN_WAIT_FLAG_COMMIT_DIRTY, SHM_INPUT_RING_CONS_TAIL_OFF,
+        SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF, SHM_UPCALL_RING_BYTES,
+        SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_DROPPED_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
+        SHM_UPCALL_RING_SLOTS_OFF, SYSD_WAKE_DAEMON_FAULT, SYSD_WAKE_DAEMON_REPLY,
+        SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_IDLE_TICK, SYSD_WAKE_RING2_EXITED,
+        SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
+    };
+    pub use super::super::daemon_portal::{
+        ABI_DAEMON_PORTAL_MAGIC, COMPD_OP_QUERY_DAMAGE_STATS, DAEMON_OP_ACTIVATE_GEN,
+        DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_PORTAL_PAGE_PERMS, DAEMON_SERVICE_COMPD,
+        DAEMON_SERVICE_DEVMGRD, DAEMON_SERVICE_FONTD, DAEMON_SERVICE_LOGD, DAEMON_SERVICE_STORAGED,
+        DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DEVMGR_ENTRY_WIRE_BYTES, DEVMGRD_OP_BIND_DEVICE,
+        DEVMGRD_OP_QUARANTINE_DEVICE, DEVMGRD_OP_QUERY_DIGEST, DEVMGRD_OP_QUERY_REGISTRY_TABLE,
+        DEVMGRD_OP_RECORD_DRV_HEALTH, DEVMGRD_OP_SYNC_INVENTORY, DIAG_SELFCHECK_SENTINEL_OBJ_ID,
+        DaemonCallFrame, DaemonReplyFrame, FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8,
+        FONTD_OP_BAKE_ICON_A8, FONTD_OP_EXPORT_SHARED_ATLAS, FONTD_OP_QUERY_DIGEST,
+        LOGD_FLAG_AUDIT_CRITICAL, LOGD_FLAG_CAP_EXPORT, LOGD_FLAG_CAP_READ,
+        LOGD_FLAG_EMERGENCY_REVOKE, LOGD_OP_ENCODE_VAULTS, LOGD_OP_QUERY_DIGEST_AND_TAIL,
+        LOGD_OP_RECORD_DUAL_TIER, LOGD_OP_RECORD_GOS1, LOGD_OP_RECORD_OP_DAG,
+        LOGD_OP_SET_DURABILITY_STATE, STORAGED_FLAG_SYS_JOURNAL_INTERNAL,
+        STORAGED_OP_RECEIPT_QUERY, STORAGED_OP_RECEIPT_UPSERT, STORAGED_OP_UPGRADE_CTL,
+        STORAGED_USER_OBJ_ID_MIN, decode_devmgr_entry_16, encode_devmgr_entry_16,
+        is_storaged_system_metadata_obj,
+    };
+    pub use super::super::descriptors::{
+        EndpointDesc, FaultFrame, IpcBufferDesc, MsgTag, NotificationDesc, ReplyDesc,
+    };
+    pub use super::super::fast_ipc::{FastIpcCapCall, FastIpcReply};
+    pub use super::super::lease::{
+        CallScopedLease, LEASE_FLAG_ALL, LEASE_FLAG_READ, LEASE_FLAG_WRITE,
+    };
+    pub use super::super::native_bus::{
+        ApprovalAuthority, FrontendKind, LocalHandle, NativeCapRef, NativeOpKind,
+        NativeOperationSpec, NativePrincipalRole, NativeReply, NativeRequest, ObjectId,
+        ObjectVersion, OperationPhase, approval_action_sha256,
+    };
+    pub use super::super::operation_abi::{
+        AuthenticatedPeer, CatalogEntryState, DataFreshness, DependencyNodeState, MountAccessMode,
+        MountLifetime, PLAN_LIFECYCLE_FSM, PlanLifecyclePhase, PrivilegeRing, ProcessRealm,
+        ResourceKind, TerminalLifecycleAnchor, TypedResourceRef,
+    };
+    pub use super::super::pipe_stage_abi::{MAX_SELECT_COLS, PipeStageList, PipeStageSpec};
+    pub use super::super::pipeline_abi::{
+        PipeCmpOp, PipeStageOpKind, UserJobState, UserSessionScope,
+    };
+    pub use super::super::service_channel::{
+        CachePersistPort, DigestAccelPort, NoopCachePersist, SERVICE_CHAN_FLAG_ALL,
+        SERVICE_CHAN_FLAG_FIXED_BUF, SERVICE_CHAN_FLAG_ISOLATED_DMA, SERVICE_CHAN_FLAG_MUTATING,
+        ServiceChannelDesc, ServiceState, SoftDigestAccel,
+    };
+    pub use super::super::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
 }

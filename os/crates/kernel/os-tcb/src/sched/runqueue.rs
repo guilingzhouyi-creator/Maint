@@ -447,3 +447,432 @@ impl<const R: usize> RefillQueue<R> {
         self.drain_due_refills(t, rq, sc_table)
     }
 }
+
+// ── Consolidated Submodule: `thread_controller` ─────────────────────────────────────
+/// Unified zero-heap, zero-unsafe Ring 0 thread controller (`ThreadController`).
+///
+/// Composes `ThreadArena` (lifecycle/QSBR), `ThreadPlacementOptimizer` (P/E/LP-E big.LITTLE +
+/// SMT sibling-idle avoidance + live HFI capacity), per-CPU `PerCpuRunQueue`, and
+/// `KernelWaitsetTable` into a single cohesive scheduling & blocking control point.
+pub mod thread_controller {
+    use os_abi::async_abi::{WaitInterestMask, WaitWakeOutcome};
+    use os_abi::bitset_pool::GenHandle;
+    use os_abi::error::KernelErrorCode;
+    use os_abi::ports::SchedulerPolicyPort;
+    use os_abi::thread_abi::{TaskPlacementClass, ThreadSpawnDesc, ThreadState};
+    use os_abi::topology::CoreTopologyTable;
+
+    use crate::runtime::waitset::KernelWaitsetTable;
+
+    use super::super::runqueue::{NO_TCB, PerCpuRunQueue};
+    use super::super::thread_arena::ThreadArena;
+    use super::super::thread_optimizer::{MIN_CACHE_HOT_TICKS, ThreadPlacementOptimizer};
+
+    /// Summary returned when `ThreadController::spawn_and_enqueue` places a new thread.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SpawnPlacementResult {
+        pub handle: GenHandle,
+        pub target_cpu: u16,
+    }
+
+    /// Summary returned when `ThreadController::schedule_next_on_cpu` selects a runnable TCB.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CpuDispatchPick {
+        pub cpu_id: u16,
+        pub tcb_idx: u16,
+        pub priority: u8,
+    }
+
+    /// Unified zero-heap multi-core Ring 0 thread controller.
+    pub struct ThreadController<
+        const CPUS: usize = 8,
+        const MAX_THREADS: usize = 64,
+        const MAX_TCBS: usize = 64,
+    > {
+        arena: ThreadArena<MAX_THREADS>,
+        optimizer: ThreadPlacementOptimizer<CPUS>,
+        run_queues: [PerCpuRunQueue<MAX_TCBS>; CPUS],
+        waitset: KernelWaitsetTable<MAX_THREADS>,
+        dispatches_total: u64,
+        wakeups_total: u64,
+    }
+
+    impl<const CPUS: usize, const MAX_THREADS: usize, const MAX_TCBS: usize>
+        ThreadController<CPUS, MAX_THREADS, MAX_TCBS>
+    {
+        /// Construct a zero-heap multi-core `ThreadController` from validated `CoreTopologyTable`.
+        #[must_use]
+        pub const fn new(topology: CoreTopologyTable<CPUS>) -> Self {
+            let mut run_queues = [const { PerCpuRunQueue::new(0) }; CPUS];
+            let mut cpu_idx = 0usize;
+            while cpu_idx < CPUS {
+                run_queues[cpu_idx] = PerCpuRunQueue::new(cpu_idx as u16);
+                cpu_idx += 1;
+            }
+            Self {
+                arena: ThreadArena::new(),
+                optimizer: ThreadPlacementOptimizer::new(topology),
+                run_queues,
+                waitset: KernelWaitsetTable::new(),
+                dispatches_total: 0,
+                wakeups_total: 0,
+            }
+        }
+
+        #[must_use]
+        pub const fn arena(&self) -> &ThreadArena<MAX_THREADS> {
+            &self.arena
+        }
+
+        #[must_use]
+        pub const fn optimizer(&self) -> &ThreadPlacementOptimizer<CPUS> {
+            &self.optimizer
+        }
+
+        #[must_use]
+        pub const fn dispatches_total(&self) -> u64 {
+            self.dispatches_total
+        }
+
+        #[must_use]
+        pub const fn wakeups_total(&self) -> u64 {
+            self.wakeups_total
+        }
+
+        /// Spawn a new thread, pick its optimal heterogeneous CPU via `ThreadPlacementOptimizer`,
+        /// and enqueue it onto that CPU's `PerCpuRunQueue`.
+        pub fn spawn_and_enqueue(
+            &mut self,
+            desc: &ThreadSpawnDesc,
+        ) -> Result<SpawnPlacementResult, KernelErrorCode> {
+            let handle = self.arena.spawn(desc)?;
+            let placement_class = TaskPlacementClass::from_u8(desc.placement_class)
+                .unwrap_or(TaskPlacementClass::ThroughputCompute);
+            let affinity_mask = if desc.affinity_mask == 0 {
+                u64::MAX
+            } else {
+                desc.affinity_mask
+            };
+            let target_cpu = self
+                .optimizer
+                .select_target_cpu(placement_class, affinity_mask, u16::from(desc.home_cpu))
+                .unwrap_or(u16::from(desc.home_cpu).min((CPUS - 1) as u16));
+            let cpu_idx = usize::from(target_cpu).min(CPUS - 1);
+            self.run_queues[cpu_idx].enqueue(
+                handle.slot,
+                desc.prio,
+                affinity_mask,
+                desc.home_sc_idx,
+            )?;
+            let load = self.run_queues[cpu_idx]
+                .runnable_count()
+                .min(u8::MAX as usize) as u8;
+            let _ = self.optimizer.smp().update_run_load(cpu_idx as u16, load);
+            let _ = self.optimizer.smp().set_cpu_idle(cpu_idx as u16, false);
+            Ok(SpawnPlacementResult {
+                handle,
+                target_cpu: cpu_idx as u16,
+            })
+        }
+
+        /// Pick the highest-priority runnable thread on `cpu_id`, transitioning `Ready -> Running`.
+        pub fn schedule_next_on_cpu(&mut self, cpu_id: u16) -> Option<CpuDispatchPick> {
+            let cpu_idx = usize::from(cpu_id);
+            if cpu_idx >= CPUS {
+                return None;
+            }
+            let (tcb_idx, priority) = self.run_queues[cpu_idx].pick_next()?;
+            if tcb_idx == NO_TCB {
+                return None;
+            }
+            let _ = self
+                .arena
+                .transition_slot(usize::from(tcb_idx), ThreadState::Running);
+            let remaining = self.run_queues[cpu_idx]
+                .runnable_count()
+                .min(u8::MAX as usize) as u8;
+            let _ = self.optimizer.smp().update_run_load(cpu_id, remaining);
+            self.dispatches_total = self.dispatches_total.saturating_add(1);
+            Some(CpuDispatchPick {
+                cpu_id,
+                tcb_idx,
+                priority,
+            })
+        }
+
+        /// Block a running thread on `interest` events up to `deadline_tick`.
+        /// Returns `Ok(Some(outcome))` if an event was already pending (zero lost wakeups).
+        pub fn block_on_waitset(
+            &mut self,
+            handle: GenHandle,
+            interest: WaitInterestMask,
+            deadline_tick: u64,
+        ) -> Result<Option<WaitWakeOutcome>, KernelErrorCode> {
+            let slot = usize::from(handle.slot);
+            if let Some(immediate) = self.waitset.arm_wait(slot, interest, deadline_tick) {
+                return Ok(Some(immediate));
+            }
+            let _ = self.arena.transition(handle, ThreadState::Running);
+            self.arena.transition(handle, ThreadState::BlockedIpc)?;
+            Ok(None)
+        }
+
+        /// Broadcast hardware/IPC event bits and re-enqueue every woken thread onto an optimal CPU
+        /// respecting cache warmth (`MIN_CACHE_HOT_TICKS`) and live HFI/SMT topology.
+        pub fn wake_by_event(
+            &mut self,
+            events: WaitInterestMask,
+            ticks_since_last_run: u64,
+        ) -> usize {
+            let mut woken_mask = self.waitset.broadcast_interest(events);
+            let mut woken_count = 0usize;
+            while woken_mask != 0 {
+                let slot = woken_mask.trailing_zeros() as usize;
+                woken_mask &= woken_mask - 1;
+                if slot >= MAX_THREADS {
+                    continue;
+                }
+                let affinity = self.arena.affinity_mask_of(slot);
+                if affinity == 0 {
+                    continue;
+                }
+                let class = self.arena.placement_class_of(slot);
+                let target_cpu = self
+                    .optimizer
+                    .select_cpu_optimized(
+                        class,
+                        affinity,
+                        0,
+                        ticks_since_last_run.max(MIN_CACHE_HOT_TICKS),
+                    )
+                    .unwrap_or(0);
+                let cpu_idx = usize::from(target_cpu).min(CPUS - 1);
+                let _ = self.waitset.take_ready(slot);
+                let _ = self.arena.transition_slot(slot, ThreadState::Ready);
+                if self.run_queues[cpu_idx]
+                    .enqueue(slot as u16, 16, affinity, 0)
+                    .is_ok()
+                {
+                    let load = self.run_queues[cpu_idx]
+                        .runnable_count()
+                        .min(u8::MAX as usize) as u8;
+                    let _ = self.optimizer.smp().update_run_load(cpu_idx as u16, load);
+                    let _ = self.optimizer.smp().set_cpu_idle(cpu_idx as u16, false);
+                    woken_count += 1;
+                    self.wakeups_total = self.wakeups_total.saturating_add(1);
+                }
+            }
+            woken_count
+        }
+
+        /// Apply a live hardware HFI thermal/efficiency update for `cpu_id`.
+        pub fn on_hfi_capacity_shift(
+            &mut self,
+            cpu_id: u16,
+            perf_cap_1024: u16,
+            eff_cap_1024: u16,
+        ) -> u32 {
+            self.optimizer
+                .on_capacity_shift(cpu_id, perf_cap_1024, eff_cap_1024)
+        }
+
+        /// Begin QSBR cancellation/drain for `handle` and clear any pending waitset registration.
+        pub fn cancel_and_drain(
+            &mut self,
+            handle: GenHandle,
+            retire_epoch: u64,
+            exit_code: i32,
+        ) -> Result<(), KernelErrorCode> {
+            self.waitset.clear_slot(usize::from(handle.slot));
+            self.arena.begin_drain(handle, retire_epoch, exit_code)
+        }
+    }
+}
+
+// ── Consolidated Submodule: `direct_ipc` ─────────────────────────────────────
+/// seL4-style Direct IPC Switch (`Call` / `ReplyRecv`) with MCS scheduling-context donation,
+/// priority-ceiling inheritance, and guaranteed budget return on server fault (zero runqueue touch).
+pub mod direct_ipc {
+    use os_abi::error::KernelErrorCode;
+
+    use super::super::runqueue::{MAX_PRIORITY, NO_TCB};
+    use crate::objects::SchedulingContext;
+
+    /// Scheduling lifecycle state of a kernel TCB participating in Direct IPC.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TcbSchedState {
+        Ready = 0,
+        Running = 1,
+        BlockedOnSend = 2,
+        BlockedOnRecv = 3,
+        BlockedOnReply = 4,
+        Depleted = 5,
+        Faulted = 6,
+    }
+
+    /// Compact per-TCB scheduling & IPC donation metadata (zero heap).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct IpcTcbMeta {
+        pub tcb_id: u16,
+        pub base_prio: u8,
+        pub effective_prio: u8,
+        pub state: TcbSchedState,
+        pub home_sc_idx: u16,
+        pub active_sc_idx: u16,
+        pub caller_tcb: u16,
+        pub borrowed_depth: u8,
+    }
+
+    impl IpcTcbMeta {
+        pub const fn new(
+            tcb_id: u16,
+            base_prio: u8,
+            home_sc_idx: u16,
+            state: TcbSchedState,
+        ) -> Result<Self, KernelErrorCode> {
+            if tcb_id == NO_TCB || base_prio > MAX_PRIORITY {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            Ok(Self {
+                tcb_id,
+                base_prio,
+                effective_prio: base_prio,
+                state,
+                home_sc_idx,
+                active_sc_idx: home_sc_idx,
+                caller_tcb: NO_TCB,
+                borrowed_depth: 0,
+            })
+        }
+    }
+
+    /// Zero-runqueue context-switch decision returned by [`DirectIpcScheduler`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SwitchDecision {
+        DirectSwitch {
+            from_tcb: u16,
+            to_tcb: u16,
+            donated_sc_idx: u16,
+            effective_prio: u8,
+        },
+        BlockCaller {
+            caller_tcb: u16,
+        },
+    }
+
+    /// Stateless zero-lock Direct IPC handoff engine (`call_and_donate`, `reply_and_return`, fault unwind).
+    pub struct DirectIpcScheduler;
+
+    impl DirectIpcScheduler {
+        /// Synchronously hand off execution and scheduling budget from `caller` directly to an
+        /// awaiting `server` (`BlockedOnRecv`) with zero runqueue mutations.
+        ///
+        /// Enforces `SchedulingContext::donate_to_server()` (`depth <= 4`, non-zero budget, non-revoked)
+        /// and clamps inherited priority by `sc.priority_ceiling`.
+        #[inline]
+        pub fn call_and_donate(
+            caller: &mut IpcTcbMeta,
+            server: &mut IpcTcbMeta,
+            sc_table: &mut [SchedulingContext],
+        ) -> Result<SwitchDecision, KernelErrorCode> {
+            if caller.tcb_id == server.tcb_id || caller.state != TcbSchedState::Running {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            if server.state != TcbSchedState::BlockedOnRecv {
+                caller.state = TcbSchedState::BlockedOnSend;
+                return Ok(SwitchDecision::BlockCaller {
+                    caller_tcb: caller.tcb_id,
+                });
+            }
+            let sc_idx = caller.active_sc_idx;
+            let Some(sc) = sc_table.get_mut(usize::from(sc_idx)) else {
+                return Err(KernelErrorCode::SlotNotFound);
+            };
+            let _depth = sc.donate_to_server()?;
+            let ceiling = sc.priority_ceiling.min(MAX_PRIORITY);
+            let inherited = caller.effective_prio.max(server.base_prio).min(ceiling);
+
+            caller.state = TcbSchedState::BlockedOnReply;
+            server.state = TcbSchedState::Running;
+            server.active_sc_idx = sc_idx;
+            server.caller_tcb = caller.tcb_id;
+            server.effective_prio = inherited;
+            server.borrowed_depth = server.borrowed_depth.saturating_add(1);
+
+            Ok(SwitchDecision::DirectSwitch {
+                from_tcb: caller.tcb_id,
+                to_tcb: server.tcb_id,
+                donated_sc_idx: sc_idx,
+                effective_prio: inherited,
+            })
+        }
+
+        /// Return the donated `SchedulingContext` from `server` back to `caller` and switch directly.
+        #[inline]
+        pub fn reply_and_return(
+            server: &mut IpcTcbMeta,
+            caller: &mut IpcTcbMeta,
+            sc_table: &mut [SchedulingContext],
+        ) -> Result<SwitchDecision, KernelErrorCode> {
+            if server.state != TcbSchedState::Running
+                || caller.state != TcbSchedState::BlockedOnReply
+                || server.caller_tcb != caller.tcb_id
+                || server.borrowed_depth == 0
+            {
+                return Err(KernelErrorCode::InvalidRequest);
+            }
+            let sc_idx = server.active_sc_idx;
+            let Some(sc) = sc_table.get_mut(usize::from(sc_idx)) else {
+                return Err(KernelErrorCode::SlotNotFound);
+            };
+            let _ = sc.return_donation()?;
+
+            server.state = TcbSchedState::BlockedOnRecv;
+            server.active_sc_idx = server.home_sc_idx;
+            server.effective_prio = server.base_prio;
+            server.caller_tcb = NO_TCB;
+            server.borrowed_depth -= 1;
+
+            caller.state = TcbSchedState::Running;
+            Ok(SwitchDecision::DirectSwitch {
+                from_tcb: server.tcb_id,
+                to_tcb: caller.tcb_id,
+                donated_sc_idx: caller.active_sc_idx,
+                effective_prio: caller.effective_prio,
+            })
+        }
+
+        /// Fault recovery: force-return all scheduling contexts borrowed by a crashing server and
+        /// wake any blocked caller so neither priority elevation nor CPU budget leaks permanently.
+        pub fn on_server_fault(
+            server: &mut IpcTcbMeta,
+            mut caller: Option<&mut IpcTcbMeta>,
+            sc_table: &mut [SchedulingContext],
+        ) -> Result<u8, KernelErrorCode> {
+            let mut returned = 0u8;
+            if server.borrowed_depth > 0 {
+                if let Some(sc) = sc_table.get_mut(usize::from(server.active_sc_idx)) {
+                    while server.borrowed_depth > 0 {
+                        let _ = sc.return_donation()?;
+                        server.borrowed_depth -= 1;
+                        returned = returned.saturating_add(1);
+                    }
+                } else {
+                    return Err(KernelErrorCode::SlotNotFound);
+                }
+            }
+            if let Some(ref mut c) = caller
+                && c.tcb_id == server.caller_tcb
+                && c.state == TcbSchedState::BlockedOnReply
+            {
+                c.state = TcbSchedState::Ready;
+            }
+            server.state = TcbSchedState::Faulted;
+            server.active_sc_idx = server.home_sc_idx;
+            server.effective_prio = server.base_prio;
+            server.caller_tcb = NO_TCB;
+            Ok(returned)
+        }
+    }
+}

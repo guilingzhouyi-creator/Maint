@@ -97,7 +97,11 @@ pub const KERN_RING1_PRIVATE_VA: u64 = 0x0000_0080_003F_0000;
 pub const KERN_RING1_PRIVATE_PAGES: usize = 4;
 /// Ring 1 exclusive Layer 2 trusted overlay staging aperture (Page 0 = private `ConsoleDirtyBatch`,
 /// Pages 1..64 = 252 KiB pixel band; strictly UNMAPPED in every Ring 2 PML4).
+/// Dedicated Ring 1 exclusive 256 KiB `TrustedOverlaySurface` VA (`SYSD` only; R2 UNMAPPED).
 pub const KERN_RING1_TRUSTED_OVERLAY_VA: u64 = 0x0000_0080_0180_0000;
+/// Unified 96 KiB (24 x 4 KiB pages) read-only shared A8 glyph atlas window (`FONTD` RW+NX, clients RO+NX).
+pub const KERN_ASSET_FONT_RO_VA: u64 = 0x0000_0080_0140_0000;
+pub const KERN_ASSET_FONT_RO_PAGES: usize = 24;
 pub const KERN_RING1_TRUSTED_OVERLAY_PAGES: usize = 64;
 pub const KERN_RING1_TRUSTED_OVERLAY_PIXELS_OFF: usize = ABI_PAGE_BYTES;
 pub const KERN_RING1_TRUSTED_OVERLAY_PIXELS_BYTES: usize =
@@ -333,3 +337,423 @@ pub const KERN_DRIVER_PT_BASE_PHYS: u64 = 0x0020_0000;
 pub const KERN_DEFAULT_DRIVER_AFFINITY: u64 = 0x000F;
 pub const KERN_DEFAULT_DRIVER_PRIO: u8 = 4;
 pub const KERN_DEFAULT_DRIVER_FIXED_BUFS: u16 = 4;
+
+// ── Consolidated Submodule: `device` ─────────────────────────────────────
+/// Open bus kinds, open driver class IDs, managed unit kinds, match flags, and FSM state IDs.
+pub mod device {
+    /// Well-known open bus kind identifiers (`0x8000..=0xFFFF` reserved for external buses).
+    pub const BUS_KIND_PCIE_ECAM: u16 = 1;
+    pub const BUS_KIND_ACPI_PLATFORM: u16 = 2;
+    pub const BUS_KIND_VIRTIO_MMIO: u16 = 3;
+    pub const BUS_KIND_VIRTUAL_SYNTH: u16 = 4;
+    pub const BUS_KIND_FIRMWARE_TABLE: u16 = 5;
+    pub const BUS_KIND_USB_XHCI_HID: u16 = 6;
+    pub const BUS_KIND_EXT_BASE: u16 = 0x8000;
+
+    /// Well-known open driver class identifiers (`0x8000..=0xFFFF` reserved for external classes).
+    pub const DRV_CLASS_BLOCK: u16 = 1;
+    pub const DRV_CLASS_ACCEL: u16 = 2;
+    pub const DRV_CLASS_NET: u16 = 3;
+    pub const DRV_CLASS_DISPLAY: u16 = 4;
+    pub const DRV_CLASS_INPUT: u16 = 5;
+    pub const DRV_CLASS_SERIAL_RESCUE: u16 = 6;
+    pub const DRV_CLASS_FIRMWARE_PLATFORM: u16 = 7;
+    pub const DRV_CLASS_EXT_BASE: u16 = 0x8000;
+
+    /// Well-known open managed unit kinds for Ring 1 `ProcessManager`.
+    pub const SVC_UNIT_KIND_CONTROL_PLANE: u16 = 1;
+    pub const SVC_UNIT_KIND_SERVICE: u16 = 2;
+    pub const SVC_UNIT_KIND_DRIVER: u16 = 3;
+    pub const SVC_UNIT_KIND_RESCUE: u16 = 4;
+    pub const SVC_UNIT_KIND_EXT_BASE: u16 = 0x8000;
+
+    /// Declarative driver match predicate bitmask (`DriverMatchRule::match_mask`).
+    pub const SVC_MATCH_BUS: u16 = 1 << 0;
+    pub const SVC_MATCH_VENDOR: u16 = 1 << 1;
+    pub const SVC_MATCH_DEVICE: u16 = 1 << 2;
+    pub const SVC_MATCH_CLASS: u16 = 1 << 3;
+    pub const SVC_MATCH_SUBCLASS: u16 = 1 << 4;
+    pub const SVC_MATCH_PROGIF: u16 = 1 << 5;
+    pub const SVC_MATCH_COMPAT_HASH: u16 = 1 << 6;
+    pub const SVC_MATCH_REQUIRE_ACS: u16 = 1 << 7;
+    pub const SVC_MATCH_ALL: u16 = 0x00FF;
+
+    /// Hardware device descriptor flags (`DeviceDesc::flags`).
+    pub const SVC_DEV_FLAG_ACS_ISOLATED: u16 = 1 << 0;
+    pub const SVC_DEV_FLAG_MSIX_CAPABLE: u16 = 1 << 1;
+    pub const SVC_DEV_FLAG_IOMMU_PROTECTED: u16 = 1 << 2;
+    pub const SVC_DEV_FLAG_HOTPLUGGABLE: u16 = 1 << 3;
+    pub const SVC_DEV_FLAG_PASID_CAPABLE: u16 = 1 << 4;
+    pub const SVC_DEV_FLAG_SRIOV_CAPABLE: u16 = 1 << 5;
+    pub const SVC_DEV_FLAG_ALL: u16 = 0x003F;
+
+    /// Ring 0 <-> Ring 1 driver data-plane passthrough modes (`DriverPassthroughGrant::mode`).
+    pub const SVC_PASSTHROUGH_MODE_ZERO_SYSCALL_DOORBELL: u8 = 1;
+    pub const SVC_PASSTHROUGH_MODE_PREAUTH_BATCH: u8 = 2;
+    pub const SVC_PASSTHROUGH_MODE_KERNEL_MEDIATED: u8 = 3;
+
+    /// Driver passthrough grant flags (`DriverPassthroughGrant::flags`).
+    pub const SVC_PASSTHROUGH_FLAG_PRE_PINNED_IOVA: u16 = 1 << 0;
+    pub const SVC_PASSTHROUGH_FLAG_FENCE_ENABLED: u16 = 1 << 1;
+    pub const SVC_PASSTHROUGH_FLAG_PASID_BOUND: u16 = 1 << 2;
+    pub const SVC_PASSTHROUGH_FLAG_ALL: u16 = 0x0007;
+
+    /// Deterministic governance admission deny reason codes (`DeviceAdmissionVerdict::deny_reason`).
+    pub const SVC_DENY_REASON_NONE: u8 = 0;
+    pub const SVC_DENY_REASON_NO_POLICY_RULE: u8 = 1;
+    pub const SVC_DENY_REASON_ACS_REQUIRED: u8 = 2;
+    pub const SVC_DENY_REASON_DMA_BUDGET_EXCEEDED: u8 = 3;
+    pub const SVC_DENY_REASON_PASID_DENIED: u8 = 4;
+    pub const SVC_DENY_REASON_IMAGE_HASH_DENIED: u8 = 5;
+    pub const SVC_DENY_REASON_STALE_POLICY_EPOCH: u8 = 6;
+
+    /// Device lifecycle states aligned 1:1 with `state_machine::DEVICE_FSM`.
+    pub const SVC_DEV_STATE_DISCOVERED: u8 = 0;
+    pub const SVC_DEV_STATE_MATCHED: u8 = 1;
+    pub const SVC_DEV_STATE_ADMITTED: u8 = 2;
+    pub const SVC_DEV_STATE_BINDING: u8 = 3;
+    pub const SVC_DEV_STATE_ONLINE: u8 = 4;
+    pub const SVC_DEV_STATE_DEGRADED: u8 = 5;
+    pub const SVC_DEV_STATE_QUARANTINED: u8 = 6;
+    pub const SVC_DEV_STATE_DETACHED: u8 = 7;
+
+    /// Circuit breaker states aligned 1:1 with `state_machine::CIRCUIT_FSM`.
+    pub const SVC_CIRCUIT_CLOSED: u8 = 0;
+    pub const SVC_CIRCUIT_OPEN: u8 = 1;
+    pub const SVC_CIRCUIT_HALF_OPEN: u8 = 2;
+    pub const SVC_CIRCUIT_QUARANTINED: u8 = 3;
+    pub const SVC_DEFAULT_CB_QUARANTINE_TRIP_LIMIT: u8 = 5;
+
+    /// Isolated CPL3 driver domain loop states aligned 1:1 with `state_machine::DRIVER_LOOP_FSM`.
+    pub const DRV_LOOP_INIT: u8 = 0;
+    pub const DRV_LOOP_ARMED: u8 = 1;
+    pub const DRV_LOOP_RUNNING: u8 = 2;
+    pub const DRV_LOOP_QUIESCING: u8 = 3;
+    pub const DRV_LOOP_FAULTED: u8 = 4;
+    pub const DRV_LOOP_STOPPED: u8 = 5;
+}
+
+// ── Consolidated Submodule: `input` ─────────────────────────────────────
+/// Centralized hardware-neutral input event keycodes, modifier masks, and queue limits.
+pub mod input {
+    /// Maximum events buffered in one isolated `os-drv-input` SPSC driver ring (power of two).
+    pub const UI_INPUT_RING_CAPACITY: usize = 64;
+    /// Maximum raw scancode bytes drained per bounded `DriverDomainLoop` tick.
+    pub const UI_INPUT_MAX_DRAIN_PER_TICK: usize = 32;
+
+    /// Key event action variants (`KeyEvent::action`).
+    pub const KEY_ACTION_RELEASE: u8 = 0;
+    pub const KEY_ACTION_PRESS: u8 = 1;
+    pub const KEY_ACTION_REPEAT: u8 = 2;
+
+    /// Modifier bitmask (`KeyEvent::modifiers`).
+    pub const KEY_MOD_SHIFT: u8 = 1 << 0;
+    pub const KEY_MOD_CTRL: u8 = 1 << 1;
+    pub const KEY_MOD_ALT: u8 = 1 << 2;
+    pub const KEY_MOD_SUPER: u8 = 1 << 3;
+    pub const KEY_MOD_CAPS: u8 = 1 << 4;
+    pub const KEY_MOD_ALL: u8 = 0x1F;
+
+    /// Canonical hardware-neutral logical keycodes (`KeyCode`).
+    pub const KEY_NONE: u16 = 0;
+    pub const KEY_ESC: u16 = 1;
+    pub const KEY_BACKSPACE: u16 = 14;
+    pub const KEY_TAB: u16 = 15;
+    pub const KEY_W: u16 = 17;
+    pub const KEY_E: u16 = 18;
+    pub const KEY_T: u16 = 20;
+    pub const KEY_U: u16 = 22;
+    pub const KEY_I: u16 = 23;
+    pub const KEY_ENTER: u16 = 28;
+    pub const KEY_LCTRL: u16 = 29;
+    pub const KEY_RCTRL: u16 = 97;
+    pub const KEY_D: u16 = 32;
+    pub const KEY_F: u16 = 33;
+    pub const KEY_L: u16 = 38;
+    pub const KEY_LSHIFT: u16 = 42;
+    pub const KEY_X: u16 = 45;
+    pub const KEY_C: u16 = 46;
+    pub const KEY_B: u16 = 48;
+    pub const KEY_RSHIFT: u16 = 54;
+    pub const KEY_LALT: u16 = 56;
+    pub const KEY_SPACE: u16 = 57;
+    pub const KEY_CAPSLOCK: u16 = 58;
+    pub const KEY_F1: u16 = 59;
+    pub const KEY_F2: u16 = 60;
+    pub const KEY_F3: u16 = 61;
+    pub const KEY_F4: u16 = 62;
+    pub const KEY_RALT: u16 = 100;
+    pub const KEY_HOME: u16 = 102;
+    pub const KEY_UP: u16 = 103;
+    pub const KEY_PGUP: u16 = 104;
+    pub const KEY_LEFT: u16 = 105;
+    pub const KEY_RIGHT: u16 = 106;
+    pub const KEY_END: u16 = 107;
+    pub const KEY_DOWN: u16 = 108;
+    pub const KEY_PGDN: u16 = 109;
+    pub const KEY_DELETE: u16 = 111;
+    pub const KEY_LSUPER: u16 = 125;
+    pub const KEY_RSUPER: u16 = 126;
+    pub const KEY_MENU: u16 = 127;
+
+    /// Ring 0 -> Ring 1 global system hotkey identifiers (`KernelUpcallKind::GlobalHotkey` detail_code).
+    pub const HOTKEY_ID_QUICK_MENU: u32 = 1;
+    pub const HOTKEY_ID_FOCUS_CYCLE: u32 = 2;
+
+    /// Domain B global hotkey enable bitmask published by Ring 1 (`SurfaceLeaseSyncSlot`).
+    pub const GLOBAL_HOTKEY_BIT_SUPER_X: u32 = 1 << 0;
+    pub const GLOBAL_HOTKEY_BIT_ALT_X: u32 = 1 << 1;
+    pub const GLOBAL_HOTKEY_BIT_ALT_TAB: u32 = 1 << 2;
+    pub const GLOBAL_HOTKEY_BIT_CUSTOM: u32 = 1 << 3;
+    /// Default enables BOTH `Win+X` and `Alt+X` (so WSLg/Windows hosts never lock out the quick menu) + `Alt+Tab`.
+    pub const GLOBAL_HOTKEY_MASK_DEFAULT: u32 =
+        GLOBAL_HOTKEY_BIT_SUPER_X | GLOBAL_HOTKEY_BIT_ALT_X | GLOBAL_HOTKEY_BIT_ALT_TAB;
+
+    /// Live active input transport bitflags projected into `KernelRuntimeTelemetry`.
+    pub const INPUT_TRANSPORT_FLAG_PS2_TIER0: u16 = 1 << 0;
+    pub const INPUT_TRANSPORT_FLAG_COM1_SERIAL: u16 = 1 << 1;
+    pub const INPUT_TRANSPORT_FLAG_VIRTIO_KBD: u16 = 1 << 2;
+    pub const INPUT_TRANSPORT_FLAG_VIRTIO_MOUSE: u16 = 1 << 3;
+    /// Dedicated flag distinguishing 1:1 `EV_ABS` `virtio-tablet-pci` from relative mice.
+    pub const INPUT_TRANSPORT_FLAG_VIRTIO_TABLET_ABS: u16 = 1 << 4;
+
+    /// Input queue grant flags (`InputQueueGrant::flags`).
+    pub const UI_INPUT_FLAG_PS2_LEGACY: u16 = 1 << 0;
+    pub const UI_INPUT_FLAG_VIRTIO_INPUT: u16 = 1 << 1;
+    pub const UI_INPUT_FLAG_ALL: u16 = 0x0003;
+}
+
+// ── Consolidated Submodule: `telemetry` ─────────────────────────────────────
+/// Centralized boot & Ring 0 structured serial telemetry markers (zero scattered literals).
+pub mod telemetry {
+    pub const ABI_CRLF: &str = "\r\n";
+
+    // UEFI bootloader structured serial markers.
+    pub const KERN_TAG_BOOT_H0_OK: &str = "OS_BOOT_UEFI_H0_OK\r\n";
+    pub const KERN_TAG_BOOT_H0_FAIL: &str = "OS_BOOT_UEFI_H0_FAIL";
+    pub const KERN_TAG_BOOT_ERR_BS: &str = "OS_BOOT_UEFI_ERR_BS";
+    pub const KERN_TAG_BOOT_ERR_FS: &str = "OS_BOOT_UEFI_ERR_FS";
+    pub const KERN_TAG_BOOT_ERR_ELF: &str = "OS_BOOT_UEFI_ERR_ELF";
+    pub const KERN_TAG_BOOT_ELF_LOADED: &str = "OS_BOOT_UEFI_ELF_LOADED\r\n";
+    pub const KERN_TAG_BOOT_SYSD_LOADED: &str = "OS_BOOT_UEFI_SYSD_LOADED\r\n";
+    pub const KERN_TAG_BOOT_CONSOLE_LOADED: &str = "OS_BOOT_UEFI_CONSOLE_LOADED\r\n";
+    pub const KERN_TAG_BOOT_BLKDRV_LOADED: &str = "OS_BOOT_UEFI_BLKDRV_LOADED\r\n";
+    pub const KERN_TAG_BOOT_ACPI_OK: &str = "OS_BOOT_UEFI_ACPI_OK\r\n";
+    pub const KERN_TAG_BOOT_GOP_OK: &str = "OS_BOOT_UEFI_GOP_OK\r\n";
+    pub const KERN_TAG_BOOT_ERR_ALLOC: &str = "OS_BOOT_UEFI_ERR_ALLOC";
+    pub const KERN_TAG_BOOT_ERR_PT: &str = "OS_BOOT_UEFI_ERR_PT";
+    pub const KERN_TAG_BOOT_ERR_PT_AUDIT: &str = "OS_BOOT_UEFI_ERR_PT_AUDIT";
+    pub const KERN_TAG_BOOT_PT_AUDITED: &str = "OS_BOOT_UEFI_PT_AUDITED\r\n";
+    pub const KERN_TAG_BOOT_ERR_EXIT: &str = "OS_BOOT_UEFI_ERR_EXIT";
+    pub const KERN_TAG_BOOT_PANIC: &str = "OS_BOOT_UEFI_PANIC\r\n";
+
+    // Ring 0 higher-half kernel structured serial markers.
+    pub const KERN_TAG_KERNEL_BOOT_NULL_INFO: &str = "OS_KERNEL_BOOT_NULL_INFO\r\n";
+    pub const KERN_TAG_KERNEL_WX_FAIL: &str = "OS_KERNEL_WX_BOUNDARY_FAIL\r\n";
+    pub const KERN_TAG_KERNEL_CPU_SEC_FAIL: &str = "OS_KERNEL_CPU_SEC_BITS_FAIL\r\n";
+    pub const KERN_TAG_KERNEL_BOOT_INVALID: &str = "OS_KERNEL_BOOT_INVALID_INFO\r\n";
+    pub const KERN_TAG_KERNEL_HW_CAPS_MISMATCH: &str = "OS_KERNEL_HW_CAPS_MISMATCH\r\n";
+    pub const KERN_TAG_KERNEL_TSC_NONMONOTONIC: &str = "OS_KERNEL_TSC_NONMONOTONIC\r\n";
+    pub const KERN_TAG_KERNEL_HW_SELFCHECK_OK: &str = "OS_KERNEL_HW_SELFCHECK_OK\r\n";
+    pub const KERN_TAG_KERNEL_HIGHER_HALF_OK: &str = "OS_KERNEL_HIGHER_HALF_OK\r\n";
+    pub const KERN_TAG_KERNEL_CPL3_SYSCALL_OK: &str = "OS_KERNEL_CPL3_SYSCALL_OK\r\n";
+    pub const KERN_TAG_KERNEL_CPL3_FAIL: &str = "OS_KERNEL_CPL3_FAIL\r\n";
+    pub const KERN_TAG_KERNEL_GOP_READY: &str = "OS_KERNEL_GOP_READY\r\n";
+    pub const KERN_TAG_KERNEL_ACPI_PCIE_OK: &str = "OS_KERNEL_ACPI_PCIE_OK\r\n";
+    pub const KERN_TAG_KERNEL_SMP_AP_ONLINE_OK: &str = "OS_KERNEL_SMP_AP_ONLINE_OK\r\n";
+    pub const KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK: &str = "OS_KERNEL_TLB_SHOOTDOWN_OK\r\n";
+    pub const KERN_TAG_KERNEL_SMP_STEAL_OK: &str = "OS_KERNEL_SMP_STEAL_OK\r\n";
+    pub const KERN_TAG_KERNEL_VTD_DMA_ENFORCED_OK: &str = "OS_KERNEL_VTD_DMA_ENFORCED_OK\r\n";
+    pub const KERN_TAG_KERNEL_VTD_DENY_OK: &str = "OS_KERNEL_VTD_DENY_OK\r\n";
+    pub const KERN_TAG_BLK_PERSIST_WRITE_OK: &str = "OS_BLK_PERSIST_WRITE_OK\r\n";
+    pub const KERN_TAG_BLK_PERSIST_RECOVER_OK: &str = "OS_BLK_PERSIST_RECOVER_OK\r\n";
+    pub const KERN_TAG_KERNEL_BLKDRV_BOUND: &str = "OS_KERNEL_BLKDRV_BOUND_OK\r\n";
+    pub const KERN_TAG_KERNEL_DRIVER_FAULT_CONTAINED: &str = "OS_KERNEL_DRIVER_FAULT_CONTAINED\r\n";
+    pub const KERN_TAG_SYSD_DRIVER_RESTART_OK: &str = "OS_SYSD_DRIVER_RESTART_OK\r\n";
+    pub const KERN_TAG_KERNEL_TIMER_PREEMPT_OK: &str = "OS_KERNEL_TIMER_PREEMPT_OK\r\n";
+    pub const KERN_TAG_KERNEL_INTERACTIVE_READY: &str = "OS_KERNEL_INTERACTIVE_READY\r\n";
+    pub const KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH: &str = "OS_KERNEL_USER_CONSOLE_LAUNCH\r\n";
+    pub const KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH: &str = "OS_KERNEL_DUAL_CPL3_LAUNCH\r\n";
+    pub const KERN_TAG_KERNEL_RING2_ESCALATION_BLOCKED: &str =
+        "OS_KERNEL_RING2_ESCALATION_BLOCKED\r\n";
+    pub const KERN_TAG_KERNEL_WATCHDOG_RERENDER_OK: &str = "OS_KERNEL_WATCHDOG_RERENDER_OK\r\n";
+    pub const KERN_TAG_KERNEL_RING2_FAULT_RECOVERED: &str = "OS_KERNEL_RING2_FAULT_RECOVERED\r\n";
+    pub const KERN_TAG_SYSD_HALT_AUTHORIZED: &str = "OS_SYSD_HALT_AUTHORIZED\r\n";
+    pub const KERN_TAG_USER_CONSOLE_SELFCHECK_OK: &str = "OS_USER_CONSOLE_SELFCHECK_OK\r\n";
+    pub const KERN_TAG_USER_CONSOLE_HALT_REQ: &str = "OS_USER_CONSOLE_HALT_REQ\r\n";
+    pub const KERN_TAG_KERNEL_LOOP_OK: &str = "OS_KERNEL_LOOP_OK\r\n";
+    pub const KERN_TAG_KERNEL_LOOP_FAIL: &str = "OS_KERNEL_LOOP_FAIL\r\n";
+    pub const KERN_TAG_KERNEL_PANIC: &str = "OS_KERNEL_PANIC\r\n";
+    pub const KERN_TAG_KERNEL_TRAP_UNHANDLED: &str = "OS_KERNEL_TRAP_UNHANDLED\r\n";
+}
+
+// ── Consolidated Submodule: `pci_spec` ─────────────────────────────────────
+/// Pure PCI-SIG standard configuration-space offsets, class codes, and capability IDs.
+///
+/// Strictly specification-level constants ONLY — NEVER product-specific vendor/device IDs.
+pub mod pci_spec {
+    pub const PCI_SPEC_VENDOR_INVALID: u16 = 0xFFFF;
+    pub const PCI_SPEC_ECAM_FUNC_BYTES: usize = 4096;
+    pub const PCI_SPEC_STD_HEADER_BYTES: usize = 256;
+
+    // Standard Type 0 / Type 1 PCI configuration header offsets.
+    pub const PCI_SPEC_CFG_VENDOR_ID: usize = 0x00;
+    pub const PCI_SPEC_CFG_DEVICE_ID: usize = 0x02;
+    pub const PCI_SPEC_CFG_COMMAND: usize = 0x04;
+    pub const PCI_SPEC_CFG_STATUS: usize = 0x06;
+    pub const PCI_SPEC_CFG_REV_CLASS: usize = 0x08;
+    pub const PCI_SPEC_CFG_HEADER_TYPE: usize = 0x0E;
+    pub const PCI_SPEC_CFG_BAR0: usize = 0x10;
+    pub const PCI_SPEC_CFG_BRIDGE_BUS_NUMS: usize = 0x18;
+    pub const PCI_SPEC_CFG_CAP_PTR: usize = 0x34;
+    pub const PCI_SPEC_CFG_IRQ_LINE: usize = 0x3C;
+
+    pub const PCI_SPEC_CMD_MEM_SPACE: u16 = 1 << 1;
+    pub const PCI_SPEC_CMD_BUS_MASTER: u16 = 1 << 2;
+    pub const PCI_SPEC_CMD_INTX_DISABLE: u16 = 1 << 10;
+    pub const PCI_SPEC_STATUS_CAP_LIST: u16 = 1 << 4;
+    pub const PCI_SPEC_HEADER_TYPE_MASK: u8 = 0x7F;
+    pub const PCI_SPEC_HEADER_TYPE_BRIDGE: u8 = 0x01;
+    pub const PCI_SPEC_HEADER_MULTIFUNC: u8 = 1 << 7;
+    pub const PCI_SPEC_BAR_IS_IO: u32 = 1 << 0;
+    pub const PCI_SPEC_BAR_TYPE_64BIT: u32 = 0x04;
+    pub const PCI_SPEC_BAR_MEM_ADDR_MASK: u32 = 0xFFFF_FFF0;
+    pub const PCI_SPEC_MAX_CAP_HOPS: u8 = 48;
+
+    // PCI-SIG standard capability & extended capability IDs.
+    pub const PCI_SPEC_CAP_ID_VENDOR: u8 = 0x09;
+    pub const PCI_SPEC_CAP_ID_PCIE: u8 = 0x10;
+    pub const PCI_SPEC_CAP_ID_MSIX: u8 = 0x11;
+    pub const PCI_SPEC_ECAP_BASE: usize = 0x100;
+    pub const PCI_SPEC_ECAP_ID_ACS: u16 = 0x000D;
+    pub const PCI_SPEC_ECAP_ID_SRIOV: u16 = 0x0010;
+    pub const PCI_SPEC_ECAP_ID_PASID: u16 = 0x001B;
+
+    // PCI-SIG standard base class / subclass / prog-if codes.
+    pub const PCI_SPEC_CLASS_MASS_STORAGE: u8 = 0x01;
+    pub const PCI_SPEC_SUBCLASS_NVME: u8 = 0x08;
+    pub const PCI_SPEC_PROGIF_NVME: u8 = 0x02;
+    pub const PCI_SPEC_CLASS_NETWORK: u8 = 0x02;
+    pub const PCI_SPEC_CLASS_DISPLAY: u8 = 0x03;
+    pub const PCI_SPEC_CLASS_INPUT: u8 = 0x09;
+    pub const PCI_SPEC_CLASS_PROCESSING_ACCEL: u8 = 0x12;
+}
+
+// ── Consolidated Submodule: `console` ─────────────────────────────────────
+/// Centralized Ring 2 interactive console layout, color palette, and trusted UI labels.
+pub mod console {
+    /// Default console character grid dimensions for 1024x768 @ 8x16 font.
+    pub const UI_CONSOLE_DEFAULT_COLS: usize = 128;
+    pub const UI_CONSOLE_DEFAULT_ROWS: usize = 48;
+    /// Default full-viewport terminal grid geometry (`160x50 = 8,000` cells covering 1280x720 & 1280x800).
+    pub const UI_GRID_DEFAULT_COLS: usize = 160;
+    pub const UI_GRID_DEFAULT_ROWS: usize = 50;
+    pub const UI_GRID_DEFAULT_CELLS: usize = UI_GRID_DEFAULT_COLS * UI_GRID_DEFAULT_ROWS;
+    /// Canonical Layer 2 Trusted Human Approval Card dimensions (pixels).
+    pub const UI_APPROVAL_CARD_WIDTH_PX: u16 = 520;
+    pub const UI_APPROVAL_CARD_HEIGHT_PX: u16 = 112;
+    /// Reserved rows for trusted top status bar (never writable by untrusted apps).
+    pub const UI_CONSOLE_STATUS_ROWS: usize = 2;
+    /// Reserved rows for bottom typed command input and capability completion drawer.
+    pub const UI_CONSOLE_INPUT_ROWS: usize = 5;
+    /// Minimum arming delay ticks before a newly opened Approval Overlay accepts decision keys.
+    pub const SVC_APPROVAL_ARM_DELAY_TICKS: u64 = 2;
+
+    /// Canonical 0x00RRGGBB UI theme palette (high-contrast dark engineering console).
+    pub const UI_COLOR_BG: u32 = 0x000F_141C;
+    pub const UI_COLOR_FG: u32 = 0x00E6_EDF3;
+    pub const UI_COLOR_MUTED: u32 = 0x008B_949E;
+    pub const UI_COLOR_STATUS_BG: u32 = 0x0016_2436;
+    pub const UI_COLOR_STATUS_FG: u32 = 0x0079_C0FF;
+    pub const UI_COLOR_ACCENT: u32 = 0x003F_B950;
+    pub const UI_COLOR_WARN: u32 = 0x00D2_9922;
+    pub const UI_COLOR_DANGER_BG: u32 = 0x003D_1218;
+    pub const UI_COLOR_DANGER_FG: u32 = 0x00FF_7B72;
+    pub const UI_COLOR_BORDER: u32 = 0x0030_363D;
+
+    /// Centralized static UI chrome strings (zero scattered literals in console code).
+    pub const UI_CONSOLE_BANNER: &str = "GATEOS ZERO-PTY TYPED CONSOLE";
+    pub const UI_CONSOLE_HEADER_LINE: &str = "GateOS Native Console 0.1.0";
+    pub const UI_CONSOLE_PROMPT: &str = "os> ";
+    pub const UI_CONSOLE_GLYPH_CHEVRON: u16 = 0x276F; // '❯'
+    pub const UI_CONSOLE_GLYPH_OS_BADGE: u16 = 0x25A3; // '▣'
+    pub const UI_CONSOLE_DEFAULT_NS_PATH: &str = "kern.ns://session/workspace";
+    pub const UI_CONSOLE_APPROVAL_TITLE: &str = "TRUSTED HUMAN APPROVAL REQUIRED (T2)";
+    pub const UI_CONSOLE_APPROVAL_HINT: &str =
+        "[A] APPROVE   [D] DENY   (Enter disabled; focus-locked)";
+    pub const UI_CONSOLE_CANCEL_MSG: &str = "[CANCEL] operation cancellation requested";
+}
+
+// ── Consolidated Submodule: `crypto_domains` ─────────────────────────────────────
+/// Centralized cryptographic domain-separation tags and rescue protocol byte labels.
+///
+/// Single source of truth for every `domain_hash`, `fast_summary16`, and rescue authentication
+/// tag across Ring 0 and Ring 1 (zero scattered inline byte-string literals).
+pub mod crypto_domains {
+    pub const ABI_DOM_POLICY_V2: &[u8] = b"RING0_POLICY_V2";
+    pub const ABI_DOM_URI_V2: &[u8] = b"RING0_URI_V2";
+    pub const ABI_DOM_ACTION_V1: &[u8] = b"R0ACT1";
+    pub const ABI_DOM_ARGS_V1: &[u8] = b"R0ARGS1";
+    pub const ABI_DOM_INTENT_V1: &[u8] = b"R0INTENT1";
+    pub const ABI_DOM_ARG_LN: &[u8; 8] = b"R0ARG-LN";
+    pub const ABI_DOM_URI_LN: &[u8; 8] = b"R0URI-LN";
+    pub const ABI_DOM_ARG_T0: &[u8; 8] = b"R0ARG-T0";
+    pub const ABI_DOM_URI_T0: &[u8; 8] = b"R0URI-T0";
+    pub const ABI_DOM_FAULT_DETAIL: &[u8; 8] = b"R0FAULT!";
+    pub const ABI_DOM_AUDIT_KEY1: &[u8] = b"R0AUDIT-KEY1";
+    pub const ABI_DOM_BOOT_GEN1: &[u8] = b"R0BOOT-GEN1";
+    pub const ABI_DOM_RESCUE_AUTH1: &[u8] = b"R0RESCUE-AUTH1";
+    pub const ABI_DOM_IDL_CONTRACT_V2: &[u8] = b"R0IDL-CONTRACT-V2";
+    pub const ABI_DOM_RING1_OP_IR_V1: &[u8; 17] = b"OS-RING1-OP-IR-V1";
+    pub const ABI_DOM_RING1_URI_V2: &[u8; 9] = b"OS-URI-V2";
+    pub const ABI_DOM_RING1_NONCE_V2: &[u8; 17] = b"OS-RING1-NONCE-V2";
+    pub const ABI_DOM_RING1_ARGS_V2: &[u8; 10] = b"OS-ARGS-V2";
+    pub const ABI_DOM_RING1_PROFILE_V2: &[u8; 13] = b"OS-PROFILE-V2";
+    pub const ABI_DOM_SIDECAR_SEM_V1: &[u8; 17] = b"OS-SIDECAR-SEM-V1";
+    pub const ABI_DOM_STORAGE_MOUNT_PLAN_V1: &[u8; 24] = b"OS-STORAGE-MOUNT-PLAN-V1";
+    pub const SVC_TAG_RESCUE_AUTH_OK: &[u8] = b"AUTH_OK";
+    pub const ABI_REDACTED_DEBUG_LABEL: &str = "<redacted>";
+}
+
+// ── Consolidated Submodule: `display` ─────────────────────────────────────
+/// Centralized UEFI GOP framebuffer, display surface grant, and dirty-rect constants.
+pub mod display {
+    /// Canonical higher-half virtual base where linear framebuffer VRAM is mapped (PAT WC + NX).
+    pub const KERN_FB_BASE_VA: u64 = 0xFFFF_B000_0000_0000;
+    /// Maximum linear framebuffer bytes mapped at boot (32 MiB supports up to 4K 32bpp).
+    pub const KERN_FB_MAX_BYTES: u64 = 32 * 1024 * 1024;
+    /// Preferred boot framebuffer geometry (1280x720x32bpp 16:9 widescreen = 3.5 MiB VRAM).
+    pub const KERN_FB_PREF_WIDTH: u32 = 1280;
+    pub const KERN_FB_PREF_HEIGHT: u32 = 720;
+    /// Full-bleed edge-to-edge bottom status dock height (`1 px` hairline + `3 px` top + `16 px` text + `2 px` bottom).
+    pub const UI_STATUS_BAR_HEIGHT_PX: u16 = 22;
+    /// Vertical glyph offset inside the docked bottom status bar (`1 px` hairline + `3 px` top pad).
+    pub const UI_STATUS_BAR_TEXT_OFF_Y: u16 = 4;
+    /// Symmetrical top viewport padding (`10 px`: `720-22-10=43*16`, `768-22-10=46*16`, `800-22-10=48*16`).
+    pub const UI_VIEWPORT_PAD_TOP_PX: u16 = 10;
+
+    /// Pixel format identifiers (`BootFramebufferDesc::pixel_format`).
+    pub const UI_PIXEL_FMT_BGRX8888: u16 = 1;
+    pub const UI_PIXEL_FMT_RGBX8888: u16 = 2;
+
+    /// Framebuffer descriptor flags (`BootFramebufferDesc::flags`).
+    pub const KERN_FB_FLAG_PAT_WC_MAPPED: u16 = 1 << 0;
+    pub const KERN_FB_FLAG_VIRTIO_GPU: u16 = 1 << 1;
+    pub const KERN_FB_FLAG_ALL: u16 = 0x0003;
+
+    /// Maximum dirty rectangles batched into one `SurfaceCommitReq`.
+    pub const UI_MAX_DIRTY_RECTS: usize = 16;
+    /// Fixed bitmap glyph cell size in pixels (8x16 monospace).
+    pub const UI_GLYPH_WIDTH_PX: u16 = 8;
+    pub const UI_GLYPH_HEIGHT_PX: u16 = 16;
+
+    /// OASIS VirtIO 1.2 standard PCI transport identifiers for declarative matching.
+    pub const VIRTIO_SPEC_PCI_VENDOR_ID: u16 = 0x1AF4;
+    pub const VIRTIO_SPEC_DEV_BLK_TRANSITIONAL: u16 = 0x1001;
+    pub const VIRTIO_SPEC_DEV_BLK_MODERN: u16 = 0x1042;
+    pub const VIRTIO_SPEC_DEV_GPU: u16 = 0x1050;
+    pub const VIRTIO_SPEC_DEV_INPUT: u16 = 0x1052;
+    /// Standard hardware block sector size (512 B).
+    pub const BLK_SECTOR_BYTES: usize = 512;
+    pub const BLK_SECTOR_BYTES_U64: u64 = 512;
+}

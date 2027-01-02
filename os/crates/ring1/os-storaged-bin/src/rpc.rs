@@ -1,6 +1,14 @@
 //! Isolated `STORAGED.ELF` `DaemonServicePortal` (`GDM1`) RPC dispatch (`<= 280` lines,
 //! `#![forbid(unsafe_code)]`, 0 heap, 0 large stack arrays).
 
+//! # Consolidated Domain Module (`rpc`)
+//!
+//! Co-locates tightly coupled zero-heap subsystem logic inside a single
+//! governed compilation unit (`P ∈ [600, 1200]`, `E_eff ∈ [300, 800]`):
+//! - Inline submodules: `blk_port`.
+//! - Zero heap allocation, `#![forbid(unsafe_code)]`, fail-closed bounds checks.
+//! - All public and crate-internal paths preserved via parent module re-exports.
+
 use os_abi::block_abi::BlockTransportPort;
 use os_abi::codec::write_bytes;
 use os_abi::constants::{DOMAIN_STORAGE, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
@@ -57,7 +65,7 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
     rep.resp_seq = call.req_seq;
     if let Err(err) = call.validate(DAEMON_SERVICE_STORAGED) {
         rep.status = err.as_u16();
-        rep.write_gen = svc.active_write_gen;
+        rep.write_gen = svc.intake.active_write_gen;
         rep.state_flags = svc.state_flags();
         rep.digest = svc.health_digest().to_le_bytes();
         return rep.seal();
@@ -68,27 +76,18 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 u64::from(svc.blk_handle.media_state as u8),
                 svc.blk_store.gen_epoch(),
                 u64::from(svc.catalog.catalog_epoch()),
-                u64::from(svc.rejected_stale_gen),
+                u64::from(svc.intake.rejected_stale_gen),
             ];
             Ok(())
         }
 
         // Single-writer generation lifecycle controls (`ACTIVATE_GEN` / `FREEZE_AND_DRAIN`).
-        DAEMON_OP_ACTIVATE_GEN => {
-            if call.write_gen == 0 || call.write_gen < svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                svc.active_write_gen = call.write_gen;
-                svc.frozen = false;
-                svc.last_req_seq = call.req_seq;
-                rep.results[0] = u64::from(svc.active_write_gen);
-                Ok(())
-            }
-        }
+        DAEMON_OP_ACTIVATE_GEN => svc.intake.promote(call.write_gen).map(|g| {
+            svc.last_req_seq = call.req_seq;
+            rep.results[0] = u64::from(g);
+        }),
         // Lifecycle freeze & drain: reject subsequent mutations after flushing recovered media.
-        DAEMON_OP_FREEZE_AND_DRAIN => svc.require_active_gen(call.write_gen, true).and_then(|()| {
-            svc.frozen = true;
+        DAEMON_OP_FREEZE_AND_DRAIN => svc.intake.freeze(call.write_gen).and_then(|()| {
             if svc.blk_handle.media_state == DiskMediaState::Recovered && blk.is_some() {
                 flush_and_record(svc, blk.as_deref_mut())?;
             }
@@ -108,21 +107,15 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 })
         }
         // Health digest telemetry query (allowed while frozen if write_gen matches).
-        STORAGED_OP_QUERY_DIGEST => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                let d = svc.health_digest();
-                rep.results = [
-                    d.pool_epoch,
-                    d.live_physical_bytes,
-                    u64::from(d.catalog_epoch),
-                    u64::from(svc.rejected_stale_gen),
-                ];
-                Ok(())
-            }
-        }
+        STORAGED_OP_QUERY_DIGEST => svc.intake.require_query(call.write_gen).map(|()| {
+            let d = svc.health_digest();
+            rep.results = [
+                d.pool_epoch,
+                d.live_physical_bytes,
+                u64::from(d.catalog_epoch),
+                u64::from(svc.intake.rejected_stale_gen),
+            ];
+        }),
         // Catalog object / collection creation under active single-writer generation.
         STORAGED_OP_CREATE_ENTRY => svc
             .require_active_gen(call.write_gen, false)
@@ -393,38 +386,33 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 })
         }
         // Read an object strictly as it existed at a pinned RO snapshot generation.
-        STORAGED_OP_SNAPSHOT_READ => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else {
-                let obj_id = call.args[1];
-                let pin_opt = u32::try_from(call.args[0])
-                    .ok()
-                    .and_then(|sid| svc.blk_store.get_ro_snapshot(sid).map(|p| (sid, p)));
-                match (pin_opt, obj_id, blk) {
-                    (Some((sid, pin)), oid, Some(b)) if oid != 0 => svc
-                        .blk_store
-                        .read_verified_at_snapshot(
-                            b,
-                            sid,
-                            oid,
-                            &mut svc.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
-                        )
-                        .map(|n| {
-                            let _ = write_bytes(payload, 0, &svc.io_scratch[..n]);
-                            rep.payload_len = n as u32;
-                            rep.results = [
-                                n as u64,
-                                pin.pinned_gen_epoch,
-                                u64::from(os_abi::codec::crc32c_abi(&svc.io_scratch[..n])),
-                                0,
-                            ];
-                        }),
-                    _ => Err(KernelErrorCode::ResourceNotFound),
-                }
+        STORAGED_OP_SNAPSHOT_READ => svc.intake.require_query(call.write_gen).and_then(|()| {
+            let obj_id = call.args[1];
+            let pin_opt = u32::try_from(call.args[0])
+                .ok()
+                .and_then(|sid| svc.blk_store.get_ro_snapshot(sid).map(|p| (sid, p)));
+            match (pin_opt, obj_id, blk) {
+                (Some((sid, pin)), oid, Some(b)) if oid != 0 => svc
+                    .blk_store
+                    .read_verified_at_snapshot(
+                        b,
+                        sid,
+                        oid,
+                        &mut svc.io_scratch[..KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+                    )
+                    .map(|n| {
+                        let _ = write_bytes(payload, 0, &svc.io_scratch[..n]);
+                        rep.payload_len = n as u32;
+                        rep.results = [
+                            n as u64,
+                            pin.pinned_gen_epoch,
+                            u64::from(os_abi::codec::crc32c_abi(&svc.io_scratch[..n])),
+                            0,
+                        ];
+                    }),
+                _ => Err(KernelErrorCode::ResourceNotFound),
             }
-        }
+        }),
         STORAGED_OP_RECEIPT_UPSERT => {
             crate::upgrade_receipt_rpc::handle_receipt_upsert(svc, call, payload, blk, &mut rep)
         }
@@ -435,11 +423,8 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
             crate::upgrade_receipt_rpc::handle_upgrade_ctl(svc, call, payload, blk, &mut rep)
         }
         // Read-only media stats or CRC32C-verified CoW object readback.
-        STORAGED_OP_STAT_MEDIA => {
-            if svc.active_write_gen != 0 && call.write_gen != svc.active_write_gen {
-                svc.rejected_stale_gen = svc.rejected_stale_gen.saturating_add(1);
-                Err(KernelErrorCode::InvalidGeneration)
-            } else if call.args[0] != 0 {
+        STORAGED_OP_STAT_MEDIA => svc.intake.require_query(call.write_gen).and_then(|()| {
+            if call.args[0] != 0 {
                 match blk {
                     None => Err(KernelErrorCode::ResourceNotFound),
                     Some(b) => svc
@@ -471,14 +456,235 @@ pub(crate) fn dispatch_portal_call<B: BlockTransportPort>(
                 ];
                 Ok(())
             }
-        }
+        }),
         _ => Err(KernelErrorCode::Unsupported),
     };
     if let Err(err) = res {
         rep.status = err.as_u16();
     }
-    rep.write_gen = svc.active_write_gen;
+    rep.write_gen = svc.intake.active_write_gen;
     rep.state_flags = svc.state_flags();
     rep.digest = svc.health_digest().to_le_bytes();
     rep.seal()
+}
+
+// ── Consolidated Submodule: `blk_port` ─────────────────────────────────────
+/// Zero-unsafe Ring 1 `STORAGED.ELF` isolated `BLKDRV.ELF` (`CR3 #3`) block transport port
+/// (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, 0 B `.data`).
+pub mod blk_port {
+    use core::sync::atomic::{Ordering, fence};
+
+    use os_abi::blkdrv_shm::{
+        BLKDRV_REQ_FLUSH, BLKDRV_REQ_READ, BLKDRV_REQ_WRITE, DRV_GRANT_CMD_BIND,
+        DRV_GRANT_CMD_QUERY, DRV_GRANT_CMD_STEP,
+    };
+    use os_abi::block_abi::{BlockGeometry, BlockTransportPort};
+    use os_abi::constants::{
+        ABI_PAGE_BYTES, BLK_SECTOR_BYTES, BLK_SECTOR_BYTES_U64, KERN_DRV_BLK_SHM_VA,
+    };
+    use os_abi::error::KernelErrorCode;
+    use os_user_rt::{DaemonPortalServerView, sys_driver_grant_bind};
+
+    const SLOT_BLKDRV: u64 = 2;
+    const SECTORS_PER_4K_BLOCK: u64 = (ABI_PAGE_BYTES as u64) / BLK_SECTOR_BYTES_U64;
+
+    pub use os_abi::blkdrv_shm::DiskMediaState;
+
+    /// Persistent zero-`.data` handle to the Ring 0-transferred `BLKDRV.ELF` transport.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct StoragedBlkHandle {
+        pub attached: bool,
+        pub media_state: DiskMediaState,
+        pub grant_epoch: u32,
+        pub next_seq: u32,
+        pub total_sectors: u64,
+        pub supports_flush: bool,
+        pub read_only: bool,
+    }
+
+    impl StoragedBlkHandle {
+        pub const ZERO: Self = Self {
+            attached: false,
+            media_state: DiskMediaState::Detached,
+            grant_epoch: 0,
+            next_seq: 0,
+            total_sectors: 0,
+            supports_flush: false,
+            read_only: false,
+        };
+
+        #[inline]
+        #[must_use]
+        pub const fn total_4k_blocks(&self) -> u64 {
+            self.total_sectors / SECTORS_PER_4K_BLOCK
+        }
+
+        /// Bind and start `BLKDRV.ELF` after Ring 0 has physically transferred `KERN_DRV_BLK_SHM_VA`.
+        #[cfg_attr(target_os = "none", inline(never))]
+        pub fn bind_and_start(
+            &mut self,
+            portal: &mut DaemonPortalServerView,
+        ) -> Result<(), KernelErrorCode> {
+            if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1
+                || portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err()
+            {
+                return Err(KernelErrorCode::ResourceNotFound);
+            }
+            let epoch = sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_BIND, 0, 0);
+            if epoch == 0 || epoch == u64::MAX {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_STEP, 0, 0) != 0 {
+                return Err(KernelErrorCode::InternalCorruption);
+            }
+            fence(Ordering::Acquire);
+            let (ready, sectors, supports_flush) = portal.with_regions(|r| {
+                let Some((hdr, _)) = r.blkdrv_shm else {
+                    return (false, 0, false);
+                };
+                (
+                    hdr.driver_ready != 0,
+                    hdr.total_sectors,
+                    hdr.supports_flush != 0,
+                )
+            });
+            if !ready || sectors == 0 {
+                return Err(KernelErrorCode::InternalCorruption);
+            }
+            self.attached = true;
+            self.grant_epoch = epoch as u32;
+            self.next_seq = 1;
+            self.total_sectors = sectors;
+            self.supports_flush = supports_flush;
+            Ok(())
+        }
+
+        /// Borrow `portal` transiently to issue VT-d-enforced sector I/O or `FLUSH`.
+        pub fn with_port<R>(
+            &mut self,
+            portal: &mut DaemonPortalServerView,
+            f: impl FnOnce(&mut StoragedBlkPort<'_>) -> R,
+        ) -> Option<R> {
+            if !self.attached || self.grant_epoch == 0 || self.total_sectors == 0 {
+                return None;
+            }
+            let mut port = StoragedBlkPort {
+                portal,
+                grant_epoch: self.grant_epoch,
+                next_seq: self.next_seq.max(1),
+                total_sectors: self.total_sectors,
+                supports_flush: self.supports_flush,
+            };
+            let out = f(&mut port);
+            self.next_seq = port.next_seq;
+            Some(out)
+        }
+    }
+
+    pub struct StoragedBlkPort<'a> {
+        portal: &'a mut DaemonPortalServerView,
+        grant_epoch: u32,
+        next_seq: u32,
+        total_sectors: u64,
+        supports_flush: bool,
+    }
+
+    impl StoragedBlkPort<'_> {
+        #[cfg_attr(target_os = "none", inline(never))]
+        fn submit_cmd(
+            &mut self,
+            op: u32,
+            lba: u64,
+            len: usize,
+            write_src: Option<&[u8]>,
+            read_dst: Option<&mut [u8]>,
+        ) -> Result<(), KernelErrorCode> {
+            if (op == BLKDRV_REQ_READ || op == BLKDRV_REQ_WRITE)
+                && (len == 0 || !len.is_multiple_of(BLK_SECTOR_BYTES) || len > ABI_PAGE_BYTES)
+            {
+                return Err(KernelErrorCode::InvalidLength);
+            }
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let epoch = self.grant_epoch;
+            self.portal.with_regions(|r| {
+                let Some((hdr, data)) = r.blkdrv_shm else {
+                    return Err(KernelErrorCode::ResourceNotFound);
+                };
+                if let Some(src) = write_src {
+                    if src.len() > data.len() {
+                        return Err(KernelErrorCode::InvalidLength);
+                    }
+                    os_abi::codec::write_bytes(data, 0, src);
+                }
+                hdr.req_op = op;
+                hdr.req_lba = lba;
+                hdr.req_len = len as u32;
+                hdr.req_grant_epoch = epoch;
+                fence(Ordering::Release);
+                hdr.req_seq = seq;
+                Ok(())
+            })?;
+            if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_STEP, 0, 0) != 0 {
+                return Err(KernelErrorCode::InternalCorruption);
+            }
+            fence(Ordering::Acquire);
+            self.portal.with_regions(|r| {
+                let Some((hdr, data)) = r.blkdrv_shm else {
+                    return Err(KernelErrorCode::ResourceNotFound);
+                };
+                if hdr.resp_seq != seq || hdr.resp_grant_epoch != epoch || hdr.resp_status != 0 {
+                    return Err(KernelErrorCode::InternalCorruption);
+                }
+                if let Some(dst) = read_dst {
+                    if dst.len() > data.len() {
+                        return Err(KernelErrorCode::InvalidLength);
+                    }
+                    if let Some(src_slice) = data.get(..dst.len()) {
+                        os_abi::codec::write_bytes(dst, 0, src_slice);
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    impl BlockTransportPort for StoragedBlkPort<'_> {
+        fn geometry(&self) -> BlockGeometry {
+            BlockGeometry {
+                sector_bytes: BLK_SECTOR_BYTES as u32,
+                total_sectors: self.total_sectors,
+                supports_flush: self.supports_flush,
+                read_only: false,
+            }
+        }
+
+        fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> Result<(), KernelErrorCode> {
+            self.submit_cmd(BLKDRV_REQ_READ, lba, dst.len(), None, Some(dst))
+        }
+
+        fn write_sectors(
+            &mut self,
+            lba: u64,
+            src: &[u8],
+            flush_fua: bool,
+        ) -> Result<(), KernelErrorCode> {
+            self.submit_cmd(BLKDRV_REQ_WRITE, lba, src.len(), Some(src), None)?;
+            if flush_fua {
+                self.flush()?;
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), KernelErrorCode> {
+            if !self.supports_flush {
+                return Ok(());
+            }
+            self.submit_cmd(BLKDRV_REQ_FLUSH, 0, 0, None, None)
+        }
+
+        fn quiesce_and_reset(&mut self) -> Result<(), KernelErrorCode> {
+            Ok(())
+        }
+    }
 }

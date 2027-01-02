@@ -424,3 +424,391 @@ impl<P: ArchPort, const MAX_MAPS: usize> VSpace<P, MAX_MAPS> {
         self.unmap_all_report().completed
     }
 }
+
+// ── Consolidated Submodule: `device_inventory` ─────────────────────────────────────
+/// Ring 0 read-only bounded hardware device inventory (`DeviceInventoryTable<MAX_DEVS>`,
+/// `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
+///
+/// Populated exclusively by Ring 0 boot/ACPI/ECAM discovery and exposed read-only to Ring 1
+/// `os-svc-devmgr` via `ClosedSyscallOp::DeviceInventoryQuery`. Enforces unique `(bus, seg, bdf)`
+/// and immutable boot sealing (`seal_boot_inventory`).
+pub mod device_inventory {
+    use os_abi::bitset_pool::valid_mask_u64;
+    use os_abi::device_abi::{BusKind, DeviceDesc};
+    use os_abi::error::KernelErrorCode;
+
+    /// Fixed-capacity Ring 0 read-only hardware inventory (`1 <= MAX_DEVS <= 64`, 0 heap).
+    #[repr(C, align(64))]
+    #[derive(Debug, Clone)]
+    pub struct DeviceInventoryTable<const MAX_DEVS: usize = 32> {
+        live_mask: u64,
+        bus_masks: [u64; 8],
+        uids: [u32; MAX_DEVS],
+        bus_keys: [u64; MAX_DEVS],
+        entries: [DeviceDesc; MAX_DEVS],
+        boot_sealed: bool,
+        inventory_epoch: u64,
+    }
+
+    impl<const MAX_DEVS: usize> Default for DeviceInventoryTable<MAX_DEVS> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
+        const VALID_MASK: u64 = {
+            assert!(MAX_DEVS > 0 && MAX_DEVS <= 64);
+            valid_mask_u64(MAX_DEVS)
+        };
+
+        #[must_use]
+        pub const fn new() -> Self {
+            let _ = Self::VALID_MASK;
+            Self {
+                live_mask: 0,
+                bus_masks: [0u64; 8],
+                uids: [0u32; MAX_DEVS],
+                bus_keys: [0u64; MAX_DEVS],
+                entries: [DeviceDesc::empty(); MAX_DEVS],
+                boot_sealed: false,
+                inventory_epoch: 1,
+            }
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn pack_bus_key(bus_kind: u16, segment: u16, bus_addr_bdf: u32) -> u64 {
+            ((bus_kind as u64) << 48) | ((segment as u64) << 32) | (bus_addr_bdf as u64)
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn live_count(&self) -> usize {
+            self.live_mask.count_ones() as usize
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn is_boot_sealed(&self) -> bool {
+            self.boot_sealed
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn inventory_epoch(&self) -> u64 {
+            self.inventory_epoch
+        }
+
+        /// Seal boot-time inventory so unprivileged paths cannot mutate initial hardware records.
+        pub fn seal_boot_inventory(&mut self) {
+            self.boot_sealed = true;
+        }
+
+        #[inline]
+        fn find_slot_by_uid(&self, device_uid: u32) -> Option<usize> {
+            let mut mask = self.live_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if self.uids[idx] == device_uid {
+                    return Some(idx);
+                }
+            }
+            None
+        }
+
+        #[inline]
+        fn find_slot_by_bus_key(&self, bus_kind: u16, key: u64) -> Option<usize> {
+            let mut mask = self.live_mask & self.bus_masks[usize::from(bus_kind & 7)];
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if self.bus_keys[idx] == key {
+                    return Some(idx);
+                }
+            }
+            None
+        }
+
+        /// Register one validated `DeviceDesc` during boot discovery (rejects duplicates & sealed writes).
+        #[cold]
+        pub fn register_boot_device(&mut self, desc: DeviceDesc) -> Result<u8, KernelErrorCode> {
+            if self.boot_sealed {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            self.insert_checked(desc)
+        }
+
+        /// Register one validated hot-plugged device after boot sealing (requires explicit hotplug flag).
+        pub fn register_hotplug_device(&mut self, desc: DeviceDesc) -> Result<u8, KernelErrorCode> {
+            if (desc.flags & os_abi::constants::SVC_DEV_FLAG_HOTPLUGGABLE) == 0 {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            self.insert_checked(desc)
+        }
+
+        fn insert_checked(&mut self, desc: DeviceDesc) -> Result<u8, KernelErrorCode> {
+            desc.validate()?;
+            let key = Self::pack_bus_key(desc.bus_kind, desc.segment, desc.bus_addr_bdf);
+            if self.find_slot_by_uid(desc.device_uid).is_some()
+                || self.find_slot_by_bus_key(desc.bus_kind, key).is_some()
+            {
+                return Err(KernelErrorCode::ProviderConflict);
+            }
+            let free = (!self.live_mask) & Self::VALID_MASK;
+            if free == 0 {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            let idx = free.trailing_zeros() as usize;
+            let bit = 1u64 << idx;
+            self.live_mask |= bit;
+            self.bus_masks[usize::from(desc.bus_kind & 7)] |= bit;
+            self.uids[idx] = desc.device_uid;
+            self.bus_keys[idx] = key;
+            self.entries[idx] = desc;
+            self.inventory_epoch = self.inventory_epoch.saturating_add(1);
+            Ok(idx as u8)
+        }
+
+        /// Remove a hot-unplugged device from the inventory (bumps `inventory_epoch`).
+        pub fn remove_hotplug_device(
+            &mut self,
+            device_uid: u32,
+        ) -> Result<DeviceDesc, KernelErrorCode> {
+            let idx = self
+                .find_slot_by_uid(device_uid)
+                .ok_or(KernelErrorCode::ResourceNotFound)?;
+            let prev = self.entries[idx];
+            if (prev.flags & os_abi::constants::SVC_DEV_FLAG_HOTPLUGGABLE) == 0 {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            let bit = 1u64 << idx;
+            self.live_mask &= !bit;
+            self.bus_masks[usize::from(prev.bus_kind & 7)] &= !bit;
+            self.uids[idx] = 0;
+            self.bus_keys[idx] = 0;
+            self.inventory_epoch = self.inventory_epoch.saturating_add(1);
+            Ok(prev)
+        }
+
+        /// O(live) read-only lookup by unique `device_uid`.
+        #[inline]
+        #[must_use]
+        pub fn get_by_uid(&self, device_uid: u32) -> Option<&DeviceDesc> {
+            let idx = self.find_slot_by_uid(device_uid)?;
+            Some(&self.entries[idx])
+        }
+
+        /// O(live) read-only lookup by `(bus_kind, segment, bus_addr_bdf)`.
+        #[inline]
+        #[must_use]
+        pub fn get_by_bus_addr(
+            &self,
+            bus_kind: BusKind,
+            segment: u16,
+            bus_addr_bdf: u32,
+        ) -> Option<&DeviceDesc> {
+            let idx = self.find_slot_by_bus_key(
+                bus_kind.0,
+                Self::pack_bus_key(bus_kind.0, segment, bus_addr_bdf),
+            )?;
+            Some(&self.entries[idx])
+        }
+
+        /// Copy read-only snapshot entries (O(bus_live) bitset pre-filter when `bus_filter` is set).
+        pub fn snapshot(&self, bus_filter: Option<BusKind>, out: &mut [DeviceDesc]) -> usize {
+            let mut written = 0usize;
+            let mut mask = match bus_filter {
+                Some(b) => self.live_mask & self.bus_masks[usize::from(b.0 & 7)],
+                None => self.live_mask,
+            };
+            while mask != 0 && written < out.len() {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let entry = self.entries[idx];
+                if bus_filter.is_none_or(|b| entry.bus_kind == b.0) {
+                    out[written] = entry;
+                    written += 1;
+                }
+            }
+            written
+        }
+    }
+}
+
+// ── Consolidated Submodule: `caller_grant` ─────────────────────────────────────
+/// Tock-inspired `CallerGrantRegion`: caller-owned fixed-quota subscription/state buffers.
+///
+/// Instead of allocating kernel heap when a caller registers subscriptions or shared buffers,
+/// each grant is accounted against the caller's own bounded page quota and deterministically
+/// reclaimed in O(SLOTS) when the caller domain restarts or exits.
+pub mod caller_grant {
+    use os_abi::error::KernelErrorCode;
+
+    const PAGE_BYTES: u32 = os_abi::constants::ABI_PAGE_BYTES as u32;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CallerGrantEntry {
+        pub owner_domain_id: u32,
+        pub owner_generation: u32,
+        pub grant_id: u32,
+        pub vaddr: u64,
+        pub len_bytes: u32,
+        pub pages: u16,
+        pub writable: bool,
+        pub active: bool,
+    }
+
+    impl CallerGrantEntry {
+        #[must_use]
+        pub const fn empty() -> Self {
+            Self {
+                owner_domain_id: 0,
+                owner_generation: 0,
+                grant_id: 0,
+                vaddr: 0,
+                len_bytes: 0,
+                pages: 0,
+                writable: false,
+                active: false,
+            }
+        }
+    }
+
+    /// Fixed-capacity kernel table tracking caller-owned grant regions with zero heap allocation.
+    #[derive(Debug, Clone)]
+    pub struct CallerGrantRegion<const SLOTS: usize> {
+        slots: [CallerGrantEntry; SLOTS],
+        max_pages_per_domain: u16,
+        active_count: usize,
+    }
+
+    impl<const SLOTS: usize> CallerGrantRegion<SLOTS> {
+        #[must_use]
+        pub const fn new(max_pages_per_domain: u16) -> Self {
+            Self {
+                slots: [CallerGrantEntry::empty(); SLOTS],
+                max_pages_per_domain,
+                active_count: 0,
+            }
+        }
+
+        #[must_use]
+        pub const fn active_count(&self) -> usize {
+            self.active_count
+        }
+
+        #[must_use]
+        pub fn pages_used_by(&self, owner_domain_id: u32) -> u16 {
+            let mut total = 0u16;
+            let mut i = 0usize;
+            while i < SLOTS {
+                let s = &self.slots[i];
+                if s.active && s.owner_domain_id == owner_domain_id {
+                    total = total.saturating_add(s.pages);
+                }
+                i += 1;
+            }
+            total
+        }
+
+        /// Register a caller-owned memory grant, charged strictly against `owner_domain_id`'s quota.
+        pub fn allow(
+            &mut self,
+            owner_domain_id: u32,
+            owner_generation: u32,
+            grant_id: u32,
+            vaddr: u64,
+            len_bytes: u32,
+            writable: bool,
+        ) -> Result<usize, KernelErrorCode> {
+            if owner_domain_id == 0
+                || owner_generation == 0
+                || grant_id == 0
+                || vaddr == 0
+                || len_bytes == 0
+                || vaddr.checked_add(u64::from(len_bytes)).is_none()
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            let pages_u32 = len_bytes.div_ceil(PAGE_BYTES);
+            let Ok(pages) = u16::try_from(pages_u32) else {
+                return Err(KernelErrorCode::QuotaExceeded);
+            };
+            let used = self.pages_used_by(owner_domain_id);
+            let Some(next_used) = used.checked_add(pages) else {
+                return Err(KernelErrorCode::QuotaExceeded);
+            };
+            if next_used > self.max_pages_per_domain {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            // Reject duplicate (owner_domain_id, grant_id) and find first empty slot.
+            let mut empty_slot: Option<usize> = None;
+            let mut i = 0usize;
+            while i < SLOTS {
+                let s = &self.slots[i];
+                if s.active {
+                    if s.owner_domain_id == owner_domain_id && s.grant_id == grant_id {
+                        return Err(KernelErrorCode::ProviderConflict);
+                    }
+                } else if empty_slot.is_none() {
+                    empty_slot = Some(i);
+                }
+                i += 1;
+            }
+            let Some(idx) = empty_slot else {
+                return Err(KernelErrorCode::CapTableFull);
+            };
+            self.slots[idx] = CallerGrantEntry {
+                owner_domain_id,
+                owner_generation,
+                grant_id,
+                vaddr,
+                len_bytes,
+                pages,
+                writable,
+                active: true,
+            };
+            self.active_count += 1;
+            Ok(idx)
+        }
+
+        #[must_use]
+        pub fn lookup(
+            &self,
+            owner_domain_id: u32,
+            owner_generation: u32,
+            grant_id: u32,
+        ) -> Option<&CallerGrantEntry> {
+            let mut i = 0usize;
+            while i < SLOTS {
+                let s = &self.slots[i];
+                if s.active
+                    && s.owner_domain_id == owner_domain_id
+                    && s.owner_generation == owner_generation
+                    && s.grant_id == grant_id
+                {
+                    return Some(s);
+                }
+                i += 1;
+            }
+            None
+        }
+
+        /// Revoke all grants owned by `owner_domain_id` (zero-leak cleanup on domain restart/fault).
+        pub fn revoke_domain(&mut self, owner_domain_id: u32) -> usize {
+            let mut freed = 0usize;
+            let mut i = 0usize;
+            while i < SLOTS {
+                if self.slots[i].active && self.slots[i].owner_domain_id == owner_domain_id {
+                    self.slots[i] = CallerGrantEntry::empty();
+                    self.active_count = self.active_count.saturating_sub(1);
+                    freed += 1;
+                }
+                i += 1;
+            }
+            freed
+        }
+    }
+}

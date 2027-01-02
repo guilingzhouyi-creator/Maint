@@ -10,11 +10,11 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-pub mod chain_verify;
-pub mod elf64;
+pub use handoff_validate::chain_verify;
+pub use page_table_builder::elf64;
 pub mod handoff_validate;
 pub mod page_table_builder;
-pub mod slot_select;
+pub use handoff_validate::slot_select;
 
 pub use chain_verify::{BootChainInput, BootChainVerifier, VerifiedBootArtifacts};
 pub use elf64::{

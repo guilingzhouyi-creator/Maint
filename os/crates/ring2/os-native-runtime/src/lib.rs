@@ -11,9 +11,9 @@
 #![doc(hidden)]
 
 pub mod agent_runtime;
-pub mod idl_sdk;
-pub mod task_ir;
-pub mod trusted_ui;
+pub use agent_runtime::idl_sdk;
+pub use agent_runtime::task_ir;
+pub use agent_runtime::trusted_ui;
 
 pub use agent_runtime::{
     DegradationLevel, DegradationSignals, FlatProvenanceGraph, HygieneCheckId, HygieneReconciler,

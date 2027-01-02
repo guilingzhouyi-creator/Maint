@@ -1,5 +1,7 @@
 # GateOS 服务装载、状态所有权与故障切换
 
+> **当前主线权威接管事实（M20 基线）**：全部 **5 枚独立 Ring 1 守护进程**（`LOGD` / `STORAGED` / `COMPD` / `DEVMGRD` / `FONTD`）均已通过 `GEX2_N = 9` 外置引导目录装载并在启动链执行 5 步单写者切换（`TRACE_CODE 0xD006..0xD00F`），其中 `COMPD` 通过 `SlotDamagePlanner` 输出计划脏区且永久被 Ring 0 禁止接触 Layer 2 `TRUSTED_OVERLAY`，`FONTD` 独占 `KERN_ASSET_FONT_RO_VA`（96 KiB）写权并向 Ring 2 暴露只读硬件页。下文保留早期采样取证表供对比。
+
 `218c6afc` 启动链已调用 LOGD、STORAGED、COMPD 接管，分别检查审计确认、块端口撤权和可信层拒绝。实际激活随启动模式和返回值变化。[接管增量](SYSTEM_IMPLEMENTATION_DELTA.md)区分日志、存储与合成的验收差异。下文取样适用 `1209596a`。§1 是取证结果，§2–4 用于验收运行期委派及故障切换。实例租约见[服务激活](SERVICE_ACTIVATION.md)，设备与卷见[严格挂载](STRICT_MOUNT_CONTRACTS.md)。本页不分配镜像号、系统调用或新权限。
 
 ## 1. 从构建走到真实请求

@@ -61,13 +61,19 @@ pub fn build_rel_move_cmd(dx: i32, dy: i32) -> String {
     )
 }
 
-/// Build a QMP `input-send-event` mouse button press/release command (`"left"|"right"|"middle"`).
+/// Build a QMP `input-send-event` mouse button press/release command (`"left"|"right"|"middle"|"wheel-up"|"wheel-down"`).
 #[must_use]
 pub fn build_mouse_btn_cmd(button: &str, down: bool) -> String {
     let btn = escape_json_str(button);
     format!(
         "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"btn\",\"data\":{{\"down\":{down},\"button\":\"{btn}\"}}}}]}}}}"
     )
+}
+
+/// Build a QMP `input-send-event` scroll-wheel step command (`up == true` -> `"wheel-up"`, else `"wheel-down"`).
+#[must_use]
+pub fn build_mouse_wheel_cmd(up: bool, down: bool) -> String {
+    build_mouse_btn_cmd(if up { "wheel-up" } else { "wheel-down" }, down)
 }
 
 /// Build a QMP `screendump` command saving P6 PPM to `ppm_path`.
@@ -122,8 +128,8 @@ mod unix_impl {
     use std::time::{Duration, Instant};
 
     use super::{
-        ascii_char_to_chord, build_abs_move_cmd, build_mouse_btn_cmd, build_rel_move_cmd,
-        build_screendump_cmd, build_send_key_cmd,
+        ascii_char_to_chord, build_abs_move_cmd, build_mouse_btn_cmd, build_mouse_wheel_cmd,
+        build_rel_move_cmd, build_screendump_cmd, build_send_key_cmd,
     };
 
     /// Synchronous QMP UNIX socket client with automatic `qmp_capabilities` handshake.
@@ -248,6 +254,27 @@ mod unix_impl {
             let r2 = self.execute_raw(&build_mouse_btn_cmd(button, false))?;
             if r2.contains("\"error\"") {
                 return Err(io::Error::other(format!("QMP mouse up error: {r2}")));
+            }
+            Ok(())
+        }
+
+        pub fn mouse_wheel(&mut self, steps: i32) -> io::Result<()> {
+            if steps == 0 {
+                return Ok(());
+            }
+            let up = steps > 0;
+            let count = steps.unsigned_abs().min(32);
+            for _ in 0..count {
+                let r1 = self.execute_raw(&build_mouse_wheel_cmd(up, true))?;
+                if r1.contains("\"error\"") {
+                    return Err(io::Error::other(format!("QMP wheel press error: {r1}")));
+                }
+                thread::sleep(Duration::from_millis(20));
+                let r2 = self.execute_raw(&build_mouse_wheel_cmd(up, false))?;
+                if r2.contains("\"error\"") {
+                    return Err(io::Error::other(format!("QMP wheel release error: {r2}")));
+                }
+                thread::sleep(Duration::from_millis(25));
             }
             Ok(())
         }
@@ -420,6 +447,13 @@ mod non_unix_impl {
             _button: &str,
             _hold_ms: u64,
         ) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "QMP UNIX sockets require Linux/WSL2",
+            ))
+        }
+
+        pub fn mouse_wheel(&mut self, _steps: i32) -> io::Result<()> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "QMP UNIX sockets require Linux/WSL2",

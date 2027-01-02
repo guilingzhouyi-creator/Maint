@@ -1,6 +1,35 @@
 //! Hardware-neutral strongly-typed input events and focus-generation-bound queue grants
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero POSIX tty/pty/evdev leakage).
 
+//! # GateOS Keyboard, Scancode Set 1, and Global Hotkey ABI Architecture
+//!
+//! Defines the zero-heap, `#![forbid(unsafe_code)]` input event wire contract shared
+//! across Ring 0 (`os-kernel`), isolated `INPUTDRV.ELF`, Ring 1 `SYSD.ELF`, and
+//! Ring 2 interactive clients (`os-console-bin` / `os-desktop-bin`):
+//!
+//! - **Canonical KeyCode & Modifiers**: Every keyboard input (PS/2 Set 1, virtio-input,
+//!   xHCI HID boot keyboard, or serial VT/CSI fallback) normalizes into a single
+//!   fixed-layout `KeyEvent` with explicit `KeyAction` (`Press`/`Repeat`/`Release`)
+//!   and `KeyModifiers` bitmask (`Shift`/`Ctrl`/`Alt`/`Meta`).
+//! - **Single-Authority Global Hotkey Table**: `match_global_hotkey` is the sole SSOT
+//!   for system-level shortcuts (`Alt+Tab`, `Alt+F4`, `Ctrl+Alt+Esc`, `Meta+Space`,
+//!   `F1..F12` rescue/expose bindings); Ring 2 clients cannot intercept reserved
+//!   Ring 1 supervisor hotkeys.
+//! - **Fullscreen Console Scroll Discipline**: Navigation keys (`PageUp`/`PageDown`,
+//!   `Shift+Up`/`Shift+Down`, `Ctrl+Home`/`Ctrl+End`) and serial CSI sequences
+//!   (`\x1b[5~`/`\x1b[6~`) route deterministically into the Ring 2 viewport history
+//!   without activating the Tier 6 GUI mouse cursor plane.
+//! - **Zero-PTY Non-POSIX Guarantee**: Input rings deliver structured `KeyEvent`
+//!   frames directly through shared-memory SPSC queues (`InputQueueGrant`) with
+//!   explicit sequence numbers and drop counters — never byte-stream TTY line
+//!   disciplines or implicit `termios` echo loops.
+//! - **Fail-Closed Decode**: Unknown scancodes, truncated escape sequences, and
+//!   corrupted modifier bits decode to `None` without panicking or stalling the ring.
+//! - **Bounded Queue Grants**: `InputQueueGrant` enforces power-of-two slot counts
+//!   and cache-line-aligned head/tail cursors verified by host and Kani contracts.
+//! - **Repeat Rate Determinism**: Software key-repeat synthesis uses monotonic tick
+//!   intervals so held navigation keys scroll smoothly under both KVM and TCG.
+
 use crate::codec::Crc32cHasher;
 use crate::constants::{
     ABI_INPUT_GRANT_MAGIC, ABI_KEY_EVENT_MAGIC, ABI_VERSION, GLOBAL_HOTKEY_BIT_ALT_TAB,
@@ -340,6 +369,194 @@ pub const fn serial_byte_to_key_tuple(byte: u8) -> Option<(u16, u8, u8)> {
     None
 }
 
+/// Returns `true` for standalone modifier/lock keys that must NEVER trigger console `snap_to_bottom()`.
+#[inline]
+#[must_use]
+pub const fn is_pure_modifier_keycode(keycode: u16) -> bool {
+    matches!(
+        keycode,
+        crate::constants::KEY_LSHIFT
+            | crate::constants::KEY_RSHIFT
+            | crate::constants::KEY_LCTRL
+            | crate::constants::KEY_RCTRL
+            | crate::constants::KEY_LALT
+            | crate::constants::KEY_RALT
+            | crate::constants::KEY_LSUPER
+            | crate::constants::KEY_RSUPER
+            | crate::constants::KEY_CAPSLOCK
+    )
+}
+
+/// Zero-heap 8-byte bounded ANSI CSI decoder for COM1 UART scroll & navigation keys
+/// (`ESC [ 5 ~` PgUp, `ESC [ 6 ~` PgDn, `ESC [ A/B/C/D` arrows, `ESC [ H/F` Home/End,
+/// `ESC [ 1 ; 2 A/B` Shift+Up/Down, `ESC [ 1 ; 5 H/F` Ctrl+Home/End).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SerialCsiDecoder {
+    state: u8,
+    p0: u8,
+    p1: u8,
+    has_semi: u8,
+    esc_idle_polls: u8,
+    csi_len: u8,
+    csi_unknown: u8,
+    _pad: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<SerialCsiDecoder>() == 8);
+
+impl SerialCsiDecoder {
+    pub const ZERO: Self = Self {
+        state: 0,
+        p0: 0,
+        p1: 0,
+        has_semi: 0,
+        esc_idle_polls: 0,
+        csi_len: 0,
+        csi_unknown: 0,
+        _pad: 0,
+    };
+
+    #[inline]
+    pub const fn reset(&mut self) {
+        self.state = 0;
+        self.p0 = 0;
+        self.p1 = 0;
+        self.has_semi = 0;
+        self.esc_idle_polls = 0;
+        self.csi_len = 0;
+        self.csi_unknown = 0;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_esc(&self) -> bool {
+        self.state != 0
+    }
+
+    /// Flush a lone `ESC` byte as `KEY_ESC` once no follow-up `[` arrives within 2 idle polls,
+    /// and abort any truncated `ESC [` sequence cleanly after 4 idle polls so input never wedges.
+    #[inline]
+    pub fn poll_timeout_esc(&mut self) -> Option<(u16, u8, u8)> {
+        if self.state == 1 {
+            self.esc_idle_polls = self.esc_idle_polls.saturating_add(1);
+            if self.esc_idle_polls >= 2 {
+                self.reset();
+                return Some((KEY_ESC, 0, 0));
+            }
+        } else if self.state == 2 {
+            self.esc_idle_polls = self.esc_idle_polls.saturating_add(1);
+            if self.esc_idle_polls >= 4 {
+                self.reset();
+            }
+        }
+        None
+    }
+
+    /// Feed one COM1 serial byte; returns decoded `(keycode, modifiers, ascii)` when complete.
+    pub fn feed_byte(&mut self, byte: u8) -> Option<(u16, u8, u8)> {
+        use crate::constants::{
+            KEY_DELETE, KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_MOD_ALT, KEY_MOD_SHIFT,
+            KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_UP,
+        };
+        match self.state {
+            0 => {
+                if byte == 0x1B {
+                    self.state = 1;
+                    self.esc_idle_polls = 0;
+                    None
+                } else {
+                    serial_byte_to_key_tuple(byte)
+                }
+            }
+            1 => {
+                if byte == b'[' {
+                    self.state = 2;
+                    self.p0 = 0;
+                    self.p1 = 0;
+                    self.has_semi = 0;
+                    self.esc_idle_polls = 0;
+                    self.csi_len = 0;
+                    self.csi_unknown = 0;
+                    None
+                } else if byte == 0x1B {
+                    self.esc_idle_polls = 0;
+                    Some((KEY_ESC, 0, 0))
+                } else {
+                    self.reset();
+                    serial_byte_to_key_tuple(byte)
+                }
+            }
+            _ => {
+                self.esc_idle_polls = 0;
+                if byte == 0x1B {
+                    self.reset();
+                    self.state = 1;
+                    return None;
+                }
+                if (0x20..=0x3F).contains(&byte) {
+                    if self.csi_len >= 16 {
+                        self.reset();
+                        return None;
+                    }
+                    self.csi_len = self.csi_len.saturating_add(1);
+                    if byte.is_ascii_digit() && self.csi_unknown == 0 {
+                        let d = byte - b'0';
+                        if self.has_semi == 0 {
+                            self.p0 = self.p0.saturating_mul(10).saturating_add(d);
+                        } else {
+                            self.p1 = self.p1.saturating_mul(10).saturating_add(d);
+                        }
+                    } else if byte == b';' && self.has_semi == 0 && self.csi_unknown == 0 {
+                        self.has_semi = 1;
+                    } else {
+                        self.csi_unknown = 1;
+                    }
+                    return None;
+                }
+                let (p0, p1, unknown) = (self.p0, self.p1, self.csi_unknown);
+                self.reset();
+                if unknown != 0 || !(0x40..=0x7E).contains(&byte) {
+                    return None;
+                }
+                let mods = if p1 >= 2 {
+                    let m = p1 - 1;
+                    let mut out = 0u8;
+                    if (m & 1) != 0 {
+                        out |= KEY_MOD_SHIFT;
+                    }
+                    if (m & 2) != 0 {
+                        out |= KEY_MOD_ALT;
+                    }
+                    if (m & 4) != 0 {
+                        out |= KEY_MOD_CTRL;
+                    }
+                    out
+                } else {
+                    0
+                };
+                match byte {
+                    b'A' => Some((KEY_UP, mods, 0)),
+                    b'B' => Some((KEY_DOWN, mods, 0)),
+                    b'C' => Some((KEY_RIGHT, mods, 0)),
+                    b'D' => Some((KEY_LEFT, mods, 0)),
+                    b'H' => Some((KEY_HOME, mods, 0)),
+                    b'F' => Some((KEY_END, mods, 0)),
+                    b'~' => match p0 {
+                        1 | 7 => Some((KEY_HOME, mods, 0)),
+                        3 => Some((KEY_DELETE, mods, 0)),
+                        4 | 8 => Some((KEY_END, mods, 0)),
+                        5 => Some((KEY_PGUP, mods, 0)),
+                        6 => Some((KEY_PGDN, mods, 0)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
 /// Canonical COM1 / UART serial byte to [`KeyEvent`] projection (SSOT across Ring 0 & Ring 2).
 #[inline]
 #[must_use]
@@ -371,4 +588,19 @@ pub const fn ps2_set1_to_ascii(code: u8, shift: bool) -> Option<u8> {
     }
     let b = if shift { UPPER[idx] } else { LOWER[idx] };
     if b >= 0x20 && b < 0x7F { Some(b) } else { None }
+}
+
+#[doc(hidden)]
+pub(crate) mod root_exports {
+    pub use super::super::input_abi::{
+        InputQueueGrant, KeyAction, KeyCode, KeyEvent, KeyModifiers, match_global_hotkey,
+        ps2_set1_to_ascii, serial_byte_to_key_event,
+    };
+    pub use super::super::pointer_abi::{
+        INPUT_CAP_ALL, INPUT_CAP_KEYBOARD, INPUT_CAP_MULTI_TOUCH, INPUT_CAP_POINTER_ABS,
+        INPUT_CAP_POINTER_REL, INPUT_CAP_WHEEL_H, INPUT_CAP_WHEEL_V, MultiPointerMode,
+        PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_BTN_ALL, PTR_BTN_LEFT, PTR_BTN_MIDDLE, PTR_BTN_RIGHT,
+        PTR_BTN_SIDE4, PTR_BTN_SIDE5, PTR_FLAG_ALL, PTR_FLAG_COALESCED, PTR_FLAG_HIGH_RES_WHEEL,
+        PTR_FLAG_RELATIVE, PointerEvent, PointerEventKind, PointerSeatRole,
+    };
 }

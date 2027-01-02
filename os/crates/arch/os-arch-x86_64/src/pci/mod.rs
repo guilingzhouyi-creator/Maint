@@ -1,8 +1,8 @@
 //! PCIe ECAM configuration discovery & restricted Command-register control (`#![no_std]`).
 
 pub mod ecam;
-pub mod ecam_ctrl;
-pub mod enumerator;
+pub use ecam::ecam_ctrl;
+pub use ecam::enumerator;
 
 pub use ecam::{
     EcamReadWindow, McfgBusScanner, PciEcamReadPort, PcieExtCaps, PcieParsedFunction,

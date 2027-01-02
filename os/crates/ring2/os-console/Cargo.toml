@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 os-abi = { workspace = true }
+os-arch-x86_64 = { workspace = true }
 os-gfx-raster = { workspace = true }
 os-user-procmgr = { workspace = true }
 

@@ -491,3 +491,264 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize> BlockTransportP
         Ok(())
     }
 }
+
+// ── Consolidated Submodule: `host_loop` ─────────────────────────────────────
+/// Adaptive Hybrid Poll->IRQ CPL3 Block Driver Loop Host (`BlockDriverHost`, `#![no_std]`,
+/// `#![forbid(unsafe_code)]`, zero heap, zero runtime `%` division).
+pub mod host_loop {
+    use os_abi::constants::{DRV_BLOCK_POLL_SPINS, DRV_MAX_BATCH_SQE};
+    use os_abi::device_abi::DriverClassId;
+    use os_abi::driver_loop::{
+        DriverControlCmd, DriverHostControlState, DriverHostHealth, DriverHostPort, PollBudget,
+    };
+    use os_abi::error::KernelErrorCode;
+    use os_abi::fixed_ring::FixedRing;
+    use os_abi::procmgr_abi::HeartbeatFrame;
+    use os_drv_core::InterruptModerationController;
+
+    use crate::block_domain::{DriverBlockIoReq, IsolatedBlockDomain};
+
+    /// Hybrid Poll/IRQ CPL3 block driver loop host implementing `os_abi::DriverHostPort`.
+    ///
+    /// Cold start and idle cooldown (`idle_spins >= poll_spins_budget`) park in IRQ-armed mode;
+    /// sustained bursts stay in zero-IRQ poll mode (`poll_completions`) to avoid trap overhead.
+    #[derive(Debug)]
+    pub struct BlockDriverHost<const Q: usize = 32, const MAX_WINS: usize = 16> {
+        domain: IsolatedBlockDomain<MAX_WINS>,
+        ctrl: DriverHostControlState,
+        queue: FixedRing<(u32, DriverBlockIoReq), Q>,
+        in_flight: u16,
+        moderation: InterruptModerationController,
+    }
+
+    impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
+        #[must_use]
+        pub const fn new(domain: IsolatedBlockDomain<MAX_WINS>) -> Self {
+            Self {
+                domain,
+                ctrl: DriverHostControlState::new(),
+                queue: FixedRing::new_filled((0, DriverBlockIoReq::empty())),
+                in_flight: 0,
+                moderation: InterruptModerationController::new(DRV_BLOCK_POLL_SPINS),
+            }
+        }
+
+        pub fn domain_mut(&mut self) -> &mut IsolatedBlockDomain<MAX_WINS> {
+            &mut self.domain
+        }
+
+        pub fn set_poll_spins_budget(&mut self, spins: u32) {
+            self.moderation.set_poll_spins_budget(spins);
+        }
+
+        pub fn push_control(&mut self, cmd: DriverControlCmd) {
+            self.ctrl.push_control(cmd);
+        }
+
+        #[inline]
+        pub fn enqueue_io(
+            &mut self,
+            revocation_epoch: u32,
+            req: DriverBlockIoReq,
+        ) -> Result<(), KernelErrorCode> {
+            self.queue.push((revocation_epoch, req))
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn irq_acks_issued(&self) -> u64 {
+            self.moderation.irq_acks_issued()
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn poll_completions(&self) -> u64 {
+            self.moderation.poll_completions()
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn is_irq_armed(&self) -> bool {
+            self.moderation.is_irq_armed()
+        }
+
+        #[inline(always)]
+        #[must_use]
+        pub const fn last_heartbeat(&self) -> Option<HeartbeatFrame> {
+            self.ctrl.last_heartbeat()
+        }
+    }
+
+    impl<const Q: usize, const MAX_WINS: usize> DriverHostPort for BlockDriverHost<Q, MAX_WINS> {
+        fn driver_class_id(&self) -> DriverClassId {
+            self.domain.class_id()
+        }
+
+        fn poll_control(&mut self) -> DriverControlCmd {
+            self.ctrl.poll_control()
+        }
+
+        fn intake_and_submit(
+            &mut self,
+            max_sqes: usize,
+            expected_epoch: u32,
+        ) -> Result<usize, KernelErrorCode> {
+            if self.ctrl.is_quarantined() {
+                return Err(KernelErrorCode::PermissionDenied);
+            }
+            if let Some(grant) = self.domain.passthrough_grant()
+                && grant.revocation_epoch != expected_epoch
+            {
+                return Err(KernelErrorCode::StalePolicyEpoch);
+            }
+            let mut submitted = 0usize;
+            while submitted < max_sqes {
+                let Some((req_epoch, req)) = self.queue.pop() else {
+                    break;
+                };
+                if req_epoch != expected_epoch {
+                    return Err(KernelErrorCode::StalePolicyEpoch);
+                }
+                let _ = self.domain.submit_block_io(&req)?;
+                self.in_flight = self.in_flight.saturating_add(1);
+                submitted += 1;
+            }
+            Ok(submitted)
+        }
+
+        fn harvest_completions(&mut self, _now_tick: u64) -> Result<usize, KernelErrorCode> {
+            if self.in_flight == 0 {
+                let _ = self.moderation.on_idle_spin();
+                return Ok(0);
+            }
+            let done = usize::from(self.in_flight);
+            self.in_flight = 0;
+            self.moderation.on_completion_wake(done);
+            Ok(done)
+        }
+
+        fn in_flight_count(&self) -> u16 {
+            self.in_flight
+        }
+
+        fn abort_and_quarantine(&mut self, _fault_code: u16) {
+            self.domain.revoke_all_dma_windows();
+            self.domain.revoke_passthrough();
+            self.queue.clear();
+            self.in_flight = 0;
+            self.moderation.reset_on_quarantine();
+            self.ctrl.mark_quarantined();
+        }
+
+        fn emit_heartbeat(&mut self, frame: HeartbeatFrame) {
+            self.ctrl.emit_heartbeat(frame);
+        }
+
+        fn poll_budget(&self) -> PollBudget {
+            PollBudget {
+                max_items: Q.min(DRV_MAX_BATCH_SQE) as u16,
+                irq_rearm_watermark: 1,
+            }
+        }
+
+        fn handle_irq_or_rearm(&mut self, serviced_items: u16) -> bool {
+            let should_arm = self
+                .poll_budget()
+                .should_rearm_irq(serviced_items, self.in_flight);
+            self.moderation.set_irq_armed(should_arm);
+            should_arm
+        }
+
+        fn health_snapshot(&self) -> DriverHostHealth {
+            DriverHostHealth {
+                class_id: self.domain.class_id(),
+                in_flight: self.in_flight,
+                irq_armed: self.moderation.is_irq_armed(),
+                quarantined: self.ctrl.is_quarantined(),
+                completed_total: self
+                    .moderation
+                    .poll_completions()
+                    .saturating_add(self.moderation.irq_acks_issued()),
+            }
+        }
+    }
+}
+
+// ── Consolidated Submodule: `virtio_spec` ─────────────────────────────────────
+/// OASIS VirtIO 1.2 PCI Modern block specification constants & BAR region layout (`#![no_std]`).
+pub mod virtio_spec {
+    use os_abi::constants::{
+        ABI_PAGE_BYTES, BLK_SECTOR_BYTES, VIRTIO_SPEC_DEV_BLK_MODERN,
+        VIRTIO_SPEC_DEV_BLK_TRANSITIONAL, VIRTIO_SPEC_PCI_VENDOR_ID,
+    };
+
+    /// Standard OASIS VirtIO PCI identifiers & capability types (VirtIO 1.2 §4.1.2 / §4.1.4; SSOT in `os-abi`).
+    pub const VIRTIO_PCI_VENDOR_ID: u16 = VIRTIO_SPEC_PCI_VENDOR_ID;
+    pub const VIRTIO_PCI_DEVICE_BLK_TRANSITIONAL: u16 = VIRTIO_SPEC_DEV_BLK_TRANSITIONAL;
+    pub const VIRTIO_PCI_DEVICE_BLK_MODERN: u16 = VIRTIO_SPEC_DEV_BLK_MODERN;
+    pub const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+    pub const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+    pub const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+    pub const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+
+    // VirtIO 1.2 Common Configuration register offsets.
+    pub(crate) const COMMON_DEV_FEATURE_SELECT: usize = 0x00;
+    pub(crate) const COMMON_DEV_FEATURE: usize = 0x04;
+    pub(crate) const COMMON_DRV_FEATURE_SELECT: usize = 0x08;
+    pub(crate) const COMMON_DRV_FEATURE: usize = 0x0C;
+    pub(crate) const COMMON_DEV_STATUS: usize = 0x14;
+    pub(crate) const COMMON_QUEUE_SELECT: usize = 0x16;
+    pub(crate) const COMMON_QUEUE_SIZE: usize = 0x18;
+    pub(crate) const COMMON_QUEUE_ENABLE: usize = 0x1C;
+    pub(crate) const COMMON_QUEUE_NOTIFY_OFF: usize = 0x1E;
+    pub(crate) const COMMON_QUEUE_DESC_LO: usize = 0x20;
+    pub(crate) const COMMON_QUEUE_DESC_HI: usize = 0x24;
+    pub(crate) const COMMON_QUEUE_DRIVER_LO: usize = 0x28;
+    pub(crate) const COMMON_QUEUE_DRIVER_HI: usize = 0x2C;
+    pub(crate) const COMMON_QUEUE_DEVICE_LO: usize = 0x30;
+    pub(crate) const COMMON_QUEUE_DEVICE_HI: usize = 0x34;
+
+    // VirtIO 1.2 Device Status flags.
+    pub(crate) const STATUS_ACKNOWLEDGE: u8 = 1;
+    pub(crate) const STATUS_DRIVER: u8 = 2;
+    pub(crate) const STATUS_DRIVER_OK: u8 = 4;
+    pub(crate) const STATUS_FEATURES_OK: u8 = 8;
+
+    // Feature bits (lo word: bits 0..31; hi word: bits 32..63).
+    pub(crate) const VIRTIO_BLK_F_RO: u32 = 1 << 5;
+    pub(crate) const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
+    pub(crate) const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0; // bit 32
+    pub(crate) const VIRTIO_F_ACCESS_PLATFORM_HI: u32 = 1 << 1; // bit 33
+
+    // Split Virtqueue layout inside the 8 KiB authorized DMA region (Q=8).
+    pub const VIRTQ_QUEUE_SIZE: u16 = 8;
+    pub const VIRTQ_MIN_DMA_BYTES: usize = 8192;
+    pub(crate) const DESC_TABLE_OFF: usize = 0; // 8 * 16 B = 128 B
+    pub(crate) const AVAIL_RING_OFF: usize = 128; // flags(2) + idx(2) + ring[8](16) + used_ev(2)
+    pub(crate) const USED_RING_OFF: usize = 256; // flags(2) + idx(2) + ring[8](64) + avail_ev(2)
+    pub(crate) const REQ_HDR_OFF: usize = BLK_SECTOR_BYTES; // 16 B VirtioBlkReqHdr
+    pub(crate) const REQ_STATUS_OFF: usize = BLK_SECTOR_BYTES + 16; // 1 B status byte
+    pub(crate) const DATA_BUF_OFF: usize = ABI_PAGE_BYTES; // 4096 B sector bounce buffer
+    pub(crate) const MAX_XFER_BYTES: usize = ABI_PAGE_BYTES;
+
+    pub(crate) const VRING_DESC_F_NEXT: u16 = 1;
+    pub(crate) const VRING_DESC_F_WRITE: u16 = 2;
+
+    pub(crate) const VIRTIO_BLK_T_IN: u32 = 0;
+    pub(crate) const VIRTIO_BLK_T_OUT: u32 = 1;
+    pub(crate) const VIRTIO_BLK_T_FLUSH: u32 = 4;
+    pub(crate) const VIRTIO_BLK_S_OK: u8 = 0;
+    pub(crate) const VIRTIO_BLK_S_SENTINEL: u8 = 0xFF;
+
+    pub(crate) const DEFAULT_POLL_SPINS: u32 = 5_000_000;
+
+    /// Validated BAR-relative offsets for Modern VirtIO 1.2 PCI capabilities.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct VirtioBlkBarLayout {
+        pub common_off: usize,
+        pub notify_off: usize,
+        pub notify_off_multiplier: u32,
+        pub isr_off: usize,
+        pub device_off: usize,
+    }
+}

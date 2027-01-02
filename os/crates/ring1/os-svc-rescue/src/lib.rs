@@ -11,11 +11,10 @@
 #[cfg(feature = "pkg-txn")]
 extern crate alloc;
 
-pub mod auth;
-pub mod dispatcher;
-#[cfg(feature = "pkg-txn")]
+pub use pkg_txn::auth;
+pub use pkg_txn::dispatcher;
 pub mod pkg_txn;
-pub mod pkg_txn_static;
+pub use pkg_txn::pkg_txn_static;
 
 pub use auth::{MAX_AUTH_FAILURES, OfflineRescueAuth, compute_challenge_response};
 pub use dispatcher::{RescueBackendPort, RescueHealthSummary, RescueSession};

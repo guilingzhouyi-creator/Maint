@@ -416,3 +416,323 @@ pub fn seed_default_cluster_rules<const R: usize>(
     }
     Ok(added)
 }
+
+// ── Consolidated Submodule: `composite` ─────────────────────────────────────
+/// Fuchsia DFv2-inspired Composite Device Binding Specifications (`CompositeDeviceSpec` &
+/// `CompositeBindTable`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
+///
+/// Allows a composite driver (e.g., GPU + Audio + Display or NVMe + Platform Power Rail) to declare
+/// up to 4 parent device fragments that must all be satisfied before emitting a composite bind.
+pub mod composite {
+    use os_abi::device_abi::{DeviceDesc, DriverClassId, DriverMatchRule};
+    use os_abi::error::KernelErrorCode;
+
+    use crate::matcher::DriverMatchTable;
+
+    /// Maximum parent device fragments composing a single DFv2 composite device.
+    pub const MAX_COMPOSITE_PARENTS: usize = os_abi::constants::SVC_MAX_COMPOSITE_PARENTS;
+
+    /// Single parent-fragment requirement inside a [`CompositeDeviceSpec`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CompositeParentReq {
+        pub required_rule_id: u32,
+        pub required_class_id: DriverClassId,
+        pub required_bus_kind: u16,
+    }
+
+    impl CompositeParentReq {
+        #[must_use]
+        pub const fn empty() -> Self {
+            Self {
+                required_rule_id: 0,
+                required_class_id: DriverClassId(0),
+                required_bus_kind: 0,
+            }
+        }
+    }
+
+    /// Declarative DFv2-style composite device specification (zero heap, fixed parent array).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CompositeDeviceSpec {
+        pub composite_id: u32,
+        pub target_class_id: DriverClassId,
+        pub parent_count: u8,
+        pub parents: [CompositeParentReq; MAX_COMPOSITE_PARENTS],
+    }
+
+    impl CompositeDeviceSpec {
+        #[must_use]
+        pub const fn empty() -> Self {
+            Self {
+                composite_id: 0,
+                target_class_id: DriverClassId(0),
+                parent_count: 0,
+                parents: [CompositeParentReq::empty(); MAX_COMPOSITE_PARENTS],
+            }
+        }
+
+        pub fn validate(&self) -> Result<(), KernelErrorCode> {
+            let n = usize::from(self.parent_count);
+            if self.composite_id == 0
+                || self.target_class_id.0 == 0
+                || !(2..=MAX_COMPOSITE_PARENTS).contains(&n)
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+            for i in 0..n {
+                let p = self.parents[i];
+                if p.required_rule_id == 0 || p.required_class_id.0 == 0 {
+                    return Err(KernelErrorCode::InvalidField);
+                }
+                for other in &self.parents[(i + 1)..n] {
+                    if other.required_rule_id == p.required_rule_id {
+                        return Err(KernelErrorCode::ProviderConflict);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Resolved composite device ready for Ring 1 governance admission & driver host binding.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ResolvedComposite {
+        pub composite_id: u32,
+        pub target_class_id: DriverClassId,
+        pub parent_count: u8,
+        pub parent_device_uids: [u32; MAX_COMPOSITE_PARENTS],
+    }
+
+    /// Fixed-capacity composite specification registry (`CAP <= 16`, 0 heap).
+    #[derive(Debug, Clone)]
+    pub struct CompositeBindTable<const CAP: usize = 16> {
+        len: usize,
+        specs: [CompositeDeviceSpec; CAP],
+    }
+
+    impl<const CAP: usize> Default for CompositeBindTable<CAP> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<const CAP: usize> CompositeBindTable<CAP> {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self {
+                len: 0,
+                specs: [CompositeDeviceSpec::empty(); CAP],
+            }
+        }
+
+        #[must_use]
+        pub const fn spec_count(&self) -> usize {
+            self.len
+        }
+
+        /// Register a validated [`CompositeDeviceSpec`], rejecting duplicate `composite_id`.
+        pub fn register_spec(
+            &mut self,
+            spec: CompositeDeviceSpec,
+        ) -> Result<usize, KernelErrorCode> {
+            spec.validate()?;
+            for existing in &self.specs[..self.len] {
+                if existing.composite_id == spec.composite_id {
+                    return Err(KernelErrorCode::ProviderConflict);
+                }
+            }
+            if self.len >= CAP {
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            let idx = self.len;
+            self.specs[idx] = spec;
+            self.len += 1;
+            Ok(idx)
+        }
+
+        /// Evaluate which composite specs have all parent fragments satisfied by `devices` + `rules`.
+        pub fn evaluate_ready<const RULES: usize>(
+            &self,
+            devices: &[DeviceDesc],
+            rules: &DriverMatchTable<RULES>,
+            out: &mut [ResolvedComposite],
+        ) -> usize {
+            let mut produced = 0usize;
+            for spec in &self.specs[..self.len] {
+                if produced >= out.len() {
+                    break;
+                }
+                let pcount = usize::from(spec.parent_count);
+                let mut uids = [0u32; MAX_COMPOSITE_PARENTS];
+                let mut all_ok = true;
+
+                for pi in 0..pcount {
+                    let req = spec.parents[pi];
+                    let mut matched_uid = 0u32;
+                    for dev in devices {
+                        if req.required_bus_kind != 0 && dev.bus_kind != req.required_bus_kind {
+                            continue;
+                        }
+                        if let Some(m) = rules.match_device(dev)
+                            && m.rule.rule_id == req.required_rule_id
+                            && m.rule.class_id == req.required_class_id.0
+                        {
+                            matched_uid = dev.device_uid;
+                            break;
+                        }
+                    }
+                    if matched_uid == 0 {
+                        all_ok = false;
+                        break;
+                    }
+                    uids[pi] = matched_uid;
+                }
+
+                if all_ok {
+                    out[produced] = ResolvedComposite {
+                        composite_id: spec.composite_id,
+                        target_class_id: spec.target_class_id,
+                        parent_count: spec.parent_count,
+                        parent_device_uids: uids,
+                    };
+                    produced += 1;
+                }
+            }
+            produced
+        }
+    }
+
+    /// Detect conflicting match rules: identical `(match_mask, key_fields, priority)` mapped to
+    /// different `DriverClassId`s violates unambiguous deterministic binding (`ProviderConflict`).
+    pub fn has_conflicting_match_rule(
+        existing: &[DriverMatchRule],
+        candidate: &DriverMatchRule,
+    ) -> bool {
+        existing.iter().any(|r| {
+            r.rule_id == candidate.rule_id
+                || (r.match_mask == candidate.match_mask
+                    && r.priority == candidate.priority
+                    && r.bus_kind == candidate.bus_kind
+                    && r.vendor_id == candidate.vendor_id
+                    && r.device_id == candidate.device_id
+                    && r.class_code == candidate.class_code
+                    && r.subclass == candidate.subclass
+                    && r.prog_if == candidate.prog_if
+                    && r.compat_hash == candidate.compat_hash
+                    && r.class_id != candidate.class_id)
+        })
+    }
+}
+
+// ── Consolidated Submodule: `tree_query` ─────────────────────────────────────
+/// Unified 5-class open driver registration helpers and live `dev.tree` topology table export
+/// (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero hardcoded device rows).
+pub mod tree_query {
+    use os_abi::device_abi::{
+        BusEnumeratorPort, BusKind, DeviceLifecycleState, DriverClassId, DriverClassManagerPort,
+        DriverMatchRule,
+    };
+    use os_abi::error::KernelErrorCode;
+    use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
+
+    use crate::matcher::DriverMatchTable;
+    use crate::orchestrator::DriverOrchestrator;
+
+    #[must_use]
+    pub const fn lifecycle_state_label(state: DeviceLifecycleState) -> &'static str {
+        match state {
+            DeviceLifecycleState::Discovered => "DISCOVERED",
+            DeviceLifecycleState::Matched => "MATCHED",
+            DeviceLifecycleState::Admitted => "ADMITTED",
+            DeviceLifecycleState::Binding => "BINDING",
+            DeviceLifecycleState::Online => "ONLINE",
+            DeviceLifecycleState::Degraded => "DEGRADED",
+            DeviceLifecycleState::Quarantined => "QUARANTINED",
+            DeviceLifecycleState::Detached => "DETACHED",
+        }
+    }
+
+    /// Resolve display name dynamically from self-reporting [`BusEnumeratorPort`]s (zero hardcoded bus match).
+    #[must_use]
+    pub fn resolve_bus_label<'a>(
+        bus: BusKind,
+        enumerators: &[&'a dyn BusEnumeratorPort],
+    ) -> &'a str {
+        for e in enumerators {
+            if e.bus_kind() == bus {
+                return e.display_name();
+            }
+        }
+        "EXT-BUS"
+    }
+
+    /// Resolve display name dynamically from self-reporting [`DriverClassManagerPort`]s (zero hardcoded class match).
+    #[must_use]
+    pub fn resolve_class_label<'a>(
+        class_id: DriverClassId,
+        class_managers: &[&'a dyn DriverClassManagerPort],
+    ) -> &'a str {
+        for m in class_managers {
+            if m.class_id() == class_id {
+                return m.display_name();
+            }
+        }
+        "EXT-CLS"
+    }
+
+    /// Export live device & bound driver topology from `DriverOrchestrator` using self-reported
+    /// bus/class display names (`IdlResultTable`, zero hardcoded bus or class match arms).
+    #[must_use]
+    pub fn export_device_tree_table<const N: usize>(
+        orch: &DriverOrchestrator<N>,
+        enumerators: &[&dyn BusEnumeratorPort],
+        class_managers: &[&dyn DriverClassManagerPort],
+    ) -> IdlResultTable {
+        let mut table = IdlResultTable::new("UNIFIED DEVICE MANAGER TOPOLOGY (dev.tree)");
+        let _ = table.add_column(IdlColumnDesc::new("UID", 5));
+        let _ = table.add_column(IdlColumnDesc::new("BUS", 10));
+        let _ = table.add_column(IdlColumnDesc::new("CLASS", 8));
+        let _ = table.add_column(IdlColumnDesc::new("STATE", 12));
+        let _ = table.add_column(IdlColumnDesc::new("VENDOR", 10));
+        let _ = table.add_column(IdlColumnDesc::new("FAULTS", 6));
+
+        let mut mask = orch.occupied_mask();
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(rec) = orch.record_by_slot(idx) {
+                let class_lbl = rec
+                    .matched_rule
+                    .map(|r| resolve_class_label(DriverClassId(r.class_id), class_managers))
+                    .unwrap_or("UNBOUND");
+                let row = [
+                    IdlCell::U64(u64::from(rec.device.device_uid)),
+                    IdlCell::text(resolve_bus_label(BusKind(rec.device.bus_kind), enumerators)),
+                    IdlCell::text(class_lbl),
+                    IdlCell::text(lifecycle_state_label(rec.state)),
+                    IdlCell::Hex32(u32::from(rec.device.vendor_id)),
+                    IdlCell::U64(u64::from(rec.fault_count)),
+                ];
+                if table.push_row(&row).is_err() {
+                    break;
+                }
+            }
+        }
+        table
+    }
+
+    /// Register a batch of open declarative `DriverMatchRule` slices across all 5+ driver classes.
+    pub fn register_class_rules_batch<const CAP: usize>(
+        table: &mut DriverMatchTable<CAP>,
+        rule_sets: &[&[DriverMatchRule]],
+    ) -> Result<usize, KernelErrorCode> {
+        let mut registered = 0usize;
+        for rules in rule_sets {
+            for &rule in *rules {
+                table.register_rule(rule)?;
+                registered += 1;
+            }
+        }
+        Ok(registered)
+    }
+}

@@ -14,16 +14,16 @@
 
 use os_abi::codec::{crc32c_update, write_bytes};
 use os_abi::console_shm::KERN_USER_EXIT_PORTAL_ERR;
-use os_abi::constants::KERN_DAEMON_PORTAL_PAYLOAD_BYTES;
+use os_abi::constants::{KERN_ASSET_FONT_RO_VA, KERN_DAEMON_PORTAL_PAYLOAD_BYTES};
 use os_abi::daemon_portal::{
     DAEMON_OP_ACTIVATE_GEN, DAEMON_OP_FREEZE_AND_DRAIN, DAEMON_OP_PING, DAEMON_SERVICE_FONTD,
-    DAEMON_STATE_ACTIVE, DAEMON_STATE_FROZEN, DaemonCallFrame, DaemonReplyFrame,
-    FONTD_OP_BAKE_ASCII_ATLAS, FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8,
-    FONTD_OP_EXPORT_SHARED_ATLAS, FONTD_OP_QUERY_DIGEST,
+    DaemonCallFrame, DaemonIntakeGate, DaemonReplyFrame, FONTD_OP_BAKE_ASCII_ATLAS,
+    FONTD_OP_BAKE_GLYPH_A8, FONTD_OP_BAKE_ICON_A8, FONTD_OP_EXPORT_SHARED_ATLAS,
+    FONTD_OP_QUERY_DIGEST,
 };
 use os_abi::display::swapchain_abi::{
     FONT_SHARED_ATLAS_BYTES, FONT_SHARED_GLYPH_COUNT, FONT_SHARED_HEADER_BYTES,
-    FONT_SHARED_MAX_MASK_BYTES, SharedGlyphAtlasHeader,
+    FONT_SHARED_MAX_MASK_BYTES, SharedGlyphAtlasHeader, write_shared_glyph_atlas,
 };
 use os_abi::error::KernelErrorCode;
 use os_gfx_raster::{
@@ -72,10 +72,8 @@ pub struct FontDaemonService {
     glyph_masks: [[u8; GLYPH_SLOT_BYTES]; GLYPH_CACHE_SLOTS],
     glyph_next_evict: u8,
     icon_cache: OpticalA8MaskCache<8>,
-    pub active_write_gen: u32,
-    pub frozen: bool,
+    pub intake: DaemonIntakeGate,
     pub last_req_seq: u32,
-    pub rejected_stale_gen: u32,
     pub glyph_bakes: u32,
     pub icon_bakes: u32,
     pub cache_hits: u32,
@@ -90,10 +88,8 @@ impl FontDaemonService {
         glyph_masks: [[0; GLYPH_SLOT_BYTES]; GLYPH_CACHE_SLOTS],
         glyph_next_evict: 0,
         icon_cache: OpticalA8MaskCache::ZERO,
-        active_write_gen: 0,
-        frozen: false,
+        intake: DaemonIntakeGate::ZERO,
         last_req_seq: 0,
-        rejected_stale_gen: 0,
         glyph_bakes: 0,
         icon_bakes: 0,
         cache_hits: 0,
@@ -106,14 +102,7 @@ impl FontDaemonService {
         call_gen: u32,
         allow_frozen: bool,
     ) -> Result<(), KernelErrorCode> {
-        if self.active_write_gen == 0 || call_gen != self.active_write_gen {
-            self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-            return Err(KernelErrorCode::InvalidGeneration);
-        }
-        if self.frozen && !allow_frozen {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        Ok(())
+        self.intake.require_active(call_gen, allow_frozen)
     }
 
     /// Bake or retrieve a smooth A8 anti-aliased glyph mask for `(cp, cell_w, cell_h)` into `dst`.
@@ -206,14 +195,7 @@ impl FontDaemonService {
 
     #[must_use]
     pub const fn state_flags(&self) -> u8 {
-        let mut f = 0u8;
-        if self.active_write_gen != 0 {
-            f |= DAEMON_STATE_ACTIVE;
-        }
-        if self.frozen {
-            f |= DAEMON_STATE_FROZEN;
-        }
-        f
+        self.intake.state_flags()
     }
 
     #[must_use]
@@ -226,7 +208,7 @@ impl FontDaemonService {
             glyph_bakes: self.glyph_bakes,
             icon_bakes: self.icon_bakes,
             cache_hits: self.cache_hits,
-            rejected_stale_gen: self.rejected_stale_gen,
+            rejected_stale_gen: self.intake.rejected_stale_gen,
             resident_bytes: bytes,
             service_ticks: self.service_ticks,
         }
@@ -238,12 +220,21 @@ impl FontDaemonService {
         call: &DaemonCallFrame,
         payload: &mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
     ) -> DaemonReplyFrame {
+        self.handle_portal_call_with_shared(call, payload, None)
+    }
+
+    pub fn handle_portal_call_with_shared(
+        &mut self,
+        call: &DaemonCallFrame,
+        payload: &mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
+        shared_atlas_rw: Option<&mut [u8]>,
+    ) -> DaemonReplyFrame {
         let mut rep = DaemonReplyFrame::empty();
         rep.service_kind = DAEMON_SERVICE_FONTD;
         rep.resp_seq = call.req_seq;
         if let Err(err) = call.validate(DAEMON_SERVICE_FONTD) {
             rep.status = err.as_u16();
-            rep.write_gen = self.active_write_gen;
+            rep.write_gen = self.intake.active_write_gen;
             rep.state_flags = self.state_flags();
             rep.digest = self.health_digest().to_le_bytes();
             return rep.seal();
@@ -254,24 +245,15 @@ impl FontDaemonService {
                     u64::from(self.glyph_bakes),
                     u64::from(self.icon_bakes),
                     u64::from(self.cache_hits),
-                    u64::from(self.rejected_stale_gen),
+                    u64::from(self.intake.rejected_stale_gen),
                 ];
                 Ok(())
             }
-            DAEMON_OP_ACTIVATE_GEN => {
-                if call.write_gen == 0 || call.write_gen < self.active_write_gen {
-                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-                    Err(KernelErrorCode::InvalidGeneration)
-                } else {
-                    self.active_write_gen = call.write_gen;
-                    self.frozen = false;
-                    self.last_req_seq = call.req_seq;
-                    rep.results[0] = u64::from(self.active_write_gen);
-                    Ok(())
-                }
-            }
-            DAEMON_OP_FREEZE_AND_DRAIN => self.require_active_gen(call.write_gen, true).map(|()| {
-                self.frozen = true;
+            DAEMON_OP_ACTIVATE_GEN => self.intake.promote(call.write_gen).map(|g| {
+                self.last_req_seq = call.req_seq;
+                rep.results[0] = u64::from(g);
+            }),
+            DAEMON_OP_FREEZE_AND_DRAIN => self.intake.freeze(call.write_gen).map(|()| {
                 rep.results[0] = u64::from(self.glyph_bakes.saturating_add(self.icon_bakes));
             }),
             FONTD_OP_BAKE_GLYPH_A8 => {
@@ -370,11 +352,27 @@ impl FontDaemonService {
                     {
                         return Err(KernelErrorCode::InvalidField);
                     }
+                    let next_epoch = self.shared_atlas_epoch.wrapping_add(1).max(1);
                     let exported = FONTD_ASCII_ATLAS
                         .with_exclusive(|atlas| {
                             let hit = atlas.is_ready_for(cw, ch);
                             if !atlas.ensure_baked(cw, ch) {
                                 return None;
+                            }
+                            let pub_epoch = if !hit || self.shared_atlas_epoch == 0 {
+                                next_epoch
+                            } else {
+                                self.shared_atlas_epoch
+                            };
+                            if let Some(dst) = shared_atlas_rw {
+                                let hdr = write_shared_glyph_atlas(
+                                    dst,
+                                    cw as u8,
+                                    ch as u8,
+                                    pub_epoch,
+                                    |cp| atlas.glyph_mask(cp),
+                                )?;
+                                return Some((hdr.masks_crc32c, hit, pub_epoch));
                             }
                             let mut crc = 0u32;
                             let mut cp = 0x20u16;
@@ -383,10 +381,10 @@ impl FontDaemonService {
                                 crc = crc32c_update(crc, mask);
                                 cp += 1;
                             }
-                            Some((crc, hit))
+                            Some((crc, hit, pub_epoch))
                         })
                         .flatten();
-                    let Some((masks_crc, hit)) = exported else {
+                    let Some((masks_crc, hit, pub_epoch)) = exported else {
                         return Err(KernelErrorCode::InvalidField);
                     };
                     if hit {
@@ -395,9 +393,7 @@ impl FontDaemonService {
                         self.glyph_bakes =
                             self.glyph_bakes.saturating_add(ASCII_ATLAS_COUNT as u32);
                     }
-                    if !hit || self.shared_atlas_epoch == 0 {
-                        self.shared_atlas_epoch = self.shared_atlas_epoch.wrapping_add(1).max(1);
-                    }
+                    self.shared_atlas_epoch = pub_epoch;
                     let hdr = SharedGlyphAtlasHeader::seal_for(
                         cw as u8,
                         ch as u8,
@@ -417,26 +413,20 @@ impl FontDaemonService {
                     ];
                     Ok(())
                 }),
-            FONTD_OP_QUERY_DIGEST => {
-                if self.active_write_gen != 0 && call.write_gen != self.active_write_gen {
-                    self.rejected_stale_gen = self.rejected_stale_gen.saturating_add(1);
-                    Err(KernelErrorCode::InvalidGeneration)
-                } else {
-                    rep.results = [
-                        u64::from(self.glyph_bakes),
-                        u64::from(self.icon_bakes),
-                        u64::from(self.cache_hits),
-                        u64::from(self.rejected_stale_gen),
-                    ];
-                    Ok(())
-                }
-            }
+            FONTD_OP_QUERY_DIGEST => self.intake.require_query(call.write_gen).map(|()| {
+                rep.results = [
+                    u64::from(self.glyph_bakes),
+                    u64::from(self.icon_bakes),
+                    u64::from(self.cache_hits),
+                    u64::from(self.intake.rejected_stale_gen),
+                ];
+            }),
             _ => Err(KernelErrorCode::Unsupported),
         };
         if let Err(err) = res {
             rep.status = err.as_u16();
         }
-        rep.write_gen = self.active_write_gen;
+        rep.write_gen = self.intake.active_write_gen;
         rep.state_flags = self.state_flags();
         rep.digest = self.health_digest().to_le_bytes();
         rep.seal()
@@ -454,13 +444,15 @@ pub fn run_fontd(portal_va: u64) -> ! {
     let Ok(mut portal) = DaemonPortalServerView::from_user_va(portal_va) else {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     };
+    let _ = portal.attach_shared_font_atlas_rw_if_mapped(KERN_ASSET_FONT_RO_VA);
     let _ = FONTD_STATE.with_exclusive(|svc| {
         let _ = PORTAL_STAGE.with_exclusive(|stage| {
             loop {
                 let call = portal.read_call();
-                let rep = svc.handle_portal_call(&call, stage);
-                let rep_len = (rep.payload_len as usize).min(stage.len());
                 portal.with_regions(|r| {
+                    let rep =
+                        svc.handle_portal_call_with_shared(&call, stage, r.shared_font_atlas_rw);
+                    let rep_len = (rep.payload_len as usize).min(stage.len());
                     if rep_len > 0 {
                         let _ = write_bytes(r.payload, 0, &stage[..rep_len]);
                     }

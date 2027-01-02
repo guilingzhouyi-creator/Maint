@@ -1,5 +1,7 @@
 # GateOS 进程分级、循环位置与系统存活条件
 
+> **当前主线事实摘要（M20 基线）**：当前 `os/` 工作区为 **45 crates**、**14 件裸机生产成品**（`os-boot-uefi.efi` + `os-kernel` + `os-sysd-bin` + 5 独立 Ring 1 守护 `STORAGED/LOGD/COMPD/DEVMGRD/FONTD` + 3 CPL3 驱动宿主 `BLKDRV/INPUTDRV/GPUDRV` + 3 Ring 2 应用 `CONSOLE/DESKTOP/EXPLORER`，`GEX2_N = 9`，`MAX_PROCESS_SLOTS = 16` → M21 扩容至 `32`）。下文历史章节保留原采样基线标记供演进对照。
+
 `218c6afc` 的[三服务启动与运行期调用](SYSTEM_IMPLEMENTATION_DELTA.md)按角色分开核对模板、实例、写者代和健康回读。按[进程构造与退役](DELIVERY_PLAN.md)复核预算。日志的确认、块设备移交与显示租约分别取证。
 
 `1209596a` 的启动包、共址服务和可独立构建的三个服务见[服务所有权](SERVICE_OWNERSHIP.md)。系统必需的是调度、撤权、回收及控制根的连续进展。图形会话依赖合成和输入，持久写入依赖存储和设备确认。相应能力是否独立常驻由启动配置、隔离要求和故障试验决定。业务申请者只能获得限定租约。分工见[运行与挂接控制权](MODULE_BOUNDARIES.md)和[会话路径](SERVICE_ACTIVATION.md)。窗口实例登记、通用业务申请、驱动绑定和卷挂载各自验证，不共享就绪标记。

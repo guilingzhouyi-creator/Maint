@@ -224,3 +224,481 @@ pub fn forward_one_approval<S: KernelApprovalSink, A: ApprovalTransport>(
         None => Ok(false),
     }
 }
+
+// ── Consolidated Submodule: `session` ─────────────────────────────────────
+/// Strict MCP session state machine and capability negotiation (no unsupported capability lies).
+pub mod session {
+    use os_wire_proto::{
+        ClientCapabilities, InitializeParams, JsonValue, MCP_SERVER_NAME, ProtoError,
+        negotiate_protocol_version, parse_initialize_params,
+    };
+
+    pub const BRIDGE_VERSION: &str = "1.0.0";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SessionState {
+        Uninitialized,
+        Initializing,
+        Ready,
+        ShuttingDown,
+    }
+
+    /// MCP session lifecycle and negotiated capabilities.
+    #[derive(Debug, Clone)]
+    pub struct McpSession {
+        state: SessionState,
+        protocol_version: Option<String>,
+        client_capabilities: Option<ClientCapabilities>,
+        client_info: Option<(String, String)>,
+        approval_channel_connected: bool,
+        elicitation_advertised: bool,
+        log_level: &'static str,
+    }
+
+    impl Default for McpSession {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl McpSession {
+        #[must_use]
+        pub fn new() -> Self {
+            Self {
+                state: SessionState::Uninitialized,
+                protocol_version: None,
+                client_capabilities: None,
+                client_info: None,
+                approval_channel_connected: false,
+                elicitation_advertised: false,
+                log_level: "info",
+            }
+        }
+
+        #[must_use]
+        pub const fn state(&self) -> SessionState {
+            self.state
+        }
+
+        #[must_use]
+        pub fn protocol_version(&self) -> Option<&str> {
+            self.protocol_version.as_deref()
+        }
+
+        #[must_use]
+        pub fn client_capabilities(&self) -> Option<&ClientCapabilities> {
+            self.client_capabilities.as_ref()
+        }
+
+        #[must_use]
+        pub const fn elicitation_advertised(&self) -> bool {
+            self.elicitation_advertised
+        }
+
+        #[must_use]
+        pub const fn log_level(&self) -> &'static str {
+            self.log_level
+        }
+
+        pub fn set_log_level(&mut self, level: &'static str) {
+            self.log_level = level;
+        }
+
+        #[must_use]
+        pub const fn approval_channel_connected(&self) -> bool {
+            self.approval_channel_connected
+        }
+
+        /// Handle `initialize`: only valid once from `Uninitialized`; negotiates protocol and
+        /// advertises `elicitation` ONLY when a real approval channel is connected AND the
+        /// client declared elicitation support.
+        pub fn handle_initialize(
+            &mut self,
+            params: Option<&JsonValue>,
+            approval_channel_connected: bool,
+        ) -> Result<JsonValue, ProtoError> {
+            if self.state != SessionState::Uninitialized {
+                return Err(ProtoError::InvalidJsonRpc(
+                    "already initialized or shutting down",
+                ));
+            }
+            let parsed: InitializeParams = parse_initialize_params(params)?;
+            let negotiated = negotiate_protocol_version(&parsed.protocol_version)?;
+            let advertise_elicitation =
+                approval_channel_connected && parsed.capabilities.elicitation;
+            self.state = SessionState::Initializing;
+            self.protocol_version = Some(negotiated.to_owned());
+            self.approval_channel_connected = approval_channel_connected;
+            self.elicitation_advertised = advertise_elicitation;
+            self.client_info = Some((parsed.client_name, parsed.client_version));
+            self.client_capabilities = Some(parsed.capabilities);
+
+            let mut caps_entries: Vec<(&str, JsonValue)> = vec![
+                ("tools", JsonValue::object(Vec::new())),
+                ("resources", JsonValue::object(Vec::new())),
+                ("logging", JsonValue::object(Vec::new())),
+            ];
+            if advertise_elicitation {
+                caps_entries.push(("elicitation", JsonValue::object(Vec::new())));
+            }
+            Ok(JsonValue::object(vec![
+                ("protocolVersion", JsonValue::string(negotiated)),
+                (
+                    "capabilities",
+                    JsonValue::Object(
+                        caps_entries
+                            .into_iter()
+                            .map(|(k, v)| (k.to_owned(), v))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "serverInfo",
+                    JsonValue::object(vec![
+                        ("name", JsonValue::string(MCP_SERVER_NAME)),
+                        ("version", JsonValue::string(BRIDGE_VERSION)),
+                    ]),
+                ),
+            ]))
+        }
+
+        /// Handle `notifications/initialized`: completes handshake.
+        pub fn handle_initialized(&mut self) -> Result<(), ProtoError> {
+            if self.state == SessionState::Initializing {
+                self.state = SessionState::Ready;
+                Ok(())
+            } else if self.state == SessionState::Ready {
+                Ok(())
+            } else {
+                Err(ProtoError::NotInitialized)
+            }
+        }
+
+        pub fn require_ready(&self) -> Result<(), ProtoError> {
+            if self.state == SessionState::Ready {
+                Ok(())
+            } else {
+                Err(ProtoError::NotInitialized)
+            }
+        }
+
+        pub fn require_pingable(&self) -> Result<(), ProtoError> {
+            if self.state == SessionState::Uninitialized || self.state == SessionState::ShuttingDown
+            {
+                Err(ProtoError::NotInitialized)
+            } else {
+                Ok(())
+            }
+        }
+
+        pub fn shutdown(&mut self) {
+            self.state = SessionState::ShuttingDown;
+        }
+
+        /// Refresh whether the approval channel is actually connected before advertising elicitation.
+        pub fn sync_approval_connection(&mut self, connected: bool) {
+            self.approval_channel_connected = connected;
+            let client_supports = self
+                .client_capabilities
+                .as_ref()
+                .map(|c| c.elicitation)
+                .unwrap_or(false);
+            self.elicitation_advertised = connected && client_supports;
+        }
+    }
+}
+
+// ── Consolidated Submodule: `provider` ─────────────────────────────────────
+/// Domain provider registry: conflict rejection, reserved-domain hijack protection.
+pub mod provider {
+    use std::collections::BTreeMap;
+
+    use os_wire_proto::{JsonValue, ProtoError};
+
+    /// Reserved kernel domain names that untrusted providers may never register.
+    pub const RESERVED_DOMAINS: [&str; 5] =
+        ["kern", "kern.gov", "kern.ns", "kern.vfs", "kern.plumber"];
+
+    /// One tool exposed by a domain provider.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ToolSpec {
+        pub name: String,
+        pub description: String,
+        pub input_schema: JsonValue,
+    }
+
+    /// Tool invocation outcome translated into MCP `CallToolResult` content.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ToolCallOutcome {
+        pub content: Vec<JsonValue>,
+        pub is_error: bool,
+    }
+
+    impl ToolCallOutcome {
+        #[must_use]
+        pub fn text(text: impl Into<String>) -> Self {
+            Self {
+                content: vec![JsonValue::object(vec![
+                    ("type", JsonValue::string("text")),
+                    ("text", JsonValue::string(text)),
+                ])],
+                is_error: false,
+            }
+        }
+    }
+
+    /// Domain provider contract implemented by adapters / plugins.
+    pub trait DomainProvider: Send {
+        fn domain_name(&self) -> &str;
+        fn is_reserved(&self) -> bool {
+            false
+        }
+        fn list_tools(&self) -> Vec<ToolSpec>;
+        fn call_tool(
+            &mut self,
+            name: &str,
+            arguments: &JsonValue,
+        ) -> Result<ToolCallOutcome, ProtoError>;
+        fn read_resource(&mut self, _uri: &str) -> Result<JsonValue, ProtoError> {
+            Err(ProtoError::InvalidParams("resource not found"))
+        }
+    }
+
+    /// Deterministic provider registry (no duplicate domains, reserved protection).
+    #[derive(Default)]
+    pub struct ProviderRegistry {
+        providers: BTreeMap<String, Box<dyn DomainProvider>>,
+    }
+
+    impl ProviderRegistry {
+        #[must_use]
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Register an ordinary provider: duplicate domain or reserved-domain claim fails closed.
+        pub fn register(&mut self, provider: Box<dyn DomainProvider>) -> Result<(), ProtoError> {
+            let domain = provider.domain_name();
+            if domain.is_empty() || domain.len() > 64 || RESERVED_DOMAINS.contains(&domain) {
+                return Err(ProtoError::InvalidParams(
+                    "reserved or invalid provider domain",
+                ));
+            }
+            if provider.is_reserved() {
+                return Err(ProtoError::InvalidParams(
+                    "reserved provider requires trusted path",
+                ));
+            }
+            if self.providers.contains_key(domain) {
+                return Err(ProtoError::InvalidParams("duplicate provider domain"));
+            }
+            self.providers.insert(domain.to_owned(), provider);
+            Ok(())
+        }
+
+        /// Register a kernel-trusted adapter provider for a reserved domain (dedup enforced).
+        pub fn register_trusted(
+            &mut self,
+            provider: Box<dyn DomainProvider>,
+        ) -> Result<(), ProtoError> {
+            let domain = provider.domain_name();
+            if domain.is_empty() || domain.len() > 64 {
+                return Err(ProtoError::InvalidParams("invalid provider domain"));
+            }
+            if !provider.is_reserved() && !RESERVED_DOMAINS.contains(&domain) {
+                return Err(ProtoError::InvalidParams(
+                    "trusted registration must be kernel domain",
+                ));
+            }
+            if self.providers.contains_key(domain) {
+                return Err(ProtoError::InvalidParams("duplicate provider domain"));
+            }
+            self.providers.insert(domain.to_owned(), provider);
+            Ok(())
+        }
+
+        #[must_use]
+        pub fn contains(&self, domain: &str) -> bool {
+            self.providers.contains_key(domain)
+        }
+
+        #[must_use]
+        pub fn domains(&self) -> Vec<&str> {
+            self.providers.keys().map(String::as_str).collect()
+        }
+
+        /// Enumerate all tools with canonical `domain.tool` names.
+        #[must_use]
+        pub fn list_tools_all(&self) -> Vec<(String, ToolSpec)> {
+            let mut out = Vec::new();
+            for (domain, provider) in &self.providers {
+                for tool in provider.list_tools() {
+                    let full = format!("{domain}.{}", tool.name);
+                    out.push((full, tool));
+                }
+            }
+            out
+        }
+
+        /// Route `domain.tool` to the registered provider (missing domain -> `UnknownOpcode`).
+        pub fn route_tool(
+            &mut self,
+            full_name: &str,
+            arguments: &JsonValue,
+        ) -> Result<ToolCallOutcome, ProtoError> {
+            let (domain, tool) = split_tool_name(full_name)
+                .ok_or(ProtoError::InvalidParams("tool name must be domain.tool"))?;
+            if RESERVED_DOMAINS.contains(&domain) {
+                return Err(ProtoError::InvalidParams(
+                    "reserved domain routed via kernel path",
+                ));
+            }
+            let Some(provider) = self.providers.get_mut(domain) else {
+                return Err(ProtoError::Kernel(
+                    os_abi::error::KernelErrorCode::UnknownOpcode,
+                ));
+            };
+            provider.call_tool(tool, arguments)
+        }
+
+        /// Route a resource read to the provider owning the leading domain label.
+        pub fn route_resource_read(&mut self, uri: &str) -> Result<JsonValue, ProtoError> {
+            let scheme_host = uri
+                .split("://")
+                .nth(1)
+                .unwrap_or(uri)
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let domain = scheme_host.split('.').next().unwrap_or(scheme_host);
+            let Some(provider) = self.providers.get_mut(domain) else {
+                return Err(ProtoError::InvalidParams("unknown resource domain"));
+            };
+            provider.read_resource(uri)
+        }
+    }
+
+    /// Split canonical `domain.tool` names (first `.` separator only).
+    pub fn split_tool_name(full_name: &str) -> Option<(&str, &str)> {
+        let (domain, tool) = full_name.split_once('.')?;
+        if domain.is_empty() || tool.is_empty() || domain.len() > 64 || tool.len() > 128 {
+            return None;
+        }
+        Some((domain, tool))
+    }
+}
+
+// ── Consolidated Submodule: `supervisor_channel` ─────────────────────────────────────
+/// Host supervisor channel + isolated in-memory approval transport (D7 agent separation).
+pub mod supervisor_channel {
+    use std::collections::VecDeque;
+
+    use os_wire_proto::{ApprovalDecision, ApprovalRequest, ApprovalTransport, ProtoError};
+
+    /// Supervisor-side approval channel. Requests submitted by the bridge land in
+    /// `pending_for_supervisor`; supervisor decisions arrive via `submit_decision` and are
+    /// returned to the bridge by [`ApprovalTransport::poll_decision`].
+    ///
+    /// This channel is deliberately distinct from the agent transport and can only be created
+    /// with an explicit approval endpoint badge; the agent router never holds it.
+    #[derive(Debug, Default)]
+    pub struct HostSupervisorChannel {
+        connected: bool,
+        approval_endpoint_badge: u64,
+        pending_for_supervisor: VecDeque<ApprovalRequest>,
+        supervisor_decisions: VecDeque<ApprovalDecision>,
+        outbound_decisions: VecDeque<ApprovalDecision>,
+        max_queue: usize,
+    }
+
+    impl HostSupervisorChannel {
+        /// Construct a channel bound to a dedicated non-zero approval endpoint badge.
+        #[must_use]
+        pub fn new(approval_endpoint_badge: u64) -> Self {
+            Self {
+                connected: approval_endpoint_badge != 0,
+                approval_endpoint_badge,
+                pending_for_supervisor: VecDeque::new(),
+                supervisor_decisions: VecDeque::new(),
+                outbound_decisions: VecDeque::new(),
+                max_queue: 64,
+            }
+        }
+
+        /// Simulate link loss (elicitation must no longer be advertised / decisions refused).
+        pub fn set_connected(&mut self, connected: bool) {
+            self.connected = connected;
+        }
+
+        #[must_use]
+        pub const fn approval_endpoint_badge(&self) -> u64 {
+            self.approval_endpoint_badge
+        }
+
+        /// Supervisor UI consumes the next pending approval request.
+        pub fn next_pending_request(&mut self) -> Option<ApprovalRequest> {
+            self.pending_for_supervisor.pop_front()
+        }
+
+        /// Supervisor UI submits a decision on the approval channel (requires live channel +
+        /// matching approver badge; agent callers cannot reach this method).
+        pub fn submit_decision(&mut self, decision: ApprovalDecision) -> Result<(), ProtoError> {
+            decision.validate()?;
+            if !self.connected || self.approval_endpoint_badge == 0 {
+                return Err(ProtoError::NotInitialized);
+            }
+            if decision.approver_badge != self.approval_endpoint_badge {
+                return Err(ProtoError::ApprovalMalformed("approver badge mismatch"));
+            }
+            if self.supervisor_decisions.len() >= self.max_queue {
+                return Err(ProtoError::NotInitialized);
+            }
+            self.supervisor_decisions.push_back(decision);
+            Ok(())
+        }
+
+        /// Drain decisions forwarded by the bridge to the kernel approval endpoint.
+        pub fn take_outbound_decisions(&mut self) -> Vec<ApprovalDecision> {
+            self.outbound_decisions.drain(..).collect()
+        }
+
+        #[must_use]
+        pub fn pending_request_count(&self) -> usize {
+            self.pending_for_supervisor.len()
+        }
+    }
+
+    impl ApprovalTransport for HostSupervisorChannel {
+        fn is_connected(&self) -> bool {
+            self.connected && self.approval_endpoint_badge != 0
+        }
+
+        fn send_request(&mut self, request: &ApprovalRequest) -> Result<(), ProtoError> {
+            request.validate()?;
+            if !self.is_connected() {
+                return Err(ProtoError::NotInitialized);
+            }
+            if self.pending_for_supervisor.len() >= self.max_queue {
+                return Err(ProtoError::NotInitialized);
+            }
+            self.pending_for_supervisor.push_back(request.clone());
+            Ok(())
+        }
+
+        fn poll_decision(&mut self) -> Result<Option<ApprovalDecision>, ProtoError> {
+            Ok(self.supervisor_decisions.pop_front())
+        }
+
+        fn send_decision(&mut self, decision: &ApprovalDecision) -> Result<(), ProtoError> {
+            decision.validate()?;
+            if !self.is_connected() {
+                return Err(ProtoError::NotInitialized);
+            }
+            if self.outbound_decisions.len() >= self.max_queue {
+                return Err(ProtoError::NotInitialized);
+            }
+            self.outbound_decisions.push_back(decision.clone());
+            Ok(())
+        }
+    }
+}

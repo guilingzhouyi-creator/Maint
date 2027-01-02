@@ -412,3 +412,146 @@ fn cr4_security_bits_enable_pcide_and_cpl3_simd_xsave_when_supported() {
         Ok(0x21 | (2u64 << 56) | os_arch_x86_64::apic::IOAPIC_REDIR_MASKED)
     );
 }
+
+#[test]
+fn m23_hugepage_2m_pde_and_slit_hybrid_topology_contracts() {
+    use os_arch_x86_64::acpi::{
+        ACPI_SIG_SLIT, CoreTopologyTable, HybridCoreClass, SLIT_SELF_DISTANCE, SratCpuAffinity,
+        SratInfo, SratMemAffinity, parse_slit,
+    };
+    use os_arch_x86_64::paging::{
+        PAGE_BYTES_2M, PTE_HUGE, PTE_NX, PTE_PRESENT, PTE_USER, leaf_pde_2m,
+        lookup_huge_pde_2m_hhdm, map_page_2m_dyn, unmap_page_2m,
+    };
+
+    // 1. 2 MiB PDE hugepage enforces strict 2 MiB alignment and W^X, skips leaf PT allocation.
+    let rw = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
+    let wx = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_EXEC);
+    assert_eq!(
+        leaf_pde_2m(rw, FrameId(0x1000)),
+        Err(KernelErrorCode::InvalidField)
+    );
+    assert_eq!(
+        leaf_pde_2m(wx, FrameId(PAGE_BYTES_2M)),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+    let pde = leaf_pde_2m(rw, FrameId(PAGE_BYTES_2M * 4)).unwrap_or(0);
+    assert_ne!(pde & (PTE_PRESENT | PTE_HUGE | PTE_NX), 0);
+
+    // Real in-memory page table walk verifying map_page_2m_dyn allocates only 2 tables (PDPT+PD).
+    #[repr(C, align(4096))]
+    #[derive(Clone, Copy)]
+    struct AlignedPage([u8; 4096]);
+    let mut mem = vec![AlignedPage([0u8; 4096]); 6].into_boxed_slice();
+    let base_va = mem.as_mut_ptr().expose_provenance() as u64;
+    let fake_hhdm = base_va - 0x1000;
+    let pml4_phys = 0x1000u64;
+    let next_frame = core::cell::Cell::new(0x2000u64);
+    let alloc_calls = core::cell::Cell::new(0usize);
+    let mut alloc = || -> Result<FrameId, KernelErrorCode> {
+        alloc_calls.set(alloc_calls.get() + 1);
+        let f = next_frame.get();
+        next_frame.set(f + 0x1000);
+        Ok(FrameId(f))
+    };
+    let va_2m = 0x0000_0040_0020_0000u64;
+    let pa_2m = PAGE_BYTES_2M * 8;
+    assert_eq!(
+        map_page_2m_dyn(
+            fake_hhdm,
+            pml4_phys,
+            va_2m + 0x1000,
+            FrameId(pa_2m),
+            rw,
+            false,
+            &mut alloc
+        ),
+        Err(KernelErrorCode::InvalidField)
+    );
+    assert!(
+        map_page_2m_dyn(
+            fake_hhdm,
+            pml4_phys,
+            va_2m,
+            FrameId(pa_2m),
+            rw,
+            false,
+            &mut alloc
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        alloc_calls.get(),
+        2,
+        "2 MiB PDE mapping must skip leaf PT allocation"
+    );
+    let got = lookup_huge_pde_2m_hhdm(fake_hhdm, pml4_phys, va_2m);
+    assert_eq!(
+        got & (PTE_PRESENT | PTE_HUGE | PTE_USER),
+        PTE_PRESENT | PTE_HUGE | PTE_USER
+    );
+    // Double-mapping fails closed.
+    assert_eq!(
+        map_page_2m_dyn(
+            fake_hhdm,
+            pml4_phys,
+            va_2m,
+            FrameId(pa_2m),
+            rw,
+            false,
+            &mut alloc
+        ),
+        Err(KernelErrorCode::InvalidRequest)
+    );
+    assert!(unmap_page_2m(fake_hhdm, pml4_phys, va_2m).is_ok());
+    assert_eq!(lookup_huge_pde_2m_hhdm(fake_hhdm, pml4_phys, va_2m), 0);
+    drop(mem);
+
+    // 2. ACPI SLIT parser + CoreTopologyTable NUMA proximity & Hybrid P/E core weighting.
+    let mut raw_slit = vec![0u8; 36 + 8 + 4];
+    raw_slit[0..4].copy_from_slice(ACPI_SIG_SLIT);
+    let len = raw_slit.len() as u32;
+    raw_slit[4..8].copy_from_slice(&len.to_le_bytes());
+    raw_slit[36..44].copy_from_slice(&2u64.to_le_bytes());
+    raw_slit[44..48].copy_from_slice(&[10, 22, 22, 10]);
+    let sum: u8 = raw_slit.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    raw_slit[9] = 0u8.wrapping_sub(sum);
+    let slit_res = parse_slit(&raw_slit);
+    assert!(slit_res.is_ok(), "valid 2-node SLIT must parse");
+    let Ok(slit) = slit_res else {
+        return;
+    };
+    assert_eq!(slit.distance(0, 0), SLIT_SELF_DISTANCE);
+    assert_eq!(slit.distance(0, 1), 22);
+
+    let mut srat = SratInfo {
+        cpus: [SratCpuAffinity::default(); 64],
+        cpu_count: 2,
+        mem_ranges: [SratMemAffinity::default(); 16],
+        mem_count: 2,
+    };
+    srat.cpus[0] = SratCpuAffinity {
+        hw_apic_id: 0,
+        proximity_domain: 1,
+    };
+    srat.cpus[1] = SratCpuAffinity {
+        hw_apic_id: 4,
+        proximity_domain: 0,
+    };
+    srat.mem_ranges[0] = SratMemAffinity {
+        base_phys: 0x1000_0000,
+        len_bytes: 0x4000_0000,
+        proximity_domain: 0,
+    };
+    srat.mem_ranges[1] = SratMemAffinity {
+        base_phys: 0x1_0000_0000,
+        len_bytes: 0x4000_0000,
+        proximity_domain: 1,
+    };
+    let mut topo = CoreTopologyTable::<8>::from_srat_slit(&srat, Some(slit));
+    assert!(topo.set_core_class(4, HybridCoreClass::ECore));
+    assert_eq!(topo.cpus[1].core_class.eevdf_capacity_1024(), 640);
+    // APIC 0 belongs to proximity domain 1 -> nearest memory range is index 1 (never conflated with CPU 0!).
+    assert_eq!(topo.nearest_mem_range_for_apic(0), Some(1));
+    assert_eq!(topo.nearest_mem_range_for_apic(4), Some(0));
+}
