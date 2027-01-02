@@ -227,7 +227,7 @@ impl FontDaemonService {
         &mut self,
         call: &DaemonCallFrame,
         payload: &mut [u8; KERN_DAEMON_PORTAL_PAYLOAD_BYTES],
-        mut shared_atlas_rw: Option<&mut [u8]>,
+        shared_atlas_rw: Option<&mut [u8]>,
     ) -> DaemonReplyFrame {
         let mut rep = DaemonReplyFrame::empty();
         rep.service_kind = DAEMON_SERVICE_FONTD;
@@ -364,7 +364,7 @@ impl FontDaemonService {
                             } else {
                                 self.shared_atlas_epoch
                             };
-                            if let Some(dst) = shared_atlas_rw.as_deref_mut() {
+                            if let Some(dst) = shared_atlas_rw {
                                 let hdr = write_shared_glyph_atlas(
                                     dst,
                                     cw as u8,

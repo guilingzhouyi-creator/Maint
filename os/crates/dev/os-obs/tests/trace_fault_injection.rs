@@ -452,10 +452,18 @@ fn m23_columnar_row_selection_bounded_rle_and_raii_memory_budget_500_seeds() {
         .chain([0x55u8; 40])
         .collect();
     let mut enc = [0u8; 256];
-    let enc_n = encode_bounded_rle_into(&payload, &mut enc).expect("RLE encode failed");
+    let enc_res = encode_bounded_rle_into(&payload, &mut enc);
+    assert!(enc_res.is_ok(), "RLE encode failed: {enc_res:?}");
+    let Ok(enc_n) = enc_res else {
+        return;
+    };
     assert!(enc_n < payload.len());
     let mut dec = vec![0u8; payload.len()];
-    let dec_n = decode_bounded_rle_into(&enc[..enc_n], &mut dec).expect("RLE decode failed");
+    let dec_res = decode_bounded_rle_into(&enc[..enc_n], &mut dec);
+    assert!(dec_res.is_ok(), "RLE decode failed: {dec_res:?}");
+    let Ok(dec_n) = dec_res else {
+        return;
+    };
     assert_eq!(&dec[..dec_n], &payload[..]);
     // Zip-bomb / caller buffer overflow MUST fail closed!
     let mut tiny = [0u8; 16];

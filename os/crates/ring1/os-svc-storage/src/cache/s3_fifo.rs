@@ -1,4 +1,6 @@
 //! Zero-heap DOD S3-FIFO scan-resistant block/object cache (`S3FifoBlockCache`, `#![no_std]`,
+//! `#![forbid(unsafe_code)]`, `.bss` zero-initialized `const fn new_zero`).
+//!
 //! # S3-FIFO Block Cache & Bounded Data-Window Architecture
 //!
 //! Consolidates the scan-resistant S3-FIFO eviction engine (`s3_fifo`) and bounded
@@ -6,9 +8,6 @@
 //! - Three fixed-capacity FIFO queues (Small/Main/Ghost) prevent sequential scan
 //!   pollution without LRU lock contention or heap allocations.
 //! - All window offsets and capacity bounds use saturating/checked integer math.
-
-// MODULE_SIZE_REASON: Cohesive S3-FIFO block cache and bounded data-window domain; naturally ~580P/496E within -10% physical floor
-//! `#![forbid(unsafe_code)]`, `.bss` zero-initialized `const fn new_zero`).
 //!
 //! Architecture (aligning with `#82–#87` Storage Contract First & `#84/#92` memory pressure):
 //! - Small FIFO queue (~10% of `CAP`, min 2): absorbs one-hit sequential scans without polluting Main.
@@ -16,6 +15,8 @@
 //! - Ghost ring (`CAP` keys): tracks recently evicted Small keys to detect looping working sets.
 //! - Purpose-aware pressure reclamation: `R1Single` (Cache/Scratch) clean pages evict first;
 //!   `R2Dual` dirty pages are NEVER dropped before durable writeback flush confirmation.
+
+// MODULE_SIZE_REASON: Cohesive S3-FIFO block cache and bounded data-window domain; naturally ~580P/496E within -10% physical floor
 
 use os_abi::error::KernelErrorCode;
 use os_abi::ports::{BlockCachePort, MemoryPressureLevel};

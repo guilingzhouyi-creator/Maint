@@ -398,9 +398,9 @@ pub struct TerminalLifecycleAnchor {
 /// Strictly isolated from `KernelTrustedAlertChannel` (which uses Ring 1 `TrustedOverlaySurface`
 /// and unforgeable `TrustedPalette` `240..=246`):
 /// - Ring 1 publishes rate-limited, dismissible user-facing notices (async T2 pending count,
-/// background job completion, persisted settings/storage updates).
+///   background job completion, persisted settings/storage updates).
 /// - Ring 2 reads active notices lock-free with zero syscalls and hardware-enforced read-only
-/// mapping, so Ring 2 can never forge or spoof system notifications.
+///   mapping, so Ring 2 can never forge or spoof system notifications.
 pub mod public_notify {
     use core::sync::atomic::{AtomicU32, Ordering};
 

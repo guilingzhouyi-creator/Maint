@@ -411,9 +411,9 @@ impl BudgetContextDesc {
 ///
 /// Enforces strict anti-ABA ownership and checked range validation across Ring 0/1/2 boundaries:
 /// - [`TextRef`]: 16-byte `#[repr(C)]` region/generation/offset/length descriptor (zero-length
-/// does NOT exempt region or generation checks).
+///   does NOT exempt region or generation checks).
 /// - [`GenStringHandle`] + [`FixedStringPool`]: zero-heap, `.bss`-safe deduplicating string pool
-/// whose handles carry `(pool_id, generation)` and fail closed across `clear()` or pool swap.
+///   whose handles carry `(pool_id, generation)` and fail closed across `clear()` or pool swap.
 pub mod text_ref {
     use crate::crc32c::crc32c_abi;
     use crate::error::KernelErrorCode;

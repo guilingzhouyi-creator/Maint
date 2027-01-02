@@ -480,11 +480,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 ///
 /// Enforces all 4 `RING2_VISUAL_COMPONENTS.md §4` invariants:
 /// 1. `mem.stats` pool bar: denominator MUST be `pool_total_bytes` (never `total_managed_bytes`),
-/// validating `used + free == total` with `u128` overflow-safe `floor(cum * width / total)`.
+///    validating `used + free == total` with `u128` overflow-safe `floor(cum * width / total)`.
 /// 2. `proc.list` bars: `committed_bytes()` only on a shared zero baseline (never `vtime_ticks` as
-/// CPU%); selection identity tracks `(pid, instance_gen, req_seq)` to drop stale replies.
+///    CPU%); selection identity tracks `(pid, instance_gen, req_seq)` to drop stale replies.
 /// 3. `compositor.stats`: cumulative vs instantaneous split; refuses FPS/hit-rate without a valid
-/// same-epoch time window and confirmed `frames_presented > 0`.
+///    same-epoch time window and confirmed `frames_presented > 0`.
 /// 4. `OpDagRing (0x1003)` vs `PlanDag` explicit source tagging (handled in `dag_lane.rs`).
 pub mod chart_truth {
     #[cfg_attr(target_os = "none", inline(never))]

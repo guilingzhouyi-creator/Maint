@@ -352,9 +352,9 @@ impl<const SLOTS: usize> SlotLeakDetector<SLOTS> {
 /// Inspired by Linux `cgroups v2 memcg` (`min/low/high/max` watermarks + PSI pressure tiers) and
 /// Zircon `PmmArena`/`Evictor`:
 /// - Unifies physical multi-zone frame accounting (`DynamicZonePool`), hierarchical job quotas
-/// (`KernelJobQuotaTree`), zero-page compaction budgets, and per-slot leak detection
-/// (`SlotLeakDetector`) behind a single auditable conservation invariant:
-/// `free + allocated + quarantined == total_managed`.
+///   (`KernelJobQuotaTree`), zero-page compaction budgets, and per-slot leak detection
+///   (`SlotLeakDetector`) behind a single auditable conservation invariant:
+///   `free + allocated + quarantined == total_managed`.
 pub mod controller {
     use os_abi::constants::{MEM_COMPACT_CRITICAL_BUDGET_PAGES, MEM_COMPACT_ELEVATED_BUDGET_PAGES};
     use os_abi::operation_abi::ProcessRealm;

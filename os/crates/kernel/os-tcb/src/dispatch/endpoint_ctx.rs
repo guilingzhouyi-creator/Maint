@@ -348,9 +348,9 @@ impl<const N: usize> IsolatedEventQueue<N> {
 /// Enforces full capability mediation (`CNode` generation, owner domain, rights bitmask,
 /// O(1) principal ceiling LUT) with ZERO SHA-256, ZERO CRC32C, and ZERO URI parsing:
 /// - Path 0 (authorized read/query): 0× SHA-256, 0× SipHash, 0× permanent audit append
-/// (denials/faults are still audited via single-pass SipHash-128).
+///   (denials/faults are still audited via single-pass SipHash-128).
 /// - Path 1 (mutating state transition): 0× SHA-256, budget pre-charge + 1× single-pass
-/// SipHash-128 over fixed 80-byte integer metadata into `SeqMacAuditRing`.
+///   SipHash-128 over fixed 80-byte integer metadata into `SeqMacAuditRing`.
 pub mod fastpath {
     use os_abi::arch_port::ArchPort;
     use os_abi::codec::pack_u64_pair;

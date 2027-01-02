@@ -1,4 +1,6 @@
 //! Multi-engine GPU/Accelerator scheduler & VirtIO-GPU 2D command encoder (`#![no_std]`,
+//! `#![forbid(unsafe_code)]`, zero heap).
+//!
 //! # Isolated GPU Timeline Scheduler & VirtIO-GPU Register Map
 //!
 //! Co-locates bounded GPU submission scheduling (`gpu_sched`) and VirtIO-GPU 2D/3D
@@ -7,12 +9,11 @@
 //! - Keeps register offsets and scanout commands decoupled from Ring 1 services.
 //! - Supports dual-IOVA ping-pong (`TARGET_BACK` + atomic `SET_SCANOUT` flip).
 //! - Zero unsafe code, zero heap allocations, bounded compile-time slot tables.
-
-// MODULE_SIZE_REASON: Cohesive virtio-gpu timeline scheduler and register map; naturally ~550P/476E within -10% physical floor
-//! `#![forbid(unsafe_code)]`, zero heap).
 //!
 //! Enforces per-domain VRAM/GTT quotas, fair per-engine virtual time (`Render`, `Compute`,
 //! `CopyDma`), strict ACS + PASID passthrough gating, and domain-scoped TDR hang isolation.
+
+// MODULE_SIZE_REASON: Cohesive virtio-gpu timeline scheduler and register map; naturally ~550P/476E within -10% physical floor
 
 use os_abi::error::KernelErrorCode;
 use os_abi::gpudrv_shm::{

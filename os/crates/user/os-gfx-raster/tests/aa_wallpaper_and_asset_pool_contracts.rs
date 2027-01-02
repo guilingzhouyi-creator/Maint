@@ -916,7 +916,11 @@ fn m22_view_logic_glide_layout_cache_three_projections_and_asset_fsm() {
     assert_eq!(fsm.trim_cold_pages(), 4096);
     // Regression (P2-5): fence == u64::MAX must still be evictable once completed_gpu_fence == u64::MAX.
     let mut fsm_max = AssetPoolLifecycleFsm::<1>::ZERO;
-    let sm = fsm_max.acquire(77, 32, 32, 4096).unwrap();
+    let acquired = fsm_max.acquire(77, 32, 32, 4096);
+    assert!(acquired.is_some(), "fsm_max acquire must succeed");
+    let Some(sm) = acquired else {
+        return;
+    };
     assert!(fsm_max.prepare(sm) && fsm_max.publish(sm, u64::MAX));
     fsm_max.observe_completed_fence(u64::MAX);
     assert_eq!(fsm_max.acquire(78, 32, 32, 4096), Some(0));

@@ -437,7 +437,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
 /// Backs every console query, Plan 9 pipeline, and background job with bounded SPSC streaming:
 /// - `BlockBounded`: returns `BackpressureFull` so producer pauses without dropping exact rows.
 /// - `DropOldestWithGapMarker`: evicts oldest unread chunk in O(1), increments `dropped_chunks_total`,
-/// and sets `STREAM_FLAG_BACKPRESSURE_DROPPED` so high-rate floods NEVER freeze the console.
+///   and sets `STREAM_FLAG_BACKPRESSURE_DROPPED` so high-rate floods NEVER freeze the console.
 /// - Supports Ring 1 governance watchdog `emit_rerender_epoch` recovery signals.
 pub mod stream_producer {
     use os_abi::error::KernelErrorCode;

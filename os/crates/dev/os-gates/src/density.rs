@@ -88,7 +88,7 @@ impl FileDensityMetrics {
         } else {
             MAX_AVG_CODE_COL
         };
-        let scaled = (self.effective_sloc * col_factor + (MAX_AVG_CODE_COL - 1)) / MAX_AVG_CODE_COL;
+        let scaled = (self.effective_sloc * col_factor).div_ceil(MAX_AVG_CODE_COL);
         scaled + 2 * self.long_code_lines + 4 * self.multi_stmt_lines
     }
 }

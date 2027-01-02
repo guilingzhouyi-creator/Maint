@@ -440,9 +440,10 @@ fn m23_hugepage_2m_pde_and_slit_hybrid_topology_contracts() {
 
     // Real in-memory page table walk verifying map_page_2m_dyn allocates only 2 tables (PDPT+PD).
     #[repr(C, align(4096))]
-    struct AlignedPool([[u8; 4096]; 6]);
-    let mem = Box::new(AlignedPool([[0u8; 4096]; 6]));
-    let base_va = mem.0.as_ptr() as u64;
+    #[derive(Clone, Copy)]
+    struct AlignedPage([u8; 4096]);
+    let mem = vec![AlignedPage([0u8; 4096]); 6].into_boxed_slice();
+    let base_va = mem.as_ptr() as u64;
     let fake_hhdm = base_va - 0x1000;
     let pml4_phys = 0x1000u64;
     let next_frame = core::cell::Cell::new(0x2000u64);
@@ -514,7 +515,11 @@ fn m23_hugepage_2m_pde_and_slit_hybrid_topology_contracts() {
     raw_slit[44..48].copy_from_slice(&[10, 22, 22, 10]);
     let sum: u8 = raw_slit.iter().fold(0u8, |a, &b| a.wrapping_add(b));
     raw_slit[9] = 0u8.wrapping_sub(sum);
-    let slit = parse_slit(&raw_slit).expect("valid 2-node SLIT must parse");
+    let slit_res = parse_slit(&raw_slit);
+    assert!(slit_res.is_ok(), "valid 2-node SLIT must parse");
+    let Ok(slit) = slit_res else {
+        return;
+    };
     assert_eq!(slit.distance(0, 0), SLIT_SELF_DISTANCE);
     assert_eq!(slit.distance(0, 1), 22);
 

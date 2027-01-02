@@ -1,4 +1,6 @@
 //! Zero-Syscall Doorbell + `TimelineFence` CPL3 Accelerator Driver Loop Host (`AccelDriverHost`,
+//! `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero runtime `%` division).
+//!
 //! # Isolated GPU Driver Host Loop, Class Manager & Hardware Cursor Plane
 //!
 //! Co-locates the `DriverHostPort` polling loop (`host_loop`), PCIe class binding
@@ -7,7 +9,6 @@
 //! - Guarantees bounded work per poll cycle with explicit health counters.
 
 // MODULE_SIZE_REASON: Cohesive isolated GPU driver host loop, class manager, and cursor plane; naturally ~555P/476E within -10% physical floor
-//! `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero runtime `%` division).
 
 use core::sync::atomic::Ordering;
 

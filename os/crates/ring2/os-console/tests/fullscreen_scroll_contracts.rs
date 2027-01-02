@@ -15,7 +15,7 @@ use os_abi::pointer_abi::{
 use os_abi::stream_abi::StreamOriginBadge;
 use os_console::{ConsoleLoopEvent, InteractiveConsole};
 
-fn make_console_with_history() -> InteractiveConsole {
+fn make_console_with_history() -> Option<InteractiveConsole> {
     let scope = UserSessionScope {
         principal_kind: os_abi::constants::SVC_PRINCIPAL_HUMAN_CLI,
         session_id: 1,
@@ -30,8 +30,8 @@ fn make_console_with_history() -> InteractiveConsole {
     }
     .seal();
     let cat = CatalogProjectionView::ZERO;
-    let mut c = InteractiveConsole::new(1280, 720, ConsoleThemePreset::SlateDark, scope, cat)
-        .expect("init console");
+    let mut c =
+        InteractiveConsole::new(1280, 720, ConsoleThemePreset::SlateDark, scope, cat).ok()?;
     for _ in 0..90u32 {
         c.render_notice_with_provenance(
             "history-line-payload-for-scroll-verification",
@@ -41,13 +41,17 @@ fn make_console_with_history() -> InteractiveConsole {
         );
     }
     c.grid.clear_dirty();
-    assert!(c.scrollback_len() >= 30);
-    c
+    Some(c)
 }
 
 #[test]
 fn standalone_modifier_never_snaps_back_and_repeat_scrolls() {
-    let mut c = make_console_with_history();
+    let c_opt = make_console_with_history();
+    assert!(c_opt.is_some(), "init console must succeed");
+    let Some(mut c) = c_opt else {
+        return;
+    };
+    assert!(c.scrollback_len() >= 30);
     // Scroll up 1 page via PageUp Press.
     let pgup = KeyEvent::new(
         KeyCode(KEY_PGUP),
@@ -134,7 +138,12 @@ fn standalone_modifier_never_snaps_back_and_repeat_scrolls() {
 
 #[test]
 fn hi_res_wheel_normalizes_120_and_retains_remainder() {
-    let mut c = make_console_with_history();
+    let c_opt = make_console_with_history();
+    assert!(c_opt.is_some(), "init console must succeed");
+    let Some(mut c) = c_opt else {
+        return;
+    };
+    assert!(c.scrollback_len() >= 30);
     // Two half-detent (60/120) events accumulate to exactly 1 detent (3 lines), NOT 180 lines!
     let half = PointerEvent::new(
         PointerEventKind::Wheel,

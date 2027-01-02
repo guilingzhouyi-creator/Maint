@@ -704,8 +704,8 @@ pub mod dag_lane {
 /// Token format:
 /// - Control byte `0x00..=0x7F`: literal run of `(tag + 1)` raw bytes (`1..=128`).
 /// - Control byte `0x80..=0xFF`: 2-byte match token:
-/// `len = ((tag >> 4) & 0x07) + 3` (`3..=10`),
-/// `dist = (((tag & 0x0F) << 8) | next_byte) + 1` (`1..=4096`).
+///   `len = ((tag >> 4) & 0x07) + 3` (`3..=10`),
+///   `dist = (((tag & 0x0F) << 8) | next_byte) + 1` (`1..=4096`).
 pub mod history_codec {
 
     const LZ_HASH_BUCKETS: usize = 256;

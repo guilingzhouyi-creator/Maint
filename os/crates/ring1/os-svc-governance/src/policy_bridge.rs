@@ -191,9 +191,9 @@ pub use bridge_impl::*;
 ///
 /// Complements synchronous blocking Layer 2 modals (`ApprovalCardOverlay`):
 /// - Background, scheduled, or Agent-initiated reversible T2 operations enqueue here without
-/// stealing human keyboard/display focus.
+///   stealing human keyboard/display focus.
 /// - Every entry binds a [`StateObjectRef`] (`object_id`, `expected_version`, `policy_epoch`)
-/// so any state drift between enqueue and human approval fails closed with `Conflict` (anti-TOCTOU).
+///   so any state drift between enqueue and human approval fails closed with `Conflict` (anti-TOCTOU).
 pub mod async_approval {
     use os_abi::error::KernelErrorCode;
 

@@ -139,7 +139,7 @@ pub use bridge_impl::*;
 /// - Constant-time verification (`ct_eq`) of `(action, uri, args, profile, nonce, policy_epoch)`.
 /// - Single-use consumption (replay returns `ApprovalConsumed`).
 /// - Exact `power.halt` binding (`DOMAIN_CONSOLE` + `OP_CONSOLE_POWER_HALT` + Ring 1 realm):
-/// approving any non-halt T2 action can NEVER trigger machine power-halt.
+///   approving any non-halt T2 action can NEVER trigger machine power-halt.
 pub mod approval_channel {
     use os_abi::bus_payload::ElicitationRespondPayload;
     use os_abi::codec::is_all_zero;
@@ -436,7 +436,7 @@ pub mod approval_channel {
 /// - L1 (`ThrottleAndResync`): switches stream ring to non-blocking `DropOldestWithGapMarker`.
 /// - L2 (`ForceFullRerender`): bumps `watchdog_requested_epoch` and triggers full viewport redraw.
 /// - L3 (`RestartTerminalAndRerender`): restarts `CONSOLE.ELF` via `TerminalLifecycleAnchor` while
-/// preserving Ring 1 session state and mounts, then replays the last viewport snapshot.
+///   preserving Ring 1 session state and mounts, then replays the last viewport snapshot.
 pub mod render_watchdog {
     use core::sync::atomic::Ordering;
 

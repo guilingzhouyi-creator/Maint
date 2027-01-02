@@ -352,7 +352,7 @@ impl CircuitBreakerCell {
 ///
 /// - [`AtomicBitPool64`]: wait-free/lock-free 64-slot allocator using a single `AtomicU64` bitset.
 /// - [`SeqLockWords`]: cache-line-aligned double-checked atomic-word SeqLock with zero reader RMWs,
-/// zero cache-line bouncing across SMP readers, and 100% UB-free safe atomics (Miri-clean).
+///   zero cache-line bouncing across SMP readers, and 100% UB-free safe atomics (Miri-clean).
 pub mod lockfree {
     use core::ops::{Deref, DerefMut};
     use core::sync::atomic::{AtomicU64, Ordering, fence};

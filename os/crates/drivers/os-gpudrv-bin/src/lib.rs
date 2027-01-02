@@ -292,8 +292,8 @@ fn init_granted_virtio_gpu(shm: &CheckedMmioWindow) -> (Option<HwGpuTransport>, 
     (Some(tr), cursor_va, cur_scale)
 }
 
-fn push_gpu_cqe(
-    shm: &CheckedMmioWindow,
+#[derive(Clone, Copy)]
+struct GpuCqeRecord {
     fence_seq: u64,
     present_ts_us: u64,
     stage_mask: u8,
@@ -301,7 +301,9 @@ fn push_gpu_cqe(
     status: u16,
     err_code: u32,
     revocation_epoch: u32,
-) {
+}
+
+fn push_gpu_cqe(shm: &CheckedMmioWindow, cqe: GpuCqeRecord) {
     let head = shm
         .read(GPUPORTAL_OFF_CQE_PROD_HEAD, MmioWidth::U32)
         .unwrap_or(0) as u32;
@@ -312,14 +314,14 @@ fn push_gpu_cqe(
         return;
     }
     let off = GPUPORTAL_OFF_CQE_RING + ((head as usize) & (GPUDRV_CQE_RING_SLOTS - 1)) * 32;
-    let meta = u64::from(stage_mask)
-        | (u64::from(active_slot) << 8)
-        | (u64::from(status) << 16)
-        | (u64::from(err_code) << 32);
-    let _ = shm.write(off, MmioWidth::U64, fence_seq);
-    let _ = shm.write(off + 8, MmioWidth::U64, present_ts_us);
+    let meta = u64::from(cqe.stage_mask)
+        | (u64::from(cqe.active_slot) << 8)
+        | (u64::from(cqe.status) << 16)
+        | (u64::from(cqe.err_code) << 32);
+    let _ = shm.write(off, MmioWidth::U64, cqe.fence_seq);
+    let _ = shm.write(off + 8, MmioWidth::U64, cqe.present_ts_us);
     let _ = shm.write(off + 16, MmioWidth::U64, meta);
-    let _ = shm.write(off + 24, MmioWidth::U64, u64::from(revocation_epoch));
+    let _ = shm.write(off + 24, MmioWidth::U64, u64::from(cqe.revocation_epoch));
     fence(Ordering::Release);
     let _ = shm.write(
         GPUPORTAL_OFF_CQE_PROD_HEAD,
@@ -476,13 +478,15 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
                     );
                     push_gpu_cqe(
                         &shm,
-                        fence_seq,
-                        now_tick,
-                        GPU_CQE_STAGE_SUBMITTED,
-                        u8::from(full_flip),
-                        1,
-                        KernelErrorCode::Busy as u32,
-                        rev_epoch,
+                        GpuCqeRecord {
+                            fence_seq,
+                            present_ts_us: now_tick,
+                            stage_mask: GPU_CQE_STAGE_SUBMITTED,
+                            active_slot: u8::from(full_flip),
+                            status: 1,
+                            err_code: KernelErrorCode::Busy as u32,
+                            revocation_epoch: rev_epoch,
+                        },
                     );
                     fence(Ordering::Release);
                 } else {
@@ -497,13 +501,15 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
                     };
                     push_gpu_cqe(
                         &shm,
-                        fence_seq,
-                        now_tick,
-                        stages,
-                        u8::from(full_flip),
-                        0,
-                        0,
-                        rev_epoch,
+                        GpuCqeRecord {
+                            fence_seq,
+                            present_ts_us: now_tick,
+                            stage_mask: stages,
+                            active_slot: u8::from(full_flip),
+                            status: 0,
+                            err_code: 0,
+                            revocation_epoch: rev_epoch,
+                        },
                     );
                 }
                 if fence_seq > completed_fence {
@@ -536,13 +542,15 @@ pub fn run_gpudrv(shm_va: u64) -> ! {
                 completed_fence = completed_fence.max(seq);
                 push_gpu_cqe(
                     &shm,
-                    seq,
-                    now_tick,
-                    GPU_CQE_STAGE_SUBMITTED | GPU_CQE_STAGE_RELEASED,
-                    0,
-                    0,
-                    0,
-                    rev_epoch,
+                    GpuCqeRecord {
+                        fence_seq: seq,
+                        present_ts_us: now_tick,
+                        stage_mask: GPU_CQE_STAGE_SUBMITTED | GPU_CQE_STAGE_RELEASED,
+                        active_slot: 0,
+                        status: 0,
+                        err_code: 0,
+                        revocation_epoch: rev_epoch,
+                    },
                 );
             }
             tail = tail.wrapping_add(1);

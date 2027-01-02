@@ -87,10 +87,10 @@ impl CachePersistPort for HwCachePersist {
 /// and cache-line-aligned per-CPU 4 KiB frame magazine (`0` unsafe blocks).
 ///
 /// - [`BuddyFrameAllocator`]: manages a 2 MiB-aligned physical zone (up to 512 x 4 KiB pages)
-/// with 2-level summary bitmasks (`order_nonempty_mask`, `word_nonempty[10]`, `free_bits[10][8]`)
-/// delivering worst-case `O(1)` multi-order allocation, splitting, and buddy coalescing.
+///   with 2-level summary bitmasks (`order_nonempty_mask`, `word_nonempty[10]`, `free_bits[10][8]`)
+///   delivering worst-case `O(1)` multi-order allocation, splitting, and buddy coalescing.
 /// - [`PerCpuFrameMagazine`]: lock-free per-CPU stack cache (`align(64)`) serving 4 KiB alloc/free
-/// in L1 cache (~2-4 ns) with half-capacity batch refill/drain against the buddy allocator.
+///   in L1 cache (~2-4 ns) with half-capacity batch refill/drain against the buddy allocator.
 pub mod buddy_alloc {
     use os_abi::arch_port::FrameId;
     use os_abi::boot::MemoryMapEntry;

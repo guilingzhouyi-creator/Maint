@@ -451,9 +451,9 @@ impl DynamicCompositorAssembler {
 /// Inspired by Windows 11 DWM DirectComposition (`Independent Animation` batched at VSync commit)
 /// and Fuchsia Scenic/Flatland (`FrameScheduler` with 0 wakeups while idle):
 /// - Interruptible retargeting: re-submitting an opposing intent for the same `(partition, channel)`
-/// smoothly reverses from the live `current_q16` value with zero visual snap.
+///   smoothly reverses from the live `current_q16` value with zero visual snap.
 /// - Single-pass coalesced dirty rect: every active track advancing in one tick unions its damage
-/// into one batched `DirtyRect` handed to [`FramePacer`].
+///   into one batched `DirtyRect` handed to [`FramePacer`].
 /// - Zero idle wakeups: when `active_count == 0`, [`AnimationScheduler::step_batch`] does 0 work.
 pub mod animation {
     use os_abi::display_abi::DirtyRect;

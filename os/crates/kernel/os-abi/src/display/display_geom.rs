@@ -478,12 +478,12 @@ pub fn compute_age2_repair_rects(
 ///
 /// Enforces strict domain separation between:
 /// - [`ClientColorSlot`] (`0..=20`): semantic palette indices exposed to Ring 2 user consoles.
-/// Ring 2 cells store ONLY 1-byte semantic indices — never raw `0x00RRGGBB` or ANSI sequences.
+///   Ring 2 cells store ONLY 1-byte semantic indices — never raw `0x00RRGGBB` or ANSI sequences.
 /// - [`TrustedColorSlot`] (`240..=246`): physically disjoint system/governance color range
-/// resolved exclusively inside Ring 1 [`TrustedPalette`] (`os-svc-compositor`).
+///   resolved exclusively inside Ring 1 [`TrustedPalette`] (`os-svc-compositor`).
 /// - Compile-time & Kani-verified [`ColorIsolationContract`]: minimum RGB Manhattan separation
-/// between client and trusted palettes plus minimum foreground-vs-background contrast to block
-/// UI spoofing and invisible-text parameter camouflage.
+///   between client and trusted palettes plus minimum foreground-vs-background contrast to block
+///   UI spoofing and invisible-text parameter camouflage.
 pub mod color_abi {
     /// Total number of semantic color slots exposed to Ring 2 client consoles (`0..=20`).
     pub const CLIENT_COLOR_COUNT: usize = 21;
