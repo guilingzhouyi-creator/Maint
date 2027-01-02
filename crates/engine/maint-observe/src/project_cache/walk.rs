@@ -135,6 +135,14 @@ impl<'a, 'sink> Walker<'a, 'sink> {
             self.skipped.guarded += 1;
             return None;
         }
+        self.metadata_after_guard(path, expected)
+    }
+
+    fn metadata_after_guard(
+        &mut self,
+        path: &Path,
+        expected: fn(&fs::Metadata) -> bool,
+    ) -> Option<fs::Metadata> {
         // A fresh no-follow sample supplies both the type and the timestamp.
         let meta = fs::symlink_metadata(path)
             .ok()
@@ -251,20 +259,18 @@ impl<'a, 'sink> Walker<'a, 'sink> {
         now: SystemTime,
         verify: bool,
     ) -> Option<Total> {
-        if self.protected.contains_or_is_ancestor(dir) {
-            self.skipped.guarded += 1;
+        // The immutable tree guard covers the directory itself, its ancestors
+        // and its descendants. Do not probe the same trie again for this path.
+        if !self.allowed_tree(dir) || !self.running() {
             return None;
         }
+        let root_meta = self.metadata_after_guard(dir, fs::Metadata::is_dir)?;
         let mut total = Total {
             bytes: 0,
             unique: self.check_links.then_some(0),
             files: 0,
             days: u64::MAX,
         };
-        if !self.running() {
-            return None;
-        }
-        let root_meta = self.checked(dir, fs::Metadata::is_dir)?;
         let mut links = super::precision::SharedLinks::default();
         let cutoff = now.checked_sub(std::time::Duration::from_secs(
             u64::from(rule.idle_days) * SECONDS_PER_DAY,
