@@ -195,7 +195,6 @@ name = "os-console-bin"
 version = "0.1.0"
 dependencies = [
  "os-abi",
- "os-arch-x86_64",
  "os-console",
  "os-user-rt",
 ]

@@ -15,6 +15,5 @@ dev-mode = ["os-user-rt/dev-mode"]
 
 [dependencies]
 os-abi = { workspace = true, features = ["compact-crc"] }
-os-arch-x86_64 = { workspace = true }
 os-console = { workspace = true }
 os-user-rt = { workspace = true, default-features = false }
