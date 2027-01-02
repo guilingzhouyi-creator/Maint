@@ -135,7 +135,7 @@ pub fn archive_excess_history_entries(
         nl
     };
     let mut new_archive = archive_doc.to_owned();
-    let existing: std::collections::HashSet<&str> = archive_doc.lines().map(str::trim).collect();
+    let existing: crate::FastHashSet<&str> = archive_doc.lines().map(str::trim).collect();
     let mut appended = 0usize;
     let arch_has_fence = archive_doc.contains("```");
     if arch_has_fence && let Some(close_idx) = new_archive.rfind("```") {

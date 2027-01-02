@@ -355,6 +355,7 @@ Merge these optional fields into the existing `project_cache_probe` object. Reta
   "snapshot_rows": 2048,
   "memory_budget_kib": 4096,
   "check_links": true,
+  "watch_alias_policy": "reset_on_change",
   "check_active": false
 }
 ```
@@ -363,8 +364,9 @@ Merge these optional fields into the existing `project_cache_probe` object. Reta
 - `check_links` groups files by volume and file identity. Internal aliases contribute once to `uniqueBytes`, which is tested against `min_bytes`. An external alias excludes the entire unit as `skipped.shared`.
 - `check_active` implies link checks and disables reuse. Linux samples accessible same-user descriptors. Windows detects handles denying shared reads. Matches increment `skipped.active`.
   Other users, memory mappings and activity after sampling may go undetected.
-- `watch_ttl_ms` ranges from 0 (off) to 30000; `max_watch_dirs` accepts 1–4096. Linux indexes inotify directories by unit; Windows watches the subtree via a notification handle held up to `watch_ttl_ms` (preventing root rename/delete while active).
-- Windows skips per-file handle opens unless `check_links` is enabled, and treats WOF/Dedup-compressed regular files as ordinary files rather than links.
+- `watch_ttl_ms` ranges from 0 (off) to 30000; `max_watch_dirs` accepts 1–4096. Linux indexes inotify directories by unit; Windows uses a single-handle zero-thread `ReadDirectoryChangesExW` watcher (64 KiB buffer, fallback `ReadDirectoryChangesW`) held up to `watch_ttl_ms` (preventing root rename/delete while active). Pre-watch NTFS lazy directory timestamp flushes (`LastChangeTime < armed_at_ft`, non-reparse, non-cloud-dehydrated) are filtered out, and bounded queued bursts (up to 16 bursts / 1,024 events) are coalesced per unit.
+- `watch_alias_policy` controls Windows incremental refresh when `check_links=false`: `"reset_on_change"` (default, conservative) keeps quiet watch hits while falling back to full scan on writes; `"verify_dirty_unit"` enables single-unit incremental refresh and runs `file_links` verification on every entry in the dirty unit so newly created external hardlinks revoke incremental reuse. POSIX always enables incremental refresh because `cheap_file_links` is O(1).
+- Windows skips per-file handle opens unless `check_links` is enabled (or `verify_dirty_unit` refreshes a dirty unit), and treats WOF/Dedup-compressed regular files as ordinary files rather than links.
 - Topology changes, missing watches, event backlogs, excess directories, incomplete local refreshes and detected aliases trigger full rescans. Notifications can lag; local refreshes keep the original deadline. Use `fresh` when current evidence is required.
 - `memory_budget_kib` accepts 64–16384. `budgetBytes` estimates cumulative charges for names, candidates, link maps, watch indexes and activity sampling. Process RSS, kernel watches and output buffers are separate.
 - Inventory ranks units in a bounded heap and copies policy evidence only for returned candidates. Path storage is reused on replacement. Intermediate partition levels still check every guard.

@@ -1,12 +1,12 @@
 //! OS-agnostic outbound exit identity, GeoIP response parsing, and timezone-switch hysteresis state machine.
 
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 /// Deduplicate a semicolon-delimited list while preserving order.
 #[must_use]
 pub fn dedup_semicolon_list(raw: &str) -> String {
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: crate::FastHashSet<&str> = crate::FastHashSet::default();
     let mut out = Vec::new();
     for part in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         if seen.insert(part) {

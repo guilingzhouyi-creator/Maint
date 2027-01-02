@@ -8,6 +8,8 @@
 
 ### 新增
 
+- 新增 Win32 句柄相对暂存清理（`NtQueryDirectoryFileEx`，回退 `FindFirstFileExW`，配合 `FileDispositionInfoEx` 删除）并接入 `FsVolumePort::sweep_staging`，保持既有 `StageSweep` 契约不变。
+- 新增配置驱动的 `project_cache_probe.watch_alias_policy`（默认 `"reset_on_change"` | `"verify_dirty_unit"`）与单句柄零线程 `Win32CacheWatcher`（`ReadDirectoryChangesExW`，自动回退 `ReadDirectoryChangesW`），按 `LastChangeTime < armed_at_ft` 过滤 NTFS 预监视目录时间刷盘并合并有界突发队列。
 - POSIX 缓存探针支持有界并行测量小分区，并压缩大目录的预读数据。批内复用遍历器，单独重试超出局部配额的分区。Linux 按单元合并交替写事件，发现硬链接时作废增量刷新。淘汰快照后在锁外释放资源。
 - Linux 启动清理会固定暂存目录句柄，基于该句柄检查文件类型和时间。已知类型为目录、链接等非普通文件的条目可跳过元数据查询。同步文件后缀及清理范围保持不变。
 - 降低项目缓存只读盘点中的重复元数据查询和前 K 项排序分配开销。POSIX 大目录可复用受限扫描线程池。
@@ -23,6 +25,8 @@
 
 ### 修复
 
+- 将自适应隔离区卷路由、根所有权索引、回滚凭据类型及双阶段外部清理从 `plan_engine` 解耦至 `maint_remediate::quarantine_placement`（脱离 `dedup`/`blake3` 特性门控），并将 `sessions_pipeline`（`quarantine.rs` / `quarantine_purge.rs`）迁至自适应预删 checkpoint 与双阶段 TTL 清理。
+- 将文档行话检查回调隔离至可选特性 `maint-observe/dev-docs-hooks`（仅 `maint-dev` 启用），在 `maint-dev git crate-isolation-tree` 中新增 `DevDomainPurity`（`cargo metadata --no-deps`）门禁，并扩展 `maint-win32::pe_audit` 编译期 XOR 编码开发标记及 `verify-prod` MCP 校验。
 - 修复 `maint config patch/set` 在加固目录触发 UAC 回退时误注入已废弃顶层 `"updated"` 字段导致 `uac-worker` 严格校验失败的问题，并补齐防符号链接、脱敏且限长的 `.done` 早期失败详情回传（`#157`）。
 - 修复 AutoGC `PlanQuarantine` 与 `CompactNtfsPaths` 发现/执行判定漂移（`GovernancePermit` 统一清理、物理字节口径对齐、共享有界 `WofDiscoveryPrefilter`、`AutoGcExecutedEntry` 结构化诊断），并修复 `find_repo_root_near` / `find_git_repo_root_in_ancestors` 优先识别 `hint` 祖先与 linked `git worktree` `.git` `gitdir:` 指针以确保 `maint deploy` 记录准确 `gitCommit`（`#155`）。
 - 在 `Policy`/`AutoGcCfg`/`NetworkProfileCfg::from_json_map` 中落地严格未知字段拒绝（与 Draft 2020-12 `additionalProperties: false` 对齐，保留顶层 `$schema`），收口隐藏多别名解析器（`SemanticAnchor`、`WorkspaceRoleScope`、`validate_protocol_str`、`DedupExecutionMode`），移除无用 Cargo 特性（`md-reports`、冗余 `zero-pty`/`gzip-logs`、空 `[features]` 块）并将 `memcache-report` 规范重命名为 `memory-file-cache-report`，删除无调用的 `TypedSubmissionRingPort`/`ColumnarSegmentStore`/`maint-data::UpcasterChain` 及零调用死函数，并统一去重 `validate_reports_kind_section`、`read_tail_lines`、`parse_maint_resource_uri` 与 `BUS_MAX_SSE_CLIENTS`。

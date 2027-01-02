@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSin
 
 const EVENT_LIMIT: usize = 1024;
 const UNIT_LIMIT: usize = 256;
-const BUF_WORDS: usize = 8_192; // 32 KiB 4-byte-aligned buffer
+const BUF_WORDS: usize = 16_384; // 64 KiB 4-byte-aligned buffer (max SMB/NTFS safe size)
 const MAX_NOISE_DRAINS: usize = 4;
 const MAX_BURST_DRAINS: usize = 16;
 

@@ -9,6 +9,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Added Win32 handle-relative staging cleanup (`NtQueryDirectoryFileEx` with `FindFirstFileExW` fallback and `FileDispositionInfoEx` deletion) via `FsVolumePort::sweep_staging`, preserving existing `StageSweep` contracts.
+- Added config-driven `project_cache_probe.watch_alias_policy` (`"reset_on_change"` default | `"verify_dirty_unit"`) and a single-handle zero-thread `Win32CacheWatcher` (`ReadDirectoryChangesExW` / `ReadDirectoryChangesW` fallback) filtering pre-watch NTFS lazy directory mtime flushes and coalescing bounded queued bursts.
 - Bounded POSIX cache scans now share work across small partitions and compact wide file samples. Partition batches reuse walkers and retry oversized partitions independently. Linux coalesces interleaved writes per unit and revokes refreshes on observed hard links. Snapshot eviction releases resources after unlocking.
 - Linux startup cleanup pins the staging directory and checks file type and age relative to that handle. Known non-regular entries are skipped before querying metadata. The existing sync suffixes and cleanup scope are unchanged.
 - Reduced repeat metadata queries and top-K allocation costs in read-only project cache inventories. Wide POSIX directories can share the bounded scan pool.
@@ -24,6 +26,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Decoupled adaptive quarantine placement, root ownership indexing, rollback receipt types, and two-phase external cleanup into `maint_remediate::quarantine_placement` (free from the `dedup`/`blake3` feature gate) and migrated `sessions_pipeline` (`quarantine.rs` / `quarantine_purge.rs`) to adaptive checkpointing and two-phase TTL cleanup.
+- Isolated dev-only documentation jargon hooks behind opt-in `maint-observe/dev-docs-hooks` (enabled solely by `maint-dev`), added `DevDomainPurity` (`cargo metadata --no-deps`) to `maint-dev git crate-isolation-tree`, and extended XOR-encoded PE marker checks in `maint-win32::pe_audit` and `verify-prod`.
 - Fixed `maint config patch/set` UAC fallback injecting deprecated top-level `"updated"` field into strict `policy.local.json` overlays, and added symlink-safe redacted early-failure `.done` error reporting in `uac-worker` (`#157`).
 - Fixed AutoGC `PlanQuarantine` and `CompactNtfsPaths` discovery/execution drift via `GovernancePermit`-gated quarantine purge with physical-byte parity, shared bounded `WofDiscoveryPrefilter`, structured `AutoGcExecutedEntry` diagnostics, and `find_git_repo_root_in_ancestors` / `find_repo_root_near` prioritizing `hint` ancestors and linked `git worktree` `.git` `gitdir:` pointers during `maint deploy` (`#155`).
 - Enforced strict unknown-field rejection in `Policy`/`AutoGcCfg`/`NetworkProfileCfg::from_json_map` (aligned with Draft 2020-12 `additionalProperties: false`, allowing top-level `$schema`), converged hidden multi-alias parsers (`SemanticAnchor`, `WorkspaceRoleScope`, `validate_protocol_str`, `DedupExecutionMode`), removed dead Cargo features (`md-reports`, unused `zero-pty`/`gzip-logs`, empty `[features]` blocks) and normalized `memcache-report` to `memory-file-cache-report`, deleted unused `TypedSubmissionRingPort`/`ColumnarSegmentStore`/`maint-data::UpcasterChain` and zero-caller helpers, and deduplicated `validate_reports_kind_section`, `read_tail_lines`, `parse_maint_resource_uri`, and `BUS_MAX_SSE_CLIENTS`.

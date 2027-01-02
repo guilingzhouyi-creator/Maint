@@ -2,14 +2,13 @@
 
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_core::{AccessTier, ExecutionContext, ExposurePolicy};
-use std::collections::HashSet;
+use maint_core::{AccessTier, ExecutionContext, ExposurePolicy, FastHashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub(super) fn ensure_gov_dirs(log_dir: &Path, rep_dir: &Path) -> Result<()> {
-    static ENSURED_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    let set_mtx = ENSURED_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
+    static ENSURED_DIRS: OnceLock<Mutex<FastHashSet<PathBuf>>> = OnceLock::new();
+    let set_mtx = ENSURED_DIRS.get_or_init(|| Mutex::new(FastHashSet::default()));
     let (mut need_log, mut need_rep) = (true, true);
     if let Ok(guard) = set_mtx.lock() {
         need_log = !guard.contains(log_dir);
