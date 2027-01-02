@@ -195,9 +195,9 @@ pub use os_env::{
 pub use pal_ports::{WIN32_KERNEL_PROBE_PORT, Win32KernelProbePort, init_win32_pal_ports};
 pub use pcw_clock::PcwCpuFreqSampler;
 pub use pe_audit::{
-    PeAuditInfo, inspect_pe_bytes, inspect_prod_pe_markers, read_pe_file_version,
-    self_test_marker_needle, verify_pe_execution_level, verify_prod_pe_hygiene,
-    verify_stripped_pe32_plus,
+    PeAuditInfo, dev_docs_hooks_marker_needle, dev_jargon_check_marker_needle, inspect_pe_bytes,
+    inspect_prod_pe_markers, read_pe_file_version, self_test_marker_needle,
+    verify_pe_execution_level, verify_prod_pe_hygiene, verify_stripped_pe32_plus,
 };
 pub use pipe_auth::{
     ImageDigestAnchor, VerifiedPipeClients, is_file_mapped_to_process,
