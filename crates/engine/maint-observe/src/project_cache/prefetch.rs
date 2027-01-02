@@ -17,7 +17,7 @@ type Row = (io::Result<DirEntry>, Option<io::Result<LeafSample>>);
 pub(super) struct Prefetch {
     pub max_threads: usize,
     pub gc: Option<maint_core::config::policy::resource_gc::ResourceGc>,
-    pub units: Vec<super::partitions::PartitionSample>,
+    pub units: super::partitions::PartitionBatch,
     pending: VecDeque<Row>,
     pub pool: Option<Arc<rayon::ThreadPool>>,
 }

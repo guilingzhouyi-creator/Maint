@@ -1,7 +1,7 @@
 //! Independent partitions can share one pool submission. Workers only measure.
 //! The caller owns traversal order, ordinal assignment, budgets and ranking.
 use super::{
-    CacheRule, Scan, Skipped,
+    CacheRule, MAX_RELATIVE_BYTES, Scan, Skipped,
     prefetch::sample_slices,
     rank::Evidence,
     walk::{Cancellation, ENTRY_LIMIT, Total, Walker},
@@ -15,10 +15,16 @@ const MIN_ENTRIES: usize = 8;
 // Bound speculative reads across all lanes, including a batch of large units.
 const BATCH_ENTRIES: usize = 4096;
 
+#[derive(Default)]
+pub(super) struct PartitionBatch {
+    rows: Vec<PartitionSample>,
+    relative: String,
+}
+
 // A successful measurement never skips a subtree. Store its totals or
 // the rejection counters, keeping the working set bounded even at full width.
 #[derive(Default)]
-pub(super) enum PartitionSample {
+enum PartitionSample {
     #[default]
     Stopped,
     Retry,
@@ -28,7 +34,7 @@ pub(super) enum PartitionSample {
 
 // Only these failures can occur inside a speculative partition. Discovery,
 // evidence, dependency and link accounting stay on the request thread.
-pub(super) struct UnitSkips {
+struct UnitSkips {
     guarded: usize,
     recent: usize,
     below_minimum: usize,
@@ -37,7 +43,7 @@ pub(super) struct UnitSkips {
     links: usize,
 }
 
-pub(super) struct Counts {
+struct Counts {
     visited: u16,
     dirs: u16,
 }
@@ -106,20 +112,36 @@ impl Scan<'_, '_> {
         {
             return children;
         }
-        let bytes = MAX_WIDTH * size_of::<PartitionSample>();
+        // All children share the same relative directory. Only the report
+        // path is assembled here. I/O and retries still use the original dir.
+        let Some(prefix) = dir.strip_prefix(self.root).ok().and_then(|p| p.to_str()) else {
+            return children;
+        };
+        if prefix.len() >= MAX_RELATIVE_BYTES {
+            return children;
+        }
+        let bytes = MAX_WIDTH * size_of::<PartitionSample>() + MAX_RELATIVE_BYTES;
         if !self.walker.enable_pool(bytes) {
             return children;
         }
         let Some(pool) = self.walker.batch.pool.clone() else {
             return children;
         };
-        let mut rows = std::mem::take(&mut self.walker.batch.units);
-        if rows.is_empty() {
+        let mut scratch = std::mem::take(&mut self.walker.batch.units);
+        if scratch.rows.is_empty() {
             if !self.walker.charge(bytes) {
                 return children;
             }
-            rows.resize_with(MAX_WIDTH, PartitionSample::default);
+            scratch
+                .rows
+                .resize_with(MAX_WIDTH, PartitionSample::default);
+            scratch.relative.reserve_exact(MAX_RELATIVE_BYTES);
         }
+        let relative = &mut scratch.relative;
+        relative.clear();
+        relative.push_str(prefix);
+        relative.push(std::path::MAIN_SEPARATOR);
+        let prefix_len = relative.len();
         let mut used = 0;
         let now = self.now;
         let deadline = self.walker.deadline;
@@ -138,7 +160,7 @@ impl Scan<'_, '_> {
                 break;
             }
             let base = dir.as_path();
-            let batch = &mut rows[..width];
+            let batch = &mut scratch.rows[..width];
             sample_slices(&pool, batch, |offset, samples| {
                 let mut path = base.to_owned();
                 let mut worker = Walker::new(
@@ -196,9 +218,14 @@ impl Scan<'_, '_> {
                 let unit = self.ordinal;
                 self.ordinal += 1;
                 if let Some(total) = total {
-                    dir.push(name);
-                    self.accept(dir, evidence, total, unit);
-                    dir.pop();
+                    let path = if name.len() <= MAX_RELATIVE_BYTES - prefix_len {
+                        relative.truncate(prefix_len);
+                        relative.push_str(name);
+                        Some(relative.as_str())
+                    } else {
+                        None
+                    };
+                    self.accept(path, evidence, total, unit);
                 }
             }
             // Avoid reading the same prefix twice across long runs of large
@@ -213,7 +240,7 @@ impl Scan<'_, '_> {
                 width = (width * 2).min(MAX_WIDTH);
             }
         }
-        self.walker.batch.units = rows;
+        self.walker.batch.units = scratch;
         &children[used..]
     }
 }
