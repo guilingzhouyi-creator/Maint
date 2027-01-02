@@ -433,3 +433,7 @@ fn complete_window_fits_preexisting_budget_and_uses_canonical_marker() {
         && row.unique_bytes.is_none()
         && row.rule_id == "compiler"));
 }
+
+#[cfg(unix)]
+#[path = "project_cache/ranking.rs"]
+mod ranking;

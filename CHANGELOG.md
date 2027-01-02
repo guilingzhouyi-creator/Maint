@@ -11,6 +11,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Added Win32 handle-relative staging cleanup (`NtQueryDirectoryFileEx` with `FindFirstFileExW` fallback and `FileDispositionInfoEx` deletion) via `FsVolumePort::sweep_staging`, preserving existing `StageSweep` contracts.
 - Added config-driven `project_cache_probe.watch_alias_policy` (`"reset_on_change"` default | `"verify_dirty_unit"`) and a single-handle zero-thread `Win32CacheWatcher` (`ReadDirectoryChangesExW` / `ReadDirectoryChangesW` fallback) filtering pre-watch NTFS lazy directory mtime flushes and coalescing bounded queued bursts.
+- Project cache rankings reuse an ordered queue for increasing scores and same-score paths. Out-of-order candidates switch to a bounded heap while preserving ranking and budget accounting.
 - Bounded POSIX cache scans now share work across small partitions and compact wide file samples. Partition batches reuse walkers and ranking paths, store only unit-level skip counts and retry oversized partitions independently. Linux coalesces interleaved writes per unit and revokes refreshes on observed hard links. Snapshot eviction releases resources after unlocking.
 - Linux startup cleanup pins the staging directory and checks file type and age relative to that handle. Known non-regular entries are skipped before querying metadata. The existing sync suffixes and cleanup scope are unchanged.
 - Reduced repeat metadata queries and top-K allocation costs in read-only project cache inventories. Wide POSIX directories can share the bounded scan pool.
