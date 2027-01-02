@@ -23,7 +23,18 @@ pub(super) enum PartitionSample {
     Stopped,
     Retry,
     Measured(Counts, Total),
-    Skipped(Counts, Skipped),
+    Skipped(Counts, UnitSkips),
+}
+
+// Only these failures can occur inside a speculative partition. Discovery,
+// evidence, dependency and link accounting stay on the request thread.
+pub(super) struct UnitSkips {
+    guarded: usize,
+    recent: usize,
+    below_minimum: usize,
+    oversized: usize,
+    incomplete: usize,
+    links: usize,
 }
 
 pub(super) struct Counts {
@@ -50,7 +61,33 @@ impl PartitionSample {
         let counts = Counts { visited, dirs };
         match total {
             Some(value) => Self::Measured(counts, value),
-            None => Self::Skipped(counts, skipped),
+            None => match skipped {
+                // Destructure exhaustively so a new skip reason requires review.
+                Skipped {
+                    missing_evidence: 0,
+                    excluded: 0,
+                    active: 0,
+                    shared: 0,
+                    dependency: 0,
+                    guarded,
+                    recent,
+                    below_minimum,
+                    oversized,
+                    incomplete,
+                    links,
+                } => Self::Skipped(
+                    counts,
+                    UnitSkips {
+                        guarded,
+                        recent,
+                        below_minimum,
+                        oversized,
+                        incomplete,
+                        links,
+                    },
+                ),
+                _ => Self::Retry,
+            },
         }
     }
 }
@@ -182,17 +219,12 @@ impl Scan<'_, '_> {
 }
 
 impl Skipped {
-    fn merge(&mut self, other: &Self) {
-        self.missing_evidence += other.missing_evidence;
+    fn merge(&mut self, other: &UnitSkips) {
         self.guarded += other.guarded;
         self.recent += other.recent;
         self.below_minimum += other.below_minimum;
         self.oversized += other.oversized;
         self.incomplete += other.incomplete;
-        self.excluded += other.excluded;
         self.links += other.links;
-        self.active += other.active;
-        self.shared += other.shared;
-        self.dependency += other.dependency;
     }
 }

@@ -9,7 +9,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Bounded POSIX cache scans now share work across small partitions and compact wide file samples. Partition batches reuse walkers and retry oversized partitions independently. Linux coalesces interleaved writes per unit and revokes refreshes on observed hard links. Snapshot eviction releases resources after unlocking.
+- Bounded POSIX cache scans now share work across small partitions and compact wide file samples. Partition batches reuse walkers, store only unit-level skip counts and retry oversized partitions independently. Linux coalesces interleaved writes per unit and revokes refreshes on observed hard links. Snapshot eviction releases resources after unlocking.
 - Linux startup cleanup pins the staging directory and checks file type and age relative to that handle. Known non-regular entries are skipped before querying metadata. The existing sync suffixes and cleanup scope are unchanged.
 - Reduced repeat metadata queries and top-K allocation costs in read-only project cache inventories. Wide POSIX directories can share the bounded scan pool.
 - Added read-only `inventory caches` and `inventory git`, MCP rule discovery and stateless paging, optional file count and size filters, and bounded per-home snapshot retention.
