@@ -87,6 +87,8 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
                 .collect()
         })
         .unwrap_or_default();
+    let dev_docs_needle = maint_win32::dev_docs_hooks_marker_needle();
+    let dev_jargon_needle = maint_win32::dev_jargon_check_marker_needle();
     let mcp_ok = mcp_lines.len() == 2
         && mcp_lines[0]
             .pointer("/result/stateless")
@@ -112,6 +114,8 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
                             && !nm.contains("release")
                             && !nm.contains("bench")
                             && !schema_s.contains("\"changelog\"")
+                            && !schema_s.contains(&dev_docs_needle)
+                            && !schema_s.contains(&dev_jargon_needle)
                     })
             });
     check(

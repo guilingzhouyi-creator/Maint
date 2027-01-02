@@ -30,6 +30,7 @@ telemetry-digest = []
 full-scanners = ["maint-core/gzip-logs", "maint-core/regex-rules", "dep:regex", "rayon-pool", "maint-win32/win32-admin-com", "maint-win32/win32-tasks", "maint-win32/win32-firewall", "maint-win32/parallel-walk"]
 regex-rules = ["maint-core/regex-rules", "dep:regex"]
 memory-file-cache-report = []
+dev-docs-hooks = []
 zero-pty = []
 
 [dependencies]

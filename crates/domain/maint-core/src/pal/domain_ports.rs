@@ -188,6 +188,10 @@ pub trait FsVolumePort: Send + Sync {
     fn cheap_file_links(&self, _meta: &std::fs::Metadata) -> Option<super::cache::FileLinks> {
         None
     }
+    /// Whether `cheap_file_links` can inspect link counts in O(1) without extra path opens.
+    fn supports_cheap_file_links(&self) -> bool {
+        false
+    }
     fn file_links(
         &self,
         _path: &Path,
@@ -197,6 +201,14 @@ pub trait FsVolumePort: Send + Sync {
     }
     fn directory_watch(&self, _root: &Path) -> Option<Box<dyn super::cache::DirectoryWatch>> {
         None
+    }
+    /// Open a directory watcher honoring whether incremental unit deltas are allowed.
+    fn directory_watch_for_mode(
+        &self,
+        root: &Path,
+        _allow_incremental: bool,
+    ) -> Option<Box<dyn super::cache::DirectoryWatch>> {
+        self.directory_watch(root)
     }
     fn file_activity(
         &self,

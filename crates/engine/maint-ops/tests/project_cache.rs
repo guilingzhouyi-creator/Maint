@@ -446,3 +446,120 @@ fn global_eviction_preserves_single_snapshot_of_other_home() {
 #[cfg(target_os = "linux")]
 #[path = "project_cache/refresh.rs"]
 mod refresh;
+
+#[cfg(windows)]
+mod win_watch {
+    use super::*;
+    use std::{
+        fs,
+        time::{Duration, SystemTime},
+    };
+
+    fn age(path: &Path) {
+        maint_win32::os_env::set_dir_modified(
+            path,
+            SystemTime::now() - Duration::from_secs(45 * 86_400),
+        )
+        .ok();
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.set_modified(SystemTime::now() - Duration::from_secs(45 * 86_400));
+        }
+    }
+
+    fn setup(home: &Path, watch_alias_policy: &str) {
+        maint_win32::init_win32_pal_ports();
+        let cfg = home.join("config");
+        let parts = home.join("work/out/parts");
+        assert!(fs::create_dir_all(&cfg).is_ok());
+        for i in 0..8 {
+            let d = parts.join(format!("{i:04}"));
+            assert!(fs::create_dir_all(&d).is_ok());
+            let f = d.join("blob");
+            assert!(fs::write(&f, vec![1u8; 32 + i]).is_ok());
+            age(&f);
+            age(&d);
+        }
+        for rel in ["work/marker", "work/out/proof"] {
+            let p = home.join(rel);
+            assert!(fs::write(&p, b"").is_ok());
+            age(&p);
+        }
+        let policy = json!({
+            "code_roots": [home.join("work")],
+            "project_cache_probe": {
+                "watch_ttl_ms": 30000,
+                "check_links": false,
+                "watch_alias_policy": watch_alias_policy,
+                "rules": [{
+                    "id": "builder",
+                    "markers": ["marker"],
+                    "artifact_dir": "out",
+                    "evidence_files": ["proof"],
+                    "partition_dir": "parts",
+                    "idle_days": 30
+                }]
+            }
+        });
+        assert!(fs::write(cfg.join("policy.json"), policy.to_string()).is_ok());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    #[test]
+    fn windows_watch_alias_policy_supports_conservative_and_verify_dirty_unit() {
+        let _serial = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(tmp_a) = tempfile::tempdir() else {
+            return;
+        };
+        setup(tmp_a.path(), "reset_on_change");
+        let s1 = call(tmp_a.path(), json!({"cacheMode":"reuse"}));
+        let sc1 = &s1["result"]["structuredContent"];
+        assert_eq!(sc1["complete"], true, "{s1}");
+        assert_eq!(sc1["source"], "scan");
+        let q1 = call(tmp_a.path(), json!({"cacheMode":"reuse"}));
+        assert_eq!(q1["result"]["structuredContent"]["source"], "watch", "{q1}");
+        assert_eq!(q1["result"]["structuredContent"]["entriesVisited"], 0);
+        let target_a = tmp_a.path().join("work/out/parts/0002/blob");
+        assert!(fs::write(&target_a, vec![2u8; 32]).is_ok());
+        age(&target_a);
+        std::thread::sleep(Duration::from_millis(50));
+        let r1 = call(tmp_a.path(), json!({"cacheMode":"reuse"}));
+        assert_eq!(
+            r1["result"]["structuredContent"]["source"], "scan",
+            "reset_on_change must fall back to full scan when check_links=false: {r1}"
+        );
+
+        let Ok(tmp_b) = tempfile::tempdir() else {
+            return;
+        };
+        setup(tmp_b.path(), "verify_dirty_unit");
+        let s2 = call(tmp_b.path(), json!({"cacheMode":"reuse"}));
+        assert_eq!(s2["result"]["structuredContent"]["complete"], true, "{s2}");
+        let q2 = call(tmp_b.path(), json!({"cacheMode":"reuse"}));
+        assert_eq!(q2["result"]["structuredContent"]["source"], "watch", "{q2}");
+        let target_b = tmp_b.path().join("work/out/parts/0002/blob");
+        for _ in 0..20 {
+            let _ = fs::write(&target_b, vec![3u8; 34]);
+        }
+        age(&target_b);
+        std::thread::sleep(Duration::from_millis(50));
+        let r2 = call(tmp_b.path(), json!({"cacheMode":"reuse"}));
+        assert_eq!(
+            r2["result"]["structuredContent"]["source"], "refresh",
+            "verify_dirty_unit must incrementally refresh single clean unit: {r2}"
+        );
+        assert_eq!(r2["result"]["structuredContent"]["directoriesRead"], 1);
+
+        // External hardlink added after snapshot must revoke incremental refresh.
+        let ext = tmp_b.path().join("external_alias");
+        if fs::hard_link(&target_b, &ext).is_ok() {
+            let _ = fs::write(&target_b, vec![4u8; 34]);
+            age(&target_b);
+            std::thread::sleep(Duration::from_millis(50));
+            let r3 = call(tmp_b.path(), json!({"cacheMode":"reuse"}));
+            assert_eq!(
+                r3["result"]["structuredContent"]["source"], "scan",
+                "verify_dirty_unit must detect new external hardlink and rescan: {r3}"
+            );
+        }
+    }
+}

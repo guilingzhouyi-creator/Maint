@@ -1,7 +1,6 @@
 //! Quarantine roots index, ownership marker verification, and two-phase external root cleanup.
 
-use super::apply::RollbackReceipt;
-use super::builder::quarantine_root;
+use super::{RollbackReceipt, quarantine_root};
 use maint_core::config::catalog::{
     FILE_QUARANTINE_OWNER_JSON, FILE_QUARANTINE_ROOTS_INDEX_JSON, FILE_ROLLBACK_JSON,
 };

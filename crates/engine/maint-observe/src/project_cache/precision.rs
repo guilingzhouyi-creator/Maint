@@ -32,21 +32,33 @@ impl Walker<'_, '_> {
             }
         } else if watch && cfg.watch_ttl_ms != 0 {
             self.watch_limit = cfg.max_watch_dirs;
-            self.watch = fs.directory_watch(root);
+            let allow_inc = cfg.check_links
+                || fs.supports_cheap_file_links()
+                || cfg.watch_alias_policy
+                    == maint_core::config::policy::project_cache::WatchAliasPolicy::VerifyDirtyUnit;
+            self.watch = fs.directory_watch_for_mode(root, allow_inc);
         }
     }
 
-    pub fn check_watch_alias(&mut self, meta: &Metadata) {
-        // Only inspect hardlink counts during watch-only scans when the platform provides O(1) metadata
-        // (avoids per-file handle open storms on Windows when `check_links` is explicitly disabled).
-        if (self.watch.is_some() || self.refreshing)
-            && platform_ports()
-                .fs_volume
-                .cheap_file_links(meta)
-                .is_some_and(|id| id.count != 1)
-        {
+    pub fn check_watch_alias(&mut self, entry: &std::fs::DirEntry, meta: &Metadata) {
+        let fs = platform_ports().fs_volume;
+        if self.watch.is_some() && fs.cheap_file_links(meta).is_some_and(|id| id.count != 1) {
             self.has_alias = true;
             self.watch = None;
+            return;
+        }
+        if self.refreshing {
+            let link_count = fs.cheap_file_links(meta).map(|id| id.count).or_else(|| {
+                self.verify_dirty_alias
+                    .then(|| fs.file_links(&entry.path(), meta).map(|id| id.count))
+                    .flatten()
+            });
+            if link_count.is_some_and(|c| c != 1)
+                || (self.verify_dirty_alias && link_count.is_none())
+            {
+                self.has_alias = true;
+                self.watch = None;
+            }
         }
     }
 

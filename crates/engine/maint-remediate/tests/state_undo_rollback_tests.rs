@@ -48,6 +48,8 @@ fn state_undo_item_roundtrips_cleanly() {
         quarantine_root: None,
         volume_id: None,
         sha256: None,
+        orphan_wal_opt_in_bypass: None,
+        rule_id: None,
     };
     let json = serde_json::to_string(&item);
     assert!(json.is_ok());

@@ -1,4 +1,6 @@
-use super::{DocCheckItem, JargonChecker};
+use super::DocCheckItem;
+#[cfg(feature = "dev-docs-hooks")]
+use super::JargonChecker;
 use maint_core::FastHashSet;
 use maint_core::config::DocsContractCfg;
 use regex::Regex;
@@ -97,7 +99,7 @@ pub(super) fn verify_single_doc(
     hist_rel: &str,
     contract: Option<&DocsContractCfg>,
     rxs: &DocsRegexes,
-    jargon_checker: Option<JargonChecker<'_>>,
+    #[cfg(feature = "dev-docs-hooks")] jargon_checker: Option<JargonChecker<'_>>,
     checks: &mut Vec<DocCheckItem>,
 ) {
     let rel = p.display().to_string();
@@ -232,6 +234,7 @@ pub(super) fn verify_single_doc(
             hist_rel,
             contract,
             rxs,
+            #[cfg(feature = "dev-docs-hooks")]
             jargon_checker,
             checks,
         );
@@ -249,28 +252,31 @@ fn verify_setup_doc_rules(
     hist_rel: &str,
     contract: Option<&DocsContractCfg>,
     rxs: &DocsRegexes,
-    jargon_checker: Option<JargonChecker<'_>>,
+    #[cfg(feature = "dev-docs-hooks")] jargon_checker: Option<JargonChecker<'_>>,
     checks: &mut Vec<DocCheckItem>,
 ) {
     let is_release_archive =
         rel_unix.starts_with(maint_core::config::catalog::DIR_RELEASES_DOCS_UNIX);
-    let check_jargon =
-        !is_release_archive && (root_dir.join("Cargo.toml").is_file() || rel_unix == "README.md");
-    if check_jargon && let Some(scanner) = jargon_checker {
-        let jargon_hits: Vec<String> = scanner(text);
-        checks.push(DocCheckItem {
-            file: rel.to_owned(),
-            check: "no_internal_jargon".to_owned(),
-            ok: jargon_hits.is_empty(),
-            detail: if jargon_hits.is_empty() {
-                "ok".to_owned()
-            } else {
-                format!(
-                    "disallowed internal phase/stage or jargon: {}",
-                    jargon_hits.join(", ")
-                )
-            },
-        });
+    #[cfg(feature = "dev-docs-hooks")]
+    {
+        let check_jargon = !is_release_archive
+            && (root_dir.join("Cargo.toml").is_file() || rel_unix == "README.md");
+        if check_jargon && let Some(scanner) = jargon_checker {
+            let jargon_hits: Vec<String> = scanner(text);
+            checks.push(DocCheckItem {
+                file: rel.to_owned(),
+                check: "no_internal_jargon".to_owned(),
+                ok: jargon_hits.is_empty(),
+                detail: if jargon_hits.is_empty() {
+                    "ok".to_owned()
+                } else {
+                    format!(
+                        "disallowed internal phase/stage or jargon: {}",
+                        jargon_hits.join(", ")
+                    )
+                },
+            });
+        }
     }
     if !is_release_archive && root_dir.join("Cargo.toml").is_file() {
         let mut hygiene_hits: Vec<String> = Vec::new();

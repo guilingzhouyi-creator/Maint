@@ -334,6 +334,7 @@ JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧�
   "snapshot_rows": 2048,
   "memory_budget_kib": 4096,
   "check_links": true,
+  "watch_alias_policy": "reset_on_change",
   "check_active": false
 }
 ```
@@ -341,8 +342,9 @@ JSON 与 NDJSON 消费者读取数据项的 `ts` 作为事件时间。外层帧�
 - 规则可声明 `dependency_files`。这些项目同级输入文件必须全部存在，且都达到 `idle_days`。缺失或近期修改的输入计入 `skipped.dependency`。不解析构建脚本或推断完整依赖图。
 - `check_links` 使用卷与文件标识。单元内多个硬链接只计一次 `uniqueBytes`，并以此检查 `min_bytes`。有链接指向该单元以外时整单元记入 `skipped.shared`。逻辑大小仍包含全部文件名，不代表可回收空间。
 - `check_active` 同时启用链接检查并禁用监视复用。Linux 采样同用户可访问的文件描述符，Windows 检查拒绝共享读取的句柄。命中计入 `skipped.active`。无法据此排除其他用户、内存映射或采样之后的访问。
-- `watch_ttl_ms` 取 0–30000，0 表示关闭；`max_watch_dirs` 取 1–4096。Linux 用 inotify 按单元索引目录；Windows 使用子树通知（最长在 `watch_ttl_ms` 内持有根目录通知句柄，期间根目录不可重命名或删除）。
-- Windows 未开启 `check_links` 时不会逐文件打开句柄，且 WOF/Dedup 压缩的普通文件不会被误判为链接。
+- `watch_ttl_ms` 取 0–30000，0 表示关闭；`max_watch_dirs` 取 1–4096。Linux 用 inotify 按单元索引目录；Windows 使用单句柄零线程 `ReadDirectoryChangesExW` 监视器（64 KiB 缓冲，自动回退 `ReadDirectoryChangesW`），最长在 `watch_ttl_ms` 内持有根目录通知句柄（期间根目录不可重命名或删除）。监视器通过 `LastChangeTime < armed_at_ft`（排除重解析点与云端脱水文件）过滤 NTFS 预监视目录时间惰性刷盘，并排空有界突发队列（最多 16 批 / 1,024 条事件）以按单元合并高频写入。
+- `watch_alias_policy` 控制 Windows 在 `check_links=false` 时的增量行为：`"reset_on_change"`（默认，保守）保留静默命中但在写入时回退全扫；`"verify_dirty_unit"` 允许单单元增量刷新并在脏单元内对每个文件调用 `file_links` 校验，发现新建外部硬链接即作废增量复用。POSIX 因具备 O(1) `cheap_file_links` 始终启用增量刷新。
+- Windows 未开启 `check_links` 时不会逐文件打开句柄（仅 `verify_dirty_unit` 局部刷新脏单元时按需核验），且 WOF/Dedup 压缩的普通文件不会被误判为链接。
 - 目录结构改变、监视失效、事件积压、超出监视上限、局部复查不完整或观察到多链接文件时回退到全扫。事件可能延迟，局部复查不延长原始监视时限；需要最新证据时指定 `fresh`。
 - `memory_budget_kib` 取 64–16384。它限制目录名、候选、链接表、监视索引与活动采样的累计估算分配量。`budgetBytes` 为本次计费值，与进程 RSS、内核监视器和序列化缓冲区分开。
 - 盘点使用有容量上限的堆排序，只为入选候选复制规则证据。替换时复用路径缓冲区。分区中间目录仍检查所有保护标记。

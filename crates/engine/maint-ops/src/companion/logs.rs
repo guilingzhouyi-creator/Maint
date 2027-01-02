@@ -1,7 +1,7 @@
 use super::write_component_log;
 use super::{AppLogPruneReport, CompanionLogClusterRow};
 use maint_core::config::{CompanionSupervisorSpec, Policy};
-use std::collections::{HashMap, HashSet};
+use maint_core::{FastHashMap, FastHashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -141,8 +141,8 @@ pub(super) struct LogCollector<'a> {
     policy: &'a maint_core::config::LoggingPolicy,
     lines: usize,
     cluster: bool,
-    seen: HashSet<PathBuf>,
-    counts: HashMap<String, (usize, String)>,
+    seen: FastHashSet<PathBuf>,
+    counts: FastHashMap<String, (usize, String)>,
     remaining: usize,
     pub tails: Vec<super::CompanionLogTailRow>,
     pub limited: bool,
@@ -153,8 +153,8 @@ impl<'a> LogCollector<'a> {
             policy,
             lines: lines.clamp(1, MAX_LINES),
             cluster,
-            seen: HashSet::new(),
-            counts: HashMap::new(),
+            seen: FastHashSet::default(),
+            counts: FastHashMap::default(),
             remaining: maint_core::config::catalog::MAX_MCP_RESOURCE_BYTES,
             tails: Vec::new(),
             limited: false,
@@ -273,7 +273,7 @@ fn normalize_error_signature(line: &str) -> Option<String> {
     Some(out)
 }
 
-fn rank_clusters(counts: HashMap<String, (usize, String)>) -> Vec<CompanionLogClusterRow> {
+fn rank_clusters(counts: FastHashMap<String, (usize, String)>) -> Vec<CompanionLogClusterRow> {
     let mut rows: Vec<CompanionLogClusterRow> = counts
         .into_iter()
         .map(

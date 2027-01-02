@@ -26,7 +26,7 @@ mimalloc-alloc = ["dep:mimalloc"]
 
 [dependencies]
 maint-core = { workspace = true, features = ["regex-rules", "gzip-logs"] }
-maint-observe = { workspace = true, features = ["sqlite-sessions", "full-scanners", "telemetry-digest", "memory-file-cache-report"] }
+maint-observe = { workspace = true, features = ["sqlite-sessions", "full-scanners", "telemetry-digest", "memory-file-cache-report", "dev-docs-hooks"] }
 maint-ops.workspace = true
 aho-corasick.workspace = true
 anyhow.workspace = true

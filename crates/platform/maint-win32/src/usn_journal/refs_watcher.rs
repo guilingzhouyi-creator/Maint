@@ -30,7 +30,7 @@ type ReadDirectoryChangesExFn = unsafe extern "system" fn(
     windows_sys::Win32::Storage::FileSystem::READ_DIRECTORY_NOTIFY_INFORMATION_CLASS,
 ) -> i32;
 
-fn resolve_read_dir_changes_ex() -> Option<ReadDirectoryChangesExFn> {
+pub(crate) fn resolve_read_dir_changes_ex() -> Option<ReadDirectoryChangesExFn> {
     use std::sync::OnceLock;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     static FN: OnceLock<Option<ReadDirectoryChangesExFn>> = OnceLock::new();

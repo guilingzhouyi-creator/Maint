@@ -1144,6 +1144,7 @@ pub fn run_git_preflight(
     }
 
     checks.push(run_crate_isolation_tree(&root));
+    checks.push(crate::dev_domain_purity::run_dev_domain_purity(&root));
     checks.push(run_duplicate_crates_audit(&root));
 
     checks.push(check_advisory_ignore_parity(&root));
@@ -2060,6 +2061,9 @@ pub fn run_crate_isolation_tree(root: &Path) -> GitGateCheck {
             &[
                 "maint-cli",
                 "maint-dev",
+                "maint-testkit",
+                "maint-prof",
+                "maint-formal-proofs",
                 "parking_lot",
                 "ruzstd",
                 "tempfile",
@@ -2082,7 +2086,16 @@ pub fn run_crate_isolation_tree(root: &Path) -> GitGateCheck {
                 "--format",
                 "{p}",
             ],
-            &["maint-dev", "parking_lot", "ruzstd", "tempfile", "chrono"],
+            &[
+                "maint-dev",
+                "maint-testkit",
+                "maint-prof",
+                "maint-formal-proofs",
+                "parking_lot",
+                "ruzstd",
+                "tempfile",
+                "chrono",
+            ],
         ),
     ];
     let mut tree_violations = Vec::new();

@@ -241,7 +241,7 @@ fn decode_nt_dir_entry(
 
 /// Scan an open synchronous directory handle via `NtQueryDirectoryFileEx` (`Extd` -> `Full` fallback),
 /// yielding each non-dot, non-link/dehydrated-cloud entry. Returns `false` if unsupported by filesystem.
-pub(in crate::filesystem_ntfs) fn scan_dir_handle_nt(
+pub(crate) fn scan_dir_handle_nt(
     handle: windows_sys::Win32::Foundation::HANDLE,
     raw_buf: &mut [u64],
     mut on_entry: impl FnMut(&NtDirEntryMeta<'_>),

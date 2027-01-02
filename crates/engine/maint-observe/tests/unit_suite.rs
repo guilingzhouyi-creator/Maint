@@ -219,7 +219,18 @@ mod audit_tests {
             if let Ok(rep) = res {
                 assert_eq!(rep.failed_count, 0, "unexpected failures: {:?}", rep.checks);
             }
+        }
+    }
 
+    #[cfg(feature = "dev-docs-hooks")]
+    #[test]
+    fn docs_verify_jargon_hook_flags_phase_markers() {
+        let td = tempfile::tempdir().ok();
+        assert!(td.is_some());
+        if let Some(dir) = td {
+            let _ = write_atomic_utf8(&dir.path().join("Cargo.toml"), "[workspace]\n");
+            let docs_dir = dir.path().join("docs");
+            let _ = std::fs::create_dir_all(&docs_dir);
             let _ = write_atomic_utf8(
                 &docs_dir.join("01-ports.md"),
                 "# Ports\n> 最后验证：2026-12-06\n- Phase 2 update\n| k | v |\n|---|---|\n| up | 8329 |\n",

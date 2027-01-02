@@ -355,6 +355,16 @@ impl maint_core::FsVolumePort for Win32FsVolumePort {
         &self,
         root: &std::path::Path,
     ) -> Option<Box<dyn maint_core::pal::cache::DirectoryWatch>> {
+        self.directory_watch_for_mode(root, true)
+    }
+    fn directory_watch_for_mode(
+        &self,
+        root: &std::path::Path,
+        allow_incremental: bool,
+    ) -> Option<Box<dyn maint_core::pal::cache::DirectoryWatch>> {
+        if let Some(w) = crate::cache_watch::Win32CacheWatcher::start(root, allow_incremental) {
+            return Some(Box::new(w));
+        }
         Some(Box::new(crate::sync::DirChangeWatcher::watch_cache(root)?))
     }
     fn file_activity(
@@ -362,6 +372,10 @@ impl maint_core::FsVolumePort for Win32FsVolumePort {
         _: maint_core::pal::cache::ActivityBudget,
     ) -> Option<Box<dyn maint_core::pal::cache::FileActivity>> {
         Some(Box::new(Self))
+    }
+
+    fn sweep_staging(&self, dir: &Path, policy: &maint_core::sync::StageSweep) -> Option<usize> {
+        Some(crate::filesystem_ntfs::sweep_staging_win32(dir, policy))
     }
 
     fn is_supported(&self) -> bool {

@@ -2305,6 +2305,21 @@ mod pe_audit {
         // Strictly banned across ALL 3 production binaries (`maint.exe`, `maintd-user.exe`, `maintd-sys.exe`).
         assert!(inspect_prod_pe_markers(&daemon_pe, "maint.exe", false).is_err());
         assert!(inspect_prod_pe_markers(&daemon_pe, "maintd-sys.exe", true).is_err());
+
+        for (a, b) in [
+            (&b"dev-docs-"[..], &b"hooks"[..]),
+            (&b"no_internal_"[..], &b"jargon"[..]),
+            (&b"maint_dev"[..], &b"::"[..]),
+            (&b"maint_testkit"[..], &b"::"[..]),
+            (&b"maint_prof"[..], &b"::"[..]),
+            (&b"maint_formal_proofs"[..], &b"::"[..]),
+            (&b"kani::"[..], &b"unwind"[..]),
+        ] {
+            let mut leaked = synthetic_clean_pe32_plus();
+            leaked.extend_from_slice(a);
+            leaked.extend_from_slice(b);
+            assert!(inspect_prod_pe_markers(&leaked, "maint.exe", false).is_err());
+        }
     }
 }
 

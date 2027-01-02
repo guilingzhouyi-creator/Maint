@@ -9,6 +9,18 @@ pub const MAX_RULES: usize = u64::BITS as usize;
 const MAX_NAMES: usize = 16;
 const MAX_NAME_BYTES: usize = 128;
 
+/// Hardlink verification strategy for incremental watch refreshes when a platform lacks
+/// O(1) `cheap_file_links` metadata (e.g., Windows NTFS/ReFS).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchAliasPolicy {
+    /// Conservative default: keep zero-I/O `Quiet` hits, fall back to full `Reset` on changes.
+    #[default]
+    ResetOnChange,
+    /// Opt-in: allow incremental unit refresh and verify `file_links` on touched dirty units.
+    VerifyDirtyUnit,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectCacheProbe {
@@ -24,6 +36,7 @@ pub struct ProjectCacheProbe {
     pub memory_budget_kib: usize,
     pub check_links: bool,
     pub check_active: bool,
+    pub watch_alias_policy: WatchAliasPolicy,
 }
 impl Default for ProjectCacheProbe {
     fn default() -> Self {
@@ -39,6 +52,7 @@ impl Default for ProjectCacheProbe {
             memory_budget_kib: 4096,
             check_links: false,
             check_active: false,
+            watch_alias_policy: WatchAliasPolicy::ResetOnChange,
         }
     }
 }

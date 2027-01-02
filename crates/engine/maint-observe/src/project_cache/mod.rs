@@ -275,7 +275,7 @@ impl Scan<'_, '_> {
                         self.walker.skipped.incomplete += 1;
                         return;
                     };
-                    self.walker.check_watch_alias(&meta);
+                    self.walker.check_watch_alias(&entry, &meta);
                     let days = self
                         .now
                         .duration_since(modified)

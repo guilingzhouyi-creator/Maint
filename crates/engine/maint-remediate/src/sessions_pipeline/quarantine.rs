@@ -1,6 +1,13 @@
 use super::UnifiedReclaimExecItem;
 use super::adapters::ReclaimCandidateItem;
-use maint_core::config::catalog::{ACTION_KIND_QUARANTINE_CLEAN, RULE_SESSION_ORPHAN_WAL};
+use super::quarantine_purge::purge_expired_session_quarantines;
+use crate::quarantine_placement::{
+    AdaptiveStepMeta, PlacementRequest, RollbackItem, RollbackReceipt,
+    execute_quarantine_step_adaptive_with_meta,
+};
+use maint_core::config::catalog::{
+    ACTION_KIND_QUARANTINE_CLEAN, FILE_ROLLBACK_JSON, RULE_SESSION_ORPHAN_WAL,
+};
 use maint_core::config::{OutPaths, Policy};
 use maint_core::logging::{LogLevel, MaintEvent, write_maint_event};
 use maint_core::math::round_n;
@@ -30,27 +37,6 @@ pub(super) fn format_skipped_summary(skipped: &BTreeMap<String, usize>) -> Optio
         "skipped {total} reclaim candidate(s): {}",
         parts.join(", ")
     ))
-}
-
-fn purge_expired_session_quarantines(q_base: &Path, ttl_days: u32) {
-    let keep_secs = u64::from(ttl_days.max(1)) * 86_400;
-    let Ok(rd) = std::fs::read_dir(q_base) else {
-        return;
-    };
-    for ent in rd.flatten() {
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("session-clean-") {
-            continue;
-        }
-        let Ok(meta) = ent.metadata() else { continue };
-        if !meta.is_dir() {
-            continue;
-        }
-        let Ok(mt) = meta.modified() else { continue };
-        if mt.elapsed().is_ok_and(|d| d.as_secs() >= keep_secs) {
-            let _ = std::fs::remove_dir_all(ent.path());
-        }
-    }
 }
 
 pub(super) fn matches_session_filters(
@@ -134,6 +120,24 @@ pub fn allows_protected_orphan_wal_quarantine(policy: &Policy, rule_id: &str, sr
     is_verified_orphan_wal_sidecar(src) && !maint_win32::is_file_locked(src)
 }
 
+fn emit_orphan_bypass_event(out_dir: &Path, main_dir: Option<&Path>, run_id: &str, path: &str) {
+    if let Some(md) = main_dir {
+        let msg = format!(
+            "opt-in quarantine bypassed protected_prefixes for verified orphan sidecar: {path}"
+        );
+        let _ = write_maint_event(MaintEvent {
+            out_dir: Some(out_dir),
+            main_dir: md,
+            component: "sessions_pipeline",
+            event: "orphan_wal_opt_in_quarantined",
+            message: &msg,
+            level: LogLevel::Info,
+            op_id: run_id,
+            data: None,
+        });
+    }
+}
+
 pub(super) fn quarantine_selected_items(
     out_dir: &Path,
     main_dir: Option<&Path>,
@@ -151,10 +155,9 @@ pub(super) fn quarantine_selected_items(
             skipped_by_reason,
         };
     }
-    let q_base = OutPaths::new(out_dir).quarantine_dir();
     if let Some(pol) = policy {
         purge_expired_session_quarantines(
-            &q_base,
+            out_dir,
             pol.session_governance.reclaim_quarantine_ttl_days,
         );
     }
@@ -162,8 +165,10 @@ pub(super) fn quarantine_selected_items(
     let mut bytes = 0u64;
     let mut exec_items = Vec::new();
     let run_id = format!("{run_prefix}{}", maint_core::utc_compact_iso_stamp());
-    let q_root = q_base.join(&run_id);
-    let mut receipt_items = Vec::new();
+    let q_root = OutPaths::new(out_dir).quarantine_dir().join(&run_id);
+    let receipt_path = q_root.join(FILE_ROLLBACK_JSON);
+    let mut rollback_items: Vec<RollbackItem> = Vec::new();
+
     for (idx, item) in selected.iter().enumerate() {
         let src = Path::new(&item.path);
         if !src.exists() {
@@ -185,13 +190,56 @@ pub(super) fn quarantine_selected_items(
             bump_skip(&mut skipped_by_reason, "file_locked");
             continue;
         }
-        let q_sub = q_root.join("items").join(format!("R{idx:03}"));
-        if let Some(parent) = q_sub.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            bump_skip(&mut skipped_by_reason, "fs_error");
+        let step_id = format!("R{idx:03}");
+        if let (Some(pol), Some(md)) = (policy, main_dir) {
+            let req = PlacementRequest {
+                main_dir: md,
+                out_dir,
+                plan_id: &run_id,
+                target_path: src,
+                estimated_bytes: item.bytes,
+                allow_same_volume: true,
+            };
+            let meta = AdaptiveStepMeta {
+                maint_home: Some(md),
+                orphan_wal_opt_in_bypass: opt_in_orphan_bypass,
+                rule_id: opt_in_orphan_bypass.then_some(item.rule_id.as_str()),
+            };
+            match execute_quarantine_step_adaptive_with_meta(
+                &req,
+                pol,
+                &step_id,
+                &receipt_path,
+                &mut rollback_items,
+                Some(meta),
+            ) {
+                Ok(out) if out.report.moved_files > 0 || out.dst_path.exists() => {
+                    count += 1;
+                    bytes = bytes.saturating_add(item.bytes);
+                    exec_items.push(UnifiedReclaimExecItem {
+                        rule_id: item.rule_id.clone(),
+                        agent: item.agent.clone(),
+                        path: item.path.clone(),
+                        mb: round_n(item.bytes as f64 / 1_048_576.0, 2),
+                        action_kind: item.action_kind.clone(),
+                        archive_id: String::new(),
+                    });
+                    if opt_in_orphan_bypass {
+                        emit_orphan_bypass_event(out_dir, Some(md), &run_id, &item.path);
+                    }
+                }
+                Ok(out) if !out.report.skipped_locked.is_empty() => {
+                    bump_skip(&mut skipped_by_reason, "file_locked");
+                }
+                Ok(_) | Err(_) => {
+                    bump_skip(&mut skipped_by_reason, "fs_error");
+                }
+            }
             continue;
         }
+
+        // Legacy fallback when caller omits `policy` or `main_dir`.
+        let q_sub = q_root.join("items").join(&step_id);
         let leaf_name = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -212,74 +260,51 @@ pub(super) fn quarantine_selected_items(
                 action_kind: item.action_kind.clone(),
                 archive_id: String::new(),
             });
-            let mut r_item = serde_json::json!({
-                "stepId": format!("R{idx:03}"),
-                "itemKind": "quarantine",
-                "originalPath": item.path,
-                "quarantinedPath": dst.display().to_string(),
-                "actionKind": ACTION_KIND_QUARANTINE_CLEAN,
+            rollback_items.push(RollbackItem {
+                step_id,
+                item_kind: "quarantine".to_owned(),
+                original_path: item.path.clone(),
+                quarantined_path: dst.display().to_string(),
+                archive_id: String::new(),
+                state_undo: None,
+                placement_mode: None,
+                quarantine_root: None,
+                volume_id: None,
+                sha256: None,
+                orphan_wal_opt_in_bypass: opt_in_orphan_bypass.then_some(true),
+                rule_id: opt_in_orphan_bypass.then(|| item.rule_id.clone()),
             });
             if opt_in_orphan_bypass {
-                if let Some(obj) = r_item.as_object_mut() {
-                    obj.insert(
-                        "orphanWalOptInBypass".to_owned(),
-                        serde_json::Value::Bool(true),
-                    );
-                    obj.insert(
-                        "ruleId".to_owned(),
-                        serde_json::Value::String(item.rule_id.clone()),
-                    );
-                }
-                if let Some(md) = main_dir {
-                    let msg = format!(
-                        "opt-in quarantine bypassed protected_prefixes for verified orphan sidecar: {}",
-                        item.path
-                    );
-                    let _ = write_maint_event(MaintEvent {
-                        out_dir: Some(out_dir),
-                        main_dir: md,
-                        component: "sessions_pipeline",
-                        event: "orphan_wal_opt_in_quarantined",
-                        message: &msg,
-                        level: LogLevel::Info,
-                        op_id: &run_id,
-                        data: None,
-                    });
-                }
+                emit_orphan_bypass_event(out_dir, main_dir, &run_id, &item.path);
             }
-            receipt_items.push(r_item);
         } else {
             bump_skip(&mut skipped_by_reason, "fs_error");
         }
     }
-    let receipt_path = if !receipt_items.is_empty() {
-        let mut receipt = serde_json::json!({
-            "schemaVersion": 1,
-            "planId": run_id,
-            "appliedAtUtc": maint_core::now_iso_utc(),
-            "items": receipt_items,
-        });
-        if let Some(md) = main_dir
-            && let Some(obj) = receipt.as_object_mut()
-        {
-            obj.insert(
-                "maintHome".to_owned(),
-                serde_json::Value::String(md.display().to_string()),
-            );
+
+    let final_receipt = if !rollback_items.is_empty() {
+        if !receipt_path.is_file() {
+            let receipt = RollbackReceipt {
+                schema_version: 1,
+                plan_id: run_id,
+                applied_at_utc: maint_core::now_iso_utc(),
+                maint_home: main_dir.map(|md| md.display().to_string()),
+                items: rollback_items,
+            };
+            if let Ok(raw) = maint_core::to_pretty_json(&receipt) {
+                let _ = write_atomic_utf8(&receipt_path, &raw);
+            }
         }
-        let rp = q_root.join(maint_core::config::catalog::FILE_ROLLBACK_JSON);
-        if let Ok(raw) = maint_core::to_pretty_json(&receipt) {
-            let _ = write_atomic_utf8(&rp, &raw);
-        }
-        Some(rp)
+        Some(receipt_path)
     } else {
         None
     };
+
     QuarantineOutcome {
         executed_count: count,
         executed_mb: round_n(bytes as f64 / 1_048_576.0, 2),
         executed_items: exec_items,
-        receipt_path,
+        receipt_path: final_receipt,
         skipped_by_reason,
     }
 }
