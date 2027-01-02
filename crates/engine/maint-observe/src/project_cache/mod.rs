@@ -62,6 +62,8 @@ impl<'a> Plan<'a> {
     }
 }
 
+const MAX_RELATIVE_BYTES: usize = 1024;
+
 struct Scan<'a, 'sink> {
     cfg: &'a ProjectCacheProbe,
     plan: Plan<'a>,
@@ -380,21 +382,24 @@ impl Scan<'_, '_> {
         let Some(total) = measured else {
             return;
         };
-        self.accept(path, evidence, total, unit);
+        if let Ok(rel) = path.strip_prefix(self.root) {
+            self.accept(rel.to_str(), evidence, total, unit);
+        }
     }
 
-    fn accept(&mut self, path: &Path, evidence: rank::Evidence, total: walk::Total, unit: usize) {
-        let Ok(rel) = path.strip_prefix(self.root) else {
-            return;
-        };
-        let Some(rel) = rel.to_str() else {
+    fn accept(
+        &mut self,
+        relative: Option<&str>,
+        evidence: rank::Evidence,
+        total: walk::Total,
+        unit: usize,
+    ) {
+        let Some(rel) =
+            relative.filter(|s| s.len() <= MAX_RELATIVE_BYTES && !s.chars().any(char::is_control))
+        else {
             self.walker.skipped.incomplete += 1;
             return;
         };
-        if rel.len() > 1024 || rel.chars().any(char::is_control) {
-            self.walker.skipped.incomplete += 1;
-            return;
-        }
         self.eligible += 1;
         self.top.offer(&mut self.walker, total, rel, evidence, unit);
     }
