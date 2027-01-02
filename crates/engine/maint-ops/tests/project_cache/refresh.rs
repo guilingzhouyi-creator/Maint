@@ -101,27 +101,41 @@ fn partition_batches_match_serial_at_caps_and_after_skips() -> std::io::Result<(
     }
     let mut policy: maint_core::Policy =
         serde_json::from_slice(&fs::read(home.join("config/policy.json"))?)?;
-    for cap in [500, 920, 922, 926, 1100, 50000] {
+    for (cap, max_file_bytes) in [
+        (500, None),
+        (920, None),
+        (922, None),
+        (926, None),
+        (1100, None),
+        (50000, None),
+        (50000, Some(300)),
+    ] {
         if let Some(cfg) = policy.project_cache_probe.as_mut() {
             cfg.max_entries = cap;
+            cfg.rules[0].max_file_bytes = max_file_bytes;
         }
-        let mut scan = |threads| -> std::io::Result<Value> {
+        let mut scan = |threads| -> std::io::Result<(usize, Value)> {
             policy.hardware_guard.max_scan_threads = threads;
             let ctx = ExecutionContext::batch_readonly(None, None);
             let report = maint_observe::project_cache::inspect(&policy, 0, 8, &ctx)
                 .map_err(std::io::Error::other)?;
+            let budget = report.budget_bytes;
             let mut output = serde_json::to_value(report)?;
             output["elapsedMicros"] = Value::Null;
             output["budgetBytes"] = Value::Null;
-            Ok(output)
+            Ok((budget, output))
         };
-        let serial = scan(1)?;
+        let (serial_budget, serial) = scan(1)?;
         check(&serial, "complete", cap == 50000)?;
         if cap != 50000 {
             check(&serial, "entriesVisited", cap)?;
             check(&serial, "stoppedBy", "maxEntries")?;
         } else {
-            for key in ["links", "recent", "belowMinimum"] {
+            let oversized = max_file_bytes.map(|_| "oversized");
+            for key in ["links", "recent", "belowMinimum"]
+                .into_iter()
+                .chain(oversized)
+            {
                 if serial["skipped"][key].as_u64().unwrap_or_default() == 0 {
                     return Err(std::io::Error::other(format!(
                         "missing skip coverage for {key}"
@@ -129,7 +143,13 @@ fn partition_batches_match_serial_at_caps_and_after_skips() -> std::io::Result<(
                 }
             }
         }
-        let batch = scan(4)?;
+        let (batch_budget, batch) = scan(4)?;
+        // A single CPU or unavailable pool may use the serial path.
+        if !matches!(batch_budget.checked_sub(serial_budget), Some(0..=8192)) {
+            return Err(std::io::Error::other(format!(
+                "invalid partition scratch budget: serial={serial_budget} batch={batch_budget}"
+            )));
+        }
         if batch != serial {
             return Err(std::io::Error::other(format!(
                 "cap={cap} serial={serial} batch={batch}"

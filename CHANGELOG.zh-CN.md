@@ -10,7 +10,7 @@
 
 - 新增 Win32 句柄相对暂存清理（`NtQueryDirectoryFileEx`，回退 `FindFirstFileExW`，配合 `FileDispositionInfoEx` 删除）并接入 `FsVolumePort::sweep_staging`，保持既有 `StageSweep` 契约不变。
 - 新增配置驱动的 `project_cache_probe.watch_alias_policy`（默认 `"reset_on_change"` | `"verify_dirty_unit"`）与单句柄零线程 `Win32CacheWatcher`（`ReadDirectoryChangesExW`，自动回退 `ReadDirectoryChangesW`），按 `LastChangeTime < armed_at_ft` 过滤 NTFS 预监视目录时间刷盘并合并有界突发队列。
-- POSIX 缓存探针支持有界并行测量小分区，并压缩大目录的预读数据。批内复用遍历器，单独重试超出局部配额的分区。Linux 按单元合并交替写事件，发现硬链接时作废增量刷新。淘汰快照后在锁外释放资源。
+- POSIX 缓存探针支持有界并行测量小分区，并压缩大目录的预读数据。批内复用遍历器，只为分区保留单元级跳过计数，单独重试超出局部配额的分区。Linux 按单元合并交替写事件，发现硬链接时作废增量刷新。淘汰快照后在锁外释放资源。
 - Linux 启动清理会固定暂存目录句柄，基于该句柄检查文件类型和时间。已知类型为目录、链接等非普通文件的条目可跳过元数据查询。同步文件后缀及清理范围保持不变。
 - 降低项目缓存只读盘点中的重复元数据查询和前 K 项排序分配开销。POSIX 大目录可复用受限扫描线程池。
 - 新增只读 `inventory caches` 和 `inventory git`、MCP 规则发现与无状态续页、文件数与单文件大小筛选，以及按工作目录配置的快照回收上限。
